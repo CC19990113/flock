@@ -1,14 +1,158 @@
 //! Source scanner trait and built-in scanners for DSH, Antigravity, and Flock rooms.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{Error, ErrorKind, Read};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::antigravity::AntigravityScanner;
 use crate::flock_rooms::FlockRoomsScanner;
 use crate::parse::{parse_session_log, ParseLimits, ParsedSession};
+use crate::path_identity::{canonical_sessiongraph_source, PathIdentity};
 use crate::work_record::{WorkRecordRequest, WorkRecordResult};
 use crate::{Result as SessionGraphResult, SessionGraphConfig};
+
+/// Health classification for a source scan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ScanHealth {
+    Ok,
+    Healthy,
+    Empty,
+    RootMissing,
+    PermissionDenied,
+    SharingViolation,
+    Disconnected,
+    MetadataFailed,
+    Partial,
+    IoError,
+}
+
+impl ScanHealth {
+    pub fn is_healthy(self) -> bool {
+        matches!(self, Self::Ok | Self::Healthy)
+    }
+}
+
+/// A non-fatal or fatal issue observed while scanning.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanIssue {
+    pub path: PathBuf,
+    pub health: ScanHealth,
+    pub message: String,
+}
+
+/// Scan results with a single collection shared by generic and session callers.
+#[derive(Debug, Clone)]
+pub struct ScanOutcome<T> {
+    pub items: Vec<T>,
+    pub health: ScanHealth,
+    pub issues: Vec<ScanIssue>,
+    pub root: Option<PathBuf>,
+}
+
+impl<T> ScanOutcome<T> {
+    pub fn from_parts(items: Vec<T>, issues: Vec<ScanIssue>, root: Option<PathBuf>) -> Self {
+        let health = match issues.first() {
+            None if items.is_empty() => ScanHealth::Empty,
+            None => ScanHealth::Ok,
+            Some(first) if items.is_empty() && issues.iter().all(|i| i.health == first.health) => {
+                first.health
+            }
+            Some(_) => ScanHealth::Partial,
+        };
+        Self {
+            items,
+            health,
+            issues,
+            root,
+        }
+    }
+
+    pub(crate) fn unconfigured() -> Self {
+        let issue = ScanIssue {
+            path: PathBuf::new(),
+            health: ScanHealth::RootMissing,
+            message: "source root is not configured".to_owned(),
+        };
+        Self::from_parts(Vec::new(), vec![issue], None)
+    }
+}
+
+impl ScanOutcome<DiscoveredSession> {
+    pub fn sessions(&self) -> &[DiscoveredSession] {
+        &self.items
+    }
+}
+
+/// Interpret Windows sharing and network errors before their coarser ErrorKind.
+pub fn classify_scan_error(error: &Error) -> ScanHealth {
+    #[cfg(windows)]
+    match error.raw_os_error() {
+        Some(32 | 33) => return ScanHealth::SharingViolation,
+        Some(53 | 64 | 65 | 67 | 121 | 1167 | 1231 | 2250) => return ScanHealth::Disconnected,
+        _ => {}
+    }
+    match error.kind() {
+        ErrorKind::PermissionDenied => ScanHealth::PermissionDenied,
+        ErrorKind::NotFound => ScanHealth::RootMissing,
+        ErrorKind::BrokenPipe
+        | ErrorKind::ConnectionAborted
+        | ErrorKind::ConnectionReset
+        | ErrorKind::NotConnected
+        | ErrorKind::UnexpectedEof
+        | ErrorKind::NetworkUnreachable
+        | ErrorKind::HostUnreachable
+        | ErrorKind::NetworkDown
+        | ErrorKind::TimedOut => ScanHealth::Disconnected,
+        _ => ScanHealth::IoError,
+    }
+}
+
+impl ScanIssue {
+    fn io(path: &Path, error: Error) -> Self {
+        Self {
+            path: path.to_owned(),
+            health: classify_scan_error(&error),
+            message: error.to_string(),
+        }
+    }
+
+    pub(crate) fn metadata(path: &Path, error: Error) -> Self {
+        let mut issue = Self::io(path, error);
+        if matches!(issue.health, ScanHealth::IoError | ScanHealth::RootMissing) {
+            issue.health = ScanHealth::MetadataFailed;
+        }
+        issue
+    }
+}
+
+/// Keep directory enumeration and entry metadata failures visible to both scanners.
+pub(crate) fn scan_entries(
+    dir: &Path,
+    keep: fn(&fs::FileType) -> bool,
+    issues: &mut Vec<ScanIssue>,
+) -> Vec<fs::DirEntry> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) => {
+            issues.push(ScanIssue::io(dir, e));
+            return Vec::new();
+        }
+    };
+    let mut found = Vec::new();
+    for result in entries {
+        match result {
+            Ok(entry) => match entry.file_type() {
+                Ok(kind) if keep(&kind) => found.push(entry),
+                Ok(_) => {}
+                Err(e) => issues.push(ScanIssue::metadata(&entry.path(), e)),
+            },
+            Err(e) => issues.push(ScanIssue::io(dir, e)),
+        }
+    }
+    found
+}
 
 /// Payload carried by a discovered session so parsing can run in parallel.
 #[derive(Debug, Clone)]
@@ -73,6 +217,17 @@ pub trait SessionSourceScanner: Send + Sync {
 
     /// Discover available sessions from this source under `config`.
     fn scan(&self, config: &SessionGraphConfig) -> Vec<DiscoveredSession>;
+
+    /// Legacy scanners can report root failures here. Override for per-entry diagnostics.
+    fn scan_with_health(&self, config: &SessionGraphConfig) -> ScanOutcome<DiscoveredSession> {
+        let root = self.root_path(config);
+        if let Some(path) = &root
+            && let Err(error) = fs::metadata(path)
+        {
+            return ScanOutcome::from_parts(Vec::new(), vec![ScanIssue::io(path, error)], root);
+        }
+        ScanOutcome::from_parts(self.scan(config), Vec::new(), root)
+    }
 
     /// Discover registered/known workspaces from this source (e.g. IDE project registries)
     /// even if no conversation log exists yet.
@@ -147,6 +302,17 @@ pub fn scan_with_scanners(
     out
 }
 
+/// Preserve per-source health: an unavailable source must never look like an empty one.
+pub fn scan_with_health(
+    config: &SessionGraphConfig,
+    scanners: &[Box<dyn SessionSourceScanner>],
+) -> Vec<(&'static str, ScanOutcome<DiscoveredSession>)> {
+    scanners
+        .iter()
+        .map(|scanner| (scanner.source_id(), scanner.scan_with_health(config)))
+        .collect()
+}
+
 /// Built-in scanner for DSH zstd JSONL session logs (`$DSH_HOME/sessions`).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct DshScanner;
@@ -165,10 +331,24 @@ impl SessionSourceScanner for DshScanner {
     }
 
     fn scan(&self, config: &SessionGraphConfig) -> Vec<DiscoveredSession> {
-        let Some(root) = config.dsh_sessions_root.as_deref() else {
-            return Vec::new();
-        };
-        scan_dsh_sessions(root)
+        let mut outcome = self.scan_with_health(config);
+        // The legacy indexer looks up source_path verbatim. Directory enumeration
+        // can change separator spelling on Windows even for an unchanged file.
+        if cfg!(windows)
+            && !outcome.items.is_empty()
+            && let Some(state) = crate::write::read_index_state(&config.index_path)
+        {
+            preserve_dsh_index_keys(&mut outcome.items, &state.sessions);
+        }
+        outcome.items
+    }
+
+    fn scan_with_health(&self, config: &SessionGraphConfig) -> ScanOutcome<DiscoveredSession> {
+        config
+            .dsh_sessions_root
+            .as_deref()
+            .map(scan_dsh_sessions_with_health)
+            .unwrap_or_else(ScanOutcome::unconfigured)
     }
 
     fn parse(
@@ -186,6 +366,35 @@ impl SessionSourceScanner for DshScanner {
     }
 }
 
+/// Only the legacy scan entry point needs this bridge. Health-aware callers
+/// receive native discovery paths and can apply migrations in the writer.
+fn preserve_dsh_index_keys(
+    items: &mut [DiscoveredSession],
+    previous: &crate::write::ExistingIndex,
+) {
+    if items
+        .iter()
+        .all(|item| previous.contains_key(&item.source_path))
+    {
+        return;
+    }
+    let old = previous.values().filter(|row| row.source == "dsh");
+    let plan = reconcile_legacy_source_paths(old, items.iter());
+    let mut by_new: BTreeMap<_, _> = plan
+        .migrations
+        .into_iter()
+        .filter(|(old, new)| Path::new(&old.source_path) == Path::new(&new.source_path))
+        .map(|(old, new)| (new.source_path, old.source_path))
+        .collect();
+    for item in items {
+        if !previous.contains_key(&item.source_path)
+            && let Some(key) = by_new.remove(&item.source_path)
+        {
+            item.source_path = key;
+        }
+    }
+}
+
 /// `session.v4.jsonl.zstd` -> `Some(4)`.
 pub(crate) fn log_version(name: &str) -> Option<u32> {
     let rest = name.strip_prefix("session.v")?;
@@ -198,38 +407,28 @@ pub(crate) fn log_version(name: &str) -> Option<u32> {
 
 /// Scan `<sessions_root>/<escaped-cwd>/<session-dir>/session.v<N>.jsonl.zstd`.
 pub fn scan_dsh_sessions(sessions_root: &Path) -> Vec<DiscoveredSession> {
-    let workspaces = match fs::read_dir(sessions_root) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Vec::new(),
-        Err(_) => return Vec::new(),
-    };
+    scan_dsh_sessions_with_health(sessions_root).items
+}
 
+/// Scan DSH logs while retaining failures at every directory level.
+pub fn scan_dsh_sessions_with_health(sessions_root: &Path) -> ScanOutcome<DiscoveredSession> {
+    let mut issues = Vec::new();
     let mut found = Vec::new();
-    for workspace in workspaces.flatten() {
-        let is_dir = workspace.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
-        if !is_dir {
-            continue;
-        }
-        let workspace_path = workspace.path();
+    for workspace in scan_entries(sessions_root, fs::FileType::is_dir, &mut issues) {
         let workspace_dir = workspace.file_name().to_string_lossy().into_owned();
-        let sessions = match fs::read_dir(&workspace_path) {
-            Ok(entries) => entries,
-            Err(_) => continue,
-        };
-
-        for session in sessions.flatten() {
-            let is_dir = session.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
-            if !is_dir {
-                continue;
-            }
+        for session in scan_entries(&workspace.path(), fs::FileType::is_dir, &mut issues) {
             let session_dir = session.path();
-            let Some((file_path, _version)) = pick_dsh_log_file(&session_dir) else {
+            let Some((file_path, _version)) = pick_dsh_log_file(&session_dir, &mut issues) else {
                 continue;
             };
             let metadata = match fs::metadata(&file_path) {
                 Ok(metadata) => metadata,
-                Err(_) => continue,
+                Err(error) => {
+                    issues.push(ScanIssue::metadata(&file_path, error));
+                    continue;
+                }
             };
+            let mtime = scan_mtime(&file_path, &metadata, &mut issues);
             let id_fallback = session_dir
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
@@ -241,7 +440,7 @@ pub fn scan_dsh_sessions(sessions_root: &Path) -> Vec<DiscoveredSession> {
                 file_path: file_path.clone(),
                 workspace_fallback: workspace_dir.clone(),
                 id_fallback,
-                mtime: mtime_millis(&metadata),
+                mtime,
                 size: metadata.len() as i64,
                 payload: DiscoveredPayload::File(file_path),
             });
@@ -253,17 +452,12 @@ pub fn scan_dsh_sessions(sessions_root: &Path) -> Vec<DiscoveredSession> {
             .cmp(&right.workspace_fallback)
             .then_with(|| left.session_dir.cmp(&right.session_dir))
     });
-    found
+    ScanOutcome::from_parts(found, issues, Some(sessions_root.to_owned()))
 }
 
-fn pick_dsh_log_file(session_dir: &Path) -> Option<(PathBuf, u32)> {
-    let entries = fs::read_dir(session_dir).ok()?;
+fn pick_dsh_log_file(session_dir: &Path, issues: &mut Vec<ScanIssue>) -> Option<(PathBuf, u32)> {
     let mut chosen: Option<(PathBuf, u32)> = None;
-    for entry in entries.flatten() {
-        let is_file = entry.file_type().map(|kind| kind.is_file()).unwrap_or(false);
-        if !is_file {
-            continue;
-        }
+    for entry in scan_entries(session_dir, fs::FileType::is_file, issues) {
         let name = entry.file_name().to_string_lossy().into_owned();
         let Some(version) = log_version(&name) else {
             continue;
@@ -275,19 +469,621 @@ fn pick_dsh_log_file(session_dir: &Path) -> Option<(PathBuf, u32)> {
     chosen
 }
 
+pub(crate) fn scan_mtime(path: &Path, metadata: &fs::Metadata, issues: &mut Vec<ScanIssue>) -> i64 {
+    match metadata.modified() {
+        Ok(time) => epoch_millis(time),
+        Err(error) => {
+            issues.push(ScanIssue::metadata(path, error));
+            0
+        }
+    }
+}
+
 /// Modification time in epoch milliseconds, or 0 if unavailable.
 pub(crate) fn mtime_millis(metadata: &fs::Metadata) -> i64 {
-    metadata
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|duration| duration.as_millis() as i64)
-        .unwrap_or(0)
+    metadata.modified().map(epoch_millis).unwrap_or(0)
+}
+
+fn epoch_nanos(time: SystemTime) -> i128 {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_nanos() as i128,
+        Err(e) => -(e.duration().as_nanos() as i128),
+    }
+}
+
+fn epoch_millis(time: SystemTime) -> i64 {
+    (epoch_nanos(time) / 1_000_000).clamp(i64::MIN as i128, i64::MAX as i128) as i64
+}
+
+/// Streaming MurmurHash3 x64 128, seed zero. Only used for change detection.
+#[derive(Default)]
+struct ContentHasher {
+    h1: u64,
+    h2: u64,
+    len: u64,
+    tail: [u8; 16],
+}
+
+impl ContentHasher {
+    fn mix(block: &[u8; 16]) -> (u64, u64) {
+        const C1: u64 = 0x87c3_7b91_1142_53d5;
+        const C2: u64 = 0x4cf5_ad43_2745_937f;
+        let a = u64::from_le_bytes(block[..8].try_into().unwrap());
+        let b = u64::from_le_bytes(block[8..].try_into().unwrap());
+        (
+            a.wrapping_mul(C1).rotate_left(31).wrapping_mul(C2),
+            b.wrapping_mul(C2).rotate_left(33).wrapping_mul(C1),
+        )
+    }
+
+    fn block(&mut self, block: &[u8; 16]) {
+        let (a, b) = Self::mix(block);
+        self.h1 = (self.h1 ^ a)
+            .rotate_left(27)
+            .wrapping_add(self.h2)
+            .wrapping_mul(5)
+            .wrapping_add(0x52dc_e729);
+        self.h2 = (self.h2 ^ b)
+            .rotate_left(31)
+            .wrapping_add(self.h1)
+            .wrapping_mul(5)
+            .wrapping_add(0x3849_5ab5);
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        let offset = (self.len % 16) as usize;
+        self.len += data.len() as u64;
+        if offset != 0 {
+            let n = (16 - offset).min(data.len());
+            self.tail[offset..offset + n].copy_from_slice(&data[..n]);
+            if offset + n < 16 {
+                return;
+            }
+            let block = std::mem::take(&mut self.tail);
+            self.block(&block);
+            data = &data[n..];
+        }
+        let (blocks, tail) = data.as_chunks::<16>();
+        for block in blocks {
+            self.block(block);
+        }
+        self.tail[..tail.len()].copy_from_slice(tail);
+    }
+
+    fn finish(self) -> [u8; 16] {
+        fn avalanche(mut x: u64) -> u64 {
+            x = (x ^ (x >> 33)).wrapping_mul(0xff51_afd7_ed55_8ccd);
+            x = (x ^ (x >> 33)).wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+            x ^ (x >> 33)
+        }
+        let (a, b) = Self::mix(&self.tail);
+        let mut h1 = self.h1 ^ a ^ self.len;
+        let mut h2 = self.h2 ^ b ^ self.len;
+        h1 = h1.wrapping_add(h2);
+        h2 = h2.wrapping_add(h1);
+        h2 = avalanche(h2);
+        h1 = avalanche(h1).wrapping_add(h2);
+        h2 = h2.wrapping_add(h1);
+        let mut result = [0; 16];
+        result[..8].copy_from_slice(&h1.to_le_bytes());
+        result[8..].copy_from_slice(&h2.to_le_bytes());
+        result
+    }
+}
+
+/// Stable, non-cryptographic 128-bit content fingerprint, in little-endian lane order.
+pub fn content_hash_128(bytes: &[u8]) -> [u8; 16] {
+    let mut hasher = ContentHasher::default();
+    hasher.update(bytes);
+    hasher.finish()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileFingerprint {
+    pub content_hash_128: [u8; 16],
+    pub modified_ms: i64,
+    /// Signed epoch nanoseconds, including the whole seconds.
+    pub modified_ns: i128,
+    pub size: u64,
+}
+
+/// Read through one file handle and reject an observable concurrent modification.
+pub fn file_fingerprint(path: &Path) -> std::io::Result<FileFingerprint> {
+    let mut file = fs::File::open(path)?;
+    let before = file.metadata()?;
+    let modified = before.modified()?;
+    let mut hasher = ContentHasher::default();
+    let mut buffer = [0u8; 32 * 1024];
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buffer[..n]),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let after = file.metadata()?;
+    if before.len() != hasher.len || after.len() != hasher.len || modified != after.modified()? {
+        return Err(Error::other("file changed during fingerprinting"));
+    }
+    Ok(FileFingerprint {
+        content_hash_128: hasher.finish(),
+        modified_ms: epoch_millis(modified),
+        modified_ns: epoch_nanos(modified),
+        size: after.len(),
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileSetFingerprint {
+    /// Complete membership, sorted by canonical path.
+    pub files: BTreeMap<String, FileFingerprint>,
+    pub digest: [u8; 16],
+}
+
+/// Include length-delimited path keys, sizes, mtimes and contents in a stable digest.
+/// Missing required files and ambiguous paths are errors, never silently dropped.
+pub fn file_set_fingerprint<P: AsRef<Path>>(
+    paths: impl IntoIterator<Item = P>,
+) -> std::io::Result<FileSetFingerprint> {
+    let mut files = BTreeMap::new();
+    for path in paths {
+        let path = path.as_ref();
+        let id = path
+            .to_str()
+            .and_then(PathIdentity::parse)
+            .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "invalid fingerprint path"))?;
+        let fp = file_fingerprint(path)?;
+        if let Some(previous) = files.get(id.canonical_key()) {
+            if previous != &fp {
+                return Err(Error::new(
+                    ErrorKind::InvalidData,
+                    "conflicting canonical paths",
+                ));
+            }
+        } else {
+            files.insert(id.canonical_key().to_owned(), fp);
+        }
+    }
+    let mut hasher = ContentHasher::default();
+    for (key, fp) in &files {
+        hasher.update(&(key.len() as u64).to_le_bytes());
+        hasher.update(key.as_bytes());
+        hasher.update(&fp.size.to_le_bytes());
+        hasher.update(&fp.modified_ns.to_le_bytes());
+        hasher.update(&fp.content_hash_128);
+    }
+    Ok(FileSetFingerprint {
+        files,
+        digest: hasher.finish(),
+    })
+}
+
+/// Original source and path, suitable for looking up the exact row in the old index.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SourcePath {
+    pub source: String,
+    pub source_path: String,
+}
+
+impl<S: Into<String>, P: Into<String>> From<(S, P)> for SourcePath {
+    fn from((source, path): (S, P)) -> Self {
+        Self {
+            source: source.into(),
+            source_path: path.into(),
+        }
+    }
+}
+
+impl From<&crate::write::ExistingSession> for SourcePath {
+    fn from(row: &crate::write::ExistingSession) -> Self {
+        (&row.source, &row.source_path).into()
+    }
+}
+
+impl From<&DiscoveredSession> for SourcePath {
+    fn from(item: &DiscoveredSession) -> Self {
+        (item.source, &item.source_path).into()
+    }
+}
+
+impl SourcePath {
+    fn canonical(&self) -> Option<(&'static str, String)> {
+        let source = canonical_sessiongraph_source(&self.source)?;
+        let path = self.source_path.as_str();
+        // Database identifiers are opaque, including on Windows.
+        if path.starts_with(crate::flock_rooms::FLOCK_ROOM_SOURCE_PREFIX)
+            || path.starts_with("codebuddy-db://")
+            || path.starts_with("cursor-vscdb://")
+        {
+            return Some((source, path.to_owned()));
+        }
+        if source == "zcode"
+            && let Some((db, id)) = path.rsplit_once('#')
+        {
+            let key = PathIdentity::parse(db)?;
+            return Some((source, format!("{}#{id}", key.canonical_key())));
+        }
+        Some((
+            source,
+            PathIdentity::parse(path)?.canonical_key().to_owned(),
+        ))
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct SourcePathConflict {
+    pub legacy: BTreeSet<SourcePath>,
+    pub discovered: BTreeSet<SourcePath>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct SourcePathReconciliation {
+    pub exact: BTreeSet<SourcePath>,
+    /// One-to-one canonical matches, keyed by the legacy spelling.
+    pub migrations: BTreeMap<SourcePath, SourcePath>,
+    /// Ambiguous canonical groups, including any exact match within the group.
+    pub conflicts: Vec<SourcePathConflict>,
+    pub deleted: BTreeSet<SourcePath>,
+    /// Unknown, malformed or occupied keys to preserve for manual reconciliation.
+    pub unresolved: BTreeSet<SourcePath>,
+}
+
+/// Compare complete snapshots of the same source scope, without mutating the index.
+/// Pass e.g. existing.sessions.values() and discovered.iter(), or (source, path) pairs.
+/// Never apply deletions for an incomplete, failed, disabled or filtered scan.
+pub fn reconcile_legacy_source_paths<L: Into<SourcePath>, D: Into<SourcePath>>(
+    legacy: impl IntoIterator<Item = L>,
+    discovered: impl IntoIterator<Item = D>,
+) -> SourcePathReconciliation {
+    let mut result = SourcePathReconciliation::default();
+    let mut groups = BTreeMap::<_, SourcePathConflict>::new();
+    let mut occupied = BTreeSet::new();
+    let mut invalid = BTreeSet::new();
+    let mut incomplete_sources = BTreeSet::new();
+    for item in discovered {
+        let row = item.into();
+        if let Some(key) = row.canonical() {
+            occupied.insert(key.1.clone());
+            groups.entry(key).or_default().discovered.insert(row);
+        } else {
+            if let Some(source) = canonical_sessiongraph_source(&row.source) {
+                incomplete_sources.insert(source);
+            } else if let Some(path) = PathIdentity::parse(&row.source_path) {
+                occupied.insert(path.canonical_key().to_owned());
+            }
+            occupied.insert(row.source_path.clone());
+            invalid.insert(row);
+        }
+    }
+    for item in legacy {
+        let row = item.into();
+        if let Some(key) = row.canonical() {
+            groups.entry(key).or_default().legacy.insert(row);
+        } else if invalid.contains(&row) {
+            result.exact.insert(row);
+        } else {
+            result.unresolved.insert(row);
+        }
+    }
+    for ((source, path), group) in groups {
+        if group.legacy.is_empty() {
+            continue;
+        }
+        result
+            .exact
+            .extend(group.legacy.intersection(&group.discovered).cloned());
+        if group.discovered.is_empty() {
+            // The backing index is keyed only by source_path. Never prune a key
+            // occupied by a different source, or infer absence from invalid input.
+            if occupied.contains(&path) || incomplete_sources.contains(source) {
+                result.unresolved.extend(group.legacy);
+            } else {
+                result.deleted.extend(group.legacy);
+            }
+        } else if group.legacy.len() != 1 || group.discovered.len() != 1 {
+            result.conflicts.push(group);
+        } else if group.legacy != group.discovered {
+            result
+                .migrations
+                .extend(group.legacy.into_iter().zip(group.discovered));
+        }
+    }
+    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_root_and_empty_scan_are_distinct() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("sessions");
+        let missing = scan_dsh_sessions_with_health(&root);
+        assert_eq!(missing.health, ScanHealth::RootMissing);
+        assert_eq!(missing.issues[0].path, root);
+        assert!(scan_dsh_sessions(&root).is_empty());
+        fs::create_dir(&root).unwrap();
+        let empty = scan_dsh_sessions_with_health(&root);
+        assert_eq!(empty.health, ScanHealth::Empty);
+        assert!(empty.issues.is_empty());
+        assert!(empty.sessions().is_empty());
+    }
+
+    #[test]
+    fn reports_health_per_source_and_preserves_legacy_discovery() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = SessionGraphConfig::isolated(tmp.path().join("index"));
+        assert_eq!(
+            DshScanner.scan_with_health(&config).health,
+            ScanHealth::RootMissing
+        );
+        config.dsh_sessions_root = Some(tmp.path().to_owned());
+        config.antigravity_root = Some(tmp.path().join("missing"));
+        let dir = tmp.path().join("workspace/session");
+        fs::create_dir_all(&dir).unwrap();
+        for name in [
+            "session.v4.jsonl.zstd",
+            "session.v11.jsonl.zstd",
+            "session.lock",
+        ] {
+            fs::write(dir.join(name), b"log").unwrap();
+        }
+        let reports = scan_with_health(
+            &config,
+            &[Box::new(DshScanner), Box::new(AntigravityScanner)],
+        );
+        let (source, outcome) = &reports[0];
+        assert_eq!(*source, "dsh");
+        assert!(outcome.health.is_healthy());
+        assert_eq!(outcome.sessions().len(), 1);
+        assert_eq!(
+            outcome.items[0].file_path,
+            dir.join("session.v11.jsonl.zstd")
+        );
+        assert_eq!(
+            DshScanner.scan(&config)[0].source_path,
+            outcome.items[0].source_path
+        );
+        assert_eq!(reports[1].1.health, ScanHealth::RootMissing);
+    }
+
+    #[test]
+    fn classifies_failures_and_preserves_partial_results() {
+        #[cfg(windows)]
+        for code in [32, 33] {
+            assert_eq!(
+                classify_scan_error(&Error::from_raw_os_error(code)),
+                ScanHealth::SharingViolation
+            );
+        }
+        #[cfg(windows)]
+        for code in [53, 64, 121, 1167] {
+            assert_eq!(
+                classify_scan_error(&Error::from_raw_os_error(code)),
+                ScanHealth::Disconnected
+            );
+        }
+        for (kind, health) in [
+            (ErrorKind::PermissionDenied, ScanHealth::PermissionDenied),
+            (ErrorKind::NotFound, ScanHealth::RootMissing),
+            (ErrorKind::NotConnected, ScanHealth::Disconnected),
+            (ErrorKind::BrokenPipe, ScanHealth::Disconnected),
+            (ErrorKind::InvalidInput, ScanHealth::IoError),
+        ] {
+            assert_eq!(classify_scan_error(&Error::from(kind)), health);
+        }
+        let issue = ScanIssue::metadata(Path::new("log"), Error::from(ErrorKind::NotFound));
+        assert_eq!(issue.health, ScanHealth::MetadataFailed);
+        let partial = ScanOutcome::from_parts(vec![1], vec![issue], None);
+        assert_eq!(partial.health, ScanHealth::Partial);
+        assert_eq!(partial.items, [1]);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn locked_file_reports_real_windows_sharing_violation() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("locked");
+        let _held = fs::File::options()
+            .create_new(true)
+            .write(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        let error = file_fingerprint(&path).unwrap_err();
+        assert_eq!(classify_scan_error(&error), ScanHealth::SharingViolation);
+    }
+
+    #[test]
+    fn content_hash_is_stable_across_chunk_boundaries_and_mixes_both_lanes() {
+        let hash = content_hash_128(b"foo");
+        assert_eq!(
+            hash,
+            [97, 69, 245, 1, 87, 134, 113, 226, 135, 125, 186, 43, 228, 135, 175, 126]
+        );
+        let mut bytes: Vec<u8> = (0..=254).collect();
+        let whole = content_hash_128(&bytes);
+        for n in 1..=35 {
+            let mut h = ContentHasher::default();
+            for chunk in bytes.chunks(n) {
+                h.update(chunk);
+            }
+            assert_eq!(h.finish(), whole, "chunk size {n}");
+        }
+        bytes[128] ^= 1;
+        let other = content_hash_128(&bytes);
+        for (a, b) in whole.chunks(8).zip(other.chunks(8)) {
+            let changed: u32 = a.iter().zip(b).map(|(x, y)| (x ^ y).count_ones()).sum();
+            assert!(changed > 16);
+        }
+    }
+
+    #[test]
+    fn fingerprints_detect_same_size_and_same_mtime_edits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("log");
+        fs::write(&path, b"one").unwrap();
+        let time = fs::metadata(&path).unwrap().modified().unwrap();
+        let before = file_fingerprint(&path).unwrap();
+        fs::write(&path, b"two").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+        let after = file_fingerprint(&path).unwrap();
+        assert_eq!(before.size, after.size);
+        assert_eq!(before.modified_ms, after.modified_ms);
+        assert_eq!(before.modified_ns, after.modified_ns);
+        assert_eq!(after.content_hash_128, content_hash_128(b"two"));
+        assert_ne!(before.content_hash_128, after.content_hash_128);
+    }
+
+    #[test]
+    fn nanoseconds_are_not_rounded_to_milliseconds() {
+        use std::time::Duration;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("log");
+        let file = fs::File::create(&path).unwrap();
+        let time = UNIX_EPOCH + Duration::new(1_700_000_000, 123_456_700);
+        file.set_modified(time).unwrap();
+        drop(file);
+        let fp = file_fingerprint(&path).unwrap();
+        let observed = fs::metadata(&path).unwrap().modified().unwrap();
+        assert_eq!(
+            fp.modified_ns,
+            observed.duration_since(UNIX_EPOCH).unwrap().as_nanos() as i128
+        );
+        assert_eq!(fp.modified_ms as i128, fp.modified_ns / 1_000_000);
+        assert_eq!(epoch_nanos(time), 1_700_000_000_123_456_700);
+        assert_eq!(epoch_nanos(UNIX_EPOCH - Duration::from_nanos(500)), -500);
+    }
+
+    #[test]
+    fn file_set_is_order_independent_and_includes_paths_and_contents() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = tmp.path().join("a");
+        let b = tmp.path().join("b");
+        let c = tmp.path().join("c");
+        fs::write(&a, b"one").unwrap();
+        fs::write(&b, b"two").unwrap();
+        let both = file_set_fingerprint([&a, &b]).unwrap();
+        assert_eq!(both, file_set_fingerprint([&b, &a, &a]).unwrap());
+        assert_eq!(both.files.len(), 2);
+        assert_ne!(both.digest, file_set_fingerprint([&a]).unwrap().digest);
+        fs::rename(&b, &c).unwrap();
+        assert!(file_set_fingerprint([&a, &b]).is_err());
+        let renamed = file_set_fingerprint([&a, &c]).unwrap();
+        assert_ne!(renamed.digest, both.digest);
+        fs::write(&c, b"new").unwrap();
+        assert_ne!(
+            renamed.digest,
+            file_set_fingerprint([&a, &c]).unwrap().digest
+        );
+    }
+
+    #[test]
+    fn reconcile_legacy_source_paths_separates_exact_migrations_conflicts_and_deletions() {
+        let old = [
+            ("dsh", "/one"),
+            ("dsh", "/gone"),
+            ("codex-cli", r"\\?\C:\Work\log"),
+            ("agy", "file://Server/share/dir"),
+            ("antigravity", "//server/share/dir"),
+            ("kimi", "/case"),
+            ("claude", "file:///%FF"),
+        ];
+        let new = [
+            ("dsh", "/one"),
+            ("chatgpt", "c:/work/./LOG/"),
+            ("antigravity", "//server/share/dir"),
+            ("kimi", "/Case"),
+        ];
+        let plan = reconcile_legacy_source_paths(old, new);
+        assert_eq!(plan.exact, BTreeSet::from([old[0].into(), old[4].into()]));
+        assert_eq!(
+            plan.migrations,
+            BTreeMap::from([(old[2].into(), new[1].into())])
+        );
+        assert_eq!(plan.conflicts.len(), 1);
+        assert_eq!(
+            plan.conflicts[0].legacy,
+            BTreeSet::from([old[3].into(), old[4].into()])
+        );
+        assert_eq!(plan.deleted, BTreeSet::from([old[1].into(), old[5].into()]));
+        assert_eq!(plan.unresolved, BTreeSet::from([old[6].into()]));
+    }
+
+    #[test]
+    fn reconciliation_never_guesses_across_sources_or_ambiguous_spellings() {
+        let old = [
+            ("dsh", "D:/a"),
+            ("claude", "C:/b"),
+            ("rooms", "flock-room://Room"),
+            ("zai", r"C:\Db#Item"),
+            ("zai", r"C:\Db#Other"),
+        ];
+        let new = [
+            ("dsh", "D:/A"),
+            ("dsh", "d:/a"),
+            ("kimi", "c:/B"),
+            ("flock_rooms", "flock-room://Room"),
+            ("zcode", "c:/db#Item"),
+            ("zcode", "c:/db#other"),
+        ];
+        let plan = reconcile_legacy_source_paths(old, new);
+        assert_eq!(plan.conflicts[0].discovered.len(), 2);
+        assert!(plan.unresolved.contains(&old[1].into()));
+        assert_eq!(plan.migrations.len(), 2);
+        assert_eq!(plan.deleted, BTreeSet::from([old[4].into()]));
+    }
+
+    #[test]
+    fn legacy_dsh_keys_require_one_unambiguous_match_and_preserve_native_file_path() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("project/session");
+        fs::create_dir_all(&dir).unwrap();
+        let name = "session.v4.jsonl.zstd";
+        fs::write(dir.join(name), b"one").unwrap();
+        let mut items = scan_dsh_sessions(root.path());
+        let file = items[0].file_path.clone();
+        let native = items[0].source_path.clone();
+        let previous = |key: String| crate::write::ExistingSession {
+            id: "session".to_owned(),
+            source: "dsh".to_owned(),
+            workspace: "project".to_owned(),
+            source_path: key,
+            mtime: 0,
+            size: 3,
+        };
+        let legacy = format!("{}/./{name}", dir.display());
+        let mut index =
+            crate::write::ExistingIndex::from([(legacy.clone(), previous(legacy.clone()))]);
+        preserve_dsh_index_keys(&mut items, &index);
+        assert_eq!(items[0].source_path, legacy);
+        assert_eq!(items[0].file_path, file);
+        let alternate = format!("{}//{name}", dir.display());
+        index.insert(alternate.clone(), previous(alternate));
+        let mut fresh = scan_dsh_sessions(root.path());
+        preserve_dsh_index_keys(&mut fresh, &index);
+        assert_eq!(fresh[0].source_path, native);
+    }
+
+    #[test]
+    fn invalid_discovery_only_blocks_pruning_the_affected_scope() {
+        let old = [("dsh", "/keep"), ("claude", "/gone"), ("kimi", "C:/a")];
+        let new = [("dsh-desktop", "file:///%FF"), ("unknown", "c:/A")];
+        let plan = reconcile_legacy_source_paths(old, new);
+        assert_eq!(
+            plan.unresolved,
+            BTreeSet::from([old[0].into(), old[2].into()])
+        );
+        assert_eq!(plan.deleted, BTreeSet::from([old[1].into()]));
+    }
 
     #[test]
     fn recognises_only_versioned_dsh_logs() {

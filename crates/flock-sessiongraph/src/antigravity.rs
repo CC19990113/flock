@@ -12,8 +12,11 @@ use crate::parse::{
     number_field, parse_iso_millis, parse_record, push_entry, push_title_entry, string_field,
     strip_tag_blocks, ParseLimits, ParsedSession,
 };
+use crate::path_identity::{normalize_epoch_millis, PathIdentity};
 use crate::scan::{
-    mtime_millis, DiscoveredPayload, DiscoveredSession, DiscoveredWorkspace, SessionSourceScanner,
+    file_set_fingerprint, mtime_millis, scan_entries, scan_mtime, DiscoveredPayload,
+    DiscoveredSession, DiscoveredWorkspace, FileSetFingerprint, ScanIssue, ScanOutcome,
+    SessionSourceScanner,
 };
 use crate::SessionGraphConfig;
 
@@ -41,10 +44,15 @@ impl SessionSourceScanner for AntigravityScanner {
     }
 
     fn scan(&self, config: &SessionGraphConfig) -> Vec<DiscoveredSession> {
-        let Some(root) = config.antigravity_root.as_deref() else {
-            return Vec::new();
-        };
-        scan_antigravity_sessions(root)
+        self.scan_with_health(config).items
+    }
+
+    fn scan_with_health(&self, config: &SessionGraphConfig) -> ScanOutcome<DiscoveredSession> {
+        config
+            .antigravity_root
+            .as_deref()
+            .map(scan_antigravity_sessions_with_health)
+            .unwrap_or_else(ScanOutcome::unconfigured)
     }
 
     fn scan_workspaces(&self, config: &SessionGraphConfig) -> Vec<DiscoveredWorkspace> {
@@ -62,11 +70,11 @@ impl SessionSourceScanner for AntigravityScanner {
         discovered: &DiscoveredSession,
         limits: &ParseLimits,
     ) -> Result<ParsedSession, String> {
-        let text = fs::read_to_string(&discovered.file_path)
+        let bytes = fs::read(&discovered.file_path)
             .map_err(|error| format!("read {}: {error}", discovered.file_path.display()))?;
         let brain_dir = discovered.session_dir.as_path();
-        Ok(parse_antigravity_lines(
-            &text,
+        Ok(parse_antigravity_bytes(
+            &bytes,
             &discovered.id_fallback,
             Some(brain_dir),
             limits,
@@ -82,6 +90,25 @@ impl SessionSourceScanner for AntigravityScanner {
     }
 }
 
+/// Split before decoding so a torn UTF-8 sequence affects at most one line.
+/// Keep original line indices even when skipping invalid JSON and empty lines.
+fn transcript_records(bytes: &[u8]) -> impl Iterator<Item = (usize, Value)> + '_ {
+    bytes
+        .split(|&byte| byte == b'\n')
+        .enumerate()
+        .filter_map(|(idx, raw)| {
+            let line = String::from_utf8_lossy(raw);
+            parse_record(line.trim()).map(|record| (idx, record))
+        })
+}
+
+fn record_time(record: &Value) -> Option<i64> {
+    // ISO parsing already returns milliseconds, including dates close to 1970.
+    string_field(record, "created_at")
+        .and_then(parse_iso_millis)
+        .or_else(|| number_field(record, "time").map(normalize_epoch_millis))
+}
+
 /// Read a single raw event from an Antigravity `transcript.jsonl` by `seq` (`step_index` or
 /// 1-based line ordinal fallback), hydrating `truncated_fields` from sibling
 /// `transcript_full.jsonl` when present.
@@ -89,27 +116,18 @@ pub fn read_antigravity_raw_event(source_path: &Path, seq: i64) -> crate::Result
     if !source_path.is_file() {
         return Ok(None);
     }
-    let text = fs::read_to_string(source_path)
-        .map_err(|error| crate::SessionGraphError::Io(format!("read {}: {error}", source_path.display())))?;
+    let bytes = fs::read(source_path).map_err(|error| {
+        crate::SessionGraphError::Io(format!("read {}: {error}", source_path.display()))
+    })?;
     let mut matched: Option<(i64, i64, String, Value)> = None;
-    for (idx, raw_line) in text.split('\n').enumerate() {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let Some(record) = parse_record(line) else {
-            continue;
-        };
+    for (idx, record) in transcript_records(&bytes) {
         let event_seq = number_field(&record, "step_index")
             .or_else(|| number_field(&record, "seq"))
             .unwrap_or((idx + 1) as i64);
         if event_seq != seq {
             continue;
         }
-        let time = string_field(&record, "created_at")
-            .and_then(parse_iso_millis)
-            .or_else(|| number_field(&record, "time"))
-            .unwrap_or(0);
+        let time = record_time(&record).unwrap_or(0);
         let event_type = string_field(&record, "type").unwrap_or("event").to_owned();
         matched = Some((event_seq, time, event_type, record));
         break;
@@ -122,10 +140,7 @@ pub fn read_antigravity_raw_event(source_path: &Path, seq: i64) -> crate::Result
     if has_truncated_fields(&record)
         && let Some(full_record) = find_antigravity_full_record(source_path, event_seq)
     {
-        if let Some(full_time) = string_field(&full_record, "created_at")
-            .and_then(parse_iso_millis)
-            .or_else(|| number_field(&full_record, "time"))
-        {
+        if let Some(full_time) = record_time(&full_record) {
             time = full_time;
         }
         if let Some(full_type) = string_field(&full_record, "type") {
@@ -167,15 +182,8 @@ fn find_antigravity_full_record(source_path: &Path, seq: i64) -> Option<Value> {
     if !full_path.is_file() {
         return None;
     }
-    let text = fs::read_to_string(&full_path).ok()?;
-    for (idx, raw_line) in text.split('\n').enumerate() {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let Some(record) = parse_record(line) else {
-            continue;
-        };
+    let bytes = fs::read(&full_path).ok()?;
+    for (idx, record) in transcript_records(&bytes) {
         let event_seq = number_field(&record, "step_index")
             .or_else(|| number_field(&record, "seq"))
             .unwrap_or((idx + 1) as i64);
@@ -221,23 +229,19 @@ pub fn scan_antigravity_registered_workspaces(projects_dir: &Path) -> Vec<Discov
         }
         for key in ["workspaceUri", "workspacePath", "rootPath", "path", "cwd"] {
             if let Some(s) = val.get(key).and_then(Value::as_str)
-                && let Some(decoded) = decode_simple_file_uri(s)
+                && let Some(decoded) = workspace_identity(s)
             {
                 paths.push(decoded);
             }
         }
-        for p in paths {
-            let trimmed = p.trim();
-            if trimmed.is_empty() || is_scratch_workspace(trimmed) {
-                continue;
-            }
-            let norm = trimmed.replace('\\', "/").trim_end_matches('/').to_owned();
-            if !seen.insert(norm.clone()) {
+        for path in paths {
+            if is_scratch_workspace(path.as_str()) || !seen.insert(path.canonical_key().to_owned())
+            {
                 continue;
             }
             out.push(DiscoveredWorkspace {
                 source: "antigravity",
-                workspace: trimmed.to_owned(),
+                workspace: path.to_string(),
                 name: name.clone(),
                 updated_at: mtime,
             });
@@ -255,7 +259,7 @@ fn is_scratch_workspace(path: &str) -> bool {
         && lower.ends_with("/scratch")
 }
 
-fn collect_uri_paths(val: &Value, out: &mut Vec<String>) {
+fn collect_uri_paths(val: &Value, out: &mut Vec<PathIdentity>) {
     match val {
         Value::Array(arr) => {
             for item in arr {
@@ -269,7 +273,7 @@ fn collect_uri_paths(val: &Value, out: &mut Vec<String>) {
                     lower.as_str(),
                     "uri" | "folderuri" | "folder_uri" | "path" | "rootpath" | "workspaceuri" | "cwd"
                 ) && let Some(s) = v.as_str()
-                    && let Some(decoded) = decode_simple_file_uri(s)
+                    && let Some(decoded) = workspace_identity(s)
                 {
                     out.push(decoded);
                 } else if v.is_array() || v.is_object() {
@@ -281,68 +285,65 @@ fn collect_uri_paths(val: &Value, out: &mut Vec<String>) {
     }
 }
 
-fn decode_simple_file_uri(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let rest = if let Some(r) = trimmed.strip_prefix("file://") {
-        r
-    } else if trimmed.starts_with('/') || (trimmed.len() >= 3 && trimmed.as_bytes()[1] == b':') {
-        return Some(trimmed.to_owned());
+fn workspace_identity(raw: &str) -> Option<PathIdentity> {
+    PathIdentity::parse(raw.trim()).filter(PathIdentity::is_absolute)
+}
+
+fn transcript_path(brain_dir: &Path) -> PathBuf {
+    brain_dir
+        .join(".system_generated")
+        .join("logs")
+        .join("transcript.jsonl")
+}
+
+/// Fingerprint one conversation directory, including its optional full transcript.
+pub fn antigravity_session_fingerprint(brain_dir: &Path) -> std::io::Result<FileSetFingerprint> {
+    antigravity_transcript_fingerprint(&transcript_path(brain_dir))
+}
+
+/// Fingerprint the primary transcript and its sibling when present. An unreadable
+/// full transcript causes fingerprinting to fail.
+pub fn antigravity_transcript_fingerprint(
+    transcript: &Path,
+) -> std::io::Result<FileSetFingerprint> {
+    let full = transcript.with_file_name("transcript_full.jsonl");
+    if full.try_exists()? {
+        file_set_fingerprint([transcript, full.as_path()])
     } else {
-        return None;
-    };
-    let path_part = rest.strip_prefix("localhost").unwrap_or(rest);
-    let bytes = path_part.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(h), Some(l)) = (
-                (bytes[i + 1] as char).to_digit(16),
-                (bytes[i + 2] as char).to_digit(16),
-            ) {
-                out.push((h * 16 + l) as u8);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    let decoded = String::from_utf8(out).ok()?;
-    let trimmed = decoded.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_owned())
+        file_set_fingerprint([transcript])
     }
 }
 
 /// Discover `<brain_root>/<conversation_id>/.system_generated/logs/transcript.jsonl`.
 pub fn scan_antigravity_sessions(brain_root: &Path) -> Vec<DiscoveredSession> {
-    let entries = match fs::read_dir(brain_root) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Vec::new(),
-        Err(_) => return Vec::new(),
-    };
+    scan_antigravity_sessions_with_health(brain_root).items
+}
 
+pub fn scan_antigravity_sessions_with_health(brain_root: &Path) -> ScanOutcome<DiscoveredSession> {
     let mut found = Vec::new();
-    for entry in entries.flatten() {
-        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
-        if !is_dir {
-            continue;
-        }
+    let mut issues = Vec::new();
+    for entry in scan_entries(brain_root, fs::FileType::is_dir, &mut issues) {
         let brain_dir = entry.path();
         let conversation_id = entry.file_name().to_string_lossy().into_owned();
-        let transcript = brain_dir
-            .join(".system_generated")
-            .join("logs")
-            .join("transcript.jsonl");
+        let transcript = transcript_path(&brain_dir);
         let metadata = match fs::metadata(&transcript) {
             Ok(meta) if meta.is_file() => meta,
-            _ => continue,
+            Ok(_) => {
+                issues.push(ScanIssue::metadata(
+                    &transcript,
+                    std::io::Error::new(
+                        ErrorKind::InvalidData,
+                        "expected a regular transcript file",
+                    ),
+                ));
+                continue;
+            }
+            // Conversation directories can exist before the first transcript write.
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => {
+                issues.push(ScanIssue::metadata(&transcript, error));
+                continue;
+            }
         };
         found.push(DiscoveredSession {
             source: "antigravity",
@@ -351,13 +352,13 @@ pub fn scan_antigravity_sessions(brain_root: &Path) -> Vec<DiscoveredSession> {
             file_path: transcript.clone(),
             workspace_fallback: "antigravity".to_owned(),
             id_fallback: conversation_id,
-            mtime: mtime_millis(&metadata),
+            mtime: scan_mtime(&transcript, &metadata, &mut issues),
             size: metadata.len() as i64,
             payload: DiscoveredPayload::File(transcript),
         });
     }
     found.sort_by(|a, b| a.id_fallback.cmp(&b.id_fallback));
-    found
+    ScanOutcome::from_parts(found, issues, Some(brain_root.to_owned()))
 }
 
 /// Parse an Antigravity `transcript.jsonl` document into a normalized session.
@@ -367,31 +368,32 @@ pub fn parse_antigravity_lines(
     brain_dir: Option<&Path>,
     limits: &ParseLimits,
 ) -> ParsedSession {
+    parse_antigravity_bytes(text.as_bytes(), conversation_id, brain_dir, limits)
+}
+
+/// Parse transcript bytes without requiring the entire file to be valid UTF-8.
+pub fn parse_antigravity_bytes(
+    bytes: &[u8],
+    conversation_id: &str,
+    brain_dir: Option<&Path>,
+    limits: &ParseLimits,
+) -> ParsedSession {
     let mut entries = Vec::new();
-    let mut created_at = 0i64;
     let mut first_at: Option<i64> = None;
-    let mut last_at = 0i64;
+    let mut last_at: Option<i64> = None;
     let mut turns = 0i64;
     let mut explicit_cwd: Option<String> = None;
     let mut explicit_title: Option<String> = None;
     let mut first_user_text: Option<String> = None;
     let mut inferred_paths: Vec<String> = Vec::new();
 
-    for (line_idx, raw_line) in text.split('\n').enumerate() {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let Some(record) = parse_record(line) else {
-            continue;
-        };
-
+    for (line_idx, record) in transcript_records(bytes) {
         if explicit_cwd.is_none() {
             if let Some(cwd) = string_field(&record, "cwd")
                 .or_else(|| string_field(&record, "workspace"))
                 .filter(|s| !s.trim().is_empty())
             {
-                explicit_cwd = Some(cwd.trim().to_owned());
+                explicit_cwd = PathIdentity::parse(cwd.trim()).map(|path| path.to_string());
             }
         }
         if explicit_title.is_none() {
@@ -401,18 +403,12 @@ pub fn parse_antigravity_lines(
         }
 
         let seq = number_field(&record, "step_index").unwrap_or(line_idx as i64);
-        let time = string_field(&record, "created_at")
-            .and_then(parse_iso_millis)
-            .or_else(|| number_field(&record, "time"));
+        let time = record_time(&record);
         if let Some(ts) = time {
-            if first_at.is_none_or(|first| ts < first) {
-                first_at = Some(ts);
-            }
-            if ts > last_at {
-                last_at = ts;
-            }
+            first_at = Some(first_at.map_or(ts, |first| first.min(ts)));
+            last_at = Some(last_at.map_or(ts, |last| last.max(ts)));
         }
-        let event_time = time.unwrap_or(last_at);
+        let event_time = time.or(last_at).unwrap_or(0);
 
         let kind = string_field(&record, "type").unwrap_or("");
         let source = string_field(&record, "source").unwrap_or("");
@@ -499,8 +495,9 @@ pub fn parse_antigravity_lines(
                     }
                 }
             }
-            "GENERIC" | "TOOL_RESULT" | "tool_response" | "ERROR_MESSAGE"
-                if source != "SYSTEM" =>
+            _ if source != "SYSTEM"
+                && (matches!(kind, "GENERIC" | "TOOL_RESULT" | "tool_response")
+                    || result_status(kind).is_some()) =>
             {
                 let output = record
                     .get("output")
@@ -513,11 +510,17 @@ pub fn parse_antigravity_lines(
                     .unwrap_or_default();
                 let tool_name =
                     string_field(&record, "name").or_else(|| string_field(&record, "tool_name"));
-                let status = string_field(&record, "status");
+                let explicit = string_field(&record, "status")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let status = explicit
+                    .map(|s| result_status(s).unwrap_or(s))
+                    .or_else(|| result_status(kind));
+                // A specific failure or cancellation takes priority over a generic error flag.
                 let is_error = record
                     .get("is_error")
                     .and_then(Value::as_bool)
-                    .or_else(|| (kind == "ERROR_MESSAGE").then_some(true));
+                    .filter(|_| !matches!(status, Some("failed" | "cancelled")));
                 let text = format_tool_result_text(tool_name, status, is_error, &output);
                 if !text.is_empty() {
                     push_entry(
@@ -535,12 +538,8 @@ pub fn parse_antigravity_lines(
         }
     }
 
-    if let Some(first) = first_at {
-        created_at = first;
-    }
-    if last_at < created_at {
-        last_at = created_at;
-    }
+    let created_at = first_at.unwrap_or(0);
+    let last_at = last_at.unwrap_or(created_at);
 
     let cwd = explicit_cwd
         .or_else(|| infer_workspace_from_paths(&inferred_paths))
@@ -563,6 +562,18 @@ pub fn parse_antigravity_lines(
         agent_preset: None,
         turns,
         entries,
+    }
+}
+
+fn result_status(status: &str) -> Option<&'static str> {
+    if status.eq_ignore_ascii_case("ERROR_MESSAGE") || status.eq_ignore_ascii_case("ERROR") {
+        Some("error")
+    } else if status.eq_ignore_ascii_case("FAILED") {
+        Some("failed")
+    } else if status.eq_ignore_ascii_case("CANCELLED") || status.eq_ignore_ascii_case("CANCELED") {
+        Some("cancelled")
+    } else {
+        None
     }
 }
 
@@ -652,6 +663,178 @@ mod tests {
         max_entry_chars: 4_000,
         tool_call_chars: 2_000,
     };
+
+    #[test]
+    fn reports_partial_metadata_failure_without_losing_other_sessions() {
+        let temp = tempfile::tempdir().unwrap();
+        let good = transcript_path(&temp.path().join("good"));
+        let invalid = transcript_path(&temp.path().join("invalid"));
+        fs::create_dir_all(good.parent().unwrap()).unwrap();
+        fs::write(&good, b"{}").unwrap();
+        fs::create_dir_all(&invalid).unwrap();
+        let outcome = scan_antigravity_sessions_with_health(temp.path());
+        assert_eq!(outcome.health, crate::scan::ScanHealth::Partial);
+        assert_eq!(outcome.items.len(), 1);
+        assert_eq!(outcome.items[0].file_path, good);
+        assert_eq!(outcome.issues[0].path, invalid);
+        assert_eq!(
+            outcome.issues[0].health,
+            crate::scan::ScanHealth::MetadataFailed
+        );
+    }
+
+    #[test]
+    fn scanner_and_raw_events_tolerate_invalid_utf8_crlf_and_no_final_newline() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("conversation");
+        let path = transcript_path(&dir);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut log =
+            r#"{"type":"USER_INPUT","step_index":1,"time":1700000000,"content":"开始🌱"}"#
+                .as_bytes()
+                .to_vec();
+        log.extend_from_slice(
+            b"\r\n{\"type\":\"PLANNER_RESPONSE\",\"step_index\":2,\"content\":\"a\xffb\"}\r\n",
+        );
+        log.extend_from_slice(b"\xff\r\n");
+        log.extend_from_slice(r#"{"type":"PLANNER_RESPONSE","step_index":4,"content":"完成🚀","truncated_fields":["content"]}"#.as_bytes());
+        fs::write(&path, log).unwrap();
+        let sessions = scan_antigravity_sessions(temp.path());
+        let parsed = AntigravityScanner.parse(&sessions[0], &LIMITS).unwrap();
+        assert_eq!(parsed.entries[0].text, "开始🌱");
+        assert_eq!(parsed.entries[1].text, "a\u{fffd}b");
+        assert_eq!(parsed.entries[2].text, "完成🚀");
+        let first = read_antigravity_raw_event(&path, 1).unwrap().unwrap();
+        assert_eq!(first["time"], 1_700_000_000_000i64);
+        assert_eq!(first["record"]["content"], "开始🌱");
+
+        let mut full = b"invalid\xff\r\n".to_vec();
+        full.extend_from_slice(r#"{"type":"PLANNER_RESPONSE","step_index":4,"time":1700000000123456789,"content":"完整🚀"}"#.as_bytes());
+        fs::write(path.with_file_name("transcript_full.jsonl"), full).unwrap();
+        let last = read_antigravity_raw_event(&path, 4).unwrap().unwrap();
+        assert_eq!(last["time"], 1_700_000_000_123i64);
+        assert_eq!(last["record"]["content"], "完整🚀");
+    }
+
+    #[test]
+    fn normalizes_seconds_through_nanos_and_preserves_iso_milliseconds() {
+        let log = [
+            r#"{"type":"USER_INPUT","time":1700000000,"content":"a"}"#,
+            r#"{"type":"PLANNER_RESPONSE","time":1700000000123,"content":"b"}"#,
+            r#"{"type":"PLANNER_RESPONSE","time":1700000000234567,"content":"c"}"#,
+            r#"{"type":"PLANNER_RESPONSE","time":1700000000345678901,"content":"d"}"#,
+            r#"{"type":"PLANNER_RESPONSE","time":1700000001,"created_at":"1970-01-01T00:00:00.123Z","content":"e"}"#,
+        ].join("\n");
+        let parsed = parse_antigravity_lines(&log, "timeline", None, &LIMITS);
+        let times: Vec<_> = parsed
+            .entries
+            .iter()
+            .take(5)
+            .map(|entry| entry.time)
+            .collect();
+        assert_eq!(
+            times,
+            [
+                1_700_000_000_000,
+                1_700_000_000_123,
+                1_700_000_000_234,
+                1_700_000_000_345,
+                123
+            ]
+        );
+        assert_eq!(parsed.created_at, 123);
+        assert_eq!(parsed.last_at, 1_700_000_000_345);
+        let early = parse_antigravity_lines(
+            r#"{"type":"USER_INPUT","time":-10,"content":"early"}"#,
+            "early",
+            None,
+            &LIMITS,
+        );
+        assert_eq!((early.created_at, early.last_at), (-10_000, -10_000));
+    }
+
+    #[test]
+    fn full_transcript_membership_and_edits_change_session_fingerprint() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let path = transcript_path(dir);
+        let full = path.with_file_name("transcript_full.jsonl");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        assert!(antigravity_session_fingerprint(dir).is_err());
+        fs::write(&path, b"log").unwrap();
+        let single = antigravity_session_fingerprint(dir).unwrap();
+        assert_eq!(single.files.len(), 1);
+        fs::write(&full, b"one").unwrap();
+        let both = antigravity_transcript_fingerprint(&path).unwrap();
+        assert_eq!(both.files.len(), 2);
+        assert_ne!(single.digest, both.digest);
+        fs::write(&full, b"two").unwrap();
+        assert_ne!(
+            both.digest,
+            antigravity_session_fingerprint(dir).unwrap().digest
+        );
+        fs::remove_file(&full).unwrap();
+        assert_eq!(single, antigravity_session_fingerprint(dir).unwrap());
+    }
+
+    #[test]
+    fn explicit_status_distinguishes_failure_and_cancellation_from_error() {
+        let log = [
+            r#"{"type":"error_message","content":"one"}"#,
+            r#"{"type":"ERROR_MESSAGE","status":"FAILED","error":"two","is_error":true}"#,
+            r#"{"type":"TOOL_RESULT","status":"FaILeD","output":"three"}"#,
+            r#"{"type":"GENERIC","status":"CANCELLED","output":"four"}"#,
+            r#"{"type":"ERROR_MESSAGE","status":"cAnCeLeD","output":"five","is_error":true}"#,
+            r#"{"type":"TOOL_RESULT","status":" CANCELED ","name":"run","output":"six"}"#,
+        ]
+        .join("\n");
+        let parsed = parse_antigravity_lines(&log, "status", None, &LIMITS);
+        assert_eq!(
+            parsed
+                .entries
+                .iter()
+                .map(|e| e.text.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "[error] one",
+                "[failed] two",
+                "[failed] three",
+                "[cancelled] four",
+                "[cancelled] five",
+                "[run cancelled] six",
+            ]
+        );
+    }
+
+    #[test]
+    fn workspace_uris_are_normalized_deduplicated_and_checked_for_scratch() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(
+            temp.path().join("project.json"),
+            serde_json::json!({
+                "projectResources": [
+                    {"folderUri":"file:///c:/Work%20Space/%E4%B8%AD%E6%96%87"},
+                    {"folderUri":"file://Host/share/project"},
+                    {"folderUri":"file:///%ff"},
+                    {"folderUri":"file:///users/me/.gemini/antigravity/brain/conv/scratch/"},
+                ],
+                "cwd":r"C:\WORK SPACE\中文\",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let workspaces = scan_antigravity_registered_workspaces(temp.path());
+        assert_eq!(workspaces.len(), 2);
+        assert_eq!(workspaces[0].workspace, "//Host/share/project");
+        assert_eq!(workspaces[1].workspace, "C:/Work Space/中文");
+        let parsed = parse_antigravity_lines(
+            r#"{"type":"USER_INPUT","cwd":"file://localhost/C:/path/a/../b","content":"ok"}"#,
+            "workspace",
+            None,
+            &LIMITS,
+        );
+        assert_eq!(parsed.cwd, "C:/path/b");
+    }
 
     #[test]
     fn extracts_user_assistant_tools_and_title() {
