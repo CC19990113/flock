@@ -74,6 +74,110 @@ import type {
   UpsertSkillRequest,
 } from "./types";
 
+export type MemoryVaultScope = "global" | "workspace" | "agent" | "shared";
+export type MemoryVaultKind = "user" | "feedback" | "project" | "reference";
+
+export interface MemoryVaultNote {
+  id: string;
+  scope: MemoryVaultScope | string;
+  kind: MemoryVaultKind | string;
+  title: string;
+  content: string;
+  workspace?: string | null;
+  agent?: string | null;
+  tags?: string[];
+  etag?: string;
+  updated_at?: number;
+  created_at?: number;
+  stale?: boolean;
+  staleness_days?: number;
+  draft?: boolean;
+  [key: string]: unknown;
+}
+
+export interface MemoryVaultSnapshot {
+  notes: MemoryVaultNote[];
+  total: number;
+  etag: string;
+  indexLines: number;
+  indexBytes: number;
+  staleness_days: number;
+  stale: boolean;
+  memory_md: string;
+  warnings: string[];
+}
+
+export interface MemoryVaultSaveRequest {
+  id?: string;
+  scope: MemoryVaultScope;
+  kind: MemoryVaultKind;
+  title: string;
+  content: string;
+  workspace?: string | null;
+  agent?: string | null;
+  tags?: string[];
+  draft?: boolean;
+  staleness_days?: number;
+  [key: string]: unknown;
+}
+
+export interface MemoryVaultSaveResponse {
+  note: MemoryVaultNote;
+  etag: string;
+  indexLines: number;
+  indexBytes: number;
+  memory_md: string;
+  warnings: string[];
+}
+
+export interface MemoryVaultConsolidateRequest {
+  scope?: MemoryVaultScope;
+  kind?: MemoryVaultKind;
+  dry_run?: boolean;
+}
+
+export interface MemoryVaultConsolidateResponse {
+  dry_run?: boolean;
+  scanned?: number;
+  duplicates?: number;
+  merged?: number;
+  removed?: number;
+  stale_removed?: number;
+  indexLines?: number;
+  indexBytes?: number;
+  warnings?: string[];
+  [key: string]: unknown;
+}
+
+export interface MemoryMaintenanceRequest {
+  action: "quick_check" | "vacuum" | "prune";
+  dry_run?: boolean;
+  days?: number;
+  max_mb?: number;
+}
+
+export interface MemoryMaintenanceResponse {
+  ok?: boolean;
+  status?: string;
+  details?: string;
+  warnings?: string[];
+  [key: string]: unknown;
+}
+
+export interface MemoryContextParams {
+  workspace?: string;
+  agent?: string;
+  max_tokens?: number;
+}
+
+export interface MemoryContextResponse {
+  context: string;
+  note_ids: string[];
+  tokens: number;
+  truncated: boolean;
+  [key: string]: unknown;
+}
+
 let baseHttpUrl = "http://127.0.0.1:47200";
 let baseWsUrl = "ws://127.0.0.1:47200/ws/ui";
 let authToken: string | null = null;
@@ -224,6 +328,14 @@ export function hasAdminToken(): boolean {
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const origin = baseHttpUrl;
   let scopeId = getScopeId();
+  const ensureNotAborted = () => {
+    if (!init?.signal?.aborted) return;
+    const reason = init.signal.reason;
+    if (reason instanceof Error) throw reason;
+    const error = new Error("The operation was aborted.");
+    error.name = "AbortError";
+    throw error;
+  };
   function ensureCurrent() {
     if (scopeId !== getScopeId()) throw new Error("Desktop connection changed");
   }
@@ -243,25 +355,31 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     return headers;
   };
 
+  ensureNotAborted();
   let resp = await fetch(`${baseHttpUrl}${path}`, {
     ...init,
     headers: buildHeaders(),
   });
+  ensureNotAborted();
   ensureCurrent();
 
   if ((resp.status === 401 || resp.status === 403) && isTauriEnv()) {
     const prevToken = authToken;
     const wasAdmin = adminTokenReady;
+    ensureNotAborted();
     await initDaemonUrls();
     if (origin === baseHttpUrl && authToken && (authToken !== prevToken || (!wasAdmin && adminTokenReady))) {
       scopeId = getScopeId();
+      ensureNotAborted();
       resp = await fetch(`${baseHttpUrl}${path}`, {
         ...init,
         headers: buildHeaders(),
       });
+      ensureNotAborted();
     }
   }
 
+  ensureNotAborted();
   ensureCurrent();
   if (!resp.ok) {
     const body = await resp.text().catch(() => "");
@@ -269,12 +387,17 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     throw new ApiError(resp.status, body, resp.statusText);
   }
   if (resp.status === 204) {
+    ensureNotAborted();
     return undefined as T;
   }
+  ensureNotAborted();
   const text = await resp.text();
+  ensureNotAborted();
   ensureCurrent();
   if (!text) return undefined as T;
-  return JSON.parse(text) as T;
+  const data = JSON.parse(text) as T;
+  ensureNotAborted();
+  return data;
 }
 
 export const api = {
@@ -301,7 +424,12 @@ export const api = {
     request<void>(`/api/v1/peers/${encodeURIComponent(id)}`, {
       method: "DELETE",
     }),
-  listPeerSessions: async (id: string, filter?: SessionFilter): Promise<SessionRef[]> => {
+  listPeerSessions: async (
+    id: string,
+    filter?: SessionFilter & { signal?: AbortSignal },
+    opts?: { signal?: AbortSignal }
+  ): Promise<SessionRef[]> => {
+    const signal = opts?.signal ?? filter?.signal;
     const params = new URLSearchParams();
     if (filter?.workspace_path?.trim()) {
       params.set("workspace_path", filter.workspace_path.trim());
@@ -321,7 +449,8 @@ export const api = {
     const qs = params.toString();
     return decodeList<SessionRef>(
       await request<unknown>(
-        `/api/v1/peers/${encodeURIComponent(id)}/sessions${qs ? `?${qs}` : ""}`
+        `/api/v1/peers/${encodeURIComponent(id)}/sessions${qs ? `?${qs}` : ""}`,
+        { signal }
       ),
       "sessions", rows.session
     );
@@ -374,17 +503,23 @@ export const api = {
       "hits", rows.hit
     );
   },
-  sendMessage: (body: SendMessageRequest) =>
+  sendMessage: (body: SendMessageRequest, opts?: { signal?: AbortSignal }) =>
     request<SendMessageResponse>("/api/v1/messages", {
       method: "POST",
       body: JSON.stringify(body),
+      signal: opts?.signal,
     }),
-  sendRoomMessage: (roomId: string, body: SendMessageRequest) =>
+  sendRoomMessage: (
+    roomId: string,
+    body: SendMessageRequest,
+    opts?: { signal?: AbortSignal }
+  ) =>
     request<SendMessageResponse>(
       `/api/v1/rooms/${encodeURIComponent(roomId)}/messages`,
       {
         method: "POST",
         body: JSON.stringify(body),
+        signal: opts?.signal,
       }
     ),
 
@@ -408,18 +543,38 @@ export const api = {
       }
     ),
 
-  querySessionGraph: <T = unknown>(req: SessionGraphQueryRequest) =>
-    request<T>("/api/v1/sessiongraph/query", {
+  querySessionGraph: async <T = unknown>(
+    req: SessionGraphQueryRequest,
+    opts?: { signal?: AbortSignal }
+  ) => {
+    const maxChars = req.max_chars;
+    if (
+      maxChars !== undefined &&
+      (!Number.isFinite(maxChars) || !Number.isInteger(maxChars) || maxChars <= 0)
+    ) {
+      throw new Error("max_chars must be a positive finite integer");
+    }
+    return request<T>("/api/v1/sessiongraph/query", {
       method: "POST",
       body: JSON.stringify(req),
-    }),
-  sessionGraphStatus: (node?: string) => {
+      signal: opts?.signal,
+    });
+  },
+  sessionGraphStatus: (
+    nodeOrOpts?: string | { signal?: AbortSignal },
+    opts?: { signal?: AbortSignal }
+  ) => {
+    const node = typeof nodeOrOpts === "string" ? nodeOrOpts : undefined;
+    const signal = typeof nodeOrOpts === "string" ? opts?.signal : nodeOrOpts?.signal;
     const trimmed = node?.trim();
     const qs =
       trimmed && trimmed !== "local"
         ? `?node=${encodeURIComponent(trimmed)}`
-        : "";
-    return request<SessionGraphStatusResponse>(`/api/v1/sessiongraph/status${qs}`);
+        : "?node=local";
+    return request<SessionGraphStatusResponse>(
+      `/api/v1/sessiongraph/status${qs}`,
+      { signal }
+    );
   },
   sessionGraphSetup: () =>
     request<SessionGraphSetupResponse>("/api/v1/sessiongraph/setup"),
@@ -438,6 +593,105 @@ export const api = {
       syncing: boolean;
       progress?: SessionGraphProgressPayload | null;
     }>("/api/v1/sessiongraph/sync-status"),
+
+  vaultList: (
+    params?: {
+      scope?: MemoryVaultScope | "all";
+      kind?: MemoryVaultKind;
+      workspace?: string;
+      agent?: string;
+      q?: string;
+      limit?: number;
+    },
+    opts?: { signal?: AbortSignal }
+  ) => {
+    const query = new URLSearchParams();
+    if (params?.scope) query.set("scope", params.scope);
+    if (params?.kind) query.set("kind", params.kind);
+    if (params?.workspace?.trim()) query.set("workspace", params.workspace.trim());
+    if (params?.agent?.trim()) query.set("agent", params.agent.trim());
+    if (params?.q?.trim()) query.set("q", params.q.trim());
+    if (typeof params?.limit === "number" && Number.isFinite(params.limit) && params.limit > 0) {
+      query.set("limit", String(Math.floor(params.limit)));
+    }
+    const suffix = query.toString() ? `?${query.toString()}` : "";
+    return request<MemoryVaultSnapshot>(`/api/v1/sessiongraph/vault${suffix}`, {
+      signal: opts?.signal,
+    });
+  },
+  vaultSave: (
+    body: MemoryVaultSaveRequest,
+    opts?: { ifMatch?: string; signal?: AbortSignal }
+  ) => {
+    const headers: Record<string, string> = {};
+    if (opts?.ifMatch !== undefined) headers["If-Match"] = opts.ifMatch;
+    return request<MemoryVaultSaveResponse>("/api/v1/sessiongraph/vault", {
+      method: "POST",
+      headers,
+      body: JSON.stringify(body),
+      signal: opts?.signal,
+    });
+  },
+  vaultDelete: (
+    id: string,
+    params?: { scope?: MemoryVaultScope; workspace?: string; agent?: string },
+    opts?: { ifMatch?: string; signal?: AbortSignal }
+  ) => {
+    const query = new URLSearchParams();
+    if (params?.scope) query.set("scope", params.scope);
+    if (params?.workspace?.trim()) query.set("workspace", params.workspace.trim());
+    if (params?.agent?.trim()) query.set("agent", params.agent.trim());
+    const suffix = query.toString() ? `?${query.toString()}` : "";
+    const headers: Record<string, string> = {};
+    if (opts?.ifMatch !== undefined) headers["If-Match"] = opts.ifMatch;
+    return request<{ deleted: boolean; id: string; etag?: string }>(
+      `/api/v1/sessiongraph/vault/${encodeURIComponent(id)}${suffix}`,
+      { method: "DELETE", headers, signal: opts?.signal }
+    );
+  },
+  vaultConsolidate: (
+    body?: MemoryVaultConsolidateRequest,
+    opts?: { ifMatch?: string; signal?: AbortSignal }
+  ) => {
+    const headers: Record<string, string> = {};
+    if (opts?.ifMatch !== undefined) headers["If-Match"] = opts.ifMatch;
+    return request<MemoryVaultConsolidateResponse>(
+      "/api/v1/sessiongraph/vault/consolidate",
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify(body ?? {}),
+        signal: opts?.signal,
+      }
+    );
+  },
+  memoryContext: (
+    params?: MemoryContextParams,
+    opts?: { signal?: AbortSignal }
+  ) => {
+    const query = new URLSearchParams();
+    if (params?.workspace?.trim()) query.set("workspace", params.workspace.trim());
+    if (params?.agent?.trim()) query.set("agent", params.agent.trim());
+    if (params?.max_tokens !== undefined) {
+      const value = Number.isFinite(params.max_tokens)
+        ? Math.floor(params.max_tokens)
+        : 1;
+      query.set("max_tokens", String(Math.max(1, Math.min(1000, value))));
+    }
+    const suffix = query.toString() ? `?${query.toString()}` : "";
+    return request<MemoryContextResponse>(`/api/v1/sessiongraph/context${suffix}`, {
+      signal: opts?.signal,
+    });
+  },
+  memoryMaintenance: (
+    body: MemoryMaintenanceRequest,
+    opts?: { signal?: AbortSignal }
+  ) =>
+    request<MemoryMaintenanceResponse>("/api/v1/sessiongraph/maintenance", {
+      method: "POST",
+      body: JSON.stringify(body),
+      signal: opts?.signal,
+    }),
 
   pause: () =>
     request<{ paused: boolean }>("/api/v1/control/pause", { method: "POST" }),
