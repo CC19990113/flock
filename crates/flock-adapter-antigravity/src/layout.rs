@@ -484,17 +484,20 @@ pub fn is_forbidden_path(path: &Path) -> bool {
     is_forbidden_config_path(path)
 }
 
-/// Validates that `session_id` is safe to embed as a single filesystem path component.
-/// Rejects empty/whitespace strings, `.`, `..`, `/`, `\`, `..` substrings, and NUL bytes.
+/// Validates that a conversation/session ID is safe to embed in a filesystem path and pass as
+/// an unquoted CLI argument: ASCII allowlist `^[A-Za-z0-9._:-]+$`, length `1..=128`, and no
+/// traversal-shaped `.` / `..` / `..` substring forms. Whitespace is never trimmed or accepted.
 pub fn validate_session_id(id: &str) -> bool {
-    let trimmed = id.trim();
-    !trimmed.is_empty()
-        && trimmed != "."
-        && trimmed != ".."
-        && !trimmed.contains('/')
-        && !trimmed.contains('\\')
-        && !trimmed.contains('\0')
-        && !trimmed.contains("..")
+    const MAX_SESSION_ID_BYTES: usize = 128;
+
+    !id.is_empty()
+        && id.len() <= MAX_SESSION_ID_BYTES
+        && id != "."
+        && id != ".."
+        && !id.contains("..")
+        && id.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-')
+        })
 }
 
 fn find_executable_in_dirs(bin_name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {

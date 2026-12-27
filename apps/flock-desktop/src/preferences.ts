@@ -3,6 +3,8 @@ import { isTauriEnv } from "./api";
 export type ThemeMode = "system" | "light" | "dark";
 export type ResolvedTheme = "light" | "dark";
 export type UiStyleId = "instrument" | "graphite" | "ledger";
+export type Density = "compact" | "comfortable";
+export type MotionMode = "system" | "reduce";
 
 export type FontFamilyId = "system" | "humanist" | "serif" | "mono";
 export type MonoFamilyId = "sf_mono" | "jetbrains" | "fira" | "menlo";
@@ -14,6 +16,8 @@ export type ResolvedLocale = "zh-CN" | "en";
 export interface AppPreferences {
   uiStyle: UiStyleId;
   theme: ThemeMode;
+  density: Density;
+  motion: MotionMode;
   fontFamily: FontFamilyId;
   monoFamily: MonoFamilyId;
   fontSize: FontSizeId;
@@ -25,6 +29,8 @@ export const PREFERENCES_STORAGE_KEY = "flock.desktop.preferences.v1";
 export const DEFAULT_PREFERENCES: AppPreferences = {
   uiStyle: "graphite",
   theme: "system",
+  density: "comfortable",
+  motion: "system",
   fontFamily: "system",
   monoFamily: "sf_mono",
   fontSize: "md",
@@ -82,6 +88,12 @@ export function loadPreferences(): AppPreferences {
       theme: isOneOf(parsed.theme, ["system", "light", "dark"] as const)
         ? parsed.theme
         : DEFAULT_PREFERENCES.theme,
+      density: isOneOf(parsed.density, ["compact", "comfortable"] as const)
+        ? parsed.density
+        : DEFAULT_PREFERENCES.density,
+      motion: isOneOf(parsed.motion, ["system", "reduce"] as const)
+        ? parsed.motion
+        : DEFAULT_PREFERENCES.motion,
       fontFamily: isOneOf(parsed.fontFamily, [
         "system",
         "humanist",
@@ -155,6 +167,8 @@ export function applyPreferencesToDocument(
     const root = document.documentElement;
     root.dataset.uiStyle = prefs.uiStyle;
     root.dataset.theme = resolvedTheme;
+    root.dataset.density = prefs.density;
+    root.dataset.motion = prefs.motion;
     root.style.colorScheme = resolvedTheme;
     root.style.setProperty("--font-sans", FONT_FAMILY_STACKS[prefs.fontFamily]);
     root.style.setProperty("--font-mono", MONO_FAMILY_STACKS[prefs.monoFamily]);

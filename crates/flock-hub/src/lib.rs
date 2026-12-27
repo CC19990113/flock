@@ -20,13 +20,15 @@ pub mod ws;
 use axum::{
     body::{to_bytes, Body},
     extract::{Request, State},
-    http::{header::ACCEPT, HeaderValue, Method},
+    http::{header::ACCEPT, HeaderValue, Method, StatusCode},
     middleware::{self, Next},
-    response::Response,
+    response::{IntoResponse, Response},
     routing::{get, patch, post, put},
-    Router,
+    Json, Router,
 };
-use flock_adapter_antigravity::{AntigravityHookRequest, AntigravityHookResponse};
+use flock_adapter_antigravity::{
+    AntigravityHookPayload, AntigravityHookRequest, AntigravityHookResponse,
+};
 use flock_core::{
     now_unix_ms, truncate_utf8_bytes, CommandLogEntry, DeliveryRecord, DeliveryStatus,
     DispatchPreference, HarnessKind, SessionStrategy, WsUiEvent, COMMAND_LOG_MAX_OUTPUT_BYTES,
@@ -44,6 +46,15 @@ pub use state::{
     default_installer_registry, new_sessiongraph_engine, sessiongraph_source_for_harness,
     AdapterHandle, HarnessManager, HubState, LiveHarnessManager, RpcResult, WsAdapterBus,
 };
+
+fn validate_hook_payload_conversation_id(payload: &AntigravityHookPayload) -> Result<(), &'static str> {
+    match payload.conversation_id.as_deref() {
+        Some(raw) if !flock_adapter_antigravity::validate_session_id(raw) => Err(
+            "invalid conversation_id: expected 1..=128 ASCII characters from [A-Za-z0-9._:-]",
+        ),
+        _ => Ok(()),
+    }
+}
 
 /// Ensures simple HTTP MCP clients (e.g. curl without `Accept: application/json, text/event-stream`)
 /// still satisfy rmcp StreamableHttpService's strict Accept check on POST.
@@ -97,7 +108,17 @@ async fn antigravity_adapter_hook_bridge(
     };
 
     let parsed_req = serde_json::from_slice::<AntigravityHookRequest>(&body_bytes).ok();
+    if let Some(ref hook_req) = parsed_req
+        && let Err(error) = validate_hook_payload_conversation_id(&hook_req.payload)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": error })),
+        )
+            .into_response();
+    }
     let mut staged_deliveries: Vec<(DeliveryRecord, String)> = Vec::new();
+    let mut staged_for_pre_invocation = false;
 
     if let Some(ref hook_req) = parsed_req {
         let event = if !hook_req.event.trim().is_empty() {
@@ -111,6 +132,8 @@ async fn antigravity_adapter_hook_bridge(
                 .unwrap_or("")
         };
         let is_stop = matches!(event, "Stop" | "stop");
+        let is_pre_invocation_first = matches!(event, "PreInvocation" | "pre_invocation")
+            && hook_req.payload.invocation_num == Some(0);
         let continuation_active = hook_req.payload.continuation_active.unwrap_or(false);
         let conv_id = hook_req
             .payload
@@ -119,13 +142,12 @@ async fn antigravity_adapter_hook_bridge(
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
-        if is_stop
-            && !continuation_active
+        if ((is_stop && !continuation_active) || is_pre_invocation_first)
             && !state.store.is_paused().unwrap_or(false)
         {
             if let Some(conv_id) = conv_id {
                 // If an active wait-inbox / flock_wait_inbox waiter is listening on `conv_id`,
-                // skip staging in the Stop bridge to avoid waking the waiter and then resetting
+                // skip staging in the hook bridge to avoid waking the waiter and then resetting
                 // deliveries to WaitingIdle (which would cause duplicate delivery).
                 if !state.antigravity_adapter().inbox().has_waiter(conv_id).await {
                     if let Ok(pending) = state.store.list_pending_deliveries() {
@@ -147,7 +169,10 @@ async fn antigravity_adapter_hook_bridge(
                             let matches_session = match d.target_session.as_deref() {
                                 Some(sid) => sid == conv_id,
                                 None => {
-                                    matches!(d.session_strategy, SessionStrategy::Auto)
+                                    // On PreInvocation only drain deliveries explicitly pinned to
+                                    // this conversation so Auto deliveries are never hijacked.
+                                    !is_pre_invocation_first
+                                        && matches!(d.session_strategy, SessionStrategy::Auto)
                                         && peer.permissions.allow_reuse_session
                                 }
                             };
@@ -172,6 +197,7 @@ async fn antigravity_adapter_hook_bridge(
                             }
                         }
                         if !staged_msgs.is_empty() {
+                            staged_for_pre_invocation = is_pre_invocation_first;
                             state
                                 .antigravity_adapter()
                                 .inbox()
@@ -229,14 +255,19 @@ async fn antigravity_adapter_hook_bridge(
     let resp_bytes = to_bytes(resp_body, 2 * 1024 * 1024)
         .await
         .unwrap_or_default();
-    let continued = resp_parts.status.is_success()
-        && serde_json::from_slice::<AntigravityHookResponse>(&resp_bytes)
-            .ok()
-            .and_then(|r| r.decision)
-            .as_deref()
-            == Some("continue");
+    let parsed_hook_resp = serde_json::from_slice::<AntigravityHookResponse>(&resp_bytes).ok();
+    let accepted = resp_parts.status.is_success()
+        && parsed_hook_resp.as_ref().is_some_and(|r| {
+            if staged_for_pre_invocation {
+                r.inject_steps
+                    .as_ref()
+                    .is_some_and(|steps| !steps.is_empty())
+            } else {
+                r.decision.as_deref() == Some("continue")
+            }
+        });
 
-    if continued {
+    if accepted {
         let now = now_unix_ms();
         for (d, conv_id) in &staged_deliveries {
             if let Ok(Some(updated)) = state.store.update_delivery(
@@ -248,6 +279,12 @@ async fn antigravity_adapter_hook_bridge(
                 Some(None),
                 Some(Some(now)),
             ) {
+                let updated = state
+                    .store
+                    .set_delivery_wait_reason(&updated.id, None)
+                    .ok()
+                    .flatten()
+                    .unwrap_or(updated);
                 state.broadcast_ui(WsUiEvent::DeliveryUpdated(updated.clone()));
                 crate::queue::notify_origin_delivery_status(&state, &updated);
             }
@@ -270,6 +307,11 @@ async fn antigravity_adapter_hook_bridge(
                 state.schedule_background_index_with_delay(std::time::Duration::from_secs(5));
             }
         }
+        let rejected_reason = if staged_for_pre_invocation {
+            "app_hook_rejected: PreInvocation hook did not inject queued message"
+        } else {
+            "app_hook_rejected: Stop hook did not continue turn"
+        };
         for (d, _) in &staged_deliveries {
             if let Ok(Some(updated)) = state.store.update_delivery(
                 &d.id,
@@ -280,10 +322,9 @@ async fn antigravity_adapter_hook_bridge(
                 Some(None),
                 None,
             ) {
-                let _ = state.store.set_delivery_wait_reason(
-                    &updated.id,
-                    Some("app_hook_rejected: Stop hook did not continue turn"),
-                );
+                let _ = state
+                    .store
+                    .set_delivery_wait_reason(&updated.id, Some(rejected_reason));
                 let refreshed = state
                     .store
                     .get_delivery(&updated.id)
@@ -702,7 +743,8 @@ fn is_passive_request(req: &Request) -> bool {
             || path == "/"
             || path == "/index.html"
             || path == "/favicon.png"
-            || path.starts_with("/assets/"))
+            || path.starts_with("/assets/")
+            || path.ends_with("/sidecar/next-command"))
     {
         return true;
     }
@@ -736,7 +778,7 @@ async fn activity_and_wake_middleware(
     next.run(req).await
 }
 
-/// Logs native harness tool calls (e.g. from `dsh-plugin-flock`) that tag requests with
+// Logs native harness tool calls (e.g. from `dsh-plugin-flock`) that tag requests with
 /// `x-flock-tool: <tool_name>` and `x-flock-peer: <peer_id>`. Untagged HTTP traffic (UI polling,
 /// health checks, etc.) incurs a single header lookup with zero body buffering.
 async fn log_tagged_tool_requests(
@@ -1220,4 +1262,27 @@ pub fn spawn_command_log_watcher(state: Arc<HubState>) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod hook_payload_id_tests {
+    use super::*;
+
+    #[test]
+    fn hook_bridge_rejects_unsafe_conversation_id_before_staging() {
+        let unsafe_payload = AntigravityHookPayload {
+            conversation_id: Some("abc&calc".to_string()),
+            ..Default::default()
+        };
+        assert!(validate_hook_payload_conversation_id(&unsafe_payload).is_err());
+
+        let valid_payload = AntigravityHookPayload {
+            conversation_id: Some("conv-safe_1:ok".to_string()),
+            ..Default::default()
+        };
+        assert!(validate_hook_payload_conversation_id(&valid_payload).is_ok());
+
+        let absent_payload = AntigravityHookPayload::default();
+        assert!(validate_hook_payload_conversation_id(&absent_payload).is_ok());
+    }
 }

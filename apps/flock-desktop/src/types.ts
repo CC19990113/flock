@@ -676,6 +676,7 @@ export interface SessionGraphSearchResponse {
   hits: SessionGraphHit[];
   total: number;
   truncated: boolean;
+  remoteErrors?: SessionGraphRemoteError[];
 }
 
 export interface SessionGraphRecallMatchSignals {
@@ -880,6 +881,7 @@ export interface SessionGraphTimelineResponse {
   operation: "timeline";
   sessions: SessionGraphTimelineSession[];
   truncated: boolean;
+  remoteErrors?: SessionGraphRemoteError[];
 }
 
 export interface SessionGraphWorkspaceStat {

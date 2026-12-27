@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useLayoutEffect, useRef, useMemo, useState } from "react";
 import { MessageSquare, RefreshCw, Send, UserPlus } from "lucide-react";
 import { api } from "../../api";
 import { usePreferences } from "../../PreferencesContext";
@@ -16,7 +16,19 @@ interface SendMemoryDialogProps {
   rooms: Room[];
   peers: PeerStatusSummary[];
   onClose: () => void;
+  isCurrent: () => boolean;
   onSent: (roomId: string, targetLabel: string) => void;
+}
+
+function sameShare(a: ShareMemoryPayload | null, b: ShareMemoryPayload) {
+  return a === b || (a !== null &&
+    a.sessionId === b.sessionId && a.source === b.source && a.workspace === b.workspace &&
+    a.seqRange === b.seqRange && a.title === b.title &&
+    a.digestText === b.digestText && a.markdownText === b.markdownText);
+}
+
+function hasUniqueTarget(items: readonly { id: string }[], id: string) {
+  return Boolean(id.trim()) && items.filter(item => item.id === id).length === 1;
 }
 
 export const SendMemoryDialog: React.FC<SendMemoryDialogProps> = ({
@@ -25,9 +37,10 @@ export const SendMemoryDialog: React.FC<SendMemoryDialogProps> = ({
   rooms,
   peers,
   onClose,
+  isCurrent,
   onSent,
 }) => {
-  const { t } = usePreferences();
+  const { t, resolvedLocale } = usePreferences();
 
   const activeRooms = useMemo(
     () =>
@@ -56,8 +69,21 @@ export const SendMemoryDialog: React.FC<SendMemoryDialogProps> = ({
   const [sending, setSending] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  useEffect(() => {
-    if (!open || !payload) return;
+  const draft = useRef<ShareMemoryPayload | null>(null);
+  const pending = useRef<symbol | null>(null);
+  const liveSubmit = useRef<(() => Promise<void>) | null>(null);
+
+  useLayoutEffect(() => {
+    if (!open || !payload) {
+      draft.current = null;
+      pending.current = null;
+      setSending(false);
+      return;
+    }
+    if (sameShare(draft.current, payload)) return;
+    draft.current = payload;
+    pending.current = null;
+    setSending(false);
     setErrorMsg(null);
     setNote("");
     setRoomTitle("");
@@ -96,18 +122,29 @@ export const SendMemoryDialog: React.FC<SendMemoryDialogProps> = ({
     );
   };
 
-  const handleSubmit = async () => {
-    if (!payload || sending) return;
-    setErrorMsg(null);
+  const roomMissing = destMode === "room" && !hasUniqueTarget(activeRooms, selectedRoomId);
+  const missingPeers = selectedPeerIds.filter(id => !hasUniqueTarget(sortedPeers, id));
+  const zh = resolvedLocale === "zh-CN";
+  const roomWarning = zh ? "所选房间已不可用，请重新选择。"
+    : "The selected room is unavailable. Select a room again.";
+  const peerWarning = zh ? "所选成员已不可用，请移除后重新选择。"
+    : "A selected member is unavailable. Remove them and select again.";
+  const targetError = roomMissing
+    ? (selectedRoomId ? roomWarning : t.sessiongraph.sendErrorNoRoom)
+    : missingPeers.length ? peerWarning
+    : !selectedPeerIds.length ? t.sessiongraph.sendErrorNoPeer : null;
+  const invalidTarget = () =>
+    (destMode === "room" && !hasUniqueTarget(activeRooms, selectedRoomId)) ||
+    !selectedPeerIds.length || selectedPeerIds.some(id => !hasUniqueTarget(sortedPeers, id));
 
-    if (destMode === "room" && !selectedRoomId) {
-      setErrorMsg(t.sessiongraph.sendErrorNoRoom);
-      return;
-    }
-    if (selectedPeerIds.length === 0) {
-      setErrorMsg(t.sessiongraph.sendErrorNoPeer);
-      return;
-    }
+  const handleSubmit = async () => {
+    // A retained click handler must never submit an earlier selection or draft.
+    if (liveSubmit.current !== handleSubmit || !open || !isCurrent() || !payload ||
+        pending.current || sending || invalidTarget()) return;
+    const request = Symbol();
+    pending.current = request;
+    const current = () => pending.current === request && liveSubmit.current !== null && isCurrent();
+    setErrorMsg(null);
 
     const targets: TargetRoute[] = selectedPeerIds.map((peer_id) => ({
       peer_id,
@@ -122,6 +159,7 @@ export const SendMemoryDialog: React.FC<SendMemoryDialogProps> = ({
           targets,
           content: composedContent,
         });
+        if (!current()) return;
         const room = activeRooms.find((r) => r.id === selectedRoomId);
         onSent(res.room_id || selectedRoomId, room?.title || selectedRoomId.slice(0, 12));
       } else {
@@ -131,6 +169,7 @@ export const SendMemoryDialog: React.FC<SendMemoryDialogProps> = ({
           targets,
           content: composedContent,
         });
+        if (!current()) return;
         const peerNames = selectedPeerIds
           .map((id) => sortedPeers.find((p) => p.id === id)?.display_name || id)
           .join(", ");
@@ -138,11 +177,19 @@ export const SendMemoryDialog: React.FC<SendMemoryDialogProps> = ({
       }
       onClose();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      if (current()) setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
-      setSending(false);
+      if (pending.current === request) {
+        if (current()) setSending(false);
+        pending.current = null;
+      }
     }
   };
+
+  useLayoutEffect(() => {
+    liveSubmit.current = handleSubmit;
+    return () => { liveSubmit.current = null; };
+  });
 
   const sourceTone = payload ? SOURCE_TONE[payload.source] ?? "slate" : "slate";
   const hasMarkdown = Boolean(payload?.markdownText);
@@ -175,7 +222,7 @@ export const SendMemoryDialog: React.FC<SendMemoryDialogProps> = ({
           <button
             type="button"
             className="btn btn-primary"
-            disabled={sending || !payload}
+            disabled={sending || !payload || invalidTarget()}
             onClick={() => void handleSubmit()}
           >
             {sending ? <RefreshCw size={13} className="spin" /> : <Send size={13} />}
@@ -223,7 +270,8 @@ export const SendMemoryDialog: React.FC<SendMemoryDialogProps> = ({
               <label className="gm-send-label">{t.sessiongraph.sendSelectRoomLabel}</label>
               {activeRooms.length > 0 ? (
                 <SelectDropdown
-                  value={selectedRoomId}
+                value={roomMissing ? "" : selectedRoomId}
+                placeholder={selectedRoomId && roomMissing ? roomWarning : t.sessiongraph.sendSelectRoomLabel}
                   options={roomOptions}
                   onChange={setSelectedRoomId}
                   ariaLabel={t.sessiongraph.sendSelectRoomLabel}
@@ -324,7 +372,17 @@ export const SendMemoryDialog: React.FC<SendMemoryDialogProps> = ({
             <pre className="gm-send-preview mono">{composedContent}</pre>
           </div>
 
-          {errorMsg && <div className="gm-notice-bar error">{errorMsg}</div>}
+          {targetError && (
+            <div className="gm-notice-bar error" role="alert">
+              {targetError}
+              {missingPeers.map(id => (
+                <button type="button" key={id} onClick={() => togglePeer(id)}>
+                  {zh ? "移除" : "Remove"} {id}
+                </button>
+              ))}
+            </div>
+          )}
+          {errorMsg && <div className="gm-notice-bar error" role="alert">{errorMsg}</div>}
         </div>
       )}
     </ModalDialog>

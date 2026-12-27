@@ -1,5 +1,6 @@
 use crate::queue::{
     dispatch_runtime_adapter_with_timeout_or_busy, dispatch_ws_adapter, RuntimeDispatchResult,
+    validate_session_id_field,
 };
 use crate::state::{ActiveGoalDispatch, HubState};
 use flock_core::{
@@ -176,6 +177,9 @@ pub async fn validate_and_create_goal(
     caller: &CallerIdentity,
     req: CreateGoalRequest,
 ) -> Result<GoalDetail> {
+    if let Some(ref from_session) = req.from_session {
+        validate_session_id_field("from_session", from_session)?;
+    }
     let title = req.title.trim().to_string();
     if title.is_empty() {
         return Err(FlockError::InvalidRequest(
@@ -1124,6 +1128,20 @@ async fn dispatch_claimed_task(
                             res = Ok((session_id, channel));
                             break;
                         }
+                        Ok(RuntimeDispatchResult::OutcomeUncertain {
+                            session_id,
+                            channel,
+                            reason,
+                        }) => {
+                            // The sidecar claimed the command; accept the pinned session instead
+                            // of replaying it and risking duplicate turn execution.
+                            tracing::warn!(
+                                reason = %reason,
+                                "Antigravity sidecar dispatch outcome uncertain; accepting claimed session without replay"
+                            );
+                            res = Ok((session_id, channel));
+                            break;
+                        }
                         Ok(RuntimeDispatchResult::DeferredBusy(reason)) => {
                             if attempt + 1 >= LOCAL_BUSY_RETRY_ATTEMPTS {
                                 res = Err(FlockError::Internal(reason));
@@ -1247,6 +1265,9 @@ pub async fn handle_task_report(
     task_id: &str,
     req: GoalTaskReportRequest,
 ) -> Result<GoalDetail> {
+    if let Some(ref session_id) = req.session_id {
+        validate_session_id_field("session_id", session_id)?;
+    }
     let task_id = task_id.trim();
     if task_id.is_empty() {
         return Err(FlockError::InvalidRequest("task_id cannot be empty".to_string()));
@@ -2831,10 +2852,13 @@ pub async fn handle_remote_task_report(
     verify_output: Option<String>,
     session_id: Option<String>,
 ) -> Result<()> {
+    if let Some(ref sid) = session_id {
+        validate_session_id_field("session_id", sid)?;
+    }
     let Some(task) = state.store.get_goal_task(task_id)? else {
         return Err(FlockError::NotFound(format!("unknown goal task '{task_id}'")));
     };
-    if let Some(sid) = session_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(sid) = session_id.as_deref() {
         let _ = state
             .store
             .record_task_dispatch_binding(&task.id, Some(sid), None, None);
@@ -3221,15 +3245,59 @@ pub async fn handle_remote_task_turn_finished(
     session_id: Option<&str>,
     output_text: Option<&str>,
     error_text: Option<&str>,
-) {
-    if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
+) -> Result<()> {
+    if let Some(sid) = session_id {
+        validate_session_id_field("session_id", sid)?;
         let _ = state
             .store
             .record_task_dispatch_binding(task_id, Some(sid), None, None);
     }
     if let Some(err) = error_text.map(str::trim).filter(|s| !s.is_empty()) {
         let _ = fail_dispatched_task(state, task_id, err).await;
-        return;
+        return Ok(());
     }
     handle_task_turn_finished(state, task_id, output_text.unwrap_or("")).await;
+    Ok(())
+}
+
+#[cfg(test)]
+mod remote_session_id_tests {
+    use super::*;
+    use flock_store::FlockStore;
+
+    #[tokio::test]
+    async fn remote_goal_session_ids_are_validated_before_state_mutation() {
+        let state = Arc::new(HubState::new(FlockStore::open_in_memory().unwrap()));
+        for bad in ["abc&calc", "conv%PATH%", "a/b", ""] {
+            let report_err = handle_remote_task_report(
+                &state,
+                "missing-task",
+                GoalTaskStatus::Done,
+                None,
+                None,
+                None,
+                Some(bad.to_string()),
+            )
+            .await
+            .expect_err("remote goal report must reject unsafe session_id");
+            assert!(
+                report_err.to_string().contains("invalid session_id"),
+                "{report_err}"
+            );
+
+            let turn_err = handle_remote_task_turn_finished(
+                &state,
+                "missing-task",
+                Some(bad),
+                Some("done"),
+                None,
+            )
+            .await
+            .expect_err("remote turn-finished must reject unsafe session_id");
+            assert!(
+                turn_err.to_string().contains("invalid session_id"),
+                "{turn_err}"
+            );
+        }
+    }
 }

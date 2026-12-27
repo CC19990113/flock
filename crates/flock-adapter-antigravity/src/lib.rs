@@ -37,12 +37,13 @@ pub use layout::{
 };
 pub use routes::{
     AntigravityHookLsEnv, AntigravityHookPayload, AntigravityHookRequest, AntigravityHookResponse,
-    RegisterAntigravityEnvRequest, WaitInboxQuery, WaitInboxResponse, router,
+    RegisterAntigravityEnvRequest, SidecarCommand, SidecarCommandResultRequest,
+    SidecarNextCommandQuery, SidecarNextCommandResponse, WaitInboxQuery, WaitInboxResponse, router,
 };
 pub use runtime::{
     AntigravityEnvEntry, AntigravityInbox, AntigravityRegistry, AntigravityRuntimeAdapter,
-    AntigravityTailManager, AntigravityTurnReply, HookSessionState, create_conversation,
-    get_conversation, list_conversations,
+    AntigravitySidecarBridge, AntigravityTailManager, AntigravityTurnReply, HookSessionState,
+    SidecarSendError, create_conversation, get_conversation, list_conversations,
 };
 pub use sessiongraph::AntigravitySessionScanner;
 pub use summaries_db::{

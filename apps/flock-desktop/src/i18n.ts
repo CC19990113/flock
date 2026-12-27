@@ -375,6 +375,12 @@ export interface Messages {
     budgetTruncatedBadge: string;
     loadMoreBtn: string;
     loadingMoreBtn: string;
+    feedPauseIdentityUncertain: string;
+    feedPauseCursorStalled: string;
+    retryFeedBtn: string;
+    feedPageUnsupported: string;
+    inspectorContinuationPaused: string;
+    inspectorReloadBtn: string;
     entryKinds: {
       user: string;
       assistant: string;
@@ -1807,6 +1813,13 @@ const EN_MESSAGES: Messages = {
     budgetTruncatedBadge: "Budget capped",
     loadMoreBtn: "Load More Snippets",
     loadingMoreBtn: "Loading...",
+    feedPauseIdentityUncertain: "Some items cannot be safely resumed because their identity is uncertain. You can retry this page.",
+    feedPauseCursorStalled: "More items were reported, but no safe continuation position was provided. You can retry this page.",
+    retryFeedBtn: "Retry this page",
+    feedPageUnsupported: "The session graph response could not be continued.",
+    inspectorContinuationPaused:
+      "Cannot continue paging safely because the cursor stalled on an ambiguous overlap boundary. Reload this window to recover.",
+    inspectorReloadBtn: "Reload window",
     entryKinds: {
       user: "User",
       assistant: "Assistant",
@@ -3493,6 +3506,12 @@ const ZH_MESSAGES: Messages = {
     budgetTruncatedBadge: "已达预算上限",
     loadMoreBtn: "加载更多片段",
     loadingMoreBtn: "正在加载...",
+    feedPauseIdentityUncertain: "部分记录的身份无法确认，暂时停止继续读取。你可以重试本页。",
+    feedPauseCursorStalled: "服务返回了更多记录，但没有安全的续读位置，暂时停止继续读取。你可以重试本页。",
+    retryFeedBtn: "重试本页",
+    feedPageUnsupported: "无法继续读取会话图响应。",
+    inspectorContinuationPaused: "由于游标在存在歧义的重叠边界上停滞，无法安全继续分页。请重新加载此窗口以恢复。",
+    inspectorReloadBtn: "重新加载窗口",
     entryKinds: {
       user: "用户",
       assistant: "助手",

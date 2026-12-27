@@ -23,6 +23,16 @@ const HOP_NEW_ROUND_IDLE_MS: i64 = 90_000;
 /// the autonomous hop counter so long-lived rooms are never permanently bricked.
 const HOP_ROOM_COOLDOWN_MS: i64 = 300_000;
 
+pub(crate) fn validate_session_id_field(field: &str, value: &str) -> Result<()> {
+    if flock_adapter_antigravity::validate_session_id(value) {
+        Ok(())
+    } else {
+        Err(FlockError::InvalidRequest(format!(
+            "invalid {field}: expected 1..=128 ASCII characters from [A-Za-z0-9._:-]"
+        )))
+    }
+}
+
 pub async fn validate_and_enqueue(
     state: &Arc<HubState>,
     req: SendMessageRequest,
@@ -56,6 +66,14 @@ async fn validate_and_enqueue_inner(
         return Err(FlockError::InvalidRequest(
             "message content cannot be empty".to_string(),
         ));
+    }
+    if let Some(ref from_session) = req.from_session {
+        validate_session_id_field("from_session", from_session)?;
+    }
+    for target in &req.targets {
+        if let SessionStrategy::Existing { session_id, .. } = &target.session_strategy {
+            validate_session_id_field("target session_id", session_id)?;
+        }
     }
 
     let raw_from_peer = req
@@ -1811,7 +1829,34 @@ pub(crate) enum RuntimeDispatchResult {
         session_id: Option<String>,
         channel: String,
     },
+    OutcomeUncertain {
+        session_id: Option<String>,
+        channel: String,
+        reason: String,
+    },
     DeferredBusy(String),
+}
+
+fn classify_non_delivered_outcome(
+    outcome: flock_core::AdapterDispatchOutcome,
+    peer_id: &str,
+    session_key: &str,
+) -> Result<RuntimeDispatchResult> {
+    let channel = outcome.channel;
+    let reason = outcome.defer_reason.unwrap_or_else(|| {
+        format!("adapter '{peer_id}' deferred delivery on channel '{channel}'")
+    });
+    if channel == "app_sidecar_uncertain" {
+        return Ok(RuntimeDispatchResult::OutcomeUncertain {
+            session_id: Some(session_key.to_string()),
+            channel,
+            reason,
+        });
+    }
+    if is_transient_busy_defer(&reason) {
+        return Ok(RuntimeDispatchResult::DeferredBusy(reason));
+    }
+    Err(FlockError::Internal(reason))
 }
 
 fn is_transient_busy_defer(reason: &str) -> bool {
@@ -1844,6 +1889,11 @@ pub(crate) async fn dispatch_runtime_adapter_with_timeout(
         RuntimeDispatchResult::Delivered {
             session_id,
             channel,
+        } => Ok((session_id, channel)),
+        RuntimeDispatchResult::OutcomeUncertain {
+            session_id,
+            channel,
+            ..
         } => Ok((session_id, channel)),
         RuntimeDispatchResult::DeferredBusy(reason) => Err(FlockError::Internal(reason)),
     }
@@ -1879,16 +1929,7 @@ pub(crate) async fn dispatch_runtime_adapter_with_timeout_or_busy(
         .await?;
 
     if !outcome.delivered {
-        let reason = outcome.defer_reason.unwrap_or_else(|| {
-            format!(
-                "adapter '{}' deferred delivery on channel '{}'",
-                peer.id, outcome.channel
-            )
-        });
-        if is_transient_busy_defer(&reason) {
-            return Ok(RuntimeDispatchResult::DeferredBusy(reason));
-        }
-        return Err(FlockError::Internal(reason));
+        return classify_non_delivered_outcome(outcome, &peer.id, session_key);
     }
 
     let actual_sid = outcome.actual_session_id.trim();
@@ -2462,6 +2503,105 @@ mod tests {
 
         let stored = state.store.get_message(&resp.message_id).unwrap().unwrap();
         assert_eq!(stored.from_session.as_deref(), Some("codex-real-1"));
+    }
+
+    #[tokio::test]
+    async fn validate_and_enqueue_rejects_unsafe_session_ids_before_store_mutation() {
+        let state = Arc::new(HubState::new(FlockStore::open_in_memory().unwrap()));
+        let bad_ids = ["abc&calc", "a\" & echo pwn", "abc def", "conv%PATH%", "a/b"];
+
+        for bad in bad_ids {
+            let err = validate_and_enqueue(
+                &state,
+                SendMessageRequest {
+                    from_peer: Some("dsh".to_string()),
+                    from_session: Some("dsh-safe".to_string()),
+                    room_id: Some("room-bad-target".to_string()),
+                    room_title: None,
+                    targets: vec![TargetRoute {
+                        peer_id: "antigravity".to_string(),
+                        session_strategy: SessionStrategy::Existing {
+                            session_id: bad.to_string(),
+                            fallback_to_new: false,
+                        },
+                    }],
+                    content: "must fail before room creation".to_string(),
+                    reply_to: None,
+                    attachments: None,
+                },
+            )
+            .await
+            .expect_err("unsafe target session_id must be rejected");
+            assert!(err.to_string().contains("invalid target session_id"), "{err}");
+            assert!(state.store.get_room("room-bad-target").unwrap().is_none());
+        }
+
+        for bad in bad_ids {
+            let err = validate_and_enqueue(
+                &state,
+                SendMessageRequest {
+                    from_peer: Some("dsh".to_string()),
+                    from_session: Some(bad.to_string()),
+                    room_id: Some("room-bad-sender".to_string()),
+                    room_title: None,
+                    targets: vec![TargetRoute {
+                        peer_id: "human".to_string(),
+                        session_strategy: SessionStrategy::Auto,
+                    }],
+                    content: "must fail before room creation".to_string(),
+                    reply_to: None,
+                    attachments: None,
+                },
+            )
+            .await
+            .expect_err("unsafe from_session must be rejected");
+            assert!(err.to_string().contains("invalid from_session"), "{err}");
+            assert!(state.store.get_room("room-bad-sender").unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn uncertain_sidecar_outcome_is_preserved_for_non_replay_handling() {
+        let uncertain = classify_non_delivered_outcome(
+            flock_core::AdapterDispatchOutcome {
+                actual_session_id: "conv-uncertain".to_string(),
+                channel: "app_sidecar_uncertain".to_string(),
+                delivered: false,
+                defer_reason: Some(
+                    "dispatch_outcome_uncertain: claimed but no result; transcript fallback retained"
+                        .to_string(),
+                ),
+                direct_reply: None,
+            },
+            "antigravity",
+            "conv-uncertain",
+        )
+        .expect("uncertain outcome must be classified, not treated as retryable error");
+        match uncertain {
+            RuntimeDispatchResult::OutcomeUncertain {
+                session_id,
+                channel,
+                reason,
+            } => {
+                assert_eq!(session_id.as_deref(), Some("conv-uncertain"));
+                assert_eq!(channel, "app_sidecar_uncertain");
+                assert!(reason.contains("transcript fallback retained"));
+            }
+            _ => panic!("expected OutcomeUncertain"),
+        }
+
+        let definite = classify_non_delivered_outcome(
+            flock_core::AdapterDispatchOutcome {
+                actual_session_id: "conv-definite".to_string(),
+                channel: "app_sidecar".to_string(),
+                delivered: false,
+                defer_reason: Some("agentapi spawn ENOENT".to_string()),
+                direct_reply: None,
+            },
+            "antigravity",
+            "conv-definite",
+        );
+        assert!(definite.is_err());
     }
 
     #[tokio::test]

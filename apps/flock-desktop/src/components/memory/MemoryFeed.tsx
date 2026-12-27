@@ -38,6 +38,7 @@ import {
   type SelectedTarget,
   type ShareMemoryPayload,
 } from "./memoryUtils";
+import { feedRowKey, type FeedPauseReason } from "../../features/sessiongraph/query/model/feed";
 
 interface MemoryFeedProps {
   online: boolean;
@@ -45,6 +46,7 @@ interface MemoryFeedProps {
   searchMode: SearchMode;
   activeQuery: string;
   sourceFilter: string;
+  nodeFilter: string;
   workspaceFilter: string;
   recentSearches: string[];
   sourceStats: SessionGraphSourceStat[];
@@ -54,6 +56,7 @@ interface MemoryFeedProps {
   recentTruncated: boolean;
   loadingRecent: boolean;
   loadingMoreRecent: boolean;
+  recentPauseReason: FeedPauseReason | null;
   recallCards: SessionGraphRecallCard[] | null;
   recallTotalChars: number;
   recallEstimatedTokens: number;
@@ -65,6 +68,7 @@ interface MemoryFeedProps {
   truncated: boolean;
   searching: boolean;
   loadingMoreResults: boolean;
+  resultsPauseReason: FeedPauseReason | null;
   selected: SelectedTarget | null;
   copiedKey: string | null;
   onOpenWizard?: () => void;
@@ -73,11 +77,11 @@ interface MemoryFeedProps {
   onSourceChange: (src: string) => void;
   onWorkspaceChange: (ws: string) => void;
   onSelectRecent: (sess: SessionGraphTimelineSession) => void;
-  onLoadMoreRecent: () => void;
+  onLoadMoreRecent: (retry?: boolean) => void;
   onSelectRecallCard: (card: SessionGraphRecallCard, rowKey: string) => void;
   onSelectHit: (hit: SessionGraphHit, rowKey: string) => void;
   onSelectSessionById: (sessionId: string) => void;
-  onLoadMoreResults: () => void;
+  onLoadMoreResults: (retry?: boolean) => void;
   onTraceFile: (filePath: string) => void;
   onCopyText: (key: string, value: string) => void;
   onShareMemory: (payload: ShareMemoryPayload) => void;
@@ -91,6 +95,7 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
   searchMode,
   activeQuery,
   sourceFilter,
+  nodeFilter,
   workspaceFilter,
   recentSearches,
   sourceStats,
@@ -100,6 +105,7 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
   recentTruncated,
   loadingRecent,
   loadingMoreRecent,
+  recentPauseReason,
   recallCards,
   recallTotalChars,
   recallEstimatedTokens,
@@ -111,6 +117,7 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
   truncated,
   searching,
   loadingMoreResults,
+  resultsPauseReason,
   selected,
   copiedKey,
   onOpenWizard,
@@ -138,6 +145,34 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
     () => (touchedFiles ?? []).filter((file) => isRealFilePath(file.path)),
     [touchedFiles]
   );
+
+  const renderFeedPauseNotice = (
+    reason: FeedPauseReason | null,
+    loading: boolean,
+    onRetry: (retry?: boolean) => void,
+  ) => {
+    if (!reason) return null;
+    const message =
+      reason === "identity-uncertain"
+        ? t.sessiongraph.feedPauseIdentityUncertain
+        : t.sessiongraph.feedPauseCursorStalled;
+    return (
+      <div className="gm-feed-footer" role="status" aria-live="polite">
+        <span>{message}</span>
+        <button
+          type="button"
+          className="btn btn-sm"
+          disabled={!online || loading}
+          onClick={() => onRetry(true)}
+        >
+          {loading && <RefreshCw size={12} className="spin" />}
+          <span>
+            {loading ? t.sessiongraph.loadingMoreBtn : t.sessiongraph.retryFeedBtn}
+          </span>
+        </button>
+      </div>
+    );
+  };
 
   return (
     <section
@@ -303,7 +338,7 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
               <>
                 <div className="gm-card-list">
                   {recentSessions.map((sess) => {
-                    const rowKey = `recent:${sess.source}:${sess.sessionId}`;
+                    const rowKey = feedRowKey(sess, nodeFilter);
                     const isSelected = selected?.rowKey === rowKey;
                     const tone = SOURCE_TONE[sess.source] ?? "slate";
                     const accentColor = SOURCE_COLOR_VAR[sess.source] ?? "var(--text-muted)";
@@ -397,13 +432,14 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
                     );
                   })}
                 </div>
-                {recentTruncated && (
+                {renderFeedPauseNotice(recentPauseReason, loadingMoreRecent, onLoadMoreRecent)}
+        {recentTruncated && (
                   <div className="gm-feed-footer">
                     <button
                       type="button"
                       className="btn btn-sm"
                       disabled={!online || loadingMoreRecent}
-                      onClick={onLoadMoreRecent}
+                      onClick={() => onLoadMoreRecent(false)}
                     >
                       {loadingMoreRecent && <RefreshCw size={12} className="spin" />}
                       <span>{t.sessiongraph.loadMoreHistoryBtn}</span>
@@ -436,7 +472,7 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
               <div className="gm-card-list">
                 {visibleTouchedFiles.map((file) => (
                   <article
-                    key={file.path}
+                    key={feedRowKey(file, nodeFilter)}
                     className="gm-card gm-file-trail-card"
                     style={{ "--gm-src-color": "var(--purple)" } as React.CSSProperties}
                   >
@@ -489,13 +525,14 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
                   </article>
                 ))}
               </div>
-              {truncated && (
+              {renderFeedPauseNotice(resultsPauseReason, loadingMoreResults, onLoadMoreResults)}
+        {truncated && (
                 <div className="gm-feed-footer">
                   <button
                     type="button"
                     className="btn btn-sm"
                     disabled={!online || loadingMoreResults}
-                    onClick={onLoadMoreResults}
+                    onClick={() => onLoadMoreResults(false)}
                   >
                     {loadingMoreResults && <RefreshCw size={12} className="spin" />}
                     <span>
@@ -553,8 +590,8 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
           ) : (
             <>
               <div className="gm-card-list">
-                {recallCards.map((card, index) => {
-                  const rowKey = `recall:${card.source}:${card.sessionId}:${card.chunkIdx}:${card.startSeq}:${index}`;
+                {recallCards.map((card) => {
+                  const rowKey = feedRowKey(card, nodeFilter);
                   const isSelected = selected?.rowKey === rowKey;
                   const tone = SOURCE_TONE[card.source] ?? "slate";
                   const accentColor = SOURCE_COLOR_VAR[card.source] ?? "var(--text-muted)";
@@ -757,13 +794,14 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
                   );
                 })}
               </div>
-              {truncated && (
+              {renderFeedPauseNotice(resultsPauseReason, loadingMoreResults, onLoadMoreResults)}
+        {truncated && (
                 <div className="gm-feed-footer">
                   <button
                     type="button"
                     className="btn btn-sm"
                     disabled={!online || loadingMoreResults}
-                    onClick={onLoadMoreResults}
+                    onClick={() => onLoadMoreResults(false)}
                   >
                     {loadingMoreResults && <RefreshCw size={12} className="spin" />}
                     <span>
@@ -798,8 +836,8 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
           ) : (
             <>
               <div className="gm-card-list">
-                {hits.map((hit, index) => {
-                  const rowKey = `hit:${hit.source}:${hit.sessionId}:${hit.seq}:${index}`;
+                {hits.map((hit) => {
+                  const rowKey = feedRowKey(hit, nodeFilter);
                   const isSelected = selected?.rowKey === rowKey;
                   const tone = SOURCE_TONE[hit.source] ?? "slate";
                   const accentColor = SOURCE_COLOR_VAR[hit.source] ?? "var(--text-muted)";
@@ -902,13 +940,14 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
                   );
                 })}
               </div>
-              {truncated && (
+              {renderFeedPauseNotice(resultsPauseReason, loadingMoreResults, onLoadMoreResults)}
+        {truncated && (
                 <div className="gm-feed-footer">
                   <button
                     type="button"
                     className="btn btn-sm"
                     disabled={!online || loadingMoreResults}
-                    onClick={onLoadMoreResults}
+                    onClick={() => onLoadMoreResults(false)}
                   >
                     {loadingMoreResults && <RefreshCw size={12} className="spin" />}
                     <span>

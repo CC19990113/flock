@@ -19,6 +19,11 @@ import type {
   DaemonLogsResponse,
 } from "../types";
 
+// The legacy LogsView remains the old-entry implementation until 02c switches
+// the operations route. L1.V exposes the new page without changing that entry.
+export { LogsPage } from "../features/logs";
+export type { LogsDataSource, LogsPageProps } from "../features/logs";
+
 interface LogsViewProps {
   online: boolean;
   liveEntry: CommandLogEntry | null;

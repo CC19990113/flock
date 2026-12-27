@@ -84,6 +84,16 @@ const EMBEDDED_ANTIGRAVITY_FILES: &[(&str, &[u8], bool)] = &[
         include_bytes!("../../../adapters/antigravity-flock/skills/flock/SKILL.md"),
         false,
     ),
+    (
+        "sidecars/flock-wake/sidecar.json",
+        include_bytes!("../../../adapters/antigravity-flock/sidecars/flock-wake/sidecar.json"),
+        false,
+    ),
+    (
+        "sidecars/flock-wake/flock-sidecar.mjs",
+        include_bytes!("../../../adapters/antigravity-flock/sidecars/flock-wake/flock-sidecar.mjs"),
+        true,
+    ),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -414,7 +424,7 @@ impl HarnessInstallerAdapter for AntigravityInstallerAdapter {
             true
         } else {
             if dest.exists() {
-                fs::remove_dir_all(&dest)?;
+                remove_plugin_dir_for_rollback(&dest)?;
             }
             false
         };
@@ -583,6 +593,53 @@ impl HarnessInstallerAdapter for AntigravityInstallerAdapter {
             message: hooks_msg,
             target: Some(ANTIGRAVITY_PEER_ID.to_string()),
         });
+
+        // Validate bundled `flock-wake` sidecar manifest & script (when present).
+        let sidecar_dir = dest.join("sidecars").join("flock-wake");
+        let sidecar_json_path = sidecar_dir.join("sidecar.json");
+        let sidecar_script_path = sidecar_dir.join("flock-sidecar.mjs");
+        if sidecar_dir.exists() || sidecar_json_path.is_file() || sidecar_script_path.is_file() {
+            let (sidecar_ok, sidecar_msg) = if !sidecar_json_path.is_file() {
+                (
+                    false,
+                    format!(
+                        "flock-wake sidecar.json missing at {}; run `flock apply antigravity`",
+                        sidecar_json_path.display()
+                    ),
+                )
+            } else if !sidecar_script_path.is_file() {
+                (
+                    false,
+                    format!(
+                        "flock-wake script missing at {}; run `flock apply antigravity`",
+                        sidecar_script_path.display()
+                    ),
+                )
+            } else {
+                match fs::read_to_string(&sidecar_json_path)
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                {
+                    Some(val) if val.is_object() => (
+                        true,
+                        format!("flock-wake sidecar valid at {}", sidecar_dir.display()),
+                    ),
+                    _ => (
+                        false,
+                        format!(
+                            "flock-wake sidecar.json at {} is not valid JSON",
+                            sidecar_json_path.display()
+                        ),
+                    ),
+                }
+            };
+            checks.push(DoctorCheck {
+                name: "antigravity_sidecar".to_string(),
+                ok: sidecar_ok,
+                message: sidecar_msg,
+                target: Some(ANTIGRAVITY_PEER_ID.to_string()),
+            });
+        }
 
         // Drift check against disk source adapter (or embedded bundle in standalone CLI mode).
         if let Some(ref tok) = auth_token {
@@ -926,6 +983,55 @@ fn write_dir_files(files: &BTreeMap<PathBuf, FileEntry>, dest: &Path) -> Result<
         }
     }
     Ok(())
+}
+
+const REMOVE_DIR_LOCK_RETRY_DELAYS_MS: &[u64] = &[40, 100, 200, 400];
+
+fn remove_plugin_dir_for_rollback(dest: &Path) -> Result<()> {
+    remove_dir_all_with_retry_impl(
+        dest,
+        REMOVE_DIR_LOCK_RETRY_DELAYS_MS,
+        |path| fs::remove_dir_all(path),
+        std::thread::sleep,
+    )
+}
+
+fn remove_dir_all_with_retry_impl<R, S>(
+    dest: &Path,
+    retry_delays_ms: &[u64],
+    mut remove: R,
+    mut sleep: S,
+) -> Result<()>
+where
+    R: FnMut(&Path) -> std::io::Result<()>,
+    S: FnMut(std::time::Duration),
+{
+    let attempts = retry_delays_ms.len() + 1;
+    let mut last_lock_err: Option<std::io::Error> = None;
+
+    for attempt in 0..attempts {
+        match remove(dest) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err)
+                if err.kind() == std::io::ErrorKind::PermissionDenied
+                    || flock_core::fs_util::is_windows_file_lock_error(&err) =>
+            {
+                last_lock_err = Some(err);
+                if attempt < retry_delays_ms.len() {
+                    sleep(std::time::Duration::from_millis(retry_delays_ms[attempt]));
+                    continue;
+                }
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+
+    let err = last_lock_err.expect("lock retry loop always records the final error");
+    Err(FlockError::PermissionDenied(format!(
+        "cannot remove Antigravity Flock plugin directory at {} because a file or directory is still in use ({err}). Close Antigravity Desktop and any running flock-wake sidecar/plugin using this directory, then retry rollback or uninstall. The plugin directory and rollback backups were preserved.",
+        dest.display()
+    )))
 }
 
 /// Atomically installs `files` into `dest` via a sibling staging directory + rename swap.
@@ -1276,6 +1382,110 @@ mod tests {
     }
 
     #[test]
+    fn uninstall_remove_retries_transient_lock_and_partial_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("plugins").join("flock");
+        fs::create_dir_all(&dest).unwrap();
+        fs::write(dest.join("partial.tmp"), b"partial").unwrap();
+
+        let mut calls = 0usize;
+        let mut sleeps = Vec::new();
+        remove_dir_all_with_retry_impl(
+            &dest,
+            &[5, 10],
+            |path| {
+                calls += 1;
+                if calls == 1 {
+                    fs::remove_file(path.join("partial.tmp"))?;
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "simulated sharing violation after partial removal",
+                    ));
+                }
+                fs::remove_dir_all(path)
+            },
+            |delay| sleeps.push(delay),
+        )
+        .unwrap();
+
+        assert_eq!(calls, 2);
+        assert_eq!(sleeps, vec![std::time::Duration::from_millis(5)]);
+        assert!(!dest.exists());
+    }
+
+    #[test]
+    fn uninstall_remove_lock_exhaustion_preserves_directory_and_backup_with_clear_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("plugins").join("flock");
+        let backup = dir.path().join("backups").join("antigravity-flock-rollback");
+        fs::create_dir_all(&dest).unwrap();
+        fs::create_dir_all(&backup).unwrap();
+        fs::write(dest.join("sidecar.lock"), b"live plugin").unwrap();
+        fs::write(backup.join("sentinel.txt"), b"keep backup").unwrap();
+
+        let mut calls = 0usize;
+        let mut sleeps = Vec::new();
+        let err = remove_dir_all_with_retry_impl(
+            &dest,
+            &[1, 2, 3],
+            |_path| {
+                calls += 1;
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "simulated Windows file lock",
+                ))
+            },
+            |delay| sleeps.push(delay),
+        )
+        .expect_err("persistent lock must fail rollback cleanup");
+
+        assert_eq!(calls, 4);
+        assert_eq!(
+            sleeps,
+            vec![
+                std::time::Duration::from_millis(1),
+                std::time::Duration::from_millis(2),
+                std::time::Duration::from_millis(3),
+            ]
+        );
+        let message = err.to_string();
+        assert!(matches!(err, FlockError::PermissionDenied(_)));
+        assert!(message.contains("Close Antigravity Desktop"));
+        assert!(message.contains("flock-wake sidecar"));
+        assert!(message.contains("retry rollback or uninstall"));
+        assert!(message.contains("rollback backups were preserved"));
+        assert!(dest.join("sidecar.lock").is_file());
+        assert!(backup.join("sentinel.txt").is_file());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn uninstall_remove_retries_real_windows_sharing_violation_until_handle_closes() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("plugins").join("flock");
+        fs::create_dir_all(&dest).unwrap();
+        let locked_path = dest.join("sidecar.lock");
+        fs::write(&locked_path, b"held open by a live Windows process").unwrap();
+
+        let locked = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&locked_path)
+            .unwrap();
+        let closer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            drop(locked);
+        });
+
+        remove_plugin_dir_for_rollback(&dest).unwrap();
+        closer.join().unwrap();
+        assert!(!dest.exists(), "directory must be removable once the lock is released");
+    }
+
+    #[test]
     fn legacy_antigravity_doctor_redacts_token_query_param() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home");
@@ -1354,8 +1564,15 @@ mod tests {
         assert!(dest.join("hooks.json").is_file());
         assert!(dest.join("scripts/flock-hook.mjs").is_file());
         assert!(dest.join("scripts/flock-mcp-bridge.mjs").is_file());
+        assert!(dest.join("sidecars/flock-wake/sidecar.json").is_file());
+        assert!(dest.join("sidecars/flock-wake/flock-sidecar.mjs").is_file());
 
         let checks = adapter.doctor(&paths).unwrap();
+        let sidecar = checks
+            .iter()
+            .find(|c| c.name == "antigravity_sidecar")
+            .unwrap();
+        assert!(sidecar.ok, "expected sidecar doctor ok: {sidecar:?}");
         let drift = checks
             .iter()
             .find(|c| c.name == "antigravity_drift")

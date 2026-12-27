@@ -3,7 +3,7 @@ use crate::goal::CallerIdentity;
 use crate::inbox::{
     DEFAULT_ANTIGRAVITY_WAIT_SECS, DEFAULT_PULL_INBOX_WAIT_SECS, MAX_WAIT_INBOX_SECS,
 };
-use crate::queue::validate_and_enqueue;
+use crate::queue::{validate_and_enqueue, validate_session_id_field};
 use crate::state::HubState;
 use flock_core::{
     now_unix_ms, now_unix_secs, truncate_utf8_bytes, Attachment, CommandLogEntry,
@@ -787,6 +787,8 @@ impl FlockMcpServer {
         &self,
         Parameters(params): Parameters<ReportStatusParams>,
     ) -> Result<CallToolResult, ErrorData> {
+        validate_session_id_field("session_id", &params.session_id)
+            .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
         let run_state: RunState =
             serde_json::from_value(Value::String(params.run_state.clone())).map_err(|_| {
                 ErrorData::invalid_params(
@@ -855,6 +857,10 @@ impl FlockMcpServer {
         ctx: RequestContext<RoleServer>,
         Parameters(params): Parameters<WaitInboxParams>,
     ) -> Result<CallToolResult, ErrorData> {
+        if let Some(ref session_id) = params.session_id {
+            validate_session_id_field("session_id", session_id)
+                .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
+        }
         struct ActiveWaiterGuard(Arc<std::sync::atomic::AtomicUsize>);
         impl Drop for ActiveWaiterGuard {
             fn drop(&mut self) {

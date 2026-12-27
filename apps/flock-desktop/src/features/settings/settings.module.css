@@ -1,0 +1,451 @@
+.page {
+  width: 100%;
+  max-width: 1100px;
+  margin: 0 auto;
+  padding: var(--space-16);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-16);
+}
+
+.card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-16);
+  padding: var(--space-16);
+  border: 1px solid var(--border-subtle);
+  border-radius: 12px;
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-sm);
+}
+
+.header,
+.sectionHeader,
+.powerHeader,
+.footer {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-12);
+  flex-wrap: wrap;
+}
+
+.title {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
+  font-size: var(--text-lg);
+  font-weight: 650;
+  line-height: var(--line-height-lg);
+}
+
+.description,
+.hint,
+.muted {
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+  line-height: var(--line-height-sm);
+}
+
+.description {
+  margin-top: var(--space-4);
+}
+
+.section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-12);
+}
+
+.sectionTitle {
+  color: var(--text-primary);
+  font-weight: 650;
+}
+
+.sectionBody,
+.actionRow,
+.versionRow,
+.powerControls,
+.footerActions,
+.previewHeader,
+.previewMeta,
+.fontCardHeader {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
+  flex-wrap: wrap;
+}
+
+.versionRow {
+  gap: var(--space-16);
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+}
+
+.versionRow strong,
+.mono {
+  font-family: var(--font-mono);
+}
+
+.updateMain {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-16);
+  flex-wrap: wrap;
+}
+
+.updateCopy {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.button {
+  min-height: var(--control-min-height);
+}
+
+.error {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-8);
+  padding: var(--space-8) var(--space-12);
+  border: 1px solid var(--red);
+  border-radius: 8px;
+  background: var(--red-soft);
+  color: var(--text-primary);
+  font-size: var(--text-sm);
+  line-height: var(--line-height-sm);
+}
+
+.errorLabel {
+  font-weight: 650;
+}
+
+.notes {
+  margin: 0;
+  padding: var(--space-12);
+  max-height: 220px;
+  overflow: auto;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  font-size: var(--text-xs);
+  line-height: var(--line-height-sm);
+}
+
+.choiceGrid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--space-12);
+}
+
+.fontGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-12);
+}
+
+.choice,
+.fontChoice {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+  min-width: 0;
+  padding: var(--space-12);
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  cursor: pointer;
+  text-align: left;
+  transition: border-color var(--duration-fast) ease, background var(--duration-fast) ease,
+    box-shadow var(--duration-fast) ease;
+}
+
+.choice:hover,
+.fontChoice:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
+}
+
+.choice[data-active="true"],
+.fontChoice[data-active="true"] {
+  border-color: var(--accent-primary);
+  background: var(--bg-selected);
+  box-shadow: 0 0 0 1px var(--accent-soft);
+}
+
+.choiceName,
+.fontName {
+  font-weight: 650;
+}
+
+.choiceDescription,
+.fontDescription {
+  margin-top: var(--space-4);
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+  line-height: var(--line-height-sm);
+}
+
+.selectionMark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-left: auto;
+  color: var(--accent-primary);
+}
+
+.previewRoot {
+  height: 84px;
+  overflow: hidden;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  display: grid;
+  grid-template-columns: 32% 68%;
+}
+
+.previewSidebar {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 8px 7px;
+  border-right: 1px solid var(--border-subtle);
+  background: var(--bg-sidebar);
+}
+
+.previewLine {
+  width: 70%;
+  height: 4px;
+  border-radius: 3px;
+  background: var(--sidebar-text-muted);
+  opacity: 0.55;
+}
+
+.previewLineShort {
+  width: 52%;
+}
+
+.previewPill {
+  width: 82%;
+  height: 9px;
+  border-radius: 4px;
+  background: var(--sidebar-active-bg);
+}
+
+.previewMain {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.previewTop {
+  height: 18px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 8px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+}
+
+.previewCta {
+  width: 20px;
+  height: 7px;
+  border-radius: 3px;
+  background: var(--accent-primary);
+}
+
+.previewBody {
+  flex: 1;
+  min-height: 0;
+  padding: 7px;
+  gap: 5px;
+}
+
+.previewRoot[data-layout="instrument"] .previewBody {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.previewRoot[data-layout="graphite"] .previewBody {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.previewRoot[data-layout="ledger"] .previewBody,
+.previewSplit > .previewRoot .previewBody {
+  display: flex;
+  flex-direction: column;
+}
+
+.previewCell {
+  min-height: 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  background: var(--bg-elevated);
+}
+
+.previewCell:first-child {
+  border-color: var(--accent-primary);
+}
+
+.previewCellWide {
+  flex: 1;
+  min-height: 8px;
+}
+
+.previewSplit {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 1px;
+  height: 84px;
+  overflow: hidden;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--border-subtle);
+}
+
+.previewSplit > .previewRoot {
+  height: 100%;
+  border: 0;
+  border-radius: 0;
+}
+
+.specimen {
+  padding-top: var(--space-8);
+  color: var(--text-secondary);
+  font-size: var(--text-md);
+  line-height: var(--line-height-md);
+}
+
+.monoSpecimen {
+  font-size: var(--text-sm);
+}
+
+.segmented {
+  display: flex;
+  width: fit-content;
+  max-width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-elevated);
+}
+
+.segment {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-4);
+  min-height: var(--control-min-height);
+  padding: 0 var(--space-12);
+  border: 0;
+  border-right: 1px solid var(--border-subtle);
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.segment:last-child {
+  border-right: 0;
+}
+
+.segment:hover,
+.segment[data-active="true"] {
+  background: var(--bg-selected);
+  color: var(--text-primary);
+}
+
+.languageRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-12);
+  flex-wrap: wrap;
+}
+
+.powerIcon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
+  background: var(--bg-selected);
+  color: var(--accent-primary);
+}
+
+.powerHeading {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
+}
+
+.powerControls {
+  justify-content: space-between;
+}
+
+.footer {
+  align-items: center;
+}
+
+.footerCopy {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-8);
+  max-width: 680px;
+}
+
+.footerCopy svg {
+  flex: 0 0 auto;
+  color: var(--green);
+}
+
+.footerTitle {
+  font-weight: 650;
+}
+
+.progressRow {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+}
+
+.progressMeta {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--space-8);
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+}
+
+@media (max-width: 760px) {
+  .page {
+    padding: var(--space-12);
+  }
+
+  .choiceGrid,
+  .fontGrid {
+    grid-template-columns: 1fr;
+  }
+
+  .updateMain,
+  .powerControls,
+  .languageRow,
+  .footer {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .actionRow,
+  .footerActions {
+    width: 100%;
+  }
+}
