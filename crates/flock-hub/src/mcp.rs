@@ -214,53 +214,7 @@ fn map_flock_err(err: flock_core::FlockError) -> ErrorData {
 }
 
 fn map_sg_err(err: SessionGraphError) -> ErrorData {
-    let (msg, category, code, http_status, retryable) = match err {
-        SessionGraphError::InvalidRequest(msg) => (
-            msg,
-            "invalid_request",
-            ErrorCode::INVALID_PARAMS,
-            400,
-            false,
-        ),
-        SessionGraphError::NotFound(msg) => (msg, "not_found", ErrorCode(-32004), 404, false),
-        SessionGraphError::Corrupt(msg) => (msg, "corrupt", ErrorCode::INTERNAL_ERROR, 500, false),
-        // Federation wraps remote failures in Io. Match explicit diagnostics only.
-        SessionGraphError::Io(msg) => {
-            let lower = msg.to_ascii_lowercase();
-            let words = |word| {
-                lower
-                    .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
-                    .any(|part| part == word)
-            };
-            if msg.starts_with("SESSIONGRAPH_BUSY:") {
-                (msg, "busy", ErrorCode(-32009), 503, true)
-            } else if msg.starts_with("SESSIONGRAPH_UNSUPPORTED_NEWER:") {
-                (msg, "unsupported_newer", ErrorCode(-32010), 409, false)
-            } else if lower.contains("permission denied")
-                || words("permission_denied")
-                || words("forbidden")
-                || lower.contains("access denied")
-            {
-                (msg, "permission_denied", ErrorCode(-32003), 403, false)
-            } else if words("timeout") || lower.contains("timed out") {
-                (msg, "timeout", ErrorCode(-32008), 408, true)
-            } else if words("unavailable") || lower.contains("connection refused") {
-                (msg, "unavailable", ErrorCode(-32009), 503, true)
-            } else {
-                (msg, "io", ErrorCode::INTERNAL_ERROR, 500, false)
-            }
-        }
-    };
-    ErrorData::new(
-        code,
-        msg,
-        Some(json!({
-            "code": format!("SESSIONGRAPH_{}", category.to_ascii_uppercase()),
-            "category": category,
-            "http_status": http_status,
-            "retryable": retryable,
-        })),
-    )
+    crate::error::SessionGraphFailure(err).into()
 }
 
 fn sg_invalid(message: impl Into<String>) -> ErrorData {
