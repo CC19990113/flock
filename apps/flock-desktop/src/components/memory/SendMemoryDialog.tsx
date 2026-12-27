@@ -1,14 +1,45 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useId, useMemo, useRef, useState } from "react";
 import { MessageSquare, RefreshCw, Send, UserPlus } from "lucide-react";
 import { api } from "../../api";
 import { usePreferences } from "../../PreferencesContext";
 import { ModalDialog } from "../ui/Dialog";
 import { SelectDropdown, type DropdownOption } from "../Dropdown";
-import type { PeerStatusSummary, Room, TargetRoute } from "../../types";
+import type { PeerStatusSummary, Room, SessionStrategy, TargetRoute } from "../../types";
 import { SOURCE_TONE, type ShareMemoryPayload } from "./memoryUtils";
 
 type DestMode = "room" | "peer";
 type ContentFormat = "digest" | "markdown";
+type StrategyKind = "auto" | "new" | "existing";
+
+export const MEMORY_MESSAGE_MAX_BYTES = 65_536;
+
+export interface TextMetrics {
+  chars: number;
+  bytes: number;
+}
+
+export function getTextMetrics(value: string): TextMetrics {
+  return {
+    chars: Array.from(value).length,
+    bytes: new TextEncoder().encode(value).byteLength,
+  };
+}
+
+export function buildSessionStrategy(
+  kind: StrategyKind,
+  cwd: string,
+  title: string,
+  sessionId: string
+): SessionStrategy {
+  if (kind === "new") {
+    const strategy: { kind: "new"; cwd?: string; title?: string } = { kind: "new" };
+    if (cwd.trim()) strategy.cwd = cwd.trim();
+    if (title.trim()) strategy.title = title.trim();
+    return strategy;
+  }
+  if (kind === "existing") return { kind: "existing", session_id: sessionId.trim() };
+  return { kind: "auto" };
+}
 
 interface SendMemoryDialogProps {
   open: boolean;
@@ -28,11 +59,15 @@ export const SendMemoryDialog: React.FC<SendMemoryDialogProps> = ({
   onSent,
 }) => {
   const { t } = usePreferences();
+  const id = useId();
+  const controllerRef = useRef<AbortController | null>(null);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const sessionLoadRef = useRef<AbortController | null>(null);
 
   const activeRooms = useMemo(
     () =>
       rooms
-        .filter((r) => !r.archived)
+        .filter((room) => !room.archived)
         .slice()
         .sort((a, b) => b.updated_at - a.updated_at),
     [rooms]
@@ -53,8 +88,30 @@ export const SendMemoryDialog: React.FC<SendMemoryDialogProps> = ({
   const [roomTitle, setRoomTitle] = useState<string>("");
   const [contentFormat, setContentFormat] = useState<ContentFormat>("digest");
   const [note, setNote] = useState<string>("");
+  const [strategyKind, setStrategyKind] = useState<StrategyKind>("auto");
+  const [sessionCwd, setSessionCwd] = useState<string>("");
+  const [sessionTitle, setSessionTitle] = useState<string>("");
+  const [existingSessionId, setExistingSessionId] = useState<string>("");
+  const [sessions, setSessions] = useState<Awaited<ReturnType<typeof api.listPeerSessions>>>([]);
+  const [sessionLoading, setSessionLoading] = useState(false);
+  const [sessionError, setSessionError] = useState<string | null>(null);
+  const [sessionLoadAttempt, setSessionLoadAttempt] = useState(0);
   const [sending, setSending] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const clearSubmitTimer = () => {
+    if (timerRef.current !== null) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+  };
+
+  const abortSubmit = (resetSending: boolean) => {
+    controllerRef.current?.abort();
+    controllerRef.current = null;
+    clearSubmitTimer();
+    if (resetSending) setSending(false);
+  };
 
   useEffect(() => {
     if (!open || !payload) return;
@@ -63,16 +120,69 @@ export const SendMemoryDialog: React.FC<SendMemoryDialogProps> = ({
     setRoomTitle("");
     setDestMode(activeRooms.length > 0 ? "room" : "peer");
     setSelectedRoomId(activeRooms[0]?.id ?? "");
-    const firstOnline = sortedPeers.find((p) => p.online) ?? sortedPeers[0];
+    const firstOnline = sortedPeers.find((peer) => peer.online) ?? sortedPeers[0];
     setSelectedPeerIds(firstOnline ? [firstOnline.id] : []);
     setContentFormat(payload.markdownText ? "markdown" : "digest");
+    setStrategyKind("auto");
+    setSessionCwd("");
+    setSessionTitle("");
+    setExistingSessionId("");
+    setSessions([]);
+    setSessionError(null);
   }, [activeRooms, open, payload, sortedPeers]);
+
+  useEffect(() => {
+    if (!open) abortSubmit(true);
+    return () => {
+      controllerRef.current?.abort();
+      controllerRef.current = null;
+      clearSubmitTimer();
+      sessionLoadRef.current?.abort();
+      sessionLoadRef.current = null;
+    };
+  }, [open]);
+
+  useEffect(() => {
+    sessionLoadRef.current?.abort();
+    sessionLoadRef.current = null;
+    setSessionLoading(false);
+    setSessionError(null);
+    setSessions([]);
+
+    if (!open || strategyKind !== "existing" || selectedPeerIds.length !== 1) return;
+
+    const peerId = selectedPeerIds[0];
+    const controller = new AbortController();
+    sessionLoadRef.current = controller;
+    setSessionLoading(true);
+    void api.listPeerSessions(peerId, undefined, { signal: controller.signal })
+      .then((result) => {
+        if (controller.signal.aborted) return;
+        setSessions(result);
+        if (!existingSessionId.trim() && result.length === 1) {
+          setExistingSessionId(result[0].session_id);
+        }
+      })
+      .catch((error: unknown) => {
+        if (controller.signal.aborted) return;
+        setSessionError(error instanceof Error ? error.message : String(error));
+      })
+      .finally(() => {
+        if (sessionLoadRef.current === controller) {
+          sessionLoadRef.current = null;
+          setSessionLoading(false);
+        }
+      });
+
+    return () => controller.abort();
+    // The attempt counter intentionally reruns the same request for Retry.
+  }, [open, selectedPeerIds, sessionLoadAttempt, strategyKind]);
 
   const roomOptions: DropdownOption[] = useMemo(
     () =>
-      activeRooms.map((r) => ({
-        value: r.id,
-        label: r.title || r.id.slice(0, 12),
+      activeRooms.map((room) => ({
+        value: room.id,
+        label: room.title || room.id.slice(0, 12),
       })),
     [activeRooms]
   );
@@ -90,16 +200,42 @@ export const SendMemoryDialog: React.FC<SendMemoryDialogProps> = ({
     return [trimmedNote, header, body].filter(Boolean).join("\n\n").trim();
   }, [contentFormat, note, payload]);
 
+  const metrics = useMemo(() => getTextMetrics(composedContent), [composedContent]);
+  const overLimit = metrics.bytes > MEMORY_MESSAGE_MAX_BYTES;
+  const selectedOffline = selectedPeerIds.some(
+    (peerId) => !sortedPeers.find((peer) => peer.id === peerId)?.online
+  );
+  const hasMarkdown = Boolean(payload?.markdownText);
+
   const togglePeer = (peerId: string) => {
-    setSelectedPeerIds((prev) =>
-      prev.includes(peerId) ? prev.filter((id) => id !== peerId) : [...prev, peerId]
+    setSelectedPeerIds((current) =>
+      current.includes(peerId)
+        ? current.filter((idValue) => idValue !== peerId)
+        : [...current, peerId]
     );
+  };
+
+  const cancelAndClose = () => {
+    abortSubmit(true);
+    sessionLoadRef.current?.abort();
+    sessionLoadRef.current = null;
+    onClose();
+  };
+
+  const cancelSessionLoad = () => {
+    sessionLoadRef.current?.abort();
+    sessionLoadRef.current = null;
+    setSessionLoading(false);
   };
 
   const handleSubmit = async () => {
     if (!payload || sending) return;
     setErrorMsg(null);
 
+    if (overLimit) {
+      setErrorMsg("Message is larger than the 64 KiB limit.");
+      return;
+    }
     if (destMode === "room" && !selectedRoomId) {
       setErrorMsg(t.sessiongraph.sendErrorNoRoom);
       return;
@@ -108,21 +244,46 @@ export const SendMemoryDialog: React.FC<SendMemoryDialogProps> = ({
       setErrorMsg(t.sessiongraph.sendErrorNoPeer);
       return;
     }
+    if (strategyKind === "existing" && selectedPeerIds.length !== 1) {
+      setErrorMsg("Choose exactly one peer when using an existing session.");
+      return;
+    }
+    if (strategyKind === "existing" && !existingSessionId.trim()) {
+      setErrorMsg("Enter or select a session ID for the existing session strategy.");
+      return;
+    }
 
+    const sessionStrategy = buildSessionStrategy(
+      strategyKind,
+      sessionCwd,
+      sessionTitle,
+      existingSessionId
+    );
     const targets: TargetRoute[] = selectedPeerIds.map((peer_id) => ({
       peer_id,
-      session_strategy: { kind: "auto" },
+      session_strategy: sessionStrategy,
     }));
-
+    const controller = new AbortController();
+    controllerRef.current = controller;
+    let timedOut = false;
+    timerRef.current = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, 30_000);
     setSending(true);
+
     try {
       if (destMode === "room") {
         const res = await api.sendRoomMessage(selectedRoomId, {
           from_peer: "human",
           targets,
           content: composedContent,
-        });
-        const room = activeRooms.find((r) => r.id === selectedRoomId);
+        }, { signal: controller.signal });
+        if (controller.signal.aborted) {
+          if (timedOut) setErrorMsg("Sending timed out after 30 seconds.");
+          return;
+        }
+        const room = activeRooms.find((item) => item.id === selectedRoomId);
         onSent(res.room_id || selectedRoomId, room?.title || selectedRoomId.slice(0, 12));
       } else {
         const res = await api.sendMessage({
@@ -130,28 +291,51 @@ export const SendMemoryDialog: React.FC<SendMemoryDialogProps> = ({
           room_title: roomTitle.trim() || `Memory: ${payload.title.slice(0, 48)}`,
           targets,
           content: composedContent,
-        });
+        }, { signal: controller.signal });
+        if (controller.signal.aborted) {
+          if (timedOut) setErrorMsg("Sending timed out after 30 seconds.");
+          return;
+        }
         const peerNames = selectedPeerIds
-          .map((id) => sortedPeers.find((p) => p.id === id)?.display_name || id)
+          .map((peerId) => sortedPeers.find((peer) => peer.id === peerId)?.display_name || peerId)
           .join(", ");
         onSent(res.room_id, peerNames);
       }
       onClose();
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } catch (error: unknown) {
+      if (controller.signal.aborted) {
+        if (timedOut) setErrorMsg("Sending timed out after 30 seconds.");
+      } else {
+        setErrorMsg(error instanceof Error ? error.message : String(error));
+      }
     } finally {
-      setSending(false);
+      const isCurrentSubmission = controllerRef.current === controller;
+      if (isCurrentSubmission) {
+        controllerRef.current = null;
+        clearSubmitTimer();
+        setSending(false);
+      }
     }
   };
 
   const sourceTone = payload ? SOURCE_TONE[payload.source] ?? "slate" : "slate";
-  const hasMarkdown = Boolean(payload?.markdownText);
+  const roomModeId = `${id}-room-mode`;
+  const peerModeId = `${id}-peer-mode`;
+  const roomId = `${id}-room`;
+  const peerGroupId = `${id}-peers`;
+  const strategyGroupId = `${id}-strategy`;
+  const cwdId = `${id}-cwd`;
+  const sessionTitleId = `${id}-session-title`;
+  const sessionId = `${id}-session-id`;
+  const formatGroupId = `${id}-format`;
+  const noteId = `${id}-note`;
+  const previewId = `${id}-preview`;
 
   return (
     <ModalDialog
       open={open}
       onOpenChange={(next) => {
-        if (!next && !sending) onClose();
+        if (!next) cancelAndClose();
       }}
       title={
         <div className="gm-send-title">
@@ -160,22 +344,17 @@ export const SendMemoryDialog: React.FC<SendMemoryDialogProps> = ({
         </div>
       }
       closeLabel={t.sessiongraph.sendCloseBtn}
-      disableClose={sending}
+      disableClose={false}
       panelClassName="gm-send-modal"
       footer={
         <>
-          <button
-            type="button"
-            className="btn"
-            disabled={sending}
-            onClick={onClose}
-          >
+          <button type="button" className="btn" disabled={false} onClick={cancelAndClose}>
             {t.sessiongraph.cancelBtn}
           </button>
           <button
             type="button"
             className="btn btn-primary"
-            disabled={sending || !payload}
+            disabled={sending || !payload || overLimit}
             onClick={() => void handleSubmit()}
           >
             {sending ? <RefreshCw size={13} className="spin" /> : <Send size={13} />}
@@ -186,29 +365,29 @@ export const SendMemoryDialog: React.FC<SendMemoryDialogProps> = ({
     >
       {payload && (
         <div className="gm-send-body">
-          {/* Source Summary Strip */}
           <div className="gm-send-source-card">
             <span className={`pill ${sourceTone}`}>{payload.source}</span>
             <span className="gm-send-source-title">{payload.title}</span>
-            {payload.seqRange && (
-              <span className="gm-anchor-pill mono">{payload.seqRange}</span>
-            )}
+            {payload.seqRange && <span className="gm-anchor-pill mono">{payload.seqRange}</span>}
           </div>
 
-          {/* Destination Mode */}
           <div className="gm-send-field">
-            <div className="gm-mode-seg gm-send-mode-seg" role="group">
+            <div className="gm-mode-seg gm-send-mode-seg" role="group" aria-label="Destination mode">
               <button
+                id={roomModeId}
                 type="button"
                 className={`gm-mode-btn ${destMode === "room" ? "active" : ""}`}
+                aria-pressed={destMode === "room"}
                 onClick={() => setDestMode("room")}
               >
                 <MessageSquare size={13} />
                 <span>{t.sessiongraph.sendModeRoom}</span>
               </button>
               <button
+                id={peerModeId}
                 type="button"
                 className={`gm-mode-btn ${destMode === "peer" ? "active" : ""}`}
+                aria-pressed={destMode === "peer"}
                 onClick={() => setDestMode("peer")}
               >
                 <UserPlus size={13} />
@@ -217,12 +396,12 @@ export const SendMemoryDialog: React.FC<SendMemoryDialogProps> = ({
             </div>
           </div>
 
-          {/* Existing Room Picker */}
           {destMode === "room" && (
             <div className="gm-send-field">
-              <label className="gm-send-label">{t.sessiongraph.sendSelectRoomLabel}</label>
+              <label className="gm-send-label" htmlFor={roomId}>{t.sessiongraph.sendSelectRoomLabel}</label>
               {activeRooms.length > 0 ? (
                 <SelectDropdown
+                  id={roomId}
                   value={selectedRoomId}
                   options={roomOptions}
                   onChange={setSelectedRoomId}
@@ -230,101 +409,160 @@ export const SendMemoryDialog: React.FC<SendMemoryDialogProps> = ({
                   minWidth={260}
                 />
               ) : (
-                <div className="gm-send-hint">{t.sessiongraph.sendNoRoomsHint}</div>
+                <div id={roomId} className="gm-send-hint">{t.sessiongraph.sendNoRoomsHint}</div>
               )}
             </div>
           )}
 
-          {/* Optional New Room Title */}
           {destMode === "peer" && (
             <div className="gm-send-field">
-              <label className="gm-send-label">{t.sessiongraph.sendRoomTitleLabel}</label>
+              <label className="gm-send-label" htmlFor={`${id}-room-title`}>{t.sessiongraph.sendRoomTitleLabel}</label>
               <input
+                id={`${id}-room-title`}
                 type="text"
                 className="gm-send-input"
                 value={roomTitle}
-                onChange={(e) => setRoomTitle(e.target.value)}
+                onChange={(event) => setRoomTitle(event.target.value)}
                 placeholder={t.sessiongraph.sendRoomTitlePlaceholder}
               />
             </div>
           )}
 
-          {/* Peer Target Selection */}
           <div className="gm-send-field">
-            <label className="gm-send-label">{t.sessiongraph.sendSelectPeersLabel}</label>
+            <label className="gm-send-label" htmlFor={peerGroupId}>{t.sessiongraph.sendSelectPeersLabel}</label>
             {sortedPeers.length === 0 ? (
-              <div className="gm-send-hint">{t.sessiongraph.sendNoPeersHint}</div>
+              <div id={peerGroupId} className="gm-send-hint">{t.sessiongraph.sendNoPeersHint}</div>
             ) : (
-              <div className="gm-send-peer-list">
+              <div id={peerGroupId} className="gm-send-peer-list" role="group">
                 {sortedPeers.map((peer) => {
                   const active = selectedPeerIds.includes(peer.id);
                   return (
                     <button
                       key={peer.id}
                       type="button"
-                      className={`gm-send-peer-chip ${active ? "active" : ""} ${
-                        peer.online ? "online" : "offline"
-                      }`}
+                      className={`gm-send-peer-chip ${active ? "active" : ""} ${peer.online ? "online" : "offline"}`}
+                      aria-pressed={active}
                       onClick={() => togglePeer(peer.id)}
                     >
-                      <span
-                        className={`gm-peer-dot ${peer.online ? "online" : "offline"}`}
-                      />
+                      <span className={`gm-peer-dot ${peer.online ? "online" : "offline"}`} />
                       <span>{peer.display_name || peer.id}</span>
                       <span className="gm-peer-state">
-                        {peer.online
-                          ? t.sessiongraph.sendOnlineBadge
-                          : t.sessiongraph.sendOfflineBadge}
+                        {peer.online ? t.sessiongraph.sendOnlineBadge : t.sessiongraph.sendOfflineBadge}
                       </span>
                     </button>
                   );
                 })}
               </div>
             )}
+            {selectedOffline && (
+              <div className="gm-send-hint" role="status" aria-live="polite">
+                Offline peers will be queued and delivered when they come online.
+              </div>
+            )}
           </div>
 
-          {/* Format Selection */}
+          <div className="gm-send-field">
+            <label className="gm-send-label" htmlFor={strategyGroupId}>Session strategy</label>
+            <div id={strategyGroupId} className="gm-time-pills" role="group">
+              {(["auto", "new", "existing"] as const).map((kind) => (
+                <button
+                  key={kind}
+                  type="button"
+                  className={`gm-time-pill ${strategyKind === kind ? "active" : ""}`}
+                  aria-pressed={strategyKind === kind}
+                  onClick={() => setStrategyKind(kind)}
+                >
+                  {kind === "auto" ? "Auto" : kind === "new" ? "New session" : "Existing session"}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {strategyKind === "new" && (
+            <>
+              <div className="gm-send-field">
+                <label className="gm-send-label" htmlFor={cwdId}>Session working directory (optional)</label>
+                <input id={cwdId} type="text" className="gm-send-input" value={sessionCwd} onChange={(event) => setSessionCwd(event.target.value)} />
+              </div>
+              <div className="gm-send-field">
+                <label className="gm-send-label" htmlFor={sessionTitleId}>Session title (optional)</label>
+                <input id={sessionTitleId} type="text" className="gm-send-input" value={sessionTitle} onChange={(event) => setSessionTitle(event.target.value)} />
+              </div>
+            </>
+          )}
+
+          {strategyKind === "existing" && (
+            <div className="gm-send-field">
+              <label className="gm-send-label" htmlFor={sessionId}>Existing session ID</label>
+              {selectedPeerIds.length !== 1 ? (
+                <div className="gm-send-hint" role="alert">Choose exactly one peer to load existing sessions.</div>
+              ) : sessionLoading ? (
+                <div className="gm-send-hint" role="status" aria-live="polite">
+                  Loading sessions… <button type="button" className="btn" onClick={cancelSessionLoad}>Cancel</button>
+                </div>
+              ) : sessionError ? (
+                <div className="gm-send-hint" role="alert">
+                  Unable to load sessions: {sessionError}{" "}
+                  <button type="button" className="btn" onClick={() => setSessionLoadAttempt((attempt) => attempt + 1)}>Retry</button>
+                </div>
+              ) : sessions.length === 0 ? (
+                <div className="gm-send-hint" role="status" aria-live="polite">No sessions found. Enter a session ID manually.</div>
+              ) : null}
+              <input
+                id={sessionId}
+                type="text"
+                className="gm-send-input"
+                value={existingSessionId}
+                onChange={(event) => setExistingSessionId(event.target.value)}
+                placeholder="session id"
+                aria-invalid={strategyKind === "existing" && !existingSessionId.trim()}
+              />
+              {sessions.length > 0 && (
+                <SelectDropdown
+                  id={`${sessionId}-picker`}
+                  value={existingSessionId}
+                  options={sessions.map((session) => ({
+                    value: session.session_id,
+                    label: session.title || session.session_id,
+                    description: session.workspace_path || undefined,
+                  }))}
+                  onChange={setExistingSessionId}
+                  ariaLabel="Loaded sessions"
+                  minWidth={260}
+                />
+              )}
+            </div>
+          )}
+
           {hasMarkdown && (
             <div className="gm-send-field">
-              <label className="gm-send-label">{t.sessiongraph.sendContentFormatLabel}</label>
-              <div className="gm-time-pills" role="group">
-                <button
-                  type="button"
-                  className={`gm-time-pill ${contentFormat === "digest" ? "active" : ""}`}
-                  onClick={() => setContentFormat("digest")}
-                >
+              <label className="gm-send-label" htmlFor={formatGroupId}>{t.sessiongraph.sendContentFormatLabel}</label>
+              <div id={formatGroupId} className="gm-time-pills" role="group">
+                <button type="button" className={`gm-time-pill ${contentFormat === "digest" ? "active" : ""}`} aria-pressed={contentFormat === "digest"} onClick={() => setContentFormat("digest")}>
                   {t.sessiongraph.sendFormatDigest}
                 </button>
-                <button
-                  type="button"
-                  className={`gm-time-pill ${contentFormat === "markdown" ? "active" : ""}`}
-                  onClick={() => setContentFormat("markdown")}
-                >
+                <button type="button" className={`gm-time-pill ${contentFormat === "markdown" ? "active" : ""}`} aria-pressed={contentFormat === "markdown"} onClick={() => setContentFormat("markdown")}>
                   {t.sessiongraph.sendFormatMarkdown}
                 </button>
               </div>
             </div>
           )}
 
-          {/* Optional Note */}
           <div className="gm-send-field">
-            <label className="gm-send-label">{t.sessiongraph.sendNoteLabel}</label>
-            <textarea
-              className="gm-send-textarea"
-              rows={2}
-              value={note}
-              onChange={(e) => setNote(e.target.value)}
-              placeholder={t.sessiongraph.sendNotePlaceholder}
-            />
+            <label className="gm-send-label" htmlFor={noteId}>{t.sessiongraph.sendNoteLabel}</label>
+            <textarea id={noteId} className="gm-send-textarea" rows={2} value={note} onChange={(event) => setNote(event.target.value)} placeholder={t.sessiongraph.sendNotePlaceholder} />
           </div>
 
-          {/* Preview */}
           <div className="gm-send-field">
-            <label className="gm-send-label">{t.sessiongraph.sendPreviewLabel}</label>
-            <pre className="gm-send-preview mono">{composedContent}</pre>
+            <label className="gm-send-label" htmlFor={previewId}>{t.sessiongraph.sendPreviewLabel}</label>
+            <pre id={previewId} className="gm-send-preview mono">{composedContent}</pre>
+            <div className="gm-send-hint" role="status" aria-live="polite">
+              {metrics.chars} chars · {metrics.bytes} B / 64 KiB
+            </div>
+            {overLimit && <div className="gm-notice-bar error" role="alert">Message exceeds the 64 KiB limit.</div>}
           </div>
 
-          {errorMsg && <div className="gm-notice-bar error">{errorMsg}</div>}
+          {errorMsg && <div className="gm-notice-bar error" role="alert">{errorMsg}</div>}
         </div>
       )}
     </ModalDialog>
