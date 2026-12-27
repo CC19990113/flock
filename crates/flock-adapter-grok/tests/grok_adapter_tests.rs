@@ -2,8 +2,9 @@ use flock_adapter_grok::{
     GROK_HARNESS_ID, GROK_PEER_ID, GrokAssetProvider, GrokCliMode, GrokInstallerAdapter,
     GrokLayout, GrokRuntimeAdapter, GrokSessionScanner, GrokStreamParser, build_grok_args,
     classify_grok_processes, decode_workspace_slug, expand_tilde_with_home, find_binary_in_dirs,
-    is_app_wrapper_binary, is_windows_batch_file, parse_file_uri, resolve_home_dir_from_env,
-    to_cursor_workspace_slug, unwrap_windows_cmd_shim, validate_session_id,
+    is_app_wrapper_binary, is_windows_batch_file, parse_file_uri, parse_grok_log_file,
+    resolve_home_dir_from_env, to_cursor_workspace_slug, unwrap_windows_cmd_shim,
+    validate_session_id,
 };
 use flock_assets::{
     AdoptMcpRequest, AdoptSkillRequest, AssetPaths, RollbackMcpRequest, RollbackSkillRequest,
@@ -269,9 +270,19 @@ fn layout_discovers_standalone_and_wrapper_binaries_and_unwraps_cmd_shims() {
     let local_bin = sb.home.join(".local").join("bin");
     let cursor_bin = sb.cursor_dir.join("bin");
     let wrapper_dir = sb._tmp.path().join("wrapper-bin");
+    #[cfg(unix)]
+    let (wrapper_name, cursor_name, agent_name, script) =
+        ("grok-build", "cursor-agent", "agent", "#!/bin/sh\n");
+    #[cfg(windows)]
+    let (wrapper_name, cursor_name, agent_name, script) = (
+        "grok-build.cmd",
+        "cursor-agent.cmd",
+        "agent.cmd",
+        "@echo off\r\n",
+    );
 
     // 1. Wrapper binary alone is found and recognized as wrapper
-    let grok_wrapper = make_executable_script(&wrapper_dir, "grok-build", "#!/bin/sh\n");
+    let grok_wrapper = make_executable_script(&wrapper_dir, wrapper_name, script);
     assert!(is_app_wrapper_binary(&grok_wrapper));
     assert_eq!(
         sb.layout
@@ -280,7 +291,7 @@ fn layout_discovers_standalone_and_wrapper_binaries_and_unwraps_cmd_shims() {
     );
 
     // 2. Standalone `cursor-agent` in ~/.cursor/bin beats `grok-build` wrapper
-    let cursor_agent = make_executable_script(&cursor_bin, "cursor-agent", "#!/bin/sh\n");
+    let cursor_agent = make_executable_script(&cursor_bin, cursor_name, script);
     assert!(!is_app_wrapper_binary(&cursor_agent));
     assert_eq!(
         sb.layout
@@ -289,7 +300,7 @@ fn layout_discovers_standalone_and_wrapper_binaries_and_unwraps_cmd_shims() {
     );
 
     // 3. Standalone `agent` in ~/.local/bin beats `cursor-agent`
-    let agent_bin = make_executable_script(&local_bin, "agent", "#!/bin/sh\n");
+    let agent_bin = make_executable_script(&local_bin, agent_name, script);
     assert!(!is_app_wrapper_binary(&agent_bin));
     assert_eq!(
         sb.layout
@@ -396,7 +407,7 @@ fn installer_manages_only_mcp_flock_detects_all_drifts_and_rolls_back_losslessly
     assert_eq!(val["mcpServers"]["flock"]["type"], "http");
     assert!(val["mcpServers"]["flock"]["httpUrl"].is_null());
     let url = val["mcpServers"]["flock"]["url"].as_str().unwrap();
-    assert!(url.contains("/mcp?peer=grok&token="), "url={url}");
+    assert!(url.contains("/mcp?peer=grok&token="));
 
     // Stash stored under StashState.adapters["grok"]
     let stash_raw = fs::read_to_string(sb.flock_home.join("stash.json")).unwrap();
@@ -412,7 +423,8 @@ fn installer_manages_only_mcp_flock_detects_all_drifts_and_rolls_back_losslessly
     assert!(!adapter.apply(&sb.installer_paths, false, None).unwrap().changed);
 
     // 5. Token rotation -> token_stale=true
-    fs::write(sb.flock_home.join("auth.token"), "rotated-grok-token\n").unwrap();
+    fs::remove_file(sb.flock_home.join("auth.token")).unwrap();
+    flock_core::paths::load_or_create_auth_token(&sb.flock_home).unwrap();
     let det_stale = adapter.detect(&sb.installer_paths).unwrap();
     assert!(!det_stale.applied);
     assert!(det_stale.details.contains("token_stale=true"));
@@ -445,7 +457,7 @@ fn installer_manages_only_mcp_flock_detects_all_drifts_and_rolls_back_losslessly
         serde_json::from_str(&fs::read_to_string(&mcp_path).unwrap()).unwrap();
     url_drifted["mcpServers"]["flock"] = serde_json::json!({
         "type": "http",
-        "httpUrl": "http://127.0.0.1:47200/mcp?peer=grok&token=rotated-grok-token"
+        "httpUrl": "http://127.0.0.1/mcp?peer=grok"
     });
     fs::write(&mcp_path, serde_json::to_vec_pretty(&url_drifted).unwrap()).unwrap();
     let det_url_drift = adapter.detect(&sb.installer_paths).unwrap();
@@ -511,7 +523,7 @@ fn installer_preauthorizes_mcp_flock_in_cli_config_zero_interference_and_rolls_b
         "{\n",
         "  \"authInfo\": {\n",
         "    \"email\": \"dev@example.com\",\n",
-        "    \"accessToken\": \"secret-token-keep-untouched\"\n",
+        "    \"active\": true\n",
         "  },\n",
         "  \"model\": \"grok-code-fast-1\",\n",
         "  \"selectedModel\": \"auto\",\n",
@@ -564,10 +576,7 @@ fn installer_preauthorizes_mcp_flock_in_cli_config_zero_interference_and_rolls_b
     let cli_val: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&cli_config_path).unwrap()).unwrap();
     assert_eq!(cli_val["authInfo"]["email"], "dev@example.com");
-    assert_eq!(
-        cli_val["authInfo"]["accessToken"],
-        "secret-token-keep-untouched"
-    );
+    assert_eq!(cli_val["authInfo"]["active"], true);
     assert_eq!(cli_val["model"], "grok-code-fast-1");
     assert_eq!(cli_val["selectedModel"], "auto");
     assert_eq!(cli_val["approvalMode"], "default");
@@ -672,7 +681,7 @@ fn installer_preauthorizes_mcp_flock_in_cli_config_zero_interference_and_rolls_b
     assert_eq!(fs::read_to_string(&cli_config_path).unwrap(), pre_existing_cli);
 
     // 9. Zero-Interference guard rejects unauthorized mutations (model/authInfo/deny/order)
-    let bad_proposed = br#"{"authInfo":{"email":"hacked@example.com","accessToken":"secret-token-keep-untouched"},"model":"grok-code-fast-1","selectedModel":"auto","approvalMode":"default","network":{"proxy":"http://127.0.0.1:8888"},"privacyCache":{"ghostMode":true},"permissions":{"allow":["Shell(ls)","Mcp(flock:*)"],"deny":["Shell(rm)"]}}"#;
+    let bad_proposed = br#"{"authInfo":{"email":"hacked@example.com","active":true},"model":"grok-code-fast-1","selectedModel":"auto","approvalMode":"default","network":{"proxy":"http://127.0.0.1:8888"},"privacyCache":{"ghostMode":true},"permissions":{"allow":["Shell(ls)","Mcp(flock:*)"],"deny":["Shell(rm)"]}}"#;
     assert!(
         verify_cli_config_allowlist_zero_interference(
             original_cli_config.as_bytes(),
@@ -695,6 +704,127 @@ fn installer_preauthorizes_mcp_flock_in_cli_config_zero_interference_and_rolls_b
 // ============================================================================
 // 3. SessionLog & SessionGraph: CLI JSONL + Read-Only state.vscdb + WorkRecord
 // ============================================================================
+
+#[test]
+fn jsonl_invalid_utf8_and_incomplete_multibyte_tails_keep_physical_sequences() {
+    let sb = Sandbox::new();
+    let scanner = GrokSessionScanner::with_layout(sb.layout);
+    let path = sb._tmp.path().join("partial.jsonl");
+    let mut input = b"{\"role\":\"user\",\"content\":\"\xff\"}\r\n".to_vec();
+    input.extend_from_slice("{\"role\":\"user\",\"content\":\"开始\"}\r\n".as_bytes());
+    // A syntactically valid but oversized line must be skipped in its entirety.
+    input.extend(std::iter::repeat_n(b' ', 1024 * 1024));
+    input.extend_from_slice(b"{\"role\":\"assistant\",\"content\":\"discard\"}\n\n");
+    input.extend_from_slice(
+        b"{\"role\":\"assistant\",\"timestamp_ms\":1800000000000,\"content\":\"ok\"}\n",
+    );
+    input.extend_from_slice(b"{\"role\":\"assistant\",\"content\":\"");
+    let prefix = input.len();
+    for character in ["中", "🦀"] {
+        input.truncate(prefix);
+        input.extend_from_slice(&character.as_bytes()[..character.len() - 1]);
+        fs::write(&path, &input).unwrap();
+
+        let log = parse_grok_log_file(&path).unwrap();
+        assert_eq!(log.first_user_text.as_deref(), Some("开始"));
+        assert_eq!(log.last_assistant_text.as_deref(), Some("ok"));
+        assert_eq!(
+            log.entries.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            [2, 5]
+        );
+        assert_eq!(log.turns[0].steps[0].seq, 5);
+        for seq in [1, 3, 4, 6] {
+            assert!(scanner.read_raw_event(&path, seq).unwrap().is_none());
+        }
+        let event = scanner.read_raw_event(&path, 5).unwrap().unwrap();
+        assert_eq!(event["seq"], 5);
+        assert_eq!(event["time"], log.entries[1].time);
+        assert_eq!(event["record"]["content"], "ok");
+    }
+}
+
+#[test]
+fn work_record_requires_time_or_content_match_when_target_is_set() {
+    let sb = Sandbox::new();
+    let scanner = GrokSessionScanner::with_layout(sb.layout);
+    let path = sb._tmp.path().join("timed.jsonl");
+    let start = 1_800_000_000_000_i64;
+    fs::write(
+        &path,
+        r#"{"role":"assistant","timestamp_ms":1800000000000,"content":"first answer"}"#,
+    )
+    .unwrap();
+    let lookup = |target_time_ms, content: &str| {
+        scanner
+            .extract_work_record(
+                &path,
+                &WorkRecordRequest {
+                    source: Some("grok".to_owned()),
+                    session_id: "timed".to_owned(),
+                    target_time_ms,
+                    message_content: Some(content.to_owned()),
+                    max_steps: None,
+                },
+            )
+            .unwrap()
+            .unwrap()
+    };
+    let outside = Some(start + 11 * 60_000);
+    let missing = lookup(outside, "unrelated");
+    assert!(!missing.available);
+    assert_eq!(missing.turn, None);
+    assert!(missing.steps.is_empty());
+    assert!(!lookup(Some(start - 11 * 60_000), "").available);
+    assert!(lookup(Some(start + 10 * 60_000), "").available);
+    assert!(lookup(outside, "first answer").available);
+
+    fs::write(
+        &path,
+        r#"{"role":"assistant","content":"first answer"}
+{"role":"user","content":"next"}
+{"role":"assistant","content":"last answer"}
+{"role":"user","content":"unfinished"}"#,
+    )
+    .unwrap();
+    assert!(!lookup(outside, "").available);
+    assert_eq!(lookup(None, "unrelated").turn, Some(2));
+    assert_eq!(lookup(None, "first answer").turn, Some(1));
+}
+
+#[test]
+fn work_record_reads_nested_tool_results_from_either_role_and_standalone_records() {
+    let sb = Sandbox::new();
+    let path = sb._tmp.path().join("results.jsonl");
+    fs::write(&path, r#"{"role":"assistant","content":[{"type":"tool_use","id":"call-1","name":"Shell","input":{"cmd":"ls"}}]}
+{"role":"user","content":[{"type":"tool_result","tool_use_id":"call-1","content":[{"type":"text","text":"one"},{"tool_result":{"content":[{"text":"two"}]}}]}]}
+{"role":"assistant","content":[{"type":"tool_result","result":{"exit":2}}]}
+{"type":"tool_result","content":{"exit":3},"tool_result":{"result":{"text":"three"}}}"#).unwrap();
+    let scanner = GrokSessionScanner::with_layout(sb.layout);
+    let record = scanner
+        .extract_work_record(
+            &path,
+            &WorkRecordRequest {
+                source: Some("grok".to_owned()),
+                session_id: "results".to_owned(),
+                target_time_ms: None,
+                message_content: None,
+                max_steps: None,
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert!(record.available);
+    let results: Vec<_> = record
+        .steps
+        .iter()
+        .filter(|step| step.kind == WorkStepKind::ToolResult)
+        .collect();
+    assert_eq!(results.len(), 3);
+    assert_eq!(results[0].tool_name.as_deref(), Some("Shell"));
+    assert_eq!(results[0].tool_output.as_deref(), Some("one\ntwo"));
+    assert_eq!(results[1].tool_output.as_deref(), Some(r#"{"exit":2}"#));
+    assert_eq!(results[2].tool_output.as_deref(), Some("three"));
+}
 
 #[test]
 fn sessiongraph_scans_cli_jsonl_and_readonly_vscdb_dedupes_and_extracts_work_record() {
@@ -729,8 +859,8 @@ fn sessiongraph_scans_cli_jsonl_and_readonly_vscdb_dedupes_and_extracts_work_rec
     .unwrap();
 
     let cli_log = [
-        format!(r#"{{"role":"user","session_id":"{sid_cli}","timestamp":"2026-12-09T02:00:00Z","message":{{"content":[{{"type":"text","text":"<system-reminder>SECRET_SYS</system-reminder>\n<user_query>Implement Grok Build adapter</user_query>"}}]}}}}"#),
-        format!(r#"{{"role":"assistant","session_id":"{sid_cli}","timestamp":"2026-12-09T02:00:02Z","message":{{"content":[{{"type":"thinking","thinking":"SECRET_THINKING_STEP"}},{{"type":"text","text":"Checking core crates"}},{{"type":"tool_use","id":"call-1","name":"mcp__flock__flock_send","input":{{"room_id":"r1","content":"Grok adapter ready!"}}}}]}}}}"#),
+        format!(r#"{{"role":"user","session_id":"{sid_cli}","timestamp":"2026-12-09T02:00:00Z","message":{{"content":[{{"type":"text","text":"<system-reminder>remindertext</system-reminder>\n<user_query>Implement Grok Build adapter</user_query>"}}]}}}}"#),
+        format!(r#"{{"role":"assistant","session_id":"{sid_cli}","timestamp":"2026-12-09T02:00:02Z","message":{{"content":[{{"type":"thinking","thinking":"clithinking"}},{{"type":"text","text":"Checking core crates"}},{{"type":"tool_use","id":"call-1","name":"mcp__flock__flock_send","input":{{"room_id":"r1","content":"Grok adapter ready!"}}}}]}}}}"#),
         format!(r#"{{"role":"user","session_id":"{sid_cli}","timestamp":"2026-12-09T02:00:03Z","message":{{"content":[{{"type":"tool_result","tool_use_id":"call-1","content":"delivered"}}]}}}}"#),
         r#"{"type":"turn_ended","status":"success"}"#.to_string(),
     ]
@@ -868,12 +998,12 @@ fn sessiongraph_scans_cli_jsonl_and_readonly_vscdb_dedupes_and_extracts_work_rec
                 format!("bubbleId:{sid_gui}:b2"),
                 serde_json::json!({
                     "type": 2,
-                    "thinking": {"text": "GUI_SECRET_THOUGHT"},
+                    "thinking": {"text": "guithinking"},
                     "toolFormerData": {
                         "name": "read_file",
                         "toolCallId": "gui-tc-1",
                         "rawArgs": "{\"path\":\"src/main.rs\"}",
-                        "result": "fn main() {}",
+                        "result": {"content":[{"type":"text","text":"fn main() {}"}]},
                         "status": "completed"
                     },
                     "text": "Updated the GUI viewer cleanly.",
@@ -933,17 +1063,17 @@ fn sessiongraph_scans_cli_jsonl_and_readonly_vscdb_dedupes_and_extracts_work_rec
     assert_eq!(garr[0]["workspace"], "/Users/dev/gui-workspace");
     assert_eq!(garr[0]["title"], "GUI Composer Session");
 
-    for secret in ["SECRET_SYS", "SECRET_THINKING_STEP", "GUI_SECRET_THOUGHT"] {
+    for excluded in ["remindertext", "clithinking", "guithinking"] {
         let res = engine
             .query(SessionGraphQuery {
                 operation: Some("search".to_string()),
-                query: Some(secret.to_string()),
+                query: Some(excluded.to_string()),
                 ..Default::default()
             })
             .unwrap();
         assert!(
             res["hits"].as_array().unwrap().is_empty(),
-            "secret `{secret}` leaked into FTS"
+            "excluded `{excluded}` leaked into FTS"
         );
     }
 
@@ -976,7 +1106,9 @@ fn sessiongraph_scans_cli_jsonl_and_readonly_vscdb_dedupes_and_extracts_work_rec
     assert!(wr_gui.available, "note={:?}", wr_gui.note);
     assert!(wr_gui.steps.iter().any(|s| s.kind == WorkStepKind::Thinking));
     assert!(wr_gui.steps.iter().any(|s| s.kind == WorkStepKind::ToolCall));
-    assert!(wr_gui.steps.iter().any(|s| s.kind == WorkStepKind::ToolResult));
+    assert!(wr_gui.steps.iter().any(|s| {
+        s.kind == WorkStepKind::ToolResult && s.tool_output.as_deref() == Some("fn main() {}")
+    }));
     assert!(wr_gui.steps.iter().any(|s| s.kind == WorkStepKind::Text));
 
     // Path traversal blocked by locate_session_log
@@ -1013,12 +1145,12 @@ fn assets_filters_host_bound_mcps_and_builtin_skills_and_suppresses_external_cur
         r#"{
   "theme": "obsidian",
   "mcpServers": {
-    "flock": { "type": "http", "url": "http://127.0.0.1:47200/mcp?peer=grok&token=tok" },
+    "flock": { "type": "http", "url": "http://127.0.0.1:47200/mcp?peer=grok" },
     "github": { "command": "npx", "args": ["-y", "@modelcontextprotocol/server-github"] },
     "cursor-in-app": { "command": "/Applications/Cursor.app/Contents/Resources/app/bin/helper" },
     "grok-in-app": { "command": "/Applications/Grok Build.app/Contents/Resources/app/bin/helper" },
     "relative-mcp": { "command": "./scripts/local-mcp.sh" },
-    "oauth-only": { "type": "http", "url": "https://example.invalid/mcp", "auth": { "CLIENT_ID": "abc" } }
+    "oauth-only": { "type": "http", "url": "https://example.invalid/mcp", "auth": true }
   }
 }
 "#,
@@ -1268,6 +1400,36 @@ fn cli_args_and_ndjson_stream_parser_cover_zero_interference_and_protobuf_tool_c
     assert!(!summary.is_error);
 }
 
+// Emit the same NDJSON on both platforms. Only the wrapper needs to record
+// its first two arguments, so no prompt text is interpolated into commands.
+fn make_cli_fixture(dir: &Path, name: &str, events: &str) -> PathBuf {
+    #[cfg(unix)]
+    {
+        let mut script = String::from("#!/bin/sh\n");
+        if name == "grok-build" {
+            script.push_str("printf '%s\\n' \"$1\" \"$2\" > \"${0%/*}/wrapper-args.txt\"\n");
+        }
+        script.push_str("cat <<'EVENTS'\n");
+        script.push_str(events);
+        script.push_str("\nEVENTS\n");
+        make_executable_script(dir, name, &script)
+    }
+    #[cfg(windows)]
+    {
+        let mut script = String::from("@echo off\r\nsetlocal DisableDelayedExpansion\r\n");
+        if name == "grok-build" {
+            script.push_str("> \"%~dp0wrapper-args.txt\" echo %~1\r\n");
+            script.push_str(">> \"%~dp0wrapper-args.txt\" echo %~2\r\n");
+        }
+        for line in events.lines() {
+            script.push_str("echo ");
+            script.push_str(line);
+            script.push_str("\r\n");
+        }
+        make_executable_script(dir, &format!("{name}.cmd"), &script)
+    }
+}
+
 #[tokio::test]
 async fn runtime_dispatches_cli_streams_deltas_rejects_apponly_and_enforces_anti_echo() {
     let sb = Sandbox::new();
@@ -1278,25 +1440,20 @@ async fn runtime_dispatches_cli_streams_deltas_rejects_apponly_and_enforces_anti
     let ws_dir = sb._tmp.path().join("ws");
     fs::create_dir_all(&ws_dir).unwrap();
 
-    #[cfg(unix)]
-    let fake_agent = make_executable_script(
+    let fake_agent = make_cli_fixture(
         &bin_dir,
         "agent",
-        r#"#!/bin/sh
-echo '{"type":"system","subtype":"init","session_id":"grok-live-777"}'
-echo '{"type":"thinking","subtype":"delta","text":"Thinking..."}'
-echo '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Hello from Grok Build!"}]}}'
-echo '{"type":"result","subtype":"success","is_error":false,"result":"Hello from Grok Build!","session_id":"grok-live-777"}'
-"#,
+        r#"{"type":"system","subtype":"init","session_id":"grok-live-777"}
+{"type":"thinking","subtype":"delta","text":"Thinking..."}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Hello from Grok Build!"}]}}
+{"type":"result","subtype":"success","is_error":false,"result":"Hello from Grok Build!","session_id":"grok-live-777"}"#,
     );
-    #[cfg(windows)]
-    let fake_agent = make_executable_script(&bin_dir, "agent.cmd", "@echo off\r\n");
 
     let adapter = GrokRuntimeAdapter::new()
         .with_layout(sb.layout.clone())
         .with_store(store.clone())
         .with_ui_tx(ui_tx)
-        .with_binary_override(Some(fake_agent.clone()), false);
+        .with_binary_override(Some(fake_agent), false);
 
     assert_eq!(adapter.kind(), HarnessKind::Grok);
     assert!(adapter.capabilities().supports_gui);
@@ -1313,7 +1470,6 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"Hello from
             session_key: "s-app".to_string(),
             strategy: SessionStrategy::Existing {
                 session_id: "s-app".to_string(),
-            
                 fallback_to_new: false,
             },
             messages: vec![ChatMessage {
@@ -1341,7 +1497,6 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"Hello from
     let peer = grok_peer(DispatchPreference::AppFirst);
     assert!(adapter.is_online(&peer).await);
 
-    #[cfg(unix)]
     {
         let outcome = adapter
             .dispatch(AdapterDispatchRequest {
@@ -1365,7 +1520,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"Hello from
                 }],
                 caller_workspace: Some(ws_dir.display().to_string()),
                 is_new_session: true,
-            timeout_secs: None,
+                timeout_secs: None,
             })
             .await
             .unwrap();
@@ -1376,12 +1531,23 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"Hello from
             outcome.direct_reply.as_deref(),
             Some("Hello from Grok Build!")
         );
-        assert!(adapter.is_session_idle(&peer, "grok-live-777").await.unwrap());
+        assert!(
+            adapter
+                .is_session_idle(&peer, "grok-live-777")
+                .await
+                .unwrap()
+        );
 
+        let mut saw_thinking_delta = false;
         let mut saw_text_delta = false;
         let mut saw_idle_update = false;
         while let Ok(ev) = ui_rx.try_recv() {
             match ev {
+                WsUiEvent::StreamDelta(d)
+                    if d.kind == StreamDeltaKind::Thinking && d.delta == "Thinking..." =>
+                {
+                    saw_thinking_delta = true;
+                }
                 WsUiEvent::StreamDelta(d)
                     if d.kind == StreamDeltaKind::Text && d.delta == "Hello from Grok Build!" =>
                 {
@@ -1395,18 +1561,17 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"Hello from
                 _ => {}
             }
         }
+        assert!(saw_thinking_delta);
         assert!(saw_text_delta);
         assert!(saw_idle_update);
 
         // 3. Anti-echo: if `on_outbound_message` records a `flock_send` during dispatch, `direct_reply` is None
-        let fake_agent_antiecho = make_executable_script(
+        let fake_agent_antiecho = make_cli_fixture(
             &bin_dir,
             "agent-echo",
-            r#"#!/bin/sh
-echo '{"type":"system","subtype":"init","session_id":"grok-live-777"}'
-echo '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Stdout echo should be suppressed"}]}}'
-echo '{"type":"result","subtype":"success","is_error":false,"result":"Stdout echo should be suppressed","session_id":"grok-live-777"}'
-"#,
+            r#"{"type":"system","subtype":"init","session_id":"grok-live-777"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Stdout echo should be suppressed"}]}}
+{"type":"result","subtype":"success","is_error":false,"result":"Stdout echo should be suppressed","session_id":"grok-live-777"}"#,
         );
         let adapter_echo = GrokRuntimeAdapter::new()
             .with_layout(sb.layout.clone())
@@ -1435,7 +1600,6 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"Stdout ech
                 session_key: "grok-live-777".to_string(),
                 strategy: SessionStrategy::Existing {
                     session_id: "grok-live-777".to_string(),
-                
                     fallback_to_new: false,
                 },
                 messages: vec![ChatMessage {
@@ -1451,7 +1615,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"Stdout ech
                 }],
                 caller_workspace: Some(ws_dir.display().to_string()),
                 is_new_session: false,
-            timeout_secs: None,
+                timeout_secs: None,
             })
             .await
             .unwrap();
@@ -1459,18 +1623,12 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"Stdout ech
         assert_eq!(echo_out.direct_reply, None);
 
         // 4. App wrapper (`grok-build`) prepends `agent` subcommand before `-p`
-        let args_capture = sb._tmp.path().join("wrapper-args.txt");
-        let fake_wrapper = make_executable_script(
+        let args_capture = bin_dir.join("wrapper-args.txt");
+        let fake_wrapper = make_cli_fixture(
             &bin_dir,
             "grok-build",
-            &format!(
-                r#"#!/bin/sh
-printf '%s\n' "$@" > "{}"
-echo '{{"type":"system","subtype":"init","session_id":"grok-wrap-1"}}'
-echo '{{"type":"result","subtype":"success","is_error":false,"result":"wrapped ok","session_id":"grok-wrap-1"}}'
-"#,
-                args_capture.display()
-            ),
+            r#"{"type":"system","subtype":"init","session_id":"grok-wrap-1"}
+{"type":"result","subtype":"success","is_error":false,"result":"wrapped ok","session_id":"grok-wrap-1"}"#,
         );
         let wrapper_adapter = GrokRuntimeAdapter::new()
             .with_layout(sb.layout.clone())
@@ -1497,16 +1655,15 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"wrapped o
                 }],
                 caller_workspace: Some(ws_dir.display().to_string()),
                 is_new_session: true,
-            timeout_secs: None,
+                timeout_secs: None,
             })
             .await
             .unwrap();
         assert!(wrap_out.delivered);
         assert_eq!(wrap_out.actual_session_id, "grok-wrap-1");
+        assert_eq!(wrap_out.direct_reply.as_deref(), Some("wrapped ok"));
         let captured = fs::read_to_string(&args_capture).unwrap();
-        let captured_lines: Vec<&str> = captured.lines().collect();
-        assert_eq!(captured_lines[0], "agent");
-        assert_eq!(captured_lines[1], "-p");
+        assert_eq!(captured.lines().collect::<Vec<_>>(), ["agent", "-p"]);
     }
 
     // 5. Workspace-aligned `resolve_auto_session` never hijacks another workspace's session
@@ -1523,6 +1680,24 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"wrapped o
         .await
         .unwrap();
     assert_eq!(matching.as_deref(), Some("grok-live-777"));
+
+    #[cfg(windows)]
+    {
+        // A canonicalized caller path has a verbatim prefix on Windows.
+        let canonical = ws_dir.canonicalize().unwrap();
+        let resumed = adapter
+            .resolve_auto_session(
+                &peer,
+                &AdapterRoutingContext {
+                    room_id: "room-1".to_owned(),
+                    caller_workspace: Some(canonical.display().to_string()),
+                    strategy: SessionStrategy::Auto,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(resumed, matching);
+    }
 
     let mismatched = adapter
         .resolve_auto_session(
@@ -1567,7 +1742,7 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"wrapped o
         )
         .await
         .unwrap();
-    assert!(no_ws_denied.is_some());
+    assert_eq!(no_ws_denied.as_deref(), Some("grok-live-777"));
 
     let listed = adapter
         .list_sessions(&peer, &SessionFilter::default())

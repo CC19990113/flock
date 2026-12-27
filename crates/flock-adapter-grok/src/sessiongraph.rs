@@ -12,12 +12,11 @@
 
 use crate::layout::{GROK_DISPLAY_NAME, GROK_PEER_ID, GrokLayout, validate_session_id};
 use crate::session_log::{
-    AcpSessionMeta, extract_work_record_from_grok_log, global_vscdb_has_composer,
-    grok_fallback_id, load_acp_session_metadata, parse_grok_log_file,
+    AcpSessionMeta, BoundedJsonlLines, extract_record_time, extract_work_record_from_grok_log,
+    global_vscdb_has_composer, grok_fallback_id, load_acp_session_metadata, parse_grok_log_file,
     read_global_vscdb_raw_event, read_workspace_vscdb_raw_event, resolve_project_cwd,
     scan_global_vscdb_composers, scan_workspace_storage_composers, to_parsed_session,
 };
-use chrono::DateTime;
 use flock_sessiongraph::{
     DiscoveredPayload, DiscoveredSession, DiscoveredWorkspace, ParseLimits, ParsedEntry,
     ParsedSession, SessionGraphConfig, SessionGraphError, SessionSourceScanner, WorkRecordRequest,
@@ -201,34 +200,27 @@ pub fn read_raw_event_with_layout(
     read_jsonl_line_event(source_path, seq)
 }
 
-fn read_jsonl_line_event(path: &Path, target_seq: i64) -> flock_sessiongraph::Result<Option<Value>> {
-    let text = fs::read_to_string(path)
-        .map_err(|e| SessionGraphError::Io(format!("read {}: {e}", path.display())))?;
-    for (idx, raw_line) in text.split('\n').enumerate() {
-        let seq = (idx + 1) as i64;
+fn read_jsonl_line_event(
+    path: &Path,
+    target_seq: i64,
+) -> flock_sessiongraph::Result<Option<Value>> {
+    let read_error = |e| SessionGraphError::Io(format!("read {}: {e}", path.display()));
+    let mut lines = BoundedJsonlLines::open(path).map_err(read_error)?;
+    while let Some(line) = lines.next_line().map_err(read_error)? {
+        let seq = line.seq;
         if seq != target_seq {
             continue;
         }
-        let line = raw_line.trim();
-        if line.is_empty() {
-            return Ok(None);
-        }
-        let Ok(record) = serde_json::from_str::<Value>(line) else {
+        let Some(record) = line.record() else {
             return Ok(None);
         };
-        if !record.is_object() {
-            return Ok(None);
-        }
         let event_type = record
             .get("role")
             .or_else(|| record.get("type"))
             .and_then(Value::as_str)
             .unwrap_or("event")
             .to_owned();
-        let event_time = ["timestamp_ms", "timestamp", "createdAt", "updatedAt"]
-            .into_iter()
-            .find_map(|k| record.get(k).and_then(value_time_ms))
-            .unwrap_or(0);
+        let event_time = extract_record_time(&record).unwrap_or(0);
         return Ok(Some(json!({
             "seq": seq,
             "time": event_time,
@@ -237,22 +229,6 @@ fn read_jsonl_line_event(path: &Path, target_seq: i64) -> flock_sessiongraph::Re
         })));
     }
     Ok(None)
-}
-
-fn value_time_ms(v: &Value) -> Option<i64> {
-    if let Some(n) = v.as_i64() {
-        return Some(if n > 0 && n < 1_000_000_000_000 {
-            n.saturating_mul(1_000)
-        } else {
-            n
-        });
-    }
-    if let Some(s) = v.as_str() {
-        return DateTime::parse_from_rfc3339(s.trim())
-            .ok()
-            .map(|dt| dt.timestamp_millis());
-    }
-    None
 }
 
 /// Scans only `<cursor_dir>/projects/*/agent-transcripts/**/*.jsonl` (primary CLI transcripts).
@@ -531,43 +507,13 @@ fn mtime_millis(metadata: &fs::Metadata) -> i64 {
 }
 
 fn decode_cursor_folder_uri(raw: &str) -> Option<String> {
+    use crate::session_log::{has_windows_drive, normalize_workspace_path, parse_file_uri};
+
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let rest = if let Some(r) = trimmed.strip_prefix("file://") {
-        r
-    } else if trimmed.starts_with('/') {
-        return Some(trimmed.to_owned());
-    } else {
-        return None;
-    };
-    let path_part = rest.strip_prefix("localhost").unwrap_or(rest);
-    let bytes = path_part.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(h), Some(l)) = (
-                (bytes[i + 1] as char).to_digit(16),
-                (bytes[i + 2] as char).to_digit(16),
-            )
-        {
-            out.push((h * 16 + l) as u8);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    let decoded = String::from_utf8(out).ok()?;
-    let decoded = decoded.trim();
-    if decoded.is_empty() {
-        None
-    } else {
-        Some(decoded.to_owned())
-    }
+    parse_file_uri(trimmed).or_else(|| {
+        (trimmed.starts_with('/') || trimmed.starts_with(r"\\") || has_windows_drive(trimmed))
+            .then(|| normalize_workspace_path(trimmed))
+    })
 }
 
 /// Strictly read-only scan of existing Cursor / Grok Build workspaces from
@@ -579,7 +525,8 @@ pub fn scan_grok_registered_workspaces(layout: &GrokLayout) -> Vec<DiscoveredWor
         if trimmed.is_empty() || !Path::new(trimmed).is_dir() {
             return;
         }
-        let key = trimmed.replace('\\', "/").trim_end_matches('/').to_owned();
+        let key = crate::session_log::normalize_workspace_path(trimmed);
+        let key = key.trim_end_matches('/').to_owned();
         let entry = by_key.entry(key).or_insert_with(|| DiscoveredWorkspace {
             source: GROK_PEER_ID,
             workspace: trimmed.to_owned(),
@@ -600,11 +547,10 @@ pub fn scan_grok_registered_workspaces(layout: &GrokLayout) -> Vec<DiscoveredWor
             if !ws_json.is_file() {
                 continue;
             }
-            let mtime = fs::metadata(&ws_json).map(|m| mtime_millis(&m)).unwrap_or(0);
-            let Ok(raw) = fs::read_to_string(&ws_json) else {
-                continue;
-            };
-            let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            let mtime = fs::metadata(&ws_json)
+                .map(|m| mtime_millis(&m))
+                .unwrap_or(0);
+            let Some(val) = crate::session_log::read_small_json(&ws_json) else {
                 continue;
             };
             if let Some(folder) = val.get("folder").and_then(Value::as_str)
@@ -647,6 +593,105 @@ mod tests {
     use super::*;
     use rusqlite::Connection;
     use tempfile::TempDir;
+
+    #[test]
+    fn slugs_use_consistent_separators_and_probe_longest_directory() {
+        use crate::session_log::decode_workspace_slug;
+
+        assert_eq!(decode_workspace_slug("D-work-repo"), r"D:\work\repo");
+        let unix = decode_workspace_slug("Users-dev-proj-alpha");
+        assert_eq!(unix, "/Users/dev/proj/alpha");
+        assert!(!unix.contains('\\'));
+
+        let tmp = tempfile::Builder::new().prefix("grok-").tempdir().unwrap();
+        let workspace = tmp.path().join("work-tree").join("main-folder");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir(tmp.path().join("work")).unwrap();
+        fs::write(tmp.path().join("work-tree-main-folder"), b"").unwrap();
+        // Keep punctuation in the platform's temporary prefix intact.
+        let path = workspace.to_str().unwrap();
+        let slug = path.replace([':', '/', '\\'], "-");
+        assert_eq!(decode_workspace_slug(&slug), path);
+        assert_eq!(
+            Path::new(&decode_workspace_slug(&format!("{slug}-missing-child"))),
+            workspace.join("missing").join("child")
+        );
+    }
+
+    #[test]
+    fn file_uris_distinguish_local_drives_and_unc_authorities() {
+        for (uri, expected) in [
+            ("file:///Users/admin/My%20Repo", "/Users/admin/My Repo"),
+            ("file:///C:/Work", "C:/Work"),
+            ("file://C:/Work", "C:/Work"),
+            ("file://d%3A/Work", "d:/Work"),
+            ("file:///c%3A/Work", "c:/Work"),
+            ("file:///C:/%E5%B7%A5%E4%BD%9C", "C:/工作"),
+            ("file://LOCALHOST/c%3A/Work", "c:/Work"),
+            ("file://localhost.dev/share", "//localhost.dev/share"),
+            ("file://server/share/a%20b", "//server/share/a b"),
+            ("file:////server/share", "//server/share"),
+            (r"\\?\D:\Repo", "D:/Repo"),
+            (r"\\?\UNC\server\share", "//server/share"),
+            ("file:////%3F/UNC/server/share", "//server/share"),
+            ("file:///%5C%5C%3F%5CC%3A%5CRepo", "C:/Repo"),
+        ] {
+            assert_eq!(
+                crate::session_log::parse_file_uri(uri).as_deref(),
+                Some(expected),
+                "{uri}"
+            );
+            assert_eq!(
+                decode_cursor_folder_uri(uri).as_deref(),
+                Some(expected),
+                "{uri}"
+            );
+        }
+        assert!(decode_cursor_folder_uri("file://localhost").is_none());
+        assert!(decode_cursor_folder_uri("https://server/share").is_none());
+    }
+
+    #[test]
+    fn registered_workspace_survives_file_uri_directory_check() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        let layout = GrokLayout::from_roots_full(
+            home,
+            home.join(".cursor"),
+            home.join(".grok"),
+            home.join("Cursor"),
+        );
+        let storage = layout.workspace_storage_dir().join("registered");
+        let workspace = home.join("Actual Repo");
+        fs::create_dir_all(&storage).unwrap();
+        fs::create_dir(&workspace).unwrap();
+        let path = workspace.to_str().unwrap().replace('\\', "/");
+        let folder = format!(
+            "file:///{}",
+            path.trim_start_matches('/').replace(' ', "%20")
+        );
+        fs::write(
+            storage.join("workspace.json"),
+            json!({"folder": folder}).to_string(),
+        )
+        .unwrap();
+        let registered = scan_grok_registered_workspaces(&layout);
+        assert_eq!(registered.len(), 1);
+        assert_eq!(registered[0].workspace, path);
+        assert_eq!(registered[0].name.as_deref(), Some("Actual Repo"));
+
+        #[cfg(windows)]
+        {
+            let other = layout.workspace_storage_dir().join("verbatim");
+            fs::create_dir(&other).unwrap();
+            fs::write(
+                other.join("workspace.json"),
+                json!({"folder": workspace.canonicalize().unwrap()}).to_string(),
+            )
+            .unwrap();
+            assert_eq!(scan_grok_registered_workspaces(&layout).len(), 1);
+        }
+    }
 
     #[test]
     fn parse_captures_grok_tool_result_jsonl_and_reads_vscdb_raw_events() {

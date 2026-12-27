@@ -16,14 +16,16 @@ use flock_sessiongraph::{
 };
 use rusqlite::{Connection, OpenFlags, types::ValueRef};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-use std::path::Path;
-use std::time::Duration;
+use std::io::{self, BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, SystemTime};
 
 const MAX_WORK_STEP_CHARS: usize = 8_000;
 const DEFAULT_MAX_WORK_STEPS: usize = 100;
-const TIME_MATCH_WINDOW_MS: i64 = 10 * 60 * 1_000;
+const TIME_MATCH_WINDOW_MS: u64 = 10 * 60 * 1_000;
 
 const GROK_INJECTED_BLOCKS: [(&str, &str); 4] = [
     ("<system-reminder>", "</system-reminder>"),
@@ -67,6 +69,15 @@ pub fn to_cursor_workspace_slug(cwd: &str) -> String {
     out
 }
 
+/// Metadata files contain a single JSON document, sometimes spread over multiple lines.
+pub(crate) fn read_small_json(path: &Path) -> Option<Value> {
+    const MAX_METADATA_BYTES: u64 = 4 * 1024 * 1024;
+    let file = fs::File::open(path).ok()?;
+    let mut input = BufReader::new(file.take(MAX_METADATA_BYTES + 1));
+    let value = serde_json::from_reader(&mut input).ok()?;
+    (input.get_ref().limit() > 0).then_some(value)
+}
+
 /// Loads all `<cursor_dir>/acp-sessions/*/meta.json` entries into:
 /// - `by_session_id`: `session_id -> AcpSessionMeta`
 /// - `by_slug`: `workspace_slug -> cwd`
@@ -88,10 +99,7 @@ pub fn load_acp_session_metadata(
         }
         let sid = entry.file_name().to_string_lossy().into_owned();
         let meta_path = entry.path().join("meta.json");
-        let Ok(raw) = fs::read_to_string(&meta_path) else {
-            continue;
-        };
-        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        let Some(val) = read_small_json(&meta_path) else {
             continue;
         };
         let cwd = val
@@ -128,9 +136,15 @@ pub fn load_acp_session_metadata(
 
 /// Extracts a workspace path from `<project_dir>/repo.json`, if present.
 pub fn read_repo_json_cwd(project_dir: &Path) -> Option<String> {
-    let raw = fs::read_to_string(project_dir.join("repo.json")).ok()?;
-    let val = serde_json::from_str::<Value>(&raw).ok()?;
-    for key in ["cwd", "path", "rootPath", "workspace", "workspacePath", "repoPath"] {
+    let val = read_small_json(&project_dir.join("repo.json"))?;
+    for key in [
+        "cwd",
+        "path",
+        "rootPath",
+        "workspace",
+        "workspacePath",
+        "repoPath",
+    ] {
         if let Some(s) = val
             .get(key)
             .and_then(Value::as_str)
@@ -144,61 +158,35 @@ pub fn read_repo_json_cwd(project_dir: &Path) -> Option<String> {
 }
 
 /// Decodes a Cursor workspace slug (`Users-admin-www-a2a-bridge`) back into a path,
-/// probing existing filesystem directories greedily before falling back to `/` separation.
+/// probing for the longest existing directory at each level before splitting on dashes.
 pub fn decode_workspace_slug(slug: &str) -> String {
-    let trimmed = slug.trim().trim_matches('-');
-    if trimmed.is_empty() {
-        return String::new();
-    }
-
-    let parts: Vec<&str> = trimmed.split('-').filter(|s| !s.is_empty()).collect();
+    let parts: Vec<&str> = slug.trim().split('-').filter(|s| !s.is_empty()).collect();
     if parts.is_empty() {
         return String::new();
     }
 
-    // Windows drive slug (e.g. `C-Users-alice-repo`)
-    if parts[0].len() == 1
-        && parts[0].chars().all(|c| c.is_ascii_alphabetic())
-        && parts.get(1).is_some_and(|s| s.eq_ignore_ascii_case("users"))
-    {
-        return format!("{}:\\{}", parts[0], parts[1..].join("\\"));
-    }
-
-    // Greedy filesystem-guided decode so hyphenated directory names like `a2a-bridge` stay intact
-    // when they exist on disk.
-    let mut cur = std::path::PathBuf::from("/");
-    let mut i = 0usize;
-    let mut matched_any = false;
-    while i < parts.len() {
-        let mut chosen: Option<(usize, std::path::PathBuf)> = None;
-        for end in (i + 1..=parts.len()).rev() {
-            let segment = parts[i..end].join("-");
-            let candidate = cur.join(&segment);
-            if candidate.exists() {
-                chosen = Some((end, candidate));
-                break;
-            }
-        }
-        if let Some((next_i, next_path)) = chosen {
-            cur = next_path;
-            i = next_i;
-            matched_any = true;
-        } else {
+    let drive = parts.len() > 1 && matches!(parts[0].as_bytes(), [c] if c.is_ascii_alphabetic());
+    let (mut path, mut remaining, separator) = if drive {
+        (format!("{}:\\", parts[0]), &parts[1..], "\\")
+    } else {
+        ("/".to_owned(), &parts[..], "/")
+    };
+    while !remaining.is_empty() {
+        let found = (1..=remaining.len()).rev().find_map(|end| {
+            let name = remaining[..end].join("-");
+            Path::new(&path).join(&name).is_dir().then_some((end, name))
+        });
+        let Some((end, name)) = found else {
+            path.push_str(&remaining.join(separator));
             break;
+        };
+        path.push_str(&name);
+        remaining = &remaining[end..];
+        if !remaining.is_empty() {
+            path.push_str(separator);
         }
     }
-
-    if matched_any && i == parts.len() {
-        return cur.to_string_lossy().into_owned();
-    }
-    if matched_any {
-        for rem in &parts[i..] {
-            cur.push(rem);
-        }
-        return cur.to_string_lossy().into_owned();
-    }
-
-    format!("/{}", parts.join("/"))
+    path
 }
 
 /// Resolves a project directory's `cwd` via `repo.json`, `acp-sessions/*/meta.json`, or slug decode.
@@ -216,26 +204,50 @@ pub fn resolve_project_cwd(
     decode_workspace_slug(project_slug)
 }
 
-/// Converts a `file://` URI (e.g. `file:///Users/admin/My%20Repo`) into a local path string.
-pub fn parse_file_uri(uri: &str) -> Option<String> {
-    let trimmed = uri.trim();
-    let rest = trimmed.strip_prefix("file://")?;
-    let path_part = rest.strip_prefix("localhost").unwrap_or(rest);
-    let decoded = percent_decode(path_part);
-    // On Windows, `file:///C:/foo` -> `/C:/foo` -> `C:/foo`
-    let bytes = decoded.as_bytes();
-    if bytes.len() >= 3
-        && bytes[0] == b'/'
-        && bytes[1].is_ascii_alphabetic()
-        && bytes[2] == b':'
+pub(crate) fn has_windows_drive(path: &str) -> bool {
+    matches!(path.as_bytes(), [c, b':'] | [c, b':', b'/' | b'\\', ..] if c.is_ascii_alphabetic())
+}
+
+/// Use a common spelling for native paths, verbatim Windows paths and URI paths.
+pub(crate) fn normalize_workspace_path(path: &str) -> String {
+    let path = path.replace('\\', "/");
+    if let Some(rest) = path
+        .strip_prefix("//?/")
+        .or_else(|| path.strip_prefix("///?/"))
     {
-        return Some(decoded[1..].to_string());
+        if let Some((prefix, share)) = rest.split_once('/')
+            && prefix.eq_ignore_ascii_case("UNC")
+        {
+            return format!("//{share}");
+        }
+        return rest.to_owned();
     }
-    if decoded.trim().is_empty() {
-        None
+    if let Some(local) = path.strip_prefix('/')
+        && has_windows_drive(local)
+    {
+        return local.to_owned();
+    }
+    path
+}
+
+/// Decode a file URI, preserving non-local authorities as UNC hosts.
+pub fn parse_file_uri(uri: &str) -> Option<String> {
+    let uri = uri.trim();
+    if uri.starts_with(r"\\?\") || uri.starts_with("//?/") {
+        return Some(normalize_workspace_path(uri));
+    }
+    let rest = uri.strip_prefix("file://")?;
+    let (authority, path) = rest.split_at(rest.find(['/', '\\']).unwrap_or(rest.len()));
+    let host = percent_decode(authority);
+    let path = percent_decode(path);
+    let path = if host.is_empty() || host.eq_ignore_ascii_case("localhost") {
+        path
+    } else if has_windows_drive(&host) {
+        format!("{host}{path}")
     } else {
-        Some(decoded)
-    }
+        format!("//{host}{path}")
+    };
+    (!path.trim().is_empty()).then(|| normalize_workspace_path(&path))
 }
 
 fn percent_decode(input: &str) -> String {
@@ -345,14 +357,121 @@ pub struct ParsedGrokLog {
     pub turns: Vec<GrokParsedTurn>,
 }
 
-/// Reads and parses a Grok Build JSONL transcript file.
-pub fn parse_grok_log_file(path: &Path) -> Result<ParsedGrokLog, String> {
-    let text = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    Ok(parse_grok_jsonl(&text))
+#[derive(Clone, Copy)]
+struct JsonlLimits {
+    total_bytes: u64,
+    line_bytes: usize,
+    physical_lines: i64,
+    entries: usize,
+    turns: usize,
+    steps: usize,
 }
 
-/// Parses Grok Build / Cursor JSONL transcript text in a single pass.
+// Bound both input and expansion: a single physical line may contain many blocks.
+const JSONL_LIMITS: JsonlLimits = JsonlLimits {
+    total_bytes: 64 * 1024 * 1024,
+    line_bytes: 1024 * 1024,
+    physical_lines: 200_000,
+    entries: 100_000,
+    turns: 20_000,
+    steps: 100_000,
+};
+
+pub(crate) struct BoundedJsonlLines<R> {
+    reader: R,
+    limits: JsonlLimits,
+    remaining: u64,
+    seq: i64,
+    buffer: Vec<u8>,
+}
+
+pub(crate) struct JsonlLine<'a> {
+    pub seq: i64,
+    text: Option<&'a str>,
+}
+
+impl JsonlLine<'_> {
+    pub fn record(&self) -> Option<Value> {
+        let value: Value = serde_json::from_str(self.text?.trim()).ok()?;
+        value.is_object().then_some(value)
+    }
+}
+
+impl BoundedJsonlLines<BufReader<io::Take<fs::File>>> {
+    pub(crate) fn open(path: &Path) -> io::Result<Self> {
+        // Allow one lookahead byte to distinguish EOF from a cut record, even
+        // when the BufReader would otherwise read another full buffer.
+        let input = fs::File::open(path)?.take(JSONL_LIMITS.total_bytes + 1);
+        Ok(Self::new(BufReader::new(input), JSONL_LIMITS))
+    }
+}
+
+impl<R: BufRead> BoundedJsonlLines<R> {
+    fn new(reader: R, limits: JsonlLimits) -> Self {
+        Self {
+            reader,
+            limits,
+            remaining: limits.total_bytes,
+            seq: 0,
+            buffer: Vec::new(),
+        }
+    }
+
+    /// Return one physical line, even for invalid UTF-8 and oversized records.
+    /// Never interpret a prefix cut by the byte budget as a complete record.
+    pub(crate) fn next_line(&mut self) -> io::Result<Option<JsonlLine<'_>>> {
+        if self.remaining == 0 || self.seq >= self.limits.physical_lines {
+            return Ok(None);
+        }
+        self.buffer.clear();
+        let limit = self.remaining.min(self.limits.line_bytes as u64 + 1);
+        let n = self
+            .reader
+            .by_ref()
+            .take(limit)
+            .read_until(b'\n', &mut self.buffer)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        self.remaining -= n as u64;
+        self.seq += 1;
+        let terminated = self.buffer.last() == Some(&b'\n');
+        let text = if !terminated && n > self.limits.line_bytes {
+            // Drain the rest without retaining it or numbering it as a new line.
+            self.remaining -= self
+                .reader
+                .by_ref()
+                .take(self.remaining)
+                .skip_until(b'\n')? as u64;
+            None
+        } else if !terminated && self.remaining == 0 && !self.reader.fill_buf()?.is_empty() {
+            None
+        } else {
+            std::str::from_utf8(&self.buffer).ok()
+        };
+        Ok(Some(JsonlLine {
+            seq: self.seq,
+            text,
+        }))
+    }
+}
+
+/// Reads and parses a Grok Build JSONL transcript file.
+pub fn parse_grok_log_file(path: &Path) -> Result<ParsedGrokLog, String> {
+    BoundedJsonlLines::open(path)
+        .and_then(parse_grok_lines)
+        .map_err(|e| format!("read {}: {e}", path.display()))
+}
+
+/// Parses Grok Build / Cursor JSONL transcript text with the same limits as files.
 pub fn parse_grok_jsonl(text: &str) -> ParsedGrokLog {
+    parse_grok_lines(BoundedJsonlLines::new(text.as_bytes(), JSONL_LIMITS))
+        .expect("reading an in-memory slice cannot fail")
+}
+
+fn parse_grok_lines<R: BufRead>(mut lines: BoundedJsonlLines<R>) -> io::Result<ParsedGrokLog> {
+    let limits = lines.limits;
+    let mut step_count = 0;
     let mut session_id: Option<String> = None;
     let mut cwd: Option<String> = None;
     let mut title: Option<String> = None;
@@ -365,17 +484,15 @@ pub fn parse_grok_jsonl(text: &str) -> ParsedGrokLog {
     let mut turns: Vec<GrokParsedTurn> = Vec::new();
     let mut tool_names: HashMap<String, String> = HashMap::new();
 
-    for (idx, raw_line) in text.split('\n').enumerate() {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let Ok(record) = serde_json::from_str::<Value>(line) else {
+    'records: while entries.len() < limits.entries && step_count < limits.steps && limits.turns > 0
+    {
+        let Some(line) = lines.next_line()? else {
+            break;
+        };
+        let seq = line.seq;
+        let Some(record) = line.record() else {
             continue;
         };
-        if !record.is_object() {
-            continue;
-        }
 
         if session_id.is_none()
             && let Some(sid) = string_field(&record, "sessionId")
@@ -414,7 +531,6 @@ pub fn parse_grok_jsonl(text: &str) -> ParsedGrokLog {
             }
         }
         let event_time = time.unwrap_or(last_at);
-        let seq = (idx + 1) as i64;
 
         let role_or_type = string_field(&record, "role")
             .or_else(|| string_field(&record, "type"))
@@ -447,44 +563,16 @@ pub fn parse_grok_jsonl(text: &str) -> ParsedGrokLog {
                             }
                             let turn = turns.last_mut().expect("turns non-empty");
                             turn.touch_time(event_time);
-                            let call_id = string_field(block, "tool_use_id")
-                                .or_else(|| string_field(block, "call_id"))
-                                .map(str::to_owned);
-                            let tool_name = string_field(block, "name")
-                                .or_else(|| string_field(block, "toolName"))
-                                .map(str::to_owned)
-                                .or_else(|| {
-                                    call_id
-                                        .as_ref()
-                                        .and_then(|cid| tool_names.get(cid).cloned())
-                                });
-                            let output = argument_text(block.get("content").or_else(|| block.get("result")));
-                            let is_err = block.get("is_error").and_then(Value::as_bool);
-                            if !output.trim().is_empty() || is_err == Some(true) {
-                                turn.steps.push(WorkRecordStep {
-                                    seq,
-                                    time: event_time,
-                                    kind: WorkStepKind::ToolResult,
-                                    text: None,
-                                    call_id,
-                                    tool_name: tool_name.clone(),
-                                    tool_input: None,
-                                    tool_output: Some(output.clone()),
-                                    is_error: is_err,
-                                });
-                            }
-                            if !output.trim().is_empty() {
-                                entries.push(GrokLogEntry {
-                                    seq,
-                                    time: event_time,
-                                    turn: turn.turn_index,
-                                    kind: GrokLogEntryKind::ToolResult {
-                                        tool_name,
-                                        status: None,
-                                        output,
-                                        is_error: is_err,
-                                    },
-                                });
+                            step_count += append_tool_result(
+                                block,
+                                turn,
+                                &tool_names,
+                                &mut entries,
+                                seq,
+                                event_time,
+                            );
+                            if entries.len() >= limits.entries || step_count >= limits.steps {
+                                break 'records;
                             }
                         }
                     }
@@ -493,6 +581,9 @@ pub fn parse_grok_jsonl(text: &str) -> ParsedGrokLog {
                 let user_text = extract_user_text(content);
                 let clean = clean_user_text(&user_text);
                 if !clean.is_empty() {
+                    if turns.len() >= limits.turns {
+                        break;
+                    }
                     turn_seq += 1;
                     turns.push(GrokParsedTurn::new(turn_seq, event_time));
                     if first_user_text.is_none() {
@@ -528,6 +619,7 @@ pub fn parse_grok_jsonl(text: &str) -> ParsedGrokLog {
                     if !trimmed.is_empty() {
                         last_assistant_text = Some(trimmed.to_owned());
                         turn.assistant_texts.push(trimmed.to_owned());
+                        step_count += 1;
                         turn.steps.push(WorkRecordStep {
                             seq,
                             time: event_time,
@@ -556,12 +648,16 @@ pub fn parse_grok_jsonl(text: &str) -> ParsedGrokLog {
                 };
 
                 for block in blocks {
+                    if entries.len() >= limits.entries || step_count >= limits.steps {
+                        break 'records;
+                    }
                     match string_field(block, "type").unwrap_or("") {
                         "thinking" => {
                             if let Some(t) = string_field(block, "thinking")
                                 .or_else(|| string_field(block, "text"))
                                 && !t.trim().is_empty()
                             {
+                                step_count += 1;
                                 turn.steps.push(WorkRecordStep {
                                     seq,
                                     time: event_time,
@@ -581,6 +677,7 @@ pub fn parse_grok_jsonl(text: &str) -> ParsedGrokLog {
                             {
                                 last_assistant_text = Some(t.to_owned());
                                 turn.assistant_texts.push(t.to_owned());
+                                step_count += 1;
                                 turn.steps.push(WorkRecordStep {
                                     seq,
                                     time: event_time,
@@ -631,6 +728,7 @@ pub fn parse_grok_jsonl(text: &str) -> ParsedGrokLog {
                                     kind: GrokLogEntryKind::Tool { text: tool_text },
                                 });
                             }
+                            step_count += 1;
                             turn.steps.push(WorkRecordStep {
                                 seq,
                                 time: event_time,
@@ -644,54 +742,32 @@ pub fn parse_grok_jsonl(text: &str) -> ParsedGrokLog {
                             });
                         }
                         "tool_result" => {
-                            let call_id = string_field(block, "tool_use_id")
-                                .or_else(|| string_field(block, "call_id"))
-                                .map(str::to_owned);
-                            let tool_name = string_field(block, "name")
-                                .or_else(|| string_field(block, "toolName"))
-                                .map(str::to_owned)
-                                .or_else(|| {
-                                    call_id
-                                        .as_ref()
-                                        .and_then(|cid| tool_names.get(cid).cloned())
-                                });
-                            let output =
-                                argument_text(block.get("content").or_else(|| block.get("result")));
-                            let is_err = block.get("is_error").and_then(Value::as_bool);
-                            if !output.trim().is_empty() || is_err == Some(true) {
-                                turn.steps.push(WorkRecordStep {
-                                    seq,
-                                    time: event_time,
-                                    kind: WorkStepKind::ToolResult,
-                                    text: None,
-                                    call_id,
-                                    tool_name: tool_name.clone(),
-                                    tool_input: None,
-                                    tool_output: Some(output.clone()),
-                                    is_error: is_err,
-                                });
-                            }
-                            if !output.trim().is_empty() {
-                                entries.push(GrokLogEntry {
-                                    seq,
-                                    time: event_time,
-                                    turn: current_turn_idx,
-                                    kind: GrokLogEntryKind::ToolResult {
-                                        tool_name,
-                                        status: None,
-                                        output,
-                                        is_error: is_err,
-                                    },
-                                });
-                            }
+                            step_count += append_tool_result(
+                                block,
+                                turn,
+                                &tool_names,
+                                &mut entries,
+                                seq,
+                                event_time,
+                            );
                         }
                         _ => {}
                     }
                 }
             }
+            "tool_result" => {
+                if turns.is_empty() {
+                    turn_seq = 1;
+                    turns.push(GrokParsedTurn::new(1, event_time));
+                }
+                let turn = turns.last_mut().expect("turns non-empty");
+                turn.touch_time(event_time);
+                step_count +=
+                    append_tool_result(&record, turn, &tool_names, &mut entries, seq, event_time);
+            }
             "thinking" => {
-                if let Some(t) = string_field(&record, "text")
-                    .or_else(|| string_field(&record, "thinking"))
+                if let Some(t) =
+                    string_field(&record, "text").or_else(|| string_field(&record, "thinking"))
                     && !t.trim().is_empty()
                 {
                     if turns.is_empty() {
@@ -700,6 +776,7 @@ pub fn parse_grok_jsonl(text: &str) -> ParsedGrokLog {
                     }
                     let turn = turns.last_mut().expect("turns non-empty");
                     turn.touch_time(event_time);
+                    step_count += 1;
                     turn.steps.push(WorkRecordStep {
                         seq,
                         time: event_time,
@@ -720,7 +797,7 @@ pub fn parse_grok_jsonl(text: &str) -> ParsedGrokLog {
     let created_at = first_at.unwrap_or(0);
     let final_last_at = last_at.max(created_at);
 
-    ParsedGrokLog {
+    Ok(ParsedGrokLog {
         session_id,
         cwd: cwd.unwrap_or_default(),
         title,
@@ -731,7 +808,7 @@ pub fn parse_grok_jsonl(text: &str) -> ParsedGrokLog {
         last_assistant_text,
         entries,
         turns,
-    }
+    })
 }
 
 /// Converts [`ParsedGrokLog`] into a normalized SessionGraph [`ParsedSession`].
@@ -948,9 +1025,7 @@ pub fn scan_workspace_storage_composers(
         let ws_dir = entry.path();
         let ws_name = entry.file_name().to_string_lossy().into_owned();
         let ws_json_path = ws_dir.join("workspace.json");
-        let cwd = fs::read_to_string(&ws_json_path)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        let cwd = read_small_json(&ws_json_path)
             .and_then(|val| {
                 val.get("folder")
                     .or_else(|| val.get("workspace"))
@@ -1118,6 +1193,169 @@ pub fn scan_global_vscdb_composers(
     out
 }
 
+// Raw event lookup and indexing must agree on the physical bubble sequence.
+// Headers take precedence, followed by the remaining bubbles in time/id order.
+fn ordered_bubbles(
+    conn: &Connection,
+    composer_id: &str,
+    composer: &Value,
+) -> rusqlite::Result<Vec<(Value, usize)>> {
+    let prefix = format!("bubbleId:{composer_id}:");
+    // ':' and ';' are adjacent in SQLite's binary collation. A bounded range
+    // uses the key index and treats characters such as '_' literally.
+    let mut stmt =
+        conn.prepare("SELECT key, value FROM cursorDiskKV WHERE key >= ?1 AND key < ?2")?;
+    let mut rows = stmt.query([&prefix, &format!("bubbleId:{composer_id};")])?;
+    let mut by_id = HashMap::new();
+    while let Some(row) = rows.next()? {
+        let key: String = row.get(0)?;
+        let Some(id) = key.strip_prefix(&prefix) else {
+            continue;
+        };
+        if let Some(raw) = value_ref_to_string(row.get_ref(1)?)
+            && let Ok(value) = serde_json::from_str::<Value>(&raw)
+        {
+            by_id.insert(id.to_owned(), (value, raw.len()));
+        }
+    }
+
+    let mut ordered = Vec::with_capacity(by_id.len());
+    if let Some(headers) = composer
+        .get("fullConversationHeadersOnly")
+        .and_then(Value::as_array)
+    {
+        for header in headers {
+            if let Some(id) = header.get("bubbleId").and_then(Value::as_str)
+                && let Some(item) = by_id.remove(id)
+            {
+                ordered.push(item);
+            }
+        }
+    }
+    let mut rest: Vec<_> = by_id
+        .into_iter()
+        .map(|(id, item)| {
+            let time = item
+                .0
+                .get("createdAt")
+                .and_then(parse_any_timestamp_ms)
+                .unwrap_or(0);
+            ((time, id), item)
+        })
+        .collect();
+    rest.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    ordered.extend(rest.into_iter().map(|(_, item)| item));
+    Ok(ordered)
+}
+
+#[derive(PartialEq, Eq)]
+struct BubbleCacheKey {
+    path: PathBuf,
+    composer_id: String,
+    db: (u64, SystemTime),
+    wal: Option<(u64, SystemTime)>,
+}
+
+impl BubbleCacheKey {
+    fn read(db_path: &Path, composer_id: &str) -> Option<Self> {
+        let path = std::path::absolute(db_path).ok()?;
+        let db = fs::metadata(&path).ok()?;
+        let mut wal_path = path.as_os_str().to_owned();
+        wal_path.push("-wal");
+        let wal = match fs::metadata(wal_path) {
+            Ok(meta) => Some((meta.len(), meta.modified().ok()?)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(_) => return None,
+        };
+        Some(Self {
+            path,
+            composer_id: composer_id.to_owned(),
+            db: (db.len(), db.modified().ok()?),
+            wal,
+        })
+    }
+}
+
+struct BubbleSnapshot {
+    last_at: i64,
+    bubbles: Vec<(Value, usize)>,
+}
+
+struct CachedBubbleSnapshot {
+    key: BubbleCacheKey,
+    snapshot: OnceLock<Option<Arc<BubbleSnapshot>>>,
+}
+
+// Bound the number of retained conversations. The mutex only protects cache
+// membership. Readers of the same key share one load without blocking other DBs.
+static BUBBLE_CACHE: Mutex<VecDeque<Arc<CachedBubbleSnapshot>>> = Mutex::new(VecDeque::new());
+
+fn composer_data(conn: &Connection, composer_id: &str) -> Option<(Value, i64)> {
+    let raw = conn
+        .query_row(
+            "SELECT value FROM cursorDiskKV WHERE key = ?1 LIMIT 1",
+            [format!("composerData:{composer_id}")],
+            |row| Ok(value_ref_to_string(row.get_ref(0)?)),
+        )
+        .ok()??;
+    let composer: Value = serde_json::from_str(&raw).ok()?;
+    let last_at = composer
+        .get("lastUpdatedAt")
+        .or_else(|| composer.get("createdAt"))
+        .and_then(parse_any_timestamp_ms)
+        .unwrap_or(0);
+    Some((composer, last_at))
+}
+
+fn bubble_snapshot(db_path: &Path, composer_id: &str) -> Option<Arc<BubbleSnapshot>> {
+    const CACHE_CAPACITY: usize = 4;
+    let load = || {
+        let mut conn = open_sqlite_read_only(db_path)?;
+        // Pin headers and bubbles to the same SQLite read transaction.
+        let tx = conn.transaction().ok()?;
+        let (composer, last_at) = composer_data(&tx, composer_id)?;
+        let bubbles = ordered_bubbles(&tx, composer_id, &composer).ok()?;
+        Some(Arc::new(BubbleSnapshot { last_at, bubbles }))
+    };
+    let Some(key) = BubbleCacheKey::read(db_path, composer_id) else {
+        return load();
+    };
+    let entry = {
+        let mut cache = BUBBLE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = cache.iter().find(|entry| entry.key == key) {
+            Arc::clone(entry)
+        } else {
+            cache
+                .retain(|entry| entry.key.path != key.path || entry.key.composer_id != composer_id);
+            if cache.len() == CACHE_CAPACITY {
+                cache.pop_front();
+            }
+            let entry = Arc::new(CachedBubbleSnapshot {
+                key,
+                snapshot: OnceLock::new(),
+            });
+            cache.push_back(Arc::clone(&entry));
+            entry
+        }
+    };
+    entry
+        .snapshot
+        .get_or_init(|| {
+            let result = load();
+            // Do not cache transient failures or data read during a file change.
+            if result.is_none()
+                || BubbleCacheKey::read(db_path, composer_id).as_ref() != Some(&entry.key)
+            {
+                BUBBLE_CACHE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retain(|cached| !Arc::ptr_eq(cached, &entry));
+            }
+            result
+        })
+        .clone()
+}
+
 /// Reads one raw event from `globalStorage/state.vscdb` (`cursorDiskKV`) strictly read-only.
 /// `seq == 0` returns `composerData:<composer_id>`; `seq >= 1` returns the 1-based ordered bubble.
 pub fn read_global_vscdb_raw_event(
@@ -1128,29 +1366,13 @@ pub fn read_global_vscdb_raw_event(
     if seq < 0 {
         return Ok(None);
     }
-    let Some(conn) = open_sqlite_read_only(db_path) else {
-        return Ok(None);
-    };
-    if !sqlite_table_exists(&conn, "cursorDiskKV") {
-        return Ok(None);
-    }
-    let key = format!("composerData:{composer_id}");
-    let Ok(raw_val) = conn.query_row(
-        "SELECT value FROM cursorDiskKV WHERE key = ?1 LIMIT 1",
-        [&key],
-        |row| value_ref_to_string(row.get_ref(0)?).ok_or(rusqlite::Error::InvalidQuery),
-    ) else {
-        return Ok(None);
-    };
-    let Ok(comp_val) = serde_json::from_str::<Value>(&raw_val) else {
-        return Ok(None);
-    };
-    let last_at = comp_val
-        .get("lastUpdatedAt")
-        .or_else(|| comp_val.get("createdAt"))
-        .and_then(parse_any_timestamp_ms)
-        .unwrap_or(0);
     if seq == 0 {
+        let Some(conn) = open_sqlite_read_only(db_path) else {
+            return Ok(None);
+        };
+        let Some((comp_val, last_at)) = composer_data(&conn, composer_id) else {
+            return Ok(None);
+        };
         return Ok(Some(serde_json::json!({
             "seq": 0,
             "time": last_at,
@@ -1159,65 +1381,19 @@ pub fn read_global_vscdb_raw_event(
         })));
     }
 
-    let prefix_pattern = format!("bubbleId:{composer_id}:%");
-    let mut bubble_by_id: HashMap<String, Value> = HashMap::new();
-    let bubble_prefix = format!("bubbleId:{composer_id}:");
-    if let Ok(mut bstmt) = conn.prepare("SELECT key, value FROM cursorDiskKV WHERE key LIKE ?1")
-        && let Ok(brows) = bstmt.query_map([&prefix_pattern], |row| {
-            let k: String = row.get(0)?;
-            let v = value_ref_to_string(row.get_ref(1)?).unwrap_or_default();
-            Ok((k, v))
-        })
-    {
-        for (k, raw_b) in brows.flatten() {
-            let Some(bid) = k.strip_prefix(&bubble_prefix) else {
-                continue;
-            };
-            if let Ok(bval) = serde_json::from_str::<Value>(&raw_b) {
-                bubble_by_id.insert(bid.to_owned(), bval);
-            }
-        }
-    }
-
-    let mut ordered_bubbles: Vec<Value> = Vec::new();
-    if let Some(headers) = comp_val
-        .get("fullConversationHeadersOnly")
-        .and_then(Value::as_array)
-    {
-        for h in headers {
-            if let Some(bid) = h.get("bubbleId").and_then(Value::as_str)
-                && let Some(item) = bubble_by_id.remove(bid)
-            {
-                ordered_bubbles.push(item);
-            }
-        }
-    }
-    if !bubble_by_id.is_empty() {
-        let mut rest: Vec<(String, Value)> = bubble_by_id.into_iter().collect();
-        rest.sort_by(|(ka, va), (kb, vb)| {
-            let ta = va
-                .get("createdAt")
-                .and_then(parse_any_timestamp_ms)
-                .unwrap_or(0);
-            let tb = vb
-                .get("createdAt")
-                .and_then(parse_any_timestamp_ms)
-                .unwrap_or(0);
-            ta.cmp(&tb).then_with(|| ka.cmp(kb))
-        });
-        for (_, item) in rest {
-            ordered_bubbles.push(item);
-        }
-    }
-
-    let idx = (seq - 1) as usize;
-    let Some(bval) = ordered_bubbles.into_iter().nth(idx) else {
+    let Ok(index) = usize::try_from(seq - 1) else {
+        return Ok(None);
+    };
+    let Some(snapshot) = bubble_snapshot(db_path, composer_id) else {
+        return Ok(None);
+    };
+    let Some((bval, _)) = snapshot.bubbles.get(index) else {
         return Ok(None);
     };
     let btime = bval
         .get("createdAt")
         .and_then(parse_any_timestamp_ms)
-        .unwrap_or(last_at);
+        .unwrap_or(snapshot.last_at);
     let btype = match bval.get("type").and_then(Value::as_i64).unwrap_or(0) {
         1 => "user",
         2 => "assistant",
@@ -1344,53 +1520,7 @@ fn build_global_composer_session(
         .filter(|c| !c.trim().is_empty())
         .unwrap_or_default();
 
-    // Load all bubbles for this composer (`bubbleId:<composer_id>:<bubbleId>`).
-    let prefix_pattern = format!("bubbleId:{composer_id}:%");
-    let mut bubble_by_id: HashMap<String, (Value, usize)> = HashMap::new();
-    let mut ordered_keys: Vec<String> = Vec::new();
-    if let Ok(mut bstmt) = conn.prepare("SELECT key, value FROM cursorDiskKV WHERE key LIKE ?1")
-        && let Ok(brows) = bstmt.query_map([&prefix_pattern], |row| {
-            let k: String = row.get(0)?;
-            let v = value_ref_to_string(row.get_ref(1)?).unwrap_or_default();
-            Ok((k, v))
-        })
-    {
-        for (k, raw_b) in brows.flatten() {
-            let Some(bid) = k.strip_prefix(&format!("bubbleId:{composer_id}:")) else {
-                continue;
-            };
-            if let Ok(bval) = serde_json::from_str::<Value>(&raw_b) {
-                ordered_keys.push(bid.to_owned());
-                bubble_by_id.insert(bid.to_owned(), (bval, raw_b.len()));
-            }
-        }
-    }
-
-    // Order bubbles by `fullConversationHeadersOnly` when present, otherwise by createdAt/key.
-    let mut ordered_bubbles: Vec<(Value, usize)> = Vec::new();
-    if let Some(headers) = comp_val
-        .get("fullConversationHeadersOnly")
-        .and_then(Value::as_array)
-    {
-        for h in headers {
-            if let Some(bid) = h.get("bubbleId").and_then(Value::as_str)
-                && let Some(item) = bubble_by_id.remove(bid)
-            {
-                ordered_bubbles.push(item);
-            }
-        }
-    }
-    if !bubble_by_id.is_empty() {
-        let mut rest: Vec<(String, (Value, usize))> = bubble_by_id.into_iter().collect();
-        rest.sort_by(|(ka, (va, _)), (kb, (vb, _))| {
-            let ta = va.get("createdAt").and_then(parse_any_timestamp_ms).unwrap_or(0);
-            let tb = vb.get("createdAt").and_then(parse_any_timestamp_ms).unwrap_or(0);
-            ta.cmp(&tb).then_with(|| ka.cmp(kb))
-        });
-        for (_, item) in rest {
-            ordered_bubbles.push(item);
-        }
-    }
+    let ordered_bubbles = ordered_bubbles(conn, composer_id, comp_val).ok()?;
 
     let mut payload_bytes = composer_bytes;
     let mut entries: Vec<GrokLogEntry> = Vec::new();
@@ -1507,7 +1637,7 @@ fn build_global_composer_session(
                     is_error: None,
                 });
                 if let Some(res_val) = tfd.get("result") {
-                    let output = argument_text(Some(res_val));
+                    let output = tool_result_text(res_val);
                     let status = tfd
                         .get("status")
                         .and_then(Value::as_str)
@@ -1697,7 +1827,7 @@ fn select_matching_turn<'a>(
         .filter(|s| !s.is_empty())
         .map(normalize_match_text);
 
-    let mut best: Option<(&GrokParsedTurn, i64, i64)> = None;
+    let mut best: Option<(&GrokParsedTurn, i64, u64)> = None;
     for turn in turns {
         if turn.steps.is_empty() {
             continue;
@@ -1722,22 +1852,19 @@ fn select_matching_turn<'a>(
         let time_distance = match target_ms {
             Some(target) => {
                 if turn.start_time <= 0 && turn.end_time <= 0 {
-                    i64::MAX / 4
+                    u64::MAX
                 } else if target >= turn.start_time && target <= turn.end_time {
                     0
                 } else {
-                    (target - turn.start_time)
-                        .abs()
-                        .min((target - turn.end_time).abs())
+                    target
+                        .abs_diff(turn.start_time)
+                        .min(target.abs_diff(turn.end_time))
                 }
             }
             None => 0,
         };
 
-        if content_score == 0
-            && target_ms.is_some()
-            && time_distance > TIME_MATCH_WINDOW_MS
-        {
+        if content_score == 0 && (target_ms.is_none() || time_distance > TIME_MATCH_WINDOW_MS) {
             continue;
         }
 
@@ -1753,8 +1880,11 @@ fn select_matching_turn<'a>(
         }
     }
 
-    best.map(|(t, _, _)| t)
-        .or_else(|| turns.iter().rev().find(|t| !t.steps.is_empty()))
+    match best {
+        Some((turn, _, _)) => Some(turn),
+        None if target_ms.is_none() => turns.iter().rev().find(|t| !t.steps.is_empty()),
+        None => None,
+    }
 }
 
 // ============================================================================
@@ -1807,6 +1937,101 @@ fn extract_flock_send_content(args_val: Option<&Value>) -> Option<String> {
     None
 }
 
+const TOOL_RESULT_FIELDS: [&str; 6] = [
+    "text",
+    "content",
+    "tool_result",
+    "toolResult",
+    "result",
+    "output",
+];
+
+/// Tool inputs retain their JSON structure. Results may have text across
+/// several nested fields, so try all of them before serializing a payload.
+fn tool_result_text(value: &Value) -> String {
+    result_text_blocks(value).unwrap_or_else(|| argument_text(Some(value)))
+}
+
+fn result_text_blocks(value: &Value) -> Option<String> {
+    fn collect<'a>(value: &'a Value, parts: &mut Vec<&'a str>) {
+        match value {
+            Value::String(text) => parts.push(text),
+            Value::Array(blocks) => {
+                for block in blocks {
+                    collect(block, parts);
+                }
+            }
+            Value::Object(fields) => {
+                for key in TOOL_RESULT_FIELDS {
+                    if let Some(nested) = fields.get(key) {
+                        collect(nested, parts);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut parts = Vec::new();
+    collect(value, &mut parts);
+    if parts.is_empty() {
+        return None;
+    }
+    parts.retain(|s| !s.trim().is_empty());
+    Some(parts.join("\n"))
+}
+
+/// Returns the number of work steps appended, including errors without
+/// indexable output. Results may occur in either role or as standalone records.
+fn append_tool_result(
+    block: &Value,
+    turn: &mut GrokParsedTurn,
+    tool_names: &HashMap<String, String>,
+    entries: &mut Vec<GrokLogEntry>,
+    seq: i64,
+    time: i64,
+) -> usize {
+    let output = result_text_blocks(block).unwrap_or_else(|| {
+        let payload = TOOL_RESULT_FIELDS
+            .into_iter()
+            .find_map(|key| block.get(key).filter(|v| !v.is_null()));
+        argument_text(payload)
+    });
+    let is_error = block.get("is_error").and_then(Value::as_bool);
+    if output.is_empty() && is_error != Some(true) {
+        return 0;
+    }
+    let call_id = string_field(block, "tool_use_id").or_else(|| string_field(block, "call_id"));
+    let tool_name = string_field(block, "name")
+        .or_else(|| string_field(block, "toolName"))
+        .map(str::to_owned)
+        .or_else(|| call_id.and_then(|id| tool_names.get(id).cloned()));
+    turn.steps.push(WorkRecordStep {
+        seq,
+        time,
+        kind: WorkStepKind::ToolResult,
+        text: None,
+        call_id: call_id.map(str::to_owned),
+        tool_name: tool_name.clone(),
+        tool_input: None,
+        tool_output: Some(output.clone()),
+        is_error,
+    });
+    if !output.is_empty() {
+        entries.push(GrokLogEntry {
+            seq,
+            time,
+            turn: turn.turn_index,
+            kind: GrokLogEntryKind::ToolResult {
+                tool_name,
+                status: None,
+                output,
+                is_error,
+            },
+        });
+    }
+    1
+}
+
 fn argument_text(value: Option<&Value>) -> String {
     match value {
         None | Some(Value::Null) => String::new(),
@@ -1818,10 +2043,7 @@ fn argument_text(value: Option<&Value>) -> String {
 fn strip_tag_blocks(text: &str, blocks: &[(&str, &str)]) -> String {
     let mut current = text.to_owned();
     for (open, close) in blocks {
-        loop {
-            let Some(start) = current.find(open) else {
-                break;
-            };
+        while let Some(start) = current.find(open) {
             let after_open = start + open.len();
             if let Some(rel_end) = current[after_open..].find(close) {
                 let end = after_open + rel_end + close.len();
@@ -1839,7 +2061,7 @@ fn string_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     value.get(key).and_then(Value::as_str)
 }
 
-fn extract_record_time(record: &Value) -> Option<i64> {
+pub(crate) fn extract_record_time(record: &Value) -> Option<i64> {
     for key in ["timestamp_ms", "timestamp", "createdAt", "updatedAt"] {
         if let Some(v) = record.get(key)
             && let Some(ts) = parse_any_timestamp_ms(v)
@@ -1959,5 +2181,223 @@ pub fn fallback_title_from_text(text: &str) -> Option<String> {
         Some(format!("{clipped}…"))
     } else {
         Some(clipped)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use tempfile::TempDir;
+
+    fn parse_with_limits(input: &[u8], limits: JsonlLimits) -> ParsedGrokLog {
+        // Exercise records and discarded spans across many fill_buf boundaries.
+        let reader = BufReader::with_capacity(5, input);
+        parse_grok_lines(BoundedJsonlLines::new(reader, limits)).unwrap()
+    }
+
+    #[test]
+    fn jsonl_total_budget_never_turns_a_partial_line_into_a_record() {
+        let row = r#"{"role":"assistant","content":"ok"}"#;
+        let input = format!("{row}\n{row}");
+        let limits = JsonlLimits {
+            total_bytes: input.len() as u64,
+            ..JSONL_LIMITS
+        };
+        let complete = parse_with_limits(input.as_bytes(), limits);
+        assert_eq!(complete.entries.len(), 2);
+        // A prefix which happens to be valid JSON is still part of the next line.
+        let partial = parse_with_limits(format!("{input}junk\n{row}\n").as_bytes(), limits);
+        assert_eq!(partial.entries.len(), 1);
+        assert_eq!(partial.entries[0].seq, 1);
+        let too_long = format!("{}\n{row}", "x".repeat(input.len() * 2));
+        let mut reader = BoundedJsonlLines::new(
+            too_long.as_bytes(),
+            JsonlLimits {
+                line_bytes: 10,
+                ..limits
+            },
+        );
+        assert!(reader.next_line().unwrap().unwrap().record().is_none());
+        assert!(reader.next_line().unwrap().is_none());
+        assert_eq!(reader.reader.len(), too_long.len() - input.len());
+    }
+
+    #[test]
+    fn jsonl_counts_blank_malformed_and_oversized_physical_lines() {
+        let row = r#"{"role":"user","content":"ok"}"#;
+        let input = format!("\nnot-json\n{}{}\n{row}\n{row}", " ".repeat(100), row);
+        let limits = JsonlLimits {
+            line_bytes: row.len(),
+            physical_lines: 4,
+            ..JSONL_LIMITS
+        };
+        let parsed = parse_with_limits(input.as_bytes(), limits);
+        assert_eq!(parsed.entries.len(), 1);
+        assert_eq!(parsed.entries[0].seq, 4);
+    }
+
+    #[test]
+    fn jsonl_limits_bound_multi_block_entries_turns_and_steps_separately() {
+        let input = br#"{"role":"user","content":"start"}
+{"role":"assistant","content":[{"type":"text","text":"one"},{"type":"text","text":"two"}]}
+{"role":"user","content":"next"}
+{"role":"assistant","content":"end"}"#;
+        let entries = parse_with_limits(
+            input,
+            JsonlLimits {
+                entries: 2,
+                ..JSONL_LIMITS
+            },
+        );
+        assert_eq!(entries.entries.len(), 2);
+        assert_eq!(entries.last_assistant_text.as_deref(), Some("one"));
+
+        let turns = parse_with_limits(
+            input,
+            JsonlLimits {
+                turns: 1,
+                ..JSONL_LIMITS
+            },
+        );
+        assert_eq!(turns.turns.len(), 1);
+        assert_eq!(turns.turns[0].steps.len(), 2);
+        assert_eq!(turns.entries.len(), 3);
+
+        let input = br#"{"type":"thinking","text":"checking"}
+{"role":"user","content":[{"type":"tool_result","is_error":true},{"type":"tool_result","content":"late"}]}
+{"role":"assistant","content":"end"}"#;
+        let steps = parse_with_limits(
+            input,
+            JsonlLimits {
+                steps: 2,
+                ..JSONL_LIMITS
+            },
+        );
+        assert_eq!(steps.turns[0].steps.len(), 2);
+        assert_eq!(steps.turns[0].steps[1].is_error, Some(true));
+        assert!(steps.entries.is_empty());
+        assert!(
+            parse_with_limits(
+                input,
+                JsonlLimits {
+                    turns: 0,
+                    ..JSONL_LIMITS
+                }
+            )
+            .turns
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn tool_results_extract_nested_blocks_or_preserve_unknown_payloads() {
+        let nested = json!([
+            {"type": "text", "text": "first"},
+            {"content": [{"tool_result": {"result": [{"text":"second"}]}}]},
+            {"toolResult": {"output": "third"}},
+            {"unrelated": "omitted"},
+            {"content": " "}
+        ]);
+        assert_eq!(tool_result_text(&nested), "first\nsecond\nthird");
+        let unknown = json!({"exit": 2, "details": ["not a text block"]});
+        assert_eq!(tool_result_text(&unknown), unknown.to_string());
+        assert_eq!(tool_result_text(&json!({"text": ""})), "");
+        assert_eq!(argument_text(Some(&nested)), nested.to_string());
+    }
+
+    #[test]
+    fn raw_bubbles_reuse_ordered_snapshot_and_refresh_on_database_and_wal_changes() {
+        let tmp = TempDir::new().unwrap();
+        let db = tmp.path().join("state.vscdb");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(r#"
+            CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value BLOB);
+            INSERT INTO cursorDiskKV VALUES
+                ('composerData:first', '{"lastUpdatedAt":50,"fullConversationHeadersOnly":[{"bubbleId":"z"}]}'),
+                ('bubbleId:first:a', '{"type":2,"text":"a","createdAt":20}'),
+                ('bubbleId:first:c', '{"type":2,"text":"c","createdAt":10}'),
+                ('bubbleId:first:b', '{"type":2,"text":"b","createdAt":10}'),
+                ('bubbleId:first:z', '{"type":1,"text":"header"}'),
+                ('composerData:other', '{}'),
+                ('bubbleId:other:a', '{"text":"other"}');
+        "#).unwrap();
+        drop(conn);
+        let read = |seq| {
+            read_global_vscdb_raw_event(&db, "first", seq)
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(read(0)["type"], "composer_data");
+        assert_eq!(read(1)["time"], 50_000);
+        let first = bubble_snapshot(&db, "first").unwrap();
+        for (idx, text) in ["header", "b", "c", "a"].iter().enumerate() {
+            let seq = idx as i64 + 1;
+            let event = read(seq);
+            assert_eq!(event["seq"], seq);
+            assert_eq!(event["data"]["text"], *text);
+        }
+        assert!(
+            read_global_vscdb_raw_event(&db, "first", 5)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            read_global_vscdb_raw_event(&db, "other", 1)
+                .unwrap()
+                .unwrap()["data"]["text"],
+            "other"
+        );
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(|| bubble_snapshot(&db, "first").unwrap());
+            assert!(Arc::ptr_eq(&first, &reader.join().unwrap()));
+        });
+
+        // Grow the main file, even on filesystems with coarse timestamps.
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            r#"
+            INSERT INTO cursorDiskKV VALUES ('padding', zeroblob(65536));
+            UPDATE cursorDiskKV SET value='{"text":"updated"}' WHERE key='bubbleId:first:z';
+        "#,
+        )
+        .unwrap();
+        drop(conn);
+        assert_eq!(read(1)["data"]["text"], "updated");
+        assert!(!Arc::ptr_eq(
+            &first,
+            &bubble_snapshot(&db, "first").unwrap()
+        ));
+
+        // Keep a writer open so the second update lives only in the WAL.
+        let writer = Connection::open(&db).unwrap();
+        writer
+            .execute_batch(
+                r#"
+            PRAGMA journal_mode=WAL;
+            PRAGMA wal_autocheckpoint=0;
+            UPDATE cursorDiskKV SET value='{"text":"wal-one"}' WHERE key='bubbleId:first:z';
+        "#,
+            )
+            .unwrap();
+        assert_eq!(read(1)["data"]["text"], "wal-one");
+        let before = BubbleCacheKey::read(&db, "first").unwrap();
+        assert!(before.wal.is_some());
+        let previous = bubble_snapshot(&db, "first").unwrap();
+        writer
+            .execute_batch(
+                r#"
+            UPDATE cursorDiskKV SET value='{"text":"wal-two"}' WHERE key='bubbleId:first:z';
+        "#,
+            )
+            .unwrap();
+        let after = BubbleCacheKey::read(&db, "first").unwrap();
+        assert_eq!(before.db, after.db);
+        assert_ne!(before.wal, after.wal);
+        assert_eq!(read(1)["data"]["text"], "wal-two");
+        assert!(!Arc::ptr_eq(
+            &previous,
+            &bubble_snapshot(&db, "first").unwrap()
+        ));
     }
 }
