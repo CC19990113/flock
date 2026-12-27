@@ -2,21 +2,26 @@
 //! directly from source harness session logs (`dsh`, `antigravity`).
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::decode::decompress_session_log;
+use crate::decode::{
+    DEFAULT_MAX_DECOMPRESSED_BYTES, decompress_session_log_bounded, strip_utf8_bom,
+};
 use crate::parse::{
     argument_text, clip_text, number_field, parse_iso_millis, parse_record, string_field,
 };
 use crate::query::open_index;
-use crate::scan::{log_version, SessionSourceScanner};
-use crate::{write, SessionGraphConfig, SessionGraphEngine};
+use crate::redact::{redact_json_value, redact_text};
+use crate::scan::{SessionSourceScanner, log_version};
+use crate::{SessionGraphConfig, SessionGraphEngine, write};
 
 const MAX_WORK_STEP_CHARS: usize = 8_000;
+const MAX_TOOL_FIELD_CHARS: usize = 256;
 const DEFAULT_MAX_WORK_STEPS: usize = 100;
 const TIME_MATCH_WINDOW_MS: i64 = 10 * 60 * 1_000;
 
@@ -139,27 +144,36 @@ pub fn read_work_record_with_scanners(
     scanners: &[Box<dyn SessionSourceScanner>],
     req: &WorkRecordRequest,
 ) -> WorkRecordResult {
+    let record = extract_work_record(config, scanners, req);
+    sanitize_work_record(
+        record,
+        req.max_steps.unwrap_or(DEFAULT_MAX_WORK_STEPS).max(1),
+    )
+}
+
+fn extract_work_record(
+    config: &SessionGraphConfig,
+    scanners: &[Box<dyn SessionSourceScanner>],
+    req: &WorkRecordRequest,
+) -> WorkRecordResult {
     let session_id = req.session_id.trim();
+    let unavailable = |source, reason| WorkRecordResult {
+        available: false,
+        source,
+        session_id: (!session_id.is_empty()).then(|| session_id.to_owned()),
+        turn: None,
+        steps: Vec::new(),
+        note: Some(reason),
+    };
     if session_id.is_empty() {
-        return WorkRecordResult {
-            available: false,
-            source: req.source.clone(),
-            session_id: None,
-            turn: None,
-            steps: Vec::new(),
-            note: Some("session_id is required".to_owned()),
-        };
+        return unavailable(req.source.clone(), "session_id is required".to_owned());
     }
 
     if !is_safe_session_id(session_id) {
-        return WorkRecordResult {
-            available: false,
-            source: req.source.clone(),
-            session_id: Some(session_id.to_owned()),
-            turn: None,
-            steps: Vec::new(),
-            note: Some("invalid session_id: path traversal segments are not allowed".to_owned()),
-        };
+        return unavailable(
+            req.source.clone(),
+            "invalid session_id: path traversal segments are not allowed".to_owned(),
+        );
     }
 
     let hint = req
@@ -168,109 +182,51 @@ pub fn read_work_record_with_scanners(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    // Consult registered custom/pluggable scanners first when locating & extracting work records.
-    if let Some((source, path)) = locate_source_log_with_scanners(config, scanners, hint, session_id)
-    {
-        if let Some(scanner) = scanners.iter().find(|s| s.source_id() == source) {
-            match scanner.extract_work_record(&path, req) {
-                Ok(Some(res)) => return res,
-                Err(err) => {
-                    return WorkRecordResult {
-                        available: false,
-                        source: Some(source),
-                        session_id: Some(session_id.to_owned()),
-                        turn: None,
-                        steps: Vec::new(),
-                        note: Some(err.to_string()),
-                    };
-                }
-                Ok(None) => {}
-            }
+    let Some((source, path)) = locate_source_log_with_scanners(config, scanners, hint, session_id)
+    else {
+        return unavailable(
+            req.source.clone(),
+            "Source session log not found on disk".to_owned(),
+        );
+    };
+    if let Some(scanner) = scanners.iter().find(|s| s.source_id() == source) {
+        match scanner.extract_work_record(&path, req) {
+            Ok(Some(res)) => return res,
+            Err(err) => return unavailable(Some(source), err.to_string()),
+            Ok(None) => {}
         }
     }
 
-    let (source, turns) = match load_turns_for_session(config, scanners, hint, session_id) {
-        Ok(res) => res,
-        Err((src, reason)) => {
-            return WorkRecordResult {
-                available: false,
-                source: src.or_else(|| req.source.clone()),
-                session_id: Some(session_id.to_owned()),
-                turn: None,
-                steps: Vec::new(),
-                note: Some(reason),
-            };
-        }
+    let turns = match parse_session_log_with_limit(&path, &source, config.max_file_bytes.max(1)) {
+        Ok(turns) => turns,
+        Err(reason) => return unavailable(Some(source), reason),
     };
 
     if turns.is_empty() {
-        return WorkRecordResult {
-            available: false,
-            source: Some(source),
-            session_id: Some(session_id.to_owned()),
-            turn: None,
-            steps: Vec::new(),
-            note: Some("No model work steps recorded in source log".to_owned()),
-        };
+        return unavailable(
+            Some(source),
+            "No model work steps recorded in source log".to_owned(),
+        );
     }
 
     let target_ms = req.target_time_ms.map(normalize_epoch_ms);
-    let max_steps = req.max_steps.unwrap_or(DEFAULT_MAX_WORK_STEPS).max(1);
-    let selected = select_matching_turn(&turns, target_ms, req.message_content.as_deref());
+    let selected = select_matching_turn(turns, target_ms, req.message_content.as_deref());
 
     let Some(turn) = selected else {
-        return WorkRecordResult {
-            available: false,
-            source: Some(source),
-            session_id: Some(session_id.to_owned()),
-            turn: None,
-            steps: Vec::new(),
-            note: Some("No matching turn with thinking or tool steps found".to_owned()),
-        };
+        return unavailable(
+            Some(source),
+            "No matching turn with thinking or tool steps found".to_owned(),
+        );
     };
 
-    let steps: Vec<WorkRecordStep> = turn
-        .steps
-        .iter()
-        .take(max_steps)
-        .cloned()
-        .map(clip_step)
-        .collect();
-
-    let available = !steps.is_empty();
     WorkRecordResult {
-        available,
+        available: true,
         source: Some(source),
         session_id: Some(session_id.to_owned()),
         turn: Some(turn.turn_index),
-        steps,
-        note: if available {
-            None
-        } else {
-            Some("Matched turn had no thinking or tool steps".to_owned())
-        },
+        steps: turn.steps,
+        note: None,
     }
-}
-
-fn load_turns_for_session(
-    config: &SessionGraphConfig,
-    scanners: &[Box<dyn SessionSourceScanner>],
-    source_hint: Option<&str>,
-    session_id: &str,
-) -> Result<(String, Vec<ParsedTurn>), (Option<String>, String)> {
-    let hint = source_hint.map(str::trim).filter(|s| !s.is_empty());
-
-    if let Some((source, path)) = locate_source_log_with_scanners(config, scanners, hint, session_id) {
-        let text = read_log_text(&path).map_err(|reason| (Some(source.clone()), reason))?;
-        let turns = match source.as_str() {
-            "dsh" => parse_dsh_turns(&text),
-            "antigravity" => parse_antigravity_turns(&text),
-            _ => Vec::new(),
-        };
-        return Ok((source, turns));
-    }
-
-    Err((None, "Source session log not found on disk".to_owned()))
 }
 
 fn locate_source_log_with_scanners(
@@ -308,12 +264,12 @@ fn locate_source_log_with_scanners(
             .ok()
             .flatten()
         };
-        if let Some((source, source_path)) = row {
-            if !source_path.starts_with(write::LIVE_SOURCE_PREFIX) {
-                let p = PathBuf::from(&source_path);
-                if p.is_file() {
-                    return Some((source, p));
-                }
+        if let Some((source, source_path)) = row
+            && !source_path.starts_with(write::LIVE_SOURCE_PREFIX)
+        {
+            let p = PathBuf::from(&source_path);
+            if p.is_file() {
+                return Some((source, p));
             }
         }
     }
@@ -321,15 +277,13 @@ fn locate_source_log_with_scanners(
     // 2. Ask registered pluggable scanners next (respecting source_hint if provided).
     for scanner in scanners {
         let sid = scanner.source_id();
-        if let Some(hint) = source_hint {
-            if sid != hint {
-                continue;
-            }
+        if source_hint.is_some_and(|hint| sid != hint) {
+            continue;
         }
-        if let Some(path) = scanner.locate_session_log(config, session_id) {
-            if path.is_file() {
-                return Some((sid.to_owned(), path));
-            }
+        if let Some(path) = scanner.locate_session_log(config, session_id)
+            && path.is_file()
+        {
+            return Some((sid.to_owned(), path));
         }
     }
 
@@ -354,10 +308,10 @@ fn locate_source_log_with_scanners(
                 }
             }
             "dsh" => {
-                if let Some(root) = config.dsh_sessions_root.as_deref() {
-                    if let Some(p) = find_dsh_session_file(root, session_id) {
-                        return Some(("dsh".to_owned(), p));
-                    }
+                if let Some(root) = config.dsh_sessions_root.as_deref()
+                    && let Some(p) = find_dsh_session_file(root, session_id)
+                {
+                    return Some(("dsh".to_owned(), p));
                 }
             }
             _ => {}
@@ -398,18 +352,48 @@ fn find_dsh_session_file(sessions_root: &Path, session_id: &str) -> Option<PathB
     None
 }
 
-fn read_log_text(path: &Path) -> Result<String, String> {
-    let buffer = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    let name = path.to_string_lossy();
-    if name.ends_with(".zst") || name.ends_with(".zstd") {
-        let raw = decompress_session_log(&buffer)?;
-        Ok(String::from_utf8_lossy(&raw).into_owned())
+fn parse_session_log_with_limit(
+    path: &Path,
+    source: &str,
+    max_file_bytes: u64,
+) -> Result<Vec<ParsedTurn>, String> {
+    let parse = match source {
+        "dsh" => parse_dsh_turns,
+        "antigravity" => parse_antigravity_turns,
+        _ => return Ok(Vec::new()),
+    };
+    // Bound the read itself, including a log growing concurrently. A higher
+    // input cap must not raise the default decoded byte budget.
+    let compressed = matches!(
+        path.extension().and_then(|s| s.to_str()),
+        Some("zst" | "zstd")
+    );
+    let output_limit = max_file_bytes.min(DEFAULT_MAX_DECOMPRESSED_BYTES as u64);
+    let read_limit = if compressed {
+        max_file_bytes
     } else {
-        Ok(String::from_utf8_lossy(&buffer).into_owned())
+        output_limit
+    };
+    let mut buffer = Vec::new();
+    fs::File::open(path)
+        .and_then(|file| {
+            file.take(read_limit.saturating_add(1))
+                .read_to_end(&mut buffer)
+        })
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    if buffer.len() as u64 > read_limit {
+        return Err(format!("session log exceeds {read_limit} byte limit"));
     }
+    let bytes = if compressed {
+        buffer = decompress_session_log_bounded(&buffer, output_limit as usize)?;
+        buffer.as_slice()
+    } else {
+        strip_utf8_bom(&buffer)
+    };
+    Ok(parse(&String::from_utf8_lossy(bytes)))
 }
 
-fn ensure_turn<'a>(turns: &'a mut Vec<ParsedTurn>, default_time: i64) -> &'a mut ParsedTurn {
+fn ensure_turn(turns: &mut Vec<ParsedTurn>, default_time: i64) -> &mut ParsedTurn {
     if turns.is_empty() {
         turns.push(ParsedTurn::new(1, default_time));
     }
@@ -433,7 +417,9 @@ fn parse_dsh_turns(text: &str) -> Vec<ParsedTurn> {
             continue;
         }
         let seq = number_field(&record, "seq").unwrap_or((idx + 1) as i64);
-        let time = number_field(&record, "time").unwrap_or(last_time);
+        let time = number_field(&record, "time")
+            .map(normalize_epoch_ms)
+            .unwrap_or(last_time);
         if time > last_time {
             last_time = time;
         }
@@ -457,31 +443,22 @@ fn parse_dsh_turns(text: &str) -> Vec<ParsedTurn> {
                     continue;
                 };
                 for block in blocks {
+                    let Some(text) = nonblank(block, "text") else {
+                        continue;
+                    };
                     match string_field(block, "type").unwrap_or("") {
-                        "reasoning" => {
-                            if let Some(t) = string_field(block, "text") {
-                                if !t.trim().is_empty() {
-                                    turn.steps.push(WorkRecordStep {
-                                        seq,
-                                        time,
-                                        kind: WorkStepKind::Thinking,
-                                        text: Some(t.to_owned()),
-                                        call_id: None,
-                                        tool_name: None,
-                                        tool_input: None,
-                                        tool_output: None,
-                                        is_error: None,
-                                    });
-                                }
-                            }
-                        }
-                        "text" => {
-                            if let Some(t) = string_field(block, "text") {
-                                if !t.trim().is_empty() {
-                                    turn.assistant_texts.push(t.to_owned());
-                                }
-                            }
-                        }
+                        "reasoning" => turn.steps.push(WorkRecordStep {
+                            seq,
+                            time,
+                            kind: WorkStepKind::Thinking,
+                            text: Some(text.to_owned()),
+                            call_id: None,
+                            tool_name: None,
+                            tool_input: None,
+                            tool_output: None,
+                            is_error: None,
+                        }),
+                        "text" => turn.assistant_texts.push(text.to_owned()),
                         _ => {}
                     }
                 }
@@ -492,16 +469,19 @@ fn parse_dsh_turns(text: &str) -> Vec<ParsedTurn> {
                 let Some(d) = data else {
                     continue;
                 };
-                let name = string_field(d, "name").unwrap_or("tool").to_owned();
-                let call_id = string_field(d, "callId")
-                    .or_else(|| string_field(d, "id"))
+                let name = nonblank(d, "name")
+                    .or_else(|| nonblank(d, "toolName"))
+                    .unwrap_or("tool");
+                let call_id = nonblank(d, "callId")
+                    .or_else(|| nonblank(d, "call_id"))
+                    .or_else(|| nonblank(d, "id"))
                     .map(str::to_owned);
-                let args_val = d.get("arguments");
+                let args_val = d.get("arguments").or_else(|| d.get("args"));
                 let input = argument_text(args_val);
-                if name == "flock_send" || name.ends_with("flock_send") {
-                    if let Some(content) = extract_flock_send_content(args_val) {
-                        turn.flock_send_contents.push(content);
-                    }
+                if name.ends_with("flock_send")
+                    && let Some(content) = extract_flock_send_content(args_val)
+                {
+                    turn.flock_send_contents.push(content);
                 }
                 turn.steps.push(WorkRecordStep {
                     seq,
@@ -509,7 +489,7 @@ fn parse_dsh_turns(text: &str) -> Vec<ParsedTurn> {
                     kind: WorkStepKind::ToolCall,
                     text: None,
                     call_id,
-                    tool_name: Some(name),
+                    tool_name: Some(name.to_owned()),
                     tool_input: (!input.trim().is_empty()).then_some(input),
                     tool_output: None,
                     is_error: None,
@@ -521,31 +501,47 @@ fn parse_dsh_turns(text: &str) -> Vec<ParsedTurn> {
                 let Some(d) = data else {
                     continue;
                 };
-                let msg = d.get("message");
-                let call_id = msg
-                    .and_then(|m| string_field(m, "toolCallId"))
-                    .or_else(|| {
-                        msg.and_then(|m| m.get("source"))
-                            .and_then(|s| string_field(s, "callId"))
+                // Some DSH versions flatten message fields directly into data.
+                let mut sources = d.get("message").into_iter().chain(std::iter::once(d));
+                let call_id = sources.clone().find_map(|v| {
+                    nonblank(v, "toolCallId")
+                        .or_else(|| v.get("source").and_then(|s| nonblank(s, "callId")))
+                        .or_else(|| nonblank(v, "callId"))
+                        .or_else(|| nonblank(v, "call_id"))
+                });
+                let name = sources
+                    .clone()
+                    .find_map(|v| nonblank(v, "toolName").or_else(|| nonblank(v, "name")));
+                let output = sources
+                    .clone()
+                    .flat_map(|v| {
+                        ["content", "output", "result"]
+                            .into_iter()
+                            .filter_map(|k| v.get(k))
                     })
-                    .or_else(|| string_field(d, "callId"))
-                    .map(str::to_owned);
-                let output = msg
-                    .and_then(|m| m.get("content"))
                     .map(extract_text_from_value)
-                    .unwrap_or_default();
-                let is_error = msg
-                    .and_then(|m| m.get("isError").and_then(Value::as_bool))
-                    .or_else(|| d.get("isError").and_then(Value::as_bool));
+                    .find(|s| !s.trim().is_empty());
+                let is_error = sources
+                    .clone()
+                    .find_map(|v| {
+                        v.get("isError")
+                            .and_then(Value::as_bool)
+                            .or_else(|| v.get("is_error").and_then(Value::as_bool))
+                    })
+                    .or_else(|| {
+                        sources
+                            .find_map(|v| nonblank(v, "status"))
+                            .map(|s| s.trim().eq_ignore_ascii_case("error"))
+                    });
                 turn.steps.push(WorkRecordStep {
                     seq,
                     time,
                     kind: WorkStepKind::ToolResult,
                     text: None,
-                    call_id,
-                    tool_name: None,
+                    call_id: call_id.map(str::to_owned),
+                    tool_name: name.map(str::to_owned),
                     tool_input: None,
-                    tool_output: (!output.trim().is_empty()).then_some(output),
+                    tool_output: output,
                     is_error,
                 });
             }
@@ -554,6 +550,10 @@ fn parse_dsh_turns(text: &str) -> Vec<ParsedTurn> {
     }
 
     turns
+}
+
+fn nonblank<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    string_field(value, key).filter(|s| !s.trim().is_empty())
 }
 
 fn parse_antigravity_turns(text: &str) -> Vec<ParsedTurn> {
@@ -571,7 +571,7 @@ fn parse_antigravity_turns(text: &str) -> Vec<ParsedTurn> {
         let seq = number_field(&record, "step_index").unwrap_or(idx as i64);
         let time = string_field(&record, "created_at")
             .and_then(parse_iso_millis)
-            .or_else(|| number_field(&record, "time"))
+            .or_else(|| number_field(&record, "time").map(normalize_epoch_ms))
             .unwrap_or(last_time);
         if time > last_time {
             last_time = time;
@@ -590,20 +590,18 @@ fn parse_antigravity_turns(text: &str) -> Vec<ParsedTurn> {
             "PLANNER_RESPONSE" => {
                 let turn = ensure_turn(&mut turns, time);
                 turn.touch_time(time);
-                if let Some(thinking) = string_field(&record, "thinking") {
-                    if !thinking.trim().is_empty() {
-                        turn.steps.push(WorkRecordStep {
-                            seq,
-                            time,
-                            kind: WorkStepKind::Thinking,
-                            text: Some(thinking.to_owned()),
-                            call_id: None,
-                            tool_name: None,
-                            tool_input: None,
-                            tool_output: None,
-                            is_error: None,
-                        });
-                    }
+                if let Some(thinking) = nonblank(&record, "thinking") {
+                    turn.steps.push(WorkRecordStep {
+                        seq,
+                        time,
+                        kind: WorkStepKind::Thinking,
+                        text: Some(thinking.to_owned()),
+                        call_id: None,
+                        tool_name: None,
+                        tool_input: None,
+                        tool_output: None,
+                        is_error: None,
+                    });
                 }
                 if let Some(calls) = record.get("tool_calls").and_then(Value::as_array) {
                     for call in calls {
@@ -613,10 +611,10 @@ fn parse_antigravity_turns(text: &str) -> Vec<ParsedTurn> {
                             .map(str::to_owned);
                         let args_val = call.get("args").or_else(|| call.get("arguments"));
                         let input = argument_text(args_val);
-                        if name.contains("flock_send") {
-                            if let Some(content) = extract_flock_send_content(args_val) {
-                                turn.flock_send_contents.push(content);
-                            }
+                        if name.contains("flock_send")
+                            && let Some(content) = extract_flock_send_content(args_val)
+                        {
+                            turn.flock_send_contents.push(content);
                         }
                         turn.steps.push(WorkRecordStep {
                             seq,
@@ -631,10 +629,8 @@ fn parse_antigravity_turns(text: &str) -> Vec<ParsedTurn> {
                         });
                     }
                 }
-                if let Some(content) = string_field(&record, "content") {
-                    if !content.trim().is_empty() {
-                        turn.assistant_texts.push(content.to_owned());
-                    }
+                if let Some(content) = nonblank(&record, "content") {
+                    turn.assistant_texts.push(content.to_owned());
                 }
             }
             "TOOL_RESULT" | "tool_response" => {
@@ -701,19 +697,24 @@ fn extract_text_from_value(value: &Value) -> String {
             let parts: Vec<String> = items
                 .iter()
                 .filter_map(|item| match item {
-                    Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
+                    Value::String(s) => Some(s.as_str()),
                     Value::Object(_) => {
                         let btype = string_field(item, "type").unwrap_or("text");
-                        if matches!(btype, "text" | "input_text" | "output_text" | "summary_text") {
-                            string_field(item, "text")
-                                .filter(|s| !s.trim().is_empty())
-                                .map(str::to_owned)
+                        if matches!(
+                            btype,
+                            "text" | "input_text" | "output_text" | "summary_text"
+                        ) {
+                            nonblank(item, "text").or_else(|| nonblank(item, "content"))
                         } else {
                             None
                         }
                     }
                     _ => None,
                 })
+                .filter(|s| !s.trim().is_empty())
+                // Each block can contain a separate JSON document. Once
+                // joined with plain text, it would no longer parse as JSON.
+                .map(|s| redact_embedded_json(s).unwrap_or_else(|| s.to_owned()))
                 .collect();
             parts.join("\n")
         }
@@ -724,84 +725,150 @@ fn extract_text_from_value(value: &Value) -> String {
 }
 
 fn normalize_for_match(raw: &str) -> String {
-    let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    collapsed.chars().take(64).collect()
+    raw.split_whitespace()
+        .enumerate()
+        .flat_map(|(i, word)| (i != 0).then_some(' ').into_iter().chain(word.chars()))
+        .collect()
 }
 
+// Numeric epoch seconds have at most ten digits. Do this once on input,
+// never on an ISO timestamp or a previously normalized fallback.
 fn normalize_epoch_ms(ts: i64) -> i64 {
-    if ts > 0 && ts < 1_000_000_000_000 {
+    if (1..10_000_000_000).contains(&ts) {
         ts.saturating_mul(1_000)
     } else {
         ts
     }
 }
 
-fn select_matching_turn<'a>(
-    turns: &'a [ParsedTurn],
+fn select_matching_turn(
+    turns: Vec<ParsedTurn>,
     target_time_ms: Option<i64>,
     message_content: Option<&str>,
-) -> Option<&'a ParsedTurn> {
+) -> Option<ParsedTurn> {
     let needle = message_content
         .map(normalize_for_match)
         .filter(|s| !s.is_empty());
-
-    // Priority 1: match message text against flock_send args or assistant text.
-    if let Some(ref snippet) = needle {
-        let mut text_matches: Vec<&ParsedTurn> = turns
-            .iter()
-            .filter(|t| {
-                t.flock_send_contents.iter().any(|c| {
-                    let norm = normalize_for_match(c);
-                    !norm.is_empty() && (norm.contains(snippet) || snippet.contains(&norm))
-                }) || t.assistant_texts.iter().any(|c| {
-                    let norm = normalize_for_match(c);
-                    !norm.is_empty() && (norm.contains(snippet) || snippet.contains(&norm))
-                })
+    let mut candidates = turns.into_iter().filter(|turn| {
+        !turn.steps.is_empty()
+            && needle.as_ref().is_none_or(|snippet| {
+                turn.flock_send_contents
+                    .iter()
+                    .chain(&turn.assistant_texts)
+                    // The request can be an excerpt. A shorter reply found
+                    // inside the request is not evidence for this turn.
+                    .any(|text| normalize_for_match(text).contains(snippet))
             })
-            .collect();
+    });
 
-        if !text_matches.is_empty() {
-            if let Some(target) = target_time_ms {
-                text_matches.sort_by_key(|t| (t.end_time - target).abs());
-                return text_matches.into_iter().next();
+    // Both explicit constraints must hold. Without a timestamp, choose the
+    // latest content match, or the last usable turn if no content was given.
+    let Some(target) = target_time_ms else {
+        return candidates.next_back();
+    };
+    if target <= 0 {
+        return None;
+    }
+    candidates
+        .filter_map(|turn| {
+            let distance = (i128::from(turn.end_time) - i128::from(target)).abs();
+            (turn.end_time > 0 && distance <= i128::from(TIME_MATCH_WINDOW_MS))
+                .then_some((turn, distance))
+        })
+        .min_by_key(|(turn, distance)| {
+            let late = needle.is_none() && turn.start_time > target.saturating_add(15_000);
+            (late, *distance)
+        })
+        .map(|(turn, _)| turn)
+}
+
+// Tool arguments and room message bodies can be JSON encoded as a string.
+// Parse before clipping so field names and nested objects remain available.
+pub(crate) fn redact_embedded_json(text: &str) -> Option<String> {
+    // Treat encoded documents as part of the same nesting budget. Parsing
+    // each string independently would otherwise reset serde_json's depth cap.
+    fn visit(value: &mut Value, remaining: u8) {
+        if remaining == 0 {
+            *value = Value::Null;
+            return;
+        }
+        match value {
+            Value::Object(fields) => {
+                for child in fields.values_mut() {
+                    visit(child, remaining - 1);
+                }
             }
-            return text_matches.into_iter().last();
+            Value::Array(items) => {
+                for child in items {
+                    visit(child, remaining - 1);
+                }
+            }
+            Value::String(s) => {
+                if let Some(clean) = document(s, remaining - 1) {
+                    *s = clean;
+                }
+            }
+            _ => {}
         }
     }
 
-    // Priority 2: closest turn by timestamp within window.
-    if let Some(target) = target_time_ms {
-        let mut timed: Vec<(&ParsedTurn, i64)> = turns
-            .iter()
-            .filter(|t| !t.steps.is_empty() && t.end_time > 0)
-            .filter_map(|t| {
-                let diff = (t.end_time - target).abs();
-                (diff <= TIME_MATCH_WINDOW_MS).then_some((t, diff))
-            })
-            .collect();
-        timed.sort_by(|(a, da), (b, db)| {
-            let a_before = a.start_time <= target + 15_000;
-            let b_before = b.start_time <= target + 15_000;
-            b_before.cmp(&a_before).then_with(|| da.cmp(db))
-        });
-        if let Some((best, _)) = timed.into_iter().next() {
-            return Some(best);
+    fn document(text: &str, remaining: u8) -> Option<String> {
+        if !text.trim_start().starts_with(['{', '[', '"']) {
+            return None;
         }
+        let mut json = serde_json::from_str::<Value>(text).ok()?;
+        // Sanitize inner documents first. An unclosed private block inside
+        // a string must not consume its surrounding JSON syntax.
+        visit(&mut json, remaining);
+        redact_json_value(&mut json);
+        Some(json.to_string())
     }
 
-    // Priority 3: last turn with steps.
-    turns.iter().rev().find(|t| !t.steps.is_empty())
+    document(text, 128)
 }
 
-fn clip_opt(opt: Option<String>) -> Option<String> {
-    opt.map(|s| clip_text(&s, MAX_WORK_STEP_CHARS).0)
+fn sanitize_field(field: &mut Option<String>, limit: usize) {
+    let Some(text) = field else { return };
+    if let Some(clean) = redact_embedded_json(text) {
+        *text = clean;
+    } else if let std::borrow::Cow::Owned(clean) = redact_text(text) {
+        *text = clean;
+    }
+    if text.len() > limit {
+        *text = clip_text(text, limit).0;
+    }
 }
 
-fn clip_step(mut step: WorkRecordStep) -> WorkRecordStep {
-    step.text = clip_opt(step.text);
-    step.tool_input = clip_opt(step.tool_input);
-    step.tool_output = clip_opt(step.tool_output);
-    step
+// The single egress for built-in parsers, scanner results and all errors.
+fn sanitize_work_record(mut record: WorkRecordResult, max_steps: usize) -> WorkRecordResult {
+    // SessionGraphError's Display prefixes scanner errors with their code.
+    if let Some(note) = &mut record.note
+        && let Some((code, detail)) = note.split_once(": ")
+        && code.starts_with("SESSIONGRAPH_")
+        && let Some(clean) = redact_embedded_json(detail)
+    {
+        *note = format!("{code}: {clean}");
+    }
+    for field in [&mut record.source, &mut record.session_id, &mut record.note] {
+        sanitize_field(field, MAX_WORK_STEP_CHARS);
+    }
+    let count = record.steps.len();
+    let mut next_seq = i64::MIN;
+    for (idx, step) in record.steps.iter_mut().take(max_steps).enumerate() {
+        // Multiple blocks can share an event index. Preserve source indices
+        // where possible, reserving space even when the source reaches i64::MAX.
+        let last_possible = i64::MAX - (count - idx - 1) as i64;
+        step.seq = step.seq.clamp(next_seq, last_possible);
+        next_seq = step.seq.saturating_add(1);
+        for field in [&mut step.text, &mut step.tool_input, &mut step.tool_output] {
+            sanitize_field(field, MAX_WORK_STEP_CHARS);
+        }
+        for field in [&mut step.call_id, &mut step.tool_name] {
+            sanitize_field(field, MAX_TOOL_FIELD_CHARS);
+        }
+    }
+    record.steps.truncate(max_steps);
+    record
 }
 
 #[cfg(test)]
@@ -809,6 +876,240 @@ mod tests {
     use super::*;
     use std::io::Write;
     use tempfile::TempDir;
+
+    fn dsh_log(dir: &TempDir, log: &str) -> (SessionGraphConfig, WorkRecordRequest) {
+        let root = dir.path().join("sessions");
+        let session = root.join("project").join("demo");
+        fs::create_dir_all(&session).unwrap();
+        let bytes = zstd::encode_all(log.as_bytes(), 3).unwrap();
+        fs::write(session.join("session.v4.jsonl.zstd"), bytes).unwrap();
+        let mut config = SessionGraphConfig::isolated(dir.path().join("index.db"));
+        config.dsh_sessions_root = Some(root);
+        let req = WorkRecordRequest {
+            source: Some("dsh".into()),
+            session_id: "demo".into(),
+            ..Default::default()
+        };
+        (config, req)
+    }
+
+    #[test]
+    fn redacts_builtin_json_and_private_blocks_before_clipping() {
+        let dir = TempDir::new().unwrap();
+        let call = serde_json::json!({
+            "type": "tool/call", "seq": 8,
+            "data": {
+                "callId": format!("<private>hidden_note</private>{}", "🦀".repeat(160)),
+                "name": format!("name<PRIVATE>hidden_note</PRIVATE>{}", "名".repeat(300)),
+                "arguments": {"items": [{"password": "placeholder_value"}],
+                              "trailing": "x".repeat(MAX_WORK_STEP_CHARS)}
+            }
+        });
+        let log = [
+            r#"{"type":"assistant/message","seq":7,"data":{"message":{"content":[{"type":"reasoning","text":"one<Private>hidden_note</pRivate>"},{"type":"reasoning","text":"two"}]}}}"#,
+            &call.to_string(),
+            r#"{"type":"tool/result","seq":9,"data":{"output":{"nested":[{"password":"placeholder_value","text":"<private>hidden_note</private>ok"}]}}}"#,
+            r#"{"type":"tool/result","seq":10,"data":{"content":["demo_field_text",{"type":"text","text":"{\"password\":\"placeholder_value\"}"}]}}"#,
+        ].join("\n");
+        let (config, req) = dsh_log(&dir, &log);
+        let result = read_work_record_with_config(&config, &req);
+        assert!(result.available);
+        let steps = &result.steps;
+        assert_eq!(
+            steps.iter().map(|s| s.seq).collect::<Vec<_>>(),
+            [7, 8, 9, 10, 11]
+        );
+        assert_eq!(steps[0].text.as_deref(), Some("one[REDACTED:private]"));
+        let input = steps[2].tool_input.as_deref().unwrap();
+        assert_eq!(input.len(), MAX_WORK_STEP_CHARS);
+        assert!(input.contains("[REDACTED:json_secret]"));
+        for field in [&steps[2].call_id, &steps[2].tool_name] {
+            let value = field.as_deref().unwrap();
+            assert!((255..=256).contains(&value.encode_utf16().count()));
+            assert!(value.contains("[REDACTED:private]"));
+        }
+        let output: Value = serde_json::from_str(steps[3].tool_output.as_deref().unwrap()).unwrap();
+        assert_eq!(output["nested"][0]["password"], "[REDACTED:json_secret]");
+        assert_eq!(output["nested"][0]["text"], "[REDACTED:private]ok");
+        let combined = steps[4].tool_output.as_deref().unwrap();
+        assert!(combined.starts_with("demo_field_text\n"));
+        assert!(combined.contains("[REDACTED:json_secret]"));
+        let rendered = serde_json::to_string(&result).unwrap();
+        assert!(!rendered.contains("hidden_note") && !rendered.contains("placeholder_value"));
+    }
+
+    #[test]
+    fn nested_json_strings_in_tool_fields_remain_parseable_and_redacted() {
+        let dir = TempDir::new().unwrap();
+        let inner = serde_json::json!({"password":"placeholder_value","label":"demo_field_text"});
+        let payload = serde_json::json!({"items":[inner.to_string()]});
+        let call = serde_json::json!({"type":"tool/call","data":{"arguments":payload}});
+        let result =
+            serde_json::json!({"type":"tool/result","data":{"output":payload.to_string()}});
+        let (config, req) = dsh_log(&dir, &format!("{call}\n{result}"));
+        let record = read_work_record_with_config(&config, &req);
+        for field in [&record.steps[0].tool_input, &record.steps[1].tool_output] {
+            let outer: Value = serde_json::from_str(field.as_deref().unwrap()).unwrap();
+            let nested: Value = serde_json::from_str(outer["items"][0].as_str().unwrap()).unwrap();
+            assert_eq!(nested["password"], "[REDACTED:json_secret]");
+            assert_eq!(nested["label"], "demo_field_text");
+        }
+    }
+
+    #[test]
+    fn encoded_documents_share_one_depth_budget() {
+        let wrap = |text: &str| format!("{}{text}{}", "[".repeat(70), "]".repeat(70));
+        let inner = wrap(r#""hidden_note""#);
+        let outer = wrap(&serde_json::to_string(&inner).unwrap());
+        let clean = redact_embedded_json(&outer).unwrap();
+        assert!(!clean.contains("hidden_note"));
+        assert!(clean.contains("null"));
+        assert!(serde_json::from_str::<Value>(&clean).is_ok());
+    }
+
+    #[test]
+    fn dsh_tool_results_prefer_message_then_nonempty_flat_fields() {
+        let log = [
+            r#"{"type":"tool/result","data":{"content":"first","toolName":"read","is_error":true,"call_id":"call-a"}}"#,
+            r#"{"type":"tool/result","data":{"message":{"content":[],"name":" "},"content":null,"name":"write","status":"ERROR","output":[{"type":"text","text":"second"}]}}"#,
+            r#"{"type":"tool/result","data":{"output":"  ","result":"third","isError":false,"status":"error"}}"#,
+            r#"{"type":"tool/result","data":{"message":{"toolName":"inner","source":{"callId":"call-b"},"output":"fourth","is_error":false},"name":"outer","isError":true,"result":"ignored"}}"#,
+        ].join("\n");
+        let turns = parse_dsh_turns(&log);
+        let steps = &turns[0].steps;
+        assert_eq!(steps.len(), 4);
+        for (s, (output, name, error)) in steps.iter().zip([
+            ("first", Some("read"), true),
+            ("second", Some("write"), true),
+            ("third", None, false),
+            ("fourth", Some("inner"), false),
+        ]) {
+            assert_eq!(s.tool_output.as_deref(), Some(output));
+            assert_eq!(s.tool_name.as_deref(), name);
+            assert_eq!(s.is_error, Some(error));
+        }
+        assert_eq!(steps[0].call_id.as_deref(), Some("call-a"));
+        assert_eq!(steps[3].call_id.as_deref(), Some("call-b"));
+    }
+
+    #[test]
+    fn explicit_targets_never_fall_back_to_an_unrelated_turn() {
+        let dir = TempDir::new().unwrap();
+        let log = [
+            r#"{"type":"turn/start","time":1700000000,"data":{"turn":1}}"#,
+            r#"{"type":"tool/call","data":{"name":"flock_send","arguments":{"content":"first answer"}}}"#,
+            r#"{"type":"turn/start","time":1700003600000,"data":{"turn":2}}"#,
+            r#"{"type":"tool/call","data":{"name":"flock_send","arguments":{"content":"second answer"}}}"#,
+        ].join("\n");
+        let (config, mut req) = dsh_log(&dir, &log);
+        let t = 1_700_000_000_000;
+        for (time, content, expected) in [
+            (None, None, Some(2)),
+            (None, Some("first  answer"), Some(1)),
+            (Some(t / 1000), None, Some(1)),
+            (
+                Some(t + TIME_MATCH_WINDOW_MS),
+                Some("first answer"),
+                Some(1),
+            ),
+            (Some(t + TIME_MATCH_WINDOW_MS + 1), None, None),
+            (Some(t), Some("second answer"), None),
+            (Some(t), Some("no match"), None),
+            (None, Some("no match"), None),
+            (Some(i64::MIN), None, None),
+            (Some(i64::MAX), Some("first answer"), None),
+        ] {
+            req.target_time_ms = time;
+            req.message_content = content.map(str::to_owned);
+            let result = read_work_record_with_config(&config, &req);
+            assert_eq!(result.turn, expected, "{time:?} {content:?}");
+            assert_eq!(result.available, expected.is_some());
+            assert_eq!(result.steps.is_empty(), expected.is_none());
+        }
+    }
+
+    #[test]
+    fn content_target_is_not_satisfied_by_a_shorter_unrelated_reply_or_shared_prefix() {
+        let dir = TempDir::new().unwrap();
+        let prefix = "shared context ".repeat(6);
+        let mut lines = Vec::new();
+        for text in [
+            format!("{prefix}first"),
+            format!("{prefix}second"),
+            "ok".into(),
+        ] {
+            lines.push(serde_json::json!({"type":"turn/start"}).to_string());
+            lines.push(
+                serde_json::json!({
+                    "type":"tool/call", "data":{"name":"flock_send","arguments":{"content":text}}
+                })
+                .to_string(),
+            );
+        }
+        let (config, mut req) = dsh_log(&dir, &lines.join("\n"));
+        for (message, expected) in [
+            ("book review".to_owned(), None),
+            (format!("{prefix}first"), Some(1)),
+            ("context second".to_owned(), Some(2)),
+        ] {
+            req.message_content = Some(message);
+            assert_eq!(read_work_record_with_config(&config, &req).turn, expected);
+        }
+    }
+
+    #[test]
+    fn timestamps_and_block_sequences_handle_extreme_values() {
+        assert_eq!(normalize_epoch_ms(9_999_999_999), 9_999_999_999_000);
+        assert_eq!(normalize_epoch_ms(10_000_000_000), 10_000_000_000);
+        assert_eq!(normalize_epoch_ms(i64::MIN), i64::MIN);
+        let dir = TempDir::new().unwrap();
+        let logs = dir.path().join("demo/.system_generated/logs");
+        fs::create_dir_all(&logs).unwrap();
+        let event = serde_json::json!({
+            "type":"PLANNER_RESPONSE", "time": i64::MAX, "step_index": i64::MAX,
+            "thinking":"demo_field_text", "tool_calls":[{"name":"one"},{"name":"two"}]
+        });
+        fs::write(logs.join("transcript.jsonl"), format!("\u{feff}{event}")).unwrap();
+        let mut config = SessionGraphConfig::isolated(dir.path().join("index.db"));
+        config.antigravity_root = Some(dir.path().to_owned());
+        let req = WorkRecordRequest {
+            session_id: "demo".into(),
+            target_time_ms: Some(i64::MAX),
+            ..Default::default()
+        };
+        let result = read_work_record_with_config(&config, &req);
+        assert_eq!(result.steps.len(), 3);
+        assert!(result.steps.windows(2).all(|s| s[0].seq < s[1].seq));
+        assert_eq!(result.steps[2].seq, i64::MAX);
+    }
+
+    #[test]
+    fn work_record_enforces_both_file_and_decoded_limits() {
+        let dir = TempDir::new().unwrap();
+        let log = format!(
+            r#"{{"type":"tool/result","data":{{"result":"{}"}}}}"#,
+            "a".repeat(4096)
+        );
+        let (mut config, req) = dsh_log(&dir, &log);
+        config.max_file_bytes = 256;
+        let result = read_work_record_with_config(&config, &req);
+        assert!(!result.available);
+        assert!(
+            result
+                .note
+                .unwrap()
+                .contains("decompressed output exceeds 256")
+        );
+        config.max_file_bytes = log.len() as u64;
+        assert!(read_work_record_with_config(&config, &req).available);
+        let plain = dir.path().join("plain.jsonl");
+        fs::write(&plain, &log).unwrap();
+        assert!(
+            parse_session_log_with_limit(&plain, "dsh", 256)
+                .unwrap_err()
+                .contains("limit")
+        );
+    }
 
     #[test]
     fn extracts_dsh_thinking_tools_and_matches_flock_send_turn() {
@@ -852,7 +1153,10 @@ mod tests {
         assert_eq!(res.turn, Some(2));
         assert_eq!(res.steps.len(), 4);
         assert_eq!(res.steps[0].kind, WorkStepKind::Thinking);
-        assert_eq!(res.steps[0].text.as_deref(), Some("checking Cargo.toml first"));
+        assert_eq!(
+            res.steps[0].text.as_deref(),
+            Some("checking Cargo.toml first")
+        );
         assert_eq!(res.steps[1].kind, WorkStepKind::ToolCall);
         assert_eq!(res.steps[1].tool_name.as_deref(), Some("read_file"));
         assert_eq!(res.steps[2].kind, WorkStepKind::ToolResult);
@@ -898,6 +1202,27 @@ mod tests {
         assert_eq!(ag_res.steps.len(), 4);
         assert_eq!(ag_res.steps[0].kind, WorkStepKind::Thinking);
         assert_eq!(ag_res.steps[1].tool_name.as_deref(), Some("run_command"));
+    }
+
+    #[test]
+    fn validation_errors_sanitize_request_fields() {
+        let dir = TempDir::new().unwrap();
+        let config = SessionGraphConfig::isolated(dir.path().join("index.db"));
+        for session_id in ["", "../demo<private>hidden_note"] {
+            let req = WorkRecordRequest {
+                session_id: session_id.into(),
+                source: Some("<PRIVATE>hidden_note</PRIVATE>demo".into()),
+                ..Default::default()
+            };
+            let result = read_work_record_with_config(&config, &req);
+            assert!(!result.available);
+            assert_eq!(result.source.as_deref(), Some("[REDACTED:private]demo"));
+            assert!(
+                !serde_json::to_string(&result)
+                    .unwrap()
+                    .contains("hidden_note")
+            );
+        }
     }
 
     #[test]
@@ -957,7 +1282,8 @@ mod tests {
                 _config: &SessionGraphConfig,
                 session_id: &str,
             ) -> Option<PathBuf> {
-                (session_id == "conv-42").then(|| self.log_path.clone())
+                matches!(session_id, "conv-42" | "conv-error" | "conv-json-error")
+                    .then(|| self.log_path.clone())
             }
 
             fn extract_work_record(
@@ -966,23 +1292,42 @@ mod tests {
                 req: &WorkRecordRequest,
             ) -> crate::Result<Option<WorkRecordResult>> {
                 assert_eq!(source_path, self.log_path);
+                if req.session_id == "conv-error" {
+                    return Err(crate::SessionGraphError::Io(
+                        "failed<PRIVATE>hidden_note".into(),
+                    ));
+                }
+                if req.session_id == "conv-json-error" {
+                    return Err(crate::SessionGraphError::Io(
+                        r#"{"items":[{"password":"placeholder_value"}]}"#.into(),
+                    ));
+                }
                 Ok(Some(WorkRecordResult {
                     available: true,
-                    source: Some("antigravity".to_owned()),
-                    session_id: Some(req.session_id.clone()),
+                    source: Some("antigravity<private>hidden_note</private>".into()),
+                    session_id: Some(format!("{}<private>hidden_note", req.session_id)),
                     turn: Some(7),
-                    steps: vec![WorkRecordStep {
-                        seq: 1,
-                        time: 9999,
-                        kind: WorkStepKind::Thinking,
-                        text: Some("from custom antigravity scanner".to_owned()),
-                        call_id: None,
-                        tool_name: None,
-                        tool_input: None,
-                        tool_output: None,
-                        is_error: None,
-                    }],
-                    note: None,
+                    steps: vec![
+                        WorkRecordStep {
+                            seq: 1,
+                            time: 9999,
+                            kind: WorkStepKind::Thinking,
+                            text: Some(
+                                "from custom antigravity scanner<PRIVATE>hidden_note".into()
+                            ),
+                            call_id: Some("x".repeat(300)),
+                            tool_name: Some("name<private>hidden_note".into()),
+                            tool_input: Some(
+                                r#"{"nested":[{"password":"placeholder_value"}]}"#.into()
+                            ),
+                            tool_output: Some(
+                                "demo_field_text<private>hidden_note</private>".into()
+                            ),
+                            is_error: None,
+                        };
+                        2
+                    ],
+                    note: Some("note<private>hidden_note".into()),
                 }))
             }
         }
@@ -996,14 +1341,35 @@ mod tests {
             session_id: "conv-42".to_owned(),
             target_time_ms: None,
             message_content: None,
-            max_steps: None,
+            max_steps: Some(1),
         });
         assert!(res.available);
         assert_eq!(res.turn, Some(7));
+        assert_eq!(res.steps.len(), 1);
         assert_eq!(
             res.steps[0].text.as_deref(),
-            Some("from custom antigravity scanner")
+            Some("from custom antigravity scanner[REDACTED:private]")
         );
+        assert_eq!(res.steps[0].call_id.as_deref().unwrap().len(), 256);
+        let rendered = serde_json::to_string(&res).unwrap();
+        assert!(!rendered.contains("hidden_note") && !rendered.contains("placeholder_value"));
+        assert!(rendered.contains("[REDACTED:json_secret]"));
+        let failure = engine.read_work_record(&WorkRecordRequest {
+            session_id: "conv-error".into(),
+            source: Some("antigravity".into()),
+            ..Default::default()
+        });
+        assert!(!failure.available);
+        let note = failure.note.unwrap();
+        assert!(note.contains("failed[REDACTED:private]") && !note.contains("hidden_note"));
+        let failure = engine.read_work_record(&WorkRecordRequest {
+            session_id: "conv-json-error".into(),
+            source: Some("antigravity".into()),
+            ..Default::default()
+        });
+        let note = failure.note.unwrap();
+        assert!(note.starts_with("SESSIONGRAPH_IO: "));
+        assert!(note.contains("[REDACTED:json_secret]") && !note.contains("placeholder_value"));
 
         // Also verify indexed non-builtin pluggable source (e.g. "chatgpt") resolves via SQLite index
         let chatgpt_log = tmp.path().join("codex-rollout.jsonl");
@@ -1085,7 +1451,9 @@ mod tests {
                 log_path: chatgpt_log,
             })],
         );
-        chatgpt_engine.index(crate::IndexRequest::default()).unwrap();
+        chatgpt_engine
+            .index(crate::IndexRequest::default())
+            .unwrap();
         let chatgpt_res = chatgpt_engine.read_work_record(&WorkRecordRequest {
             source: None,
             session_id: "chatgpt-sess-1".to_owned(),
