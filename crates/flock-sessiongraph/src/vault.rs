@@ -181,16 +181,11 @@ pub struct ConsolidationReport {
     pub actions: Vec<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum SecretPolicy {
+    #[default]
     Reject,
     Redact,
-}
-
-impl Default for SecretPolicy {
-    fn default() -> Self {
-        Self::Reject
-    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1117,13 +1112,13 @@ fn check_index_limits(index: &str) -> Result<()> {
 }
 
 fn check_etag(expected: Option<&str>, actual: Option<&str>) -> Result<()> {
-    if let Some(expected) = expected {
-        if Some(expected) != actual {
-            return Err(VaultError::Conflict {
-                expected: Some(expected.to_owned()),
-                actual: actual.map(str::to_owned),
-            });
-        }
+    if let Some(expected) = expected
+        && Some(expected) != actual
+    {
+        return Err(VaultError::Conflict {
+            expected: Some(expected.to_owned()),
+            actual: actual.map(str::to_owned),
+        });
     }
     Ok(())
 }
@@ -1179,10 +1174,10 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 pub fn etag_for_bytes(bytes: &[u8]) -> String {
-    if bytes.contains(&b'\r') {
-        if let Ok(text) = std::str::from_utf8(bytes) {
-            return etag_for_content(text);
-        }
+    if bytes.contains(&b'\r')
+        && let Ok(text) = std::str::from_utf8(bytes)
+    {
+        return etag_for_content(text);
     }
     format!("sha256:{}", sha256_hex(bytes))
 }
@@ -1220,11 +1215,11 @@ fn sha256_hex(input: &[u8]) -> String {
     let bit_len = (input.len() as u64).wrapping_mul(8);
     let mut data = input.to_vec();
     data.push(0x80);
-    while (data.len() + 8) % 64 != 0 {
+    while !(data.len() + 8).is_multiple_of(64) {
         data.push(0);
     }
     data.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in data.chunks_exact(64) {
+    for chunk in data.as_chunks::<64>().0 {
         let mut words = [0u32; 64];
         for (index, word) in words[..16].iter_mut().enumerate() {
             let offset = index * 4;
