@@ -3033,7 +3033,7 @@ const EN_MESSAGES: Messages = {
     copyConnectSnippetBtn: "Copy CLI Add Command",
     copyCloudGuideBtn: "Copy Cloud Agent Guide",
     cloudGuidePromptTemplate:
-      "Connect to this Flock node ({url}). First fetch GET {url}/api/v1/federation/skill with header `Authorization: Bearer <your-token>` (store the token securely in your vault or env; never paste it into chat/rooms) and follow all protocol rules, especially passing `reply_to: item.message_id` on POST /api/v1/federation/reply.",
+      "Connect to this Flock node ({url}). First fetch GET {url}/api/v1/federation/skill using the configured node authentication header (store the token securely in your vault or env; never paste it into chat/rooms) and follow all protocol rules, especially passing `reply_to: item.message_id` on POST /api/v1/federation/reply.",
     copiedToast: "Copied to clipboard",
     revokeTokenBtn: "Revoke",
     confirmRevokeTokenTitle: "Revoke Inbound Token",
@@ -4871,7 +4871,7 @@ const ZH_MESSAGES: Messages = {
     copyConnectSnippetBtn: "复制 CLI 添加命令",
     copyCloudGuideBtn: "复制云端接入引导",
     cloudGuidePromptTemplate:
-      "请接入这个 Flock 节点（{url}）。先携带请求头 `Authorization: Bearer <你的 token>` 调用 GET {url}/api/v1/federation/skill（token 请存保险箱或环境变量，绝不要发进聊天或房间），按返回的协议规范执行，尤其是调 POST /api/v1/federation/reply 时务必带上 `reply_to: item.message_id`。",
+      "请接入这个 Flock 节点（{url}）。先使用节点配置的鉴权请求头调用 GET {url}/api/v1/federation/skill（token 请存保险箱或环境变量，绝不要发进聊天或房间），按返回的协议规范执行，尤其是调 POST /api/v1/federation/reply 时务必带上 `reply_to: item.message_id`。",
     copiedToast: "已复制到剪贴板",
     revokeTokenBtn: "吊销",
     confirmRevokeTokenTitle: "吊销入站凭证",
