@@ -44,8 +44,6 @@ it("roves through goals, keeps one visible tab stop across filters and restores 
   await ui.press(rows()[0], "End");
   expect(document.activeElement === rows()[1]).toBe(true);
   expect(rows()[1].attrs.get("aria-current")).toBe("true");
-  await ui.fire(filters[1], "click");
-  expect(rows().map(n => n.attrs.get("tabindex"))).toEqual(["0"]);
   const detail = ui.container.querySelector(".goals-detail")!;
   const trigger = detail.querySelectorAll("button").at(-1)!;
   await ui.fire(trigger, "click");
@@ -57,6 +55,20 @@ it("roves through goals, keeps one visible tab stop across filters and restores 
   await ui.press(cancel, "Escape");
   expect(document.activeElement === trigger).toBe(true);
   expect(ui.remove).not.toHaveBeenCalled();
+
+  await ui.fire(filters[1], "click");
+  expect(rows().map(n => n.attrs.get("tabindex"))).toEqual(["0"]);
+  expect(rows()[0].attrs.get("aria-current")).toBe("true");
+  expect(detail.attrs.get("aria-label")).toBe(active.goal.title);
+  const cancelGoal = detail.querySelector(".btn-danger")!;
+  await ui.fire(cancelGoal, "click");
+  const prompt = detail.querySelector("[aria-busy]")!;
+  expect(prompt.attrs.get("role")).toBe("group");
+  const dismiss = prompt.querySelectorAll("button").at(-1)!;
+  expect(document.activeElement === dismiss).toBe(true);
+  await ui.press(dismiss, "Escape");
+  expect(document.activeElement === cancelGoal).toBe(true);
+  expect(ui.control).not.toHaveBeenCalled();
   await ui.press(rows()[0], "Home");
   expect(ui.container.querySelector(".goal-dag")).toBeTruthy();
 });

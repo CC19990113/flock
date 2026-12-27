@@ -337,11 +337,16 @@ test("Vault preview plans a real merge without changing files or timestamps", as
   const before = await diskSnapshot(memory);
   const preview = await vaultAction(page, "POST", "/consolidate", button(panel, "Preview consolidation"));
   expect(preview.request().postDataJSON()).toEqual({ dry_run: true, scope: "global", kind: "project" });
-  expect(await preview.json()).toMatchObject({
-    dry_run: true, scanned: 2, duplicates: 1, merged: 1, removed: 1, etag: snapshot.etag,
+  const report = await preview.json();
+  expect(report).toMatchObject({
+    dry_run: true, scanned: 2, duplicates: 1, merged: 1, removed: 0, stale_removed: 0, etag: snapshot.etag,
   });
+  // The public API separates proposed paths from actual deletions.
+  expect(report.would_remove).toHaveLength(1);
+  expect([first, second].map(({ note }) => join("global", "project", note.id + ".md")))
+    .toContain(report.would_remove[0]);
   await expect(panel.getByText("Preview only · No changes written")).toBeVisible();
-  await expect(panel.getByText(/Scanned 2.*Duplicates 1.*Merged 1.*Removed 1/)).toBeVisible();
+  await expect(panel.getByText(/Scanned 2.*Duplicates 1.*Merged 1.*Removed 0/)).toBeVisible();
   expect(await diskSnapshot(memory)).toEqual(before);
   expect(await hub.request(vault)).toEqual(snapshot);
 });
