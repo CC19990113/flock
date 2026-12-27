@@ -410,13 +410,19 @@ pub fn cosine_similarity_quantized(query_vec: &[f32], blob: &[u8], vec_norm: f64
     }
 }
 
-/// Fast integer dot product between two equal-length quantized `i8` vectors.
+/// Integer dot product over the common prefix of two quantized `i8` vectors.
 #[inline]
 pub fn dot_product_i8(a: &[i8], b: &[i8]) -> i32 {
-    a.iter()
-        .zip(b.iter())
-        .map(|(&x, &y)| i32::from(x) * i32::from(y))
-        .sum()
+    // Scan the common prefix in order, including for unequal slices. This
+    // loop runs once per candidate, including on unoptimized desktop builds.
+    let len = a.len().min(b.len());
+    let mut sum = 0;
+    let mut i = 0;
+    while i < len {
+        sum += i32::from(a[i]) * i32::from(b[i]);
+        i += 1;
+    }
+    sum
 }
 
 /// Fast cosine similarity between two pre-quantized `i8` vectors using integer dot product.
@@ -962,6 +968,39 @@ mod tests {
         let mut bytes = header(4, 1);
         bytes.extend_from_slice(&[1, 0, b'a', 1, 2, 3]);
         assert!(StaticWordTableEmbedder::from_bytes(&bytes).is_err());
+    }
+
+    #[test]
+    fn integer_dot_handles_signed_extremes_and_empty_prefixes() {
+        let a = [i8::MIN, i8::MAX, i8::MIN, i8::MAX];
+        let b = [i8::MAX, i8::MIN, i8::MIN, i8::MAX];
+        assert_eq!(dot_product_i8(&[], &[]), 0);
+        assert_eq!(dot_product_i8(&a, &[]), 0);
+        assert_eq!(dot_product_i8(&[], &b), 0);
+        assert_eq!(dot_product_i8(&a, &b[..2]), -32_512);
+        assert_eq!(dot_product_i8(&a[..3], &b), -16_128);
+        assert_eq!(dot_product_i8(&a, &b), 1);
+        assert_eq!(
+            dot_product_i8(&[i8::MIN; MAX_EMBED_DIM], &[i8::MIN; MAX_EMBED_DIM]),
+            16_384 * MAX_EMBED_DIM as i32
+        );
+    }
+
+    #[test]
+    fn integer_dot_matches_ordered_zip_for_mixed_signs_and_unequal_lengths() {
+        let a: Vec<i8> = (0..MAX_EMBED_DIM).map(|i| i as i8).collect();
+        let b: Vec<i8> = (0..MAX_EMBED_DIM).map(|i| (i * 37 + 5) as i8).collect();
+        for n in [0, 1, 7, 511, 512, 513, MAX_EMBED_DIM] {
+            let expected: i32 = a[..n]
+                .iter()
+                .zip(&b)
+                .map(|(&x, &y)| i32::from(x) * i32::from(y))
+                .sum();
+            assert_eq!(dot_product_i8(&a[..n], &b), expected);
+            assert_eq!(dot_product_i8(&a, &b[..n]), expected);
+            assert_eq!(dot_product_i8(&a[..n], &b[..n]), expected);
+        }
+        assert_eq!(cosine_similarity_i8(&a, 1.0, &b[..511], 1.0), 0.0);
     }
 
     #[test]

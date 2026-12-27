@@ -370,38 +370,29 @@ fn compatibility_mapping(c: char) -> Option<&'static str> {
     })
 }
 
-fn bounded_token(word: &str, shortened: &mut bool) -> String {
-    let mut token = word.to_ascii_lowercase();
-    if token.chars().count() > MAX_TOKEN_CHARS {
-        *shortened = true;
-        // FNV-1a over the entire normalized token, including the discarded tail.
-        let hash = token.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
-            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
-        });
-        let prefix_chars = MAX_TOKEN_CHARS.saturating_sub(HASH_SUFFIX_CHARS);
-        let end = token
-            .char_indices()
-            .nth(prefix_chars)
-            .map_or(token.len(), |(at, _)| at);
-        token.truncate(end);
-        token.push_str(&format!("h{hash:016x}"));
-    }
-    token
+fn shortened_identifier(word: &str) -> String {
+    debug_assert!(word.is_ascii());
+    // FNV-1a over the entire lowercased identifier, including the discarded tail.
+    let hash = word.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+        (h ^ u64::from(b.to_ascii_lowercase())).wrapping_mul(0x0100_0000_01b3)
+    });
+    let prefix = &word[..MAX_TOKEN_CHARS - HASH_SUFFIX_CHARS];
+    format!("{prefix}h{hash:016x}")
 }
 
 fn separator(c: char) -> bool {
     matches!(c, '_' | '-' | '.' | ':' | '/' | '\\')
 }
 
-fn identifier(word: &str, tokens: &mut Vec<String>, shortened: &mut bool) {
+fn identifier(word: &str, mut emit: impl FnMut(&str)) {
     let word = word.trim_matches(separator);
     if word.is_empty() {
         return;
     }
-    tokens.push(bounded_token(word, shortened));
+    emit(word);
     for part in word.split(separator).filter(|p| !p.is_empty()) {
         if part != word {
-            tokens.push(bounded_token(part, shortened));
+            emit(part);
         }
         // Only ASCII runs reach this point. Split HTTP|Server as well as get|HTTP.
         let bytes = part.as_bytes();
@@ -411,31 +402,31 @@ fn identifier(word: &str, tokens: &mut Vec<String>, shortened: &mut bool) {
                 && (!bytes[i - 1].is_ascii_uppercase()
                     || bytes.get(i + 1).is_some_and(u8::is_ascii_lowercase))
             {
-                tokens.push(bounded_token(&part[start..i], shortened));
+                emit(&part[start..i]);
                 start = i;
             }
         }
         if start != 0 {
-            tokens.push(bounded_token(&part[start..], shortened));
+            emit(&part[start..]);
         }
     }
 }
 
-fn scan(text: &str, shortened: &mut bool) -> Vec<String> {
+// Emit slices in document order, preserving case for identifier splitting.
+// Consumers lowercase the emitted text. Return whether any identifier was cut.
+fn visit_tokens(text: &str, mut emit: impl FnMut(&str)) -> bool {
     let text = normalize(text);
-    let mut tokens = Vec::new();
+    let mut shortened = false;
     let mut chars = text.char_indices().peekable();
     while let Some((start, c)) = chars.next() {
         if is_cjk(c) {
-            let mut prev = c;
-            let mut single = true;
-            while let Some((_, next)) = chars.next_if(|&(_, ch)| is_cjk(ch)) {
-                tokens.push([prev, next].into_iter().collect());
-                prev = next;
-                single = false;
+            let mut prev = start;
+            while let Some((pos, next)) = chars.next_if(|&(_, ch)| is_cjk(ch)) {
+                emit(&text[prev..pos + next.len_utf8()]);
+                prev = pos;
             }
-            if single {
-                tokens.push(c.to_string());
+            if prev == start {
+                emit(&text[start..start + c.len_utf8()]);
             }
         } else if c.is_ascii_alphanumeric() {
             while chars
@@ -443,9 +434,23 @@ fn scan(text: &str, shortened: &mut bool) -> Vec<String> {
                 .is_some()
             {}
             let end = chars.peek().map_or(text.len(), |&(pos, _)| pos);
-            identifier(&text[start..end], &mut tokens, shortened);
+            identifier(&text[start..end], |word| {
+                // Only ASCII reaches identifier(), so byte and scalar counts agree.
+                if word.len() > MAX_TOKEN_CHARS {
+                    shortened = true;
+                    emit(&shortened_identifier(word));
+                } else {
+                    emit(word);
+                }
+            });
         }
     }
+    shortened
+}
+
+fn scan(text: &str, shortened: &mut bool) -> Vec<String> {
+    let mut tokens = Vec::new();
+    *shortened |= visit_tokens(text, |token| tokens.push(token.to_ascii_lowercase()));
     tokens
 }
 
@@ -457,7 +462,15 @@ pub fn tokenize(text: &str) -> Vec<String> {
 
 /// Join tokens the way the entry and digest FTS tables store them.
 pub fn joined(text: &str) -> String {
-    tokenize(text).join(" ")
+    let mut out = String::with_capacity(text.len());
+    visit_tokens(text, |token| {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(token);
+    });
+    out.make_ascii_lowercase();
+    out
 }
 
 /// Unique query terms in first-occurrence order and a flag for any input,
@@ -620,6 +633,43 @@ mod tests {
         assert_ne!(token, joined(&b));
         assert!(query_tokens_with_status(&a).query_truncated);
         assert_eq!(query_tokens_with_status(&a).tokens, [token]);
+    }
+
+    #[test]
+    fn joined_preserves_order_repeats_compatibility_and_long_token_hashes() {
+        let long = "A".repeat(129);
+        let text = format!("甲𠀀乙🧭神車 ＡＢＣ HTTPServer/x.rs 甲甲甲 {long}");
+        let expected = format!(
+            "甲𠀀 𠀀乙 神車 abc httpserver/x.rs httpserver http server x rs 甲甲 甲甲 {}hba20d66a82fdb40c",
+            "a".repeat(111)
+        );
+        assert_eq!(joined(&text), expected);
+        assert_eq!(tokenize(&text).join(" "), expected);
+        assert!(query_tokens_with_status(&text).query_truncated);
+    }
+
+    #[test]
+    fn joined_keeps_scalar_boundaries_and_only_spaces_between_tokens() {
+        for (text, expected) in [
+            ("", ""),
+            (" ，!?:./--__🚀\n", ""),
+            ("𠀀", "𠀀"),
+            (" 𠀀𠀁中SDK甲𠀀 🚀𠀁 ", "𠀀𠀁 𠀁中 sdk 甲𠀀 𠀁"),
+            (
+                "Ｃａｆé Cafe\u{301} Straße oﬃce ①",
+                "cafe cafe strasse office 1",
+            ),
+            ("!a中a中a!", "a 中 a 中 a"),
+        ] {
+            assert_eq!(joined(text), expected, "{text}");
+            assert_eq!(tokenize(text).join(" "), expected);
+        }
+        let full_width = "Ａ".repeat(MAX_TOKEN_CHARS);
+        assert_eq!(joined(&full_width), "a".repeat(MAX_TOKEN_CHARS));
+        assert!(!query_tokens_with_status(&full_width).query_truncated);
+        let longer = format!("{full_width}Ａ");
+        assert_eq!(joined(&longer), joined(&"a".repeat(MAX_TOKEN_CHARS + 1)));
+        assert!(query_tokens_with_status(&longer).query_truncated);
     }
 
     #[test]
