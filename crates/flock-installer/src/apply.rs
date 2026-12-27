@@ -207,7 +207,22 @@ fn apply_antigravity(
     }
 
     let dest = paths.antigravity_plugin_dest();
+    if let Ok(meta) = fs::symlink_metadata(&dest) {
+        if crate::detect::is_link_or_junction(&meta) {
+            return Err(FlockError::InvalidRequest(format!(
+                "refusing to replace symlink or junction at {}",
+                dest.display()
+            )));
+        }
+        if !meta.is_dir() {
+            return Err(FlockError::InvalidRequest(format!(
+                "refusing to replace non-directory path at {}",
+                dest.display()
+            )));
+        }
+    }
     let mut src_files = collect_dir_files(&src)?;
+    validate_sidecar_manifests(&src_files)?;
     let mcp_rel = PathBuf::from("mcp_config.json");
     if let Some(raw_mcp) = src_files.get(&mcp_rel).cloned() {
         let token = if dry_run {
@@ -299,9 +314,8 @@ fn apply_antigravity(
         let agy_backup = backup_root.join("antigravity-flock");
         copy_dir_files(&dest_files, &agy_backup)?;
         prior_backup_dir = Some(agy_backup.display().to_string());
-        fs::remove_dir_all(&dest)?;
     }
-    copy_dir_files(&src_files, &dest)?;
+    swap_plugin_dir_atomically(&dest, &src_files)?;
 
     let recorded_backup = stash
         .antigravity
@@ -339,7 +353,11 @@ fn rollback_antigravity(
     let dest = paths.antigravity_plugin_dest();
     let mut stash = load_stash(paths)?;
 
-    if !dest.exists() && stash.antigravity.is_none() {
+    let dest_meta = fs::symlink_metadata(&dest).ok();
+    let dest_is_link = dest_meta
+        .as_ref()
+        .is_some_and(crate::detect::is_link_or_junction);
+    if dest_meta.is_none() && stash.antigravity.is_none() {
         return Ok(ApplyResult {
             target: HarnessTarget::Antigravity,
             dry_run,
@@ -351,12 +369,18 @@ fn rollback_antigravity(
         });
     }
 
-    let dest_files = if dest.exists() {
+    let dest_files = if dest_is_link {
+        BTreeMap::new()
+    } else if dest.exists() {
         collect_dir_files(&dest)?
     } else {
         BTreeMap::new()
     };
-    let diff_preview = build_dir_diff_preview(&dest, &dest_files, &BTreeMap::new());
+    let diff_preview = if dest_is_link {
+        format!("--- {}\n+++ /dev/null\n-symlink", dest.display())
+    } else {
+        build_dir_diff_preview(&dest, &dest_files, &BTreeMap::new())
+    };
 
     if dry_run {
         return Ok(ApplyResult {
@@ -379,7 +403,9 @@ fn rollback_antigravity(
     };
 
     let mut rollback_backup = None;
-    if dest.exists() {
+    if dest_is_link {
+        remove_symlink(&dest)?;
+    } else if dest.exists() {
         let agy_backup = backup_root.join("antigravity-flock-rollback");
         copy_dir_files(&dest_files, &agy_backup)?;
         rollback_backup = Some(agy_backup.display().to_string());
@@ -437,6 +463,20 @@ fn apply_dsh_desktop(
 
     let symlink_matches = is_symlink_to(&link_path, &src);
     let cordis_path = paths.dsh_cordis_patch_path();
+    if let Ok(meta) = fs::symlink_metadata(&cordis_path) {
+        if crate::detect::is_link_or_junction(&meta) {
+            return Err(FlockError::InvalidRequest(format!(
+                "refusing to patch symlink or junction at {}",
+                cordis_path.display()
+            )));
+        }
+        if !meta.is_file() {
+            return Err(FlockError::InvalidRequest(format!(
+                "refusing to patch non-file path at {}",
+                cordis_path.display()
+            )));
+        }
+    }
     let cordis_existed = cordis_path.exists();
     let original_bytes = if cordis_existed {
         fs::read(&cordis_path)?
@@ -693,11 +733,20 @@ fn rollback_dsh_desktop(
 
 fn inject_token_into_mcp_config(raw: &[u8], token: &str) -> Result<Vec<u8>> {
     let mut val: serde_json::Value = serde_json::from_slice(raw)?;
+    if !val.is_object() {
+        return Err(FlockError::InvalidRequest(
+            "expected top-level JSON object in mcp_config.json".to_string(),
+        ));
+    }
     if let Some(url_val) = val.pointer_mut("/mcpServers/flock/url") {
-        let base = url_val
-            .as_str()
-            .unwrap_or("http://127.0.0.1:47200/mcp?peer=antigravity");
-        let new_url = if base.contains("token=") {
+        let base = url_val.as_str().ok_or_else(|| {
+            FlockError::InvalidRequest(
+                "expected string at /mcpServers/flock/url in mcp_config.json".to_string(),
+            )
+        })?;
+        let new_url = if let Some(replaced) = fill_empty_token_param(base, token) {
+            replaced
+        } else if base.contains("token=") {
             base.to_string()
         } else if base.contains('?') {
             format!("{base}&token={token}")
@@ -711,15 +760,227 @@ fn inject_token_into_mcp_config(raw: &[u8], token: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+fn fill_empty_token_param(url: &str, token: &str) -> Option<String> {
+    let (base, query) = url.split_once('?')?;
+    let mut changed = false;
+    let mut parts = Vec::new();
+    for pair in query.split('&') {
+        if let Some(val) = pair.strip_prefix("token=")
+            && val.is_empty()
+        {
+            parts.push(format!("token={token}"));
+            changed = true;
+        } else {
+            parts.push(pair.to_string());
+        }
+    }
+    changed.then(|| format!("{base}?{}", parts.join("&")))
+}
+
+pub(crate) fn validate_sidecar_manifests(files: &BTreeMap<PathBuf, Vec<u8>>) -> Result<()> {
+    for (rel, bytes) in files {
+        let mut comps = rel.components();
+        let (Some(first), Some(sidecar_name), Some(file_name), None) =
+            (comps.next(), comps.next(), comps.next(), comps.next())
+        else {
+            continue;
+        };
+        if first.as_os_str() != "sidecars" || file_name.as_os_str() != "sidecar.json" {
+            continue;
+        }
+        let sidecar_dir = Path::new("sidecars").join(sidecar_name.as_os_str());
+        validate_one_sidecar_manifest(rel, bytes, |script_name| {
+            let candidate = sidecar_dir.join(script_name);
+            files.contains_key(&candidate)
+        })?;
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_sidecar_manifests_on_disk(plugin_dir: &Path) -> Result<usize> {
+    let sidecars_root = plugin_dir.join("sidecars");
+    if !sidecars_root.is_dir() {
+        return Ok(0);
+    }
+    let canon_root = fs::canonicalize(&sidecars_root)?;
+    let mut validated = 0usize;
+    for entry in fs::read_dir(&sidecars_root)? {
+        let entry = entry?;
+        let sidecar_dir = entry.path();
+        let meta = fs::symlink_metadata(&sidecar_dir)?;
+        if crate::detect::is_link_or_junction(&meta) {
+            return Err(FlockError::InvalidRequest(format!(
+                "sidecar directory must not be a symlink or junction: {}",
+                sidecar_dir.display()
+            )));
+        }
+        if !meta.is_dir() {
+            continue;
+        }
+        let manifest_path = sidecar_dir.join("sidecar.json");
+        let manifest_meta = match fs::symlink_metadata(&manifest_path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        if crate::detect::is_link_or_junction(&manifest_meta) || !manifest_meta.is_file() {
+            return Err(FlockError::InvalidRequest(format!(
+                "sidecar manifest is not a regular file: {}",
+                manifest_path.display()
+            )));
+        }
+        let bytes = fs::read(&manifest_path)?;
+        let canon_sidecar = fs::canonicalize(&sidecar_dir)?;
+        if !canon_sidecar.starts_with(&canon_root) {
+            return Err(FlockError::InvalidRequest(format!(
+                "sidecar directory escapes plugin root: {}",
+                sidecar_dir.display()
+            )));
+        }
+        validate_one_sidecar_manifest(&manifest_path, &bytes, |script_name| {
+            let script_path = sidecar_dir.join(script_name);
+            let Ok(sm) = fs::symlink_metadata(&script_path) else {
+                return false;
+            };
+            if crate::detect::is_link_or_junction(&sm) || !sm.is_file() {
+                return false;
+            }
+            fs::canonicalize(&script_path)
+                .ok()
+                .is_some_and(|c| c.starts_with(&canon_sidecar))
+        })?;
+        validated += 1;
+    }
+    Ok(validated)
+}
+
+fn validate_one_sidecar_manifest(
+    label: &Path,
+    bytes: &[u8],
+    script_exists: impl Fn(&str) -> bool,
+) -> Result<()> {
+    let val: serde_json::Value = serde_json::from_slice(bytes).map_err(|e| {
+        FlockError::InvalidRequest(format!(
+            "invalid sidecar manifest {}: {e}",
+            label.display()
+        ))
+    })?;
+    let obj = val.as_object().ok_or_else(|| {
+        FlockError::InvalidRequest(format!(
+            "sidecar manifest {} must be a JSON object",
+            label.display()
+        ))
+    })?;
+    let command = obj
+        .get("command")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            FlockError::InvalidRequest(format!(
+                "sidecar manifest {} missing non-empty string `command`",
+                label.display()
+            ))
+        })?;
+    let _ = command;
+    if let Some(args_val) = obj.get("args") {
+        let args = args_val.as_array().ok_or_else(|| {
+            FlockError::InvalidRequest(format!(
+                "sidecar manifest {} field `args` must be an array of strings",
+                label.display()
+            ))
+        })?;
+        for arg in args {
+            let s = arg.as_str().ok_or_else(|| {
+                FlockError::InvalidRequest(format!(
+                    "sidecar manifest {} contains non-string entry in `args`",
+                    label.display()
+                ))
+            })?;
+            if s.starts_with('-') {
+                continue;
+            }
+            let lower = s.to_ascii_lowercase();
+            let looks_like_script =
+                lower.ends_with(".mjs") || lower.ends_with(".js") || lower.ends_with(".cjs");
+            if !looks_like_script {
+                continue;
+            }
+            let rel_script = s.strip_prefix("./").unwrap_or(s);
+            let script_path = Path::new(rel_script);
+            let has_parent_ref = script_path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir));
+            if script_path.is_absolute() || has_parent_ref || rel_script.contains('\\') {
+                return Err(FlockError::InvalidRequest(format!(
+                    "sidecar manifest {} script argument `{s}` escapes sidecar directory",
+                    label.display()
+                )));
+            }
+            if !script_exists(rel_script) {
+                return Err(FlockError::InvalidRequest(format!(
+                    "sidecar manifest {} references missing script `{s}`",
+                    label.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn swap_plugin_dir_atomically(dest: &Path, src_files: &BTreeMap<PathBuf, Vec<u8>>) -> Result<()> {
+    let parent = dest.parent().ok_or_else(|| {
+        FlockError::InvalidRequest(format!("destination has no parent: {}", dest.display()))
+    })?;
+    fs::create_dir_all(parent)?;
+    let name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("flock");
+    let pid = std::process::id();
+    let ts = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+    let stage_dir = parent.join(format!(".{name}.flock-stage-{pid}-{ts}"));
+    let old_dir = parent.join(format!(".{name}.flock-old-{pid}-{ts}"));
+
+    if let Err(err) = copy_dir_files(src_files, &stage_dir) {
+        let _ = fs::remove_dir_all(&stage_dir);
+        return Err(err);
+    }
+
+    let had_old = dest.exists();
+    if had_old && let Err(err) = fs::rename(dest, &old_dir) {
+        let _ = fs::remove_dir_all(&stage_dir);
+        return Err(err.into());
+    }
+
+    if let Err(err) = fs::rename(&stage_dir, dest) {
+        if had_old {
+            let _ = fs::rename(&old_dir, dest);
+        }
+        let _ = fs::remove_dir_all(&stage_dir);
+        return Err(err.into());
+    }
+
+    if had_old {
+        let _ = fs::remove_dir_all(&old_dir);
+    }
+    Ok(())
+}
+
 fn collect_dir_files(root: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
     let mut map = BTreeMap::new();
-    collect_recursive(root, root, &mut map)?;
+    let canon_root = fs::canonicalize(root)?;
+    let mut visited_dirs = std::collections::HashSet::new();
+    visited_dirs.insert(canon_root.clone());
+    collect_recursive(root, &canon_root, root, &mut visited_dirs, &mut map)?;
     Ok(map)
 }
 
 fn collect_recursive(
     base: &Path,
+    canon_base: &Path,
     dir: &Path,
+    visited_dirs: &mut std::collections::HashSet<PathBuf>,
     out: &mut BTreeMap<PathBuf, Vec<u8>>,
 ) -> Result<()> {
     for entry in fs::read_dir(dir)? {
@@ -730,10 +991,46 @@ fn collect_recursive(
             continue;
         }
         let path = entry.path();
-        let meta = fs::metadata(&path)?;
-        if meta.is_dir() {
-            collect_recursive(base, &path, out)?;
-        } else if meta.is_file() {
+        let sym_meta = fs::symlink_metadata(&path)?;
+        if crate::detect::is_link_or_junction(&sym_meta) {
+            let canon_target = fs::canonicalize(&path).map_err(|e| {
+                FlockError::InvalidRequest(format!(
+                    "broken symlink or junction inside plugin directory {}: {e}",
+                    path.display()
+                ))
+            })?;
+            if !canon_target.starts_with(canon_base) {
+                return Err(FlockError::InvalidRequest(format!(
+                    "refusing to follow symlink or junction escaping plugin directory: {}",
+                    path.display()
+                )));
+            }
+            if canon_target.is_dir() {
+                if !visited_dirs.insert(canon_target) {
+                    continue;
+                }
+                collect_recursive(base, canon_base, &path, visited_dirs, out)?;
+            } else if canon_target.is_file() {
+                let rel = path
+                    .strip_prefix(base)
+                    .map_err(|e| FlockError::Internal(e.to_string()))?
+                    .to_path_buf();
+                out.insert(rel, fs::read(&path)?);
+            }
+            continue;
+        }
+        if sym_meta.is_dir() {
+            let canon_dir = fs::canonicalize(&path)?;
+            if !canon_dir.starts_with(canon_base) {
+                return Err(FlockError::InvalidRequest(format!(
+                    "directory escapes plugin root: {}",
+                    path.display()
+                )));
+            }
+            if visited_dirs.insert(canon_dir) {
+                collect_recursive(base, canon_base, &path, visited_dirs, out)?;
+            }
+        } else if sym_meta.is_file() {
             let rel = path
                 .strip_prefix(base)
                 .map_err(|e| FlockError::Internal(e.to_string()))?

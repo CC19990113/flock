@@ -590,12 +590,18 @@ pub(crate) fn doctor_descriptor(
                     }
                 };
                 let mcp_valid = mcp_has_transport && mcp_token_ok;
+                let sidecar_res = crate::apply::validate_sidecar_manifests_on_disk(&agy_dest);
+                let (sidecars_ok, sidecar_detail) = match sidecar_res {
+                    Ok(0) => (true, String::new()),
+                    Ok(n) => (true, format!(", sidecars_ok=true ({n})")),
+                    Err(e) => (false, format!(", sidecars_ok=false ({e})")),
+                };
                 (
                     vec![DoctorCheck {
                         name: "antigravity_plugin".to_string(),
-                        ok: plugin_valid && mcp_valid,
+                        ok: plugin_valid && mcp_valid && sidecars_ok,
                         message: format!(
-                            "installed at {} (plugin.json={}, mcp_config.json={}, token_wired={})",
+                            "installed at {} (plugin.json={}, mcp_config.json={}, token_wired={}{sidecar_detail})",
                             agy_dest.display(),
                             plugin_valid,
                             mcp_has_transport,
