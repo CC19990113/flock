@@ -191,6 +191,7 @@ export const MemoryDashboard: React.FC<MemoryDashboardProps> = ({
                       key={st.source}
                       type="button"
                       className={`gm-dist-row ${active ? "active" : ""}`}
+                      aria-pressed={active}
                       onClick={() => onSourceChange(active ? "" : st.source)}
                     >
                       <span className="gm-dist-name">
@@ -226,7 +227,7 @@ export const MemoryDashboard: React.FC<MemoryDashboardProps> = ({
               </div>
 
               {recentErrorsLoading && recentErrors.length === 0 ? (
-                <div className="gm-err-loading">
+                <div className="gm-err-loading" role="status">
                   <RefreshCw size={12} className="spin" />
                   <span>{t.sessiongraph.searching}</span>
                 </div>

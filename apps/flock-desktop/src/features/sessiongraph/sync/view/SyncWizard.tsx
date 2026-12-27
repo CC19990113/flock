@@ -86,7 +86,7 @@ function WizardFooter({ wizard, onClose, onOpenSearch }: {
     return (
       <>
         {stage === "select" && (
-          <span className={styles.summary}>
+          <span className={styles.summary} role="status">
             {fmt(t.summarySelected, {
               sources: selectedSummary.count, sessions: selectedSummary.sessions,
               size: formatBytes(selectedSummary.bytes),
