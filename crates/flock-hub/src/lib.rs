@@ -495,6 +495,7 @@ pub fn build_router(state: Arc<HubState>) -> Router {
             post(workspace_sync::admin_gc_route),
         )
         .route("/ws/ui", get(ws::ws_ui_handler))
+        .merge(memory_v2::memory_v2_write_router())
         .route_layer(middleware::from_fn(auth::require_admin_middleware))
         .with_state(Arc::clone(&state));
 
@@ -689,6 +690,7 @@ pub fn build_router(state: Arc<HubState>) -> Router {
             "/api/v1/federation/workspaces/{id}/ack",
             post(workspace_sync::fed_ack_route),
         )
+        .merge(memory_v2::memory_v2_read_router())
         .with_state(Arc::clone(&state))
         .merge(admin_router)
         .nest("/api/v1/adapters/antigravity", antigravity_router)

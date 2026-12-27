@@ -165,7 +165,7 @@ pub(crate) fn doctor_global_suffix_checks(
 
 const SESSION_SCHEMA: i64 = 7;
 const MAX_WAL_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_MEMORY_BYTES: u64 = 25 * 1024;
+const MAX_MEMORY_BYTES: u64 = 25_000;
 const MAX_MEMORY_LINES: usize = 200;
 const MAX_SYNC_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -204,13 +204,18 @@ fn session_memory_checks(
     sql: impl Fn(&Path, &str) -> io::Result<String>,
 ) -> [DoctorCheck; 6] {
     let dir = home.join("sessiongraph");
-    let db = dir.join("index.db");
-    let wal = dir.join("index.db-wal");
+    let primary = home.join("sessiongraph.db");
+    let (db, wal) =
+        if primary.exists() || home.join("sessiongraph.db-wal").exists() || !dir.exists() {
+            (primary, home.join("sessiongraph.db-wal"))
+        } else {
+            (dir.join("index.db"), dir.join("index.db-wal"))
+        };
     let db_info = fs::metadata(&db).and_then(|meta| {
         if !meta.is_file() {
             return Err(io::Error::other("not a regular file"));
         }
-        fs::File::open(&db)?.read(&mut [0])?;
+        let _bytes_read = fs::File::open(&db)?.read(&mut [0])?;
         Ok(meta)
     });
     let readable = db_info.is_ok();
@@ -350,7 +355,7 @@ fn memory_index_check(path: &Path) -> DoctorCheck {
     match read() {
         Ok((bytes, lines)) => {
             let size = if bytes > MAX_MEMORY_BYTES {
-                format!("MEMORY.md: {bytes} bytes (> 25 KiB)")
+                format!("MEMORY.md: {bytes} bytes (> {MAX_MEMORY_BYTES} bytes)")
             } else {
                 format!("MEMORY.md: {lines} lines, {bytes} bytes")
             };
@@ -426,10 +431,22 @@ fn sync_freshness(dir: &Path, now: SystemTime) -> DoctorCheck {
         Some((file, timestamp.unwrap_or(mtime)))
     });
     let latest = status.or_else(|| {
-        ["index.db", "index.db-wal"]
-            .into_iter()
-            .filter_map(|file| Some((file, modified(file)?)))
-            .max_by_key(|(_, time)| *time)
+        [
+            "sessiongraph.db",
+            "sessiongraph.db-wal",
+            "index.db",
+            "index.db-wal",
+        ]
+        .into_iter()
+        .filter_map(|file| {
+            if file.starts_with("sessiongraph.") {
+                let meta = fs::metadata(dir.parent()?.join(file)).ok()?;
+                let time = meta.modified().ok()?;
+                return meta.is_file().then_some((file, time));
+            }
+            Some((file, modified(file)?))
+        })
+        .max_by_key(|(_, time)| *time)
     });
     let Some((source, time)) = latest else {
         return memory_check(
@@ -683,7 +700,7 @@ mod tests {
         let memory = home.path().join("memory/MEMORY.md");
         fs::write(
             &memory,
-            format!("{}{}", "x\n".repeat(199), "x".repeat(25 * 1024 - 398)),
+            format!("{}{}", "x\n".repeat(199), "x".repeat(25_000 - 398)),
         )
         .unwrap();
         let status = home.path().join("sessiongraph/sync-status.json");
@@ -757,11 +774,7 @@ mod tests {
             .unwrap()
             .set_len(MAX_WAL_BYTES + 1)
             .unwrap();
-        fs::write(
-            home.path().join("memory/MEMORY.md"),
-            "a".repeat(25 * 1024 + 1),
-        )
-        .unwrap();
+        fs::write(home.path().join("memory/MEMORY.md"), "a".repeat(25_000 + 1)).unwrap();
         fs::write(
             home.path().join("sessiongraph/sync_status.json"),
             r#"{"last_success_at":1700000000}"#,

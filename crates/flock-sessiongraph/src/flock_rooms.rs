@@ -41,6 +41,33 @@ impl SessionSourceScanner for FlockRoomsScanner {
         scan_flock_rooms(db_path)
     }
 
+    fn scan_with_health(
+        &self,
+        config: &SessionGraphConfig,
+    ) -> crate::ScanOutcome<DiscoveredSession> {
+        use crate::{ScanHealth, ScanIssue, ScanOutcome};
+        let Some(path) = config.flock_db_path.as_ref() else {
+            return ScanOutcome::unconfigured();
+        };
+        let root = Some(path.clone());
+        match try_scan_flock_rooms(path, false) {
+            Ok(items) => ScanOutcome::from_parts(items, Vec::new(), root),
+            Err(message) => {
+                let health = if message.contains("locked") || message.contains("busy") {
+                    ScanHealth::SharingViolation
+                } else {
+                    ScanHealth::IoError
+                };
+                let issue = ScanIssue {
+                    path: path.clone(),
+                    health,
+                    message,
+                };
+                ScanOutcome::from_parts(Vec::new(), vec![issue], root)
+            }
+        }
+    }
+
     fn parse(
         &self,
         discovered: &DiscoveredSession,

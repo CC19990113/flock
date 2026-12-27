@@ -161,6 +161,44 @@ impl SessionSourceScanner for DshSessionScanner {
         self.resolve_sessions_root(config)
     }
 
+    fn scan_with_health(
+        &self,
+        config: &SessionGraphConfig,
+    ) -> flock_sessiongraph::ScanOutcome<DiscoveredSession> {
+        use flock_sessiongraph::{ScanHealth, ScanIssue, ScanOutcome};
+        let report = DshSessionScanner::scan_with_health(self, config);
+        let root = self.root_path(config);
+        let health = match report.health {
+            DshScanHealth::Empty if root.is_none() => ScanHealth::RootMissing,
+            DshScanHealth::Empty => ScanHealth::Empty,
+            DshScanHealth::Ok => ScanHealth::Ok,
+            DshScanHealth::RootMissing => ScanHealth::RootMissing,
+            DshScanHealth::PermissionDenied => ScanHealth::PermissionDenied,
+            DshScanHealth::SharingViolation => ScanHealth::SharingViolation,
+            DshScanHealth::Partial => ScanHealth::Partial,
+            DshScanHealth::IoError => ScanHealth::IoError,
+        };
+        let issues = report
+            .failures
+            .into_iter()
+            .map(|f| ScanIssue {
+                path: f.path,
+                health: match f.kind {
+                    DshScanFailureKind::PermissionDenied => ScanHealth::PermissionDenied,
+                    DshScanFailureKind::SharingViolation => ScanHealth::SharingViolation,
+                    DshScanFailureKind::IoError => ScanHealth::IoError,
+                },
+                message: format!("{}: {}", f.operation, f.message),
+            })
+            .collect();
+        ScanOutcome {
+            items: report.sessions,
+            health,
+            issues,
+            root,
+        }
+    }
+
     fn scan(&self, config: &SessionGraphConfig) -> Vec<DiscoveredSession> {
         let Some(root) = self.resolve_sessions_root(config) else {
             return Vec::new();

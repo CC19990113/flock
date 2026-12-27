@@ -52,7 +52,7 @@ impl MemoryScope {
         matches!(self, Self::Workspace | Self::Agent)
     }
 
-    fn parse(value: &str) -> Option<Self> {
+    pub fn parse(value: &str) -> Option<Self> {
         match value {
             "global" => Some(Self::Global),
             "workspace" => Some(Self::Workspace),
@@ -82,7 +82,7 @@ impl MemoryType {
         }
     }
 
-    fn parse(value: &str) -> Option<Self> {
+    pub fn parse(value: &str) -> Option<Self> {
         match value {
             "user" => Some(Self::User),
             "feedback" => Some(Self::Feedback),
@@ -105,6 +105,8 @@ pub struct MemoryMetadata {
     pub updated_at_ms: u64,
     pub staleness_days: Option<u64>,
     pub source_refs: Vec<String>,
+    #[serde(default)]
+    pub draft: bool,
 }
 
 impl MemoryMetadata {
@@ -126,6 +128,7 @@ impl MemoryMetadata {
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
             staleness_days: None,
+            draft: false,
             source_refs: Vec::new(),
         }
     }
@@ -808,7 +811,7 @@ impl MemoryVault {
 
     // Keep the same lock file across atomic renames and independent vault handles.
     // The OS releases the exclusive lock when the handle closes, including on exit.
-    fn lock_writes(&self) -> Result<File> {
+    pub fn lock_writes(&self) -> Result<File> {
         let path = self.root.join(".vault.lock");
         self.ensure_existing_within_root(&path)?;
         let file = OpenOptions::new()
@@ -904,6 +907,9 @@ fn serialize_frontmatter(metadata: &MemoryMetadata) -> Result<String> {
         "source_refs: {}",
         json_array(&metadata.source_refs)?
     ));
+    if metadata.draft {
+        lines.push("draft: true".to_owned());
+    }
     lines.push("---".to_owned());
     Ok(lines.join("\n"))
 }
@@ -914,7 +920,17 @@ fn parse_note_bytes(bytes: &[u8]) -> Result<(MemoryMetadata, String)> {
     parse_note(text)
 }
 
-fn parse_note(text: &str) -> Result<(MemoryMetadata, String)> {
+/// Serialize a note for a caller publishing a group of files under the vault lock.
+pub fn encode_note(metadata: &MemoryMetadata, body: &str) -> Result<String> {
+    let prepared = SecretPolicy::Reject.prepare_note(metadata, body, redact::redact_text)?;
+    let frontmatter = serialize_frontmatter(&prepared.metadata)?;
+    if scan_for_secrets(&frontmatter) {
+        return Err(VaultError::SecretDetected);
+    }
+    Ok(canonical_content(&frontmatter, &prepared.body))
+}
+
+pub fn parse_note(text: &str) -> Result<(MemoryMetadata, String)> {
     let text = normalize_newlines(text);
     let mut lines = text.split('\n');
     if lines.next() != Some("---") {
@@ -947,6 +963,7 @@ fn parse_note(text: &str) -> Result<(MemoryMetadata, String)> {
                 | "updated_at_ms"
                 | "staleness_days"
                 | "source_refs"
+                | "draft"
         ) {
             return Err(VaultError::Frontmatter("unknown or empty key".to_owned()));
         }
@@ -988,6 +1005,11 @@ fn parse_note(text: &str) -> Result<(MemoryMetadata, String)> {
         updated_at_ms,
         staleness_days,
         source_refs,
+        draft: match fields.get("draft").map(String::as_str) {
+            None | Some("false") => false,
+            Some("true") => true,
+            _ => return Err(VaultError::Frontmatter("invalid draft flag".into())),
+        },
     };
     validate_metadata(&metadata)?;
     Ok((metadata, body))
@@ -1316,6 +1338,7 @@ mod tests {
             created_at_ms: now,
             updated_at_ms: now,
             staleness_days: None,
+            draft: false,
             source_refs: vec!["local-note".to_owned()],
         }
     }

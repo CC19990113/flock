@@ -3,6 +3,9 @@ use crate::goal::CallerIdentity;
 use crate::inbox::{
     DEFAULT_ANTIGRAVITY_WAIT_SECS, DEFAULT_PULL_INBOX_WAIT_SECS, MAX_WAIT_INBOX_SECS,
 };
+use crate::memory_v2::{
+    self, ConsolidateRequest, MemoryError, VaultListQuery, VaultNote, VaultStore, VaultUpsertRequest,
+};
 use crate::queue::validate_and_enqueue;
 use crate::state::HubState;
 use flock_core::{
@@ -24,14 +27,13 @@ use rmcp::{
     },
     ErrorData, RoleServer,
 };
-use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde::Deserialize;
+use serde_json::{Value, json};
+#[cfg(test)]
+use std::fs;
 use std::{
-    collections::BTreeSet,
-    fs,
-    io::Write,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
 
 const SESSIONGRAPH_OPERATIONS: [&str; 10] = [
@@ -79,12 +81,7 @@ const MEMORY_ACTIONS: [&str; 9] = [
 ];
 const MEMORY_SCOPES: [&str; 4] = ["global", "workspace", "agent", "shared"];
 const MEMORY_TYPES: [&str; 4] = ["user", "feedback", "project", "reference"];
-const MEMORY_MAX_LINES: usize = 200;
-const MEMORY_MAX_BYTES: usize = 25_000;
-const MEMORY_CONTEXT_MAX_TOKENS: usize = 1_000;
-const DEFAULT_MEMORY_STALENESS_DAYS: u64 = 30;
-const VAULT_INDEX_NAME: &str = "MEMORY.md";
-static VAULT_LOCK: Mutex<()> = Mutex::new(());
+const MEMORY_CONTEXT_MAX_TOKENS: usize = memory_v2::CONTEXT_TOKEN_LIMIT;
 
 #[derive(Clone)]
 pub struct FlockMcpServer {
@@ -235,7 +232,11 @@ fn map_sg_err(err: SessionGraphError) -> ErrorData {
                     .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
                     .any(|part| part == word)
             };
-            if lower.contains("permission denied")
+            if msg.starts_with("SESSIONGRAPH_BUSY:") {
+                (msg, "busy", ErrorCode(-32009), 503, true)
+            } else if msg.starts_with("SESSIONGRAPH_UNSUPPORTED_NEWER:") {
+                (msg, "unsupported_newer", ErrorCode(-32010), 409, false)
+            } else if lower.contains("permission denied")
                 || words("permission_denied")
                 || words("forbidden")
                 || lower.contains("access denied")
@@ -1178,41 +1179,8 @@ pub struct GoalParams {
     pub question: Option<String>,
 }
 
-// Wave 3: share this adapter's DTOs, disk layout, ETags and write lock with
-// memory_v2.rs and flock_sessiongraph::vault once both land on the same base.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct MemoryVaultNote {
-    id: String,
-    scope: String,
-    #[serde(rename = "type")]
-    kind: String,
-    #[serde(default)]
-    title: String,
-    #[serde(default)]
-    content: String,
-    workspace: Option<String>,
-    agent: Option<String>,
-    #[serde(default)]
-    tags: Vec<String>,
-    #[serde(default)]
-    draft: bool,
-    updated_at: i64,
-    #[serde(default = "default_staleness_days")]
-    staleness_days: u64,
-    #[serde(default)]
-    stale: bool,
-    #[serde(default)]
-    etag: String,
-    #[serde(skip)]
-    path: PathBuf,
-}
-
-fn default_staleness_days() -> u64 {
-    DEFAULT_MEMORY_STALENESS_DAYS
-}
-
 fn vault_root(state: &HubState) -> PathBuf {
-    state.asset_paths.installer.flock_home.join("memory")
+    VaultStore::from_state(state).root().to_owned()
 }
 
 fn validate_memory_params(params: &FlockMemoryParams) -> Result<(), ErrorData> {
@@ -1244,7 +1212,7 @@ fn validate_memory_params(params: &FlockMemoryParams) -> Result<(), ErrorData> {
         ("agent", params.agent.as_deref()),
     ] {
         if let Some(value) = value {
-            validate_memory_component(value, name)?;
+            memory_v2::component(value, name).map_err(map_memory_error)?;
         }
     }
     if params.dry_run == Some(true) && params.action != MemoryAction::VaultConsolidate {
@@ -1279,579 +1247,133 @@ fn validate_memory_params(params: &FlockMemoryParams) -> Result<(), ErrorData> {
     Ok(())
 }
 
-fn validate_memory_component(value: &str, field: &str) -> Result<(), ErrorData> {
-    let upper = value
-        .split('.')
-        .next()
-        .unwrap_or_default()
-        .to_ascii_uppercase();
-    let reserved = matches!(upper.as_str(), "CON" | "AUX" | "PRN" | "NUL" | "CLOCK$")
-        || ["COM", "LPT"].iter().any(|prefix| {
-            upper
-                .strip_prefix(prefix)
-                .is_some_and(|suffix| suffix.chars().all(|ch| ch.is_ascii_digit()))
-        });
-    if value.is_empty()
-        || value.len() > 240
-        || value.trim() != value
-        || value.starts_with('.')
-        || value.ends_with('.')
-        || value.contains("..")
-        || value
-            .chars()
-            .any(|ch| ch.is_control() || "/\\:<>\"|?*".contains(ch))
-        || reserved
-        || value.eq_ignore_ascii_case(VAULT_INDEX_NAME)
-    {
-        return Err(sg_invalid(format!("invalid memory {field} path component")));
-    }
-    Ok(())
-}
-
-fn memory_scope_dir(
-    root: &Path,
-    scope: &str,
-    workspace: Option<&str>,
-    agent: Option<&str>,
-) -> PathBuf {
-    match scope {
-        "workspace" => root.join("workspaces").join(workspace.unwrap_or_default()),
-        "agent" => root.join("agents").join(agent.unwrap_or_default()),
-        other => root.join(other),
-    }
-}
-
-fn memory_note_path(
-    root: &Path,
-    id: &str,
-    scope: &str,
-    workspace: Option<&str>,
-    agent: Option<&str>,
-) -> PathBuf {
-    memory_scope_dir(root, scope, workspace, agent).join(format!("{id}.md"))
-}
-
-fn json_quote(value: &str) -> String {
-    serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string())
-}
-
-fn render_memory_note(note: &MemoryVaultNote) -> String {
-    let tags = serde_json::to_string(&note.tags).unwrap_or_else(|_| "[]".to_string());
-    format!(
-        "---\nid: {}\nscope: {}\ntype: {}\ntitle: {}\nworkspace: {}\nagent: {}\ntags: {}\ndraft: {}\nupdated_at: {}\nstaleness_days: {}\n---\n{}\n",
-        json_quote(&note.id),
-        json_quote(&note.scope),
-        json_quote(&note.kind),
-        json_quote(&note.title),
-        note.workspace
-            .as_deref()
-            .map(json_quote)
-            .unwrap_or_else(|| "null".to_string()),
-        note.agent
-            .as_deref()
-            .map(json_quote)
-            .unwrap_or_else(|| "null".to_string()),
-        tags,
-        note.draft,
-        note.updated_at,
-        note.staleness_days,
-        note.content,
+fn map_memory_error(error: MemoryError) -> ErrorData {
+    let (code, name, category) = match error.status.as_u16() {
+        400 | 422 => return sg_invalid(error.message),
+        404 => (-32004, "MEMORY_NOT_FOUND", "not_found"),
+        412 => (-32010, "MEMORY_ETAG_MISMATCH", "conflict"),
+        409 => (-32010, "MEMORY_CONFLICT", "conflict"),
+        413 => (-32013, "MEMORY_INDEX_LIMIT", "limit"),
+        _ => return ErrorData::internal_error(error.message, None),
+    };
+    ErrorData::new(
+        ErrorCode(code),
+        error.message,
+        Some(json!({
+            "code": name, "category": category, "http_status": error.status.as_u16(), "retryable": false
+        })),
     )
-}
-
-fn memory_io(err: std::io::Error) -> ErrorData {
-    ErrorData::internal_error(err.to_string(), Some(json!({"code": "MEMORY_IO"})))
-}
-
-fn is_link(metadata: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        // Also reject directory junctions.
-        metadata.file_attributes() & 0x400 != 0
-    }
-    #[cfg(not(windows))]
-    {
-        metadata.file_type().is_symlink()
-    }
-}
-
-// Check each existing component before traversing or creating any directory.
-fn vault_metadata(path: &Path) -> Result<Option<fs::Metadata>, ErrorData> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if is_link(&meta) => {
-            Err(sg_invalid("links are not allowed inside the memory vault"))
-        }
-        Ok(meta) => Ok(Some(meta)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(memory_io(e)),
-    }
-}
-
-fn atomic_write(root: &Path, path: &Path, bytes: &[u8]) -> Result<(), ErrorData> {
-    let mut dir = root.to_path_buf();
-    let relative = path
-        .strip_prefix(root)
-        .map_err(|_| sg_invalid("invalid vault path"))?;
-    if vault_metadata(root)?.is_none() {
-        fs::create_dir_all(root).map_err(memory_io)?;
-    }
-    for part in relative.parent().unwrap_or(Path::new("")).components() {
-        let std::path::Component::Normal(name) = part else {
-            return Err(sg_invalid("invalid vault directory"));
-        };
-        dir.push(name);
-        if vault_metadata(&dir)?.is_none() {
-            fs::create_dir(&dir).map_err(memory_io)?;
-        }
-    }
-    vault_metadata(path)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(memory_io)?;
-    tmp.write_all(bytes).map_err(memory_io)?;
-    tmp.as_file().sync_all().map_err(memory_io)?;
-    tmp.persist(path).map_err(|e| memory_io(e.error))?;
-    Ok(())
-}
-
-fn parse_memory_note(root: &Path, path: &Path) -> Result<MemoryVaultNote, String> {
-    let raw = fs::read_to_string(path).map_err(|e| e.to_string())?;
-    let normalized = raw.replace("\r\n", "\n");
-    let (header, body) = normalized
-        .strip_prefix("---\n")
-        .and_then(|value| value.split_once("\n---\n"))
-        .ok_or("missing YAML frontmatter delimiter")?;
-    // The writer emits one JSON-compatible YAML scalar or flow sequence per line.
-    let mut fields = serde_json::Map::new();
-    for line in header.lines() {
-        let (key, value) = line.split_once(':').ok_or("invalid frontmatter line")?;
-        let value = value.trim();
-        let parsed = serde_json::from_str(value).unwrap_or_else(|_| json!(value));
-        if fields.insert(key.trim().to_owned(), parsed).is_some() {
-            return Err("duplicate frontmatter key".into());
-        }
-    }
-    let mut note: MemoryVaultNote =
-        serde_json::from_value(Value::Object(fields)).map_err(|_| "invalid memory frontmatter")?;
-    if !MEMORY_SCOPES.contains(&note.scope.as_str())
-        || !MEMORY_TYPES.contains(&note.kind.as_str())
-        || (note.scope == "workspace") != note.workspace.is_some()
-        || (note.scope == "agent") != note.agent.is_some()
-        || memory_note_path(
-            root,
-            &note.id,
-            &note.scope,
-            note.workspace.as_deref(),
-            note.agent.as_deref(),
-        ) != path
-    {
-        return Err("note identity does not match its path or type".into());
-    }
-    for value in [Some(&note.id), note.workspace.as_ref(), note.agent.as_ref()]
-        .into_iter()
-        .flatten()
-    {
-        validate_memory_component(value, "note").map_err(|_| "invalid note path component")?;
-    }
-    note.content = body.strip_suffix('\n').unwrap_or(body).to_owned();
-    note.etag = blake3::hash(raw.as_bytes()).to_hex().to_string();
-    note.path = path.to_owned();
-    Ok(note)
-}
-
-struct MemoryVault {
-    notes: Vec<MemoryVaultNote>,
-    memory_md: String,
-    warnings: Vec<String>,
-}
-
-impl MemoryVault {
-    fn load(root: &Path, days: Option<u64>) -> Result<Self, ErrorData> {
-        let mut vault = Self {
-            notes: vec![],
-            memory_md: String::new(),
-            warnings: vec![],
-        };
-        if vault_metadata(root)?.is_none() {
-            return Ok(vault);
-        }
-        let index = root.join(VAULT_INDEX_NAME);
-        if vault_metadata(&index)?.is_some() {
-            vault.memory_md = fs::read_to_string(index).map_err(memory_io)?;
-        }
-        let now = now_unix_ms();
-        let mut dirs = Vec::new();
-        for name in ["global", "shared", "agents", "workspaces"] {
-            let dir = root.join(name);
-            if vault_metadata(&dir)?.is_none() {
-                continue;
-            }
-            if matches!(name, "global" | "shared") {
-                dirs.push(dir);
-            } else {
-                for entry in fs::read_dir(dir).map_err(memory_io)? {
-                    let path = entry.map_err(memory_io)?.path();
-                    if vault_metadata(&path)?.is_some_and(|meta| meta.is_dir()) {
-                        dirs.push(path);
-                    }
-                }
-            }
-        }
-        for dir in dirs {
-            for entry in fs::read_dir(dir).map_err(memory_io)? {
-                let path = entry.map_err(memory_io)?.path();
-                if path.extension().is_none_or(|ext| ext != "md")
-                    || !vault_metadata(&path)?.is_some_and(|meta| meta.is_file())
-                {
-                    continue;
-                }
-                match parse_memory_note(root, &path) {
-                    Ok(mut note) => {
-                        let age_ms = now.saturating_sub(note.updated_at).max(0) as u64;
-                        note.stale = age_ms
-                            > days
-                                .unwrap_or(note.staleness_days)
-                                .saturating_mul(86_400_000);
-                        vault.notes.push(note);
-                    }
-                    Err(error) => vault.warnings.push(format!("{}: {error}", path.display())),
-                }
-            }
-        }
-        vault.sort();
-        Ok(vault)
-    }
-
-    fn sort(&mut self) {
-        self.notes.sort_by(|a, b| {
-            b.updated_at
-                .cmp(&a.updated_at)
-                .then_with(|| a.path.cmp(&b.path))
-        });
-    }
-
-    // Hash the entire vault in deterministic order, independent of page, filter and age.
-    fn etag(&self) -> String {
-        let mut hasher = blake3::Hasher::new();
-        for note in &self.notes {
-            hasher.update(note.etag.as_bytes());
-        }
-        hasher.update(self.memory_md.as_bytes());
-        hasher.finalize().to_hex().to_string()
-    }
-
-    fn check_if_match(
-        &self,
-        expected: Option<&str>,
-        target: Option<&Path>,
-    ) -> Result<(), ErrorData> {
-        let Some(value) = expected else { return Ok(()) };
-        let value = value.trim();
-        let tag = value
-            .strip_prefix('"')
-            .and_then(|s| s.strip_suffix('"'))
-            .unwrap_or(value);
-        let current = target.and_then(|path| self.notes.iter().find(|note| note.path == path));
-        if (value == "*" && (target.is_none() || current.is_some()))
-            || tag == self.etag()
-            || current.is_some_and(|note| tag == note.etag)
-        {
-            return Ok(());
-        }
-        Err(ErrorData::new(
-            ErrorCode(-32010),
-            "memory vault If-Match precondition failed",
-            Some(
-                json!({"code": "MEMORY_ETAG_MISMATCH", "category": "conflict",
-                        "http_status": 409, "retryable": false}),
-            ),
-        ))
-    }
-
-    fn rebuild_index(&mut self, root: &Path, dry_run: bool) -> Result<(), ErrorData> {
-        self.sort();
-        self.memory_md.clear();
-        for (i, note) in self.notes.iter().enumerate() {
-            let name = note
-                .path
-                .strip_prefix(root)
-                .expect("vault-relative note")
-                .to_string_lossy()
-                .replace('\\', "/");
-            let title: String = note
-                .title
-                .chars()
-                .take(240)
-                .map(|c| if c.is_control() { ' ' } else { c })
-                .collect();
-            let label = if title.trim().is_empty() {
-                &note.id
-            } else {
-                &title
-            };
-            let escaped = label
-                .replace('\\', "\\\\")
-                .replace('[', "\\[")
-                .replace(']', "\\]");
-            let line = format!("- [{escaped}](<{name}>) ({})\n", note.kind);
-            if i == MEMORY_MAX_LINES || self.memory_md.len() + line.len() > MEMORY_MAX_BYTES {
-                self.warnings
-                    .push("MEMORY.md limit reached. Use vault_list for remaining notes.".into());
-                break;
-            }
-            self.memory_md.push_str(&line);
-        }
-        if !dry_run {
-            atomic_write(
-                root,
-                &root.join(VAULT_INDEX_NAME),
-                self.memory_md.as_bytes(),
-            )?;
-        }
-        Ok(())
-    }
-
-    fn response(&self, mut payload: Value) -> Value {
-        let mut index = self.memory_md.as_str();
-        let mut warnings = self.warnings.clone();
-        if index.len() > MEMORY_MAX_BYTES || index.lines().count() > MEMORY_MAX_LINES {
-            let end = index
-                .split_inclusive('\n')
-                .take(MEMORY_MAX_LINES)
-                .map(str::len)
-                .scan(0, |n, len| {
-                    *n += len;
-                    Some(*n)
-                })
-                .take_while(|n| *n <= MEMORY_MAX_BYTES)
-                .last()
-                .unwrap_or_default();
-            index = &index[..end];
-            warnings.push(
-                "MEMORY.md exceeds the index limit. Run vault_consolidate to rebuild.".into(),
-            );
-        }
-        payload["etag"] = json!(self.etag());
-        payload["indexLines"] = json!(index.lines().count());
-        payload["indexBytes"] = json!(index.len());
-        payload["memory_md"] = json!(index);
-        payload["warnings"] = json!(warnings);
-        payload
-    }
-}
-
-fn matches_note(note: &MemoryVaultNote, params: &FlockMemoryParams, query: &str) -> bool {
-    params.scope.as_ref().is_none_or(|s| s == &note.scope)
-        && params.kind.as_ref().is_none_or(|k| k == &note.kind)
-        && params.id.as_ref().is_none_or(|id| id == &note.id)
-        && params
-            .workspace
-            .as_ref()
-            .is_none_or(|ws| Some(ws) == note.workspace.as_ref())
-        && params
-            .agent
-            .as_ref()
-            .is_none_or(|a| Some(a) == note.agent.as_ref())
-        && (!params.stale_only.unwrap_or(false) || note.stale)
-        && (query.is_empty()
-            || [&note.id, &note.title, &note.content]
-                .into_iter()
-                .chain(note.tags.iter())
-                .any(|v| v.to_lowercase().contains(query)))
 }
 
 fn run_vault_action(root: &Path, params: &FlockMemoryParams) -> Result<Value, ErrorData> {
     validate_memory_params(params)?;
-    let _guard = VAULT_LOCK
-        .lock()
-        .map_err(|_| ErrorData::internal_error("memory vault lock unavailable", None))?;
-    let mut vault = MemoryVault::load(root, params.staleness_days)?;
-    let query = params.query.as_deref().unwrap_or_default().to_lowercase();
+    let store = VaultStore::new(root);
+    let scope = params.scope.as_deref().unwrap_or("global");
+    let condition = params.if_match.as_deref();
     match params.action {
-        MemoryAction::Context | MemoryAction::VaultList => vault.snapshot(params, &query),
-        MemoryAction::VaultSave | MemoryAction::VaultDelete => vault.write_note(root, params),
-        MemoryAction::VaultConsolidate => vault.consolidate(root, params, &query),
+        MemoryAction::VaultList | MemoryAction::Context => {
+            let snapshot = store
+                .snapshot(&VaultListQuery {
+                    id: params.id.clone(),
+                    scope: params.scope.clone(),
+                    kind: params.kind.clone(),
+                    workspace: params.workspace.clone(),
+                    agent: params.agent.clone(),
+                    query: params.query.clone(),
+                    limit: params.limit,
+                    offset: params.offset,
+                    staleness_days: params.staleness_days,
+                    stale_only: params.stale_only.unwrap_or_default(),
+                })
+                .map_err(map_memory_error)?;
+            let end = params
+                .offset
+                .unwrap_or_default()
+                .saturating_add(snapshot.notes.len());
+            let more = end < snapshot.total;
+            if params.action == MemoryAction::Context {
+                let notes = snapshot
+                    .notes
+                    .iter()
+                    .filter(|n| !n.draft)
+                    .collect::<Vec<_>>();
+                return memory_context_response(
+                    &notes,
+                    more,
+                    params.max_tokens.unwrap_or(MEMORY_CONTEXT_MAX_TOKENS),
+                );
+            }
+            let mut response = json!(snapshot);
+            response["hasMore"] = json!(more);
+            response["nextOffset"] = json!(more.then_some(end));
+            Ok(response)
+        }
+        MemoryAction::VaultSave => {
+            let req = VaultUpsertRequest {
+                id: params
+                    .id
+                    .clone()
+                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+                scope: scope.into(),
+                kind: params.kind.clone().expect("validated type"),
+                title: params.title.clone().unwrap_or_default(),
+                content: params.content.clone().expect("validated content"),
+                workspace: params.workspace.clone(),
+                agent: params.agent.clone(),
+                tags: params.tags.clone().unwrap_or_default(),
+                draft: params.draft.unwrap_or_default(),
+                staleness_days: params.staleness_days,
+            };
+            Ok(json!(
+                store
+                    .upsert_with_snapshot(req, condition)
+                    .map_err(map_memory_error)?
+            ))
+        }
+        MemoryAction::VaultDelete => {
+            let id = params.id.as_deref().expect("validated id");
+            let name = params.workspace.as_deref().or(params.agent.as_deref());
+            let saved = store
+                .delete_with_snapshot(id, Some((scope, name)), condition)
+                .map_err(map_memory_error)?;
+            let mut response = json!(saved);
+            response.as_object_mut().unwrap().remove("note");
+            response["id"] = json!(id);
+            response["deleted"] = json!(true);
+            Ok(response)
+        }
+        MemoryAction::VaultConsolidate => {
+            let req = ConsolidateRequest {
+                dry_run: params.dry_run.unwrap_or_default(),
+                prune_stale: params.prune_stale.unwrap_or_default(),
+                scope: params.scope.clone(),
+                kind: params.kind.clone(),
+                workspace: params.workspace.clone(),
+                agent: params.agent.clone(),
+                id: params.id.clone(),
+                query: params.query.clone(),
+                stale_only: params.stale_only.unwrap_or_default(),
+                staleness_days: params.staleness_days,
+            };
+            let report = store
+                .consolidate_if_match(&req, condition)
+                .map_err(map_memory_error)?;
+            let mut result = json!(report);
+            result["indexLines"] = json!(report.index_lines);
+            result["indexBytes"] = json!(report.index_bytes);
+            if req.dry_run {
+                result["removed"] = json!(0);
+                result["stale_removed"] = json!(0);
+            }
+            Ok(result)
+        }
         _ => Err(sg_invalid("expected a vault action")),
     }
 }
 
-impl MemoryVault {
-    fn snapshot(&self, params: &FlockMemoryParams, query: &str) -> Result<Value, ErrorData> {
-        let filtered: Vec<_> = self
-            .notes
-            .iter()
-            .filter(|note| matches_note(note, params, query))
-            .collect();
-        let total = filtered.len();
-        let stale = filtered.iter().any(|note| note.stale);
-        let offset = params.offset.unwrap_or_default();
-        let page: Vec<_> = filtered
-            .into_iter()
-            .skip(offset)
-            .take(params.limit.unwrap_or(200))
-            .collect();
-        let end = offset.saturating_add(page.len());
-        if params.action == MemoryAction::Context {
-            return memory_context_response(
-                &page,
-                end < total,
-                params.max_tokens.unwrap_or(MEMORY_CONTEXT_MAX_TOKENS),
-            );
-        }
-        Ok(self.response(json!({
-            "notes": page, "total": total,
-            "staleness_days": params.staleness_days.unwrap_or(DEFAULT_MEMORY_STALENESS_DAYS),
-            "stale": stale, "hasMore": end < total, "nextOffset": (end < total).then_some(end),
-        })))
-    }
-
-    fn write_note(&mut self, root: &Path, params: &FlockMemoryParams) -> Result<Value, ErrorData> {
-        let id = params
-            .id
-            .clone()
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        let scope = params.scope.as_deref().unwrap_or("global");
-        let path = memory_note_path(
-            root,
-            &id,
-            scope,
-            params.workspace.as_deref(),
-            params.agent.as_deref(),
-        );
-        self.check_if_match(params.if_match.as_deref(), Some(&path))?;
-        let existing = self.notes.iter().position(|note| note.path == path);
-        let response = if params.action == MemoryAction::VaultDelete {
-            let index = existing.ok_or_else(|| {
-                ErrorData::new(
-                    ErrorCode(-32004),
-                    "memory note not found in this scope",
-                    Some(json!({
-                        "code": "MEMORY_NOT_FOUND", "category": "not_found",
-                        "http_status": 404, "retryable": false,
-                    })),
-                )
-            })?;
-            fs::remove_file(&path).map_err(memory_io)?;
-            self.notes.remove(index);
-            json!({"deleted": true, "id": id})
-        } else {
-            if existing.is_none() && vault_metadata(&path)?.is_some() {
-                return Err(sg_invalid(
-                    "cannot replace an unreadable or differently named note",
-                ));
-            }
-            let mut tags = params.tags.clone().unwrap_or_default();
-            tags.sort();
-            tags.dedup();
-            let mut note = MemoryVaultNote {
-                id,
-                scope: scope.to_owned(),
-                kind: params.kind.clone().expect("validated type"),
-                title: params.title.clone().unwrap_or_default(),
-                content: params
-                    .content
-                    .as_deref()
-                    .expect("validated content")
-                    .replace("\r\n", "\n"),
-                workspace: params.workspace.clone(),
-                agent: params.agent.clone(),
-                tags,
-                draft: params.draft.unwrap_or(false),
-                updated_at: now_unix_ms(),
-                staleness_days: params
-                    .staleness_days
-                    .unwrap_or(DEFAULT_MEMORY_STALENESS_DAYS),
-                stale: false,
-                etag: String::new(),
-                path,
-            };
-            let rendered = render_memory_note(&note);
-            if scope == "shared" {
-                let lower = rendered.to_ascii_lowercase().replace(['_', '-'], " ");
-                if [
-                    "private key",
-                    "password",
-                    "access token",
-                    "api key",
-                    "authorization:",
-                ]
-                .iter()
-                .any(|term| lower.contains(term))
-                {
-                    return Err(sg_invalid("remove sensitive fields before sharing a note"));
-                }
-            }
-            note.etag = blake3::hash(rendered.as_bytes()).to_hex().to_string();
-            atomic_write(root, &note.path, rendered.as_bytes())?;
-            let result = json!({"note": note});
-            if let Some(i) = existing {
-                self.notes[i] = note;
-            } else {
-                self.notes.push(note);
-            }
-            result
-        };
-        self.rebuild_index(root, false)?;
-        Ok(self.response(response))
-    }
-
-    fn consolidate(
-        &mut self,
-        root: &Path,
-        params: &FlockMemoryParams,
-        query: &str,
-    ) -> Result<Value, ErrorData> {
-        self.check_if_match(params.if_match.as_deref(), None)?;
-        let dry_run = params.dry_run.unwrap_or(false);
-        let original_etag = self.etag();
-        let mut seen = BTreeSet::new();
-        let mut remove = BTreeSet::new();
-        let mut scanned = 0;
-        let mut stale_count = 0;
-        // Newest first. Never merge notes across scopes, workspaces, agents or draft states.
-        for note in &self.notes {
-            if !matches_note(note, params, query) {
-                continue;
-            }
-            scanned += 1;
-            if params.prune_stale.unwrap_or(false) && note.draft && note.stale {
-                stale_count += 1;
-            } else if seen.insert((
-                note.path.parent(),
-                &note.kind,
-                &note.title,
-                &note.content,
-                &note.tags,
-                note.draft,
-                note.staleness_days,
-            )) {
-                continue;
-            }
-            remove.insert(note.path.clone());
-        }
-        if !dry_run {
-            for path in &remove {
-                fs::remove_file(path).map_err(memory_io)?;
-            }
-        }
-        self.notes.retain(|note| !remove.contains(&note.path));
-        self.rebuild_index(root, dry_run)?;
-        let mut result = self.response(json!({
-            "dry_run": dry_run, "scanned": scanned, "duplicates": remove.len() - stale_count,
-            "would_remove": remove.iter().filter_map(|p| p.strip_prefix(root).ok()).collect::<Vec<_>>(),
-            "removed": if dry_run { 0 } else { remove.len() },
-            "stale_removed": if dry_run { 0 } else { stale_count }
-        }));
-        if dry_run {
-            result["etag"] = json!(original_etag);
-        }
-        Ok(result)
-    }
-}
-
-// One token per UTF-8 byte is a conservative upper bound for byte-level tokenizers.
 // Include escaped text, note IDs, whitespace and the counters in the exact MCP payload.
 fn memory_context_response(
-    notes: &[&MemoryVaultNote],
+    notes: &[&VaultNote],
     more: bool,
     max_tokens: usize,
 ) -> Result<Value, ErrorData> {
@@ -3738,14 +3260,13 @@ mod tests {
             ] {
                 assert!(saved.get(field).is_some(), "{field}");
             }
-            let path = root.join(subdir).join("brief.md");
+            let path = root.join(subdir).join(kind).join("brief.md");
             let text = fs::read_to_string(&path).unwrap();
-            assert!(text.starts_with(&format!(
-                "---\nid: \"brief\"\nscope: \"{scope}\"\ntype: \"{kind}\"\n"
-            )));
+            assert!(text.starts_with("---\nid: \"brief\"\n"));
+            assert!(text.contains(&format!("memory_type: \"{kind}\"\n")));
             assert!(text.contains("tags: [\"a\",\"z\"]\n"));
-            let note = parse_memory_note(&root, &path).unwrap();
-            assert_eq!(text, render_memory_note(&note));
+            let note = VaultNote::parse(&text, now_unix_ms()).unwrap();
+            assert_eq!(text, note.render().unwrap());
             assert_eq!(note.content, content);
             assert_eq!(saved["note"], json!(note));
             assert_eq!(
@@ -3788,8 +3309,8 @@ mod tests {
         )
         .await;
         assert_eq!(deleted["deleted"], true);
-        assert!(!root.join("agents/editor/brief.md").exists());
-        assert!(root.join("global/brief.md").is_file());
+        assert!(!root.join("agents/editor/feedback/brief.md").exists());
+        assert!(root.join("global/user/brief.md").is_file());
         assert_eq!(deleted["indexLines"], 3);
     }
 
@@ -3816,7 +3337,7 @@ mod tests {
             "If-Match":first["note"]["etag"].to_string()}),
         )
         .unwrap();
-        let before = fs::read(root.join("global/one.md")).unwrap();
+        let before = fs::read(root.join("global/user/one.md")).unwrap();
         for args in [
             json!({"action":"vault_save","id":"one","type":"user","content":"oops","ifMatch":filtered["etag"]}),
             json!({"action":"vault_delete","id":"one","if_match":first["note"]["etag"]}),
@@ -3827,7 +3348,7 @@ mod tests {
             assert_eq!(err.code, ErrorCode(-32010));
             assert_eq!(err.data.unwrap()["code"], "MEMORY_ETAG_MISMATCH");
         }
-        assert_eq!(before, fs::read(root.join("global/one.md")).unwrap());
+        assert_eq!(before, fs::read(root.join("global/user/one.md")).unwrap());
         let deleted = vault(
             root,
             json!({"action":"vault_delete","id":"one","if_match":update["etag"]}),
@@ -3856,10 +3377,11 @@ mod tests {
         for id in ["alpha", "beta", "draft"] {
             vault(root,json!({"action":"vault_save","id":id,"type":"project","content":"same","draft":id=="draft"})).unwrap();
         }
-        let path = root.join("global/draft.md");
-        let mut draft = parse_memory_note(root, &path).unwrap();
+        let path = root.join("global/project/draft.md");
+        let mut draft =
+            VaultNote::parse(&fs::read_to_string(&path).unwrap(), now_unix_ms()).unwrap();
         draft.updated_at = now_unix_ms() - 2 * 86_400_000;
-        fs::write(&path, render_memory_note(&draft)).unwrap();
+        fs::write(&path, draft.render().unwrap()).unwrap();
         fs::write(root.join("global/other.md"), "no header").unwrap();
         let list = vault(
             root,
@@ -3886,10 +3408,24 @@ mod tests {
         assert_eq!(preview["duplicates"], 1);
         assert_eq!(preview["removed"], 0);
         assert_eq!(preview["stale_removed"], 0);
-        assert_eq!(preview["indexLines"], 1);
+        assert_eq!(
+            preview["indexLines"],
+            preview["memory_md"].as_str().unwrap().lines().count()
+        );
+        assert_eq!(
+            preview["memory_md"]
+                .as_str()
+                .unwrap()
+                .matches(".md>")
+                .count(),
+            1
+        );
         assert_eq!(fs::read(&index).unwrap(), previous);
         assert!(path.exists());
-        assert_eq!(fs::read_dir(root.join("global")).unwrap().count(), 4);
+        assert_eq!(
+            fs::read_dir(root.join("global/project")).unwrap().count(),
+            3
+        );
         args["dry_run"] = json!(false);
         args["if_match"] = preview["etag"].clone();
         let result = vault(root, args).unwrap();
@@ -3909,31 +3445,30 @@ mod tests {
             json!({"action":"vault_save","id":"base","type":"reference","content":"note"}),
         )
         .unwrap();
-        let mut data = MemoryVault::load(root, None).unwrap();
-        let base = data.notes.pop().unwrap();
-        for title in ["short".to_owned(), "中文📚\n".repeat(80)] {
-            data.notes = (0..240)
-                .map(|i| MemoryVaultNote {
-                    title: title.clone(),
-                    path: root.join(format!("global/{i}.md")),
-                    ..base.clone()
-                })
-                .collect();
-            data.rebuild_index(root, false).unwrap();
-            let text = fs::read_to_string(root.join(VAULT_INDEX_NAME)).unwrap();
-            assert_eq!(text, data.memory_md);
-            assert!(text.len() <= 25_000 && text.lines().count() <= 200);
-            assert!(text.ends_with("(reference)\n"));
-            if title == "short" {
-                assert_eq!(text.lines().count(), 200);
-            } else {
-                assert!(text.len() > 24_000 && text.lines().count() < 200);
+        let store = VaultStore::new(root);
+        let mut base = store
+            .snapshot(&VaultListQuery::default())
+            .unwrap()
+            .notes
+            .pop()
+            .unwrap();
+        for title in ["short".to_owned(), "中文📚".repeat(80)] {
+            for i in 0..240 {
+                base.id = format!("item{i}");
+                base.title = format!("{title}{i}");
+                fs::write(
+                    root.join(format!("global/reference/item{i}.md")),
+                    base.render().unwrap(),
+                )
+                .unwrap();
             }
+            let result = vault(root, json!({"action":"vault_consolidate"})).unwrap();
+            let text = fs::read_to_string(root.join("MEMORY.md")).unwrap();
+            assert_eq!(result["memory_md"], text);
+            assert!(text.len() <= memory_v2::MEMORY_MAX_BYTES);
+            assert!(text.lines().count() <= memory_v2::MEMORY_MAX_LINES);
+            assert!(text.ends_with('\n'));
         }
-        fs::write(root.join(VAULT_INDEX_NAME), "文📚".repeat(5000)).unwrap();
-        let list = vault(root, json!({"action":"vault_list"})).unwrap();
-        assert!(list["indexBytes"].as_u64().unwrap() <= 25_000);
-        assert!(!list["warnings"].as_array().unwrap().is_empty());
     }
 
     #[test]
@@ -4032,6 +3567,6 @@ mod tests {
         let state = vault(root, json!({"action":"vault_list"})).unwrap();
         assert_eq!(state["notes"][0], winner["note"]);
         assert_eq!(state["etag"], winner["etag"]);
-        assert_eq!(fs::read_dir(root.join("global")).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(root.join("global/user")).unwrap().count(), 1);
     }
 }

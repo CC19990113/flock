@@ -341,46 +341,21 @@ pub type DigestBackfillHook<'a> = &'a mut dyn FnMut(&Connection, &[String]) -> R
 /// Prefer lexical identity so ordinary paths survive file removal and rescans.
 /// Preserve scanner URI schemes, including live session markers.
 pub fn normalize_source_key(raw: &str) -> String {
-    let path = raw.replace('\\', "/");
-    if let Some((scheme, _)) = path.split_once("://")
-        && scheme.len() > 1
-        && !scheme.contains('/')
-    {
-        return path.trim_end_matches('/').to_owned();
+    if raw.contains("://") && !raw.to_ascii_lowercase().starts_with("file://") {
+        return raw.trim_end_matches('/').to_owned();
     }
-    // Only paths containing parent traversal require filesystem resolution.
-    let path = if path.split('/').any(|part| part == "..")
-        && let Ok(resolved) = fs::canonicalize(&path)
-    {
-        resolved.to_string_lossy().replace('\\', "/")
-    } else {
-        path
-    };
-    let path = if let Some(unc) = path.strip_prefix("//?/UNC/") {
-        format!("//{unc}")
-    } else {
-        path.strip_prefix("//?/").unwrap_or(&path).to_owned()
-    };
-    let mut key = String::with_capacity(path.len());
-    if path.starts_with("//") {
-        key.push_str("//");
-    } else if path.starts_with('/') {
-        key.push('/');
-    }
-    for part in path.split('/').filter(|p| !p.is_empty() && *p != ".") {
-        if !key.is_empty() && !key.ends_with('/') {
-            key.push('/');
-        }
-        key.push_str(part);
-    }
-    if key.as_bytes().get(1) == Some(&b':') && key.as_bytes()[0].is_ascii_alphabetic() {
-        key[..1].make_ascii_lowercase();
-        if key.len() == 2 && path.contains('/') {
-            key.push('/');
-        }
-    }
-    key
+    crate::path_identity::PathIdentity::parse(raw)
+        .map(|p| p.canonical_key().to_owned())
+        .unwrap_or_else(|| raw.replace('\\', "/").trim_end_matches('/').to_owned())
 }
+
+pub(crate) fn session_key(source: &str, path: &str) -> String {
+    crate::scan::source_key(source, path)
+        .map(|(_, key)| key)
+        .unwrap_or_else(|| normalize_source_key(path))
+}
+
+type Fingerprints = HashMap<String, String>;
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -464,7 +439,7 @@ fn load_snapshot(
                 id: row.get(0)?,
                 source: row.get(1)?,
                 workspace: row.get(2)?,
-                source_key: normalize_source_key(&row.get::<_, String>(3)?),
+                source_key: session_key(&row.get::<_, String>(1)?, &row.get::<_, String>(3)?),
                 source_path: row.get(4)?,
                 mtime: row.get(5)?,
                 size: row.get(6)?,
@@ -555,8 +530,22 @@ impl<'a> WriterLock<'a> {
         })
     }
 
-    pub(crate) fn previous(&self) -> Result<Option<IndexSnapshot>, IndexState> {
+    pub(crate) fn fingerprints(&self) -> Result<Fingerprints, IndexState> {
         if self.version != Some(SCHEMA_VERSION) {
+            return Ok(HashMap::new());
+        }
+        let (connection, _) = open_existing(self.path)?;
+        let mut stmt = connection
+            .prepare("SELECT substr(key, 9), value FROM meta WHERE key GLOB 'fileset:*'")
+            .map_err(sqlite_state)?;
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(sqlite_state)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(sqlite_state)
+    }
+
+    pub(crate) fn previous(&self) -> Result<Option<IndexSnapshot>, IndexState> {
+        if self.version.is_none() {
             return Ok(None);
         }
         let (connection, version) = open_existing(self.path)?;
@@ -644,13 +633,14 @@ where
     F: FnMut(usize, usize, usize, &IndexedSession),
 {
     let lock = WriterLock::acquire(plan.index_path).map_err(|e| e.to_string())?;
-    lock.write(plan, embedder, backfill_hook, on_progress)
+    lock.write(plan, &HashMap::new(), embedder, backfill_hook, on_progress)
 }
 
 impl WriterLock<'_> {
     pub(crate) fn write<F>(
         &self,
         plan: &WritePlan<'_>,
+        fingerprints: &Fingerprints,
         embedder: &dyn LocalEmbedder,
         backfill_hook: Option<DigestBackfillHook<'_>>,
         mut on_progress: F,
@@ -673,6 +663,7 @@ impl WriterLock<'_> {
         write_all(
             &connection,
             plan,
+            fingerprints,
             embedder,
             preserve,
             backfill_hook,
@@ -924,6 +915,7 @@ pub fn shrink_memory(connection: &Connection) -> Result<(), String> {
 fn write_all<F>(
     connection: &Connection,
     plan: &WritePlan<'_>,
+    fingerprints: &Fingerprints,
     embedder: &dyn LocalEmbedder,
     preserve: bool,
     backfill_hook: Option<DigestBackfillHook<'_>>,
@@ -942,6 +934,7 @@ where
     let outcome = apply_plan(
         connection,
         plan,
+        fingerprints,
         embedder,
         preserve,
         backfill_hook,
@@ -999,6 +992,10 @@ fn delete_sessions(connection: &Connection, ids: &[String]) -> Result<PruneStats
         stats.observations += delete(format!(
             "DELETE FROM observations WHERE session_id IN ({args})"
         ))?;
+        delete(format!(
+            "DELETE FROM meta WHERE key IN
+            (SELECT 'fileset:' || id FROM session WHERE id IN ({args}))"
+        ))?;
         stats.sessions += delete(format!("DELETE FROM session WHERE id IN ({args})"))?;
     }
     Ok(stats)
@@ -1007,6 +1004,7 @@ fn delete_sessions(connection: &Connection, ids: &[String]) -> Result<PruneStats
 fn apply_plan<F>(
     connection: &Connection,
     plan: &WritePlan<'_>,
+    fingerprints: &Fingerprints,
     embedder: &dyn LocalEmbedder,
     preserve: bool,
     backfill_hook: Option<DigestBackfillHook<'_>>,
@@ -1046,7 +1044,7 @@ where
     let source_keys: Vec<_> = plan
         .sessions
         .iter()
-        .map(|item| normalize_source_key(&item.source_path))
+        .map(|item| session_key(item.source, &item.source_path))
         .collect();
     let mut ids: HashSet<String> = plan.removed.iter().cloned().collect();
     {
@@ -1129,6 +1127,16 @@ where
                 source_keys[idx],
             ])
             .map_err(database_error)?;
+
+        // Keep the complete file-set digest in the same transaction as the parsed rows.
+        if let Some(digest) = fingerprints.get(&source_keys[idx]) {
+            connection
+                .execute(
+                    "INSERT OR REPLACE INTO meta(key, value) VALUES ('fileset:' || ?1, ?2)",
+                    params![item.session.id, digest],
+                )
+                .map_err(database_error)?;
+        }
 
         let mut prev_db_seq: Option<i64> = None;
         let mut session_files: HashMap<(String, String), (i64, i64)> = HashMap::new();
@@ -1314,6 +1322,7 @@ fn copy_existing(connection: &Connection) -> Result<(), String> {
     connection
         .execute_batch(
             "INSERT INTO session SELECT * FROM existing.session;
+         INSERT INTO meta SELECT * FROM existing.meta WHERE key GLOB 'fileset:*';
          INSERT INTO entry SELECT * FROM existing.entry;
          INSERT INTO session_file SELECT * FROM existing.session_file;
          INSERT INTO workspace_registry SELECT * FROM existing.workspace_registry;

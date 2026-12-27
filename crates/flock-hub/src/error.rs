@@ -16,6 +16,19 @@ impl From<FlockError> for HubHttpError {
 
 impl IntoResponse for HubHttpError {
     fn into_response(self) -> Response {
+        if let FlockError::Internal(message) = &self.0 {
+            for (code, status) in [
+                ("SESSIONGRAPH_BUSY", StatusCode::SERVICE_UNAVAILABLE),
+                ("SESSIONGRAPH_UNSUPPORTED_NEWER", StatusCode::CONFLICT),
+            ] {
+                if message
+                    .split_once(':')
+                    .is_some_and(|(prefix, _)| prefix == code)
+                {
+                    return (status, Json(json!({"code": code, "error": message}))).into_response();
+                }
+            }
+        }
         let status = match &self.0 {
             FlockError::PermissionDenied(_)
             | FlockError::EchoGuard(_)

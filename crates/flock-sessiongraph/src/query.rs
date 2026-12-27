@@ -8,7 +8,7 @@ use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::types::Value as SqlValue;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params, params_from_iter};
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -239,28 +239,7 @@ pub(crate) fn run_query_with_context(
 
 /// Open the index database read-only and verify schema version.
 pub(crate) fn open_index(index_path: &Path) -> QResult<Connection> {
-    let connection = Connection::open_with_flags(
-        index_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(|error| {
-        corrupt(format!(
-            "cannot open the session-graph index at \"{}\" ({error})",
-            index_path.display()
-        ))
-    })?;
-    let _ = connection.execute_batch("PRAGMA busy_timeout=5000;");
-    let version: Option<String> = connection
-        .query_row(
-            "SELECT value FROM meta WHERE key = ?1",
-            params![write::META_SCHEMA_VERSION],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(|error| corrupt(format!("read the schema version: {error}")))?;
-    let version = version
-        .and_then(|value| value.parse::<i64>().ok())
-        .ok_or_else(|| corrupt("the session-graph index records no readable schema version"))?;
+    let (connection, version) = write::open_existing(index_path)?;
     if !write::is_supported_schema_version(version) {
         return Err(corrupt(format!(
             "the session-graph index at \"{}\" is schema version {version}; expected {} or {}",
@@ -2939,7 +2918,74 @@ pub fn memory_index(
     connection: &Connection,
     request: &SessionGraphQuery,
 ) -> Result<Value, SessionGraphError> {
-    memory_page(connection, request, MemoryLevel::Index)
+    let mut page = memory_page(connection, request, MemoryLevel::Index)?;
+    let Some(query) = request
+        .query
+        .as_deref()
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+    else {
+        return Ok(page);
+    };
+    // The v7 tables contain natural text, unlike the pre-tokenized entry/digest indexes.
+    let terms = tokenize::query_prefix(query)
+        .split_whitespace()
+        .take(32)
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let Some(expr) = build_fts_match_expr(&terms, "AND") else {
+        return Ok(page);
+    };
+    let limit = as_sql_int(request.limit.unwrap_or(DEFAULT_PAGE_LIMIT).min(200));
+    let offset = as_sql_int(request.offset.unwrap_or_default());
+    let clean =
+        |s: String| truncate_chars_with_ellipsis(&redact::redact_owned(&s), MEMORY_PREVIEW_CHARS);
+    let mut observations = Vec::new();
+    let mut notes = Vec::new();
+    let err = |e| corrupt(format!("memory index: {e}"));
+    // Entry-specific filters cannot safely be applied to standalone memory rows.
+    if request.kinds.is_none() && request.file.is_none() && request.has_errors.is_none() {
+        if table_exists(connection, "observations_fts")? {
+            let session_id = page["sessionId"].as_str();
+            let mut stmt = connection.prepare(
+                "SELECT o.id, o.session_id, o.obs_type, o.title, o.evidence_seq_start, o.evidence_seq_end
+                 FROM observations_fts JOIN observations AS o ON o.rowid = observations_fts.rowid
+                 WHERE observations_fts MATCH ?1 AND (?2 IS NULL OR o.session_id = ?2)
+                   AND (?3 IS NULL OR o.source = ?3) AND (?4 IS NULL OR o.workspace = ?4)
+                   AND (?5 IS NULL OR o.created_at_ms >= ?5) AND (?6 IS NULL OR o.created_at_ms <= ?6)
+                 ORDER BY rank, o.id LIMIT ?7 OFFSET ?8"
+            ).map_err(err)?;
+            let rows = stmt.query_map(params![expr, session_id, request.source, request.workspace,
+                request.since, request.until, limit, offset], |row| Ok(json!({
+                    "id": clean(row.get(0)?), "sessionId": clean(row.get(1)?),
+                    "type": clean(row.get(2)?), "title": clean(row.get(3)?),
+                    "startSeq": row.get::<_, Option<i64>>(4)?, "endSeq": row.get::<_, Option<i64>>(5)?
+                }))).map_err(err)?;
+            observations = rows.collect::<rusqlite::Result<_>>().map_err(err)?;
+        }
+        if request.session_id.is_none()
+            && request.source.is_none()
+            && table_exists(connection, "memory_notes_fts")?
+        {
+            let mut stmt = connection.prepare(
+                "SELECT n.id, n.scope, n.note_type, n.name, n.description
+                 FROM memory_notes_fts JOIN memory_notes AS n ON n.rowid = memory_notes_fts.rowid
+                 WHERE memory_notes_fts MATCH ?1 AND n.archived = 0
+                   AND (?2 IS NULL OR (n.scope = 'workspace' AND n.scope_key = ?2))
+                   AND (?3 IS NULL OR n.updated_at_ms >= ?3) AND (?4 IS NULL OR n.updated_at_ms <= ?4)
+                 ORDER BY rank, n.id LIMIT ?5 OFFSET ?6"
+            ).map_err(err)?;
+            let rows = stmt.query_map(params![expr, request.workspace, request.since, request.until, limit, offset],
+                |row| Ok(json!({
+                    "id": clean(row.get(0)?), "scope": clean(row.get(1)?), "type": clean(row.get(2)?),
+                    "name": clean(row.get(3)?), "description": clean(row.get(4)?)
+                }))).map_err(err)?;
+            notes = rows.collect::<rusqlite::Result<_>>().map_err(err)?;
+        }
+    }
+    page["observations"] = json!(observations);
+    page["memoryNotes"] = json!(notes);
+    Ok(page)
 }
 
 /// L2: chronological chunks with intent, conclusion and files. Legacy indexes
@@ -5394,7 +5440,7 @@ mod tests {
         db.execute_batch(
             "INSERT INTO session (id, source, workspace, title, created_at, last_at, turns, entries,
                                   source_path, source_mtime, source_size)
-             VALUES ('s', 'dsh', '/ws/a', 'Project', 1, 20, 1, 2, '', 0, 0);"
+             VALUES ('s', 'dsh', '/ws/a', 'Project', 1, 20, 1, 2, '/s', 0, 0);"
         ).unwrap();
         if digests {
             db.execute_batch(
@@ -5730,6 +5776,8 @@ mod tests {
     #[test]
     fn round_trip_exclusive_cursors_do_not_drop_equal_sequences() {
         let db = fixture(false);
+        // Emulate legacy indexes where the sequence was not unique.
+        db.execute_batch("DROP INDEX idx_entry_session").unwrap();
         for (id, seq) in [(1, 1), (2, 1), (3, 1), (4, 1), (5, 2), (6, 3), (7, 3)] {
             add_entry(&db, id, seq, "甲🚀");
         }
@@ -5958,7 +6006,9 @@ mod tests {
         let db = fixture(true);
         add_entry(&db, 1, 1, "From the previous turn");
         add_entry(&db, 2, 2, "Target 𠀀 🚀 full text");
-        add_entry(&db, 3, 2, "Second event at same sequence");
+        add_entry(&db, 3, 3, "Second event at same raw sequence");
+        db.execute("UPDATE entry SET raw_seq=12 WHERE id=3", [])
+            .unwrap();
         add_digest(&db, 2, "target summary");
         add_digest(&db, 1, "older summary");
         db.execute(
@@ -5992,7 +6042,7 @@ mod tests {
         req.offset = None;
         req.limit = None;
         req.start_seq = Some(2);
-        req.end_seq = Some(2);
+        req.end_seq = Some(3);
         req.max_snippet_chars = Some(8);
         let details = memory_details(&db, &req).unwrap();
         assert_eq!(details["level"], "L3");
@@ -6003,12 +6053,14 @@ mod tests {
         req.seq = Some(2);
         req.start_seq = None;
         req.end_seq = None;
+        req.window_after = Some(1);
         let evidence = memory_evidence(&db, &req).unwrap();
         assert_eq!(evidence["level"], "L4");
         assert_eq!(evidence["total"], 2);
         assert_eq!(evidence["evidence"][0]["eventSeq"], 12);
         assert_eq!(evidence["evidence"][0]["text"], "Target 𠀀 🚀 full text");
         assert_eq!(evidence["evidence"][1]["id"], 3);
+        assert_eq!(evidence["evidence"][1]["eventSeq"], 12);
         req.workspace = Some("/other".into());
         assert_eq!(memory_evidence(&db, &req).unwrap()["total"], 0);
         assert!(memory_details(&db, &SessionGraphQuery::default()).is_err());
@@ -6021,9 +6073,11 @@ mod tests {
             add_entry(&db, 2, 2, "second");
             add_entry(&db, 1, 1, "first");
             db.execute(
-                "INSERT INTO session SELECT 'other', source, workspace, title, created_at,
-                last_at, parent_session, origin, agent_preset, turns, entries, source_path,
-                source_mtime, source_size FROM session WHERE id='s'",
+                "INSERT INTO session (id, source, workspace, title, created_at, last_at,
+                 parent_session, origin, agent_preset, turns, entries, source_path, source_mtime, source_size)
+                 SELECT 'other', source, workspace, title, created_at,
+                 last_at, parent_session, origin, agent_preset, turns, entries, '/other',
+                 source_mtime, source_size FROM session WHERE id='s'",
                 [],
             )
             .unwrap();
@@ -6136,7 +6190,7 @@ mod tests {
              VALUES ('s','dsh','/ws/a',1,2,'',0,0);"
         ).unwrap();
         add_entry(&db, 1, 1, "first");
-        add_entry(&db, 2, 1, "second");
+        add_entry(&db, 2, 2, "second");
         drop(db);
         for (op, level) in [
             ("memory_index", "L1"),

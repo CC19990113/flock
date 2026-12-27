@@ -6347,6 +6347,9 @@ fn format_memory_output(val: &Value) -> String {
         }
     } else if val.get("deleted").is_some() {
         lines.push(sessiongraph_fields(val, &["deleted", "id", "etag"]));
+    } else if let Some(note) = val.get("note") {
+        lines.push(sessiongraph_fields(note, &note_fields));
+        lines.push(sessiongraph_fields(val, &["etag", "indexLines", "indexBytes"]));
     } else if val.get("id").is_some() {
         lines.push(sessiongraph_fields(val, &note_fields));
     } else {

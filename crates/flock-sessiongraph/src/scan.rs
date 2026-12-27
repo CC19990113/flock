@@ -746,6 +746,21 @@ pub fn file_set_fingerprint<P: AsRef<Path>>(
     })
 }
 
+/// Only the built-in file scanners know the full set of inputs to their parsers.
+/// Other adapters supply their own version and size watermarks.
+pub(crate) fn session_fingerprint(
+    item: &DiscoveredSession,
+) -> std::io::Result<Option<FileSetFingerprint>> {
+    let DiscoveredPayload::File(path) = &item.payload else {
+        return Ok(None);
+    };
+    match item.source {
+        "antigravity" => crate::antigravity::antigravity_transcript_fingerprint(path).map(Some),
+        "dsh" => file_set_fingerprint([path]).map(Some),
+        _ => Ok(None),
+    }
+}
+
 /// Original source and path, suitable for looking up the exact row in the old index.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SourcePath {
@@ -1337,7 +1352,8 @@ mod tests {
         config.flock_db_path = Some(path);
         let report = FlockRoomsScanner.scan_with_health(&config);
         assert!(report.items.is_empty());
-        assert_eq!(report.health, ScanHealth::Unverified);
+        assert_eq!(report.health, ScanHealth::IoError);
+        assert_eq!(report.issues.len(), 1);
         assert!(!report.is_complete());
     }
 

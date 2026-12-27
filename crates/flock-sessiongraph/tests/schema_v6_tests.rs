@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::Path;
 
-use flock_sessiongraph::digest::{build_entry_fts_text, extract_session_digests_with_workspace};
+use flock_sessiongraph::digest::extract_session_digests_with_workspace;
 use flock_sessiongraph::embed::{HashedCharNgramEmbedder, LocalEmbedder};
 use flock_sessiongraph::parse::{ParseLimits, ParsedEntry, ParsedSession};
 use flock_sessiongraph::scan::{DiscoveredPayload, DiscoveredSession, SessionSourceScanner};
@@ -42,6 +42,13 @@ impl SessionSourceScanner for MemScanner {
                 payload: DiscoveredPayload::Preparsed(sess.clone()),
             })
             .collect()
+    }
+
+    fn scan_with_health(
+        &self,
+        config: &SessionGraphConfig,
+    ) -> flock_sessiongraph::ScanOutcome<DiscoveredSession> {
+        flock_sessiongraph::ScanOutcome::from_parts(self.scan(config), Vec::new(), None)
     }
 
     fn parse(
@@ -105,7 +112,7 @@ fn column_exists(conn: &Connection, table: &str, column: &str) -> bool {
 }
 
 #[test]
-fn v5_index_opens_readonly_and_migrates_in_place_to_v6_with_session_file_and_raw_seq() {
+fn v5_index_opens_readonly_and_rebuilds_v7_with_session_file_and_raw_seq() {
     let tmp = TempDir::new().unwrap();
     let index_path = tmp.path().join("v5.db");
 
@@ -179,21 +186,44 @@ fn v5_index_opens_readonly_and_migrates_in_place_to_v6_with_session_file_and_raw
     assert!(v5_paths.contains(&"/ws/app/src/main.rs"));
     assert!(!v5_paths.contains(&"/dev/null"));
 
-    // 2. Write triggers in-place v5 -> v6 migration, adds raw_seq, creates & backfills session_file,
-    //    adds idx_digest_end_time, persists embedder_model_id/dim, and re-embeds mismatched vec_blob.
-    let plan = write::WritePlan {
-        index_path: &index_path,
-        force: false,
-        preserve_existing: false,
-        sessions: &[],
-        removed: &[],
-        workspaces: &[],
-        workspace_sources: &[],
-        discovered: 1,
-        failed: 0,
-        indexed_at: 2000,
+    // v7 rebuilds from the original source and never copies obsolete vectors.
+    let source = r"C:\Logs\S-v5.jsonl";
+    let session = ParsedSession {
+        id: "s-v5".into(),
+        cwd: "/ws/app".into(),
+        title: Some("V5 Title".into()),
+        created_at: 100,
+        last_at: 201,
+        turns: 1,
+        origin: None,
+        parent_session: None,
+        agent_preset: None,
+        entries: vec![
+            make_entry(1, 100, Some(1), "user", "Check src/main.rs"),
+            make_entry(
+                2,
+                200,
+                Some(1),
+                "tool",
+                r#"read_file {"path":"/ws/app/src/main.rs"}"#,
+            ),
+        ],
     };
-    write::write_index(&plan).unwrap();
+    let engine = SessionGraphEngine::with_scanners(
+        SessionGraphConfig::isolated(&index_path),
+        vec![Box::new(MemScanner {
+            source_id: "dsh",
+            sessions: vec![(source.to_owned(), session, 1, 10)],
+            raw_event: None,
+        })],
+    );
+    assert_eq!(engine.index(IndexRequest::default()).unwrap().added, 1);
+    let state = write::read_index_state_result(&index_path).unwrap();
+    assert_eq!(
+        state.sessions[&write::normalize_source_key(source)].id,
+        "s-v5"
+    );
+    assert!(state.sessions.contains_key("c:/logs/s-v5.jsonl"));
 
     let conn = Connection::open(&index_path).unwrap();
     let schema_ver: String = conn
@@ -201,6 +231,26 @@ fn v5_index_opens_readonly_and_migrates_in_place_to_v6_with_session_file_and_raw
         .unwrap();
     assert_eq!(schema_ver, SCHEMA_VERSION.to_string());
     assert!(column_exists(&conn, "entry", "raw_seq"));
+    assert!(column_exists(&conn, "session", "source_key"));
+    conn.execute_batch(
+        "INSERT INTO observations(id,session_id,source,workspace,obs_type,title,created_at_ms)
+         VALUES ('obs','s-v5','dsh','/ws/app','decision','orchard',1);
+         INSERT INTO memory_notes(id,scope,scope_key,note_type,name,updated_at_ms,archived)
+         VALUES ('visible','global','','project','orchard',1,0),
+                ('archived','global','','project','orchard',2,1);",
+    )
+    .unwrap();
+    let page = flock_sessiongraph::memory_index(
+        &conn,
+        &SessionGraphQuery {
+            query: Some("orchard".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(page["observations"][0]["id"], "obs");
+    assert_eq!(page["memoryNotes"].as_array().unwrap().len(), 1);
+    assert_eq!(page["memoryNotes"][0]["id"], "visible");
     assert!(table_exists(&conn, "session_file"));
     assert!(index_exists(&conn, "idx_session_file_path"));
     assert!(index_exists(&conn, "idx_session_file_session"));

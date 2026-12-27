@@ -1,5 +1,5 @@
 //! End-to-end integration test suite for SessionGraph v5 RAG architecture:
-//! - Schema v4 read-only compatibility & in-place v4 -> v5 incremental migration
+//! - Schema v4 read-only compatibility & rebuild to schema v7
 //! - Deterministic L1 4-dimension digest extraction & incremental update/delete FTS sync
 //! - Hybrid BM25 + quantized i8 vector RRF retrieval (including pure Chinese synonym recall)
 //! - L2 `recall` Top-5 thin-card fields & character/token budget enforcement
@@ -117,7 +117,7 @@ fn table_exists(conn: &Connection, name: &str) -> bool {
 }
 
 #[test]
-fn v4_fixture_readonly_compatibility_and_incremental_inplace_migration_to_v5() {
+fn v4_fixture_readonly_compatibility_and_rebuild_to_v7() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();
     let dsh_root = root.join("dsh");
@@ -151,7 +151,7 @@ fn v4_fixture_readonly_compatibility_and_incremental_inplace_migration_to_v5() {
         create_v4_schema(&conn);
 
         // Set distinctive `origin = 'v4_preserved'` so we can prove existing v4 rows
-        // were NOT deleted or re-parsed during incremental migration.
+        // are replaced by rows from the original source.
         conn.execute(
             "INSERT INTO session (id, source, workspace, title, created_at, last_at, origin, turns, entries, source_path, source_mtime, source_size)
              VALUES ('sess-v4-one', 'dsh', '/Users/dev/flock', 'v4 legacy one', 100, 120, 'v4_preserved', 1, 2, ?1, ?2, ?3)",
@@ -260,32 +260,32 @@ fn v4_fixture_readonly_compatibility_and_incremental_inplace_migration_to_v5() {
         assert_eq!(write::read_index_state(&index_path).unwrap().schema_version, 4);
     }
 
-    // 2. Incremental index() performs smooth in-place v4 -> v5 migration without rescanning unchanged files
+    // 2. The v7 writer re-parses both files even when timestamps match.
     let report = engine.index(IndexRequest::default()).unwrap();
     assert_eq!(report.discovered, 2);
-    assert_eq!(report.skipped, 2);
-    assert_eq!(report.added, 0);
+    assert_eq!(report.skipped, 0);
+    assert_eq!(report.added, 2);
     assert_eq!(report.updated, 0);
     assert_eq!(report.removed, 0);
     assert_eq!(report.sessions, 2);
     assert_eq!(report.entries, 5);
 
-    let st_v5 = engine
+    let st_v7 = engine
         .query(SessionGraphQuery {
             operation: Some("status".to_owned()),
             ..Default::default()
         })
         .unwrap();
-    assert_eq!(st_v5["schemaVersion"], 6);
-    assert_eq!(st_v5["sessions"], 2);
-    assert_eq!(st_v5["entries"], 5);
-    assert_eq!(st_v5["digests"], 2);
+    assert_eq!(st_v7["schemaVersion"], write::SCHEMA_VERSION);
+    assert_eq!(st_v7["sessions"], 2);
+    assert_eq!(st_v7["entries"], 5);
+    assert_eq!(st_v7["digests"], 2);
 
     let status_json: Value = serde_json::from_str(
         &fs::read_to_string(root.join("sessiongraph.db.status.json")).unwrap(),
     )
     .unwrap();
-    assert_eq!(status_json["schemaVersion"], 6);
+    assert_eq!(status_json["schemaVersion"], write::SCHEMA_VERSION);
     assert_eq!(status_json["digests"], 2);
 
     {
@@ -293,7 +293,7 @@ fn v4_fixture_readonly_compatibility_and_incremental_inplace_migration_to_v5() {
         assert!(table_exists(&conn, "session_digest"));
         assert!(table_exists(&conn, "digest_fts"));
 
-        // Existing rows preserved intact without deletion/reparse
+        // Legacy rows were replaced by freshly parsed logs.
         let preserved_count: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM session WHERE origin = 'v4_preserved'",
@@ -301,7 +301,15 @@ fn v4_fixture_readonly_compatibility_and_incremental_inplace_migration_to_v5() {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(preserved_count, 2);
+        assert_eq!(preserved_count, 0);
+        let state = write::read_index_state_result(&index_path).unwrap();
+        for log in [&log_1, &log_2] {
+            assert!(
+                state
+                    .sessions
+                    .contains_key(&write::normalize_source_key(&log.to_string_lossy()))
+            );
+        }
 
         let (intent, files_json, blob_len, vec_norm): (String, String, i64, f64) = conn
             .query_row(
@@ -318,18 +326,18 @@ fn v4_fixture_readonly_compatibility_and_incremental_inplace_migration_to_v5() {
         assert!(vec_norm > 0.0);
     }
 
-    // 3. Post-migration recall is full v5 (non-degraded, both BM25 and vecScore)
-    let recall_v5 = engine
+    // 3. Post-migration recall is full v7 (non-degraded, both BM25 and vecScore)
+    let recall_v7 = engine
         .query(SessionGraphQuery {
             operation: Some("recall".to_owned()),
             query: Some("query.rs 窗口折叠".to_owned()),
             ..Default::default()
         })
         .unwrap();
-    assert!(recall_v5.get("degraded").is_none());
-    assert_eq!(recall_v5["cards"][0]["sessionId"], "sess-v4-two");
-    assert!(recall_v5["cards"][0]["matchSignals"]["bm25Rank"].is_u64());
-    assert!(recall_v5["cards"][0]["matchSignals"]["vecScore"].is_f64());
+    assert!(recall_v7.get("degraded").is_none());
+    assert_eq!(recall_v7["cards"][0]["sessionId"], "sess-v4-two");
+    assert!(recall_v7["cards"][0]["matchSignals"]["bm25Rank"].is_u64());
+    assert!(recall_v7["cards"][0]["matchSignals"]["vecScore"].is_f64());
 }
 
 #[test]

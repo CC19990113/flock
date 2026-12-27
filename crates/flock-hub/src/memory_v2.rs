@@ -3,7 +3,7 @@
 //! available to callers applying the same policy to all six endpoints.
 //!
 //! The configured memory directory contains global/, shared/, workspaces/<name>/
-//! and agents/<name>/. Each note is <id>.md with YAML frontmatter. MEMORY.md
+//! and agents/<name>/. Each note is <type>/<id>.md with YAML frontmatter. MEMORY.md
 //! at the root and each scope level is derived from those notes.
 
 use crate::HubState;
@@ -21,20 +21,23 @@ use axum::{
     routing::{delete, get, post},
 };
 use flock_core::now_unix_ms;
+use flock_sessiongraph::vault::{self, MemoryMetadata, MemoryScope, MemoryType, MemoryVault};
+pub use flock_sessiongraph::vault::{
+    INDEX_MAX_BYTES as MEMORY_MAX_BYTES, INDEX_MAX_LINES as MEMORY_MAX_LINES,
+};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+#[cfg(test)]
+use serde_json::Value;
+use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, Read, Write},
     path::{Path as FsPath, PathBuf},
-    process::{Command, Stdio},
     sync::{Arc, Mutex},
 };
 use tempfile::NamedTempFile;
 
-pub const MEMORY_MAX_LINES: usize = 200;
-pub const MEMORY_MAX_BYTES: usize = 25_000;
 pub const DEFAULT_STALENESS_DAYS: u64 = 30;
 pub const CONTEXT_TOKEN_LIMIT: usize = 1_000;
 const INDEX: &str = "MEMORY.md";
@@ -79,6 +82,10 @@ pub struct VaultNote {
     pub stale: bool,
     #[serde(default)]
     pub etag: String,
+    #[serde(skip)]
+    created_at_ms: u64,
+    #[serde(skip)]
+    source_refs: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -104,6 +111,8 @@ pub struct VaultUpsertRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct VaultListQuery {
+    pub id: Option<String>,
+    pub offset: Option<usize>,
     pub scope: Option<String>,
     #[serde(rename = "type", alias = "kind")]
     pub kind: Option<String>,
@@ -134,8 +143,31 @@ pub struct MemoryVaultSnapshot {
     pub warnings: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryVaultSaveResponse {
+    pub note: VaultNote,
+    pub etag: String,
+    #[serde(rename = "indexLines")]
+    pub index_lines: usize,
+    #[serde(rename = "indexBytes")]
+    pub index_bytes: usize,
+    pub memory_md: String,
+    pub warnings: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ConsolidateRequest {
+    pub scope: Option<String>,
+    #[serde(alias = "type")]
+    pub kind: Option<String>,
+    pub workspace: Option<String>,
+    pub agent: Option<String>,
+    pub query: Option<String>,
+    pub id: Option<String>,
+    #[serde(default, alias = "staleOnly")]
+    pub stale_only: bool,
+    #[serde(alias = "stalenessDays")]
+    pub staleness_days: Option<u64>,
     #[serde(default, alias = "dryRun")]
     pub dry_run: bool,
     #[serde(
@@ -149,6 +181,9 @@ pub struct ConsolidateRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ConsolidateReport {
+    pub etag: String,
+    pub memory_md: String,
+    pub would_remove: Vec<PathBuf>,
     #[serde(alias = "dryRun")]
     pub dry_run: bool,
     pub scanned: usize,
@@ -230,6 +265,15 @@ impl MemoryError {
     }
 }
 
+impl From<vault::VaultError> for MemoryError {
+    fn from(error: vault::VaultError) -> Self {
+        Self::new(
+            StatusCode::from_u16(error.status_code()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            error.to_string(),
+        )
+    }
+}
+
 impl From<io::Error> for MemoryError {
     fn from(error: io::Error) -> Self {
         Self::internal(error.to_string())
@@ -246,7 +290,7 @@ impl IntoResponse for MemoryError {
     }
 }
 
-fn component(s: &str, field: &str) -> Result<()> {
+pub(crate) fn component(s: &str, field: &str) -> Result<()> {
     // Bound the input before allocating a case-folded device name or note ID.
     if s.is_empty() || s.len() > 240 {
         return Err(MemoryError::bad(format!("invalid {field} path component")));
@@ -327,7 +371,7 @@ fn validate_note(
 ) -> Result<()> {
     component(id, "id")?;
     validate(Some(scope), Some(kind), workspace, agent)?;
-    if (scope == "workspace" && workspace.is_none()) || (scope == "agent" && agent.is_none()) {
+    if (scope == "workspace") != workspace.is_some() || (scope == "agent") != agent.is_some() {
         return Err(MemoryError::bad(
             "named scope requires its workspace or agent",
         ));
@@ -343,7 +387,7 @@ impl VaultNote {
             "agent" => dir.push(self.agent.as_deref().unwrap_or_default()),
             _ => {}
         }
-        dir.join(format!("{}.md", self.id))
+        dir.join(&self.kind).join(format!("{}.md", self.id))
     }
     fn age(&self, now: i64) -> u64 {
         now.saturating_sub(self.updated_at).max(0) as u64
@@ -356,33 +400,35 @@ impl VaultNote {
                 .any(|s| s.to_lowercase().contains(term))
     }
 
-    // JSON-quoted scalars and flow sequences are a YAML subset. Keep the
-    // Markdown body verbatim, even if it starts with blank lines or contains ---.
-    fn render(&self) -> String {
-        let mut raw = String::from("---\n");
-        let meta = json!({
-            "id": self.id,
-            "scope": self.scope,
-            "type": self.kind,
-            "title": self.title,
-            "workspace": self.workspace,
-            "agent": self.agent,
-            "tags": self.tags,
-            "draft": self.draft,
-            "updated_at": self.updated_at,
-            "staleness_days": self.staleness_days,
-        });
-        for (key, value) in meta.as_object().unwrap() {
-            if !value.is_null() {
-                raw.push_str(&format!("{key}: {value}\n"));
-            }
-        }
-        raw.push_str("---\n");
-        raw.push_str(&self.content);
-        raw
+    fn key(&self) -> String {
+        note_key(
+            &self.scope,
+            self.workspace.as_deref().or(self.agent.as_deref()),
+            &self.id,
+        )
     }
+
+    pub(crate) fn render(&self) -> Result<String> {
+        let metadata = MemoryMetadata {
+            id: self.id.clone(),
+            title: self.title.clone(),
+            scope: MemoryScope::parse(&self.scope)
+                .ok_or_else(|| MemoryError::bad("invalid scope"))?,
+            scope_key: self.workspace.clone().or_else(|| self.agent.clone()),
+            memory_type: MemoryType::parse(&self.kind)
+                .ok_or_else(|| MemoryError::bad("invalid type"))?,
+            tags: self.tags.clone(),
+            created_at_ms: self.created_at_ms,
+            updated_at_ms: self.updated_at.max(0) as u64,
+            staleness_days: Some(self.staleness_days),
+            source_refs: self.source_refs.clone(),
+            draft: self.draft,
+        };
+        Ok(vault::encode_note(&metadata, &self.content)?)
+    }
+
     fn refresh(&mut self) -> Result<()> {
-        let text = self.render();
+        let text = self.render()?;
         if self.scope == "shared"
             && !flock_sync::filter::scan_bytes_for_secrets("shared/note.md", text.as_bytes())
                 .is_empty()
@@ -391,49 +437,34 @@ impl VaultNote {
                 "shared note rejected by the content safety check",
             ));
         }
-        self.etag = blake3::hash(text.as_bytes()).to_hex().to_string();
+        self.etag = vault::etag_for_content(&text);
         Ok(())
     }
 
-    fn parse(raw: &str, now: i64) -> Result<Self> {
-        let invalid = || MemoryError::conflict("invalid vault frontmatter");
-        let mut fields = serde_json::Map::new();
-        let mut lines = raw.split_inclusive('\n');
-        if lines.next().map(str::trim) != Some("---") {
-            return Err(invalid());
-        }
-        loop {
-            let line = lines.next().ok_or_else(invalid)?.trim();
-            if line == "---" {
-                break;
-            }
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            if let Some(tag) = line.strip_prefix("- ") {
-                fields
-                    .get_mut("tags")
-                    .and_then(Value::as_array_mut)
-                    .ok_or_else(invalid)?
-                    .push(yaml_string(tag.trim())?);
-                continue;
-            }
-            let (key, value) = line.split_once(':').ok_or_else(invalid)?;
-            let (key, value) = (key.trim(), value.trim());
-            let field = match key {
-                "tags" if value.is_empty() => json!([]),
-                "tags" | "draft" | "isDraft" | "is_draft" | "updated_at" | "updatedAt"
-                | "staleness_days" | "stalenessDays" => {
-                    serde_json::from_str(value).map_err(|_| invalid())?
-                }
-                "agent" | "workspace" if matches!(value, "null" | "~" | "") => Value::Null,
-                _ => yaml_string(value)?,
-            };
-            if fields.insert(key.to_owned(), field).is_some() {
-                return Err(invalid());
-            }
-        }
-        let mut n: Self = serde_json::from_value(Value::Object(fields)).map_err(|_| invalid())?;
+    pub(crate) fn parse(raw: &str, now: i64) -> Result<Self> {
+        let (meta, content) = vault::parse_note(raw)
+            .map_err(|_| MemoryError::conflict("invalid vault frontmatter"))?;
+        let mut n = Self {
+            id: meta.id,
+            scope: meta.scope.as_str().into(),
+            kind: meta.memory_type.as_str().into(),
+            title: meta.title,
+            content,
+            workspace: (meta.scope == MemoryScope::Workspace)
+                .then(|| meta.scope_key.clone())
+                .flatten(),
+            agent: (meta.scope == MemoryScope::Agent)
+                .then_some(meta.scope_key)
+                .flatten(),
+            tags: meta.tags,
+            draft: meta.draft,
+            updated_at: i64::try_from(meta.updated_at_ms).unwrap_or(i64::MAX),
+            created_at_ms: meta.created_at_ms,
+            source_refs: meta.source_refs,
+            staleness_days: meta.staleness_days.unwrap_or(DEFAULT_STALENESS_DAYS),
+            stale: false,
+            etag: vault::etag_for_content(raw),
+        };
         validate_note(
             &n.id,
             &n.scope,
@@ -441,25 +472,13 @@ impl VaultNote {
             n.workspace.as_deref(),
             n.agent.as_deref(),
         )?;
-        n.content = lines.collect();
         n.stale = n.age(now) > n.staleness_days.saturating_mul(DAY_MS);
-        n.etag = blake3::hash(raw.as_bytes()).to_hex().to_string();
         Ok(n)
     }
 }
 
-fn yaml_string(value: &str) -> Result<Value> {
-    if value.starts_with('"') {
-        return serde_json::from_str::<String>(value)
-            .map(Value::String)
-            .map_err(|_| MemoryError::conflict("invalid quoted YAML field"));
-    }
-    Ok(Value::String(
-        match value.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
-            Some(s) => s.replace("''", "'"),
-            None => value.to_owned(),
-        },
-    ))
+fn note_key(scope: &str, name: Option<&str>, id: &str) -> String {
+    format!("{scope}/{}/{id}", name.unwrap_or_default()).to_lowercase()
 }
 
 // Reject reparse points (including Windows directory junctions) before reading
@@ -492,6 +511,7 @@ type Indexes = BTreeMap<PathBuf, String>;
 struct Image {
     notes: Notes,
     indexes: Indexes,
+    warnings: Vec<String>,
 }
 
 impl Image {
@@ -503,32 +523,42 @@ impl Image {
         }
         Ok(())
     }
-    fn read_scope(&mut self, root: &FsPath, dir: &FsPath, named: bool, now: i64) -> Result<()> {
+    fn read_scope(&mut self, root: &FsPath, dir: &FsPath, depth: u8, now: i64) -> Result<()> {
         if metadata(dir)?.is_none() {
             return Ok(());
         }
-        self.read_index(dir)?;
+        if depth > 0 {
+            self.read_index(dir)?;
+        }
         for entry in fs::read_dir(dir)? {
             let path = entry?.path();
-            if path.file_name().is_some_and(|f| f == INDEX) {
+            if depth > 0 && path.file_name().is_some_and(|f| f == INDEX) {
                 continue;
             }
             let Some(meta) = metadata(&path)? else {
                 continue;
             };
-            if named && meta.is_dir() {
+            if depth > 0 && meta.is_dir() {
                 let name = path
                     .file_name()
                     .and_then(|s| s.to_str())
                     .ok_or_else(|| MemoryError::bad("invalid directory"))?;
                 component(name, "scope")?;
-                self.read_scope(root, &path, false, now)?;
-            } else if !named && meta.is_file() && path.extension().is_some_and(|x| x == "md") {
+                if depth == 1 && !KINDS.contains(&name) {
+                    continue;
+                }
+                self.read_scope(root, &path, depth - 1, now)?;
+            } else if meta.is_file() && path.extension().is_some_and(|x| x == "md") {
+                if depth != 0 {
+                    self.warnings.push(format!(
+                        "Ignored file outside a note type directory: {}",
+                        path.strip_prefix(root).unwrap().display()
+                    ));
+                    continue;
+                }
                 let note = VaultNote::parse(&fs::read_to_string(&path)?, now)?;
                 // Never use a path supplied by an inconsistent file for a mutation.
-                if path != note.path(root)
-                    || self.notes.insert(note.id.to_lowercase(), note).is_some()
-                {
+                if path != note.path(root) || self.notes.insert(note.key(), note).is_some() {
                     return Err(MemoryError::conflict(
                         "mismatched vault path or duplicate note id",
                     ));
@@ -543,12 +573,12 @@ impl Image {
     }
 
     fn etag(&self, root: &FsPath) -> String {
-        let mut h = blake3::Hasher::new();
+        let mut manifest = String::new();
         for n in self.notes.values() {
-            h.update(n.etag.as_bytes());
+            manifest.push_str(&n.etag);
         }
-        h.update(self.root_index(root).as_bytes());
-        h.finalize().to_hex().to_string()
+        manifest.push_str(self.root_index(root));
+        vault::etag_for_content(&manifest)
     }
 
     fn check_match(
@@ -559,14 +589,12 @@ impl Image {
     ) -> Result<()> {
         if let Some(header) = condition {
             let snapshot = self.etag(root);
-            if !note.is_some_and(|n| {
-                header.split(',').map(str::trim).any(|v| {
-                    let tag = v
-                        .strip_prefix('"')
-                        .and_then(|s| s.strip_suffix('"'))
-                        .unwrap_or(v);
-                    v == "*" || tag == n.etag || tag == snapshot
-                })
+            if !header.split(',').map(str::trim).any(|v| {
+                let tag = v
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .unwrap_or(v);
+                tag == snapshot || note.is_some_and(|n| v == "*" || tag == n.etag)
             }) {
                 return Err(MemoryError::new(
                     StatusCode::PRECONDITION_FAILED,
@@ -706,10 +734,23 @@ impl VaultStore {
         self.root.join(INDEX)
     }
 
-    fn with_image<T>(&self, f: impl FnOnce(Image) -> Result<T>) -> Result<T> {
+    fn with_image<T>(&self, write: bool, f: impl FnOnce(Image) -> Result<T>) -> Result<T> {
         let _lock = VAULT_LOCK
             .lock()
             .map_err(|_| MemoryError::internal("vault lock unavailable"))?;
+        // Share the OS lock with direct MemoryVault writers. A preview never
+        // creates a directory, lock file, temporary file or index.
+        let _file = if write {
+            Some(MemoryVault::new(&self.root)?.lock_writes()?)
+        } else if metadata(&self.root)?.is_some()
+            && metadata(&self.root.join(".vault.lock"))?.is_some()
+        {
+            let file = fs::File::open(self.root.join(".vault.lock"))?;
+            file.lock_shared()?;
+            Some(file)
+        } else {
+            None
+        };
         let mut image = Image::default();
         if metadata(&self.root)?.is_some() {
             image.read_index(&self.root)?;
@@ -718,7 +759,11 @@ impl VaultStore {
                 image.read_scope(
                     &self.root,
                     &self.root.join(scope_dir(scope)),
-                    matches!(scope, "workspace" | "agent"),
+                    if matches!(scope, "workspace" | "agent") {
+                        2
+                    } else {
+                        1
+                    },
                     now,
                 )?;
             }
@@ -735,7 +780,7 @@ impl VaultStore {
         }
         for n in sorted(notes) {
             let path = n.path(&self.root);
-            for dir in path.ancestors().skip(1) {
+            for dir in path.ancestors().skip(2) {
                 groups.entry(dir.to_owned()).or_default().push(n);
                 if dir == self.root {
                     break;
@@ -796,9 +841,7 @@ impl VaultStore {
                 parent = dir.parent();
             }
             let prior = metadata(&path)?.map(|_| fs::read(&path)).transpose()?;
-            let actual = prior
-                .as_deref()
-                .map(|b| blake3::hash(b).to_hex().to_string());
+            let actual = prior.as_deref().map(vault::etag_for_bytes);
             if expected != actual.as_deref() {
                 return Err(MemoryError::conflict(
                     "vault changed on disk, reload and retry",
@@ -821,14 +864,14 @@ impl VaultStore {
                 add(
                     n.path(&self.root),
                     before.map(|p| p.etag.as_str()),
-                    Some(n.render()),
+                    Some(n.render()?),
                 )?;
             }
         }
         for (dir, index) in indexes {
             let before = old.indexes.get(&dir);
             if before != Some(&index) {
-                let hash = before.map(|s| blake3::hash(s.as_bytes()).to_hex().to_string());
+                let hash = before.map(|s| vault::etag_for_content(s));
                 add(dir.join(INDEX), hash.as_deref(), Some(index))?;
             }
         }
@@ -852,14 +895,15 @@ impl VaultStore {
         )?;
         let limit = checked_limit(q.limit)?;
         let term = q.query.as_deref().unwrap_or_default().to_lowercase();
-        self.with_image(|image| {
+        self.with_image(false, |image| {
             let now = now_unix_ms();
             let mut notes = Vec::new();
             let mut total = 0;
             let mut stale = false;
             let mut days = None;
             for n in sorted(&image.notes) {
-                if q.scope.as_ref().is_some_and(|v| v != &n.scope)
+                if q.id.as_ref().is_some_and(|v| v != &n.id)
+                    || q.scope.as_ref().is_some_and(|v| v != &n.scope)
                     || q.kind.as_ref().is_some_and(|v| v != &n.kind)
                     || (q.workspace.is_some() && n.workspace != q.workspace)
                     || (q.agent.is_some() && n.agent != q.agent)
@@ -875,7 +919,7 @@ impl VaultStore {
                 total += 1;
                 stale |= expired;
                 days = Some(days.unwrap_or(d).min(d));
-                if notes.len() < limit {
+                if total > q.offset.unwrap_or(0) && notes.len() < limit {
                     notes.push(VaultNote {
                         stale: expired,
                         staleness_days: d,
@@ -888,6 +932,7 @@ impl VaultStore {
                 .indexes
                 .iter()
                 .filter_map(|(dir, s)| warnings(s, dir.strip_prefix(&self.root).unwrap()))
+                .chain(image.warnings.iter().cloned())
                 .collect();
             Ok(MemoryVaultSnapshot {
                 notes,
@@ -903,11 +948,16 @@ impl VaultStore {
         })
     }
 
-    pub fn upsert(
+    pub fn upsert(&self, req: VaultUpsertRequest, condition: Option<&str>) -> Result<VaultNote> {
+        self.upsert_with_snapshot(req, condition)
+            .map(|saved| saved.note)
+    }
+
+    pub fn upsert_with_snapshot(
         &self,
         mut req: VaultUpsertRequest,
         condition: Option<&str>,
-    ) -> Result<VaultNote> {
+    ) -> Result<MemoryVaultSaveResponse> {
         validate_note(
             &req.id,
             &req.scope,
@@ -915,26 +965,42 @@ impl VaultStore {
             req.workspace.as_deref(),
             req.agent.as_deref(),
         )?;
-        let key = req.id.to_lowercase();
-        self.with_image(|old| {
-            let before = old.notes.get(&key);
+        let key = note_key(
+            &req.scope,
+            req.workspace.as_deref().or(req.agent.as_deref()),
+            &req.id,
+        );
+        self.with_image(true, |old| {
+            let mut before = old.notes.get(&key);
+            // A conditional scope move requires an unambiguous source.
+            if before.is_none() && condition.is_some() {
+                let mut candidates = old.notes.values().filter(|n| n.id == req.id);
+                let first = candidates.next();
+                if candidates.next().is_none() {
+                    before = first;
+                }
+            }
             if before.is_some_and(|n| n.id != req.id) {
                 return Err(MemoryError::conflict("note id differs only in case"));
             }
             old.check_match(&self.root, before, condition)?;
             req.tags.sort();
             req.tags.dedup();
+            let updated_at =
+                now_unix_ms().max(before.map_or(0, |n| n.updated_at.saturating_add(1)));
             let mut n = VaultNote {
                 id: req.id,
                 scope: req.scope,
                 kind: req.kind,
-                title: req.title,
-                content: req.content,
+                title: req.title.replace(['\r', '\n'], " "),
+                content: req.content.replace("\r\n", "\n").replace('\r', "\n"),
                 workspace: req.workspace,
                 agent: req.agent,
                 tags: req.tags,
                 draft: req.draft,
-                updated_at: now_unix_ms().max(before.map_or(0, |n| n.updated_at.saturating_add(1))),
+                updated_at,
+                created_at_ms: before.map_or(updated_at as u64, |n| n.created_at_ms),
+                source_refs: before.map(|n| n.source_refs.clone()).unwrap_or_default(),
                 staleness_days: req
                     .staleness_days
                     .or_else(|| before.map(|n| n.staleness_days))
@@ -945,37 +1011,120 @@ impl VaultStore {
 
             n.refresh()?;
             let mut next = old.notes.clone();
+            if let Some(prior) = before {
+                next.remove(&prior.key());
+            }
             next.insert(key, n.clone());
-            self.save(&old, &next, self.indexes(&old, &next, false)?)?;
-            Ok(n)
+            self.commit_note(&old, next, n)
         })
     }
 
+    // Build the response from exactly the same image that is published while locked.
+    fn commit_note(
+        &self,
+        old: &Image,
+        notes: Notes,
+        note: VaultNote,
+    ) -> Result<MemoryVaultSaveResponse> {
+        let indexes = self.indexes(old, &notes, false)?;
+        let image = Image {
+            notes,
+            indexes,
+            warnings: old.warnings.clone(),
+        };
+        let memory_md = image.root_index(&self.root).to_owned();
+        let result = MemoryVaultSaveResponse {
+            note,
+            etag: image.etag(&self.root),
+            index_lines: memory_md.lines().count(),
+            index_bytes: memory_md.len(),
+            warnings: image
+                .indexes
+                .iter()
+                .filter_map(|(dir, s)| warnings(s, dir.strip_prefix(&self.root).unwrap()))
+                .chain(image.warnings)
+                .collect(),
+            memory_md,
+        };
+        self.save(old, &image.notes, image.indexes)?;
+        Ok(result)
+    }
+
     pub fn delete(&self, id: &str, condition: Option<&str>) -> Result<VaultNote> {
+        self.delete_with_snapshot(id, None, condition)
+            .map(|saved| saved.note)
+    }
+
+    pub(crate) fn delete_with_snapshot(
+        &self,
+        id: &str,
+        scope: Option<(&str, Option<&str>)>,
+        condition: Option<&str>,
+    ) -> Result<MemoryVaultSaveResponse> {
         component(id, "id")?;
-        self.with_image(|old| {
+        self.with_image(true, |old| {
             let mut next = old.notes.clone();
-            let n = next
-                .remove(&id.to_lowercase())
-                .filter(|n| n.id == id)
+            let mut found = old.notes.values().filter(|n| {
+                n.id == id
+                    && scope.is_none_or(|(s, name)| {
+                        n.scope == s
+                            && (name.is_none()
+                                || n.workspace.as_deref().or(n.agent.as_deref()) == name)
+                    })
+            });
+            let note = found
+                .next()
                 .ok_or_else(|| MemoryError::new(StatusCode::NOT_FOUND, "vault note not found"))?;
-            old.check_match(&self.root, Some(&n), condition)?;
-            self.save(&old, &next, self.indexes(&old, &next, false)?)?;
-            Ok(n)
+            if found.next().is_some() {
+                return Err(MemoryError::conflict("ambiguous note id, specify a scope"));
+            }
+            old.check_match(&self.root, Some(note), condition)?;
+            next.remove(&note.key());
+            self.commit_note(&old, next, note.clone())
         })
     }
 
     pub fn consolidate(&self, req: &ConsolidateRequest) -> Result<ConsolidateReport> {
-        self.with_image(|old| {
+        self.consolidate_if_match(req, None)
+    }
+
+    pub(crate) fn consolidate_if_match(
+        &self,
+        req: &ConsolidateRequest,
+        condition: Option<&str>,
+    ) -> Result<ConsolidateReport> {
+        validate(
+            req.scope.as_deref(),
+            req.kind.as_deref(),
+            req.workspace.as_deref(),
+            req.agent.as_deref(),
+        )?;
+        let term = req.query.as_deref().unwrap_or_default().to_lowercase();
+        self.with_image(!req.dry_run, |old| {
+            old.check_match(&self.root, None, condition)?;
             let mut report = ConsolidateReport {
-                scanned: old.notes.len(),
                 dry_run: req.dry_run,
                 ..Default::default()
             };
             let mut next = Notes::new();
             let mut groups = BTreeMap::new();
             for n in sorted(&old.notes) {
-                if req.prune_stale && n.stale && n.draft {
+                let stale = req.staleness_days.map_or(n.stale, |days| {
+                    n.age(now_unix_ms()) > days.saturating_mul(DAY_MS)
+                });
+                if req.scope.as_ref().is_some_and(|v| v != &n.scope)
+                    || req.kind.as_ref().is_some_and(|v| v != &n.kind)
+                    || req.id.as_ref().is_some_and(|v| v != &n.id)
+                    || (req.workspace.is_some() && n.workspace != req.workspace)
+                    || (req.agent.is_some() && n.agent != req.agent)
+                    || (req.stale_only && !stale)
+                    || !n.matches(&term)
+                {
+                    next.insert(n.key(), n.clone());
+                    continue;
+                }
+                report.scanned += 1;
+                if req.prune_stale && stale && n.draft {
                     report.stale_removed += 1;
                     continue;
                 }
@@ -996,7 +1145,7 @@ impl VaultStore {
                     title.is_empty(),
                     topic,
                 );
-                let winner = groups.entry(key).or_insert_with(|| n.id.to_lowercase());
+                let winner = groups.entry(key).or_insert_with(|| n.key());
                 if let Some(kept) = next.get_mut(winner) {
                     report.duplicates += 1;
                     let tags: BTreeSet<_> = kept.tags.iter().chain(&n.tags).cloned().collect();
@@ -1010,15 +1159,36 @@ impl VaultStore {
                 }
             }
             report.merged = report.duplicates;
-            report.removed = report.scanned - next.len();
+            report.would_remove = old
+                .notes
+                .iter()
+                .filter(|(key, _)| !next.contains_key(*key))
+                .map(|(_, n)| {
+                    n.path(&self.root)
+                        .strip_prefix(&self.root)
+                        .unwrap()
+                        .to_owned()
+                })
+                .collect();
+            report.removed = report.would_remove.len();
             let indexes = self.indexes(&old, &next, true)?;
             let index = &indexes[&self.root];
             report.index_lines = index.lines().count();
             report.index_bytes = index.len();
             report.warnings = warnings(index, FsPath::new(".")).into_iter().collect();
-            if !req.dry_run {
-                self.save(&old, &next, indexes)?;
-            }
+            report.memory_md = index.clone();
+            report.etag = if req.dry_run {
+                old.etag(&self.root)
+            } else {
+                let image = Image {
+                    notes: next,
+                    indexes,
+                    ..Default::default()
+                };
+                let etag = image.etag(&self.root);
+                self.save(&old, &image.notes, image.indexes)?;
+                etag
+            };
             Ok(report)
         })
     }
@@ -1033,7 +1203,7 @@ impl VaultStore {
             .max_tokens
             .unwrap_or(CONTEXT_TOKEN_LIMIT)
             .min(CONTEXT_TOKEN_LIMIT);
-        self.with_image(|image| {
+        self.with_image(false, |image| {
             let mut notes = sorted(&image.notes);
             notes.retain(|n| {
                 !n.draft
@@ -1081,7 +1251,7 @@ impl VaultStore {
     // days is the minimum age for normal pruning. A size target permits
     // further oldest-draft removals but can never evict published notes.
     fn prune(&self, req: &MaintenanceRequest) -> Result<(usize, u64, bool)> {
-        self.with_image(|old| {
+        self.with_image(!req.dry_run, |old| {
             let days = req
                 .days
                 .unwrap_or(DEFAULT_STALENESS_DAYS)
@@ -1098,7 +1268,7 @@ impl VaultStore {
             let now = now_unix_ms();
             for n in sorted(&old.notes).into_iter().rev().filter(|n| n.draft) {
                 if n.age(now) >= days || cap.is_some_and(|max| bytes > max) {
-                    let id = n.id.to_lowercase();
+                    let id = n.key();
                     next.remove(&id);
                     bytes = bytes.saturating_sub(sizes[&id]);
                 }
@@ -1115,28 +1285,6 @@ impl VaultStore {
     }
 }
 
-// A dry run must not execute the CLI, even to ask for its version. Only
-// consider absolute PATH entries, and use the same executable for real runs.
-fn sqlite_executable() -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    let name = format!("sqlite3{}", std::env::consts::EXE_SUFFIX);
-    std::env::split_paths(&path)
-        .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join(&name))
-        .find(|file| {
-            fs::metadata(file).is_ok_and(|meta| {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    if meta.permissions().mode() & 0o111 == 0 {
-                        return false;
-                    }
-                }
-                meta.is_file()
-            })
-        })
-}
-
 impl MaintenanceReport {
     fn fail(&mut self, status: &str, details: impl Into<String>) {
         self.ok = false;
@@ -1145,96 +1293,84 @@ impl MaintenanceReport {
         self.warnings.push(self.details.clone());
     }
 
-    fn database(&mut self, home: &FsPath) -> Result<()> {
-        let dir = home.join("sessiongraph");
-        let db = dir.join("index.db");
-        if metadata(&dir)?.is_none() || !metadata(&db)?.is_some_and(|m| m.is_file()) {
-            self.fail("missing", "sessiongraph/index.db is missing");
+    fn database(&mut self, db: &FsPath) -> Result<()> {
+        if !metadata(db)?.is_some_and(|m| m.is_file()) {
+            self.fail("missing", "SessionGraph index is missing");
             return Ok(());
         }
-        let mut sidecars = false;
-        for name in ["index.db-wal", "index.db-shm", "index.db-journal"] {
-            sidecars |= metadata(&dir.join(name))?.is_some();
+        for suffix in ["-wal", "-shm", "-journal", ".lock"] {
+            let mut path = db.as_os_str().to_owned();
+            path.push(suffix);
+            metadata(FsPath::new(&path))?;
         }
         let mut header = [0u8; 16];
-        if fs::File::open(&db)?.read_exact(&mut header).is_err() || &header != b"SQLite format 3\0"
-        {
-            self.fail("invalid", "index.db has no valid SQLite header");
+        if fs::File::open(db)?.read_exact(&mut header).is_err() || &header != b"SQLite format 3\0" {
+            self.fail("invalid", "index has no valid SQLite header");
             return Ok(());
         }
-
-        // Even a read-only SQLite connection may update shared memory for WAL.
-        let Some(executable) = sqlite_executable() else {
-            self.fail(
-                "unavailable",
-                "sqlite3 CLI unavailable. Database operation not run",
+        let days = self.request.days.unwrap_or(DEFAULT_STALENESS_DAYS);
+        if self.request.max_mb.is_some() {
+            self.warnings.push(
+                "Index maintenance uses age retention only. max_mb applies to prune_drafts.".into(),
+            );
+        }
+        if self.request.dry_run {
+            // Opening SQLite can create WAL sidecars even on a read-only handle.
+            self.status = "dry_run".into();
+            self.details = format!(
+                "{}: header checked, no SQLite operation executed (retention {days} days)",
+                self.request.action
             );
             return Ok(());
+        }
+        let result = match self.request.action.as_str() {
+            "quick_check" => flock_sessiongraph::db_quick_check(db).and_then(|check| {
+                let details = check.messages.join(", ");
+                if check.ok { Ok(details) } else { Err(details) }
+            }),
+            "vacuum" => flock_sessiongraph::vacuum_and_checkpoint(db)
+                .map(|()| "Vacuum and WAL checkpoint complete".to_owned()),
+            "prune" => {
+                let age = i64::try_from(days.saturating_mul(DAY_MS)).unwrap_or(i64::MAX);
+                let cutoff = now_unix_ms().saturating_sub(age);
+                flock_sessiongraph::prune_older_than(db, cutoff).map(|stats| {
+                    format!(
+                        "Pruned {} sessions, {} entries, {} observations",
+                        stats.sessions, stats.entries, stats.observations
+                    )
+                })
+            }
+            _ => unreachable!(),
         };
-        if self.request.dry_run {
-            self.status = "dry_run".into();
-            self.details = "Read the SQLite header and located the CLI. No database operation or lock check was run".into();
-            if sidecars {
-                self.warnings
-                    .push("SQLite sidecars present, left untouched".into());
+        match result {
+            Ok(details) => {
+                self.status = "ok".into();
+                self.details = details;
             }
-            return Ok(());
-        }
-        let mut cli = Command::new(executable);
-        cli.stdin(Stdio::null())
-            .arg("-batch")
-            .arg("-init")
-            .arg(if cfg!(windows) { "NUL" } else { "/dev/null" });
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cli.creation_flags(0x08000000);
-        }
-
-        let check = self.request.action == "quick_check";
-        let mut uri = url::Url::from_file_path(std::path::absolute(&db)?)
-            .map_err(|_| MemoryError::bad("invalid SQLite path"))?;
-        // mode=rw requires an existing file, even if it disappears here.
-        uri.set_query(Some(if check { "mode=ro" } else { "mode=rw" }));
-        if check {
-            cli.arg("-readonly");
-        }
-        cli.arg(uri.as_str()).arg(if check {
-            "PRAGMA quick_check;"
-        } else {
-            "VACUUM;"
-        });
-
-        let output = match cli.output() {
-            Ok(o) => o,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                self.fail(
-                    "unavailable",
-                    "sqlite3 CLI unavailable. Database operation not run",
-                );
-                return Ok(());
+            Err(details) => {
+                let status = if details.starts_with("SESSIONGRAPH_BUSY") {
+                    "busy"
+                } else if details.starts_with("SESSIONGRAPH_UNSUPPORTED_NEWER") {
+                    "unsupported_newer"
+                } else {
+                    "failed"
+                };
+                self.fail(status, details);
             }
-            Err(e) => return Err(e.into()),
-        };
-        if !output.status.success() {
-            let err = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
-            if err.contains("busy") || err.contains("locked") {
-                self.fail("busy", "SQLite database is locked or busy");
-            } else {
-                self.fail("failed", format!("sqlite3 exited with {}", output.status));
-            }
-        } else if self.request.action == "quick_check" && output.stdout.trim_ascii() != b"ok" {
-            self.fail("failed", "SQLite quick_check did not return ok");
-        } else {
-            self.status = "ok".into();
-            self.details = format!("SQLite {} completed", self.request.action);
         }
-
         Ok(())
     }
 }
 
-pub fn run_maintenance(home: &FsPath, mut req: MaintenanceRequest) -> Result<MaintenanceReport> {
+pub fn run_maintenance(home: &FsPath, req: MaintenanceRequest) -> Result<MaintenanceReport> {
+    run_maintenance_at(home, &home.join("sessiongraph.db"), req)
+}
+
+fn run_maintenance_at(
+    home: &FsPath,
+    db: &FsPath,
+    mut req: MaintenanceRequest,
+) -> Result<MaintenanceReport> {
     req.action = req.action.replace('-', "_");
     let mut report = MaintenanceReport {
         ok: true,
@@ -1244,12 +1380,12 @@ pub fn run_maintenance(home: &FsPath, mut req: MaintenanceRequest) -> Result<Mai
         request: req,
     };
     match report.request.action.as_str() {
-        "quick_check" | "vacuum" => {
-            if let Err(err) = report.database(home) {
+        "quick_check" | "vacuum" | "prune" => {
+            if let Err(err) = report.database(db) {
                 report.fail("failed", err.message);
             }
         }
-        "prune" => {
+        "prune_drafts" => {
             let store = VaultStore::from_home(home);
             match metadata(store.root()) {
                 Ok(None) => report.fail("missing", "memory directory is missing"),
@@ -1283,7 +1419,7 @@ pub fn run_maintenance(home: &FsPath, mut req: MaintenanceRequest) -> Result<Mai
         }
         _ => {
             return Err(MemoryError::bad(
-                "action must be quick_check, vacuum or prune",
+                "action must be quick_check, vacuum, prune or prune_drafts",
             ));
         }
     }
@@ -1370,30 +1506,50 @@ pub async fn vault_upsert(
     let Json(req) = payload.map_err(invalid_json)?;
     let cond = condition(&headers)?;
     let store = VaultStore::from_state(&state);
-    let note = blocking(move || store.upsert(req, cond.as_deref())).await?;
-    Ok(tagged(&note.etag, &note))
+    let saved = blocking(move || store.upsert_with_snapshot(req, cond.as_deref())).await?;
+    Ok(tagged(&saved.etag, &saved))
 }
 pub async fn vault_delete(
     State(state): State<Arc<HubState>>,
     id: std::result::Result<Path<String>, PathRejection>,
+    query: Params<VaultListQuery>,
     headers: HeaderMap,
 ) -> Result<Response> {
     let Path(id) = id.map_err(|_| MemoryError::bad("invalid id"))?;
     let cond = condition(&headers)?;
     let store = VaultStore::from_state(&state);
-    let note = blocking(move || store.delete(&id, cond.as_deref())).await?;
+    let Query(q) = query.map_err(invalid_query)?;
+    validate(
+        q.scope.as_deref(),
+        None,
+        q.workspace.as_deref(),
+        q.agent.as_deref(),
+    )?;
+    let saved = blocking(move || {
+        let scope = q
+            .scope
+            .as_deref()
+            .map(|s| (s, q.workspace.as_deref().or(q.agent.as_deref())));
+        store.delete_with_snapshot(&id, scope, cond.as_deref())
+    })
+    .await?;
+    let note = saved.note;
     Ok(tagged(
-        &note.etag,
-        &json!({"deleted":true,"id":note.id,"etag":note.etag}),
+        &saved.etag,
+        &json!({"deleted":true,"id":note.id,"etag":saved.etag}),
     ))
 }
 pub async fn vault_consolidate(
     State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
     payload: Payload<ConsolidateRequest>,
 ) -> Result<Json<ConsolidateReport>> {
     let Json(req) = payload.map_err(invalid_json)?;
     let store = VaultStore::from_state(&state);
-    blocking(move || store.consolidate(&req)).await.map(Json)
+    let cond = condition(&headers)?;
+    blocking(move || store.consolidate_if_match(&req, cond.as_deref()))
+        .await
+        .map(Json)
 }
 pub async fn context_get(
     State(state): State<Arc<HubState>>,
@@ -1409,7 +1565,8 @@ pub async fn maintenance(
 ) -> Result<Json<MaintenanceReport>> {
     let Json(req) = payload.map_err(invalid_json)?;
     let home = state.asset_paths.flock_home().clone();
-    blocking(move || run_maintenance(&home, req))
+    let db = state.sessiongraph.index_path().to_owned();
+    blocking(move || run_maintenance_at(&home, &db, req))
         .await
         .map(Json)
 }
@@ -1464,6 +1621,41 @@ mod tests {
     }
 
     #[test]
+    fn core_and_hub_share_note_bytes_etags_and_preconditions() {
+        let dir = tempdir().unwrap();
+        let store = VaultStore::new(dir.path());
+        let core = MemoryVault::new(dir.path()).unwrap();
+        let saved = store
+            .upsert_with_snapshot(request("one", "workspace", "project"), None)
+            .unwrap();
+        let mut note = core
+            .load(
+                MemoryScope::Workspace,
+                Some("repo"),
+                MemoryType::Project,
+                "one",
+            )
+            .unwrap();
+        assert_eq!(note.etag, saved.note.etag);
+        assert_eq!(note.body, saved.note.content);
+        note.metadata.source_refs.push("source-one".into());
+        let revision = core
+            .save(&note.metadata, "direct edit", Some(&note.etag))
+            .unwrap();
+        let after = snapshot(&store);
+        assert_eq!(after.notes[0].etag, revision.etag);
+        assert_ne!(after.etag, saved.etag);
+        assert_eq!(
+            store.delete("one", Some(&saved.etag)).unwrap_err().status,
+            StatusCode::PRECONDITION_FAILED
+        );
+        let updated = store
+            .upsert(request("one", "workspace", "project"), Some(&revision.etag))
+            .unwrap();
+        assert_eq!(updated.source_refs, ["source-one"]);
+    }
+
+    #[test]
     fn every_scope_and_type_round_trips_and_clears_its_last_index_entry() {
         let dir = tempdir().unwrap();
         let store = VaultStore::new(dir.path());
@@ -1472,16 +1664,16 @@ mod tests {
                 let mut req = request("one", scope, kind);
                 let first = store.upsert(req.clone(), None).unwrap();
                 let file = first.path(dir.path());
-                let scope_index = file.parent().unwrap().join(INDEX);
+                let scope_index = file.parent().unwrap().parent().unwrap().join(INDEX);
                 let raw = fs::read_to_string(&file).unwrap();
                 assert!(raw.starts_with("---\n"));
                 assert!(raw.contains(&format!("type: \"{kind}\"")));
-                assert_eq!(snapshot(&store).notes, [first.clone()]);
+                assert_eq!(snapshot(&store).notes, std::slice::from_ref(&first));
                 assert!(fs::read_to_string(&scope_index).unwrap().contains("one.md"));
                 req.content.push_str("\nmore\n");
                 let updated = store.upsert(req, Some(&first.etag)).unwrap();
                 assert_ne!(first.etag, updated.etag);
-                assert_eq!(snapshot(&store).notes, [updated.clone()]);
+                assert_eq!(snapshot(&store).notes, std::slice::from_ref(&updated));
                 assert_eq!(store.delete("one", Some(&updated.etag)).unwrap(), updated);
                 assert!(!file.exists());
                 assert!(fs::read_to_string(scope_index).unwrap().is_empty());
@@ -1499,7 +1691,7 @@ mod tests {
                 .upsert(request(id, "workspace", "project"), None)
                 .unwrap();
             note.updated_at = now_unix_ms() - 8 * DAY_MS as i64;
-            fs::write(note.path(dir.path()), note.render()).unwrap();
+            fs::write(note.path(dir.path()), note.render().unwrap()).unwrap();
         }
         store
             .upsert(request("three", "global", "user"), None)
@@ -1600,7 +1792,7 @@ mod tests {
             .unwrap();
         let file = n.path(store.root());
         n.id = "other".into();
-        fs::write(&file, n.render()).unwrap();
+        fs::write(&file, n.render().unwrap()).unwrap();
         let before = disk(dir.path());
         assert!(store.consolidate(&Default::default()).is_err());
         assert_eq!(before, disk(dir.path()));
@@ -1663,7 +1855,7 @@ mod tests {
         // The imported title alone is over the byte limit. The old index
         // still fits, so an on-disk index size check would miss this.
         n.title = "文".repeat(8_400);
-        fs::write(n.path(store.root()), n.render()).unwrap();
+        fs::write(n.path(store.root()), n.render().unwrap()).unwrap();
         let mut edit = request("second", "global", "project");
         edit.content = "revised".into();
         store.upsert(edit, None).unwrap();
@@ -1676,7 +1868,7 @@ mod tests {
         for i in 0..201 {
             n.id = format!("item{i}");
             n.title = n.id.clone();
-            fs::write(n.path(store.root()), n.render()).unwrap();
+            fs::write(n.path(store.root()), n.render().unwrap()).unwrap();
         }
         for file in [
             store.memory_md_path(),
@@ -1704,7 +1896,7 @@ mod tests {
         for i in 1..199 {
             n.id = format!("item{i}");
             n.title = format!("title {i}");
-            fs::write(n.path(store.root()), n.render()).unwrap();
+            fs::write(n.path(store.root()), n.render().unwrap()).unwrap();
         }
         store
             .upsert(request("last", "global", "reference"), None)
@@ -1759,7 +1951,7 @@ mod tests {
         for i in 0..210 {
             n.id = format!("{i}-{}", "a".repeat(72));
             n.title = format!("topic {i}");
-            fs::write(n.path(dir.path()), n.render()).unwrap();
+            fs::write(n.path(dir.path()), n.render().unwrap()).unwrap();
         }
         let oversized = "笔记".repeat(30) + "\n";
         for path in [
@@ -1775,6 +1967,7 @@ mod tests {
             .consolidate(&ConsolidateRequest {
                 dry_run: true,
                 prune_stale: false,
+                ..Default::default()
             })
             .unwrap();
         assert_eq!(before, disk(dir.path()));
@@ -1788,6 +1981,37 @@ mod tests {
         assert!(after.memory_md.contains("more notes"));
         let scoped = fs::read_to_string(dir.path().join("global").join(INDEX)).unwrap();
         assert!(scoped.len() <= 25_000 && scoped.lines().count() <= 200);
+    }
+
+    #[test]
+    fn consolidation_filters_do_not_touch_other_scopes_or_types() {
+        let dir = tempdir().unwrap();
+        let store = VaultStore::new(dir.path());
+        for (scope, kind) in [
+            ("global", "project"),
+            ("global", "user"),
+            ("workspace", "project"),
+        ] {
+            for suffix in ["old", "new"] {
+                let mut req = request(&format!("{scope}-{kind}-{suffix}"), scope, kind);
+                req.title = "same".into();
+                store.upsert(req, None).unwrap();
+            }
+        }
+        let mut req: ConsolidateRequest = serde_json::from_value(json!({
+            "scope": "global", "kind": "project", "dry_run": true
+        }))
+        .unwrap();
+        let before = disk(dir.path());
+        let preview = store.consolidate(&req).unwrap();
+        assert_eq!((preview.scanned, preview.removed), (2, 1));
+        assert_eq!(before, disk(dir.path()));
+        req.dry_run = false;
+        let applied = store
+            .consolidate_if_match(&req, Some(&preview.etag))
+            .unwrap();
+        assert_eq!(applied.would_remove, preview.would_remove);
+        assert_eq!(snapshot(&store).total, 5);
     }
 
     #[test]
@@ -1823,6 +2047,7 @@ mod tests {
         let mut req = ConsolidateRequest {
             dry_run: true,
             prune_stale: true,
+            ..Default::default()
         };
         store.consolidate(&req).unwrap();
         assert!(!store.root().exists());
@@ -1836,7 +2061,7 @@ mod tests {
             r.content = id.into();
             let mut n = store.upsert(r, None).unwrap();
             n.updated_at = now_unix_ms() - age * DAY_MS as i64;
-            fs::write(n.path(store.root()), n.render()).unwrap();
+            fs::write(n.path(store.root()), n.render().unwrap()).unwrap();
         }
         let before = disk(dir.path());
         let plan = store.consolidate(&req).unwrap();
@@ -1950,7 +2175,7 @@ mod tests {
         store.upsert(draft, None).unwrap();
         let before = disk(dir.path());
         let req = MaintenanceRequest {
-            action: "prune".into(),
+            action: "prune_drafts".into(),
             days: Some(u64::MAX),
             max_mb: Some(u64::MAX),
             dry_run: true,
@@ -1987,15 +2212,20 @@ mod tests {
         store
             .upsert(request("keep", "global", "user"), None)
             .unwrap();
-        let db = home.join("sessiongraph/index.db");
+        let db = home.join("sessiongraph.db");
         fs::create_dir_all(db.parent().unwrap()).unwrap();
+        flock_sessiongraph::SessionGraphEngine::new(
+            flock_sessiongraph::SessionGraphConfig::isolated(&db),
+        )
+        .index(Default::default())
+        .unwrap();
         let conn = rusqlite::Connection::open(&db).unwrap();
         conn.execute_batch(
             "PRAGMA journal_mode=WAL; CREATE TABLE items(n INTEGER); INSERT INTO items VALUES (1);",
         )
         .unwrap();
         let before = disk(home);
-        for action in ["quick_check", "vacuum", "prune"] {
+        for action in ["quick_check", "vacuum", "prune", "prune_drafts"] {
             let req: MaintenanceRequest = serde_json::from_value(json!({
                 "action":action,"days":0,"maxMb":1,"dryRun":true
             }))
@@ -2006,7 +2236,7 @@ mod tests {
                 (Some(0), Some(1))
             );
             assert!(report.request.dry_run);
-            if action == "prune" {
+            if action == "prune_drafts" {
                 assert_eq!(report.status, "dry_run");
                 assert!(report.details.contains("1 draft"));
             } else {
@@ -2018,7 +2248,7 @@ mod tests {
         let report = run_maintenance(
             home,
             MaintenanceRequest {
-                action: "prune".into(),
+                action: "prune_drafts".into(),
                 days: Some(0),
                 max_mb: Some(0),
                 dry_run: false,
@@ -2031,7 +2261,7 @@ mod tests {
         assert_eq!(snap.notes[0].id, "keep");
         assert!(!snap.memory_md.contains("draft.md"));
         drop(conn);
-        for action in ["quick_check", "vacuum"] {
+        for action in ["quick_check", "vacuum", "prune"] {
             let req = MaintenanceRequest {
                 action: action.into(),
                 days: None,
@@ -2065,7 +2295,7 @@ mod tests {
     fn missing_and_invalid_storage_never_report_success() {
         let dir = tempdir().unwrap();
         let before = disk(dir.path());
-        for action in ["quick_check", "vacuum", "prune"] {
+        for action in ["quick_check", "vacuum", "prune", "prune_drafts"] {
             let req = MaintenanceRequest {
                 action: action.into(),
                 days: Some(1),
@@ -2078,7 +2308,7 @@ mod tests {
         }
         assert_eq!(disk(dir.path()), before);
         fs::create_dir(dir.path().join("sessiongraph")).unwrap();
-        fs::write(dir.path().join("sessiongraph/index.db"), b"invalid").unwrap();
+        fs::write(dir.path().join("sessiongraph.db"), b"invalid").unwrap();
         let report = run_maintenance(
             dir.path(),
             MaintenanceRequest {
@@ -2102,7 +2332,7 @@ mod tests {
             home.join("repo"),
         );
         let engine = crate::new_sessiongraph_engine(
-            flock_sessiongraph::SessionGraphConfig::isolated(home.join("sessiongraph/index.db")),
+            flock_sessiongraph::SessionGraphConfig::isolated(home.join("sessiongraph.db")),
         );
         let state = HubState::with_all_options_and_assets(
             flock_store::FlockStore::open_in_memory().unwrap(),
@@ -2218,7 +2448,12 @@ mod tests {
             200,
         )
         .await;
-        assert_eq!(listed["notes"][0], first);
+        assert_eq!(listed["notes"][0], first["note"]);
+        assert_eq!(listed["etag"], first["etag"]);
+        assert_eq!(first.as_object().unwrap().len(), 6);
+        for key in ["indexBytes", "indexLines", "memory_md", "warnings"] {
+            assert_eq!(listed[key], first[key]);
+        }
         assert_eq!(listed["staleness_days"], 9);
         note["body"] = json!("changed");
         let current = http(&app, "POST", "vault", note.clone(), tag, 200).await;

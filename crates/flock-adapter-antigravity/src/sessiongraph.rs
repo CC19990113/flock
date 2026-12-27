@@ -161,6 +161,38 @@ impl SessionSourceScanner for AntigravitySessionScanner {
         config.antigravity_root.clone()
     }
 
+    fn scan_with_health(
+        &self,
+        config: &SessionGraphConfig,
+    ) -> flock_sessiongraph::ScanOutcome<DiscoveredSession> {
+        use flock_sessiongraph::{ScanHealth as Health, ScanIssue, ScanOutcome};
+        let report = AntigravitySessionScanner::scan_with_health(self, config);
+        let issues = report
+            .failures
+            .into_iter()
+            .map(|f| ScanIssue {
+                path: f.path,
+                health: match f.status {
+                    ScanHealthStatus::SharingViolation => Health::SharingViolation,
+                    ScanHealthStatus::PermissionDenied => Health::PermissionDenied,
+                    ScanHealthStatus::Missing => Health::RootMissing,
+                    _ => Health::IoError,
+                },
+                message: f.message,
+            })
+            .collect();
+        let mut outcome = ScanOutcome::from_parts(report.sessions, issues, self.root_path(config));
+        // One absent app root may contain the only copy of a previously indexed conversation.
+        if outcome.issues.is_empty() {
+            if report.status == ScanHealthStatus::Missing {
+                outcome.health = Health::RootMissing;
+            } else if !report.missing_roots.is_empty() {
+                outcome.health = Health::Partial;
+            }
+        }
+        outcome
+    }
+
     fn scan(&self, config: &SessionGraphConfig) -> Vec<DiscoveredSession> {
         let mut previous = self.previous.lock().unwrap_or_else(|e| e.into_inner());
         let mut report = self.scan_with_health(config);

@@ -34,12 +34,17 @@ pub mod write;
 
 pub use antigravity::AntigravityScanner;
 pub use embed::{HashedCharNgramEmbedder, LocalEmbedder, StaticWordTableEmbedder};
-pub use flock_rooms::FlockRoomsScanner;
+pub use flock_rooms::{FlockRoomsScanner, try_scan_flock_rooms};
 pub use parse::{ParseLimits, ParsedEntry, ParsedSession};
-pub use query::{HybridDigestHit, HybridDigestSearchResult};
+pub use query::{
+    HybridDigestHit, HybridDigestSearchResult, SessionPageRequest, build_session_start_context,
+    memory_details, memory_evidence, memory_index, memory_timeline, session_page,
+};
 pub use scan::{
-    default_scanners, default_scanners_with_override, scan_with_scanners, DiscoveredPayload,
-    DiscoveredSession, DiscoveredWorkspace, DshScanner, SessionSourceScanner,
+    DiscoveredPayload, DiscoveredSession, DiscoveredWorkspace, DshScanner, FileSetFingerprint,
+    ScanHealth, ScanIssue, ScanOutcome, SessionSourceScanner, default_scanners,
+    default_scanners_with_override, file_set_fingerprint, scan_with_health, scan_with_scanners,
+    source_key,
 };
 pub use work_record::{
     read_work_record_with_config, read_work_record_with_scanners, WorkRecordRequest,
@@ -393,9 +398,10 @@ impl SessionGraphEngine {
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 let root_exists = root.as_ref().is_some_and(|p| p.exists());
-                let items = scanner.scan(&self.config);
+                let outcome = scanner.scan_with_health(&self.config);
+                let items = outcome.items;
                 let session_count = items.len();
-                let available = root_exists || session_count > 0;
+                let available = (root_exists && outcome.issues.is_empty()) || session_count > 0;
 
                 let total_bytes = if source == "flock_rooms" {
                     if session_count > 0 {
@@ -490,8 +496,13 @@ impl SessionGraphEngine {
         }
         let writer = write::WriterLock::acquire(&self.config.index_path)?;
         let previous_state = writer.previous()?;
-        let previous = previous_state.as_ref().map(|state| &state.sessions);
-        let force = opts.force || previous_state.is_none();
+        let previous = previous_state
+            .as_ref()
+            .filter(|state| state.schema_version == SCHEMA_VERSION)
+            .map(|state| &state.sessions);
+        let force = opts.force || previous.is_none();
+        let previous_fingerprints = writer.fingerprints()?;
+        let mut fingerprints = HashMap::new();
 
         let mut active_scanners: HashMap<&'static str, &dyn SessionSourceScanner> = HashMap::new();
         let mut active_list: Vec<&dyn SessionSourceScanner> = Vec::new();
@@ -526,10 +537,11 @@ impl SessionGraphEngine {
         let mut discovered_items: Vec<DiscoveredSession> = Vec::new();
         let mut discovered_workspaces: Vec<DiscoveredWorkspace> = Vec::new();
         let mut workspace_sources: Vec<&'static str> = Vec::new();
+        let mut failed: Vec<FailedSession> = Vec::new();
+        let mut complete = HashSet::new();
         for (idx, scanner) in active_list.iter().enumerate() {
             let sid = scanner.source_id();
             if !ws_scoped {
-                workspace_sources.push(sid);
                 discovered_workspaces.extend(scanner.scan_workspaces(&self.config));
             }
             per_source_meta[idx].status = "scanning".to_owned();
@@ -547,7 +559,20 @@ impl SessionGraphEngine {
                 recent_item: None,
             });
 
-            let items = scanner.scan(&self.config);
+            let outcome = scanner.scan_with_health(&self.config);
+            if outcome.is_complete() {
+                complete.insert(sid);
+            } else {
+                for issue in outcome.issues {
+                    if !issue.path.as_os_str().is_empty() {
+                        failed.push(FailedSession {
+                            path: issue.path.display().to_string(),
+                            reason: truncate_reason(&issue.message),
+                        });
+                    }
+                }
+            }
+            let items = outcome.items;
             let scanned_len = items.len();
             per_source_meta[idx].discovered = scanned_len;
             per_source_meta[idx].status = if items.is_empty() {
@@ -578,26 +603,12 @@ impl SessionGraphEngine {
             || opts.sources.is_some();
 
         let mut seen: HashSet<String> = HashSet::with_capacity(discovered_items.len());
-        let mut failed: Vec<FailedSession> = Vec::new();
         let mut pending: Vec<&DiscoveredSession> = Vec::new();
         let mut skipped = 0u32;
 
         for item in &discovered_items {
-            let key = normalize_source_key(&item.source_path);
+            let key = write::session_key(item.source, &item.source_path);
             if !seen.insert(key.clone()) {
-                skipped += 1;
-                continue;
-            }
-            let existing = previous.and_then(|rows| rows.get(&key));
-            let unchanged =
-                existing.is_some_and(|row| row.mtime == item.mtime && row.size == item.size);
-            if unchanged && !force {
-                if let Some(row) = existing
-                    && scoped
-                    && !in_scope(&opts, &row.workspace, &row.id)
-                {
-                    continue;
-                }
                 skipped += 1;
                 continue;
             }
@@ -612,6 +623,39 @@ impl SessionGraphEngine {
                         item.size, max_file_bytes
                     )),
                 });
+                continue;
+            }
+            let existing = previous.and_then(|rows| rows.get(&key));
+            let same_files = match scan::session_fingerprint(item) {
+                Ok(Some(fp)) => {
+                    let digest = format!("{:032x}", u128::from_be_bytes(fp.digest));
+                    let matches = existing.and_then(|row| previous_fingerprints.get(&row.id))
+                        == Some(&digest);
+                    fingerprints.insert(key, digest);
+                    matches
+                }
+                Ok(None) => true,
+                Err(error) => {
+                    complete.remove(item.source);
+                    failed.push(FailedSession {
+                        path: item.source_path.clone(),
+                        reason: truncate_reason(&error.to_string()),
+                    });
+                    continue;
+                }
+            };
+            let unchanged = same_files
+                && existing.is_some_and(|row| {
+                    row.source == item.source && row.mtime == item.mtime && row.size == item.size
+                });
+            if unchanged && !force {
+                if let Some(row) = existing
+                    && scoped
+                    && !in_scope(&opts, &row.workspace, &row.id)
+                {
+                    continue;
+                }
+                skipped += 1;
                 continue;
             }
             pending.push(item);
@@ -766,7 +810,10 @@ impl SessionGraphEngine {
         let mut updated = 0u32;
         for candidate in &candidates {
             if previous.as_ref().is_some_and(|rows| {
-                rows.contains_key(&normalize_source_key(&candidate.source_path))
+                rows.contains_key(&write::session_key(
+                    candidate.source,
+                    &candidate.source_path,
+                ))
             }) {
                 updated += 1;
             } else {
@@ -786,7 +833,7 @@ impl SessionGraphEngine {
                     removed.push(row.id.clone());
                     continue;
                 }
-                if seen.contains(source_key) {
+                if !complete.contains(row.source.as_str()) || seen.contains(source_key) {
                     continue;
                 }
                 if let Some(ref allow) = source_allowlist
@@ -832,11 +879,26 @@ impl SessionGraphEngine {
             )),
         });
 
-        let preserve_existing = if opts.force && opts.sources.is_some() {
-            false
-        } else {
-            scoped && previous.is_some()
-        };
+        if !ws_scoped {
+            workspace_sources.extend(complete.iter().copied());
+        }
+        // A partial scan is never evidence of deletion, even on a forced rebuild.
+        // Legacy rows cannot be copied into v7, so keep the old database intact.
+        let incomplete = previous_state.as_ref().is_some_and(|snapshot| {
+            snapshot.sessions.values().any(|row| {
+                active_scanners.contains_key(row.source.as_str())
+                    && !complete.contains(row.source.as_str())
+            })
+        });
+        if incomplete && previous.is_none() {
+            return Err(SessionGraphError::Io(
+                "incomplete source scan, retaining legacy index".into(),
+            ));
+        }
+        let preserve_existing = previous.is_some()
+            && (incomplete
+                || !failed.is_empty()
+                || (scoped && !(opts.force && opts.sources.is_some())));
 
         let indexed_at = now_millis();
         let mut last_write_emit = Instant::now();
@@ -855,6 +917,7 @@ impl SessionGraphEngine {
         let summary = writer
             .write(
                 &write_plan,
+                &fingerprints,
                 self.embedder.as_ref(),
                 None,
                 |written, total, entries_written, item| {
@@ -927,7 +990,8 @@ impl SessionGraphEngine {
 
     /// Execute any of the supported operations:
     /// `search` (default; delegates to `recall` when `mode="cards"`), `recall`, `session`, `event`,
-    /// `trace`, `timeline`, `workspaces`, `status`, `touched`, `index`.
+    /// `trace`, `timeline`, `workspaces`, `status`, `touched`, `index`, `session_page`,
+    /// `memory_index`, `memory_timeline`, `memory_details`, `memory_evidence`, `build_session_start_context`.
     pub fn query(&self, req: SessionGraphQuery) -> Result<serde_json::Value> {
         ensure_safe_index_path(
             &self.config.index_path,
@@ -968,19 +1032,6 @@ impl SessionGraphEngine {
             &self.scanners,
             Some(&self.vec_cache),
         )
-        .map_err(|e| self.classify_read_error(e))
-    }
-
-    // The legacy query module represents every open failure as Corrupt. Only
-    // recheck on that error path, keeping normal reads to one connection.
-    fn classify_read_error(&self, error: SessionGraphError) -> SessionGraphError {
-        if matches!(error, SessionGraphError::Corrupt(_))
-            && let Err(state @ (IndexState::UnsupportedNewer { .. } | IndexState::Busy(_))) =
-                write::open_existing(self.index_path())
-        {
-            return state.into();
-        }
-        error
     }
 
     /// Execute hybrid BM25 (`digest_fts`) + quantized vector cosine RRF search over L1 digests.
@@ -990,8 +1041,7 @@ impl SessionGraphEngine {
             self.config.dsh_sessions_root.as_deref(),
         )?;
         let _reader = write::reader_lock(self.index_path())?;
-        let conn =
-            query::open_index(&self.config.index_path).map_err(|e| self.classify_read_error(e))?;
+        let conn = query::open_index(&self.config.index_path)?;
         query::hybrid_search_digests_with_cache(
             &conn,
             &self.config.index_path,
@@ -1862,6 +1912,27 @@ mod tests {
         assert_eq!(r1.added, 2);
         assert_eq!(r1.sessions, 2);
 
+        // An exclusive lock must never look like an authoritative empty room table.
+        let blocker = Connection::open(&flock_db).unwrap();
+        blocker.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        for force in [false, true] {
+            let blocked = engine
+                .index(IndexRequest {
+                    force,
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!((blocked.sessions, blocked.removed), (2, 0));
+            assert!(
+                blocked
+                    .failed
+                    .iter()
+                    .any(|failure| failure.path == flock_db.to_string_lossy())
+            );
+        }
+        blocker.execute_batch("ROLLBACK").unwrap();
+        drop(blocker);
+
         // Append a new message with from_session to flock.db and delete the dsh file
         {
             let conn = Connection::open(&flock_db).unwrap();
@@ -2011,6 +2082,14 @@ mod tests {
                 && e.recent_item
                     .as_deref()
                     .is_some_and(|line| line.starts_with("[sqlite] "))));
+
+        // A companion transcript can appear or disappear while the primary remains unchanged.
+        let full = ag_logs.join("transcript_full.jsonl");
+        fs::copy(ag_logs.join("transcript.jsonl"), &full).unwrap();
+        assert_eq!(engine.index(IndexRequest::default()).unwrap().updated, 1);
+        assert_eq!(engine.index(IndexRequest::default()).unwrap().skipped, 2);
+        fs::remove_file(full).unwrap();
+        assert_eq!(engine.index(IndexRequest::default()).unwrap().updated, 1);
 
         // Force rebuild with only ["dsh"] must cleanly prune unchecked "antigravity" rows.
         let pruned = engine

@@ -107,6 +107,32 @@ impl SessionSourceScanner for ZCodeSessionScanner {
         Some(self.resolve_layout().cli_db_path())
     }
 
+    fn scan_with_health(
+        &self,
+        config: &SessionGraphConfig,
+    ) -> flock_sessiongraph::ScanOutcome<DiscoveredSession> {
+        use flock_sessiongraph::{ScanHealth, ScanIssue, ScanOutcome};
+        let report = ZCodeSessionScanner::scan_with_health(self, config);
+        let root = self.resolve_layout().cli_db_path();
+        let mut issues: Vec<_> = report
+            .diagnostics
+            .into_iter()
+            .map(|issue| ScanIssue {
+                path: root.clone(),
+                health: ScanHealth::IoError,
+                message: issue.error.to_string(),
+            })
+            .collect();
+        if report.clipped_rows > 0 {
+            issues.push(ScanIssue {
+                path: root.clone(),
+                health: ScanHealth::Partial,
+                message: format!("{} clipped rows", report.clipped_rows),
+            });
+        }
+        ScanOutcome::from_parts(report.sessions, issues, Some(root))
+    }
+
     fn scan(&self, config: &SessionGraphConfig) -> Vec<DiscoveredSession> {
         self.scan_with_health(config).sessions
     }
