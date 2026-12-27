@@ -658,16 +658,26 @@ async fn pagination_and_query_limits_use_bytes_and_pre_dedup_counts() {
 async fn zero_and_extreme_pages_preserve_counts_and_cursor_direction() {
     let hub = Hub::indexed().await;
     ok(hub.post("vault", note("one"))).await;
-    for (limit, offset) in [(0, 0), (1, usize::MAX)] {
+    for limit in [0, 201, usize::MAX] {
+        let invalid = status(
+            hub.post("query", json!({"query":"orchard", "limit":limit, "offset":0})),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+        let error: Value = invalid.json().await.unwrap();
+        assert_eq!(error["code"], "SESSIONGRAPH_INVALID_REQUEST");
+        assert_eq!(error["retryable"], false);
+    }
+    for limit in [1, 200] {
         let result = ok(hub.post(
             "query",
-            json!({
-                "query":"orchard", "limit":limit, "offset":offset
-            }),
+            json!({"query":"orchard", "limit":limit, "offset":usize::MAX}),
         ))
         .await;
         assert_eq!(result["total"], 2);
         assert_eq!(result["hits"], json!([]));
+    }
+    for (limit, offset) in [(0, 0), (1, usize::MAX)] {
         let vault = ok(hub.get(&format!("vault?limit={limit}&offset={offset}"))).await;
         assert_eq!(vault["total"], 1);
         assert_eq!(vault["notes"], json!([]));
@@ -689,7 +699,6 @@ async fn zero_and_extreme_pages_preserve_counts_and_cursor_direction() {
         json!({"beforeSeq":0}),
         json!({"startSeq":i64::MAX}),
         json!({"offset":usize::MAX}),
-        json!({"limit":0}),
     ] {
         let result = ok(page(cursor)).await;
         assert_eq!(result["entries"], json!([]));
@@ -699,6 +708,8 @@ async fn zero_and_extreme_pages_preserve_counts_and_cursor_direction() {
     let next = ok(page(json!({"startSeq":seq}))).await;
     assert_eq!(next["entries"][0]["seq"], seq);
     for invalid in [
+        json!({"limit":0}),
+        json!({"limit":201}),
         json!({"limit":"0"}),
         json!({"offset":"1"}),
         json!({"beforeSeq":-1}),

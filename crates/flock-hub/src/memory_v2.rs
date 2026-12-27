@@ -3052,7 +3052,7 @@ mod tests {
             .upsert_with_snapshot(request("recover", "global", "user"), None)
             .unwrap();
         assert!(saved.warnings.iter().any(|w| w.contains("SQLite")));
-        assert_eq!(snapshot(&store).notes, [saved.note.clone()]);
+        assert_eq!(snapshot(&store).notes, std::slice::from_ref(&saved.note));
         assert!(!home.join("sessiongraph.db").exists());
         drop(lock);
         state.sessiongraph.index(Default::default()).unwrap();

@@ -303,6 +303,7 @@ async fn consolidation_preview_and_apply_share_a_plan_and_preserve_the_survivor(
     duplicate["title"] = json!("one");
     hub.post("vault", duplicate).await;
     let before = hub.get("vault").await;
+    let mut planned = Value::Null;
     for dry in [true, false] {
         let report = hub
             .http(
@@ -316,15 +317,19 @@ async fn consolidation_preview_and_apply_share_a_plan_and_preserve_the_survivor(
         keys(&report, CONSOLIDATE);
         assert_eq!(report["dry_run"], dry);
         assert_eq!(report["scanned"], 2);
-        for field in ["duplicates", "merged", "removed"] {
+        for field in ["duplicates", "merged"] {
             assert_eq!(report[field], 1);
         }
+        assert_eq!(report["removed"], if dry { 0 } else { 1 });
+        assert_eq!(report["stale_removed"], 0);
         assert_eq!(report["would_remove"].as_array().unwrap().len(), 1);
         let snapshot = hub.get("vault").await;
         assert_eq!(report["etag"], snapshot["etag"]);
         if dry {
             assert_eq!(snapshot, before);
+            planned = report["would_remove"].clone();
         } else {
+            assert_eq!(report["would_remove"], planned);
             assert_eq!(snapshot["total"], 1);
             assert_eq!(snapshot["memory_md"], report["memory_md"]);
             assert_eq!(snapshot["indexBytes"], report["index_bytes"]);
