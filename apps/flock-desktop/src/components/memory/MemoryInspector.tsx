@@ -17,6 +17,8 @@ import {
   X,
 } from "lucide-react";
 import { formatDateTime } from "../../api";
+import { memoryError } from "./memoryMessages";
+import { formatCounts } from "../../formatCounts";
 import { fmt } from "../../i18n";
 import { usePreferences } from "../../PreferencesContext";
 import { UiTooltip } from "../ui/Tooltip";
@@ -130,7 +132,7 @@ function RawEventDetail({ state, seq, online, blocked, copied, onRetry, onCopy }
   );
   if (!raw?.ok) return (
     <div className="gm-inspector-error" role="alert">
-      <span>{state.error || raw?.error}</span>
+      <span>{memoryError(state.error || raw?.error, resolvedLocale)}</span>
       <button type="button" className="btn btn-sm" disabled={!online || blocked} onClick={onRetry}>
         <RefreshCw size={12} />
         <span>{t.app.retry}</span>
@@ -350,7 +352,7 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
               {s.workspace && <span>· {shortBaseName(s.workspace)}</span>}
               <span>
                 ·{" "}
-                {fmt(t.sessiongraph.recentSessionMeta, {
+                {formatCounts(t.sessiongraph.recentSessionMeta, {
                   turns: s.turns,
                   entries: s.entries,
                 })}
@@ -395,7 +397,7 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
             <ArrowLeft size={13} />
             <span>{t.sessiongraph.inspectorBackBtn}</span>
           </button>
-          <span className={`pill ${SOURCE_TONE[selected.source] ?? "slate"}`}>
+          <span className={`pill ${SOURCE_TONE[selected.source] ?? "slate"}`} title={sourceLabel(selected.source)}>
             {sourceLabel(selected.source)}
           </span>
           <div className="gm-inspector-title" title={selected.title}>
@@ -646,7 +648,7 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
         )}
         {error && (
           <div className="gm-inspector-error" role="alert">
-            <span>{error}</span>
+            <span>{memoryError(error, resolvedLocale)}</span>
             <button type="button" className="btn btn-sm" disabled={!online || busy} onClick={() => refetch()}>
               <RefreshCw size={12} />
               <span>{t.app.retry}</span>
@@ -692,7 +694,7 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
                   </div>
                   <div className="gm-session-file-right">
                     <span className="gm-meta-chip mono">
-                      {fmt(t.sessiongraph.touchedCountBadge, { count: file.count })}
+                      {formatCounts(t.sessiongraph.touchedCountBadge, { count: file.count })}
                     </span>
                     <button
                       type="button"
@@ -894,7 +896,7 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
                                 </span>
                               )}
                               <span className="gm-meta-chip mono">
-                                {fmt(t.sessiongraph.foldedBadge, {
+                                {formatCounts(t.sessiongraph.foldedBadge, {
                                   chars: entry.originalChars ?? entry.text.length,
                                 })}
                               </span>
@@ -946,6 +948,7 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
                           text={entry.text}
                           highlightTerms={highlightTerms}
                           copyDisabled={blocked}
+                          plainTextLabel={zh ? "纯文本" : "text"}
                           copyLabel={t.sessiongraph.codeCopyBtn}
                           copiedLabel={t.sessiongraph.codeCopiedBadge}
                         />

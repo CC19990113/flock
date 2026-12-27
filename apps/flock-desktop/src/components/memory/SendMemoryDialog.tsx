@@ -196,7 +196,7 @@ export const SendMemoryDialog: React.FC<SendMemoryDialogProps> = ({
       })
       .catch((error: unknown) => {
         if (controller.signal.aborted) return;
-        setSessionError(error instanceof Error ? error.message : String(error));
+        setSessionError(error instanceof Error ? error.message : typeof error === "string" ? error : "");
       })
       .finally(() => {
         if (sessionLoadRef.current === controller) {
@@ -345,7 +345,7 @@ export const SendMemoryDialog: React.FC<SendMemoryDialogProps> = ({
       if (controller.signal.aborted) {
         if (timedOut) setErrorMsg(labels.timeout);
       } else {
-        setErrorMsg(fmt(labels.error, { error: error instanceof Error ? error.message : String(error) }));
+        setErrorMsg(fmt(labels.error, { error: (error instanceof Error ? error.message : typeof error === "string" ? error : "") || "—" }));
       }
     } finally {
       const isCurrentSubmission = controllerRef.current === controller;
@@ -408,7 +408,7 @@ export const SendMemoryDialog: React.FC<SendMemoryDialogProps> = ({
             : loadError ? <div className="gm-notice-bar error" role="alert">{fmt(labels.loadError, { error: loadError })}</div>
             : loading ? <div className="gm-send-hint" role="status">{labels.loading}</div> : null}
           <div className="gm-send-source-card">
-            <span className={`pill ${sourceTone}`}>{payload.source}</span>
+            <span className={`pill ${sourceTone}`} title={payload.source}>{payload.source}</span>
             <span className="gm-send-source-title">{payload.title}</span>
             {payload.seqRange && <span className="gm-anchor-pill mono">{payload.seqRange}</span>}
           </div>
@@ -487,7 +487,7 @@ export const SendMemoryDialog: React.FC<SendMemoryDialogProps> = ({
                       onClick={() => togglePeer(peer.id)}
                     >
                       <span className={`gm-peer-dot ${peer.online ? "online" : "offline"}`} />
-                      <span>{peer.display_name || peer.id}</span>
+                      <span title={peer.display_name || peer.id}>{peer.display_name || peer.id}</span>
                       <span className="gm-peer-state">
                         {peer.online ? t.sessiongraph.sendOnlineBadge : t.sessiongraph.sendOfflineBadge}
                       </span>
@@ -542,9 +542,9 @@ export const SendMemoryDialog: React.FC<SendMemoryDialogProps> = ({
                 <div className="gm-send-hint" role="status" aria-live="polite">
                   {labels.loadingSessions} <button type="button" className="btn" onClick={cancelSessionLoad}>{labels.cancel}</button>
                 </div>
-              ) : sessionError ? (
+              ) : sessionError !== null ? (
                 <div className="gm-send-hint" role="alert">
-                  {labels.sessionError} · {sessionError}{" "}
+                  {labels.sessionError}{sessionError && " · " + sessionError}{" "}
                   <button type="button" className="btn" onClick={() => setSessionLoadAttempt((attempt) => attempt + 1)}>{labels.retry}</button>
                 </div>
               ) : sessions.length === 0 ? (

@@ -93,7 +93,7 @@ export const MemoryDashboard: React.FC<MemoryDashboardProps> = ({
   const { t, resolvedLocale } = usePreferences();
 
   if (!online) {
-    return <div className="gm-dashboard" role="status">Offline</div>;
+    return <div className="gm-dashboard" role="status">{(resolvedLocale === "zh-CN" ? "离线" : "Offline")}</div>;
   }
 
   return (
@@ -101,7 +101,7 @@ export const MemoryDashboard: React.FC<MemoryDashboardProps> = ({
       {errorMsg && (
         <div className="gm-remote-warn" role="alert">
           <AlertTriangle size={18} /> {errorMsg}
-          <button type="button" className="btn btn-sm" disabled={busy} onClick={onRetry}>Retry</button>
+          <button type="button" className="btn btn-sm" disabled={busy} onClick={onRetry}>{t.app.retry}</button>
         </div>
       )}
       <MemoryWarnings warnings={warnings} busy={busy} onRetryNode={onRetryNode} />
@@ -122,19 +122,19 @@ export const MemoryDashboard: React.FC<MemoryDashboardProps> = ({
             <div className="gm-kpi-card">
               <span className="gm-kpi-label">{t.sessiongraph.metricSessions}</span>
               <span className="gm-kpi-val mono">
-                {status.sessions.toLocaleString()}
+                {status.sessions.toLocaleString(resolvedLocale)}
               </span>
             </div>
             <div className="gm-kpi-card accent">
               <span className="gm-kpi-label">{t.sessiongraph.metricDigests}</span>
               <span className="gm-kpi-val mono">
-                {(status.digests ?? 0).toLocaleString()}
+                {(status.digests ?? 0).toLocaleString(resolvedLocale)}
               </span>
             </div>
             <div className="gm-kpi-card">
               <span className="gm-kpi-label">{t.sessiongraph.metricWorkspaces}</span>
               <span className="gm-kpi-val mono">
-                {status.workspaces.toLocaleString()}
+                {status.workspaces.toLocaleString(resolvedLocale)}
               </span>
             </div>
             <div className="gm-kpi-card">
@@ -148,7 +148,7 @@ export const MemoryDashboard: React.FC<MemoryDashboardProps> = ({
             <div className="gm-source-map">
               <div className="gm-section-head">
                 <span className="gm-section-label">{t.sessiongraph.sourceMapTitle}</span>
-                {status.indexedAt && (
+                {!!status.indexedAt && (
                   <span className="gm-dash-sync mono">
                     {fmt(t.sessiongraph.lastSyncedLabel, {
                       time: formatDateTime(status.indexedAt, resolvedLocale),
@@ -195,7 +195,7 @@ export const MemoryDashboard: React.FC<MemoryDashboardProps> = ({
                     >
                       <span className="gm-dist-name">
                         <span className="gm-source-dot" style={{ background: color }} />
-                        <span>{sourceLabel(st.source)}</span>
+                        <span title={sourceLabel(st.source)}>{sourceLabel(st.source)}</span>
                       </span>
                       <span className="gm-dist-bar-wrap">
                         <span

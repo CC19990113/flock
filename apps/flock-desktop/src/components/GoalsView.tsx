@@ -93,6 +93,10 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
   peerAvatars,
 }) => {
   const { t, resolvedLocale } = usePreferences();
+  const showError = (error: unknown) => {
+    const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+    toast.error(message || (resolvedLocale === "zh-CN" ? "目标请求失败" : "Goal request failed"));
+  };
   const [filter, setFilter] = useState<"all" | "active" | "attention">("all");
   const [answerDrafts, setAnswerDrafts] = useState<Record<string, string>>({});
   const [busyKey, setBusyKey] = useState<string | null>(null);
@@ -276,7 +280,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
       setExtraEventsByGoal((prev) => prev[goalId]?.request === request
         ? { ...prev, [goalId]: { page: prev[goalId].page } }
         : prev);
-      toast.error(err instanceof Error ? err.message : String(err));
+      showError(err);
     }
   };
 
@@ -310,7 +314,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
         }
       }
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
+      showError(err);
     } finally {
       setBusyKey(null);
     }
@@ -1055,7 +1059,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                               setConfirmDeleteGoalId(null);
                               toast.info(t.goals.deletedGoalToast);
                             } catch (err) {
-                              toast.error(err instanceof Error ? err.message : String(err));
+                              showError(err);
                             } finally {
                               setBusyKey(null);
                             }
@@ -1241,7 +1245,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                           </span>
                         )}
                         {task.verify_cmd && (
-                          <span className="mono">verify: `{task.verify_cmd}`</span>
+                          <span className="mono">{resolvedLocale === "zh-CN" ? "验证命令" : "verify"}: `{task.verify_cmd}`</span>
                         )}
                         {task.attempt > 0 && (
                           <span>{t.goals.attemptLabel}: {task.attempt}</span>
@@ -1249,7 +1253,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                         {task.retry_count > 0 && (
                           <span>{t.goals.retryLabel}: {task.retry_count}</span>
                         )}
-                        {task.lease_expires_at && task.status === "running" && (
+                        {!!task.lease_expires_at && task.status === "running" && (
                           <span>{t.goals.leaseLabel}: {formatDateTime(task.lease_expires_at, resolvedLocale)}</span>
                         )}
                       </div>

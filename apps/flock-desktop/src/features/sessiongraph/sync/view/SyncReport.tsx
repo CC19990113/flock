@@ -1,7 +1,9 @@
 import { CheckCircle2, TriangleAlert } from "lucide-react";
+import { formatCounts } from "../../../../formatCounts";
 import { fmt } from "../../../../i18n";
 import { usePreferences } from "../../../../PreferencesContext";
 import type { SessionGraphProgressPayload } from "../../../../types";
+import { metric, syncMetrics } from "./metrics";
 import { syncMessages } from "./messages";
 import styles from "./sync.module.css";
 
@@ -20,29 +22,29 @@ export function SyncReport({ progress, classic = false }: {
   const partial = failures.length > 0;
   const Icon = partial ? TriangleAlert : CheckCircle2;
   const color = partial ? "var(--amber)" : "var(--green)";
-  const elapsed = report?.elapsedMs ?? progress.elapsed_ms;
+  const { duration, processed, entries } = syncMetrics(progress);
   return (
     <>
       <div className={classic ? "sg-zero-bar" : undefined} style={{ borderColor: color }}>
         {classic && <Icon size={15} aria-hidden style={{ color, flexShrink: 0 }} />}
         <div>
-          {fmt(partial ? messages.totals : t.wizard.doneSummary, {
-            sessions: report?.sessions ?? progress.processed_sessions ?? "—",
-            entries: report?.entries ?? progress.entries_indexed ?? "—",
-            workspaces: report?.workspaces ?? "—",
-            elapsed: elapsed == null ? "—" : (elapsed / 1000).toFixed(1) + "s",
+          {formatCounts(partial ? messages.totals : t.wizard.doneSummary, {
+            sessions: metric(report?.sessions) ?? processed,
+            entries: metric(report?.entries) ?? entries ?? "—",
+            workspaces: metric(report?.workspaces) ?? "—",
+            elapsed: duration,
           })}
           {report && (
             <div>{fmt(messages.changes, {
-              added: report.added ?? "—", updated: report.updated ?? "—",
-              removed: report.removed ?? "—", skipped: report.skipped ?? "—",
+              added: metric(report.added) ?? "—", updated: metric(report.updated) ?? "—",
+              removed: metric(report.removed) ?? "—", skipped: metric(report.skipped) ?? "—",
             })}</div>
           )}
         </div>
       </div>
       {partial && (
         <details key={progress.run_id} className={styles.warning} style={{ overflowWrap: "anywhere" }}>
-          <summary>{fmt(messages.incomplete, { count: failures.length })}</summary>
+          <summary>{formatCounts(messages.incomplete, { count: failures.length })}</summary>
           <ul>
             {failures.map((item, i) => <li key={i}>{item?.path ?? "—"} · {item?.reason ?? "—"}</li>)}
           </ul>

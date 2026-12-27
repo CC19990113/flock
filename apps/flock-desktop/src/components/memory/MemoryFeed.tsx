@@ -13,6 +13,7 @@ import {
   Sparkles,
 } from "lucide-react";
 import { formatDateTime } from "../../api";
+import { formatCounts } from "../../formatCounts";
 import { fmt } from "../../i18n";
 import { usePreferences } from "../../PreferencesContext";
 import { UiTooltip } from "../ui/Tooltip";
@@ -158,13 +159,15 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
       {!online ? (
         <div className="gm-empty-card" role="status">
           <div className="gm-empty-icon"><Brain size={24} /></div>
-          <div className="gm-empty-title">Offline</div>
-          <div className="gm-empty-desc">Session graph requests are unavailable while offline.</div>
+          <div className="gm-empty-title">{(resolvedLocale === "zh-CN" ? "离线" : "Offline")}</div>
+          <div className="gm-empty-desc">
+            {resolvedLocale === "zh-CN" ? "离线时无法请求会话图谱。" : "Session graph requests are unavailable while offline."}
+          </div>
         </div>
       ) : errorMsg ? (
         <div className={isQueryMode ? "gm-empty-card" : "gm-recent-section"} role="alert">
           <div className="gm-empty-icon"><AlertTriangle size={24} /></div>
-          <div className="gm-empty-title">Unable to load memory</div>
+          <div className="gm-empty-title">{resolvedLocale === "zh-CN" ? "无法加载记忆" : "Unable to load memory"}</div>
           <div className={isQueryMode ? "gm-notice-bar error" : "gm-empty-inline gm-notice-bar error"}>
             {errorMsg}
           </div>
@@ -264,7 +267,7 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
                     onClick={() => onSourceChange(active ? "" : st.source)}
                   >
                     <span className="gm-source-dot" style={{ background: color }} />
-                    <span>{sourceLabel(st.source)}</span>
+                    <span title={sourceLabel(st.source)}>{sourceLabel(st.source)}</span>
                     <span className="gm-source-chip-count mono">{st.sessions}</span>
                   </button>
                 );
@@ -311,7 +314,7 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
                 {t.sessiongraph.recentMemoriesTitle}
               </span>
               <span className="gm-section-count mono">
-                {fmt(t.sessiongraph.recentMemoriesCount, { count: recentSessions.length })}
+                {formatCounts(t.sessiongraph.recentMemoriesCount, { count: recentSessions.length })}
                 {truncated ? "+" : ""}
               </span>
             </div>
@@ -349,8 +352,8 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
                       >
                         <div className="gm-card-head">
                           <div className="gm-card-title-group">
-                            <span className={`pill ${tone}`}>{sourceLabel(sess.source)}</span>
-                            {sess.nodeName && <span className="pill slate">{sess.nodeName}</span>}
+                            <span className={`pill ${tone}`} title={sourceLabel(sess.source)}>{sourceLabel(sess.source)}</span>
+                            {sess.nodeName && <span className="pill slate" title={sess.nodeName}>{sess.nodeName}</span>}
                             <span className="gm-card-title">
                               {sess.title || t.sessiongraph.untitledSession}
                             </span>
@@ -368,7 +371,7 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
                               </span>
                             )}
                             <span className="gm-meta-chip mono">
-                              {fmt(t.sessiongraph.recentSessionMeta, {
+                              {formatCounts(t.sessiongraph.recentSessionMeta, {
                                 turns: sess.turns,
                                 entries: sess.entries,
                               })}
@@ -391,7 +394,7 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
                                       `**${sess.title || t.sessiongraph.untitledSession}**`,
                                       `- source: \`${sess.source}\` · session \`${sess.sessionId}\``,
                                       sess.workspace ? `- workspace: \`${sess.workspace}\`` : "",
-                                      `- ${fmt(t.sessiongraph.recentSessionMeta, {
+                                      `- ${formatCounts(t.sessiongraph.recentSessionMeta, {
                                         turns: sess.turns,
                                         entries: sess.entries,
                                       })}`,
@@ -431,7 +434,7 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
           <div className="gm-results-bar">
             <div className="gm-results-bar-left">
               <span className="gm-results-title">
-                {fmt(t.sessiongraph.resultsHeading, {
+                {formatCounts(t.sessiongraph.resultsHeading, {
                   count: visibleTouchedFiles.length,
                   total: totalHits,
                 })}
@@ -464,7 +467,7 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
                       <div className="gm-card-head-right">
                         {file.nodeName && <span className="pill slate">{file.nodeName}</span>}
                         <span className="gm-meta-chip mono">
-                          {fmt(t.sessiongraph.touchedCountBadge, { count: file.count })}
+                          {formatCounts(t.sessiongraph.touchedCountBadge, { count: file.count })}
                         </span>
                         <span className="gm-card-time mono">
                           {formatDateTime(file.lastAt, resolvedLocale)}
@@ -513,13 +516,13 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
           <div className="gm-results-bar">
             <div className="gm-results-bar-left">
               <span className="gm-results-title">
-                {fmt(t.sessiongraph.resultsHeading, {
+                {formatCounts(t.sessiongraph.resultsHeading, {
                   count: visibleRecallCards.length,
                   total: totalHits,
                 })}
               </span>
               <span className="gm-token-pill mono">
-                {fmt(t.sessiongraph.recallMeta, {
+                {formatCounts(t.sessiongraph.recallMeta, {
                   cards: visibleRecallCards.length,
                   tokens: feed?.estimatedTokens ?? 0,
                   chars: feed?.totalChars ?? 0,
@@ -528,7 +531,7 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
               <UiTooltip content={vectorUsed === true ? t.sessiongraph.modeRecallHint : degradedReason || vectorStatus || "BM25"}>
                 <span className="gm-hybrid-badge mono">
                   {vectorUsed === true
-                    ? "Hybrid · 512d RRF"
+                    ? (resolvedLocale === "zh-CN" ? "混合检索 · 512d RRF" : "Hybrid · 512d RRF")
                     : degradedReason || vectorStatus
                       ? `BM25 · ${degradedReason || vectorStatus}`
                       : "BM25"}
@@ -560,11 +563,11 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
                   const segments = parseDigestSegments(card.digest).filter(
                     (seg) => !(seg.kind === "files" && files.length > 0)
                   );
-                  const bm25Rank = card.matchSignals?.bm25Rank;
-                  const vecScore = card.matchSignals?.vecScore;
+                  const bm25Rank = Number.isFinite(card.matchSignals?.bm25Rank) ? card.matchSignals?.bm25Rank : null;
+                  const vecScore = Number.isFinite(card.matchSignals?.vecScore) ? card.matchSignals?.vecScore : null;
                   const exactAnd = Boolean(card.matchSignals?.exactAnd);
                   const termCoverage =
-                    typeof card.matchSignals?.termCoverage === "number"
+                    typeof card.matchSignals?.termCoverage === "number" && Number.isFinite(card.matchSignals.termCoverage)
                       ? Math.round(card.matchSignals.termCoverage * 100)
                       : null;
 
@@ -586,9 +589,9 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
                     >
                       <div className="gm-card-head">
                         <div className="gm-card-title-group">
-                          <span className={`pill ${tone}`}>{sourceLabel(card.source)}</span>
+                          <span className={`pill ${tone}`} title={sourceLabel(card.source)}>{sourceLabel(card.source)}</span>
                           {card.nodeName && card.nodeId !== "local" && (
-                            <span className="pill teal">
+                            <span className="pill teal" title={card.nodeName}>
                               {card.nodeName}
                               {card.peerPrefix ? ` (${card.peerPrefix})` : ""}
                             </span>
@@ -598,7 +601,7 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
                           </span>
                         </div>
                         <div className="gm-card-head-right">
-                          <span className="gm-score-pill mono">{card.score.toFixed(4)}</span>
+                          <span className="gm-score-pill mono">{Number.isFinite(card.score) ? card.score.toFixed(4) : "—"}</span>
                           <span className="gm-card-time mono">
                             {formatDateTime(card.time, resolvedLocale)}
                           </span>
@@ -761,7 +764,7 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
           <div className="gm-results-bar">
             <div className="gm-results-bar-left">
               <span className="gm-results-title">
-                {fmt(t.sessiongraph.resultsHeading, {
+                {formatCounts(t.sessiongraph.resultsHeading, {
                   count: visibleHits.length,
                   total: totalHits,
                 })}
@@ -804,9 +807,9 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
                     >
                       <div className="gm-card-head">
                         <div className="gm-card-title-group">
-                          <span className={`pill ${tone}`}>{sourceLabel(hit.source)}</span>
+                          <span className={`pill ${tone}`} title={sourceLabel(hit.source)}>{sourceLabel(hit.source)}</span>
                           {hit.nodeName && hit.nodeId !== "local" && (
-                            <span className="pill teal">
+                            <span className="pill teal" title={hit.nodeName}>
                               {hit.nodeName}
                               {hit.peerPrefix ? ` (${hit.peerPrefix})` : ""}
                             </span>

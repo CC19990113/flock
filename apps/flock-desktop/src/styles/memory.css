@@ -508,6 +508,7 @@
 }
 
 .gm-remote-warn {
+  overflow-wrap: anywhere;
   font-size: var(--text-xs);
   color: var(--amber);
   background: var(--amber-soft);
@@ -1466,6 +1467,7 @@
 }
 
 .gm-source-chip {
+  max-width: 100%;
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -1478,6 +1480,25 @@
   font-size: var(--text-xs);
   cursor: pointer;
   transition: border-color 120ms ease, background 120ms ease, color 120ms ease;
+}
+
+.gm-source-chip > .gm-source-dot + span,
+.gm-dist-name > .gm-source-dot + span,
+.gm-inspector-title-row > .pill,
+.gm-send-source-card > .pill,
+.gm-card-title-group > .pill {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gm-inspector-title-row > .pill,
+.gm-send-source-card > .pill,
+.gm-card-title-group > .pill {
+  max-width: 30%;
+  flex-shrink: 0;
 }
 
 .gm-source-chip:hover {
@@ -2504,6 +2525,7 @@
 }
 
 .gm-send-peer-chip {
+  max-width: 100%;
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -2516,6 +2538,13 @@
   font-size: var(--text-xs);
   cursor: pointer;
   transition: border-color 120ms ease, background 120ms ease, color 120ms ease;
+}
+
+.gm-send-peer-chip > [title] {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .gm-send-peer-chip:hover {

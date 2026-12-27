@@ -939,8 +939,9 @@ export const api = {
 
 export function formatTimestamp(ts: number, locale?: string): string {
   if (!ts) return "—";
-  const ms = ts > 1_000_000_000_000 ? ts : ts * 1000;
+  const ms = ts >= 1_000_000_000_000 ? ts : ts * 1000;
   const d = new Date(ms);
+  if (!Number.isFinite(d.getTime())) return "—";
   return d.toLocaleTimeString(locale || undefined, {
     hour: "2-digit",
     minute: "2-digit",
@@ -950,8 +951,9 @@ export function formatTimestamp(ts: number, locale?: string): string {
 
 export function formatDateTime(ts: number, locale?: string): string {
   if (!ts) return "—";
-  const ms = ts > 1_000_000_000_000 ? ts : ts * 1000;
+  const ms = ts >= 1_000_000_000_000 ? ts : ts * 1000;
   const d = new Date(ms);
+  if (!Number.isFinite(d.getTime())) return "—";
   return d.toLocaleString(locale || undefined, {
     month: "short",
     day: "numeric",
@@ -969,7 +971,7 @@ export function formatUptime(secs: number): string {
 }
 
 export function formatBytes(bytes: number): string {
-  if (!bytes || bytes <= 0) return "0 B";
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;

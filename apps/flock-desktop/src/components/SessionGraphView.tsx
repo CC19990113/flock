@@ -34,6 +34,7 @@ import { MemoryCommandDeck } from "./memory/MemoryCommandDeck";
 import { MemoryDashboard } from "./memory/MemoryDashboard";
 import { MemoryFeed } from "./memory/MemoryFeed";
 import { UiTooltipProvider } from "./ui/Tooltip";
+import { memoryError } from "./memory/memoryMessages";
 import { MemoryInspector } from "./memory/MemoryInspector";
 import { MemoryVaultPanel } from "./memory/MemoryVaultPanel";
 import { decodeInspectorEventResponse, decodeInspectorSessionResponse } from "./memory/inspectorDecoder";
@@ -62,7 +63,7 @@ import {
 } from "./memory/memoryUtils";
 
 function errorText(error: unknown) {
-  return (error instanceof Error ? error.message : String(error)) || "Memory request failed";
+  return (error instanceof Error ? error.message : typeof error === "string" ? error : "") || "Memory request failed";
 }
 
 const errorsQuery = "error failed 报错";
@@ -548,7 +549,7 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
         }
       } catch (err) {
         if (inspectorGenRef.current !== gen) return;
-        setInspectorError(err instanceof Error ? err.message : String(err));
+        setInspectorError(errorText(err));
       } finally {
         if (inspectorGenRef.current === gen) {
           setInspectorLoading(false);
@@ -917,7 +918,7 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
       });
     } catch (err) {
       if (inspectorGenRef.current !== gen) return;
-      setInspectorError(err instanceof Error ? err.message : String(err));
+      setInspectorError(errorText(err));
     } finally {
       if (inspectorGenRef.current === gen) setInspectorLoadingEarlier(false);
     }
@@ -965,7 +966,7 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
       setInspectorData(prev => prev ? mergeWindow(decoded.data, { start_seq: nextSeq, end_seq: endSeq }, prev) : prev);
     } catch (err) {
       if (inspectorGenRef.current !== gen) return;
-      setInspectorError(err instanceof Error ? err.message : String(err));
+      setInspectorError(errorText(err));
     } finally {
       if (inspectorGenRef.current === gen) setInspectorLoadingMore(false);
     }
@@ -1025,7 +1026,7 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
           [entryKey]: {
             open: true,
             loading: false,
-            error: err instanceof Error ? err.message : String(err),
+            error: errorText(err),
             event: null,
           },
         }));
@@ -1099,6 +1100,7 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
   const inspectorView = inspectorData?.inspectorContinuationError
     ? { ...inspectorData, inspectorContinuationError: undefined } : inspectorData;
 
+  const diagnostic = (message: string | null) => memoryError(message, resolvedLocale) ?? null;
   const workbench = (
     <div className={`gm-shell ${selected ? "has-selection" : ""}`}>
       <MemoryCommandDeck
@@ -1127,7 +1129,7 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
         searching={searching}
         reindexing={reindexing}
         reindexNotice={reindexNotice}
-        errorMsg={errorMsg}
+        errorMsg={diagnostic(errorMsg)}
         searchInputRef={searchInputRef}
         onQueryChange={setQuery}
         onClearQuery={handleClearQuery}
@@ -1168,8 +1170,8 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
           totalSourceSessions={totalSourceSessions}
           topWorkspaces={topWorkspaces}
           feed={feed}
-          errorMsg={metaError ?? feedError}
-          continuationError={continuationError}
+          errorMsg={diagnostic(metaError ?? feedError)}
+          continuationError={diagnostic(continuationError)}
           onRetry={() => metaError ? void loadMeta(nodeFilter) : void loadPage(request, 0)}
           onRetryNode={retryFeedNode}
           searching={searching}
@@ -1203,7 +1205,7 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
           {!selected || !online ? (
             <MemoryDashboard
               online={online}
-              errorMsg={metaError ?? metaRetryError ?? workspaceError ?? dashboardError}
+              errorMsg={diagnostic(metaError ?? metaRetryError ?? workspaceError ?? dashboardError)}
               warnings={showTimeline ? mergeWarnings(warnings, feed) : warnings}
               busy={retryingMeta || recentErrorsLoading || loadingMoreResults}
               onRetry={() => void loadMeta(nodeFilter)}
@@ -1228,9 +1230,9 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
           ) : tabError ? (
             <div className="gm-inspector-error" role="alert">
               <strong>{inspectorTab === "files" ? t.sessiongraph.inspectorTabFiles : t.sessiongraph.inspectorTabLineage}</strong>
-              <span>{tabError}</span>
+              <span>{diagnostic(tabError)}</span>
               <button type="button" className="btn btn-sm" onClick={() => handleInspectorTabChange(inspectorTab)}>
-                Retry
+                {t.app.retry}
               </button>
               <button type="button" className="btn btn-sm" onClick={() => handleInspectorTabChange("context")}>
                 {t.sessiongraph.inspectorTabContext}
