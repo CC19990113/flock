@@ -1,0 +1,17 @@
+{
+  "id": "flock-bridge-local",
+  "description": "Local bridge health only. Review and grant one peer explicitly.",
+  "transport": {
+    "type": "stdio",
+    "command": "node",
+    "args": [
+      "<ADAPTER_ROOT>\\src\\cli\\mcp-stdio.mjs"
+    ],
+    "cwd": "<ADAPTER_ROOT>",
+    "env": {}
+  },
+  "enabled_peers": [],
+  "keep_alive": false,
+  "idle_timeout_secs": 60,
+  "call_timeout_secs": 90
+}

@@ -1,0 +1,3 @@
+flock-bridge.local.json
+*.tmp
+*.lock

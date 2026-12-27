@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "security": {
+    "loopback_only": true,
+    "skip_permissions": false,
+    "workspace_projection": false,
+    "remote_verify": false,
+    "bulk_adopt_mcp_skills": false
+  },
+  "modules": {
+    "flock": { "enabled": true, "url": "http://127.0.0.1:47200" },
+    "omp": { "enabled": true, "mode": "json", "timeoutMs": 30000 },
+    "pi": { "enabled": true, "timeoutMs": 30000 },
+    "hermes": { "enabled": true },
+    "ngrok": { "enabled": true, "url": null }
+  }
+}

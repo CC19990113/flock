@@ -1,0 +1,426 @@
+{
+  "schemaVersion": 1,
+  "updatedAt": "2026-12-27T19:44:06.466Z",
+  "phase": "verified_with_limitations",
+  "workspace": "adapters/windows-agent-bridge",
+  "protections": {
+    "loopback_only": true,
+    "skip_permissions": false,
+    "workspace_projection": false,
+    "remote_verify": false,
+    "bulk_adopt_mcp_skills": false
+  },
+  "discovery": {
+    "flock": "0.3.6 127.0.0.1:47200 PID 39992",
+    "ngrok": "MSIX 3.39.11.0, automatic service running PID 49316, no listener at 4040",
+    "omp": "Tern and npm binaries, 4 running processes",
+    "pi": "No pi on PATH. .pi and npm package directory present, manifest absent",
+    "hermes": "NOT_INSTALLED on the verified host. Not installed or downloaded. Read-only detection and adapter interface only.",
+    "ompSmoke": {
+      "printExit": 1,
+      "rpcExit": 1,
+      "diagnostic": "No default model",
+      "result": "blocked"
+    },
+    "flockHealth": {
+      "ok": true,
+      "version": "0.3.6",
+      "pid": 39992,
+      "paused": false
+    },
+    "ngrokConfigCheck": {
+      "version": "3.39.11-msix-stable",
+      "status": "valid",
+      "exitCode": 0
+    }
+  },
+  "completed": [
+    "Read-only path, service, process, listener, Flock CLI discovery",
+    "Created workspace directories",
+    "Isolated CLI version/help and unauthenticated peers checks",
+    "Verified GET /healthz 200 and process ID",
+    "Recorded inventory and verified upstream v0.3.6 routes",
+    "Validated generic four-route ngrok deny policy using the ngrok policy validator",
+    "Closed configuration schema and enable/disable storage",
+    "Adapter lifecycle and registry with isolated Windows child environments",
+    "OMP, Pi and Hermes probes and guarded task transports",
+    "Flock GET health owner check, ngrok discovery and HTTPS verifier",
+    "Service review, endpoint, CloudPull template and guided wizard",
+    "One-click .cmd, PowerShell and CLI entrypoints",
+    "Optional health-only local MCP stdio server and registration template",
+    "Verified OMP ACP protocol 1 initialize in a private child",
+    "Tested toggling and restored template-only config",
+    "Validated wizard output creation and collision refusal. Removed the two test plans after exact content checks.",
+    "Automated suite, live CLI and real MCP verification recorded",
+    "Guides, JSON Schema and project manifest checked",
+    "Reviewed CloudPull scope and two-hop request/reply ceiling against Flock 0.3.6",
+    "Ported to a guarded Windows checkout with a portable MCP template and no tracked runtime state."
+  ],
+  "next": [],
+  "evidence": {
+    "time": "2026-12-27T19:44:06.466Z",
+    "tests": {
+      "command": "node.exe --test --test-reporter=tap tests/agents.test.mjs tests/artifacts.test.mjs tests/cli-mcp.test.mjs tests/config.test.mjs tests/ngrok.test.mjs tests/transport.test.mjs",
+      "exitCode": 0,
+      "counts": {
+        "tests": 86,
+        "suites": 0,
+        "pass": 86,
+        "fail": 0,
+        "cancelled": 0,
+        "skipped": 0,
+        "todo": 0,
+        "duration_ms": 4152.1381
+      },
+      "lines": [
+        "# tests 86",
+        "# suites 0",
+        "# pass 86",
+        "# fail 0",
+        "# cancelled 0",
+        "# skipped 0",
+        "# todo 0",
+        "# duration_ms 4152.1381"
+      ]
+    },
+    "commands": [
+      {
+        "command": "node.exe src/cli/index.mjs status --json",
+        "exitCode": 0
+      },
+      {
+        "command": "node.exe src/cli/index.mjs doctor --json",
+        "exitCode": 2
+      },
+      {
+        "command": "node.exe src/cli/index.mjs health --json",
+        "exitCode": 0
+      },
+      {
+        "command": "node.exe src/cli/index.mjs ngrok-wizard --dry-run --url https://flock-bridge-check.ngrok-free.app --json",
+        "exitCode": 0
+      },
+      {
+        "command": "node.exe src/cli/index.mjs cloud-bundle --dry-run --url https://flock-bridge-check.ngrok-free.app --json",
+        "exitCode": 0
+      },
+      {
+        "command": "node.exe src/cli/index.mjs rollback-plan --json",
+        "exitCode": 0
+      },
+      {
+        "command": "node.exe src/cli/index.mjs smoke --json",
+        "exitCode": 2
+      }
+    ],
+    "health": {
+      "exitCode": 0,
+      "data": {
+        "operation": "health",
+        "modules": [
+          {
+            "id": "flock",
+            "url": "http://127.0.0.1:47200",
+            "pids": [
+              39992
+            ],
+            "listeners": [
+              {
+                "address": "127.0.0.1",
+                "pid": 39992
+              }
+            ],
+            "loopbackOnly": true,
+            "cliVersion": "0.3.6",
+            "http": 200,
+            "status": "healthy",
+            "health": {
+              "ok": true,
+              "version": "0.3.6",
+              "pid": 39992,
+              "paused": false
+            }
+          }
+        ]
+      }
+    },
+    "smoke": {
+      "exitCode": 2,
+      "data": {
+        "operation": "smoke",
+        "modules": [
+          {
+            "id": "flock",
+            "url": "http://127.0.0.1:47200",
+            "pids": [
+              39992
+            ],
+            "listeners": [
+              {
+                "address": "127.0.0.1",
+                "pid": 39992
+              }
+            ],
+            "loopbackOnly": true,
+            "cliVersion": "0.3.6",
+            "http": 200,
+            "status": "healthy",
+            "health": {
+              "ok": true,
+              "version": "0.3.6",
+              "pid": 39992,
+              "paused": false
+            },
+            "version": "0.3.6",
+            "healthProbe": {
+              "result": "passed"
+            }
+          },
+          {
+            "id": "omp",
+            "version": "19.8.15",
+            "pids": [
+              52996,
+              63440,
+              63412,
+              54480
+            ],
+            "compatible": true,
+            "canResume": true,
+            "canAcp": true,
+            "mode": "json",
+            "status": "blocked",
+            "acp": {
+              "result": "passed",
+              "protocolVersion": 1
+            },
+            "rpc": {
+              "result": "blocked",
+              "reason": "NO_MODEL",
+              "exitCode": 1,
+              "diagnostic": "No default model"
+            },
+            "prompt": {
+              "result": "blocked",
+              "reason": "NO_MODEL",
+              "exitCode": 1,
+              "diagnostic": "No default model"
+            },
+            "reason": "NO_MODEL"
+          },
+          {
+            "id": "pi",
+            "pids": [],
+            "shim": false,
+            "profile": true,
+            "sessions": false,
+            "ompPackageDir": true,
+            "ompManifest": false,
+            "piManifest": false,
+            "herdrPids": [
+              32960
+            ],
+            "status": "blocked",
+            "reason": "INTERFACE_UNVERIFIED",
+            "standalone": false,
+            "detection": {
+              "result": "blocked"
+            },
+            "prompt": {
+              "result": "skipped",
+              "reason": "INTERFACE_UNVERIFIED"
+            }
+          },
+          {
+            "id": "hermes",
+            "status": "not_installed",
+            "reason": "NOT_INSTALLED",
+            "command": false,
+            "pids": [],
+            "service": false,
+            "markers": [],
+            "locationsChecked": 12,
+            "transport": null,
+            "detection": {
+              "result": "not_installed"
+            },
+            "prompt": {
+              "result": "skipped",
+              "reason": "NOT_INSTALLED"
+            }
+          },
+          {
+            "id": "ngrok",
+            "service": {
+              "state": "Running",
+              "startMode": "Auto",
+              "pid": 49316
+            },
+            "pids": [
+              49316
+            ],
+            "listeners": [],
+            "cli": true,
+            "msix": true,
+            "version": "3.39.11-msix-stable",
+            "status": "degraded",
+            "api": {
+              "result": "blocked",
+              "reason": "ECONNREFUSED",
+              "http": null
+            },
+            "reason": "ECONNREFUSED",
+            "configCheck": {
+              "result": "valid",
+              "exitCode": 0
+            }
+          }
+        ]
+      }
+    },
+    "mcp": {
+      "exitCode": 0,
+      "protocol": "2024-11-05",
+      "tools": [
+        "flock_bridge_health"
+      ],
+      "returned": [
+        {
+          "id": "flock",
+          "status": "healthy"
+        },
+        {
+          "id": "omp",
+          "status": "available"
+        },
+        {
+          "id": "pi",
+          "status": "blocked"
+        },
+        {
+          "id": "hermes",
+          "status": "not_installed"
+        },
+        {
+          "id": "ngrok",
+          "status": "degraded"
+        }
+      ]
+    },
+    "wizard": {
+      "configCheck": {
+        "status": "valid",
+        "exitCode": 0,
+        "check": "ngrok config check --config",
+        "isolated": true
+      },
+      "serviceDecision": "preserve_running_service",
+      "changesSystem": false,
+      "https": "not_checked",
+      "cloudPeer": {
+        "deployable": false,
+        "scopes": [
+          "cloud:inbox",
+          "cloud:reply"
+        ]
+      }
+    }
+  },
+  "pending": [
+    {
+      "id": "omp",
+      "status": "blocked",
+      "reason": "NO_MODEL"
+    },
+    {
+      "id": "pi",
+      "status": "blocked",
+      "reason": "INTERFACE_UNVERIFIED"
+    },
+    {
+      "id": "hermes",
+      "status": "not_installed",
+      "reason": "NOT_INSTALLED"
+    },
+    {
+      "id": "ngrok",
+      "status": "degraded",
+      "reason": "ECONNREFUSED"
+    }
+  ],
+  "manualOnly": [
+    "Account and domain ownership",
+    "Private access setup",
+    "Review the existing Windows service",
+    "Public HTTPS verification",
+    "Flock registration, CloudPull identity grant and room consent"
+  ],
+  "systemChanges": {
+    "registeredPeers": false,
+    "changedServices": false,
+    "changedDaemon": false,
+    "installedAgents": false,
+    "publicEndpointStarted": false,
+    "liveProfileImported": false
+  },
+  "fileCount": 52,
+  "files": [
+    "README.md",
+    "config/.gitignore",
+    "config/flock-bridge.schema.json",
+    "config/flock-bridge.template.json",
+    "config/flock-mcp.template.json",
+    "docs/architecture.md",
+    "docs/inventory.md",
+    "docs/known-limitations-and-rollback.md",
+    "docs/ngrok-guide.md",
+    "docs/verification-report.md",
+    "scripts/flock-bridge.cmd",
+    "scripts/flock-bridge.ps1",
+    "scripts/inspect.ps1",
+    "scripts/test.ps1",
+    "scripts/verify.mjs",
+    "src/adapters/hermes/index.mjs",
+    "src/adapters/omp/index.mjs",
+    "src/adapters/pi/index.mjs",
+    "src/cli/commands.mjs",
+    "src/cli/index.mjs",
+    "src/cli/mcp-stdio.mjs",
+    "src/config/index.mjs",
+    "src/config/schema.mjs",
+    "src/core/adapter.mjs",
+    "src/core/app.mjs",
+    "src/core/child.mjs",
+    "src/core/cli-agent.mjs",
+    "src/core/discovery.mjs",
+    "src/core/errors.mjs",
+    "src/core/flock.mjs",
+    "src/core/http.mjs",
+    "src/core/mcp.mjs",
+    "src/core/protocol.mjs",
+    "src/core/registry.mjs",
+    "src/core/smoke.mjs",
+    "src/core/workspace.mjs",
+    "src/ngrok/bundle.mjs",
+    "src/ngrok/config.mjs",
+    "src/ngrok/health.mjs",
+    "src/ngrok/service.mjs",
+    "src/ngrok/wizard.mjs",
+    "src/state/development.mjs",
+    "src/state/index.mjs",
+    "state/.gitignore",
+    "state/dev-checkpoint.json",
+    "tests/agents.test.mjs",
+    "tests/artifacts.test.mjs",
+    "tests/cli-mcp.test.mjs",
+    "tests/config.test.mjs",
+    "tests/fixtures/protocol-child.mjs",
+    "tests/ngrok.test.mjs",
+    "tests/transport.test.mjs"
+  ],
+  "originalEnvironment": {
+    "platform": "Windows 11",
+    "node": "v24.19.0",
+    "flock": "0.3.6"
+  }
+}

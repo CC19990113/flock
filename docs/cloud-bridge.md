@@ -8,6 +8,8 @@
 
 所有模式沿用 [Cloud Peer 协议](../adapters/cloud-peer-flock/SKILL.md)。先启动 Flock Hub。在「跨机互联 → 高级设置」启用联邦，或运行 `flock federation enable`。仅使用本机桥接时可保持回环监听。不要改动现有 Muse 成员或复用它的凭证。
 
+Windows 用户可使用 [Windows 智能体桥接器](../adapters/windows-agent-bridge/README.md) 检查本地服务。按 [ngrok 配置指南](../adapters/windows-agent-bridge/docs/ngrok-guide.md) 生成仅供审核的 CloudPull 接入方案。向导保留回环监听，不会自动启动隧道或注册成员。
+
 ## GPTBots 主动派任务
 
 1. 选择自定义工具，保存公网 HTTPS 地址。使用只供可信人员使用的私有智能体。此工具有权向本机允许被调用的成员派发任务，派发会创建或复用独立远程房间，不要求预先授权本地房间。

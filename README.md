@@ -56,6 +56,7 @@ flowchart LR
 ### 3. Native Cross-Machine Collaboration (Remote Federation)
 - **One-Click Invite Codes + Built-In Iroh P2P NAT Traversal**: Optional on-demand `flock-iroh-gateway` (zero-TUN QUIC sidecar) and 10-minute single-use `flock-invite://v1/...` codes let two machines bind bidirectionally and sync peers in one paste (`ALPN_PAIRING` and HTTP/HTTPS). Desktop Federation is split into 3 focused tabs (**Computers** / **Cloud AI** / **Advanced**) and exposes `GET /api/v1/federation/skill` for CloudPull onboarding.
 - **Cloud AI (Muse / ChatGPT Dot / GPTBots.ai)**: Connects via the [Cloud Peer protocol](./adapters/cloud-peer-flock/SKILL.md) and [cloud integration guide](./docs/cloud-bridge.md). GPTBots.ai supports `flock cloud-bridge` and the [OpenAPI tool](./adapters/gptbots-flock/openapi.json) to delegate tasks. **ChatGPT Dot** automated tasks run at most twice per hour—non-Dot-initiated tasks wait in `cloud:inbox` until its next ~30-minute check, while Dot-initiated tasks can actively long-poll the corresponding room for replies.
+- **[Windows agent bridge](./adapters/windows-agent-bridge/README.md)** offers optional local MCP tools for OMP and Pi, read-only Hermes detection, and an [ngrok setup guide](./adapters/windows-agent-bridge/docs/ngrok-guide.md) for reviewing a restricted CloudPull endpoint.
 - **LAN & Tunnel Support**: Keeps UDP `:47201` LAN auto-discovery with 6-digit verification code pairing, plus NAT-traversal / Tailscale tunnels (`https://` / `wss://` + `flk_fed_*` tokens + primary/fallback URL failover), automatically filtering Clash / Surge proxy TUN Fake-IPs (`198.18.0.0/15`).
 - **[Self-hosted blind WSS relay](./docs/relay.md#english)** supports outbound TCP 443 on networks that block UDP. Run `flock relay` and opt in on both hubs with `flock federation config --relay-url wss://relay.example.com`. One-time invites and existing links can use the end-to-end encrypted fallback.
 - **Transparent Remote Peers**: Paired machines mount as `<prefix>:<peer>` (e.g., `win:claude`) in the local roster with cross-machine room mirroring, federated `flock_sessiongraph(node="all")` search, and cross-machine Goal DAGs with per-task `workspace_path`.
@@ -314,6 +315,8 @@ pnpm --dir adapters/dsh-plugin-flock install && pnpm --dir adapters/dsh-plugin-f
 node --test adapters/antigravity-flock/scripts/flock-mcp-bridge.test.mjs
 node --test packages/flock-hub/tests/download.test.mjs
 pnpm --dir apps/flock-desktop install && pnpm --dir apps/flock-desktop build
+# Windows only, Node.js 24
+node --test adapters/windows-agent-bridge/tests/*.test.mjs
 ```
 
 ### Package macOS `.dmg`
