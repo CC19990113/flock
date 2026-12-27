@@ -84,6 +84,16 @@ const EMBEDDED_ANTIGRAVITY_FILES: &[(&str, &[u8], bool)] = &[
         include_bytes!("../../../adapters/antigravity-flock/skills/flock/SKILL.md"),
         false,
     ),
+    (
+        "sidecars/flock-wake/sidecar.json",
+        include_bytes!("../../../adapters/antigravity-flock/sidecars/flock-wake/sidecar.json"),
+        false,
+    ),
+    (
+        "sidecars/flock-wake/flock-sidecar.mjs",
+        include_bytes!("../../../adapters/antigravity-flock/sidecars/flock-wake/flock-sidecar.mjs"),
+        true,
+    ),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -583,6 +593,53 @@ impl HarnessInstallerAdapter for AntigravityInstallerAdapter {
             message: hooks_msg,
             target: Some(ANTIGRAVITY_PEER_ID.to_string()),
         });
+
+        // Validate bundled `flock-wake` sidecar manifest & script (when present).
+        let sidecar_dir = dest.join("sidecars").join("flock-wake");
+        let sidecar_json_path = sidecar_dir.join("sidecar.json");
+        let sidecar_script_path = sidecar_dir.join("flock-sidecar.mjs");
+        if sidecar_dir.exists() || sidecar_json_path.is_file() || sidecar_script_path.is_file() {
+            let (sidecar_ok, sidecar_msg) = if !sidecar_json_path.is_file() {
+                (
+                    false,
+                    format!(
+                        "flock-wake sidecar.json missing at {}; run `flock apply antigravity`",
+                        sidecar_json_path.display()
+                    ),
+                )
+            } else if !sidecar_script_path.is_file() {
+                (
+                    false,
+                    format!(
+                        "flock-wake script missing at {}; run `flock apply antigravity`",
+                        sidecar_script_path.display()
+                    ),
+                )
+            } else {
+                match fs::read_to_string(&sidecar_json_path)
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                {
+                    Some(val) if val.is_object() => (
+                        true,
+                        format!("flock-wake sidecar valid at {}", sidecar_dir.display()),
+                    ),
+                    _ => (
+                        false,
+                        format!(
+                            "flock-wake sidecar.json at {} is not valid JSON",
+                            sidecar_json_path.display()
+                        ),
+                    ),
+                }
+            };
+            checks.push(DoctorCheck {
+                name: "antigravity_sidecar".to_string(),
+                ok: sidecar_ok,
+                message: sidecar_msg,
+                target: Some(ANTIGRAVITY_PEER_ID.to_string()),
+            });
+        }
 
         // Drift check against disk source adapter (or embedded bundle in standalone CLI mode).
         if let Some(ref tok) = auth_token {
