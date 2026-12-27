@@ -739,6 +739,9 @@ export interface SessionGraphRemoteError {
   hubId: string;
   displayName: string;
   error: string;
+  code?: string;
+  status?: number;
+  retryable?: boolean;
 }
 
 export interface SessionGraphRecallResponse extends SessionGraphWarnings, SessionGraphPageInfo, SessionGraphVectorInfo {

@@ -321,15 +321,15 @@ export function createVaultApi(send: <T>(path: string, init: RequestInit) => Pro
       opts?: { signal?: AbortSignal }
     ) => {
       const query = new URLSearchParams();
-      if (params?.scope) query.set("scope", params.scope);
+      if (params?.scope && params.scope !== "all") query.set("scope", params.scope);
       const kind = params?.kind ?? params?.type;
       if (kind) query.set("kind", kind);
       if (params?.stale_only != null) query.set("stale_only", String(params.stale_only));
       if (params?.staleness_days != null) query.set("staleness_days", String(params.staleness_days));
       if (params?.workspace?.trim()) query.set("workspace", params.workspace.trim());
       if (params?.agent?.trim()) query.set("agent", params.agent.trim());
-      if (params?.query?.trim()) query.set("query", params.query.trim());
-      else if (params?.q?.trim()) query.set("q", params.q.trim());
+      const term = params?.query?.trim() || params?.q?.trim();
+      if (term) query.set("query", term);
       if (typeof params?.limit === "number" && Number.isFinite(params.limit) && params.limit > 0) {
         query.set("limit", String(Math.floor(params.limit)));
       }
@@ -379,7 +379,7 @@ export function createVaultApi(send: <T>(path: string, init: RequestInit) => Pro
         {
           method: "POST",
           headers,
-          body: JSON.stringify(body ?? {}),
+          body: JSON.stringify({ ...body, dry_run: body?.dry_run ?? true }),
           signal: opts?.signal,
         }
       );
@@ -537,9 +537,9 @@ export const api = {
     const maxChars = req.max_chars;
     if (
       maxChars !== undefined &&
-      (!Number.isFinite(maxChars) || !Number.isInteger(maxChars) || maxChars <= 0)
+      (!Number.isInteger(maxChars) || maxChars <= 0 || maxChars > 200_000)
     ) {
-      throw new Error("max_chars must be a positive finite integer");
+      throw new Error("max_chars must be an integer between 1 and 200000");
     }
     return request<T>("/api/v1/sessiongraph/query", {
       method: "POST",
@@ -547,10 +547,10 @@ export const api = {
       signal: opts?.signal,
     });
   },
-  sessionGraphStatus: (
+  sessionGraphStatus: async (
     nodeOrOpts?: string | { signal?: AbortSignal },
     opts?: { signal?: AbortSignal }
-  ) => {
+  ): Promise<SessionGraphStatusResponse> => {
     const node = typeof nodeOrOpts === "string" ? nodeOrOpts : undefined;
     const signal = typeof nodeOrOpts === "string" ? opts?.signal : nodeOrOpts?.signal;
     const trimmed = node?.trim();
@@ -558,10 +558,11 @@ export const api = {
       trimmed && trimmed !== "local"
         ? `?node=${encodeURIComponent(trimmed)}`
         : "?node=local";
-    return request<SessionGraphStatusResponse>(
+    const { schema_version, ...status } = await request<SessionGraphStatusResponse & { schema_version?: number }>(
       `/api/v1/sessiongraph/status${qs}`,
       { signal }
     );
+    return { ...status, schemaVersion: status.schemaVersion ?? schema_version };
   },
   sessionGraphSetup: () =>
     request<SessionGraphSetupResponse>("/api/v1/sessiongraph/setup"),

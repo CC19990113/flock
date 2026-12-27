@@ -4,6 +4,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PreferencesProvider } from "../../../../src/PreferencesContext";
 import { DesktopProvider, assertMessageParity, type Desktop } from "../../../../src/runtime";
 import { MemoryFeed } from "../../../../src/components/memory/MemoryFeed";
+import { api } from "../../../../src/api";
+import { MemoryCommandDeck } from "../../../../src/components/memory/MemoryCommandDeck";
 import { MemoryDashboard } from "../../../../src/components/memory/MemoryDashboard";
 import { UiTooltipProvider } from "../../../../src/components/ui/Tooltip";
 import { readFeedPage, type FeedResponse } from "../../../../src/features/sessiongraph/query/model/feed";
@@ -145,6 +147,28 @@ describe("memory workbench states", () => {
     operation: "status" as const, indexed: true, entries: 12, sessions: 2,
     indexPath: "", liveSessions: 1, workspaces: 1, bytes: 300,
   };
+  it.each([
+    [{ schemaVersion: 7 }, "v7"],
+    [{ schema_version: 7 }, "v7"],
+    [{ schemaVersion: 5 }, "v5"],
+    [{}, null],
+  ] as const)("renders the reported schema in the command deck for %j", async (version, badge) => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json({ ...status, ...version })));
+    const html = render(<MemoryCommandDeck
+      online status={await api.sessionGraphStatus()} query="" searchMode="recall" timeRange="all"
+      sourceFilter="" workspaceFilter="" nodeFilter="local" roleFilter="" errorsOnly={false}
+      hasActiveFilters={false} hasWorkspaces={false} hasRemoteHubs={false}
+      sourceOptions={[]} workspaceOptions={[]} nodeOptions={[]} searchInputRef={createRef<HTMLInputElement>()}
+      searching={false} reindexing={false} reindexNotice={null} errorMsg={null}
+      onQueryChange={vi.fn()} onClearQuery={vi.fn()} onSubmit={vi.fn()} onModeChange={vi.fn()}
+      onSourceChange={vi.fn()} onWorkspaceChange={vi.fn()} onTimeRangeChange={vi.fn()}
+      onNodeChange={vi.fn()} onRoleChange={vi.fn()} onErrorsOnlyChange={vi.fn()}
+      onResetFilters={vi.fn()} onReindex={vi.fn()} onDismissNotice={vi.fn()} entryKindLabel={kind => kind}
+    />);
+    const pill = html.match(/<span class="gm-engine-pill mono"[^>]*>([^<]*)<\/span>/);
+    expect(pill && pill[1]).toBe(badge);
+  });
+
   function feedHtml(response: FeedResponse, props: Partial<ComponentProps<typeof MemoryFeed>> = {}) {
     const timelineMode = response.operation === "timeline";
     return render(<UiTooltipProvider>
@@ -233,6 +257,14 @@ describe("memory workbench states", () => {
     expect(html).toContain("Retry South");
     expect(html).toContain("timeout");
     expect(html).toContain("data-memory-row");
+  });
+
+  it("shows Hub diagnostics and disables retries for non-retryable failures", () => {
+    const remoteErrors = [{ ...warning, error: "permission denied", code: "FED_PERMISSION_DENIED",
+      status: 403, retryable: false }];
+    const html = feedHtml({ ...recall, remoteErrors });
+    expect(html).toContain("South: permission denied · 403 · FED_PERMISSION_DENIED");
+    expect(html).toMatch(/<button[^>]*title="Retry South"[^>]*disabled/);
   });
 
   it("announces dashboard failures and degraded nodes even without any cards", () => {

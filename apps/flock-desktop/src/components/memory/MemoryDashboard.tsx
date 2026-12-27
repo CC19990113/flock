@@ -37,13 +37,17 @@ export function MemoryWarnings({ warnings, busy, onRetryNode }: MemoryWarningsPr
       ))}
       {warnings?.remoteErrors?.map(error => (
         <div className="gm-remote-warn" role="alert" key={error.hubId}>
-          <span>{error.displayName || error.hubId}: {error.error}</span>
+          <span>
+            {error.displayName || error.hubId}: {error.error}
+            {typeof error.status === "number" && ` · ${error.status}`}
+            {typeof error.code === "string" && ` · ${error.code}`}
+          </span>
           <button
             type="button"
             className="btn btn-sm"
             aria-label={t.app.retry}
             title={`${t.app.retry} ${error.displayName || error.hubId}`}
-            disabled={busy || !error.hubId.trim() || /^all$/i.test(error.hubId.trim())}
+            disabled={busy || error.retryable === false || !error.hubId.trim() || /^all$/i.test(error.hubId.trim())}
             onClick={() => onRetryNode(error)}
           >
             {t.app.retry}

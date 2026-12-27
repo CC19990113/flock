@@ -26,7 +26,7 @@ describe("SessionGraph request options", () => {
     expect(fetchMock.mock.calls[0][0]).toBe(`http://127.0.0.1:47200${expected}`);
   });
 
-  it.each([0, -1, Number.NaN, Number.POSITIVE_INFINITY])(
+  it.each([0, -1, 1.5, 200_001, Number.NaN, Number.POSITIVE_INFINITY])(
     "rejects an invalid max_chars value %s before fetch",
     async (max_chars) => {
       const fetchMock = vi.fn();
@@ -36,7 +36,7 @@ describe("SessionGraph request options", () => {
     }
   );
 
-  it.each([undefined, 1, 32])("keeps a legal max_chars value %s", async (max_chars) => {
+  it.each([undefined, 1, 32, 200_000])("keeps a legal max_chars value %s", async (max_chars) => {
     const fetchMock = vi.fn().mockResolvedValue(jsonResponse({ ok: true }));
     vi.stubGlobal("fetch", fetchMock);
     await api.querySessionGraph({ operation: "recall", ...(max_chars === undefined ? {} : { max_chars }) });
@@ -85,6 +85,17 @@ describe("SessionGraph request options", () => {
 });
 
 describe("Memory v2 API", () => {
+  it("previews consolidation unless the caller explicitly requests a write", async () => {
+    const fetchMock = vi.fn().mockImplementation(() => jsonResponse({ warnings: [] }));
+    vi.stubGlobal("fetch", fetchMock);
+    await api.vaultConsolidate();
+    await api.vaultConsolidate({ scope: "global" });
+    await api.vaultConsolidate({ dry_run: false });
+    expect(fetchMock.mock.calls.map(([, init]) => JSON.parse(init.body))).toEqual([
+      { dry_run: true }, { scope: "global", dry_run: true }, { dry_run: false },
+    ]);
+  });
+
   it("covers the vault routes, DTO bodies, query parameters and If-Match", async () => {
     const fetchMock = vi.fn()
       .mockResolvedValueOnce(jsonResponse({ notes: [], total: 0, etag: "e", indexLines: 0, indexBytes: 0, staleness_days: 30, stale: false, memory_md: "", warnings: [] }))
@@ -96,14 +107,15 @@ describe("Memory v2 API", () => {
     vi.stubGlobal("fetch", fetchMock);
 
     await expect(api.vaultList({ scope: "all", kind: "reference", workspace: "repo path", agent: "worker", q: "中文", limit: 4 })).resolves.toMatchObject({ total: 0 });
-    await api.vaultSave({ scope: "global", kind: "user", title: "T", content: "C" }, { ifMatch: "etag-a" });
+    await expect(api.vaultSave({ scope: "global", kind: "user", title: "T", content: "C" }, { ifMatch: "etag-a" }))
+      .resolves.toMatchObject({ note: { id: "n" }, etag: "e2", indexLines: 1, indexBytes: 2, memory_md: "", warnings: [] });
     await api.vaultDelete("a/b", { scope: "workspace", workspace: "repo" }, { ifMatch: "etag-b" });
     await api.vaultConsolidate({ scope: "agent", kind: "project", dry_run: true }, { ifMatch: "etag-c" });
     await api.memoryContext({ workspace: "repo", agent: "worker", max_tokens: 2_000 });
     await api.memoryMaintenance({ action: "quick_check", dry_run: true, days: 7, max_mb: 25 });
 
     const calls = fetchMock.mock.calls as Array<[string, RequestInit]>;
-    expect(new URL(calls[0][0]).pathname + new URL(calls[0][0]).search).toBe("/api/v1/sessiongraph/vault?scope=all&kind=reference&workspace=repo+path&agent=worker&q=%E4%B8%AD%E6%96%87&limit=4");
+    expect(new URL(calls[0][0]).pathname + new URL(calls[0][0]).search).toBe("/api/v1/sessiongraph/vault?kind=reference&workspace=repo+path&agent=worker&query=%E4%B8%AD%E6%96%87&limit=4");
     expect(calls[1][0]).toContain("/api/v1/sessiongraph/vault");
     expect(calls[1][1].method).toBe("POST");
     expect(JSON.parse(String(calls[1][1].body))).toMatchObject({ scope: "global", kind: "user", title: "T", content: "C" });

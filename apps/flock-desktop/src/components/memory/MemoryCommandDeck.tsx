@@ -344,13 +344,11 @@ export const MemoryCommandDeck: React.FC<MemoryCommandDeckProps> = ({
                     : `${status.digests} cards`}
                 </span>
               )}
-              <UiTooltip content={t.sessiongraph.engineTooltip}>
-                <span className="gm-engine-pill mono">
-                  {typeof status.schemaVersion === "number"
-                    ? `v${status.schemaVersion}`
-                    : t.sessiongraph.engineBadge}
-                </span>
-              </UiTooltip>
+              {Number.isInteger(status.schemaVersion) && (status.schemaVersion ?? 0) > 0 && (
+                <UiTooltip content={t.sessiongraph.engineTooltip}>
+                  <span className="gm-engine-pill mono">v{status.schemaVersion}</span>
+                </UiTooltip>
+              )}
             </>
           ) : (
             <span className="gm-telemetry-text">
