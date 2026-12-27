@@ -5,6 +5,11 @@
 //! The configured memory directory contains global/, shared/, workspaces/<name>/
 //! and agents/<name>/. Each note is <type>/<id>.md with YAML frontmatter. MEMORY.md
 //! at the root and each scope level is derived from those notes.
+//!
+//! A Vault ID is local to a scope and its key. SessionGraph v7 instead uses
+//! a global memory_notes.id. A projection needs an explicit Vault identity
+//! and a mapping to scoped IDs before it can reconcile updates and deletes.
+//! The session indexer has no configured Vault root or ownership metadata.
 
 use crate::HubState;
 use axum::{
@@ -276,6 +281,9 @@ impl From<vault::VaultError> for MemoryError {
 
 impl From<io::Error> for MemoryError {
     fn from(error: io::Error) -> Self {
+        if vault::is_file_conflict(&error) {
+            return Self::conflict(error.to_string());
+        }
         Self::internal(error.to_string())
     }
 }
@@ -292,7 +300,13 @@ impl IntoResponse for MemoryError {
 
 pub(crate) fn component(s: &str, field: &str) -> Result<()> {
     // Bound the input before allocating a case-folded device name or note ID.
-    if s.is_empty() || s.len() > 240 {
+    if s.len() > vault::MAX_COMPONENT_BYTES {
+        return Err(MemoryError::bad(format!(
+            "{field} exceeds {} UTF-8 bytes",
+            vault::MAX_COMPONENT_BYTES
+        )));
+    }
+    if s.is_empty() {
         return Err(MemoryError::bad(format!("invalid {field} path component")));
     }
     let stem = s
@@ -316,8 +330,9 @@ pub(crate) fn component(s: &str, field: &str) -> Result<()> {
         || s.starts_with('.')
         || s.contains("..")
         || s.ends_with('.')
-        || s.chars()
-            .any(|c| c.is_control() || "/\\:<>\"|?*".contains(c))
+        || s.chars().any(|c| {
+            c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') || "/\\:<>\"|?*".contains(c)
+        })
         || device
         || s.eq_ignore_ascii_case("memory")
         || s.eq_ignore_ascii_case(INDEX)
@@ -511,15 +526,27 @@ type Indexes = BTreeMap<PathBuf, String>;
 struct Image {
     notes: Notes,
     indexes: Indexes,
+    // Keep the digest of non-UTF-8 derived files for optimistic replacement.
+    damaged_indexes: BTreeMap<PathBuf, String>,
     warnings: Vec<String>,
 }
 
 impl Image {
     fn read_index(&mut self, dir: &FsPath) -> Result<()> {
         let path = dir.join(INDEX);
-        if metadata(&path)?.is_some() {
-            self.indexes
-                .insert(dir.to_owned(), fs::read_to_string(path)?);
+        if let Some(meta) = metadata(&path)? {
+            if !meta.is_file() {
+                return Err(MemoryError::conflict("vault index is not a regular file"));
+            }
+            let raw = vault::retry_sharing(|| fs::read(&path))?;
+            let text = String::from_utf8(raw).unwrap_or_else(|err| {
+                self.damaged_indexes
+                    .insert(dir.to_owned(), vault::etag_for_bytes(err.as_bytes()));
+                self.warnings
+                    .push("Ignored invalid UTF-8 in MEMORY.md. Run consolidate to rebuild.".into());
+                String::new()
+            });
+            self.indexes.insert(dir.to_owned(), text);
         }
         Ok(())
     }
@@ -556,7 +583,19 @@ impl Image {
                     ));
                     continue;
                 }
-                let note = VaultNote::parse(&fs::read_to_string(&path)?, now)?;
+                let raw = vault::retry_sharing(|| fs::read(&path))?;
+                let note = std::str::from_utf8(&raw)
+                    .ok()
+                    .and_then(|text| VaultNote::parse(text, now).ok());
+                let Some(note) = note else {
+                    // Leave the original file in place. save() checks the actual
+                    // destination bytes, so this cannot turn into a blind overwrite.
+                    self.warnings.push(format!(
+                        "Skipped invalid vault note: {}",
+                        path.strip_prefix(root).unwrap().display()
+                    ));
+                    continue;
+                };
                 // Never use a path supplied by an inconsistent file for a mutation.
                 if path != note.path(root) || self.notes.insert(note.key(), note).is_some() {
                     return Err(MemoryError::conflict(
@@ -577,6 +616,9 @@ impl Image {
         for n in self.notes.values() {
             manifest.push_str(&n.etag);
         }
+        if let Some(digest) = self.damaged_indexes.get(root) {
+            manifest.push_str(digest);
+        }
         manifest.push_str(self.root_index(root));
         vault::etag_for_content(&manifest)
     }
@@ -588,6 +630,9 @@ impl Image {
         condition: Option<&str>,
     ) -> Result<()> {
         if let Some(header) = condition {
+            if header.contains(',') && header.split(',').any(|tag| tag.trim() == "*") {
+                return Err(MemoryError::bad("If-Match wildcard must be used alone"));
+            }
             let snapshot = self.etag(root);
             if !header.split(',').map(str::trim).any(|v| {
                 let tag = v
@@ -677,6 +722,8 @@ struct Change {
     path: PathBuf,
     prior: Option<Vec<u8>>,
     staged: Option<NamedTempFile>,
+    // Only roll back bytes that are still ours.
+    replacement: Option<String>,
 }
 fn stage(path: &FsPath, bytes: &[u8]) -> io::Result<NamedTempFile> {
     let dir = path.parent().unwrap();
@@ -686,26 +733,78 @@ fn stage(path: &FsPath, bytes: &[u8]) -> io::Result<NamedTempFile> {
     file.as_file().sync_all()?;
     Ok(file)
 }
-fn publish(mut changes: Vec<Change>) -> Result<()> {
+fn apply_file(
+    root: &FsPath,
+    path: &FsPath,
+    expected: Option<&[u8]>,
+    mut staged: Option<NamedTempFile>,
+) -> vault::Result<()> {
+    vault::publish_change(root, path, expected, || {
+        let Some(file) = staged.take() else {
+            return fs::remove_file(path);
+        };
+        match file.persist(path) {
+            Ok(_) => Ok(()),
+            Err(err) => {
+                staged = Some(err.file);
+                Err(err.error)
+            }
+        }
+    })
+}
+
+fn prior_bytes(path: &FsPath) -> Result<Option<Vec<u8>>> {
+    let Some(meta) = metadata(path)? else {
+        return Ok(None);
+    };
+    if !meta.is_file() {
+        return Err(MemoryError::conflict("vault target is not a regular file"));
+    }
+    if meta.permissions().readonly() {
+        return Err(MemoryError::internal("vault target is read-only"));
+    }
+    Ok(Some(vault::retry_sharing(|| fs::read(path))?))
+}
+
+fn publish(root: &FsPath, mut changes: Vec<Change>) -> Result<()> {
     changes.sort_by_key(|c| c.staged.is_none());
+    // Staging and syncing can be slow. Editors do not participate in our lock.
+    for change in &changes {
+        vault::check_vault_path(root, &change.path)?;
+        if prior_bytes(&change.path)? != change.prior {
+            return Err(MemoryError::conflict("vault changed during staging"));
+        }
+    }
     for i in 0..changes.len() {
         let change = &mut changes[i];
-        let result = match change.staged.take() {
-            Some(f) => f.persist(&change.path).map(|_| ()).map_err(|e| e.error),
-            None => fs::remove_file(&change.path),
-        };
+        let result = apply_file(
+            root,
+            &change.path,
+            change.prior.as_deref(),
+            change.staged.take(),
+        );
         if let Err(err) = result {
+            let mut failure = err;
             for prev in changes[..i].iter().rev() {
-                match &prev.prior {
-                    Some(raw) => {
-                        stage(&prev.path, raw)?
-                            .persist(&prev.path)
-                            .map_err(|e| e.error)?;
-                    }
-                    None => fs::remove_file(&prev.path)?,
+                let restored = (|| {
+                    vault::check_vault_path(root, &prev.path)?;
+                    let file = prev
+                        .prior
+                        .as_deref()
+                        .map(|raw| stage(&prev.path, raw))
+                        .transpose()?;
+                    apply_file(
+                        root,
+                        &prev.path,
+                        prev.replacement.as_deref().map(str::as_bytes),
+                        file,
+                    )
+                })();
+                if let Err(err) = restored {
+                    failure = err;
                 }
             }
-            return Err(err.into());
+            return Err(failure.into());
         }
     }
     Ok(())
@@ -830,6 +929,7 @@ impl VaultStore {
     fn save(&self, old: &Image, next: &Notes, indexes: Indexes) -> Result<()> {
         let mut changes = Vec::new();
         let mut add = |path: PathBuf, expected: Option<&str>, data: Option<String>| -> Result<()> {
+            vault::check_vault_path(&self.root, &path)?;
             let mut parent = path.parent();
             while let Some(dir) = parent {
                 if metadata(dir)?.is_some_and(|m| !m.is_dir()) {
@@ -840,18 +940,22 @@ impl VaultStore {
                 }
                 parent = dir.parent();
             }
-            let prior = metadata(&path)?.map(|_| fs::read(&path)).transpose()?;
+            let prior = prior_bytes(&path)?;
             let actual = prior.as_deref().map(vault::etag_for_bytes);
             if expected != actual.as_deref() {
                 return Err(MemoryError::conflict(
                     "vault changed on disk, reload and retry",
                 ));
             }
-            let staged = data.map(|s| stage(&path, s.as_bytes())).transpose()?;
+            let staged = data
+                .as_ref()
+                .map(|s| stage(&path, s.as_bytes()))
+                .transpose()?;
             changes.push(Change {
                 path,
                 prior,
                 staged,
+                replacement: data,
             });
             Ok(())
         };
@@ -870,8 +974,11 @@ impl VaultStore {
         }
         for (dir, index) in indexes {
             let before = old.indexes.get(&dir);
-            if before != Some(&index) {
-                let hash = before.map(|s| vault::etag_for_content(s));
+            let damaged = old.damaged_indexes.get(&dir);
+            if damaged.is_some() || before != Some(&index) {
+                let hash = damaged
+                    .cloned()
+                    .or_else(|| before.map(|s| vault::etag_for_content(s)));
                 add(dir.join(INDEX), hash.as_deref(), Some(index))?;
             }
         }
@@ -883,7 +990,7 @@ impl VaultStore {
                 add(n.path(&self.root), Some(&n.etag), None)?;
             }
         }
-        publish(changes)
+        publish(&self.root, changes)
     }
 
     pub fn snapshot(&self, q: &VaultListQuery) -> Result<MemoryVaultSnapshot> {
@@ -973,15 +1080,20 @@ impl VaultStore {
         self.with_image(true, |old| {
             let mut before = old.notes.get(&key);
             // A conditional scope move requires an unambiguous source.
-            if before.is_none() && condition.is_some() {
+            if before.is_none() && condition.is_some_and(|tag| tag.trim() != "*") {
                 let mut candidates = old.notes.values().filter(|n| n.id == req.id);
                 let first = candidates.next();
                 if candidates.next().is_none() {
                     before = first;
                 }
             }
-            if before.is_some_and(|n| n.id != req.id) {
-                return Err(MemoryError::conflict("note id differs only in case"));
+            if before.is_some_and(|n| {
+                n.id != req.id
+                    || (n.key() == key && (n.workspace != req.workspace || n.agent != req.agent))
+            }) {
+                return Err(MemoryError::conflict(
+                    "note id or scope differs only in case",
+                ));
             }
             old.check_match(&self.root, before, condition)?;
             req.tags.sort();
@@ -1031,6 +1143,7 @@ impl VaultStore {
             notes,
             indexes,
             warnings: old.warnings.clone(),
+            ..Default::default()
         };
         let memory_md = image.root_index(&self.root).to_owned();
         let result = MemoryVaultSaveResponse {
@@ -1064,19 +1177,42 @@ impl VaultStore {
         component(id, "id")?;
         self.with_image(true, |old| {
             let mut next = old.notes.clone();
+            let folded = id.to_lowercase();
             let mut found = old.notes.values().filter(|n| {
-                n.id == id
+                n.id.to_lowercase() == folded
                     && scope.is_none_or(|(s, name)| {
                         n.scope == s
-                            && (name.is_none()
-                                || n.workspace.as_deref().or(n.agent.as_deref()) == name)
+                            && name.is_none_or(|key| {
+                                n.workspace
+                                    .as_ref()
+                                    .or(n.agent.as_ref())
+                                    .is_some_and(|v| v.to_lowercase() == key.to_lowercase())
+                            })
                     })
             });
-            let note = found
-                .next()
-                .ok_or_else(|| MemoryError::new(StatusCode::NOT_FOUND, "vault note not found"))?;
+            let Some(note) = found.next() else {
+                if condition.is_some() {
+                    return Err(MemoryError::new(
+                        StatusCode::PRECONDITION_FAILED,
+                        "If-Match failed (412). The note no longer exists.",
+                    ));
+                }
+                return Err(MemoryError::new(
+                    StatusCode::NOT_FOUND,
+                    "vault note not found",
+                ));
+            };
             if found.next().is_some() {
                 return Err(MemoryError::conflict("ambiguous note id, specify a scope"));
+            }
+            if note.id != id
+                || scope.and_then(|(_, name)| name).is_some_and(|key| {
+                    note.workspace.as_deref().or(note.agent.as_deref()) != Some(key)
+                })
+            {
+                return Err(MemoryError::conflict(
+                    "note id or scope differs only in case",
+                ));
             }
             old.check_match(&self.root, Some(note), condition)?;
             next.remove(&note.key());
@@ -1175,7 +1311,10 @@ impl VaultStore {
             let index = &indexes[&self.root];
             report.index_lines = index.lines().count();
             report.index_bytes = index.len();
-            report.warnings = warnings(index, FsPath::new(".")).into_iter().collect();
+            report.warnings = warnings(index, FsPath::new("."))
+                .into_iter()
+                .chain(old.warnings.iter().cloned())
+                .collect();
             report.memory_md = index.clone();
             report.etag = if req.dry_run {
                 old.etag(&self.root)
@@ -1526,10 +1665,16 @@ pub async fn vault_delete(
         q.agent.as_deref(),
     )?;
     let saved = blocking(move || {
-        let scope = q
-            .scope
-            .as_deref()
-            .map(|s| (s, q.workspace.as_deref().or(q.agent.as_deref())));
+        let scope = match (
+            q.scope.as_deref(),
+            q.workspace.as_deref(),
+            q.agent.as_deref(),
+        ) {
+            (None | Some("workspace"), Some(name), None) => Some(("workspace", Some(name))),
+            (None | Some("agent"), None, Some(name)) => Some(("agent", Some(name))),
+            (scope, None, None) => scope.map(|s| (s, None)),
+            _ => return Err(MemoryError::bad("inconsistent vault scope selector")),
+        };
         store.delete_with_snapshot(&id, scope, cond.as_deref())
     })
     .await?;
@@ -1823,16 +1968,229 @@ mod tests {
     }
 
     #[test]
+    fn conditional_save_and_delete_publish_one_consistent_image() {
+        let dir = tempdir().unwrap();
+        let store = VaultStore::new(dir.path());
+        let mut req = request("garden", "global", "user");
+        let original = store.upsert(req.clone(), None).unwrap();
+        req.title = "updated".into();
+        let gate = std::sync::Barrier::new(2);
+        let tag = format!("\"{}\"", original.etag);
+        let results = std::thread::scope(|threads| {
+            let writer = threads.spawn(|| {
+                let other = VaultStore::new(dir.path());
+                gate.wait();
+                other.upsert_with_snapshot(req, Some(&tag))
+            });
+            let deleter = threads.spawn(|| {
+                let other = VaultStore::new(dir.path());
+                gate.wait();
+                other.delete_with_snapshot("garden", None, Some(&tag))
+            });
+            [writer.join().unwrap(), deleter.join().unwrap()]
+        });
+        let winner = results.iter().find_map(|r| r.as_ref().ok()).unwrap();
+        let loser = results.iter().find_map(|r| r.as_ref().err()).unwrap();
+        assert_eq!(loser.status, StatusCode::PRECONDITION_FAILED);
+        let actual = snapshot(&store);
+        assert_eq!(actual.etag, winner.etag);
+        assert_eq!(actual.memory_md, winner.memory_md);
+        let scope = fs::read_to_string(dir.path().join("global/MEMORY.md")).unwrap();
+        if actual.total == 0 {
+            assert!(scope.is_empty() && actual.memory_md.is_empty());
+            assert!(!original.path(dir.path()).exists());
+        } else {
+            assert_eq!(actual.notes, std::slice::from_ref(&winner.note));
+            assert!(scope.contains("updated") && actual.memory_md.contains("updated"));
+        }
+        let before = disk(dir.path());
+        assert_eq!(
+            store.delete("garden", Some(&tag)).unwrap_err().status,
+            StatusCode::PRECONDITION_FAILED
+        );
+        assert_eq!(disk(dir.path()), before);
+    }
+
+    #[test]
+    fn invalid_notes_survive_index_repair_and_dry_run() {
+        let dir = tempdir().unwrap();
+        let store = VaultStore::new(dir.path());
+        let saved = store
+            .upsert(request("東京.笔记 v1", "global", "user"), None)
+            .unwrap();
+        let folder = dir.path().join("global/user");
+        let broken = [
+            ("bad", b"---\ntitle: [".as_slice()),
+            ("invalid", b"---\nid: not-quoted\n---"),
+            ("missing", b"no header"),
+            ("binary", b"\xff"),
+        ];
+        for (id, data) in broken {
+            fs::write(folder.join(format!("{id}.md")), data).unwrap();
+        }
+        let scoped_index = dir.path().join("global/MEMORY.md");
+        for path in [&scoped_index, &store.memory_md_path()] {
+            fs::write(path, [0xff, 0xfe]).unwrap();
+        }
+        let before = disk(dir.path());
+        let snap = snapshot(&store);
+        assert_eq!(snap.notes, [saved]);
+        assert_eq!(snap.warnings.len(), 6);
+        assert_eq!(
+            store
+                .upsert(request("bad", "global", "user"), None)
+                .unwrap_err()
+                .status,
+            StatusCode::CONFLICT
+        );
+        let preview = store
+            .consolidate(&ConsolidateRequest {
+                dry_run: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(preview.warnings.len(), 6);
+        assert_eq!(preview.etag, snap.etag);
+        assert_eq!(disk(dir.path()), before);
+        let applied = store
+            .consolidate_if_match(&Default::default(), Some(&preview.etag))
+            .unwrap();
+        assert_eq!(preview.memory_md, applied.memory_md);
+        assert_eq!(applied.etag, snapshot(&store).etag);
+        assert!(
+            fs::read_to_string(scoped_index)
+                .unwrap()
+                .contains("東京.笔记 v1")
+        );
+        assert_eq!(snapshot(&store).warnings.len(), 4);
+        for (id, data) in broken {
+            assert_eq!(fs::read(folder.join(format!("{id}.md"))).unwrap(), data);
+        }
+        store
+            .upsert(request("another", "global", "user"), None)
+            .unwrap();
+        assert_eq!(snapshot(&store).total, 2);
+    }
+
+    #[test]
+    fn external_revision_rejects_old_snapshot_and_note_etags() {
+        let dir = tempdir().unwrap();
+        let store = VaultStore::new(dir.path());
+        let req = request("Foo", "workspace", "project");
+        let first = store.upsert_with_snapshot(req.clone(), None).unwrap();
+        let path = first.note.path(store.root());
+        let mut editor = first.note.clone();
+        editor.content = "edited on disk".into();
+        let tmp = path.with_extension("staged");
+        fs::write(&tmp, editor.render().unwrap()).unwrap();
+        fs::rename(tmp, &path).unwrap();
+        let before = disk(store.root());
+        for tag in [&first.etag, &first.note.etag] {
+            assert_eq!(
+                store.upsert(req.clone(), Some(tag)).unwrap_err().status,
+                StatusCode::PRECONDITION_FAILED
+            );
+            assert_eq!(
+                store.delete("Foo", Some(tag)).unwrap_err().status,
+                StatusCode::PRECONDITION_FAILED
+            );
+        }
+        let current = snapshot(&store);
+        assert_eq!(current.notes[0].content, editor.content);
+        let mut alias = req;
+        alias.workspace = Some("Repo".into());
+        assert_eq!(
+            store.upsert(alias, Some(&current.etag)).unwrap_err().status,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            store
+                .delete_with_snapshot(
+                    "Foo",
+                    Some(("workspace", Some("Repo"))),
+                    Some(&current.etag)
+                )
+                .unwrap_err()
+                .status,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(disk(store.root()), before);
+    }
+
+    #[test]
+    fn changes_during_staging_do_not_overwrite_an_editor() {
+        let dir = tempdir().unwrap();
+        let first = dir.path().join("first.md");
+        let second = dir.path().join("second.md");
+        let changes = [&first, &second].map(|path| {
+            fs::write(path, "old").unwrap();
+            Change {
+                path: path.clone(),
+                prior: Some(b"old".to_vec()),
+                staged: Some(stage(path, b"new").unwrap()),
+                replacement: Some("new".into()),
+            }
+        });
+        fs::write(&second, "external edit").unwrap();
+        assert_eq!(
+            publish(dir.path(), changes.into()).unwrap_err().status,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(fs::read_to_string(&first).unwrap(), "old");
+        assert_eq!(fs::read_to_string(&second).unwrap(), "external edit");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn held_index_rolls_back_note_and_prior_indexes_without_temps() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempdir().unwrap();
+        let store = VaultStore::new(dir.path());
+        let mut req = request("garden", "workspace", "user");
+        let original = store.upsert(req.clone(), None).unwrap();
+        let files = || {
+            disk(dir.path())
+                .into_iter()
+                .map(|(path, (_, bytes))| (path, bytes))
+                .collect::<BTreeMap<_, _>>()
+        };
+        let before = files();
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .open(dir.path().join("workspaces/repo/MEMORY.md"))
+            .unwrap();
+        req.title = "changed".into();
+        let error = store.upsert(req.clone(), Some(&original.etag)).unwrap_err();
+        assert_eq!(error.status, StatusCode::CONFLICT);
+        assert_eq!(files(), before);
+        let reader = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(65));
+            drop(held);
+        });
+        let saved = store.upsert(req, Some(&original.etag)).unwrap();
+        reader.join().unwrap();
+        assert_eq!(snapshot(&store).notes, [saved]);
+        assert_eq!(
+            files().keys().collect::<Vec<_>>(),
+            before.keys().collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
     fn byte_limit_accepts_exact_fit_and_rejects_one_more_without_changes() {
         let dir = tempdir().unwrap();
         let store = VaultStore::new(dir.path());
         let mut req = request("byte", "global", "reference");
         req.title = "X".into();
         store.upsert(req.clone(), None).unwrap();
-        req.title = "x".repeat(MEMORY_MAX_BYTES + 1 - snapshot(&store).index_bytes);
+        let space = MEMORY_MAX_BYTES + 1 - snapshot(&store).index_bytes;
+        req.title = "界".repeat((space - 4) / 3) + &"a".repeat((space - 4) % 3) + "🌍";
         store.upsert(req.clone(), None).unwrap();
         let full = snapshot(&store);
         assert_eq!(full.index_bytes, 25_000);
+        assert!(full.memory_md.contains(&req.title));
         assert!(!full.warnings.is_empty());
         let before = disk(dir.path());
         req.title.push('y');
@@ -2064,7 +2422,18 @@ mod tests {
             fs::write(n.path(store.root()), n.render().unwrap()).unwrap();
         }
         let before = disk(dir.path());
+        let hashes = || {
+            disk(store.root())
+                .into_iter()
+                .map(|(path, (_, bytes))| {
+                    assert!(!path.file_name().unwrap().to_string_lossy().contains(".tmp"));
+                    (path, vault::etag_for_bytes(&bytes))
+                })
+                .collect::<BTreeMap<_, _>>()
+        };
+        let before_hashes = hashes();
         let plan = store.consolidate(&req).unwrap();
+        assert_eq!(hashes(), before_hashes);
         assert_eq!(
             (plan.scanned, plan.merged, plan.stale_removed, plan.removed),
             (4, 1, 1, 2)
@@ -2074,6 +2443,14 @@ mod tests {
         let done = store.consolidate(&req).unwrap();
         let snap = snapshot(&store);
         assert_eq!(done.index_bytes, plan.index_bytes);
+        assert_eq!(done.would_remove, plan.would_remove);
+        assert_eq!(done.etag, snap.etag);
+        assert_eq!(done.memory_md, snap.memory_md);
+        assert!(
+            done.would_remove
+                .iter()
+                .all(|p| !store.root().join(p).exists())
+        );
         assert_eq!(snap.total, 2);
         assert_eq!(snap.notes[0].content, "new");
         assert_eq!(snap.notes[0].tags, ["new", "old"]);
@@ -2392,6 +2769,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scoped_ids_and_conditional_deletes_are_isolated() {
+        let dir = tempdir().unwrap();
+        let app = memory_v2_router().with_state(test_state(dir.path()));
+        let global = json!({"id":"garden","scope":"global","type":"user","body":"flowers"});
+        let workspace = json!({"id":"garden","scope":"workspace","workspace":"repo","type":"user","body":"tools"});
+        let saved = http(&app, "POST", "vault", global, None, 200).await;
+        let before = disk(dir.path());
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/sessiongraph/vault")
+            .header("content-type", "application/json")
+            .header(IF_MATCH, "*")
+            .body(Body::from(workspace.to_string()))
+            .unwrap();
+        assert_eq!(
+            oneshot(app.clone(), req).await.status(),
+            StatusCode::PRECONDITION_FAILED
+        );
+        assert_eq!(disk(dir.path()), before);
+        let other = http(&app, "POST", "vault", workspace, None, 200).await;
+        let tag = other["note"]["etag"].as_str();
+        http(&app, "DELETE", "vault/garden", Value::Null, None, 409).await;
+        http(
+            &app,
+            "DELETE",
+            "vault/garden?workspace=repo",
+            Value::Null,
+            tag,
+            200,
+        )
+        .await;
+        let before = disk(dir.path());
+        http(
+            &app,
+            "DELETE",
+            "vault/garden?workspace=repo",
+            Value::Null,
+            tag,
+            412,
+        )
+        .await;
+        http(
+            &app,
+            "DELETE",
+            "vault/garden?workspace=repo",
+            Value::Null,
+            None,
+            404,
+        )
+        .await;
+        http(
+            &app,
+            "DELETE",
+            "vault/garden?scope=global&agent=a",
+            Value::Null,
+            None,
+            400,
+        )
+        .await;
+        let remaining = http(&app, "GET", "vault", Value::Null, None, 200).await;
+        assert_eq!(remaining["notes"], json!([saved["note"]]));
+        assert_eq!(disk(dir.path()), before);
+    }
+
+    #[tokio::test]
     async fn split_routers_keep_admin_layer_off_gets_and_on_all_mutations() {
         async fn deny(_: axum::extract::Request, _: axum::middleware::Next) -> StatusCode {
             StatusCode::FORBIDDEN
@@ -2450,7 +2892,22 @@ mod tests {
         .await;
         assert_eq!(listed["notes"][0], first["note"]);
         assert_eq!(listed["etag"], first["etag"]);
-        assert_eq!(first.as_object().unwrap().len(), 6);
+        assert_eq!(
+            first
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from([
+                "note",
+                "etag",
+                "indexLines",
+                "indexBytes",
+                "memory_md",
+                "warnings"
+            ])
+        );
         for key in ["indexBytes", "indexLines", "memory_md", "warnings"] {
             assert_eq!(listed[key], first[key]);
         }
@@ -2461,6 +2918,15 @@ mod tests {
         let mut case_collision = note.clone();
         case_collision["id"] = json!("ONE");
         http(&app, "POST", "vault", case_collision, None, 409).await;
+        http(
+            &app,
+            "DELETE",
+            "vault/ONE",
+            Value::Null,
+            current["note"]["etag"].as_str(),
+            409,
+        )
+        .await;
         http(&app, "GET", "context?limit=201", Value::Null, None, 400).await;
         http(
             &app,

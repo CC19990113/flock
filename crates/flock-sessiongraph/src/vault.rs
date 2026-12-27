@@ -6,7 +6,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -18,6 +18,9 @@ pub const INDEX_MAX_LINES: usize = 200;
 pub const INDEX_MAX_BYTES: usize = 25_000;
 pub const HEADER_SCAN_LINES: usize = 30;
 pub const HEADER_SCAN_FILES: usize = 200;
+// A single unterminated line must not make a header scan read an entire note.
+const HEADER_MAX_BYTES: usize = 1024 * 1024;
+pub const MAX_COMPONENT_BYTES: usize = 240;
 const DAY_MS: u64 = 86_400_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -225,6 +228,7 @@ impl VaultError {
             Self::InvalidPath(_) | Self::InvalidScope(_) | Self::Frontmatter(_) => 400,
             Self::IndexLimit { .. } => 413,
             Self::SecretDetected => 422,
+            Self::Io(err) if is_file_conflict(err) => 409,
             Self::Io(_) => 500,
         }
     }
@@ -313,6 +317,9 @@ impl MemoryVault {
     pub fn scope_dir(&self, scope: MemoryScope, scope_key: Option<&str>) -> Result<PathBuf> {
         let path = self.scope_dir_unchecked(scope, scope_key)?;
         self.ensure_existing_within_root(&path)?;
+        if let Some(key) = scope_key {
+            check_new_component(key, "scope_key", &path)?;
+        }
         Ok(path)
     }
 
@@ -324,11 +331,12 @@ impl MemoryVault {
         id: &str,
     ) -> Result<PathBuf> {
         validate_segment(id, "id")?;
-        let scope_dir = self.scope_dir_unchecked(scope, scope_key)?;
+        let scope_dir = self.scope_dir(scope, scope_key)?;
         let path = scope_dir
             .join(memory_type.as_str())
             .join(format!("{id}.md"));
         self.ensure_existing_within_root(&path)?;
+        check_new_component(id, "id", &path)?;
         Ok(path)
     }
 
@@ -356,13 +364,25 @@ impl MemoryVault {
         let old = read_optional_bytes(&path)?;
         let actual = old.as_deref().map(etag_for_bytes);
         check_etag(expected_etag, actual.as_deref())?;
-        atomic_write(&path, content.as_bytes())?;
+        if let Some(bytes) = &old {
+            let (existing, _) = parse_note_bytes(bytes)?;
+            self.check_note_location(&existing, &path)?;
+        }
+        self.check_index_target(metadata.scope, metadata.scope_key.as_deref())?;
+        atomic_write(&self.root, &path, content.as_bytes(), old.as_deref())?;
         if let Err(error) = self.rebuild_index_locked(
             metadata.scope,
             metadata.scope_key.as_deref(),
             current_time_ms(),
         ) {
-            restore_file(&path, old.as_deref())?;
+            self.ensure_existing_within_root(&path)?;
+            if let Some(original) = old {
+                atomic_write(&self.root, &path, &original, Some(content.as_bytes()))?;
+            } else {
+                publish_change(&self.root, &path, Some(content.as_bytes()), || {
+                    fs::remove_file(&path)
+                })?;
+            }
             return Err(error);
         }
         Ok(MemoryNote {
@@ -389,13 +409,8 @@ impl MemoryVault {
         id: &str,
     ) -> Result<MemoryNote> {
         let path = self.note_path(scope, scope_key, memory_type, id)?;
-        let bytes = fs::read(&path).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                VaultError::NotFound(path.clone())
-            } else {
-                VaultError::Io(error)
-            }
-        })?;
+        let bytes =
+            read_optional_bytes(&path)?.ok_or_else(|| VaultError::NotFound(path.clone()))?;
         let (metadata, body) = parse_note_bytes(&bytes)?;
         self.check_note_location(&metadata, &path)?;
         Ok(MemoryNote {
@@ -424,15 +439,16 @@ impl MemoryVault {
         id: &str,
         expected_etag: Option<&str>,
     ) -> Result<DeleteResult> {
-        let path = self.note_path(scope, scope_key, memory_type, id)?;
         let _guard = self.lock_writes()?;
-        self.ensure_existing_within_root(&path)?;
+        let path = self.note_path(scope, scope_key, memory_type, id)?;
         let Some(old) = read_optional_bytes(&path)? else {
             check_etag(expected_etag, None)?;
             return Err(VaultError::NotFound(path));
         };
         let actual = etag_for_bytes(&old);
         check_etag(expected_etag, Some(&actual))?;
+        let (metadata, _) = parse_note_bytes(&old)?;
+        self.check_note_location(&metadata, &path)?;
         self.remove_and_reindex(scope, scope_key, current_time_ms(), &[(&path, old)])?;
         Ok(DeleteResult {
             path,
@@ -450,19 +466,23 @@ impl MemoryVault {
         now_ms: u64,
         notes: &[(&Path, Vec<u8>)],
     ) -> Result<PathBuf> {
+        self.check_index_target(scope, scope_key)?;
         let mut removed = 0;
-        let result = (|| {
-            for (path, _) in notes {
-                self.ensure_existing_within_root(path)?;
-                fs::remove_file(path)?;
+        let mut result = (|| {
+            for (path, prior) in notes {
+                publish_change(&self.root, path, Some(prior), || fs::remove_file(path))?;
                 removed += 1;
             }
             self.rebuild_index_locked(scope, scope_key, now_ms)
         })();
         if result.is_err() {
             for (path, bytes) in &notes[..removed] {
-                self.ensure_existing_within_root(path)?;
-                atomic_write(path, bytes)?;
+                if let Err(err) = self
+                    .ensure_existing_within_root(path)
+                    .and_then(|()| atomic_write(&self.root, path, bytes, None))
+                {
+                    result = Err(err);
+                }
             }
         }
         result
@@ -483,17 +503,18 @@ impl MemoryVault {
         now_ms: u64,
     ) -> Result<Vec<MemoryHeader>> {
         let scope_dir = self.scope_dir(scope, scope_key)?;
-        self.collect_headers(&scope_dir, now_ms, HEADER_SCAN_FILES)
+        self.collect_headers(&scope_dir, now_ms, false)
     }
 
     fn collect_headers(
         &self,
         scope_dir: &Path,
         now_ms: u64,
-        limit: usize,
+        rebuilding: bool,
     ) -> Result<Vec<MemoryHeader>> {
         // Keep only the first paths in stable order, even for a large imported vault.
         let mut paths = BTreeSet::new();
+        let mut headers = Vec::new();
         for memory_type in [
             MemoryType::User,
             MemoryType::Feedback,
@@ -517,42 +538,78 @@ impl MemoryVault {
                 if file_type.is_symlink() {
                     return Err(VaultError::InvalidPath("linked note".to_owned()));
                 }
-                if file_type.is_file() {
+                if !file_type.is_file() {
+                    continue;
+                }
+                if rebuilding {
+                    // Only valid notes consume the index budget. An invalid file
+                    // sorted before entry 200 must not hide a valid overflow.
+                    if let Some(header) = self.read_header(path, now_ms)? {
+                        headers.push(header);
+                        if headers.len() > INDEX_MAX_LINES {
+                            return Ok(headers);
+                        }
+                    }
+                } else {
                     paths.insert(path);
-                    if paths.len() > limit {
+                    if paths.len() > HEADER_SCAN_FILES {
                         paths.pop_last();
                     }
                 }
             }
         }
-        let mut headers = Vec::with_capacity(paths.len());
         for path in paths {
-            self.ensure_existing_within_root(&path)?;
-            let mut text = String::new();
-            for (i, line) in BufReader::new(File::open(&path)?)
-                .lines()
-                .take(HEADER_SCAN_LINES)
-                .enumerate()
-            {
-                let line = line?;
-                text.push_str(&line);
-                text.push('\n');
-                if i > 0 && line == "---" {
-                    break;
-                }
+            if let Some(header) = self.read_header(path, now_ms)? {
+                headers.push(header);
             }
-            let (metadata, _) = parse_note(&text)?;
-            self.check_note_location(&metadata, &path)?;
-            let (age_days, is_stale, notice) = stale_state(&metadata, now_ms);
-            headers.push(MemoryHeader {
-                metadata,
-                path,
-                age_days,
-                is_stale,
-                staleness_notice: notice,
-            });
         }
         Ok(headers)
+    }
+
+    fn read_header(&self, path: PathBuf, now_ms: u64) -> Result<Option<MemoryHeader>> {
+        self.ensure_existing_within_root(&path)?;
+        let file = retry_sharing(|| File::open(&path))?;
+        let mut reader =
+            BufReader::new(file.take((HEADER_MAX_BYTES + HEADER_SCAN_LINES + 1) as u64));
+        let mut bytes = Vec::new();
+        for line in 0..HEADER_SCAN_LINES {
+            let start = bytes.len();
+            if reader.read_until(b'\n', &mut bytes)? == 0 {
+                break;
+            }
+            // The byte budget applies to the same LF form as the writer and ETag.
+            if bytes.ends_with(b"\r\n") {
+                bytes.truncate(bytes.len() - 2);
+                bytes.push(b'\n');
+            }
+            if line > 0 && matches!(&bytes[start..], b"---\n" | b"---") {
+                break;
+            }
+        }
+        // A bad import stays on disk for explicit repair. Link checks and real
+        // I/O errors above still fail closed, and load() remains strict.
+        if bytes.len() > HEADER_MAX_BYTES {
+            return Ok(None);
+        }
+        let Ok((metadata, _)) = parse_note_bytes(&bytes) else {
+            return Ok(None);
+        };
+        self.check_note_location(&metadata, &path)?;
+        let (age_days, is_stale, notice) = stale_state(&metadata, now_ms);
+        Ok(Some(MemoryHeader {
+            metadata,
+            path,
+            age_days,
+            is_stale,
+            staleness_notice: notice,
+        }))
+    }
+
+    fn check_index_target(&self, scope: MemoryScope, key: Option<&str>) -> Result<PathBuf> {
+        let path = self.scope_dir(scope, key)?.join("MEMORY.md");
+        self.ensure_existing_within_root(&path)?;
+        check_replaceable(&path)?;
+        Ok(path)
     }
 
     pub fn rebuild_index(
@@ -572,10 +629,9 @@ impl MemoryVault {
         now_ms: u64,
     ) -> Result<PathBuf> {
         let scope_dir = self.scope_dir(scope, scope_key)?;
-        let path = scope_dir.join("MEMORY.md");
-        self.ensure_existing_within_root(&path)?;
-        // One extra candidate distinguishes a full index from an overflowing one.
-        let headers = self.collect_headers(&scope_dir, now_ms, INDEX_MAX_LINES + 1)?;
+        let path = self.check_index_target(scope, scope_key)?;
+        let prior = read_optional_bytes(&path)?;
+        let headers = self.collect_headers(&scope_dir, now_ms, true)?;
         let mut lines = Vec::with_capacity(headers.len());
         for header in headers {
             let relative = header
@@ -605,7 +661,7 @@ impl MemoryVault {
         if scan_for_secrets(&index) {
             return Err(VaultError::SecretDetected);
         }
-        atomic_write(&path, index.as_bytes())?;
+        atomic_write(&self.root, &path, index.as_bytes(), prior.as_deref())?;
         Ok(path)
     }
 
@@ -657,14 +713,18 @@ impl MemoryVault {
             let mut has_duplicates = false;
             for header in group {
                 self.ensure_existing_within_root(&header.path)?;
-                let bytes = fs::read(&header.path)?;
-                let (metadata, body) = parse_note_bytes(&bytes)?;
+                let bytes = retry_sharing(|| fs::read(&header.path))?;
+                let Ok((metadata, body)) = parse_note_bytes(&bytes) else {
+                    // Phase one deliberately does not decode the body.
+                    continue;
+                };
                 self.check_note_location(&metadata, &header.path)?;
                 let content = (
                     etag_for_bytes(body.as_bytes()),
                     metadata.tags,
                     metadata.source_refs,
                     metadata.staleness_days,
+                    metadata.draft,
                 );
                 if !seen.insert(content) {
                     has_duplicates = true;
@@ -748,7 +808,30 @@ fn validate_inline(value: &str, field: &str) -> Result<()> {
     Ok(())
 }
 
+fn component_too_long(field: &str) -> VaultError {
+    VaultError::InvalidPath(format!("{field} exceeds {MAX_COMPONENT_BYTES} UTF-8 bytes"))
+}
+
+// Keep native names created before the portable limit readable and editable.
+// Only check existence after the caller has excluded links and aliases.
+fn check_new_component(value: &str, field: &str, path: &Path) -> Result<()> {
+    if value.len() > MAX_COMPONENT_BYTES && !path.try_exists()? {
+        return Err(component_too_long(field));
+    }
+    Ok(())
+}
+
 fn validate_segment(value: &str, field: &str) -> Result<()> {
+    if value.len() > MAX_COMPONENT_BYTES {
+        let available = if field == "id" { 252 } else { 255 };
+        #[cfg(windows)]
+        let length = value.encode_utf16().take(available + 1).count();
+        #[cfg(not(windows))]
+        let length = value.len();
+        if length > available {
+            return Err(component_too_long(field));
+        }
+    }
     if value.is_empty()
         || value == "."
         || value == ".."
@@ -774,14 +857,19 @@ fn validate_segment(value: &str, field: &str) -> Result<()> {
         .split('.')
         .next()
         .unwrap_or(value)
-        .trim_end_matches(' ')
+        .trim_end()
         .to_ascii_uppercase();
-    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || (stem.len() == 4
-            && (stem.starts_with("COM") || stem.starts_with("LPT"))
-            && stem.as_bytes()[3].is_ascii_digit()
-            && stem.as_bytes()[3] != b'0')
-    {
+    if matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$"
+    ) || ["COM", "LPT"].iter().any(|prefix| {
+        stem.strip_prefix(prefix).is_some_and(|n| {
+            matches!(
+                n,
+                "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
+    }) {
         return Err(VaultError::InvalidPath(format!(
             "{field} is a reserved name"
         )));
@@ -837,19 +925,36 @@ impl MemoryVault {
     }
 
     fn ensure_existing_within_root(&self, path: &Path) -> Result<()> {
-        let relative = path
-            .strip_prefix(&self.root)
-            .map_err(|_| VaultError::InvalidPath("path escapes the vault root".to_owned()))?;
-        let mut current = self.root.clone();
-        reject_link(&current)?;
-        for component in relative {
-            current.push(component);
-            if !reject_link(&current)? {
-                break;
-            }
-        }
-        Ok(())
+        check_vault_path(&self.root, path)
     }
+}
+
+/// Check from the root outwards. On Windows a different spelling can resolve to
+/// the same file, or to the same scope directory even for a brand new note.
+pub fn check_vault_path(root: &Path, path: &Path) -> Result<()> {
+    let relative = path
+        .strip_prefix(root)
+        .map_err(|_| VaultError::InvalidPath("path escapes the vault root".to_owned()))?;
+    let mut current = root.to_owned();
+    reject_link(&current)?;
+    for component in relative.components() {
+        let std::path::Component::Normal(name) = component else {
+            return Err(VaultError::InvalidPath("invalid vault component".into()));
+        };
+        current.push(name);
+        if !reject_link(&current)? {
+            break;
+        }
+        #[cfg(windows)]
+        if retry_sharing(|| fs::canonicalize(&current))?.file_name() != Some(name) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "vault path differs in spelling or case",
+            )
+            .into());
+        }
+    }
+    Ok(())
 }
 
 // Inspect each existing component without following links, including dangling
@@ -911,7 +1016,13 @@ fn serialize_frontmatter(metadata: &MemoryMetadata) -> Result<String> {
         lines.push("draft: true".to_owned());
     }
     lines.push("---".to_owned());
-    Ok(lines.join("\n"))
+    let header = lines.join("\n");
+    if header.len() + 1 > HEADER_MAX_BYTES {
+        return Err(VaultError::Frontmatter(format!(
+            "frontmatter exceeds 1 MiB ({HEADER_MAX_BYTES} UTF-8 bytes)"
+        )));
+    }
+    Ok(header)
 }
 
 fn parse_note_bytes(bytes: &[u8]) -> Result<(MemoryMetadata, String)> {
@@ -1146,25 +1257,100 @@ fn check_etag(expected: Option<&str>, actual: Option<&str>) -> Result<()> {
 }
 
 fn read_optional_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
-    match fs::read(path) {
+    match retry_sharing(|| fs::read(path)) {
         Ok(bytes) => Ok(Some(bytes)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(VaultError::Io(error)),
+        Err(VaultError::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
     }
 }
 
-fn restore_file(path: &Path, old: Option<&[u8]>) -> Result<()> {
-    match old {
-        Some(bytes) => atomic_write(path, bytes),
-        None => match fs::remove_file(path) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(VaultError::Io(error)),
-        },
+pub fn is_file_conflict(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::WouldBlock
+        || (cfg!(windows) && matches!(err.raw_os_error(), Some(32 | 33)))
+}
+
+fn with_backoff<T>(mut operation: impl FnMut() -> Result<T>) -> Result<T> {
+    #[cfg(windows)]
+    for delay in [5, 10, 20, 40, 80, 160] {
+        match operation() {
+            Err(VaultError::Io(err)) if matches!(err.raw_os_error(), Some(32 | 33)) => {
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+            }
+            result => return result,
+        }
+    }
+    operation()
+}
+
+/// Retry only Windows sharing and lock violations, never generic ACL failures.
+pub fn retry_sharing<T>(mut operation: impl FnMut() -> io::Result<T>) -> Result<T> {
+    with_backoff(|| Ok(operation()?))
+}
+
+#[cfg(windows)]
+fn replacement_error(path: &Path, error: io::Error) -> io::Error {
+    use std::os::windows::fs::OpenOptionsExt;
+    // Rename may return ACCESS_DENIED for a reader lacking FILE_SHARE_DELETE.
+    // Request DELETE access without deleting anything. Only a confirmed
+    // sharing violation changes the classification of the original failure.
+    const DELETE: u32 = 0x0001_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    if error.raw_os_error() == Some(5)
+        && let Err(probe) = OpenOptions::new()
+            .access_mode(DELETE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+        && matches!(probe.raw_os_error(), Some(32 | 33))
+    {
+        return probe;
+    }
+    error
+}
+
+/// Call under the writer lock. Check again on every attempt, including
+/// rollback, since an external editor may write while we wait for a handle.
+pub fn publish_change(
+    root: &Path,
+    path: &Path,
+    expected: Option<&[u8]>,
+    mut operation: impl FnMut() -> io::Result<()>,
+) -> Result<()> {
+    with_backoff(|| {
+        check_vault_path(root, path)?;
+        check_replaceable(path)?;
+        let unchanged = match fs::read(path) {
+            Ok(current) => expected == Some(current.as_slice()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => expected.is_none(),
+            Err(err) => return Err(err.into()),
+        };
+        if !unchanged {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "vault changed on disk, reload and retry",
+            )
+            .into());
+        }
+        let result = operation();
+        #[cfg(windows)]
+        let result = result.map_err(|err| replacement_error(path, err));
+        Ok(result?)
+    })
+}
+
+fn check_replaceable(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.is_file() || meta.permissions().readonly() => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "vault target is not a writable file",
+        )),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
     }
 }
 
-fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+fn atomic_write(root: &Path, path: &Path, bytes: &[u8], prior: Option<&[u8]>) -> Result<()> {
+    check_replaceable(path)?;
     let parent = path
         .parent()
         .ok_or_else(|| VaultError::InvalidPath("target has no parent".to_owned()))?;
@@ -1173,26 +1359,19 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
         .unwrap_or_default();
-    let tmp = parent.join(format!(
-        ".{}.tmp-{}-{}",
-        path.file_name()
-            .and_then(|v| v.to_str())
-            .unwrap_or("memory"),
-        std::process::id(),
-        suffix
-    ));
+    let tmp = parent.join(format!(".vault.tmp-{}-{suffix}", std::process::id()));
     let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
     // A failed replacement must leave the existing file in place.
     let result = (|| {
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&tmp, path)
+        publish_change(root, path, prior, || fs::rename(&tmp, path))
     })();
     if result.is_err() {
-        let _ = fs::remove_file(&tmp);
+        let _ = retry_sharing(|| fs::remove_file(&tmp));
     }
-    result.map_err(VaultError::Io)
+    result
 }
 
 pub fn etag_for_bytes(bytes: &[u8]) -> String {
@@ -1312,10 +1491,10 @@ fn sha256_hex(input: &[u8]) -> String {
 mod tests {
     use super::*;
     use std::fs;
-    use tempfile::tempdir_in;
+    use tempfile::tempdir;
 
     fn vault() -> (tempfile::TempDir, MemoryVault) {
-        let dir = tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("tempdir");
+        let dir = tempdir().expect("tempdir");
         let vault = MemoryVault::new(dir.path().join("memory")).expect("vault");
         (dir, vault)
     }
@@ -1653,7 +1832,7 @@ mod tests {
             if extra == 0 {
                 assert_eq!(result.unwrap()[0].metadata, note);
             } else {
-                assert!(matches!(result, Err(VaultError::Frontmatter(_))));
+                assert!(result.unwrap().is_empty());
             }
         }
         // Neither a long body nor a decoding error after the delimiter belongs to phase one.
