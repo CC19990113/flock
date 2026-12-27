@@ -226,11 +226,31 @@ export function resolveTargetNode(
   item: { nodeId?: string; peerPrefix?: string },
   nodeFilter: string
 ): string | undefined {
-  if (item.nodeId && item.nodeId.trim()) return item.nodeId.trim();
-  if (item.peerPrefix && item.peerPrefix.trim()) return item.peerPrefix.trim();
-  const trimmed = nodeFilter.trim();
-  if (trimmed && trimmed !== "all" && trimmed !== "local") return trimmed;
-  return undefined;
+  for (const tag of [item.nodeId, item.peerPrefix]) {
+    const value = tag?.trim();
+    if (value && value.toLowerCase() !== "all") return value;
+  }
+  const fallback = nodeFilter.trim();
+  return fallback && !/^(all|local)$/i.test(fallback) ? fallback : undefined;
+}
+
+export function memoryShortcut(event: KeyboardEvent): "focus" | "escape" | "previous" | "next" | null {
+  if (event.defaultPrevented || event.repeat || event.isComposing || event.keyCode === 229 ||
+      event.altKey || event.shiftKey) return null;
+  if (event.ctrlKey || event.metaKey) {
+    return event.ctrlKey !== event.metaKey && event.key.toLowerCase() === "k" ? "focus" : null;
+  }
+  if (event.key === "Escape") return "escape";
+  if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return null;
+  const target = event.target;
+  if (typeof Element !== "undefined" && target instanceof Element && target.closest([
+    "input", "textarea", "select", "option", "button", "summary", "dialog", "menu",
+    "[contenteditable]:not([contenteditable=false])", "[aria-expanded]", "[aria-haspopup]",
+    "[role=button]", "[role=textbox]", "[role=searchbox]", "[role=combobox]", "[role=listbox]",
+    "[role=option]", "[role=menu]", "[role^=menuitem]", "[role=dialog]", "[role=alertdialog]",
+    "[role=tablist]", "[role=slider]", "[role=spinbutton]",
+  ].join(","))) return null;
+  return event.key === "ArrowDown" ? "next" : "previous";
 }
 
 export function formatRawEventPayload(ev: SessionGraphRawEvent): string {

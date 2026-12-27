@@ -671,12 +671,27 @@ export interface SessionGraphHit {
   peerPrefix?: string;
 }
 
-export interface SessionGraphSearchResponse {
+export interface SessionGraphWarnings {
+  remoteErrors?: SessionGraphRemoteError[];
+  degraded?: boolean;
+  degradedReason?: string;
+  degraded_reason?: string;
+}
+
+export interface SessionGraphVectorInfo {
+  vectorUsed?: boolean;
+  vectorCount?: number;
+  vectorStatus?: string;
+  vector_used?: boolean;
+  vector_count?: number;
+  vector_status?: string;
+}
+
+export interface SessionGraphSearchResponse extends SessionGraphWarnings {
   operation: "search";
   hits: SessionGraphHit[];
   total: number;
   truncated: boolean;
-  remoteErrors?: SessionGraphRemoteError[];
 }
 
 export interface SessionGraphRecallMatchSignals {
@@ -712,18 +727,16 @@ export interface SessionGraphRemoteError {
   error: string;
 }
 
-export interface SessionGraphRecallResponse {
+export interface SessionGraphRecallResponse extends SessionGraphWarnings, SessionGraphVectorInfo {
   operation: "recall";
   cards: SessionGraphRecallCard[];
   total: number;
   truncated: boolean;
   totalChars: number;
   estimatedTokens: number;
-  degraded?: boolean;
   nodeId?: string;
   nodeName?: string;
   peerPrefix?: string;
-  remoteErrors?: SessionGraphRemoteError[];
 }
 
 export interface SessionGraphToolSummary {
@@ -756,7 +769,7 @@ export interface SessionGraphSessionWindow {
   foldTools: boolean;
 }
 
-export interface SessionGraphSessionResponse {
+export interface SessionGraphSessionResponse extends SessionGraphWarnings {
   operation: "session";
   session: SessionGraphTimelineSession;
   entries: SessionGraphSessionEntry[];
@@ -770,6 +783,7 @@ export interface SessionGraphSessionResponse {
   nodeId?: string;
   nodeName?: string;
   peerPrefix?: string;
+  inspectorContinuationError?: string;
 }
 
 export interface SessionGraphRawEventSummary {
@@ -804,7 +818,7 @@ export interface SessionGraphSourceStat {
   digests: number;
 }
 
-export interface SessionGraphStatusResponse {
+export interface SessionGraphStatusResponse extends SessionGraphWarnings {
   operation: "status";
   indexed: boolean;
   indexPath: string;
@@ -825,9 +839,12 @@ export interface SessionGraphTouchedFile {
   lastAt: number;
   sessionIds: string[];
   tools: string[];
+  nodeId?: string;
+  nodeName?: string;
+  peerPrefix?: string;
 }
 
-export interface SessionGraphTouchedResponse {
+export interface SessionGraphTouchedResponse extends SessionGraphWarnings {
   operation: "touched";
   files: SessionGraphTouchedFile[];
   total: number;
@@ -864,6 +881,9 @@ export interface SessionGraphIndexResponse {
 }
 
 export interface SessionGraphTimelineSession {
+  nodeId?: string;
+  nodeName?: string;
+  peerPrefix?: string;
   sessionId: string;
   source: string;
   title?: string;
@@ -877,11 +897,10 @@ export interface SessionGraphTimelineSession {
   agentPreset?: string;
 }
 
-export interface SessionGraphTimelineResponse {
+export interface SessionGraphTimelineResponse extends SessionGraphWarnings {
   operation: "timeline";
   sessions: SessionGraphTimelineSession[];
   truncated: boolean;
-  remoteErrors?: SessionGraphRemoteError[];
 }
 
 export interface SessionGraphWorkspaceStat {
@@ -892,7 +911,7 @@ export interface SessionGraphWorkspaceStat {
   lastAt: number;
 }
 
-export interface SessionGraphWorkspacesResponse {
+export interface SessionGraphWorkspacesResponse extends SessionGraphWarnings {
   operation: "workspaces";
   workspaces: SessionGraphWorkspaceStat[];
   total: number;
@@ -1536,4 +1555,143 @@ export interface ProjectionGcResult {
   deleted_sandboxes: string[];
   removed_blobs: number;
   reclaimed_bytes: number;
+}
+
+export type MemoryVaultScope = "global" | "workspace" | "agent" | "shared";
+export type MemoryVaultKind = "user" | "feedback" | "project" | "reference";
+
+// VaultNote serializes the kind as "type". Writes also accept the "kind" alias.
+export interface MemoryVaultNote {
+  id: string;
+  scope: MemoryVaultScope;
+  type: MemoryVaultKind;
+  title: string;
+  content: string;
+  workspace: string | null;
+  agent: string | null;
+  tags: string[];
+  draft: boolean;
+  updated_at: number;
+  staleness_days: number;
+  stale: boolean;
+  etag: string;
+}
+
+export type MemoryVaultNoteInput = {
+  id?: string;
+  scope: MemoryVaultScope;
+  title?: string;
+  workspace?: string | null;
+  agent?: string | null;
+  tags?: string[];
+  draft?: boolean;
+  isDraft?: boolean;
+  is_draft?: boolean;
+  staleness_days?: number;
+  stalenessDays?: number;
+} & ({ type: MemoryVaultKind; kind?: never } | { kind: MemoryVaultKind; type?: never })
+  & ({ content: string; body?: never } | { body: string; content?: never });
+
+export interface MemoryVaultMemoryMdBudget {
+  indexLines: number;
+  indexBytes: number;
+}
+
+export type MemoryVaultWarning = string;
+
+export interface MemoryVaultSnapshot extends MemoryVaultMemoryMdBudget {
+  notes: MemoryVaultNote[];
+  total: number;
+  etag: string;
+  staleness_days: number;
+  stale: boolean;
+  memory_md: string;
+  warnings: MemoryVaultWarning[];
+}
+
+export interface MemoryVaultSaveResponse extends MemoryVaultMemoryMdBudget {
+  note: MemoryVaultNote;
+  etag: string;
+  memory_md: string;
+  warnings: MemoryVaultWarning[];
+}
+
+// The original Hub upsert endpoint returns the saved note directly.
+export type MemoryVaultUpsertResponse = MemoryVaultNote | MemoryVaultSaveResponse;
+
+export interface MemoryVaultListQuery {
+  scope?: MemoryVaultScope;
+  type?: MemoryVaultKind;
+  kind?: MemoryVaultKind;
+  workspace?: string;
+  agent?: string;
+  query?: string;
+  stale_only?: boolean;
+  staleness_days?: number;
+  limit?: number;
+}
+
+export interface MemoryVaultConsolidateRequest {
+  scope?: MemoryVaultScope;
+  kind?: MemoryVaultKind;
+  dry_run?: boolean;
+}
+
+// Older Hubs only support whole-vault consolidation and optional stale draft pruning.
+export interface MemoryVaultHubConsolidateRequest {
+  dry_run?: boolean;
+  prune_stale?: boolean;
+}
+
+export interface MemoryVaultConsolidateResponse {
+  dry_run: boolean;
+  scanned: number;
+  duplicates: number;
+  merged: number;
+  removed: number;
+  stale_removed: number;
+  index_lines: number;
+  index_bytes: number;
+  warnings: MemoryVaultWarning[];
+}
+
+export type MemoryVaultMaintenanceAction = "quick_check" | "vacuum" | "prune";
+
+export interface MemoryVaultMaintenanceRequest {
+  action: MemoryVaultMaintenanceAction;
+  dry_run?: boolean;
+  days?: number;
+  max_mb?: number;
+}
+
+export interface MemoryVaultMaintenanceResponse {
+  ok: boolean;
+  status: string;
+  details: string;
+  warnings: MemoryVaultWarning[];
+  action: MemoryVaultMaintenanceAction;
+  dry_run: boolean;
+  days: number | null;
+  max_mb: number | null;
+}
+
+export interface MemoryVaultContextQuery {
+  workspace?: string;
+  agent?: string;
+  query?: string;
+  limit?: number;
+  max_tokens?: number;
+}
+
+export interface MemoryVaultContextResponse {
+  context: string;
+  note_ids: string[];
+  tokens: number;
+  truncated: boolean;
+}
+
+export interface MemoryVaultDeleteResponse {
+  deleted: boolean;
+  id: string;
+  etag: string;
 }
