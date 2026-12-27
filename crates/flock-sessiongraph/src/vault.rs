@@ -301,6 +301,17 @@ impl MemoryVault {
         })
     }
 
+    // Indexing must never create a missing vault and interpret it as an empty one.
+    pub(crate) fn open_existing(root: &Path) -> Result<Option<Self>> {
+        if !reject_link(root)? {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            root: fs::canonicalize(root)?,
+            secret_policy: SecretPolicy::default(),
+        }))
+    }
+
     pub fn with_secret_policy(mut self, policy: SecretPolicy) -> Self {
         self.secret_policy = policy;
         self
@@ -409,6 +420,10 @@ impl MemoryVault {
         id: &str,
     ) -> Result<MemoryNote> {
         let path = self.note_path(scope, scope_key, memory_type, id)?;
+        self.load_path(path)
+    }
+
+    fn load_path(&self, path: PathBuf) -> Result<MemoryNote> {
         let bytes =
             read_optional_bytes(&path)?.ok_or_else(|| VaultError::NotFound(path.clone()))?;
         let (metadata, body) = parse_note_bytes(&bytes)?;
@@ -486,6 +501,121 @@ impl MemoryVault {
             }
         }
         result
+    }
+
+    // Imported vaults can lack a lock file. Never create one on the read path.
+    pub(crate) fn lock_for_index(&self) -> Result<Option<File>> {
+        let path = self.root.join(".vault.lock");
+        // Recheck the root even for an empty scan after a directory swap.
+        if !reject_link(&self.root)? || !reject_link(&path)? {
+            return Ok(None);
+        }
+        let file = File::open(path)?;
+        file.try_lock_shared().map_err(std::io::Error::from)?;
+        Ok(Some(file))
+    }
+
+    /// Read all bodies, including imports beyond HEADER_SCAN_FILES. A caller
+    /// may infer deletions only after this entire traversal succeeds.
+    pub(crate) fn scan_for_index(&self) -> Result<Vec<MemoryNote>> {
+        self.index_paths()?
+            .into_iter()
+            .map(|path| {
+                self.ensure_existing_within_root(&path)?;
+                self.load_path(path)
+            })
+            .collect()
+    }
+
+    // Editors may ignore .vault.lock. Check membership as well as content,
+    // including notes restored after the first scan reported them missing.
+    pub(crate) fn matches_index<'a>(
+        &self,
+        notes: impl Iterator<Item = &'a MemoryNote>,
+    ) -> Result<bool> {
+        let mut paths = self.index_paths()?;
+        for note in notes {
+            if !paths.remove(&note.path) {
+                return Ok(false);
+            }
+            self.ensure_existing_within_root(&note.path)?;
+            if etag_for_bytes(&fs::read(&note.path)?) != note.etag {
+                return Ok(false);
+            }
+        }
+        Ok(paths.is_empty())
+    }
+
+    fn index_paths(&self) -> Result<BTreeSet<PathBuf>> {
+        let mut paths = BTreeSet::new();
+        for scope in [
+            MemoryScope::Global,
+            MemoryScope::Shared,
+            MemoryScope::Workspace,
+            MemoryScope::Agent,
+        ] {
+            let dir = self.root.join(scope.directory());
+            if !reject_link(&dir)? {
+                continue;
+            }
+            if scope.needs_key() {
+                for entry in fs::read_dir(dir)? {
+                    let entry = entry?;
+                    let path = entry.path();
+                    reject_link(&path)?;
+                    if entry.file_type()?.is_dir() {
+                        self.scan_scope_for_index(&path, &mut paths)?;
+                    } else if entry.file_name() != "MEMORY.md" {
+                        return Err(VaultError::InvalidPath("expected a scope directory".into()));
+                    }
+                }
+            } else {
+                self.scan_scope_for_index(&dir, &mut paths)?;
+            }
+        }
+        // Missing subdirectories are normal, a vanished root is not.
+        if !reject_link(&self.root)? || !fs::metadata(&self.root)?.is_dir() {
+            return Err(VaultError::InvalidPath("expected a vault directory".into()));
+        }
+        Ok(paths)
+    }
+
+    fn scan_scope_for_index(&self, dir: &Path, paths: &mut BTreeSet<PathBuf>) -> Result<()> {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            reject_link(&path)?;
+            if entry
+                .file_name()
+                .to_str()
+                .and_then(MemoryType::parse)
+                .is_none()
+            {
+                if entry.file_type()?.is_dir()
+                    || (entry.file_name() != "MEMORY.md"
+                        && path
+                            .extension()
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("md")))
+                {
+                    return Err(VaultError::InvalidPath("unexpected vault layout".into()));
+                }
+                continue;
+            }
+            for file in fs::read_dir(path)? {
+                let file = file?;
+                let path = file.path();
+                if path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+                {
+                    if !file.file_type()?.is_file() {
+                        return Err(VaultError::InvalidPath("expected a note file".into()));
+                    }
+                    paths.insert(path);
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn scan_memory_headers(
@@ -1390,7 +1520,7 @@ pub fn etag_for_content(content: &str) -> String {
     )
 }
 
-fn sha256_hex(input: &[u8]) -> String {
+pub(crate) fn sha256_hex(input: &[u8]) -> String {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
         0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,

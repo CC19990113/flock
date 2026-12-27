@@ -813,18 +813,45 @@ fn publish(root: &FsPath, mut changes: Vec<Change>) -> Result<()> {
 #[derive(Debug, Clone)]
 pub struct VaultStore {
     root: PathBuf,
+    index_path: Option<PathBuf>,
 }
 
 impl VaultStore {
     /// root is the memory directory itself, including for isolated callers.
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            index_path: None,
+        }
+    }
+    fn with_index(home: &FsPath, index_path: &FsPath) -> Self {
+        Self {
+            root: home.join("memory"),
+            index_path: Some(index_path.to_owned()),
+        }
     }
     pub fn from_home(home: impl AsRef<FsPath>) -> Self {
-        Self::new(home.as_ref().join("memory"))
+        Self::with_index(home.as_ref(), &home.as_ref().join("sessiongraph.db"))
     }
     pub fn from_state(state: &HubState) -> Self {
-        Self::from_home(state.asset_paths.flock_home())
+        Self::with_index(
+            state.asset_paths.flock_home(),
+            state.sessiongraph.index_path(),
+        )
+    }
+
+    // Markdown has already committed. Never report a failed save after that
+    // point, or a client retry could overwrite a newer note.
+    fn sync_after_publish(&self, warnings: &mut Vec<String>) {
+        if let Some(path) = &self.index_path
+            && let Err(error) = flock_sessiongraph::sync_vault(path, &self.root)
+        {
+            tracing::warn!(%error, "Markdown published, SQLite memory sync pending until next index");
+            warnings.push(
+                "Markdown published. SQLite memory sync failed, retry with SessionGraph index."
+                    .into(),
+            );
+        }
     }
     pub fn root(&self) -> &FsPath {
         &self.root
@@ -1077,7 +1104,7 @@ impl VaultStore {
             req.workspace.as_deref().or(req.agent.as_deref()),
             &req.id,
         );
-        self.with_image(true, |old| {
+        let mut saved = self.with_image(true, |old| {
             let mut before = old.notes.get(&key);
             // A conditional scope move requires an unambiguous source.
             if before.is_none() && condition.is_some_and(|tag| tag.trim() != "*") {
@@ -1128,7 +1155,9 @@ impl VaultStore {
             }
             next.insert(key, n.clone());
             self.commit_note(&old, next, n)
-        })
+        })?;
+        self.sync_after_publish(&mut saved.warnings);
+        Ok(saved)
     }
 
     // Build the response from exactly the same image that is published while locked.
@@ -1175,7 +1204,7 @@ impl VaultStore {
         condition: Option<&str>,
     ) -> Result<MemoryVaultSaveResponse> {
         component(id, "id")?;
-        self.with_image(true, |old| {
+        let mut saved = self.with_image(true, |old| {
             let mut next = old.notes.clone();
             let folded = id.to_lowercase();
             let mut found = old.notes.values().filter(|n| {
@@ -1217,7 +1246,9 @@ impl VaultStore {
             old.check_match(&self.root, Some(note), condition)?;
             next.remove(&note.key());
             self.commit_note(&old, next, note.clone())
-        })
+        })?;
+        self.sync_after_publish(&mut saved.warnings);
+        Ok(saved)
     }
 
     pub fn consolidate(&self, req: &ConsolidateRequest) -> Result<ConsolidateReport> {
@@ -1236,7 +1267,7 @@ impl VaultStore {
             req.agent.as_deref(),
         )?;
         let term = req.query.as_deref().unwrap_or_default().to_lowercase();
-        self.with_image(!req.dry_run, |old| {
+        let mut report = self.with_image(!req.dry_run, |old| {
             old.check_match(&self.root, None, condition)?;
             let mut report = ConsolidateReport {
                 dry_run: req.dry_run,
@@ -1329,7 +1360,11 @@ impl VaultStore {
                 etag
             };
             Ok(report)
-        })
+        })?;
+        if !req.dry_run {
+            self.sync_after_publish(&mut report.warnings);
+        }
+        Ok(report)
     }
 
     pub fn context(&self, q: &ContextQuery) -> Result<ContextResponse> {
@@ -1525,13 +1560,16 @@ fn run_maintenance_at(
             }
         }
         "prune_drafts" => {
-            let store = VaultStore::from_home(home);
+            let store = VaultStore::with_index(home, db);
             match metadata(store.root()) {
                 Ok(None) => report.fail("missing", "memory directory is missing"),
                 Err(err) => report.fail("failed", err.message),
                 Ok(Some(_)) => match store.prune(&report.request) {
                     Err(err) => report.fail("failed", err.message),
                     Ok((count, bytes, over)) => {
+                        if count > 0 && !report.request.dry_run {
+                            store.sync_after_publish(&mut report.warnings);
+                        }
                         report.status = if report.request.dry_run {
                             "dry_run"
                         } else {
@@ -2421,6 +2459,8 @@ mod tests {
             n.updated_at = now_unix_ms() - age * DAY_MS as i64;
             fs::write(n.path(store.root()), n.render().unwrap()).unwrap();
         }
+        let before_rows = indexed_notes(dir.path());
+        assert_eq!(before_rows.len(), 4);
         let before = disk(dir.path());
         let hashes = || {
             disk(store.root())
@@ -2454,6 +2494,12 @@ mod tests {
         assert_eq!(snap.total, 2);
         assert_eq!(snap.notes[0].content, "new");
         assert_eq!(snap.notes[0].tags, ["new", "old"]);
+        let rows = indexed_notes(dir.path());
+        assert_eq!(rows.len(), 2);
+        let kept = "workspaces/repo/feedback/new.md";
+        assert_eq!(rows[kept].1, snap.notes[0].etag);
+        assert_ne!(rows[kept].1, before_rows[kept].1);
+        assert!(rows.contains_key("workspaces/repo/feedback/published.md"));
         assert_eq!(snap.notes[1].id, "published");
         assert!(snap.notes[1].stale);
         assert!(!snap.memory_md.contains("draft.md"));
@@ -2870,6 +2916,148 @@ mod tests {
             );
         }
         assert_eq!(disk(dir.path()), before);
+    }
+
+    fn indexed_notes(home: &FsPath) -> BTreeMap<String, (String, String)> {
+        let path = home.join("sessiongraph.db");
+        assert!(path.exists());
+        let db = rusqlite::Connection::open(path).unwrap();
+        db.prepare("SELECT rel_path, body, etag_sha256 FROM memory_notes")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn standalone_vault_never_creates_a_session_index() {
+        let dir = tempdir().unwrap();
+        let store = VaultStore::new(dir.path().join("memory"));
+        store
+            .upsert(request("one", "global", "user"), None)
+            .unwrap();
+        store.consolidate(&Default::default()).unwrap();
+        store.delete("one", None).unwrap();
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert!(!store.root().join("sessiongraph.db").exists());
+        assert!(!store.root().join("sessiongraph.db.lock").exists());
+    }
+
+    #[tokio::test]
+    async fn vault_http_syncs_same_ids_edit_scoped_delete_and_conditional_move() {
+        let dir = tempdir().unwrap();
+        let home = dir.path();
+        let state = test_state(home);
+        let app = memory_v2_router().with_state(state.clone());
+        let mut req =
+            json!({"id":"one","scope":"global","kind":"user","title":"topic","body":"initial"});
+        let global = http(&app, "POST", "vault", req.clone(), None, 200).await;
+        assert_eq!(global["warnings"], json!([]));
+        assert_eq!(
+            indexed_notes(home)["global/user/one.md"].1,
+            global["note"]["etag"]
+        );
+        req["scope"] = json!("shared");
+        let shared = http(&app, "POST", "vault", req.clone(), None, 200).await;
+        assert_eq!(indexed_notes(home).len(), 2);
+        state.sessiongraph.index(Default::default()).unwrap();
+        assert_eq!(indexed_notes(home).len(), 2);
+        req["body"] = json!("updated");
+        let edit = http(
+            &app,
+            "POST",
+            "vault",
+            req.clone(),
+            shared["etag"].as_str(),
+            200,
+        )
+        .await;
+        let rows = indexed_notes(home);
+        assert_eq!(rows["global/user/one.md"].0, "initial");
+        assert_eq!(rows["shared/user/one.md"].0, "updated");
+        assert_eq!(rows["shared/user/one.md"].1, edit["note"]["etag"]);
+        assert_ne!(shared["note"]["etag"], edit["note"]["etag"]);
+        http(&app, "DELETE", "vault/one", Value::Null, None, 409).await;
+        assert_eq!(indexed_notes(home), rows);
+        let deleted = http(
+            &app,
+            "DELETE",
+            "vault/one?scope=global",
+            Value::Null,
+            edit["etag"].as_str(),
+            200,
+        )
+        .await;
+        assert_eq!(indexed_notes(home).len(), 1);
+        let fts_scopes = |term: &str| {
+            let db = rusqlite::Connection::open(home.join("sessiongraph.db")).unwrap();
+            db.prepare(
+                "SELECT n.scope FROM memory_notes_fts f
+                        JOIN memory_notes n ON n.rowid=f.rowid
+                        WHERE memory_notes_fts MATCH ?1",
+            )
+            .unwrap()
+            .query_map([term], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+        };
+        assert!(fts_scopes("initial").is_empty());
+        assert_eq!(fts_scopes("updated"), ["shared"]);
+        req["scope"] = json!("workspace");
+        req["workspace"] = json!("repo");
+        req["body"] = json!("relocated");
+        let moved = http(&app, "POST", "vault", req, deleted["etag"].as_str(), 200).await;
+        let rows = indexed_notes(home);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows["workspaces/repo/user/one.md"].1, moved["note"]["etag"]);
+        assert!(fts_scopes("updated").is_empty());
+        assert_eq!(fts_scopes("relocated"), ["workspace"]);
+        http(
+            &app,
+            "DELETE",
+            "vault/one",
+            Value::Null,
+            moved["etag"].as_str(),
+            200,
+        )
+        .await;
+        assert!(indexed_notes(home).is_empty());
+        assert!(fts_scopes("relocated").is_empty());
+    }
+
+    #[tokio::test]
+    async fn busy_writer_warns_and_next_hub_index_repairs_published_markdown() {
+        let dir = tempdir().unwrap();
+        let home = dir.path();
+        let state = test_state(home);
+        let store = VaultStore::from_state(&state);
+        let lock = fs::File::create(home.join("sessiongraph.db.lock")).unwrap();
+        lock.lock().unwrap();
+        let saved = store
+            .upsert_with_snapshot(request("recover", "global", "user"), None)
+            .unwrap();
+        assert!(saved.warnings.iter().any(|w| w.contains("SQLite")));
+        assert_eq!(snapshot(&store).notes, [saved.note.clone()]);
+        assert!(!home.join("sessiongraph.db").exists());
+        drop(lock);
+        state.sessiongraph.index(Default::default()).unwrap();
+        assert_eq!(
+            indexed_notes(home)["global/user/recover.md"].1,
+            saved.note.etag
+        );
+        // A forced query through the Hub must use the same root as direct index.
+        fs::remove_file(saved.note.path(store.root())).unwrap();
+        state
+            .sessiongraph
+            .query(flock_sessiongraph::SessionGraphQuery {
+                operation: Some("index".into()),
+                force: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(indexed_notes(home).is_empty());
     }
 
     #[tokio::test]

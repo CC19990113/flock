@@ -19,6 +19,7 @@ use crate::parse::{ParsedEntry, ParsedSession};
 use crate::redact;
 use crate::scan::DiscoveredWorkspace;
 use crate::tokenize;
+use crate::vault::{MemoryNote, MemoryVault, sha256_hex};
 
 /// Current on-disk schema version.
 pub const SCHEMA_VERSION: i64 = 7;
@@ -591,6 +592,198 @@ fn sessions_missing_digests_with_entries(connection: &Connection) -> Result<Vec<
     Ok(ids)
 }
 
+// Both incremental writes and rebuilds require an exact owner and a
+// well-formed Vault ETag. Two equally damaged values cannot grant ownership.
+const OWNED_VAULT_NOTE: &str = "m.key=n.id AND m.key GLOB ?1 AND m.value=n.etag_sha256
+    AND length(m.value)=71 AND m.value GLOB 'sha256:*'
+    AND substr(m.value,8) NOT GLOB '*[^0-9a-f]*'";
+
+/// Both entry points acquire the index writer before the vault reader.
+/// Never hold a vault lock across arbitrary session progress callbacks.
+pub(crate) struct VaultSnapshot {
+    vault: MemoryVault,
+    prefix: String,
+    notes: HashMap<String, MemoryNote>,
+}
+
+impl VaultSnapshot {
+    pub(crate) fn read(root: &Path) -> Result<Option<Self>, String> {
+        let Some(vault) = MemoryVault::open_existing(root).map_err(|e| e.to_string())? else {
+            return Ok(None);
+        };
+        let guard = vault.lock_for_index().map_err(|e| e.to_string())?;
+        // Hash the canonical root without lossy path conversion. Vault path
+        // components forbid '/', and Hub identities are case-insensitive.
+        let source = sha256_hex(vault.root().as_os_str().as_encoded_bytes());
+        let prefix = format!("vault:v1:{source}/");
+        let mut notes = HashMap::new();
+        for note in vault.scan_for_index().map_err(|e| e.to_string())? {
+            let m = &note.metadata;
+            let id = format!(
+                "{prefix}{}/{}/{}",
+                m.scope.as_str(),
+                m.scope_key.as_deref().unwrap_or_default(),
+                m.id
+            )
+            .to_lowercase();
+            if notes.insert(id, note).is_some() {
+                return Err("duplicate scoped vault note id".into());
+            }
+        }
+        if guard.is_none() && vault.lock_for_index().map_err(|e| e.to_string())?.is_some() {
+            return Err("vault writer appeared during scan".into());
+        }
+        Ok(Some(Self {
+            vault,
+            prefix,
+            notes,
+        }))
+    }
+
+    /// Revalidate inside the transaction and keep cooperating writers out
+    /// through COMMIT and staged publication. A busy vault fails closed.
+    fn verify(&self) -> Result<Option<File>, String> {
+        let guard = self.vault.lock_for_index().map_err(|e| e.to_string())?;
+        if !self
+            .vault
+            .matches_index(self.notes.values())
+            .map_err(|e| e.to_string())?
+            || (guard.is_none()
+                && self
+                    .vault
+                    .lock_for_index()
+                    .map_err(|e| e.to_string())?
+                    .is_some())
+        {
+            return Err("vault changed during indexing, retry sync".into());
+        }
+        Ok(guard)
+    }
+
+    fn owner_pattern(&self) -> String {
+        format!("{}*", self.prefix)
+    }
+
+    /// v7 meta records the last ETag we published for each owned id. Neither
+    /// an id prefix nor a Markdown-looking rel_path alone proves ownership.
+    fn apply(&self, db: &Connection) -> Result<(), String> {
+        let mut owned = db
+            .prepare(&format!(
+                "SELECT n.id, n.etag_sha256 FROM meta m JOIN memory_notes n
+                 ON {OWNED_VAULT_NOTE}"
+            ))
+            .map_err(database_error)?
+            .query_map([self.owner_pattern()], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(database_error)?
+            .collect::<rusqlite::Result<HashMap<_, _>>>()
+            .map_err(database_error)?;
+
+        let mut upsert = db.prepare(
+            "INSERT INTO memory_notes
+             (id,scope,scope_key,note_type,name,description,body,source_sessions_json,rel_path,etag_sha256,updated_at_ms)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+             ON CONFLICT(id) DO UPDATE SET
+               scope=excluded.scope, scope_key=excluded.scope_key, note_type=excluded.note_type,
+               name=excluded.name, description=excluded.description, body=excluded.body,
+               source_sessions_json=excluded.source_sessions_json, rel_path=excluded.rel_path,
+               etag_sha256=excluded.etag_sha256, updated_at_ms=excluded.updated_at_ms, archived=0
+             WHERE ?12",
+        ).map_err(database_error)?;
+        let mut mark = db
+            .prepare(
+                "INSERT INTO meta(key,value) VALUES (?1,?2)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            )
+            .map_err(database_error)?;
+        for (id, note) in &self.notes {
+            let previous = owned.remove(id);
+            if previous.as_ref() == Some(&note.etag) {
+                continue;
+            }
+            let m = &note.metadata;
+            let relative = note
+                .path
+                .strip_prefix(self.vault.root())
+                .expect("validated vault path");
+            let changed = upsert
+                .execute(params![
+                    id,
+                    m.scope.as_str(),
+                    m.scope_key.as_deref().unwrap_or_default(),
+                    m.memory_type.as_str(),
+                    m.title,
+                    m.tags.join(" "),
+                    note.body,
+                    json!(m.source_refs).to_string(),
+                    relative.to_string_lossy().replace('\\', "/"),
+                    note.etag,
+                    i64::try_from(m.updated_at_ms).unwrap_or(i64::MAX),
+                    previous.is_some(),
+                ])
+                .map_err(database_error)?;
+            if changed == 0 {
+                return Err("vault note id occupied by an unowned row".into());
+            }
+            mark.execute(params![id, note.etag])
+                .map_err(database_error)?;
+        }
+        for (id, etag) in owned {
+            db.execute(
+                "DELETE FROM memory_notes WHERE id=?1 AND etag_sha256=?2",
+                params![id, etag],
+            )
+            .map_err(database_error)?;
+            db.execute(
+                "DELETE FROM meta WHERE key=?1 AND value=?2",
+                params![id, etag],
+            )
+            .map_err(database_error)?;
+        }
+        Ok(())
+    }
+}
+
+/// Synchronize a published Markdown vault without reindexing session sources.
+/// Call after releasing the vault write lock. Never upgrade a legacy database
+/// on a note mutation. The next ordinary index can safely rebuild it.
+pub fn sync_vault(index_path: &Path, root: &Path) -> Result<(), String> {
+    let writer = WriterLock::acquire(index_path).map_err(|e| e.to_string())?;
+    let snapshot = VaultSnapshot::read(root)?.ok_or("vault root is missing")?;
+    if writer.version.is_none() {
+        let plan = WritePlan {
+            index_path,
+            force: false,
+            preserve_existing: false,
+            sessions: &[],
+            removed: &[],
+            workspaces: &[],
+            workspace_sources: &[],
+            discovered: 0,
+            failed: 0,
+            indexed_at: crate::now_millis(),
+        };
+        writer.write(
+            &plan,
+            &HashMap::new(),
+            &HashedCharNgramEmbedder::default(),
+            Some(&snapshot),
+            None,
+            |_, _, _, _| {},
+        )?;
+    } else {
+        let mut db = open_writer(index_path, false)?;
+        let tx = db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(database_error)?;
+        snapshot.apply(&tx)?;
+        let _guard = snapshot.verify()?;
+        tx.commit().map_err(database_error)?;
+    }
+    Ok(())
+}
+
 /// Execute `write_index` and shrink SQLite heap memory afterward.
 pub fn write_index(plan: &WritePlan<'_>) -> Result<WriteSummary, String> {
     write_index_with_progress(plan, |_, _, _, _| {})
@@ -633,7 +826,14 @@ where
     F: FnMut(usize, usize, usize, &IndexedSession),
 {
     let lock = WriterLock::acquire(plan.index_path).map_err(|e| e.to_string())?;
-    lock.write(plan, &HashMap::new(), embedder, backfill_hook, on_progress)
+    lock.write(
+        plan,
+        &HashMap::new(),
+        embedder,
+        None,
+        backfill_hook,
+        on_progress,
+    )
 }
 
 impl WriterLock<'_> {
@@ -642,6 +842,7 @@ impl WriterLock<'_> {
         plan: &WritePlan<'_>,
         fingerprints: &Fingerprints,
         embedder: &dyn LocalEmbedder,
+        vault: Option<&VaultSnapshot>,
         backfill_hook: Option<DigestBackfillHook<'_>>,
         mut on_progress: F,
     ) -> Result<WriteSummary, String>
@@ -652,7 +853,10 @@ impl WriterLock<'_> {
             return Err("write plan does not match the locked index".to_owned());
         }
         let rebuild = plan.force || self.version != Some(SCHEMA_VERSION);
-        let preserve = rebuild && plan.preserve_existing && self.version == Some(SCHEMA_VERSION);
+        let notes = NotePlan {
+            copy_v7: rebuild && self.version == Some(SCHEMA_VERSION),
+            vault,
+        };
         let staged = if rebuild {
             Some(StagedIndex::new(self.path)?)
         } else {
@@ -660,12 +864,12 @@ impl WriterLock<'_> {
         };
         let target = staged.as_ref().map_or(self.path, |tmp| tmp.0.as_path());
         let connection = open_writer(target, rebuild)?;
-        write_all(
+        let _vault_guard = write_all(
             &connection,
             plan,
             fingerprints,
             embedder,
-            preserve,
+            notes,
             backfill_hook,
             &mut on_progress,
         )?;
@@ -912,23 +1116,33 @@ pub fn shrink_memory(connection: &Connection) -> Result<(), String> {
         .map_err(|error| format!("shrink_memory: {error}"))
 }
 
+#[derive(Clone, Copy)]
+struct NotePlan<'a> {
+    copy_v7: bool,
+    vault: Option<&'a VaultSnapshot>,
+}
+
+fn attach_existing(connection: &Connection, path: &Path) -> Result<(), String> {
+    connection
+        .execute("ATTACH DATABASE ?1 AS existing", [path.to_string_lossy()])
+        .map_err(database_error)?;
+    Ok(())
+}
+
 fn write_all<F>(
     connection: &Connection,
     plan: &WritePlan<'_>,
     fingerprints: &Fingerprints,
     embedder: &dyn LocalEmbedder,
-    preserve: bool,
+    notes: NotePlan<'_>,
     backfill_hook: Option<DigestBackfillHook<'_>>,
     on_progress: &mut F,
-) -> Result<(), String>
+) -> Result<Option<File>, String>
 where
     F: FnMut(usize, usize, usize, &IndexedSession),
 {
-    if preserve {
-        let existing = plan.index_path.to_string_lossy().into_owned();
-        connection
-            .execute("ATTACH DATABASE ?1 AS existing", params![existing])
-            .map_err(database_error)?;
+    if notes.copy_v7 && plan.preserve_existing {
+        attach_existing(connection, plan.index_path)?;
     }
 
     let outcome = apply_plan(
@@ -936,18 +1150,16 @@ where
         plan,
         fingerprints,
         embedder,
-        preserve,
+        notes,
         backfill_hook,
         on_progress,
     );
     if outcome.is_err() {
         let _ = connection.execute_batch("ROLLBACK;");
-    }
-    if preserve {
-        let detached = connection
+    } else if notes.copy_v7 {
+        connection
             .execute_batch("DETACH DATABASE existing;")
-            .map_err(database_error);
-        return outcome.and(detached);
+            .map_err(database_error)?;
     }
     outcome
 }
@@ -1006,10 +1218,10 @@ fn apply_plan<F>(
     plan: &WritePlan<'_>,
     fingerprints: &Fingerprints,
     embedder: &dyn LocalEmbedder,
-    preserve: bool,
+    notes: NotePlan<'_>,
     backfill_hook: Option<DigestBackfillHook<'_>>,
     on_progress: &mut F,
-) -> Result<(), String>
+) -> Result<Option<File>, String>
 where
     F: FnMut(usize, usize, usize, &IndexedSession),
 {
@@ -1017,6 +1229,7 @@ where
         .execute_batch("BEGIN IMMEDIATE;")
         .map_err(database_error)?;
 
+    let preserve = notes.copy_v7 && plan.preserve_existing;
     let stored_model_id = if preserve {
         read_existing_meta_value(connection, META_EMBEDDER_MODEL_ID)
     } else if !plan.force {
@@ -1294,6 +1507,37 @@ where
         }
     }
 
+    // Even a full session rebuild must retain other vaults and unmanaged
+    // notes. Attach late on a full rebuild so progress callbacks run without
+    // holding a SQLite write lock on the live database.
+    if notes.copy_v7 {
+        if !preserve {
+            attach_existing(connection, plan.index_path)?;
+        }
+        // A NULL pattern matches no vault. With a complete snapshot, let
+        // Markdown populate its own rows directly, rebuilding FTS only once.
+        let pattern = notes.vault.map(VaultSnapshot::owner_pattern);
+        connection
+            .execute(
+                &format!(
+                    "INSERT INTO memory_notes SELECT n.* FROM existing.memory_notes n
+                 WHERE NOT EXISTS (SELECT 1 FROM existing.meta m WHERE {OWNED_VAULT_NOTE})"
+                ),
+                [&pattern],
+            )
+            .map_err(database_error)?;
+        connection
+            .execute(
+                "INSERT INTO meta SELECT * FROM existing.meta
+             WHERE key GLOB 'vault:v1:*' AND (?1 IS NULL OR key NOT GLOB ?1)",
+                [&pattern],
+            )
+            .map_err(database_error)?;
+    }
+    if let Some(snapshot) = notes.vault {
+        snapshot.apply(connection)?;
+    }
+
     let mut upsert_meta = connection
         .prepare(
             "INSERT INTO meta (key, value) VALUES (?1, ?2)
@@ -1313,12 +1557,19 @@ where
             .map_err(database_error)?;
     }
 
-    connection.execute_batch("COMMIT;").map_err(database_error)
+    let guard = match notes.vault {
+        Some(snapshot) => snapshot.verify()?,
+        None => None,
+    };
+    connection
+        .execute_batch("COMMIT;")
+        .map_err(database_error)?;
+    Ok(guard)
 }
 
 fn copy_existing(connection: &Connection) -> Result<(), String> {
     // Only a scoped force rebuild of another v7 database reaches here.
-    // The triggers recreate observation and note FTS rows with their new rowids.
+    // The triggers recreate observation FTS rows with their new rowids.
     connection
         .execute_batch(
             "INSERT INTO session SELECT * FROM existing.session;
@@ -1327,8 +1578,7 @@ fn copy_existing(connection: &Connection) -> Result<(), String> {
          INSERT INTO session_file SELECT * FROM existing.session_file;
          INSERT INTO workspace_registry SELECT * FROM existing.workspace_registry;
          INSERT INTO session_digest SELECT * FROM existing.session_digest;
-         INSERT INTO observations SELECT * FROM existing.observations;
-         INSERT INTO memory_notes SELECT * FROM existing.memory_notes;",
+         INSERT INTO observations SELECT * FROM existing.observations;",
         )
         .map_err(database_error)?;
     {
@@ -1911,6 +2161,72 @@ mod tests {
             |row| row.get(0),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn external_edit_during_session_write_never_publishes_a_stale_snapshot() {
+        use crate::vault::{MemoryMetadata, MemoryScope, MemoryType};
+        let dir = TempDir::new().unwrap();
+        let path = new_index(&dir);
+        let vault = MemoryVault::new(dir.path().join("memory")).unwrap();
+        let meta = MemoryMetadata::new(
+            "one",
+            "topic",
+            MemoryScope::Global,
+            None::<String>,
+            MemoryType::Project,
+            1,
+        );
+        let note = vault.save(&meta, "retained", None).unwrap();
+        sync_vault(&path, vault.root()).unwrap();
+        let bytes = fs::read(&note.path).unwrap();
+        for (force, restore_missing) in [(false, true), (true, true), (false, false), (true, false)]
+        {
+            if restore_missing {
+                fs::remove_file(&note.path).unwrap();
+            } else {
+                fs::write(&note.path, &bytes).unwrap();
+            }
+            let writer = WriterLock::acquire(&path).unwrap();
+            let snapshot = VaultSnapshot::read(vault.root()).unwrap().unwrap();
+            let items = [session("s1", "ws/s1", 1)];
+            let result = writer.write(
+                &WritePlan {
+                    force,
+                    sessions: &items,
+                    ..plan(&path)
+                },
+                &HashMap::new(),
+                &HashedCharNgramEmbedder::default(),
+                Some(&snapshot),
+                None,
+                |_, _, _, _| {
+                    // A callback may itself need the vault writer. Check
+                    // availability without risking an unbounded test wait.
+                    let lock = File::options()
+                        .write(true)
+                        .open(vault.root().join(".vault.lock"))
+                        .unwrap();
+                    lock.try_lock().unwrap();
+                    drop(lock);
+                    // An external editor does not honor the advisory vault lock.
+                    let edit = if restore_missing {
+                        bytes.clone()
+                    } else {
+                        // Equal length and unchanged membership require an ETag check.
+                        String::from_utf8(bytes.clone())
+                            .unwrap()
+                            .replace("retained", "modified")
+                            .into_bytes()
+                    };
+                    fs::write(&note.path, edit).unwrap();
+                },
+            );
+            assert!(result.unwrap_err().contains("vault changed"));
+            let db = open_writer(&path, false).unwrap();
+            assert_eq!(hits(&db, "memory_notes_fts", "retained"), 1);
+            assert_eq!(count(&db, "SELECT count(*) FROM session").unwrap(), 0);
+        }
     }
 
     #[test]
