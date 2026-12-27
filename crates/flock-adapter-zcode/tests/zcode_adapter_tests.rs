@@ -334,10 +334,9 @@ fn installer_apply_strict_schema_drift_rollback_and_doctor() {
     let checks = adapter.doctor(&sb.installer).unwrap();
     assert!(checks.iter().all(|c| c.ok), "unexpected failed checks: {checks:?}");
 
-    // Token drift detected cleanly
+    // Removing the authentication parameter must also be detected as drift.
     let mut drifted = after.clone();
-    drifted["mcp"]["servers"]["flock"]["url"] =
-        json!("http://127.0.0.1:47200/mcp?peer=zcode&token=wrong");
+    drifted["mcp"]["servers"]["flock"]["url"] = json!("http://127.0.0.1:47200/mcp?peer=zcode");
     drifted["mcp"]["servers"]["flock"]["enabled"] = json!(false);
     fs::write(&cfg_path, serde_json::to_vec_pretty(&drifted).unwrap()).unwrap();
     let det_drift = adapter.detect(&sb.installer).unwrap();

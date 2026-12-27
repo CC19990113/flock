@@ -236,9 +236,7 @@ impl ZCodeLayout {
 
     /// Returns `true` when either a desktop bundle (`ZCode.app`/`ZCode.exe`) exists.
     pub fn has_app_bundle(&self) -> bool {
-        self.app_bundle_dir
-            .as_deref()
-            .is_some_and(app_root_exists)
+        self.app_bundle_dir.as_deref().is_some_and(app_root_exists)
     }
 
     /// Finds the best available headless ZCode CLI command (`Standalone` first, then `BundledElectron`).
@@ -298,9 +296,7 @@ impl ZCodeLayout {
             .join("zcode")
             .join("zcode-builtin.json");
         let bytes = fs::read(bundled_builtin_json).ok()?;
-        if target.is_file()
-            && fs::read(&target).is_ok_and(|cur| cur == bytes)
-        {
+        if target.is_file() && fs::read(&target).is_ok_and(|cur| cur == bytes) {
             return Some(target);
         }
         if flock_core::fs_util::atomic_write_bytes(&target, &bytes, None, false).is_ok() {
@@ -498,8 +494,7 @@ fn find_existing_zcode_builtin_json(dir: &Path, max_depth: usize) -> Option<Path
     let mut subdirs = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_file()
-            && path.file_name().and_then(|n| n.to_str()) == Some("zcode-builtin.json")
+        if path.is_file() && path.file_name().and_then(|n| n.to_str()) == Some("zcode-builtin.json")
         {
             return Some(path);
         }
@@ -619,7 +614,61 @@ pub fn validate_session_id(session_id: &str) -> bool {
     !s.contains('/')
         && !s.contains('\\')
         && !s.contains("..")
-        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Normalize a stored workspace without consulting the host filesystem.
+pub fn normalize_workspace_path(path: &str) -> String {
+    let path = path.trim().replace('\\', "/");
+    let mut raw = path.as_str();
+    let device = raw
+        .strip_prefix("//?/")
+        .or_else(|| raw.strip_prefix("//./"));
+    let mut unc = false;
+    if let Some(rest) = device {
+        raw = rest;
+        if rest
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("UNC/"))
+        {
+            unc = true;
+            raw = &rest[4..];
+        }
+    }
+    unc |= raw.starts_with("//") && raw.as_bytes().get(2).is_some_and(|&b| b != b'/');
+    let mut normalized = String::from(if unc {
+        "//"
+    } else if raw.starts_with('/') {
+        "/"
+    } else {
+        ""
+    });
+    let mut count = 0;
+    for component in raw.split('/').filter(|s| !s.is_empty() && *s != ".") {
+        if count != 0 {
+            normalized.push('/');
+        }
+        normalized.push_str(component);
+        count += 1;
+    }
+    if (unc && count == 2) || (is_drive_path(raw) && normalized.len() == 2) {
+        normalized.push('/');
+    }
+    normalized
+}
+
+fn is_drive_path(path: &str) -> bool {
+    matches!(path.as_bytes(), [drive, b':', b'/', ..] if drive.is_ascii_alphabetic())
+}
+
+/// Windows drive and UNC paths compare case-insensitively even on Unix hosts.
+pub fn workspace_path_key(path: &str) -> String {
+    let mut key = normalize_workspace_path(path);
+    if is_drive_path(&key) || key.starts_with("//") {
+        key.make_ascii_lowercase();
+    }
+    key
 }
 
 /// Standalone forbidden-path check for ZCode relative to `(home_dir, zcode_home)`.
