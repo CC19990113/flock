@@ -20,10 +20,15 @@ assets, so rebuild the binary after changing the bundle. The fixture checks the
 served HTML against `dist/index.html`.
 
 Each test starts its own foreground `flock daemon` on ephemeral IPv4 loopback.
-It indexes a synthetic Claude transcript, authenticates through the Hub's one-time
-Web session exchange and drives the Desktop bundle in Chromium. The fixture
-waits for its child to exit before removing the temporary data and profile.
+The fixture checks the child PID via `/healthz` before using its temporary admin
+token. Chromium signs in through the Hub's one-time Web session exchange.
+The first-sync test observes the empty workbench and the transition to v7 on
+the same page. Other tests index the synthetic Claude transcript before login.
+Teardown waits for the daemon to exit before removing its data and profile.
 The default Playwright project excludes this directory.
+
+To exercise isolation across concurrent daemons, run
+`pnpm run test:e2e:live --fully-parallel --workers=2 --repeat-each=3`.
 
 To check just the live TypeScript files, run
 

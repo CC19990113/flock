@@ -15,6 +15,8 @@ export default defineConfig({
   reporter: "list",
   use: {
     browserName: "chromium",
+    // CDP URL blocking alone does not prevent a WebSocket handshake.
+    launchOptions: { args: ["--no-proxy-server", "--host-resolver-rules=MAP *:47200 ~NOTFOUND"] },
     channel: process.env.FLOCK_UI_CHANNEL || (chrome ? "chrome" : undefined),
     viewport: { width: 1540, height: 960 },
     locale: "en-US",

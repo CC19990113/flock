@@ -8,7 +8,7 @@ import type {
   SessionGraphSessionResponse, SessionGraphStatusResponse, SessionGraphTimelineResponse,
   SessionGraphTouchedResponse,
 } from "../../src/types";
-import { expect, graph, test } from "./hub";
+import { expect, graph, indexTranscript, test } from "./hub";
 import { filename, keyword, rawMarker, sessionId, title, transcriptPath } from "./transcript";
 
 type QueryResult = SessionGraphTimelineResponse | SessionGraphSearchResponse | SessionGraphRecallResponse
@@ -33,17 +33,53 @@ const input = (page: Page) => page.locator(".gm-search-input");
 const button = (parent: Page | Locator, name: string) => parent.getByRole("button", { name, exact: true });
 const mode = (page: Page, name: string) => button(page.locator(".gm-mode-seg"), name);
 
+const memoryNav = (page: Page) =>
+  page.locator("aside, .topbar-nav").getByRole("button", { name: /memory|session ?graph/i });
+const statusPath = graph + "/status?node=local";
+
 async function openMemory(page: Page) {
-  const nav = page.locator("aside, .topbar-nav").getByRole("button", { name: /memory|session ?graph/i });
   const [status, timeline] = await Promise.all([
-    page.waitForResponse(r => r.url().endsWith(graph + "/status?node=local")),
-    query(page, "timeline", () => nav.click(), { node: "local" }),
+    page.waitForResponse(r => r.url().endsWith(statusPath)),
+    query(page, "timeline", () => memoryNav(page).click(), { node: "local" }),
   ]);
   expect(status.status()).toBe(200);
+  expect(status.request().method()).toBe("GET");
   expect(timeline.sessions).toMatchObject([{ sessionId, source: "claude", title }]);
+  await expect(page.locator(".gm-recent-card")).toBeVisible();
   await expect(page.locator(".gm-recent-card")).toContainText(title);
   return await status.json() as SessionGraphStatusResponse;
 }
+
+test.describe("First sync", () => {
+  test.use({ startIndexed: false });
+
+  test("the open workbench gains its v7 badge when the real index finishes", async ({ page, hub }) => {
+    const wizard = page.getByRole("dialog");
+    await expect(wizard).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(wizard).toHaveCount(0);
+    const [before] = await Promise.all([
+      page.waitForResponse(r => r.url().endsWith(statusPath)),
+      memoryNav(page).click(),
+    ]);
+    expect(before.status()).toBe(200);
+    expect(await before.json()).toMatchObject({ indexed: false, sessions: 0 });
+    await expect(page.locator(".gm-feed-pane .gm-empty-card button")).toBeVisible();
+    const badge = page.locator(".gm-engine-pill");
+    await expect(badge).toHaveCount(0);
+
+    // Observe the live status refresh without navigating or reloading.
+    const [after] = await Promise.all([
+      page.waitForResponse(async r => r.url().endsWith(statusPath) && r.ok() && (await r.json()).indexed),
+      indexTranscript(hub),
+    ]);
+    const status: SessionGraphStatusResponse = await after.json();
+    expect(status).toMatchObject({ indexed: true, schemaVersion: 7, sessions: 1 });
+    await expect(badge).toBeVisible();
+    await expect(badge).toHaveText(`v${status.schemaVersion}`);
+    await expect(page.locator(".gm-recent-card")).toBeVisible();
+  });
+});
 
 test("SQLite v7, live badge, recall, search, filters, touched files and timeline", async ({ page, hub }) => {
   const db = new DatabaseSync(join(hub.home, "sessiongraph.db"), { readOnly: true });
@@ -57,20 +93,25 @@ test("SQLite v7, live badge, recall, search, filters, touched files and timeline
   }
   const status = await openMemory(page);
   expect(status).toMatchObject({ schemaVersion: 7, indexed: true, sessions: 1 });
+  expect(status.indexPath).toBe(join(hub.home, "sessiongraph.db"));
+  await expect(page.locator(".gm-engine-pill")).toBeVisible();
   await expect(page.locator(".gm-engine-pill")).toHaveText(`v${status.schemaVersion}`);
 
   await input(page).fill("inventory");
   const recall = await query(page, "recall", () => input(page).press("Enter"), { query: "inventory" });
   expect(recall.cards).toContainEqual(expect.objectContaining({ sessionId }));
+  await expect(page.locator(".gm-recall-card").first()).toBeVisible();
   await expect(page.locator(".gm-recall-card").first()).toContainText(title);
 
   await input(page).fill(keyword);
   const search = await query(page, "search", () => mode(page, "Exact").click(), { query: keyword });
   expect(search.hits).toMatchObject([{ sessionId, kind: "user" }]);
+  await expect(page.locator(".gm-hit-card mark")).toBeVisible();
   await expect(page.locator(".gm-hit-card mark")).toHaveText(keyword);
   const assistant = button(page.locator(".gm-filter-strip"), "Assistant");
   const filtered = await query(page, "search", () => assistant.click(), { query: keyword, kinds: ["assistant"] });
   expect(filtered.hits).toEqual([]);
+  await expect(page.locator(".gm-feed-pane .gm-empty-inline")).toBeVisible();
   await expect(page.locator(".gm-feed-pane .gm-empty-inline")).toContainText(keyword);
   await expect(page.locator(".gm-hit-card")).toHaveCount(0);
   await query(page, "search", () => page.locator(".gm-reset-btn").click(), { query: keyword });
@@ -79,9 +120,19 @@ test("SQLite v7, live badge, recall, search, filters, touched files and timeline
   await input(page).fill(filename);
   const touched = await query(page, "touched", () => mode(page, "File Trail").click(), { query: filename });
   expect(touched.files).toMatchObject([{ path: expect.stringContaining(filename), sessionIds: [sessionId] }]);
-  await expect(page.locator(".gm-file-trail-card")).toContainText(filename);
+  const file = page.locator(".gm-file-trail-card");
+  await expect(file).toBeVisible();
+  await expect(file).toContainText(filename);
+  const missing = "unlisted.ts";
+  await input(page).fill(missing);
+  const empty = await query(page, "touched", () => input(page).press("Enter"), { query: missing });
+  expect(empty.files).toEqual([]);
+  await expect(file).toHaveCount(0);
+  await expect(page.locator(".gm-feed-pane .gm-empty-inline")).toBeVisible();
   await query(page, "touched", () => page.locator(".gm-search-clear").click());
+  await expect(file).toBeVisible();
   await query(page, "timeline", () => mode(page, "Recall").click());
+  await expect(page.locator(".gm-recent-card")).toBeVisible();
   await expect(page.locator(".gm-recent-card")).toContainText(title);
 });
 
@@ -118,24 +169,35 @@ test("Inspector prepends and appends real windows and expands the original tool 
   expect(later.entries[0]?.seq).toBe(initial.nextSeq);
   await expect(seq).toHaveText([...numbers(earlier), ...numbers(initial), ...numbers(later)]);
 
+  // Every JSONL record in this fixture has exactly one entry, plus the title at seq 0.
+  const merged = [...earlier.entries, ...initial.entries, ...later.entries];
+  expect(later.nextSeq).toBeNull();
+  expect(merged.at(-1)?.seq).toBe(initial.window.boundedEndSeq);
+  expect(merged.map(entry => entry.seq)).toEqual(merged.map((_, i) => i));
+
   const tool = initial.entries.find(entry => entry.kind === "tool" && entry.folded);
   expect(tool?.eventSeq).toEqual(expect.any(Number));
+  await expect(pane.locator(".gm-raw-pre")).toHaveCount(0);
   const { event } = await query(page, "event", () => pane.locator(".gm-expand-btn").click(), {
     session_id: sessionId, seq: tool!.eventSeq,
   });
   const lines = (await readFile(transcriptPath(hub.home), "utf8")).split("\n");
   expect(event.seq).toBe(tool!.eventSeq);
   expect(event.record).toEqual(JSON.parse(lines[event.seq - 1]));
+  await expect(pane.locator(".gm-raw-pre")).toBeVisible();
   await expect(pane.locator(".gm-raw-pre")).toContainText(rawMarker);
 
   const large = await query(page, "session", () => button(pane, "200K").click(), {
     session_id: sessionId, max_chars: 200_000,
   });
   expect(large.budgetChars).toBe(200_000);
+  expect(large.truncated).toBe(false);
+  expect(numbers(large)).toEqual([...numbers(initial), ...numbers(later)]);
   await expect(seq).toHaveText(numbers(large));
 });
 
 const vault = graph + "/vault";
+const filterTab = (panel: Locator, name: string) => panel.getByRole("tab", { name, exact: true });
 const note = { scope: "global", type: "project", title: "Library checklist", content: "Review **shelf labels**" };
 
 async function openVault(page: Page) {
@@ -192,14 +254,15 @@ test("Vault filters, rejects a stale edit, recovers the draft and deletes the Ma
   expect(saved.memory_md).toContain(`global/project/${id}.md`);
   expect(await list()).toMatchObject({ total: 1, notes: [saved.note], etag: saved.etag });
 
-  const tab = (name: string) => panel.getByRole("tab", { name, exact: true });
-  await tab("Shared").click();
+  const shared = await vaultAction(page, "GET", "", filterTab(panel, "Shared"));
+  expect(await shared.json()).toMatchObject({ total: 0, notes: [] });
   await expect(panel.getByText("No notes match these filters")).toBeVisible();
-  await tab("Global").click();
+  await filterTab(panel, "Global").click();
   await expect(cards).toHaveText([note.title]);
-  await tab("Feedback").click();
+  const feedback = await vaultAction(page, "GET", "", filterTab(panel, "Feedback"));
+  expect(await feedback.json()).toMatchObject({ total: 0, notes: [] });
   await expect(panel.getByText("No notes match these filters")).toBeVisible();
-  const filtered = await vaultAction(page, "GET", "", tab("Project"));
+  const filtered = await vaultAction(page, "GET", "", filterTab(panel, "Project"));
   expect(Object.fromEntries(new URL(filtered.url()).searchParams)).toEqual({ scope: "global", kind: "project" });
   expect(await filtered.json()).toMatchObject({ total: 1, notes: [saved.note] });
   await expect(cards).toHaveText([note.title]);
@@ -216,6 +279,7 @@ test("Vault filters, rejects a stale edit, recovers the draft and deletes the Ma
   const beforeConflict = await diskSnapshot(memory);
   const stale = await vaultAction(page, "POST", "", save, 412);
   expect(stale.request().headers()["if-match"]).toBe(oldTag);
+  expect(stale.request().postDataJSON()).toMatchObject({ id, content: draft });
   await expect(panel.getByRole("alert")).toContainText("Version conflict");
   await expect(body).toHaveValue(draft);
   expect(await diskSnapshot(memory)).toEqual(beforeConflict);
@@ -229,6 +293,7 @@ test("Vault filters, rejects a stale edit, recovers the draft and deletes the Ma
   expect(edit.request().headers()["if-match"]).toBe(`"${other.note.etag}"`);
   const updated: MemoryVaultSaveResponse = await edit.json();
   expect(updated.note).toMatchObject({ id, content: draft });
+  expect(edit.headers().etag).toBe(`"${updated.etag}"`);
   expect(updated.note.etag).not.toBe(other.note.etag);
   await expect(panel.getByText(draft, { exact: true })).toBeVisible();
   expect(await readFile(path, "utf8")).toContain(draft);
@@ -248,20 +313,35 @@ test("Vault filters, rejects a stale edit, recovers the draft and deletes the Ma
 });
 
 test("Vault preview plans a real merge without changing files or timestamps", async ({ page, hub }) => {
-  await hub.request(vault, note);
-  await hub.request(vault, { ...note, content: "Revised checklist", tags: ["revised"] });
+  const first = await hub.request<MemoryVaultSaveResponse>(vault, note);
+  const second = await hub.request<MemoryVaultSaveResponse>(vault, {
+    ...note, content: "Revised checklist", tags: ["revised"],
+  });
+  // Each control matches one filter so ignoring either changes the result.
+  await hub.request(vault, { ...note, scope: "shared", title: "Shared list" });
+  await hub.request(vault, { ...note, type: "feedback", title: "Review comments" });
   const panel = await openVault(page);
-  await expect(panel.locator("button.gm-card")).toHaveCount(2);
+  const cards = panel.locator("button.gm-card .gm-card-title");
+  await expect(cards).toHaveCount(4);
+  await filterTab(panel, "Global").click();
+  await expect(cards).toHaveCount(3);
+  const filtered = await vaultAction(page, "GET", "", filterTab(panel, "Project"));
+  expect(await filtered.json()).toMatchObject({
+    total: 2, notes: expect.arrayContaining([first.note, second.note]),
+  });
+  await expect(cards).toHaveText([note.title, note.title]);
+  await panel.getByLabel("Use current filters").check();
   await expect(panel.getByLabel("Dry run")).toBeChecked();
   const memory = join(hub.home, "memory");
   const snapshot = await hub.request<MemoryVaultSnapshot>(vault);
   const before = await diskSnapshot(memory);
   const preview = await vaultAction(page, "POST", "/consolidate", button(panel, "Preview consolidation"));
-  expect(preview.request().postDataJSON()).toMatchObject({ dry_run: true });
+  expect(preview.request().postDataJSON()).toEqual({ dry_run: true, scope: "global", kind: "project" });
   expect(await preview.json()).toMatchObject({
     dry_run: true, scanned: 2, duplicates: 1, merged: 1, removed: 1, etag: snapshot.etag,
   });
   await expect(panel.getByText("Preview only · No changes written")).toBeVisible();
+  await expect(panel.getByText(/Scanned 2.*Duplicates 1.*Merged 1.*Removed 1/)).toBeVisible();
   expect(await diskSnapshot(memory)).toEqual(before);
   expect(await hub.request(vault)).toEqual(snapshot);
 });

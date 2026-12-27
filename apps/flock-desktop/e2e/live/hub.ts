@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { access, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { createServer } from "node:net";
@@ -44,20 +44,25 @@ function environment(profile: string, home: string, address: string): NodeJS.Pro
   };
 }
 
-async function connect(home: string, origin: string, pid: number): Promise<Hub> {
+async function connect(home: string, origin: string, child: ChildProcess): Promise<Hub> {
   // Check ownership after releasing the ephemeral socket and before sending credentials.
   await expect.poll(async () => {
+    if (child.exitCode !== null || child.signalCode !== null) {
+      throw new Error(`flock daemon exited early (${child.exitCode ?? child.signalCode})`);
+    }
     const res = await fetch(origin + "/healthz", {
       redirect: "error", signal: AbortSignal.timeout(1000),
     }).catch(() => undefined);
     return res?.ok && (await res.json()).pid;
-  }, { timeout: 15_000 }).toBe(pid);
+  }, { timeout: 15_000 }).toBe(child.pid);
   const token = (await readFile(join(home, "admin.token"), "utf8")).trim();
   if (!token) throw new Error("Daemon did not initialize admin authentication");
   return {
     home,
     async request<T>(path: string, body?: object, ifMatch?: string): Promise<T> {
-      const res = await fetch(origin + path, {
+      const url = new URL(path, origin);
+      if (url.origin !== origin) throw new Error("Refusing a request outside this test's Hub");
+      const res = await fetch(url, {
         method: body ? "POST" : "GET",
         headers: {
           Authorization: "Bearer " + token, "Content-Type": "application/json",
@@ -71,7 +76,7 @@ async function connect(home: string, origin: string, pid: number): Promise<Hub> 
   };
 }
 
-async function indexTranscript(hub: Hub) {
+export async function indexTranscript(hub: Hub) {
   const run = await hub.request<{ started: boolean; run_id: string }>(graph + "/sync", {
     sources: ["claude"], force: true, save_setup: true,
   });
@@ -90,7 +95,14 @@ async function indexTranscript(hub: Hub) {
 async function openDesktop(page: Page, hub: Hub, origin: string) {
   const cdp = await page.context().newCDPSession(page);
   await cdp.send("Network.enable");
-  await cdp.send("Network.setBlockedURLs", { urls: ["*:47200/*"] });
+  await cdp.send("Network.setBlockedURLs", {
+    urlPatterns: [
+      { urlPattern: origin + "/*", block: false },
+      { urlPattern: "http://*:*/*", block: true },
+      { urlPattern: "https://*:*/*", block: true },
+    ],
+    urls: ["*:47200/*"],
+  });
   await page.addInitScript(() => {
     localStorage.setItem("flock.desktop.onboardingCompleted.v1", "1");
     localStorage.setItem("flock.desktop.preferences.v1", JSON.stringify({ locale: "en" }));
@@ -106,8 +118,9 @@ async function openDesktop(page: Page, hub: Hub, origin: string) {
   expect(await document?.text()).toBe(await readFile(join(dist, "index.html"), "utf8"));
 }
 
-export const test = base.extend<{ hub: Hub }>({
-  hub: async ({ page }, use) => {
+export const test = base.extend<{ hub: Hub; startIndexed: boolean }>({
+  startIndexed: [true, { option: true }],
+  hub: async ({ page, startIndexed }, use) => {
     const target = process.env.CARGO_TARGET_DIR;
     if (!target) throw new Error("Set CARGO_TARGET_DIR to the directory used for cargo build");
     const binary = resolve(target, "debug", process.platform === "win32" ? "flock.exe" : "flock");
@@ -127,11 +140,8 @@ export const test = base.extend<{ hub: Hub }>({
       const closed = new Promise<void>(done => child.once("close", () => done()));
       try {
         await once(child, "spawn");
-        const hub = await Promise.race([
-          connect(home, origin, child.pid!),
-          closed.then(() => { throw new Error(`flock daemon exited early (${child.exitCode})`); }),
-        ]);
-        await indexTranscript(hub);
+        const hub = await connect(home, origin, child);
+        if (startIndexed) await indexTranscript(hub);
         const invalidBudgets: SessionGraphQueryRequest[] = [];
         const unexpected: string[] = [];
         page.on("websocket", ws => {
@@ -143,7 +153,9 @@ export const test = base.extend<{ hub: Hub }>({
           if (url.protocol.startsWith("http") && url.origin !== origin) unexpected.push(url.origin);
           if (url.pathname === graph + "/query" && req.method() === "POST") {
             const query: SessionGraphQueryRequest = req.postDataJSON();
-            if (query.max_chars !== undefined && !(query.max_chars > 0)) invalidBudgets.push(query);
+            if (query.max_chars !== undefined && (!Number.isSafeInteger(query.max_chars) || query.max_chars <= 0)) {
+              invalidBudgets.push(query);
+            }
           }
         });
         await openDesktop(page, hub, origin);
