@@ -56,6 +56,7 @@ interface MemoryInspectorProps {
   inspectorLoadingMore: boolean;
   inspectorLoadingEarlier: boolean;
   inspectorError: string | null;
+  inspectorContinuationError: string | null;
   inspectorData: SessionGraphSessionResponse | null;
   expandedEvents: Record<string, ExpandedEventState>;
   sessionFiles: SessionGraphTouchedFile[] | null;
@@ -67,6 +68,7 @@ interface MemoryInspectorProps {
   onTabChange: (tab: InspectorTab) => void;
   onClose: () => void;
   onRefetch: (opts?: { foldTools?: boolean; turns?: number; maxChars?: number }) => void;
+  onReloadWindow: () => void;
   onLoadEarlier: () => void;
   onLoadMore: () => void;
   onJumpToAnchor: () => void;
@@ -85,6 +87,19 @@ interface MemoryInspectorProps {
   entryKindLabel: (kind: string) => string;
 }
 
+// The merged window retains entry objects across prepends. These IDs only track
+// rendered rows and their expansion state, never equality between API records.
+const localRowIds = new WeakMap<SessionGraphSessionResponse["entries"][number], number>();
+let nextRowId = 0;
+function inspectorRowKey(target: string, entry: SessionGraphSessionResponse["entries"][number]) {
+  let id = localRowIds.get(entry);
+  if (id === undefined) {
+    id = ++nextRowId;
+    localRowIds.set(entry, id);
+  }
+  return JSON.stringify([target, id]);
+}
+
 export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
   online,
   selected,
@@ -97,6 +112,7 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
   inspectorLoadingMore,
   inspectorLoadingEarlier,
   inspectorError,
+  inspectorContinuationError,
   inspectorData,
   expandedEvents,
   sessionFiles,
@@ -108,6 +124,7 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
   onTabChange,
   onClose,
   onRefetch,
+  onReloadWindow,
   onLoadEarlier,
   onLoadMore,
   onJumpToAnchor,
@@ -234,6 +251,21 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
         : undefined,
     });
   };
+
+  const renderInspectorAlert = (message: string) => (
+    <div className="gm-inspector-error" role="alert">
+      <span>{message}</span>
+      <button
+        type="button"
+        className="btn btn-sm"
+        disabled={!online || inspectorLoading}
+        onClick={onReloadWindow}
+      >
+        <RefreshCw size={12} />
+        <span>{t.sessiongraph.inspectorReloadBtn}</span>
+      </button>
+    </div>
+  );
 
   return (
     <>
@@ -581,24 +613,12 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
             <span>{t.sessiongraph.loadingWindow}</span>
           </div>
         ) : inspectorError && !inspectorData ? (
-          <div className="gm-inspector-error">
-            <span>{inspectorError}</span>
-            <button
-              type="button"
-              className="btn btn-sm"
-              disabled={!online}
-              onClick={() => onRefetch()}
-            >
-              <RefreshCw size={12} />
-              <span>{t.app.retry}</span>
-            </button>
-          </div>
+          renderInspectorAlert(inspectorError)
         ) : inspectorData ? (
           <>
+            {inspectorContinuationError && renderInspectorAlert(inspectorContinuationError)}
             {inspectorError && (
-              <div className="gm-inspector-error">
-                <span>{inspectorError}</span>
-              </div>
+              renderInspectorAlert(inspectorError)
             )}
 
             {/* Upward L3 Pagination */}
@@ -628,8 +648,8 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
               <div className="gm-empty-inline">{t.sessiongraph.windowEmpty}</div>
             ) : (
               <div className="gm-transcript">
-                {inspectorData.entries.map((entry, idx) => {
-                  const entryKey = `${selected.rowKey}:${entry.seq}:${idx}`;
+                {inspectorData.entries.map((entry) => {
+                  const entryKey = inspectorRowKey(selected.rowKey, entry);
                   const isAnchored =
                     selected.anchorStartSeq >= 0 &&
                     entry.seq >= selected.anchorStartSeq &&

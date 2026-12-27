@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useRef, useState } from "react";
 import {
   ArrowUpCircle,
   Check,
@@ -19,6 +19,7 @@ import {
 import { isTauriEnv } from "../api";
 import { fmt } from "../i18n";
 import { usePreferences } from "../PreferencesContext";
+import { ConfirmDialog } from "./ui";
 import type { UpdateCheckResult, UpdateProgressPayload } from "../types";
 import {
   FONT_FAMILY_STACKS,
@@ -229,6 +230,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     resetPreferences,
   } = usePreferences();
   const [notesOpen, setNotesOpen] = useState(false);
+  const [resetOpen, setResetOpen] = useState(false);
+  const resetButtonRef = useRef<HTMLButtonElement>(null);
   const inDesktop = isTauriEnv();
 
   const resolvedThemeLabel =
@@ -238,6 +241,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     resolvedLocale === "zh-CN"
       ? t.settings.languageResolvedZh
       : t.settings.languageResolvedEn;
+  const resetConfirmation = resolvedLocale === "zh-CN"
+    ? {
+        title: "恢复外观设置？",
+        description: "这会将 Flock Desktop 本机保存的外观、语言、密度、动效和字体设置恢复为默认值。",
+        confirm: "恢复设置",
+        cancel: "保留当前设置",
+      }
+    : {
+        title: "Reset appearance settings?",
+        description: "This restores the local Flock Desktop appearance, language, density, motion and font settings to their defaults.",
+        confirm: "Reset settings",
+        cancel: "Keep current settings",
+      };
 
   return (
     <div className="page-scroll">
@@ -777,15 +793,30 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </button>
             )}
             <button
+              ref={resetButtonRef}
               type="button"
               className="btn btn-sm"
-              onClick={resetPreferences}
+              onClick={() => setResetOpen(true)}
             >
               <RotateCcw size={13} />
               {t.settings.resetDefaults}
             </button>
           </div>
         </section>
+        <ConfirmDialog
+          open={resetOpen}
+          onOpenChange={setResetOpen}
+          title={resetConfirmation.title}
+          description={resetConfirmation.description}
+          confirmLabel={resetConfirmation.confirm}
+          cancelLabel={resetConfirmation.cancel}
+          destructive
+          returnFocusRef={resetButtonRef}
+          onConfirm={() => {
+            resetPreferences();
+            setResetOpen(false);
+          }}
+        />
       </div>
     </div>
   );

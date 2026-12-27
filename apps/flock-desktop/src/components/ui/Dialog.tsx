@@ -1,69 +1,70 @@
 import React from "react";
 import { X } from "lucide-react";
-import { Dialog } from "radix-ui";
+import { Dialog as RadixDialog } from "radix-ui";
+import { IconButton } from "./Controls";
+import { useDialogFocus } from "./focus";
+import { useUiMessages } from "./messages";
+import type { DialogProps, DrawerProps } from "./index";
 
-interface ModalDialogProps {
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-  title: React.ReactNode;
+interface ModalDialogProps extends DialogProps {
   ariaLabel?: string;
   closeLabel?: string;
   disableClose?: boolean;
   panelClassName?: string;
   bodyStyle?: React.CSSProperties;
-  footer?: React.ReactNode;
   footerStyle?: React.CSSProperties;
-  children: React.ReactNode;
 }
 
-export const ModalDialog: React.FC<ModalDialogProps> = ({
+function Panel({
+  drawer,
   open,
   onOpenChange,
   title,
   ariaLabel,
-  closeLabel = "Close",
+  closeLabel,
+  busy = false,
+  returnFocusRef,
   disableClose = false,
   panelClassName,
   bodyStyle,
   footer,
   footerStyle,
   children,
-}) => {
+}: ModalDialogProps & { drawer?: boolean }) {
+  const t = useUiMessages();
+  const locked = busy || disableClose;
+  const focus = useDialogFocus(locked, returnFocusRef);
   return (
-    <Dialog.Root
+    <RadixDialog.Root
       open={open}
       onOpenChange={(next) => {
-        if (!next && disableClose) return;
+        if (!next && locked) return;
         onOpenChange(next);
       }}
     >
-      <Dialog.Portal>
-        <Dialog.Overlay className="modal-backdrop">
-          <Dialog.Content
+      <RadixDialog.Portal>
+        <RadixDialog.Overlay className="modal-backdrop ui-overlay" data-drawer={drawer || undefined}>
+          <RadixDialog.Content
+            {...focus}
             className={`modal-panel ${panelClassName ?? ""}`}
             aria-describedby={undefined}
             aria-label={ariaLabel}
-            onEscapeKeyDown={(e) => {
-              if (disableClose) e.preventDefault();
-            }}
+            aria-busy={busy || undefined}
+            aria-modal="true"
             onPointerDownOutside={(e) => {
-              if (disableClose) e.preventDefault();
+              if (locked) e.preventDefault();
             }}
           >
             <div className="modal-header">
-              <Dialog.Title asChild>
+              <RadixDialog.Title asChild>
                 <div className="modal-title-wrap">{title}</div>
-              </Dialog.Title>
+              </RadixDialog.Title>
               {!disableClose && (
-                <Dialog.Close asChild>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    aria-label={closeLabel}
-                  >
-                    <X size={14} />
-                  </button>
-                </Dialog.Close>
+                <RadixDialog.Close asChild>
+                  <IconButton variant="ghost" disabled={busy} aria-label={closeLabel ?? t.close}>
+                    <X size={16} aria-hidden="true" />
+                  </IconButton>
+                </RadixDialog.Close>
               )}
             </div>
             <div className="modal-body" style={bodyStyle}>
@@ -74,9 +75,21 @@ export const ModalDialog: React.FC<ModalDialogProps> = ({
                 {footer}
               </div>
             )}
-          </Dialog.Content>
-        </Dialog.Overlay>
-      </Dialog.Portal>
-    </Dialog.Root>
+          </RadixDialog.Content>
+        </RadixDialog.Overlay>
+      </RadixDialog.Portal>
+    </RadixDialog.Root>
   );
-};
+}
+
+export function ModalDialog(props: ModalDialogProps) {
+  return <Panel {...props} />;
+}
+
+export function Dialog(props: DialogProps) {
+  return <Panel {...props} />;
+}
+
+export function Drawer(props: DrawerProps) {
+  return <Panel {...props} drawer />;
+}
