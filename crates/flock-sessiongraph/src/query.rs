@@ -2961,13 +2961,29 @@ pub fn memory_details(
 
 /// L4: redacted indexed evidence with stable row id and original eventSeq.
 /// A seq selects just that event unless an explicit window is requested.
-/// Does not reopen the source log.
+/// Never reopens the source log. The evidence window is at most one
+/// default page, and the complete compact JSON response is at most 64 KiB.
 pub fn memory_evidence(
     connection: &Connection,
     request: &SessionGraphQuery,
 ) -> Result<Value, SessionGraphError> {
+    if request.around_seq.or(request.seq).is_some()
+        && request
+            .window_before
+            .unwrap_or(0)
+            .saturating_add(request.window_after.unwrap_or(0))
+            >= DEFAULT_PAGE_LIMIT
+    {
+        return Err(invalid(
+            "evidence window including the anchor exceeds one page",
+        ));
+    }
     memory_page(connection, request, MemoryLevel::Evidence)
 }
+
+// Enough for the default 10,000 characters even with six-byte JSON escapes,
+// plus normal row metadata. Also charge repeated identifiers and delimiters.
+const MAX_EVIDENCE_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MemoryLevel {
@@ -3130,7 +3146,9 @@ fn memory_page(
         &format!("SELECT COUNT(*) FROM (SELECT 1 FROM {from})"),
         params_from_iter(&values),
     )? as usize;
-    let limit = request.limit.unwrap_or(DEFAULT_PAGE_LIMIT).min(1000);
+    let evidence = level == MemoryLevel::Evidence;
+    let page_cap = if evidence { DEFAULT_PAGE_LIMIT } else { 1000 };
+    let limit = request.limit.unwrap_or(DEFAULT_PAGE_LIMIT).min(page_cap);
     let offset = request.offset.unwrap_or(0);
     values.push(SqlValue::Integer(as_sql_int(limit)));
     values.push(SqlValue::Integer(as_sql_int(offset)));
@@ -3140,13 +3158,48 @@ fn memory_page(
     let mut rows = stmt.query(params_from_iter(&values)).map_err(err)?;
     let mut truncated = status.truncated();
     let mut items = Vec::new();
+    let mut response = Map::new();
+    response.insert("operation".into(), json!(operation));
+    response.insert("level".into(), json!(label));
+    response.insert("total".into(), json!(total));
+
+    if let Some(id) = session_id {
+        response.insert("sessionId".into(), json!(redact::redact_owned(&id)));
+    }
+    status.write_json(&mut response);
+    let field = if evidence { "evidence" } else { "items" };
     let mut remaining = match request.max_chars {
         Some(0) => usize::MAX,
         Some(n) => n,
         None => DEFAULT_SESSION_MAX_CHARS,
     };
+    let mut bytes_left = MAX_EVIDENCE_BYTES;
+    if evidence {
+        // Neither a zero nor an oversized caller budget can disable L4 limits.
+        remaining = remaining.min(DEFAULT_SESSION_MAX_CHARS);
+        // Reserve the complete envelope. JSON false takes one more byte than true.
+        response.insert("truncated".into(), json!(false));
+        response.insert(field.into(), json!([]));
+        let envelope_bytes = serde_json::to_vec(&response)
+            .map_err(|e| corrupt(format!("serialize evidence: {e}")))?
+            .len();
+        bytes_left = bytes_left
+            .checked_sub(envelope_bytes)
+            .ok_or_else(|| invalid("evidence metadata exceeds the byte limit"))?;
+    }
     while let Some(row) = rows.next().map_err(err)? {
         let (item, clipped) = render_memory_row(row, request, level, digests, &mut remaining)?;
+        if evidence {
+            let charge = item.to_string().len() + usize::from(!items.is_empty());
+            if charge > bytes_left {
+                if items.is_empty() {
+                    return Err(invalid("evidence row exceeds the byte limit"));
+                }
+                truncated = true;
+                break;
+            }
+            bytes_left -= charge;
+        }
         truncated |= clipped;
         items.push(item);
         if !digests && level != MemoryLevel::Index && remaining == 0 {
@@ -3154,21 +3207,8 @@ fn memory_page(
         }
     }
     truncated |= total > offset.saturating_add(items.len());
-    let mut response = Map::new();
-    response.insert("operation".into(), json!(operation));
-    response.insert("level".into(), json!(label));
-    response.insert("total".into(), json!(total));
     response.insert("truncated".into(), json!(truncated));
-    if let Some(id) = session_id {
-        response.insert("sessionId".into(), json!(redact::redact_owned(&id)));
-    }
-    let field = if level == MemoryLevel::Evidence {
-        "evidence"
-    } else {
-        "items"
-    };
     response.insert(field.into(), Value::Array(items));
-    status.write_json(&mut response);
     Ok(Value::Object(response))
 }
 
@@ -6002,6 +6042,57 @@ mod tests {
             assert_eq!(memory_details(&db, &req).unwrap()["total"], 2);
             assert_eq!(memory_evidence(&db, &req).unwrap()["total"], 2);
         }
+    }
+
+    #[test]
+    fn evidence_enforces_window_and_serialized_byte_ceiling() {
+        let db = fixture(false);
+        let mut req = SessionGraphQuery {
+            session_id: Some("s".into()),
+            limit: Some(usize::MAX),
+            seq: Some(24),
+            window_before: Some(usize::MAX),
+            ..Default::default()
+        };
+        let text = "𠀀🚀".repeat(2000);
+        for n in 1..=24 {
+            add_entry(&db, n, n, &text);
+        }
+        assert!(matches!(
+            memory_evidence(&db, &req),
+            Err(SessionGraphError::InvalidRequest(_))
+        ));
+        req.window_before = Some(DEFAULT_PAGE_LIMIT - 1);
+        for cap in [None, Some(0), Some(usize::MAX)] {
+            req.max_chars = cap;
+            let result = memory_evidence(&db, &req).unwrap();
+            assert_eq!(result["truncated"], true);
+            assert!(result.to_string().len() <= MAX_EVIDENCE_BYTES);
+            let rows = result["evidence"].as_array().unwrap();
+            assert_eq!(rows.len(), 3);
+            assert!(rows[2]["text"].as_str().unwrap().ends_with('…'));
+        }
+        req.seq = None;
+        req.window_before = None;
+        db.execute("UPDATE entry SET text = 'short'", []).unwrap();
+        let page = memory_evidence(&db, &req).unwrap();
+        assert_eq!(
+            page["evidence"].as_array().unwrap().len(),
+            DEFAULT_PAGE_LIMIT
+        );
+        assert_eq!(page["truncated"], true);
+
+        // The body alone fits, but repeated JSON-escaped metadata does not.
+        let id = "会话\"🚀".repeat(600);
+        db.execute("UPDATE session SET id=?1", params![id]).unwrap();
+        db.execute("UPDATE entry SET session_id=?1", params![id])
+            .unwrap();
+        req.session_id = Some(id);
+        let result = memory_evidence(&db, &req).unwrap();
+        let count = result["evidence"].as_array().unwrap().len();
+        assert!((1..DEFAULT_PAGE_LIMIT).contains(&count));
+        assert!(serde_json::to_vec(&result).unwrap().len() <= MAX_EVIDENCE_BYTES);
+        assert_eq!(result["truncated"], true);
     }
 
     #[test]
