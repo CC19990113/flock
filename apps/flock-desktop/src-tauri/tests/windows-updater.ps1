@@ -413,7 +413,32 @@ $script:target.Path = $env:FLOCK_CLI_HINT
 $rejected = $false
 try { & $stopDaemon } catch { $rejected = $_.Exception.Message -match 'does not match' }
 if (-not $rejected -or $script:stops -ne 0) { throw 'Unrelated health PID accepted' }
-$script:target.Path = $cli.ToUpperInvariant()
+$script:target.Path = '\\?\' + $cli.ToUpperInvariant()
+$env:FLOCK_DAEMON_IP = '127.0.0.1'
+$env:FLOCK_DAEMON_PORT = '47200'
+function Get-NetTCPConnection {
+    [CmdletBinding()]
+    param($State, $LocalPort)
+    if ($State -ne 'Listen' -or $LocalPort -ne 47200) { throw 'Unexpected listener query' }
+    [pscustomobject]@{ OwningProcess = $script:owner; LocalAddress = $script:address }
+}
+foreach ($row in @(@(102, '127.0.0.1'), @(101, '127.0.0.2'))) {
+    $script:owner, $script:address = $row
+    $rejected = $false
+    try { & $stopDaemon } catch { $rejected = $_.Exception.Message -match 'listener does not match' }
+    if (-not $rejected -or $script:stops -ne 0) { throw 'Unrelated listener accepted' }
+}
+$script:owner = 101
+$script:address = '127.0.0.1'
+# Verification-only mode must never stop a process, even on legacy health data.
+$readOnly = [scriptblock]::Create("& {`n$env:FLOCK_TEST_STOP_DAEMON`n} -CheckOnly")
+if ((& $readOnly) -ne 101 -or $script:stops -ne 0) { throw 'Identity check changed the daemon' }
+$env:FLOCK_DAEMON_PID = $null
+if ((& $readOnly) -ne 101 -or $script:stops -ne 0) { throw 'Legacy identity check failed' }
+$rejected = $false
+try { & $stopDaemon } catch { $rejected = $_.Exception.Message -match 'Invalid daemon PID' }
+if (-not $rejected -or $script:stops -ne 0) { throw 'Missing PID authorized a stop' }
+$env:FLOCK_DAEMON_PID = '101'
 & $stopDaemon
 if ($script:stops -ne 1) { throw 'Matching daemon was not stopped' }
-Write-Host "Windows update and daemon checks passed ($($cases.Count) update cases, 2 daemon cases)"
+Write-Host "Windows update and daemon checks passed ($($cases.Count) update cases, 7 daemon cases)"

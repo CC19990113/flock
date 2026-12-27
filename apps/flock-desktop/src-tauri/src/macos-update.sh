@@ -9,7 +9,9 @@ OLD_APP="$SWAP_DIR/previous.app"
 # Finish recovery even if logging fails, then return a failure status.
 result=0
 LOG_FILE=
-if [ -n "${FLOCK_LOG_DIR:-}" ] && mkdir -p "$FLOCK_LOG_DIR"; then
+if [ -n "${FLOCK_LOG_DIR:-}" ] && [ ! -L "$FLOCK_LOG_DIR" ] &&
+   mkdir -p "$FLOCK_LOG_DIR" && [ ! -L "$FLOCK_LOG_DIR/update-sync.log" ] &&
+   { [ ! -e "$FLOCK_LOG_DIR/update-sync.log" ] || [ -f "$FLOCK_LOG_DIR/update-sync.log" ]; }; then
   LOG_FILE="$FLOCK_LOG_DIR/update-sync.log"
 else
   printf 'Cannot create update log directory: %s\n' "${FLOCK_LOG_DIR:-<unset>}" >&2
@@ -93,7 +95,8 @@ if ! open "$TARGET_APP"; then
   exit 1
 fi
 rm -rf "$OLD_APP"
-if [ -w "$HOME/.cargo/bin" ] && [ -x "$HOME/.cargo/bin/flock" ] && [ ! -L "$HOME/.cargo/bin/flock" ]; then
+if [ ! -L "$HOME/.cargo" ] && [ ! -L "$HOME/.cargo/bin" ] && [ -w "$HOME/.cargo/bin" ] &&
+   [ -f "$HOME/.cargo/bin/flock" ] && [ -x "$HOME/.cargo/bin/flock" ] && [ ! -L "$HOME/.cargo/bin/flock" ]; then
   tmp_cli="$(mktemp "$HOME/.cargo/bin/flock.update.XXXXXXXX")" || exit "$result"
   if ! install -m 755 "$cli" "$tmp_cli" || ! mv "$tmp_cli" "$HOME/.cargo/bin/flock"; then
     rm -f "$tmp_cli"
