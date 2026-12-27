@@ -42,7 +42,7 @@ flowchart LR
 ## Core Capabilities
 
 ### 1. Autonomous Agent Collaboration & Idle-Debounce Queue
-- **Autonomous Discovery**: Agents inspect online peers, custom aliases (e.g., `claude` → `cc`, `chatgpt` → `codex`), and workspace context via `flock_roster`, `flock_list_sessions`, and the 9-operation `flock_sessiongraph`.
+- **Autonomous Discovery**: Agents inspect online peers, custom aliases (e.g., `claude` → `cc`, `chatgpt` → `codex`), and workspace context via `flock_roster`, `flock_list_sessions`, and `flock_sessiongraph`.
 - **Busy Queueing + Idle Debounce**: Messages to busy peers queue automatically and batch-deliver after an idle debounce window (`2000ms` default), guarded by hop limits, anti-echo checks, and a global Kill Switch.
 - **Unified Long-Poll Wakeup**: `flock_wait_inbox` covers `session_id` (Antigravity native `300s` background wakeup), `room_id`, and `goal_id` (up to `1800s`), keeps SSE sessions alive without premature idle disconnects, and returns a `status_snapshot` on timeout for seamless re-arming.
 
@@ -84,7 +84,7 @@ flowchart LR
 | --- | --- |
 | `flock_roster` | List registered local & remote peers, online status, aliases, inbound mode, and permissions |
 | `flock_list_sessions` | Discover live and historical sessions (idle/busy state & workspace path) for any peer |
-| `flock_sessiongraph` | 9-in-1 cross-harness & federated history search (`search` / `session` / `event` / `trace` / `timeline` / `workspaces` / `status` / `touched` / `index`, with `node` scope) |
+| `flock_sessiongraph` | Cross-harness and federated history (`search` / `recall` / `session` / `event` / `trace` / `timeline` / `workspaces` / `status` / `touched` / `index`, with `node` scope) |
 | `flock_send` | Non-blocking send to one or more peers (or `human`) via the busy-aware idle-debounce queue |
 | `flock_wait_inbox` | Universal long-poll waiter for room replies, Goal progress, or Antigravity native background wakeup |
 | `flock_room_history` | Read recent message history and metadata for a collaboration room |
@@ -194,8 +194,8 @@ flock apply all
 flock doctor
 
 # 3. Search cross-harness history, scan MCP / Skills, or send a message to a peer
-flock sessiongraph "auth token"
-flock sessiongraph "auth token" --node all   # Include paired remote machines
+flock sessiongraph "migration" --node local
+flock sessiongraph "migration" --node all   # Include paired remote machines
 flock mcp scan && flock skill scan
 flock send --to cc --new-session --cwd /path/to/repo "Review the latest diff"
 
@@ -266,7 +266,7 @@ flowchart LR
 - **8 Core Crates**:
   - [`crates/flock-core`](./crates/flock-core) — Domain models, trait boundaries, atomic writes, zero-interference guards, federation & `flock-invite://` DTOs, and secret redaction.
   - [`crates/flock-store`](./crates/flock-store) — `flock.db` (SQLite WAL + FTS5), Goal DAG locks, federation mapping tables, runtime command-log store, and `peers.toml` sync.
-  - [`crates/flock-sessiongraph`](./crates/flock-sessiongraph) — Pluggable `SessionSourceScanner`, Chinese bigram + BM25 search, 9-in-1 query engine, and work-record extraction.
+  - [`crates/flock-sessiongraph`](./crates/flock-sessiongraph) — Pluggable `SessionSourceScanner`, Chinese bigram + BM25 search, hybrid recall, and work-record extraction.
   - [`crates/flock-installer`](./crates/flock-installer) — Pluggable `HarnessInstallerAdapter`, `detect` / `apply` / `rollback` / `doctor`, and `stash.json`.
   - [`crates/flock-assets`](./crates/flock-assets) — Pluggable `HarnessAssetProvider`, unified MCP / Skills library, and `assets-stash.json`.
   - [`crates/flock-hub`](./crates/flock-hub) — Axum HTTP/WS server, `WsAdapterBus`, `/mcp` (11 tools), embedded loopback Web Console (`web_ui.rs`), Goal DAG scheduler, federation gateway, `McpHubRuntime`, and idle-debounce queue.
