@@ -4,7 +4,7 @@ import type {
   SessionGraphTimelineSession, SessionGraphTouchedFile, SessionGraphTouchedResponse,
   SessionGraphWarnings, SessionGraphUnavailableNode,
 } from "../../../../types";
-import { listProgress, mergeRemoteErrors, mergeUnavailableNodes, type QueryReadStatus } from "./results";
+import { listProgress, mergeRemoteErrors, mergeUnavailableNodes, validDiagnostics, type QueryReadStatus } from "./results";
 
 export type FeedResponse = SessionGraphRecallResponse | SessionGraphSearchResponse
   | SessionGraphTouchedResponse | SessionGraphTimelineResponse;
@@ -64,7 +64,8 @@ export function appendRows<T extends FeedItem>(previous: T[], items: T[], retryH
   const rows = previous.slice();
   for (const item of items) {
     const node = item.nodeId?.trim();
-    const row = retryHub && (!node || node.toLowerCase() === "all") ? { ...item, nodeId: retryHub } : item;
+    if (retryHub && node && node !== retryHub) throw new Error("Unexpected retry node");
+    const row = retryHub && !node ? { ...item, nodeId: retryHub } : item;
     const key = feedKey(row);
     if (seen.has(key)) continue;
     seen.add(key);
@@ -76,6 +77,7 @@ export function appendRows<T extends FeedItem>(previous: T[], items: T[], retryH
 export function readFeedPage(
   response: FeedResponse, offset: number, prior?: FeedPage, retryHub?: string,
 ): FeedPage {
+  if (!validDiagnostics(response)) throw new Error("Invalid memory diagnostics");
   const page: FeedPage = {
     cards: [], hits: [], files: [], sessions: [], total: 0, totalChars: 0, estimatedTokens: 0,
     nextOffset: null, retryOffset: null, status: "complete", seen: new Set(),

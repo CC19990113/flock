@@ -148,6 +148,17 @@ export const SendMemoryDialog: React.FC<SendMemoryDialogProps> = ({
   }, [activeRooms, open, payload, sortedPeers]);
 
   useEffect(() => {
+    if (!open || !online || peersLoading || peersError) return;
+    if (selectedPeerIds.some(id => !sortedPeers.some(peer => peer.id === id))) {
+      // Require a new choice instead of silently sending to a subset of the
+      // recipients, or leaving an invisible, unremovable selection behind.
+      setSelectedPeerIds([]);
+      setExistingSessionId("");
+      setErrorMsg(labels.chooseTarget);
+    }
+  }, [open, online, peersLoading, peersError, selectedPeerIds, sortedPeers, labels.chooseTarget]);
+
+  useEffect(() => {
     if (!open || !online) abortSubmit(true);
     return () => {
       controllerRef.current?.abort();
@@ -234,6 +245,7 @@ export const SendMemoryDialog: React.FC<SendMemoryDialogProps> = ({
     selectedPeerIds.some(id => !sortedPeers.some(peer => peer.id === id));
 
   const togglePeer = (peerId: string) => {
+    setErrorMsg(null);
     setExistingSessionId("");
     setSelectedPeerIds((current) =>
       current.includes(peerId)

@@ -249,6 +249,23 @@ describe("SessionGraph anchor reads", () => {
 });
 
 describe("workbench pagination", () => {
+  it("rejects a retry page owned by another hub without removing the pending warning", () => {
+    const first = readFeedPage({ ...recall, remoteErrors: [warning], degraded: true }, 0);
+    expect(() => readFeedPage({ ...recall, cards: [east] }, 0, first, warning.hubId))
+      .toThrow(/node/i);
+    expect(first.remoteErrors).toEqual([warning]);
+    expect(first.cards).toEqual([east, west]);
+  });
+
+  it("rejects malformed federation diagnostics before they reach the workbench", () => {
+    for (const invalid of [
+      { unavailableNodes: [{ hubId: "hub-s", displayName: "South", reason: {} }] },
+      { remoteErrors: [{ ...warning, hubId: 1 }] },
+    ]) {
+      expect(() => readFeedPage({ ...recall, ...invalid } as unknown as typeof recall, 0)).toThrow();
+    }
+  });
+
   it.each(["candidateCapped", "snippetsClipped"] as const)(
     "ends a clipped page without offering a phantom continuation for %s", flag => {
       const unavailableNodes = [{ hubId: "hub-s", displayName: "South", reason: "offline" }];

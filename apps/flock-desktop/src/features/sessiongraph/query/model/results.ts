@@ -133,6 +133,14 @@ function isRemoteError(value: unknown): value is SessionGraphRemoteError {
     && typeof value.error === "string";
 }
 
+export function validDiagnostics(value: unknown): boolean {
+  return record(value)
+    && (value.remoteErrors === undefined || (Array.isArray(value.remoteErrors) && value.remoteErrors.every(isRemoteError)))
+    && (value.unavailableNodes === undefined || (Array.isArray(value.unavailableNodes) && value.unavailableNodes.every(isUnavailableNode)))
+    && (value.degraded === undefined || typeof value.degraded === "boolean")
+    && [value.degradedReason, value.degraded_reason].every(reason => reason == null || typeof reason === "string");
+}
+
 function isItem(item: unknown, operation: SessionGraphQueryRequest["operation"]): item is ResultItem {
   if (!record(item) || !text(item.source) || !text(item.sessionId)
     || typeof item.workspace !== "string" || (item.title != null && typeof item.title !== "string")

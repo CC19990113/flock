@@ -28,6 +28,7 @@ import {
   appendRows, feedKey, mergeWarnings, readFeedPage,
   type FeedPage, type FeedRequest, type FeedResponse,
 } from "../features/sessiongraph/query/model/feed";
+import { validDiagnostics } from "../features/sessiongraph/query/model/results";
 import { earlierBoundary, mergeWindow } from "../features/sessiongraph/query/model/preview";
 import { MemoryCommandDeck } from "./memory/MemoryCommandDeck";
 import { MemoryDashboard } from "./memory/MemoryDashboard";
@@ -274,8 +275,9 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
           node: retry?.hubId ?? node, limit: 5,
         });
         if (errorsGenRef.current !== gen) return;
-        if (!Array.isArray(res.cards)) throw new Error("Invalid recent errors response");
-        setRecentErrors(prev => appendRows(retry ? prev : [], res.cards, retry?.hubId));
+        if (!Array.isArray(res.cards) || !validDiagnostics(res)) throw new Error("Invalid recent errors response");
+        const cards = appendRows([], res.cards, retry?.hubId);
+        setRecentErrors(prev => retry ? appendRows(prev, cards) : cards);
         setDashboardWarnings(prev => mergeWarnings(retry ? prev : undefined, res, retry?.hubId));
       } catch (err) {
         if (errorsGenRef.current === gen) setDashboardError(errorText(err));
@@ -310,7 +312,7 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
       try {
         const st = await api.sessionGraphStatus(node);
         if (metaGenRef.current !== gen) return;
-        if (typeof st?.indexed !== "boolean") throw new Error("Invalid index status");
+        if (typeof st?.indexed !== "boolean" || !validDiagnostics(st)) throw new Error("Invalid index status");
         setStatus(st);
         if (!st.indexed) {
           invalidateIndex();
@@ -326,7 +328,7 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
           operation: "workspaces", limit: 50, node,
         });
         if (metaGenRef.current !== gen) return;
-        if (!Array.isArray(ws.workspaces)) throw new Error("Invalid workspaces response");
+        if (!Array.isArray(ws.workspaces) || !validDiagnostics(ws)) throw new Error("Invalid workspaces response");
         setWorkspaces(ws.workspaces);
         setWorkspaceWarnings(ws);
       } catch (err) {
@@ -358,7 +360,7 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
         if (metaGenRef.current !== gen) return;
         const fresh = nodeFilter === hubId ? peer : await api.sessionGraphStatus(nodeFilter);
         if (metaGenRef.current !== gen) return;
-        if (typeof fresh?.indexed !== "boolean") throw new Error("Invalid index status");
+        if (typeof fresh?.indexed !== "boolean" || !validDiagnostics(fresh)) throw new Error("Invalid index status");
         if (!fresh.indexed) invalidateIndex();
         setStatus(fresh);
         if (!fresh.indexed) return;
@@ -371,7 +373,7 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
         if (metaGenRef.current !== gen) return;
         const fresh = nodeFilter === hubId ? peer : await read(nodeFilter);
         if (metaGenRef.current !== gen) return;
-        if (!Array.isArray(fresh.workspaces)) throw new Error("Invalid workspaces response");
+        if (!Array.isArray(fresh.workspaces) || !validDiagnostics(fresh)) throw new Error("Invalid workspaces response");
         setWorkspaces(fresh.workspaces);
         setWorkspaceWarnings(fresh);
       }
