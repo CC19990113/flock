@@ -1,17 +1,45 @@
+try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) } catch {}
 $ErrorActionPreference = 'Stop'
-# Certificates may rotate. Require a timestamp and the same verified publisher.
-function Get-FlockPublisher([string]$Path) {
-    $signature = Get-AuthenticodeSignature -LiteralPath $Path
-    if ($signature.Status -ne 'Valid' -or $signature.SignatureType -ne 'Authenticode' -or
-        $null -eq $signature.TimeStamperCertificate -or
-        $null -eq $signature.SignerCertificate -or
-        [string]::IsNullOrWhiteSpace($signature.SignerCertificate.Subject)) {
-        throw "Missing, invalid or untimestamped Authenticode signature on $Path"
+
+# Return a three-state Authenticode summary so unsigned beta installs remain
+# possible without allowing a signed installation to downgrade silently.
+function Get-FlockAuthenticodeState([string]$Path) {
+    try {
+        $signature = Get-AuthenticodeSignature -LiteralPath $Path
+    } catch {
+        return [pscustomobject]@{ State = 'Invalid'; Publisher = $null }
     }
-    return $signature.SignerCertificate.Subject
+    if ($null -eq $signature) {
+        return [pscustomobject]@{ State = 'Invalid'; Publisher = $null }
+    }
+    if ($signature.Status -eq 'NotSigned') {
+        return [pscustomobject]@{ State = 'NotSigned'; Publisher = $null }
+    }
+    if ($signature.Status -eq 'Valid' -and
+        $signature.SignatureType -eq 'Authenticode' -and
+        $null -ne $signature.TimeStamperCertificate -and
+        $null -ne $signature.SignerCertificate -and
+        -not [string]::IsNullOrWhiteSpace($signature.SignerCertificate.Subject)) {
+        return [pscustomobject]@{
+            State = 'Valid'
+            Publisher = $signature.SignerCertificate.Subject
+        }
+    }
+    return [pscustomobject]@{ State = 'Invalid'; Publisher = $null }
 }
 
-$publisher = Get-FlockPublisher $env:FLOCK_APP_EXE
-if ((Get-FlockPublisher $env:FLOCK_INSTALLER) -cne $publisher) {
-    throw 'Flock installer publisher does not match the installed app'
+$appSig = Get-FlockAuthenticodeState $env:FLOCK_APP_EXE
+$installerSig = Get-FlockAuthenticodeState $env:FLOCK_INSTALLER
+if ($appSig.State -eq 'Valid') {
+    $publisher = $appSig.Publisher
+    if ($installerSig.State -ne 'Valid' -or $installerSig.Publisher -cne $publisher) {
+        throw "Signed Flock app requires a Valid installer with the same publisher (installer state: $($installerSig.State))"
+    }
+} elseif ($appSig.State -eq 'NotSigned') {
+    $publisher = $null
+    if ($installerSig.State -ne 'NotSigned' -and $installerSig.State -ne 'Valid') {
+        throw "Unsigned Flock beta requires a NotSigned or Valid installer (installer state: $($installerSig.State))"
+    }
+} else {
+    throw "Installed Flock app has an Invalid Authenticode signature state: $($appSig.State)"
 }

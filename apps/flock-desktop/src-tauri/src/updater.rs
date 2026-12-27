@@ -1735,7 +1735,7 @@ try {
   $installerLock = $null
   $logStatus = @{ Failure = $null }
   # The redirected diagnostic file must preserve non-ASCII paths on PowerShell 5.1.
-  [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+  try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) } catch {}
 
   function Write-UpdateLog([string]$Message) {
     $line = "[$([DateTime]::UtcNow.ToString('o'))] [windows-update] $Message"
@@ -1867,9 +1867,16 @@ try {
   }
   $result.phase = 'installed_publisher'
   # Desktop also starts the bundled CLI. Verify both before running either.
+  # A signed build must stay signed by the same publisher. An unsigned beta
+  # may install an unsigned or signed build, but never an invalid/tampered one.
   foreach ($installed in @($flockApp, $flockExe)) {
-    if ((Get-FlockPublisher $installed) -cne $publisher) {
-      throw "Unexpected publisher on installed executable: $installed"
+    $installedSig = Get-FlockAuthenticodeState $installed
+    if ($null -ne $publisher) {
+      if ($installedSig.State -ne 'Valid' -or $installedSig.Publisher -cne $publisher) {
+        throw "Installed executable does not match the expected Authenticode publisher (state: $($installedSig.State)): $installed"
+      }
+    } elseif ($installedSig.State -eq 'Invalid') {
+      throw "Installed executable has an Invalid Authenticode signature state: $installed"
     }
   }
 
@@ -2873,7 +2880,7 @@ notavalidhash  Flock_0.2.6_x64-setup.exe
 
         let wait = script.find("Start-Sleep -Milliseconds 250").unwrap();
         let verify = script
-            .find("Get-FlockPublisher $env:FLOCK_INSTALLER")
+            .find("$appSig = Get-FlockAuthenticodeState $env:FLOCK_APP_EXE")
             .unwrap();
         assert!(script.find("try {").unwrap() < wait && wait < verify);
         let stop = script
@@ -2921,7 +2928,20 @@ notavalidhash  Flock_0.2.6_x64-setup.exe
         assert!(!script.contains("FLOCK_CLI_HINT"));
         assert!(script.find("$_.Handle").unwrap() < stop);
         assert!(script.find("ComputeHash($installerLock)").unwrap() < verify);
-        assert!(script.find("Get-FlockPublisher $installed").unwrap() < apply_continue);
+        assert!(
+            script
+                .find("Get-FlockAuthenticodeState $installed")
+                .unwrap()
+                < apply_continue
+        );
+        assert!(!script.contains("Get-FlockPublisher"));
+        assert!(script.contains("$publisher = $appSig.Publisher"));
+        assert!(script.contains("$publisher = $null"));
+        assert!(script.contains("$installedSig.Publisher -cne $publisher"));
+        assert!(script.contains("$installedSig.State -eq 'Invalid'"));
+        assert!(script.contains(
+            "try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) } catch {}"
+        ));
         assert!(script.contains("PathType Leaf"));
         assert!(!script.contains("Get-Command flock.exe"));
         assert!(script.contains("'/S'"));
@@ -2944,15 +2964,19 @@ notavalidhash  Flock_0.2.6_x64-setup.exe
         assert!(template.contains("!insertmacro CheckIfAppIsRunning"));
         assert!(template.contains("!ifmacrodef NSIS_HOOK_PREINSTALL"));
         assert!(template.contains("!insertmacro NSIS_HOOK_PREUNINSTALL"));
+        assert!(template.contains("!insertmacro NSIS_HOOK_POSTINSTALL"));
 
         let hooks = include_str!("../nsis/installer-hooks.nsh");
         let preinstall = hooks.find("!macro NSIS_HOOK_PREINSTALL").unwrap();
         let preuninstall = hooks.find("!macro NSIS_HOOK_PREUNINSTALL").unwrap();
+        let postinstall = hooks.find("!macro NSIS_HOOK_POSTINSTALL").unwrap();
         assert!(hooks[..preinstall].contains("flock-stop-installed-cli.ps1"));
         assert!(hooks[..preinstall].contains("$INSTDIR"));
-        assert!(preinstall < preuninstall);
-        assert!(hooks[preinstall..preuninstall].contains("!insertmacro FlockStopInstalledCli"));
-        assert!(hooks[preuninstall..].contains("!insertmacro FlockStopInstalledCli"));
+        assert!(hooks[..preinstall].contains("-Mode \"${Mode}\""));
+        assert!(preinstall < preuninstall && preuninstall < postinstall);
+        assert!(hooks[preinstall..preuninstall].contains("FlockStopInstalledCli PreInstall"));
+        assert!(hooks[preuninstall..postinstall].contains("FlockStopInstalledCli PreUninstall"));
+        assert!(hooks[postinstall..].contains("FlockStopInstalledCli PostInstall"));
 
         let windows_config: serde_json::Value =
             serde_json::from_str(include_str!("../tauri.windows.bundle.conf.json")).unwrap();

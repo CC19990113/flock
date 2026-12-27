@@ -43,7 +43,8 @@ if ((Get-Content -LiteralPath $Path -Tail 1) -ne 'signed') { throw "Unverified f
             $template = Get-Content -LiteralPath (Join-Path $tauriRoot $nsis.template) -Raw
             if ($template -match '(?m)^\s*Page\s+custom\s+PageReinstall\b' -or
                 $template -notmatch '!ifmacrodef NSIS_HOOK_PREINSTALL' -or
-                $template -notmatch '!insertmacro NSIS_HOOK_PREUNINSTALL') {
+                $template -notmatch '!insertmacro NSIS_HOOK_PREUNINSTALL' -or
+                $template -notmatch '!insertmacro NSIS_HOOK_POSTINSTALL') {
                 throw 'Custom NSIS template must overwrite in place and retain install hooks'
             }
             foreach ($sectionName in @('Install', 'Uninstall')) {
@@ -63,7 +64,12 @@ if ((Get-Content -LiteralPath $Path -Tail 1) -ne 'signed') { throw "Unverified f
             $hooks = Get-Content -LiteralPath (Join-Path $tauriRoot $nsis.installerHooks) -Raw
             if ($hooks -notmatch 'NSIS_HOOK_PREINSTALL' -or
                 $hooks -notmatch 'NSIS_HOOK_PREUNINSTALL' -or
-                $hooks -notmatch 'flock-stop-installed-cli\.ps1') {
+                $hooks -notmatch 'NSIS_HOOK_POSTINSTALL' -or
+                $hooks -notmatch 'flock-stop-installed-cli\.ps1' -or
+                $hooks -notmatch '-Mode "\$\{Mode\}"' -or
+                $hooks -notmatch 'FlockStopInstalledCli PreInstall' -or
+                $hooks -notmatch 'FlockStopInstalledCli PreUninstall' -or
+                $hooks -notmatch 'FlockStopInstalledCli PostInstall') {
                 throw 'NSIS hooks must stop the installed CLI before overwrite and uninstall'
             }
             if ($expectUnsigned) {

@@ -20,7 +20,9 @@ $env:FLOCK_CLI_HINT = Join-Path $root 'unrelated\flock.exe'
 $env:LOCALAPPDATA = $root
 $cli = Join-Path $resources 'flock.exe'
 Set-Content -LiteralPath $env:FLOCK_APP_EXE -Value 'desktop fixture'
-Add-Type -OutputAssembly $cli -OutputType ConsoleApplication -TypeDefinition @'
+$compiler = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+$env:FLOCK_FIXTURE_TARGET = $cli
+$env:FLOCK_FIXTURE_SOURCE = @'
 using System;
 public class TestCli {
     public static int Main(string[] args) {
@@ -31,20 +33,48 @@ public class TestCli {
     }
 }
 '@
+& $compiler -NoProfile -NonInteractive -Command 'Add-Type -OutputAssembly $env:FLOCK_FIXTURE_TARGET -OutputType ConsoleApplication -TypeDefinition $env:FLOCK_FIXTURE_SOURCE'
+if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $cli -PathType Leaf)) {
+    throw 'Failed to compile the Flock CLI fixture'
+}
+Remove-Item Env:FLOCK_FIXTURE_TARGET, Env:FLOCK_FIXTURE_SOURCE
 
 function Get-AuthenticodeSignature {
     param([string]$LiteralPath)
+    $status = 'Valid'
+    $signatureType = 'Authenticode'
     $publisher = 'CN=Flock Test'
-    if (($case -eq 'foreign-installer' -and $LiteralPath -eq $env:FLOCK_INSTALLER) -or
+    if ($case -eq 'unsigned-to-unsigned') {
+        $status = 'NotSigned'
+        $signatureType = 'None'
+    } elseif ($case -eq 'unsigned-tampered-installer') {
+        $status = if ($LiteralPath -eq $env:FLOCK_INSTALLER) { 'HashMismatch' } else { 'NotSigned' }
+        if ($status -eq 'NotSigned') { $signatureType = 'None' }
+    } elseif ($case -eq 'unsigned-tampered-cli') {
+        $status = if ($LiteralPath -eq $cli) { 'HashMismatch' } else { 'NotSigned' }
+        if ($status -eq 'NotSigned') { $signatureType = 'None' }
+    } elseif ($case -eq 'unsigned-to-signed') {
+        if ($LiteralPath -eq $env:FLOCK_APP_EXE -and -not $script:installed) {
+            $status = 'NotSigned'
+            $signatureType = 'None'
+        }
+    } elseif ($case -eq 'signed-to-unsigned') {
+        if ($LiteralPath -eq $env:FLOCK_INSTALLER) {
+            $status = 'NotSigned'
+            $signatureType = 'None'
+        }
+    } elseif (($case -eq 'foreign-installer' -and $LiteralPath -eq $env:FLOCK_INSTALLER) -or
         ($case -eq 'foreign-cli' -and $LiteralPath -eq $cli) -or
         ($case -eq 'foreign-app' -and $script:installed -and $LiteralPath -eq $env:FLOCK_APP_EXE)) {
         $publisher = 'CN=Other'
     }
+    $signer = if ($status -eq 'NotSigned') { $null } else { [pscustomobject]@{ Subject = $publisher } }
+    $timestamp = if ($status -eq 'NotSigned') { $null } else { 'timestamp' }
     [pscustomobject]@{
-        Status = 'Valid'
-        SignatureType = 'Authenticode'
-        SignerCertificate = [pscustomobject]@{ Subject = $publisher }
-        TimeStamperCertificate = 'timestamp'
+        Status = $status
+        SignatureType = $signatureType
+        SignerCertificate = $signer
+        TimeStamperCertificate = $timestamp
     }
 }
 function Start-Sleep { param($Milliseconds) }
@@ -103,7 +133,8 @@ function Start-Process {
 
 $cases = @('success', 'exited', 'already-running', 'wrong-hash', 'foreign-installer',
         'denied', 'install-failed', 'foreign-cli', 'foreign-app', 'apply-failed',
-        'dir-blocked', 'file-locked')
+        'dir-blocked', 'file-locked', 'unsigned-to-unsigned', 'unsigned-to-signed',
+        'signed-to-unsigned', 'unsigned-tampered-installer', 'unsigned-tampered-cli')
 if ($WorkerCase) { $cases = @($WorkerCase) }
 foreach ($case in $cases) {
     $script:stops = 0
@@ -149,8 +180,10 @@ foreach ($case in $cases) {
     try { & $update } catch { $failure = $_.Exception.Message } finally {
         if ($lock) { $lock.Dispose() }
     }
-    $precheckFailed = $case -in @('wrong-hash', 'foreign-installer')
-    $apply = $case -in @('success', 'exited', 'already-running', 'apply-failed', 'dir-blocked')
+    $precheckFailed = $case -in @('wrong-hash', 'foreign-installer', 'signed-to-unsigned',
+        'unsigned-tampered-installer')
+    $apply = $case -in @('success', 'exited', 'already-running', 'apply-failed', 'dir-blocked',
+        'unsigned-to-unsigned', 'unsigned-to-signed')
     $expectError = -not $apply -or $case -in @('apply-failed', 'dir-blocked')
     if ([bool]$failure -ne $expectError -or $script:stops -ne [int](-not $precheckFailed) -or
         $script:installed -ne (-not $precheckFailed -and $case -ne 'denied') -or
