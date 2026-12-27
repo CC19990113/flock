@@ -9,6 +9,8 @@ import { peer, room } from "../../../tests/ui/shared/data";
 const { app, sessiongraph: sg, settings, goals } = getMessages("en");
 const enabled = (process.env.VITE_FLOCK_UI_SHELL ?? "1") === "1" &&
   (process.env.VITE_FLOCK_UI_SESSIONGRAPH ?? "1") === "1";
+const operations = (process.env.VITE_FLOCK_UI_SHELL ?? "1") === "1" &&
+  process.env.VITE_FLOCK_UI_OPERATIONS === "1";
 const button = (root: Page | Locator, name: string) => root.getByRole("button", { name, exact: true });
 const pane = (page: Page) => page.locator(".gm-inspector-pane");
 const transcript = (page: Page) => pane(page).locator(".gm-transcript");
@@ -253,14 +255,22 @@ if (!enabled) {
     const section = page.locator("main section").filter({ has: check });
     await expect(section).toContainText("0.3.8");
     await button(section, settings.update.installBtn).click();
-    await expect(section.getByRole("alert")).toContainText("Offline install failed");
+    if (operations) {
+      await expect(section.getByRole("alert")).toContainText("Offline install failed");
+    } else {
+      await expect(page.getByText(/Offline install failed/)).toBeVisible();
+    }
     expect(desktop.commands.filter(c => c === "download_and_install_update")).toHaveLength(1);
     failure = true;
     await check.click();
-    await expect(section.getByRole("alert")).toContainText("Offline check failed");
+    if (operations) {
+      await expect(section.getByRole("alert")).toContainText("Offline check failed");
+    } else {
+      await expect(page.getByText(/Offline check failed/)).toBeVisible();
+    }
     failure = false;
     await check.click();
-    await expect(section.getByRole("alert")).toHaveCount(0);
+    if (operations) await expect(section.getByRole("alert")).toHaveCount(0);
     await expect(section).toContainText("0.3.8");
     expect(desktop.commands.filter(c => c === "check_app_update").length).toBeGreaterThanOrEqual(3);
   });

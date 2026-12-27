@@ -7,7 +7,7 @@ const chrome = process.platform === "win32" &&
 // R2/R3 still check for a literal "1" when Playwright collects their specs.
 // Resolve the default only in this test process, after Vite has built the app.
 const roomsPage = (process.env.VITE_FLOCK_UI_SHELL ?? "1") === "1" &&
-  (process.env.VITE_FLOCK_UI_ROOMS ?? "1") === "1";
+  process.env.VITE_FLOCK_UI_ROOMS === "1";
 if (roomsPage) process.env.VITE_FLOCK_UI_ROOMS ??= "1";
 
 export default defineConfig({

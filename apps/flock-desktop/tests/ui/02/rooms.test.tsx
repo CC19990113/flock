@@ -65,7 +65,7 @@ it("routes only the requested room view and shares the controller's stream and l
     const shell = process.env.VITE_FLOCK_UI_SHELL;
     const rooms = process.env.VITE_FLOCK_UI_ROOMS;
     const workspace = shell === undefined || shell === "1";
-    const enabled = workspace && (rooms === undefined || rooms === "1");
+    const enabled = workspace && rooms === "1";
     expect(/<aside\b[^>]*\bdata-rail=/.test(markup)).toBe(workspace);
     expect(markup.includes("data-rooms-page")).toBe(enabled);
     expect(markup.includes('class="split-view"')).toBe(!enabled);
