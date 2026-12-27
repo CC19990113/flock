@@ -1815,6 +1815,11 @@ async fn main() -> Result<()> {
         return daemon_res;
     }
 
+    // Diagnostics must not initialize or modify the command log.
+    if matches!(cli.command, Commands::Doctor) {
+        return execute_command(cli.command, cli.json, &build_http_client()?, &base_url).await;
+    }
+
     let cmd_label = command_label(&cli.command);
     // Do not persist vault contents or generated context in command history.
     let private_memory = matches!(

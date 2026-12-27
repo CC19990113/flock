@@ -1357,14 +1357,11 @@ fn run_vault_action(root: &Path, params: &FlockMemoryParams) -> Result<Value, Er
             };
             let report = store
                 .consolidate_if_match(&req, condition)
-                .map_err(map_memory_error)?;
+                .map_err(map_memory_error)?
+                .for_response();
             let mut result = json!(report);
             result["indexLines"] = json!(report.index_lines);
             result["indexBytes"] = json!(report.index_bytes);
-            if req.dry_run {
-                result["removed"] = json!(0);
-                result["stale_removed"] = json!(0);
-            }
             Ok(result)
         }
         _ => Err(sg_invalid("expected a vault action")),
@@ -2530,17 +2527,20 @@ impl rmcp::ServerHandler for FlockMcpServer {
             .unwrap_or_default();
 
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
-        let res = Self::tool_router().call(tcc).await.map_err(|err| {
-            // Include deserialization failures (negative unsigned values, explicit null, etc.).
-            if tool_name == "flock_sessiongraph"
-                && err.code == ErrorCode::INVALID_PARAMS
-                && err.data.is_none()
-            {
-                sg_invalid(err.message)
-            } else {
-                err
-            }
-        });
+        let router = Self::tool_router();
+        // ToolRouter::call turns decoding failures into isError text. Use
+        // the enabled route's typed error before rmcp drops its error code.
+        let res = if tool_name == "flock_sessiongraph" && router.has_route(&tool_name) {
+            (router.map[tool_name.as_str()].call)(tcc).await.map_err(|err| {
+                if err.code == ErrorCode::INVALID_PARAMS && err.data.is_none() {
+                    sg_invalid(err.message)
+                } else {
+                    err
+                }
+            })
+        } else {
+            router.call(tcc).await
+        };
 
         let (ok, exit_code, mut output, mut error) = extract_mcp_tool_outcome(&res);
         if memory_call {
