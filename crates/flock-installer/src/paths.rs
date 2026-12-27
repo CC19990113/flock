@@ -188,10 +188,10 @@ pub fn resolve_repo_root() -> Option<PathBuf> {
         }
     }
 
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(root) = resolve_adapters_root_from_exe(&exe) {
-            return Some(root);
-        }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(root) = resolve_adapters_root_from_exe(&exe)
+    {
+        return Some(root);
     }
 
     let manifest_root = Path::new(env!("CARGO_MANIFEST_DIR"))
