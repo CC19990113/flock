@@ -1,5 +1,5 @@
 import type React from "react";
-import { sourceProgress } from "../features/sessiongraph/sync/model";
+import { sourceProgress, type SyncRunState } from "../features/sessiongraph/sync/model";
 import { computeOrbitLayout } from "../features/sessiongraph/sync/model/orbit";
 import { SyncAlerts } from "../features/sessiongraph/sync/view/SyncAlerts";
 import { SyncReport, syncFailures } from "../features/sessiongraph/sync/view/SyncReport";
@@ -34,7 +34,7 @@ interface SessionGraphWizardProps {
   syncing: boolean;
   expectedRunId: string | null;
   setupError: string | null;
-  pollError: string | null;
+  pollError: SyncRunState["pollError"];
   onRetrySetup: () => void;
   onSyncPending: (pending: boolean) => void;
   progress: SessionGraphProgressPayload | null;
@@ -258,7 +258,7 @@ function LegacyWizard(props: SessionGraphWizardProps) {
       }
     >
       <SyncAlerts online={online} setupError={props.setupError} pollError={props.pollError}
-        onRetrySetup={props.onRetrySetup} />
+        onRetrySetup={props.onRetrySetup} onRetrySync={stage === "syncing" ? runDiscovery : undefined} />
       {stage === "discovering" && (
             <div className="sg-radar-stage" role="status" aria-live="polite">
               <div className="sg-radar-rings" aria-hidden="true">

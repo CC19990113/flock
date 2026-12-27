@@ -3,7 +3,7 @@ import { api } from "../../../../api";
 import { usePreferences } from "../../../../PreferencesContext";
 import { useDesktop, type LegacyOverlayProps } from "../../../../runtime";
 import type { SessionGraphSourceDiscovery } from "../../../../types";
-import { selectProgress, validRunId } from "../model";
+import { selectProgress, UNCONFIRMED_STOP, validRunId } from "../model";
 import { useForeground } from "../model/foreground";
 import { syncMessages } from "./messages";
 
@@ -38,7 +38,7 @@ function describeError(reason: unknown) {
 // Both presentations mount this hook only for an open wizard. The shell owns
 // polling and WS delivery. A new POST must not reuse the previous run's result.
 export function useSyncWizard({
-  isOpen, syncing, progress: latest, expectedRunId, initialSetup, onSyncPending, onSyncStarted,
+  isOpen, syncing, progress: latest, expectedRunId, pollError, initialSetup, onSyncPending, onSyncStarted,
 }: LegacyOverlayProps["sync"]) {
   const { online } = useDesktop();
   const { reducedMotion, resolvedLocale } = usePreferences();
@@ -48,8 +48,12 @@ export function useSyncWizard({
   const status = selectProgress({ syncing, progress }, {
     foreground: foreground && online, visible: isOpen, reducedMotion,
   });
-  const [editing, setEditing] = useState(!syncing && !status.terminal);
-  const selecting = editing && !status.running;
+  const unconfirmed = status.running && pollError === UNCONFIRMED_STOP;
+  const [editing, setEditing] = useState<"select" | "retry" | null>(
+    !syncing && !status.terminal ? "select" : null,
+  );
+  // A matching frame supersedes manual recovery, including a fast terminal.
+  const selecting = editing === "retry" ? unconfirmed : editing === "select" && !status.running;
   const [scan, setScan] = useState(0);
   const [discovered, setDiscovered] = useState<SessionGraphSourceDiscovery[]>([]);
   const [scanning, setScanning] = useState(true);
@@ -57,16 +61,12 @@ export function useSyncWizard({
   const [draft, setDraft] = useState<string[] | null>(null);
   const [starting, setStarting] = useState(false);
   const [startError, setStartError] = useState<string | null>(null);
-  const pending = useRef(false);
-  const mounted = useRef(false);
+  const pending = useRef<(() => void) | null>(null);
 
+  useLayoutEffect(() => () => pending.current?.(), []);
   useLayoutEffect(() => {
-    mounted.current = true;
-    return () => { mounted.current = false; };
-  }, []);
-  useLayoutEffect(() => {
-    if (status.running) setEditing(false);
-  }, [status.running]);
+    if (editing && !selecting) setEditing(null);
+  }, [editing, selecting]);
 
   useEffect(() => {
     if (!selecting || !online) return;
@@ -94,13 +94,14 @@ export function useSyncWizard({
     sessions: selected.reduce((sum, row) => sum + row.session_count, 0),
     bytes: selected.reduce((sum, row) => sum + row.total_bytes, 0),
   };
-  const canStart = selecting && online && !syncing && !starting && !scanning && !discoverError && selected.length > 0;
+  const canStart = selecting && online && (!syncing || unconfirmed) &&
+    !starting && !scanning && !discoverError && selected.length > 0;
 
   function runDiscovery() {
-    if (pending.current || status.running) return;
+    if (pending.current || (status.running && !unconfirmed)) return;
     setStartError(null);
     setScanning(true);
-    setEditing(true);
+    setEditing(unconfirmed ? "retry" : "select");
     setScan(version => version + 1);
   }
 
@@ -118,23 +119,40 @@ export function useSyncWizard({
 
   async function handleStartSync() {
     if (!canStart || pending.current) return;
-    pending.current = true;
+    // The POST has no abort signal. Bound the UI wait and discard any late
+    // acknowledgement without assuming the server cancelled its work.
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<never>((_, reject) => {
+      const expire = () => reject(new Error(messages.startFailed));
+      timer = setTimeout(expire, 30_000);
+      pending.current = () => {
+        cancelled = true;
+        clearTimeout(timer);
+        onSyncPending(false);
+        expire();
+      };
+    });
     onSyncPending(true);
     setStarting(true);
     setStartError(null);
     try {
-      const result = await api.startSessionGraphSync({
+      const result = await Promise.race([deadline, api.startSessionGraphSync({
         sources: selectedSources, force: Boolean(initialSetup?.initialized), save_setup: true,
-      });
+      })]);
+      if (cancelled) return;
       if (!result?.started || !validRunId(result.run_id)) throw new Error(messages.startFailed);
       onSyncStarted(result.run_id);
-      if (mounted.current) setEditing(false);
+      setEditing(null);
     } catch (reason) {
-      if (mounted.current) setStartError(describeError(reason));
+      if (!cancelled) setStartError(describeError(reason));
     } finally {
-      pending.current = false;
-      onSyncPending(false);
-      if (mounted.current) setStarting(false);
+      clearTimeout(timer);
+      pending.current = null;
+      if (!cancelled) {
+        onSyncPending(false);
+        setStarting(false);
+      }
     }
   }
 

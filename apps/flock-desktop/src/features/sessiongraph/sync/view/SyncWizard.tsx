@@ -133,7 +133,7 @@ function OpenWizard(props: LegacyOverlayProps["sync"]) {
     >
       <div className={styles.stack} data-sync-wizard={wizard.stage}>
         <SyncAlerts online={wizard.online} setupError={props.setupError} pollError={props.pollError}
-          onRetrySetup={props.onRetrySetup} />
+          onRetrySetup={props.onRetrySetup} onRetrySync={wizard.stage === "syncing" ? wizard.runDiscovery : undefined} />
         {wizard.stage === "select" || wizard.stage === "discovering"
           ? <Sources wizard={wizard} />
           : <ProgressPanel wizard={wizard} />}

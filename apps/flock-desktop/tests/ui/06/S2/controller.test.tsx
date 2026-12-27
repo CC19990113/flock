@@ -4,7 +4,7 @@ import { api } from "../../../../src/api";
 import { useDesktopController, type Controller } from "../../../../src/app/controller";
 import { OverlayHost } from "../../../../src/app/OverlayHost";
 import { DesktopProvider, type LegacyOverlayProps } from "../../../../src/runtime";
-import { getScopeId } from "../../../../src/runtime/scope";
+import { getScopeId, resetScope } from "../../../../src/runtime/scope";
 import type { useConnection } from "../../../../src/runtime/connection";
 import { useSyncWizard, type Wizard } from "../../../../src/features/sessiongraph/sync/view/useSyncWizard";
 import { active } from "./cases";
@@ -52,6 +52,7 @@ async function connect() {
   const host = createHost();
   await host.render(<Screen />);
   await act(async () => connection.setOnline(true));
+  return host;
 }
 
 beforeEach(() => {
@@ -156,4 +157,112 @@ it("recovers from discovery failure and rejects a blank start response", async (
   await act(async () => { await wizard.handleStartSync(); });
   expect(wizard.startError).toBe(wizard.messages.startFailed);
   expect(model.sgRun).toMatchObject({ active: false, pending: null, expectedRunId: null });
+});
+
+it("releases a stalled start, drops buffered frames and ignores a late POST after a retry", async () => {
+  const late = Promise.withResolvers<{ started: boolean; run_id: string }>();
+  vi.spyOn(api, "startSessionGraphSync").mockReturnValueOnce(late.promise)
+    .mockResolvedValueOnce({ started: true, run_id: "next" });
+  await connect();
+  await act(async () => model.skipOnboarding());
+  await act(async () => { void wizard.handleStartSync(); });
+  await act(async () => push("first", "done"));
+  expect(model.sgRun.pending?.size).toBe(1);
+  await advance(30000);
+  expect(wizard.starting).toBe(false);
+  expect(wizard.startError).toBe(wizard.messages.startFailed);
+  expect(model.sgRun.pending).toBeNull();
+  expect(wizard.canStart).toBe(true);
+  await act(async () => { await wizard.handleStartSync(); });
+  await act(async () => late.resolve({ started: true, run_id: "first" }));
+  expect(model.sgRun).toMatchObject({ expectedRunId: "next", active: true, progress: null, pending: null });
+});
+
+it("cleans pending frames on wizard unmount and isolates a subsequent start", async () => {
+  const old = Promise.withResolvers<{ started: boolean; run_id: string }>();
+  const next = Promise.withResolvers<{ started: boolean; run_id: string }>();
+  vi.spyOn(api, "startSessionGraphSync").mockReturnValueOnce(old.promise).mockReturnValueOnce(next.promise);
+  await connect();
+  await act(async () => model.skipOnboarding());
+  await act(async () => { void wizard.handleStartSync(); });
+  await act(async () => push("old", "done"));
+  await act(async () => model.handleCloseWizard());
+  expect(model.sgRun.pending).toBeNull();
+  await act(async () => model.handleOpenWizard());
+  await act(async () => { void wizard.handleStartSync(); });
+  await act(async () => push("next", "done"));
+  await act(async () => old.resolve({ started: true, run_id: "old" }));
+  expect(model.sgRun.expectedRunId).toBeNull();
+  expect(model.sgRun.pending?.has("next")).toBe(true);
+  await act(async () => next.resolve({ started: true, run_id: "next" }));
+  expect(model.sgRun).toMatchObject({ expectedRunId: "next", active: false, progress: { phase: "done" } });
+});
+
+it("lets the user retry an unconfirmed stop without discarding the tracked run", async () => {
+  vi.mocked(api.sessionGraphSetup).mockResolvedValue({ ...setup, syncing: true, progress: active.progress });
+  vi.spyOn(api, "sessionGraphSyncStatus").mockResolvedValueOnce({ syncing: false, progress: null })
+    .mockResolvedValue({ syncing: false, progress: { ...active.progress, run_id: "  ", phase: "done" } });
+  const start = vi.spyOn(api, "startSessionGraphSync").mockResolvedValue({ started: true, run_id: "next" });
+  await connect();
+  await act(async () => model.skipOnboarding());
+  await advance(450);
+  expect(model.sgRun.pollError).not.toBeNull();
+  await act(async () => wizard.runDiscovery());
+  expect(wizard.canStart).toBe(true);
+  expect(model.sgSyncing).toBe(true);
+  expect(model.sgProgress).toBe(active.progress);
+  expect(start).not.toHaveBeenCalled();
+  await act(async () => push(active.progress.run_id, "writing"));
+  expect(wizard.stage).toBe("syncing");
+  expect(wizard.canStart).toBe(false);
+  expect(model.sgRun.pollError).toBeNull();
+  await advance(900);
+  expect(model.sgRun.pollError).not.toBeNull();
+  expect(model.sgProgress?.phase).toBe("writing");
+  await act(async () => model.handleCloseWizard());
+  await act(async () => model.handleOpenWizard());
+  await act(async () => wizard.runDiscovery());
+  expect(wizard.canStart).toBe(true);
+  await act(async () => { await wizard.handleStartSync(); });
+  await act(async () => push(active.progress.run_id, "done"));
+  expect(model.sgRun).toMatchObject({ expectedRunId: "next", active: true, progress: null, pollError: null });
+});
+
+it("cancels scheduled setup retries on disconnection, manual success and unmount", async () => {
+  const read = vi.mocked(api.sessionGraphSetup).mockRejectedValue(new Error("offline"));
+  const host = await connect();
+  await act(async () => connection.setOnline(false));
+  await advance(8000);
+  expect(read).toHaveBeenCalledTimes(1);
+  await act(async () => connection.setOnline(true));
+  read.mockResolvedValueOnce(setup);
+  await act(async () => model.retrySetup());
+  await advance(8000);
+  expect(read).toHaveBeenCalledTimes(3);
+  await act(async () => model.retrySetup());
+  await host.render(null);
+  expect(vi.getTimerCount()).toBe(0);
+  await advance(8000);
+  expect(read).toHaveBeenCalledTimes(4);
+});
+
+it.each(["reject", "scope change"])("discards an early terminal on POST %s", async outcome => {
+  const post = Promise.withResolvers<{ started: boolean; run_id: string }>();
+  vi.spyOn(api, "startSessionGraphSync").mockReturnValueOnce(post.promise);
+  const host = await connect();
+  await act(async () => model.skipOnboarding());
+  await act(async () => { void wizard.handleStartSync(); });
+  await act(async () => push("early", "done"));
+  expect(model.sgRun.pending?.has("early")).toBe(true);
+  if (outcome === "reject") {
+    await act(async () => post.reject(new Error("start unavailable")));
+    expect(wizard.startError).toBe("start unavailable");
+    expect(wizard.canStart).toBe(true);
+  } else {
+    resetScope();
+    await host.render(<Screen key={getScopeId()} />);
+    expect(vi.getTimerCount()).toBe(0);
+    await act(async () => post.resolve({ started: true, run_id: "early" }));
+  }
+  expect(model.sgRun).toMatchObject({ pending: null, expectedRunId: null, active: false, progress: null });
 });

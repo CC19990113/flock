@@ -2,6 +2,7 @@ import type { ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { SessionGraphWizard } from "../../../../src/components/SessionGraphWizard";
+import { UNCONFIRMED_STOP } from "../../../../src/features/sessiongraph/sync/model";
 import { SyncWizard } from "../../../../src/features/sessiongraph/sync/view";
 import * as hooks from "../../../../src/features/sessiongraph/sync/view/useSyncWizard";
 import { syncMessages } from "../../../../src/features/sessiongraph/sync/view/messages";
@@ -92,6 +93,14 @@ describe.each([
     const failed = show({ phase: "error", error: "write unavailable" });
     expect(failed).toContain('role="alert"');
     expect(failed).toContain("write unavailable");
+  });
+
+  it("offers manual recovery while an unidentified stop is being rechecked", () => {
+    const html = show({}, true, { pollError: UNCONFIRMED_STOP });
+    expect(html).toContain('role="alert"');
+    expect(html).toContain(m.unconfirmedStop);
+    expect(html).toContain(t.retrySyncBtn);
+    expect(html).toContain('aria-valuenow="50"');
   });
 
   it.each(["discoverError", "startError"])("announces %s on the selection step", key => {

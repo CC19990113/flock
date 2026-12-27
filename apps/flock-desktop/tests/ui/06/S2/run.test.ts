@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  initialSyncRun, isTerminalSyncPhase, reduceSyncRun, selectProgress, type SyncRunState,
+  initialSyncRun, isTerminalSyncPhase, reduceSyncRun, selectProgress, UNCONFIRMED_STOP, type SyncRunState,
 } from "../../../../src/features/sessiongraph/sync/model";
 import { active, foreground } from "./cases";
 
@@ -14,7 +14,9 @@ describe("Run identity and delivery order", () => {
   it.each(["", " ", "\t\n"])("rejects a blank ID %j on every transport", id => {
     expect(start(initialSyncRun, id)).toBe(initialSyncRun);
     expect(push(initialSyncRun, id)).toBe(initialSyncRun);
-    expect(reduceSyncRun(first, { type: "poll", syncing: false, progress: frame(id), revision: first.revision })).toBe(first);
+    const poll = { type: "poll", progress: frame(id), revision: first.revision } as const;
+    expect(reduceSyncRun(first, { ...poll, syncing: true })).toBe(first);
+    expect(reduceSyncRun(first, { ...poll, syncing: false })).toEqual({ ...first, pollError: UNCONFIRMED_STOP });
     expect(reduceSyncRun(initialSyncRun, { type: "setup", revision: 0, setup: {
       initialized: true, syncing: true, updated_at: 0, enabled_sources: [], progress: frame(id),
     } })).toBe(initialSyncRun);

@@ -39,11 +39,15 @@ export function validRunId(id: unknown): id is string {
   return typeof id === "string" && id.trim().length > 0;
 }
 
+// Without an ID a stop cannot retire the tracked run. Allow manual recovery
+// while listening for a matching progress frame.
+export const UNCONFIRMED_STOP = Symbol("unconfirmed stop");
+
 export interface SyncRunState {
   expectedRunId: string | null;
   active: boolean;
   progress: SessionGraphProgressPayload | null;
-  pollError: string | null;
+  pollError: string | typeof UNCONFIRMED_STOP | null;
   setupError: string | null;
   revision: number;
   // Only populated between submitting a POST and learning its run ID.
@@ -121,9 +125,10 @@ export function reduceSyncRun(state: SyncRunState, action: SyncAction): SyncRunS
     }
     case "poll":
       if (!state.active || action.revision !== state.revision) return state;
-      // An uncorrelated stop cannot finish the expected run. Surface the
-      // missing status without fabricating an error from the server.
-      if (!action.progress) return { ...state, pollError: action.syncing ? null : "" };
+      if (!action.syncing && !validRunId(action.progress?.run_id)) {
+        return state.pollError === UNCONFIRMED_STOP ? state : { ...state, pollError: UNCONFIRMED_STOP };
+      }
+      if (!action.progress) return { ...state, pollError: null };
       return acceptProgress(state, action.progress, action.syncing);
     case "pollError":
       return state.active && action.revision === state.revision ? { ...state, pollError: action.error } : state;
