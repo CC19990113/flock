@@ -43,7 +43,8 @@ if (-not $AllowUnsigned) {
     $config | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $overlay -Encoding utf8
     & pnpm --dir $desktop exec tauri bundle --config $overlay --bundles $bundles
 } else {
-    & pnpm --dir $desktop exec tauri bundle --config "$tauri/tauri.windows.bundle.conf.json" --bundles $bundles
+    $bundleConfig = (Resolve-Path -LiteralPath (Join-Path $tauri 'tauri.windows.bundle.conf.json')).Path
+    & pnpm --dir $desktop exec tauri bundle --config $bundleConfig --bundles $bundles
 }
 if ($LASTEXITCODE -ne 0) { throw "Tauri bundling failed ($LASTEXITCODE)" }
 

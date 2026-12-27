@@ -8,10 +8,13 @@ New-Item -ItemType Directory -Path $sandbox | Out-Null
 Push-Location -LiteralPath $sandbox
 try {
     $env:RUNNER_TEMP = $sandbox
-    $tauriDir = 'apps/flock-desktop/src-tauri'
+    $desktopDir = 'apps/flock-desktop'
+    $tauriDir = "$desktopDir/src-tauri"
     New-Item -ItemType Directory -Path 'scripts', 'target/release', "$tauriDir/win-resources" | Out-Null
     Copy-Item -LiteralPath "$source/scripts/bundle-windows.ps1" -Destination scripts
     Copy-Item -LiteralPath "$source/$tauriDir/tauri.windows.bundle.conf.json" -Destination $tauriDir
+    $tauriRoot = (Resolve-Path -LiteralPath $tauriDir).Path
+    $unsignedConfig = (Resolve-Path -LiteralPath "$tauriDir/tauri.windows.bundle.conf.json").Path
     Set-Content -LiteralPath target/release/flock.exe -Value 'cli'
     Set-Content -LiteralPath target/release/flock-iroh-gateway.exe -Value 'gateway'
     @'
@@ -23,30 +26,40 @@ if ((Get-Content -LiteralPath $Path -Tail 1) -ne 'signed') { throw "Unverified f
     $expectUnsigned = $false
     function pnpm {
         $configPath = $args[($args.IndexOf('--config') + 1)]
-        $config = Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json
-        if ($expectUnsigned) {
-            if ($configPath -ne "$tauriDir/tauri.windows.bundle.conf.json") {
-                throw "Unsigned bundle used unexpected Tauri config $configPath"
+        $dirIndex = $args.IndexOf('--dir')
+        if ($dirIndex -lt 0) { throw 'Expected pnpm to be invoked with --dir' }
+        Push-Location -LiteralPath $args[($dirIndex + 1)]
+        try {
+            if (-not (Test-Path -LiteralPath $configPath -PathType Leaf)) {
+                throw "Tauri config is not accessible from pnpm --dir: $configPath"
             }
-            if ($null -ne $config.bundle.windows) {
-                throw 'Unsigned bundle must not inject a signing command'
+            $config = Get-Content -LiteralPath $configPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+            if ($expectUnsigned) {
+                if (-not [IO.Path]::IsPathRooted($configPath) -or $configPath -ne $unsignedConfig) {
+                    throw "Unsigned bundle used unexpected Tauri config $configPath"
+                }
+                if ($null -ne $config.bundle.windows) {
+                    throw 'Unsigned bundle must not inject a signing command'
+                }
+            } else {
+                $command = $config.bundle.windows.signCommand
+                if ($command.cmd -ne 'pwsh.exe' -or $command.args[-1] -ne '%1' -or
+                    $config.bundle.resources.'win-resources/flock.exe' -ne 'flock.exe') {
+                    throw 'Tauri overlay is missing the signing command or the CLI resource'
+                }
             }
-        } else {
-            $command = $config.bundle.windows.signCommand
-            if ($command.cmd -ne 'pwsh.exe' -or $command.args[-1] -ne '%1' -or
-                $config.bundle.resources.'win-resources/flock.exe' -ne 'flock.exe') {
-                throw 'Tauri overlay is missing the signing command or the CLI resource'
+            if ($args[-1] -ne $expectedBundles) { throw "Unexpected bundle selection $($args[-1])" }
+            foreach ($format in $expectedBundles.Split(',')) {
+                $dir = "$tauriRoot/target/release/bundle/$format"
+                New-Item -ItemType Directory -Path $dir -Force | Out-Null
+                $suffix = if ($format -eq 'nsis') { 'x64-setup.exe' } else { 'x64_en-US.msi' }
+                $state = if ($expectUnsigned) { 'unsigned' } else { 'signed' }
+                Set-Content -LiteralPath "$dir/Flock_${version}_$suffix" -Value $state
             }
+            $global:LASTEXITCODE = 0
+        } finally {
+            Pop-Location
         }
-        if ($args[-1] -ne $expectedBundles) { throw "Unexpected bundle selection $($args[-1])" }
-        foreach ($format in $expectedBundles.Split(',')) {
-            $dir = "$tauriDir/target/release/bundle/$format"
-            New-Item -ItemType Directory -Path $dir -Force | Out-Null
-            $suffix = if ($format -eq 'nsis') { 'x64-setup.exe' } else { 'x64_en-US.msi' }
-            $state = if ($expectUnsigned) { 'unsigned' } else { 'signed' }
-            Set-Content -LiteralPath "$dir/Flock_${version}_$suffix" -Value $state
-        }
-        $global:LASTEXITCODE = 0
     }
 
     foreach ($version in @('1.2.3-beta.1', '1.2.3')) {
