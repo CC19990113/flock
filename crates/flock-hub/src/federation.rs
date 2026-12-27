@@ -512,6 +512,62 @@ fn merge_ws_and_http_fallback_error(ws_err: FlockError, http_err: FlockError) ->
     }
 }
 
+// A graph error may cross the trust boundary. Keep the HTTP classification
+// and WS failure category without forwarding any peer-provided diagnostics.
+fn graph_fallback_error(ws: FlockError, http: FlockError) -> FlockError {
+    let reason = match ws {
+        FlockError::PermissionDenied(_) => {
+            return FlockError::PermissionDenied(format!("WS permission denied ({http})"));
+        }
+        FlockError::NotFound(_) => "not found",
+        FlockError::InvalidRequest(_) => "invalid request",
+        FlockError::Internal(msg) if msg.contains("timed out") => "timeout",
+        _ => "transport or remote error",
+    };
+    let combined = |msg: String| format!("{msg} (WS RPC failed: {reason})");
+    match http {
+        FlockError::PermissionDenied(msg) => FlockError::PermissionDenied(combined(msg)),
+        FlockError::NotFound(msg) => FlockError::NotFound(combined(msg)),
+        FlockError::InvalidRequest(msg) => FlockError::InvalidRequest(combined(msg)),
+        FlockError::Internal(msg) => FlockError::Internal(combined(msg)),
+        other => other,
+    }
+}
+
+// The midpoint starts an HTTP read, not a new deadline. Keep the original
+// pending RPC alive in case the HTTP route fails or the WS finishes first.
+async fn finish_slow_graph_read(
+    ws: impl Future<Output = std::result::Result<Value, WsRpcError>>,
+    http: impl Future<Output = Result<Value>>,
+    deadline: Deadline,
+) -> Result<Value> {
+    tokio::pin!(ws, http);
+    tokio::select! {
+        biased;
+        result = &mut ws => match result {
+            Ok(value) => Ok(value),
+            Err(WsRpcError::Remote(err)) => Err(err),
+            Err(WsRpcError::Timeout(err) | WsRpcError::Transport(err)) => {
+                http.await.map_err(|http_err| graph_fallback_error(err, http_err))
+            }
+        },
+        result = &mut http => {
+            let http_err = match result {
+                Ok(value) => return Ok(value),
+                Err(err) => err,
+            };
+            // End at the fanout deadline so it cannot mask an HTTP failure
+            // (especially 401/403) with a generic timeout.
+            let ws_err = match tokio::time::timeout_at(deadline, ws).await {
+                Ok(Ok(value)) => return Ok(value),
+                Ok(Err(WsRpcError::Remote(err) | WsRpcError::Timeout(err) | WsRpcError::Transport(err))) => err,
+                Err(_) => graph_timeout(),
+            };
+            Err(graph_fallback_error(ws_err, http_err))
+        }
+    }
+}
+
 fn parse_remote_flock_error(raw: &str) -> FlockError {
     if let Some(rest) = raw.strip_prefix("not found: ") {
         FlockError::NotFound(rest.to_string())
@@ -1719,23 +1775,42 @@ impl FederationManager {
         {
             return Err(graph_read_only_error());
         }
+        let graph_read = read && method == "sessiongraph_query" && http_path == GRAPH_PATH;
+        let ws_only = graph_read
+            && !std::iter::once(&hub.url)
+                .chain(&hub.fallback_urls)
+                .any(|url| is_http_federation_url(url));
         let mut ws_transport_err: Option<FlockError> = None;
+        let timeout = rpc_remaining(deadline)?;
         if let Some(conn) = self.acquire_active_conn_for_hub(hub, timeout).await {
             let remaining = rpc_remaining(deadline)?;
-            // A stale socket may consume the entire deadline. Reserve time for the
-            // HTTP fallback only for reads on links already suspected half-open.
-            let ws_budget = if read
-                && now_unix_ms().saturating_sub(conn.last_inbound_ms.load(Ordering::Relaxed))
-                    >= HALF_OPEN_INBOUND_STALE_MS
-            {
-                remaining / 2
+            let stale = now_unix_ms().saturating_sub(conn.last_inbound_ms.load(Ordering::Relaxed))
+                >= HALF_OPEN_INBOUND_STALE_MS;
+            let half = remaining / 2;
+            let split = read && !ws_only && !half.is_zero();
+            // Suspected dead links still need early teardown. A newly silent
+            // link may just be slow, so let its read run through the deadline.
+            let ws_budget = if split && stale { half } else { remaining };
+            let rpc = conn.send_rpc_classified(method, payload.clone(), ws_budget);
+            tokio::pin!(rpc);
+            let result = if graph_read && split && !stale {
+                match tokio::time::timeout(half, &mut rpc).await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        let http = self.http_post_until(
+                            &state.http_client,
+                            hub,
+                            http_path,
+                            payload,
+                            deadline,
+                        );
+                        return finish_slow_graph_read(rpc, http, deadline).await;
+                    }
+                }
             } else {
-                remaining
+                rpc.await
             };
-            match conn
-                .send_rpc_classified(method, payload.clone(), ws_budget)
-                .await
-            {
+            match result {
                 Ok(val) => return Ok(val),
                 Err(WsRpcError::Remote(err)) => return Err(err),
                 Err(WsRpcError::Timeout(err)) => {
@@ -1775,19 +1850,15 @@ impl FederationManager {
                 }
             }
         }
-        if !read && let Some(err) = ws_transport_err {
+        if (!read || ws_only)
+            && let Some(err) = ws_transport_err
+        {
             return Err(err);
         }
         self.http_post_until(&state.http_client, hub, http_path, payload, deadline)
             .await
             .map_err(|http_err| match ws_transport_err {
-                // Keep the fallback context without disclosing peer diagnostics.
-                Some(_) if method == "sessiongraph_query" => match http_err {
-                    FlockError::NotFound(msg) => {
-                        FlockError::NotFound(format!("{msg} (WS RPC failed)"))
-                    }
-                    other => other,
-                },
+                Some(ws_err) if graph_read => graph_fallback_error(ws_err, http_err),
                 Some(ws_err) => merge_ws_and_http_fallback_error(ws_err, http_err),
                 None => http_err,
             })
@@ -4664,8 +4735,11 @@ fn graph_timeout() -> FlockError {
 fn graph_error(id: &str, name: &str, error: &FlockError) -> Value {
     // Only expose fixed descriptions. Transport and peer diagnostics can contain
     // request URLs, headers, response bodies, and internal filesystem paths.
+    fn primary(msg: &str) -> &str {
+        msg.split_once(" (WS RPC failed: ").map_or(msg, |(s, _)| s)
+    }
     let (status, code, retryable, summary) = match error {
-        FlockError::PermissionDenied(msg) if msg == "HTTP 401" => (
+        FlockError::PermissionDenied(msg) if primary(msg) == "HTTP 401" => (
             401,
             "FED_PERMISSION_DENIED",
             false,
@@ -4676,19 +4750,21 @@ fn graph_error(id: &str, name: &str, error: &FlockError) -> Value {
         }
         FlockError::NotFound(_) => (404, "not_found", false, "not found"),
         FlockError::InvalidRequest(_) => (400, "invalid_request", false, "invalid request"),
-        FlockError::Internal(msg) if msg == "incompatible_schema" => (
+        FlockError::Internal(msg) if primary(msg) == "incompatible_schema" => (
             502,
             "incompatible_schema",
             false,
             "incompatible sessiongraph response",
         ),
-        FlockError::Internal(msg) if msg == "HTTP 408" => {
+        FlockError::Internal(msg) if primary(msg) == "HTTP 408" => {
             (408, "timeout", true, "request timed out")
         }
-        FlockError::Internal(msg) if msg == "HTTP 504" || msg.contains("timed out") => {
+        FlockError::Internal(msg) if primary(msg) == "HTTP 504" || msg.contains("timed out") => {
             (504, "timeout", true, "remote query timed out")
         }
-        FlockError::Internal(msg) if msg == "HTTP 502" => (502, "bad_gateway", true, "bad gateway"),
+        FlockError::Internal(msg) if primary(msg) == "HTTP 502" => {
+            (502, "bad_gateway", true, "bad gateway")
+        }
         _ => (502, "remote_error", true, "remote query failed"),
     };
     json!({"hubId":id, "displayName":name, "code":code, "status":status,
@@ -4908,6 +4984,16 @@ fn graph_row_key(row: &Value, key: &str) -> Option<Value> {
     Some(json!([row["nodeId"], row["source"], id, position]))
 }
 
+fn compare_hit_identity(a: &Value, b: &Value) -> std::cmp::Ordering {
+    for field in ["nodeId", "source", "sessionId", "messageId", "eventId"] {
+        let order = a[field].as_str().cmp(&b[field].as_str());
+        if !order.is_eq() {
+            return order;
+        }
+    }
+    a["seq"].as_i64().cmp(&b["seq"].as_i64())
+}
+
 fn rank_search(hits: Vec<Value>) -> Vec<Value> {
     // Preserve scores already in [0,1]. Scale larger ranges per node so a
     // high-magnitude corpus cannot dominate solely because of its units.
@@ -4919,22 +5005,32 @@ fn rank_search(hits: Vec<Value>) -> Vec<Value> {
             *scale = scale.max(raw.abs());
         }
     }
-    let mut ranks = HashMap::new();
+    let mut votes = HashMap::new();
     let mut positions = HashMap::new();
     let mut ranked: Vec<(Value, Option<f64>, f64)> = Vec::new();
     for hit in hits {
         let node = &hit["nodeId"];
-        let rank = ranks.entry(node.clone()).or_insert(0usize);
-        *rank += 1;
-        let rrf = 1.0 / (60.0 + *rank as f64);
         let calibrated = score(&hit).map(|s| s / scales[node]);
         let index = graph_row_key(&hit, "hits").map_or(ranked.len(), |k| {
             *positions.entry(k).or_insert(ranked.len())
         });
+        // Each hub contributes at most once per logical hit, including
+        // overlapping pages. Replays do not consume another rank either.
+        let seen = votes.entry(node.clone()).or_insert_with(HashSet::new);
+        let rank = seen.len();
+        let rrf = if seen.insert(index) {
+            1.0 / (60.0 + rank as f64)
+        } else {
+            0.0
+        };
         if let Some((prev, best, sum)) = ranked.get_mut(index) {
             *sum += rrf;
-            if calibrated > *best
-                || (calibrated == *best && hit["time"].as_i64() > prev["time"].as_i64())
+            if calibrated
+                .partial_cmp(best)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| hit["time"].as_i64().cmp(&prev["time"].as_i64()))
+                .then_with(|| compare_hit_identity(prev, &hit))
+                .is_gt()
             {
                 *prev = hit;
                 *best = calibrated;
@@ -4947,6 +5043,7 @@ fn rank_search(hits: Vec<Value>) -> Vec<Value> {
         sb.unwrap_or(*rb)
             .total_cmp(&sa.unwrap_or(*ra))
             .then_with(|| b["time"].as_i64().cmp(&a["time"].as_i64()))
+            .then_with(|| compare_hit_identity(a, b))
     });
     ranked.into_iter().map(|(row, _, _)| row).collect()
 }
