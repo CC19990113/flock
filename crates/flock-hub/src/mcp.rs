@@ -15,7 +15,7 @@ use flock_sessiongraph::{SessionGraphError, SessionGraphQuery};
 use axum::http;
 use rmcp::{
     handler::server::wrapper::Parameters,
-    model::{CallToolResult, ContentBlock},
+    model::{CallToolResult, ContentBlock, ErrorCode},
     schemars::{self, JsonSchema},
     service::RequestContext,
     tool, tool_handler, tool_router,
@@ -24,9 +24,67 @@ use rmcp::{
     },
     ErrorData, RoleServer,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::{
+    collections::BTreeSet,
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+
+const SESSIONGRAPH_OPERATIONS: [&str; 10] = [
+    "search",
+    "recall",
+    "timeline",
+    "session",
+    "event",
+    "trace",
+    "touched",
+    "workspaces",
+    "status",
+    "index",
+];
+const SESSIONGRAPH_SOURCES: [&str; 10] = [
+    "dsh",
+    "antigravity",
+    "chatgpt",
+    "claude",
+    "grok",
+    "codebuddy",
+    "zcode",
+    "qoder",
+    "kimi",
+    "flock_rooms",
+];
+const SESSIONGRAPH_KINDS: [&str; 6] = [
+    "user",
+    "assistant",
+    "tool",
+    "tool_result",
+    "title",
+    "session_link",
+];
+const MEMORY_ACTIONS: [&str; 9] = [
+    "index",
+    "timeline",
+    "details",
+    "evidence",
+    "context",
+    "vault_list",
+    "vault_save",
+    "vault_delete",
+    "vault_consolidate",
+];
+const MEMORY_SCOPES: [&str; 4] = ["global", "workspace", "agent", "shared"];
+const MEMORY_TYPES: [&str; 4] = ["user", "feedback", "project", "reference"];
+const MEMORY_MAX_LINES: usize = 200;
+const MEMORY_MAX_BYTES: usize = 25_000;
+const MEMORY_CONTEXT_MAX_TOKENS: usize = 1_000;
+const DEFAULT_MEMORY_STALENESS_DAYS: u64 = 30;
+const VAULT_INDEX_NAME: &str = "MEMORY.md";
+static VAULT_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Clone)]
 pub struct FlockMcpServer {
@@ -159,14 +217,80 @@ fn map_flock_err(err: flock_core::FlockError) -> ErrorData {
 }
 
 fn map_sg_err(err: SessionGraphError) -> ErrorData {
-    match err {
-        SessionGraphError::InvalidRequest(msg) | SessionGraphError::NotFound(msg) => {
-            ErrorData::invalid_params(msg, None)
+    let (msg, category, code, http_status, retryable) = match err {
+        SessionGraphError::InvalidRequest(msg) => (
+            msg,
+            "invalid_request",
+            ErrorCode::INVALID_PARAMS,
+            400,
+            false,
+        ),
+        SessionGraphError::NotFound(msg) => (msg, "not_found", ErrorCode(-32004), 404, false),
+        SessionGraphError::Corrupt(msg) => (msg, "corrupt", ErrorCode::INTERNAL_ERROR, 500, false),
+        // Federation wraps remote failures in Io. Match explicit diagnostics only.
+        SessionGraphError::Io(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            let words = |word| {
+                lower
+                    .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+                    .any(|part| part == word)
+            };
+            if lower.contains("permission denied")
+                || words("permission_denied")
+                || words("forbidden")
+                || lower.contains("access denied")
+            {
+                (msg, "permission_denied", ErrorCode(-32003), 403, false)
+            } else if words("timeout") || lower.contains("timed out") {
+                (msg, "timeout", ErrorCode(-32008), 408, true)
+            } else if words("unavailable") || lower.contains("connection refused") {
+                (msg, "unavailable", ErrorCode(-32009), 503, true)
+            } else {
+                (msg, "io", ErrorCode::INTERNAL_ERROR, 500, false)
+            }
         }
-        SessionGraphError::Corrupt(msg) | SessionGraphError::Io(msg) => {
-            ErrorData::internal_error(msg, None)
-        }
-    }
+    };
+    ErrorData::new(
+        code,
+        msg,
+        Some(json!({
+            "code": format!("SESSIONGRAPH_{}", category.to_ascii_uppercase()),
+            "category": category,
+            "http_status": http_status,
+            "retryable": retryable,
+        })),
+    )
+}
+
+fn sg_invalid(message: impl Into<String>) -> ErrorData {
+    map_sg_err(SessionGraphError::InvalidRequest(message.into()))
+}
+
+// A missing filter is valid. An explicit null must never broaden a forced index.
+fn present_string<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(de).map(Some)
+}
+
+fn default_local_node() -> String {
+    "local".to_string()
+}
+
+fn canonical_source(raw: &str) -> Option<&'static str> {
+    let source = raw.trim().to_ascii_lowercase();
+    let canonical = match source.as_str() {
+        "codex" => "chatgpt",
+        "cc" => "claude",
+        "codebuddy_cn" => "codebuddy",
+        "zc" => "zcode",
+        "qodercli" => "qoder",
+        "kimi-code" => "kimi",
+        "agy" => "antigravity",
+        value => value,
+    };
+    SESSIONGRAPH_SOURCES
+        .iter()
+        .copied()
+        .find(|candidate| *candidate == canonical)
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -190,15 +314,17 @@ pub struct ListSessionsParams {
     pub offset: Option<usize>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SessionGraphParams {
-    /// Operation: "recall" (recommended L2 thin-card BM25+vector hybrid recall), "search" (default; delegates to "recall" when mode="cards"), "session", "event", "trace", "timeline", "workspaces", "status", "touched", or "index".
-    #[serde(default)]
+    /// Canonical operation. L1 uses search/recall, L2 uses timeline, L3 uses session, and L4 uses event/trace for bounded evidence. Omit to use search.
+    #[serde(default, deserialize_with = "present_string")]
+    #[schemars(with = "SessionGraphOperationSchema")]
     pub operation: Option<String>,
-    /// Query mode (for "search": set "cards" to delegate to L2 thin-card "recall").
+    /// Search returns hits. Use mode="cards" for the same L1 digest cards as recall.
     #[serde(default)]
     pub mode: Option<String>,
-    /// Search or recall query string (BM25 + offline local vector RRF hybrid search).
+    /// Text for search (BM25), recall (BM25 + offline vector ranking), or a touched path filter.
     #[serde(default)]
     pub query: Option<String>,
     /// Session ID or prefix.
@@ -215,51 +341,61 @@ pub struct SessionGraphParams {
     pub end_seq: Option<i64>,
     /// Number of turns before/after `around_seq` for L3 "session" windowing (default 4, max 20).
     #[serde(default, alias = "windowTurns")]
+    #[schemars(range(min = 0, max = 20))]
     pub window_turns: Option<usize>,
     /// Fold heavy tool call/result payloads into compact `[tool_folded]` placeholders in "session" output (default true; expand individual entries via operation="event" + seq).
     #[serde(default, alias = "foldTools")]
     pub fold_tools: Option<bool>,
-    /// Hard UTF-8 char budget for "session" output (default 10000; 0 disables budget cap).
+    /// Session character budget (1..=200000). MCP rejects the engine's unlimited value 0.
     #[serde(default, alias = "maxChars")]
+    #[schemars(range(min = 1, max = 200_000))]
     pub max_chars: Option<usize>,
     /// Workspace path filter.
     #[serde(default)]
     pub workspace: Option<String>,
-    /// Source filter ("dsh", "antigravity", "chatgpt", "claude", "grok", "codebuddy", "zcode", "qoder", "kimi", "flock_rooms").
-    #[serde(default)]
+    /// Canonical source filter. Accepted aliases are codex→chatgpt, cc→claude, codebuddy_cn→codebuddy, zc→zcode, qodercli→qoder, kimi-code→kimi, and agy→antigravity.
+    #[serde(default, deserialize_with = "present_string")]
+    #[schemars(with = "SessionGraphSourceSchema")]
     pub source: Option<String>,
-    /// Lower bound timestamp in Unix ms.
-    #[serde(default, alias = "since")]
-    pub after: Option<i64>,
-    /// Upper bound timestamp in Unix ms.
-    #[serde(default, alias = "until")]
-    pub before: Option<i64>,
-    /// Entry kind filter (e.g. ["user", "assistant", "tool", "tool_result", "title"]).
+    /// Inclusive lower timestamp bound in Unix ms. The legacy after alias is accepted.
+    #[serde(default, alias = "after")]
+    pub since: Option<i64>,
+    /// Inclusive upper timestamp bound in Unix ms. The legacy before alias is accepted.
+    #[serde(default, alias = "before")]
+    pub until: Option<i64>,
+    /// Entry kind filter. Allowed values are user, assistant, tool, tool_result, title, and session_link.
     #[serde(default)]
+    #[schemars(with = "Option<Vec<SessionGraphKindSchema>>", length(min = 1))]
     pub kinds: Option<Vec<String>>,
-    /// Maximum results to return (default 5 for "recall", 20 for "search", 50 for unwindowed "session").
+    /// Maximum results (1..=200), defaults to 5 for recall, 20 for local search and 50 for unwindowed session.
     #[serde(default)]
+    #[schemars(range(min = 1, max = 200))]
     pub limit: Option<usize>,
-    /// Pagination offset.
+    /// Zero-based pagination offset.
     #[serde(default)]
     pub offset: Option<usize>,
     /// Deduplicate search hits by session.
     #[serde(default, alias = "dedupeBySession")]
     pub dedupe_by_session: Option<bool>,
-    /// Event sequence number (for "event" and "trace").
+    /// Event sequence number (required for "event", optional for "trace").
     #[serde(default)]
+    #[schemars(range(min = 0))]
     pub seq: Option<i64>,
     /// Context entries before seq (for "event").
     #[serde(default, alias = "windowBefore")]
+    #[schemars(range(min = 0, max = 20))]
     pub window_before: Option<usize>,
     /// Context entries after seq (for "event").
     #[serde(default, alias = "windowAfter")]
+    #[schemars(range(min = 0, max = 20))]
     pub window_after: Option<usize>,
     /// Lineage depth (for "trace").
     #[serde(default)]
+    #[schemars(range(min = 1, max = 64))]
     pub depth: Option<usize>,
-    /// Max snippet length in UTF-16 code units.
+    /// Maximum search snippet (UTF-16 units) or recall digest (characters), 1..=280.
     #[serde(default, alias = "maxSnippetChars")]
+    #[schemars(range(min = 1, max = 280))]
     pub max_snippet_chars: Option<usize>,
     /// Force full index rebuild (for "index").
     #[serde(default)]
@@ -273,12 +409,127 @@ pub struct SessionGraphParams {
     /// Exclusive upper sequence bound for upward pagination in L3 "session" reads (typically previous `prevSeq`).
     #[serde(default, alias = "beforeSeq")]
     pub before_seq: Option<i64>,
-    /// Optional federation node scope: "all" (default for search/recall/timeline/workspaces/status), "local", or a remote hub ID / peer_prefix / node_id.
+    /// Federation node scope. The runtime fills an omitted or empty value with local. Explicit all enables cross-machine fan-out.
     #[serde(default)]
+    #[schemars(default = "default_local_node")]
     pub node: Option<String>,
 }
 
+#[derive(JsonSchema)]
+#[schemars(rename_all = "snake_case")]
+#[allow(dead_code)]
+enum SessionGraphOperationSchema {
+    Search,
+    Recall,
+    Timeline,
+    Session,
+    Event,
+    Trace,
+    Touched,
+    Workspaces,
+    Status,
+    Index,
+}
+
+#[derive(JsonSchema)]
+#[schemars(rename_all = "snake_case")]
+#[allow(dead_code)]
+enum SessionGraphSourceSchema {
+    Dsh,
+    Antigravity,
+    Chatgpt,
+    Claude,
+    Grok,
+    Codebuddy,
+    Zcode,
+    Qoder,
+    Kimi,
+    FlockRooms,
+}
+
+#[derive(JsonSchema)]
+#[schemars(rename_all = "snake_case")]
+#[allow(dead_code)]
+enum SessionGraphKindSchema {
+    User,
+    Assistant,
+    Tool,
+    ToolResult,
+    Title,
+    SessionLink,
+}
+
 impl SessionGraphParams {
+    fn normalize_and_validate(&mut self) -> Result<(), ErrorData> {
+        let operation = self
+            .operation
+            .as_deref()
+            .unwrap_or("search")
+            .trim()
+            .to_ascii_lowercase();
+        if !SESSIONGRAPH_OPERATIONS.contains(&operation.as_str()) {
+            return Err(sg_invalid(format!(
+                "unknown sessiongraph operation '{operation}'"
+            )));
+        }
+        if let Some(source) = &self.source {
+            let canonical = canonical_source(source)
+                .ok_or_else(|| sg_invalid(format!("unknown sessiongraph source '{source}'")))?;
+            self.source = Some(canonical.to_owned());
+        }
+        self.node = Some(
+            self.node
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("local")
+                .to_owned(),
+        );
+        validate_bounded("limit", self.limit, 1, 200)?;
+        validate_bounded("depth", self.depth, 1, 64)?;
+        validate_bounded("window_turns", self.window_turns, 0, 20)?;
+        validate_bounded("window_before", self.window_before, 0, 20)?;
+        validate_bounded("window_after", self.window_after, 0, 20)?;
+        validate_bounded("max_chars", self.max_chars, 1, 200_000)?;
+        validate_bounded("max_snippet_chars", self.max_snippet_chars, 1, 280)?;
+
+        if let Some(kinds) = &self.kinds {
+            if kinds.is_empty() {
+                return Err(sg_invalid("kinds must contain at least one value"));
+            }
+            for kind in kinds {
+                if !SESSIONGRAPH_KINDS.contains(&kind.as_str()) {
+                    return Err(sg_invalid(format!("unknown sessiongraph kind '{kind}'")));
+                }
+            }
+        }
+        if matches!(operation.as_str(), "session" | "event" | "trace")
+            && self
+                .session_id
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+        {
+            return Err(sg_invalid(format!(
+                "operation '{operation}' requires session_id"
+            )));
+        }
+        if operation == "event" && self.seq.is_none() {
+            return Err(sg_invalid("operation 'event' requires seq"));
+        }
+        if self.seq.is_some_and(|seq| seq < 0) {
+            return Err(sg_invalid("seq must be non-negative"));
+        }
+        if self
+            .since
+            .zip(self.until)
+            .is_some_and(|(start, end)| start > end)
+        {
+            return Err(sg_invalid("since must not exceed until"));
+        }
+        self.operation = Some(operation);
+        Ok(())
+    }
+
     /// Converts MCP parameters into a [`SessionGraphQuery`], forwarding all v5/v6 recall and windowing fields.
     pub fn into_query(self) -> SessionGraphQuery {
         SessionGraphQuery {
@@ -303,13 +554,301 @@ impl SessionGraphParams {
             source: self.source,
             file: self.file,
             has_errors: self.has_errors,
-            since: self.after,
-            until: self.before,
+            since: self.since,
+            until: self.until,
             kinds: self.kinds,
             dedupe_by_session: self.dedupe_by_session,
             max_snippet_chars: self.max_snippet_chars,
             force: self.force,
         }
+    }
+}
+
+fn validate_bounded(
+    name: &str,
+    value: Option<usize>,
+    min: usize,
+    max: usize,
+) -> Result<(), ErrorData> {
+    if let Some(value) = value
+        && (value < min || value > max)
+    {
+        return Err(sg_invalid(format!("{name} must be in {min}..={max}")));
+    }
+    Ok(())
+}
+
+fn normalize_sessiongraph_response(
+    value: &mut Value,
+    operation: &str,
+    offset: usize,
+    max_snippet_chars: Option<usize>,
+) {
+    let Some(object) = value.as_object_mut() else {
+        return;
+    };
+    let key = match operation {
+        "search" if object.contains_key("cards") => "cards",
+        "search" => "hits",
+        "recall" => "cards",
+        "timeline" => "sessions",
+        "touched" => "files",
+        "workspaces" => "workspaces",
+        _ => return,
+    };
+    let items = object
+        .get(key)
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let end = offset.saturating_add(items.len());
+    let total = object.get("total").and_then(Value::as_u64);
+    let upstream_truncated = object
+        .get("truncated")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    // Timeline uses a lookahead row instead of a total. Search can also signal
+    // truncated when only the snippet was clipped, even on the very last page.
+    let has_more = end > offset
+        && object
+            .get("hasMore")
+            .and_then(Value::as_bool)
+            .unwrap_or_else(|| total.map_or(upstream_truncated, |n| (end as u64) < n));
+    let clipped = key == "cards"
+        && max_snippet_chars.is_some_and(|cap| {
+            items.iter().any(|item| {
+                item["digest"]
+                    .as_str()
+                    .is_some_and(|s| s.ends_with('…') || s.chars().count() >= cap)
+            })
+        });
+    // A large total alone is not evidence of a cap (especially across nodes).
+    let capped = object
+        .get("candidateCapped")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| {
+            key == "cards"
+                && (items
+                    .iter()
+                    .any(|item| item["matchSignals"]["bm25Rank"] == 200)
+                    || (items.is_empty() && total.is_some_and(|n| n > end as u64)))
+        });
+    let truncated = upstream_truncated || has_more || clipped || capped;
+    let mut hints = Vec::new();
+    if let Some(hint) = object
+        .get("hint")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        hints.push(hint);
+    }
+    if has_more {
+        hints.push("Continue with offset=nextOffset.");
+    }
+    if clipped || (upstream_truncated && !has_more && matches!(key, "hits" | "cards")) {
+        hints.push("Use session for bounded details and event for exact evidence.");
+    }
+    if capped {
+        hints.push("Candidate limit reached. Narrow the query or time range.");
+    }
+    if object
+        .get("remoteErrors")
+        .and_then(Value::as_array)
+        .is_some_and(|v| !v.is_empty())
+    {
+        hints.push("Partial results. Inspect remoteErrors.");
+    }
+    let hint = hints.join(" ");
+    object.insert("hasMore".into(), json!(has_more));
+    object.insert("nextOffset".into(), json!(has_more.then_some(end)));
+    object.insert("truncated".into(), json!(truncated));
+    object.insert("candidateCapped".into(), json!(capped));
+    object.insert("hint".into(), json!(hint));
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryAction {
+    Index,
+    Timeline,
+    Details,
+    Evidence,
+    Context,
+    VaultList,
+    VaultSave,
+    VaultDelete,
+    VaultConsolidate,
+}
+
+#[derive(JsonSchema)]
+#[schemars(rename_all = "snake_case")]
+#[allow(dead_code)]
+enum MemoryScopeSchema {
+    Global,
+    Workspace,
+    Agent,
+    Shared,
+}
+
+#[derive(JsonSchema)]
+#[schemars(rename_all = "snake_case")]
+#[allow(dead_code)]
+enum MemoryTypeSchema {
+    User,
+    Feedback,
+    Project,
+    Reference,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FlockMemoryParams {
+    /// L1 index, L2 timeline, L3 details, L4 evidence, context or a local Markdown Vault action.
+    pub action: MemoryAction,
+    /// Search terms or a case-insensitive note filter.
+    pub query: Option<String>,
+    /// Index mode: cards (default, compact recall) or search (entry hits).
+    pub mode: Option<String>,
+    /// Required for details and evidence. Use the sessionId returned by index.
+    #[serde(alias = "sessionId")]
+    pub session_id: Option<String>,
+    /// Required for evidence. Also accepted as a details window anchor.
+    #[schemars(range(min = 0))]
+    pub seq: Option<i64>,
+    #[serde(alias = "aroundSeq")]
+    pub around_seq: Option<i64>,
+    #[serde(alias = "startSeq")]
+    pub start_seq: Option<i64>,
+    #[serde(alias = "endSeq")]
+    pub end_seq: Option<i64>,
+    #[serde(alias = "beforeSeq")]
+    pub before_seq: Option<i64>,
+    #[serde(alias = "after")]
+    pub since: Option<i64>,
+    #[serde(alias = "before")]
+    pub until: Option<i64>,
+    #[serde(alias = "windowBefore")]
+    #[schemars(range(min = 0, max = 20))]
+    pub window_before: Option<usize>,
+    #[serde(alias = "windowAfter")]
+    #[schemars(range(min = 0, max = 20))]
+    pub window_after: Option<usize>,
+    #[serde(alias = "windowTurns")]
+    #[schemars(range(min = 0, max = 20))]
+    pub window_turns: Option<usize>,
+    /// Details character budget (default 10000).
+    #[serde(alias = "maxChars")]
+    #[schemars(range(min = 1, max = 200_000))]
+    pub max_chars: Option<usize>,
+    #[serde(alias = "maxSnippetChars")]
+    #[schemars(range(min = 1, max = 280))]
+    pub max_snippet_chars: Option<usize>,
+    /// Fold heavy tools by default. Request evidence for the full event.
+    #[serde(alias = "foldTools")]
+    pub fold_tools: Option<bool>,
+    #[schemars(range(min = 1, max = 200))]
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
+    /// SessionGraph path filter or a single directory name for a workspace note.
+    pub workspace: Option<String>,
+    /// SessionGraph source, including the same runtime aliases as flock_sessiongraph.
+    #[serde(default, deserialize_with = "present_string")]
+    #[schemars(with = "SessionGraphSourceSchema")]
+    pub source: Option<String>,
+    /// Retrieval defaults to local. Set all for federation. The vault is local.
+    #[serde(default)]
+    #[schemars(default = "default_local_node")]
+    pub node: Option<String>,
+    /// Save and delete default to global. Workspace and agent scopes require their respective name.
+    #[schemars(with = "Option<MemoryScopeSchema>")]
+    pub scope: Option<String>,
+    /// Required for vault_save.
+    #[serde(rename = "type", alias = "kind")]
+    #[schemars(with = "Option<MemoryTypeSchema>")]
+    pub kind: Option<String>,
+    pub agent: Option<String>,
+    /// Note identifier within the scope. Generated on save if omitted, required for delete.
+    pub id: Option<String>,
+    pub title: Option<String>,
+    /// Markdown body, required for vault_save.
+    #[serde(alias = "body")]
+    pub content: Option<String>,
+    pub tags: Option<Vec<String>>,
+    #[serde(alias = "isDraft", alias = "is_draft")]
+    pub draft: Option<bool>,
+    /// If-Match precondition. Supply the vault etag or the target note etag.
+    #[serde(
+        default,
+        deserialize_with = "present_string",
+        alias = "ifMatch",
+        alias = "If-Match"
+    )]
+    pub if_match: Option<String>,
+    /// Age threshold in days. Overrides individual note thresholds for this read.
+    #[serde(alias = "stalenessDays")]
+    pub staleness_days: Option<u64>,
+    #[serde(alias = "staleOnly")]
+    pub stale_only: Option<bool>,
+    /// Preview consolidation without modifying any files. Omit or set false to apply changes.
+    #[serde(alias = "dryRun")]
+    pub dry_run: Option<bool>,
+    /// Also remove stale drafts during consolidation.
+    #[serde(
+        alias = "pruneStale",
+        alias = "prune_stale_drafts",
+        alias = "pruneStaleDrafts"
+    )]
+    pub prune_stale: Option<bool>,
+    /// Context budget including pretty JSON overhead (2..=1000, one UTF-8 byte per token).
+    /// Very small budgets may omit metadata. The smallest object is two bytes.
+    #[serde(alias = "maxTokens")]
+    #[schemars(range(min = 2, max = 1_000))]
+    pub max_tokens: Option<usize>,
+}
+
+impl FlockMemoryParams {
+    fn graph_params(&self) -> Result<Option<SessionGraphParams>, ErrorData> {
+        let operation = match self.action {
+            MemoryAction::Index => match self.mode.as_deref().unwrap_or("cards") {
+                "search" => "search",
+                "cards" => "recall",
+                _ => return Err(sg_invalid("index mode must be search or cards")),
+            },
+            MemoryAction::Timeline => "timeline",
+            MemoryAction::Details => "session",
+            MemoryAction::Evidence => "event",
+            _ => return Ok(None),
+        };
+        let mut params = SessionGraphParams {
+            operation: Some(operation.to_owned()),
+            query: self.query.clone(),
+            session_id: self.session_id.clone(),
+            workspace: self.workspace.clone(),
+            source: self.source.clone(),
+            node: self.node.clone(),
+            since: self.since,
+            until: self.until,
+            limit: self.limit,
+            offset: self.offset,
+            seq: self.seq,
+            around_seq: self.around_seq,
+            start_seq: self.start_seq,
+            end_seq: self.end_seq,
+            before_seq: self.before_seq,
+            window_turns: self.window_turns,
+            window_before: self.window_before,
+            window_after: self.window_after,
+            max_snippet_chars: self.max_snippet_chars,
+            max_chars: self.max_chars,
+            fold_tools: self.fold_tools,
+            ..Default::default()
+        };
+        if self.action == MemoryAction::Details {
+            params.around_seq = self.around_seq.or(self.seq);
+            params.fold_tools.get_or_insert(true);
+            params.max_chars.get_or_insert(10_000);
+        }
+        Ok(Some(params))
     }
 }
 
@@ -639,6 +1178,756 @@ pub struct GoalParams {
     pub question: Option<String>,
 }
 
+// Wave 3: share this adapter's DTOs, disk layout, ETags and write lock with
+// memory_v2.rs and flock_sessiongraph::vault once both land on the same base.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MemoryVaultNote {
+    id: String,
+    scope: String,
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    content: String,
+    workspace: Option<String>,
+    agent: Option<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    draft: bool,
+    updated_at: i64,
+    #[serde(default = "default_staleness_days")]
+    staleness_days: u64,
+    #[serde(default)]
+    stale: bool,
+    #[serde(default)]
+    etag: String,
+    #[serde(skip)]
+    path: PathBuf,
+}
+
+fn default_staleness_days() -> u64 {
+    DEFAULT_MEMORY_STALENESS_DAYS
+}
+
+fn vault_root(state: &HubState) -> PathBuf {
+    state.asset_paths.installer.flock_home.join("memory")
+}
+
+fn validate_memory_params(params: &FlockMemoryParams) -> Result<(), ErrorData> {
+    validate_bounded("limit", params.limit, 1, 200)?;
+    validate_bounded(
+        "max_tokens",
+        params.max_tokens,
+        2,
+        MEMORY_CONTEXT_MAX_TOKENS,
+    )?;
+    let scope = params.scope.as_deref().unwrap_or("global");
+    if !MEMORY_SCOPES.contains(&scope) {
+        return Err(sg_invalid(
+            "scope must be global, workspace, agent, or shared",
+        ));
+    }
+    if params
+        .kind
+        .as_deref()
+        .is_some_and(|kind| !MEMORY_TYPES.contains(&kind))
+    {
+        return Err(sg_invalid(
+            "type must be user, feedback, project, or reference",
+        ));
+    }
+    for (name, value) in [
+        ("id", params.id.as_deref()),
+        ("workspace", params.workspace.as_deref()),
+        ("agent", params.agent.as_deref()),
+    ] {
+        if let Some(value) = value {
+            validate_memory_component(value, name)?;
+        }
+    }
+    if params.dry_run == Some(true) && params.action != MemoryAction::VaultConsolidate {
+        return Err(sg_invalid(
+            "dry_run is only supported for vault_consolidate",
+        ));
+    }
+    if matches!(
+        params.action,
+        MemoryAction::VaultSave | MemoryAction::VaultDelete
+    ) {
+        if (scope == "workspace") != params.workspace.is_some()
+            || (scope == "agent") != params.agent.is_some()
+        {
+            return Err(sg_invalid(
+                "provide workspace only for workspace scope and agent only for agent scope",
+            ));
+        }
+        if params.action == MemoryAction::VaultDelete && params.id.is_none() {
+            return Err(sg_invalid("vault_delete requires id"));
+        }
+        if params.action == MemoryAction::VaultSave
+            && (params.kind.is_none()
+                || params
+                    .content
+                    .as_deref()
+                    .is_none_or(|s| s.trim().is_empty()))
+        {
+            return Err(sg_invalid("vault_save requires type and non-empty content"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_memory_component(value: &str, field: &str) -> Result<(), ErrorData> {
+    let upper = value
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    let reserved = matches!(upper.as_str(), "CON" | "AUX" | "PRN" | "NUL" | "CLOCK$")
+        || ["COM", "LPT"].iter().any(|prefix| {
+            upper
+                .strip_prefix(prefix)
+                .is_some_and(|suffix| suffix.chars().all(|ch| ch.is_ascii_digit()))
+        });
+    if value.is_empty()
+        || value.len() > 240
+        || value.trim() != value
+        || value.starts_with('.')
+        || value.ends_with('.')
+        || value.contains("..")
+        || value
+            .chars()
+            .any(|ch| ch.is_control() || "/\\:<>\"|?*".contains(ch))
+        || reserved
+        || value.eq_ignore_ascii_case(VAULT_INDEX_NAME)
+    {
+        return Err(sg_invalid(format!("invalid memory {field} path component")));
+    }
+    Ok(())
+}
+
+fn memory_scope_dir(
+    root: &Path,
+    scope: &str,
+    workspace: Option<&str>,
+    agent: Option<&str>,
+) -> PathBuf {
+    match scope {
+        "workspace" => root.join("workspaces").join(workspace.unwrap_or_default()),
+        "agent" => root.join("agents").join(agent.unwrap_or_default()),
+        other => root.join(other),
+    }
+}
+
+fn memory_note_path(
+    root: &Path,
+    id: &str,
+    scope: &str,
+    workspace: Option<&str>,
+    agent: Option<&str>,
+) -> PathBuf {
+    memory_scope_dir(root, scope, workspace, agent).join(format!("{id}.md"))
+}
+
+fn json_quote(value: &str) -> String {
+    serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string())
+}
+
+fn render_memory_note(note: &MemoryVaultNote) -> String {
+    let tags = serde_json::to_string(&note.tags).unwrap_or_else(|_| "[]".to_string());
+    format!(
+        "---\nid: {}\nscope: {}\ntype: {}\ntitle: {}\nworkspace: {}\nagent: {}\ntags: {}\ndraft: {}\nupdated_at: {}\nstaleness_days: {}\n---\n{}\n",
+        json_quote(&note.id),
+        json_quote(&note.scope),
+        json_quote(&note.kind),
+        json_quote(&note.title),
+        note.workspace
+            .as_deref()
+            .map(json_quote)
+            .unwrap_or_else(|| "null".to_string()),
+        note.agent
+            .as_deref()
+            .map(json_quote)
+            .unwrap_or_else(|| "null".to_string()),
+        tags,
+        note.draft,
+        note.updated_at,
+        note.staleness_days,
+        note.content,
+    )
+}
+
+fn memory_io(err: std::io::Error) -> ErrorData {
+    ErrorData::internal_error(err.to_string(), Some(json!({"code": "MEMORY_IO"})))
+}
+
+fn is_link(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // Also reject directory junctions.
+        metadata.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
+}
+
+// Check each existing component before traversing or creating any directory.
+fn vault_metadata(path: &Path) -> Result<Option<fs::Metadata>, ErrorData> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if is_link(&meta) => {
+            Err(sg_invalid("links are not allowed inside the memory vault"))
+        }
+        Ok(meta) => Ok(Some(meta)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(memory_io(e)),
+    }
+}
+
+fn atomic_write(root: &Path, path: &Path, bytes: &[u8]) -> Result<(), ErrorData> {
+    let mut dir = root.to_path_buf();
+    let relative = path
+        .strip_prefix(root)
+        .map_err(|_| sg_invalid("invalid vault path"))?;
+    if vault_metadata(root)?.is_none() {
+        fs::create_dir_all(root).map_err(memory_io)?;
+    }
+    for part in relative.parent().unwrap_or(Path::new("")).components() {
+        let std::path::Component::Normal(name) = part else {
+            return Err(sg_invalid("invalid vault directory"));
+        };
+        dir.push(name);
+        if vault_metadata(&dir)?.is_none() {
+            fs::create_dir(&dir).map_err(memory_io)?;
+        }
+    }
+    vault_metadata(path)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(memory_io)?;
+    tmp.write_all(bytes).map_err(memory_io)?;
+    tmp.as_file().sync_all().map_err(memory_io)?;
+    tmp.persist(path).map_err(|e| memory_io(e.error))?;
+    Ok(())
+}
+
+fn parse_memory_note(root: &Path, path: &Path) -> Result<MemoryVaultNote, String> {
+    let raw = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let normalized = raw.replace("\r\n", "\n");
+    let (header, body) = normalized
+        .strip_prefix("---\n")
+        .and_then(|value| value.split_once("\n---\n"))
+        .ok_or("missing YAML frontmatter delimiter")?;
+    // The writer emits one JSON-compatible YAML scalar or flow sequence per line.
+    let mut fields = serde_json::Map::new();
+    for line in header.lines() {
+        let (key, value) = line.split_once(':').ok_or("invalid frontmatter line")?;
+        let value = value.trim();
+        let parsed = serde_json::from_str(value).unwrap_or_else(|_| json!(value));
+        if fields.insert(key.trim().to_owned(), parsed).is_some() {
+            return Err("duplicate frontmatter key".into());
+        }
+    }
+    let mut note: MemoryVaultNote =
+        serde_json::from_value(Value::Object(fields)).map_err(|_| "invalid memory frontmatter")?;
+    if !MEMORY_SCOPES.contains(&note.scope.as_str())
+        || !MEMORY_TYPES.contains(&note.kind.as_str())
+        || (note.scope == "workspace") != note.workspace.is_some()
+        || (note.scope == "agent") != note.agent.is_some()
+        || memory_note_path(
+            root,
+            &note.id,
+            &note.scope,
+            note.workspace.as_deref(),
+            note.agent.as_deref(),
+        ) != path
+    {
+        return Err("note identity does not match its path or type".into());
+    }
+    for value in [Some(&note.id), note.workspace.as_ref(), note.agent.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        validate_memory_component(value, "note").map_err(|_| "invalid note path component")?;
+    }
+    note.content = body.strip_suffix('\n').unwrap_or(body).to_owned();
+    note.etag = blake3::hash(raw.as_bytes()).to_hex().to_string();
+    note.path = path.to_owned();
+    Ok(note)
+}
+
+struct MemoryVault {
+    notes: Vec<MemoryVaultNote>,
+    memory_md: String,
+    warnings: Vec<String>,
+}
+
+impl MemoryVault {
+    fn load(root: &Path, days: Option<u64>) -> Result<Self, ErrorData> {
+        let mut vault = Self {
+            notes: vec![],
+            memory_md: String::new(),
+            warnings: vec![],
+        };
+        if vault_metadata(root)?.is_none() {
+            return Ok(vault);
+        }
+        let index = root.join(VAULT_INDEX_NAME);
+        if vault_metadata(&index)?.is_some() {
+            vault.memory_md = fs::read_to_string(index).map_err(memory_io)?;
+        }
+        let now = now_unix_ms();
+        let mut dirs = Vec::new();
+        for name in ["global", "shared", "agents", "workspaces"] {
+            let dir = root.join(name);
+            if vault_metadata(&dir)?.is_none() {
+                continue;
+            }
+            if matches!(name, "global" | "shared") {
+                dirs.push(dir);
+            } else {
+                for entry in fs::read_dir(dir).map_err(memory_io)? {
+                    let path = entry.map_err(memory_io)?.path();
+                    if vault_metadata(&path)?.is_some_and(|meta| meta.is_dir()) {
+                        dirs.push(path);
+                    }
+                }
+            }
+        }
+        for dir in dirs {
+            for entry in fs::read_dir(dir).map_err(memory_io)? {
+                let path = entry.map_err(memory_io)?.path();
+                if path.extension().is_none_or(|ext| ext != "md")
+                    || !vault_metadata(&path)?.is_some_and(|meta| meta.is_file())
+                {
+                    continue;
+                }
+                match parse_memory_note(root, &path) {
+                    Ok(mut note) => {
+                        let age_ms = now.saturating_sub(note.updated_at).max(0) as u64;
+                        note.stale = age_ms
+                            > days
+                                .unwrap_or(note.staleness_days)
+                                .saturating_mul(86_400_000);
+                        vault.notes.push(note);
+                    }
+                    Err(error) => vault.warnings.push(format!("{}: {error}", path.display())),
+                }
+            }
+        }
+        vault.sort();
+        Ok(vault)
+    }
+
+    fn sort(&mut self) {
+        self.notes.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| a.path.cmp(&b.path))
+        });
+    }
+
+    // Hash the entire vault in deterministic order, independent of page, filter and age.
+    fn etag(&self) -> String {
+        let mut hasher = blake3::Hasher::new();
+        for note in &self.notes {
+            hasher.update(note.etag.as_bytes());
+        }
+        hasher.update(self.memory_md.as_bytes());
+        hasher.finalize().to_hex().to_string()
+    }
+
+    fn check_if_match(
+        &self,
+        expected: Option<&str>,
+        target: Option<&Path>,
+    ) -> Result<(), ErrorData> {
+        let Some(value) = expected else { return Ok(()) };
+        let value = value.trim();
+        let tag = value
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or(value);
+        let current = target.and_then(|path| self.notes.iter().find(|note| note.path == path));
+        if (value == "*" && (target.is_none() || current.is_some()))
+            || tag == self.etag()
+            || current.is_some_and(|note| tag == note.etag)
+        {
+            return Ok(());
+        }
+        Err(ErrorData::new(
+            ErrorCode(-32010),
+            "memory vault If-Match precondition failed",
+            Some(
+                json!({"code": "MEMORY_ETAG_MISMATCH", "category": "conflict",
+                        "http_status": 409, "retryable": false}),
+            ),
+        ))
+    }
+
+    fn rebuild_index(&mut self, root: &Path, dry_run: bool) -> Result<(), ErrorData> {
+        self.sort();
+        self.memory_md.clear();
+        for (i, note) in self.notes.iter().enumerate() {
+            let name = note
+                .path
+                .strip_prefix(root)
+                .expect("vault-relative note")
+                .to_string_lossy()
+                .replace('\\', "/");
+            let title: String = note
+                .title
+                .chars()
+                .take(240)
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect();
+            let label = if title.trim().is_empty() {
+                &note.id
+            } else {
+                &title
+            };
+            let escaped = label
+                .replace('\\', "\\\\")
+                .replace('[', "\\[")
+                .replace(']', "\\]");
+            let line = format!("- [{escaped}](<{name}>) ({})\n", note.kind);
+            if i == MEMORY_MAX_LINES || self.memory_md.len() + line.len() > MEMORY_MAX_BYTES {
+                self.warnings
+                    .push("MEMORY.md limit reached. Use vault_list for remaining notes.".into());
+                break;
+            }
+            self.memory_md.push_str(&line);
+        }
+        if !dry_run {
+            atomic_write(
+                root,
+                &root.join(VAULT_INDEX_NAME),
+                self.memory_md.as_bytes(),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn response(&self, mut payload: Value) -> Value {
+        let mut index = self.memory_md.as_str();
+        let mut warnings = self.warnings.clone();
+        if index.len() > MEMORY_MAX_BYTES || index.lines().count() > MEMORY_MAX_LINES {
+            let end = index
+                .split_inclusive('\n')
+                .take(MEMORY_MAX_LINES)
+                .map(str::len)
+                .scan(0, |n, len| {
+                    *n += len;
+                    Some(*n)
+                })
+                .take_while(|n| *n <= MEMORY_MAX_BYTES)
+                .last()
+                .unwrap_or_default();
+            index = &index[..end];
+            warnings.push(
+                "MEMORY.md exceeds the index limit. Run vault_consolidate to rebuild.".into(),
+            );
+        }
+        payload["etag"] = json!(self.etag());
+        payload["indexLines"] = json!(index.lines().count());
+        payload["indexBytes"] = json!(index.len());
+        payload["memory_md"] = json!(index);
+        payload["warnings"] = json!(warnings);
+        payload
+    }
+}
+
+fn matches_note(note: &MemoryVaultNote, params: &FlockMemoryParams, query: &str) -> bool {
+    params.scope.as_ref().is_none_or(|s| s == &note.scope)
+        && params.kind.as_ref().is_none_or(|k| k == &note.kind)
+        && params.id.as_ref().is_none_or(|id| id == &note.id)
+        && params
+            .workspace
+            .as_ref()
+            .is_none_or(|ws| Some(ws) == note.workspace.as_ref())
+        && params
+            .agent
+            .as_ref()
+            .is_none_or(|a| Some(a) == note.agent.as_ref())
+        && (!params.stale_only.unwrap_or(false) || note.stale)
+        && (query.is_empty()
+            || [&note.id, &note.title, &note.content]
+                .into_iter()
+                .chain(note.tags.iter())
+                .any(|v| v.to_lowercase().contains(query)))
+}
+
+fn run_vault_action(root: &Path, params: &FlockMemoryParams) -> Result<Value, ErrorData> {
+    validate_memory_params(params)?;
+    let _guard = VAULT_LOCK
+        .lock()
+        .map_err(|_| ErrorData::internal_error("memory vault lock unavailable", None))?;
+    let mut vault = MemoryVault::load(root, params.staleness_days)?;
+    let query = params.query.as_deref().unwrap_or_default().to_lowercase();
+    match params.action {
+        MemoryAction::Context | MemoryAction::VaultList => vault.snapshot(params, &query),
+        MemoryAction::VaultSave | MemoryAction::VaultDelete => vault.write_note(root, params),
+        MemoryAction::VaultConsolidate => vault.consolidate(root, params, &query),
+        _ => Err(sg_invalid("expected a vault action")),
+    }
+}
+
+impl MemoryVault {
+    fn snapshot(&self, params: &FlockMemoryParams, query: &str) -> Result<Value, ErrorData> {
+        let filtered: Vec<_> = self
+            .notes
+            .iter()
+            .filter(|note| matches_note(note, params, query))
+            .collect();
+        let total = filtered.len();
+        let stale = filtered.iter().any(|note| note.stale);
+        let offset = params.offset.unwrap_or_default();
+        let page: Vec<_> = filtered
+            .into_iter()
+            .skip(offset)
+            .take(params.limit.unwrap_or(200))
+            .collect();
+        let end = offset.saturating_add(page.len());
+        if params.action == MemoryAction::Context {
+            return memory_context_response(
+                &page,
+                end < total,
+                params.max_tokens.unwrap_or(MEMORY_CONTEXT_MAX_TOKENS),
+            );
+        }
+        Ok(self.response(json!({
+            "notes": page, "total": total,
+            "staleness_days": params.staleness_days.unwrap_or(DEFAULT_MEMORY_STALENESS_DAYS),
+            "stale": stale, "hasMore": end < total, "nextOffset": (end < total).then_some(end),
+        })))
+    }
+
+    fn write_note(&mut self, root: &Path, params: &FlockMemoryParams) -> Result<Value, ErrorData> {
+        let id = params
+            .id
+            .clone()
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let scope = params.scope.as_deref().unwrap_or("global");
+        let path = memory_note_path(
+            root,
+            &id,
+            scope,
+            params.workspace.as_deref(),
+            params.agent.as_deref(),
+        );
+        self.check_if_match(params.if_match.as_deref(), Some(&path))?;
+        let existing = self.notes.iter().position(|note| note.path == path);
+        let response = if params.action == MemoryAction::VaultDelete {
+            let index = existing.ok_or_else(|| {
+                ErrorData::new(
+                    ErrorCode(-32004),
+                    "memory note not found in this scope",
+                    Some(json!({
+                        "code": "MEMORY_NOT_FOUND", "category": "not_found",
+                        "http_status": 404, "retryable": false,
+                    })),
+                )
+            })?;
+            fs::remove_file(&path).map_err(memory_io)?;
+            self.notes.remove(index);
+            json!({"deleted": true, "id": id})
+        } else {
+            if existing.is_none() && vault_metadata(&path)?.is_some() {
+                return Err(sg_invalid(
+                    "cannot replace an unreadable or differently named note",
+                ));
+            }
+            let mut tags = params.tags.clone().unwrap_or_default();
+            tags.sort();
+            tags.dedup();
+            let mut note = MemoryVaultNote {
+                id,
+                scope: scope.to_owned(),
+                kind: params.kind.clone().expect("validated type"),
+                title: params.title.clone().unwrap_or_default(),
+                content: params
+                    .content
+                    .as_deref()
+                    .expect("validated content")
+                    .replace("\r\n", "\n"),
+                workspace: params.workspace.clone(),
+                agent: params.agent.clone(),
+                tags,
+                draft: params.draft.unwrap_or(false),
+                updated_at: now_unix_ms(),
+                staleness_days: params
+                    .staleness_days
+                    .unwrap_or(DEFAULT_MEMORY_STALENESS_DAYS),
+                stale: false,
+                etag: String::new(),
+                path,
+            };
+            let rendered = render_memory_note(&note);
+            if scope == "shared" {
+                let lower = rendered.to_ascii_lowercase().replace(['_', '-'], " ");
+                if [
+                    "private key",
+                    "password",
+                    "access token",
+                    "api key",
+                    "authorization:",
+                ]
+                .iter()
+                .any(|term| lower.contains(term))
+                {
+                    return Err(sg_invalid("remove sensitive fields before sharing a note"));
+                }
+            }
+            note.etag = blake3::hash(rendered.as_bytes()).to_hex().to_string();
+            atomic_write(root, &note.path, rendered.as_bytes())?;
+            let result = json!({"note": note});
+            if let Some(i) = existing {
+                self.notes[i] = note;
+            } else {
+                self.notes.push(note);
+            }
+            result
+        };
+        self.rebuild_index(root, false)?;
+        Ok(self.response(response))
+    }
+
+    fn consolidate(
+        &mut self,
+        root: &Path,
+        params: &FlockMemoryParams,
+        query: &str,
+    ) -> Result<Value, ErrorData> {
+        self.check_if_match(params.if_match.as_deref(), None)?;
+        let dry_run = params.dry_run.unwrap_or(false);
+        let original_etag = self.etag();
+        let mut seen = BTreeSet::new();
+        let mut remove = BTreeSet::new();
+        let mut scanned = 0;
+        let mut stale_count = 0;
+        // Newest first. Never merge notes across scopes, workspaces, agents or draft states.
+        for note in &self.notes {
+            if !matches_note(note, params, query) {
+                continue;
+            }
+            scanned += 1;
+            if params.prune_stale.unwrap_or(false) && note.draft && note.stale {
+                stale_count += 1;
+            } else if seen.insert((
+                note.path.parent(),
+                &note.kind,
+                &note.title,
+                &note.content,
+                &note.tags,
+                note.draft,
+                note.staleness_days,
+            )) {
+                continue;
+            }
+            remove.insert(note.path.clone());
+        }
+        if !dry_run {
+            for path in &remove {
+                fs::remove_file(path).map_err(memory_io)?;
+            }
+        }
+        self.notes.retain(|note| !remove.contains(&note.path));
+        self.rebuild_index(root, dry_run)?;
+        let mut result = self.response(json!({
+            "dry_run": dry_run, "scanned": scanned, "duplicates": remove.len() - stale_count,
+            "would_remove": remove.iter().filter_map(|p| p.strip_prefix(root).ok()).collect::<Vec<_>>(),
+            "removed": if dry_run { 0 } else { remove.len() },
+            "stale_removed": if dry_run { 0 } else { stale_count }
+        }));
+        if dry_run {
+            result["etag"] = json!(original_etag);
+        }
+        Ok(result)
+    }
+}
+
+// One token per UTF-8 byte is a conservative upper bound for byte-level tokenizers.
+// Include escaped text, note IDs, whitespace and the counters in the exact MCP payload.
+fn memory_context_response(
+    notes: &[&MemoryVaultNote],
+    more: bool,
+    max_tokens: usize,
+) -> Result<Value, ErrorData> {
+    let mut response = json!({"context": "", "noteIds": [], "tokens": 0, "truncated": more});
+    let measure = |value: &mut Value| -> Result<usize, ErrorData> {
+        loop {
+            let bytes = serde_json::to_vec_pretty(value)
+                .map_err(|e| ErrorData::internal_error(e.to_string(), None))?
+                .len();
+            if value["tokens"] == bytes {
+                return Ok(bytes);
+            }
+            value["tokens"] = json!(bytes);
+        }
+    };
+    if measure(&mut response)? > max_tokens {
+        // Drop optional metadata before giving up the entire context envelope.
+        let truncated = more || !notes.is_empty();
+        let mut compact = json!({"context": "", "truncated": truncated, "tokens": 0});
+        if measure(&mut compact)? <= max_tokens {
+            return Ok(compact);
+        }
+        for empty in [
+            json!({"context":"", "truncated":truncated}),
+            json!({"context":""}),
+        ] {
+            if serde_json::to_vec_pretty(&empty).expect("JSON value").len() <= max_tokens {
+                return Ok(empty);
+            }
+        }
+        return Ok(json!({}));
+    }
+    let mut context = String::new();
+    let mut ids = Vec::new();
+    for note in notes {
+        let start = context.len();
+        ids.push(&note.id);
+        if !context.is_empty() {
+            context.push('\n');
+        }
+        context.push_str(&format!("[{}/{}] ", note.scope, note.kind));
+        if !note.title.is_empty() {
+            context.extend(note.title.chars().take(max_tokens));
+            context.push_str(": ");
+        }
+        context.extend(note.content.chars().take(max_tokens + 1));
+        let mut candidate =
+            json!({"context": context, "noteIds": ids, "tokens": 0, "truncated": more});
+        if measure(&mut candidate)? <= max_tokens {
+            response = candidate;
+            continue;
+        }
+        response["truncated"] = json!(true);
+        measure(&mut response)?;
+        // Binary search character boundaries in the bounded final note.
+        let ends: Vec<_> = context[start..]
+            .char_indices()
+            .map(|(i, _)| start + i)
+            .collect();
+        let (mut lo, mut hi) = (0, ends.len());
+        candidate["truncated"] = json!(true);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            candidate["context"] = json!(format!("{}…", &context[..ends[mid]]));
+            if measure(&mut candidate)? <= max_tokens {
+                response = candidate.clone();
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        break;
+    }
+    Ok(response)
+}
+
 #[tool_router]
 impl FlockMcpServer {
     #[tool(description = "List all registered Flock peers, their online status, aliases, capabilities, inbound delivery mode (push_gui, push_cli, or pull_inbox), permissions, and global pause state.")]
@@ -833,20 +2122,41 @@ impl FlockMcpServer {
         }))
     }
 
-    #[tool(description = "Query or index the cross-harness SessionGraph across local and connected remote Flock machines (dsh, antigravity, chatgpt, claude, grok, codebuddy, zcode, qoder, kimi, flock_rooms). Supports operations: recall (recommended L2 thin-card BM25+vector hybrid search), search (default; delegates to recall when mode='cards'), session, event, trace, timeline, workspaces (supports `source` & `workspace` filters and includes registered IDE/harness workspaces even before any session exists), status, touched, index, and optional `node` ('all', 'local', or remote hub prefix/ID). Recommended 3-tier retrieval workflow: (1) call operation='recall' first to get compact thin cards with `session_id` and (`startSeq`, `endSeq`); (2) call operation='session' with `around_seq` (or `start_seq`/`end_seq`), default `fold_tools=true`, and `max_chars` to read bounded local context; (3) only call operation='event' with `seq=eventSeq` when full unclipped tool logs are needed.")]
+    #[tool(description = "Query or index SessionGraph. L1 recall returns compact BM25 + vector cards (sessionId, startSeq, endSeq). Default search returns entry hits, mode=cards delegates to recall. L2 timeline orders sessions. L3 session uses session_id and around_seq or start_seq/end_seq with fold_tools=true and bounded max_chars. L4 event with seq=eventSeq reveals exact evidence. trace follows lineage, touched lists files, workspaces includes registered projects, status inspects the index, and index refreshes it. node defaults to local, all explicitly fans out, or select a hub ID/prefix.")]
     pub async fn flock_sessiongraph(
         &self,
-        Parameters(params): Parameters<SessionGraphParams>,
+        Parameters(mut params): Parameters<SessionGraphParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let node = params.node.clone();
-        let req = params.into_query();
-        let res = self
+        params.normalize_and_validate()?;
+        let node = params.node.take();
+        let operation = params.operation.clone().unwrap_or_default();
+        let offset = params.offset.unwrap_or_default();
+        let max_snippet_chars = params.max_snippet_chars;
+        let mut res = self
             .state
             .federation
-            .query_federated_sessiongraph(&self.state, req, node.as_deref())
+            .query_federated_sessiongraph(&self.state, params.into_query(), node.as_deref())
             .await
             .map_err(map_sg_err)?;
+        normalize_sessiongraph_response(&mut res, &operation, offset, max_snippet_chars);
         json_result(res)
+    }
+
+    #[tool(
+        description = "Progressive retrieval: L1 index (cards or search), L2 timeline, L3 details (folded tools), L4 evidence (event with optional windows). Load context for a new session within 1000 tokens. Manage local Markdown notes under <flock_home>/memory/ with vault_list, vault_save, vault_delete and vault_consolidate. Use if_match for conditional writes and dry_run=true to preview consolidation."
+    )]
+    pub async fn flock_memory(
+        &self,
+        Parameters(params): Parameters<FlockMemoryParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        if let Some(graph) = params.graph_params()? {
+            return self.flock_sessiongraph(Parameters(graph)).await;
+        }
+        let root = vault_root(&self.state);
+        let value = tokio::task::spawn_blocking(move || run_vault_action(&root, &params))
+            .await
+            .map_err(|e| ErrorData::internal_error(e.to_string(), None))??;
+        json_result(value)
     }
 
     #[tool(description = "Long-poll wait for incoming Flock messages or Goal progress. Supports ALL peers: pass `goal_id` (or `room_id` + optional `after_message_id`) to wait for Goal events or room replies (returns `status_snapshot` on timeout so long tasks can safely re-arm), omit both on Antigravity for native `session_id` background wakeup (300s default, up to 1800s), or omit on other peers for pull-inbox.")]
@@ -1668,7 +2978,7 @@ fn compact_goal_detail_json(detail: &flock_core::GoalDetail) -> Value {
 
 #[tool_handler(
     name = "flock",
-    instructions = "Flock multi-harness communication hub & unified MCP gateway. Use flock_roster (check inbound_mode: push_gui | push_cli | pull_inbox), flock_list_sessions, flock_send, flock_wait_inbox (supports goal_id, room_id + after_message_id, or Antigravity session_id; includes status_snapshot on timeout), flock_room_history, flock_report_status, flock_sessiongraph (for history lookup follow the 3-tier workflow: operation='recall' for L2 thin cards with session_id + startSeq/endSeq -> operation='session' with around_seq, default fold_tools=true & max_chars -> operation='event' with seq=eventSeq only when full tool logs are needed), flock_goal (create/get/report/control Goal DAGs), and flock_workspace (cross-machine workspace projection preview/seed/status/diff/apply/rollback/storage/cleanup) for multi-agent collaboration, and flock_mcp_list / flock_mcp_schema / flock_mcp_call to discover and call managed MCP tools."
+    instructions = "Flock multi-harness communication hub & unified MCP gateway. Use flock_roster (check inbound_mode: push_gui | push_cli | pull_inbox), flock_list_sessions, flock_send, flock_wait_inbox (goal_id, room_id + after_message_id, or Antigravity session_id, includes status_snapshot on timeout), flock_room_history and flock_report_status. Start a new session with flock_memory(action='context'). Use claude-mem style progressive retrieval with flock_memory actions or flock_sessiongraph operations: L1 index/recall (sessionId + startSeq/endSeq) → L2 timeline → L3 details/session (session_id, around_seq or start_seq/end_seq, fold_tools=true, max_chars) → L4 evidence/event with seq=eventSeq only for exact evidence. Use node=all explicitly to include remote machines. Manage local Markdown notes via vault_list, vault_save, vault_delete and vault_consolidate (preview with dry_run=true). Use flock_goal (create/get/report/control Goal DAGs), flock_workspace (cross-machine projection preview/seed/status/diff/apply/rollback/storage/cleanup), and flock_mcp_list / flock_mcp_schema / flock_mcp_call for managed tools."
 )]
 impl rmcp::ServerHandler for FlockMcpServer {
     async fn call_tool(
@@ -1680,16 +2990,41 @@ impl rmcp::ServerHandler for FlockMcpServer {
         let timestamp_ms = now_unix_ms();
         let tool_name = request.name.to_string();
         let caller_peer = caller_peer_from_ctx(&self.state, &context);
+        // Keep the audit record without copying private notes or retrieved context into logs.
+        let memory_call = tool_name == "flock_memory";
         let args_json = request
             .arguments
             .as_ref()
-            .and_then(|map| serde_json::to_string(map).ok())
+            .and_then(|args| {
+                if memory_call {
+                    let action = args.get("action")?.as_str()?;
+                    MEMORY_ACTIONS
+                        .contains(&action)
+                        .then(|| json!({"action":action}).to_string())
+                } else {
+                    serde_json::to_string(args).ok()
+                }
+            })
             .unwrap_or_default();
 
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
-        let res = Self::tool_router().call(tcc).await;
+        let res = Self::tool_router().call(tcc).await.map_err(|err| {
+            // Include deserialization failures (negative unsigned values, explicit null, etc.).
+            if tool_name == "flock_sessiongraph"
+                && err.code == ErrorCode::INVALID_PARAMS
+                && err.data.is_none()
+            {
+                sg_invalid(err.message)
+            } else {
+                err
+            }
+        });
 
-        let (ok, exit_code, output, error) = extract_mcp_tool_outcome(&res);
+        let (ok, exit_code, mut output, mut error) = extract_mcp_tool_outcome(&res);
+        if memory_call {
+            output.clear();
+            error = error.map(|_| "flock_memory request failed".to_owned());
+        }
         let source = caller_peer
             .map(|p| format!("mcp:{p}"))
             .unwrap_or_else(|| "mcp".to_string());
@@ -1879,7 +3214,7 @@ mod tests {
     }
 
     #[test]
-    fn mcp_tool_schema_and_instructions_expose_recall_and_three_tier_workflow() {
+    fn mcp_tool_schema_and_instructions_expose_recall_and_four_tier_workflow() {
         let tool = FlockMcpServer::tool_router()
             .get("flock_sessiongraph")
             .expect("flock_sessiongraph tool registered")
@@ -1972,6 +3307,12 @@ mod tests {
         let info = server.get_info();
         let instructions = info.instructions.as_deref().unwrap_or("");
         for needle in [
+            "flock_memory",
+            "claude-mem",
+            "L1 index/recall",
+            "L2 timeline",
+            "L3 details/session",
+            "L4 evidence/event",
             "recall",
             "startSeq",
             "endSeq",
@@ -1985,5 +3326,712 @@ mod tests {
                 "server instructions should mention '{needle}': {instructions}"
             );
         }
+    }
+
+    fn schema_enum<'a>(root: &'a Value, schema: &'a Value) -> &'a Value {
+        if let Some(reference) = schema["$ref"].as_str() {
+            return schema_enum(
+                root,
+                root.pointer(reference.strip_prefix('#').unwrap()).unwrap(),
+            );
+        }
+        if let Some(branches) = schema["anyOf"].as_array() {
+            return schema_enum(root, branches.iter().find(|v| v["type"] != "null").unwrap());
+        }
+        assert!(schema["enum"].is_array(), "missing enum in {schema}");
+        &schema["enum"]
+    }
+
+    #[test]
+    fn tools_advertise_canonical_enums_limits_and_local_default() {
+        let router = FlockMcpServer::tool_router();
+        let sg_tool = router.get("flock_sessiongraph").unwrap();
+        for op in SESSIONGRAPH_OPERATIONS {
+            assert!(sg_tool.description.as_deref().unwrap().contains(op));
+        }
+        let sg = json!(sg_tool.input_schema);
+        let props = &sg["properties"];
+        for (field, values) in [
+            ("operation", json!(SESSIONGRAPH_OPERATIONS)),
+            ("source", json!(SESSIONGRAPH_SOURCES)),
+        ] {
+            assert_eq!(schema_enum(&sg, &props[field]), &values);
+        }
+        assert_eq!(
+            schema_enum(&sg, &props["kinds"]["items"]),
+            &json!(SESSIONGRAPH_KINDS)
+        );
+        assert_eq!(props["node"]["default"], "local");
+        assert!(props["since"].is_object() && props["until"].is_object());
+        for (field, min, max) in [
+            ("limit", 1, 200),
+            ("depth", 1, 64),
+            ("window_before", 0, 20),
+            ("window_after", 0, 20),
+            ("window_turns", 0, 20),
+            ("max_chars", 1, 200_000),
+            ("max_snippet_chars", 1, 280),
+        ] {
+            assert_eq!(
+                props[field]["minimum"].as_f64(),
+                Some(min as f64),
+                "{field}"
+            );
+            assert_eq!(
+                props[field]["maximum"].as_f64(),
+                Some(max as f64),
+                "{field}"
+            );
+        }
+
+        let memory = json!(router.get("flock_memory").unwrap().input_schema);
+        let props = &memory["properties"];
+        assert_eq!(memory["required"], json!(["action"]));
+        assert_eq!(
+            schema_enum(&memory, &props["action"]),
+            &json!(MEMORY_ACTIONS)
+        );
+        assert_eq!(schema_enum(&memory, &props["scope"]), &json!(MEMORY_SCOPES));
+        assert_eq!(schema_enum(&memory, &props["type"]), &json!(MEMORY_TYPES));
+        assert_eq!(props["node"]["default"], "local");
+        assert_eq!(props["max_tokens"]["minimum"].as_f64(), Some(2.0));
+        assert_eq!(props["max_tokens"]["maximum"].as_f64(), Some(1000.0));
+    }
+
+    fn graph(input: Value) -> Result<SessionGraphParams, ErrorData> {
+        let mut params: SessionGraphParams = serde_json::from_value(input).unwrap();
+        params.normalize_and_validate()?;
+        Ok(params)
+    }
+
+    #[test]
+    fn rejects_invalid_sessiongraph_operations_filters_and_unbounded_reads() {
+        for input in [
+            json!({"operation": ""}),
+            json!({"operation": "  "}),
+            json!({"operation": "unknown"}),
+            json!({"source": ""}),
+            json!({"operation":"index", "force":true, "source":"  "}),
+            json!({"operation":"index", "force":true, "source":"unknown"}),
+            json!({"kinds":[]}),
+            json!({"kinds":["title","message"]}),
+            json!({"operation":"session"}),
+            json!({"operation":"trace","session_id":" "}),
+            json!({"operation":"event","seq":1}),
+            json!({"operation":"event","session_id":"one"}),
+            json!({"seq":-1}),
+            json!({"since":2,"until":1}),
+            json!({"limit":0}),
+            json!({"limit":201}),
+            json!({"depth":0}),
+            json!({"depth":65}),
+            json!({"max_chars":0}),
+            json!({"maxChars":200001}),
+            json!({"maxSnippetChars":0}),
+            json!({"max_snippet_chars":281}),
+            json!({"window_before":21}),
+            json!({"windowAfter":21}),
+            json!({"window_turns":21}),
+        ] {
+            let err = graph(input.clone()).expect_err("invalid request");
+            assert_eq!(err.code, ErrorCode::INVALID_PARAMS, "{input}");
+            assert_eq!(err.data.unwrap()["code"], "SESSIONGRAPH_INVALID_REQUEST");
+        }
+        for input in [
+            json!({"operation":null}),
+            json!({"operation":"index","force":true,"source":null}),
+            json!({"operation":"index","force":true,"sources":["unknown"]}),
+            json!({"window_before":-1}),
+        ] {
+            assert!(serde_json::from_value::<SessionGraphParams>(input).is_err());
+        }
+        graph(
+            json!({"limit":200,"max_chars":200000,"window_turns":0,"window_before":20,
+            "window_after":0,"max_snippet_chars":280,"depth":64,"kinds":SESSIONGRAPH_KINDS}),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn aliases_are_canonical_before_dispatch_and_only_explicit_all_fans_out() {
+        for (alias, source) in [
+            ("codex", "chatgpt"),
+            (" CC ", "claude"),
+            ("codebuddy_cn", "codebuddy"),
+            ("zc", "zcode"),
+            ("qodercli", "qoder"),
+            ("kimi-code", "kimi"),
+            ("agy", "antigravity"),
+        ] {
+            let params = graph(json!({"operation":"index","source":alias,"force":true})).unwrap();
+            assert_eq!(params.node.as_deref(), Some("local"));
+            assert_eq!(params.into_query().source.as_deref(), Some(source));
+        }
+        for source in SESSIONGRAPH_SOURCES {
+            assert_eq!(
+                graph(json!({"source":source})).unwrap().source.as_deref(),
+                Some(source)
+            );
+        }
+        let params = graph(json!({"node":" ", "since":4, "until":5})).unwrap();
+        assert_eq!(params.node.as_deref(), Some("local"));
+        let q = params.into_query();
+        assert_eq!(q.operation.as_deref(), Some("search"));
+        assert_eq!((q.since, q.until), (Some(4), Some(5)));
+        assert_eq!(
+            graph(json!({"node":" all "})).unwrap().node.as_deref(),
+            Some("all")
+        );
+    }
+
+    #[test]
+    fn sessiongraph_errors_keep_distinct_codes_and_retry_policy() {
+        use SessionGraphError::*;
+        for (error, rpc, category, status, retry) in [
+            (
+                InvalidRequest("bad query".into()),
+                -32602,
+                "invalid_request",
+                400,
+                false,
+            ),
+            (
+                NotFound("no such event".into()),
+                -32004,
+                "not_found",
+                404,
+                false,
+            ),
+            (
+                Io("permission denied by remote".into()),
+                -32003,
+                "permission_denied",
+                403,
+                false,
+            ),
+            (
+                Io("federation RPC timed out".into()),
+                -32008,
+                "timeout",
+                408,
+                true,
+            ),
+            (
+                Io("service unavailable".into()),
+                -32009,
+                "unavailable",
+                503,
+                true,
+            ),
+            (
+                Corrupt("broken index".into()),
+                -32603,
+                "corrupt",
+                500,
+                false,
+            ),
+            (
+                Io("missing permissions.md".into()),
+                -32603,
+                "io",
+                500,
+                false,
+            ),
+        ] {
+            let err = map_sg_err(error);
+            assert_eq!(err.code, ErrorCode(rpc));
+            assert_eq!(
+                err.data.unwrap(),
+                json!({
+                    "category":category, "http_status":status, "retryable":retry,
+                    "code":format!("SESSIONGRAPH_{}", category.to_ascii_uppercase())
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn page_hints_count_the_requested_collection_and_preserve_remote_errors() {
+        for (op, key) in [
+            ("search", "hits"),
+            ("search", "cards"),
+            ("recall", "cards"),
+            ("timeline", "sessions"),
+            ("touched", "files"),
+            ("workspaces", "workspaces"),
+        ] {
+            let errors = json!([{"hubId":"one","error":"offline"},{"hubId":"two","error":"busy"}]);
+            let mut page = json!({key:[{},{}],"remoteErrors":errors});
+            if op == "timeline" {
+                page["truncated"] = json!(true);
+            } else {
+                page["total"] = json!(8);
+            }
+            normalize_sessiongraph_response(&mut page, op, 4, None);
+            assert_eq!(page["hasMore"], true, "{op}");
+            assert_eq!(page["nextOffset"], 6);
+            assert_eq!(page["truncated"], true);
+            assert_eq!(page["candidateCapped"], false);
+            assert_eq!(page["remoteErrors"], errors);
+            assert!(page["hint"].as_str().unwrap().contains("remoteErrors"));
+            let mut last = json!({key:[{},{}],"total":8});
+            normalize_sessiongraph_response(&mut last, op, 6, None);
+            assert_eq!(last["hasMore"], false);
+            assert!(last["nextOffset"].is_null());
+            assert_eq!(last["truncated"], false);
+        }
+        for op in ["search", "recall"] {
+            let mut page = json!({"cards":[{"digest":"中文…"}], "total":1, "truncated":false});
+            normalize_sessiongraph_response(&mut page, op, 0, Some(4));
+            assert_eq!(page["truncated"], true);
+            assert_eq!(page["hasMore"], false);
+            assert!(page["nextOffset"].is_null());
+        }
+        let mut hit = json!({"hits":[{}],"total":1,"truncated":true});
+        normalize_sessiongraph_response(&mut hit, "search", 0, Some(1));
+        assert_eq!(hit["hasMore"], false);
+        let mut capped = json!({"cards":[],"total":500,"candidateCapped":true});
+        normalize_sessiongraph_response(&mut capped, "recall", 200, None);
+        assert_eq!(capped["candidateCapped"], true);
+        assert!(capped["nextOffset"].is_null());
+    }
+
+    fn memory_params(value: Value) -> FlockMemoryParams {
+        serde_json::from_value(value).unwrap()
+    }
+
+    async fn memory(server: &FlockMcpServer, args: Value) -> Value {
+        let result = server
+            .flock_memory(Parameters(memory_params(args)))
+            .await
+            .unwrap();
+        serde_json::from_str(&result.content[0].as_text().unwrap().text).unwrap()
+    }
+
+    #[tokio::test]
+    async fn memory_retrieval_uses_real_index_cards_details_and_event_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        let dsh = dir.path().join("sessions");
+        for id in ["first", "second", "third"] {
+            let session = dsh.join("ws").join(id);
+            fs::create_dir_all(&session).unwrap();
+            let rows = [
+                json!({"type":"session","version":4,"id":id,"createdAt":1000,"cwd":"/ws"}),
+                json!({"type":"user/message","seq":1,"time":1001,"data":{"turn":1,"source":{"kind":"user"},
+                    "content":[{"type":"text","text":"check pagination across sessions"}]}}),
+                json!({"type":"tool/call","seq":2,"time":1002,"data":{"turn":1,"name":"read_file",
+                    "arguments":{"path":"src/main.rs"}}}),
+                json!({"type":"tool/result","seq":3,"time":1003,"data":{"turn":1,"output":"done"}}),
+            ];
+            let text = rows
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n");
+            fs::write(
+                session.join("session.v4.jsonl.zstd"),
+                zstd::encode_all(text.as_bytes(), 1).unwrap(),
+            )
+            .unwrap();
+        }
+        let mut cfg = flock_sessiongraph::SessionGraphConfig::isolated(dir.path().join("sg.db"));
+        cfg.dsh_sessions_root = Some(dsh);
+        let engine = Arc::new(flock_sessiongraph::SessionGraphEngine::new(cfg));
+        engine.index(Default::default()).unwrap();
+        let server = FlockMcpServer::new(HubState::with_sessiongraph(
+            flock_store::FlockStore::open_in_memory().unwrap(),
+            engine,
+        ));
+        let invalid =
+            serde_json::from_value(json!({"operation":"index","force":true,"source":"unknown"}))
+                .unwrap();
+        let err = server
+            .flock_sessiongraph(Parameters(invalid))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
+        for (mode, key) in [("cards", "cards"), ("search", "hits")] {
+            let page = memory(
+                &server,
+                json!({"action":"index","mode":mode,"query":"pagination",
+                "workspace":"/ws","offset":1,"limit":1}),
+            )
+            .await;
+            assert_eq!(page[key].as_array().unwrap().len(), 1, "{page}");
+            assert_eq!(page["nextOffset"], 2, "{page}");
+            assert_eq!(page["hasMore"], true);
+        }
+        let clipped = memory(
+            &server,
+            json!({"action":"index","query":"pagination","maxSnippetChars":2}),
+        )
+        .await;
+        assert_eq!(clipped["truncated"], true);
+        assert_eq!(clipped["hasMore"], false);
+        let timeline = memory(&server, json!({"action":"timeline","limit":2})).await;
+        assert_eq!(timeline["nextOffset"], 2);
+        let details = memory(
+            &server,
+            json!({"action":"details","sessionId":"first","seq":2}),
+        )
+        .await;
+        assert_eq!(details["window"]["foldTools"], true);
+        assert_eq!(details["window"]["aroundSeq"], 2);
+        let event = memory(
+            &server,
+            json!({"action":"evidence","session_id":"first","seq":2,
+            "window_before":1,"window_after":1}),
+        )
+        .await;
+        assert_eq!(event["event"]["seq"], 2);
+        assert_eq!(event["before"][0]["seq"], 1);
+        assert_eq!(event["after"][0]["seq"], 3);
+        for args in [
+            json!({"action":"details"}),
+            json!({"action":"evidence","session_id":"first"}),
+            json!({"action":"index","mode":"unknown"}),
+            json!({"action":"timeline","source":"unknown"}),
+        ] {
+            assert!(
+                server
+                    .flock_memory(Parameters(memory_params(args)))
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
+    fn vault(root: &Path, args: Value) -> Result<Value, ErrorData> {
+        run_vault_action(root, &memory_params(args))
+    }
+
+    #[tokio::test]
+    async fn vault_round_trips_all_scopes_and_types_under_flock_home() {
+        let home = tempfile::tempdir().unwrap();
+        let mut state = HubState::new(flock_store::FlockStore::open_in_memory().unwrap());
+        Arc::get_mut(&mut state)
+            .unwrap()
+            .asset_paths
+            .installer
+            .flock_home = home.path().into();
+        let root = home.path().join("memory");
+        assert_eq!(vault_root(&state), root);
+        let server = FlockMcpServer::new(state);
+        let content = "标题 🐦\n---\nid: body\nscope: body\n  ";
+        for (scope, kind, subdir) in [
+            ("global", "user", "global"),
+            ("workspace", "project", "workspaces/demo"),
+            ("agent", "feedback", "agents/editor"),
+            ("shared", "reference", "shared"),
+        ] {
+            let args = json!({"action":"vault_save","scope":scope,"type":kind,"id":"brief",
+                "workspace":(scope=="workspace").then_some("demo"),"agent":(scope=="agent").then_some("editor"),
+                "title":"Notes: \"one\"\nnext", "body":content, "tags":["z","a","z"]});
+            let saved = memory(&server, args).await;
+            for field in [
+                "note",
+                "etag",
+                "indexLines",
+                "indexBytes",
+                "memory_md",
+                "warnings",
+            ] {
+                assert!(saved.get(field).is_some(), "{field}");
+            }
+            let path = root.join(subdir).join("brief.md");
+            let text = fs::read_to_string(&path).unwrap();
+            assert!(text.starts_with(&format!(
+                "---\nid: \"brief\"\nscope: \"{scope}\"\ntype: \"{kind}\"\n"
+            )));
+            assert!(text.contains("tags: [\"a\",\"z\"]\n"));
+            let note = parse_memory_note(&root, &path).unwrap();
+            assert_eq!(text, render_memory_note(&note));
+            assert_eq!(note.content, content);
+            assert_eq!(saved["note"], json!(note));
+            assert_eq!(
+                saved["memory_md"],
+                fs::read_to_string(root.join("MEMORY.md")).unwrap()
+            );
+        }
+        let snapshot = memory(&server, json!({"action":"vault_list"})).await;
+        for field in [
+            "notes",
+            "total",
+            "etag",
+            "indexLines",
+            "indexBytes",
+            "staleness_days",
+            "stale",
+            "memory_md",
+            "warnings",
+        ] {
+            assert!(snapshot.get(field).is_some(), "{field}");
+        }
+        assert_eq!(snapshot["total"], 4);
+        assert_eq!(snapshot["indexLines"], 4);
+        assert_eq!(snapshot["warnings"], json!([]));
+        let preview = memory(
+            &server,
+            json!({"action":"vault_consolidate","dry_run":true}),
+        )
+        .await;
+        assert_eq!(preview["duplicates"], 0);
+        let context = memory(
+            &server,
+            json!({"action":"context","scope":"workspace","workspace":"demo"}),
+        )
+        .await;
+        assert!(context["context"].as_str().unwrap().contains("标题 🐦"));
+        let deleted = memory(
+            &server,
+            json!({"action":"vault_delete","scope":"agent","agent":"editor","id":"brief"}),
+        )
+        .await;
+        assert_eq!(deleted["deleted"], true);
+        assert!(!root.join("agents/editor/brief.md").exists());
+        assert!(root.join("global/brief.md").is_file());
+        assert_eq!(deleted["indexLines"], 3);
+    }
+
+    #[test]
+    fn conditional_writes_use_the_whole_snapshot_or_target_note_etag() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let first = vault(
+            root,
+            json!({"action":"vault_save","id":"one","type":"user","content":"first"}),
+        )
+        .unwrap();
+        let second = vault(
+            root,
+            json!({"action":"vault_save","id":"two","type":"user","content":"second",
+            "if_match":first["etag"]}),
+        )
+        .unwrap();
+        let filtered = vault(root, json!({"action":"vault_list","limit":1,"offset":1})).unwrap();
+        assert_eq!(filtered["etag"], second["etag"]);
+        let update = vault(
+            root,
+            json!({"action":"vault_save","id":"one","type":"user","content":"changed",
+            "If-Match":first["note"]["etag"].to_string()}),
+        )
+        .unwrap();
+        let before = fs::read(root.join("global/one.md")).unwrap();
+        for args in [
+            json!({"action":"vault_save","id":"one","type":"user","content":"oops","ifMatch":filtered["etag"]}),
+            json!({"action":"vault_delete","id":"one","if_match":first["note"]["etag"]}),
+            json!({"action":"vault_consolidate","if_match":first["etag"]}),
+            json!({"action":"vault_save","id":"missing","type":"user","content":"oops","if_match":"*"}),
+        ] {
+            let err = vault(root, args).unwrap_err();
+            assert_eq!(err.code, ErrorCode(-32010));
+            assert_eq!(err.data.unwrap()["code"], "MEMORY_ETAG_MISMATCH");
+        }
+        assert_eq!(before, fs::read(root.join("global/one.md")).unwrap());
+        let deleted = vault(
+            root,
+            json!({"action":"vault_delete","id":"one","if_match":update["etag"]}),
+        )
+        .unwrap();
+        assert_eq!(deleted["indexLines"], 1);
+        assert_eq!(
+            deleted["etag"],
+            vault(root, json!({"action":"vault_list"})).unwrap()["etag"]
+        );
+        assert_eq!(
+            vault(root, json!({"action":"vault_delete","id":"one"}))
+                .unwrap_err()
+                .code,
+            ErrorCode(-32004)
+        );
+    }
+
+    #[test]
+    fn dry_run_does_not_create_or_modify_files_and_previews_stale_drafts() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = &dir.path().join("memory");
+        let preview_args = json!({"action":"vault_consolidate","dry_run":true,"prune_stale":true});
+        vault(root, preview_args.clone()).unwrap();
+        assert!(!root.exists());
+        for id in ["alpha", "beta", "draft"] {
+            vault(root,json!({"action":"vault_save","id":id,"type":"project","content":"same","draft":id=="draft"})).unwrap();
+        }
+        let path = root.join("global/draft.md");
+        let mut draft = parse_memory_note(root, &path).unwrap();
+        draft.updated_at = now_unix_ms() - 2 * 86_400_000;
+        fs::write(&path, render_memory_note(&draft)).unwrap();
+        fs::write(root.join("global/other.md"), "no header").unwrap();
+        let list = vault(
+            root,
+            json!({"action":"vault_list","staleness_days":1,"staleOnly":true}),
+        )
+        .unwrap();
+        assert_eq!(list["total"], 1);
+        assert_eq!(list["notes"][0]["id"], "draft");
+        assert_eq!(list["stale"], true);
+        assert_eq!(list["warnings"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            vault(root, preview_args.clone()).unwrap()["would_remove"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let index = root.join("MEMORY.md");
+        let previous = fs::read(&index).unwrap();
+        let mut args = preview_args;
+        args["staleness_days"] = json!(1);
+        let preview = vault(root, args.clone()).unwrap();
+        assert_eq!(preview["would_remove"].as_array().unwrap().len(), 2);
+        assert_eq!(preview["duplicates"], 1);
+        assert_eq!(preview["removed"], 0);
+        assert_eq!(preview["stale_removed"], 0);
+        assert_eq!(preview["indexLines"], 1);
+        assert_eq!(fs::read(&index).unwrap(), previous);
+        assert!(path.exists());
+        assert_eq!(fs::read_dir(root.join("global")).unwrap().count(), 4);
+        args["dry_run"] = json!(false);
+        args["if_match"] = preview["etag"].clone();
+        let result = vault(root, args).unwrap();
+        assert_eq!(result["removed"], 2);
+        assert_eq!(result["stale_removed"], 1);
+        assert!(!path.exists());
+        assert_eq!(fs::read_to_string(index).unwrap(), preview["memory_md"]);
+        assert!(root.join("global/other.md").is_file());
+    }
+
+    #[test]
+    fn memory_index_caps_complete_lines_and_utf8_bytes_independently() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        vault(
+            root,
+            json!({"action":"vault_save","id":"base","type":"reference","content":"note"}),
+        )
+        .unwrap();
+        let mut data = MemoryVault::load(root, None).unwrap();
+        let base = data.notes.pop().unwrap();
+        for title in ["short".to_owned(), "中文📚\n".repeat(80)] {
+            data.notes = (0..240)
+                .map(|i| MemoryVaultNote {
+                    title: title.clone(),
+                    path: root.join(format!("global/{i}.md")),
+                    ..base.clone()
+                })
+                .collect();
+            data.rebuild_index(root, false).unwrap();
+            let text = fs::read_to_string(root.join(VAULT_INDEX_NAME)).unwrap();
+            assert_eq!(text, data.memory_md);
+            assert!(text.len() <= 25_000 && text.lines().count() <= 200);
+            assert!(text.ends_with("(reference)\n"));
+            if title == "short" {
+                assert_eq!(text.lines().count(), 200);
+            } else {
+                assert!(text.len() > 24_000 && text.lines().count() < 200);
+            }
+        }
+        fs::write(root.join(VAULT_INDEX_NAME), "文📚".repeat(5000)).unwrap();
+        let list = vault(root, json!({"action":"vault_list"})).unwrap();
+        assert!(list["indexBytes"].as_u64().unwrap() <= 25_000);
+        assert!(!list["warnings"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn context_counts_the_pretty_mcp_payload_including_escapes_and_multibyte_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let body = "中文📚🐦\n\"escaped\"\\ ".repeat(500);
+        vault(
+            root,
+            json!({"action":"vault_save","id":"summary","type":"feedback","content":body}),
+        )
+        .unwrap();
+        for limit in [None, Some(1000), Some(323), Some(160)] {
+            let response = vault(root, json!({"action":"context","max_tokens":limit})).unwrap();
+            let result = json_result(response.clone()).unwrap();
+            let actual = &result.content[0].as_text().unwrap().text;
+            assert!(actual.len() <= limit.unwrap_or(1000));
+            assert_eq!(response["tokens"], actual.len());
+            assert_eq!(response["truncated"], true);
+            let text = response["context"].as_str().unwrap();
+            assert!(text.contains("中文📚"));
+            assert!(text.ends_with('…') && !text.contains('�'));
+        }
+        for budget in [2, 20, 50, 64, 90] {
+            let value = vault(root, json!({"action":"context","max_tokens":budget})).unwrap();
+            assert!(serde_json::to_vec_pretty(&value).unwrap().len() <= budget);
+        }
+        for invalid in [0, 1, 1001] {
+            assert!(vault(root, json!({"action":"context","max_tokens":invalid})).is_err());
+        }
+    }
+
+    #[test]
+    fn invalid_note_components_and_missing_fields_never_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = &dir.path().join("memory");
+        for id in [
+            "..",
+            "../outside",
+            "file/name",
+            "x\\y",
+            ".hidden",
+            "NUL",
+            "CON.txt",
+            "a:b",
+        ] {
+            assert!(
+                vault(
+                    root,
+                    json!({"action":"vault_save","id":id,"type":"project","content":"text"})
+                )
+                .is_err()
+            );
+        }
+        for input in [
+            json!({"action":"vault_save","scope":"workspace","type":"project","content":"text"}),
+            json!({"action":"vault_save","scope":"agent","agent":"..","type":"reference","content":"text"}),
+            json!({"action":"vault_save","scope":"unknown","type":"user","content":"text"}),
+            json!({"action":"vault_save","type":"invalid","content":"text"}),
+            json!({"action":"vault_save","type":"feedback"}),
+            json!({"action":"vault_delete"}),
+        ] {
+            assert!(vault(root, input).is_err());
+        }
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn concurrent_writers_cannot_both_replace_the_same_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let original = vault(
+            root,
+            json!({"action":"vault_save","type":"user","id":"shared-id","content":"original"}),
+        )
+        .unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let save = |content| {
+            barrier.wait();
+            vault(
+                root,
+                json!({"action":"vault_save","type":"user","id":"shared-id","content":content,
+                "if_match":original["etag"]}),
+            )
+        };
+        let (a, b) = std::thread::scope(|scope| {
+            let a = scope.spawn(|| save("first writer"));
+            let b = scope.spawn(|| save("second writer"));
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        let (winner, conflict) = match (a, b) {
+            (Ok(saved), Err(error)) | (Err(error), Ok(saved)) => (saved, error),
+            _ => panic!("expected one save and one conflict"),
+        };
+        assert_eq!(conflict.code, ErrorCode(-32010));
+        let state = vault(root, json!({"action":"vault_list"})).unwrap();
+        assert_eq!(state["notes"][0], winner["note"]);
+        assert_eq!(state["etag"], winner["etag"]);
+        assert_eq!(fs::read_dir(root.join("global")).unwrap().count(), 1);
     }
 }
