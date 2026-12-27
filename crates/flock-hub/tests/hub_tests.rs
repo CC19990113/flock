@@ -27,7 +27,8 @@ async fn start_test_hub() -> (String, Arc<HubState>, tempfile::TempDir) {
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let app = build_router(Arc::clone(&state));
+    let app = build_router(Arc::clone(&state))
+        .into_make_service_with_connect_info::<std::net::SocketAddr>();
     tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
@@ -1033,7 +1034,8 @@ async fn start_hub_with_state(state: Arc<HubState>) -> String {
     spawn_queue_worker(Arc::clone(&state));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let app = build_router(state);
+    let app = build_router(state)
+        .into_make_service_with_connect_info::<std::net::SocketAddr>();
     tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
@@ -2973,7 +2975,7 @@ async fn test_message_work_record_endpoint_reads_source_log() {
         reply_to: None,
         hop_count: 1,
         attachments: Vec::new(),
-        created_at: now_unix_ms(),
+        created_at: 1_796_378_403_000, // 2026-12-04T10:00:03Z
     };
     state.store.insert_message(&msg).unwrap();
 
@@ -4112,7 +4114,8 @@ async fn test_stop_hook_bridge_skips_when_waiter_active_and_respects_permissions
     let state = HubState::new(store);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
-    let app = build_router(Arc::clone(&state));
+    let app = build_router(Arc::clone(&state))
+        .into_make_service_with_connect_info::<std::net::SocketAddr>();
     tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
@@ -5433,7 +5436,7 @@ async fn test_claude_work_record_and_session_enrichment_use_claude_session_scann
         reply_to: None,
         hop_count: 1,
         attachments: Vec::new(),
-        created_at: 1_765_274_405_000,
+        created_at: 1_796_810_405_000, // 2026-12-09T10:00:05Z
     };
     state.store.insert_message(&msg).unwrap();
 
@@ -6525,7 +6528,8 @@ async fn test_zcode_work_record_and_session_enrichment() {
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let app = build_router(Arc::clone(&state));
+    let app = build_router(Arc::clone(&state))
+        .into_make_service_with_connect_info::<std::net::SocketAddr>();
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
@@ -7078,7 +7082,8 @@ async fn command_and_daemon_log_endpoints_require_admin_and_log_mcp_and_tools() 
     .unwrap();
 
     let mut ui_rx = state.ui_tx.subscribe();
-    let app = flock_hub::build_router(Arc::clone(&state));
+    let app = flock_hub::build_router(Arc::clone(&state))
+        .into_make_service_with_connect_info::<std::net::SocketAddr>();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -7276,7 +7281,8 @@ async fn deep_sleep_auto_triggers_respects_blockers_ignores_passive_and_wakes_on
         .last_activity_ms
         .store(flock_core::now_unix_ms() - 500, std::sync::atomic::Ordering::Release);
 
-    let app = flock_hub::build_router(Arc::clone(&state));
+    let app = flock_hub::build_router(Arc::clone(&state))
+        .into_make_service_with_connect_info::<std::net::SocketAddr>();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -7455,7 +7461,8 @@ async fn status_and_deliveries_routes_expose_wait_reason_remote_waiting_and_stal
         })
         .unwrap();
 
-    let app = flock_hub::build_router(Arc::clone(&state));
+    let app = flock_hub::build_router(Arc::clone(&state))
+        .into_make_service_with_connect_info::<std::net::SocketAddr>();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move {
@@ -7544,7 +7551,8 @@ async fn test_antigravity_existing_idle_app_only_session_woken_by_real_sidecar_e
 
     // Start real queue worker + real loopback HTTP router
     flock_hub::spawn_queue_worker(Arc::clone(&state));
-    let app = flock_hub::build_router(Arc::clone(&state));
+    let app = flock_hub::build_router(Arc::clone(&state))
+        .into_make_service_with_connect_info::<std::net::SocketAddr>();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let base = format!("http://{addr}");

@@ -74,7 +74,7 @@ try {
     $env:FLOCK_INSTALLER = (Get-Item -LiteralPath $sign -ErrorAction Stop).FullName
     $rejected = $false
     try { & $verifyUpdater } catch {
-        if ($_.Exception.Message -notmatch 'Missing, invalid or untimestamped') { throw }
+        if ($_.Exception.Message -ne 'Flock installer publisher does not match the installed app') { throw }
         $rejected = $true
     }
     if (-not $rejected) { throw 'Unexpectedly accepted unsigned installer in verify-windows-update.ps1' }

@@ -165,6 +165,14 @@ impl SessionSourceScanner for AntigravitySessionScanner {
         &self,
         config: &SessionGraphConfig,
     ) -> flock_sessiongraph::ScanOutcome<DiscoveredSession> {
+        self.scan_for_index(config, None)
+    }
+
+    fn scan_for_index(
+        &self,
+        config: &SessionGraphConfig,
+        previous: Option<&flock_sessiongraph::write::ExistingIndex>,
+    ) -> flock_sessiongraph::ScanOutcome<DiscoveredSession> {
         use flock_sessiongraph::{ScanHealth as Health, ScanIssue, ScanOutcome};
         let report = AntigravitySessionScanner::scan_with_health(self, config);
         let issues = report
@@ -187,7 +195,23 @@ impl SessionSourceScanner for AntigravitySessionScanner {
             if report.status == ScanHealthStatus::Missing {
                 outcome.health = Health::RootMissing;
             } else if !report.missing_roots.is_empty() {
-                outcome.health = Health::Partial;
+                // Uninstalled siblings must not block pruning in a restored root.
+                // Without a snapshot we cannot rule out previously indexed sessions.
+                let missing: Vec<_> = report
+                    .missing_roots
+                    .iter()
+                    .map(|root| {
+                        flock_sessiongraph::write::normalize_source_key(&root.to_string_lossy())
+                    })
+                    .collect();
+                if previous.is_none_or(|rows| {
+                    rows.values().any(|row| {
+                        row.source == self.source_id()
+                            && missing.iter().any(|root| Path::new(&row.source_key).starts_with(root))
+                    })
+                }) {
+                    outcome.health = Health::Partial;
+                }
             }
         }
         outcome
@@ -1243,7 +1267,8 @@ mod tests {
         let report = run();
         assert_eq!(report.removed, 0);
         let state = flock_sessiongraph::write::read_index_state(&index).unwrap();
-        assert_eq!(state.sessions[transcript.to_str().unwrap()].id, "preserved");
+        let key = flock_sessiongraph::write::normalize_source_key(transcript.to_str().unwrap());
+        assert_eq!(state.sessions[&key].id, "preserved");
         fs::create_dir_all(&root).unwrap();
         assert_eq!(run().removed, 1);
     }

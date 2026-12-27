@@ -56,7 +56,8 @@ async fn spawn_test_hub(
             .await;
     }
 
-    let router = build_router(Arc::clone(&state));
+    let router = build_router(Arc::clone(&state))
+        .into_make_service_with_connect_info::<std::net::SocketAddr>();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr: SocketAddr = listener.local_addr().unwrap();
     state.federation.set_live_bind_addr(addr).await;

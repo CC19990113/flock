@@ -244,6 +244,16 @@ pub trait SessionSourceScanner: Send + Sync {
         }
     }
 
+    /// Reconcile optional roots against the snapshot held by the index writer.
+    /// Scanners must not reacquire the index lock during this call.
+    fn scan_for_index(
+        &self,
+        config: &SessionGraphConfig,
+        _previous: Option<&crate::write::ExistingIndex>,
+    ) -> ScanOutcome<DiscoveredSession> {
+        self.scan_with_health(config)
+    }
+
     /// Discover registered/known workspaces from this source (e.g. IDE project registries)
     /// even if no conversation log exists yet.
     fn scan_workspaces(&self, _config: &SessionGraphConfig) -> Vec<DiscoveredWorkspace> {

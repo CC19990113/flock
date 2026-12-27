@@ -1644,7 +1644,7 @@ impl FlockMcpServer {
         }))
     }
 
-    #[tool(description = "Query or index SessionGraph. L1 recall returns compact BM25 + vector cards (sessionId, startSeq, endSeq). Default search returns entry hits, mode=cards delegates to recall. L2 timeline orders sessions. L3 session uses session_id and around_seq or start_seq/end_seq with fold_tools=true and bounded max_chars. L4 event with seq=eventSeq reveals exact evidence. trace follows lineage, touched lists files, workspaces includes registered projects, status inspects the index, and index refreshes it. node defaults to local, all explicitly fans out, or select a hub ID/prefix.")]
+    #[tool(description = "Query or index SessionGraph. Sources include dsh, antigravity, chatgpt, claude, grok, codebuddy, kimi, qoder, zcode and flock_rooms. L1 recall returns compact BM25 + vector cards (sessionId, startSeq, endSeq). Default search returns entry hits, mode=cards delegates to recall. L2 timeline orders sessions. L3 session uses session_id and around_seq or start_seq/end_seq with fold_tools=true and bounded max_chars. L4 event with seq=eventSeq reveals exact evidence. trace follows lineage, touched lists files, workspaces includes registered projects, status inspects the index, and index refreshes it. node defaults to local, all explicitly fans out, or select a hub ID/prefix.")]
     pub async fn flock_sessiongraph(
         &self,
         Parameters(mut params): Parameters<SessionGraphParams>,

@@ -559,7 +559,10 @@ impl SessionGraphEngine {
                 recent_item: None,
             });
 
-            let outcome = scanner.scan_with_health(&self.config);
+            let outcome = scanner.scan_for_index(
+                &self.config,
+                previous_state.as_ref().map(|state| &state.sessions),
+            );
             if outcome.is_complete() {
                 complete.insert(sid);
             } else {

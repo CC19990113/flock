@@ -1721,8 +1721,19 @@ impl FederationManager {
         }
         let mut ws_transport_err: Option<FlockError> = None;
         if let Some(conn) = self.acquire_active_conn_for_hub(hub, timeout).await {
+            let remaining = rpc_remaining(deadline)?;
+            // A stale socket may consume the entire deadline. Reserve time for the
+            // HTTP fallback only for reads on links already suspected half-open.
+            let ws_budget = if read
+                && now_unix_ms().saturating_sub(conn.last_inbound_ms.load(Ordering::Relaxed))
+                    >= HALF_OPEN_INBOUND_STALE_MS
+            {
+                remaining / 2
+            } else {
+                remaining
+            };
             match conn
-                .send_rpc_classified(method, payload.clone(), rpc_remaining(deadline)?)
+                .send_rpc_classified(method, payload.clone(), ws_budget)
                 .await
             {
                 Ok(val) => return Ok(val),
@@ -1770,7 +1781,13 @@ impl FederationManager {
         self.http_post_until(&state.http_client, hub, http_path, payload, deadline)
             .await
             .map_err(|http_err| match ws_transport_err {
-                _ if method == "sessiongraph_query" => http_err,
+                // Keep the fallback context without disclosing peer diagnostics.
+                Some(_) if method == "sessiongraph_query" => match http_err {
+                    FlockError::NotFound(msg) => {
+                        FlockError::NotFound(format!("{msg} (WS RPC failed)"))
+                    }
+                    other => other,
+                },
                 Some(ws_err) => merge_ws_and_http_fallback_error(ws_err, http_err),
                 None => http_err,
             })
@@ -10433,7 +10450,7 @@ mod tests {
             ("other", "other", "/repo", "visible", 4),
         ] {
             db.execute("INSERT INTO session(id,source,workspace,parent_session,created_at,last_at,entries,source_path,source_mtime,source_size)
-                VALUES(?1,?2,?3,?4,0,?5,1,'',0,0)", rusqlite::params![id,source,workspace,parent,time]).unwrap();
+                VALUES(?1,?2,?3,?4,0,?5,1,'fixture/' || ?1,0,0)", rusqlite::params![id,source,workspace,parent,time]).unwrap();
             db.execute("INSERT INTO entry(id,session_id,seq,time,kind,text) VALUES(?1,?2,1,?1,'user','orchard')",
                 rusqlite::params![time,id]).unwrap();
             db.execute(
