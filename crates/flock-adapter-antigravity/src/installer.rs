@@ -717,20 +717,20 @@ pub fn prepare_mcp_config_for_dest(raw: &[u8], dest: &Path, token: &str) -> Resu
         .is_some_and(|s| !s.trim().is_empty());
 
     if has_stdio_cmd {
-        if let Some(args) = val.pointer_mut("/mcpServers/flock/args").and_then(Value::as_array_mut) {
-            if let Some(first) = args.first_mut() {
-                if first
-                    .as_str()
-                    .is_some_and(|s| s.trim().ends_with("flock-mcp-bridge.mjs"))
-                {
-                    let resolved = dest
-                        .join("scripts")
-                        .join("flock-mcp-bridge.mjs")
-                        .to_string_lossy()
-                        .into_owned();
-                    *first = Value::String(resolved);
-                }
-            }
+        if let Some(args) = val
+            .pointer_mut("/mcpServers/flock/args")
+            .and_then(Value::as_array_mut)
+            && let Some(first) = args.first_mut()
+            && first
+                .as_str()
+                .is_some_and(|s| s.trim().ends_with("flock-mcp-bridge.mjs"))
+        {
+            let resolved = dest
+                .join("scripts")
+                .join("flock-mcp-bridge.mjs")
+                .to_string_lossy()
+                .into_owned();
+            *first = Value::String(resolved);
         }
         let mut out = serde_json::to_vec_pretty(&val)?;
         out.push(b'\n');
@@ -790,10 +790,10 @@ fn extract_query_param<'a>(url: &'a str, key: &str) -> Option<&'a str> {
     let without_frag = url.split('#').next().unwrap_or(url);
     let (_, query) = without_frag.split_once('?')?;
     for seg in query.split('&') {
-        if let Some((k, v)) = seg.split_once('=') {
-            if k == key {
-                return Some(v);
-            }
+        if let Some((k, v)) = seg.split_once('=')
+            && k == key
+        {
+            return Some(v);
         }
     }
     None
@@ -810,10 +810,10 @@ fn mcp_config_matches_token(raw: &[u8], expected_token: Option<&str>) -> bool {
 }
 
 fn read_adapter_stash(stash: &StashState) -> Option<AntigravityAdapterStash> {
-    if let Some(val) = stash.adapters.get(ANTIGRAVITY_PEER_ID) {
-        if let Ok(parsed) = serde_json::from_value::<AntigravityAdapterStash>(val.clone()) {
-            return Some(parsed);
-        }
+    if let Some(val) = stash.adapters.get(ANTIGRAVITY_PEER_ID)
+        && let Ok(parsed) = serde_json::from_value::<AntigravityAdapterStash>(val.clone())
+    {
+        return Some(parsed);
     }
     stash.antigravity.as_ref().map(|legacy| AntigravityAdapterStash {
         applied_at: legacy.applied_at,
@@ -1141,10 +1141,10 @@ fn files_equal_content(
 }
 
 fn cleanup_empty_dir(dir: &Path) {
-    if let Ok(mut it) = fs::read_dir(dir) {
-        if it.next().is_none() {
-            let _ = fs::remove_dir(dir);
-        }
+    if let Ok(mut it) = fs::read_dir(dir)
+        && it.next().is_none()
+    {
+        let _ = fs::remove_dir(dir);
     }
 }
 
@@ -1280,12 +1280,12 @@ pub fn classify_antigravity_processes(processes: &[String]) -> (bool, bool) {
             continue;
         }
 
-        if args.contains("Antigravity.app/Contents/MacOS/Antigravity")
-            || lower.ends_with("/antigravity")
+        if (args.contains("Antigravity.app/Contents/MacOS/Antigravity")
+            || lower.ends_with("/antigravity"))
+            && !lower.contains("antigravity-gateway")
+            && !lower.contains("crashpad_handler")
         {
-            if !lower.contains("antigravity-gateway") && !lower.contains("crashpad_handler") {
-                gui = true;
-            }
+            gui = true;
         }
 
         // CLI `agy` process matching (excluding helper/gateway/app-bundle internal processes)
@@ -1294,17 +1294,16 @@ pub fn classify_antigravity_processes(processes: &[String]) -> (bool, bool) {
             && !lower.contains("antigravity-gateway")
             && !lower.contains("flock-desktop")
             && !lower.contains("flock daemon")
+            && let Some(tok0) = args.split_whitespace().next()
         {
-            if let Some(tok0) = args.split_whitespace().next() {
-                let base = tok0
-                    .trim_matches(|c| c == '"' || c == '\'')
-                    .rsplit(['/', '\\'])
-                    .next()
-                    .unwrap_or(tok0)
-                    .to_ascii_lowercase();
-                if base == "agy" || base == "agy.exe" {
-                    cli = true;
-                }
+            let base = tok0
+                .trim_matches(|c| c == '"' || c == '\'')
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(tok0)
+                .to_ascii_lowercase();
+            if base == "agy" || base == "agy.exe" {
+                cli = true;
             }
         }
     }

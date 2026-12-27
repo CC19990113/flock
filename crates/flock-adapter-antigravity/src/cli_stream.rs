@@ -47,9 +47,10 @@ impl AgyCliMode {
 
     pub fn project_id(&self) -> Option<&str> {
         match self {
-            Self::New { project_id, .. } => {
-                project_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
-            }
+            Self::New { project_id, .. } => project_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
             Self::Resume { .. } => None,
         }
     }
@@ -181,11 +182,6 @@ impl AgyStreamParser {
                     deltas.push(self.make_delta(
                         StreamDeltaKind::Status,
                         format!("Initialized Antigravity session {cid}"),
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
                     ));
                 }
             }
@@ -197,16 +193,23 @@ impl AgyStreamParser {
                     .get("status")
                     .and_then(Value::as_str)
                     .map(str::to_string);
-                let is_err = val.get("is_error").and_then(Value::as_bool).unwrap_or(false)
-                    || status
-                        .as_deref()
-                        .is_some_and(|s| s.eq_ignore_ascii_case("error") || s.eq_ignore_ascii_case("failed"));
+                let is_err = val
+                    .get("is_error")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    || status.as_deref().is_some_and(|s| {
+                        s.eq_ignore_ascii_case("error") || s.eq_ignore_ascii_case("failed")
+                    });
 
                 self.status = status;
                 self.is_error |= is_err;
                 if let Some(err_str) = val
                     .get("error")
-                    .and_then(|e| e.as_str().map(str::to_string).or_else(|| e.get("message").and_then(Value::as_str).map(str::to_string)))
+                    .and_then(|e| {
+                        e.as_str().map(str::to_string).or_else(|| {
+                            e.get("message").and_then(Value::as_str).map(str::to_string)
+                        })
+                    })
                     .filter(|s| !s.trim().is_empty())
                 {
                     self.is_error = true;
@@ -225,15 +228,7 @@ impl AgyStreamParser {
                     self.final_response = Some(resp.to_string());
                     if self.accumulated_text.trim().is_empty() {
                         self.accumulated_text.push_str(resp);
-                        deltas.push(self.make_delta(
-                            StreamDeltaKind::Text,
-                            resp.to_string(),
-                            None,
-                            None,
-                            None,
-                            None,
-                            None,
-                        ));
+                        deltas.push(self.make_delta(StreamDeltaKind::Text, resp.to_string()));
                     }
                 }
             }
@@ -246,15 +241,10 @@ impl AgyStreamParser {
                     .unwrap_or("agy stream error")
                     .to_string();
                 self.error_message = Some(msg.clone());
-                deltas.push(self.make_delta(
-                    StreamDeltaKind::Status,
-                    msg,
-                    None,
-                    None,
-                    None,
-                    None,
-                    Some(true),
-                ));
+                deltas.push(StreamDeltaPayload {
+                    is_error: Some(true),
+                    ..self.make_delta(StreamDeltaKind::Status, msg)
+                });
             }
             _ => {}
         }
@@ -292,15 +282,7 @@ impl AgyStreamParser {
             } else {
                 format!("Subagent {name} ({status}): {task}")
             };
-            deltas.push(self.make_delta(
-                StreamDeltaKind::Status,
-                msg,
-                None,
-                None,
-                None,
-                None,
-                None,
-            ));
+            deltas.push(self.make_delta(StreamDeltaKind::Status, msg));
         }
 
         match step_kind {
@@ -323,15 +305,7 @@ impl AgyStreamParser {
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
                 if let Some(msg) = label {
-                    deltas.push(self.make_delta(
-                        StreamDeltaKind::Status,
-                        msg.to_string(),
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                    ));
+                    deltas.push(self.make_delta(StreamDeltaKind::Status, msg.to_string()));
                 }
             }
             _ => {
@@ -353,15 +327,7 @@ impl AgyStreamParser {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
         {
-            deltas.push(self.make_delta(
-                StreamDeltaKind::Thinking,
-                thinking.to_string(),
-                None,
-                None,
-                None,
-                None,
-                None,
-            ));
+            deltas.push(self.make_delta(StreamDeltaKind::Thinking, thinking.to_string()));
         }
 
         if let Some(text) = val
@@ -373,15 +339,7 @@ impl AgyStreamParser {
             .filter(|s| !s.is_empty())
         {
             self.accumulated_text.push_str(text);
-            deltas.push(self.make_delta(
-                StreamDeltaKind::Text,
-                text.to_string(),
-                None,
-                None,
-                None,
-                None,
-                None,
-            ));
+            deltas.push(self.make_delta(StreamDeltaKind::Text, text.to_string()));
         }
     }
 
@@ -428,9 +386,9 @@ impl AgyStreamParser {
             .or_else(|| info.get("isError"))
             .and_then(Value::as_bool)
             .or_else(|| {
-                info.get("status").and_then(Value::as_str).map(|s| {
-                    s.eq_ignore_ascii_case("error") || s.eq_ignore_ascii_case("failed")
-                })
+                info.get("status")
+                    .and_then(Value::as_str)
+                    .map(|s| s.eq_ignore_ascii_case("error") || s.eq_ignore_ascii_case("failed"))
             });
 
         let dedup_key = call_id
@@ -442,40 +400,26 @@ impl AgyStreamParser {
             && (dedup_key.is_empty() || self.seen_tool_calls.insert(dedup_key));
 
         if should_emit_call {
-            deltas.push(self.make_delta(
-                StreamDeltaKind::ToolCall,
-                String::new(),
-                call_id.clone(),
-                tool_name.clone(),
-                input,
-                None,
-                None,
-            ));
+            deltas.push(StreamDeltaPayload {
+                call_id: call_id.clone(),
+                tool_name: tool_name.clone(),
+                tool_input: input,
+                ..self.make_delta(StreamDeltaKind::ToolCall, String::new())
+            });
         }
 
         if let Some(out) = output.filter(|s| !s.trim().is_empty()) {
-            deltas.push(self.make_delta(
-                StreamDeltaKind::ToolResult,
-                String::new(),
+            deltas.push(StreamDeltaPayload {
                 call_id,
                 tool_name,
-                None,
-                Some(out),
+                tool_output: Some(out),
                 is_error,
-            ));
+                ..self.make_delta(StreamDeltaKind::ToolResult, String::new())
+            });
         }
     }
 
-    fn make_delta(
-        &self,
-        kind: StreamDeltaKind,
-        delta: String,
-        call_id: Option<String>,
-        tool_name: Option<String>,
-        tool_input: Option<String>,
-        tool_output: Option<String>,
-        is_error: Option<bool>,
-    ) -> StreamDeltaPayload {
+    fn make_delta(&self, kind: StreamDeltaKind, delta: String) -> StreamDeltaPayload {
         StreamDeltaPayload {
             peer_id: self.peer_id.clone(),
             session_id: self.session_id.clone(),
@@ -483,11 +427,11 @@ impl AgyStreamParser {
             message_id: self.message_id.clone(),
             kind,
             delta,
-            call_id,
-            tool_name,
-            tool_input,
-            tool_output,
-            is_error,
+            call_id: None,
+            tool_name: None,
+            tool_input: None,
+            tool_output: None,
+            is_error: None,
         }
     }
 

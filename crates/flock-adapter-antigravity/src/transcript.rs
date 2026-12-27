@@ -142,16 +142,25 @@ pub fn has_truncated_fields(record: &Value) -> bool {
 /// line from `transcript_full.jsonl` when `truncated_fields` is non-empty.
 pub fn parse_transcript_line(
     line: &str,
-    line_idx: usize,
+    line_seq: usize,
     full_line: Option<&str>,
+) -> Option<TranscriptEvent> {
+    parse_line_with(line, line_seq, |_| full_line)
+}
+
+fn parse_line_with<'a>(
+    line: &str,
+    line_seq: usize,
+    full_line: impl FnOnce(Option<i64>) -> Option<&'a str>,
 ) -> Option<TranscriptEvent> {
     let compact: Value = serde_json::from_str(line.trim()).ok()?;
     if !compact.is_object() {
         return None;
     }
 
+    let step = number_field(&compact, "step_index");
     let record = if has_truncated_fields(&compact) {
-        full_line
+        full_line(step)
             .and_then(|fl| serde_json::from_str::<Value>(fl.trim()).ok())
             .filter(Value::is_object)
             .unwrap_or(compact)
@@ -159,7 +168,7 @@ pub fn parse_transcript_line(
         compact
     };
 
-    let step_index = number_field(&record, "step_index").unwrap_or(line_idx as i64);
+    let step_index = step.unwrap_or(line_seq as i64);
     let time_ms = string_field(&record, "created_at")
         .and_then(parse_iso_millis)
         .or_else(|| number_field(&record, "time").map(normalize_epoch_ms));
@@ -267,7 +276,21 @@ pub fn parse_transcript_line(
 /// Parses an entire `transcript.jsonl` string, optionally hydrating truncated lines from
 /// `full_text` (`transcript_full.jsonl`).
 pub fn parse_transcript(text: &str, full_text: Option<&str>) -> ParsedTranscript {
-    let full_lookup = full_text.map(index_full_lines);
+    parse_transcript_bytes_inner(text.as_bytes(), full_text.map(str::as_bytes), true)
+}
+
+/// Parses complete physical UTF-8 lines from transcript bytes. Invalid UTF-8 is isolated to
+/// its physical line and an unterminated tail is ignored.
+pub fn parse_transcript_bytes(bytes: &[u8], full_bytes: Option<&[u8]>) -> ParsedTranscript {
+    parse_transcript_bytes_inner(bytes, full_bytes, false)
+}
+
+fn parse_transcript_bytes_inner(
+    bytes: &[u8],
+    full_bytes: Option<&[u8]>,
+    include_unterminated_tail: bool,
+) -> ParsedTranscript {
+    let full_lookup = full_bytes.map(|bytes| index_full_lines(bytes, include_unterminated_tail));
 
     let mut events = Vec::new();
     let mut turns: Vec<TranscriptTurn> = Vec::new();
@@ -278,28 +301,22 @@ pub fn parse_transcript(text: &str, full_text: Option<&str>) -> ParsedTranscript
     let mut first_user_text: Option<String> = None;
     let mut inferred_paths: Vec<String> = Vec::new();
 
-    for (idx, raw_line) in text.split('\n').enumerate() {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let full_line = full_lookup
-            .as_ref()
-            .and_then(|map| lookup_full_line(map, line, idx));
-
-        let Some(event) = parse_transcript_line(line, idx, full_line) else {
+    for (line_seq, line) in complete_utf8_lines(bytes, include_unterminated_tail) {
+        let Some(event) = parse_line_with(line, line_seq, |step| {
+            full_lookup.as_ref()?.lookup(step, line_seq)
+        }) else {
             continue;
         };
 
-        if explicit_cwd.is_none() {
-            if let Some(ref cwd) = event.cwd {
-                explicit_cwd = Some(cwd.clone());
-            }
+        if explicit_cwd.is_none()
+            && let Some(ref cwd) = event.cwd
+        {
+            explicit_cwd = Some(cwd.clone());
         }
-        if explicit_title.is_none() {
-            if let Some(ref title) = event.title {
-                explicit_title = Some(title.clone());
-            }
+        if explicit_title.is_none()
+            && let Some(ref title) = event.title
+        {
+            explicit_title = Some(title.clone());
         }
         if let Some(ts) = event.time_ms {
             if first_at.is_none_or(|first| ts < first) {
@@ -345,11 +362,11 @@ pub fn parse_transcript(text: &str, full_text: Option<&str>) -> ParsedTranscript
                     if explicit_cwd.is_none() {
                         collect_candidate_paths(call.args_raw.as_ref(), &mut inferred_paths);
                     }
-                    if call.name.contains("flock_send") {
-                        if let Some(send_content) = extract_flock_send_content(call.args_raw.as_ref())
-                        {
-                            turn.flock_send_contents.push(send_content);
-                        }
+                    if call.name.contains("flock_send")
+                        && let Some(send_content) =
+                            extract_flock_send_content(call.args_raw.as_ref())
+                    {
+                        turn.flock_send_contents.push(send_content);
                     }
                     turn.steps.push(WorkRecordStep {
                         seq: event.step_index,
@@ -412,16 +429,18 @@ pub fn parse_transcript(text: &str, full_text: Option<&str>) -> ParsedTranscript
 /// Reads `transcript_path` from disk and lazily loads sibling `transcript_full.jsonl`
 /// ONLY when at least one line declares `truncated_fields`.
 pub fn parse_transcript_file(transcript_path: &Path) -> Result<ParsedTranscript, String> {
-    let text = fs::read_to_string(transcript_path)
+    let bytes = fs::read(transcript_path)
         .map_err(|e| format!("read {}: {e}", transcript_path.display()))?;
-    let needs_full = text.contains("\"truncated_fields\"");
-    let full_text = if needs_full {
+    let needs_full = bytes
+        .windows(b"\"truncated_fields\"".len())
+        .any(|window| window == b"\"truncated_fields\"");
+    let full_bytes = if needs_full {
         let full_path = AntigravityLayout::transcript_full_path_for(transcript_path);
-        fs::read_to_string(&full_path).ok()
+        fs::read(&full_path).ok()
     } else {
         None
     };
-    Ok(parse_transcript(&text, full_text.as_deref()))
+    Ok(parse_transcript_bytes(&bytes, full_bytes.as_deref()))
 }
 
 /// Converts a single [`TranscriptEvent`] into zero or more [`StreamDeltaPayload`]s
@@ -595,51 +614,50 @@ pub fn infer_workspace_from_paths(paths: &[String]) -> Option<String> {
 }
 
 struct FullLineIndex<'a> {
-    by_line_idx: Vec<&'a str>,
-    by_step_index: HashMap<i64, &'a str>,
+    by_line: HashMap<usize, &'a str>,
+    by_step: HashMap<i64, &'a str>,
 }
 
-fn index_full_lines(full_text: &str) -> FullLineIndex<'_> {
-    let mut by_line_idx = Vec::new();
-    let mut by_step_index = HashMap::new();
-    for raw in full_text.split('\n') {
-        let trimmed = raw.trim();
-        by_line_idx.push(trimmed);
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+impl<'a> FullLineIndex<'a> {
+    fn lookup(&self, step: Option<i64>, line_seq: usize) -> Option<&'a str> {
+        step.and_then(|id| self.by_step.get(&id))
+            .or_else(|| self.by_line.get(&line_seq))
+            .copied()
+    }
+}
+
+fn index_full_lines(full_bytes: &[u8], include_tail: bool) -> FullLineIndex<'_> {
+    let mut by_line = HashMap::new();
+    let mut by_step = HashMap::new();
+    for (seq, line) in complete_utf8_lines(full_bytes, include_tail) {
+        if let Ok(val) = serde_json::from_str::<Value>(line.trim())
+            && val.is_object()
+        {
+            by_line.insert(seq, line);
             if let Some(step) = number_field(&val, "step_index") {
-                by_step_index.insert(step, trimmed);
+                by_step.entry(step).or_insert(line);
             }
         }
     }
-    FullLineIndex {
-        by_line_idx,
-        by_step_index,
-    }
+    FullLineIndex { by_line, by_step }
 }
 
-fn lookup_full_line<'a>(
-    index: &FullLineIndex<'a>,
-    compact_line: &str,
-    line_idx: usize,
-) -> Option<&'a str> {
-    if let Ok(val) = serde_json::from_str::<Value>(compact_line) {
-        if !has_truncated_fields(&val) {
-            return None;
-        }
-        if let Some(step) = number_field(&val, "step_index") {
-            if let Some(found) = index.by_step_index.get(&step) {
-                return Some(*found);
-            }
-        }
-    }
-    index
-        .by_line_idx
-        .get(line_idx)
-        .copied()
-        .filter(|s| !s.is_empty())
+/// Enumerate before decoding so a damaged or blank record never shifts later events.
+/// Only the in-memory string API accepts a final record without a newline.
+pub(crate) fn complete_utf8_lines(
+    bytes: &[u8],
+    include_tail: bool,
+) -> impl Iterator<Item = (usize, &str)> {
+    bytes
+        .split_inclusive(|&b| b == b'\n')
+        .enumerate()
+        .filter_map(move |(idx, part)| {
+            let line = part
+                .strip_suffix(b"\n")
+                .or_else(|| include_tail.then_some(part))?;
+            let text = std::str::from_utf8(line).ok()?;
+            Some((idx + 1, text.strip_suffix('\r').unwrap_or(text)))
+        })
 }
 
 fn ensure_turn(turns: &mut Vec<TranscriptTurn>, time: i64) -> &mut TranscriptTurn {
@@ -740,10 +758,7 @@ fn clip_chars(text: &str, max_chars: usize) -> String {
 fn strip_tag_blocks(input: &str, tags: &[(&str, &str)]) -> String {
     let mut current = input.to_owned();
     for &(open, close) in tags {
-        loop {
-            let Some(start) = current.find(open) else {
-                break;
-            };
+        while let Some(start) = current.find(open) {
             if let Some(rel_end) = current[start + open.len()..].find(close) {
                 let end = start + open.len() + rel_end + close.len();
                 current.replace_range(start..end, "");
@@ -778,11 +793,7 @@ fn normalize_epoch_ms(ts: i64) -> i64 {
     if ts <= 0 {
         return 0;
     }
-    if ts < 10_000_000_000 {
-        ts * 1_000
-    } else {
-        ts
-    }
+    if ts < 10_000_000_000 { ts * 1_000 } else { ts }
 }
 
 fn argument_text(val: Option<&Value>) -> String {
@@ -840,13 +851,13 @@ fn extract_flock_send_content(args: Option<&Value>) -> Option<String> {
             .and_then(Value::as_str)
             .map(str::to_owned);
     }
-    if let Some(raw) = val.as_str() {
-        if let Ok(parsed) = serde_json::from_str::<Value>(raw) {
-            return parsed
-                .get("content")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-        }
+    if let Some(raw) = val.as_str()
+        && let Ok(parsed) = serde_json::from_str::<Value>(raw)
+    {
+        return parsed
+            .get("content")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
     }
     None
 }
@@ -886,5 +897,61 @@ fn collect_candidate_paths(args: Option<&Value>, out: &mut Vec<String>) {
                 out.push(unquoted.to_owned());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn byte_line_reader_skips_one_corrupt_line_and_keeps_unicode_crlf_and_tail_safe() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("transcript.jsonl");
+        let mut bytes = "{\"type\":\"USER_INPUT\",\"content\":\"中文 😀\"}\r\n"
+            .as_bytes()
+            .to_vec();
+        // Lossy decoding would turn this into a valid extra event.
+        bytes.extend_from_slice(b"{\"type\":\"USER_INPUT\",\"content\":\"\xff\"}\n");
+        bytes
+            .extend_from_slice("{\"type\":\"PLANNER_RESPONSE\",\"content\":\"正常\"}\n".as_bytes());
+        bytes.extend_from_slice(b"{\"type\":\"USER_INPUT\",\"content\":\"pending\"}");
+        std::fs::write(&path, bytes).unwrap();
+
+        let parsed = parse_transcript_file(&path).unwrap();
+        assert_eq!(parsed.events.len(), 2);
+        assert_eq!(parsed.events[1].step_index, 3);
+        assert!(matches!(
+            parsed.events[0].kind,
+            TranscriptEventKind::UserInput { ref text } if text == "中文 😀"
+        ));
+        assert!(matches!(
+            parsed.events[1].kind,
+            TranscriptEventKind::PlannerResponse { ref content, .. } if content.as_deref() == Some("正常")
+        ));
+    }
+
+    #[test]
+    fn string_api_accepts_final_record_but_byte_api_waits_for_full_line() {
+        let compact =
+            r#"{"type":"USER_INPUT","step_index":8,"truncated_fields":true,"content":"short"}"#;
+        let full = r#"{"type":"USER_INPUT","content":"complete"}"#;
+        let parsed = parse_transcript(compact, Some(full));
+        assert_eq!(parsed.events[0].step_index, 8);
+        assert_eq!(parsed.first_user_text.as_deref(), Some("complete"));
+        let bytes = format!("{compact}\n");
+        let parsed = parse_transcript_bytes(bytes.as_bytes(), Some(full.as_bytes()));
+        assert_eq!(parsed.first_user_text.as_deref(), Some("short"));
+    }
+
+    #[test]
+    fn byte_line_reader_preserves_one_based_physical_sequence_for_missing_step_index() {
+        let parsed = parse_transcript_bytes(
+            b"\n{\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"content\":\"ok\"}\n",
+            None,
+        );
+        assert_eq!(parsed.events.len(), 1);
+        assert_eq!(parsed.events[0].step_index, 2);
     }
 }

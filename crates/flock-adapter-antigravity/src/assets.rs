@@ -12,7 +12,9 @@
 
 use crate::layout::{ANTIGRAVITY_PEER_ID, AntigravityLayout};
 use flock_assets::paths::McpConfigFormat;
-use flock_assets::{AssetPaths, HarnessAssetProvider, McpScanTarget, McpTransport, SkillScanTarget};
+use flock_assets::{
+    AssetPaths, HarnessAssetProvider, McpScanTarget, McpTransport, SkillScanTarget,
+};
 use serde_json::Value as JsonValue;
 use std::fs;
 use std::path::PathBuf;
@@ -129,15 +131,11 @@ impl HarnessAssetProvider for AntigravityAssetProvider {
         Some(layout.canonical_skills_dir())
     }
 
-    fn is_host_bound_mcp(
-        &self,
-        transport: &McpTransport,
-        raw_json: Option<&JsonValue>,
-    ) -> bool {
-        if let Some(raw) = raw_json {
-            if json_is_antigravity_host_bound(raw) {
-                return true;
-            }
+    fn is_host_bound_mcp(&self, transport: &McpTransport, raw_json: Option<&JsonValue>) -> bool {
+        if let Some(raw) = raw_json
+            && json_is_antigravity_host_bound(raw)
+        {
+            return true;
         }
         transport_is_antigravity_host_bound(transport)
     }
@@ -198,14 +196,10 @@ fn json_is_antigravity_host_bound(raw: &JsonValue) -> bool {
 
     // MCP Apps (`ui://` resource URI / explicit app URI fields).
     for key in ["appUri", "uiUri", "resourceUri", "mcpApp"] {
-        if let Some(val) = obj.get(key) {
-            if val.as_bool() == Some(true)
-                || val
-                    .as_str()
-                    .is_some_and(|s| !s.trim().is_empty())
-            {
-                return true;
-            }
+        if let Some(val) = obj.get(key)
+            && (val.as_bool() == Some(true) || val.as_str().is_some_and(|s| !s.trim().is_empty()))
+        {
+            return true;
         }
     }
 

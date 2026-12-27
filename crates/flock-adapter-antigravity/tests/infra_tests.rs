@@ -23,7 +23,19 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
-fn create_summaries_db(db_path: &Path, rows: &[(&str, &str, &str, i64, &str, &str, Option<&str>, i64, i64)]) {
+type SummaryRow<'a> = (
+    &'a str,
+    &'a str,
+    &'a str,
+    i64,
+    &'a str,
+    &'a str,
+    Option<&'a str>,
+    i64,
+    i64,
+);
+
+fn create_summaries_db(db_path: &Path, rows: &[SummaryRow<'_>]) {
     if let Some(parent) = db_path.parent() {
         fs::create_dir_all(parent).unwrap();
     }
