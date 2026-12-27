@@ -330,6 +330,17 @@ impl ZCodeStreamParser {
                     self.authoritative_result = Some(resp.to_string());
                 }
             }
+            "result" => {
+                if self.authoritative_result.is_none()
+                    && let Some(resp) = val.get("response").and_then(Value::as_str)
+                    && !resp.trim().is_empty()
+                {
+                    if !self.saw_text_delta {
+                        deltas.push(self.make_delta(StreamDeltaKind::Text, resp.to_string()));
+                    }
+                    self.authoritative_result = Some(resp.to_string());
+                }
+            }
             "turn.failed" => {
                 let err = payload
                     .and_then(|p| p.get("error"))
@@ -608,13 +619,23 @@ pub async fn run_zcode_cli(
         return Err(FlockError::Internal(format!("zcode CLI failed: {detail}")));
     }
 
-    let reply_text = summary.final_response.or_else(|| {
-        if !parsed_any_json && !plain_lines.is_empty() {
-            Some(plain_lines.join("\n"))
-        } else {
-            None
-        }
-    });
+    if !parsed_any_json {
+        let detail = {
+            let plain = plain_lines.join("\n");
+            if !plain.trim().is_empty() {
+                clip_tail(&plain, 600)
+            } else if !stderr_text.trim().is_empty() {
+                clip_tail(stderr_text.trim(), 600)
+            } else {
+                "process exited with no stream-json output".to_string()
+            }
+        };
+        return Err(FlockError::Internal(format!(
+            "zcode CLI exited without valid stream-json output: {detail}"
+        )));
+    }
+
+    let reply_text = summary.final_response;
 
     Ok(ZCodeCliRunOutcome {
         session_id: summary.session_id,
