@@ -8,6 +8,7 @@ pub mod goal;
 pub mod inbox;
 pub mod mcp;
 pub mod mcp_hub;
+pub mod memory_v2;
 pub mod queue;
 pub mod relay;
 pub mod routes;
