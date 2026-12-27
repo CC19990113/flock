@@ -864,6 +864,8 @@ async fn start_node_with_empty_scope_token(name: &str) -> Node {
             created_at: now_unix_ms(),
             remote_node_id: None,
             scopes: Vec::new(),
+            allowed_workspaces: None,
+            allowed_sources: None,
         }],
         ..Default::default()
     };

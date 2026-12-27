@@ -56,6 +56,7 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{mpsc, oneshot, watch, Notify, RwLock};
+use tokio::time::Instant as Deadline;
 use tokio_rustls::TlsConnector;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::WebSocketStream;
@@ -372,11 +373,114 @@ pub enum WsRpcError {
     Remote(FlockError),
 }
 
-fn is_idempotent_read_rpc(method: &str) -> bool {
+const GRAPH_PATH: &str = "/api/v1/federation/sessiongraph/query";
+const GRAPH_PAGE: usize = 200;
+const GRAPH_CANDIDATES: usize = 2000;
+const GRAPH_CONCURRENCY: usize = 6;
+
+fn graph_operation(query: &SessionGraphQuery) -> String {
+    let op = query
+        .operation
+        .as_deref()
+        .unwrap_or("search")
+        .trim()
+        .to_ascii_lowercase();
+    if op == "search"
+        && query
+            .mode
+            .as_deref()
+            .is_some_and(|m| m.trim().eq_ignore_ascii_case("cards"))
+    {
+        "recall".into()
+    } else {
+        op
+    }
+}
+
+fn graph_array(op: &str) -> Option<&'static str> {
+    match op {
+        "search" => Some("hits"),
+        "recall" => Some("cards"),
+        "timeline" => Some("sessions"),
+        "workspaces" => Some("workspaces"),
+        "touched" => Some("files"),
+        _ => None,
+    }
+}
+
+fn graph_limit(query: &SessionGraphQuery, op: &str) -> usize {
+    query
+        .limit
+        .unwrap_or(match op {
+            "recall" => 5,
+            "touched" => 50,
+            _ => 20,
+        })
+        .min(GRAPH_PAGE)
+}
+
+fn is_idempotent_read_rpc(method: &str, operation: Option<&str>, force: bool) -> bool {
+    if method == "sessiongraph_query" {
+        return !force
+            && matches!(
+                operation
+                    .unwrap_or("search")
+                    .trim()
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "search"
+                    | "recall"
+                    | "timeline"
+                    | "session"
+                    | "event"
+                    | "trace"
+                    | "touched"
+                    | "workspaces"
+                    | "status"
+            );
+    }
     matches!(
         method,
-        "ping" | "info" | "get_peers" | "list_sessions" | "sessiongraph_query" | "get_work_record"
+        "ping" | "info" | "get_peers" | "list_sessions" | "get_work_record"
     )
+}
+
+fn graph_read_only_error() -> FlockError {
+    FlockError::PermissionDenied("federated sessiongraph only permits read operations".into())
+}
+
+fn graph_request(params: Value, now: i64) -> Result<SessionGraphQuery> {
+    if !params.is_object() {
+        return Err(FlockError::InvalidRequest(
+            "invalid sessiongraph params".into(),
+        ));
+    }
+    let relative = match params.get("sinceAgoMs") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_i64()
+                .filter(|n| *n >= 0)
+                .ok_or_else(|| FlockError::InvalidRequest("invalid sinceAgoMs".into()))?,
+        ),
+    };
+    let mut q: SessionGraphQuery = serde_json::from_value(params)
+        .map_err(|_| FlockError::InvalidRequest("invalid sessiongraph params".into()))?;
+    let op = graph_operation(&q);
+    if !is_idempotent_read_rpc("sessiongraph_query", Some(&op), q.force.unwrap_or(false)) {
+        return Err(graph_read_only_error());
+    }
+    q.operation = Some(op);
+    if let Some(ms) = relative {
+        q.since = Some(now.saturating_sub(ms));
+    }
+    Ok(q)
+}
+
+fn rpc_remaining(deadline: Deadline) -> Result<Duration> {
+    deadline
+        .checked_duration_since(Deadline::now())
+        .filter(|d| !d.is_zero())
+        .ok_or_else(|| FlockError::Internal("federation RPC timed out".into()))
 }
 
 fn merge_ws_and_http_fallback_error(ws_err: FlockError, http_err: FlockError) -> FlockError {
@@ -1107,6 +1211,8 @@ impl FederationManager {
                 .filter(|s| !s.is_empty())
                 .map(str::to_string),
             scopes,
+            allowed_workspaces: None,
+            allowed_sources: None,
         };
         let summary = entry.to_summary();
         let mut cfg = self.config.write().await;
@@ -1136,6 +1242,8 @@ impl FederationManager {
             created_at: now_unix_ms(),
             remote_node_id,
             scopes: vec![FEDERATION_FULL.to_string()],
+            allowed_workspaces: None,
+            allowed_sources: None,
         });
         save_federation_config(&self.config_path, &cfg)?;
         self.supervisor_notify.notify_one();
@@ -1590,10 +1698,31 @@ impl FederationManager {
                 hub.display_name
             )));
         }
+        let deadline = Deadline::now() + timeout;
+        let read = is_idempotent_read_rpc(
+            method,
+            payload.get("operation").and_then(Value::as_str),
+            payload
+                .get("force")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        );
+        if method == "sessiongraph_query"
+            && (!read
+                || !payload.is_object()
+                || payload
+                    .get("operation")
+                    .is_some_and(|v| !v.is_null() && !v.is_string())
+                || payload
+                    .get("force")
+                    .is_some_and(|v| !v.is_null() && !v.is_boolean()))
+        {
+            return Err(graph_read_only_error());
+        }
         let mut ws_transport_err: Option<FlockError> = None;
         if let Some(conn) = self.acquire_active_conn_for_hub(hub, timeout).await {
             match conn
-                .send_rpc_classified(method, payload.clone(), timeout)
+                .send_rpc_classified(method, payload.clone(), rpc_remaining(deadline)?)
                 .await
             {
                 Ok(val) => return Ok(val),
@@ -1615,7 +1744,7 @@ impl FederationManager {
                         conn.close_notify.notify_one();
                         self.evict_dead_conn(hub, &conn).await;
                         self.notify_supervisor();
-                        if is_idempotent_read_rpc(method) {
+                        if read {
                             ws_transport_err = Some(err);
                         } else {
                             return Err(err);
@@ -1635,9 +1764,13 @@ impl FederationManager {
                 }
             }
         }
-        self.http_post_hub(&state.http_client, hub, http_path, payload, timeout)
+        if !read && let Some(err) = ws_transport_err {
+            return Err(err);
+        }
+        self.http_post_until(&state.http_client, hub, http_path, payload, deadline)
             .await
             .map_err(|http_err| match ws_transport_err {
+                _ if method == "sessiongraph_query" => http_err,
                 Some(ws_err) => merge_ws_and_http_fallback_error(ws_err, http_err),
                 None => http_err,
             })
@@ -1675,6 +1808,18 @@ impl FederationManager {
         payload: &Value,
         timeout: Duration,
     ) -> Result<Value> {
+        self.http_post_until(client, hub, path, payload, Deadline::now() + timeout)
+            .await
+    }
+
+    async fn http_post_until(
+        &self,
+        client: &reqwest::Client,
+        hub: &RemoteHubRecord,
+        path: &str,
+        payload: &Value,
+        deadline: Deadline,
+    ) -> Result<Value> {
         let candidates: Vec<String> = self
             .ordered_candidate_urls(hub)
             .await
@@ -1684,21 +1829,38 @@ impl FederationManager {
         let mut last_err = String::from("no HTTP candidate URL");
         for base in candidates {
             let url = format!("{}{path}", base.trim_end_matches('/'));
-            let mut req = client.post(&url).json(payload).timeout(timeout);
+            let mut req = client
+                .post(&url)
+                .json(payload)
+                .timeout(rpc_remaining(deadline)?);
             if !hub.auth_token.trim().is_empty() {
                 req = req.bearer_auth(hub.auth_token.trim());
             }
             match req.send().await {
                 Ok(resp) if resp.status().is_success() => {
                     let val = resp.json::<Value>().await.map_err(|e| {
-                        FlockError::Internal(format!("invalid JSON from remote hub {url}: {e}"))
+                        if e.is_timeout() {
+                            FlockError::Internal("federation RPC timed out".into())
+                        } else if path == GRAPH_PATH {
+                            FlockError::Internal("incompatible_schema".into())
+                        } else {
+                            FlockError::Internal(format!("invalid JSON from remote hub {url}: {e}"))
+                        }
                     })?;
                     return Ok(val);
                 }
                 Ok(resp) => {
                     let st = resp.status();
-                    let body = resp.text().await.unwrap_or_default();
-                    last_err = format!("HTTP {st} from {url}: {body}");
+                    let body = if path != GRAPH_PATH || st == StatusCode::FORBIDDEN {
+                        resp.text().await.unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    last_err = if path == GRAPH_PATH {
+                        format!("HTTP {}", st.as_u16())
+                    } else {
+                        format!("HTTP {st} from {url}: {body}")
+                    };
                     if st == StatusCode::FORBIDDEN && body.contains("forbidden Host header") {
                         continue;
                     }
@@ -1713,9 +1875,18 @@ impl FederationManager {
                     }
                 }
                 Err(e) => {
-                    last_err = format!("request to {url} failed: {e}");
+                    last_err = if e.is_timeout() {
+                        "federation RPC timed out".into()
+                    } else if path == GRAPH_PATH {
+                        "remote transport failed".into()
+                    } else {
+                        format!("request to {url} failed: {e}")
+                    };
                 }
             }
+        }
+        if path == GRAPH_PATH && last_err == "HTTP 403" {
+            return Err(FlockError::PermissionDenied(last_err));
         }
         Err(FlockError::Internal(last_err))
     }
@@ -2560,7 +2731,7 @@ impl FederationManager {
         guard.retain(|_, rec| !rec.summary.consumed && rec.summary.expires_at > now);
         let mut list: Vec<FederationInviteSummary> =
             guard.values().map(|r| r.summary.clone()).collect();
-        list.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        list.sort_by_key(|v| std::cmp::Reverse(v.created_at));
         list
     }
 
@@ -3026,7 +3197,7 @@ impl FederationManager {
         let mut guard = self.outbound_pairs.write().await;
         guard.retain(|_, v| now - v.created_at <= 600_000);
         let mut list: Vec<OutboundPairTracker> = guard.values().cloned().collect();
-        list.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        list.sort_by_key(|v| std::cmp::Reverse(v.created_at));
         list
     }
 
@@ -4089,450 +4260,233 @@ impl FederationManager {
     pub async fn query_federated_sessiongraph(
         &self,
         state: &Arc<HubState>,
-        query: SessionGraphQuery,
+        mut query: SessionGraphQuery,
         node_filter: Option<&str>,
     ) -> std::result::Result<Value, SessionGraphError> {
-        let raw_op = query
-            .operation
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("search")
-            .to_ascii_lowercase();
-        let is_cards_mode = query
-            .mode
-            .as_deref()
-            .map(str::trim)
-            .is_some_and(|m| m.eq_ignore_ascii_case("cards"));
-        let op = if raw_op == "search" && is_cards_mode {
-            "recall".to_string()
-        } else {
-            raw_op
-        };
-        let node_raw = node_filter
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-
-        let is_local_only = matches!(node_raw, Some(n) if n.eq_ignore_ascii_case("local"));
-        let is_explicit_all = matches!(node_raw, Some(n) if n.eq_ignore_ascii_case("all"));
-        let specific_target = node_raw.filter(|n| {
-            !n.eq_ignore_ascii_case("local") && !n.eq_ignore_ascii_case("all")
+        let op = graph_operation(&query);
+        query.operation = Some(op.clone());
+        let deadline = Deadline::now() + sessiongraph_rpc_timeout(&op);
+        let node = node_filter.map(str::trim).filter(|n| !n.is_empty());
+        let cfg = self.config.read().await;
+        let local_name = cfg.display_name.clone();
+        let local = node.is_some_and(|n| {
+            n.eq_ignore_ascii_case("local")
+                || (!n.eq_ignore_ascii_case("all")
+                    && (n.eq_ignore_ascii_case(&cfg.node_id)
+                        || n.eq_ignore_ascii_case(&local_name)))
         });
+        drop(cfg);
+        if local || (op == "index" && node.is_none()) {
+            let mut val = run_local_sessiongraph_query(state, query).await?;
+            tag_sessiongraph_value(&mut val, "local", &local_name, "local");
+            return Ok(val);
+        }
+        if !is_idempotent_read_rpc(
+            "sessiongraph_query",
+            Some(&op),
+            query.force.unwrap_or(false),
+        ) {
+            return Err(SessionGraphError::InvalidRequest(
+                graph_read_only_error().to_string(),
+            ));
+        }
 
-        let cfg = self.config.read().await.clone();
-
-        let rpc_timeout = sessiongraph_rpc_timeout(&op);
-
-        // Specific remote hub selected
-        if let Some(target) = specific_target
-            && !target.eq_ignore_ascii_case(&cfg.node_id)
-            && !target.eq_ignore_ascii_case(&cfg.display_name)
-        {
-            let hubs = state
-                .store
-                .list_remote_hubs()
-                .map_err(|e| SessionGraphError::Io(e.to_string()))?;
-            let matched = hubs
-                .into_iter()
+        let hubs = state
+            .store
+            .list_remote_hubs()
+            .map_err(flock_err_to_sessiongraph_err)?;
+        if let Some(target) = node.filter(|n| !n.eq_ignore_ascii_case("all")) {
+            let hub = hubs
+                .iter()
                 .find(|h| hub_matches_node_filter(h, target))
                 .ok_or_else(|| {
                     SessionGraphError::NotFound(format!("unknown federation node '{target}'"))
                 })?;
-            let mut val = self
-                .rpc_to_hub(
-                    state,
-                    &matched,
-                    "sessiongraph_query",
-                    "/api/v1/federation/sessiongraph/query",
-                    &serde_json::to_value(&query)
-                        .map_err(|e| SessionGraphError::Io(e.to_string()))?,
-                    rpc_timeout,
-                )
-                .await
-                .map_err(flock_err_to_sessiongraph_err)?;
-            tag_sessiongraph_value(&mut val, &matched.id, &matched.display_name, &matched.peer_prefix);
+            let mut val = tokio::time::timeout_at(
+                deadline,
+                self.remote_graph_page(state, hub, query, deadline),
+            )
+            .await
+            .unwrap_or_else(|_| Err(graph_timeout()))
+            .map_err(|err| graph_detail_error(hub, &err))?;
+            tag_sessiongraph_value(&mut val, &hub.id, &hub.display_name, &hub.peer_prefix);
             return Ok(val);
         }
 
-        // Local-only query (or explicit local node)
-        if is_local_only
-            || specific_target.is_some()
-            || (op == "index" && !is_explicit_all)
-        {
-            let mut val = run_local_sessiongraph_query(state, query).await?;
-            tag_sessiongraph_value(&mut val, "local", &cfg.display_name, "local");
-            return Ok(val);
-        }
-
-        let online_hubs = self.list_online_enabled_hubs(state).await;
-        if online_hubs.is_empty() {
-            let mut val = run_local_sessiongraph_query(state, query).await?;
-            tag_sessiongraph_value(&mut val, "local", &cfg.display_name, "local");
-            return Ok(val);
-        }
-
-        // Single-session detail operations: try local first, then fan out concurrently across
-        // online remote hubs on NotFound (returning the first Ok instead of stacking timeouts).
-        // `touched` without `session_id` is a workspace/global query and must fan out across all nodes.
-        let has_session_id = query
-            .session_id
-            .as_deref()
-            .map(str::trim)
-            .is_some_and(|s| !s.is_empty());
-        if matches!(op.as_str(), "session" | "event" | "trace")
-            || (op == "touched" && has_session_id)
-        {
-            match run_local_sessiongraph_query(state, query.clone()).await {
-                Ok(mut val) => {
-                    tag_sessiongraph_value(&mut val, "local", &cfg.display_name, "local");
+        let (online, unavailable) = self.graph_hubs(hubs).await;
+        let detail = matches!(op.as_str(), "session" | "event" | "trace")
+            || (op == "touched"
+                && query
+                    .session_id
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty()));
+        let mut local_miss = None;
+        if detail {
+            match tokio::time::timeout_at(
+                deadline,
+                run_local_sessiongraph_query(state, query.clone()),
+            )
+            .await
+            {
+                Ok(Ok(mut val)) => {
+                    tag_sessiongraph_value(&mut val, "local", &local_name, "local");
+                    attach_graph_diagnostics(&mut val, vec![], unavailable);
                     return Ok(val);
                 }
-                Err(SessionGraphError::NotFound(_)) => {
-                    let payload = serde_json::to_value(&query)
-                        .map_err(|e| SessionGraphError::Io(e.to_string()))?;
-                    if let Some((hub, mut val)) = first_ok_concurrent(online_hubs, |hub| {
-                        let st = Arc::clone(state);
-                        let p = payload.clone();
-                        async move {
-                            self.rpc_to_hub(
-                                &st,
-                                &hub,
-                                "sessiongraph_query",
-                                "/api/v1/federation/sessiongraph/query",
-                                &p,
-                                rpc_timeout,
-                            )
-                            .await
-                        }
+                Ok(Err(err @ SessionGraphError::NotFound(_))) => local_miss = Some(err),
+                Ok(Err(err)) => return Err(err),
+                Err(_) => return Err(SessionGraphError::Io("local sessiongraph timeout".into())),
+            }
+        }
+
+        let remote = graph_fanout(&online, deadline, detail, |hub| {
+            let q = query.clone();
+            async move {
+                if detail {
+                    self.remote_graph_page(state, hub, q, deadline).await
+                } else {
+                    collect_graph_pages(q, |page| {
+                        self.remote_graph_page(state, hub, page, deadline)
                     })
                     .await
-                    {
+                }
+            }
+        });
+        if let Some(miss) = local_miss {
+            let mut best_error = None;
+            let mut errors = Vec::new();
+            for (index, res) in remote.await {
+                let hub = &online[index];
+                match res {
+                    Ok(mut val) => {
                         tag_sessiongraph_value(
                             &mut val,
                             &hub.id,
                             &hub.display_name,
                             &hub.peer_prefix,
                         );
+                        attach_graph_diagnostics(&mut val, errors, unavailable);
                         return Ok(val);
                     }
-                    return Err(SessionGraphError::NotFound(format!(
-                        "session '{}' not found on local or remote hubs",
-                        query.session_id.as_deref().unwrap_or("")
-                    )));
+                    Err(err) => {
+                        let info = graph_error(&hub.id, &hub.display_name, &err);
+                        let priority = match info["code"].as_str() {
+                            Some("FED_PERMISSION_DENIED") => 3,
+                            Some("not_found") => 1,
+                            _ => 2,
+                        };
+                        if best_error.as_ref().is_none_or(|(rank, _)| *rank < priority) {
+                            best_error = Some((priority, graph_detail_error(hub, &err)));
+                        }
+                        errors.push(info);
+                    }
                 }
-                Err(e) => return Err(e),
             }
+            return Err(best_error.map_or(miss, |(_, err)| err));
         }
 
-        // Fan-out operations: search, recall, timeline, workspaces, touched (without session_id), status, index(node=all)
-        let is_paginated_op = matches!(
-            op.as_str(),
-            "search" | "recall" | "timeline" | "workspaces" | "touched"
-        );
-        let default_limit = match op.as_str() {
-            "recall" => 5,
-            "touched" => 50,
-            _ => 25,
-        };
-        let limit = query.limit.unwrap_or(default_limit).min(200);
-        let offset = query.offset.unwrap_or(0);
-        let node_query = if is_paginated_op {
-            let mut q = query.clone();
-            q.offset = Some(0);
-            q.limit = Some(if limit == 0 {
-                0
-            } else {
-                offset.saturating_add(limit)
-            });
-            q
-        } else {
-            query.clone()
-        };
-        let local_fut = run_local_sessiongraph_query(state, node_query.clone());
-        let remote_payload =
-            serde_json::to_value(&node_query).map_err(|e| SessionGraphError::Io(e.to_string()))?;
-        let remote_futs = online_hubs.into_iter().map(|hub| {
-            let st = Arc::clone(state);
-            let p = remote_payload.clone();
-            async move {
-                let res = self
-                    .rpc_to_hub(
-                        &st,
-                        &hub,
-                        "sessiongraph_query",
-                        "/api/v1/federation/sessiongraph/query",
-                        &p,
-                        rpc_timeout,
-                    )
-                    .await;
-                (hub, res)
-            }
+        let local = collect_graph_pages(query.clone(), |page| async move {
+            run_local_sessiongraph_query(state, page)
+                .await
+                .map_err(sessiongraph_err_to_flock_err)
         });
-
-        let (local_res, remote_results) =
-            tokio::join!(local_fut, futures_util::future::join_all(remote_futs));
-        let mut base = local_res?;
-        tag_sessiongraph_value(&mut base, "local", &cfg.display_name, "local");
-
-        let mut remote_errors: Vec<Value> = Vec::new();
-        let mut remote_ok: Vec<(RemoteHubRecord, Value)> = Vec::new();
-        for (hub, res) in remote_results {
-            match res {
+        let (local, results) = tokio::join!(tokio::time::timeout_at(deadline, local), remote);
+        let mut errors = Vec::new();
+        let mut ok = Vec::new();
+        for (index, result) in results {
+            let hub = &online[index];
+            match result {
                 Ok(mut val) => {
                     tag_sessiongraph_value(&mut val, &hub.id, &hub.display_name, &hub.peer_prefix);
-                    remote_ok.push((hub, val));
+                    ok.push(val);
                 }
-                Err(e) => {
-                    remote_errors.push(json!({
-                        "hubId": hub.id,
-                        "displayName": hub.display_name,
-                        "error": e.to_string(),
-                    }));
-                }
+                Err(err) => errors.push(graph_error(&hub.id, &hub.display_name, &err)),
             }
         }
-
+        let mut base = match local.unwrap_or_else(|_| Err(graph_timeout())) {
+            Ok(val) => val,
+            Err(err) if !ok.is_empty() => {
+                errors.push(graph_error("local", &local_name, &err));
+                json!({"operation":op})
+            }
+            Err(err) => return Err(flock_err_to_sessiongraph_err(err)),
+        };
+        tag_sessiongraph_value(&mut base, "local", &local_name, "local");
+        let offset = query.offset.unwrap_or_default();
+        let limit = graph_limit(&query, &op);
         match op.as_str() {
-            "search" => {
-                let mut all_hits = base
-                    .get("hits")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                let mut total = base.get("total").and_then(Value::as_u64).unwrap_or(all_hits.len() as u64);
-                let mut truncated = base.get("truncated").and_then(Value::as_bool).unwrap_or(false);
-                for (_, val) in remote_ok {
-                    if let Some(arr) = val.get("hits").and_then(Value::as_array) {
-                        all_hits.extend(arr.iter().cloned());
-                    }
-                    total += val.get("total").and_then(Value::as_u64).unwrap_or(0);
-                    truncated |= val.get("truncated").and_then(Value::as_bool).unwrap_or(false);
-                }
-                all_hits.sort_by(|a, b| {
-                    let sb = b.get("score").and_then(Value::as_f64).unwrap_or(0.0);
-                    let sa = a.get("score").and_then(Value::as_f64).unwrap_or(0.0);
-                    sb.partial_cmp(&sa)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                        .then_with(|| {
-                            let tb = b.get("time").and_then(Value::as_i64).unwrap_or(0);
-                            let ta = a.get("time").and_then(Value::as_i64).unwrap_or(0);
-                            tb.cmp(&ta)
-                        })
-                });
-                let (paged_hits, out_truncated) = if limit == 0 {
-                    (Vec::new(), total > offset as u64)
-                } else {
-                    let had_more = all_hits.len() > offset.saturating_add(limit);
-                    (
-                        all_hits.into_iter().skip(offset).take(limit).collect(),
-                        truncated || had_more,
-                    )
-                };
-                if let Some(obj) = base.as_object_mut() {
-                    obj.insert("hits".to_string(), Value::Array(paged_hits));
-                    obj.insert("total".to_string(), json!(total));
-                    obj.insert("truncated".to_string(), json!(out_truncated));
-                    if !remote_errors.is_empty() {
-                        obj.insert("remoteErrors".to_string(), Value::Array(remote_errors));
-                    }
-                }
-            }
-            "recall" => {
-                let remote_vals: Vec<Value> = remote_ok.into_iter().map(|(_, val)| val).collect();
-                merge_recall_fanout(&mut base, remote_vals, remote_errors, offset, limit);
-            }
-            "timeline" => {
-                let mut all_sessions = base
-                    .get("sessions")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                let mut truncated = base.get("truncated").and_then(Value::as_bool).unwrap_or(false);
-                for (_, val) in remote_ok {
-                    if let Some(arr) = val.get("sessions").and_then(Value::as_array) {
-                        all_sessions.extend(arr.iter().cloned());
-                    }
-                    truncated |= val.get("truncated").and_then(Value::as_bool).unwrap_or(false);
-                }
-                all_sessions.sort_by(|a, b| {
-                    let tb = b.get("lastAt").and_then(Value::as_i64).unwrap_or(0);
-                    let ta = a.get("lastAt").and_then(Value::as_i64).unwrap_or(0);
-                    tb.cmp(&ta)
-                });
-                let (paged_sessions, out_truncated) = if limit == 0 {
-                    (Vec::new(), false)
-                } else {
-                    let had_more = all_sessions.len() > offset.saturating_add(limit);
-                    (
-                        all_sessions.into_iter().skip(offset).take(limit).collect(),
-                        truncated || had_more,
-                    )
-                };
-                if let Some(obj) = base.as_object_mut() {
-                    obj.insert("sessions".to_string(), Value::Array(paged_sessions));
-                    obj.insert("truncated".to_string(), json!(out_truncated));
-                    if !remote_errors.is_empty() {
-                        obj.insert("remoteErrors".to_string(), Value::Array(remote_errors));
-                    }
-                }
-            }
-            "workspaces" => {
-                let mut all_ws = base
-                    .get("workspaces")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                for (_, val) in remote_ok {
-                    if let Some(arr) = val.get("workspaces").and_then(Value::as_array) {
-                        all_ws.extend(arr.iter().cloned());
-                    }
-                }
-                all_ws.sort_by(|a, b| {
-                    let tb = b.get("lastAt").and_then(Value::as_i64).unwrap_or(0);
-                    let ta = a.get("lastAt").and_then(Value::as_i64).unwrap_or(0);
-                    tb.cmp(&ta)
-                });
-                let total_ws = all_ws.len() as i64;
-                let paged_ws: Vec<Value> = if limit == 0 {
-                    Vec::new()
-                } else {
-                    all_ws.into_iter().skip(offset).take(limit).collect()
-                };
-                if let Some(obj) = base.as_object_mut() {
-                    obj.insert("workspaces".to_string(), Value::Array(paged_ws));
-                    obj.insert("total".to_string(), json!(total_ws));
-                    if !remote_errors.is_empty() {
-                        obj.insert("remoteErrors".to_string(), Value::Array(remote_errors));
-                    }
-                }
-            }
-            "touched" => {
-                let mut all_files = base
-                    .get("files")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                let mut total = base
-                    .get("total")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(all_files.len() as u64);
-                let mut truncated = base
-                    .get("truncated")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                for (_, val) in remote_ok {
-                    if let Some(arr) = val.get("files").and_then(Value::as_array) {
-                        all_files.extend(arr.iter().cloned());
-                    }
-                    total += val.get("total").and_then(Value::as_u64).unwrap_or(0);
-                    truncated |= val.get("truncated").and_then(Value::as_bool).unwrap_or(false);
-                }
-                all_files.sort_by(|a, b| {
-                    let tb = b.get("lastAt").and_then(Value::as_i64).unwrap_or(0);
-                    let ta = a.get("lastAt").and_then(Value::as_i64).unwrap_or(0);
-                    tb.cmp(&ta)
-                        .then_with(|| {
-                            let cb = b.get("count").and_then(Value::as_u64).unwrap_or(0);
-                            let ca = a.get("count").and_then(Value::as_u64).unwrap_or(0);
-                            cb.cmp(&ca)
-                        })
-                        .then_with(|| {
-                            let pa = a.get("path").and_then(Value::as_str).unwrap_or("");
-                            let pb = b.get("path").and_then(Value::as_str).unwrap_or("");
-                            pa.cmp(pb)
-                        })
-                });
-                let (paged_files, out_truncated) = if limit == 0 {
-                    (Vec::new(), total > offset as u64)
-                } else {
-                    let had_more = all_files.len() > offset.saturating_add(limit);
-                    (
-                        all_files.into_iter().skip(offset).take(limit).collect(),
-                        truncated || had_more,
-                    )
-                };
-                if let Some(obj) = base.as_object_mut() {
-                    obj.insert("files".to_string(), Value::Array(paged_files));
-                    obj.insert("total".to_string(), json!(total));
-                    obj.insert("truncated".to_string(), json!(out_truncated));
-                    if !remote_errors.is_empty() {
-                        obj.insert("remoteErrors".to_string(), Value::Array(remote_errors));
-                    }
-                }
-            }
             "status" => {
-                let remote_nodes: Vec<Value> = remote_ok
-                    .into_iter()
-                    .map(|(hub, val)| {
-                        json!({
-                            "hubId": hub.id,
-                            "displayName": hub.display_name,
-                            "peerPrefix": hub.peer_prefix,
-                            "status": val,
+                base["remoteNodes"] = Value::Array(
+                    ok.into_iter()
+                        .map(|val| {
+                            json!({
+                                "hubId":val["nodeId"], "displayName":val["nodeName"],
+                                "peerPrefix":val["peerPrefix"], "status":val
+                            })
                         })
-                    })
-                    .collect();
-                if let Some(obj) = base.as_object_mut() {
-                    obj.insert("remoteNodes".to_string(), Value::Array(remote_nodes));
-                    if !remote_errors.is_empty() {
-                        obj.insert("remoteErrors".to_string(), Value::Array(remote_errors));
-                    }
-                }
+                        .collect(),
+                );
             }
-            "index" => {
-                let remote_reports: Vec<Value> = remote_ok
-                    .into_iter()
-                    .map(|(hub, val)| {
-                        json!({
-                            "hubId": hub.id,
-                            "displayName": hub.display_name,
-                            "report": val,
-                        })
-                    })
-                    .collect();
-                if let Some(obj) = base.as_object_mut() {
-                    obj.insert("remoteReports".to_string(), Value::Array(remote_reports));
-                    if !remote_errors.is_empty() {
-                        obj.insert("remoteErrors".to_string(), Value::Array(remote_errors));
-                    }
-                }
-            }
-            _ => {}
+            "recall" => merge_recall_fanout(&mut base, ok, vec![], offset, limit),
+            _ => merge_graph_rows(&mut base, ok, graph_array(&op).unwrap(), offset, limit),
         }
-
+        attach_graph_diagnostics(&mut base, errors, unavailable);
         Ok(base)
     }
 
-    async fn list_online_enabled_hubs(&self, state: &HubState) -> Vec<RemoteHubRecord> {
-        let hubs = state.store.list_remote_hubs().unwrap_or_default();
+    async fn remote_graph_page(
+        &self,
+        state: &HubState,
+        hub: &RemoteHubRecord,
+        q: SessionGraphQuery,
+        deadline: Deadline,
+    ) -> Result<Value> {
+        let op = graph_operation(&q);
+        let payload = serde_json::to_value(q)?;
+        let mut val = self
+            .rpc_to_hub(
+                state,
+                hub,
+                "sessiongraph_query",
+                GRAPH_PATH,
+                &payload,
+                rpc_remaining(deadline)?,
+            )
+            .await?;
+        validate_graph_page(&op, &val)?;
+        // Peer-provided diagnostics are not trusted for display or forwarding.
+        if let Some(obj) = val.as_object_mut() {
+            obj.remove("remoteErrors");
+            obj.remove("unavailableNodes");
+        }
+        Ok(val)
+    }
+
+    async fn graph_hubs(&self, hubs: Vec<RemoteHubRecord>) -> (Vec<RemoteHubRecord>, Vec<Value>) {
         let rt_map = self.hub_runtime.read().await;
         let out_conns = self.outbound_conns.read().await;
         let in_conns = self.inbound_conns.read().await;
-        hubs.into_iter()
-            .filter(|h| {
-                if !h.enabled {
-                    return false;
-                }
-                let out_ws = out_conns
-                    .get(&h.id)
-                    .is_some_and(|c| !c.disconnected.load(Ordering::Acquire));
-                let in_ws = h
-                    .remote_node_id
-                    .as_deref()
-                    .or_else(|| {
-                        rt_map
-                            .get(&h.id)
-                            .and_then(|r| r.remote_node_id.as_deref())
-                    })
-                    .is_some_and(|nid| {
-                        in_conns
-                            .get(nid)
-                            .is_some_and(|c| !c.disconnected.load(Ordering::Acquire))
-                    });
-                let rt_ok = rt_map.get(&h.id).is_some_and(|r| r.online);
-                out_ws || in_ws || rt_ok
-            })
-            .collect()
+        let mut online = Vec::new();
+        let mut unavailable = Vec::new();
+        for h in hubs {
+            let rt = rt_map.get(&h.id);
+            let out_ws = out_conns
+                .get(&h.id)
+                .is_some_and(|c| !c.disconnected.load(Ordering::Acquire));
+            let in_ws = h
+                .remote_node_id
+                .as_deref()
+                .or_else(|| rt.and_then(|r| r.remote_node_id.as_deref()))
+                .and_then(|nid| in_conns.get(nid))
+                .is_some_and(|c| !c.disconnected.load(Ordering::Acquire));
+            if h.enabled && (out_ws || in_ws || rt.is_some_and(|r| r.online)) {
+                online.push(h);
+            } else {
+                unavailable.push(json!({"hubId":h.id, "displayName":h.display_name,
+                    "reason":if h.enabled { "offline" } else { "disabled" }}));
+            }
+        }
+        (online, unavailable)
     }
 
     fn record_mirrored_msg_if_new(&self, msg_id: &str) -> bool {
@@ -4686,24 +4640,343 @@ fn enforce_federated_recall_budget(cards: &mut [Value], target_chars: usize) {
     }
 }
 
-async fn first_ok_concurrent<T, F, Fut>(items: Vec<T>, f: F) -> Option<(T, Value)>
+fn graph_timeout() -> FlockError {
+    FlockError::Internal("federation RPC timed out".into())
+}
+
+fn graph_error(id: &str, name: &str, error: &FlockError) -> Value {
+    // Only expose fixed descriptions. Transport and peer diagnostics can contain
+    // request URLs, headers, response bodies, and internal filesystem paths.
+    let (status, code, retryable, summary) = match error {
+        FlockError::PermissionDenied(msg) if msg == "HTTP 401" => (
+            401,
+            "FED_PERMISSION_DENIED",
+            false,
+            "authentication required",
+        ),
+        FlockError::PermissionDenied(_) => {
+            (403, "FED_PERMISSION_DENIED", false, "permission denied")
+        }
+        FlockError::NotFound(_) => (404, "not_found", false, "not found"),
+        FlockError::InvalidRequest(_) => (400, "invalid_request", false, "invalid request"),
+        FlockError::Internal(msg) if msg == "incompatible_schema" => (
+            502,
+            "incompatible_schema",
+            false,
+            "incompatible sessiongraph response",
+        ),
+        FlockError::Internal(msg) if msg == "HTTP 408" => {
+            (408, "timeout", true, "request timed out")
+        }
+        FlockError::Internal(msg) if msg == "HTTP 504" || msg.contains("timed out") => {
+            (504, "timeout", true, "remote query timed out")
+        }
+        FlockError::Internal(msg) if msg == "HTTP 502" => (502, "bad_gateway", true, "bad gateway"),
+        _ => (502, "remote_error", true, "remote query failed"),
+    };
+    json!({"hubId":id, "displayName":name, "code":code, "status":status,
+           "retryable":retryable, "error":summary})
+}
+
+fn graph_detail_error(hub: &RemoteHubRecord, err: &FlockError) -> SessionGraphError {
+    let info = graph_error(&hub.id, &hub.display_name, err);
+    let msg = info.to_string();
+    match err {
+        FlockError::NotFound(_) => SessionGraphError::NotFound(msg),
+        FlockError::InvalidRequest(_) => SessionGraphError::InvalidRequest(msg),
+        _ => SessionGraphError::Io(msg),
+    }
+}
+
+fn attach_graph_diagnostics(val: &mut Value, errors: Vec<Value>, unavailable: Vec<Value>) {
+    if !errors.is_empty() {
+        val["remoteErrors"] = Value::Array(errors);
+    }
+    if !unavailable.is_empty() {
+        val["unavailableNodes"] = Value::Array(unavailable);
+    }
+}
+
+fn validate_graph_page(op: &str, val: &Value) -> Result<()> {
+    let valid = match graph_array(op) {
+        Some(key) => val[key]
+            .as_array()
+            .is_some_and(|rows| rows.iter().all(Value::is_object)),
+        None => match op {
+            "session" => val["session"].is_object() && val["entries"].is_array(),
+            "event" => val["session"].is_object() && val.get("event").is_some(),
+            "trace" => val["target"].is_object() || val["session"].is_object(),
+            "status" => val["indexed"].is_boolean() || val["sessions"].is_number(),
+            _ => false,
+        },
+    };
+    if valid && val.get("operation").is_none_or(|value| value == op) {
+        Ok(())
+    } else {
+        Err(FlockError::Internal("incompatible_schema".into()))
+    }
+}
+
+async fn graph_fanout<'a, T, F, Fut>(
+    items: &'a [T],
+    deadline: Deadline,
+    first_ok: bool,
+    request: F,
+) -> Vec<(usize, Result<Value>)>
 where
-    T: Clone,
-    F: Fn(T) -> Fut,
+    F: Fn(&'a T) -> Fut,
     Fut: std::future::Future<Output = Result<Value>>,
 {
     use futures_util::stream::{FuturesUnordered, StreamExt};
-    let mut futs = FuturesUnordered::new();
-    for item in items {
-        let fut = f(item.clone());
-        futs.push(async move { (item, fut.await) });
+    let semaphore = tokio::sync::Semaphore::new(GRAPH_CONCURRENCY);
+    let mut pending = FuturesUnordered::new();
+    for (index, item) in items.iter().enumerate() {
+        let run = async {
+            let _permit = semaphore
+                .acquire()
+                .await
+                .expect("private semaphore stays open");
+            rpc_remaining(deadline)?;
+            request(item).await
+        };
+        pending.push(async move {
+            (
+                index,
+                tokio::time::timeout_at(deadline, run)
+                    .await
+                    .unwrap_or_else(|_| Err(graph_timeout())),
+            )
+        });
     }
-    while let Some((item, res)) = futs.next().await {
-        if let Ok(val) = res {
-            return Some((item, val));
+    let mut results = Vec::new();
+    while let Some((index, result)) = pending.next().await {
+        let done = first_ok && result.is_ok();
+        results.push((index, result));
+        if done {
+            break;
         }
     }
-    None
+    // Dropping the remaining futures also drops WS pending-request guards.
+    if !first_ok {
+        results.sort_by_key(|(index, _)| *index);
+    }
+    results
+}
+
+fn take_rows(val: &mut Value, key: &str) -> Vec<Value> {
+    val.get_mut(key)
+        .and_then(Value::as_array_mut)
+        .map(std::mem::take)
+        .unwrap_or_default()
+}
+
+fn snippet_clipped(row: &Value, cap: Option<usize>) -> bool {
+    // The renderer adds highlight brackets after clipping UTF-16 code units.
+    let limit = cap
+        .unwrap_or(flock_sessiongraph::query::DEFAULT_MAX_SNIPPET_CHARS)
+        .max(1);
+    row["clipped"] == true || row["length"].as_u64().is_some_and(|n| n > limit as u64)
+}
+
+async fn collect_graph_pages<F, Fut>(mut q: SessionGraphQuery, mut fetch: F) -> Result<Value>
+where
+    F: FnMut(SessionGraphQuery) -> Fut,
+    Fut: std::future::Future<Output = Result<Value>>,
+{
+    let op = graph_operation(&q);
+    let Some(key) = graph_array(&op) else {
+        return fetch(q).await;
+    };
+    let mut all = Vec::new();
+    let mut clipped = false;
+    let mut degraded = false;
+    let mut capped = false;
+    let mut total = 0usize;
+    loop {
+        let offset = all.len();
+        q.offset = Some(offset);
+        q.limit = Some(GRAPH_PAGE.min(GRAPH_CANDIDATES - offset));
+        let mut val = fetch(q.clone()).await?;
+        validate_graph_page(&op, &val)?;
+        let mut rows = take_rows(&mut val, key);
+        let received = rows.len();
+        let end = offset.saturating_add(received);
+        let count = val["total"].as_u64().map(|n| n as usize);
+        total = total.max(count.unwrap_or(end)).max(end);
+        let more = val["hasMore"]
+            .as_bool()
+            .unwrap_or_else(|| count.map_or(val["truncated"] == true, |n| n > end));
+        clipped |= val["snippetsClipped"] == true
+            || (key == "hits"
+                && (rows
+                    .iter()
+                    .any(|row| snippet_clipped(row, q.max_snippet_chars))
+                    || (!more && val["truncated"] == true && val["candidateCapped"] != true)));
+        capped |= val["candidateCapped"] == true || end > GRAPH_CANDIDATES;
+        degraded |= val["degraded"] == true;
+        rows.truncate(GRAPH_CANDIDATES - offset);
+        all.append(&mut rows);
+        if !more || received == 0 || all.len() == GRAPH_CANDIDATES {
+            capped |= more;
+            // Timelines have no count. If capped, retain a lower bound that
+            // includes the known extra row without manufacturing a precise total.
+            if more && count.is_none() {
+                total = total.max(end.saturating_add(1));
+            }
+            val[key] = Value::Array(all);
+            val["total"] = json!(total);
+            val["candidateCapped"] = json!(capped);
+            val["snippetsClipped"] = json!(clipped);
+            if degraded {
+                val["degraded"] = json!(true);
+            }
+            return Ok(val);
+        }
+    }
+}
+
+fn finish_graph_page(
+    val: &mut Value,
+    key: &str,
+    rows: Vec<Value>,
+    total: usize,
+    offset: usize,
+    capped: bool,
+    clipped: bool,
+) {
+    let more = total > offset.saturating_add(rows.len());
+    if key == "cards" {
+        let (chars, tokens) = estimate_recall_metrics(&rows);
+        val["totalChars"] = json!(chars);
+        val["estimatedTokens"] = json!(tokens);
+    }
+    val[key] = Value::Array(rows);
+    val["total"] = json!(total);
+    val["hasMore"] = json!(more);
+    val["candidateCapped"] = json!(capped);
+    val["snippetsClipped"] = json!(clipped);
+    val["truncated"] = json!(more || capped || clipped);
+}
+
+fn compare_recent(a: &Value, b: &Value) -> std::cmp::Ordering {
+    b["lastAt"]
+        .as_i64()
+        .cmp(&a["lastAt"].as_i64())
+        .then_with(|| b["count"].as_u64().cmp(&a["count"].as_u64()))
+        .then_with(|| a["path"].as_str().cmp(&b["path"].as_str()))
+}
+
+fn graph_row_key(row: &Value, key: &str) -> Option<Value> {
+    if matches!(key, "hits" | "cards") {
+        for field in ["messageId", "eventId"] {
+            if let Some(id) = row[field].as_str().filter(|s| !s.is_empty()) {
+                return Some(json!([field, id]));
+            }
+        }
+    }
+    let id = match key {
+        "workspaces" => row["workspace"].as_str(),
+        "files" => row["path"].as_str(),
+        _ => row["sessionId"].as_str(),
+    }?
+    .trim();
+    if id.is_empty() {
+        return None;
+    }
+    let position = match key {
+        "cards" => row["chunkIdx"].as_i64().unwrap_or(0),
+        "hits" => row["seq"].as_i64().unwrap_or(0),
+        _ => 0,
+    };
+    Some(json!([row["nodeId"], row["source"], id, position]))
+}
+
+fn rank_search(hits: Vec<Value>) -> Vec<Value> {
+    // Preserve scores already in [0,1]. Scale larger ranges per node so a
+    // high-magnitude corpus cannot dominate solely because of its units.
+    let score = |row: &Value| row["score"].as_f64().filter(|s| s.is_finite());
+    let mut scales = HashMap::new();
+    for row in &hits {
+        if let Some(raw) = score(row) {
+            let scale = scales.entry(row["nodeId"].clone()).or_insert(1.0_f64);
+            *scale = scale.max(raw.abs());
+        }
+    }
+    let mut ranks = HashMap::new();
+    let mut positions = HashMap::new();
+    let mut ranked: Vec<(Value, Option<f64>, f64)> = Vec::new();
+    for hit in hits {
+        let node = &hit["nodeId"];
+        let rank = ranks.entry(node.clone()).or_insert(0usize);
+        *rank += 1;
+        let rrf = 1.0 / (60.0 + *rank as f64);
+        let calibrated = score(&hit).map(|s| s / scales[node]);
+        let index = graph_row_key(&hit, "hits").map_or(ranked.len(), |k| {
+            *positions.entry(k).or_insert(ranked.len())
+        });
+        if let Some((prev, best, sum)) = ranked.get_mut(index) {
+            *sum += rrf;
+            if calibrated > *best
+                || (calibrated == *best && hit["time"].as_i64() > prev["time"].as_i64())
+            {
+                *prev = hit;
+                *best = calibrated;
+            }
+        } else {
+            ranked.push((hit, calibrated, rrf));
+        }
+    }
+    ranked.sort_by(|(a, sa, ra), (b, sb, rb)| {
+        sb.unwrap_or(*rb)
+            .total_cmp(&sa.unwrap_or(*ra))
+            .then_with(|| b["time"].as_i64().cmp(&a["time"].as_i64()))
+    });
+    ranked.into_iter().map(|(row, _, _)| row).collect()
+}
+
+fn merge_graph_rows(
+    base: &mut Value,
+    mut remote: Vec<Value>,
+    key: &str,
+    offset: usize,
+    limit: usize,
+) {
+    let mut rows = Vec::new();
+    let mut unseen = 0usize;
+    let mut clipped = false;
+    let mut capped = false;
+    let mut degraded = false;
+    for val in std::iter::once(&mut *base).chain(&mut remote) {
+        let mut batch = take_rows(val, key);
+        let count = val["total"].as_u64().unwrap_or(batch.len() as u64) as usize;
+        unseen = unseen.saturating_add(count.saturating_sub(batch.len()));
+        capped |= val["candidateCapped"] == true;
+        clipped |= val["snippetsClipped"] == true;
+        degraded |= val["degraded"] == true;
+        rows.append(&mut batch);
+    }
+    if key == "hits" {
+        rows = rank_search(rows);
+    } else {
+        if key == "cards" {
+            sort_recall_cards(&mut rows);
+        } else {
+            rows.sort_by(compare_recent);
+        }
+        let mut seen = HashSet::new();
+        rows.retain(|row| graph_row_key(row, key).is_none_or(|id| seen.insert(id)));
+    }
+    let total = rows.len().saturating_add(unseen);
+    let mut page: Vec<_> = rows.into_iter().skip(offset).take(limit).collect();
+    if key == "cards" && limit <= 5 && !page.is_empty() {
+        let before = estimate_recall_metrics(&page).0;
+        enforce_federated_recall_budget(&mut page, 2150);
+        clipped |= estimate_recall_metrics(&page).0 < before;
+    }
+    if degraded {
+        base["degraded"] = json!(true);
+    }
+    finish_graph_page(base, key, page, total, offset, capped, clipped);
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -4769,39 +5042,13 @@ fn merge_recall_fanout(
     offset: usize,
     limit: usize,
 ) {
-    let mut all_cards = base
-        .get("cards")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let mut total = base
-        .get("total")
-        .and_then(Value::as_u64)
-        .unwrap_or(all_cards.len() as u64);
-    let mut truncated = base
-        .get("truncated")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let mut degraded = base
-        .get("degraded")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-
-    for val in remote_vals {
-        if let Some(arr) = val.get("cards").and_then(Value::as_array) {
-            all_cards.extend(arr.iter().cloned());
-        }
-        total += val.get("total").and_then(Value::as_u64).unwrap_or(0);
-        truncated |= val
-            .get("truncated")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        degraded |= val
-            .get("degraded")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+    merge_graph_rows(base, remote_vals, "cards", offset, limit);
+    if !remote_errors.is_empty() {
+        base["remoteErrors"] = Value::Array(remote_errors);
     }
+}
 
+fn sort_recall_cards(all_cards: &mut [Value]) {
     let any_cross_signals = all_cards
         .iter()
         .any(|c| extract_recall_match_signals(c).has_cross_signals);
@@ -4809,7 +5056,7 @@ fn merge_recall_fanout(
     if any_cross_signals {
         let mut node_max_scores: std::collections::HashMap<String, f64> =
             std::collections::HashMap::new();
-        for card in &all_cards {
+        for card in all_cards.iter() {
             let node_id = card
                 .get("nodeId")
                 .and_then(Value::as_str)
@@ -4882,52 +5129,6 @@ fn merge_recall_fanout(
         });
     }
 
-    // Deduplicate identical (nodeId, sessionId, chunkIdx) cards (or shared flock_rooms across nodes).
-    let mut seen_keys = std::collections::HashSet::new();
-    let mut deduped_cards = Vec::with_capacity(all_cards.len());
-    for card in all_cards {
-        let node_id = card.get("nodeId").and_then(Value::as_str).unwrap_or("");
-        let source = card.get("source").and_then(Value::as_str).unwrap_or("");
-        let session_id = card.get("sessionId").and_then(Value::as_str).unwrap_or("");
-        let chunk_idx = card.get("chunkIdx").and_then(Value::as_i64).unwrap_or(0);
-        let key = if source == "flock_rooms" {
-            format!("room:{session_id}:{chunk_idx}")
-        } else {
-            format!("{node_id}:{source}:{session_id}:{chunk_idx}")
-        };
-        if session_id.is_empty() || seen_keys.insert(key) {
-            deduped_cards.push(card);
-        }
-    }
-
-    let (mut paged_cards, out_truncated) = if limit == 0 {
-        (Vec::new(), total > offset as u64)
-    } else {
-        let had_more = deduped_cards.len() > offset.saturating_add(limit);
-        (
-            deduped_cards.into_iter().skip(offset).take(limit).collect(),
-            truncated || had_more,
-        )
-    };
-
-    if !paged_cards.is_empty() && limit <= 5 {
-        enforce_federated_recall_budget(&mut paged_cards, 2150);
-    }
-
-    let (total_chars, estimated_tokens) = estimate_recall_metrics(&paged_cards);
-    if let Some(obj) = base.as_object_mut() {
-        obj.insert("cards".to_string(), Value::Array(paged_cards));
-        obj.insert("total".to_string(), json!(total));
-        obj.insert("truncated".to_string(), json!(out_truncated));
-        obj.insert("totalChars".to_string(), json!(total_chars));
-        obj.insert("estimatedTokens".to_string(), json!(estimated_tokens));
-        if degraded {
-            obj.insert("degraded".to_string(), json!(true));
-        }
-        if !remote_errors.is_empty() {
-            obj.insert("remoteErrors".to_string(), Value::Array(remote_errors));
-        }
-    }
 }
 
 async fn run_local_sessiongraph_query(
@@ -5417,6 +5618,484 @@ fn find_caller_room_by_remote(
     None
 }
 
+fn workspace_allowed(path: &str, root: &str) -> bool {
+    fn normalize(s: &str) -> Option<String> {
+        let mut s = s.trim().replace('\\', "/");
+        if s.is_empty() || s.split('/').any(|part| matches!(part, "." | "..")) {
+            return None;
+        }
+        if cfg!(windows) {
+            s.make_ascii_lowercase();
+        }
+        Some(s.trim_end_matches('/').to_owned())
+    }
+    let (Some(path), Some(root)) = (normalize(path), normalize(root)) else {
+        return false;
+    };
+    path == root
+        || path
+            .strip_prefix(&root)
+            .is_some_and(|tail| tail.starts_with('/'))
+}
+
+struct GraphAcl {
+    token_id: String,
+    node_id: Option<String>,
+    workspaces: Option<Vec<String>>,
+    sources: Option<Vec<String>>,
+    rooms_read: bool,
+}
+
+impl GraphAcl {
+    fn resolve(cfg: &FederationConfig, caller: FederationCallerContext<'_>) -> Option<Self> {
+        let id = caller.token_id.filter(|id| !id.trim().is_empty())?;
+        let entry = cfg.inbound_tokens.iter().find(|t| t.id == id)?;
+        let allows = |scope| {
+            flock_core::federation_scopes_allow(&entry.scopes, scope)
+                && check_caller_scope(caller.scopes, scope).is_ok()
+        };
+        if !allows(SESSIONGRAPH)
+            || entry
+                .remote_node_id
+                .as_deref()
+                .is_some_and(|v| Some(v) != caller.verified_node_id)
+        {
+            return None;
+        }
+        Some(Self {
+            token_id: id.to_owned(),
+            node_id: caller.verified_node_id.map(str::to_owned),
+            workspaces: entry.allowed_workspaces.clone(),
+            sources: entry.allowed_sources.clone(),
+            rooms_read: allows(flock_core::ROOMS_READ),
+        })
+    }
+
+    fn permits(&self, state: &HubState, row: &Value, cloud: &[PeerProfile]) -> Result<bool> {
+        let (Some(source), Some(workspace), Some(id)) = (
+            row["source"].as_str(),
+            row["workspace"].as_str(),
+            row["sessionId"].as_str(),
+        ) else {
+            return Ok(false);
+        };
+        if self
+            .sources
+            .as_ref()
+            .is_some_and(|list| !list.iter().any(|s| s == source))
+            || self
+                .workspaces
+                .as_ref()
+                .is_some_and(|list| !list.iter().any(|w| workspace_allowed(workspace, w)))
+        {
+            return Ok(false);
+        }
+        if source != "flock_rooms" {
+            return Ok(true);
+        }
+        if !self.rooms_read || !caller_owns_room(state, id, self.caller())? {
+            return Ok(false);
+        }
+        Ok(cloud.is_empty()
+            || state.store.get_room(id)?.is_some_and(|room| {
+                cloud
+                    .iter()
+                    .any(|peer| room.cloud_opt_in_peers.contains(&peer.id))
+            }))
+    }
+
+    fn caller(&self) -> FederationCallerContext<'_> {
+        FederationCallerContext {
+            token_id: Some(&self.token_id),
+            verified_node_id: self.node_id.as_deref(),
+            scopes: None,
+        }
+    }
+}
+
+fn graph_denied() -> FlockError {
+    FlockError::PermissionDenied("session is not accessible to this federation caller".into())
+}
+
+async fn run_inbound_graph(
+    state: &Arc<HubState>,
+    caller: FederationCallerContext<'_>,
+    query: SessionGraphQuery,
+) -> Result<Value> {
+    // Re-read permissions even on a long-lived WS. A revoked identity has no visible sessions.
+    let acl = GraphAcl::resolve(&*state.federation.config.read().await, caller);
+    let state = Arc::clone(state);
+    tokio::task::spawn_blocking(move || scoped_graph_query(&state, acl, query))
+        .await
+        .map_err(|_| FlockError::Internal("sessiongraph worker failed".into()))?
+}
+
+type VisibleSessions<'a> = HashMap<&'a str, &'a Value>;
+
+fn visible_sessions(
+    state: &HubState,
+    acl: Option<&GraphAcl>,
+    query: &SessionGraphQuery,
+) -> Result<Vec<Value>> {
+    let mut rows = Vec::new();
+    let Some(acl) = acl else { return Ok(rows) };
+    if acl.sources.as_ref().is_some_and(Vec::is_empty)
+        || acl.workspaces.as_ref().is_some_and(Vec::is_empty)
+        || !state.sessiongraph.index_path().is_file()
+    {
+        return Ok(rows);
+    }
+    let cloud = resolve_matching_cloud_pull_peers(state, acl.caller())?;
+    let mut scan = SessionGraphQuery {
+        operation: Some("timeline".into()),
+        limit: Some(GRAPH_PAGE),
+        ..Default::default()
+    };
+    if query.operation.as_deref() == Some("timeline") {
+        scan.source.clone_from(&query.source);
+        scan.workspace.clone_from(&query.workspace);
+        scan.since = query.since;
+        scan.until = query.until;
+    }
+    loop {
+        let mut page = state
+            .sessiongraph
+            .query(scan.clone())
+            .map_err(sessiongraph_err_to_flock_err)?;
+        for row in take_rows(&mut page, "sessions") {
+            if acl.permits(state, &row, &cloud)? {
+                rows.push(row);
+            }
+        }
+        if page["truncated"] != true {
+            break;
+        }
+        scan.offset = Some(scan.offset.unwrap_or(0) + GRAPH_PAGE);
+    }
+    Ok(rows)
+}
+
+fn scrub_parent(row: &mut Value, visible: &VisibleSessions<'_>) {
+    if row["parentSession"]
+        .as_str()
+        .is_some_and(|p| !visible.contains_key(p))
+    {
+        row.as_object_mut().unwrap().remove("parentSession");
+    }
+}
+
+fn visible_summary(row: &Value, visible: &VisibleSessions<'_>) -> bool {
+    row["sessionId"]
+        .as_str()
+        .and_then(|id| visible.get(id))
+        .is_some_and(|meta| {
+            meta["source"] == row["source"] && meta["workspace"] == row["workspace"]
+        })
+}
+
+fn filter_lineage(value: &mut Value, visible: &VisibleSessions<'_>) {
+    for field in ["session", "target"] {
+        if value[field].is_object() {
+            scrub_parent(&mut value[field], visible);
+        }
+    }
+    if let Some(ids) = value.get_mut("children").and_then(Value::as_array_mut) {
+        ids.retain(|v| v.as_str().is_some_and(|id| visible.contains_key(id)));
+    }
+    if let Some(rows) = value.get_mut("ancestors").and_then(Value::as_array_mut) {
+        rows.retain_mut(|row| {
+            scrub_parent(row, visible);
+            visible_summary(row, visible)
+        });
+    }
+    if let Some(rows) = value.get_mut("descendants").and_then(Value::as_array_mut) {
+        rows.retain_mut(|node| {
+            if !visible_summary(&node["session"], visible) {
+                return false;
+            }
+            filter_lineage(node, visible);
+            true
+        });
+        // The engine's completeness bit also reflects hidden relatives.
+        if let Some(obj) = value.as_object_mut() {
+            obj.remove("complete");
+        }
+    }
+}
+
+fn scoped_status(rows: &[Value]) -> Value {
+    let mut by_source = std::collections::BTreeMap::new();
+    let mut workspaces = HashSet::new();
+    let mut entries = 0;
+    for row in rows {
+        let source = row["source"].as_str().unwrap_or_default();
+        let count = row["entries"].as_u64().unwrap_or_default();
+        let stats = by_source.entry(source).or_insert((0usize, 0u64));
+        stats.0 += 1;
+        stats.1 += count;
+        entries += count;
+        workspaces.insert(row["workspace"].as_str());
+    }
+    let sources: Vec<_> = by_source.into_iter().map(|(source, (sessions, count))| {
+        json!({"source":source, "sessions":sessions, "entries":count})
+    }).collect();
+    // Do not publish index-wide size, timestamps, paths or digest counts.
+    json!({"operation":"status", "indexed":!rows.is_empty(), "sessions":rows.len(),
+           "entries":entries, "workspaces":workspaces.len(), "bySource":sources})
+}
+
+fn scoped_workspaces(rows: &[Value], q: &SessionGraphQuery) -> Vec<Value> {
+    let filter = q
+        .workspace
+        .as_deref()
+        .unwrap_or("")
+        .trim()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    let mut grouped = std::collections::BTreeMap::new();
+    for row in rows {
+        let source = row["source"].as_str().unwrap_or_default();
+        let path = row["workspace"].as_str().unwrap_or_default().trim();
+        let key = path.replace('\\', "/").trim_end_matches('/').to_owned();
+        if path.is_empty()
+            || !key.to_ascii_lowercase().contains(&filter)
+            || q.source
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case(source))
+        {
+            continue;
+        }
+        let key = if cfg!(windows) {
+            key.to_ascii_lowercase()
+        } else {
+            key
+        };
+        let (_, sources, sessions, entries, first, last) = grouped.entry(key).or_insert((
+            path,
+            std::collections::BTreeSet::new(),
+            0usize,
+            0u64,
+            i64::MAX,
+            i64::MIN,
+        ));
+        sources.insert(source);
+        *sessions += 1;
+        *entries += row["entries"].as_u64().unwrap_or_default();
+        *first = (*first).min(row["createdAt"].as_i64().unwrap_or_default());
+        *last = (*last).max(row["lastAt"].as_i64().unwrap_or_default());
+    }
+    let mut out: Vec<_> = grouped
+        .into_values()
+        .map(|(path, sources, sessions, entries, first, last)| {
+            json!({"workspace":path,"sources":sources,"sessions":sessions,"entries":entries,
+               "firstAt":first,"lastAt":last,"registered":false})
+        })
+        .collect();
+    out.sort_by(compare_recent);
+    out
+}
+
+// A path may be shared by several sessions. Recompute mixed rows from their
+// visible contributors, including counts, lastAt and tools.
+fn scoped_files(
+    state: &HubState,
+    mut q: SessionGraphQuery,
+    visible: &VisibleSessions<'_>,
+) -> Result<Vec<Value>> {
+    q.limit = Some(usize::MAX);
+    q.offset = None;
+    let mut result = state
+        .sessiongraph
+        .query(q.clone())
+        .map_err(sessiongraph_err_to_flock_err)?;
+    let mut files = Vec::new();
+    let mut mixed = HashSet::new();
+    let mut contributors = HashSet::new();
+    for file in take_rows(&mut result, "files") {
+        let Some(ids) = file["sessionIds"].as_array() else {
+            continue;
+        };
+        let allowed: Vec<_> = ids
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|id| visible.contains_key(*id))
+            .map(str::to_owned)
+            .collect();
+        if allowed.is_empty() {
+            continue;
+        }
+        if allowed.len() == ids.len() {
+            files.push(file);
+        } else {
+            mixed.insert(file["path"].clone());
+            contributors.extend(allowed);
+        }
+    }
+    let mut recomputed = std::collections::BTreeMap::new();
+    for id in contributors {
+        q.session_id = Some(id.clone());
+        let mut result = state
+            .sessiongraph
+            .query(q.clone())
+            .map_err(sessiongraph_err_to_flock_err)?;
+        for file in take_rows(&mut result, "files") {
+            if !mixed.contains(&file["path"]) || file["sessionIds"] != json!([id]) {
+                continue;
+            }
+            let path = file["path"].as_str().unwrap_or_default().to_owned();
+            let (count, last, ids, tools) = recomputed.entry(path).or_insert_with(|| {
+                (
+                    0u64,
+                    i64::MIN,
+                    std::collections::BTreeSet::new(),
+                    std::collections::BTreeSet::new(),
+                )
+            });
+            *count += file["count"].as_u64().unwrap_or_default();
+            *last = (*last).max(file["lastAt"].as_i64().unwrap_or_default());
+            ids.insert(id.clone());
+            tools.extend(
+                file["tools"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned),
+            );
+        }
+    }
+    files.extend(recomputed.into_iter().map(|(path, (count,last,ids,tools))|
+        json!({"path":path,"count":count,"lastAt":last,"sessionIds":ids,"tools":tools})));
+    files.sort_by(compare_recent);
+    Ok(files)
+}
+
+fn scoped_graph_query(
+    state: &HubState,
+    acl: Option<GraphAcl>,
+    mut q: SessionGraphQuery,
+) -> Result<Value> {
+    let op = graph_operation(&q);
+    let rows = visible_sessions(state, acl.as_ref(), &q)?;
+    if op == "status" {
+        return Ok(scoped_status(&rows));
+    }
+    let offset = q.offset.unwrap_or(0);
+    let limit = graph_limit(&q, &op);
+    let mut result = json!({"operation":op});
+    let snippet_cap = q.max_snippet_chars;
+    let mut page = Vec::new();
+    let mut total = 0usize;
+    let mut include = |row| {
+        if total >= offset && page.len() < limit {
+            page.push(row);
+        }
+        total += 1;
+    };
+
+    if op == "workspaces" {
+        scoped_workspaces(&rows, &q).into_iter().for_each(include);
+    } else {
+        let visible: VisibleSessions<'_> = rows
+            .iter()
+            .filter_map(|r| Some((r["sessionId"].as_str()?, r)))
+            .collect();
+        let detail = matches!(op.as_str(), "session" | "event" | "trace");
+        if detail || (q.session_id.is_some() && op != "timeline") {
+            let reference = q.session_id.as_deref().unwrap_or("").trim();
+            // Never send a caller-provided ambiguous prefix to the engine. Its
+            // diagnostic enumerates matching IDs, including inaccessible ones.
+            let resolved = visible
+                .get_key_value(reference)
+                .map(|(id, _)| id)
+                .or_else(|| {
+                    let mut matches = visible
+                        .keys()
+                        .filter(|id| !reference.is_empty() && id.starts_with(reference));
+                    let first = matches.next()?;
+                    matches.next().is_none().then_some(first)
+                });
+            if let Some(id) = resolved {
+                q.session_id = Some((*id).to_owned());
+            } else if detail {
+                return Err(graph_denied());
+            } else {
+                let key = graph_array(&op).ok_or_else(graph_read_only_error)?;
+                finish_graph_page(&mut result, key, Vec::new(), 0, offset, false, false);
+                return Ok(result);
+            }
+        }
+
+        match op.as_str() {
+            "session" | "event" | "trace" => {
+                let mut val = state
+                    .sessiongraph
+                    .query(q)
+                    .map_err(sessiongraph_err_to_flock_err)?;
+                let target = val.get("session").unwrap_or(&val["target"]);
+                if !visible_summary(target, &visible) {
+                    return Err(graph_denied());
+                }
+                filter_lineage(&mut val, &visible);
+                return Ok(val);
+            }
+            "timeline" => {
+                page = rows.iter().skip(offset).take(limit).cloned().collect();
+                for row in &mut page {
+                    scrub_parent(row, &visible);
+                }
+                total = rows.len();
+            }
+            "touched" if !visible.is_empty() => {
+                scoped_files(state, q, &visible)?
+                    .into_iter()
+                    .for_each(include);
+            }
+            "search" | "recall" if !visible.is_empty() => {
+                let key = graph_array(&op).unwrap();
+                q.limit = Some(GRAPH_PAGE);
+                let mut cursor = 0;
+                loop {
+                    q.offset = Some(cursor);
+                    let mut batch = state
+                        .sessiongraph
+                        .query(q.clone())
+                        .map_err(sessiongraph_err_to_flock_err)?;
+                    let hits = take_rows(&mut batch, key);
+                    if hits.is_empty() {
+                        break;
+                    }
+                    cursor += hits.len();
+                    for hit in hits {
+                        let Some(meta) = hit["sessionId"].as_str().and_then(|id| visible.get(id))
+                        else {
+                            continue;
+                        };
+                        // Card workspaces are compacted by the engine. Authorization
+                        // always uses the full path from the session summary.
+                        if meta["source"] == hit["source"]
+                            && (op == "recall" || meta["workspace"] == hit["workspace"])
+                        {
+                            include(hit);
+                        }
+                    }
+                    if batch["degraded"] == true {
+                        result["degraded"] = json!(true);
+                    }
+                    if cursor as u64 >= batch["total"].as_u64().unwrap_or_default() {
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let key = graph_array(&op).ok_or_else(graph_read_only_error)?;
+    let clipped = key == "hits" && page.iter().any(|row| snippet_clipped(row, snippet_cap));
+    finish_graph_page(&mut result, key, page, total, offset, false, clipped);
+    Ok(result)
+}
+
 pub async fn handle_federation_rpc(
     state: &Arc<HubState>,
     allow_exec: bool,
@@ -5476,11 +6155,8 @@ pub async fn handle_federation_rpc(
             }))
         }
         "sessiongraph_query" => {
-            let sg_query: SessionGraphQuery = serde_json::from_value(params)
-                .map_err(|e| FlockError::InvalidRequest(format!("invalid sessiongraph params: {e}")))?;
-            run_local_sessiongraph_query(state, sg_query)
-                .await
-                .map_err(sessiongraph_err_to_flock_err)
+            let query = graph_request(params, now_unix_ms())?;
+            run_inbound_graph(state, caller, query).await
         }
         "get_work_record" => {
             #[derive(Deserialize)]
@@ -5940,7 +6616,7 @@ async fn handle_inbound_dispatch(
         "remote_delivery_id": remote_delivery_id,
         "remote_status": remote_status,
         "remote_wait_reason": remote_wait_reason,
-        "deliveries": resp.deliveries.drain(..).collect::<Vec<_>>(),
+        "deliveries": std::mem::take(&mut resp.deliveries),
     }))
 }
 
@@ -6133,13 +6809,13 @@ async fn handle_inbound_goal_dispatch(
     });
 
     // Verify existing inbound task ownership BEFORE aborting turns or overwriting the row.
-    if let Ok(Some(existing_inbound)) = state.store.get_federation_inbound_task(&req.task_id) {
-        if existing_inbound.origin_node_id != origin_node_id {
-            return Err(FlockError::PermissionDenied(format!(
-                "caller '{origin_node_id}' does not own inbound task '{}'",
-                req.task_id
-            )));
-        }
+    if let Ok(Some(existing_inbound)) = state.store.get_federation_inbound_task(&req.task_id)
+        && existing_inbound.origin_node_id != origin_node_id
+    {
+        return Err(FlockError::PermissionDenied(format!(
+            "caller '{origin_node_id}' does not own inbound task '{}'",
+            req.task_id
+        )));
     }
 
     // Abort and await any existing worker turns for this task_id BEFORE upserting the
@@ -6239,13 +6915,13 @@ async fn handle_inbound_goal_answer(
             req.task_id
         )));
     };
-    if let Some(verified) = caller.verified_node_id {
-        if inbound_task.origin_node_id != verified {
-            return Err(FlockError::PermissionDenied(format!(
-                "caller '{verified}' does not own inbound task '{}'",
-                req.task_id
-            )));
-        }
+    if let Some(verified) = caller.verified_node_id
+        && inbound_task.origin_node_id != verified
+    {
+        return Err(FlockError::PermissionDenied(format!(
+            "caller '{verified}' does not own inbound task '{}'",
+            req.task_id
+        )));
     }
     let answer_lease_secs = state
         .federation
@@ -6312,15 +6988,14 @@ async fn handle_inbound_goal_cancel(
     caller: FederationCallerContext<'_>,
     req: FederationGoalCancelRequest,
 ) -> Result<Value> {
-    if let Ok(Some(inbound)) = state.store.get_federation_inbound_task(&req.task_id) {
-        if let Some(verified) = caller.verified_node_id {
-            if inbound.origin_node_id != verified {
-                return Err(FlockError::PermissionDenied(format!(
-                    "caller '{verified}' does not own inbound task '{}'",
-                    req.task_id
-                )));
-            }
-        }
+    if let Ok(Some(inbound)) = state.store.get_federation_inbound_task(&req.task_id)
+        && let Some(verified) = caller.verified_node_id
+        && inbound.origin_node_id != verified
+    {
+        return Err(FlockError::PermissionDenied(format!(
+            "caller '{verified}' does not own inbound task '{}'",
+            req.task_id
+        )));
     }
     state
         .federation
@@ -7436,18 +8111,15 @@ pub async fn handle_federation_push_event(
             session_id,
             from_peer: _,
         } => {
-            if let Some(vnode) = source_node_id {
-                if let Ok(Some(link)) = state.store.get_federation_goal_link(&task_id) {
-                    if let Ok(Some(hub)) = state.store.get_remote_hub(&link.remote_hub_id) {
-                        if let Some(expected_node) = hub.remote_node_id.as_deref() {
-                            if expected_node != vnode {
-                                return Err(FlockError::PermissionDenied(format!(
-                                    "GoalTaskReport for '{task_id}' rejected: sender '{vnode}' != expected '{expected_node}'"
-                                )));
-                            }
-                        }
-                    }
-                }
+            if let Some(vnode) = source_node_id
+                && let Ok(Some(link)) = state.store.get_federation_goal_link(&task_id)
+                && let Ok(Some(hub)) = state.store.get_remote_hub(&link.remote_hub_id)
+                && let Some(expected_node) = hub.remote_node_id.as_deref()
+                && expected_node != vnode
+            {
+                return Err(FlockError::PermissionDenied(format!(
+                    "GoalTaskReport for '{task_id}' rejected: sender '{vnode}' != expected '{expected_node}'"
+                )));
             }
             goal::handle_remote_task_report(
                 state,
@@ -7900,7 +8572,7 @@ async fn connect_federation_ws(
 ) -> Result<(String, WebSocketStream<MaybeTlsStream>)> {
     let parsed = url::Url::parse(base_http_url.trim())
         .map_err(|e| FlockError::InvalidRequest(format!("invalid hub URL '{base_http_url}': {e}")))?;
-    // Relay origins must never enter the direct federation bearer handshake.
+    // Relay origins must never enter the direct federation auth header
     let is_tls = match parsed.scheme() {
         "https" => true,
         "http" => false,
@@ -8879,7 +9551,7 @@ pub async fn federation_sessions_route(
 pub async fn federation_sessiongraph_route(
     State(state): State<Arc<HubState>>,
     fed_id: Option<Extension<crate::auth::FederationCallerIdentity>>,
-    Json(req): Json<SessionGraphQuery>,
+    Json(req): Json<Value>,
 ) -> ApiResult<Value> {
     let caller_ctx = federation_caller_ctx(fed_id.as_ref().map(|e| &e.0));
     let val = handle_federation_rpc(
@@ -8887,7 +9559,7 @@ pub async fn federation_sessiongraph_route(
         state.federation.is_enabled().await,
         caller_ctx,
         "sessiongraph_query",
-        serde_json::to_value(req).map_err(FlockError::from)?,
+        req,
     )
     .await?;
     Ok(Json(val))
@@ -9673,6 +10345,447 @@ mod tests {
     use std::net::Ipv4Addr;
 
     #[test]
+    fn graph_read_only_and_relative_clock() {
+        for op in ["index", "delete", "rebuild", "custom", " INDEX ", ""] {
+            assert!(!is_idempotent_read_rpc(
+                "sessiongraph_query",
+                Some(op),
+                false
+            ));
+            assert!(matches!(
+                graph_request(json!({"operation":op}), 0),
+                Err(FlockError::PermissionDenied(_))
+            ));
+        }
+        for op in [
+            "search",
+            "session",
+            "event",
+            "trace",
+            "workspaces",
+            "timeline",
+            "status",
+            "recall",
+            "touched",
+        ] {
+            assert!(is_idempotent_read_rpc(
+                "sessiongraph_query",
+                Some(op),
+                false
+            ));
+            assert!(!is_idempotent_read_rpc(
+                "sessiongraph_query",
+                Some(op),
+                true
+            ));
+            assert!(graph_request(json!({"operation":op, "force":true}), 0).is_err());
+        }
+        assert!(!is_idempotent_read_rpc("dispatch_message", None, false));
+        assert!(is_idempotent_read_rpc("sessiongraph_query", None, false));
+        let raw = json!({"since":1, "sinceAgoMs":35, "mode":"cards"});
+        let q = graph_request(raw.clone(), 100).unwrap();
+        assert_eq!(q.since, Some(65));
+        assert_eq!(q.operation.as_deref(), Some("recall"));
+        assert_eq!(graph_request(raw, 200).unwrap().since, Some(165));
+        assert!(graph_request(json!({"sinceAgoMs":-5}), 0).is_err());
+        assert_eq!(graph_limit(&q, "recall"), 5);
+        assert_eq!(graph_limit(&q, "search"), 20);
+        assert_eq!(graph_limit(&q, "touched"), 50);
+    }
+
+    #[test]
+    fn graph_workspace_boundaries() {
+        for path in ["/repo", "/repo/sub", "/repo/sub/", r"/repo\sub"] {
+            assert!(workspace_allowed(path, "/repo/"));
+        }
+        for path in [
+            "/repository",
+            "/repo/../secret",
+            "/repost",
+            "/repo/./../a",
+            "",
+        ] {
+            assert!(!workspace_allowed(path, "/repo"));
+        }
+        assert!(!workspace_allowed("/somewhere", ""));
+        assert!(workspace_allowed(r"C:\repo\sub", "C:/repo"));
+        assert!(!workspace_allowed(r"C:\repository", "C:/repo"));
+    }
+
+    async fn graph_fixture() -> Arc<HubState> {
+        let state = HubState::new(flock_store::FlockStore::open_in_memory().unwrap());
+        state.sessiongraph.index(IndexRequest::default()).unwrap();
+        state.federation.config.write().await.inbound_tokens = vec![FederationInboundToken {
+            id: "reader".into(),
+            label: "Reader".into(),
+            token: String::new(),
+            created_at: 0,
+            remote_node_id: None,
+            scopes: vec![SESSIONGRAPH.into(), flock_core::ROOMS_READ.into()],
+            allowed_workspaces: Some(vec!["/repo".into()]),
+            allowed_sources: Some(vec!["dsh".into(), "flock_rooms".into()]),
+        }];
+        let db = rusqlite::Connection::open(state.sessiongraph.index_path()).unwrap();
+        for (id, source, workspace, parent, time) in [
+            ("visible", "dsh", "/repo", "hidden", 1),
+            ("hidden", "flock_rooms", "/repo", "visible", 2),
+            ("sibling", "dsh", "/repository", "visible", 3),
+            ("other", "other", "/repo", "visible", 4),
+        ] {
+            db.execute("INSERT INTO session(id,source,workspace,parent_session,created_at,last_at,entries,source_path,source_mtime,source_size)
+                VALUES(?1,?2,?3,?4,0,?5,1,'',0,0)", rusqlite::params![id,source,workspace,parent,time]).unwrap();
+            db.execute("INSERT INTO entry(id,session_id,seq,time,kind,text) VALUES(?1,?2,1,?1,'user','orchard')",
+                rusqlite::params![time,id]).unwrap();
+            db.execute(
+                "INSERT INTO entry_fts(rowid,tokens) VALUES(?1,'orchard')",
+                [time],
+            )
+            .unwrap();
+            db.execute("INSERT INTO session_digest(id,source,session_id,chunk_idx,workspace,start_seq,end_seq,start_time,end_time,digest_text,vec_blob)
+                VALUES(?1,?2,?3,0,?4,1,1,1,?1,'orchard',zeroblob(0))",
+                rusqlite::params![time,source,id,workspace]).unwrap();
+            db.execute(
+                "INSERT INTO digest_fts(rowid,tokens) VALUES(?1,'orchard')",
+                [time],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO session_file(path,session_id,source,workspace,tool_name,count,last_at)
+                VALUES('shared.rs',?1,?2,?3,?1,1,?4)",
+                rusqlite::params![id, source, workspace, time],
+            )
+            .unwrap();
+        }
+        drop(db);
+        state
+    }
+
+    async fn inbound(state: &Arc<HubState>, params: Value) -> Result<Value> {
+        let scopes = [SESSIONGRAPH.into(), flock_core::ROOMS_READ.into()];
+        let caller = FederationCallerContext {
+            token_id: Some("reader"),
+            verified_node_id: None,
+            scopes: Some(&scopes),
+        };
+        handle_federation_rpc(state, true, caller, "sessiongraph_query", params).await
+    }
+
+    #[tokio::test]
+    async fn graph_acl_filters_before_count_pagination_and_lineage() {
+        let state = graph_fixture().await;
+        for op in ["search", "recall", "timeline", "workspaces", "touched"] {
+            let params = json!({"operation":op,"query":if matches!(op,"search" | "recall") {"orchard"} else {""}});
+            let result = inbound(&state, params.clone()).await.unwrap();
+            assert_eq!(result["total"], 1, "{op}: {result}");
+            assert_eq!(result["hasMore"], false);
+            assert!(!result.to_string().contains("hidden"));
+            assert!(!result.to_string().contains("sibling"));
+            if op == "workspaces" {
+                assert_eq!(result["workspaces"][0]["sessions"], 1);
+                assert_eq!(result["workspaces"][0]["sources"], json!(["dsh"]));
+            } else if op == "touched" {
+                assert_eq!(result["files"][0]["count"], 1);
+                assert_eq!(result["files"][0]["lastAt"], 1);
+                assert_eq!(result["files"][0]["sessionIds"], json!(["visible"]));
+            }
+            let mut zero = params;
+            zero["limit"] = json!(0);
+            let counts = inbound(&state, zero).await.unwrap();
+            assert_eq!(counts["total"], 1);
+            assert_eq!(counts["hasMore"], true);
+            assert_eq!(counts["truncated"], true);
+            assert_eq!(counts[graph_array(op).unwrap()], json!([]));
+        }
+        let status = inbound(&state, json!({"operation":"status"}))
+            .await
+            .unwrap();
+        assert_eq!(status["sessions"], 1);
+        assert_eq!(status["entries"], 1);
+        assert_eq!(status["bySource"].as_array().unwrap().len(), 1);
+        let summary = inbound(&state, json!({"operation":"session","sessionId":"visible"}))
+            .await
+            .unwrap();
+        assert_eq!(summary["children"], json!([]));
+        assert!(summary["session"].get("parentSession").is_none());
+        for op in ["session", "event", "trace"] {
+            for id in ["hidden", "hid", "sibling", "other", "missing"] {
+                let err = inbound(&state, json!({"operation":op,"sessionId":id,"seq":1}))
+                    .await
+                    .unwrap_err();
+                assert_eq!(err.to_string(), graph_denied().to_string());
+            }
+        }
+        let filtered = inbound(
+            &state,
+            json!({"operation":"search","sessionId":"hid","query":"orchard"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(filtered["total"], 0);
+        let recent = inbound(&state, json!({"operation":"timeline","sinceAgoMs":1}))
+            .await
+            .unwrap();
+        assert_eq!(recent["total"], 0);
+        for op in ["index", "rebuild", "delete", "unknown"] {
+            assert!(matches!(
+                inbound(&state, json!({"operation":op})).await,
+                Err(FlockError::PermissionDenied(_))
+            ));
+        }
+        state.federation.config.write().await.inbound_tokens[0].allowed_sources = Some(vec![]);
+        assert_eq!(
+            inbound(&state, json!({"operation":"timeline"}))
+                .await
+                .unwrap()["total"],
+            0
+        );
+        {
+            let mut cfg = state.federation.config.write().await;
+            cfg.inbound_tokens[0].allowed_sources = None;
+            cfg.inbound_tokens[0].allowed_workspaces = Some(vec![]);
+        }
+        assert_eq!(
+            inbound(&state, json!({"operation":"timeline"}))
+                .await
+                .unwrap()["total"],
+            0
+        );
+        state.federation.config.write().await.inbound_tokens.clear();
+        assert_eq!(
+            inbound(&state, json!({"operation":"status"}))
+                .await
+                .unwrap()["sessions"],
+            0
+        );
+        assert!(matches!(
+            inbound(&state, json!({"operation":"session","sessionId":"visible"})).await,
+            Err(FlockError::PermissionDenied(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn graph_rooms_require_ownership_scope_and_cloud_opt_in() {
+        let state = graph_fixture().await;
+        let query = json!({"operation":"timeline","source":"flock_rooms"});
+        state.store.ensure_room(Some("hidden"), None).unwrap();
+        assert_eq!(inbound(&state, query.clone()).await.unwrap()["total"], 0);
+        state
+            .store
+            .upsert_federation_room_link(&FederationRoomLink {
+                local_room_id: "hidden".into(),
+                remote_hub_id: "remote".into(),
+                remote_room_id: "there".into(),
+                remote_peer_id: "peer".into(),
+                local_peer_id: "local".into(),
+                origin_token_id: Some("reader".into()),
+                verified_node_id: None,
+                updated_at: 1,
+            })
+            .unwrap();
+        assert_eq!(inbound(&state, query.clone()).await.unwrap()["total"], 1);
+        state
+            .store
+            .upsert_peer(&PeerProfile {
+                id: "cloud".into(),
+                display_name: "Cloud".into(),
+                aliases: vec![],
+                harness_kind: HarnessKind::ChatGpt,
+                capabilities: vec![],
+                description: String::new(),
+                permissions: Default::default(),
+                endpoint: PeerEndpoint::CloudPull {
+                    node_id: None,
+                    token_id: Some("reader".into()),
+                },
+            })
+            .unwrap();
+        assert_eq!(inbound(&state, query.clone()).await.unwrap()["total"], 0);
+        state
+            .store
+            .set_room_cloud_opt_in_peers("hidden", &["cloud".into()])
+            .unwrap();
+        assert_eq!(inbound(&state, query.clone()).await.unwrap()["total"], 1);
+        state.federation.config.write().await.inbound_tokens[0].scopes = vec![SESSIONGRAPH.into()];
+        assert_eq!(inbound(&state, query).await.unwrap()["total"], 0);
+        assert!(matches!(
+            inbound(&state, json!({"operation":"session","sessionId":"hidden"})).await,
+            Err(FlockError::PermissionDenied(_))
+        ));
+    }
+
+    #[test]
+    fn graph_rank_fusion_and_node_scoped_deduplication() {
+        let mut local = json!({"hits":[
+            {"sessionId":"same","time":1},
+            {"sessionId":"newer","time":900},
+            {"sessionId":"shared","messageId":"m","time":3}
+        ]});
+        let mut remote = json!({"hits":[
+            {"sessionId":"same","time":2},
+            {"sessionId":"shared","messageId":"m","time":4}
+        ]});
+        tag_sessiongraph_value(&mut local, "local", "Local", "l");
+        tag_sessiongraph_value(&mut remote, "away", "Away", "r");
+        merge_graph_rows(&mut local, vec![remote], "hits", 0, 10);
+        assert_eq!(local["total"], 4);
+        assert_eq!(local["hits"][0]["messageId"], "m");
+        assert_eq!(local["hits"][1]["nodeId"], "away");
+        assert_eq!(local["hits"][2]["sessionId"], "same");
+        assert_eq!(local["hits"][3]["sessionId"], "newer");
+        assert_eq!(local["hasMore"], false);
+        let ranked = rank_search(vec![
+            json!({"nodeId":"a","score":100,"time":0}),
+            json!({"nodeId":"a","score":20,"time":100}),
+            json!({"nodeId":"b","score":0.9,"time":2}),
+            json!({"nodeId":"b","score":0.9,"time":3}),
+        ]);
+        assert_eq!(ranked[0]["score"], 100);
+        assert_eq!(ranked[1]["time"], 3);
+        assert_eq!(ranked[3]["score"], 20);
+        let mut recall = json!({"cards":[
+            {"sessionId":"s","nodeId":"a","source":"flock_rooms"},
+            {"sessionId":"s","nodeId":"a","source":"flock_rooms"},
+            {"sessionId":"s","nodeId":"b","source":"flock_rooms"}
+        ],"total":3});
+        merge_graph_rows(&mut recall, vec![], "cards", 0, 5);
+        assert_eq!(recall["total"], 2);
+        assert_eq!(recall["cards"].as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn graph_pages_cross_200_and_distinguish_cap_clipping_and_more() {
+        let q = SessionGraphQuery {
+            operation: Some("timeline".into()),
+            ..Default::default()
+        };
+        for count in [421, GRAPH_CANDIDATES, GRAPH_CANDIDATES + 1] {
+            let mut result = collect_graph_pages(q.clone(), |page| async move {
+                assert_eq!(page.limit, Some(GRAPH_PAGE));
+                let start = page.offset.unwrap();
+                let end = count.min(start + GRAPH_PAGE);
+                let sessions: Vec<_> = (start..end)
+                    .map(|i| json!({"sessionId":i.to_string(), "lastAt":count-i}))
+                    .collect();
+                Ok(json!({"sessions":sessions,"truncated":end<count}))
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                result["sessions"].as_array().unwrap().len(),
+                count.min(GRAPH_CANDIDATES)
+            );
+            assert_eq!(result["candidateCapped"], count > GRAPH_CANDIDATES);
+            let mut zero = result.clone();
+            merge_graph_rows(&mut zero, vec![], "sessions", 0, 0);
+            assert_eq!(zero["sessions"], json!([]));
+            assert_eq!(zero["truncated"], true);
+            assert_eq!(zero["hasMore"], true);
+            merge_graph_rows(&mut result, vec![], "sessions", 410, 20);
+            assert_eq!(result["sessions"][0]["sessionId"], "410");
+            assert_eq!(result["hasMore"], count > 430);
+            assert_eq!(result["snippetsClipped"], false);
+        }
+        let mut clipped = collect_graph_pages(SessionGraphQuery::default(), |_| async {
+            Ok(json!({"hits":[{"sessionId":"one","snippet":"short","length":60}],"total":1,"truncated":true}))
+        }).await.unwrap();
+        merge_graph_rows(&mut clipped, vec![], "hits", 0, 20);
+        assert_eq!(clipped["hasMore"], false);
+        assert_eq!(clipped["candidateCapped"], false);
+        assert_eq!(clipped["snippetsClipped"], true);
+        assert_eq!(clipped["truncated"], true);
+    }
+
+    #[tokio::test]
+    async fn graph_deadline_includes_waiters_and_drops_inflight_work() {
+        use std::sync::atomic::AtomicUsize;
+        let active = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        struct Guard<'a>(&'a AtomicUsize);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        let ids: Vec<_> = (0..GRAPH_CONCURRENCY * 3).collect();
+        let deadline = Deadline::now() + Duration::from_millis(100);
+        let result = graph_fanout(&ids, deadline, false, |id| async {
+            let n = active.fetch_add(1, Ordering::SeqCst) + 1;
+            let _guard = Guard(&active);
+            peak.fetch_max(n, Ordering::SeqCst);
+            if *id == 0 {
+                Ok(json!({"ok":true}))
+            } else {
+                std::future::pending().await
+            }
+        })
+        .await;
+        assert_eq!(result.len(), ids.len());
+        assert!(result[0].1.is_ok());
+        assert_eq!(peak.load(Ordering::SeqCst), GRAPH_CONCURRENCY);
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+        assert!(rpc_remaining(deadline).is_err());
+        for (_, res) in &result[1..] {
+            let err = graph_error("remote", "Remote", res.as_ref().unwrap_err());
+            assert_eq!(err["code"], "timeout");
+            assert_eq!(err["retryable"], true);
+        }
+    }
+
+    #[test]
+    fn graph_remote_errors_are_structured_and_safe() {
+        for (err, status, code) in [
+            (
+                FlockError::PermissionDenied("HTTP 401".into()),
+                401,
+                "FED_PERMISSION_DENIED",
+            ),
+            (
+                FlockError::PermissionDenied("private details".into()),
+                403,
+                "FED_PERMISSION_DENIED",
+            ),
+            (
+                FlockError::NotFound("private details".into()),
+                404,
+                "not_found",
+            ),
+            (FlockError::Internal("HTTP 408".into()), 408, "timeout"),
+            (FlockError::Internal("HTTP 502".into()), 502, "bad_gateway"),
+            (FlockError::Internal("HTTP 504".into()), 504, "timeout"),
+            (
+                FlockError::Internal("http://example.invalid/path?field=private body".into()),
+                502,
+                "remote_error",
+            ),
+        ] {
+            let info = graph_error("remote", "Remote", &err);
+            assert_eq!(info.as_object().unwrap().len(), 6);
+            assert_eq!(info["hubId"], "remote");
+            assert_eq!(info["displayName"], "Remote");
+            assert_eq!(info["status"], status);
+            assert_eq!(info["code"], code);
+            assert_eq!(info["retryable"], status == 408 || status >= 500);
+            for word in ["private", "http://", "?", "body"] {
+                assert!(!info.to_string().contains(word));
+            }
+        }
+        for op in [
+            "search",
+            "timeline",
+            "recall",
+            "touched",
+            "workspaces",
+            "status",
+            "session",
+            "trace",
+            "event",
+        ] {
+            let err = validate_graph_page(op, &json!({"operation":op})).unwrap_err();
+            assert_eq!(graph_error("a", "A", &err)["code"], "incompatible_schema");
+        }
+    }
+
+    #[test]
     fn lan_ip_filter_excludes_tun_fake_ip_and_prioritizes_rfc1918() {
         let candidates = vec![
             IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1)),
@@ -9861,7 +10974,8 @@ mod tests {
         tag_sessiongraph_value(&mut dup_local, "local", "Mac", "local");
         merge_recall_fanout(&mut dup_local, vec![spoofed_remote], vec![], 0, 5);
         let merged = dup_local["cards"].as_array().unwrap();
-        assert_eq!(merged.len(), 5, "shared flock_rooms card must be deduplicated");
+        assert_eq!(merged.len(), 5);
+        assert_eq!(dup_local["total"], 6, "room IDs are scoped to each node");
         assert!(
             dup_local["totalChars"].as_u64().unwrap() <= 2150,
             "merged Top-5 recall must stay <= 2150 chars, got {}",
@@ -9960,38 +11074,175 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn first_ok_concurrent_returns_fastest_ok_without_waiting_for_slow_hub() {
-        let start = tokio::time::Instant::now();
-        let hubs = vec!["slow", "fail", "fast"];
-        let res = first_ok_concurrent(hubs, |id| async move {
-            match id {
-                "slow" => {
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                    Ok(json!({ "from": "slow" }))
+    async fn graph_fanout_returns_fastest_success() {
+        let result = graph_fanout(
+            &[0, 1, 2],
+            Deadline::now() + Duration::from_secs(2),
+            true,
+            |id| async move {
+                match id {
+                    0 => std::future::pending().await,
+                    1 => Err(FlockError::NotFound("missing".into())),
+                    _ => Ok(json!({"found":true})),
                 }
-                "fail" => Err(FlockError::NotFound("missing".to_string())),
-                "fast" => {
-                    tokio::time::sleep(Duration::from_millis(15)).await;
-                    Ok(json!({ "from": "fast" }))
-                }
-                _ => unreachable!(),
-            }
-        })
+            },
+        )
         .await;
-        let elapsed = start.elapsed();
-        let (winner, val) = res.expect("fast hub should win");
-        assert_eq!(winner, "fast");
-        assert_eq!(val["from"], "fast");
-        assert!(
-            elapsed < Duration::from_secs(1),
-            "concurrent lookup should not wait for slow hub (took {elapsed:?})"
-        );
+        assert_eq!(result.last().unwrap().0, 2);
+        assert!(result.last().unwrap().1.is_ok());
+        assert!(!result.iter().any(|(i, _)| *i == 0));
+    }
 
-        let all_fail = first_ok_concurrent(vec!["a", "b"], |_| async {
-            Err(FlockError::NotFound("missing".to_string()))
+    fn graph_test_hub() -> RemoteHubRecord {
+        RemoteHubRecord {
+            id: "hub-win".to_string(),
+            remote_node_id: Some("node-win-uuid".to_string()),
+            display_name: "Windows Box".to_string(),
+            os: Some("windows".to_string()),
+            url: "http://127.0.0.1:9".to_string(),
+            fallback_urls: Vec::new(),
+            auth_token: String::new(),
+            peer_prefix: "win".to_string(),
+            mode: RemoteHubMode::Paired,
+            enabled: true,
+            auto_sync_peers: true,
+            exposed_remote_peers: None,
+            last_seen_at: None,
+            last_error: None,
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn graph_reports_unavailable_nodes_and_remote_failure_reasons() {
+        let state = graph_fixture().await;
+        let router = axum::Router::new().route(
+            GRAPH_PATH,
+            axum::routing::post(|Json(q): Json<Value>| async move {
+                match q["operation"].as_str() {
+                    Some("session") => (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({"detail":"private details"})),
+                    ),
+                    Some("search") => (StatusCode::OK, Json(json!({"other":[]}))),
+                    _ => (
+                        StatusCode::UNAUTHORIZED,
+                        Json(json!({"detail":"private details"})),
+                    ),
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        for id in ["offline", "disabled", "online"] {
+            let mut hub = graph_test_hub();
+            hub.id = id.into();
+            hub.remote_node_id = None;
+            hub.peer_prefix = id.into();
+            hub.enabled = id != "disabled";
+            hub.url.clone_from(&url);
+            state.store.upsert_remote_hub(&hub).unwrap();
+        }
+        state.federation.hub_runtime.write().await.insert(
+            "online".into(),
+            HubRuntimeState {
+                online: true,
+                ..Default::default()
+            },
+        );
+        let all = |q| {
+            state
+                .federation
+                .query_federated_sessiongraph(&state, q, Some("all"))
+        };
+        let search = all(SessionGraphQuery {
+            query: Some("orchard".into()),
+            ..Default::default()
         })
-        .await;
-        assert!(all_fail.is_none());
+        .await
+        .unwrap();
+        assert_eq!(search["total"], 4);
+        assert_eq!(search["remoteErrors"][0]["code"], "incompatible_schema");
+        let missing = search["unavailableNodes"].as_array().unwrap();
+        assert_eq!(missing.len(), 2);
+        for id in ["offline", "disabled"] {
+            assert!(
+                missing
+                    .iter()
+                    .any(|n| n["hubId"] == id && n["reason"] == id)
+            );
+        }
+        let status = all(SessionGraphQuery {
+            operation: Some("status".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(status["remoteErrors"][0]["status"], 401);
+        assert_eq!(status["remoteErrors"][0]["code"], "FED_PERMISSION_DENIED");
+        assert!(!status.to_string().contains("private details"));
+        let err = all(SessionGraphQuery {
+            operation: Some("session".into()),
+            session_id: Some("absent".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("FED_PERMISSION_DENIED"));
+        assert!(!err.to_string().contains("private details"));
+        assert!(
+            all(SessionGraphQuery {
+                operation: Some("index".into()),
+                ..Default::default()
+            })
+            .await
+            .is_err()
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn graph_http_candidates_share_one_budget() {
+        let state = HubState::new(flock_store::FlockStore::open_in_memory().unwrap());
+        let mut hub = graph_test_hub();
+        let mut servers = Vec::new();
+        for i in 0..3 {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            if i == 0 {
+                hub.url = url;
+            } else {
+                hub.fallback_urls.push(url);
+            }
+            let router = axum::Router::new().route(
+                GRAPH_PATH,
+                axum::routing::post(|| async {
+                    tokio::time::sleep(Duration::from_millis(180)).await;
+                    StatusCode::BAD_GATEWAY
+                }),
+            );
+            servers.push(tokio::spawn(async move {
+                axum::serve(listener, router).await.unwrap()
+            }));
+        }
+        let err = state
+            .federation
+            .rpc_to_hub(
+                &state,
+                &hub,
+                "sessiongraph_query",
+                GRAPH_PATH,
+                &json!({"operation":"search"}),
+                Duration::from_millis(260),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(graph_error("remote", "Remote", &err)["code"], "timeout");
+        for server in servers {
+            server.abort();
+        }
     }
 
     #[tokio::test]
@@ -10003,27 +11254,7 @@ mod tests {
             .sessiongraph
             .index(IndexRequest::default())
             .expect("init isolated test sessiongraph");
-        state
-            .store
-            .upsert_remote_hub(&RemoteHubRecord {
-                id: "hub-win".to_string(),
-                remote_node_id: Some("node-win-uuid".to_string()),
-                display_name: "Windows Box".to_string(),
-                os: Some("windows".to_string()),
-                url: "http://127.0.0.1:9".to_string(),
-                fallback_urls: Vec::new(),
-                auth_token: "tok".to_string(),
-                peer_prefix: "win".to_string(),
-                mode: RemoteHubMode::Paired,
-                enabled: true,
-                auto_sync_peers: true,
-                exposed_remote_peers: None,
-                last_seen_at: None,
-                last_error: None,
-                created_at: 0,
-                updated_at: 0,
-            })
-            .unwrap();
+        state.store.upsert_remote_hub(&graph_test_hub()).unwrap();
 
         // node="local" returns local status tagged with nodeId="local"
         let local_status = state
@@ -10098,27 +11329,9 @@ mod tests {
             let _ = axum::serve(listener, remote_router).await;
         });
 
-        state
-            .store
-            .upsert_remote_hub(&RemoteHubRecord {
-                id: "hub-win".to_string(),
-                remote_node_id: Some("node-win-uuid".to_string()),
-                display_name: "Windows Box".to_string(),
-                os: Some("windows".to_string()),
-                url: format!("http://{addr}"),
-                fallback_urls: Vec::new(),
-                auth_token: "tok".to_string(),
-                peer_prefix: "win".to_string(),
-                mode: RemoteHubMode::Paired,
-                enabled: true,
-                auto_sync_peers: true,
-                exposed_remote_peers: None,
-                last_seen_at: None,
-                last_error: None,
-                created_at: 0,
-                updated_at: 0,
-            })
-            .unwrap();
+        state.store.upsert_remote_hub(&RemoteHubRecord {
+            url: format!("http://{addr}"), ..graph_test_hub()
+        }).unwrap();
 
         let remote_status = state
             .federation
