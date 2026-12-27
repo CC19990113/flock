@@ -42,7 +42,7 @@ flowchart LR
 ## 核心能力
 
 ### 1. Agent 自主协作与空闲防抖队列
-- **自主发现**：通过 `flock_roster`、`flock_list_sessions` 与 9 操作 `flock_sessiongraph` 识别在线节点、自定义别名（如 `claude` → `cc`、`chatgpt` → `codex`）与过往工作区上下文。
+- **自主发现**：通过 `flock_roster`、`flock_list_sessions` 与 `flock_sessiongraph` 识别在线节点、自定义别名（如 `claude` → `cc`、`chatgpt` → `codex`）与过往工作区上下文。
 - **忙时排队 + 空闲防抖**：目标忙碌时自动入队，空闲后合并防抖（默认 `2000ms`）再投递，并内置跳数护栏、防回声与全局一键熔断。
 - **统一长轮询唤醒**：`flock_wait_inbox` 统一覆盖 `session_id`（Antigravity 原生后台 `300s`）、`room_id` 与 `goal_id`（最高 `1800s`），SSE 会话关闭空闲误杀，超时返回附带 `status_snapshot` 便于续等。
 
@@ -62,9 +62,10 @@ flowchart LR
 
 ![跨机互联与 Cloud Peer 协同：Windows 与 macOS 双机通过云端通道与 Flock 信使鸟双向同步](./docs/assets/03-dual-machine-cloud.webp)
 
-### 4. 10 源跨端历史图谱（SessionGraph）
+### 4. 10 源跨端历史图谱（SessionGraph & Memory v2）
 - 纯 Rust 只读增量索引 9 个接入端的原生会话记录与纯指针 `flock_rooms`（不重复复制消息正文，完整房间消息保存在 `flock.db` FTS5）。
 - 内置中文二元组分词 + BM25 排序，支持按需提取原始工作记录（`/work-record`），帮助 Agent 在派活前先对齐历史上下文。
+- 详见 [SessionGraph 与 Flock Memory v2 架构文档](./docs/sessiongraph.md)，明确区分基线（`SCHEMA_VERSION=6`）与 Memory v2 目标契约（`SCHEMA_VERSION=7`、L1–L4 渐进披露、`<flock_home>/memory/` Markdown Vault、Auto-Dream `consolidate(dry_run)`、HTTP/CLI 契约与 `flock doctor` 6 项只读体检）。
 
 ### 5. 统一 MCP 网关与 Skills 资产中心
 - 通过 3 个扁平代理工具（`flock_mcp_list` / `flock_mcp_schema` / `flock_mcp_call`）统一代理下游 `stdio`、Streamable HTTP 与 SSE MCP 服务，避免在 9 个客户端里重复维护配置。
@@ -83,7 +84,7 @@ flowchart LR
 | --- | --- |
 | `flock_roster` | 查询已注册节点（含远端节点）、在线状态、别名、入站模式与权限 |
 | `flock_list_sessions` | 查询指定节点的实时与历史会话（含空闲/忙碌状态与工作区路径） |
-| `flock_sessiongraph` | 9 合 1 跨端与跨机历史检索（`search` / `session` / `event` / `trace` / `timeline` / `workspaces` / `status` / `touched` / `index`，支持 `node` 参数） |
+| `flock_sessiongraph` | 跨端与跨机历史检索（`search` / `recall` / `session` / `event` / `trace` / `timeline` / `workspaces` / `status` / `touched` / `index`，支持 `node` 参数） |
 | `flock_send` | 非阻塞向一个或多个节点（或 `human`）发送消息，触发排队与空闲防抖投递 |
 | `flock_wait_inbox` | 全端统一长轮询等待房间回复、Goal 进展或 Antigravity 原生后台唤醒 |
 | `flock_room_history` | 读取指定协作房间的近期消息记录与元数据 |
@@ -193,8 +194,8 @@ flock apply all
 flock doctor
 
 # 3. 跨端检索历史、扫描 MCP / Skills 或手动向节点派发消息
-flock sessiongraph "auth token"
-flock sessiongraph "auth token" --node all   # 含已配对远端机器
+flock sessiongraph "migration" --node local
+flock sessiongraph "migration" --node all   # 含已配对远端机器
 flock mcp scan && flock skill scan
 flock send --to cc --new-session --cwd /path/to/repo "Review the latest diff"
 
@@ -265,7 +266,7 @@ flowchart LR
 - **核心 8 Crates**：
   - [`crates/flock-core`](./crates/flock-core) — 领域模型、Trait 边界、原子写、零侵入守卫、联邦与 `flock-invite://` 编解码 DTO 及脱敏工具。
   - [`crates/flock-store`](./crates/flock-store) — `flock.db`（SQLite WAL + FTS5）、Goal DAG 锁、联邦映射表、运行日志库与 `peers.toml` 同步。
-  - [`crates/flock-sessiongraph`](./crates/flock-sessiongraph) — 可插拔 `SessionSourceScanner`、中文二元组 + BM25、9 合 1 查询与工作记录提取。
+  - [`crates/flock-sessiongraph`](./crates/flock-sessiongraph) — 可插拔 `SessionSourceScanner`、中文二元组 + BM25、混合召回与工作记录提取。
   - [`crates/flock-installer`](./crates/flock-installer) — 可插拔 `HarnessInstallerAdapter`、`detect` / `apply` / `rollback` / `doctor` 与 `stash.json`。
   - [`crates/flock-assets`](./crates/flock-assets) — 可插拔 `HarnessAssetProvider`、统一 MCP / Skills 资产库与 `assets-stash.json`。
   - [`crates/flock-hub`](./crates/flock-hub) — Axum HTTP/WS、`WsAdapterBus`、`/mcp`（11 工具）、内嵌回环 Web 控制台（`web_ui.rs`）、Goal DAG、联邦网关、`McpHubRuntime` 与防抖队列。

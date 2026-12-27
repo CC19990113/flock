@@ -28,13 +28,13 @@ pub fn resolve_sandbox_path(
     let candidate = canonical_root.join(&origin).join(&proj);
     // Reject symlinked origin/proj directories if they already exist.
     for check in [canonical_root.join(&origin), candidate.clone()] {
-        if let Ok(meta) = fs::symlink_metadata(&check) {
-            if meta.file_type().is_symlink() {
-                return Err(FlockError::PermissionDenied(format!(
-                    "symlink sandbox path rejected: '{}'",
-                    check.display()
-                )));
-            }
+        if let Ok(meta) = fs::symlink_metadata(&check)
+            && meta.file_type().is_symlink()
+        {
+            return Err(FlockError::PermissionDenied(format!(
+                "symlink sandbox path rejected: '{}'",
+                check.display()
+            )));
         }
     }
     if candidate.exists() {
@@ -135,10 +135,10 @@ pub fn remove_sandbox_dir(sandboxes_root: &Path, target: &Path) -> Result<bool> 
         ))
     })?;
     // Best-effort remove empty parent `<origin_node_id>` folder.
-    if let Some(parent) = canonical_target.parent() {
-        if parent != canonical_root {
-            let _ = fs::remove_dir(parent);
-        }
+    if let Some(parent) = canonical_target.parent()
+        && parent != canonical_root
+    {
+        let _ = fs::remove_dir(parent);
     }
     Ok(true)
 }

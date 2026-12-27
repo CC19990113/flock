@@ -180,6 +180,7 @@ fn parse_kv_line(trimmed: &str) -> Option<(&str, &str)> {
     Some((key, rest))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_dsh_client_item(
     src: &str,
     lines: &[LineSpan<'_>],

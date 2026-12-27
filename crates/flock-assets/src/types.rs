@@ -548,10 +548,10 @@ pub fn merge_masked_map(
     incoming
         .iter()
         .map(|(k, v)| {
-            if v == MASKED_SECRET {
-                if let Some(prev) = existing.and_then(|m| m.get(k)) {
-                    return (k.clone(), prev.clone());
-                }
+            if v == MASKED_SECRET
+                && let Some(prev) = existing.and_then(|m| m.get(k))
+            {
+                return (k.clone(), prev.clone());
             }
             (k.clone(), v.clone())
         })
