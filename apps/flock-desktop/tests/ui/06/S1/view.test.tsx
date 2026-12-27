@@ -1,6 +1,6 @@
 import { createRef, type ComponentProps, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PreferencesProvider } from "../../../../src/PreferencesContext";
 import { DesktopProvider, assertMessageParity, type Desktop } from "../../../../src/runtime";
 import { MemoryFeed } from "../../../../src/components/memory/MemoryFeed";
@@ -25,7 +25,7 @@ const desktop: Desktop = {
 
 function render(content: ReactNode) {
   return renderToStaticMarkup(<PreferencesProvider>
-    <DesktopProvider value={desktop}>{content}</DesktopProvider>
+    <DesktopProvider value={desktop}><UiTooltipProvider>{content}</UiTooltipProvider></DesktopProvider>
   </PreferencesProvider>);
 }
 
@@ -137,6 +137,10 @@ describe("SessionGraph view contract", () => {
 });
 
 describe("memory workbench states", () => {
+  // The assertions below exercise English labels, independent of the host locale.
+  beforeEach(() => { vi.stubGlobal("navigator", { language: "en-US" }); });
+  afterEach(() => { vi.unstubAllGlobals(); });
+
   const status = {
     operation: "status" as const, indexed: true, entries: 12, sessions: 2,
     indexPath: "", liveSessions: 1, workspaces: 1, bytes: 300,

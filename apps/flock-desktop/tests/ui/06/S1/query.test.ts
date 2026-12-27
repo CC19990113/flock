@@ -249,6 +249,41 @@ describe("SessionGraph anchor reads", () => {
 });
 
 describe("workbench pagination", () => {
+  it.each(["candidateCapped", "snippetsClipped"] as const)(
+    "ends a clipped page without offering a phantom continuation for %s", flag => {
+      const unavailableNodes = [{ hubId: "hub-s", displayName: "South", reason: "offline" }];
+      const response = { ...recall, hasMore: false, [flag]: true, unavailableNodes };
+      const state = start();
+      const result = reduceQuery(state, { type: "resolve", ticket: state.list.pending!, response });
+      for (const page of [readFeedPage(response, 0), result.list.data]) {
+        expect(page).toMatchObject({
+          hasMore: false, [flag]: true, unavailableNodes, status: "clipped", nextOffset: null,
+        });
+      }
+    }
+  );
+
+  it("honors explicit continuation metadata and pauses on a non-advancing offset", () => {
+    const response = { ...recall, total: 2, truncated: false, hasMore: true, nextOffset: 4 };
+    const first = readFeedPage(response, 0);
+    expect(first).toMatchObject({ hasMore: true, nextOffset: 4, status: "ok" });
+    const blocked = readFeedPage({ ...overlap, hasMore: true, nextOffset: 4 }, 4, first);
+    expect(blocked).toMatchObject({ status: "cursor-stalled", nextOffset: null, retryOffset: 4 });
+    const uncertain = readFeedPage({ ...recall, cards: [{ ...east, sessionId: " " }] }, 4, first);
+    expect(uncertain).toMatchObject({ status: "identity-uncertain", cards: first.cards, retryOffset: 4 });
+  });
+
+  it("clears a recovered hub without masking independent degradation", () => {
+    const partial = { ...recall, remoteErrors: [warning], degraded: true };
+    for (const degradedReason of [undefined, "index unavailable"]) {
+      const first = readFeedPage({ ...partial, degradedReason }, 0);
+      const done = readFeedPage({ ...recall, cards: [untagged] }, 0, first, warning.hubId);
+      expect(done.remoteErrors).toEqual([]);
+      expect(done.degraded).toBe(!!degradedReason);
+      expect(done.nextOffset).toBe(first.nextOffset);
+    }
+  });
+
   it("keeps the wire cursor independent of unique cards and isolated across stalled retries", () => {
     const first = readFeedPage({ ...recall, cards: [east, east, west], total: 12 }, 0);
     expect(first).toMatchObject({ nextOffset: 3, cards: [east, west], status: "ok" });

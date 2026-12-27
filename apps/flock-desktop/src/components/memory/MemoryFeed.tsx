@@ -135,8 +135,8 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
   const { vectorUsed, vectorCount, vectorStatus, degradedReason } = feed ?? {};
   const totalHits = feed?.total ?? 0;
   const truncated = feed?.nextOffset != null || feed?.status === "clipped";
-  const stalled = feed?.status === "cursor-stalled";
-  const partial = stalled || !!feed?.remoteErrors.length || !!continuationError || !!feed?.degraded || !!degradedReason;
+  const stalled = feed?.status === "cursor-stalled" || feed?.status === "identity-uncertain";
+  const partial = stalled || !!feed?.unavailableNodes.length || !!feed?.remoteErrors.length || !!continuationError || !!feed?.degraded || !!degradedReason;
   const ready = online && !errorMsg && !searching && status?.indexed;
 
   return (
@@ -147,20 +147,13 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
       {ready && (
         <MemoryWarnings
           warnings={vectorUsed !== true && degradedReason && searchMode === "recall" && isQueryMode
-            ? { remoteErrors: feed?.remoteErrors } : feed}
+            ? { remoteErrors: feed?.remoteErrors, unavailableNodes: feed?.unavailableNodes } : feed}
           busy={loadingMoreResults}
           onRetryNode={onRetryNode}
         />
       )}
-      {ready && (stalled || continuationError) && (
-        <div className="gm-remote-warn" role="alert">
-          <span>{continuationError || "Result cursor stalled."}</span>
-          {stalled && (
-            <button type="button" className="btn btn-sm" disabled={loadingMoreResults} onClick={onLoadMoreResults}>
-              Retry page
-            </button>
-          )}
-        </div>
+      {ready && continuationError && (
+        <div className="gm-notice-bar error" role="alert">{continuationError}</div>
       )}
       {!online ? (
         <div className="gm-empty-card" role="status">
@@ -169,11 +162,13 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
           <div className="gm-empty-desc">Session graph requests are unavailable while offline.</div>
         </div>
       ) : errorMsg ? (
-        <div className="gm-empty-card" role="alert">
+        <div className={isQueryMode ? "gm-empty-card" : "gm-recent-section"} role="alert">
           <div className="gm-empty-icon"><AlertTriangle size={24} /></div>
           <div className="gm-empty-title">Unable to load memory</div>
-          <div className="gm-empty-desc">{errorMsg}</div>
-          <button type="button" className="btn btn-sm" onClick={onRetry}>Retry</button>
+          <div className={isQueryMode ? "gm-notice-bar error" : "gm-empty-inline gm-notice-bar error"}>
+            {errorMsg}
+          </div>
+          <button type="button" className="btn btn-sm" onClick={onRetry}>{t.app.retry}</button>
         </div>
       ) : !status || searching || (status.indexed && !feed) ? (
         <div className="gm-feed-loading" role="status">{t.sessiongraph.searching}</div>
@@ -891,6 +886,16 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
               </div>
             </>
           )}
+        </div>
+      )}
+      {ready && stalled && (
+        <div className="gm-feed-footer" role="status">
+          <span>{feed.status === "identity-uncertain"
+            ? (resolvedLocale === "zh-CN" ? "结果标识不完整，已暂停翻页。" : "Missing result identity. Pagination paused.")
+            : (resolvedLocale === "zh-CN" ? "分页游标未前进。" : "Result cursor stalled.")}</span>
+          <button type="button" className="btn btn-sm" disabled={loadingMoreResults} onClick={onLoadMoreResults}>
+            {resolvedLocale === "zh-CN" ? "重试本页" : "Retry page"}
+          </button>
         </div>
       )}
       {ready && feed?.nextOffset != null && (

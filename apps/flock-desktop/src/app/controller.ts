@@ -85,6 +85,8 @@ export function useDesktopController(scopeId: number) {
     });
   }, []);
 
+  const [peersLoading, setPeersLoading] = useState(true);
+  const [peersError, setPeersError] = useState<string | null>(null);
   const [peers, setPeers] = useState<PeerStatusSummary[]>([]);
   const [harnesses, setHarnesses] = useState<HarnessDetection[]>([]);
   const [sessions, setSessions] = useState<SessionRef[]>([]);
@@ -280,7 +282,11 @@ export function useDesktopController(scopeId: number) {
         setHealth(h);
         if (current("pause")) setPaused(st.paused);
         setUptimeSecs(st.uptime_secs);
-        if (current("peers")) setPeers(st.peers);
+        if (current("peers")) {
+          setPeers(st.peers);
+          setPeersLoading(false);
+          setPeersError(null);
+        }
         if (current("sleep") && typeof st.sleeping === "boolean") {
           setSleeping(st.sleeping);
         }
@@ -339,6 +345,8 @@ export function useDesktopController(scopeId: number) {
         } else {
           setAuthSyncing(false);
         }
+        setPeersLoading(false);
+        setPeersError(err instanceof Error ? err.message : String(err));
         setOnline(false);
         setReconnecting(true);
       } finally {
@@ -407,6 +415,8 @@ export function useDesktopController(scopeId: number) {
         markRead("sessions", false);
         setPaused(snap.paused);
         setPeers(snap.peers);
+        setPeersLoading(false);
+        setPeersError(null);
         setSessions(snap.sessions);
         setRooms(snap.rooms);
         setRoomRead({ status: snap.rooms.length ? "ready" : "empty", refreshing: false, error: null });
@@ -956,7 +966,7 @@ export function useDesktopController(scopeId: number) {
     onSleepDaemon: () => changePower(() => api.sleepDaemon(false)),
     onWakeDaemon: () => changePower(api.wakeDaemon, true),
     refreshAll, refreshHarnesses, refreshFederation, applyHarnessesSnapshot,
-    peers, visiblePeers, peersOnlineCount, peerAvatars, harnesses, sessions, federationStatus,
+    peers, peersLoading, peersError, visiblePeers, peersOnlineCount, peerAvatars, harnesses, sessions, federationStatus,
     rooms, selectedRoomId, messages, deliveries, currentRoomGoal, roomStore, approvalAlerts,
     roomRead: { ...roomRead, retry: refreshAll }, messageReads,
     handleUpdateRoom, handleDeleteRoom, handleSavePeer, handleDeletePeer,

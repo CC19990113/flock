@@ -312,6 +312,21 @@
   overflow: hidden;
 }
 
+.gm-workbench[hidden] {
+  display: none;
+}
+
+.gm-vault-pane:not([hidden]) {
+  display: flex;
+  min-height: 0;
+  flex: 1;
+}
+
+.gm-deck-actions [aria-pressed="true"] {
+  border-color: var(--green);
+  background: var(--green-soft);
+}
+
 /* Left Feed Pane */
 .gm-feed-pane {
   min-width: 0;

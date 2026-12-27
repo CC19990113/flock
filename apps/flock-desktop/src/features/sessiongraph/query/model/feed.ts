@@ -2,9 +2,9 @@ import type {
   SessionGraphHit, SessionGraphQueryRequest, SessionGraphRecallCard, SessionGraphRecallResponse,
   SessionGraphRemoteError, SessionGraphSearchResponse, SessionGraphTimelineResponse,
   SessionGraphTimelineSession, SessionGraphTouchedFile, SessionGraphTouchedResponse,
-  SessionGraphWarnings,
+  SessionGraphWarnings, SessionGraphUnavailableNode,
 } from "../../../../types";
-import { listProgress, mergeRemoteErrors, type QueryReadStatus } from "./results";
+import { listProgress, mergeRemoteErrors, mergeUnavailableNodes, type QueryReadStatus } from "./results";
 
 export type FeedResponse = SessionGraphRecallResponse | SessionGraphSearchResponse
   | SessionGraphTouchedResponse | SessionGraphTimelineResponse;
@@ -25,6 +25,10 @@ export interface FeedPage {
   degradedReason?: string;
   degraded: boolean;
   remoteErrors: SessionGraphRemoteError[];
+  unavailableNodes: SessionGraphUnavailableNode[];
+  hasMore: boolean;
+  candidateCapped: boolean;
+  snippetsClipped: boolean;
   status: QueryReadStatus;
   nextOffset: number | null;
   retryOffset: number | null;
@@ -44,10 +48,14 @@ export function feedKey(item: FeedItem): string {
 export function mergeWarnings(
   prior: SessionGraphWarnings | undefined, page: SessionGraphWarnings, recoveredHub?: string,
 ) {
+  const remoteErrors = mergeRemoteErrors(prior?.remoteErrors, page.remoteErrors, recoveredHub);
+  const unavailableNodes = mergeUnavailableNodes(prior?.unavailableNodes, page.unavailableNodes, recoveredHub);
+  const recovered = recoveredHub && prior?.remoteErrors?.some(error => error.hubId === recoveredHub)
+    && !remoteErrors.length && !unavailableNodes.length && !prior.degradedReason;
   return {
-    degraded: Boolean(prior?.degraded || page.degraded),
+    remoteErrors, unavailableNodes,
+    degraded: Boolean((prior?.degraded && !recovered) || page.degraded),
     degradedReason: page.degradedReason ?? page.degraded_reason ?? prior?.degradedReason,
-    remoteErrors: mergeRemoteErrors(prior?.remoteErrors, page.remoteErrors, recoveredHub),
   };
 }
 
@@ -71,13 +79,23 @@ export function readFeedPage(
   const page: FeedPage = {
     cards: [], hits: [], files: [], sessions: [], total: 0, totalChars: 0, estimatedTokens: 0,
     nextOffset: null, retryOffset: null, status: "complete", seen: new Set(),
+    hasMore: false, candidateCapped: false, snippetsClipped: false,
     ...prior, ...mergeWarnings(prior, response, retryHub),
   };
-  let items: FeedItem[];
+  const incoming = response.operation === "recall" ? response.cards
+    : response.operation === "search" ? response.hits
+    : response.operation === "timeline" ? response.sessions : response.files;
+  // Do not commit a page that cannot be identified and replayed reliably.
+  if (!Array.isArray(incoming)) throw new Error("Invalid memory response");
+  if (incoming.some(row => !row || ("path" in row ? !row.path?.trim() : !row.sessionId?.trim() || !row.source?.trim()))) {
+    if (retryHub) throw new Error("Missing result identity");
+    return { ...page, status: "identity-uncertain", nextOffset: null, retryOffset: offset, hasMore: false };
+  }
+  page.candidateCapped ||= !!response.candidateCapped;
+  page.snippetsClipped ||= !!response.snippetsClipped;
   let added: number;
   switch (response.operation) {
     case "recall": {
-      items = response.cards;
       page.cards = appendRows(page.cards, response.cards, retryHub);
       added = page.cards.length - (prior?.cards.length ?? 0);
       // Ranking evidence belongs to this response, even on a stalled page.
@@ -91,17 +109,14 @@ export function readFeedPage(
       break;
     }
     case "search":
-      items = response.hits;
       page.hits = appendRows(page.hits, response.hits, retryHub);
       added = page.hits.length - (prior?.hits.length ?? 0);
       break;
     case "touched":
-      items = response.files;
       page.files = appendRows(page.files, response.files, retryHub);
       added = page.files.length - (prior?.files.length ?? 0);
       break;
     case "timeline":
-      items = response.sessions;
       page.sessions = appendRows(page.sessions, response.sessions, retryHub);
       added = page.sessions.length - (prior?.sessions.length ?? 0);
       break;
@@ -117,10 +132,13 @@ export function readFeedPage(
   // Replay a stalled offset against a fresh baseline, retaining committed rows.
   const baseline = prior?.retryOffset === offset ? undefined : prior?.seen;
   const total = "total" in response && Number.isSafeInteger(response.total) ? response.total : null;
-  page.total = total ?? offset + items.length;
-  const progress = listProgress(offset, items.map(feedKey), total, response.truncated, baseline);
+  page.total = total ?? offset + incoming.length;
+  const progress = listProgress(offset, incoming.map(feedKey), total, response.truncated, baseline, {
+    hasMore: response.hasMore, nextOffset: response.nextOffset,
+    candidateCapped: page.candidateCapped, snippetsClipped: page.snippetsClipped,
+  });
   return {
-    ...page, ...progress,
+    ...page, ...progress, hasMore: progress.nextOffset != null,
     retryOffset: progress.status === "cursor-stalled" ? offset : null,
   };
 }

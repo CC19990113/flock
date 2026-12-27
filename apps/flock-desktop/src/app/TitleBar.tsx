@@ -24,7 +24,8 @@ export function TitleBar({ model, workspace, collapsed, toggle }: TitleProps) {
     isMacTauri, tauriEnv, sgRun, handleOpenWizard, setOnboardingOpen,
     handleTogglePause, togglingPause } = model;
   const foreground = useForeground();
-  const sync = selectProgress({ syncing: sgRun.active, progress: sgRun.progress }, {
+  const run = sgRun ?? { active: model.sgSyncing, progress: model.sgProgress };
+  const sync = selectProgress({ syncing: run.active, progress: run.progress }, {
     foreground: foreground && online, visible: true, reducedMotion,
   });
   const syncLabel = sync.value === null

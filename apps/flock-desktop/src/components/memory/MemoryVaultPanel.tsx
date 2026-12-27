@@ -1,84 +1,30 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { BookOpen, Plus, RefreshCw, Sparkles } from "lucide-react";
+import { api, ApiError, createVaultApi } from "../../api";
+import type {
+  MemoryVaultScope, MemoryVaultKind, MemoryVaultNote, MemoryVaultSnapshot,
+  MemoryVaultSaveRequest, MemoryVaultUpsertResponse, MemoryVaultConsolidateRequest,
+  MemoryVaultConsolidateResponse,
+} from "../../types";
+export type {
+  MemoryVaultScope, MemoryVaultKind, MemoryVaultNote, MemoryVaultSnapshot,
+  MemoryVaultSaveResponse, MemoryVaultConsolidateRequest,
+  MemoryVaultConsolidateResponse as MemoryVaultConsolidateReport,
+} from "../../types";
 
 const scopes = ["global", "workspace", "agent", "shared"] as const;
 const kinds = ["user", "feedback", "project", "reference"] as const;
-export type MemoryVaultScope = typeof scopes[number];
-export type MemoryVaultKind = typeof kinds[number];
-
-export interface MemoryVaultNote {
-  id?: string;
-  key?: string;
-  slug?: string;
-  path?: string;
-  scope: MemoryVaultScope;
-  kind?: MemoryVaultKind;
-  type?: MemoryVaultKind;
-  title?: string;
-  body?: string;
-  content?: string;
-  summary?: string;
-  workspace?: string | null;
-  agent?: string | null;
-  tags?: string[];
-  draft?: boolean;
-  etag?: string;
-  updated_at?: number | string;
-  stale?: boolean;
-  staleness_days?: number;
-}
-
-export interface MemoryVaultSnapshot {
-  notes: MemoryVaultNote[];
-  total: number;
-  etag: string;
-  indexLines: number;
-  indexBytes: number;
-  staleness_days: number;
-  stale: boolean;
-  memory_md: string;
-  warnings: string[];
-}
-
-export interface MemoryVaultSaveResponse {
-  note: MemoryVaultNote;
-  etag: string;
-  indexLines: number;
-  indexBytes: number;
-  memory_md: string;
-  warnings: string[];
-}
-
-export interface MemoryVaultConsolidateRequest {
-  scope?: MemoryVaultScope;
-  kind?: MemoryVaultKind;
-  dry_run?: boolean;
-}
-
-export interface MemoryVaultConsolidateReport {
-  dry_run?: boolean;
-  summary?: string;
-  scanned?: number;
-  duplicates?: number;
-  merged?: number;
-  removed?: number;
-  stale_removed?: number;
-  index_lines?: number;
-  index_bytes?: number;
-  warnings?: string[];
-}
-
 type RecallCard = { title?: string; digest: string; source?: string; sessionId?: string };
 type Client = (url: string, init: RequestInit) => Promise<Response>;
 type Lang = "en" | "zh";
 export interface MemoryVaultPanelProps {
   client?: Client;
+  online?: boolean;
   lang?: Lang;
   fallbackCards?: readonly RecallCard[];
   recallCards?: readonly RecallCard[];
 }
 
-const endpoint = "/api/v1/sessiongraph/vault";
 // memory_v2 uses decimal KB for the UTF-8 index, independent of the UI locale.
 const maxLines = 200;
 const maxBytes = 25_000;
@@ -111,7 +57,9 @@ class VaultError extends Error {
 }
 
 async function request<T>(client: Client, path: string, init: RequestInit): Promise<T> {
-  const response = await client(endpoint + path, init);
+  const headers = new Headers(init.headers);
+  if (init.body) headers.set("Content-Type", "application/json");
+  const response = await client(path, { ...init, headers });
   const text = await response.text();
   let data;
   try {
@@ -219,7 +167,7 @@ interface Draft {
   agent: string;
 }
 
-function upsertBody(draft: Draft) {
+function upsertBody(draft: Draft): MemoryVaultSaveRequest {
   // Named notes can have additional context, e.g. an agent within a workspace.
   const note = draft.original;
   const context = note?.scope === draft.scope ? note : undefined;
@@ -290,7 +238,7 @@ function Editor({ draft, update, submit, cancel, lang, busy, blocked }: {
 }
 
 type Action = "save" | "delete" | "consolidate";
-type Result = { action: Action; warnings?: string[]; report?: MemoryVaultConsolidateReport };
+type Result = { action: Action; warnings?: string[]; report?: MemoryVaultConsolidateResponse };
 
 function Outcome({ result, zh }: { result: Result; zh: boolean }) {
   const { report } = result;
@@ -318,12 +266,27 @@ function Outcome({ result, zh }: { result: Result; zh: boolean }) {
 }
 
 function asError(error: unknown) {
+  if (error instanceof ApiError) {
+    let reason = error.body;
+    try {
+      const data = JSON.parse(reason);
+      reason = data?.message ?? data?.error?.message ?? data?.error ?? data?.detail ?? reason;
+    } catch { /* The hub can also return a plain-text error. */ }
+    return new VaultError(error.status, typeof reason === "string" ? reason : "");
+  }
+  if (error instanceof SyntaxError) return new VaultError(502, "");
   return error instanceof VaultError ? error : new VaultError(0, "");
 }
 
-export function MemoryVaultPanel({ client = fetch, lang = "en", fallbackCards, recallCards }: MemoryVaultPanelProps) {
+export function MemoryVaultPanel({ client, online = true, lang = "en", fallbackCards, recallCards }: MemoryVaultPanelProps) {
   const id = useId();
   const zh = lang === "zh";
+  const vault = useMemo(() => client
+    ? createVaultApi((path, init) => request(client, path, init))
+    : api, [client]);
+  const [filteredOnly, setFilteredOnly] = useState(false);
+  const [filterVerified, setFilterVerified] = useState(false);
+  const [filterWarning, setFilterWarning] = useState<string | null>(null);
   const [scope, setScope] = useState<MemoryVaultScope | "all">("all");
   const [kind, setKind] = useState<MemoryVaultKind | "all">("all");
   const [snapshot, setSnapshot] = useState<MemoryVaultSnapshot | null>(null);
@@ -341,14 +304,21 @@ export function MemoryVaultPanel({ client = fetch, lang = "en", fallbackCards, r
 
   useEffect(() => {
     const read = new AbortController();
-    const query = new URLSearchParams();
-    if (scope !== "all") query.set("scope", scope);
-    if (kind !== "all") query.set("kind", kind);
-    setLoading(true);
+    setLoading(online);
+    setFilterWarning(null);
+    setFilterVerified(false);
     setSnapshot(null);
     setDeleteTarget(undefined);
+    setDryRun(true);
     setPending(undefined);
-    request<MemoryVaultSnapshot>(client, query.size ? "?" + query : "", { method: "GET", signal: read.signal })
+    if (!online) {
+      setError(new VaultError(0, ""));
+      return;
+    }
+    vault.vaultList({
+      scope: scope === "all" ? undefined : scope,
+      kind: kind === "all" ? undefined : kind,
+    }, { signal: read.signal })
       .then(data => {
         if (read.signal.aborted) return;
         if (!Array.isArray(data?.notes) || !data.notes.every(validNote)) throw new VaultError(502, "");
@@ -366,7 +336,7 @@ export function MemoryVaultPanel({ client = fetch, lang = "en", fallbackCards, r
       writing.current?.abort();
       writing.current = null;
     };
-  }, [client, scope, kind, revision]);
+  }, [vault, online, scope, kind, revision]);
 
   const notes = snapshot?.notes.filter(n => (scope === "all" || n.scope === scope)
     && (kind === "all" || noteKind(n) === kind)) ?? [];
@@ -374,7 +344,8 @@ export function MemoryVaultPanel({ client = fetch, lang = "en", fallbackCards, r
   const confirm = !!deleteTarget && deleteTarget === selected;
   const originalId = draft?.original && noteId(draft.original);
   const latest = originalId && notes.find(note => noteId(note) === originalId);
-  const busy = loading || !!pending;
+  const busy = !online || loading || !!pending;
+  const scoped = filteredOnly && (scope !== "all" || kind !== "all");
   const conflict = error?.status === 409 || error?.status === 412;
   const offline = error && [0, 404, 503, 504].includes(error.status);
   const cards = fallbackCards ?? recallCards ?? [];
@@ -400,37 +371,53 @@ export function MemoryVaultPanel({ client = fetch, lang = "en", fallbackCards, r
   async function write(action: Action) {
     if (writing.current || !snapshot || busy || conflict || compare) return;
     if (action === "delete" && !confirm) return;
+    if (action === "consolidate" && scoped && !dryRun && !filterVerified) return;
     const controller = new AbortController();
     const { signal } = controller;
     writing.current = controller;
     setPending(action);
+    setFilterWarning(null);
     setError(null);
     setResult(null);
     try {
       if (action === "consolidate") {
-        // The hub consolidates the entire vault, even when the list is filtered.
+        setFilterVerified(false);
         const body: MemoryVaultConsolidateRequest = { dry_run: dryRun };
-        const report = await request<MemoryVaultConsolidateReport>(client, "/consolidate", {
-          method: "POST", signal, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
-        });
+        if (filteredOnly && scope !== "all") body.scope = scope;
+        if (filteredOnly && kind !== "all") body.kind = kind;
+        const report = await vault.vaultConsolidate(body, { signal });
         if (signal.aborted) return;
         if (!report) throw new VaultError(502, "");
         const preview = report.dry_run ?? dryRun;
+        if (scoped && dryRun) {
+          // Older hubs ignore scope and kind. Only allow a scoped write if the
+          // preview actually excluded rows and matches the filtered snapshot.
+          const all = await vault.vaultList(undefined, { signal });
+          if (signal.aborted) return;
+          if (report.dry_run !== true || report.scanned !== snapshot.total
+            || count(all?.total) == null || all.total <= report.scanned) {
+            setFilterWarning(zh
+              ? "无法确认服务端支持筛选整合。未执行写入，请检查全库范围。"
+              : "Could not verify the filtered preview. No changes applied. Review the whole vault before continuing.");
+            return;
+          }
+          setFilterVerified(true);
+        }
         setResult({ action, report: { ...report, dry_run: preview } });
         setDryRun(true);
         if (preview) return;
       } else {
         const target = action === "delete" ? deleteTarget : draft?.original;
         const tag = action === "delete" ? target?.etag || snapshot.etag : draft?.etag;
-        const headers: Record<string, string> = {};
+        let ifMatch: string | undefined;
         const targetId = target && noteId(target);
         if (target) {
           if (typeof tag !== "string" || !tag.trim() || !targetId) throw new VaultError(412, "");
-          headers["If-Match"] = tag.startsWith('"') ? tag : `"${tag}"`;
+          ifMatch = tag.startsWith('"') ? tag : `"${tag}"`;
         }
         if (action === "delete") {
           if (!targetId) return;
-          await request(client, "/" + encodeURIComponent(targetId), { method: "DELETE", headers, signal });
+          await vault.vaultDelete(targetId, undefined, { ifMatch, signal });
           if (signal.aborted) return;
           setSelection(undefined);
           setDeleteTarget(undefined);
@@ -438,10 +425,8 @@ export function MemoryVaultPanel({ client = fetch, lang = "en", fallbackCards, r
         } else if (draft) {
           // The hub generates the ID for new notes. If-Match requires an existing note.
           const body = upsertBody(draft);
-          const saved = await request<MemoryVaultSaveResponse | MemoryVaultNote>(client, "", {
-            method: "POST", headers: { ...headers, "Content-Type": "application/json" },
-            signal, body: JSON.stringify(body),
-          });
+          // Some older hubs still return a bare note.
+          const saved = await vault.vaultSave(body, { ifMatch, signal }) as MemoryVaultUpsertResponse;
           if (signal.aborted) return;
           if (!saved || typeof saved !== "object") throw new VaultError(502, "");
           const note = "note" in saved ? saved.note : saved;
@@ -456,7 +441,10 @@ export function MemoryVaultPanel({ client = fetch, lang = "en", fallbackCards, r
       }
       setRevision(n => n + 1);
     } catch (reason) {
-      if (!signal.aborted) setError(asError(reason));
+      if (!signal.aborted) {
+        if (action === "consolidate") setDryRun(true);
+        setError(asError(reason));
+      }
     } finally {
       if (!signal.aborted) {
         writing.current = null;
@@ -468,7 +456,7 @@ export function MemoryVaultPanel({ client = fetch, lang = "en", fallbackCards, r
   const heading = zh ? "Markdown 记忆库" : "Markdown Memory Vault";
   const locked = !!draft || !!pending;
   return (
-    <section className="gm-dashboard" aria-label={heading} lang={lang} style={{ overflowWrap: "anywhere" }}>
+    <section className="gm-dashboard gm-vault" aria-label={heading} lang={lang} style={{ overflowWrap: "anywhere" }}>
       <header className="gm-card-foot">
         <div className="gm-dash-hero">
           <BookOpen size={20} aria-hidden="true" />
@@ -481,6 +469,7 @@ export function MemoryVaultPanel({ client = fetch, lang = "en", fallbackCards, r
           </button>
         )}
       </header>
+      {filterWarning && <div className="gm-remote-warn" role="alert">{filterWarning}</div>}
       {result && <Outcome result={result} zh={zh} />}
       {offline ? (
         <>
@@ -516,7 +505,7 @@ export function MemoryVaultPanel({ client = fetch, lang = "en", fallbackCards, r
             <div role="alert" className="gm-notice-bar error" style={{ flexWrap: "wrap" }}>
               <span>
                 {conflict ? (zh ? "版本冲突，请重新加载最新版本" : "Version conflict. Reload before retrying.")
-                  : error.status === 422 ? (zh ? "拒绝写入" : "Write rejected")
+                  : error.status === 400 || error.status === 422 ? (zh ? "拒绝写入" : "Write rejected")
                   : (zh ? "请求失败" : "Request failed")}
                 {` (${error.status}) `}{error.message}
                 {draft && (zh ? " · 草稿已保留" : " · Draft preserved")}
@@ -647,11 +636,31 @@ export function MemoryVaultPanel({ client = fetch, lang = "en", fallbackCards, r
                 <div className="gm-card-foot">
                   <div className="gm-dash-hero-copy">
                     <strong>Auto-Dream</strong>
-                    <span className="gm-dash-sub">{zh ? "整合整个记忆库，不受筛选条件限制。"
-                      : "Consolidates the entire vault, including filtered-out notes."}</span>
+                    <span className="gm-dash-sub">
+                      {scoped
+                        ? (zh ? "仅整合当前筛选范围。" : "Consolidates only the current selection.")
+                        : (zh ? "整合整个记忆库，不受筛选条件限制。"
+                          : "Consolidates the entire vault, including filtered-out notes.")}
+                    </span>
                   </div>
                   <div className="gm-quick-row">
-                    <input type="checkbox" id={id + "preview"} checked={dryRun} disabled={locked || confirm}
+                    {(scope !== "all" || kind !== "all") && (
+                      <>
+                        <input type="checkbox" id={id + "filtered"} checked={filteredOnly} disabled={locked || confirm}
+                          onChange={e => {
+                            setFilteredOnly(e.target.checked);
+                            setFilterVerified(false);
+                            setDryRun(true);
+                            setResult(null);
+                            setFilterWarning(null);
+                          }} />
+                        <label htmlFor={id + "filtered"}>
+                          {zh ? "仅当前筛选" : "Use current filters"}
+                        </label>
+                      </>
+                    )}
+                    <input type="checkbox" id={id + "preview"} checked={dryRun}
+                      disabled={locked || confirm || (scoped && !filterVerified)}
                       onChange={e => setDryRun(e.target.checked)} />
                     <label htmlFor={id + "preview"}>{zh ? "仅预演" : "Dry run"}</label>
                     <button type="button" className="btn btn-sm" disabled={busy || locked || confirm || conflict}

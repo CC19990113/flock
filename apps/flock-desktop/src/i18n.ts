@@ -606,6 +606,16 @@ export interface Messages {
       closeAria: string;
     };
     sendMemory: {
+      destination: string;
+      offline: string;
+      onePeer: string;
+      requireSession: string;
+      loadingSessions: string;
+      sessionError: string;
+      emptySessions: string;
+      sessionPicker: string;
+      shared: string;
+      roomPrefix: string;
       title: string;
       target: string;
       chooseTarget: string;
@@ -2185,6 +2195,16 @@ const EN_MESSAGES: Messages = {
       closeAria: "Close session details",
     },
     sendMemory: {
+      destination: "Destination mode",
+      offline: "Offline. Reconnect to send this draft.",
+      onePeer: "Choose exactly one peer to use an existing session.",
+      requireSession: "Enter or select a session ID.",
+      loadingSessions: "Loading sessions…",
+      sessionError: "Unable to load sessions",
+      emptySessions: "No sessions found. Enter a session ID manually.",
+      sessionPicker: "Loaded sessions",
+      shared: "Shared memory",
+      roomPrefix: "Memory",
       title: "Send memory",
       target: "Send to",
       chooseTarget: "Choose a recipient",
@@ -2194,12 +2214,12 @@ const EN_MESSAGES: Messages = {
       retry: "Retry",
       strategyLabel: "Session strategy",
       strategy: {
-        auto: "Choose automatically",
-        new: "Start a new session",
-        existing: "Use an existing session",
+        auto: "Auto",
+        new: "New session",
+        existing: "Existing session",
       },
-      workspace: "Workspace",
-      sessionTitle: "New session title",
+      workspace: "Session working directory (optional)",
+      sessionTitle: "Session title (optional)",
       sessionId: "Existing session ID",
       characters: "Characters · {chars}",
       bytes: "{bytes} bytes / 64 KiB",
@@ -4027,6 +4047,16 @@ const ZH_MESSAGES: Messages = {
       closeAria: "关闭会话详情",
     },
     sendMemory: {
+      destination: "发送方式",
+      offline: "当前离线，重新连接后可发送此草稿。",
+      onePeer: "使用已有会话时，请只选择一个接收方。",
+      requireSession: "请输入或选择会话 ID。",
+      loadingSessions: "正在加载会话…",
+      sessionError: "无法加载会话",
+      emptySessions: "未找到会话，请手动输入会话 ID。",
+      sessionPicker: "已加载的会话",
+      shared: "共享记忆",
+      roomPrefix: "记忆",
       title: "发送记忆",
       target: "发送目标",
       chooseTarget: "选择接收方",
@@ -4040,8 +4070,8 @@ const ZH_MESSAGES: Messages = {
         new: "新建会话",
         existing: "使用已有会话",
       },
-      workspace: "工作区",
-      sessionTitle: "新会话标题",
+      workspace: "会话工作目录（可选）",
+      sessionTitle: "会话标题（可选）",
       sessionId: "已有会话 ID",
       characters: "字符数 · {chars}",
       bytes: "{bytes} 字节 / 64 KiB",

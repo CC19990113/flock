@@ -72,124 +72,19 @@ import type {
   UpdateRoomRequest,
   UpsertMcpServerRequest,
   UpsertSkillRequest,
+  MemoryVaultScope, MemoryVaultSnapshot, MemoryVaultListQuery, MemoryVaultDeleteResponse,
+  MemoryVaultSaveRequest, MemoryVaultSaveResponse,
+  MemoryVaultConsolidateRequest, MemoryVaultConsolidateResponse,
+  MemoryMaintenanceRequest, MemoryMaintenanceResponse, MemoryContextParams, MemoryContextResponse,
 } from "./types";
 
-export type MemoryVaultScope = "global" | "workspace" | "agent" | "shared";
-export type MemoryVaultKind = "user" | "feedback" | "project" | "reference";
-
-export interface MemoryVaultNote {
-  id: string;
-  scope: MemoryVaultScope;
-  kind: MemoryVaultKind;
-  title: string;
-  content: string;
-  key?: string;
-  slug?: string;
-  path?: string;
-  type?: MemoryVaultKind;
-  body?: string;
-  summary?: string;
-  workspace?: string | null;
-  agent?: string | null;
-  tags?: string[];
-  etag?: string;
-  updated_at?: number | string;
-  created_at?: number | string;
-  stale?: boolean;
-  staleness_days?: number;
-  draft?: boolean;
-  [key: string]: unknown;
-}
-
-export interface MemoryVaultSnapshot {
-  notes: MemoryVaultNote[];
-  total: number;
-  etag: string;
-  indexLines: number;
-  indexBytes: number;
-  staleness_days: number;
-  stale: boolean;
-  memory_md: string;
-  warnings: string[];
-}
-
-export interface MemoryVaultSaveRequest {
-  id?: string;
-  scope: MemoryVaultScope;
-  kind: MemoryVaultKind;
-  title: string;
-  content: string;
-  workspace?: string | null;
-  agent?: string | null;
-  tags?: string[];
-  draft?: boolean;
-  staleness_days?: number;
-  [key: string]: unknown;
-}
-
-export interface MemoryVaultSaveResponse {
-  note: MemoryVaultNote;
-  etag: string;
-  indexLines: number;
-  indexBytes: number;
-  memory_md: string;
-  warnings: string[];
-}
-
-export interface MemoryVaultConsolidateRequest {
-  scope?: MemoryVaultScope;
-  kind?: MemoryVaultKind;
-  dry_run?: boolean;
-}
-
-export interface MemoryVaultConsolidateResponse {
-  dry_run?: boolean;
-  summary?: string;
-  scanned?: number;
-  duplicates?: number;
-  merged?: number;
-  removed?: number;
-  stale_removed?: number;
-  index_lines?: number;
-  index_bytes?: number;
-  indexLines?: number;
-  indexBytes?: number;
-  warnings?: string[];
-  [key: string]: unknown;
-}
-
-export interface MemoryMaintenanceRequest {
-  action: "quick_check" | "vacuum" | "prune";
-  dry_run?: boolean;
-  days?: number;
-  max_mb?: number;
-}
-
-export interface MemoryMaintenanceResponse {
-  ok?: boolean;
-  status?: string;
-  details?: string;
-  warnings?: string[];
-  action?: MemoryMaintenanceRequest["action"];
-  dry_run?: boolean;
-  days?: number;
-  max_mb?: number;
-  [key: string]: unknown;
-}
-
-export interface MemoryContextParams {
-  workspace?: string;
-  agent?: string;
-  max_tokens?: number;
-}
-
-export interface MemoryContextResponse {
-  context: string;
-  note_ids: string[];
-  tokens: number;
-  truncated: boolean;
-  [key: string]: unknown;
-}
+export type {
+  MemoryVaultKind, MemoryVaultNote,
+  MemoryVaultScope, MemoryVaultSnapshot, MemoryVaultListQuery, MemoryVaultDeleteResponse,
+  MemoryVaultSaveRequest, MemoryVaultSaveResponse,
+  MemoryVaultConsolidateRequest, MemoryVaultConsolidateResponse,
+  MemoryMaintenanceRequest, MemoryMaintenanceResponse, MemoryContextParams, MemoryContextResponse,
+} from "./types";
 
 let baseHttpUrl = "http://127.0.0.1:47200";
 let baseWsUrl = "ws://127.0.0.1:47200/ws/ui";
@@ -419,6 +314,79 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return data;
 }
 
+export function createVaultApi(send: <T>(path: string, init: RequestInit) => Promise<T>) {
+  return {
+    vaultList: (
+      params?: MemoryVaultListQuery,
+      opts?: { signal?: AbortSignal }
+    ) => {
+      const query = new URLSearchParams();
+      if (params?.scope) query.set("scope", params.scope);
+      const kind = params?.kind ?? params?.type;
+      if (kind) query.set("kind", kind);
+      if (params?.stale_only != null) query.set("stale_only", String(params.stale_only));
+      if (params?.staleness_days != null) query.set("staleness_days", String(params.staleness_days));
+      if (params?.workspace?.trim()) query.set("workspace", params.workspace.trim());
+      if (params?.agent?.trim()) query.set("agent", params.agent.trim());
+      if (params?.query?.trim()) query.set("query", params.query.trim());
+      else if (params?.q?.trim()) query.set("q", params.q.trim());
+      if (typeof params?.limit === "number" && Number.isFinite(params.limit) && params.limit > 0) {
+        query.set("limit", String(Math.floor(params.limit)));
+      }
+      const suffix = query.toString() ? `?${query.toString()}` : "";
+      return send<MemoryVaultSnapshot>(`/api/v1/sessiongraph/vault${suffix}`, {
+        method: "GET", signal: opts?.signal,
+      });
+    },
+    vaultSave: (
+      body: MemoryVaultSaveRequest,
+      opts?: { ifMatch?: string; signal?: AbortSignal }
+    ) => {
+      const headers: Record<string, string> = {};
+      if (opts?.ifMatch !== undefined) headers["If-Match"] = opts.ifMatch;
+      return send<MemoryVaultSaveResponse>("/api/v1/sessiongraph/vault", {
+        method: "POST",
+        headers,
+        body: JSON.stringify(body),
+        signal: opts?.signal,
+      });
+    },
+    vaultDelete: (
+      id: string,
+      params?: { scope?: MemoryVaultScope; workspace?: string; agent?: string },
+      opts?: { ifMatch?: string; signal?: AbortSignal }
+    ) => {
+      const query = new URLSearchParams();
+      if (params?.scope) query.set("scope", params.scope);
+      if (params?.workspace?.trim()) query.set("workspace", params.workspace.trim());
+      if (params?.agent?.trim()) query.set("agent", params.agent.trim());
+      const suffix = query.toString() ? `?${query.toString()}` : "";
+      const headers: Record<string, string> = {};
+      if (opts?.ifMatch !== undefined) headers["If-Match"] = opts.ifMatch;
+      return send<MemoryVaultDeleteResponse>(
+        `/api/v1/sessiongraph/vault/${encodeURIComponent(id)}${suffix}`,
+        { method: "DELETE", headers, signal: opts?.signal }
+      );
+    },
+    vaultConsolidate: (
+      body?: MemoryVaultConsolidateRequest,
+      opts?: { ifMatch?: string; signal?: AbortSignal }
+    ) => {
+      const headers: Record<string, string> = {};
+      if (opts?.ifMatch !== undefined) headers["If-Match"] = opts.ifMatch;
+      return send<MemoryVaultConsolidateResponse>(
+        "/api/v1/sessiongraph/vault/consolidate",
+        {
+          method: "POST",
+          headers,
+          body: JSON.stringify(body ?? {}),
+          signal: opts?.signal,
+        }
+      );
+    },
+  };
+}
+
 export const api = {
   healthz: async () => {
     const health = await request<HealthResponse>("/healthz");
@@ -613,77 +581,7 @@ export const api = {
       progress?: SessionGraphProgressPayload | null;
     }>("/api/v1/sessiongraph/sync-status"),
 
-  vaultList: (
-    params?: {
-      scope?: MemoryVaultScope | "all";
-      kind?: MemoryVaultKind;
-      workspace?: string;
-      agent?: string;
-      q?: string;
-      limit?: number;
-    },
-    opts?: { signal?: AbortSignal }
-  ) => {
-    const query = new URLSearchParams();
-    if (params?.scope) query.set("scope", params.scope);
-    if (params?.kind) query.set("kind", params.kind);
-    if (params?.workspace?.trim()) query.set("workspace", params.workspace.trim());
-    if (params?.agent?.trim()) query.set("agent", params.agent.trim());
-    if (params?.q?.trim()) query.set("q", params.q.trim());
-    if (typeof params?.limit === "number" && Number.isFinite(params.limit) && params.limit > 0) {
-      query.set("limit", String(Math.floor(params.limit)));
-    }
-    const suffix = query.toString() ? `?${query.toString()}` : "";
-    return request<MemoryVaultSnapshot>(`/api/v1/sessiongraph/vault${suffix}`, {
-      signal: opts?.signal,
-    });
-  },
-  vaultSave: (
-    body: MemoryVaultSaveRequest,
-    opts?: { ifMatch?: string; signal?: AbortSignal }
-  ) => {
-    const headers: Record<string, string> = {};
-    if (opts?.ifMatch !== undefined) headers["If-Match"] = opts.ifMatch;
-    return request<MemoryVaultSaveResponse>("/api/v1/sessiongraph/vault", {
-      method: "POST",
-      headers,
-      body: JSON.stringify(body),
-      signal: opts?.signal,
-    });
-  },
-  vaultDelete: (
-    id: string,
-    params?: { scope?: MemoryVaultScope; workspace?: string; agent?: string },
-    opts?: { ifMatch?: string; signal?: AbortSignal }
-  ) => {
-    const query = new URLSearchParams();
-    if (params?.scope) query.set("scope", params.scope);
-    if (params?.workspace?.trim()) query.set("workspace", params.workspace.trim());
-    if (params?.agent?.trim()) query.set("agent", params.agent.trim());
-    const suffix = query.toString() ? `?${query.toString()}` : "";
-    const headers: Record<string, string> = {};
-    if (opts?.ifMatch !== undefined) headers["If-Match"] = opts.ifMatch;
-    return request<{ deleted: boolean; id: string; etag?: string }>(
-      `/api/v1/sessiongraph/vault/${encodeURIComponent(id)}${suffix}`,
-      { method: "DELETE", headers, signal: opts?.signal }
-    );
-  },
-  vaultConsolidate: (
-    body?: MemoryVaultConsolidateRequest,
-    opts?: { ifMatch?: string; signal?: AbortSignal }
-  ) => {
-    const headers: Record<string, string> = {};
-    if (opts?.ifMatch !== undefined) headers["If-Match"] = opts.ifMatch;
-    return request<MemoryVaultConsolidateResponse>(
-      "/api/v1/sessiongraph/vault/consolidate",
-      {
-        method: "POST",
-        headers,
-        body: JSON.stringify(body ?? {}),
-        signal: opts?.signal,
-      }
-    );
-  },
+  ...createVaultApi(request),
   memoryContext: (
     params?: MemoryContextParams,
     opts?: { signal?: AbortSignal }
@@ -691,6 +589,10 @@ export const api = {
     const query = new URLSearchParams();
     if (params?.workspace?.trim()) query.set("workspace", params.workspace.trim());
     if (params?.agent?.trim()) query.set("agent", params.agent.trim());
+    if (params?.query?.trim()) query.set("query", params.query.trim());
+    if (params?.limit && Number.isSafeInteger(params.limit) && params.limit > 0) {
+      query.set("limit", String(params.limit));
+    }
     if (params?.max_tokens !== undefined) {
       const value = Number.isFinite(params.max_tokens)
         ? Math.floor(params.max_tokens)

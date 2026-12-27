@@ -134,12 +134,15 @@ export function ResultList({ workspace, onOpen }: {
       </div>}
       {data && <>
         {data.degraded && <div role="status"><Badge tone="warning">{sg.degradedBadge}</Badge></div>}
+        {data.unavailableNodes.map(node => (
+          <div role="status" key={node.hubId}>{node.displayName || node.hubId} · {node.reason}</div>
+        ))}
         {data.remoteErrors.length > 0 && <details className={styles.disclosure} open>
           <summary><Badge tone="warning">{fmt(m.partial, { count: data.remoteErrors.length })}</Badge></summary>
           {data.remoteErrors.map(err => <p key={err.hubId}>{err.displayName || err.hubId} · {err.error}</p>)}
         </details>}
         {count === 0 && <div className={styles.empty}>
-          {data.remoteErrors.length ? m.partialEmpty :
+          {data.remoteErrors.length || data.unavailableNodes.length ? m.partialEmpty :
             snapshot?.query ? fmt(sg.noResults, { query: snapshot.query }) : m.noSessions}
         </div>}
         <div className={styles.rows} aria-busy={Boolean(pending)}>

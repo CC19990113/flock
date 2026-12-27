@@ -1,6 +1,7 @@
 import React from "react";
 import {
   AlertTriangle,
+  BookOpen,
   Database,
   FileCode2,
   FileText,
@@ -57,6 +58,9 @@ interface MemoryCommandDeckProps {
   onRoleChange: (val: string) => void;
   onErrorsOnlyChange: (next: boolean) => void;
   onResetFilters: () => void;
+  statusError?: boolean;
+  vaultOpen?: boolean;
+  onToggleVault?: () => void;
   onOpenWizard?: () => void;
   onReindex: () => void;
   onDismissNotice: () => void;
@@ -96,6 +100,7 @@ export const MemoryCommandDeck: React.FC<MemoryCommandDeckProps> = ({
   onRoleChange,
   onErrorsOnlyChange,
   onResetFilters,
+  statusError, vaultOpen, onToggleVault,
   onOpenWizard,
   onReindex,
   onDismissNotice,
@@ -192,6 +197,13 @@ export const MemoryCommandDeck: React.FC<MemoryCommandDeckProps> = ({
         </button>
 
         <div className="gm-deck-actions">
+          {onToggleVault && (
+            <button type="button" className="btn btn-sm" onClick={onToggleVault}
+              aria-pressed={vaultOpen} aria-label={t.sessiongraph.vault.title} title={t.sessiongraph.vault.title}>
+              <BookOpen size={13} />
+              <span className="gm-hide-narrow">{resolvedLocale === "zh-CN" ? "记忆库" : "Vault"}</span>
+            </button>
+          )}
           {onOpenWizard && (
             <button
               type="button"
@@ -342,7 +354,7 @@ export const MemoryCommandDeck: React.FC<MemoryCommandDeckProps> = ({
             </>
           ) : (
             <span className="gm-telemetry-text">
-              {!online ? "Offline" : status ? t.sessiongraph.statsNotIndexed : "—"}
+              {!online ? "Offline" : status || statusError ? t.sessiongraph.statsNotIndexed : "—"}
             </span>
           )}
         </div>

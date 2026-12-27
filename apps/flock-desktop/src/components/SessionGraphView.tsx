@@ -8,7 +8,7 @@ import type {
   PeerStatusSummary,
   RemoteHubSummary,
   Room,
-  SessionGraphEventResponse,
+  SessionRef,
   SessionGraphHit,
   SessionGraphWarnings,
   SessionGraphIndexResponse,
@@ -34,6 +34,8 @@ import { MemoryDashboard } from "./memory/MemoryDashboard";
 import { MemoryFeed } from "./memory/MemoryFeed";
 import { UiTooltipProvider } from "./ui/Tooltip";
 import { MemoryInspector } from "./memory/MemoryInspector";
+import { MemoryVaultPanel } from "./memory/MemoryVaultPanel";
+import { decodeInspectorEventResponse, decodeInspectorSessionResponse } from "./memory/inspectorDecoder";
 import { SendMemoryDialog } from "./memory/SendMemoryDialog";
 import {
   buildSessionCacheKey,
@@ -76,6 +78,11 @@ interface SessionGraphViewProps {
   remoteHubs?: RemoteHubSummary[];
   rooms?: Room[];
   peers?: PeerStatusSummary[];
+  roomsLoading?: boolean;
+  roomsError?: string | null;
+  peersLoading?: boolean;
+  peersError?: string | null;
+  existingSessions?: readonly SessionRef[];
   onNavigateToRoom?: (roomId: string) => void;
 }
 
@@ -86,9 +93,12 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
   remoteHubs = [],
   rooms = [],
   peers = [],
+  roomsLoading, roomsError, peersLoading, peersError, existingSessions,
   onNavigateToRoom,
 }) => {
-  const { t } = usePreferences();
+  const { t, resolvedLocale } = usePreferences();
+  const [vaultOpen, setVaultOpen] = useState(false);
+  const [vaultVisited, setVaultVisited] = useState(false);
 
   const [query, setQuery] = useState("");
   const [activeQuery, setActiveQuery] = useState("");
@@ -516,9 +526,19 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
                 ...(nextBudget > 0 ? { max_chars: nextBudget } : {}),
                 node: target.node,
               };
-        const res = await api.querySessionGraph<SessionGraphSessionResponse>(payload);
+        // Resolve the initial window by its wire identity. File trails only carry IDs.
+        // The inspector displays source/anchor discrepancies read-only. Subsequent
+        // pages and events must match the full selection before merging.
+        const decoded = decodeInspectorSessionResponse(await api.querySessionGraph(payload), {
+          sessionId: target.sessionId, node: target.node,
+        });
         if (inspectorGenRef.current !== gen) return;
-        setInspectorData(mergeWindow(res, payload, null));
+        if (!decoded.ok) throw new Error(decoded.error);
+        if (!target.source) {
+          const { source, title, workspace } = decoded.data.session;
+          setSelected({ ...target, source, title: title || target.title, workspace });
+        }
+        setInspectorData(mergeWindow(decoded.data, payload, null));
         if (target.anchorStartSeq >= 0) {
           window.requestAnimationFrame(() => {
             window.requestAnimationFrame(() => scrollToAnchor(false));
@@ -621,7 +641,7 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
       void fetchInspector({
         rowKey: `sid:${sessionId}`,
         sessionId,
-        source: source || "dsh",
+        source,
         title: title || sessionId.slice(0, 18),
         workspace,
         aroundSeq: null,
@@ -663,6 +683,7 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
   const runSearch = useCallback((term: string, mode: SearchMode, onlyErrors: boolean, record = false) => {
     if (!online) return;
     const clean = term.trim();
+    setVaultOpen(false);
     setErrorMsg(null);
     resetFeed();
     setSearchMode(mode);
@@ -724,7 +745,6 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
 
   useEffect(() => {
     if (!online) {
-      setSharePayload(null);
       setErrorMsg(null);
       setReindexNotice(null);
     }
@@ -744,7 +764,7 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
   // Keyboard shortcuts: Cmd/Ctrl+K focus, Up/Down navigate cards, Esc close/clear
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (sharePayload) return;
+      if (sharePayload || vaultOpen) return;
       const action = memoryShortcut(e);
       if (!action) return;
       if (action === "focus") {
@@ -779,7 +799,7 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
     errorsOnly, feed, handleCloseInspector, handleSelectHit, handleSelectRecallCard,
-    handleSelectRecent, online, query, runSearch, searching, searchMode, selected, sharePayload,
+    handleSelectRecent, online, query, runSearch, searching, searchMode, selected, sharePayload, vaultOpen,
   ]);
 
   const handleSubmit = (e: React.FormEvent) => {
@@ -865,6 +885,9 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
     const gen = inspectorGenRef.current;
     const before = earlierBoundary(inspectorData);
     if (before == null) return;
+    // Current hubs expose boundedEndSeq (including null) and exclude the bound.
+    // Legacy windows pass the predecessor cursor directly and include that row.
+    const cursor = "boundedEndSeq" in inspectorData.window ? before : inspectorData.prevSeq;
     const container = inspectorScrollRef.current;
     const prevScrollHeight = container?.scrollHeight ?? 0;
     const prevScrollTop = container?.scrollTop ?? 0;
@@ -872,16 +895,18 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
     setInspectorLoadingEarlier(true);
     setInspectorError(null);
     try {
-      const earlier = await api.querySessionGraph<SessionGraphSessionResponse>({
+      const response = await api.querySessionGraph({
         operation: "session",
         session_id: selected.sessionId,
-        before_seq: before,
+        before_seq: cursor,
         fold_tools: inspectorFoldTools,
         ...(budgetChars > 0 ? { max_chars: budgetChars } : {}),
         node: selected.node,
       });
       if (inspectorGenRef.current !== gen) return;
-      setInspectorData(prev => prev ? mergeWindow(earlier, { before_seq: before }, prev) : prev);
+      const decoded = decodeInspectorSessionResponse(response, selected);
+      if (!decoded.ok) throw new Error(decoded.error);
+      setInspectorData(prev => prev ? mergeWindow(decoded.data, { before_seq: before }, prev) : prev);
       window.requestAnimationFrame(() => {
         const el = inspectorScrollRef.current;
         if (!el || gen !== inspectorGenRef.current) return;
@@ -923,7 +948,7 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
     setInspectorLoadingMore(true);
     setInspectorError(null);
     try {
-      const more = await api.querySessionGraph<SessionGraphSessionResponse>({
+      const response = await api.querySessionGraph({
         operation: "session",
         session_id: selected.sessionId,
         start_seq: nextSeq,
@@ -933,7 +958,9 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
         node: selected.node,
       });
       if (inspectorGenRef.current !== gen) return;
-      setInspectorData(prev => prev ? mergeWindow(more, { start_seq: nextSeq, end_seq: endSeq }, prev) : prev);
+      const decoded = decodeInspectorSessionResponse(response, selected);
+      if (!decoded.ok) throw new Error(decoded.error);
+      setInspectorData(prev => prev ? mergeWindow(decoded.data, { start_seq: nextSeq, end_seq: endSeq }, prev) : prev);
     } catch (err) {
       if (inspectorGenRef.current !== gen) return;
       setInspectorError(err instanceof Error ? err.message : String(err));
@@ -976,16 +1003,18 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
         [entryKey]: { open: true, loading: true, error: null, event: null },
       }));
       try {
-        const res = await api.querySessionGraph<SessionGraphEventResponse>({
+        const res = await api.querySessionGraph({
           operation: "event",
           session_id: selected.sessionId,
           seq: eventSeq,
           node: selected.node,
         });
         if (inspectorGenRef.current !== gen) return;
+        const decoded = decodeInspectorEventResponse(res, selected, eventSeq);
+        if (!decoded.ok) throw new Error(decoded.error);
         setExpandedEvents((prev) => ({
           ...prev,
-          [entryKey]: { open: true, loading: false, error: null, event: res.event },
+          [entryKey]: { open: true, loading: false, error: null, event: decoded.data.event },
         }));
       } catch (err) {
         if (inspectorGenRef.current !== gen) return;
@@ -1087,6 +1116,12 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
         workspaceOptions={workspaceOptions}
         nodeOptions={nodeOptions}
         status={status}
+        statusError={!!metaError}
+        vaultOpen={vaultOpen}
+        onToggleVault={() => {
+          setVaultVisited(true);
+          setVaultOpen(open => !open);
+        }}
         searching={searching}
         reindexing={reindexing}
         reindexNotice={reindexNotice}
@@ -1112,7 +1147,13 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
         entryKindLabel={entryKindLabel}
       />
 
-      <div className="gm-workbench" ref={workbenchRef}>
+      {vaultVisited && (
+        <div className="gm-vault-pane" hidden={!vaultOpen}>
+          <MemoryVaultPanel online={online} lang={resolvedLocale === "zh-CN" ? "zh" : "en"}
+            fallbackCards={feed?.cards.length ? feed.cards : recentErrors} />
+        </div>
+      )}
+      <div className="gm-workbench" ref={workbenchRef} hidden={vaultOpen}>
         <MemoryFeed
           online={online}
           status={status}
@@ -1236,7 +1277,13 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
       </div>
 
       <SendMemoryDialog
-        open={online && sharePayload !== null}
+        open={sharePayload !== null}
+        online={online}
+        roomsLoading={roomsLoading}
+        roomsError={roomsError}
+        peersLoading={peersLoading}
+        peersError={peersError}
+        existingSessions={existingSessions}
         payload={sharePayload}
         rooms={rooms}
         peers={peers}

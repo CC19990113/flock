@@ -337,6 +337,33 @@ function deferredResponse() {
 }
 
 describe("Consolidation and connectivity", () => {
+  it.each([true, false])("verifies scoped previews before enabling a filtered write (supported=%s)", async supported => {
+    const ui = await mount();
+    await ui.select(0, "Global");
+    await ui.select(1, "Reference");
+    const filter = ui.field("Use current filters");
+    filter.checked = true;
+    await ui.fire(filter, "click");
+    const dry = ui.field("Dry run");
+    expect(dry.attrs.has("disabled")).toBe(true);
+    ui.client.mockResolvedValueOnce(Response.json({ dry_run: true, scanned: supported ? 1 : 2 }))
+      .mockResolvedValueOnce(Response.json(snapshot({ total: 2 })));
+    await ui.click("Preview consolidation");
+    const body = { scope: "global", kind: "reference", dry_run: true };
+    expect(JSON.parse(String(ui.client.mock.calls[3][1].body))).toEqual(body);
+    expect(dry.attrs.has("disabled")).toBe(!supported);
+    if (!supported) {
+      expect(ui.text()).toContain("Could not verify the filtered preview");
+      expect(ui.client.mock.calls.filter(([, init]) => init.method === "POST")).toHaveLength(1);
+      return;
+    }
+    dry.checked = false;
+    await ui.fire(dry, "click");
+    ui.client.mockResolvedValueOnce(Response.json({ dry_run: false, scanned: 1 }));
+    await ui.click("Apply consolidation");
+    expect(JSON.parse(String(ui.client.mock.calls[5][1].body))).toEqual({ ...body, dry_run: false });
+  });
+
   it("previews by default, distinguishes actual consolidation and only reloads after applying", async () => {
     const ui = await mount();
     await ui.select(0, "Global");

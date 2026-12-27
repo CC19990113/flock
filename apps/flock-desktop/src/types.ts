@@ -671,7 +671,21 @@ export interface SessionGraphHit {
   peerPrefix?: string;
 }
 
+export interface SessionGraphUnavailableNode {
+  hubId: string;
+  displayName: string;
+  reason: string;
+}
+
+export interface SessionGraphPageInfo {
+  hasMore?: boolean;
+  nextOffset?: number | null;
+  candidateCapped?: boolean;
+  snippetsClipped?: boolean;
+}
+
 export interface SessionGraphWarnings {
+  unavailableNodes?: SessionGraphUnavailableNode[];
   remoteErrors?: SessionGraphRemoteError[];
   degraded?: boolean;
   degradedReason?: string;
@@ -687,7 +701,7 @@ export interface SessionGraphVectorInfo {
   vector_status?: string;
 }
 
-export interface SessionGraphSearchResponse extends SessionGraphWarnings {
+export interface SessionGraphSearchResponse extends SessionGraphWarnings, SessionGraphPageInfo {
   operation: "search";
   hits: SessionGraphHit[];
   total: number;
@@ -727,7 +741,7 @@ export interface SessionGraphRemoteError {
   error: string;
 }
 
-export interface SessionGraphRecallResponse extends SessionGraphWarnings, SessionGraphVectorInfo {
+export interface SessionGraphRecallResponse extends SessionGraphWarnings, SessionGraphPageInfo, SessionGraphVectorInfo {
   operation: "recall";
   cards: SessionGraphRecallCard[];
   total: number;
@@ -844,7 +858,7 @@ export interface SessionGraphTouchedFile {
   peerPrefix?: string;
 }
 
-export interface SessionGraphTouchedResponse extends SessionGraphWarnings {
+export interface SessionGraphTouchedResponse extends SessionGraphWarnings, SessionGraphPageInfo {
   operation: "touched";
   files: SessionGraphTouchedFile[];
   total: number;
@@ -897,7 +911,7 @@ export interface SessionGraphTimelineSession {
   agentPreset?: string;
 }
 
-export interface SessionGraphTimelineResponse extends SessionGraphWarnings {
+export interface SessionGraphTimelineResponse extends SessionGraphWarnings, SessionGraphPageInfo {
   operation: "timeline";
   sessions: SessionGraphTimelineSession[];
   truncated: boolean;
@@ -1560,21 +1574,29 @@ export interface ProjectionGcResult {
 export type MemoryVaultScope = "global" | "workspace" | "agent" | "shared";
 export type MemoryVaultKind = "user" | "feedback" | "project" | "reference";
 
-// VaultNote serializes the kind as "type". Writes also accept the "kind" alias.
+// Hubs serialize the note kind as either "type" or "kind". Older notes can
+// identify themselves by path or slug and store the Markdown in "body".
 export interface MemoryVaultNote {
-  id: string;
+  id?: string;
+  key?: string;
+  slug?: string;
+  path?: string;
   scope: MemoryVaultScope;
-  type: MemoryVaultKind;
-  title: string;
-  content: string;
-  workspace: string | null;
-  agent: string | null;
-  tags: string[];
-  draft: boolean;
-  updated_at: number;
-  staleness_days: number;
-  stale: boolean;
-  etag: string;
+  type?: MemoryVaultKind;
+  kind?: MemoryVaultKind;
+  title?: string;
+  content?: string;
+  body?: string;
+  summary?: string;
+  workspace?: string | null;
+  agent?: string | null;
+  tags?: string[];
+  draft?: boolean;
+  updated_at?: number | string;
+  created_at?: number | string;
+  staleness_days?: number;
+  stale?: boolean;
+  etag?: string;
 }
 
 export type MemoryVaultNoteInput = {
@@ -1591,6 +1613,8 @@ export type MemoryVaultNoteInput = {
   stalenessDays?: number;
 } & ({ type: MemoryVaultKind; kind?: never } | { kind: MemoryVaultKind; type?: never })
   & ({ content: string; body?: never } | { body: string; content?: never });
+
+export type MemoryVaultSaveRequest = MemoryVaultNoteInput;
 
 export interface MemoryVaultMemoryMdBudget {
   indexLines: number;
@@ -1620,7 +1644,8 @@ export interface MemoryVaultSaveResponse extends MemoryVaultMemoryMdBudget {
 export type MemoryVaultUpsertResponse = MemoryVaultNote | MemoryVaultSaveResponse;
 
 export interface MemoryVaultListQuery {
-  scope?: MemoryVaultScope;
+  scope?: MemoryVaultScope | "all";
+  q?: string;
   type?: MemoryVaultKind;
   kind?: MemoryVaultKind;
   workspace?: string;
@@ -1644,14 +1669,17 @@ export interface MemoryVaultHubConsolidateRequest {
 }
 
 export interface MemoryVaultConsolidateResponse {
+  summary?: string;
+  indexLines?: number;
+  indexBytes?: number;
   dry_run: boolean;
   scanned: number;
   duplicates: number;
   merged: number;
   removed: number;
   stale_removed: number;
-  index_lines: number;
-  index_bytes: number;
+  index_lines?: number;
+  index_bytes?: number;
   warnings: MemoryVaultWarning[];
 }
 
@@ -1693,5 +1721,10 @@ export interface MemoryVaultContextResponse {
 export interface MemoryVaultDeleteResponse {
   deleted: boolean;
   id: string;
-  etag: string;
+  etag?: string;
 }
+
+export type MemoryMaintenanceRequest = MemoryVaultMaintenanceRequest;
+export type MemoryMaintenanceResponse = MemoryVaultMaintenanceResponse;
+export type MemoryContextParams = MemoryVaultContextQuery;
+export type MemoryContextResponse = MemoryVaultContextResponse;

@@ -26,20 +26,27 @@ export function MemoryWarnings({ warnings, busy, onRetryNode }: MemoryWarningsPr
   return (
     <>
       {(warnings?.degraded || reason) && (
-        <div className="gm-remote-warn" role="status">
+        <div className="pill amber" role="status">
           {reason || t.sessiongraph.degradedBadge}
         </div>
       )}
+      {warnings?.unavailableNodes?.map(node => (
+        <div className="gm-remote-warn" role="status" key={node.hubId}>
+          {node.displayName || node.hubId} · {node.reason}
+        </div>
+      ))}
       {warnings?.remoteErrors?.map(error => (
         <div className="gm-remote-warn" role="alert" key={error.hubId}>
-          <span>{error.displayName || error.hubId} · {error.error}</span>
+          <span>{error.displayName || error.hubId}: {error.error}</span>
           <button
             type="button"
             className="btn btn-sm"
+            aria-label={t.app.retry}
+            title={`${t.app.retry} ${error.displayName || error.hubId}`}
             disabled={busy || !error.hubId.trim() || /^all$/i.test(error.hubId.trim())}
             onClick={() => onRetryNode(error)}
           >
-            Retry {error.displayName || error.hubId}
+            {t.app.retry}
           </button>
         </div>
       ))}

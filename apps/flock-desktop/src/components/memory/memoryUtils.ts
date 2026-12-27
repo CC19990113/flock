@@ -243,7 +243,8 @@ export function memoryShortcut(event: KeyboardEvent): "focus" | "escape" | "prev
   if (event.key === "Escape") return "escape";
   if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return null;
   const target = event.target;
-  if (typeof Element !== "undefined" && target instanceof Element && target.closest([
+  if (typeof Element !== "undefined" && target instanceof Element
+    && target.closest("[data-memory-row]") !== target && target.closest([
     "input", "textarea", "select", "option", "button", "summary", "dialog", "menu",
     "[contenteditable]:not([contenteditable=false])", "[aria-expanded]", "[aria-haspopup]",
     "[role=button]", "[role=textbox]", "[role=searchbox]", "[role=combobox]", "[role=listbox]",

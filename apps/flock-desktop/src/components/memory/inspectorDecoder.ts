@@ -6,7 +6,7 @@ import type {
 import type { SelectedTarget } from "./memoryUtils";
 
 type Decoded<T> = { ok: true; data: T } | { ok: false; error: string; retryable: true };
-type Target = Pick<SelectedTarget, "sessionId" | "source" | "node">;
+type Target = Pick<SelectedTarget, "sessionId" | "node"> & { source?: string };
 type Tagged = {
   session: SessionGraphTimelineSession;
   nodeId?: string;
@@ -40,7 +40,8 @@ function isTagged(value: unknown): value is Tagged & Record<string, unknown> {
 }
 
 function matchesTarget(value: Tagged, selected: Target): boolean {
-  if (value.session.sessionId !== selected.sessionId || value.session.source !== selected.source) {
+  if (value.session.sessionId !== selected.sessionId
+    || (selected.source !== undefined && value.session.source !== selected.source)) {
     return false;
   }
   // resolveTargetNode prefers the canonical ID. Never let a prefix mask a different ID.
