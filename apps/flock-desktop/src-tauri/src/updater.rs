@@ -894,6 +894,7 @@ pub(crate) fn parse_sha256_for_asset(sums_text: &str, filename: &str) -> Option<
         return None;
     }
     let mut digest = None;
+    let mut names = std::collections::HashSet::new();
     for line in sums_text.trim_start_matches('\u{feff}').lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -903,14 +904,19 @@ pub(crate) fn parse_sha256_for_asset(sums_text: &str, filename: &str) -> Option<
         let hash = parts.next().unwrap_or("").trim();
         let rest = parts.next().unwrap_or("").trim();
         let rest = rest.strip_prefix('*').unwrap_or(rest);
-        if rest.strip_prefix("./").unwrap_or(rest) != filename {
-            continue;
-        }
-        // Never let ordering decide between conflicting rows for one artifact.
-        if digest.is_some() || hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        // Reject corrupt or ambiguous manifests even if the requested row
+        // appeared first. Keep the portable sha256sum binary and ./ forms.
+        let name = rest.strip_prefix("./").unwrap_or(rest);
+        if !is_safe_asset_name(name)
+            || !names.insert(name)
+            || hash.len() != 64
+            || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+        {
             return None;
         }
-        digest = Some(hash.to_ascii_lowercase());
+        if name == filename {
+            digest = Some(hash.to_ascii_lowercase());
+        }
     }
     digest
 }
@@ -985,6 +991,19 @@ fn validate_release_download(
     }
     if sum_url != format!("{GITHUB_REPO_WEB_BASE_URL}/releases/download/{tag}/SHA256SUMS.txt") {
         return Err("SHA256SUMS.txt must come from the same Flock release".into());
+    }
+    Ok(())
+}
+
+fn verify_download_digest(
+    asset_name: &str,
+    expected_sha256: &str,
+    actual_sha: &str,
+) -> Result<(), String> {
+    if actual_sha != expected_sha256 {
+        return Err(format!(
+            "SHA-256 checksum mismatch for {asset_name}: expected {expected_sha256}, got {actual_sha}"
+        ));
     }
     Ok(())
 }
@@ -1425,11 +1444,7 @@ pub async fn download_and_install_update(
     );
 
     let actual_sha = hex_encode(&hasher.finalize());
-    if actual_sha != expected_sha256 {
-        return Err(format!(
-            "SHA-256 checksum mismatch for {asset_name}: expected {expected_sha256}, got {actual_sha}"
-        ));
-    }
+    verify_download_digest(&asset_name, &expected_sha256, &actual_sha)?;
 
     emit_progress(
         &app,
@@ -1779,6 +1794,7 @@ $result = @{ phase = 'initialization'; installer = $null; cli = $null }
 try {
   $ErrorActionPreference = 'Stop'
   $installerLock = $null
+  $installedLocks = [Collections.Generic.List[IO.FileStream]]::new()
   $logStatus = @{ Failure = $null }
 
   function Write-UpdateLog([string]$Message) {
@@ -1838,6 +1854,10 @@ try {
 "#,
         include_str!("verify-windows-update.ps1"),
         r#"
+  if (-not [string]::Equals($signatureBinding, $env:FLOCK_UPDATE_PREFLIGHT, [StringComparison]::Ordinal)) {
+    throw 'Flock signatures changed after preflight'
+  }
+  $env:FLOCK_UPDATE_PREFLIGHT = $null
   # Only this desktop installation owns these files. A separately installed
   # CLI, a FLOCK_BIN override or another user's install is outside the update.
   $appDir = Split-Path -Parent $env:FLOCK_APP_EXE
@@ -1845,12 +1865,11 @@ try {
     (Join-Path $appDir 'flock.exe')
     (Join-Path $appDir 'resources\flock.exe')
   )
-  $exactPaths = @(
-    ($cliCandidates + $env:FLOCK_APP_EXE) |
-      ForEach-Object { & $normalizePath $_ } |
-      Where-Object { $_ } |
-      Select-Object -Unique
-  )
+  $exactPaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+  foreach ($candidate in ($cliCandidates + $env:FLOCK_APP_EXE)) {
+    $normalized = & $normalizePath $candidate
+    if ($normalized) { [void]$exactPaths.Add($normalized) }
+  }
 
   $result.phase = 'process'
   $processesToStop = @(
@@ -1867,7 +1886,7 @@ try {
         # application and would not prove that it owns our install files.
         return $false
       }
-      $exactPaths -contains $processPath
+      $exactPaths.Contains($processPath)
     }
   )
   foreach ($process in $processesToStop) {
@@ -1903,25 +1922,53 @@ try {
   if (-not (Test-Path -LiteralPath $flockApp -PathType Leaf)) {
     throw 'Flock Desktop executable was not found after installation'
   }
-  $flockExe = $cliCandidates | Where-Object {
+  $installedClis = @($cliCandidates | Where-Object {
     Test-Path -LiteralPath $_ -PathType Leaf
-  } | Select-Object -First 1
-  if (-not $flockExe) {
+  })
+  if (-not $installedClis.Count) {
     throw 'Flock CLI executable was not found after installation'
   }
+  $flockExe = $installedClis[0]
+  $images = @($flockApp) + $installedClis
+  function Assert-FlockCliPaths {
+    # A read handle on a link target cannot pin the link itself.
+    foreach ($path in (@($appDir, (Join-Path $appDir 'resources')) + $images)) {
+      if ((Test-Path -LiteralPath $path) -and
+          ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Unexpected installed reparse point: $path"
+      }
+    }
+    foreach ($candidate in $cliCandidates) {
+      if ((Test-Path -LiteralPath $candidate -PathType Leaf) -ne $installedClis.Contains($candidate)) {
+        throw "Installed CLI paths changed: $candidate"
+      }
+    }
+  }
+
+  # Keep all existing images read-only from verification through relaunch.
+  # Desktop can resolve either CLI, including a copy not used for apply.
+  Assert-FlockCliPaths
+  foreach ($image in $images) {
+    $installedLocks.Add([IO.File]::Open($image, 'Open', 'Read', 'Read'))
+  }
   $result.phase = 'installed_publisher'
-  # Desktop also starts the bundled CLI. Verify both before running either.
-  foreach ($installed in @($flockApp, $flockExe)) {
+  foreach ($installed in $images) {
     $installedSig = Get-FlockAuthenticodeState $installed
     if ($null -ne $publisher) {
-      if ($installedSig.State -ne 'Valid' -or $installedSig.Publisher -cne $publisher) {
+      if ($installedSig.State -ne 'Valid' -or
+          -not [string]::Equals($installedSig.Publisher, $publisher, [StringComparison]::Ordinal)) {
         throw "Unexpected publisher on installed executable: $installed"
       }
     } elseif ($installedSig.State -eq 'Invalid') {
       throw "Invalid Authenticode state on installed executable: $installed"
+    } elseif ($installed -eq $flockApp) {
+      # Even an unsigned bundle may contain a signed desktop. Its CLI
+      # must retain that publisher before apply or relaunch.
+      $publisher = $installedSig.Publisher
     }
   }
 
+  Assert-FlockCliPaths
   $result.phase = 'cli'
   $applyFailure = $null
   try {
@@ -1957,6 +2004,7 @@ try {
         $processPath.Equals($flockAppPath, [System.StringComparison]::OrdinalIgnoreCase)
     }
   )
+  Assert-FlockCliPaths
   if (-not $alreadyRunning) {
     Start-Process -FilePath $flockApp -ErrorAction Stop
     Write-UpdateLog "Started Flock Desktop at $flockApp"
@@ -1978,6 +2026,7 @@ try {
   throw
 } finally {
   if ($installerLock) { $installerLock.Dispose() }
+  foreach ($held in $installedLocks) { $held.Dispose() }
   if ($env:FLOCK_STAGE_DIR -and (Test-Path -LiteralPath $env:FLOCK_STAGE_DIR -ErrorAction SilentlyContinue)) {
     try {
       Remove-Item -LiteralPath $env:FLOCK_STAGE_DIR -Recurse -Force -ErrorAction Stop
@@ -2026,6 +2075,12 @@ try {
 }
 exit $code
 "#;
+
+#[cfg(windows)]
+const WINDOWS_UPDATE_PREFLIGHT: &str = concat!(
+    include_str!("verify-windows-update.ps1"),
+    "\n[Console]::Out.Write($signatureBinding)"
+);
 
 #[cfg(windows)]
 const WINDOWS_UPDATE_RESULT: &str = "windows-update.result";
@@ -2253,7 +2308,7 @@ async fn install_platform_package(
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            include_str!("verify-windows-update.ps1"),
+            WINDOWS_UPDATE_PREFLIGHT,
         ])
         .env("FLOCK_INSTALLER", &installer_path)
         .env("FLOCK_APP_EXE", &app_exe)
@@ -2276,8 +2331,13 @@ async fn install_platform_package(
             "Windows update signature verification failed: {detail}"
         )));
     }
+    let binding = std::str::from_utf8(&verify.stdout)
+        .ok()
+        .filter(|s| !s.trim().is_empty() && !s.contains('\0'))
+        .ok_or_else(|| fail("Missing or invalid Windows update signature result".into()))?;
     let (mut helper, diagnostics) = windows_update_helper(&std::env::temp_dir()).map_err(fail)?;
     helper
+        .env("FLOCK_UPDATE_PREFLIGHT", binding)
         .env("FLOCK_OLD_PID", &pid_str)
         .env("FLOCK_INSTALLER_SHA256", &expected_sha256)
         .env("FLOCK_INSTALLER", &installer_path)
@@ -2471,6 +2531,68 @@ mod tests {
             draft,
             prerelease,
             assets: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn semver_040_orders_every_pair_independently_of_build_metadata() {
+        let ordered = [
+            "0.4.0-alpha.1",
+            "0.4.0-beta.1",
+            "0.4.0-beta.2",
+            "0.4.0-beta.3",
+            "0.4.0-beta.10",
+            "0.4.0-rc.1",
+            "0.4.0",
+        ];
+        for (i, current) in ordered.iter().enumerate() {
+            for (j, latest) in ordered.iter().enumerate() {
+                assert_eq!(
+                    is_newer_version(current, latest),
+                    i < j,
+                    "{current} -> {latest}"
+                );
+                assert_eq!(
+                    is_newer_version(&format!("v{current}+build.9"), &format!("{latest}+build.1")),
+                    i < j,
+                    "{current} -> {latest} with metadata"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn release_channel_matrix_checks_both_tag_and_api_flags() {
+        for requested in ["stable", "beta", "prerelease", "all"] {
+            let channel = UpdateChannel::for_version("0.4.0-beta.2", Some(requested));
+            for tag in ["v0.4.0-beta.10+build.1", "v0.4.0-rc.1", "v0.4.0"] {
+                for draft in [true, false] {
+                    for prerelease in [true, false] {
+                        let release = make_release(tag, draft, prerelease);
+                        let eligible =
+                            !draft && (requested != "stable" || (!prerelease && tag == "v0.4.0"));
+                        assert_eq!(
+                            select_best_release(channel, &[release]).is_some(),
+                            eligible,
+                            "{requested} {tag} draft={draft} prerelease={prerelease}"
+                        );
+                    }
+                }
+
+                let base = format!("{GITHUB_REPO_WEB_BASE_URL}/releases/download/{tag}");
+                let asset = expected_asset_name(tag, "windows", "x86_64").unwrap();
+                let accepted = validate_release_download(
+                    "0.4.0-beta.2",
+                    channel,
+                    "windows",
+                    "x86_64",
+                    &format!("{base}/{asset}"),
+                    &asset,
+                    &format!("{base}/SHA256SUMS.txt"),
+                )
+                .is_ok();
+                assert_eq!(accepted, requested != "stable" || tag == "v0.4.0");
+            }
         }
     }
 
@@ -2721,7 +2843,6 @@ mod tests {
         let sums = "\
 dcb8d838ea715943fc114c82f1ce57ed11223344556677889900aabbccddeeff  Flock_0.2.6_arm64.dmg
 810b8b376b675c11aaabbc2ba8e0e71111223344556677889900aabbccddeeff *./Flock_0.2.6_x86_64.dmg
-notavalidhash  Flock_0.2.6_x64-setup.exe
 ";
         assert_eq!(
             parse_sha256_for_asset(sums, "Flock_0.2.6_arm64.dmg").as_deref(),
@@ -2745,10 +2866,123 @@ notavalidhash  Flock_0.2.6_x64-setup.exe
         for bad in [
             format!("{row}\n{row}"),
             format!("invalid  {name}\n{row}"),
+            format!("{row}\nnotavalidhash  Flock_0.2.6_x64-setup.exe"),
             format!("{digest}  subdir/{name}"),
             format!("{digest}  ..\\{name}"),
         ] {
             assert_eq!(parse_sha256_for_asset(&bad, name), None);
+        }
+    }
+
+    #[test]
+    fn windows_checksums_accept_portable_rows_and_reject_corrupt_manifests() {
+        let installer = "Flock_0.4.0-beta.10_x64-setup.exe";
+        let cli = "flock.exe";
+        let digest = hex_encode(&Sha256::digest(b"downloaded bytes"));
+        let other = hex_encode(&Sha256::digest(b"different bytes"));
+        for (name, sibling) in [(installer, cli), (cli, installer)] {
+            let row = format!("{digest}  {name}");
+            let sibling_row = format!("{other}  {sibling}");
+            let expected = parse_sha256_for_asset(&row, name).unwrap();
+            verify_download_digest(name, &expected, &digest).unwrap();
+            assert_eq!(
+                verify_download_digest(name, &expected, &other).unwrap_err(),
+                format!("SHA-256 checksum mismatch for {name}: expected {digest}, got {other}")
+            );
+            for newline in ["\r\n", "\n"] {
+                for end in ["", newline] {
+                    let sums = format!(
+                        "\u{feff}# release{newline}{sibling_row}{newline}{} *./{name}{end}",
+                        digest.to_ascii_uppercase()
+                    );
+                    assert_eq!(parse_sha256_for_asset(&sums, name).as_ref(), Some(&digest));
+                    assert_eq!(
+                        parse_sha256_for_asset(&sums, sibling).as_ref(),
+                        Some(&other)
+                    );
+                }
+            }
+            for invalid in [
+                String::new(),
+                " \r\n# no entries\n".into(),
+                sibling_row.clone(),
+                format!("{}g  {name}", &digest[..63]),
+                format!("{}  {name}", &digest[..63]),
+                format!("{digest}a  {name}"),
+                format!("{row}\n{other} *./{name}"),
+                format!("{other}  {name}\r\n{row}"),
+                format!("{row}\n{row}"),
+                format!("{row}\ninvalid  {sibling}"),
+                format!("{row}\n{sibling_row}\n{digest} *{sibling}"),
+            ] {
+                assert_eq!(parse_sha256_for_asset(&invalid, name), None, "{invalid:?}");
+            }
+            for prefix in [
+                "../",
+                "..\\",
+                "/",
+                "\\\\host\\",
+                "C:",
+                "C:\\",
+                "sub/../",
+                ".//",
+            ] {
+                let unsafe_name = format!("{prefix}{name}");
+                let invalid = format!("{other}  {unsafe_name}");
+                assert_eq!(parse_sha256_for_asset(&invalid, &unsafe_name), None);
+                assert_eq!(parse_sha256_for_asset(&invalid, name), None);
+                assert_eq!(
+                    parse_sha256_for_asset(&format!("{row}\n{invalid}"), name),
+                    None
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_release_manifest_accepts_portable_filenames_and_checks_every_row() {
+        let target = "Flock_0.4.0-beta.10+build.1_x64-setup.exe";
+        let hash = hex_encode(&Sha256::digest(b"release asset"));
+        let upper = hash.to_ascii_uppercase();
+        let other = hex_encode(&Sha256::digest(b"other asset"));
+        let names = [
+            "flock-v0.4.0-x86_64-unknown-linux-gnu.tar.gz",
+            "flock-iroh-gateway-aarch64-apple-darwin",
+            "Flock_0.4.0_arm64.dmg",
+            "Flock_0.4.0_amd64.AppImage",
+            "Flock_0.4.0_x64_en-US.msi",
+            "flock-v0.4.0-x86_64-pc-windows-msvc.zip",
+            "flock.exe",
+        ];
+        let mut sums =
+            format!("\u{feff}# Windows\r\n{upper}  ./{target}\r\n\n  # Other platforms\n");
+        for (i, name) in names.iter().enumerate() {
+            let marker = ["  ", " *", "  ./", " *./"][i % 4];
+            sums.push_str(&format!("\r\n{other}{marker}{name}"));
+        }
+        assert_eq!(parse_sha256_for_asset(&sums, target).as_ref(), Some(&hash));
+        for name in names {
+            assert_eq!(parse_sha256_for_asset(&sums, name).as_ref(), Some(&other));
+        }
+        for bad in [
+            format!("{upper} *./flock.exe"),
+            format!("{hash}  ../other.dmg"),
+            format!("{hash} *./asset..zip"),
+            format!("{hash}  /folder/asset"),
+            format!("{hash} *\\asset"),
+            format!("{hash}  .\\asset"),
+            format!("{hash} *./C:asset"),
+            format!("{hash}  ./"),
+            format!("{hash} *"),
+            hash.clone(),
+            format!("{}z  other.AppImage", &hash[..63]),
+        ] {
+            for invalid in [
+                format!("{sums}\n{bad}"),
+                format!("{bad}\n{hash}  {target}\n{other}  flock.exe"),
+            ] {
+                assert_eq!(parse_sha256_for_asset(&invalid, target), None, "{bad:?}");
+            }
         }
     }
 
@@ -2990,7 +3224,8 @@ notavalidhash  Flock_0.2.6_x64-setup.exe
             "IsNullOrWhiteSpace($sig.SignerCertificate.Subject)",
             "$sig.Status -eq 'NotSigned'",
             "State = 'Invalid'",
-            "$installerSig.Publisher -ceq $publisher",
+            "$publisher = $installerSig.Publisher",
+            "[string]::Equals($publisher, $appSig.Publisher, [StringComparison]::Ordinal)",
         ] {
             assert!(verify.contains(required), "missing {required}");
         }
@@ -2999,9 +3234,44 @@ notavalidhash  Flock_0.2.6_x64-setup.exe
             .unwrap()
             .1;
         let checks = installed.split_once("$result.phase = 'cli'").unwrap().0;
-        assert!(checks.contains("foreach ($installed in @($flockApp, $flockExe))"));
-        assert!(checks.contains("$installedSig.Publisher -cne $publisher"));
+        assert!(worker.contains("$images = @($flockApp) + $installedClis"));
+        assert!(checks.contains("foreach ($installed in $images)"));
+        assert!(checks.contains(
+            "[string]::Equals($installedSig.Publisher, $publisher, [StringComparison]::Ordinal)"
+        ));
         assert!(checks.contains("$installedSig.State -eq 'Invalid'"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_preflight_preserves_the_exact_unicode_publisher_for_the_worker() {
+        use std::os::windows::process::CommandExt;
+        let mock = r#"
+function Get-AuthenticodeSignature {
+    param([string]$LiteralPath)
+    if ($LiteralPath -eq 'desktop') { return [pscustomobject]@{ Status = 'NotSigned' } }
+    [pscustomobject]@{
+        Status = 'Valid'
+        SignatureType = 'Authenticode'
+        TimeStamperCertificate = 'timestamp'
+        SignerCertificate = @{ Subject = 'CN=测试 Publisher' }
+    }
+}
+"#;
+        let result = Command::new(windows_powershell())
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["-NoProfile", "-NonInteractive", "-Command"])
+            .arg(format!("{mock}\n{WINDOWS_UPDATE_PREFLIGHT}"))
+            .env("FLOCK_APP_EXE", "desktop")
+            .env("FLOCK_INSTALLER", "installer")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        assert_eq!(
+            result.stdout,
+            "NotSigned|Valid|CN=测试 Publisher".as_bytes()
+        );
     }
 
     #[test]
@@ -3059,6 +3329,12 @@ notavalidhash  Flock_0.2.6_x64-setup.exe
                 < stop.find("Stop-Process -InputObject $process").unwrap()
         );
         assert!(!stop.contains("Stop-Process -Name") && !stop.contains("Stop-Process -Id"));
+        assert!(
+            stop.contains("CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true")
+        );
+        assert!(
+            stop.contains("extern bool MoveFileExW(string source, string destination, uint flags)")
+        );
         assert!(stop.contains("MoveFileExW(path, null, 4)"));
     }
 

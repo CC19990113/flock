@@ -29,13 +29,18 @@ $appSig = Get-FlockAuthenticodeState $env:FLOCK_APP_EXE
 if ($appSig.State -eq 'Invalid') {
     throw "Invalid Authenticode state for installed app: $env:FLOCK_APP_EXE"
 }
-$publisher = $null
 $installerSig = Get-FlockAuthenticodeState $env:FLOCK_INSTALLER
+# A signed installer establishes the publisher even on the first signed
+# upgrade. Compare subjects ordinally: -ceq can ignore Unicode characters.
+$publisher = $installerSig.Publisher
 if ($appSig.State -eq 'Valid') {
-    $publisher = $appSig.Publisher
-    if (-not ($installerSig.State -eq 'Valid' -and $installerSig.Publisher -ceq $publisher)) {
+    if ($installerSig.State -ne 'Valid' -or
+        -not [string]::Equals($publisher, $appSig.Publisher, [StringComparison]::Ordinal)) {
         throw 'Flock installer publisher does not match the installed app'
     }
 } elseif ($installerSig.State -eq 'Invalid') {
     throw "Invalid Authenticode state for installer: $env:FLOCK_INSTALLER"
 }
+# Preserve the exact preflight decision across the desktop exit. The worker
+# compares this as one opaque string, never as PowerShell source.
+$signatureBinding = $appSig.State, $installerSig.State, $publisher -join '|'
