@@ -262,18 +262,19 @@ pub const SCHEMA_STATEMENTS: &[&str] = &[
      contentless_delete = 1,
      tokenize = 'unicode61 remove_diacritics 0'
    )",
-    "CREATE TRIGGER IF NOT EXISTS memory_notes_ai AFTER INSERT ON memory_notes BEGIN
+    "CREATE TRIGGER IF NOT EXISTS memory_notes_active_ai AFTER INSERT ON memory_notes
+       WHEN new.archived = 0 BEGIN
        INSERT INTO memory_notes_fts(rowid, id, scope, scope_key, note_type, name, description, body,
          source_sessions_json, rel_path)
        VALUES (new.rowid, new.id, new.scope, new.scope_key, new.note_type, new.name, new.description, new.body,
          new.source_sessions_json, new.rel_path);
      END",
-    "CREATE TRIGGER IF NOT EXISTS memory_notes_au AFTER UPDATE ON memory_notes BEGIN
+    "CREATE TRIGGER IF NOT EXISTS memory_notes_active_au AFTER UPDATE ON memory_notes BEGIN
        DELETE FROM memory_notes_fts WHERE rowid = old.rowid;
        INSERT INTO memory_notes_fts(rowid, id, scope, scope_key, note_type, name, description, body,
          source_sessions_json, rel_path)
-       VALUES (new.rowid, new.id, new.scope, new.scope_key, new.note_type, new.name, new.description, new.body,
-         new.source_sessions_json, new.rel_path);
+       SELECT new.rowid, new.id, new.scope, new.scope_key, new.note_type, new.name, new.description, new.body,
+         new.source_sessions_json, new.rel_path WHERE new.archived = 0;
      END",
     "CREATE TRIGGER IF NOT EXISTS memory_notes_ad AFTER DELETE ON memory_notes BEGIN
        DELETE FROM memory_notes_fts WHERE rowid = old.rowid;
@@ -792,6 +793,26 @@ fn create_schema(connection: &Connection) -> Result<(), String> {
     for statement in SCHEMA_STATEMENTS {
         connection
             .execute_batch(statement)
+            .map_err(database_error)?;
+    }
+    // Early v7 triggers indexed archived notes. Replace them and remove stale
+    // postings once, inside the same transaction as the incremental index.
+    let old_triggers: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger'
+             AND tbl_name='memory_notes' AND name IN ('memory_notes_ai','memory_notes_au'))",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(database_error)?;
+    if old_triggers {
+        connection
+            .execute_batch(
+                "DROP TRIGGER IF EXISTS memory_notes_ai;
+                 DROP TRIGGER IF EXISTS memory_notes_au;
+                 DELETE FROM memory_notes_fts WHERE rowid IN
+                   (SELECT rowid FROM memory_notes WHERE archived=1);",
+            )
             .map_err(database_error)?;
     }
     Ok(())
