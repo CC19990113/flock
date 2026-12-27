@@ -12,14 +12,18 @@
 use crate::layout::{
     KIMI_SESSIONGRAPH_DISPLAY_NAME, KIMI_SESSIONGRAPH_SOURCE_ID, KimiLayout, validate_session_id,
 };
+use crate::session_io::{JsonlReader, read_json};
 use crate::session_log::{
-    KimiIndexEntry, KimiSessionState, extract_work_record_from_kimi_log, fallback_title_from_text,
-    kimi_fallback_id, parse_kimi_log_file, parse_timestamp_ms, read_kimi_session_index,
-    read_kimi_session_state, record_time_ms, session_dir_from_log_path, to_parsed_session,
+    DEFAULT_PARSE_LIMITS, KimiIndexEntry, KimiSessionState, SessionRoot, clip_utf16, display_text,
+    extract_work_record_from_kimi_log, fallback_title_from_text, is_session_file, kimi_fallback_id,
+    parse_kimi_log_file, parse_timestamp_ms, push_entry, push_title_entry, read_kimi_session_index,
+    read_kimi_session_state, read_state_file, record_time_ms, session_dir_from_log_path,
+    to_parsed_session,
 };
+use crate::workspace::workspace_key;
 use flock_sessiongraph::{
-    DiscoveredPayload, DiscoveredSession, DiscoveredWorkspace, ParseLimits, ParsedEntry,
-    ParsedSession, SessionGraphConfig, SessionGraphError, SessionSourceScanner, WorkRecordRequest,
+    DiscoveredPayload, DiscoveredSession, DiscoveredWorkspace, ParseLimits, ParsedSession,
+    SessionGraphConfig, SessionGraphError, SessionSourceScanner, WorkRecordRequest,
     WorkRecordResult,
 };
 use serde_json::{Value, json};
@@ -101,14 +105,51 @@ impl SessionSourceScanner for KimiSessionScanner {
         limits: &ParseLimits,
     ) -> Result<ParsedSession, String> {
         if let DiscoveredPayload::Preparsed(ref session) = discovered.payload {
-            return Ok(session.clone());
+            // Discovery only knows the default budget. Recover longer text when
+            // the caller supplies a larger limit and the original state still exists.
+            if limits.max_entry_chars > DEFAULT_PARSE_LIMITS.max_entry_chars
+                && session.entries.iter().any(|e| e.clipped)
+                && discovered
+                    .file_path
+                    .file_name()
+                    .is_some_and(|n| n == "state.json")
+                && let Some(state) = read_state_file(&discovered.session_dir)
+            {
+                return Ok(state_only_parsed_session(
+                    &session.id,
+                    &session.cwd,
+                    &state,
+                    session.last_at,
+                    limits,
+                ));
+            }
+            let mut session = session.clone();
+            apply_parse_limits(&mut session, limits);
+            return Ok(session);
+        }
+        let session_dir = session_dir_from_log_path(&discovered.file_path)
+            .unwrap_or_else(|| discovered.session_dir.clone());
+        let state = read_state_file(&session_dir);
+        if discovered
+            .file_path
+            .file_name()
+            .is_some_and(|n| n == "state.json")
+        {
+            let state = state.ok_or("invalid or oversized Kimi state.json")?;
+            return Ok(state_only_parsed_session(
+                state.id.as_deref().unwrap_or(&discovered.id_fallback),
+                state
+                    .cwd
+                    .as_deref()
+                    .unwrap_or(&discovered.workspace_fallback),
+                &state,
+                discovered.mtime.max(state.updated_at).max(state.created_at),
+                limits,
+            ));
         }
         let layout = self.resolve_layout();
         let index = read_kimi_session_index(&layout.kimi_home);
         let parsed = parse_kimi_log_file(&discovered.file_path)?;
-        let session_dir = session_dir_from_log_path(&discovered.file_path)
-            .unwrap_or_else(|| discovered.session_dir.clone());
-        let state = read_kimi_session_state(&session_dir);
 
         let sid = state
             .as_ref()
@@ -152,7 +193,11 @@ impl SessionSourceScanner for KimiSessionScanner {
         Ok(session)
     }
 
-    fn locate_session_log(&self, _config: &SessionGraphConfig, session_id: &str) -> Option<PathBuf> {
+    fn locate_session_log(
+        &self,
+        _config: &SessionGraphConfig,
+        session_id: &str,
+    ) -> Option<PathBuf> {
         if !validate_session_id(session_id) {
             return None;
         }
@@ -184,9 +229,10 @@ pub fn read_raw_event_from_source(
         .map(|s| s.to_ascii_lowercase());
     match ext.as_deref() {
         Some("json") => {
-            let bytes = fs::read(source_path)
-                .map_err(|e| SessionGraphError::Io(format!("read {}: {e}", source_path.display())))?;
-            let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+            let Some(val) = read_json(source_path).map_err(|e| {
+                SessionGraphError::Io(format!("read {}: {e}", source_path.display()))
+            })?
+            else {
                 return Ok(None);
             };
             if !val.is_object() {
@@ -225,10 +271,13 @@ pub fn read_raw_event_from_source(
             if seq == 0 {
                 return Ok(None);
             }
-            let text = fs::read_to_string(source_path)
-                .map_err(|e| SessionGraphError::Io(format!("read {}: {e}", source_path.display())))?;
-            for (idx, raw_line) in text.split('\n').enumerate() {
-                let line_seq = (idx + 1) as i64;
+            let io_error =
+                |e| SessionGraphError::Io(format!("read {}: {e}", source_path.display()));
+            let mut lines = JsonlReader::new(fs::File::open(source_path).map_err(io_error)?);
+            while let Some((line_seq, raw_line)) = lines.next_line().map_err(io_error)? {
+                if line_seq > seq {
+                    break;
+                }
                 if line_seq != seq {
                     continue;
                 }
@@ -289,15 +338,18 @@ pub fn scan_kimi_sessions_with_layout(layout: &KimiLayout) -> Vec<DiscoveredSess
         }
     }
 
-    // 2. Any session listed in `<kimi_home>/session_index.jsonl` pointing elsewhere on disk
+    // 2. Index-only layouts may be deeper than the normal two-level walk.
+    let primary_root = SessionRoot::new(&layout.sessions_dir());
     let mut idx_entries: Vec<&KimiIndexEntry> = index.values().collect();
     idx_entries.sort_by(|a, b| a.session_id.cmp(&b.session_id));
     for entry in idx_entries {
         if !validate_session_id(&entry.session_id) || seen_ids.contains(&entry.session_id) {
             continue;
         }
-        if entry.session_dir.is_dir()
-            && let Some(disc) = discover_session_dir(&entry.session_dir, &index, &mut seen_ids)
+        if let Some(dir) = primary_root
+            .as_ref()
+            .and_then(|root| root.resolve_dir(&entry.session_dir))
+            && let Some(disc) = discover_session_dir(&dir, &index, &mut seen_ids)
         {
             found.push(disc);
         }
@@ -360,7 +412,7 @@ pub fn list_local_kimi_sessions(layout: &KimiLayout) -> Vec<LocalKimiSessionInfo
                 let title = state
                     .as_ref()
                     .and_then(|s| s.title.clone())
-                    .or_else(|| parsed.as_ref().and_then(|p| p.title.clone()))
+                    .or_else(|| parsed.as_ref()?.title.as_deref().map(display_text))
                     .or_else(|| {
                         parsed
                             .as_ref()
@@ -375,7 +427,8 @@ pub fn list_local_kimi_sessions(layout: &KimiLayout) -> Vec<LocalKimiSessionInfo
                     });
                 let summary = parsed
                     .as_ref()
-                    .and_then(|p| p.last_assistant_text.clone())
+                    .and_then(|p| p.last_assistant_text.as_deref())
+                    .map(display_text)
                     .or_else(|| state.as_ref().and_then(|s| s.last_prompt.clone()));
                 let explicit_ts = state
                     .as_ref()
@@ -416,8 +469,9 @@ pub fn locate_kimi_session_log(layout: &KimiLayout, session_id: &str) -> Option<
     // 1. Direct lookup via `<kimi_home>/session_index.jsonl`
     let index = read_kimi_session_index(&layout.kimi_home);
     if let Some(entry) = index.get(trimmed)
-        && entry.session_dir.is_dir()
-        && let Some(log) = pick_session_log_file(&entry.session_dir)
+        && let Some(root) = SessionRoot::new(&layout.sessions_dir())
+        && let Some(dir) = root.resolve_dir(&entry.session_dir)
+        && let Some(log) = pick_session_log_file(&dir)
     {
         return Some(log);
     }
@@ -454,7 +508,9 @@ pub fn pick_session_log_file(session_dir: &Path) -> Option<PathBuf> {
         session_dir.join("context.jsonl"),
         session_dir.join("state.json"),
     ];
-    candidates.into_iter().find(|p| p.is_file())
+    candidates
+        .into_iter()
+        .find(|p| is_session_file(session_dir, p))
 }
 
 fn discover_session_dir(
@@ -462,7 +518,7 @@ fn discover_session_dir(
     index: &HashMap<String, KimiIndexEntry>,
     seen_ids: &mut HashSet<String>,
 ) -> Option<DiscoveredSession> {
-    let state = read_kimi_session_state(session_dir);
+    let state = read_state_file(session_dir);
     let dir_name = session_dir
         .file_name()
         .and_then(|n| n.to_str())
@@ -496,10 +552,14 @@ fn discover_session_dir(
         session_dir.join("wire.jsonl"),
         session_dir.join("context.jsonl"),
     ];
-    if let Some(log_path) = jsonl_candidates.into_iter().find(|p| p.is_file()) {
+    if let Some(log_path) = jsonl_candidates
+        .into_iter()
+        .find(|p| is_session_file(session_dir, p))
+    {
         let meta = fs::metadata(&log_path).ok()?;
-        let state_mtime = fs::metadata(session_dir.join("state.json"))
-            .ok()
+        let state_mtime = state
+            .as_ref()
+            .and_then(|_| fs::metadata(session_dir.join("state.json")).ok())
             .map(|m| mtime_millis(&m))
             .unwrap_or(0);
         let mtime = mtime_millis(&meta)
@@ -535,7 +595,13 @@ fn discover_session_dir(
         file_mtime
     };
     let mtime = file_mtime.max(logical_ts);
-    let parsed_session = state_only_parsed_session(&sid, &workspace_fallback, &st, session_ts);
+    let parsed_session = state_only_parsed_session(
+        &sid,
+        &workspace_fallback,
+        &st,
+        session_ts,
+        &DEFAULT_PARSE_LIMITS,
+    );
     Some(DiscoveredSession {
         source: KIMI_SESSIONGRAPH_SOURCE_ID,
         source_path: state_path.to_string_lossy().into_owned(),
@@ -554,37 +620,22 @@ fn state_only_parsed_session(
     workspace: &str,
     st: &KimiSessionState,
     mtime: i64,
+    limits: &ParseLimits,
 ) -> ParsedSession {
-    let title = st.title.clone().or_else(|| {
-        st.last_prompt
-            .as_deref()
-            .and_then(fallback_title_from_text)
-    });
     let mut entries = Vec::new();
-    if let Some(ref lp) = st.last_prompt
-        && !lp.trim().is_empty()
-    {
-        entries.push(ParsedEntry {
-            seq: 1,
-            time: mtime,
-            turn: Some(1),
-            kind: "user",
-            text: lp.clone(),
-            clipped: false,
-        });
+    let prompt = st.last_prompt.as_deref();
+    if let Some(text) = prompt {
+        push_entry(
+            &mut entries,
+            "user",
+            text,
+            1,
+            mtime,
+            Some(1),
+            limits.max_entry_chars,
+        );
     }
-    if let Some(ref t) = title
-        && !t.trim().is_empty()
-    {
-        entries.push(ParsedEntry {
-            seq: 0,
-            time: mtime,
-            turn: None,
-            kind: "title",
-            text: t.clone(),
-            clipped: false,
-        });
-    }
+    let title = push_title_entry(&mut entries, st.title.as_deref(), prompt, mtime, limits);
     ParsedSession {
         id: sid.to_string(),
         cwd: workspace.to_string(),
@@ -603,7 +654,25 @@ fn state_only_parsed_session(
     }
 }
 
+fn apply_parse_limits(session: &mut ParsedSession, limits: &ParseLimits) {
+    if let Some(title) = &mut session.title {
+        *title = clip_utf16(title, limits.max_entry_chars).0;
+    }
+    for entry in &mut session.entries {
+        let max = match entry.kind {
+            "tool" | "tool_result" => limits.tool_call_chars,
+            _ => limits.max_entry_chars,
+        };
+        let (text, clipped) = clip_utf16(&entry.text, max);
+        entry.text = text;
+        entry.clipped |= clipped;
+    }
+}
+
 fn collect_session_dirs(sessions_root: &Path) -> Vec<PathBuf> {
+    let Some(root) = SessionRoot::new(sessions_root) else {
+        return Vec::new();
+    };
     let entries = match fs::read_dir(sessions_root) {
         Ok(e) => e,
         Err(e) if e.kind() == ErrorKind::NotFound => return Vec::new(),
@@ -622,7 +691,9 @@ fn collect_session_dirs(sessions_root: &Path) -> Vec<PathBuf> {
         if !ft.is_dir() {
             continue;
         }
-        let bucket_path = bucket.path();
+        let Some(bucket_path) = root.resolve_dir(&bucket.path()) else {
+            continue;
+        };
         // Handle both 2-level (`sessions/<workDirKey>/<sid>/`) and flat (`sessions/<sid>/`)
         if is_kimi_session_dir(&bucket_path) {
             out.push(bucket_path);
@@ -636,11 +707,11 @@ fn collect_session_dirs(sessions_root: &Path) -> Vec<PathBuf> {
             if cname.starts_with('.') {
                 continue;
             }
-            if child.file_type().is_ok_and(|t| t.is_dir()) {
-                let cpath = child.path();
-                if is_kimi_session_dir(&cpath) {
-                    out.push(cpath);
-                }
+            if child.file_type().is_ok_and(|t| t.is_dir())
+                && let Some(cpath) = root.resolve_dir(&child.path())
+                && is_kimi_session_dir(&cpath)
+            {
+                out.push(cpath);
             }
         }
     }
@@ -649,10 +720,7 @@ fn collect_session_dirs(sessions_root: &Path) -> Vec<PathBuf> {
 }
 
 fn is_kimi_session_dir(dir: &Path) -> bool {
-    dir.join("agents").join("main").join("wire.jsonl").is_file()
-        || dir.join("wire.jsonl").is_file()
-        || dir.join("context.jsonl").is_file()
-        || dir.join("state.json").is_file()
+    pick_session_log_file(dir).is_some()
 }
 
 fn session_dir_matches_id(session_dir: &Path, target_id: &str) -> bool {
@@ -687,10 +755,7 @@ pub fn scan_kimi_registered_workspaces(kimi_home: &Path) -> Vec<DiscoveredWorksp
     let fallback_mtime = fs::metadata(&projects_path)
         .map(|m| mtime_millis(&m))
         .unwrap_or(0);
-    let Ok(raw) = fs::read_to_string(&projects_path) else {
-        return Vec::new();
-    };
-    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+    let Ok(Some(val)) = read_json(&projects_path) else {
         return Vec::new();
     };
     let deleted: HashSet<String> = val
@@ -721,8 +786,8 @@ pub fn scan_kimi_registered_workspaces(kimi_home: &Path) -> Vec<DiscoveredWorksp
         else {
             continue;
         };
-        let norm = root.replace('\\', "/").trim_end_matches('/').to_owned();
-        if !seen.insert(norm) {
+        let norm = workspace_key(root);
+        if norm.is_empty() || !seen.insert(norm) {
             continue;
         }
         let name = proj
@@ -730,7 +795,7 @@ pub fn scan_kimi_registered_workspaces(kimi_home: &Path) -> Vec<DiscoveredWorksp
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_owned);
+            .map(display_text);
         let updated_at = proj
             .get("last_opened_at")
             .or_else(|| proj.get("created_at"))
@@ -824,8 +889,16 @@ mod workspace_tests {
         assert_eq!(ev2["seq"], 2);
         assert_eq!(ev2["type"], "turn.prompt");
         assert!(read_raw_event_from_source(&wire_path, 0).unwrap().is_none());
-        assert!(read_raw_event_from_source(&wire_path, 99).unwrap().is_none());
-        assert!(read_raw_event_from_source(&wire_path, -1).unwrap().is_none());
+        assert!(
+            read_raw_event_from_source(&wire_path, 99)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            read_raw_event_from_source(&wire_path, -1)
+                .unwrap()
+                .is_none()
+        );
 
         // state.json raw events
         let state_path = dir.path().join("state.json");
@@ -848,7 +921,15 @@ mod workspace_tests {
         let st1 = read_raw_event_from_source(&state_path, 1).unwrap().unwrap();
         assert_eq!(st1["seq"], 1);
         assert_eq!(st1["type"], "last_prompt");
-        assert!(read_raw_event_from_source(&state_path, 2).unwrap().is_none());
-        assert!(read_raw_event_from_source(&state_path, -1).unwrap().is_none());
+        assert!(
+            read_raw_event_from_source(&state_path, 2)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            read_raw_event_from_source(&state_path, -1)
+                .unwrap()
+                .is_none()
+        );
     }
 }

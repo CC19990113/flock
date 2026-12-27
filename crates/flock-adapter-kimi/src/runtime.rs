@@ -15,10 +15,12 @@
 use crate::cli_stream::{DEFAULT_KIMI_CLI_TIMEOUT, KimiCliMode, run_kimi_cli};
 use crate::layout::{KIMI_PEER_ID, KimiLayout, is_executable_file, is_windows_batch_file};
 use crate::session_log::{
+    display_text,
     parse_kimi_log_file, read_kimi_session_index, read_kimi_session_state,
     session_dir_from_log_path,
 };
 use crate::sessiongraph::{list_local_kimi_sessions, locate_kimi_session_log};
+use crate::workspace::workspace_matches;
 use async_trait::async_trait;
 use flock_core::paths::user_home_dir;
 use flock_core::{
@@ -106,6 +108,8 @@ impl Drop for BusySessionGuard {
     }
 }
 
+type SessionScanCache = StdMutex<Option<(std::time::Instant, (i64, i64), Vec<SessionRef>)>>;
+
 /// Runtime adapter for Kimi Code CLI (`MoonshotAI/kimi-code`).
 pub struct KimiRuntimeAdapter {
     layout: KimiLayout,
@@ -118,7 +122,7 @@ pub struct KimiRuntimeAdapter {
     cli_timeout: Duration,
     active_sessions: Arc<StdMutex<HashSet<(String, String)>>>,
     sent_via_flock_send: StdMutex<HashMap<(String, String), i64>>,
-    scan_cache: Arc<StdMutex<Option<(std::time::Instant, (i64, i64), Vec<SessionRef>)>>>,
+    scan_cache: Arc<SessionScanCache>,
 }
 
 impl Default for KimiRuntimeAdapter {
@@ -265,7 +269,7 @@ impl KimiRuntimeAdapter {
     fn scan_local_sessions_cached(
         layout: &KimiLayout,
         peer_id: &str,
-        scan_cache: &StdMutex<Option<(std::time::Instant, (i64, i64), Vec<SessionRef>)>>,
+        scan_cache: &SessionScanCache,
     ) -> Vec<SessionRef> {
         let root = layout.sessions_dir();
         let meta = std::fs::metadata(&root).ok();
@@ -463,7 +467,11 @@ impl HarnessRuntimeAdapter for KimiRuntimeAdapter {
             if let Some(log_path) = locate_kimi_session_log(&self.layout, sid) {
                 let sdir = session_dir_from_log_path(&log_path);
                 let state = sdir.as_deref().and_then(read_kimi_session_state);
-                let parsed = parse_kimi_log_file(&log_path).ok();
+                let parsed = if log_path.extension().is_some_and(|ext| ext == "jsonl") {
+                    parse_kimi_log_file(&log_path).ok()
+                } else {
+                    None
+                };
                 let workspace_path = state
                     .as_ref()
                     .and_then(|s| s.cwd.clone())
@@ -482,10 +490,11 @@ impl HarnessRuntimeAdapter for KimiRuntimeAdapter {
                 let title = state
                     .as_ref()
                     .and_then(|s| s.title.clone())
-                    .or_else(|| parsed.as_ref().and_then(|p| p.title.clone()));
+                    .or_else(|| parsed.as_ref()?.title.as_deref().map(display_text));
                 let summary = parsed
                     .as_ref()
-                    .and_then(|p| p.last_assistant_text.clone())
+                    .and_then(|p| p.last_assistant_text.as_deref())
+                    .map(display_text)
                     .or_else(|| state.as_ref().and_then(|s| s.last_prompt.clone()));
                 let ts_ms = state
                     .as_ref()
@@ -793,7 +802,8 @@ fn resolve_dispatch_cwd(req: &AdapterDispatchRequest, layout: &KimiLayout) -> Op
                 {
                     return Some(c);
                 }
-                if let Ok(parsed) = parse_kimi_log_file(&log_path)
+                if log_path.extension().is_some_and(|ext| ext == "jsonl")
+                    && let Ok(parsed) = parse_kimi_log_file(&log_path)
                     && !parsed.cwd.trim().is_empty()
                 {
                     return Some(parsed.cwd);
@@ -857,24 +867,6 @@ fn merge_session_entry(by_id: &mut HashMap<String, SessionRef>, incoming: Sessio
             }
         })
         .or_insert(incoming);
-}
-
-fn normalize_ws_cmp(path: &str) -> String {
-    let mut norm = path.trim().replace('\\', "/");
-    while norm.len() > 1 && norm.ends_with('/') {
-        norm.pop();
-    }
-    if cfg!(any(windows, target_os = "macos")) {
-        norm.to_ascii_lowercase()
-    } else {
-        norm
-    }
-}
-
-fn workspace_matches(a: &str, b: &str) -> bool {
-    let na = normalize_ws_cmp(a);
-    let nb = normalize_ws_cmp(b);
-    !na.is_empty() && na == nb
 }
 
 fn apply_session_filter(sessions: &mut Vec<SessionRef>, filter: &SessionFilter) {
