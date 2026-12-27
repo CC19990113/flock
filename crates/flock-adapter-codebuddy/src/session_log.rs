@@ -19,6 +19,7 @@ use rusqlite::{Connection, OpenFlags, types::ValueRef};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
 use std::time::Duration;
 
@@ -44,74 +45,80 @@ pub fn codebuddy_fallback_id(file_path: &Path) -> String {
 /// Decodes a CodeBuddy project directory slug (e.g. `Users-admin-www-flock`) back into a path,
 /// probing existing filesystem directories greedily so hyphenated repo names stay intact.
 pub fn decode_workspace_slug(slug: &str) -> String {
-    let trimmed = slug.trim().trim_matches('-');
-    if trimmed.is_empty() {
-        return String::new();
-    }
-
-    let parts: Vec<&str> = trimmed.split('-').filter(|s| !s.is_empty()).collect();
-    if parts.is_empty() {
-        return String::new();
-    }
-
-    // Windows drive slug (e.g. `C-Users-alice-repo`)
-    if parts[0].len() == 1
-        && parts[0].chars().all(|c| c.is_ascii_alphabetic())
-        && parts.get(1).is_some_and(|s| s.eq_ignore_ascii_case("users"))
-    {
-        return format!("{}:\\{}", parts[0], parts[1..].join("\\"));
-    }
-
-    let mut cur = std::path::PathBuf::from("/");
-    let mut i = 0usize;
-    let mut matched_any = false;
-    while i < parts.len() {
-        let mut chosen: Option<(usize, std::path::PathBuf)> = None;
-        for end in (i + 1..=parts.len()).rev() {
-            let segment = parts[i..end].join("-");
-            let candidate = cur.join(&segment);
-            if candidate.exists() {
-                chosen = Some((end, candidate));
-                break;
-            }
+    let slug = slug.trim();
+    let (mut path, separator, mut rest) = match slug.split_once('-') {
+        Some((drive, rest)) if drive.len() == 1 && drive.as_bytes()[0].is_ascii_alphabetic() => {
+            (format!("{drive}:\\"), "\\", rest)
         }
-        if let Some((next_i, next_path)) = chosen {
-            cur = next_path;
-            i = next_i;
-            matched_any = true;
-        } else {
+        _ if slug.trim_matches('-').is_empty() => return String::new(),
+        _ => ("/".to_owned(), "/", slug.trim_start_matches('/')),
+    };
+
+    rest = rest.trim_matches('-');
+    while !rest.is_empty() {
+        // Probe longest first, including repeated hyphens within a directory.
+        let end = std::iter::once(rest.len())
+            .chain(rest.rmatch_indices('-').map(|(idx, _)| idx))
+            .find(|&end| Path::new(&path).join(&rest[..end]).is_dir());
+        let Some(end) = end else {
+            // Below a missing parent, no more filesystem probes can succeed.
+            path.push_str(
+                &rest
+                    .split('-')
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(separator),
+            );
             break;
+        };
+        path.push_str(&rest[..end]);
+        rest = rest[end..].trim_start_matches('-');
+        if !rest.is_empty() {
+            path.push_str(separator);
         }
     }
-
-    if matched_any && i == parts.len() {
-        return cur.to_string_lossy().into_owned();
-    }
-    if matched_any {
-        for rem in &parts[i..] {
-            cur.push(rem);
-        }
-        return cur.to_string_lossy().into_owned();
-    }
-
-    format!("/{}", parts.join("/"))
+    path
 }
 
-/// Converts a `file://` URI into a local filesystem path string.
+/// Decode local file URIs and UNC authorities, retaining URI-style separators.
+/// Native Windows verbatim paths are also accepted without their device prefix.
 pub fn parse_file_uri(uri: &str) -> Option<String> {
     let trimmed = uri.trim();
-    let rest = trimmed.strip_prefix("file://")?;
-    let path_part = rest.strip_prefix("localhost").unwrap_or(rest);
-    let decoded = percent_decode(path_part);
-    let bytes = decoded.as_bytes();
-    if bytes.len() >= 3
-        && bytes[0] == b'/'
-        && bytes[1].is_ascii_alphabetic()
-        && bytes[2] == b':'
-    {
-        return Some(decoded[1..].to_string());
+    if let Some(native) = trimmed.strip_prefix(r"\\?\") {
+        if let Some(unc) = native.strip_prefix(r"UNC\") {
+            return Some(format!(r"\\{unc}"));
+        }
+        return (!native.is_empty()).then(|| native.to_owned());
     }
-    (!decoded.trim().is_empty()).then_some(decoded)
+    let rest = trimmed.strip_prefix("file://")?;
+    let decoded = percent_decode(rest).replace('\\', "/");
+    let (authority, _) = decoded.split_once('/').unwrap_or((&decoded, ""));
+    let path = if authority.eq_ignore_ascii_case("localhost") {
+        &decoded[authority.len()..]
+    } else if !authority.is_empty() && !is_drive_path(&decoded) {
+        return Some(format!("//{decoded}"));
+    } else {
+        &decoded
+    };
+
+    if path.is_empty() {
+        return None;
+    }
+    let bare = path.trim_start_matches('/');
+    if let Some(native) = bare.strip_prefix("?/") {
+        if let Some(unc) = native.strip_prefix("UNC/") {
+            return Some(format!("//{unc}"));
+        }
+        return (!native.is_empty()).then(|| native.to_owned());
+    }
+    if is_drive_path(bare) {
+        return Some(bare.to_owned());
+    }
+    Some(path.to_owned())
+}
+
+fn is_drive_path(path: &str) -> bool {
+    matches!(path.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic())
 }
 
 fn percent_decode(input: &str) -> String {
@@ -221,14 +228,130 @@ pub struct ParsedCodeBuddyLog {
     pub turns: Vec<CodeBuddyParsedTurn>,
 }
 
+/// A JSONL reader with a bounded scratch buffer and 1-based physical line numbers.
+/// Empty, overlong and corrupt lines count as skipped. Corrupt lines are those
+/// with invalid UTF-8, malformed JSON or a non-object JSON value.
+pub struct BoundedJsonlLines<R> {
+    reader: R,
+    buffer: Vec<u8>,
+    limit: usize,
+    line_number: i64,
+    skipped: u64,
+    corrupt: u64,
+}
+
+impl<R: BufRead> BoundedJsonlLines<R> {
+    /// Allow up to 4 MiB of JSON per line, excluding LF or CRLF.
+    pub fn new(reader: R) -> Self {
+        Self::with_limit(reader, 4 * 1024 * 1024)
+    }
+
+    pub fn with_limit(reader: R, limit: usize) -> Self {
+        Self {
+            reader,
+            buffer: Vec::new(),
+            limit,
+            line_number: 0,
+            skipped: 0,
+            corrupt: 0,
+        }
+    }
+
+    pub fn line_number(&self) -> i64 {
+        self.line_number
+    }
+
+    pub fn skipped_lines(&self) -> u64 {
+        self.skipped
+    }
+
+    pub fn corrupt_lines(&self) -> u64 {
+        self.corrupt
+    }
+
+    /// Read exactly one physical line. An absent record means this line was
+    /// skipped. Only the outer None signals EOF.
+    pub fn next_line(&mut self) -> io::Result<Option<(i64, Option<Value>)>> {
+        self.buffer.clear();
+        let count = self
+            .reader
+            .by_ref()
+            .take(self.limit.saturating_add(2) as u64)
+            .read_until(b'\n', &mut self.buffer)?;
+        if count == 0 {
+            return Ok(None);
+        }
+
+        self.line_number += 1;
+        let bytes = match self.buffer.strip_suffix(b"\n") {
+            Some(line) => line.strip_suffix(b"\r").unwrap_or(line),
+            None => {
+                if count > self.limit {
+                    // Discard the remainder without appending it to the buffer.
+                    self.reader.skip_until(b'\n')?;
+                }
+                self.buffer.as_slice()
+            }
+        };
+
+        let record = if bytes.len() > self.limit || bytes.trim_ascii().is_empty() {
+            None
+        } else {
+            let parsed = std::str::from_utf8(bytes)
+                .ok()
+                .and_then(|line| serde_json::from_str::<Value>(line.trim()).ok())
+                .filter(Value::is_object);
+            if parsed.is_none() {
+                self.corrupt += 1;
+            }
+            parsed
+        };
+        if record.is_none() {
+            self.skipped += 1;
+        }
+        Ok(Some((self.line_number, record)))
+    }
+}
+
+fn record_session_id(record: &Value) -> Option<&str> {
+    [
+        "sessionId",
+        "session_id",
+        "conversationId",
+        "conversation_id",
+    ]
+    .into_iter()
+    .filter_map(|key| string_field(record, key))
+    .map(str::trim)
+    .find(|s| !s.is_empty())
+}
+
+/// Detect renamed copies without parsing entire transcripts during discovery.
+pub(crate) fn header_session_id(path: &Path) -> Option<String> {
+    const HEADER_BYTES: u64 = 64 * 1024;
+    let file = fs::File::open(path).ok()?;
+    let mut lines = BoundedJsonlLines::new(BufReader::new(file.take(HEADER_BYTES)));
+    while let Some((_, record)) = lines.next_line().ok()? {
+        if let Some(id) = record.as_ref().and_then(record_session_id) {
+            return Some(id.to_owned());
+        }
+    }
+    None
+}
+
 /// Reads and parses a CodeBuddy JSONL transcript file.
 pub fn parse_codebuddy_log_file(path: &Path) -> Result<ParsedCodeBuddyLog, String> {
-    let text = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    Ok(parse_codebuddy_jsonl(&text))
+    fs::File::open(path)
+        .and_then(|file| parse_codebuddy_reader(BufReader::new(file)))
+        .map_err(|e| format!("read {}: {e}", path.display()))
 }
 
 /// Parses CodeBuddy Tencent JSONL text in a single pass.
 pub fn parse_codebuddy_jsonl(text: &str) -> ParsedCodeBuddyLog {
+    parse_codebuddy_reader(text.as_bytes()).expect("reading from a byte slice cannot fail")
+}
+
+fn parse_codebuddy_reader(reader: impl BufRead) -> io::Result<ParsedCodeBuddyLog> {
     let mut session_id: Option<String> = None;
     let mut cwd: Option<String> = None;
     let mut custom_title: Option<String> = None;
@@ -243,27 +366,12 @@ pub fn parse_codebuddy_jsonl(text: &str) -> ParsedCodeBuddyLog {
     let mut turns: Vec<CodeBuddyParsedTurn> = Vec::new();
     let mut tool_names: HashMap<String, String> = HashMap::new();
 
-    for (idx, raw_line) in text.split('\n').enumerate() {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let Ok(record) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        if !record.is_object() {
-            continue;
-        }
+    let mut lines = BoundedJsonlLines::new(reader);
+    while let Some((seq, record)) = lines.next_line()? {
+        let Some(record) = record else { continue };
 
-        if session_id.is_none()
-            && let Some(sid) = string_field(&record, "sessionId")
-                .or_else(|| string_field(&record, "session_id"))
-                .or_else(|| string_field(&record, "conversationId"))
-                .or_else(|| string_field(&record, "conversation_id"))
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        {
-            session_id = Some(sid.to_owned());
+        if session_id.is_none() {
+            session_id = record_session_id(&record).map(str::to_owned);
         }
         if cwd.is_none()
             && let Some(dir) = string_field(&record, "cwd")
@@ -285,7 +393,6 @@ pub fn parse_codebuddy_jsonl(text: &str) -> ParsedCodeBuddyLog {
             }
         }
         let event_time = time.unwrap_or(last_at);
-        let seq = (idx + 1) as i64;
 
         match string_field(&record, "type").unwrap_or("") {
             "session-meta" | "session_meta" => {
@@ -408,69 +515,16 @@ pub fn parse_codebuddy_jsonl(text: &str) -> ParsedCodeBuddyLog {
                     is_error: None,
                 });
             }
-            "function_call_result" | "function_call_output" => {
-                let call_id = string_field(&record, "call_id")
-                    .or_else(|| string_field(&record, "callId"))
-                    .or_else(|| string_field(&record, "tool_use_id"))
-                    .or_else(|| string_field(&record, "id"))
-                    .map(str::to_owned);
-                let tool_name = string_field(&record, "name")
-                    .or_else(|| string_field(&record, "tool_name"))
-                    .map(str::to_owned)
-                    .or_else(|| {
-                        call_id
-                            .as_ref()
-                            .and_then(|cid| tool_names.get(cid).cloned())
-                    });
-                let status = string_field(&record, "status").map(str::to_owned);
-                let output_val = record
-                    .get("output")
-                    .or_else(|| record.get("result"))
-                    .or_else(|| record.get("content"))
-                    .or_else(|| record.get("error"));
-                let output = argument_text(output_val);
-                let is_err = record
-                    .get("is_error")
-                    .or_else(|| record.get("isError"))
-                    .and_then(Value::as_bool)
-                    .or_else(|| {
-                        (status.as_deref() == Some("error")
-                            || record.get("error").is_some_and(|v| !v.is_null()))
-                        .then_some(true)
-                    });
-
-                if !output.trim().is_empty() || is_err == Some(true) {
-                    if turns.is_empty() {
-                        turn_seq = 1;
-                        turns.push(CodeBuddyParsedTurn::new(1, event_time));
-                    }
-                    let turn = turns.last_mut().expect("turns non-empty");
-                    turn.touch_time(event_time);
-                    turn.steps.push(WorkRecordStep {
-                        seq,
-                        time: event_time,
-                        kind: WorkStepKind::ToolResult,
-                        text: None,
-                        call_id,
-                        tool_name: tool_name.clone(),
-                        tool_input: None,
-                        tool_output: Some(output.clone()),
-                        is_error: is_err,
-                    });
-                    if !output.trim().is_empty() {
-                        entries.push(CodeBuddyLogEntry {
-                            seq,
-                            time: event_time,
-                            turn: turn.turn_index,
-                            kind: CodeBuddyLogEntryKind::ToolResult {
-                                tool_name,
-                                status,
-                                output,
-                                is_error: is_err,
-                            },
-                        });
-                    }
-                }
+            kind if is_tool_result(kind) => {
+                handle_tool_result(
+                    &record,
+                    seq,
+                    event_time,
+                    &mut turn_seq,
+                    &mut turns,
+                    &mut entries,
+                    &tool_names,
+                );
             }
             "message" => {
                 if record.get("isMeta").and_then(Value::as_bool) == Some(true) {
@@ -563,7 +617,7 @@ pub fn parse_codebuddy_jsonl(text: &str) -> ParsedCodeBuddyLog {
     let created_at = first_at.unwrap_or(0);
     let final_last_at = last_at.max(created_at);
 
-    ParsedCodeBuddyLog {
+    Ok(ParsedCodeBuddyLog {
         session_id,
         cwd: cwd.unwrap_or_default(),
         title: custom_title.or(ai_title).or(summary_title),
@@ -574,6 +628,151 @@ pub fn parse_codebuddy_jsonl(text: &str) -> ParsedCodeBuddyLog {
         last_assistant_text,
         entries,
         turns,
+    })
+}
+
+pub(crate) fn is_tool_result(kind: &str) -> bool {
+    matches!(
+        kind,
+        "tool_result" | "function_call_result" | "function_call_output"
+    )
+}
+
+/// Extract human-readable output, never serializing opaque attachments into
+/// work records, search entries or live stream deltas.
+pub(crate) fn tool_result_text(record: &Value) -> String {
+    fn append(out: &mut String, text: &str) {
+        if !text.trim().is_empty() {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(text);
+        }
+    }
+
+    fn visit(value: &Value, out: &mut String) {
+        match value {
+            Value::String(text) if text.starts_with("data:") && text.contains(";base64,") => {
+                append(out, "[binary]");
+            }
+            Value::String(text) => append(out, text),
+            Value::Array(items) => {
+                for item in items {
+                    visit(item, out);
+                }
+            }
+            Value::Object(obj) => {
+                match string_field(value, "type") {
+                    Some("image" | "image_url" | "input_image" | "output_image") => {
+                        append(out, "[image]");
+                        return;
+                    }
+                    Some("binary" | "base64" | "audio" | "video") => {
+                        append(out, "[binary]");
+                        return;
+                    }
+                    _ => {}
+                }
+                for field in [
+                    "text", "content", "output", "result", "message", "error", "details", "stdout",
+                    "stderr",
+                ] {
+                    if let Some(inner) = obj.get(field) {
+                        visit(inner, out);
+                    }
+                }
+                if obj.contains_key("image") || obj.contains_key("image_url") {
+                    append(out, "[image]");
+                } else if [
+                    "data",
+                    "inlineData",
+                    "inline_data",
+                    "base64",
+                    "binary",
+                    "bytes",
+                ]
+                .iter()
+                .any(|field| obj.contains_key(*field))
+                    || obj.get("source").and_then(|s| s.get("data")).is_some()
+                {
+                    append(out, "[binary]");
+                }
+            }
+            Value::Null => {}
+            Value::Bool(_) | Value::Number(_) => append(out, &value.to_string()),
+        }
+    }
+    let mut output = String::new();
+    visit(record, &mut output);
+    output
+}
+
+fn handle_tool_result(
+    record: &Value,
+    seq: i64,
+    event_time: i64,
+    turn_seq: &mut i64,
+    turns: &mut Vec<CodeBuddyParsedTurn>,
+    entries: &mut Vec<CodeBuddyLogEntry>,
+    tool_names: &HashMap<String, String>,
+) {
+    let call_id = string_field(record, "call_id")
+        .or_else(|| string_field(record, "callId"))
+        .or_else(|| string_field(record, "tool_use_id"))
+        .or_else(|| string_field(record, "id"))
+        .map(str::to_owned);
+    let tool_name = string_field(record, "name")
+        .or_else(|| string_field(record, "tool_name"))
+        .map(str::to_owned)
+        .or_else(|| {
+            call_id
+                .as_ref()
+                .and_then(|cid| tool_names.get(cid).cloned())
+        });
+    let status = string_field(record, "status").map(str::to_owned);
+    let output = tool_result_text(record);
+    let is_error = record
+        .get("is_error")
+        .or_else(|| record.get("isError"))
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            (status.as_deref() == Some("error")
+                || record.get("error").is_some_and(|v| !v.is_null()))
+            .then_some(true)
+        });
+
+    if output.is_empty() && is_error != Some(true) {
+        return;
+    }
+    if turns.is_empty() {
+        *turn_seq = 1;
+        turns.push(CodeBuddyParsedTurn::new(1, event_time));
+    }
+    let turn = turns.last_mut().expect("turns non-empty");
+    turn.touch_time(event_time);
+    turn.steps.push(WorkRecordStep {
+        seq,
+        time: event_time,
+        kind: WorkStepKind::ToolResult,
+        text: None,
+        call_id,
+        tool_name: tool_name.clone(),
+        tool_input: None,
+        tool_output: Some(output.clone()),
+        is_error,
+    });
+    if !output.is_empty() {
+        entries.push(CodeBuddyLogEntry {
+            seq,
+            time: event_time,
+            turn: turn.turn_index,
+            kind: CodeBuddyLogEntryKind::ToolResult {
+                tool_name,
+                status,
+                output,
+                is_error,
+            },
+        });
     }
 }
 
@@ -590,52 +789,8 @@ fn handle_user_content(
 ) {
     if let Some(blocks) = content.as_array() {
         for block in blocks {
-            if string_field(block, "type") == Some("tool_result") {
-                if turns.is_empty() {
-                    *turn_seq = 1;
-                    turns.push(CodeBuddyParsedTurn::new(1, event_time));
-                }
-                let turn = turns.last_mut().expect("turns non-empty");
-                turn.touch_time(event_time);
-                let call_id = string_field(block, "tool_use_id")
-                    .or_else(|| string_field(block, "call_id"))
-                    .map(str::to_owned);
-                let tool_name = string_field(block, "name")
-                    .or_else(|| string_field(block, "tool_name"))
-                    .map(str::to_owned)
-                    .or_else(|| {
-                        call_id
-                            .as_ref()
-                            .and_then(|cid| tool_names.get(cid).cloned())
-                    });
-                let output = argument_text(block.get("content").or_else(|| block.get("output")));
-                let is_err = block.get("is_error").and_then(Value::as_bool);
-                if !output.trim().is_empty() || is_err == Some(true) {
-                    turn.steps.push(WorkRecordStep {
-                        seq,
-                        time: event_time,
-                        kind: WorkStepKind::ToolResult,
-                        text: None,
-                        call_id,
-                        tool_name: tool_name.clone(),
-                        tool_input: None,
-                        tool_output: Some(output.clone()),
-                        is_error: is_err,
-                    });
-                }
-                if !output.trim().is_empty() {
-                    entries.push(CodeBuddyLogEntry {
-                        seq,
-                        time: event_time,
-                        turn: turn.turn_index,
-                        kind: CodeBuddyLogEntryKind::ToolResult {
-                            tool_name,
-                            status: None,
-                            output,
-                            is_error: is_err,
-                        },
-                    });
-                }
+            if string_field(block, "type").is_some_and(is_tool_result) {
+                handle_tool_result(block, seq, event_time, turn_seq, turns, entries, tool_names);
             }
         }
     }
@@ -1067,8 +1222,9 @@ fn select_matching_turn<'a>(
         .filter(|s| !s.is_empty())
         .map(normalize_match_text);
 
-    let mut best: Option<(&CodeBuddyParsedTurn, i64, i64)> = None;
-    for turn in turns {
+    let mut best: Option<(&CodeBuddyParsedTurn, i64, u64)> = None;
+    // Prefer the latest nonempty turn when there is no timestamp or content match.
+    for turn in turns.iter().rev() {
         if turn.steps.is_empty() {
             continue;
         }
@@ -1092,21 +1248,19 @@ fn select_matching_turn<'a>(
         let time_distance = match target_ms {
             Some(target) => {
                 if turn.start_time <= 0 && turn.end_time <= 0 {
-                    i64::MAX / 4
+                    u64::MAX
                 } else if target >= turn.start_time && target <= turn.end_time {
                     0
                 } else {
-                    (target - turn.start_time)
-                        .abs()
-                        .min((target - turn.end_time).abs())
+                    target
+                        .abs_diff(turn.start_time)
+                        .min(target.abs_diff(turn.end_time))
                 }
             }
             None => 0,
         };
 
-        if content_score == 0
-            && target_ms.is_some()
-            && time_distance > TIME_MATCH_WINDOW_MS
+        if content_score == 0 && target_ms.is_some() && time_distance > TIME_MATCH_WINDOW_MS as u64
         {
             continue;
         }
@@ -1124,7 +1278,6 @@ fn select_matching_turn<'a>(
     }
 
     best.map(|(t, _, _)| t)
-        .or_else(|| turns.iter().rev().find(|t| !t.steps.is_empty()))
 }
 
 // ============================================================================
@@ -1210,13 +1363,11 @@ fn value_ref_to_opt_string(v: ValueRef<'_>) -> Option<String> {
     }
 }
 
-fn value_ref_to_i64(v: ValueRef<'_>) -> Option<i64> {
+fn sqlite_timestamp_ms(v: ValueRef<'_>) -> Option<i64> {
     match v {
-        ValueRef::Integer(i) => Some(i),
-        ValueRef::Real(f) => Some(f as i64),
-        ValueRef::Text(b) => std::str::from_utf8(b)
-            .ok()
-            .and_then(|s| s.trim().parse::<i64>().ok()),
+        ValueRef::Integer(i) => Some(normalize_epoch_ms(i)),
+        ValueRef::Real(f) => normalize_float_ms(f),
+        ValueRef::Text(b) => parse_timestamp_str(std::str::from_utf8(b).ok()?),
         _ => None,
     }
 }
@@ -1274,14 +1425,12 @@ pub fn read_codebuddy_db_snapshot(db_path: &Path) -> CodeBuddyDbSnapshot {
                 let created_at = row
                     .get_ref(6)
                     .ok()
-                    .and_then(value_ref_to_i64)
-                    .map(normalize_epoch_ms)
+                    .and_then(sqlite_timestamp_ms)
                     .unwrap_or(0);
                 let last_message_at = row
                     .get_ref(7)
                     .ok()
-                    .and_then(value_ref_to_i64)
-                    .map(normalize_epoch_ms)
+                    .and_then(sqlite_timestamp_ms)
                     .unwrap_or(0);
                 let runtime_provider = row.get_ref(8).ok().and_then(value_ref_to_opt_string);
                 let runtime_session_id = row.get_ref(9).ok().and_then(value_ref_to_opt_string);
@@ -1524,19 +1673,29 @@ fn extract_message_text(content: &Value, block_types: &[&str]) -> String {
 }
 
 fn strip_tag_blocks(input: &str, pairs: &[(&str, &str)]) -> String {
-    let mut current = input.to_owned();
-    for &(open, close) in pairs {
-        while let Some(start) = current.find(open) {
-            let after_open = start + open.len();
-            if let Some(rel_end) = current[after_open..].find(close) {
-                let end = after_open + rel_end + close.len();
-                current.replace_range(start..end, "");
-            } else {
-                break;
+    // Scan once and copy only text outside injected blocks. An unclosed
+    // outer block stays hidden even if a nested block closes successfully.
+    let mut output = String::new();
+    let mut visible_start = 0;
+    let mut pending: Vec<&str> = Vec::new();
+    for (idx, _) in input.match_indices('<') {
+        let tail = &input[idx..];
+        if let Some(&close) = pending.last()
+            && tail.starts_with(close)
+        {
+            pending.pop();
+            visible_start = idx + close.len();
+        } else if let Some(&(_, close)) = pairs.iter().find(|(open, _)| tail.starts_with(open)) {
+            if pending.is_empty() {
+                output.push_str(&input[visible_start..idx]);
             }
+            pending.push(close);
         }
     }
-    current.trim().to_owned()
+    if pending.is_empty() {
+        output.push_str(&input[visible_start..]);
+    }
+    output.trim().to_owned()
 }
 
 fn extract_flock_send_content(input: Option<&Value>) -> Option<String> {
@@ -1573,7 +1732,7 @@ fn string_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     value.get(key).and_then(Value::as_str)
 }
 
-fn time_field(value: &Value) -> Option<i64> {
+pub(crate) fn time_field(value: &Value) -> Option<i64> {
     for key in ["timestamp", "time", "createdAt", "created_at"] {
         if let Some(v) = value.get(key)
             && let Some(ts) = parse_any_timestamp_ms(v)
@@ -1589,20 +1748,48 @@ fn parse_any_timestamp_ms(value: &Value) -> Option<i64> {
         return Some(normalize_epoch_ms(num));
     }
     if let Some(num) = value.as_f64() {
-        return Some(normalize_epoch_ms(num as i64));
+        return normalize_float_ms(num);
     }
-    value
-        .as_str()
-        .and_then(|s| DateTime::parse_from_rfc3339(s.trim()).ok())
+    parse_timestamp_str(value.as_str()?)
+}
+
+fn parse_timestamp_str(value: &str) -> Option<i64> {
+    let text = value.trim();
+    if let Ok(num) = text.parse::<i64>() {
+        return Some(normalize_epoch_ms(num));
+    }
+    if let Ok(num) = text.parse::<f64>() {
+        return normalize_float_ms(num);
+    }
+    DateTime::parse_from_rfc3339(text)
+        .ok()
         .map(|dt| dt.timestamp_millis())
 }
 
+// Distinguish seconds, milliseconds, microseconds and nanoseconds by magnitude.
+// Integer timestamps stay exact, including the last millisecond before a boundary.
+const MILLIS_THRESHOLD: u64 = 100_000_000_000;
+const MICROS_THRESHOLD: u64 = MILLIS_THRESHOLD * 1_000;
+const NANOS_THRESHOLD: u64 = MICROS_THRESHOLD * 1_000;
+
 fn normalize_epoch_ms(ts: i64) -> i64 {
-    if ts > 0 && ts < 100_000_000_000 {
-        ts.saturating_mul(1_000)
-    } else {
-        ts
+    match ts.unsigned_abs() {
+        n if n < MILLIS_THRESHOLD => ts * 1_000,
+        n if n < MICROS_THRESHOLD => ts,
+        n if n < NANOS_THRESHOLD => ts / 1_000,
+        _ => ts / 1_000_000,
     }
+}
+
+fn normalize_float_ms(ts: f64) -> Option<i64> {
+    // Reject non-finite or out-of-range inputs before converting to an integer.
+    if !(i64::MIN as f64..-(i64::MIN as f64)).contains(&ts) {
+        return None;
+    }
+    if ts.abs() < MILLIS_THRESHOLD as f64 {
+        return Some((ts * 1_000.0) as i64);
+    }
+    Some(normalize_epoch_ms(ts as i64))
 }
 
 fn push_entry(
@@ -1691,5 +1878,176 @@ pub fn fallback_title_from_text(text: &str) -> Option<String> {
         Some(format!("{clipped}…"))
     } else {
         Some(clipped)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use tempfile::TempDir;
+
+    #[test]
+    fn bounded_lines_discard_oversize_and_count_corrupt_records_once() {
+        let bytes = b"{}\r\n123456789\n\n\xff\n{\n{}";
+        let mut lines = BoundedJsonlLines::with_limit(BufReader::with_capacity(1, &bytes[..]), 2);
+        assert_eq!(lines.next_line().unwrap(), Some((1, Some(json!({})))));
+        for seq in 2..=5 {
+            assert_eq!(lines.next_line().unwrap(), Some((seq, None)));
+        }
+        assert_eq!(lines.next_line().unwrap(), Some((6, Some(json!({})))));
+        assert!(lines.next_line().unwrap().is_none());
+        assert_eq!(lines.line_number(), 6);
+        assert_eq!(lines.skipped_lines(), 4);
+        assert_eq!(lines.corrupt_lines(), 2);
+    }
+
+    #[test]
+    fn bounded_lines_do_not_buffer_an_unterminated_giant_record() {
+        let bytes = io::repeat(b'x').take(8 * 1024 * 1024);
+        let mut lines = BoundedJsonlLines::with_limit(BufReader::new(bytes), 32);
+        assert_eq!(lines.next_line().unwrap(), Some((1, None)));
+        assert!(lines.next_line().unwrap().is_none());
+        assert_eq!(lines.skipped_lines(), 1);
+        assert_eq!(lines.corrupt_lines(), 0);
+        assert!(lines.buffer.capacity() <= 64);
+    }
+
+    #[test]
+    fn slug_probe_prefers_longest_directory_but_never_a_file() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("work-tree").join("my--repo");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(tmp.path().join("work")).unwrap();
+        fs::create_dir_all(repo.join("next")).unwrap();
+        fs::write(repo.join("next-part"), b"").unwrap();
+        let slug = repo
+            .to_string_lossy()
+            .replace(['/', '\\'], "-")
+            .replace(':', "");
+        assert_eq!(Path::new(&decode_workspace_slug(&slug)), repo);
+        assert_eq!(
+            Path::new(&decode_workspace_slug(&format!("{slug}-next-part"))),
+            repo.join("next").join("part")
+        );
+    }
+
+    #[test]
+    fn slug_fallback_recognizes_arbitrary_drive_letters_and_posix_roots() {
+        assert_eq!(decode_workspace_slug("C-"), "C:\\");
+        assert_eq!(
+            decode_workspace_slug("D-projects-subdir"),
+            r"D:\projects\subdir"
+        );
+        assert_eq!(decode_workspace_slug("E-newpath-work"), r"E:\newpath\work");
+        assert_eq!(
+            decode_workspace_slug("-opt-newpath-repo"),
+            "/opt/newpath/repo"
+        );
+        assert_eq!(decode_workspace_slug("-x-newpath-repo"), "/x/newpath/repo");
+        assert_eq!(decode_workspace_slug("---"), "");
+    }
+
+    #[test]
+    fn file_uris_distinguish_local_drives_unc_and_verbatim_paths() {
+        for (input, expected) in [
+            ("file:///Users/admin/My%20Repo", "/Users/admin/My Repo"),
+            ("file:///C:/Users/admin/My%20Repo", "C:/Users/admin/My Repo"),
+            ("file://localhost/C:/", "C:/"),
+            ("file://LOCALHOST/Users/%E4%B8%AD", "/Users/中"),
+            ("file://localhost2/share/repo", "//localhost2/share/repo"),
+            ("file://server/share/dir%20name", "//server/share/dir name"),
+            ("file:////server/share/dir", "//server/share/dir"),
+            ("file://///?/C:/repo", "C:/repo"),
+            ("file://///?/UNC/server/share", "//server/share"),
+            (r"\\?\C:\work\repo", r"C:\work\repo"),
+            (r"\\?\UNC\server\share\repo", r"\\server\share\repo"),
+        ] {
+            assert_eq!(parse_file_uri(input).as_deref(), Some(expected), "{input}");
+        }
+        for input in [
+            "",
+            "file://",
+            "file://localhost",
+            "https://example.invalid/x",
+        ] {
+            assert!(parse_file_uri(input).is_none());
+        }
+    }
+
+    #[test]
+    fn matching_uses_content_or_time_and_falls_back_only_without_time() {
+        let parsed = parse_codebuddy_jsonl(concat!(
+            r#"{"type":"user","content":"one","time":1700000000}"#,
+            "\n",
+            r#"{"type":"assistant","content":"first answer","time":1700000001}"#,
+            "\n",
+            r#"{"type":"user","content":"two","time":1700001000}"#,
+            "\n",
+            r#"{"type":"assistant","content":"second answer","time":1700001001}"#,
+            "\n",
+            r#"{"type":"user","content":"pending","time":1700002000}"#
+        ));
+        let selected =
+            |ts, content| select_matching_turn(&parsed.turns, ts, content).map(|t| t.turn_index);
+        let limit = 1_700_001_001_000 + TIME_MATCH_WINDOW_MS;
+        assert_eq!(selected(Some(limit), None), Some(2));
+        assert_eq!(selected(Some(limit + 1), Some("unmatched")), None);
+        assert_eq!(selected(Some(i64::MIN), None), None);
+        assert_eq!(selected(Some(limit + 1), Some("first answer")), Some(1));
+        assert_eq!(selected(None, Some("first answer")), Some(1));
+        assert_eq!(selected(None, None), Some(2));
+        assert_eq!(selected(None, Some("unmatched")), Some(2));
+    }
+
+    #[test]
+    fn unclosed_injected_blocks_drop_the_tail_and_preserve_real_prompts() {
+        for (open, close) in CODEBUDDY_INJECTED_BLOCKS {
+            let prompt = format!("before {open}ignore{close}after {open}injected tail");
+            let line = json!({"type":"user","content":prompt}).to_string();
+            let parsed = parse_codebuddy_jsonl(&line);
+            assert_eq!(parsed.first_user_text.as_deref(), Some("before after"));
+            let only_block = json!({"type":"user","content":format!("{open}ignored")});
+            assert_eq!(parse_codebuddy_jsonl(&only_block.to_string()).turn_count, 0);
+            let nested = format!("before{open}{open}inner{close}still hidden");
+            assert_eq!(
+                strip_tag_blocks(&nested, &CODEBUDDY_INJECTED_BLOCKS),
+                "before"
+            );
+        }
+    }
+
+    #[test]
+    fn timestamp_units_precision_and_extremes() {
+        let expected = 1_700_000_000_125_i64;
+        for value in [
+            json!(1_700_000_000.125),
+            json!(" 1700000000.125 "),
+            json!(1_700_000_000_125_i64),
+            json!("1700000000125"),
+            json!(1_700_000_000_125_999_i64),
+            json!("1700000000125999"),
+            json!(1_700_000_000_125_999_999_i64),
+            json!("1700000000125999999"),
+            json!("2023-11-14T22:13:20.125Z"),
+            json!("2023-11-15T06:13:20.125+08:00"),
+        ] {
+            assert_eq!(parse_any_timestamp_ms(&value), Some(expected), "{value}");
+        }
+        for value in [json!(1_700_000_000), json!("1700000000")] {
+            assert_eq!(parse_any_timestamp_ms(&value), Some(expected - 125));
+        }
+        assert_eq!(normalize_epoch_ms(i64::MIN), i64::MIN / 1_000_000);
+        assert_eq!(normalize_epoch_ms(i64::MAX), i64::MAX / 1_000_000);
+        assert_eq!(parse_any_timestamp_ms(&json!(-1.25)), Some(-1250));
+        for value in [
+            json!("NaN"),
+            json!("inf"),
+            json!("1e99"),
+            json!(null),
+            json!("bad date"),
+        ] {
+            assert_eq!(parse_any_timestamp_ms(&value), None);
+        }
     }
 }

@@ -787,7 +787,7 @@ fn canonicalize_best_effort(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-fn normalize_cmp_path(path: &Path, case_insensitive: bool) -> String {
+pub(crate) fn normalize_cmp_path(path: &Path, case_insensitive: bool) -> String {
     use std::path::Component;
     let mut lex = PathBuf::new();
     for comp in path.components() {
@@ -940,17 +940,14 @@ pub fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = fs::metadata(path) else {
         return false;
     };
-    if !meta.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
     }
     #[cfg(not(unix))]
     {
-        true
+        meta.is_file()
     }
 }
 

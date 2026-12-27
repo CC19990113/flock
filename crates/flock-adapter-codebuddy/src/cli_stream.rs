@@ -20,6 +20,7 @@ use crate::layout::{
     CodeBuddyCliCapability, CodeBuddyVariant, is_windows_batch_file, probe_cli_capability_with_dirs,
     unwrap_windows_cmd_shim,
 };
+use crate::session_log::{is_tool_result, tool_result_text};
 use crate::sessiongraph::locate_codebuddy_session_log;
 use flock_core::{FlockError, Result, StreamDeltaKind, StreamDeltaPayload, WsUiEvent};
 use serde_json::{Map, Value};
@@ -282,12 +283,13 @@ impl CodeBuddyStreamParser {
 
         let mut deltas = Vec::new();
 
-        if val.get("is_error").and_then(Value::as_bool) == Some(true) {
+        let ev_type = val.get("type").and_then(Value::as_str).unwrap_or("");
+        // A tool may fail and be retried during an otherwise successful turn.
+        if !is_tool_result(ev_type) && val.get("is_error").and_then(Value::as_bool) == Some(true) {
             self.is_error = true;
             self.record_error_message(extract_error_text(&val));
         }
 
-        let ev_type = val.get("type").and_then(Value::as_str).unwrap_or("");
         let subtype = val.get("subtype").and_then(Value::as_str).unwrap_or("");
 
         if ev_type == "error" {
@@ -482,31 +484,35 @@ impl CodeBuddyStreamParser {
             return deltas;
         }
 
-        if ev_type == "user" {
-            if let Some(blocks) = val
-                .get("message")
-                .and_then(|m| m.get("content"))
-                .and_then(Value::as_array)
-            {
-                for block in blocks {
-                    if block.get("type").and_then(Value::as_str) == Some("tool_result") {
-                        let call_id = block
-                            .get("tool_use_id")
-                            .or_else(|| block.get("call_id"))
-                            .and_then(Value::as_str)
-                            .map(str::to_string);
-                        let output = block
-                            .get("content")
-                            .map(extract_any_text)
-                            .unwrap_or_default();
-                        let is_error = block.get("is_error").and_then(Value::as_bool);
-                        let mut delta =
-                            self.make_delta(StreamDeltaKind::ToolResult, String::new());
-                        delta.call_id = call_id;
-                        delta.tool_output = Some(output);
-                        delta.is_error = is_error;
-                        deltas.push(delta);
-                    }
+        if ev_type == "user" || is_tool_result(ev_type) {
+            let blocks = if ev_type == "user" {
+                val.get("message")
+                    .and_then(|m| m.get("content"))
+                    .or_else(|| val.get("content"))
+                    .and_then(Value::as_array)
+                    .map_or(&[][..], Vec::as_slice)
+            } else {
+                std::slice::from_ref(&val)
+            };
+            for block in blocks {
+                if block
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_tool_result)
+                {
+                    let mut delta = self.make_delta(StreamDeltaKind::ToolResult, String::new());
+                    delta.call_id = block
+                        .get("tool_use_id")
+                        .or_else(|| block.get("call_id"))
+                        .or_else(|| block.get("callId"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    delta.tool_output = Some(tool_result_text(block));
+                    delta.is_error = block
+                        .get("is_error")
+                        .or_else(|| block.get("isError"))
+                        .and_then(Value::as_bool);
+                    deltas.push(delta);
                 }
             }
             if !deltas.is_empty() {
@@ -1041,20 +1047,23 @@ pub fn extract_session_jsonl_error_detail(path: &Path) -> Option<String> {
     let mut file = fs::File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
     const MAX_TAIL_BYTES: u64 = 128 * 1024;
-    let skip_first_partial = len > MAX_TAIL_BYTES;
-    if skip_first_partial {
-        file.seek(SeekFrom::End(-(MAX_TAIL_BYTES as i64))).ok()?;
-    }
+    // Read one extra byte to distinguish an exact line boundary from a partial
+    // first line. Bound the read even if the writer appends after metadata().
+    let start = len.saturating_sub(MAX_TAIL_BYTES + 1);
+    file.seek(SeekFrom::Start(start)).ok()?;
     let mut buf = Vec::new();
-    file.read_to_end(&mut buf).ok()?;
-    let raw = String::from_utf8_lossy(&buf);
-    let content = if skip_first_partial {
-        raw.split_once('\n').map_or(raw.as_ref(), |(_, rest)| rest)
+    Read::take(file, len - start).read_to_end(&mut buf).ok()?;
+    let content = if len > MAX_TAIL_BYTES {
+        let newline = buf.iter().position(|&b| b == b'\n')?;
+        &buf[newline + 1..]
     } else {
-        raw.as_ref()
+        &buf
     };
 
-    for line in content.lines().rev() {
+    for bytes in content.rsplit(|&b| b == b'\n') {
+        let Ok(line) = std::str::from_utf8(bytes) else {
+            continue;
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -1119,4 +1128,98 @@ fn first_non_empty_excerpt(text: &str) -> Option<String> {
         return None;
     }
     Some(trimmed.chars().take(600).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session_log::{CodeBuddyLogEntryKind, parse_codebuddy_jsonl};
+    use serde_json::json;
+
+    #[test]
+    fn error_tail_resynchronizes_on_bytes_and_rejects_corrupt_utf8() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("tail.jsonl");
+        let limit = 128 * 1024;
+        let mut bytes = "start🙂".as_bytes().to_vec();
+        // Place the first byte of the read inside an emoji.
+        bytes.resize("start".len() + 2 + limit + 1, b' ');
+        let valid = "\r\n{\"error\":{\"additionalDetails\":\"检查配置🙂\"}}\r\n";
+        let corrupt = b"{\"error\":{\"message\":\"bad \xff\"}}\r\n{\"partial\":\"\xf0";
+        let offset = bytes.len() - valid.len() - corrupt.len();
+        bytes[offset..offset + valid.len()].copy_from_slice(valid.as_bytes());
+        bytes[offset + valid.len()..].copy_from_slice(corrupt);
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(
+            extract_session_jsonl_error_detail(&path).as_deref(),
+            Some("检查配置🙂")
+        );
+
+        // A line starting exactly at the tail boundary must not be discarded.
+        let mut aligned = b"prefix\n{\"error\":\"boundary\"}\n".to_vec();
+        aligned.resize(b"prefix\n".len() + limit, b' ');
+        fs::write(&path, &aligned).unwrap();
+        assert_eq!(
+            extract_session_jsonl_error_detail(&path).as_deref(),
+            Some("boundary")
+        );
+        aligned.resize(aligned.len() + limit, b'x');
+        fs::write(&path, aligned).unwrap();
+        assert!(extract_session_jsonl_error_detail(&path).is_none());
+    }
+
+    #[test]
+    fn tool_errors_do_not_override_a_successful_turn() {
+        let mut parser = CodeBuddyStreamParser::new("codebuddy_cn", "pending", None, None);
+        let deltas = parser.parse_line(
+            r#"{"type":"function_call_output","is_error":true,"error":{"message":"retry"}}"#,
+        );
+        assert_eq!(deltas[0].is_error, Some(true));
+        assert_eq!(deltas[0].tool_output.as_deref(), Some("retry"));
+        parser.parse_line(r#"{"type":"result","subtype":"success","result":"done"}"#);
+        let summary = parser.finish();
+        assert!(!summary.is_error);
+        assert_eq!(summary.final_response.as_deref(), Some("done"));
+    }
+
+    #[test]
+    fn nested_tool_results_match_between_stream_work_records_and_index() {
+        let content = json!([
+            "start",
+            {"text":"第一行"},
+            {"content":[{"output":{"result":{"message":"done"}}}]},
+            {"error":{"message":"reason"}},
+            {"type":"image","source":{"data":"omitted"}},
+            {"image":"omitted"},
+            {"data":"omitted"},
+            {"source":{"data":"omitted"}},
+            {"inlineData":{"data":"omitted"}},
+            {"base64":"omitted"}
+        ]);
+        let expected =
+            "start\n第一行\ndone\nreason\n[image]\n[image]\n[binary]\n[binary]\n[binary]\n[binary]";
+        for item in [
+            json!({"type":"tool_result","tool_use_id":"call","content":content}),
+            json!({"type":"function_call_output","call_id":"call","output":content}),
+            json!({"type":"function_call_result","call_id":"call","result":content}),
+            json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"call","content":content}]}}),
+        ] {
+            let line = item.to_string();
+            let parsed = parse_codebuddy_jsonl(&line);
+            assert_eq!(
+                parsed.turns[0].steps[0].tool_output.as_deref(),
+                Some(expected)
+            );
+            let CodeBuddyLogEntryKind::ToolResult { output, .. } = &parsed.entries[0].kind else {
+                panic!("missing tool result");
+            };
+            assert_eq!(output, expected);
+            let mut parser = CodeBuddyStreamParser::new("codebuddy_cn", "pending", None, None);
+            let deltas = parser.parse_line(&line);
+            assert_eq!(deltas.len(), 1);
+            assert_eq!(deltas[0].kind, StreamDeltaKind::ToolResult);
+            assert_eq!(deltas[0].call_id.as_deref(), Some("call"));
+            assert_eq!(deltas[0].tool_output.as_deref(), Some(expected));
+        }
+    }
 }

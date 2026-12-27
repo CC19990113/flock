@@ -15,22 +15,29 @@ use flock_assets::{
     scan_unmanaged_skills,
 };
 use flock_core::{
-    AdapterDispatchRequest, AdapterRoutingContext, ChatMessage, DispatchPreference, HarnessKind,
-    HarnessRuntimeAdapter, HarnessTarget, PeerEndpoint, PeerPermissions, PeerProfile, RunState,
-    SessionFilter, SessionStrategy, StreamDeltaKind, WsUiEvent, now_unix_ms,
+    AdapterDispatchRequest, DispatchPreference, HarnessKind, HarnessRuntimeAdapter, HarnessTarget,
+    PeerEndpoint, PeerPermissions, PeerProfile, SessionStrategy, StreamDeltaKind,
+};
+#[cfg(any(unix, windows))]
+use flock_core::{
+    AdapterRoutingContext, ChatMessage, RunState, SessionFilter, WsUiEvent, now_unix_ms,
 };
 use flock_installer::{HarnessInstallerAdapter, InstallerPaths};
 use flock_sessiongraph::{
     SessionGraphConfig, SessionGraphEngine, SessionGraphQuery, SessionSourceScanner,
     WorkRecordRequest, WorkStepKind,
 };
+#[cfg(any(unix, windows))]
 use flock_store::FlockStore;
 use rusqlite::Connection;
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
-use std::path::{Path, PathBuf};
+#[cfg(any(unix, windows))]
+use std::path::Path;
+use std::path::PathBuf;
+#[cfg(any(unix, windows))]
 use std::sync::Arc;
 use tempfile::TempDir;
 
@@ -120,6 +127,48 @@ fn write_exec_script(path: &Path, body: &str) {
     }
     fs::write(path, body).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(windows)]
+const HEADLESS_HELP: &str = "Usage: buddycn --cli -- -p --output-format stream-json";
+
+#[cfg(windows)]
+fn write_cmd_shim(path: &Path, help: &str, body: &str) -> PathBuf {
+    let path = path.with_extension("cmd");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let cmd = format!(
+        "@echo off\nsetlocal DisableDelayedExpansion\nif not \"%~1\"==\"--help\" goto run\necho {help}\nexit /b 0\n:run\n{body}\nexit /b 0\n"
+    );
+    fs::write(&path, cmd.replace('\n', "\r\n")).unwrap();
+    path
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_cmd_probe_distinguishes_legacy_wrapper_headless_and_standalone() {
+    let sb = Sandbox::new();
+    let bin = sb.home.join("bin");
+    // Use names whose fallback would give the wrong result if --help never ran.
+    for (name, help, expected) in [
+        (
+            "buddycn",
+            "Usage: buddycn [options]",
+            CodeBuddyCliCapability::UnsupportedIdeWrapper,
+        ),
+        (
+            "modern wrapper",
+            HEADLESS_HELP,
+            CodeBuddyCliCapability::IdeWrapperWithCliFlag,
+        ),
+        (
+            "direct",
+            "Usage: cbc -p --output-format stream-json",
+            CodeBuddyCliCapability::StandaloneDirectCli,
+        ),
+    ] {
+        let shim = write_cmd_shim(&bin.join(name), help, "exit /b 1");
+        assert_eq!(probe_cli_capability(&shim), expected);
+    }
 }
 
 // ============================================================================
@@ -283,7 +332,7 @@ fn dynamic_cli_capability_probe_handles_app_out_cli_js_and_help_output() {
     fs::create_dir_all(&cn_app_out).unwrap();
     fs::write(cn_app_out.join("cli.js"), "const flag='--cli';").unwrap();
     let cn_code = cn_app_bin.join("code");
-    fs::write(&cn_code, "#!/bin/sh\n").unwrap();
+    fs::write(&cn_code, b"").unwrap();
     assert_eq!(
         probe_cli_capability(&cn_code),
         CodeBuddyCliCapability::IdeWrapperWithCliFlag
@@ -300,7 +349,7 @@ fn dynamic_cli_capability_probe_handles_app_out_cli_js_and_help_output() {
     fs::create_dir_all(&intl_app_out).unwrap();
     fs::write(intl_app_out.join("cli.js"), "console.log('chat only');").unwrap();
     let intl_code = intl_app_bin.join("code");
-    fs::write(&intl_code, "#!/bin/sh\n").unwrap();
+    fs::write(&intl_code, b"").unwrap();
     assert_eq!(
         probe_cli_capability(&intl_code),
         CodeBuddyCliCapability::UnsupportedIdeWrapper
@@ -360,13 +409,16 @@ fn installer_detect_empty_sandbox_and_marks_legacy_buddy_installed() {
         assert_eq!((det.supports_gui, det.supports_cli), (true, true));
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         let bin_dir = sb.home.join(".codebuddy").join("bin");
         let mut paths_with_bin = sb.installer_paths.clone();
         paths_with_bin.extra_bin_dirs = vec![bin_dir.clone()];
 
         let modern_buddycn = bin_dir.join("buddycn");
+        #[cfg(windows)]
+        write_cmd_shim(&modern_buddycn, HEADLESS_HELP, "exit /b 1");
+        #[cfg(unix)]
         write_exec_script(
             &modern_buddycn,
             "#!/bin/sh\necho 'CodeBuddy CN 5.0.0'\necho 'Usage: buddycn --cli -- [options]'\necho '  -p, --print'\necho '  --output-format <format>'\n",
@@ -893,7 +945,7 @@ fn assets_deduplicate_across_4_peers_and_filter_invalid_skills_and_host_mcps() {
 
 #[test]
 fn cli_stream_args_zero_interference_temp_mcp_config_and_ndjson_parser() {
-    let mcp_guard = TempMcpConfigGuard::create(CodeBuddyVariant::Cn, "tok-xyz").unwrap();
+    let mcp_guard = TempMcpConfigGuard::create(CodeBuddyVariant::Cn, "tok-placeholder").unwrap();
     let mcp_path = mcp_guard.path().to_path_buf();
     assert!(mcp_path.is_file());
     let cfg_val: serde_json::Value =
@@ -901,7 +953,7 @@ fn cli_stream_args_zero_interference_temp_mcp_config_and_ndjson_parser() {
     assert_eq!(cfg_val["mcpServers"]["flock"]["type"], "http");
     assert_eq!(
         cfg_val["mcpServers"]["flock"]["url"],
-        "http://127.0.0.1:47200/mcp?peer=codebuddy_cn&token=tok-xyz"
+        "http://127.0.0.1:47200/mcp?peer=codebuddy_cn&token=tok-placeholder"
     );
 
     let args_cn = build_codebuddy_args(
@@ -975,8 +1027,9 @@ fn cli_stream_args_zero_interference_temp_mcp_config_and_ndjson_parser() {
     assert!(!mcp_path.exists());
 
     assert_eq!(
-        build_temp_mcp_config_json(CodeBuddyVariant::Cn, "t1")["mcpServers"]["flock"]["url"],
-        "http://127.0.0.1:47200/mcp?peer=codebuddy_cn&token=t1"
+        build_temp_mcp_config_json(CodeBuddyVariant::Cn, "tok-placeholder")["mcpServers"]["flock"]
+            ["url"],
+        "http://127.0.0.1:47200/mcp?peer=codebuddy_cn&token=tok-placeholder"
     );
 
     // NDJSON stream parser
@@ -1029,12 +1082,15 @@ fn cli_stream_args_zero_interference_temp_mcp_config_and_ndjson_parser() {
 #[tokio::test]
 async fn runtime_app_refusal_legacy_buddy_error_stream_busy_guard_and_anti_echo() {
     let sb = Sandbox::new();
+    #[cfg(any(unix, windows))]
     let store = FlockStore::open(&sb.flock_home.join("flock.db")).unwrap();
 
     // 1. Both dual-mode peers declare supports_gui=true, supports_cli=true, supports_live_stream=true,
     //    and refuse inbound dispatch cleanly when DispatchPreference::AppOnly is configured.
     for variant in CodeBuddyVariant::ALL {
-        let rt = CodeBuddyRuntimeAdapter::new(variant).with_layout(sb.layout.clone());
+        let rt = CodeBuddyRuntimeAdapter::new(variant)
+            .with_layout(sb.layout.clone())
+            .with_flock_home(&sb.flock_home);
         let caps = rt.capabilities();
         assert!(caps.supports_gui && caps.supports_cli && caps.supports_live_stream);
         let app_only = peer_profile(variant, DispatchPreference::AppOnly);
@@ -1049,9 +1105,9 @@ async fn runtime_app_refusal_legacy_buddy_error_stream_busy_guard_and_anti_echo(
                     cwd: None,
                 },
                 messages: vec![],
-                caller_workspace: None,
+                caller_workspace: Some(sb.home.to_string_lossy().into_owned()),
                 is_new_session: true,
-            timeout_secs: None,
+                timeout_secs: Some(15),
             })
             .await
             .unwrap();
@@ -1068,12 +1124,32 @@ async fn runtime_app_refusal_legacy_buddy_error_stream_busy_guard_and_anti_echo(
         );
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         // 2. Modern `buddycn --cli` streams output under AppFirst & CliOnly, binds BusySessionGuard early
-        fs::write(sb.flock_home.join("auth.token"), "secret-tok-1").unwrap();
+        fs::write(sb.flock_home.join("auth.token"), "tok-placeholder").unwrap();
         let captured_mcp_file = sb.home.join("captured-mcp.json");
         let mock_buddycn = sb.home.join("bin/buddycn");
+        #[cfg(windows)]
+        let mock_buddycn = write_cmd_shim(
+            &mock_buddycn,
+            HEADLESS_HELP,
+            r#"
+:args
+if "%~1"=="" goto stream
+if "%~1"=="--mcp-config" copy /y "%~2" "%~dp0..\captured-mcp.json" >nul
+shift /1
+goto args
+:stream
+echo {"type":"system","subtype":"init","session_id":"cb-live-99"}
+echo {"type":"assistant","message":{"content":[{"type":"text","text":"Hello from CN CLI"}]}}
+:wait
+if not exist "%~f0" exit /b 1
+if not exist "%~dpn0.release" goto wait
+echo {"type":"result","subtype":"success","is_error":false,"result":"Hello from CN CLI","session_id":"cb-live-99"}
+"#,
+        );
+        #[cfg(unix)]
         write_exec_script(
             &mock_buddycn,
             &format!(
@@ -1098,8 +1174,8 @@ if [ -n "$mcp_cfg" ] && [ -f "$mcp_cfg" ]; then
   cp "$mcp_cfg" "{}"
 fi
 printf '%s\n' '{{"type":"system","subtype":"init","session_id":"cb-live-99"}}'
-sleep 0.35
 printf '%s\n' '{{"type":"assistant","message":{{"content":[{{"type":"text","text":"Hello from CN CLI"}}]}} }}'
+while [ ! -f "$0.release" ] && [ -f "$0" ]; do sleep 0.02; done
 printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"Hello from CN CLI","session_id":"cb-live-99"}}'
 "#,
                 captured_mcp_file.display()
@@ -1113,7 +1189,7 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
                 .with_flock_home(&sb.flock_home)
                 .with_store(store.clone())
                 .with_ui_tx(ui_tx)
-                .with_binary_override(Some(mock_buddycn), false),
+                .with_binary_override(Some(mock_buddycn.clone()), false),
         );
         let cn_peer = peer_profile(CodeBuddyVariant::Cn, DispatchPreference::AppFirst);
         assert!(rt.is_online(&cn_peer).await);
@@ -1138,19 +1214,28 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
             }],
             caller_workspace: Some(sb.home.to_string_lossy().into_owned()),
             is_new_session: true,
-            timeout_secs: None,
+            timeout_secs: Some(15),
         };
 
         let rt_bg = Arc::clone(&rt);
         let handle = tokio::spawn(async move { rt_bg.dispatch(req).await });
 
-        // Wait until `system:init` binds `cb-live-99` into active_sessions
-        for _ in 0..50 {
-            if rt.is_session_busy("codebuddy_cn", "cb-live-99") {
-                break;
+        // The shim holds back its final result until we have seen live text
+        // and checked that a concurrent dispatch to the discovered ID defers.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let WsUiEvent::StreamDelta(delta) = ui_rx.recv().await.unwrap()
+                    && delta.kind == StreamDeltaKind::Text
+                {
+                    assert_eq!(delta.session_id, "cb-live-99");
+                    assert_eq!(delta.delta, "Hello from CN CLI");
+                    break;
+                }
             }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
+        })
+        .await
+        .expect("expected a text delta before the final result");
+        assert!(rt.is_session_busy("codebuddy_cn", "new-placeholder"));
         assert!(rt.is_session_busy("codebuddy_cn", "cb-live-99"));
 
         // Concurrent dispatch against discovered `cb-live-99` must defer immediately
@@ -1161,18 +1246,24 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
                 session_key: "cb-live-99".to_string(),
                 strategy: SessionStrategy::Existing {
                     session_id: "cb-live-99".to_string(),
-                
                     fallback_to_new: false,
                 },
                 messages: vec![],
-                caller_workspace: None,
+                caller_workspace: Some(sb.home.to_string_lossy().into_owned()),
                 is_new_session: false,
-            timeout_secs: None,
+                timeout_secs: Some(15),
             })
             .await
             .unwrap();
         assert!(!busy_out.delivered);
-        assert!(busy_out.defer_reason.is_some());
+        assert!(
+            busy_out
+                .defer_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("busy"))
+        );
+
+        fs::write(mock_buddycn.with_extension("release"), b"").unwrap();
 
         let outcome = handle.await.unwrap().unwrap();
         assert!(outcome.delivered);
@@ -1185,26 +1276,14 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
             serde_json::from_slice(&fs::read(&captured_mcp_file).unwrap()).unwrap();
         assert_eq!(
             captured["mcpServers"]["flock"]["url"],
-            "http://127.0.0.1:47200/mcp?peer=codebuddy_cn&token=secret-tok-1"
+            "http://127.0.0.1:47200/mcp?peer=codebuddy_cn&token=tok-placeholder"
         );
-
-        // Streamed deltas were emitted
-        let mut saw_text = false;
-        while let Ok(ev) = ui_rx.try_recv() {
-            if let WsUiEvent::StreamDelta(d) = ev
-                && d.kind == StreamDeltaKind::Text
-                && d.delta.contains("Hello from CN CLI")
-            {
-                saw_text = true;
-            }
-        }
-        assert!(saw_text);
 
         // 4. Anti-echo (`sent_via_flock_send`) suppresses duplicate `direct_reply`
         let rt_echo = CodeBuddyRuntimeAdapter::cn()
             .with_layout(sb.layout.clone())
             .with_flock_home(&sb.flock_home)
-            .with_binary_override(Some(sb.home.join("bin/buddycn")), false);
+            .with_binary_override(Some(mock_buddycn), false);
         rt_echo
             .on_outbound_message(
                 "codebuddy_cn",
@@ -1229,13 +1308,12 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
                 session_key: "cb-live-99".to_string(),
                 strategy: SessionStrategy::Existing {
                     session_id: "cb-live-99".to_string(),
-                
                     fallback_to_new: false,
                 },
                 messages: vec![],
-                caller_workspace: None,
+                caller_workspace: Some(sb.home.to_string_lossy().into_owned()),
                 is_new_session: false,
-            timeout_secs: None,
+                timeout_secs: Some(15),
             })
             .await
             .unwrap();
@@ -1243,16 +1321,17 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
         assert_eq!(echo_out.direct_reply, None);
 
         // 5. Workspace-aligned resolve_auto_session never hijacks another repo's session
+        let repo_a = sb.home.join("repo-a").to_string_lossy().into_owned();
+        let repo_b = sb.home.join("repo-b").to_string_lossy().into_owned();
         store
             .upsert_session(&flock_core::SessionRef {
                 peer_id: "codebuddy_cn".to_string(),
                 session_id: "ws-a-session".to_string(),
                 title: Some("Repo A".to_string()),
-                workspace_path: Some("/tmp/repo-a".to_string()),
+                workspace_path: Some(repo_a.clone()),
                 run_state: RunState::Idle,
                 updated_at: 100,
                 summary: None,
-            
                 stalled: false,
                 busy_since: None,
             })
@@ -1262,7 +1341,7 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
                 &cn_peer,
                 &AdapterRoutingContext {
                     room_id: "r1".to_string(),
-                    caller_workspace: Some("/tmp/repo-a".to_string()),
+                    caller_workspace: Some(format!("{}/", repo_a.replace('\\', "/"))),
                     strategy: SessionStrategy::Auto,
                 }
             )
@@ -1276,7 +1355,7 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
                 &cn_peer,
                 &AdapterRoutingContext {
                     room_id: "r1".to_string(),
-                    caller_workspace: Some("/tmp/repo-b".to_string()),
+                    caller_workspace: Some(repo_b),
                     strategy: SessionStrategy::Auto,
                 }
             )
@@ -1321,7 +1400,7 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
             .list_sessions(
                 &cn_peer,
                 &SessionFilter {
-                    workspace_path: Some("/tmp/repo-a".to_string()),
+                    workspace_path: Some(repo_a.clone()),
                     ..Default::default()
                 },
             )
@@ -1346,15 +1425,26 @@ fn sessiongraph_skips_corrupt_sqlite_db_without_sidecars() {
     assert!(!sb.codebuddy_home.join("codebuddy.db-shm").exists());
 }
 
+#[cfg(any(unix, windows))]
 #[tokio::test]
 async fn runtime_abort_restores_idle_for_codebuddy_cn() {
     let sb = Sandbox::new();
     let store = FlockStore::open(&sb.flock_home.join("flock.db")).unwrap();
 
-    #[cfg(unix)]
     {
         let bin_dir = sb.home.join(".local/bin");
         let cn_bin = bin_dir.join("buddycn");
+        #[cfg(windows)]
+        let cn_bin = write_cmd_shim(
+            &cn_bin,
+            HEADLESS_HELP,
+            r#"
+echo {"type":"system","subtype":"init","session_id":"cbcn-sess-7"}
+:wait
+if exist "%~f0" goto wait
+"#,
+        );
+        #[cfg(unix)]
         write_exec_script(
             &cn_bin,
             r#"#!/bin/sh
@@ -1398,12 +1488,12 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"d
             messages: vec![],
             caller_workspace: None,
             is_new_session: true,
-            timeout_secs: None,
+            timeout_secs: Some(15),
         };
 
         let rt_bg = Arc::clone(&rt);
         let handle = tokio::spawn(async move { rt_bg.dispatch(req).await });
-        for _ in 0..50 {
+        for _ in 0..250 {
             if rt.is_session_busy("codebuddy_cn", "cbcn-sess-7") {
                 break;
             }
@@ -1413,8 +1503,17 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"d
 
         // Abort mid-flight -> BusySessionGuard::drop must clear busy state and restore Idle
         handle.abort();
-        let _ = handle.await;
+        assert!(handle.await.unwrap_err().is_cancelled());
+        assert!(!rt.is_session_busy("codebuddy_cn", "new-abort"));
         assert!(!rt.is_session_busy("codebuddy_cn", "cbcn-sess-7"));
+        assert_eq!(
+            store
+                .get_session("codebuddy_cn", "cbcn-sess-7")
+                .unwrap()
+                .unwrap()
+                .run_state,
+            RunState::Idle
+        );
         assert!(rt.is_session_idle(&peer, "cbcn-sess-7").await.unwrap());
     }
 }
@@ -1423,6 +1522,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"d
 async fn cli_stream_omits_mcp_config_when_shared_mcp_json_active_and_surfaces_jsonl_errors() {
     let sb = Sandbox::new();
     fs::create_dir_all(&sb.codebuddy_home).unwrap();
+    #[cfg(any(unix, windows))]
     let store = FlockStore::open(&sb.flock_home.join("flock.db")).unwrap();
 
     // Apply `codebuddy_cn` so `mcp.json` has an active, token-synced `mcpServers.flock`
@@ -1449,7 +1549,7 @@ async fn cli_stream_omits_mcp_config_when_shared_mcp_json_active_and_surfaces_js
     assert!(!should_omit_temp_mcp_config(
         CodeBuddyCliCapability::IdeWrapperWithCliFlag,
         Some(&sb.layout.mcp_json_path()),
-        "stale-wrong-token",
+        "stale-placeholder",
     ));
 
     // - `disabled: true` -> do NOT omit
@@ -1470,11 +1570,27 @@ async fn cli_stream_omits_mcp_config_when_shared_mcp_json_active_and_surfaces_js
         &token,
     ));
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         // 1. Live mock `buddycn --cli` with active `mcp.json` MUST NOT receive `--mcp-config`
         let argv_dump_cn = sb.home.join("argv-cn.txt");
         let mock_buddycn = sb.home.join("bin/buddycn-omit");
+        #[cfg(windows)]
+        let mock_buddycn = write_cmd_shim(
+            &mock_buddycn,
+            HEADLESS_HELP,
+            r#"
+:args
+if "%~1"=="" goto stream
+>>"%~dp0..\argv-cn.txt" echo(%~1
+shift /1
+goto args
+:stream
+echo {"type":"system","subtype":"init","session_id":"omit-sess-1"}
+echo {"type":"result","subtype":"success","is_error":false,"result":"Total peers: 9.","session_id":"omit-sess-1"}
+"#,
+        );
+        #[cfg(unix)]
         write_exec_script(
             &mock_buddycn,
             &format!(
@@ -1508,15 +1624,16 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
                     cwd: Some(sb.home.to_string_lossy().into_owned()),
                 },
                 messages: vec![],
-                caller_workspace: None,
+                caller_workspace: Some(sb.home.to_string_lossy().into_owned()),
                 is_new_session: true,
-            timeout_secs: None,
+                timeout_secs: Some(15),
             })
             .await
             .unwrap();
         assert!(cn_out.delivered);
         assert_eq!(cn_out.direct_reply.as_deref(), Some("Total peers: 9."));
         let recorded_cn_args = fs::read_to_string(&argv_dump_cn).unwrap();
+        assert!(recorded_cn_args.lines().any(|l| l == "stream-json"));
         assert!(
             !recorded_cn_args.lines().any(|l| l == "--mcp-config"),
             "expected --mcp-config to be omitted when mcp.json is active, got:\n{recorded_cn_args}"
@@ -1540,6 +1657,18 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
         .unwrap();
 
         let mock_err_cli = sb.home.join("bin/buddycn-err");
+        #[cfg(windows)]
+        let mock_err_cli = write_cmd_shim(
+            &mock_err_cli,
+            HEADLESS_HELP,
+            &format!(
+                r#"
+echo {{"type":"system","subtype":"init","session_id":"{err_sid}"}}
+echo {{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["The agent could not complete this request."],"session_id":"{err_sid}"}}
+"#
+            ),
+        );
+        #[cfg(unix)]
         write_exec_script(
             &mock_err_cli,
             &format!(
@@ -1571,9 +1700,9 @@ printf '%s\n' '{{"type":"result","subtype":"error_during_execution","is_error":t
                     cwd: None,
                 },
                 messages: vec![],
-                caller_workspace: None,
+                caller_workspace: Some(sb.home.to_string_lossy().into_owned()),
                 is_new_session: true,
-            timeout_secs: None,
+                timeout_secs: Some(15),
             })
             .await
             .unwrap_err();
@@ -1585,6 +1714,17 @@ printf '%s\n' '{{"type":"result","subtype":"error_during_execution","is_error":t
 
         // 4. Generic error without session JSONL falls back to stderr diagnostics
         let mock_stderr_cli = sb.home.join("bin/buddycn-stderr");
+        #[cfg(windows)]
+        let mock_stderr_cli = write_cmd_shim(
+            &mock_stderr_cli,
+            HEADLESS_HELP,
+            r#"
+echo Host MCP proxy connection refused 1>&2
+echo {"type":"result","subtype":"error_during_execution","is_error":true,"errors":["The agent could not complete this request."]}
+exit /b 1
+"#,
+        );
+        #[cfg(unix)]
         write_exec_script(
             &mock_stderr_cli,
             r#"#!/bin/sh
@@ -1595,7 +1735,7 @@ if [ "$1" = "--help" ]; then
   echo "  --output-format <format>"
   exit 0
 fi
-echo "Host MCP proxy connection refused on unix socket" >&2
+echo "Host MCP proxy connection refused" >&2
 printf '%s\n' '{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["The agent could not complete this request."]}'
 exit 1
 "#,
@@ -1615,15 +1755,15 @@ exit 1
                     cwd: None,
                 },
                 messages: vec![],
-                caller_workspace: None,
+                caller_workspace: Some(sb.home.to_string_lossy().into_owned()),
                 is_new_session: true,
-            timeout_secs: None,
+                timeout_secs: Some(15),
             })
             .await
             .unwrap_err();
         let err2_msg = err2.to_string();
         assert!(
-            err2_msg.contains("Host MCP proxy connection refused on unix socket"),
+            err2_msg.contains("Host MCP proxy connection refused"),
             "expected stderr error detail, got: {err2_msg}"
         );
     }
@@ -1656,19 +1796,15 @@ fn installer_migrates_legacy_4_peer_stash_on_rollback() {
     assert_eq!(fs::read(sb.layout.settings_path()).unwrap(), orig_settings);
 }
 
+#[cfg(any(unix, windows))]
 #[tokio::test]
 async fn runtime_can_push_inbound_legacy_wrapper_vs_headless_cli() {
-    use std::os::unix::fs::PermissionsExt;
-
     let sb = Sandbox::new();
     let legacy_bin = sb.home.join("bin/codebuddy-legacy");
-    fs::create_dir_all(legacy_bin.parent().unwrap()).unwrap();
-    fs::write(
-        &legacy_bin,
-        "#!/bin/sh\necho 'CodeBuddy Desktop Launcher (legacy, no --cli or -p)'\nexit 0\n",
-    )
-    .unwrap();
-    fs::set_permissions(&legacy_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    #[cfg(windows)]
+    let legacy_bin = write_cmd_shim(&legacy_bin, "Usage: buddycn [options]", "exit /b 1");
+    #[cfg(unix)]
+    write_exec_script(&legacy_bin, "#!/bin/sh\necho 'Usage: buddycn [options]'\n");
 
     let rt_legacy = CodeBuddyRuntimeAdapter::cn()
         .with_layout(sb.layout.clone())
@@ -1685,12 +1821,13 @@ async fn runtime_can_push_inbound_legacy_wrapper_vs_headless_cli() {
     assert!(!rt_legacy.can_push_inbound(&app_only).await);
 
     let headless_bin = sb.home.join("bin/buddycn-headless");
-    fs::write(
+    #[cfg(windows)]
+    let headless_bin = write_cmd_shim(&headless_bin, HEADLESS_HELP, "exit /b 0");
+    #[cfg(unix)]
+    write_exec_script(
         &headless_bin,
         "#!/bin/sh\nif [ \"$1\" = \"--help\" ]; then\n  echo \"Usage: buddycn --cli -- [options]\"\n  echo \"  -p, --print\"\n  exit 0\nfi\nexit 0\n",
-    )
-    .unwrap();
-    fs::set_permissions(&headless_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let rt_headless = CodeBuddyRuntimeAdapter::cn()
         .with_layout(sb.layout.clone())
