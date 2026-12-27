@@ -13,7 +13,9 @@
 //!   `outcome.sent_via_flock_send` is true OR `on_outbound_message`/`FlockStore` shows a
 //!   `flock_send` post during the turn.
 
-use crate::cli_stream::{DEFAULT_QODER_CLI_TIMEOUT, QoderCliMode, run_qoder_command};
+use crate::cli_stream::{
+    DEFAULT_QODER_CLI_TIMEOUT, QoderCliMode, QoderStreamParser, run_qoder_command_with_delivery,
+};
 use crate::layout::{QODER_PEER_ID, QoderCliCommand, QoderLayout, is_executable_file};
 use crate::session_log::{
     fallback_title_from_text, parse_qoder_log_file, qoder_fallback_id, workspace_path_key,
@@ -671,19 +673,23 @@ impl HarnessRuntimeAdapter for QoderRuntimeAdapter {
             .map(Duration::from_secs)
             .unwrap_or(self.cli_timeout);
 
-        let outcome = run_qoder_command(
-            &qoder_cmd,
-            &search_dirs,
-            &mode,
-            &prompt,
+        let parser = QoderStreamParser::new(
             &req.peer.id,
             &req.session_key,
             Some(req.room_id.clone()),
             first_msg.map(|m| m.id.clone()),
+        );
+        let outcome = run_qoder_command_with_delivery(
+            &qoder_cmd,
+            &search_dirs,
+            &mode,
+            &prompt,
+            parser,
             self.ui_tx.as_ref(),
             Some(&on_session_discovered),
             effective_timeout,
             req.peer.permissions.skip_permissions,
+            || self.was_sent_via_flock_send(&req.room_id, &req.peer.id, dispatch_started_at),
         )
         .await?;
 
@@ -701,9 +707,7 @@ impl HarnessRuntimeAdapter for QoderRuntimeAdapter {
 
         // Dual echo suppression: suppress duplicate stdout `direct_reply` if Qoder already
         // called `flock_send` during the stream OR posted via MCP into `FlockStore`.
-        let direct_reply = if outcome.sent_via_flock_send
-            || self.was_sent_via_flock_send(&req.room_id, &req.peer.id, dispatch_started_at)
-        {
+        let direct_reply = if outcome.sent_via_flock_send {
             None
         } else {
             outcome.reply_text

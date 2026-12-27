@@ -200,6 +200,7 @@ impl QoderStreamParser {
         // A tool can fail and still be followed by a successful final result.
         if ev_type != "tool_result"
             && (val.get("is_error").and_then(Value::as_bool) == Some(true)
+                || (ev_type == "result" && tool_result_is_error(&val) == Some(true))
                 || val
                     .get("subtype")
                     .and_then(Value::as_str)
@@ -511,11 +512,11 @@ impl QoderStreamParser {
             .unwrap_or_default();
         let is_error = tool_result_is_error(obj);
 
-        if is_error != Some(true)
-            && resolved_name
-                .as_deref()
-                .is_some_and(is_flock_send_tool_name)
-        {
+        if is_error == Some(true) {
+            // Progress emitted before the failure cannot establish recovery.
+            self.text_chunks.clear();
+            self.streamed_text_buf.clear();
+        } else if resolved_name.as_deref().is_some_and(is_flock_send_tool_name) {
             self.sent_via_flock_send = true;
         }
 
@@ -543,7 +544,7 @@ impl QoderStreamParser {
         }
     }
 
-    /// Consumes the parser and returns the final [`QoderStreamSummary`].
+    /// A completed stream requires a nonblank reply or a confirmed Flock send.
     pub fn finish(self) -> QoderStreamSummary {
         let final_response = self
             .authoritative_result
@@ -559,10 +560,11 @@ impl QoderStreamParser {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
+        let missing_reply = final_response.is_none() && !self.sent_via_flock_send;
         QoderStreamSummary {
             session_id: self.discovered_session_id,
             final_response,
-            is_error: self.is_error,
+            is_error: self.is_error || missing_reply,
             error_message: self.error_message,
             sent_via_flock_send: self.sent_via_flock_send,
         }
@@ -638,6 +640,35 @@ pub async fn run_qoder_command(
     on_session_discovered: Option<&(dyn Fn(&str) + Send + Sync)>,
     timeout: Duration,
     skip_permissions: bool,
+) -> Result<QoderCliRunOutcome> {
+    run_qoder_command_with_delivery(
+        cli_cmd,
+        search_dirs,
+        mode,
+        prompt,
+        QoderStreamParser::new(peer_id, initial_session_id, room_id, message_id),
+        ui_tx,
+        on_session_discovered,
+        timeout,
+        skip_permissions,
+        || false,
+    )
+    .await
+}
+
+// The runtime can independently confirm a room post even if the CLI omitted its tool result.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_qoder_command_with_delivery(
+    cli_cmd: &QoderCliCommand,
+    search_dirs: &[PathBuf],
+    mode: &QoderCliMode,
+    prompt: &str,
+    mut parser: QoderStreamParser,
+    ui_tx: Option<&broadcast::Sender<WsUiEvent>>,
+    on_session_discovered: Option<&(dyn Fn(&str) + Send + Sync)>,
+    timeout: Duration,
+    skip_permissions: bool,
+    was_sent: impl FnOnce() -> bool + Send,
 ) -> Result<QoderCliRunOutcome> {
     let raw_args = build_qoder_args(mode, prompt, skip_permissions);
     let (program, spawn_args, bundled_electron) = match cli_cmd {
@@ -722,12 +753,6 @@ pub async fn run_qoder_command(
         String::from_utf8_lossy(&buf).into_owned()
     });
 
-    let mut parser = QoderStreamParser::new(
-        peer_id,
-        initial_session_id,
-        room_id.clone(),
-        message_id.clone(),
-    );
     let mut raw_stdout = String::new();
     let mut last_notified_sid: Option<String> = None;
     let ui_tx_clone = ui_tx.cloned();
@@ -816,65 +841,64 @@ pub async fn run_qoder_command(
 
     let stderr_text = stderr_task.await.unwrap_or_default();
 
+    finish_command(parser, status, &raw_stdout, &stderr_text, ui_tx, was_sent)
+}
+
+fn finish_command(
+    mut parser: QoderStreamParser,
+    status: std::process::ExitStatus,
+    raw_stdout: &str,
+    stderr_text: &str,
+    ui_tx: Option<&broadcast::Sender<WsUiEvent>>,
+    was_sent: impl FnOnce() -> bool,
+) -> Result<QoderCliRunOutcome> {
     if !status.success() {
-        let parsed_err = parser.error_message.clone();
-        let detail = parsed_err
+        let detail = parser
+            .error_message
             .filter(|s| !s.trim().is_empty())
-            .or_else(|| first_non_empty_excerpt(&stderr_text))
-            .or_else(|| first_non_empty_excerpt(&raw_stdout))
+            .or_else(|| first_non_empty_excerpt(stderr_text))
+            .or_else(|| first_non_empty_excerpt(raw_stdout))
             .unwrap_or_else(|| format!("exit status {status}"));
         return Err(FlockError::Internal(format!(
             "qoder CLI failed: {detail}"
         )));
     }
 
-    let parsed_any_json = parser.parsed_any_json();
-    let emitted_any_delta = parser.emitted_any_delta();
-    let summary = parser.finish();
+    // Resolve both alternative delivery paths before checking for an empty reply.
+    if !parser.parsed_any_json() && !raw_stdout.trim().is_empty() {
+        let text = raw_stdout.trim().to_owned();
+        if let Some(tx) = ui_tx {
+            let delta = parser.make_delta(StreamDeltaKind::Text, text.clone());
+            let _ = tx.send(WsUiEvent::StreamDelta(delta));
+        }
+        parser.authoritative_result = Some(text);
+    }
+    if !parser.is_error && !parser.sent_via_flock_send {
+        parser.sent_via_flock_send = was_sent();
+    }
 
+    let stream_failed = parser.is_error;
+    let summary = parser.finish();
     if summary.is_error {
         let detail = summary
             .error_message
             .filter(|s| !s.trim().is_empty())
-            .or_else(|| first_non_empty_excerpt(&stderr_text))
-            .unwrap_or_else(|| "qoder CLI reported stream error".to_string());
+            .or_else(|| first_non_empty_excerpt(stderr_text))
+            .unwrap_or_else(|| {
+                if stream_failed {
+                    "qoder CLI reported stream error".to_owned()
+                } else {
+                    "qoder CLI returned no reply".to_owned()
+                }
+            });
         return Err(FlockError::Internal(format!(
             "qoder CLI failed: {detail}"
         )));
     }
 
-    // Fallback when `qoder` emits plain text instead of NDJSON (e.g. stub scripts).
-    let final_reply = if !parsed_any_json {
-        let trimmed = raw_stdout.trim();
-        if trimmed.is_empty() {
-            None
-        } else {
-            if !emitted_any_delta
-                && let Some(tx) = ui_tx
-            {
-                let _ = tx.send(WsUiEvent::StreamDelta(StreamDeltaPayload {
-                    peer_id: peer_id.to_string(),
-                    session_id: initial_session_id.to_string(),
-                    room_id,
-                    message_id,
-                    kind: StreamDeltaKind::Text,
-                    delta: trimmed.to_string(),
-                    call_id: None,
-                    tool_name: None,
-                    tool_input: None,
-                    tool_output: None,
-                    is_error: None,
-                }));
-            }
-            Some(trimmed.to_string())
-        }
-    } else {
-        summary.final_response
-    };
-
     Ok(QoderCliRunOutcome {
         session_id: summary.session_id,
-        reply_text: final_reply,
+        reply_text: summary.final_response,
         sent_via_flock_send: summary.sent_via_flock_send,
     })
 }
@@ -974,4 +998,96 @@ fn first_non_empty_excerpt(text: &str) -> Option<String> {
         return None;
     }
     Some(trimmed.chars().take(400).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_requires_text_or_confirmed_delivery_after_successful_exit() {
+        let parser = || QoderStreamParser::new("qoder", "session", None, None);
+        let ok = std::process::ExitStatus::default();
+        let missing = finish_command(parser(), ok, " ", "", None, || false).unwrap_err();
+        assert!(missing.to_string().contains("no reply"));
+
+        let plain = finish_command(parser(), ok, " plain text\n", "", None, || false).unwrap();
+        assert_eq!(plain.reply_text.as_deref(), Some("plain text"));
+
+        let sent = finish_command(parser(), ok, "", "", None, || true).unwrap();
+        assert!(sent.sent_via_flock_send);
+        assert_eq!(sent.reply_text, None);
+
+        let mut stopped = parser();
+        stopped.parse_line(r#"{"type":"error","message":"stopped"}"#);
+        let err = finish_command(stopped, ok, "", "", None, || true).unwrap_err();
+        assert!(err.to_string().contains("stopped"));
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn nonzero_exit_wins_even_with_a_reply_and_a_confirmed_send() {
+        #[cfg(unix)]
+        use std::os::unix::process::ExitStatusExt;
+        #[cfg(windows)]
+        use std::os::windows::process::ExitStatusExt;
+
+        let status = std::process::ExitStatus::from_raw(1 << 8);
+        let mut parser = QoderStreamParser::new("qoder", "session", None, None);
+        parser.parse_line(r#"{"type":"tool_result","name":"flock_send","is_error":false}"#);
+        parser.parse_line(r#"{"type":"result","result":"done"}"#);
+        let err = finish_command(parser, status, "", "exit failure", None, || true).unwrap_err();
+        assert!(err.to_string().contains("exit failure"));
+    }
+
+    #[test]
+    fn no_reply_without_a_confirmed_send_is_an_error() {
+        for line in [
+            "",
+            r#"{"type":"system","subtype":"init"}"#,
+            r#"{"type":"tool_result","is_error":true,"name":"flock_send"}"#,
+            r#"{"type":"result","result":"  "}"#,
+        ] {
+            let mut parser = QoderStreamParser::new("qoder", "session", None, None);
+            parser.parse_line(line);
+            let summary = parser.finish();
+            assert!(summary.is_error, "{line}");
+            assert!(summary.final_response.is_none());
+        }
+
+        let mut parser = QoderStreamParser::new("qoder", "session", None, None);
+        parser.parse_line(r#"{"type":"tool_result","name":"flock_send","is_error":false}"#);
+        let summary = parser.finish();
+        assert!(summary.sent_via_flock_send);
+        assert!(!summary.is_error);
+        assert!(summary.final_response.is_none());
+    }
+
+    #[test]
+    fn a_failed_tool_needs_a_later_reply_and_cannot_hide_a_terminal_error() {
+        let mut parser = QoderStreamParser::new("qoder", "session", None, None);
+        parser.parse_line(r#"{"type":"assistant","text":"checking"}"#);
+        parser.parse_line(r#"{"type":"tool_result","is_error":true}"#);
+        assert!(parser.finish().is_error);
+
+        let mut recovered = QoderStreamParser::new("qoder", "session", None, None);
+        recovered.parse_line(r#"{"type":"tool_result","is_error":true}"#);
+        recovered.parse_line(r#"{"type":"assistant","text":"recovered"}"#);
+        let summary = recovered.finish();
+        assert!(!summary.is_error);
+        assert_eq!(summary.final_response.as_deref(), Some("recovered"));
+
+        for line in [
+            r#"{"type":"error","message":"stopped"}"#,
+            r#"{"type":"result","status":"FAILED","result":"stopped"}"#,
+            r#"{"type":"result","isError":true,"result":"stopped"}"#,
+        ] {
+            let mut parser = QoderStreamParser::new("qoder", "session", None, None);
+            parser.parse_line(r#"{"type":"tool_result","is_error":true}"#);
+            parser.parse_line(line);
+            let summary = parser.finish();
+            assert!(summary.is_error, "{line}");
+            assert_eq!(summary.error_message.as_deref(), Some("stopped"));
+        }
+    }
 }
