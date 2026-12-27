@@ -9,7 +9,7 @@ import { createResourceStore, subscribeWs, type Resource } from "../runtime";
 import { rows } from "../runtime/decode";
 import { bindNavigation, getScopeId, subscribeScope } from "../runtime/scope";
 import { createCommandLogQueue } from "../runtime/commandLogs";
-import { useConnection } from "../runtime/connection";
+import { useHubEvents } from "./useHubEvents";
 import { createDeliveryLock, createRoomStore } from "../features/rooms";
 import { selectPairQueue } from "../features/federation";
 import { useNotifications } from "../runtime/notifications";
@@ -71,7 +71,15 @@ export function useDesktopController(scopeId: number) {
   const [powerError, setPowerError] = useState<string | null>(null);
   const sleepingRef = useRef(false);
   sleepingRef.current = sleeping;
-  const refreshInFlightRef = useRef(false);
+  const refreshInFlightRef = useRef<AbortController | null>(null);
+  const retire = useCallback(() => {
+    refreshInFlightRef.current?.abort();
+    refreshInFlightRef.current = null;
+  }, []);
+  useLayoutEffect(() => {
+    const detach = subscribeScope(retire);
+    return () => { detach(); retire(); };
+  }, [scopeId, retire]);
   // HTTP reads may finish after a newer WS snapshot, push or explicit refresh.
   const revision = useRef({
     peers: 0, sessions: 0, rooms: 0, deliveries: 0, goals: 0, federation: 0,
@@ -90,23 +98,32 @@ export function useDesktopController(scopeId: number) {
   const [peers, setPeers] = useState<PeerStatusSummary[]>([]);
   const [harnesses, setHarnesses] = useState<HarnessDetection[]>([]);
   const [sessions, setSessions] = useState<SessionRef[]>([]);
-  const [rooms, setRooms] = useState<Room[]>([]);
+  const [rooms, renderRooms] = useState<Room[]>([]);
+  const roomsRef = useRef<Room[]>([]);
+  const setRooms = useCallback((update: Room[] | ((prev: Room[]) => Room[])) => {
+    const next = typeof update === "function" ? update(roomsRef.current) : update;
+    roomsRef.current = next;
+    renderRooms(next);
+  }, []);
   const [roomRead, setRoomRead] = useState<Pick<Resource<Room[]>, "status" | "refreshing" | "error">>({
     status: "loading", refreshing: false, error: null,
   });
   const [roomStore] = useState(() => createRoomStore());
   useEffect(() => bindRoomStore(roomStore), [roomStore]);
-  const [selectedRoomId, setSelectedRoomId] = useState<string>("");
+  const [selectedRoomId, renderSelection] = useState("");
+  const selectedRoomRef = useRef("");
+  const setSelectedRoomId = useCallback((id: string) => {
+    selectedRoomRef.current = id;
+    renderSelection(id);
+  }, []);
+  const [snapshotVersion, newSnapshot] = useReducer((version: number) => version + 1, 0);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
-  const messageReads = useMemo(() => createResourceStore(
-    async (roomId) => {
-      const before = new Set(messagesRef.current.filter((m) => m.room_id === roomId).map((m) => m.id));
-      return { before, items: await api.listRoomMessages(roomId) };
-    },
-    (snapshot) => snapshot.items.length === 0
-  ), []);
+  const [messageReads, setMessageReads] = useState(() => createResourceStore<{
+    before: Set<string>; items: ChatMessage[];
+  }>(async () => { throw new Error("No room selected"); }));
+  const history = useRef<{ id: string; refresh: () => void; cancel: () => void } | null>(null);
   const [deliveries, setDeliveries] = useState<DeliveryRecord[]>([]);
   const [goals, setGoals] = useState<GoalDetail[]>([]);
   const [federationStatus, setFederationStatus] = useState<FederationStatusResponse | null>(null);
@@ -132,8 +149,6 @@ export function useDesktopController(scopeId: number) {
   const [onboardingOpen, setOnboardingOpen] = useState<boolean>(() => onboardingState.status === "dismissed");
   const [peerAvatars, setPeerAvatars] = useState<Record<string, string>>({});
   const setupCheckedRef = useRef(false);
-  const selectedRoomRef = useRef(selectedRoomId);
-  selectedRoomRef.current = selectedRoomId;
   const knownHarnessesRef = useRef<Map<
     string,
     { installed: boolean; applied: boolean }
@@ -146,7 +161,7 @@ export function useDesktopController(scopeId: number) {
     if (target.tab === "rooms" && target.roomId !== undefined) setSelectedRoomId(target.roomId);
     if (target.tab === "goals" && target.goalId !== undefined) setSelectedGoalId(target.goalId);
     setRoute(target);
-  }, [scopeId]);
+  }, [scopeId, setSelectedRoomId]);
   useLayoutEffect(() => bindNavigation(navigate), [navigate]);
   const desktop = useMemo(() => ({
     scopeId, route, navigate, subscribeWs, online, paused, sleeping,
@@ -250,7 +265,9 @@ export function useDesktopController(scopeId: number) {
   const refreshAll = useCallback(
     async (opts?: { includeSessions?: boolean; passive?: boolean }) => {
       if (scopeId !== getScopeId() || refreshInFlightRef.current) return;
-      refreshInFlightRef.current = true;
+      const request = new AbortController();
+      refreshInFlightRef.current = request;
+      const retired = () => request.signal.aborted || scopeId !== getScopeId();
       const includeSessions = opts?.includeSessions ?? true;
       const passive = opts?.passive ?? false;
       try {
@@ -259,14 +276,14 @@ export function useDesktopController(scopeId: number) {
         const current = (key: keyof typeof started) => started[key] === revision.current[key];
         if (!skipLists) setRoomRead(prev => ({ ...prev, refreshing: prev.status !== "loading" }));
         const [h, st, roomResult, delivs, gls] = await Promise.all([
-          api.healthz(),
-          api.status({ passive }),
-          skipLists ? null : api.listRooms().catch((e: unknown) => e instanceof Error ? e : new Error(String(e))),
-          skipLists ? null : api.listDeliveries().catch(() => null),
-          skipLists ? null : api.listGoals().catch(() => null),
+          api.healthz({ signal: request.signal }),
+          api.status({ passive, signal: request.signal }),
+          skipLists ? null : api.listRooms({ signal: request.signal }).catch((e: unknown) => e instanceof Error ? e : new Error(String(e))),
+          skipLists ? null : api.listDeliveries({ signal: request.signal }).catch(() => null),
+          skipLists ? null : api.listGoals(undefined, { signal: request.signal }).catch(() => null),
           skipLists ? null : refreshFederation(),
         ]);
-        if (scopeId !== getScopeId()) return;
+        if (retired()) return;
         const rms = Array.isArray(roomResult) ? roomResult : null;
         if (!skipLists) {
           if (current("rooms")) {
@@ -293,12 +310,23 @@ export function useDesktopController(scopeId: number) {
         if (current("sleep") && typeof st.idle_sleep_minutes === "number") {
           setIdleSleepMinutes(st.idle_sleep_minutes);
         }
-        if (rms && current("rooms")) setRooms(rms);
+        if (rms && current("rooms")) {
+          setRooms(rms);
+          if (!rms.some(r => r.id === selectedRoomRef.current)) {
+            setSelectedRoomId(rms.find(r => !r.archived)?.id ?? "");
+          }
+        }
         if (delivs && current("deliveries")) setDeliveries(delivs);
         if (gls && current("goals")) setGoals(gls);
         setOnline(true);
         setReconnecting(false);
         setAuthSyncing(false);
+
+        // Room history has its own lifetime. A slow peer or room must not
+        // block the next health poll, and ambient WS activity cannot starve it.
+        if (!skipLists && !st.sleeping && history.current?.id === selectedRoomRef.current) {
+          history.current.refresh();
+        }
 
         if (includeSessions && !st.sleeping && current("sessions") && current("peers")) {
           // Only query local online peers here; remote federated peers update on-demand / via WS
@@ -307,9 +335,9 @@ export function useDesktopController(scopeId: number) {
             (p) => p.endpoint.kind === "local" && p.online
           );
           const sessionLists = await Promise.allSettled(
-            localOnlinePeers.map((p) => api.listPeerSessions(p.id))
+            localOnlinePeers.map((p) => api.listPeerSessions(p.id, undefined, { signal: request.signal }))
           );
-          if (scopeId !== getScopeId()) return;
+          if (retired()) return;
           const fetchedIds = new Set<string>();
           const flat = sessionLists.flatMap((result, index) => {
             const id = localOnlinePeers[index].id;
@@ -323,23 +351,11 @@ export function useDesktopController(scopeId: number) {
             ...flat,
           ]);
         }
-
-        if (rms && current("rooms")) {
-          const activeFallbackRoom = rms.find((r) => !r.archived)?.id ?? "";
-          const targetRoom =
-            rms.length === 0
-              ? ""
-              : rms.some((r) => r.id === selectedRoomRef.current)
-                ? selectedRoomRef.current
-                : activeFallbackRoom;
-
-          if (targetRoom !== selectedRoomRef.current) {
-            setSelectedRoomId(targetRoom);
-          } else if (targetRoom && !st.sleeping) {
-            await messageReads.refresh(targetRoom);
-          }
-        }
       } catch (err) {
+        if (retired()) return;
+        const error = err instanceof Error ? err : new Error(String(err));
+        setRoomRead(prev => prev.status === "loading"
+          ? { status: "error", error, refreshing: false } : prev);
         if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
           setAuthSyncing(true);
         } else {
@@ -350,22 +366,48 @@ export function useDesktopController(scopeId: number) {
         setOnline(false);
         setReconnecting(true);
       } finally {
-        refreshInFlightRef.current = false;
-        setRoomRead(prev => prev.refreshing ? { ...prev, refreshing: false } : prev);
+        if (refreshInFlightRef.current === request) {
+          refreshInFlightRef.current = null;
+          setRoomRead(prev => prev.refreshing ? { ...prev, refreshing: false } : prev);
+        }
       }
     },
-    [markRead, messageReads, scopeId, refreshFederation]
+    [markRead, setRooms, setSelectedRoomId, scopeId, refreshFederation]
   );
 
-  // Selection and polling share the same flight. Never replace messages on a failed read.
+  // An initial WS snapshot can retire the bootstrap poll before it supplied
+  // daemon metadata. Fetch only the fields missing from that snapshot.
   useEffect(() => {
-    if (!selectedRoomId) {
-      markRead("messages", false);
-      return;
-    }
-    if (!online || sleeping || scopeId !== getScopeId()) return;
+    if (!online || health || !snapshotVersion || refreshInFlightRef.current) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    void Promise.all([api.healthz({ signal }), api.status({ passive: true, signal })])
+      .then(([info, state]) => {
+        if (signal.aborted || scopeId !== getScopeId()) return;
+        setHealth(info);
+        setUptimeSecs(state.uptime_secs);
+      })
+      .catch(() => { /* The next passive poll retries metadata. */ });
+    return () => controller.abort();
+  }, [online, health, scopeId, snapshotVersion]);
+
+  // Only join reads within one visit. A reconnect snapshot also starts a
+  // fresh visit, even if the room ID and online state never changed.
+  const readingRoom = activeTab === "rooms" && online && !sleeping;
+  useLayoutEffect(() => {
+    markRead("messages", false);
+    if (!readingRoom || !selectedRoomId || scopeId !== getScopeId()) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const reads = createResourceStore(async (id) => {
+      if (signal.aborted || id !== selectedRoomId) throw new Error("Room selection changed");
+      const before = new Set(messagesRef.current.filter(m => m.room_id === id).map(m => m.id));
+      return { before, items: await api.listRoomMessages(id, undefined, { signal }) };
+    }, snapshot => snapshot.items.length === 0);
+    setMessageReads(reads);
     const accept = () => {
-      const { status, data, refreshing } = messageReads.getSnapshot(selectedRoomId);
+      if (signal.aborted || selectedRoomRef.current !== selectedRoomId || scopeId !== getScopeId()) return;
+      const { status, data, refreshing } = reads.getSnapshot(selectedRoomId);
       if (refreshing || status === "loading") return;
       markRead("messages", status === "error");
       if (status === "error" || !data) return;
@@ -382,10 +424,20 @@ export function useDesktopController(scopeId: number) {
         ),
       ]);
     };
-    const unsubscribe = messageReads.subscribe(selectedRoomId, accept);
-    void messageReads.refresh(selectedRoomId);
-    return unsubscribe;
-  }, [online, sleeping, selectedRoomId, scopeId, messageReads, roomStore, markRead]);
+    const unsubscribe = reads.subscribe(selectedRoomId, accept);
+    const refresh = () => { void reads.refresh(selectedRoomId); };
+    const cancel = () => {
+      if (signal.aborted) return;
+      history.current = null;
+      unsubscribe();
+      controller.abort();
+      reads.dispose();
+    };
+    history.current = { id: selectedRoomId, refresh, cancel };
+    const detach = subscribeScope(cancel);
+    refresh();
+    return () => { detach(); cancel(); };
+  }, [readingRoom, selectedRoomId, snapshotVersion, scopeId, roomStore, markRead]);
 
   function applyDelivery(delivery: DeliveryRecord) {
     revision.current.deliveries++;
@@ -400,9 +452,16 @@ export function useDesktopController(scopeId: number) {
   }
 
   function receive(parsed: WsUiEvent) {
+    if (scopeId !== getScopeId()) return;
     switch (parsed.type) {
       case "snapshot": {
         const snap = parsed.payload;
+        retire();
+        history.current?.cancel();
+        newSnapshot();
+        setOnline(true);
+        setReconnecting(false);
+        setAuthSyncing(false);
         const rev = revision.current;
         rev.peers++;
         rev.sessions++;
@@ -500,14 +559,12 @@ export function useDesktopController(scopeId: number) {
       case "room_deleted": {
         revision.current.rooms++;
         const deletedId = parsed.payload.id;
-        messageReads.replace(deletedId, { before: new Set(), items: [] });
-        setRooms((prev) => {
-          const remaining = prev.filter((r) => r.id !== deletedId);
-          if (selectedRoomRef.current === deletedId) {
-            setSelectedRoomId(remaining[0]?.id ?? "");
-          }
-          return remaining;
-        });
+        if (history.current?.id === deletedId) history.current.cancel();
+        const remaining = roomsRef.current.filter(r => r.id !== deletedId);
+        setRooms(remaining);
+        if (selectedRoomRef.current === deletedId) {
+          setSelectedRoomId(remaining.find(r => !r.archived)?.id ?? "");
+        }
         setMessages((prev) => prev.filter((m) => m.room_id !== deletedId));
         break;
       }
@@ -522,7 +579,7 @@ export function useDesktopController(scopeId: number) {
           const existing = prev.find((r) => r.id === msg.room_id);
           if (existing) {
             return prev.map((r) =>
-              r.id === msg.room_id ? { ...r, updated_at: msg.created_at } : r
+              r.id === msg.room_id && r.updated_at < msg.created_at ? { ...r, updated_at: msg.created_at } : r
             );
           }
           return [
@@ -615,6 +672,7 @@ export function useDesktopController(scopeId: number) {
         break;
       }
       case "federation_lan_updated": {
+        revision.current.federation++;
         setFederationStatus((prev) =>
           prev ? { ...prev, discovered_lan_nodes: parsed.payload } : prev
         );
@@ -628,7 +686,13 @@ export function useDesktopController(scopeId: number) {
     }
   }
 
-  useConnection({
+  useHubEvents({
+    retireReads: () => {
+      retire();
+      history.current?.cancel();
+      newSnapshot();
+      setRoomRead(prev => prev.refreshing ? { ...prev, refreshing: false } : prev);
+    },
     scopeId, sleeping, receive, refreshAll, setOnline, setReconnecting, setAuthSyncing, setWebUnlockReady,
   });
   const updates = useUpdates({ online, t, navigate, refreshHarnesses, refreshFederation });
@@ -888,12 +952,25 @@ export function useDesktopController(scopeId: number) {
   };
 
   const handleUpdateRoom = async (id: string, body: UpdateRoomRequest) => {
-    await api.updateRoom(id, body);
+    const before = roomsRef.current.find(r => r.id === id);
+    const result = await api.updateRoom(id, body);
+    if (scopeId !== getScopeId()) return;
+    if (before && rows.room(result) && result.id === id && roomsRef.current.includes(before)) {
+      revision.current.rooms++;
+      setRooms(prev => prev.map(room => room.id === id ? result : room));
+    }
     await refreshAll();
   };
 
   const handleDeleteRoom = async (id: string) => {
-    await api.deleteRoom(id);
+    const before = roomsRef.current.find(r => r.id === id);
+    const result = await api.deleteRoom(id);
+    if (scopeId !== getScopeId()) return;
+    if (before && result?.deleted && result.id === id && roomsRef.current.includes(before)) {
+      const event = { type: "room_deleted", payload: { id } } as const;
+      roomStore.dispatch(event);
+      receive(event);
+    }
     await refreshAll();
   };
 
