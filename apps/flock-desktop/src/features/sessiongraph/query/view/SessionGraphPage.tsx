@@ -1,6 +1,5 @@
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import { Drawer } from "../../../../components/ui";
-import { SessionGraphView } from "../../../../components/SessionGraphView";
 import { useDesktop } from "../../../../runtime";
 import { AnchorInspector } from "./AnchorInspector";
 import { IndexPanel, useIndexInfo, type SessionGraphPageProps } from "./IndexPanel";
@@ -90,24 +89,7 @@ function QueryPage(props: SessionGraphPageProps) {
   );
 }
 
-export function SharedSessionGraphPage(props: SessionGraphPageProps) {
-  const { scopeId } = useDesktop();
-  return <QueryPage key={scopeId} {...props} />;
-}
-
 export function SessionGraphPage(props: SessionGraphPageProps) {
   const { scopeId } = useDesktop();
-  return (
-    <SessionGraphView
-      key={scopeId}
-      online={props.online}
-      syncing={props.syncing}
-      progress={props.progress}
-      onOpenWizard={props.onOpenWizard}
-      remoteHubs={props.remoteHubs}
-      rooms={props.rooms}
-      peers={props.peers}
-      onNavigateToRoom={props.onNavigateToRoom}
-    />
-  );
+  return <QueryPage key={scopeId} {...props} />;
 }

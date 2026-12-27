@@ -5,6 +5,10 @@ use crate::stash::load_stash;
 use flock_core::paths::read_auth_token;
 use flock_core::{DoctorCheck, DoctorReport, Result};
 use std::fs;
+use std::io::{self, Read};
+use std::path::Path;
+use std::process::Command;
+use std::time::{Duration, SystemTime};
 
 /// Runs diagnostic checks across all Flock harnesses, adapters, symlinks, stash state,
 /// auth token readiness, and Zero-Interference invariants.
@@ -148,7 +152,320 @@ pub(crate) fn doctor_global_suffix_checks(
         }),
     }
 
+    let sqlite = std::env::var_os("FLOCK_SQLITE3")
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "sqlite3".into());
+    checks.extend(session_memory_checks(
+        &paths.flock_home,
+        SystemTime::now(),
+        |db, sql| sqlite_query(Path::new(&sqlite), db, sql),
+    ));
     checks
+}
+
+const SESSION_SCHEMA: i64 = 7;
+const MAX_WAL_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_MEMORY_BYTES: u64 = 25_000;
+const MAX_MEMORY_LINES: usize = 200;
+const MAX_SYNC_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
+fn memory_check(name: &str, ok: bool, message: impl Into<String>) -> DoctorCheck {
+    DoctorCheck {
+        name: name.into(),
+        ok,
+        message: message.into(),
+        target: None,
+    }
+}
+
+fn sqlite_command(sqlite: &Path, db: &Path, sql: &str) -> Command {
+    let mut command = Command::new(sqlite);
+    command
+        .args(["-readonly", "-batch", "-noheader"])
+        .arg(db)
+        .arg(sql);
+    command
+}
+
+fn sqlite_query(sqlite: &Path, db: &Path, sql: &str) -> io::Result<String> {
+    let output = sqlite_command(sqlite, db, sql).output()?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "sqlite3 exited with {}",
+            output.status
+        )));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+fn session_memory_checks(
+    home: &Path,
+    now: SystemTime,
+    sql: impl Fn(&Path, &str) -> io::Result<String>,
+) -> [DoctorCheck; 6] {
+    let dir = home.join("sessiongraph");
+    let primary = home.join("sessiongraph.db");
+    let (db, wal) =
+        if primary.exists() || home.join("sessiongraph.db-wal").exists() || !dir.exists() {
+            (primary, home.join("sessiongraph.db-wal"))
+        } else {
+            (dir.join("index.db"), dir.join("index.db-wal"))
+        };
+    let db_info = fs::metadata(&db).and_then(|meta| {
+        if !meta.is_file() {
+            return Err(io::Error::other("not a regular file"));
+        }
+        let _bytes_read = fs::File::open(&db)?.read(&mut [0])?;
+        Ok(meta)
+    });
+    let readable = db_info.is_ok();
+    let db_check = match &db_info {
+        Ok(meta) => memory_check(
+            "sessiongraph_db",
+            true,
+            format!("{} readable ({} bytes)", db.display(), meta.len()),
+        ),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            // Session Memory is optional on a fresh installation.
+            memory_check(
+                "sessiongraph_db",
+                !dir.exists(),
+                format!("{} missing; run flock sessiongraph index", db.display()),
+            )
+        }
+        Err(e) => memory_check(
+            "sessiongraph_db",
+            false,
+            format!(
+                "{} unreadable ({e}); check permissions and run flock sessiongraph index",
+                db.display()
+            ),
+        ),
+    };
+
+    let wal_check = match fs::metadata(&wal) {
+        Ok(meta) if meta.is_file() && meta.len() > MAX_WAL_BYTES => memory_check(
+            "sessiongraph_wal",
+            false,
+            format!(
+                "index.db-wal is {} bytes (> 64 MiB); run flock sessiongraph maintenance vacuum",
+                meta.len()
+            ),
+        ),
+        Ok(meta) if meta.is_file() => memory_check(
+            "sessiongraph_wal",
+            true,
+            format!("index.db-wal is {} bytes", meta.len()),
+        ),
+        Ok(_) => memory_check(
+            "sessiongraph_wal",
+            false,
+            "index.db-wal is not a regular file",
+        ),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            memory_check("sessiongraph_wal", true, "No index.db-wal present")
+        }
+        Err(e) => memory_check(
+            "sessiongraph_wal",
+            false,
+            format!("Cannot inspect index.db-wal: {e}"),
+        ),
+    };
+    let sync = sync_freshness(&dir, now);
+    let memory = memory_index_check(&home.join("memory").join("MEMORY.md"));
+    let (integrity, version) = session_sql_checks(&db, readable, sql);
+    [db_check, integrity, wal_check, version, memory, sync]
+}
+
+fn session_sql_checks(
+    db: &Path,
+    readable: bool,
+    sql: impl Fn(&Path, &str) -> io::Result<String>,
+) -> (DoctorCheck, DoctorCheck) {
+    let quick = "sessiongraph_quick_check";
+    let schema = "sessiongraph_schema";
+    let skipped = |ok, reason: &str| {
+        (
+            memory_check(quick, ok, reason),
+            memory_check(schema, ok, reason),
+        )
+    };
+    if !readable {
+        return skipped(true, "Skipped: index.db unavailable");
+    }
+    let probe = sql(db, "PRAGMA quick_check;");
+    if probe
+        .as_ref()
+        .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+    {
+        return skipped(
+            false,
+            "Warning: sqlite3 unavailable; SQL check skipped. Install sqlite3 or set FLOCK_SQLITE3",
+        );
+    }
+    let integrity = match probe {
+        Ok(result) if result.eq_ignore_ascii_case("ok") => {
+            memory_check(quick, true, "PRAGMA quick_check: ok")
+        }
+        Ok(_) => memory_check(
+            quick,
+            false,
+            "PRAGMA quick_check did not return ok; run flock sessiongraph index --force",
+        ),
+        Err(e) => memory_check(quick, false, format!("PRAGMA quick_check failed: {e}")),
+    };
+    let version = match sql(db, "SELECT value FROM meta WHERE key = 'schema_version';")
+        .and_then(|v| v.parse::<i64>().map_err(io::Error::other))
+    {
+        Ok(v) if v < SESSION_SCHEMA => memory_check(
+            schema,
+            false,
+            format!("Schema {v} < {SESSION_SCHEMA}; rebuild with flock sessiongraph index --force"),
+        ),
+        Ok(v) if v > SESSION_SCHEMA => memory_check(
+            schema,
+            false,
+            format!("Schema {v} is newer than this client ({SESSION_SCHEMA}); update Flock"),
+        ),
+        Ok(v) => memory_check(schema, true, format!("Schema {v}")),
+        Err(e) => memory_check(
+            schema,
+            false,
+            format!("Cannot read schema_version ({e}); check flock sessiongraph status"),
+        ),
+    };
+    (integrity, version)
+}
+
+fn memory_index_check(path: &Path) -> DoctorCheck {
+    let name = "memory_index";
+    let read = || -> io::Result<_> {
+        let meta = fs::metadata(path)?;
+        if !meta.is_file() {
+            return Err(io::Error::other("not a regular file"));
+        }
+        let mut contents = Vec::new();
+        fs::File::open(path)?
+            .take(MAX_MEMORY_BYTES + 1)
+            .read_to_end(&mut contents)?;
+        let bytes = meta.len().max(contents.len() as u64);
+        let lines = contents.split_inclusive(|&b| b == b'\n').count();
+        Ok((bytes, lines))
+    };
+    match read() {
+        Ok((bytes, lines)) => {
+            let size = if bytes > MAX_MEMORY_BYTES {
+                format!("MEMORY.md: {bytes} bytes (> {MAX_MEMORY_BYTES} bytes)")
+            } else {
+                format!("MEMORY.md: {lines} lines, {bytes} bytes")
+            };
+            if bytes > MAX_MEMORY_BYTES || lines > MAX_MEMORY_LINES {
+                memory_check(
+                    name,
+                    false,
+                    format!("{size}; run flock sessiongraph vault consolidate"),
+                )
+            } else {
+                memory_check(name, true, size)
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            memory_check(name, true, "MEMORY.md missing; no vault index yet")
+        }
+        Err(e) => memory_check(name, false, format!("MEMORY.md unreadable: {e}")),
+    }
+}
+
+fn sync_freshness(dir: &Path, now: SystemTime) -> DoctorCheck {
+    let name = "sessiongraph_sync";
+    // Sync progress may only exist in the daemon. In that case the latest
+    // database write (including uncheckpointed WAL writes) is the best estimate.
+    let modified = |file: &str| {
+        let meta = fs::metadata(dir.join(file)).ok()?;
+        meta.is_file().then(|| meta.modified().ok()).flatten()
+    };
+    let status = [
+        "sync-status.json",
+        "sync_status.json",
+        "sync-state.json",
+        "sync_state.json",
+        "sync.json",
+    ]
+    .into_iter()
+    .find_map(|file| {
+        let mtime = modified(file)?;
+        let timestamp = fs::File::open(dir.join(file))
+            .ok()
+            .and_then(|reader| {
+                serde_json::from_reader::<_, serde_json::Value>(reader.take(64 * 1024)).ok()
+            })
+            .and_then(|v| {
+                [
+                    "last_success_at",
+                    "lastSuccessAt",
+                    "last_sync_at",
+                    "last_sync_ms",
+                    "lastSyncMs",
+                    "lastSyncAt",
+                    "updated_at",
+                    "updatedAt",
+                ]
+                .iter()
+                .find_map(|key| {
+                    let field = &v[key];
+                    if let Some(iso) = field.as_str() {
+                        return chrono::DateTime::parse_from_rfc3339(iso)
+                            .ok()
+                            .map(SystemTime::from);
+                    }
+                    let n = field.as_u64()?;
+                    let elapsed =
+                        if matches!(*key, "last_sync_ms" | "lastSyncMs") || n >= 100_000_000_000 {
+                            Duration::from_millis(n)
+                        } else {
+                            Duration::from_secs(n)
+                        };
+                    SystemTime::UNIX_EPOCH.checked_add(elapsed)
+                })
+            });
+        Some((file, timestamp.unwrap_or(mtime)))
+    });
+    let latest = status.or_else(|| {
+        [
+            "sessiongraph.db",
+            "sessiongraph.db-wal",
+            "index.db",
+            "index.db-wal",
+        ]
+        .into_iter()
+        .filter_map(|file| {
+            if file.starts_with("sessiongraph.") {
+                let meta = fs::metadata(dir.parent()?.join(file)).ok()?;
+                let time = meta.modified().ok()?;
+                return meta.is_file().then_some((file, time));
+            }
+            Some((file, modified(file)?))
+        })
+        .max_by_key(|(_, time)| *time)
+    });
+    let Some((source, time)) = latest else {
+        return memory_check(
+            name,
+            true,
+            "Last sync unknown; run flock sessiongraph index",
+        );
+    };
+    let age = now.duration_since(time).unwrap_or_default();
+    let hours = age.as_secs() / 3600;
+    if age > MAX_SYNC_AGE {
+        memory_check(
+            name,
+            false,
+            format!("Last sync ({source}) {hours}h ago (> 24h); run flock sessiongraph index"),
+        )
+    } else {
+        memory_check(name, true, format!("Last sync ({source}) {hours}h ago"))
+    }
 }
 
 pub(crate) fn doctor_descriptor(
@@ -334,6 +651,175 @@ pub(crate) fn doctor_descriptor(
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    fn memory_fixture() -> tempfile::TempDir {
+        let home = tempfile::tempdir().unwrap();
+        fs::create_dir(home.path().join("sessiongraph")).unwrap();
+        fs::File::create(home.path().join("sessiongraph/index.db")).unwrap();
+        fs::create_dir(home.path().join("memory")).unwrap();
+        fs::write(home.path().join("memory/MEMORY.md"), "note\n").unwrap();
+        home
+    }
+
+    fn healthy_sql(db: &Path, sql: &str) -> io::Result<String> {
+        assert!(db.ends_with("sessiongraph/index.db"));
+        match sql {
+            "PRAGMA quick_check;" => Ok("ok".into()),
+            "SELECT value FROM meta WHERE key = 'schema_version';" => Ok("7".into()),
+            _ => panic!("unexpected SQL"),
+        }
+    }
+
+    #[test]
+    fn session_memory_sqlite_command_is_readonly_and_keeps_paths_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = dir.path().join("sqlite tools").join("sqlite3");
+        let db = dir.path().join("my files").join("index.db");
+        let sql = "PRAGMA quick_check;";
+        let cmd = sqlite_command(&tool, &db, sql);
+        assert_eq!(cmd.get_program(), tool.as_os_str());
+        assert_eq!(
+            cmd.get_args().collect::<Vec<_>>(),
+            [
+                "-readonly",
+                "-batch",
+                "-noheader",
+                db.to_str().unwrap(),
+                sql
+            ]
+        );
+    }
+
+    #[test]
+    fn session_memory_healthy_at_inclusive_limits() {
+        let home = memory_fixture();
+        fs::File::create(home.path().join("sessiongraph/index.db-wal"))
+            .unwrap()
+            .set_len(MAX_WAL_BYTES)
+            .unwrap();
+        let memory = home.path().join("memory/MEMORY.md");
+        fs::write(
+            &memory,
+            format!("{}{}", "x\n".repeat(199), "x".repeat(25_000 - 398)),
+        )
+        .unwrap();
+        let status = home.path().join("sessiongraph/sync-status.json");
+        fs::write(&status, r#"{"last_sync_at":1700000000000}"#).unwrap();
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000) + MAX_SYNC_AGE;
+        let checks = session_memory_checks(home.path(), now, healthy_sql);
+        assert!(checks.iter().all(|check| check.ok), "{checks:?}");
+        assert!(checks[4].message.contains("200 lines"));
+        assert!(checks[5].message.contains("24h"));
+        assert_eq!(
+            fs::read_dir(home.path().join("sessiongraph"))
+                .unwrap()
+                .count(),
+            3
+        );
+    }
+
+    #[test]
+    fn session_memory_missing_and_unreadable_db_skip_sql_without_creating_files() {
+        let home = tempfile::tempdir().unwrap();
+        let check = || {
+            session_memory_checks(home.path(), SystemTime::now(), |_, _| {
+                panic!("unexpected SQL")
+            })
+        };
+        let fresh = check();
+        assert!(fresh.iter().all(|c| c.ok));
+        assert!(fresh[0].message.contains("missing"));
+        assert!(fresh[0].message.contains("flock sessiongraph index"));
+        assert!(fresh[1].message.contains("Skipped"));
+        assert!(fresh[3].message.contains("Skipped"));
+        assert!(fresh[4].message.contains("missing"));
+        assert!(fresh[5].message.contains("unknown"));
+        assert_eq!(fs::read_dir(home.path()).unwrap().count(), 0);
+        fs::create_dir(home.path().join("sessiongraph")).unwrap();
+        assert!(!check()[0].ok);
+        fs::create_dir(home.path().join("sessiongraph/index.db")).unwrap();
+        let bad = check();
+        assert!(!bad[0].ok);
+        assert!(bad[0].message.contains("unreadable"));
+        assert!(bad[0].message.contains("flock sessiongraph index"));
+    }
+
+    #[test]
+    fn session_memory_sql_warnings_and_schema_direction() {
+        let home = memory_fixture();
+        for (version, hint) in [("6", "rebuild"), ("8", "newer"), ("", "Cannot read")] {
+            let checks = session_memory_checks(home.path(), SystemTime::now(), |_, sql| {
+                Ok(if sql.starts_with("PRAGMA") {
+                    "not ok"
+                } else {
+                    version
+                }
+                .to_owned())
+            });
+            assert!(!checks[1].ok && checks[1].message.contains("quick_check"));
+            assert!(!checks[3].ok && checks[3].message.contains(hint));
+        }
+        let checks = session_memory_checks(home.path(), SystemTime::now(), |_, _| {
+            Err(io::Error::other("locked"))
+        });
+        assert!(!checks[1].ok && checks[1].message.contains("locked"));
+        assert!(!checks[3].ok && checks[3].message.contains("locked"));
+    }
+
+    #[test]
+    fn session_memory_missing_sqlite_still_checks_files_and_sync_status() {
+        let home = memory_fixture();
+        let sqlite = home.path().join("missing-sqlite3");
+        fs::File::create(home.path().join("sessiongraph/index.db-wal"))
+            .unwrap()
+            .set_len(MAX_WAL_BYTES + 1)
+            .unwrap();
+        fs::write(home.path().join("memory/MEMORY.md"), "a".repeat(25_000 + 1)).unwrap();
+        fs::write(
+            home.path().join("sessiongraph/sync_status.json"),
+            r#"{"last_success_at":1700000000}"#,
+        )
+        .unwrap();
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_001) + MAX_SYNC_AGE;
+        let checks = session_memory_checks(home.path(), now, |db, sql| sqlite_query(&sqlite, db, sql));
+        assert!(checks[0].ok && checks[0].message.contains("bytes"));
+        for i in [1, 3] {
+            assert!(!checks[i].ok && checks[i].message.contains("SQL check skipped"));
+            assert!(checks[i].message.contains("FLOCK_SQLITE3"));
+        }
+        assert!(!checks[2].ok && checks[2].message.contains("maintenance vacuum"));
+        assert!(!checks[4].ok && checks[4].message.contains("vault consolidate"));
+        assert!(!checks[5].ok && checks[5].message.contains("> 24h"));
+    }
+
+    #[test]
+    fn session_memory_line_limit_and_sync_mtime_fallback() {
+        let home = memory_fixture();
+        fs::write(home.path().join("memory/MEMORY.md"), "a\r\n".repeat(201)).unwrap();
+        let db = home.path().join("sessiongraph/index.db");
+        let old = SystemTime::now() - MAX_SYNC_AGE - Duration::from_secs(60);
+        fs::File::options()
+            .write(true)
+            .open(&db)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let checks = session_memory_checks(home.path(), SystemTime::now(), healthy_sql);
+        assert!(!checks[4].ok && checks[4].message.contains("201 lines"));
+        assert!(!checks[5].ok && checks[5].message.contains("index.db"));
+        fs::File::create(home.path().join("sessiongraph/index.db-wal")).unwrap();
+        let fresh = session_memory_checks(home.path(), SystemTime::now(), healthy_sql);
+        assert!(fresh[5].ok && fresh[5].message.contains("index.db-wal"));
+        fs::write(home.path().join("sessiongraph/sync-status.json"), "{}").unwrap();
+        let fallback = session_memory_checks(home.path(), SystemTime::now(), healthy_sql);
+        assert!(fallback[5].ok && fallback[5].message.contains("sync-status.json"));
+        fs::write(
+            home.path().join("sessiongraph/sync-status.json"),
+            r#"{"lastSuccessAt":"2000-01-01T00:00:00Z"}"#,
+        )
+        .unwrap();
+        assert!(!session_memory_checks(home.path(), SystemTime::now(), healthy_sql)[5].ok);
+    }
 
     #[test]
     fn standalone_doctor_source_adapters_ok_without_dsh_and_fails_with_dsh() {

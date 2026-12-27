@@ -44,7 +44,8 @@ fn task_in(
 async fn start_http_hub(state: Arc<HubState>) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let router = build_router(state);
+    let router = build_router(state)
+        .into_make_service_with_connect_info::<std::net::SocketAddr>();
     tokio::spawn(async move {
         axum::serve(listener, router).await.unwrap();
     });
@@ -571,7 +572,8 @@ async fn mcp_tools_list_exposes_flock_goal() {
         .unwrap();
     let list_resp = parse_mcp_json_or_sse(list_http_resp).await;
     let tools = list_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 12);
+    assert_eq!(tools.len(), 13);
+    assert!(tools.iter().any(|t| t["name"] == "flock_memory"));
     assert!(
         tools.iter().any(|t| t["name"] == "flock_goal"),
         "flock_goal must be exposed in MCP tools/list"

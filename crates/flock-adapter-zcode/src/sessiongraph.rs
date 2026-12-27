@@ -7,11 +7,13 @@
 //! by `req.session_id`.
 
 use crate::layout::{
-    ZCODE_SESSIONGRAPH_DISPLAY_NAME, ZCODE_SESSIONGRAPH_SOURCE_ID, ZCodeLayout, validate_session_id,
+    ZCODE_SESSIONGRAPH_DISPLAY_NAME, ZCODE_SESSIONGRAPH_SOURCE_ID, ZCodeLayout,
+    normalize_workspace_path, validate_session_id,
 };
 use crate::session_log::{
-    extract_work_record_from_zcode_db, read_zcode_db_snapshot, read_zcode_raw_event,
-    read_zcode_session_data, to_parsed_session, zcode_db_has_session,
+    ZCodeDbError, clip_entry, extract_work_record_from_zcode_db, read_zcode_raw_event,
+    read_zcode_session_data, split_zcode_source_path, to_parsed_session, with_snapshot,
+    zcode_db_has_session,
 };
 use flock_sessiongraph::{
     DiscoveredPayload, DiscoveredSession, ParseLimits, ParsedSession, SessionGraphConfig,
@@ -19,6 +21,34 @@ use flock_sessiongraph::{
 };
 use serde_json::Value;
 use std::path::{Path, PathBuf};
+
+/// A database-wide failure or a problem confined to one session.
+#[derive(Debug, Clone)]
+pub struct ZCodeScanDiagnostic {
+    pub session_id: Option<String>,
+    pub error: ZCodeDbError,
+}
+
+#[derive(Debug, Default)]
+pub struct ZCodeScanReport {
+    pub sessions: Vec<DiscoveredSession>,
+    pub user_version: Option<i64>,
+    pub diagnostics: Vec<ZCodeScanDiagnostic>,
+    pub clipped_rows: usize,
+}
+
+impl ZCodeScanReport {
+    pub fn is_healthy(&self) -> bool {
+        self.diagnostics.is_empty() && self.clipped_rows == 0
+    }
+
+    fn record(&mut self, id: Option<&str>, error: ZCodeDbError) {
+        self.diagnostics.push(ZCodeScanDiagnostic {
+            session_id: id.map(str::to_owned),
+            error,
+        });
+    }
+}
 
 /// SessionGraph scanner for ZCode (`source_id = "zcode"`).
 #[derive(Debug, Default)]
@@ -38,6 +68,17 @@ impl ZCodeSessionScanner {
         Self {
             layout: Some(layout),
         }
+    }
+
+    /// Scan on one private snapshot, preserving database and per-session errors.
+    pub fn scan_with_health(&self, config: &SessionGraphConfig) -> ZCodeScanReport {
+        scan_with_limits(
+            &self.resolve_layout(),
+            ParseLimits {
+                max_entry_chars: config.max_entry_chars.max(16_384),
+                tool_call_chars: config.tool_call_chars.max(1_024),
+            },
+        )
     }
 
     fn resolve_layout(&self) -> ZCodeLayout {
@@ -66,9 +107,34 @@ impl SessionSourceScanner for ZCodeSessionScanner {
         Some(self.resolve_layout().cli_db_path())
     }
 
-    fn scan(&self, _config: &SessionGraphConfig) -> Vec<DiscoveredSession> {
-        let layout = self.resolve_layout();
-        scan_zcode_sessions_with_layout(&layout)
+    fn scan_with_health(
+        &self,
+        config: &SessionGraphConfig,
+    ) -> flock_sessiongraph::ScanOutcome<DiscoveredSession> {
+        use flock_sessiongraph::{ScanHealth, ScanIssue, ScanOutcome};
+        let report = ZCodeSessionScanner::scan_with_health(self, config);
+        let root = self.resolve_layout().cli_db_path();
+        let mut issues: Vec<_> = report
+            .diagnostics
+            .into_iter()
+            .map(|issue| ScanIssue {
+                path: root.clone(),
+                health: ScanHealth::IoError,
+                message: issue.error.to_string(),
+            })
+            .collect();
+        if report.clipped_rows > 0 {
+            issues.push(ScanIssue {
+                path: root.clone(),
+                health: ScanHealth::Partial,
+                message: format!("{} clipped rows", report.clipped_rows),
+            });
+        }
+        ScanOutcome::from_parts(report.sessions, issues, Some(root))
+    }
+
+    fn scan(&self, config: &SessionGraphConfig) -> Vec<DiscoveredSession> {
+        self.scan_with_health(config).sessions
     }
 
     fn parse(
@@ -77,12 +143,13 @@ impl SessionSourceScanner for ZCodeSessionScanner {
         limits: &ParseLimits,
     ) -> Result<ParsedSession, String> {
         if let DiscoveredPayload::Preparsed(ref session) = discovered.payload {
-            let layout = self.resolve_layout();
-            if let Ok(parsed) = read_zcode_session_data(&layout.cli_db_path(), &discovered.id_fallback)
-            {
-                return Ok(to_parsed_session(&parsed, limits));
+            // Keep events and watermarks on the very same revision, even if the
+            // writer has checkpointed or removed the database since discovery.
+            let mut parsed = session.clone();
+            for entry in &mut parsed.entries {
+                clip_entry(entry, limits);
             }
-            return Ok(session.clone());
+            return Ok(parsed);
         }
 
         let layout = self.resolve_layout();
@@ -90,7 +157,11 @@ impl SessionSourceScanner for ZCodeSessionScanner {
         Ok(to_parsed_session(&parsed, limits))
     }
 
-    fn locate_session_log(&self, _config: &SessionGraphConfig, session_id: &str) -> Option<PathBuf> {
+    fn locate_session_log(
+        &self,
+        _config: &SessionGraphConfig,
+        session_id: &str,
+    ) -> Option<PathBuf> {
         if !validate_session_id(session_id) {
             return None;
         }
@@ -116,70 +187,97 @@ pub fn read_raw_event_from_source(
     if seq < 0 {
         return Ok(None);
     }
-    let raw = source_path.to_string_lossy();
-    let Some((db_str, session_id)) = raw.rsplit_once('#') else {
+    let Some((db, sid)) = split_zcode_source_path(source_path) else {
         return Ok(None);
     };
-    let sid = session_id.trim();
-    if db_str.is_empty() || !validate_session_id(sid) {
-        return Ok(None);
-    }
-    read_zcode_raw_event(Path::new(db_str), sid, seq).map_err(SessionGraphError::Io)
+    read_zcode_raw_event(db, sid, seq).map_err(SessionGraphError::Io)
 }
 
 /// Scans `<zcode_home>/cli/db/db.sqlite` strictly read-only for SessionGraph indexing.
 pub fn scan_zcode_sessions(zcode_home: &Path) -> Vec<DiscoveredSession> {
-    let layout = ZCodeLayout::from_roots(
-        zcode_home.parent().unwrap_or(zcode_home),
-        zcode_home,
-    );
+    let layout = ZCodeLayout::from_roots(zcode_home.parent().unwrap_or(zcode_home), zcode_home);
     scan_zcode_sessions_with_layout(&layout)
 }
 
 /// Scans `<layout.zcode_home>/cli/db/db.sqlite` strictly read-only.
 pub fn scan_zcode_sessions_with_layout(layout: &ZCodeLayout) -> Vec<DiscoveredSession> {
+    scan_with_health(layout).sessions
+}
+
+/// Scan with the standalone scanner's default parse limits.
+pub fn scan_with_health(layout: &ZCodeLayout) -> ZCodeScanReport {
+    scan_with_limits(
+        layout,
+        ParseLimits {
+            max_entry_chars: 16_384,
+            tool_call_chars: 1_024,
+        },
+    )
+}
+
+fn scan_with_limits(layout: &ZCodeLayout, limits: ParseLimits) -> ZCodeScanReport {
     let db_path = layout.cli_db_path();
-    let snap = read_zcode_db_snapshot(&db_path);
-    if snap.sessions.is_empty() {
-        return Vec::new();
-    }
-
-    let parse_limits = ParseLimits {
-        max_entry_chars: 16_384,
-        tool_call_chars: 1_024,
-    };
-    let db_parent = db_path
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| layout.zcode_home.clone());
-
-    let mut found = Vec::with_capacity(snap.sessions.len());
-    for s in snap.sessions {
-        if !validate_session_id(&s.id) {
-            continue;
-        }
-        let parsed_session = match read_zcode_session_data(&db_path, &s.id) {
-            Ok(data) => to_parsed_session(&data, &parse_limits),
-            Err(_) => continue,
+    let db_parent = db_path.parent().unwrap_or(&layout.zcode_home);
+    let report = with_snapshot(&db_path, |reader| {
+        let snap = reader.snapshot()?;
+        reader.check_events()?;
+        let mut report = ZCodeScanReport {
+            sessions: Vec::with_capacity(snap.sessions.len()),
+            user_version: Some(reader.user_version),
+            ..Default::default()
         };
-        let mtime = parsed_session
-            .last_at
-            .max(s.time_updated)
-            .max(snap.mtime_ms);
-        let size = (parsed_session.entries.len() as i64 * 128).max(1);
-        found.push(DiscoveredSession {
-            source: ZCODE_SESSIONGRAPH_SOURCE_ID,
-            source_path: format!("{}#{}", db_path.display(), s.id),
-            session_dir: db_parent.clone(),
-            file_path: db_path.clone(),
-            workspace_fallback: parsed_session.cwd.clone(),
-            id_fallback: s.id,
-            mtime,
-            size,
-            payload: DiscoveredPayload::Preparsed(parsed_session),
-        });
+        for s in snap.sessions {
+            if !validate_session_id(&s.id) {
+                report.record(None, ZCodeDbError::Query("invalid session id".into()));
+                continue;
+            }
+            let data = match reader.index_session(&s, limits) {
+                Ok(data) => data,
+                Err(e) => {
+                    report.record(Some(&s.id), e);
+                    continue;
+                }
+            };
+            report.clipped_rows += data.clipped_rows;
+            if data.malformed_rows > 0 {
+                report.record(
+                    Some(&s.id),
+                    ZCodeDbError::Query(format!(
+                        "{} malformed message/part rows",
+                        data.malformed_rows
+                    )),
+                );
+            }
+            let parsed = to_parsed_session(&data, &limits);
+            report.sessions.push(DiscoveredSession {
+                source: ZCODE_SESSIONGRAPH_SOURCE_ID,
+                source_path: format!("{}#{}", db_path.display(), s.id),
+                session_dir: db_parent.to_path_buf(),
+                file_path: db_path.clone(),
+                workspace_fallback: normalize_workspace_path(&parsed.cwd),
+                id_fallback: s.id,
+                mtime: parsed.last_at.max(s.time_updated).max(snap.mtime_ms),
+                size: snap.size_bytes,
+                payload: DiscoveredPayload::Preparsed(parsed),
+            });
+        }
+        Ok(report)
+    })
+    .unwrap_or_else(|error| {
+        let mut report = ZCodeScanReport::default();
+        report.record(None, error);
+        report
+    });
+    for issue in &report.diagnostics {
+        tracing::warn!(session_id = ?issue.session_id, error = %issue.error, "ZCode scan incomplete");
     }
-    found
+    if report.clipped_rows > 0 {
+        tracing::warn!(
+            clipped_rows = report.clipped_rows,
+            "ZCode scan skipped oversized JSON rows"
+        );
+    }
+    report
 }
 
 /// Locates `<zcode_home>/cli/db/db.sqlite` if it contains an active session matching `session_id`.
@@ -305,8 +403,16 @@ mod tests {
         let ev5 = read_raw_event_from_source(&synthetic, 5).unwrap().unwrap();
         assert_eq!(ev5["type"], "assistant_message");
 
-        assert!(read_raw_event_from_source(&synthetic, 99).unwrap().is_none());
-        assert!(read_raw_event_from_source(&synthetic, -1).unwrap().is_none());
+        assert!(
+            read_raw_event_from_source(&synthetic, 99)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            read_raw_event_from_source(&synthetic, -1)
+                .unwrap()
+                .is_none()
+        );
         assert!(read_raw_event_from_source(&db_path, 1).unwrap().is_none());
     }
 }

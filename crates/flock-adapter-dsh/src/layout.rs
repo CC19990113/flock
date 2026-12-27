@@ -135,11 +135,7 @@ impl DshLayout {
                         .join("DeepSeek Harness")
                         .join("DeepSeek Harness.exe"),
                 );
-                out.push(
-                    local
-                        .join("DeepSeek Harness")
-                        .join("DeepSeek Harness.exe"),
-                );
+                out.push(local.join("DeepSeek Harness").join("DeepSeek Harness.exe"));
             }
             if let Some(pf) = std::env::var_os("ProgramFiles").filter(|v| !v.is_empty()) {
                 out.push(
@@ -258,16 +254,15 @@ pub fn decode_dsh_escapes(encoded: &str) -> String {
     let mut i = 0;
 
     while i < bytes.len() {
-        if bytes[i] == b'~' && i + 5 <= bytes.len() {
-            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 5]) {
-                if hex_str.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    if let Ok(code_unit) = u16::from_str_radix(hex_str, 16) {
-                        utf16_units.push(code_unit);
-                        i += 5;
-                        continue;
-                    }
-                }
-            }
+        if bytes[i] == b'~'
+            && i + 5 <= bytes.len()
+            && let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 5])
+            && hex_str.bytes().all(|b| b.is_ascii_hexdigit())
+            && let Ok(code_unit) = u16::from_str_radix(hex_str, 16)
+        {
+            utf16_units.push(code_unit);
+            i += 5;
+            continue;
         }
         // Decode one UTF-8 scalar and append its UTF-16 code units.
         let ch = encoded[i..].chars().next().expect("valid utf-8 boundary");
@@ -309,9 +304,8 @@ pub fn decode_dsh_workspace_dir(name: &str) -> Option<String> {
         }
         // Windows drive-letter path (e.g. `C:/Users/dev`) should not get a leading `/`.
         let bytes = decoded.as_bytes();
-        let is_windows_drive = bytes.len() >= 2
-            && bytes[0].is_ascii_alphabetic()
-            && bytes[1] == b':';
+        let is_windows_drive =
+            bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
         if is_windows_drive || decoded.starts_with('/') {
             return Some(decoded);
         }

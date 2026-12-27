@@ -18,7 +18,7 @@ use crate::cli_stream::{
     CodexCliMode, CodexCliRunOutcome, DEFAULT_CODEX_CLI_TIMEOUT, is_codex_missing_thread_error,
     run_codex_cli, run_codex_queue_fallback,
 };
-use crate::layout::{CHATGPT_PEER_ID, CodexLayout};
+use crate::layout::{CHATGPT_PEER_ID, CodexLayout, normalize_workspace_key};
 use crate::session_log::{codex_fallback_id, parse_codex_log_file, read_codex_titles};
 use crate::sessiongraph::{locate_codex_session_log, scan_codex_sessions};
 use async_trait::async_trait;
@@ -160,6 +160,9 @@ pub enum CodexTransportMode {
 pub type ElicitationHandlerFactory =
     Arc<dyn Fn(&PeerProfile) -> Arc<dyn ElicitationHandler> + Send + Sync>;
 
+type SessionFileCache = StdMutex<HashMap<PathBuf, (i64, i64, SessionRef)>>;
+type TitlesCache = StdMutex<Option<(i64, i64, HashMap<String, String>)>>;
+
 /// Runtime adapter for OpenAI Codex CLI (`codex app-server`, falling back to `codex exec`).
 pub struct CodexRuntimeAdapter {
     layout: CodexLayout,
@@ -177,9 +180,9 @@ pub struct CodexRuntimeAdapter {
     /// `(room_id, peer_id) -> latest outbound message timestamp_ms` recorded via `on_outbound_message`.
     sent_via_flock_send: StdMutex<HashMap<(String, String), i64>>,
     /// Incremental parse cache keyed by rollout file path: `(mtime_ms, size_bytes, session_ref)`.
-    session_file_cache: Arc<StdMutex<HashMap<PathBuf, (i64, i64, SessionRef)>>>,
+    session_file_cache: Arc<SessionFileCache>,
     /// Cached `session_index.jsonl` titles keyed by `(mtime_ms, size_bytes)`.
-    titles_cache: Arc<StdMutex<Option<(i64, i64, HashMap<String, String>)>>>,
+    titles_cache: Arc<TitlesCache>,
 }
 
 impl CodexRuntimeAdapter {
@@ -336,8 +339,8 @@ impl CodexRuntimeAdapter {
     fn scan_local_sessions_cached(
         layout: &CodexLayout,
         peer_id: &str,
-        file_cache: &StdMutex<HashMap<PathBuf, (i64, i64, SessionRef)>>,
-        titles_cache: &StdMutex<Option<(i64, i64, HashMap<String, String>)>>,
+        file_cache: &SessionFileCache,
+        titles_cache: &TitlesCache,
     ) -> Vec<SessionRef> {
         let discovered = scan_codex_sessions(&layout.codex_home);
         if discovered.is_empty() {
@@ -399,6 +402,11 @@ impl CodexRuntimeAdapter {
             let Ok(parsed) = parse_codex_log_file(&d.file_path) else {
                 continue;
             };
+            // A delegated rollout may repeat the parent's native ID. Never
+            // replace the resumable parent with the child's workspace or summary.
+            if parsed.parent_session.is_some() && parsed.session_id == parsed.parent_session {
+                continue;
+            }
             let sid = parsed
                 .session_id
                 .as_deref()
@@ -1068,22 +1076,10 @@ fn merge_session_entry(by_id: &mut HashMap<String, SessionRef>, incoming: Sessio
         .or_insert(incoming);
 }
 
-fn normalize_ws_cmp(path: &str) -> String {
-    let mut norm = path.trim().replace('\\', "/");
-    while norm.len() > 1 && norm.ends_with('/') {
-        norm.pop();
-    }
-    if cfg!(any(windows, target_os = "macos")) {
-        norm.to_ascii_lowercase()
-    } else {
-        norm
-    }
-}
-
 fn workspace_matches(a: &str, b: &str) -> bool {
-    let na = normalize_ws_cmp(a);
-    let nb = normalize_ws_cmp(b);
-    !na.is_empty() && na == nb
+    let na = normalize_workspace_key(a);
+    let nb = normalize_workspace_key(b);
+    !na.is_empty() && (na == nb || (cfg!(target_os = "macos") && na.eq_ignore_ascii_case(&nb)))
 }
 
 fn apply_session_filter(sessions: &mut Vec<SessionRef>, filter: &SessionFilter) {

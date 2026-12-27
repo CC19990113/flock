@@ -7,7 +7,6 @@ use flock_core::paths::{
     is_zcode_forbidden_write_path_with_roots, user_home_dir, zcode_home,
 };
 use flock_installer::InstallerPaths;
-use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
@@ -237,9 +236,7 @@ impl ZCodeLayout {
 
     /// Returns `true` when either a desktop bundle (`ZCode.app`/`ZCode.exe`) exists.
     pub fn has_app_bundle(&self) -> bool {
-        self.app_bundle_dir
-            .as_deref()
-            .is_some_and(app_root_exists)
+        self.app_bundle_dir.as_deref().is_some_and(app_root_exists)
     }
 
     /// Finds the best available headless ZCode CLI command (`Standalone` first, then `BundledElectron`).
@@ -260,10 +257,8 @@ impl ZCodeLayout {
 
         let mut bundled_fallback: Option<(PathBuf, PathBuf, Option<PathBuf>)> = None;
         for executable in collect_binaries_in_dirs(&search_dirs, ZCODE_CLI_BINARY_ALIASES) {
-            if is_bundled_electron_executable(&executable) {
-                if bundled_fallback.is_none() {
-                    bundled_fallback = resolve_bundle_resources_from_root(&executable);
-                }
+            if let Some(bundle) = resolve_bundle_resources_from_root(&executable) {
+                bundled_fallback.get_or_insert(bundle);
                 continue;
             }
             return Some(ZCodeCliCommand::Standalone { executable });
@@ -301,9 +296,7 @@ impl ZCodeLayout {
             .join("zcode")
             .join("zcode-builtin.json");
         let bytes = fs::read(bundled_builtin_json).ok()?;
-        if target.is_file()
-            && fs::read(&target).is_ok_and(|cur| cur == bytes)
-        {
+        if target.is_file() && fs::read(&target).is_ok_and(|cur| cur == bytes) {
             return Some(target);
         }
         if flock_core::fs_util::atomic_write_bytes(&target, &bytes, None, false).is_ok() {
@@ -357,122 +350,140 @@ fn find_system_zcode_app(home_dir: &Path) -> Option<PathBuf> {
 pub fn resolve_bundle_resources_from_root(
     root: &Path,
 ) -> Option<(PathBuf, PathBuf, Option<PathBuf>)> {
-    let mut candidates = vec![root.to_path_buf()];
-    if let Ok(canonical) = fs::canonicalize(root)
-        && canonical != root
-    {
-        candidates.push(canonical);
+    if root.is_file() {
+        // Resolve symlinks and 8.3 aliases when the visible path hides the bundle.
+        return bundle_for_binary(root).or_else(|| {
+            let real = fs::canonicalize(root).ok()?;
+            bundle_for_binary(&real)
+        });
     }
-
-    for candidate in candidates {
-        if let Some(resources) = resolve_macos_bundle_resources_from_root(&candidate) {
-            return Some(resources);
-        }
-        if candidate.is_file()
-            && let Some(app_root) = find_macos_bundle_root_for_path(&candidate)
-        {
-            if let Some(resources) = resolve_macos_bundle_resources_from_root(&app_root) {
-                return Some(resources);
-            }
-            let contents = app_root.join("Contents");
-            let cjs = contents.join("Resources").join("glm").join("zcode.cjs");
-            let builtin = contents
-                .join("Resources")
-                .join("config")
-                .join("provider")
-                .join("zcode-builtin.json");
-            if is_executable_file(&candidate) && cjs.is_file() {
-                return Some((candidate, cjs, builtin.is_file().then_some(builtin)));
-            }
-        }
-        if let Some(resources) = resolve_flat_bundle_resources(&candidate) {
-            return Some(resources);
-        }
-    }
-
-    None
-}
-
-fn resolve_macos_bundle_resources_from_root(
-    root: &Path,
-) -> Option<(PathBuf, PathBuf, Option<PathBuf>)> {
     let contents = root.join("Contents");
-    let macos_cjs = contents.join("Resources").join("glm").join("zcode.cjs");
-    if macos_cjs.is_file() {
-        let macos_helper = contents
-            .join("Frameworks")
-            .join("ZCode Helper.app")
-            .join("Contents")
-            .join("MacOS")
-            .join("ZCode Helper");
-        let macos_exe = contents.join("MacOS").join("ZCode");
-        let chosen = if is_executable_file(&macos_helper) {
-            Some(macos_helper)
-        } else if is_executable_file(&macos_exe) {
-            Some(macos_exe)
-        } else {
-            None
-        };
-        if let Some(exe) = chosen {
-            let builtin = contents
-                .join("Resources")
-                .join("config")
-                .join("provider")
-                .join("zcode-builtin.json");
-            return Some((exe, macos_cjs, builtin.is_file().then_some(builtin)));
-        }
-    }
-
-    None
+    mac_bundle(&contents, None).or_else(|| flat_bundle(&root.join("ZCode.exe")))
 }
 
-fn find_macos_bundle_root_for_path(path: &Path) -> Option<PathBuf> {
-    path.ancestors()
-        .filter(|ancestor| {
-            ancestor.is_dir()
-                && ancestor
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
-                && ancestor
-                    .join("Contents")
-                    .join("Resources")
-                    .join("glm")
-                    .join("zcode.cjs")
-                    .is_file()
-        })
-        .last()
-        .map(Path::to_path_buf)
-}
+type BundleResources = (PathBuf, PathBuf, Option<PathBuf>);
 
-fn resolve_flat_bundle_resources(root: &Path) -> Option<(PathBuf, PathBuf, Option<PathBuf>)> {
-    let base_dir = if root.is_file() {
-        root.parent()?
-    } else if root.is_dir() {
-        root
-    } else {
-        return None;
-    };
-    let canonical_win_exe = base_dir.join("ZCode.exe");
-    let win_exe = if root.is_file() {
-        if is_executable_file(&canonical_win_exe) {
-            canonical_win_exe
-        } else {
-            root.to_path_buf()
-        }
-    } else {
-        canonical_win_exe
-    };
-    let win_cjs = base_dir.join("resources").join("glm").join("zcode.cjs");
-    if !is_executable_file(&win_exe) || !win_cjs.is_file() {
+fn bundle_for_binary(exe: &Path) -> Option<BundleResources> {
+    if is_windows_batch_file(exe) || !is_executable_file(exe) {
         return None;
     }
-    let builtin = base_dir
-        .join("resources")
-        .join("config")
-        .join("provider")
-        .join("zcode-builtin.json");
-    Some((win_exe, win_cjs, builtin.is_file().then_some(builtin)))
+    let parent = exe.parent()?;
+    if parent.file_name()?.eq_ignore_ascii_case("MacOS") {
+        let contents = parent.parent()?;
+        if let Some(frameworks) = contents.parent().and_then(Path::parent)
+            && frameworks
+                .file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case("Frameworks"))
+            && let Some(bundle) = mac_bundle(frameworks.parent()?, Some(exe))
+        {
+            return Some(bundle);
+        }
+        return mac_bundle(contents, Some(exe));
+    }
+    if !exe.file_stem()?.eq_ignore_ascii_case("zcode")
+        || exe
+            .extension()
+            .is_some_and(|ext| !ext.eq_ignore_ascii_case("exe"))
+    {
+        return None;
+    }
+    flat_bundle(exe)
+}
+
+fn mac_bundle(contents: &Path, discovered: Option<&Path>) -> Option<BundleResources> {
+    let resources = contents.join("Resources");
+    let helper = contents.join("Frameworks/ZCode Helper.app/Contents/MacOS/ZCode Helper");
+    let main = contents.join("MacOS/ZCode");
+    let exe = [Some(helper.as_path()), Some(main.as_path()), discovered]
+        .into_iter()
+        .flatten()
+        .find(|path| is_executable_file(path))?;
+    bundle_files(exe, &resources)
+}
+
+fn flat_bundle(exe: &Path) -> Option<BundleResources> {
+    let base = exe.parent()?;
+    let preferred = base.join("ZCode.exe");
+    let exe = if is_executable_file(&preferred) {
+        &preferred
+    } else {
+        exe
+    };
+    bundle_files(exe, &base.join("resources"))
+}
+
+fn bundle_files(exe: &Path, resources: &Path) -> Option<BundleResources> {
+    let cjs = resources.join("glm/zcode.cjs");
+    if !cjs.is_file() || !is_executable_file(exe) {
+        return None;
+    }
+    let builtin = resources.join("config/provider/zcode-builtin.json");
+    Some((exe.to_path_buf(), cjs, builtin.is_file().then_some(builtin)))
+}
+
+// SemVer orders numeric identifiers before text and releases after prereleases.
+// Length first compares arbitrary-size decimal identifiers without overflow.
+#[derive(Eq, PartialEq, Ord, PartialOrd)]
+enum Identifier<'a> {
+    Number(usize, &'a str),
+    Text(&'a str),
+}
+
+#[derive(Eq, PartialEq, Ord, PartialOrd)]
+struct Version<'a> {
+    core: [Identifier<'a>; 3],
+    release: bool,
+    pre: Vec<Identifier<'a>>,
+}
+
+fn directory_version(path: &Path) -> Option<Version<'_>> {
+    fn identifier(value: &str) -> Option<Identifier<'_>> {
+        if value.is_empty()
+            || !value
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        {
+            return None;
+        }
+        if value.bytes().all(|c| c.is_ascii_digit()) {
+            return (value == "0" || !value.starts_with('0'))
+                .then_some(Identifier::Number(value.len(), value));
+        }
+        Some(Identifier::Text(value))
+    }
+
+    let name = path.file_name()?.to_str()?;
+    let name = name.strip_prefix('v').unwrap_or(name);
+    let version = if let Some((version, build)) = name.split_once('+') {
+        if !build
+            .split('.')
+            .all(|id| !id.is_empty() && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'))
+        {
+            return None;
+        }
+        version
+    } else {
+        name
+    };
+    let mut parts = version.splitn(2, '-');
+    let mut core = parts.next()?.split('.');
+    let mut number = || match identifier(core.next()?)? {
+        n @ Identifier::Number(..) => Some(n),
+        _ => None,
+    };
+    let numbers = [number()?, number()?, number()?];
+    if core.next().is_some() {
+        return None;
+    }
+    let pre = match parts.next() {
+        Some(s) => s.split('.').map(identifier).collect::<Option<Vec<_>>>()?,
+        None => Vec::new(),
+    };
+    Some(Version {
+        core: numbers,
+        release: pre.is_empty(),
+        pre,
+    })
 }
 
 fn find_existing_zcode_builtin_json(dir: &Path, max_depth: usize) -> Option<PathBuf> {
@@ -483,8 +494,7 @@ fn find_existing_zcode_builtin_json(dir: &Path, max_depth: usize) -> Option<Path
     let mut subdirs = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_file()
-            && path.file_name().and_then(|n| n.to_str()) == Some("zcode-builtin.json")
+        if path.is_file() && path.file_name().and_then(|n| n.to_str()) == Some("zcode-builtin.json")
         {
             return Some(path);
         }
@@ -492,162 +502,17 @@ fn find_existing_zcode_builtin_json(dir: &Path, max_depth: usize) -> Option<Path
             subdirs.push(path);
         }
     }
-    subdirs.sort_by(|a, b| compare_provider_subdirs(a, b));
+    subdirs.sort_by(|a, b| {
+        directory_version(b)
+            .cmp(&directory_version(a))
+            .then_with(|| b.cmp(a))
+    });
     for sub in subdirs {
         if let Some(found) = find_existing_zcode_builtin_json(&sub, max_depth - 1) {
             return Some(found);
         }
     }
     None
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum SemverIdentifier {
-    Numeric(String),
-    Alphanumeric(String),
-}
-
-impl SemverIdentifier {
-    fn cmp_semver(&self, other: &Self) -> Ordering {
-        match (self, other) {
-            (Self::Numeric(a), Self::Numeric(b)) => {
-                a.len().cmp(&b.len()).then_with(|| a.cmp(b))
-            }
-            (Self::Numeric(_), Self::Alphanumeric(_)) => Ordering::Less,
-            (Self::Alphanumeric(_), Self::Numeric(_)) => Ordering::Greater,
-            (Self::Alphanumeric(a), Self::Alphanumeric(b)) => a.cmp(b),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct SemverKey {
-    major: u64,
-    minor: u64,
-    patch: u64,
-    pre: Vec<SemverIdentifier>,
-}
-
-impl Ord for SemverKey {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.major
-            .cmp(&other.major)
-            .then_with(|| self.minor.cmp(&other.minor))
-            .then_with(|| self.patch.cmp(&other.patch))
-            .then_with(|| match (self.pre.is_empty(), other.pre.is_empty()) {
-                (true, true) => Ordering::Equal,
-                (true, false) => Ordering::Greater,
-                (false, true) => Ordering::Less,
-                (false, false) => {
-                    for (left, right) in self.pre.iter().zip(&other.pre) {
-                        let ord = left.cmp_semver(right);
-                        if ord != Ordering::Equal {
-                            return ord;
-                        }
-                    }
-                    self.pre.len().cmp(&other.pre.len())
-                }
-            })
-    }
-}
-
-impl PartialOrd for SemverKey {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-fn parse_semver_dir_name(name: &str) -> Option<SemverKey> {
-    let name = name
-        .strip_prefix('v')
-        .or_else(|| name.strip_prefix('V'))
-        .unwrap_or(name);
-    let (version, build) = match name.split_once('+') {
-        Some((version, build)) => (version, Some(build)),
-        None => (name, None),
-    };
-    if let Some(build) = build
-        && (build.split('.').any(str::is_empty)
-            || !build
-                .split('.')
-                .all(is_semver_identifier_chars))
-    {
-        return None;
-    }
-
-    let (core, pre_raw) = match version.split_once('-') {
-        Some((core, pre)) => (core, Some(pre)),
-        None => (version, None),
-    };
-    let mut parts = core.split('.');
-    let major = parse_semver_number(parts.next()?)?;
-    let minor = parse_semver_number(parts.next()?)?;
-    let patch = match parts.next() {
-        Some(raw) => parse_semver_number(raw)?,
-        None => 0,
-    };
-    if parts.next().is_some() {
-        return None;
-    }
-
-    let mut pre = Vec::new();
-    if let Some(pre_raw) = pre_raw {
-        if pre_raw.is_empty() {
-            return None;
-        }
-        for identifier in pre_raw.split('.') {
-            if !is_semver_identifier_chars(identifier) {
-                return None;
-            }
-            if identifier.bytes().all(|b| b.is_ascii_digit()) {
-                if identifier.len() > 1 && identifier.starts_with('0') {
-                    return None;
-                }
-                pre.push(SemverIdentifier::Numeric(identifier.to_string()));
-            } else {
-                pre.push(SemverIdentifier::Alphanumeric(identifier.to_string()));
-            }
-        }
-    }
-
-    Some(SemverKey {
-        major,
-        minor,
-        patch,
-        pre,
-    })
-}
-
-fn parse_semver_number(raw: &str) -> Option<u64> {
-    if raw.is_empty()
-        || !raw.bytes().all(|b| b.is_ascii_digit())
-        || (raw.len() > 1 && raw.starts_with('0'))
-    {
-        return None;
-    }
-    raw.parse().ok()
-}
-
-fn is_semver_identifier_chars(value: &str) -> bool {
-    !value.is_empty()
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-}
-
-fn compare_provider_subdirs(a: &Path, b: &Path) -> Ordering {
-    let a_name = a.file_name().and_then(|name| name.to_str());
-    let b_name = b.file_name().and_then(|name| name.to_str());
-    let a_version = a_name.and_then(parse_semver_dir_name);
-    let b_version = b_name.and_then(parse_semver_dir_name);
-    match (a_version, b_version) {
-        (Some(a_version), Some(b_version)) => b_version
-            .cmp(&a_version)
-            .then_with(|| b_name.cmp(&a_name)),
-        (Some(_), None) => Ordering::Less,
-        (None, Some(_)) => Ordering::Greater,
-        (None, None) => b_name.cmp(&a_name),
-    }
 }
 
 /// Expands leading `~/` or `~\` against `home_dir`.
@@ -681,19 +546,14 @@ fn expand_tilde_path(path: &Path, home_dir: &Path) -> PathBuf {
 
 /// Checks whether `path` is an existing executable file (unix `+x` or Windows `.exe/.cmd/.bat`).
 pub fn is_executable_file(path: &Path) -> bool {
-    if !path.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::metadata(path)
-            .map(|m| m.permissions().mode() & 0o111 != 0)
-            .unwrap_or(false)
+        fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
     }
     #[cfg(not(unix))]
     {
-        true
+        path.is_file()
     }
 }
 
@@ -708,69 +568,7 @@ pub fn is_windows_batch_file(path: &Path) -> bool {
 /// `ZCode.app/.../ZCode`) inside a bundle containing `glm/zcode.cjs`, rather than a
 /// standalone CLI executable or `.cmd`/`.bat` wrapper.
 pub fn is_bundled_electron_executable(path: &Path) -> bool {
-    if !is_executable_file(path) || is_windows_batch_file(path) {
-        return false;
-    }
-
-    if is_bundled_electron_executable_path(path) {
-        return true;
-    }
-
-    fs::canonicalize(path).is_ok_and(|canonical| {
-        canonical != path && is_bundled_electron_executable_path(&canonical)
-    })
-}
-
-fn is_bundled_electron_executable_path(path: &Path) -> bool {
-    if is_windows_batch_file(path) || !is_executable_file(path) {
-        return false;
-    }
-
-    let Some(parent) = path.parent() else {
-        return false;
-    };
-
-    // Windows / flat desktop bundle: `<dir>/ZCode.exe` + `<dir>/resources/glm/zcode.cjs`.
-    let win_cjs = parent.join("resources").join("glm").join("zcode.cjs");
-    if win_cjs.is_file() {
-        let stem_is_zcode = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .is_some_and(|s| s.eq_ignore_ascii_case("zcode"));
-        let ext_is_exe_or_none = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_none_or(|e| e.eq_ignore_ascii_case("exe"));
-        if stem_is_zcode && ext_is_exe_or_none {
-            return true;
-        }
-    }
-
-    // macOS `.app` bundle: `Contents/MacOS/ZCode` or `Contents/Frameworks/ZCode Helper.app/...`
-    if parent
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name.eq_ignore_ascii_case("MacOS"))
-        && let Some(contents) = parent.parent()
-    {
-        let is_main_layout = contents
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name.eq_ignore_ascii_case("Contents"));
-        let is_framework_layout = path.ancestors().skip(1).any(|ancestor| {
-            ancestor
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.eq_ignore_ascii_case("Frameworks"))
-        });
-        if (is_main_layout || is_framework_layout)
-            && find_macos_bundle_root_for_path(path).is_some()
-        {
-            return true;
-        }
-    }
-
-    false
+    path.is_file() && resolve_bundle_resources_from_root(path).is_some()
 }
 
 fn collect_binaries_in_dirs(dirs: &[PathBuf], names: &[&str]) -> Vec<PathBuf> {
@@ -791,13 +589,6 @@ fn collect_binaries_in_dirs(dirs: &[PathBuf], names: &[&str]) -> Vec<PathBuf> {
                             found.push(cand);
                         }
                     }
-                }
-            }
-            #[cfg(unix)]
-            if name.eq_ignore_ascii_case("zcode") {
-                let cand = dir.join("ZCode");
-                if is_executable_file(&cand) {
-                    found.push(cand);
                 }
             }
             let cand = dir.join(name);
@@ -823,7 +614,61 @@ pub fn validate_session_id(session_id: &str) -> bool {
     !s.contains('/')
         && !s.contains('\\')
         && !s.contains("..")
-        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Normalize a stored workspace without consulting the host filesystem.
+pub fn normalize_workspace_path(path: &str) -> String {
+    let path = path.trim().replace('\\', "/");
+    let mut raw = path.as_str();
+    let device = raw
+        .strip_prefix("//?/")
+        .or_else(|| raw.strip_prefix("//./"));
+    let mut unc = false;
+    if let Some(rest) = device {
+        raw = rest;
+        if rest
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("UNC/"))
+        {
+            unc = true;
+            raw = &rest[4..];
+        }
+    }
+    unc |= raw.starts_with("//") && raw.as_bytes().get(2).is_some_and(|&b| b != b'/');
+    let mut normalized = String::from(if unc {
+        "//"
+    } else if raw.starts_with('/') {
+        "/"
+    } else {
+        ""
+    });
+    let mut count = 0;
+    for component in raw.split('/').filter(|s| !s.is_empty() && *s != ".") {
+        if count != 0 {
+            normalized.push('/');
+        }
+        normalized.push_str(component);
+        count += 1;
+    }
+    if (unc && count == 2) || (is_drive_path(raw) && normalized.len() == 2) {
+        normalized.push('/');
+    }
+    normalized
+}
+
+fn is_drive_path(path: &str) -> bool {
+    matches!(path.as_bytes(), [drive, b':', b'/', ..] if drive.is_ascii_alphabetic())
+}
+
+/// Windows drive and UNC paths compare case-insensitively even on Unix hosts.
+pub fn workspace_path_key(path: &str) -> String {
+    let mut key = normalize_workspace_path(path);
+    if is_drive_path(&key) || key.starts_with("//") {
+        key.make_ascii_lowercase();
+    }
+    key
 }
 
 /// Standalone forbidden-path check for ZCode relative to `(home_dir, zcode_home)`.

@@ -46,7 +46,8 @@ pub use runtime::{BusySessionGuard, QoderRuntimeAdapter};
 pub use session_log::{
     ParsedQoderLog, QoderLogEntry, QoderLogEntryKind, QoderParsedTurn, decode_workspace_slug,
     extract_work_record_from_qoder_log, fallback_title_from_text, normalize_epoch_ms,
-    parse_qoder_jsonl, parse_qoder_log_file, qoder_fallback_id, to_parsed_session,
+    normalize_workspace_path, parse_qoder_jsonl, parse_qoder_log_file, qoder_fallback_id,
+    to_parsed_session, workspace_path_key,
 };
 pub use sessiongraph::{
     QoderSessionScanner, locate_qoder_session_log, locate_qoder_session_log_with_layout,

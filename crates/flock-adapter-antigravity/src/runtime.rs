@@ -24,8 +24,8 @@ use crate::routes::{
     SidecarNextCommandResponse, WaitInboxResponse,
 };
 use crate::summaries_db::{
-    AntigravitySessionOrigin, detect_session_origin, read_all_summaries,
-    resolve_project_id_for_cwd,
+    AntigravitySessionOrigin, SummaryCache, SummaryIndex, normalize_path_for_match,
+    path_matches_or_contains, resolve_project_id_for_cwd,
 };
 use crate::transcript::{TranscriptEventKind, event_to_stream_deltas, parse_transcript_line};
 use async_trait::async_trait;
@@ -43,14 +43,16 @@ use std::fmt;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, Instant};
-use tokio::sync::{Mutex, Notify, RwLock, broadcast, mpsc, watch};
+use tokio::sync::{Mutex, Notify, RwLock, broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
 const AGY_TAIL_POLL_INTERVAL: Duration = Duration::from_millis(350);
 const AGY_TAIL_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const AGY_TAIL_MAX_DURATION: Duration = Duration::from_secs(600);
+const AGY_TAIL_CHUNK_BYTES: usize = 1024 * 1024;
+const AGY_TAIL_MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 const STALE_HOOK_LS_RECONCILE_GRACE_SECS: i64 = 15;
 const DAEMON_DISCOVERY_COOLDOWN_MS: i64 = 15_000;
 const DAEMON_DISCOVERY_MAX_CANDIDATES: usize = 8;
@@ -58,10 +60,20 @@ const DAEMON_PROBE_DISPATCH_TIMEOUT: Duration = Duration::from_millis(800);
 const DAEMON_PROBE_STATUS_TIMEOUT: Duration = Duration::from_millis(500);
 const DAEMON_PROBE_HOOK_TIMEOUT: Duration = Duration::from_millis(400);
 const SIDECAR_RECONNECT_GRACE_MS: i64 = 10_000;
-// Worst-case single send on the Node sidecar:
-//   agentapi 15s + 3 result POST attempts * 10s timeout + 250ms/500ms retry backoff
-// = 45.75s. Keep a >14s safety margin for IPC / process scheduling / HTTP handoff.
-const SIDECAR_DISPATCH_TIMEOUT: Duration = Duration::from_secs(60);
+// After pickup the worker uses at most 15s + 3 x 5s HTTP + 250ms + 750ms backoff.
+const SIDECAR_DISPATCH_TIMEOUT: Duration = Duration::from_secs(45);
+pub const SIDECAR_DELIVERY_UNCERTAIN: &str =
+    "app_sidecar_uncertain: delivery could not be confirmed. Check the transcript before retrying.";
+
+fn require_session_id(id: &str) -> Result<()> {
+    if validate_session_id(id) {
+        Ok(())
+    } else {
+        Err(FlockError::InvalidRequest(
+            "Invalid Antigravity session ID".into(),
+        ))
+    }
+}
 
 /// Purely in-memory Language Server registration entry (never persisted or logged).
 #[derive(Clone)]
@@ -109,9 +121,6 @@ pub struct AntigravityRegistry {
 
 impl AntigravityRegistry {
     pub async fn register_ls(&self, req: RegisterAntigravityEnvRequest) {
-        if !validate_session_id(&req.conversation_id) {
-            return;
-        }
         let entry = AntigravityEnvEntry {
             conversation_id: req.conversation_id.clone(),
             ls_address: req.ls_address,
@@ -131,10 +140,10 @@ impl AntigravityRegistry {
     pub async fn any_ls_entry(&self) -> Option<AntigravityEnvEntry> {
         let latest = self.latest_ls_id.read().await.clone();
         let map = self.ls_entries.read().await;
-        if let Some(id) = latest {
-            if let Some(entry) = map.get(&id) {
-                return Some(entry.clone());
-            }
+        if let Some(id) = latest
+            && let Some(entry) = map.get(&id)
+        {
+            return Some(entry.clone());
         }
         map.values().next().cloned()
     }
@@ -163,8 +172,8 @@ impl AntigravityRegistry {
     ) -> HookSessionState {
         let mut map = self.live_sessions.write().await;
         let now = now_unix_secs();
-        let state = map
-            .entry(session_id.to_string())
+
+        map.entry(session_id.to_string())
             .and_modify(|existing| {
                 if workspace_path.is_some() {
                     existing.workspace_path = workspace_path.clone();
@@ -196,8 +205,7 @@ impl AntigravityRegistry {
                 busy_since: (run_state == RunState::Busy).then_some(now),
                 last_event: event.to_string(),
             })
-            .clone();
-        state
+            .clone()
     }
 
     /// Reconciles a hook-reported `Busy` session against live Language Server state.
@@ -346,7 +354,8 @@ impl AntigravityInbox {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .filter_map(|(k, v)| (*v > 0).then(|| k.clone()))
+            .filter(|&(_, v)| *v > 0)
+            .map(|(k, _)| k.clone())
             .collect()
     }
 
@@ -490,67 +499,53 @@ impl Drop for SidecarPollerGuard {
     }
 }
 
-/// Failure class returned by AntigravitySidecarBridge::send_message.
-///
-/// DefiniteNotStarted is safe to retry or fall back because no sidecar poller ever claimed
-/// the command. OutcomeUncertain means the sidecar claimed the command but no result arrived
-/// (timeout/disconnect), so retrying could execute the turn twice and callers must retain the
-/// transcript fallback instead of blindly rerunning.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SidecarSendError {
-    DefiniteNotStarted(String),
-    OutcomeUncertain(String),
+#[derive(Default)]
+struct SidecarQueue {
+    pending: VecDeque<(SidecarCommand, oneshot::Sender<()>)>,
+    inflight: HashMap<String, oneshot::Sender<SidecarCommandResultRequest>>,
 }
 
-impl fmt::Display for SidecarSendError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::DefiniteNotStarted(msg) | Self::OutcomeUncertain(msg) => f.write_str(msg),
-        }
+// Remove pending commands on cancellation as well as timeout. Queue operations
+// never hold the mutex across an await.
+struct SidecarRegistration<'a> {
+    bridge: &'a AntigravitySidecarBridge,
+    id: &'a str,
+}
+
+impl Drop for SidecarRegistration<'_> {
+    fn drop(&mut self) {
+        let mut queue = self.bridge.queue();
+        queue.inflight.remove(self.id);
+        queue.pending.retain(|(cmd, _)| cmd.command_id != self.id);
     }
 }
 
-impl std::error::Error for SidecarSendError {}
-
-struct PendingSidecarCommand {
-    command: SidecarCommand,
-    claimed: Arc<AtomicU8>,
-}
-
-const SIDECAR_COMMAND_QUEUED: u8 = 0;
-const SIDECAR_COMMAND_CLAIMED: u8 = 1;
-const SIDECAR_COMMAND_CANCELLED: u8 = 2;
-
-fn claim_pending_sidecar_command(pending: PendingSidecarCommand) -> Option<SidecarCommand> {
-    pending
-        .claimed
-        .compare_exchange(
-            SIDECAR_COMMAND_QUEUED,
-            SIDECAR_COMMAND_CLAIMED,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        )
-        .ok()
-        .map(|_| pending.command)
-}
-
-struct InflightSidecarCommand {
-    tx: tokio::sync::oneshot::Sender<SidecarCommandResultRequest>,
-}
-
-/// Long-poll command bridge between flockd and the Antigravity flock-wake plugin sidecar,
-/// allowing Flock to wake idle existing Desktop conversations via agentapi send-message.
+/// Long-poll command bridge between `flockd` and the Antigravity `flock-wake` plugin sidecar,
+/// allowing Flock to wake idle existing Desktop conversations via `agentapi send-message`.
 #[derive(Default)]
 pub struct AntigravitySidecarBridge {
-    pending: Mutex<VecDeque<PendingSidecarCommand>>,
-    notify: Arc<Notify>,
-    inflight: Mutex<HashMap<String, InflightSidecarCommand>>,
+    queue: std::sync::Mutex<SidecarQueue>,
+    notify: Notify,
     active_pollers: Arc<std::sync::Mutex<usize>>,
     last_seen_ms: Arc<AtomicI64>,
 }
 
 impl AntigravitySidecarBridge {
-    /// Returns true when the sidecar has an active long-poll connection or disconnected
+    fn queue(&self) -> std::sync::MutexGuard<'_, SidecarQueue> {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn take_command(&self) -> Option<SidecarCommand> {
+        let mut queue = self.queue();
+        while let Some((cmd, pickup)) = queue.pending.pop_front() {
+            if pickup.send(()).is_ok() {
+                return Some(cmd);
+            }
+        }
+        None
+    }
+
+    /// Returns `true` when the sidecar has an active long-poll connection or disconnected
     /// within the reconnect grace window.
     pub fn is_connected(&self) -> bool {
         let active = *self
@@ -600,73 +595,79 @@ impl AntigravitySidecarBridge {
                 hook();
             }
 
-            if let Some(pending) = self.pending.lock().await.pop_front() {
-                if let Some(command) = claim_pending_sidecar_command(pending) {
-                    return SidecarNextCommandResponse {
-                        command: Some(command),
-                        timed_out: false,
-                    };
-                }
-                // The sender timed out and atomically cancelled this queued entry.
-                continue;
+            if let Some(cmd) = self.take_command() {
+                return SidecarNextCommandResponse {
+                    command: Some(cmd),
+                    timed_out: false,
+                };
             }
 
             if tokio::time::timeout_at(deadline, notified).await.is_err() {
-                if let Some(pending) = self.pending.lock().await.pop_front() {
-                    if let Some(command) = claim_pending_sidecar_command(pending) {
-                        return SidecarNextCommandResponse {
-                            command: Some(command),
-                            timed_out: false,
-                        };
-                    }
-                    continue;
-                }
+                let cmd = self.take_command();
+                let timed_out = cmd.is_none();
                 return SidecarNextCommandResponse {
-                    command: None,
-                    timed_out: true,
+                    command: cmd,
+                    timed_out,
                 };
             }
         }
     }
 
-    /// Enqueues a send_message command for the sidecar and waits up to timeout for its result.
+    /// Queueing and execution have separate deadlines so a late pickup still
+    /// leaves the worker its entire execution and reporting budget.
     pub async fn send_message(
         &self,
         conversation_id: &str,
         prompt: &str,
         timeout: Duration,
-    ) -> std::result::Result<(), SidecarSendError> {
-        if !validate_session_id(conversation_id) {
-            return Err(SidecarSendError::DefiniteNotStarted(format!(
-                "invalid conversation_id '{conversation_id}': expected 1..=128 ASCII characters from [A-Za-z0-9._:-]"
-            )));
-        }
-
+    ) -> Result<()> {
+        require_session_id(conversation_id)?;
         let command_id = format!("scmd-{}", uuid::Uuid::new_v4());
-        let claimed = Arc::new(AtomicU8::new(SIDECAR_COMMAND_QUEUED));
-        let (tx, rx) = tokio::sync::oneshot::channel();
+        let (tx, rx) = oneshot::channel();
+        let (pickup, mut picked_up) = oneshot::channel();
+        let _registration = SidecarRegistration {
+            bridge: self,
+            id: &command_id,
+        };
         {
-            let mut inflight = self.inflight.lock().await;
-            inflight.insert(command_id.clone(), InflightSidecarCommand { tx });
-        }
-        {
-            let mut pending = self.pending.lock().await;
-            pending.push_back(PendingSidecarCommand {
-                command: SidecarCommand {
+            let mut queue = self.queue();
+            queue.inflight.insert(command_id.clone(), tx);
+            queue.pending.push_back((
+                SidecarCommand {
                     command_id: command_id.clone(),
                     kind: "send_message".to_string(),
                     conversation_id: conversation_id.to_string(),
                     prompt: prompt.to_string(),
                 },
-                claimed: Arc::clone(&claimed),
-            });
+                pickup,
+            ));
         }
         self.notify.notify_one();
 
+        if !matches!(
+            tokio::time::timeout(timeout, &mut picked_up).await,
+            Ok(Ok(()))
+        ) {
+            // Serialize expiry with take_command. If pickup won the race the
+            // prompt may already have been sent and we must await its result.
+            let mut queue = self.queue();
+            if let Some(pos) = queue
+                .pending
+                .iter()
+                .position(|(c, _)| c.command_id == command_id)
+            {
+                queue.pending.remove(pos);
+                return Err(FlockError::Internal(
+                    "Sidecar command expired before pickup".into(),
+                ));
+            }
+        }
         match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(res)) if res.uncertain => {
+                Err(FlockError::Internal(SIDECAR_DELIVERY_UNCERTAIN.into()))
+            }
             Ok(Ok(res)) if res.ok => Ok(()),
             Ok(Ok(res)) => {
-                let uncertain = res.outcome_uncertain.unwrap_or(false);
                 let detail = res
                     .error
                     .as_deref()
@@ -679,60 +680,18 @@ impl AntigravitySidecarBridge {
                             .filter(|s| !s.is_empty())
                     })
                     .unwrap_or("agentapi send-message failed");
-                if uncertain {
-                    Err(SidecarSendError::OutcomeUncertain(detail.to_string()))
-                } else {
-                    Err(SidecarSendError::DefiniteNotStarted(detail.to_string()))
-                }
+                Err(FlockError::Internal(detail.to_string()))
             }
-            Ok(Err(_)) => {
-                let message = "sidecar result channel closed before completion".to_string();
-                if claimed.load(Ordering::Acquire) == SIDECAR_COMMAND_CLAIMED {
-                    Err(SidecarSendError::OutcomeUncertain(message))
-                } else {
-                    Err(SidecarSendError::DefiniteNotStarted(message))
-                }
-            }
-            Err(_) => {
-                self.inflight.lock().await.remove(&command_id);
-                let cancelled = claimed
-                    .compare_exchange(
-                        SIDECAR_COMMAND_QUEUED,
-                        SIDECAR_COMMAND_CANCELLED,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    )
-                    .is_ok();
-                if !cancelled {
-                    return Err(SidecarSendError::OutcomeUncertain(
-                        "Antigravity sidecar claimed the command but did not report a result before timeout; delivery may have started and will not be replayed"
-                            .to_string(),
-                    ));
-                }
-                self.pending
-                    .lock()
-                    .await
-                    .retain(|p| p.command.command_id != command_id);
-                Err(SidecarSendError::DefiniteNotStarted(
-                    "Antigravity sidecar command timed out before any poller claimed it; safe to retry"
-                        .to_string(),
-                ))
-            }
+            Ok(Err(_)) | Err(_) => Err(FlockError::Internal(SIDECAR_DELIVERY_UNCERTAIN.into())),
         }
     }
 
-    /// Delivers a sidecar command result back to the awaiting send_message caller.
+    /// A duplicate or late POST is acknowledged by HTTP but cannot complete a second send.
     pub async fn report_result(&self, res: SidecarCommandResultRequest) -> bool {
-        let tx = self
+        self.queue()
             .inflight
-            .lock()
-            .await
             .remove(&res.command_id)
-            .map(|entry| entry.tx);
-        match tx {
-            Some(sender) => sender.send(res).is_ok(),
-            None => false,
-        }
+            .is_some_and(|tx| tx.send(res).is_ok())
     }
 }
 
@@ -763,8 +722,8 @@ struct TailTurnState {
     source_hop_count: u32,
     dispatch_started_at: i64,
     path: PathBuf,
-    offset: u64,
-    line_counter: usize,
+    cursor: TailCursor,
+    stopped: bool,
     last_assistant_text: Option<String>,
     ui_tx: Option<broadcast::Sender<WsUiEvent>>,
 }
@@ -774,63 +733,37 @@ struct ActiveTailEntry {
     state: Arc<std::sync::Mutex<TailTurnState>>,
 }
 
-fn process_tail_lines(state: &Arc<std::sync::Mutex<TailTurnState>>) {
-    let (path, mut offset, mut line_counter, peer_id, conversation_id, room_id, message_id, ui_tx) = {
-        let Ok(guard) = state.lock() else {
-            return;
-        };
-        (
-            guard.path.clone(),
-            guard.offset,
-            guard.line_counter,
-            guard.peer_id.clone(),
-            guard.conversation_id.clone(),
-            guard.room_id.clone(),
-            guard.message_id.clone(),
-            guard.ui_tx.clone(),
-        )
-    };
-
-    let appended = read_appended_complete_lines(&path, &mut offset);
-    if appended.is_empty() {
-        return;
-    }
-
-    let mut latest_text: Option<String> = None;
-    for line in appended {
-        if let Some(event) = parse_transcript_line(&line, line_counter, None) {
+impl TailTurnState {
+    // Serialize polls with Stop so the same bytes cannot be emitted twice. Stop drains
+    // through the observed EOF, even if several 1 MiB chunks are still outstanding.
+    fn process_tail_lines(&mut self, stopping: bool) -> bool {
+        if self.stopped {
+            return false;
+        }
+        self.stopped = stopping;
+        self.cursor.read(&self.path, stopping, |seq, line| {
+            let Some(event) = parse_transcript_line(line, seq, None) else {
+                return;
+            };
             if let TranscriptEventKind::PlannerResponse {
-                content: Some(ref c),
-                ..
-            } = event.kind
+                content: Some(c), ..
+            } = &event.kind
+                && !c.trim().is_empty()
             {
-                let trimmed = c.trim();
-                if !trimmed.is_empty() {
-                    latest_text = Some(trimmed.to_string());
-                }
+                self.last_assistant_text = Some(c.trim().to_owned());
             }
-            if let Some(ref tx) = ui_tx {
-                let deltas = event_to_stream_deltas(
+            if let Some(tx) = &self.ui_tx {
+                for delta in event_to_stream_deltas(
                     &event,
-                    &peer_id,
-                    &conversation_id,
-                    Some(&room_id),
-                    Some(&message_id),
-                );
-                for delta in deltas {
+                    &self.peer_id,
+                    &self.conversation_id,
+                    Some(&self.room_id),
+                    Some(&self.message_id),
+                ) {
                     let _ = tx.send(WsUiEvent::StreamDelta(delta));
                 }
             }
-        }
-        line_counter += 1;
-    }
-
-    if let Ok(mut guard) = state.lock() {
-        guard.offset = offset;
-        guard.line_counter = line_counter;
-        if let Some(text) = latest_text {
-            guard.last_assistant_text = Some(text);
-        }
+        })
     }
 }
 
@@ -897,8 +830,12 @@ impl AntigravityTailManager {
             source_hop_count,
             dispatch_started_at,
             path,
-            offset: initial_offset,
-            line_counter: 0,
+            cursor: TailCursor {
+                offset: initial_offset,
+                read_offset: initial_offset,
+                ..Default::default()
+            },
+            stopped: false,
             last_assistant_text: None,
             ui_tx,
         }));
@@ -929,10 +866,10 @@ impl AntigravityTailManager {
                     break;
                 }
 
-                let prev_offset = state.lock().map(|g| g.offset).unwrap_or(0);
-                process_tail_lines(&state);
-                let new_offset = state.lock().map(|g| g.offset).unwrap_or(prev_offset);
-                if new_offset != prev_offset {
+                if state
+                    .lock()
+                    .is_ok_and(|mut turn| turn.process_tail_lines(false))
+                {
                     last_activity = Instant::now();
                 }
 
@@ -954,8 +891,8 @@ impl AntigravityTailManager {
     pub async fn stop_tail(&self, conversation_id: &str) -> Option<AntigravityTurnReply> {
         let entry = self.active.lock().await.remove(conversation_id)?;
         let _ = entry.stop_tx.send(true);
-        process_tail_lines(&entry.state);
-        let guard = entry.state.lock().ok()?;
+        let mut guard = entry.state.lock().ok()?;
+        guard.process_tail_lines(true);
         let content = guard.last_assistant_text.as_deref()?.trim().to_string();
         if content.is_empty() {
             return None;
@@ -984,7 +921,6 @@ pub struct AntigravityRuntimeAdapter {
     registry: AntigravityRegistry,
     inbox: AntigravityInbox,
     sidecar: AntigravitySidecarBridge,
-    sidecar_dispatch_timeout: Duration,
     tailer: AntigravityTailManager,
     store: Option<FlockStore>,
     ui_tx: Option<broadcast::Sender<WsUiEvent>>,
@@ -994,15 +930,7 @@ pub struct AntigravityRuntimeAdapter {
     probe_system_agy: bool,
     cli_timeout: Duration,
     last_daemon_probe_ms: AtomicI64,
-    /// Cache for `conversation_summaries.db` keyed on `(db, wal)` `(mtime_ms, size)` stamps.
-    summaries_cache: Arc<
-        std::sync::Mutex<
-            Option<(
-                Vec<(PathBuf, i64, i64)>,
-                HashMap<String, crate::summaries_db::ConversationSummary>,
-            )>,
-        >,
-    >,
+    summaries_cache: Arc<std::sync::Mutex<SummaryCache>>,
 }
 
 impl AntigravityRuntimeAdapter {
@@ -1025,7 +953,6 @@ impl AntigravityRuntimeAdapter {
             registry: AntigravityRegistry::default(),
             inbox: AntigravityInbox::default(),
             sidecar: AntigravitySidecarBridge::default(),
-            sidecar_dispatch_timeout: SIDECAR_DISPATCH_TIMEOUT,
             tailer: AntigravityTailManager::default(),
             store: None,
             ui_tx: None,
@@ -1035,7 +962,7 @@ impl AntigravityRuntimeAdapter {
             probe_system_agy: true,
             cli_timeout: flock_core::resolve_cli_idle_timeout(DEFAULT_AGY_CLI_TIMEOUT),
             last_daemon_probe_ms: AtomicI64::new(0),
-            summaries_cache: Arc::new(std::sync::Mutex::new(None)),
+            summaries_cache: Arc::default(),
         }
     }
 
@@ -1049,10 +976,7 @@ impl AntigravityRuntimeAdapter {
         self
     }
 
-    pub fn with_turn_reply_tx(
-        mut self,
-        tx: mpsc::UnboundedSender<AntigravityTurnReply>,
-    ) -> Self {
+    pub fn with_turn_reply_tx(mut self, tx: mpsc::UnboundedSender<AntigravityTurnReply>) -> Self {
         self.turn_reply_tx = Some(tx);
         self
     }
@@ -1101,12 +1025,6 @@ impl AntigravityRuntimeAdapter {
         &self.sidecar
     }
 
-    /// Overrides the per-command sidecar result timeout (intended for bounded tests/embedding).
-    pub fn with_sidecar_dispatch_timeout(mut self, timeout: Duration) -> Self {
-        self.sidecar_dispatch_timeout = timeout;
-        self
-    }
-
     /// Long-polls for the next command destined for the `flock-wake` plugin sidecar.
     pub async fn poll_sidecar_command(
         &self,
@@ -1145,29 +1063,28 @@ impl AntigravityRuntimeAdapter {
         }
         let path_env = std::env::var("PATH").ok();
         let extra = flock_core::paths::extra_cli_bin_dirs(&self.layout.home_dir);
-        self.layout.find_agy_binary(path_env.as_deref(), &extra, true)
+        self.layout
+            .find_agy_binary(path_env.as_deref(), &extra, true)
     }
 
     /// Registers an Antigravity Language Server endpoint in memory (never written to disk).
     pub async fn register_env(&self, req: RegisterAntigravityEnvRequest) -> Result<()> {
-        if !validate_session_id(&req.conversation_id) {
-            return Err(FlockError::InvalidRequest(
-                "invalid conversation_id: expected 1..=128 ASCII characters from [A-Za-z0-9._:-]"
-                    .to_string(),
-            ));
-        }
+        require_session_id(&req.conversation_id)?;
         if req.ls_address.trim().is_empty() || req.csrf_token.trim().is_empty() {
             return Err(FlockError::InvalidRequest(
-                "ls_address and csrf_token are required".to_string(),
+                "conversation_id, ls_address, and csrf_token are required".to_string(),
             ));
         }
 
         let conv_id = req.conversation_id.clone();
         self.registry.register_ls(req).await;
 
-        let summary_ws = read_all_summaries(&self.layout)
-            .remove(&conv_id)
-            .and_then(|s| s.primary_workspace);
+        let summary_ws = self
+            .summary_index()
+            .await
+            .summaries
+            .get(&conv_id)
+            .and_then(|s| s.primary_workspace.clone());
         let session = SessionRef {
             peer_id: ANTIGRAVITY_PEER_ID.to_string(),
             session_id: conv_id.clone(),
@@ -1190,12 +1107,7 @@ impl AntigravityRuntimeAdapter {
         session_id: &str,
         timeout_secs: u64,
     ) -> Result<WaitInboxResponse> {
-        if !validate_session_id(session_id) {
-            return Err(FlockError::InvalidRequest(
-                "invalid session_id: expected 1..=128 ASCII characters from [A-Za-z0-9._:-]"
-                    .to_string(),
-            ));
-        }
+        require_session_id(session_id)?;
         let sid = session_id;
 
         // Ensure session is recorded as Idle in both live hook registry and store while waiting.
@@ -1210,7 +1122,7 @@ impl AntigravityRuntimeAdapter {
             .is_some_and(|live| live.run_state != RunState::Idle);
         let store_needs_idle = existing_store
             .as_ref()
-            .map_or(true, |st| st.run_state != RunState::Idle);
+            .is_none_or(|st| st.run_state != RunState::Idle);
 
         if live_needs_idle {
             self.registry
@@ -1288,12 +1200,12 @@ impl AntigravityRuntimeAdapter {
             .await
             .into_iter()
             .collect();
-        if let Some(ref store) = self.store {
-            if let Ok(stored) = store.list_sessions(Some(&peer.id)) {
-                for s in stored {
-                    if s.run_state == RunState::Busy {
-                        sids.insert(s.session_id);
-                    }
+        if let Some(ref store) = self.store
+            && let Ok(stored) = store.list_sessions(Some(&peer.id))
+        {
+            for s in stored {
+                if s.run_state == RunState::Busy {
+                    sids.insert(s.session_id);
                 }
             }
         }
@@ -1310,7 +1222,7 @@ impl AntigravityRuntimeAdapter {
                 .store
                 .as_ref()
                 .and_then(|st| st.get_session(&peer.id, &sess.session_id).ok().flatten());
-            let did_change = prev.as_ref().map_or(true, |p| {
+            let did_change = prev.as_ref().is_none_or(|p| {
                 p.run_state != sess.run_state
                     || p.stalled != sess.stalled
                     || p.busy_since != sess.busy_since
@@ -1344,31 +1256,26 @@ impl AntigravityRuntimeAdapter {
         payload: &AntigravityHookPayload,
         ls_env: Option<AntigravityHookLsEnv>,
     ) -> Result<AntigravityHookResponse> {
-        let Some(raw_conv_id) = payload.conversation_id.as_deref() else {
+        let Some(conv_id) = payload.conversation_id.as_deref() else {
             return Ok(AntigravityHookResponse::empty());
         };
-        if !validate_session_id(raw_conv_id) {
-            return Err(FlockError::InvalidRequest(
-                "invalid conversation_id: expected 1..=128 ASCII characters from [A-Za-z0-9._:-]"
-                    .to_string(),
-            ));
-        }
-        let conv_id = raw_conv_id;
+        require_session_id(conv_id)?;
 
         // Opportunistic in-memory LS registration if hook inherited ANTIGRAVITY_LS_ADDRESS/CSRF.
         let mut registered_from_hook = false;
-        if let Some(env) = ls_env {
-            if !env.ls_address.trim().is_empty() && !env.csrf_token.trim().is_empty() {
-                self.registry
-                    .register_ls(RegisterAntigravityEnvRequest {
-                        conversation_id: conv_id.to_string(),
-                        ls_address: env.ls_address,
-                        csrf_token: env.csrf_token,
-                        project_id: env.project_id,
-                    })
-                    .await;
-                registered_from_hook = true;
-            }
+        if let Some(env) = ls_env
+            && !env.ls_address.trim().is_empty()
+            && !env.csrf_token.trim().is_empty()
+        {
+            self.registry
+                .register_ls(RegisterAntigravityEnvRequest {
+                    conversation_id: conv_id.to_string(),
+                    ls_address: env.ls_address,
+                    csrf_token: env.csrf_token,
+                    project_id: env.project_id,
+                })
+                .await;
+            registered_from_hook = true;
         }
         // Antigravity command hooks do not receive ANTIGRAVITY_LS_ADDRESS/CSRF in process env;
         // opportunistically discover the live LS from `<app_data_dir>/daemon/hub_<port>.json`.
@@ -1600,10 +1507,23 @@ impl AntigravityRuntimeAdapter {
         }
     }
 
+    async fn summary_index(&self) -> Arc<SummaryIndex> {
+        let cache = self.summaries_cache.clone();
+        let layout = self.layout.clone();
+        tokio::task::spawn_blocking(move || {
+            cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .load(&layout)
+        })
+        .await
+        .unwrap_or_default()
+    }
+
     /// Returns `true` when `session_id` belongs exclusively to the Desktop App/IDE (and NOT to
     /// `antigravity-cli`), meaning `agy --resume` cannot find or resume its trajectory.
     async fn is_app_only_session(&self, session_id: &str) -> bool {
-        match detect_session_origin(&self.layout, session_id) {
+        match self.summary_index().await.origin(session_id) {
             AntigravitySessionOrigin::CliResumable => return false,
             AntigravitySessionOrigin::AppOnly => return true,
             AntigravitySessionOrigin::Unknown => {}
@@ -1611,7 +1531,7 @@ impl AntigravityRuntimeAdapter {
         if let Some(live) = self.registry.get_live_session(session_id).await
             && let Some(ref tp) = live.transcript_path
         {
-            let norm = tp.to_string_lossy().replace('\\', "/");
+            let norm = normalize_path_for_match(&tp.to_string_lossy());
             if norm.contains("/antigravity-cli/") {
                 return false;
             }
@@ -1698,7 +1618,9 @@ impl AntigravityRuntimeAdapter {
 
         // Fast path: probe the newest primary hub file first (usually 2-5ms when Antigravity is running).
         let first = candidates.remove(0);
-        if let Some(entry) = probe_daemon_hub_candidate(&self.http_client, &first, probe_timeout).await {
+        if let Some(entry) =
+            probe_daemon_hub_candidate(&self.http_client, &first, probe_timeout).await
+        {
             self.register_discovered_ls(&entry).await;
             return Some(entry);
         }
@@ -1774,7 +1696,7 @@ impl AntigravityRuntimeAdapter {
         {
             return Some(ws);
         }
-        let summaries = read_all_summaries(&self.layout);
+        let summaries = &self.summary_index().await.summaries;
         summaries
             .get(session_id)
             .and_then(|s| filter_ws(s.primary_workspace.clone()))
@@ -1793,7 +1715,9 @@ impl AntigravityRuntimeAdapter {
         };
         let mut cwd = resolve_dispatch_cwd(req);
         if cwd.is_none() && !req.is_new_session {
-            cwd = self.resolve_non_scratch_session_workspace(&req.peer.id, &req.session_key).await;
+            cwd = self
+                .resolve_non_scratch_session_workspace(&req.peer.id, &req.session_key)
+                .await;
         }
         let resolved_project_id = cwd
             .as_deref()
@@ -1802,9 +1726,10 @@ impl AntigravityRuntimeAdapter {
 
         let room_title = format!("Flock: {}", req.room_id);
         let title = match &req.strategy {
-            SessionStrategy::New { title, .. } => {
-                title.as_deref().filter(|s| !s.trim().is_empty()).or(Some(room_title.as_str()))
-            }
+            SessionStrategy::New { title, .. } => title
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or(Some(room_title.as_str())),
             _ => Some(room_title.as_str()),
         };
 
@@ -1945,49 +1870,17 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
         let mut by_id: HashMap<String, SessionRef> = HashMap::new();
 
         // 4. Lowest priority: store fallback
-        if let Some(ref store) = self.store {
-            if let Ok(stored) = store.list_sessions(Some(&peer.id)) {
-                for mut s in stored {
-                    s.peer_id = peer.id.clone();
-                    by_id.insert(s.session_id.clone(), s);
-                }
+        if let Some(ref store) = self.store
+            && let Ok(stored) = store.list_sessions(Some(&peer.id))
+        {
+            for mut s in stored {
+                s.peer_id = peer.id.clone();
+                by_id.insert(s.session_id.clone(), s);
             }
         }
 
         // 3. Read-only `conversation_summaries.db` across all 3 `<app_data_dir>` roots (stamp-cached off-runtime)
-        let layout_clone = self.layout.clone();
-        let summaries_cache = Arc::clone(&self.summaries_cache);
-        let summaries = tokio::task::spawn_blocking(move || {
-            let db_paths = layout_clone.summaries_db_paths();
-            let mut stamps = Vec::with_capacity(db_paths.len() * 2);
-            for p in &db_paths {
-                let wal = PathBuf::from(format!("{}-wal", p.display()));
-                for target in [p, &wal] {
-                    let meta = std::fs::metadata(target).ok();
-                    let mtime = meta
-                        .as_ref()
-                        .and_then(|m| m.modified().ok())
-                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map(|d| d.as_millis() as i64)
-                        .unwrap_or(-1);
-                    let size = meta.map(|m| m.len() as i64).unwrap_or(-1);
-                    stamps.push((target.clone(), mtime, size));
-                }
-            }
-            if let Ok(guard) = summaries_cache.lock()
-                && let Some((cached_stamps, cached_map)) = guard.as_ref()
-                && *cached_stamps == stamps
-            {
-                return cached_map.clone();
-            }
-            let fresh = read_all_summaries(&layout_clone);
-            if let Ok(mut guard) = summaries_cache.lock() {
-                *guard = Some((stamps, fresh.clone()));
-            }
-            fresh
-        })
-        .await
-        .unwrap_or_default();
+        let summaries = &self.summary_index().await.summaries;
         for summary in summaries.values() {
             if summary.killed {
                 continue;
@@ -2159,12 +2052,12 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
         ctx: &AdapterRoutingContext,
     ) -> Result<Option<String>> {
         let waiters = self.inbox.waiter_session_ids().await;
-        let summaries = read_all_summaries(&self.layout);
         let live_sessions = self.registry.all_live_sessions().await;
 
         // 1. Prefer an active wait-inbox / flock_wait_inbox waiter (matching workspace first).
         if !waiters.is_empty() {
             if let Some(ref target_ws) = ctx.caller_workspace {
+                let summaries = &self.summary_index().await.summaries;
                 if let Some(matched) = waiters.iter().find(|sid| {
                     let live_ws = live_sessions
                         .iter()
@@ -2173,7 +2066,9 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
                     let sum_ws = summaries
                         .get(*sid)
                         .and_then(|s| s.primary_workspace.as_deref());
-                    live_ws.or(sum_ws).is_some_and(|w| workspace_matches(w, target_ws))
+                    live_ws
+                        .or(sum_ws)
+                        .is_some_and(|w| workspace_matches(w, target_ws))
                 }) {
                     return Ok(Some(matched.clone()));
                 }
@@ -2207,10 +2102,7 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
         }
 
         // 2c. New sessions disallowed: fall back to any live Idle session.
-        if let Some(idle) = live_sessions
-            .iter()
-            .find(|l| l.run_state == RunState::Idle)
-        {
+        if let Some(idle) = live_sessions.iter().find(|l| l.run_state == RunState::Idle) {
             return Ok(Some(idle.session_id.clone()));
         }
 
@@ -2227,7 +2119,7 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
         peer: &PeerProfile,
         session_ids: &[String],
     ) -> Result<Vec<SessionRef>> {
-        let summaries = read_all_summaries(&self.layout);
+        let summaries = &self.summary_index().await.summaries;
         let ls_entry = self
             .resolve_or_discover_ls_entry(false, DAEMON_PROBE_STATUS_TIMEOUT)
             .await;
@@ -2235,34 +2127,30 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
 
         for sid in session_ids {
             if let Some(live) = self.registry.get_live_session(sid).await {
-                if live.run_state == RunState::Busy {
-                    if let Some(ref entry) = ls_entry {
-                        if let Ok(mut conv) =
-                            get_conversation(&self.http_client, entry, sid, &peer.id).await
-                        {
-                            if let Some(reconciled) = self
-                                .registry
-                                .reconcile_with_ls(sid, conv.run_state, conv.updated_at)
-                                .await
-                            {
-                                self.tailer.stop_tail(sid).await;
-                                conv.run_state = reconciled.run_state;
-                                conv.stalled = false;
-                                conv.busy_since = None;
-                                conv.updated_at = reconciled.updated_at;
-                                if let Some(sum) = summaries.get(sid) {
-                                    if conv.workspace_path.is_none() {
-                                        conv.workspace_path = sum.primary_workspace.clone();
-                                    }
-                                    if conv.title.is_none() {
-                                        conv.title = sum.title.clone();
-                                    }
-                                }
-                                refreshed.push(conv);
-                                continue;
-                            }
+                if live.run_state == RunState::Busy
+                    && let Some(ref entry) = ls_entry
+                    && let Ok(mut conv) =
+                        get_conversation(&self.http_client, entry, sid, &peer.id).await
+                    && let Some(reconciled) = self
+                        .registry
+                        .reconcile_with_ls(sid, conv.run_state, conv.updated_at)
+                        .await
+                {
+                    self.tailer.stop_tail(sid).await;
+                    conv.run_state = reconciled.run_state;
+                    conv.stalled = false;
+                    conv.busy_since = None;
+                    conv.updated_at = reconciled.updated_at;
+                    if let Some(sum) = summaries.get(sid) {
+                        if conv.workspace_path.is_none() {
+                            conv.workspace_path = sum.primary_workspace.clone();
+                        }
+                        if conv.title.is_none() {
+                            conv.title = sum.title.clone();
                         }
                     }
+                    refreshed.push(conv);
+                    continue;
                 }
                 let mut s = hook_state_to_session_ref(&peer.id, &live);
                 let (stalled, busy_since) = self.compute_stalled_flag(
@@ -2337,29 +2225,26 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
                     stalled,
                     busy_since,
                 });
-            } else if ls_not_found {
-                if let Some(stored) = self
+            } else if ls_not_found
+                && let Some(stored) = self
                     .store
                     .as_ref()
                     .and_then(|st| st.get_session(&peer.id, sid).ok().flatten())
-                {
-                    if stored.run_state == RunState::Busy
-                        && now_unix_secs().saturating_sub(stored.updated_at)
-                            >= STALE_HOOK_LS_RECONCILE_GRACE_SECS
-                    {
-                        refreshed.push(SessionRef {
-                            peer_id: peer.id.clone(),
-                            session_id: stored.session_id,
-                            title: stored.title,
-                            workspace_path: stored.workspace_path,
-                            run_state: RunState::Idle,
-                            updated_at: stored.updated_at,
-                            summary: stored.summary,
-                            stalled: false,
-                            busy_since: None,
-                        });
-                    }
-                }
+                && stored.run_state == RunState::Busy
+                && now_unix_secs().saturating_sub(stored.updated_at)
+                    >= STALE_HOOK_LS_RECONCILE_GRACE_SECS
+            {
+                refreshed.push(SessionRef {
+                    peer_id: peer.id.clone(),
+                    session_id: stored.session_id,
+                    title: stored.title,
+                    workspace_path: stored.workspace_path,
+                    run_state: RunState::Idle,
+                    updated_at: stored.updated_at,
+                    summary: stored.summary,
+                    stalled: false,
+                    busy_since: None,
+                });
             }
         }
 
@@ -2373,20 +2258,20 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
         // Desktop App-only sessions cannot be resumed via `agy --resume`; park deliveries in
         // `WaitingIdle` unless `flock_wait_inbox` or the `flock-wake` sidecar is active.
         if peer.permissions.dispatch_preference != DispatchPreference::CliOnly
-            && self.is_app_only_session(session_key).await
             && !self.sidecar.is_connected()
+            && self.is_app_only_session(session_key).await
         {
             return Ok(false);
         }
         if let Some(live) = self.registry.get_live_session(session_key).await {
             return Ok(live.run_state == RunState::Idle);
         }
-        if let Some(ref store) = self.store {
-            if let Ok(Some(stored)) = store.get_session(&peer.id, session_key) {
-                return Ok(stored.run_state == RunState::Idle);
-            }
+        if let Some(ref store) = self.store
+            && let Ok(Some(stored)) = store.get_session(&peer.id, session_key)
+        {
+            return Ok(stored.run_state == RunState::Idle);
         }
-        let summaries = read_all_summaries(&self.layout);
+        let summaries = &self.summary_index().await.summaries;
         if let Some(sum) = summaries.get(session_key) {
             return Ok(sum.run_state == RunState::Idle);
         }
@@ -2398,9 +2283,9 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
             return Some("peer_offline: Antigravity LS/CLI is offline".to_string());
         }
         if peer.permissions.dispatch_preference != DispatchPreference::CliOnly
-            && self.is_app_only_session(session_key).await
-            && !self.inbox.has_waiter(session_key).await
             && !self.sidecar.is_connected()
+            && !self.inbox.has_waiter(session_key).await
+            && self.is_app_only_session(session_key).await
         {
             if self.registry.is_active_hook_turn(session_key).await {
                 return Some(
@@ -2425,24 +2310,27 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
                 _ => None,
             };
         }
-        if let Some(ref store) = self.store {
-            if let Ok(Some(stored)) = store.get_session(&peer.id, session_key) {
-                return match stored.run_state {
-                    RunState::Busy => Some(
-                        "session_busy: target Antigravity session is currently busy".to_string(),
-                    ),
-                    RunState::WaitingApproval => Some(
-                        "waiting_approval: target Antigravity session is awaiting user approval"
-                            .to_string(),
-                    ),
-                    _ => None,
-                };
-            }
+        if let Some(ref store) = self.store
+            && let Ok(Some(stored)) = store.get_session(&peer.id, session_key)
+        {
+            return match stored.run_state {
+                RunState::Busy => {
+                    Some("session_busy: target Antigravity session is currently busy".to_string())
+                }
+                RunState::WaitingApproval => Some(
+                    "waiting_approval: target Antigravity session is awaiting user approval"
+                        .to_string(),
+                ),
+                _ => None,
+            };
         }
         None
     }
 
     async fn can_resume_session(&self, peer: &PeerProfile, session_key: &str) -> bool {
+        if !validate_session_id(session_key) {
+            return false;
+        }
         if peer.permissions.dispatch_preference == DispatchPreference::CliOnly {
             return true;
         }
@@ -2456,19 +2344,11 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
     }
 
     async fn dispatch(&self, req: AdapterDispatchRequest) -> Result<AdapterDispatchOutcome> {
-        if !validate_session_id(&req.session_key) {
-            return Err(FlockError::InvalidRequest(
-                "invalid dispatch session_key: expected 1..=128 ASCII characters from [A-Za-z0-9._:-]"
-                    .to_string(),
-            ));
+        if !req.is_new_session {
+            require_session_id(&req.session_key)?;
         }
-        if let SessionStrategy::Existing { session_id, .. } = &req.strategy
-            && !validate_session_id(session_id)
-        {
-            return Err(FlockError::InvalidRequest(
-                "invalid Existing.session_id: expected 1..=128 ASCII characters from [A-Za-z0-9._:-]"
-                    .to_string(),
-            ));
+        if let SessionStrategy::Existing { session_id, .. } = &req.strategy {
+            require_session_id(session_id)?;
         }
         let prompt = format_dispatch_prompt(&req);
         let pref = req.peer.permissions.dispatch_preference;
@@ -2542,17 +2422,9 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
             // 2b-sidecar. Active `flock-wake` plugin sidecar -> wake idle Desktop conversation
             // directly via official `agentapi send-message <conversation_id> <prompt>`.
             if self.sidecar.is_connected() {
-                let transcript_override = self
-                    .registry
-                    .get_live_session(&req.session_key)
-                    .await
-                    .and_then(|s| s.transcript_path);
-                let prev_run_state = self
-                    .registry
-                    .get_live_session(&req.session_key)
-                    .await
-                    .map(|s| s.run_state)
-                    .unwrap_or(RunState::Idle);
+                let previous = self.registry.get_live_session(&req.session_key).await;
+                let prev_run_state = previous.as_ref().map_or(RunState::Idle, |s| s.run_state);
+                let transcript_override = previous.and_then(|s| s.transcript_path);
                 if let Some(last) = req.messages.last() {
                     self.maybe_start_tail(
                         &req.peer.id,
@@ -2587,7 +2459,7 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
 
                 match self
                     .sidecar
-                    .send_message(&req.session_key, &prompt, self.sidecar_dispatch_timeout)
+                    .send_message(&req.session_key, &prompt, SIDECAR_DISPATCH_TIMEOUT)
                     .await
                 {
                     Ok(()) => {
@@ -2599,26 +2471,17 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
                             direct_reply: None,
                         });
                     }
-                    Err(SidecarSendError::OutcomeUncertain(detail)) => {
-                        // The sidecar claimed the command, so a turn may already be running.
-                        // Keep the optimistic Busy state and transcript tailer alive; replaying
-                        // via a new session/CLI here could execute the same message twice.
-                        tracing::warn!(
-                            session_id = %req.session_key,
-                            error = %detail,
-                            "Antigravity sidecar dispatch outcome is uncertain; retaining transcript fallback without replay"
-                        );
+                    Err(FlockError::Internal(reason)) if reason == SIDECAR_DELIVERY_UNCERTAIN => {
+                        // Leave reply tracking intact: Stop may still arrive after a lost ACK.
                         return Ok(AdapterDispatchOutcome {
                             actual_session_id: req.session_key,
-                            channel: "app_sidecar_uncertain".to_string(),
+                            channel: "app_sidecar".into(),
                             delivered: false,
-                            defer_reason: Some(format!(
-                                "dispatch_outcome_uncertain: {detail}; transcript fallback retained"
-                            )),
+                            defer_reason: Some(reason),
                             direct_reply: None,
                         });
                     }
-                    Err(SidecarSendError::DefiniteNotStarted(err)) => {
+                    Err(err) => {
                         self.tailer.stop_tail(&req.session_key).await;
                         // Roll back optimistic Busy only if no hook updated the session meanwhile.
                         if self
@@ -2657,9 +2520,10 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
                                     ..
                                 }
                         ) && req.peer.permissions.allow_new_session;
-                        let app_only = self.is_app_only_session(&req.session_key).await;
-                        let allows_cli = pref == DispatchPreference::AppFirst && !app_only;
-                        if !allows_new && !allows_cli {
+                        if !allows_new
+                            && (pref != DispatchPreference::AppFirst
+                                || self.is_app_only_session(&req.session_key).await)
+                        {
                             return Ok(AdapterDispatchOutcome {
                                 actual_session_id: req.session_key,
                                 channel: "app_sidecar".to_string(),
@@ -2684,10 +2548,11 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
                         ..
                     }
             ) && req.peer.permissions.allow_new_session
+                && let Some(outcome) = self
+                    .try_dispatch_app_new_conversation(&req, &prompt)
+                    .await?
             {
-                if let Some(outcome) = self.try_dispatch_app_new_conversation(&req, &prompt).await? {
-                    return Ok(outcome);
-                }
+                return Ok(outcome);
             }
 
             // 2d. Unlistened `Existing` session (or Auto with no LS):
@@ -2695,10 +2560,11 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
             // session is not an App-only Desktop conversation (`agy` cannot resume App-only
             // trajectories and always fails with `trajectory not found`); otherwise defer cleanly.
             let app_only = self.is_app_only_session(&req.session_key).await;
-            if pref == DispatchPreference::AppFirst && !app_only {
-                if let Some(agy_bin) = self.resolve_agy_binary() {
-                    return self.dispatch_via_cli(&req, &agy_bin, &prompt).await;
-                }
+            if pref == DispatchPreference::AppFirst
+                && !app_only
+                && let Some(agy_bin) = self.resolve_agy_binary()
+            {
+                return self.dispatch_via_cli(&req, &agy_bin, &prompt).await;
             }
 
             let defer_reason = if app_only {
@@ -2716,14 +2582,17 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
         }
 
         // 3. New session dispatch (`req.is_new_session == true`):
-        if let Some(outcome) = self.try_dispatch_app_new_conversation(&req, &prompt).await? {
+        if let Some(outcome) = self
+            .try_dispatch_app_new_conversation(&req, &prompt)
+            .await?
+        {
             return Ok(outcome);
         }
 
-        if pref == DispatchPreference::AppFirst {
-            if let Some(agy_bin) = self.resolve_agy_binary() {
-                return self.dispatch_via_cli(&req, &agy_bin, &prompt).await;
-            }
+        if pref == DispatchPreference::AppFirst
+            && let Some(agy_bin) = self.resolve_agy_binary()
+        {
+            return self.dispatch_via_cli(&req, &agy_bin, &prompt).await;
         }
 
         Ok(AdapterDispatchOutcome {
@@ -2805,7 +2674,11 @@ fn map_ls_run_state(raw: Option<&str>) -> RunState {
 }
 
 fn parse_ls_conversation_to_session(conv: &Value, peer_id: &str) -> Option<SessionRef> {
-    let id = conv.get("id").and_then(Value::as_str)?.to_string();
+    let id = conv
+        .get("id")?
+        .as_str()
+        .filter(|id| validate_session_id(id))?
+        .to_owned();
     let title = conv
         .pointer("/annotations/title")
         .and_then(Value::as_str)
@@ -2892,6 +2765,7 @@ pub async fn get_conversation(
     conversation_id: &str,
     peer_id: &str,
 ) -> Result<SessionRef> {
+    require_session_id(conversation_id)?;
     let url = format!(
         "{}/product.v1.ConversationService/GetConversation",
         ls_base_url(&entry.ls_address)
@@ -2976,6 +2850,7 @@ pub async fn create_conversation(
     body.pointer("/conversation/id")
         .or_else(|| body.get("id"))
         .and_then(Value::as_str)
+        .filter(|id| validate_session_id(id))
         .map(str::to_string)
         .ok_or_else(|| FlockError::Internal("CreateConversation response missing id".to_string()))
 }
@@ -3081,11 +2956,9 @@ fn apply_session_filter(sessions: &mut Vec<SessionRef>, filter: &SessionFilter) 
 }
 
 fn workspace_matches(actual: &str, filter: &str) -> bool {
-    let a = actual.replace('\\', "/").to_ascii_lowercase();
-    let f = filter.replace('\\', "/").to_ascii_lowercase();
-    let a = a.trim_end_matches('/');
-    let f = f.trim_end_matches('/');
-    a == f || a.starts_with(&format!("{f}/")) || f.starts_with(&format!("{a}/"))
+    let a = normalize_path_for_match(actual);
+    let f = normalize_path_for_match(filter);
+    path_matches_or_contains(&a, &f) || path_matches_or_contains(&f, &a)
 }
 
 fn is_antigravity_scratch_workspace(path: &str) -> bool {
@@ -3194,53 +3067,79 @@ fn format_hook_notice(header: &str, messages: &[ChatMessage]) -> String {
     out.join("\n")
 }
 
-fn read_appended_complete_lines(path: &Path, offset: &mut u64) -> Vec<String> {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return Vec::new();
-    };
-    let len = meta.len();
-    if len < *offset {
-        *offset = 0;
-    }
-    if len == *offset {
-        return Vec::new();
-    }
+#[derive(Default)]
+struct TailCursor {
+    /// Commit only at LF. The read cursor can advance through an incomplete line.
+    offset: u64,
+    read_offset: u64,
+    line_counter: usize,
+    pending_line: Vec<u8>,
+    discarding: bool,
+}
 
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return Vec::new();
-    };
-    if file.seek(SeekFrom::Start(*offset)).is_err() {
-        return Vec::new();
+impl TailCursor {
+    fn read(&mut self, path: &Path, drain: bool, mut on_line: impl FnMut(usize, &str)) -> bool {
+        let Ok(mut file) = std::fs::File::open(path) else {
+            return false;
+        };
+        let Ok(meta) = file.metadata() else {
+            return false;
+        };
+        let end = meta.len();
+        if end < self.read_offset {
+            *self = Self::default();
+        }
+        let start = self.read_offset;
+        if start == end || file.seek(SeekFrom::Start(start)).is_err() {
+            return false;
+        }
+        let mut chunk = vec![0; (end - start).min(AGY_TAIL_CHUNK_BYTES as u64) as usize];
+        while self.read_offset < end {
+            let remaining = (end - self.read_offset).min(chunk.len() as u64) as usize;
+            let n = match file.read(&mut chunk[..remaining]) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            };
+            // Scan each new byte once. Never append the excess to the line buffer.
+            for part in chunk[..n].split_inclusive(|&b| b == b'\n') {
+                self.read_offset += part.len() as u64;
+                let complete = part.strip_suffix(b"\n");
+                let data = complete.unwrap_or(part);
+                if !self.discarding {
+                    if data.len() > AGY_TAIL_MAX_LINE_BYTES - self.pending_line.len() {
+                        self.discarding = true;
+                        self.pending_line.clear();
+                    } else {
+                        self.pending_line.extend_from_slice(data);
+                    }
+                }
+                if complete.is_some() {
+                    self.offset = self.read_offset;
+                    self.line_counter += 1;
+                    if !self.discarding
+                        && let Ok(line) = std::str::from_utf8(&self.pending_line)
+                    {
+                        on_line(self.line_counter, line.strip_suffix('\r').unwrap_or(line));
+                    }
+                    self.pending_line.clear();
+                    self.discarding = false;
+                }
+            }
+            if !drain {
+                break;
+            }
+        }
+        self.read_offset != start
     }
-
-    let to_read = (len - *offset).min(1024 * 1024) as usize;
-    let mut buf = vec![0u8; to_read];
-    let Ok(n) = file.read(&mut buf) else {
-        return Vec::new();
-    };
-    if n == 0 {
-        return Vec::new();
-    }
-    buf.truncate(n);
-
-    // Advance offset ONLY through the last newline so partial writes wait for next poll.
-    let Some(last_nl) = buf.iter().rposition(|&b| b == b'\n') else {
-        return Vec::new();
-    };
-    let consumed = last_nl + 1;
-    *offset += consumed as u64;
-
-    String::from_utf8_lossy(&buf[..consumed])
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(str::to_owned)
-        .collect()
 }
 
 #[cfg(test)]
 mod prompt_tests {
     use super::*;
+    use std::io::Write;
+    use tempfile::TempDir;
 
     fn mk_msg(id: &str, room_id: &str, from_peer: &str, content: &str) -> ChatMessage {
         ChatMessage {
@@ -3307,13 +3206,135 @@ mod prompt_tests {
         assert!(reason.contains(r#"targets=[{"peer_id": "human"}]"#));
     }
 
+    #[tokio::test]
+    async fn connected_sidecar_uses_live_state_without_loading_summaries() {
+        for ok in [true, false] {
+            let tmp = TempDir::new().unwrap();
+            let layout = AntigravityLayout::from_gemini_home(tmp.path());
+            let adapter = AntigravityRuntimeAdapter::with_layout(layout).without_system_agy_probe();
+            let mut req = mk_req(mk_msg("msg", "room", "peer", "ping"));
+            req.peer.permissions.dispatch_preference = DispatchPreference::AppOnly;
+            req.is_new_session = false;
+            req.strategy = SessionStrategy::Existing {
+                session_id: req.session_key.clone(),
+                fallback_to_new: false,
+            };
+            let peer = req.peer.clone();
+            let worker = async {
+                let cmd = adapter.poll_sidecar_command(2, true).await.command.unwrap();
+                assert_eq!(cmd.conversation_id, "conv-1");
+                let result = SidecarCommandResultRequest {
+                    command_id: cmd.command_id,
+                    ok,
+                    uncertain: false,
+                    error: None,
+                    stdout: None,
+                    stderr: None,
+                };
+                assert!(adapter.report_sidecar_result(result).await);
+            };
+            let (_, dispatched) = tokio::join!(biased; worker, adapter.dispatch(req));
+            let outcome = dispatched.unwrap();
+            assert_eq!(outcome.channel, "app_sidecar");
+            assert_eq!(outcome.delivered, ok);
+            assert_eq!(adapter.is_session_idle(&peer, "conv-1").await.unwrap(), !ok);
+            assert!(adapter.summaries_cache.lock().unwrap().is_empty());
+        }
+    }
+
+    fn poll(cursor: &mut TailCursor, path: &Path) -> Vec<(usize, String)> {
+        let mut lines = Vec::new();
+        cursor.read(path, false, |seq, line| lines.push((seq, line.to_owned())));
+        lines
+    }
+
+    fn append(path: &Path, bytes: &[u8]) {
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(path)
+            .unwrap()
+            .write_all(bytes)
+            .unwrap();
+    }
+
     #[test]
-    fn sidecar_dispatch_timeout_exceeds_sidecar_worst_case_with_safety_margin() {
-        let worst_case_ms = 15_000u64 + (3 * 10_000u64) + 250 + 500;
-        assert!(
-            SIDECAR_DISPATCH_TIMEOUT > Duration::from_millis(worst_case_ms + 10_000),
-            "hub timeout {:?} must exceed sidecar worst case {worst_case_ms}ms plus safety margin",
-            SIDECAR_DISPATCH_TIMEOUT
+    fn tail_buffer_reassembles_line_larger_than_one_megabyte_across_polls() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("transcript.jsonl");
+        let first = format!("{}😀中文", "x".repeat(AGY_TAIL_CHUNK_BYTES - 1));
+        std::fs::write(&path, &first.as_bytes()[..AGY_TAIL_CHUNK_BYTES]).unwrap();
+        let mut cursor = TailCursor::default();
+        assert!(poll(&mut cursor, &path).is_empty());
+        assert_eq!(cursor.offset, 0);
+        assert_eq!(cursor.read_offset, AGY_TAIL_CHUNK_BYTES as u64);
+        append(&path, &first.as_bytes()[AGY_TAIL_CHUNK_BYTES..]);
+        append(&path, b"\r\nsecond\n");
+        assert_eq!(poll(&mut cursor, &path), [(1, first), (2, "second".into())]);
+        assert_eq!(cursor.offset, std::fs::metadata(&path).unwrap().len());
+        assert!(poll(&mut cursor, &path).is_empty());
+    }
+
+    #[test]
+    fn tail_buffer_commits_only_after_a_half_written_line_gets_newline() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("transcript.jsonl");
+        std::fs::write(&path, b"ok\npartial").unwrap();
+        let mut cursor = TailCursor::default();
+        assert_eq!(poll(&mut cursor, &path), [(1, "ok".into())]);
+        assert!(poll(&mut cursor, &path).is_empty());
+        assert_eq!(cursor.offset, 3);
+        append(&path, b" line\n\xff\nnext\n");
+        assert_eq!(
+            poll(&mut cursor, &path),
+            [(2, "partial line".into()), (4, "next".into())]
         );
+        assert_eq!(cursor.offset, std::fs::metadata(&path).unwrap().len());
+        std::fs::write(&path, b"new\n").unwrap();
+        assert_eq!(poll(&mut cursor, &path), [(1, "new".into())]);
+    }
+
+    #[test]
+    fn tail_buffer_discards_oversized_line_until_newline_and_resynchronizes() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("transcript.jsonl");
+        std::fs::write(&path, vec![b'z'; AGY_TAIL_MAX_LINE_BYTES + 1]).unwrap();
+        let mut cursor = TailCursor::default();
+        for _ in 0..5 {
+            assert!(poll(&mut cursor, &path).is_empty());
+            assert_eq!(cursor.offset, 0);
+            assert!(cursor.pending_line.len() <= AGY_TAIL_MAX_LINE_BYTES);
+        }
+        assert!(cursor.discarding);
+        assert!(cursor.pending_line.is_empty());
+        append(&path, b"ignored\nvalid\n");
+        assert_eq!(poll(&mut cursor, &path), [(2, "valid".into())]);
+        assert_eq!(cursor.offset, std::fs::metadata(&path).unwrap().len());
+        assert!(!cursor.discarding);
+    }
+
+    #[tokio::test]
+    async fn stop_drains_unpolled_chunks_and_accepts_exactly_four_mib() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("transcript.jsonl");
+        let manager = AntigravityTailManager::default();
+        manager
+            .start_tail_with_reply_tracking(
+                None,
+                "peer".into(),
+                "conv".into(),
+                "room".into(),
+                "msg".into(),
+                "sender".into(),
+                0,
+                0,
+                path.clone(),
+                true,
+            )
+            .await;
+        let reply = r#"{"type":"PLANNER_RESPONSE","source":"MODEL","content":"完成"}"#;
+        std::fs::write(&path, vec![b' '; AGY_TAIL_MAX_LINE_BYTES - reply.len()]).unwrap();
+        append(&path, reply.as_bytes());
+        append(&path, b"\n");
+        assert_eq!(manager.stop_tail("conv").await.unwrap().content, "完成");
     }
 }

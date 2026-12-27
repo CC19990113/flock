@@ -5,7 +5,8 @@ import type { SessionGraphProgressPayload } from "../../../src/types";
 import { syncMessages } from "../../../src/features/sessiongraph/sync/view/messages";
 
 const t = getMessages("en").wizard;
-const newEntry = process.env.VITE_FLOCK_UI_SYNC_WIZARD === "1";
+const newEntry = (process.env.VITE_FLOCK_UI_SHELL ?? "1") === "1" &&
+  process.env.VITE_FLOCK_UI_SYNC_WIZARD === "1";
 const setup = { initialized: false, enabled_sources: [], updated_at: 0, syncing: false };
 const run: SessionGraphProgressPayload = {
   run_id: "fixture-run", phase: "parsing", total_sessions: 4, processed_sessions: 2,
@@ -105,7 +106,7 @@ test("active sync paints only while visible and stops after completion", async (
 });
 
 test.describe("new SyncWizard", () => {
-  test.skip(!newEntry, "Pending 02c.sessiongraph with VITE_FLOCK_UI_SYNC_WIZARD=1");
+  test.skip(!newEntry, "Requires the grouped shell and VITE_FLOCK_UI_SYNC_WIZARD=1");
 
   test("keeps the source draft on a failed start, locks writes and shows the terminal error", async ({ desktop, page }) => {
     desktop.http.set("GET /api/v1/sessiongraph/setup", () => ({ json: setup }));

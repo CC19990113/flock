@@ -47,15 +47,15 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) {
         };
         if meta.is_dir() {
             collect_files(root, &path, out);
-        } else if meta.is_file() {
-            if let Ok(rel) = path.strip_prefix(root) {
-                let rel_slash = rel
-                    .components()
-                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                    .collect::<Vec<_>>()
-                    .join("/");
-                out.push((rel_slash, path));
-            }
+        } else if meta.is_file()
+            && let Ok(rel) = path.strip_prefix(root)
+        {
+            let rel_slash = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            out.push((rel_slash, path));
         }
     }
 }

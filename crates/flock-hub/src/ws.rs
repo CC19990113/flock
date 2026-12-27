@@ -1,4 +1,4 @@
-use crate::state::HubState;
+use crate::state::{progress_advances, HubState, SyncSnapshot};
 use async_trait::async_trait;
 use axum::{
     extract::{
@@ -9,7 +9,7 @@ use axum::{
 };
 use flock_core::{
     now_unix_secs, FlockError, Result, RunState, SessionFilter, SessionRef, SessionsBatchPayload,
-    UiSnapshotPayload, WsAdapterMessage, WsAdapterTransport, WsUiEvent,
+    SessionGraphProgressPayload, UiSnapshotPayload, WsAdapterMessage, WsAdapterTransport, WsUiEvent,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
@@ -659,36 +659,106 @@ pub async fn ws_ui_handler(
     ws: WebSocketUpgrade,
     State(state): State<Arc<HubState>>,
 ) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_ui_socket(socket, state))
+    ws.on_upgrade(move |socket| {
+        let rx = state.ui_tx.subscribe();
+        handle_ui_socket(socket, state, rx)
+    })
 }
 
-async fn handle_ui_socket(socket: WebSocket, state: Arc<HubState>) {
-    let mut rx = state.ui_tx.subscribe();
+#[derive(Default)]
+struct SessionGraphCursor {
+    run_seq: u64,
+    last: Option<SessionGraphProgressPayload>,
+}
+
+impl SessionGraphCursor {
+    fn advance(&mut self, snapshot: SyncSnapshot) -> Option<WsUiEvent> {
+        let progress = snapshot.progress?;
+        if snapshot.run_seq < self.run_seq
+            || (snapshot.run_seq == self.run_seq
+                && self.last.as_ref().is_some_and(|old| {
+                    old.run_id != progress.run_id || !progress_advances(old, &progress)
+                }))
+        {
+            return None;
+        }
+        self.run_seq = snapshot.run_seq;
+        self.last = Some(progress.clone());
+        Some(WsUiEvent::SessionGraphProgress(progress))
+    }
+}
+
+type UiSink = futures_util::stream::SplitSink<WebSocket, Message>;
+
+async fn send_ui_snapshot(
+    state: &Arc<HubState>,
+    cursor: &mut SessionGraphCursor,
+    socket: &mut UiSink,
+) -> Result<()> {
+    // Subscribe before taking this snapshot. Progress queued while the rest of
+    // the UI is being assembled will be coalesced against the same authority.
+    let ui = build_ui_snapshot(state).await;
+    let sync = state.sessiongraph_snapshot();
+    if let Ok(ui) = ui {
+        let mut frame = serde_json::to_value(WsUiEvent::Snapshot(ui))?;
+        frame["payload"]["syncing"] = Value::Bool(sync.syncing);
+        frame["payload"]["progress"] = serde_json::to_value(&sync.progress)?;
+        frame["payload"]["run_seq"] = sync.run_seq.into();
+        send_ui_text(socket, serde_json::to_string(&frame)?).await?;
+    }
+    // Legacy clients only listen for the existing progress event.
+    if let Some(event) = cursor.advance(sync) {
+        send_ui_text(socket, serde_json::to_string(&event)?).await?;
+    }
+    Ok(())
+}
+
+async fn send_ui_text(socket: &mut UiSink, text: String) -> Result<()> {
+    socket
+        .send(Message::Text(text.into()))
+        .await
+        .map_err(|err| FlockError::Internal(err.to_string()))
+}
+
+async fn handle_ui_socket(
+    socket: WebSocket,
+    state: Arc<HubState>,
+    mut rx: broadcast::Receiver<WsUiEvent>,
+) {
     state.ui_sub_notify.notify_one();
     let (mut ws_tx, mut ws_rx) = socket.split();
-
-    // Send initial snapshot
-    if let Ok(snapshot) = build_ui_snapshot(&state).await {
-        if let Ok(text) = serde_json::to_string(&WsUiEvent::Snapshot(snapshot)) {
-            if ws_tx.send(Message::Text(text.into())).await.is_err() {
-                return;
-            }
-        }
+    let mut cursor = SessionGraphCursor::default();
+    if send_ui_snapshot(&state, &mut cursor, &mut ws_tx)
+        .await
+        .is_err()
+    {
+        return;
     }
 
     loop {
         tokio::select! {
             ev = rx.recv() => {
-                match ev {
-                    Ok(event) => {
-                        if let Ok(text) = serde_json::to_string(&event) {
-                            if ws_tx.send(Message::Text(text.into())).await.is_err() {
-                                break;
-                            }
-                        }
+                let event = match ev {
+                    Ok(WsUiEvent::SessionGraphProgress(_)) => {
+                        // Never replay queued pre-snapshot events after a lag or reconnect.
+                        let Some(event) = cursor.advance(state.sessiongraph_snapshot()) else {
+                            continue;
+                        };
+                        event
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Ok(event) => event,
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        if send_ui_snapshot(&state, &mut cursor, &mut ws_tx).await.is_err() {
+                            break;
+                        }
+                        continue;
+                    }
                     Err(broadcast::error::RecvError::Closed) => break,
+                };
+                if let Ok(text) = serde_json::to_string(&event)
+                    && send_ui_text(&mut ws_tx, text).await.is_err()
+                {
+                    break;
                 }
             }
             incoming = ws_rx.next() => {
@@ -743,4 +813,83 @@ async fn build_ui_snapshot(state: &Arc<HubState>) -> Result<UiSnapshotPayload> {
         stalled_sessions,
         blocked_deliveries,
     })
+}
+
+#[cfg(test)]
+mod sessiongraph_tests {
+    use super::*;
+    use crate::state::sessiongraph_tests::{fixture, serve, sync_request};
+
+    #[tokio::test]
+    async fn cursor_rejects_regression_duplicates_and_previous_runs() {
+        let (_dir, state) = fixture(|| {});
+        let start = state.request_sync(sync_request()).unwrap();
+        let mut snapshot = state.sessiongraph_snapshot();
+        let mut cursor = SessionGraphCursor::default();
+        assert!(cursor.advance(snapshot.clone()).is_some());
+        assert!(cursor.advance(snapshot.clone()).is_none());
+        let mut parsing = snapshot.clone();
+        let p = parsing.progress.as_mut().unwrap();
+        p.phase = "parsing".into();
+        p.processed_sessions = 5;
+        assert!(cursor.advance(parsing.clone()).is_some());
+        parsing.progress.as_mut().unwrap().processed_sessions = 4;
+        assert!(cursor.advance(parsing).is_none());
+        assert!(cursor.advance(snapshot.clone()).is_none());
+        start.task.unwrap().await.unwrap().unwrap();
+        let mut done = state.sessiongraph_snapshot();
+        done.progress.as_mut().unwrap().processed_sessions = 5;
+        assert!(cursor.advance(done.clone()).is_some());
+        assert!(cursor.advance(done.clone()).is_none());
+        snapshot.run_seq += 1;
+        snapshot.progress.as_mut().unwrap().run_id = "next".into();
+        assert!(cursor.advance(snapshot).is_some());
+        assert!(cursor.advance(done).is_none());
+    }
+
+    #[tokio::test]
+    async fn websocket_replays_authoritative_snapshot_on_connect_and_lag() {
+        let (_dir, state) = fixture(|| {});
+        let start = state.request_sync(sync_request()).unwrap();
+        start.task.unwrap().await.unwrap().unwrap();
+        let router = axum::Router::new().route(
+            "/ws/ui",
+            axum::routing::get(move |upgrade: WebSocketUpgrade| async move {
+                upgrade.on_upgrade(move |socket| {
+                    // A tiny prefilled channel deterministically lags before the first recv.
+                    let (tx, rx) = broadcast::channel(1);
+                    tx.send(WsUiEvent::FederationUpdated).unwrap();
+                    tx.send(WsUiEvent::FederationUpdated).unwrap();
+                    handle_ui_socket(socket, state, rx)
+                })
+            }),
+        );
+        let addr = serve(router).await;
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws/ui"))
+            .await
+            .unwrap();
+        for kind in [
+            "snapshot",
+            "session_graph_progress",
+            "snapshot",
+            "federation_updated",
+        ] {
+            let message = tokio::time::timeout(Duration::from_secs(5), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let frame: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+            assert_eq!(frame["type"], kind);
+            if kind == "snapshot" {
+                assert_eq!(frame["payload"]["syncing"], false);
+                assert_eq!(frame["payload"]["progress"]["run_id"], start.run_id);
+                assert_eq!(frame["payload"]["progress"]["phase"], "done");
+                assert_eq!(frame["payload"]["run_seq"], start.run_seq);
+            } else if kind == "session_graph_progress" {
+                assert_eq!(frame["payload"]["run_id"], start.run_id);
+                assert_eq!(frame["payload"]["phase"], "done");
+            }
+        }
+    }
 }

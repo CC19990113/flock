@@ -23,25 +23,37 @@ pub mod digest;
 pub mod embed;
 pub mod flock_rooms;
 pub mod parse;
+pub mod path_identity;
 pub mod query;
 pub mod redact;
 pub mod scan;
 pub mod tokenize;
+pub mod vault;
 pub mod work_record;
 pub mod write;
 
 pub use antigravity::AntigravityScanner;
 pub use embed::{HashedCharNgramEmbedder, LocalEmbedder, StaticWordTableEmbedder};
-pub use flock_rooms::FlockRoomsScanner;
+pub use flock_rooms::{FlockRoomsScanner, try_scan_flock_rooms};
 pub use parse::{ParseLimits, ParsedEntry, ParsedSession};
-pub use query::{HybridDigestHit, HybridDigestSearchResult};
+pub use query::{
+    HybridDigestHit, HybridDigestSearchResult, SessionPageRequest, build_session_start_context,
+    memory_details, memory_evidence, memory_index, memory_timeline, session_page,
+};
 pub use scan::{
-    default_scanners, default_scanners_with_override, scan_with_scanners, DiscoveredPayload,
-    DiscoveredSession, DiscoveredWorkspace, DshScanner, SessionSourceScanner,
+    DiscoveredPayload, DiscoveredSession, DiscoveredWorkspace, DshScanner, FileSetFingerprint,
+    ScanHealth, ScanIssue, ScanOutcome, SessionSourceScanner, default_scanners,
+    default_scanners_with_override, file_set_fingerprint, scan_with_health, scan_with_scanners,
+    source_key,
 };
 pub use work_record::{
     read_work_record_with_config, read_work_record_with_scanners, WorkRecordRequest,
     WorkRecordResult, WorkRecordStep, WorkStepKind,
+};
+
+pub use write::{
+    IndexState, PruneStats, QuickCheckResult, SCHEMA_VERSION, db_quick_check, index_state,
+    normalize_source_key, prune_older_than, vacuum_and_checkpoint,
 };
 
 /// Default cap on stored message text, in UTF-16 code units.
@@ -64,7 +76,7 @@ pub enum SessionGraphError {
     NotFound(String),
     #[error("SESSIONGRAPH_CORRUPT: {0}")]
     Corrupt(String),
-    #[error("SESSIONGRAPH_IO: {0}")]
+    #[error("{prefix}{0}", prefix = if .0.starts_with("SESSIONGRAPH_") { "" } else { "SESSIONGRAPH_IO: " })]
     Io(String),
 }
 
@@ -75,7 +87,23 @@ impl SessionGraphError {
             Self::InvalidRequest(_) => "SESSIONGRAPH_INVALID_REQUEST",
             Self::NotFound(_) => "SESSIONGRAPH_NOT_FOUND",
             Self::Corrupt(_) => "SESSIONGRAPH_CORRUPT",
+            Self::Io(msg) if msg.starts_with("SESSIONGRAPH_UNSUPPORTED_NEWER:") => {
+                "SESSIONGRAPH_UNSUPPORTED_NEWER"
+            }
+            Self::Io(msg) if msg.starts_with("SESSIONGRAPH_BUSY:") => "SESSIONGRAPH_BUSY",
             Self::Io(_) => "SESSIONGRAPH_IO",
+        }
+    }
+}
+
+// Hub adapters exhaustively match the four public error variants. Preserve
+// their API while carrying the storage-specific code through Io(String).
+impl From<IndexState> for SessionGraphError {
+    fn from(state: IndexState) -> Self {
+        match state {
+            IndexState::Corrupt(message) => Self::Corrupt(message),
+            IndexState::NotFound => Self::NotFound("no session index".to_owned()),
+            other => Self::Io(other.to_string()),
         }
     }
 }
@@ -370,9 +398,10 @@ impl SessionGraphEngine {
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 let root_exists = root.as_ref().is_some_and(|p| p.exists());
-                let items = scanner.scan(&self.config);
+                let outcome = scanner.scan_with_health(&self.config);
+                let items = outcome.items;
                 let session_count = items.len();
-                let available = root_exists || session_count > 0;
+                let available = (root_exists && outcome.issues.is_empty()) || session_count > 0;
 
                 let total_bytes = if source == "flock_rooms" {
                     if session_count > 0 {
@@ -445,6 +474,36 @@ impl SessionGraphEngine {
             .as_ref()
             .map(|list| list.iter().map(String::as_str).collect());
 
+        if let Some(allow) = &source_allowlist {
+            if allow.is_empty() {
+                return Err(SessionGraphError::InvalidRequest(
+                    "empty source list".to_owned(),
+                ));
+            }
+            for source in allow {
+                if source.trim().is_empty()
+                    || source.trim() != *source
+                    || !self
+                        .scanners
+                        .iter()
+                        .any(|scanner| scanner.source_id() == *source)
+                {
+                    return Err(SessionGraphError::InvalidRequest(format!(
+                        "unknown session source {source:?}"
+                    )));
+                }
+            }
+        }
+        let writer = write::WriterLock::acquire(&self.config.index_path)?;
+        let previous_state = writer.previous()?;
+        let previous = previous_state
+            .as_ref()
+            .filter(|state| state.schema_version == SCHEMA_VERSION)
+            .map(|state| &state.sessions);
+        let force = opts.force || previous.is_none();
+        let previous_fingerprints = writer.fingerprints()?;
+        let mut fingerprints = HashMap::new();
+
         let mut active_scanners: HashMap<&'static str, &dyn SessionSourceScanner> = HashMap::new();
         let mut active_list: Vec<&dyn SessionSourceScanner> = Vec::new();
         for scanner in &self.scanners {
@@ -478,10 +537,11 @@ impl SessionGraphEngine {
         let mut discovered_items: Vec<DiscoveredSession> = Vec::new();
         let mut discovered_workspaces: Vec<DiscoveredWorkspace> = Vec::new();
         let mut workspace_sources: Vec<&'static str> = Vec::new();
+        let mut failed: Vec<FailedSession> = Vec::new();
+        let mut complete = HashSet::new();
         for (idx, scanner) in active_list.iter().enumerate() {
             let sid = scanner.source_id();
             if !ws_scoped {
-                workspace_sources.push(sid);
                 discovered_workspaces.extend(scanner.scan_workspaces(&self.config));
             }
             per_source_meta[idx].status = "scanning".to_owned();
@@ -499,7 +559,23 @@ impl SessionGraphEngine {
                 recent_item: None,
             });
 
-            let items = scanner.scan(&self.config);
+            let outcome = scanner.scan_for_index(
+                &self.config,
+                previous_state.as_ref().map(|state| &state.sessions),
+            );
+            if outcome.is_complete() {
+                complete.insert(sid);
+            } else {
+                for issue in outcome.issues {
+                    if !issue.path.as_os_str().is_empty() {
+                        failed.push(FailedSession {
+                            path: issue.path.display().to_string(),
+                            reason: truncate_reason(&issue.message),
+                        });
+                    }
+                }
+            }
+            let items = outcome.items;
             let scanned_len = items.len();
             per_source_meta[idx].discovered = scanned_len;
             per_source_meta[idx].status = if items.is_empty() {
@@ -525,30 +601,17 @@ impl SessionGraphEngine {
         }
 
         let discovered_count = discovered_items.len();
-        let previous_state = write::read_index_state(&self.config.index_path);
-        let previous = previous_state.as_ref().map(|state| &state.sessions);
-        let force = opts.force || previous_state.is_none();
         let scoped = opts.workspace_filter.is_some()
             || opts.session_filter.is_some()
             || opts.sources.is_some();
 
         let mut seen: HashSet<String> = HashSet::with_capacity(discovered_items.len());
-        let mut failed: Vec<FailedSession> = Vec::new();
         let mut pending: Vec<&DiscoveredSession> = Vec::new();
         let mut skipped = 0u32;
 
         for item in &discovered_items {
-            seen.insert(item.source_path.clone());
-            let existing = previous.as_ref().and_then(|rows| rows.get(&item.source_path));
-            let unchanged =
-                existing.is_some_and(|row| row.mtime == item.mtime && row.size == item.size);
-            if unchanged && !force {
-                if let Some(row) = existing
-                    && scoped
-                    && !in_scope(&opts, &row.workspace, &row.id)
-                {
-                    continue;
-                }
+            let key = write::session_key(item.source, &item.source_path);
+            if !seen.insert(key.clone()) {
                 skipped += 1;
                 continue;
             }
@@ -563,6 +626,39 @@ impl SessionGraphEngine {
                         item.size, max_file_bytes
                     )),
                 });
+                continue;
+            }
+            let existing = previous.and_then(|rows| rows.get(&key));
+            let same_files = match scan::session_fingerprint(item) {
+                Ok(Some(fp)) => {
+                    let digest = format!("{:032x}", u128::from_be_bytes(fp.digest));
+                    let matches = existing.and_then(|row| previous_fingerprints.get(&row.id))
+                        == Some(&digest);
+                    fingerprints.insert(key, digest);
+                    matches
+                }
+                Ok(None) => true,
+                Err(error) => {
+                    complete.remove(item.source);
+                    failed.push(FailedSession {
+                        path: item.source_path.clone(),
+                        reason: truncate_reason(&error.to_string()),
+                    });
+                    continue;
+                }
+            };
+            let unchanged = same_files
+                && existing.is_some_and(|row| {
+                    row.source == item.source && row.mtime == item.mtime && row.size == item.size
+                });
+            if unchanged && !force {
+                if let Some(row) = existing
+                    && scoped
+                    && !in_scope(&opts, &row.workspace, &row.id)
+                {
+                    continue;
+                }
+                skipped += 1;
                 continue;
             }
             pending.push(item);
@@ -716,10 +812,12 @@ impl SessionGraphEngine {
         let mut added = 0u32;
         let mut updated = 0u32;
         for candidate in &candidates {
-            if previous
-                .as_ref()
-                .is_some_and(|rows| rows.contains_key(&candidate.source_path))
-            {
+            if previous.as_ref().is_some_and(|rows| {
+                rows.contains_key(&write::session_key(
+                    candidate.source,
+                    &candidate.source_path,
+                ))
+            }) {
                 updated += 1;
             } else {
                 added += 1;
@@ -730,15 +828,15 @@ impl SessionGraphEngine {
             self.scanners.iter().map(|s| s.source_id()).collect();
         let mut removed: Vec<String> = Vec::new();
         if let Some(rows) = previous {
-            for (source_path, row) in rows {
-                if write::is_live_source(source_path) {
+            for (source_key, row) in rows {
+                if write::is_live_source(&row.source_path) {
                     continue;
                 }
                 if !registered_sources.contains(row.source.as_str()) {
                     removed.push(row.id.clone());
                     continue;
                 }
-                if seen.contains(source_path) {
+                if !complete.contains(row.source.as_str()) || seen.contains(source_key) {
                     continue;
                 }
                 if let Some(ref allow) = source_allowlist
@@ -784,11 +882,26 @@ impl SessionGraphEngine {
             )),
         });
 
-        let preserve_existing = if opts.force && opts.sources.is_some() {
-            false
-        } else {
-            scoped && previous.is_some()
-        };
+        if !ws_scoped {
+            workspace_sources.extend(complete.iter().copied());
+        }
+        // A partial scan is never evidence of deletion, even on a forced rebuild.
+        // Legacy rows cannot be copied into v7, so keep the old database intact.
+        let incomplete = previous_state.as_ref().is_some_and(|snapshot| {
+            snapshot.sessions.values().any(|row| {
+                active_scanners.contains_key(row.source.as_str())
+                    && !complete.contains(row.source.as_str())
+            })
+        });
+        if incomplete && previous.is_none() {
+            return Err(SessionGraphError::Io(
+                "incomplete source scan, retaining legacy index".into(),
+            ));
+        }
+        let preserve_existing = previous.is_some()
+            && (incomplete
+                || !failed.is_empty()
+                || (scoped && !(opts.force && opts.sources.is_some())));
 
         let indexed_at = now_millis();
         let mut last_write_emit = Instant::now();
@@ -804,39 +917,44 @@ impl SessionGraphEngine {
             failed: failed.len(),
             indexed_at,
         };
-        let summary = write::write_index_with_embedder(
-            &write_plan,
-            self.embedder.as_ref(),
-            None,
-            |written, total, entries_written, item| {
-            let should_emit = written == 1
-                || written == total
-                || written % 64 == 0
-                || last_write_emit.elapsed() >= Duration::from_millis(90);
-            if !should_emit {
-                return;
-            }
-            last_write_emit = Instant::now();
-            let pct = ((written * 100) / total.max(1)).min(100) as u8;
-            let ws_short = workspace_short_label(&item.session.cwd);
-            on_progress(IndexProgress {
-                phase: "writing".to_owned(),
-                phase_progress: Some(pct),
-                current_source: Some(item.source.to_owned()),
-                current_workspace: Some(item.session.cwd.clone()),
-                current_session_id: Some(item.session.id.clone()),
-                total_sessions: total_pending,
-                processed_sessions: total_pending,
-                entries_indexed: final_entries_parsed,
-                elapsed_ms: started.elapsed().as_millis() as u64,
-                per_source: final_per_source.clone(),
-                recent_item: Some(format!(
-                    "[sqlite] {} · {} ({}/{}, {} entries)",
-                    item.source, ws_short, written, total, entries_written
-                )),
-            });
-        })
-        .map_err(SessionGraphError::Io)?;
+        let summary = writer
+            .write(
+                &write_plan,
+                &fingerprints,
+                self.embedder.as_ref(),
+                None,
+                |written, total, entries_written, item| {
+                    let should_emit = written == 1
+                        || written == total
+                        || written % 64 == 0
+                        || last_write_emit.elapsed() >= Duration::from_millis(90);
+                    if !should_emit {
+                        return;
+                    }
+                    last_write_emit = Instant::now();
+                    let pct = ((written * 100) / total.max(1)).min(100) as u8;
+                    let ws_short = workspace_short_label(&item.session.cwd);
+                    on_progress(IndexProgress {
+                        phase: "writing".to_owned(),
+                        phase_progress: Some(pct),
+                        current_source: Some(item.source.to_owned()),
+                        current_workspace: Some(item.session.cwd.clone()),
+                        current_session_id: Some(item.session.id.clone()),
+                        total_sessions: total_pending,
+                        processed_sessions: total_pending,
+                        entries_indexed: final_entries_parsed,
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        per_source: final_per_source.clone(),
+                        recent_item: Some(format!(
+                            "[sqlite] {} · {} ({}/{}, {} entries)",
+                            item.source, ws_short, written, total, entries_written
+                        )),
+                    });
+                },
+            )
+            .map_err(SessionGraphError::Io)?;
+
+        drop(writer);
 
         // Invalidate the in-memory vector cache after any successful index write.
         if let Ok(mut guard) = self.vec_cache.write() {
@@ -875,7 +993,8 @@ impl SessionGraphEngine {
 
     /// Execute any of the supported operations:
     /// `search` (default; delegates to `recall` when `mode="cards"`), `recall`, `session`, `event`,
-    /// `trace`, `timeline`, `workspaces`, `status`, `touched`, `index`.
+    /// `trace`, `timeline`, `workspaces`, `status`, `touched`, `index`, `session_page`,
+    /// `memory_index`, `memory_timeline`, `memory_details`, `memory_evidence`, `build_session_start_context`.
     pub fn query(&self, req: SessionGraphQuery) -> Result<serde_json::Value> {
         ensure_safe_index_path(
             &self.config.index_path,
@@ -907,6 +1026,7 @@ impl SessionGraphEngine {
             return Ok(val);
         }
 
+        let _reader = write::reader_lock(self.index_path())?;
         query::run_query_with_context(
             &self.config.index_path,
             self.config.flock_db_path.as_deref(),
@@ -923,6 +1043,7 @@ impl SessionGraphEngine {
             &self.config.index_path,
             self.config.dsh_sessions_root.as_deref(),
         )?;
+        let _reader = write::reader_lock(self.index_path())?;
         let conn = query::open_index(&self.config.index_path)?;
         query::hybrid_search_digests_with_cache(
             &conn,
@@ -1662,9 +1783,9 @@ mod tests {
                 "mock"
             }
             fn scan(&self, _config: &SessionGraphConfig) -> Vec<DiscoveredSession> {
-                vec![DiscoveredSession {
+                let first = DiscoveredSession {
                     source: "mock",
-                    source_path: "mock://s1".to_owned(),
+                    source_path: "ws/s1".to_owned(),
                     session_dir: PathBuf::from("."),
                     file_path: PathBuf::from("."),
                     workspace_fallback: "/mock".to_owned(),
@@ -1690,7 +1811,13 @@ mod tests {
                             clipped: false,
                         }],
                     }),
-                }]
+                };
+                let mut alias = first.clone();
+                alias.source_path = r"ws\s1".to_owned();
+                if let DiscoveredPayload::Preparsed(ref mut session) = alias.payload {
+                    session.id = "another-id".to_owned();
+                }
+                vec![first, alias]
             }
             fn parse(
                 &self,
@@ -1704,8 +1831,13 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let cfg = SessionGraphConfig::isolated(tmp.path().join("sg.db"));
         let engine = SessionGraphEngine::with_scanners(cfg, vec![Box::new(MockScanner)]);
-        let report = engine.index(IndexRequest::default()).unwrap();
-        assert_eq!(report.added, 1);
+        let report = engine
+            .index(IndexRequest {
+                sources: Some(vec!["mock".to_owned()]),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!((report.added, report.skipped, report.sessions), (1, 1, 1));
 
         let hits = engine
             .query(SessionGraphQuery {
@@ -1782,6 +1914,27 @@ mod tests {
         let r1 = engine.index(IndexRequest::default()).unwrap();
         assert_eq!(r1.added, 2);
         assert_eq!(r1.sessions, 2);
+
+        // An exclusive lock must never look like an authoritative empty room table.
+        let blocker = Connection::open(&flock_db).unwrap();
+        blocker.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        for force in [false, true] {
+            let blocked = engine
+                .index(IndexRequest {
+                    force,
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!((blocked.sessions, blocked.removed), (2, 0));
+            assert!(
+                blocked
+                    .failed
+                    .iter()
+                    .any(|failure| failure.path == flock_db.to_string_lossy())
+            );
+        }
+        blocker.execute_batch("ROLLBACK").unwrap();
+        drop(blocker);
 
         // Append a new message with from_session to flock.db and delete the dsh file
         {
@@ -1932,6 +2085,14 @@ mod tests {
                 && e.recent_item
                     .as_deref()
                     .is_some_and(|line| line.starts_with("[sqlite] "))));
+
+        // A companion transcript can appear or disappear while the primary remains unchanged.
+        let full = ag_logs.join("transcript_full.jsonl");
+        fs::copy(ag_logs.join("transcript.jsonl"), &full).unwrap();
+        assert_eq!(engine.index(IndexRequest::default()).unwrap().updated, 1);
+        assert_eq!(engine.index(IndexRequest::default()).unwrap().skipped, 2);
+        fs::remove_file(full).unwrap();
+        assert_eq!(engine.index(IndexRequest::default()).unwrap().updated, 1);
 
         // Force rebuild with only ["dsh"] must cleanly prune unchecked "antigravity" rows.
         let pruned = engine
@@ -2187,6 +2348,95 @@ mod tests {
         assert_eq!(filtered["workspaces"][0]["workspace"], "/Users/dev/other-proj");
     }
 
+    #[test]
+    fn invalid_source_is_rejected_before_discovery_or_force_publish() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("sg.db");
+        let engine = SessionGraphEngine::new(SessionGraphConfig::isolated(&path));
+        for sources in [
+            vec![],
+            vec!["".to_owned()],
+            vec![" dsh".to_owned()],
+            vec!["dsh".to_owned(), "unknown".to_owned()],
+        ] {
+            let error = engine
+                .index_with_progress(
+                    IndexRequest {
+                        force: true,
+                        sources: Some(sources),
+                        ..Default::default()
+                    },
+                    |_| panic!("must reject invalid sources before discovery"),
+                )
+                .unwrap_err();
+            assert_eq!(error.code(), "SESSIONGRAPH_INVALID_REQUEST");
+            assert!(!path.exists());
+        }
+        create_v4_db(&path, "survivor", "dsh", "/ws", "ws/s1", 1, 1);
+        let before = fs::read(&path).unwrap();
+        for force in [false, true] {
+            let error = engine
+                .query(SessionGraphQuery {
+                    operation: Some("index".to_owned()),
+                    source: Some("unknown".to_owned()),
+                    force: Some(force),
+                    ..Default::default()
+                })
+                .unwrap_err();
+            assert_eq!(error.code(), "SESSIONGRAPH_INVALID_REQUEST");
+            assert_eq!(fs::read(&path).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn mixed_separators_skip_and_update_one_session_without_removal() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("sg.db");
+        let root = tmp.path().join("dsh");
+        let log = root.join("ws/s1/session.v4.jsonl.zstd");
+        let header = json!({"type":"session","version":4,"id":"s1","createdAt":1,"cwd":"/ws"});
+        write_zstd_jsonl(&log, std::slice::from_ref(&header));
+        let mut config = SessionGraphConfig::isolated(&path);
+        config.dsh_sessions_root = Some(root);
+        let engine = SessionGraphEngine::new(config);
+        assert_eq!(engine.index(IndexRequest::default()).unwrap().added, 1);
+        let key = normalize_source_key(&log.to_string_lossy());
+        {
+            let db = Connection::open(&path).unwrap();
+            let display = if cfg!(windows) {
+                key.clone()
+            } else {
+                key.replace('/', "\\")
+            };
+            db.execute("UPDATE session SET source_path = ?1", [display])
+                .unwrap();
+        }
+        let report = engine.index(IndexRequest::default()).unwrap();
+        assert_eq!((report.skipped, report.removed, report.sessions), (1, 0, 1));
+        write_zstd_jsonl(
+            &log,
+            &[
+                header,
+                json!({"type":"user/message","seq":1,"time":2,
+            "data":{"source":{"kind":"user"},"content":[{"type":"text","text":"changed"}]}}),
+            ],
+        );
+        let changed = engine.index(IndexRequest::default()).unwrap();
+        assert_eq!(
+            (
+                changed.updated,
+                changed.added,
+                changed.removed,
+                changed.sessions
+            ),
+            (1, 0, 0, 1)
+        );
+        assert_eq!(
+            write::read_index_state_result(&path).unwrap().sessions[&key].id,
+            "s1"
+        );
+    }
+
     fn create_v4_db(
         index_path: &Path,
         session_id: &str,
@@ -2269,7 +2519,7 @@ mod tests {
     }
 
     #[test]
-    fn v4_index_opens_readonly_and_migrates_in_place_to_v5_without_rescan() {
+    fn v4_index_opens_readonly_then_rescans_and_rebuilds_v7() {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path();
         let dsh_root = root.join("dsh");
@@ -2305,7 +2555,11 @@ mod tests {
         let state = write::read_index_state(&index_path).expect("v4 index state");
         assert_eq!(state.schema_version, 4);
         assert_eq!(state.sessions.len(), 1);
-        assert!(state.sessions.contains_key(log_path.to_string_lossy().as_ref()));
+        assert!(
+            state
+                .sessions
+                .contains_key(&normalize_source_key(&log_path.to_string_lossy()))
+        );
 
         // 2. query engine opens v4 read-only; status reports schemaVersion=4, digests=0.
         let mut cfg = SessionGraphConfig::isolated(&index_path);
@@ -2330,23 +2584,21 @@ mod tests {
             .unwrap();
         assert_eq!(v4_search["total"], 1);
 
-        // 3. Incremental index detects v4->v5, skips unchanged file (no force rescan),
-        //    creates session_digest / digest_fts, and updates schema_version = 5.
+        // Matching timestamps in the old snapshot must not suppress a v7 rescan.
         let report = engine.index(IndexRequest::default()).unwrap();
-        assert_eq!(report.skipped, 1);
-        assert_eq!(report.added, 0);
-        assert_eq!(report.updated, 0);
+        assert_eq!((report.skipped, report.added, report.updated), (0, 1, 0));
         assert_eq!(report.sessions, 1);
+        assert_eq!(engine.index(IndexRequest::default()).unwrap().skipped, 1);
 
-        let st_v5 = engine
+        let st_v7 = engine
             .query(SessionGraphQuery {
                 operation: Some("status".to_owned()),
                 ..Default::default()
             })
             .unwrap();
-        assert_eq!(st_v5["schemaVersion"], 6);
-        assert_eq!(st_v5["digests"], 1);
-        assert_eq!(st_v5["sessions"], 1);
+        assert_eq!(st_v7["schemaVersion"], SCHEMA_VERSION);
+        assert_eq!(st_v7["digests"], 1);
+        assert_eq!(st_v7["sessions"], 1);
 
         let conn = Connection::open(&index_path).unwrap();
         let backfilled_intent: String = conn
@@ -2396,10 +2648,18 @@ mod tests {
     }
 
     #[test]
-    fn v4_migration_hook_receives_existing_sessions_and_corrupt_versions_fail() {
+    fn old_write_plan_does_not_copy_legacy_rows_and_corrupt_versions_fail() {
         let tmp = TempDir::new().unwrap();
         let index_path = tmp.path().join("sg.db");
-        create_v4_db(&index_path, "sess-hook-1", "dsh", "/ws", "/tmp/h1.jsonl", 10, 20);
+        create_v4_db(
+            &index_path,
+            "sess-hook-1",
+            "dsh",
+            "/ws",
+            "/tmp/h1.jsonl",
+            10,
+            20,
+        );
 
         let mut captured_ids: Vec<String> = Vec::new();
         let mut hook = |_conn: &Connection, ids: &[String]| -> std::result::Result<(), String> {
@@ -2419,14 +2679,12 @@ mod tests {
             indexed_at: 2000,
         };
         write::write_index_with_hooks(&plan, Some(&mut hook), |_, _, _, _| {}).unwrap();
-        assert_eq!(captured_ids, vec!["sess-hook-1".to_owned()]);
-        assert_eq!(
-            write::read_index_state(&index_path).unwrap().schema_version,
-            6
-        );
+        assert!(captured_ids.is_empty());
+        let snapshot = write::read_index_state_result(&index_path).unwrap();
+        assert_eq!(snapshot.schema_version, SCHEMA_VERSION);
+        assert!(snapshot.sessions.is_empty());
 
-        // Non-4/5/6 versions must be rejected as SESSIONGRAPH_CORRUPT and return None in read_index_state.
-        for bad_ver in ["3", "7", "bad"] {
+        for bad_ver in ["3", "bad"] {
             let bad_path = tmp.path().join(format!("bad-{bad_ver}.db"));
             create_v4_db(&bad_path, "s1", "dsh", "/ws", "/tmp/x", 1, 1);
             let conn = Connection::open(&bad_path).unwrap();
@@ -2450,7 +2708,7 @@ mod tests {
     }
 
     #[test]
-    fn copy_existing_handles_v4_without_digests_and_v5_with_digests() {
+    fn scoped_force_only_preserves_rows_from_current_schema() {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path();
         let dsh_root = root.join("dsh");
@@ -2471,7 +2729,15 @@ mod tests {
 
         // Case 1: scoped force on a v4 DB (no session_digest / digest_fts in existing).
         let v4_path = root.join("v4-preserve.db");
-        create_v4_db(&v4_path, "sess-legacy", "dsh", "/ws-legacy", "/tmp/legacy.jsonl", 1, 1);
+        create_v4_db(
+            &v4_path,
+            "sess-legacy",
+            "dsh",
+            "/ws-legacy",
+            "/tmp/legacy.jsonl",
+            1,
+            1,
+        );
         let mut cfg_v4 = SessionGraphConfig::isolated(&v4_path);
         cfg_v4.dsh_sessions_root = Some(dsh_root.clone());
         let engine_v4 = SessionGraphEngine::new(cfg_v4);
@@ -2482,18 +2748,32 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        assert_eq!(rep_v4.sessions, 2);
-        assert_eq!(write::read_index_state(&v4_path).unwrap().schema_version, 6);
+        assert_eq!(rep_v4.sessions, 1);
+        assert_eq!(
+            write::read_index_state(&v4_path).unwrap().schema_version,
+            SCHEMA_VERSION
+        );
 
-        // Case 2: scoped force on a v5 DB with session_digest & digest_fts rows preserves untouched digests.
-        let v5_path = root.join("v5-preserve.db");
-        let mut cfg_v5 = SessionGraphConfig::isolated(&v5_path);
-        cfg_v5.dsh_sessions_root = Some(dsh_root);
-        let engine_v5 = SessionGraphEngine::new(cfg_v5);
-        engine_v5.index(IndexRequest { force: true, ..Default::default() }).unwrap();
+        // Case 2: scoped force on a v7 DB with session_digest & digest_fts rows preserves untouched digests.
+        let v7_path = root.join("v7-preserve.db");
+        let mut cfg_v7 = SessionGraphConfig::isolated(&v7_path);
+        cfg_v7.dsh_sessions_root = Some(dsh_root);
+        let engine_v7 = SessionGraphEngine::new(cfg_v7);
+        engine_v7
+            .index(IndexRequest {
+                force: true,
+                ..Default::default()
+            })
+            .unwrap();
 
         {
-            let conn = Connection::open(&v5_path).unwrap();
+            let conn = Connection::open(&v7_path).unwrap();
+            conn.execute_batch(
+                "INSERT INTO observations(id, session_id, source, workspace, obs_type, title, created_at_ms)
+                   VALUES ('b', 'sess-b', 'dsh', '/ws-b', 'bugfix', 'preserved', 1);
+                 INSERT INTO memory_notes(id, scope, scope_key, note_type, name, updated_at_ms)
+                   VALUES ('b', 'workspace', '/ws-b', 'feedback', 'preserved', 1);"
+            ).unwrap();
             conn.execute(
                 "UPDATE session_digest SET intent = 'preserved beta marker', digest_text = 'preserved beta marker' WHERE session_id = 'sess-b'",
                 [],
@@ -2515,7 +2795,7 @@ mod tests {
             .unwrap();
         }
 
-        let st_before = engine_v5
+        let st_before = engine_v7
             .query(SessionGraphQuery {
                 operation: Some("status".to_owned()),
                 ..Default::default()
@@ -2524,7 +2804,7 @@ mod tests {
         assert_eq!(st_before["digests"], 2);
 
         // Force rebuild scoped only to /ws-a: sess-a digest is regenerated, sess-b digest & digest_fts are preserved.
-        engine_v5
+        engine_v7
             .index(IndexRequest {
                 force: true,
                 workspace_filter: Some("/ws-a".to_owned()),
@@ -2532,16 +2812,26 @@ mod tests {
             })
             .unwrap();
 
-        let st_after = engine_v5
+        let st_after = engine_v7
             .query(SessionGraphQuery {
                 operation: Some("status".to_owned()),
                 ..Default::default()
             })
             .unwrap();
         assert_eq!(st_after["digests"], 2);
-        assert_eq!(st_after["schemaVersion"], 6);
+        assert_eq!(st_after["schemaVersion"], SCHEMA_VERSION);
 
-        let conn = Connection::open(&v5_path).unwrap();
+        let conn = Connection::open(&v7_path).unwrap();
+        for fts in ["observations_fts", "memory_notes_fts"] {
+            let hits: i64 = conn
+                .query_row(
+                    &format!("SELECT count(*) FROM {fts} WHERE {fts} MATCH 'preserved'"),
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(hits, 1, "{fts}");
+        }
         let preserved_text: String = conn
             .query_row(
                 "SELECT digest_text FROM session_digest WHERE session_id = 'sess-b'",
@@ -2657,14 +2947,16 @@ mod tests {
     }
 
     #[test]
-    fn v4_migration_batch_backfills_more_than_one_batch_from_entries() {
+    fn v7_backfills_more_than_one_batch_from_entries() {
         let tmp = TempDir::new().unwrap();
         let index_path = tmp.path().join("sg-batch.db");
-        create_v4_db(&index_path, "sess-0", "dsh", "/ws", "/tmp/s0", 10, 20);
+        SessionGraphEngine::new(SessionGraphConfig::isolated(&index_path))
+            .index(IndexRequest::default())
+            .unwrap();
 
         {
             let conn = Connection::open(&index_path).unwrap();
-            for i in 1..=70 {
+            for i in 0..=70 {
                 let sid = format!("sess-{i}");
                 let spath = format!("/tmp/s{i}");
                 conn.execute(
@@ -2695,7 +2987,14 @@ mod tests {
             failed: 0,
             indexed_at: 3000,
         };
-        let summary = write::write_index(&plan).unwrap();
+        let mut pending = Vec::new();
+        let mut capture = |_: &Connection, ids: &[String]| {
+            pending.extend_from_slice(ids);
+            Ok(())
+        };
+        let summary =
+            write::write_index_with_hooks(&plan, Some(&mut capture), |_, _, _, _| {}).unwrap();
+        assert_eq!(pending.len(), 71);
         assert_eq!(summary.sessions, 71);
         assert_eq!(summary.digests, 71);
 

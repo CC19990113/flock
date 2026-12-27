@@ -279,12 +279,11 @@ fn parse_auto_json_entries(
                 if json_entry_requires_host_auth(entry) {
                     continue;
                 }
-                if let Some(t) = parse_json_mcp_entry(entry, McpConfigFormat::AutoJson) {
-                    if !is_host_bound_non_portable_transport(&t)
-                        && !paths.is_provider_host_bound_mcp(harness, &t, Some(entry))
-                    {
-                        out.push((id.clone(), t));
-                    }
+                if let Some(t) = parse_json_mcp_entry(entry, McpConfigFormat::AutoJson)
+                    && !is_host_bound_non_portable_transport(&t)
+                    && !paths.is_provider_host_bound_mcp(harness, &t, Some(entry))
+                {
+                    out.push((id.clone(), t));
                 }
             }
         } else if let Some(arr) = container.as_array() {
@@ -309,12 +308,11 @@ fn parse_auto_json_entries(
                 if json_entry_requires_host_auth(entry) || json_entry_requires_host_auth(inner) {
                     continue;
                 }
-                if let Some(t) = parse_json_mcp_entry(inner, McpConfigFormat::AutoJson) {
-                    if !is_host_bound_non_portable_transport(&t)
-                        && !paths.is_provider_host_bound_mcp(harness, &t, Some(inner))
-                    {
-                        out.push((id.to_string(), t));
-                    }
+                if let Some(t) = parse_json_mcp_entry(inner, McpConfigFormat::AutoJson)
+                    && !is_host_bound_non_portable_transport(&t)
+                    && !paths.is_provider_host_bound_mcp(harness, &t, Some(inner))
+                {
+                    out.push((id.to_string(), t));
                 }
             }
         }
@@ -340,12 +338,12 @@ fn toml_string_map(item: Option<&TomlItem>) -> BTreeMap<String, String> {
 fn parse_toml_mcp_entry(tbl: &TomlTable) -> Option<McpTransport> {
     if let Some(url) = tbl.get("url").and_then(|i| i.as_str()) {
         let mut headers = toml_string_map(tbl.get("http_headers").or_else(|| tbl.get("headers")));
-        if let Some(env_var) = tbl.get("bearer_token_env_var").and_then(|i| i.as_str()) {
-            if let Ok(token) = std::env::var(env_var) {
-                if !token.is_empty() && !headers.contains_key("Authorization") {
-                    headers.insert("Authorization".to_string(), format!("Bearer {token}"));
-                }
-            }
+        if let Some(env_var) = tbl.get("bearer_token_env_var").and_then(|i| i.as_str())
+            && let Ok(token) = std::env::var(env_var)
+            && !token.is_empty()
+            && !headers.contains_key("Authorization")
+        {
+            headers.insert("Authorization".to_string(), format!("Bearer {token}"));
         }
         return Some(McpTransport::Http {
             url: url.to_string(),
@@ -432,16 +430,15 @@ fn scan_target_entries_from_bytes(
                 if json_entry_requires_host_auth(entry) {
                     continue;
                 }
-                if let Some(transport) = parse_json_mcp_entry(entry, target.format) {
-                    if !is_host_bound_non_portable_transport(&transport)
-                        && !paths.is_provider_host_bound_mcp(
-                            &target.harness,
-                            &transport,
-                            Some(entry),
-                        )
-                    {
-                        out.push((id.clone(), transport));
-                    }
+                if let Some(transport) = parse_json_mcp_entry(entry, target.format)
+                    && !is_host_bound_non_portable_transport(&transport)
+                    && !paths.is_provider_host_bound_mcp(
+                        &target.harness,
+                        &transport,
+                        Some(entry),
+                    )
+                {
+                    out.push((id.clone(), transport));
                 }
             }
         }
@@ -462,14 +459,12 @@ fn scan_target_entries_from_bytes(
                 return out;
             };
             for (id, item) in servers.iter() {
-                if let Some(tbl) = item.as_table() {
-                    if let Some(transport) = parse_toml_mcp_entry(tbl) {
-                        if !is_host_bound_non_portable_transport(&transport)
-                            && !paths.is_provider_host_bound_mcp(&target.harness, &transport, None)
-                        {
-                            out.push((id.to_string(), transport));
-                        }
-                    }
+                if let Some(tbl) = item.as_table()
+                    && let Some(transport) = parse_toml_mcp_entry(tbl)
+                    && !is_host_bound_non_portable_transport(&transport)
+                    && !paths.is_provider_host_bound_mcp(&target.harness, &transport, None)
+                {
+                    out.push((id.to_string(), transport));
                 }
             }
         }
@@ -904,23 +899,22 @@ fn read_raw_mcp_from_bytes(
                     continue;
                 };
                 if let Some(obj) = container.as_object() {
-                    if let Some(entry) = obj.get(server_id) {
-                        if let Some(transport) =
+                    if let Some(entry) = obj.get(server_id)
+                        && let Some(transport) =
                             parse_json_mcp_entry(entry, McpConfigFormat::AutoJson)
-                        {
-                            let key_path = vec![key.to_string(), server_id.to_string()];
-                            let key_refs = [key, server_id];
-                            let (unpatched, _) =
-                                build_unpatched_json_bytes(orig_bytes, &key_refs, false)?;
-                            return Ok(Some((
-                                transport,
-                                StashedMcpPayload::Json {
-                                    key_path,
-                                    value: entry.clone(),
-                                },
-                                unpatched,
-                            )));
-                        }
+                    {
+                        let key_path = vec![key.to_string(), server_id.to_string()];
+                        let key_refs = [key, server_id];
+                        let (unpatched, _) =
+                            build_unpatched_json_bytes(orig_bytes, &key_refs, false)?;
+                        return Ok(Some((
+                            transport,
+                            StashedMcpPayload::Json {
+                                key_path,
+                                value: entry.clone(),
+                            },
+                            unpatched,
+                        )));
                     }
                 } else if let Some(arr) = container.as_array() {
                     for (idx, entry) in arr.iter().enumerate() {
@@ -1021,11 +1015,14 @@ fn read_raw_mcp_from_bytes(
     }
 }
 
+type RawMcpRead = (McpTransport, StashedMcpPayload, Vec<u8>, Vec<u8>);
+type AdoptedMcpCandidate<'a> = (&'a McpScanTarget, McpTransport, StashedMcpPayload, Vec<u8>, Vec<u8>);
+
 fn read_raw_mcp_for_target(
     paths: &AssetPaths,
     target: &McpScanTarget,
     server_id: &str,
-) -> Result<Option<(McpTransport, StashedMcpPayload, Vec<u8>, Vec<u8>)>> {
+) -> Result<Option<RawMcpRead>> {
     if !target.config_path.is_file() {
         return Ok(None);
     }
@@ -1062,8 +1059,7 @@ pub fn adopt_mcp(paths: &AssetPaths, req: AdoptMcpRequest) -> Result<AssetMutati
     }
 
     let targets = paths.mcp_scan_targets();
-    let mut found: Vec<(&McpScanTarget, McpTransport, StashedMcpPayload, Vec<u8>, Vec<u8>)> =
-        Vec::new();
+    let mut found: Vec<AdoptedMcpCandidate<'_>> = Vec::new();
     for target in &targets {
         if let Some((transport, payload, orig_bytes, unpatched_bytes)) =
             read_raw_mcp_for_target(paths, target, &server_id)?

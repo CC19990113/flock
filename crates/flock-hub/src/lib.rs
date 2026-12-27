@@ -8,6 +8,7 @@ pub mod goal;
 pub mod inbox;
 pub mod mcp;
 pub mod mcp_hub;
+pub mod memory_v2;
 pub mod queue;
 pub mod relay;
 pub mod routes;
@@ -20,15 +21,13 @@ pub mod ws;
 use axum::{
     body::{to_bytes, Body},
     extract::{Request, State},
-    http::{header::ACCEPT, HeaderValue, Method, StatusCode},
+    http::{header::ACCEPT, HeaderValue, Method},
     middleware::{self, Next},
-    response::{IntoResponse, Response},
+    response::Response,
     routing::{get, patch, post, put},
-    Json, Router,
+    Router,
 };
-use flock_adapter_antigravity::{
-    AntigravityHookPayload, AntigravityHookRequest, AntigravityHookResponse,
-};
+use flock_adapter_antigravity::{AntigravityHookRequest, AntigravityHookResponse};
 use flock_core::{
     now_unix_ms, truncate_utf8_bytes, CommandLogEntry, DeliveryRecord, DeliveryStatus,
     DispatchPreference, HarnessKind, SessionStrategy, WsUiEvent, COMMAND_LOG_MAX_OUTPUT_BYTES,
@@ -46,15 +45,6 @@ pub use state::{
     default_installer_registry, new_sessiongraph_engine, sessiongraph_source_for_harness,
     AdapterHandle, HarnessManager, HubState, LiveHarnessManager, RpcResult, WsAdapterBus,
 };
-
-fn validate_hook_payload_conversation_id(payload: &AntigravityHookPayload) -> Result<(), &'static str> {
-    match payload.conversation_id.as_deref() {
-        Some(raw) if !flock_adapter_antigravity::validate_session_id(raw) => Err(
-            "invalid conversation_id: expected 1..=128 ASCII characters from [A-Za-z0-9._:-]",
-        ),
-        _ => Ok(()),
-    }
-}
 
 /// Ensures simple HTTP MCP clients (e.g. curl without `Accept: application/json, text/event-stream`)
 /// still satisfy rmcp StreamableHttpService's strict Accept check on POST.
@@ -108,15 +98,6 @@ async fn antigravity_adapter_hook_bridge(
     };
 
     let parsed_req = serde_json::from_slice::<AntigravityHookRequest>(&body_bytes).ok();
-    if let Some(ref hook_req) = parsed_req
-        && let Err(error) = validate_hook_payload_conversation_id(&hook_req.payload)
-    {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": error })),
-        )
-            .into_response();
-    }
     let mut staged_deliveries: Vec<(DeliveryRecord, String)> = Vec::new();
     let mut staged_for_pre_invocation = false;
 
@@ -139,8 +120,7 @@ async fn antigravity_adapter_hook_bridge(
             .payload
             .conversation_id
             .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+            .filter(|s| flock_adapter_antigravity::validate_session_id(s));
 
         if ((is_stop && !continuation_active) || is_pre_invocation_first)
             && !state.store.is_paused().unwrap_or(false)
@@ -230,10 +210,13 @@ async fn antigravity_adapter_hook_bridge(
             .payload
             .conversation_id
             .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| flock_adapter_antigravity::validate_session_id(s))
             .map(str::to_string);
-        if is_stop && !continuation_active && staged_deliveries.is_empty() {
+        if is_stop
+            && !continuation_active
+            && staged_deliveries.is_empty()
+            && resp.status().is_success()
+        {
             state.schedule_background_index_with_delay(std::time::Duration::from_secs(5));
             if let Some(cid) = conv_id {
                 let st = Arc::clone(&state);
@@ -512,6 +495,7 @@ pub fn build_router(state: Arc<HubState>) -> Router {
             post(workspace_sync::admin_gc_route),
         )
         .route("/ws/ui", get(ws::ws_ui_handler))
+        .merge(memory_v2::memory_v2_write_router())
         .route_layer(middleware::from_fn(auth::require_admin_middleware))
         .with_state(Arc::clone(&state));
 
@@ -546,6 +530,10 @@ pub fn build_router(state: Arc<HubState>) -> Router {
             get(routes::sessiongraph_discover),
         )
         .route("/api/v1/sessiongraph/sync", post(routes::sessiongraph_sync))
+        .route(
+            "/api/v1/sessiongraph/sync/cancel",
+            post(routes::sessiongraph_cancel),
+        )
         .route(
             "/api/v1/sessiongraph/sync-status",
             get(routes::sessiongraph_sync_status),
@@ -702,6 +690,7 @@ pub fn build_router(state: Arc<HubState>) -> Router {
             "/api/v1/federation/workspaces/{id}/ack",
             post(workspace_sync::fed_ack_route),
         )
+        .merge(memory_v2::memory_v2_read_router())
         .with_state(Arc::clone(&state))
         .merge(admin_router)
         .nest("/api/v1/adapters/antigravity", antigravity_router)
@@ -778,7 +767,7 @@ async fn activity_and_wake_middleware(
     next.run(req).await
 }
 
-// Logs native harness tool calls (e.g. from `dsh-plugin-flock`) that tag requests with
+/// Logs native harness tool calls (e.g. from `dsh-plugin-flock`) that tag requests with
 /// `x-flock-tool: <tool_name>` and `x-flock-peer: <peer_id>`. Untagged HTTP traffic (UI polling,
 /// health checks, etc.) incurs a single header lookup with zero body buffering.
 async fn log_tagged_tool_requests(
@@ -913,6 +902,11 @@ async fn init_and_spawn_workers(state: &Arc<HubState>) {
         Arc::clone(&state.sleep_wake_notify),
     );
     federation::spawn_federation_workers(Arc::clone(state));
+    // The CLI can already have queued the initial scan. Both paths debounce
+    // through the same five-second timer, including embedded Hub servers.
+    if state.sessiongraph_snapshot().run_seq == 0 {
+        state.spawn_background_index();
+    }
     state.spawn_sessiongraph_freshness_loop();
     spawn_idle_sleep_monitor(Arc::clone(state));
 }
@@ -1262,27 +1256,4 @@ pub fn spawn_command_log_watcher(state: Arc<HubState>) {
             }
         }
     });
-}
-
-#[cfg(test)]
-mod hook_payload_id_tests {
-    use super::*;
-
-    #[test]
-    fn hook_bridge_rejects_unsafe_conversation_id_before_staging() {
-        let unsafe_payload = AntigravityHookPayload {
-            conversation_id: Some("abc&calc".to_string()),
-            ..Default::default()
-        };
-        assert!(validate_hook_payload_conversation_id(&unsafe_payload).is_err());
-
-        let valid_payload = AntigravityHookPayload {
-            conversation_id: Some("conv-safe_1:ok".to_string()),
-            ..Default::default()
-        };
-        assert!(validate_hook_payload_conversation_id(&valid_payload).is_ok());
-
-        let absent_payload = AntigravityHookPayload::default();
-        assert!(validate_hook_payload_conversation_id(&absent_payload).is_ok());
-    }
 }

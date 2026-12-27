@@ -1,19 +1,78 @@
-"""Verify Flock build outputs before assembling SHA256SUMS.txt."""
+"""Stage Flock desktop resources and verify final release checksums."""
+
+from __future__ import annotations
 
 import argparse
 import hashlib
 import json
+import os
 import re
+import stat
 import sys
 import tempfile
-import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = "SHA256SUMS.txt"
+WAKE_PATH = Path("antigravity-flock/sidecars/flock-wake")
+WAKE_SCRIPT = "flock-sidecar.mjs"
+
+
+def require_directory(path: Path) -> None:
+    # A Windows junction can redirect the staging tree without being a symlink.
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or (
+        os.name == "nt" and info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    ):
+        raise ValueError(f"Expected a real directory: {path}")
+
+
+def stage_wake(adapters: Path) -> None:
+    """Install only the Node sidecar payload. Its enclosing installer/DMG is hashed."""
+    source = ROOT / "adapters"
+    target = adapters
+    require_directory(source)
+    require_directory(target)
+    for part in WAKE_PATH.parts:
+        source /= part
+        target /= part
+        require_directory(source)
+        target.mkdir(exist_ok=True)
+        require_directory(target)
+
+    payload = {}
+    for name in ("sidecar.json", WAKE_SCRIPT):
+        path = source / name
+        if path.is_symlink() or not path.is_file() or not path.stat().st_size:
+            raise ValueError(f"Missing, linked or empty flock-wake resource: {path}")
+        payload[name] = path.read_bytes()
+    manifest = json.loads(payload["sidecar.json"])
+    if (
+        not isinstance(manifest, dict)
+        or manifest.get("command") != "node"
+        or manifest.get("args") != [WAKE_SCRIPT]
+    ):
+        raise ValueError("Expected flock-wake to launch node flock-sidecar.mjs")
+
+    for name, data in payload.items():
+        path = target / name
+        # Never follow or overwrite an existing file in the staging tree.
+        if not path.exists() and not path.is_symlink():
+            with path.open("xb") as stream:
+                stream.write(data)
+            if name == WAKE_SCRIPT and os.name != "nt":
+                path.chmod(0o755)
+        if path.is_symlink() or not path.is_file() or path.read_bytes() != data:
+            raise ValueError(f"Invalid staged flock-wake resource: {path}")
+    check_names(str(target), {p.name for p in target.iterdir()}, set(payload))
+    if os.name != "nt" and not os.access(target / WAKE_SCRIPT, os.X_OK):
+        raise ValueError("Staged flock-wake script is not executable")
 
 
 def release_version(root: Path) -> str:
+    # Only release assembly needs Python 3.11. Staging also runs on macOS.
+    import tomllib
+
     desktop = root / "apps/flock-desktop/src-tauri"
     with (root / "Cargo.toml").open("rb") as stream:
         version = tomllib.load(stream)["workspace"]["package"]["version"]
@@ -75,6 +134,7 @@ def read_manifest(path: Path, expected: set[str]) -> dict[str, str]:
 def assemble(
     directory: Path, version: str, *, check: bool = False, skip_macos: bool = False
 ) -> int:
+    require_directory(directory)
     groups = release_files(version, skip_macos=skip_macos)
     artifacts = set().union(*groups.values())
     expected = artifacts | set(groups)
@@ -115,11 +175,18 @@ def assemble(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("directory", type=Path, help="Flat directory with the release build outputs")
+    parser.add_argument("directory", type=Path, help="Release directory or staged adapters directory")
+    parser.add_argument("--stage-wake", action="store_true", help="Copy and verify the Node sidecar")
     parser.add_argument("--check", action="store_true", help="Verify the combined file without writing")
     parser.add_argument("--skip-macos", action="store_true", help="Exclude macOS outputs and manifests")
     args = parser.parse_args()
     try:
+        if args.stage_wake:
+            if args.check or args.skip_macos:
+                parser.error("--stage-wake cannot be combined with release verification options")
+            stage_wake(args.directory)
+            print(f"Verified flock-wake resources in {args.directory / WAKE_PATH}")
+            return 0
         version = release_version(ROOT)
         count = assemble(
             args.directory, version, check=args.check, skip_macos=args.skip_macos

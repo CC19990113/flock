@@ -538,12 +538,11 @@ mod tests {
                 .message,
             "claude rollback"
         );
-        assert_eq!(
+        assert!(
             reg.rollback_target(&paths, HarnessTarget::All, true)
                 .unwrap()
                 .message
-                .contains("claude: claude rollback"),
-            true
+                .contains("claude: claude rollback")
         );
         let report = reg.doctor(&paths).unwrap();
         assert!(

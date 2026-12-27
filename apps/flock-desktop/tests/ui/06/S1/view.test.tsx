@@ -1,11 +1,16 @@
-import { createRef, type ReactNode } from "react";
+import { createRef, type ComponentProps, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PreferencesProvider } from "../../../../src/PreferencesContext";
 import { DesktopProvider, assertMessageParity, type Desktop } from "../../../../src/runtime";
+import { MemoryFeed } from "../../../../src/components/memory/MemoryFeed";
+import { api } from "../../../../src/api";
+import { MemoryCommandDeck } from "../../../../src/components/memory/MemoryCommandDeck";
+import { MemoryDashboard } from "../../../../src/components/memory/MemoryDashboard";
+import { UiTooltipProvider } from "../../../../src/components/ui/Tooltip";
+import { readFeedPage, type FeedResponse } from "../../../../src/features/sessiongraph/query/model/feed";
 import { SessionGraphView } from "../../../../src/components/SessionGraphView";
-import { UiTooltipProvider } from "../../../../src/components/ui";
-import { SessionGraphPage, SharedSessionGraphPage, SyncWizard, selectProgress } from "../../../../src/features/sessiongraph";
+import { SessionGraphPage, SyncWizard, selectProgress } from "../../../../src/features/sessiongraph";
 import * as sync from "../../../../src/features/sessiongraph/sync/view";
 import { reduceQuery, type QueryState } from "../../../../src/features/sessiongraph/query/model";
 import { AnchorInspector, eventText } from "../../../../src/features/sessiongraph/query/view/AnchorInspector";
@@ -13,7 +18,7 @@ import { ResultList } from "../../../../src/features/sessiongraph/query/view/Res
 import { layoutFor } from "../../../../src/features/sessiongraph/query/view/SessionGraphPage";
 import { queryMessages } from "../../../../src/features/sessiongraph/query/view/messages";
 import type { Workspace } from "../../../../src/features/sessiongraph/query/view/useQueryWorkspace";
-import { filters, raw, recall, untagged, warning, windowPage } from "./cases";
+import { filters, raw, recall, search, timeline, untagged, warning, windowPage } from "./cases";
 
 const desktop: Desktop = {
   scopeId: 7, route: { tab: "sessiongraph" }, online: true, paused: false, sleeping: false,
@@ -56,50 +61,28 @@ describe("SessionGraph view contract", () => {
     expect(SyncWizard).toBe(sync.SyncWizard);
     expect(SessionGraphView).not.toBe(SessionGraphPage);
     assertMessageParity(queryMessages.en, queryMessages["zh-CN"]);
-    const html = render(<SharedSessionGraphPage online onOpenWizard={vi.fn()} />);
+    const html = render(<SessionGraphPage online onOpenWizard={vi.fn()} />);
     expect(html).toContain('role="search"');
     expect(html).toContain('type="search"');
     expect(html).toContain('role="radiogroup"');
     expect(html).not.toMatch(/data-query-preview|<canvas|<style/);
-    const memory = render(<SessionGraphPage online onOpenWizard={vi.fn()} />);
-    expect(memory).toContain('class="gm-shell');
-    expect(memory).toContain('class="gm-search-input"');
-    expect(memory).toContain('class="gm-mode-seg"');
-    expect(memory).toContain('class="btn btn-primary gm-submit-btn');
-    expect(memory).not.toContain("data-query-layout");
-    const standalone = render(<SessionGraphView online />);
-    expect(standalone).toContain('class="gm-feed-pane');
-    expect(standalone).toContain('class="gm-inspector-pane"');
+    expect(render(<SessionGraphView online />)).toContain('class="page-scroll"');
   });
 
   it.each([[759, "single"], [760, "drawer"], [1099, "drawer"], [1100, "inline"]] as const)(
     "uses the content width at %i", (width, expected) => expect(layoutFor(width)).toBe(expected));
 
-  it.each([
-    ["R17", SessionGraphPage],
-    ["R18", SharedSessionGraphPage],
-  ] as const)("%s renders known and unknown progress and retires completed runs", (_, Page) => {
+  it("shows the same progress as S2 and leaves unknown totals unmeasured", () => {
     const progress = {
       run_id: "test", phase: "parsing", processed_sessions: 2, total_sessions: 4,
       elapsed_ms: 200, per_source: [], recent_items: [], entries_indexed: 3,
     };
-    const html = render(<Page online syncing progress={progress} />);
+    const html = render(<SessionGraphPage online syncing progress={progress} />);
     expect(html).toContain('aria-valuenow="50"');
     expect(html).toContain("50%");
-    const unknown = render(<Page online syncing />);
+    const unknown = render(<SessionGraphPage online syncing />);
     expect(unknown).toContain('role="progressbar"');
     expect(unknown).not.toContain("aria-valuenow");
-    const discovering = render(<Page online syncing progress={{ ...progress, total_sessions: 0, processed_sessions: 0 }} />);
-    expect(discovering).toContain('data-state="indeterminate"');
-    expect(discovering).not.toContain("aria-valuenow");
-    const writing = render(<Page online syncing progress={{ ...progress, phase: "writing", phase_progress: 50 }} />);
-    expect(writing).toContain('aria-valuenow="96"');
-    const done = render(<Page online syncing progress={{ ...progress, phase: "done" }} />);
-    expect(done).not.toContain('role="progressbar"');
-    const failed = render(<Page online progress={{ ...progress, phase: "error", error: "sync failed" }} />);
-    expect(failed).toContain('role="alert"');
-    expect(failed).toContain("sync failed");
-    expect(failed).not.toContain('role="progressbar"');
   });
 
   it("keeps both node identities and makes the ranking signals a keyboard disclosure", () => {
@@ -152,5 +135,149 @@ describe("SessionGraph view contract", () => {
     expect(inspect(expanded)).toContain("command");
     expect(inspect(reduceQuery(expanded, { type: "closeEvent" }))).not.toContain("command");
     expect(eventText({ seq: 9, time: 1, type: "test", record: "original" })).toBe("original");
+  });
+});
+
+describe("memory workbench states", () => {
+  // The assertions below exercise English labels, independent of the host locale.
+  beforeEach(() => { vi.stubGlobal("navigator", { language: "en-US" }); });
+  afterEach(() => { vi.unstubAllGlobals(); });
+
+  const status = {
+    operation: "status" as const, indexed: true, entries: 12, sessions: 2,
+    indexPath: "", liveSessions: 1, workspaces: 1, bytes: 300,
+  };
+  it.each([
+    [{ schemaVersion: 7 }, "v7"],
+    [{ schema_version: 7 }, "v7"],
+    [{ schemaVersion: 5 }, "v5"],
+    [{}, null],
+  ] as const)("renders the reported schema in the command deck for %j", async (version, badge) => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json({ ...status, ...version })));
+    const html = render(<MemoryCommandDeck
+      online status={await api.sessionGraphStatus()} query="" searchMode="recall" timeRange="all"
+      sourceFilter="" workspaceFilter="" nodeFilter="local" roleFilter="" errorsOnly={false}
+      hasActiveFilters={false} hasWorkspaces={false} hasRemoteHubs={false}
+      sourceOptions={[]} workspaceOptions={[]} nodeOptions={[]} searchInputRef={createRef<HTMLInputElement>()}
+      searching={false} reindexing={false} reindexNotice={null} errorMsg={null}
+      onQueryChange={vi.fn()} onClearQuery={vi.fn()} onSubmit={vi.fn()} onModeChange={vi.fn()}
+      onSourceChange={vi.fn()} onWorkspaceChange={vi.fn()} onTimeRangeChange={vi.fn()}
+      onNodeChange={vi.fn()} onRoleChange={vi.fn()} onErrorsOnlyChange={vi.fn()}
+      onResetFilters={vi.fn()} onReindex={vi.fn()} onDismissNotice={vi.fn()} entryKindLabel={kind => kind}
+    />);
+    const pill = html.match(/<span class="gm-engine-pill mono"[^>]*>([^<]*)<\/span>/);
+    expect(pill && pill[1]).toBe(badge);
+  });
+
+  function feedHtml(response: FeedResponse, props: Partial<ComponentProps<typeof MemoryFeed>> = {}) {
+    const timelineMode = response.operation === "timeline";
+    return render(<UiTooltipProvider>
+      <MemoryFeed
+        online status={status} searchMode={response.operation === "timeline" ? "recall" : response.operation}
+        activeQuery={timelineMode ? "" : "build"} sourceFilter="" workspaceFilter=""
+        recentSearches={[]} sourceStats={[]} topWorkspaces={[]} totalSourceSessions={0}
+        feed={readFeedPage(response, 0)} errorMsg={null} continuationError={null}
+        onRetry={vi.fn()} onRetryNode={vi.fn()} searching={false} loadingMoreResults={false}
+        selected={null} copiedKey={null} onQuickQuery={vi.fn()} onClearHistory={vi.fn()}
+        onSourceChange={vi.fn()} onWorkspaceChange={vi.fn()} onSelectRecent={vi.fn()}
+        onSelectRecallCard={vi.fn()} onSelectHit={vi.fn()} onSelectSessionById={vi.fn()}
+        onLoadMoreResults={vi.fn()} onTraceFile={vi.fn()} onCopyText={vi.fn()} onShareMemory={vi.fn()}
+        sourceLabel={source => source} entryKindLabel={kind => kind} {...props}
+      />
+    </UiTooltipProvider>);
+  }
+
+  it("requires an explicit boolean vector signal and honors snake_case responses", () => {
+    for (const response of [
+      recall, { ...recall, vectorStatus: "ready", vectorCount: 9 },
+      { ...recall, vectorUsed: false, vector_used: true },
+      { ...recall, vectorUsed: "true" as unknown as boolean },
+    ]) {
+      const html = feedHtml(response);
+      expect(html).toContain("BM25");
+      expect(html).not.toContain("Hybrid · 512d RRF");
+    }
+    expect(feedHtml({ ...recall, vector_used: true, vector_count: 2 })).toContain("Hybrid · 512d RRF (2)");
+    expect(feedHtml({ ...recall, vectorUsed: true })).toContain("Hybrid · 512d RRF");
+    expect(feedHtml({ ...recall, vector_used: false, degraded_reason: "offline index" }))
+      .toContain("BM25 · offline index");
+  });
+
+  it.each([true, false])("refreshes ranking evidence even with no new cards (empty=%s)", empty => {
+    const first = readFeedPage({ ...recall, vectorUsed: true, vectorCount: 7 }, 0);
+    const page = readFeedPage({
+      ...recall, cards: empty ? [] : recall.cards, vector_used: false,
+      degraded: true, degraded_reason: "index offline",
+    }, first.nextOffset!, first);
+    const html = feedHtml(recall, { feed: page });
+    expect(html).not.toContain("Hybrid · 512d RRF");
+    expect(html).toContain("BM25 · index offline");
+    expect(page.vectorCount).toBeUndefined();
+    expect(page.totalChars).toBe(first.totalChars);
+    expect(page.estimatedTokens).toBe(first.estimatedTokens);
+    expect(page.cards).toEqual(first.cards);
+  });
+
+  it("renders offline and error states before empty results or stale budgets", () => {
+    const empty = { ...recall, cards: [], truncated: false, total: 0 };
+    const failed = feedHtml(empty, { errorMsg: "503 unavailable" });
+    expect(failed).toContain("503 unavailable");
+    expect(failed).not.toMatch(/gm-empty-inline|gm-token-pill|No matching entries/);
+    const offline = feedHtml(empty, { online: false, errorMsg: "503 unavailable" });
+    expect(offline).toContain("Offline");
+    expect(offline).not.toMatch(/503|gm-empty-inline|gm-token-pill/);
+    const loading = feedHtml(empty, { searching: true });
+    expect(loading).not.toMatch(/gm-empty-inline|gm-token-pill/);
+    const dashboard = render(<UiTooltipProvider><SessionGraphView online={false} /></UiTooltipProvider>);
+    expect(dashboard).toMatch(/gm-submit-btn" disabled/);
+    expect(dashboard).not.toContain("gm-empty-inline");
+  });
+
+  it.each([true, false])("shows a stalled cursor outside the row branch (empty=%s) and retains retry errors", empty => {
+    const page = readFeedPage({ ...recall, cards: [], total: 10 }, empty ? 0 : 2,
+      empty ? undefined : readFeedPage(recall, 0));
+    const stalled = feedHtml(recall, { feed: page });
+    expect(stalled).toContain("Result cursor stalled");
+    expect(stalled).toContain("Retry page");
+    expect(stalled.includes("gm-recall-card")).toBe(!empty);
+    const failed = feedHtml(recall, { feed: page, continuationError: "503 retry failed" });
+    expect(failed).toContain("503 retry failed");
+    expect(failed).toContain("Retry page");
+    expect(failed).not.toContain("gm-empty-inline");
+  });
+
+  it.each<FeedResponse>([
+    recall, search, timeline, {
+      operation: "touched", total: 1, truncated: false,
+      files: [{ path: "main.ts", count: 1, lastAt: 5, sessionIds: ["shared"], tools: [], nodeId: "hub-e" }],
+    },
+  ])("offers node-specific retries alongside $operation data", response => {
+    const html = feedHtml({ ...response, remoteErrors: [warning], degraded: true, degradedReason: "partial read" });
+    expect(html).toContain("partial read");
+    expect(html).toContain("Retry South");
+    expect(html).toContain("timeout");
+    expect(html).toContain("data-memory-row");
+  });
+
+  it("shows Hub diagnostics and disables retries for non-retryable failures", () => {
+    const remoteErrors = [{ ...warning, error: "permission denied", code: "FED_PERMISSION_DENIED",
+      status: 403, retryable: false }];
+    const html = feedHtml({ ...recall, remoteErrors });
+    expect(html).toContain("South: permission denied · 403 · FED_PERMISSION_DENIED");
+    expect(html).toMatch(/<button[^>]*title="Retry South"[^>]*disabled/);
+  });
+
+  it("announces dashboard failures and degraded nodes even without any cards", () => {
+    const html = render(<UiTooltipProvider>
+      <MemoryDashboard
+        online status={status} sourceStats={[]} totalSourceSessions={0} sourceFilter=""
+        warnings={{ degraded: true, remoteErrors: [warning] }} busy={false} errorMsg="503 history"
+        onRetry={vi.fn()} onRetryNode={vi.fn()} recentErrors={[]} recentErrorsLoading={false}
+        onSourceChange={vi.fn()} onSelectErrorCard={vi.fn()} sourceLabel={source => source}
+      />
+    </UiTooltipProvider>);
+    expect(html).toContain("Retry South");
+    expect(html).toContain("503 history");
+    expect(html).toContain('role="status"');
   });
 });

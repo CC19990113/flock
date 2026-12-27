@@ -11,6 +11,7 @@
 
 import { execFile } from 'node:child_process';
 import { accessSync, constants as fsConstants, readFileSync, statSync } from 'node:fs';
+import { isIP } from 'node:net';
 import { homedir } from 'node:os';
 import { delimiter, extname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -18,29 +19,16 @@ import { pathToFileURL } from 'node:url';
 const DEFAULT_ADDR = '127.0.0.1:47200';
 const DEFAULT_POLL_TIMEOUT_SECS = 60;
 const FETCH_TIMEOUT_SLACK_MS = 10_000;
-const RESULT_TIMEOUT_MS = 10_000;
+// Keep the total below the bridge's dispatch timeout even if every POST stalls.
+const RESULT_TIMEOUT_MS = 5_000;
+const RESULT_BACKOFF_MS = [250, 750];
+const MAX_COMPLETED_COMMANDS = 256;
 const AGENTAPI_TIMEOUT_MS = 15_000;
 const MAX_OUTPUT_CHARS = 2048;
 const MAX_CMD_ARG_CHARS = 6000;
-const MAX_SEEN_COMMAND_IDS = 256;
-const SEEN_COMMAND_TTL_MS = 10 * 60_000;
-const RESULT_RETRY_BACKOFFS_MS = [250, 500];
 const NO_AGENTAPI_RETRY_MS = 60_000;
 const BACKOFF_SCHEDULE_MS = [1_000, 2_000, 4_000, 8_000, 15_000];
 const IS_WIN = process.platform === 'win32';
-const SESSION_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
-const COMMAND_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
-const STRICT_LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', 'localhost.', '[::1]']);
-
-export function isValidSessionId(value) {
-  return (
-    typeof value === 'string' &&
-    SESSION_ID_RE.test(value) &&
-    value !== '.' &&
-    value !== '..' &&
-    !value.includes('..')
-  );
-}
 
 function truncate(text, maxChars = MAX_OUTPUT_CHARS) {
   if (typeof text !== 'string') return '';
@@ -60,92 +48,25 @@ function isExecutableFile(filePath) {
   }
 }
 
-function extractRawAuthorityHost(candidate) {
-  const schemeEnd = candidate.indexOf('://');
-  if (schemeEnd < 0) return null;
-  const authorityStart = schemeEnd + 3;
-  let authorityEnd = candidate.length;
-  for (const delimiterChar of ['/', '?', '#']) {
-    const idx = candidate.indexOf(delimiterChar, authorityStart);
-    if (idx >= 0 && idx < authorityEnd) authorityEnd = idx;
-  }
-  const authority = candidate.slice(authorityStart, authorityEnd);
-  if (!authority || authority.includes('@')) return null;
-  if (authority.startsWith('[')) {
-    const close = authority.indexOf(']');
-    if (close < 0) return null;
-    return authority.slice(0, close + 1).toLowerCase();
-  }
-  const colon = authority.lastIndexOf(':');
-  return (colon >= 0 ? authority.slice(0, colon) : authority).toLowerCase();
-}
-
-function extractRawOriginSuffix(candidate) {
-  const schemeEnd = candidate.indexOf('://');
-  if (schemeEnd < 0) return candidate;
-  const authorityStart = schemeEnd + 3;
-  let suffixStart = candidate.length;
-  for (const delimiterChar of ['/', '?', '#']) {
-    const idx = candidate.indexOf(delimiterChar, authorityStart);
-    if (idx >= 0 && idx < suffixStart) suffixStart = idx;
-  }
-  return suffixStart < candidate.length ? candidate.slice(suffixStart) : '';
-}
-
-export function normalizeFlockBaseUrl(rawValue) {
-  const raw = String(rawValue ?? '').trim();
-  if (!raw) throw new Error('FLOCK_ADDR must not be empty');
-
-  const explicitScheme = /^([A-Za-z][A-Za-z0-9+.-]*):\/\//.exec(raw);
-  if (explicitScheme && !/^https?$/i.test(explicitScheme[1])) {
-    throw new Error('FLOCK_ADDR protocol must be http: or https:, got ' + explicitScheme[1] + ':');
-  }
-  const candidate = /^https?:\/\//i.test(raw) ? raw : 'http://' + raw;
-
-  let parsed;
-  try {
-    parsed = new URL(candidate);
-  } catch (err) {
-    throw new Error('FLOCK_ADDR is not a valid http(s) origin: ' + (err?.message || String(err)));
-  }
-
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new Error('FLOCK_ADDR protocol must be http: or https:');
-  }
-  if (parsed.username || parsed.password || candidate.includes('@')) {
-    throw new Error('FLOCK_ADDR must not contain userinfo');
-  }
-  if (parsed.search || parsed.hash) {
-    throw new Error('FLOCK_ADDR must not contain a query string or fragment');
-  }
-  if (parsed.pathname !== '' && parsed.pathname !== '/') {
-    throw new Error('FLOCK_ADDR must be an origin without a path');
-  }
-  const rawSuffix = extractRawOriginSuffix(candidate);
-  if (rawSuffix && rawSuffix !== '/') {
-    throw new Error('FLOCK_ADDR must be an origin without a non-root path, query, or fragment');
-  }
-
-  const rawHost = extractRawAuthorityHost(candidate);
-  const parsedHost = parsed.hostname.toLowerCase();
-  if (
-    !rawHost ||
-    !STRICT_LOOPBACK_HOSTS.has(rawHost) ||
-    !STRICT_LOOPBACK_HOSTS.has(parsedHost)
-  ) {
-    throw new Error(
-      'FLOCK_ADDR host must be an explicit loopback origin (127.0.0.1, [::1], localhost, or localhost.)',
-    );
-  }
-  return parsed.origin;
-}
-
 export function resolveFlockBaseUrl(env = process.env) {
-  const rawAddr =
-    typeof env.FLOCK_ADDR === 'string' && env.FLOCK_ADDR.trim()
-      ? env.FLOCK_ADDR.trim()
-      : DEFAULT_ADDR;
-  return normalizeFlockBaseUrl(rawAddr);
+  const raw = env.FLOCK_ADDR ?? DEFAULT_ADDR;
+  // Check the authority before URL parsing can normalize paths, whitespace or
+  // non-decimal IPv4 forms. No URL suffix or userinfo is accepted.
+  const match = typeof raw === 'string' &&
+    /^(?:(https?):\/\/)?(localhost|\[::1\]|[0-9.]+)(?::([0-9]{1,5}))?$/i.exec(raw);
+  if (!match) throw new Error('FLOCK_ADDR must be a loopback HTTP(S) authority');
+  const [, protocol = 'http', host, port] = match;
+  if (!(host.toLowerCase() === 'localhost' || host === '[::1]' ||
+        (isIP(host) === 4 && host.startsWith('127.'))) ||
+      (port && (Number(port) < 1 || Number(port) > 65535))) {
+    throw new Error('Invalid loopback host or port in FLOCK_ADDR');
+  }
+  return new URL(protocol + '://' + host + (port ? ':' + port : '')).origin;
+}
+
+export function validSessionId(id) {
+  return typeof id === 'string' && /^[A-Za-z0-9._:-]{1,128}$/.test(id) &&
+    id !== '.' && !id.includes('..');
 }
 
 export function resolveAuthToken(env = process.env) {
@@ -205,69 +126,58 @@ export function runAgentApiSendMessage(
   prompt,
   timeoutMs = AGENTAPI_TIMEOUT_MS,
 ) {
-  if (!isValidSessionId(conversationId)) {
-    return Promise.resolve({
-      ok: false,
-      outcomeUncertain: false,
-      error:
-        'invalid conversation_id: expected 1..=128 ASCII characters from [A-Za-z0-9._:-]',
-      stdout: '',
-      stderr: '',
-    });
-  }
-
   return new Promise((resolve) => {
-    const executable = typeof binPath === 'string' ? binPath : '';
-    const ext = extname(executable).toLowerCase();
-    const promptText = String(prompt ?? '');
-    let command = executable;
-    let args = ['send-message', conversationId, promptText];
-    let windowsVerbatimArguments = false;
+    if (!validSessionId(conversationId)) {
+      resolve({ ok: false, error: 'Invalid conversation_id', stdout: '', stderr: '' });
+      return;
+    }
+    const ext = extname(binPath).toLowerCase();
+    let command = binPath;
+    let args = ['send-message', conversationId, prompt];
+    let verbatim = false;
 
     if (ext === '.mjs' || ext === '.js') {
       command = process.execPath;
-      args = [executable, 'send-message', conversationId, promptText];
+      args = [binPath, 'send-message', conversationId, prompt];
     } else if (IS_WIN && (ext === '.cmd' || ext === '.bat')) {
-      if (!executable || /["%\0\r\n]/.test(executable)) {
-        resolve({
-          ok: false,
-          outcomeUncertain: false,
-          error: 'unsafe Windows .cmd/.bat agentapi path rejected',
-          stdout: '',
-          stderr: '',
-        });
+      command = process.env.ComSpec || 'cmd.exe';
+      if (/["%\r\n]/.test(binPath)) {
+        resolve({ ok: false, error: 'Invalid batch path', stdout: '', stderr: '' });
         return;
       }
-      const quoted = [
-        '"' + executable + '"',
-        '"send-message"',
-        '"' + conversationId + '"',
-        '"' + sanitizeCmdBatchArg(promptText) + '"',
-      ].join(' ');
-      command = process.env.ComSpec || 'cmd.exe';
-      // /s strips the outer quote pair; /v:off disables delayed !expansion!.
-      args = ['/d', '/v:off', '/s', '/c', '"' + quoted + '"'];
-      windowsVerbatimArguments = true;
+      // Quote even a one-word prompt. Node's normal argv quoting is for C
+      // runtimes and leaves cmd metacharacters in unspaced arguments exposed.
+      const line = '""' + binPath + '" send-message "' + conversationId + '" "' +
+        sanitizeCmdBatchArg(prompt) + '""';
+      args = ['/d', '/v:off', '/s', '/c', line];
+      verbatim = true;
     }
 
+    // A batch wrapper can exit while a descendant still holds a pipe open.
+    const deadline = setTimeout(() => resolve({
+      ok: false, uncertain: true, error: 'agentapi deadline expired', stdout: '', stderr: '',
+    }), timeoutMs);
+    deadline.unref();
     execFile(
       command,
       args,
       {
         shell: false,
-        windowsVerbatimArguments,
+        windowsVerbatimArguments: verbatim,
+        killSignal: 'SIGKILL',
         windowsHide: true,
         timeout: timeoutMs,
         maxBuffer: 4 * 1024 * 1024,
       },
       (error, stdout, stderr) => {
+        clearTimeout(deadline);
         const out = truncate(stdout || '');
         const errOut = truncate(stderr || '');
         if (error) {
           const msg = errOut.trim() || error.message || 'agentapi send-message failed';
           resolve({
             ok: false,
-            outcomeUncertain: Boolean(error.killed || error.signal),
+            uncertain: Boolean(error.killed || error.signal || error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'),
             error: truncate(msg),
             stdout: out,
             stderr: errOut,
@@ -276,7 +186,6 @@ export function runAgentApiSendMessage(
         }
         resolve({
           ok: true,
-          outcomeUncertain: false,
           error: null,
           stdout: out,
           stderr: errOut,
@@ -309,22 +218,19 @@ export class FlockSidecarWorker {
   #baseUrl;
   #pollTimeoutSecs;
   #agentApiTimeoutMs;
-  #resultTimeoutMs;
-  #resultRetryBackoffsMs;
   #fetchImpl;
   #log;
   #backoffIdx = 0;
-  #seenCommands = new Map();
+  #running = new Map();
+  #completed = new Map();
 
   constructor(options = {}) {
     this.#env = options.env || process.env;
-    this.#baseUrl = normalizeFlockBaseUrl(options.baseUrl || resolveFlockBaseUrl(this.#env));
+    this.#baseUrl = resolveFlockBaseUrl({ FLOCK_ADDR: options.baseUrl ?? this.#env.FLOCK_ADDR });
     this.#pollTimeoutSecs = options.pollTimeoutSecs ?? DEFAULT_POLL_TIMEOUT_SECS;
-    this.#agentApiTimeoutMs = options.agentApiTimeoutMs ?? AGENTAPI_TIMEOUT_MS;
-    this.#resultTimeoutMs = options.resultTimeoutMs ?? RESULT_TIMEOUT_MS;
-    this.#resultRetryBackoffsMs = Array.isArray(options.resultRetryBackoffsMs)
-      ? options.resultRetryBackoffsMs
-      : RESULT_RETRY_BACKOFFS_MS;
+    this.#agentApiTimeoutMs = Math.min(
+      Math.max(1, Number(options.agentApiTimeoutMs) || AGENTAPI_TIMEOUT_MS), AGENTAPI_TIMEOUT_MS,
+    );
     this.#fetchImpl = options.fetchImpl || globalThis.fetch;
     this.#log = options.log || ((msg) => process.stderr.write(`flock-sidecar: ${msg}\n`));
   }
@@ -348,78 +254,54 @@ export class FlockSidecarWorker {
     this.#backoffIdx = 0;
   }
 
-  #pruneSeenCommands(now = Date.now()) {
-    for (const [commandId, entry] of this.#seenCommands) {
-      if (now - entry.seenAt > SEEN_COMMAND_TTL_MS) {
-        this.#seenCommands.delete(commandId);
-      }
-    }
-    while (this.#seenCommands.size > MAX_SEEN_COMMAND_IDS) {
-      const oldest = this.#seenCommands.keys().next().value;
-      if (oldest === undefined) break;
-      this.#seenCommands.delete(oldest);
-    }
-  }
-
-  #getSeenCommand(commandId) {
-    this.#pruneSeenCommands();
-    return this.#seenCommands.get(commandId);
-  }
-
-  #rememberSeenCommand(commandId, state, outcome) {
-    this.#pruneSeenCommands();
-    this.#seenCommands.delete(commandId);
-    this.#seenCommands.set(commandId, {
-      state,
-      outcome: outcome ? { ...outcome } : undefined,
-      seenAt: Date.now(),
-    });
-    this.#pruneSeenCommands();
-  }
-
-  #resultPayload(commandId, outcome) {
-    return {
-      command_id: commandId,
-      ok: Boolean(outcome.ok),
-      outcome_uncertain: Boolean(outcome.outcomeUncertain),
-      error: outcome.error ?? null,
-      stdout: outcome.stdout ?? '',
-      stderr: outcome.stderr ?? '',
-    };
-  }
-
   async #postResult(payload) {
-    const url = this.#baseUrl + '/api/v1/adapters/antigravity/sidecar/result';
-    const maxAttempts = this.#resultRetryBackoffsMs.length + 1;
-    let lastError = 'unknown result-report failure';
-
-    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    const url = `${this.#baseUrl}/api/v1/adapters/antigravity/sidecar/result`;
+    for (let attempt = 0; ; attempt++) {
       let retryable = true;
       try {
         const res = await this.#fetchImpl(url, {
           method: 'POST',
+          redirect: 'error',
           headers: this.#buildHeaders({ 'Content-Type': 'application/json' }),
           body: JSON.stringify(payload),
-          redirect: 'error',
-          signal: AbortSignal.timeout(this.#resultTimeoutMs),
+          signal: AbortSignal.timeout(RESULT_TIMEOUT_MS),
         });
-        if (res.ok) {
-          await res.body?.cancel().catch(() => {});
-          return true;
-        }
-        lastError = 'HTTP ' + res.status;
-        retryable = res.status === 408 || res.status === 429 || res.status >= 500;
-        await res.body?.cancel().catch(() => {});
+        await res.body?.cancel();
+        if (res.ok) return;
+        retryable = res.status >= 500 || res.status === 429 || res.status === 408;
+        throw new Error('HTTP ' + res.status);
       } catch (err) {
-        lastError = err?.message || String(err);
+        if (!retryable || attempt >= RESULT_BACKOFF_MS.length) throw err;
+        await sleep(RESULT_BACKOFF_MS[attempt]);
       }
-
-      if (!retryable || attempt + 1 >= maxAttempts) break;
-      await sleep(this.#resultRetryBackoffsMs[attempt]);
     }
+  }
 
-    this.#log('failed to report sidecar result for ' + payload.command_id + ': ' + lastError);
-    return false;
+  async #executeOnce(cmd, bin) {
+    const id = cmd.command_id;
+    if (this.#completed.has(id)) return this.#completed.get(id);
+    if (this.#running.has(id)) return this.#running.get(id);
+
+    const execution = (async () => {
+      if (cmd.kind !== 'send_message' || !validSessionId(cmd.conversation_id) ||
+          (cmd.session_id !== undefined && !validSessionId(cmd.session_id))) {
+        return { ok: false, error: 'Invalid sidecar command or session ID', stdout: '', stderr: '' };
+      }
+      try {
+        return await runAgentApiSendMessage(bin, cmd.conversation_id,
+          String(cmd.prompt ?? ''), this.#agentApiTimeoutMs);
+      } catch {
+        return { ok: false, error: 'Unable to launch agentapi', stdout: '', stderr: '' };
+      }
+    })();
+    this.#running.set(id, execution);
+    const result = await execution;
+    this.#running.delete(id);
+    this.#completed.set(id, result);
+    if (this.#completed.size > MAX_COMPLETED_COMMANDS) {
+      this.#completed.delete(this.#completed.keys().next().value);
+    }
+    return result;
   }
 
   /**
@@ -441,8 +323,8 @@ export class FlockSidecarWorker {
     try {
       res = await this.#fetchImpl(url, {
         method: 'GET',
-        headers: this.#buildHeaders({ 'x-flock-passive': '1' }),
         redirect: 'error',
+        headers: this.#buildHeaders({ 'x-flock-passive': '1' }),
         signal: reqSignal,
       });
     } catch (err) {
@@ -457,13 +339,6 @@ export class FlockSidecarWorker {
     }
 
     if (!res.ok) {
-      if (res.status === 401 || res.status >= 500) {
-        return {
-          status: 'error',
-          backoffMs: this.#nextBackoffMs(),
-          error: `HTTP ${res.status}`,
-        };
-      }
       return {
         status: 'error',
         backoffMs: this.#nextBackoffMs(),
@@ -488,64 +363,20 @@ export class FlockSidecarWorker {
       return { status: 'ok', backoffMs: data?.timed_out ? 500 : 0 };
     }
 
-    if (typeof cmd.command_id !== 'string' || !COMMAND_ID_RE.test(cmd.command_id)) {
+    if (!validSessionId(cmd.command_id)) {
+      return { status: 'error', backoffMs: this.#nextBackoffMs(), error: 'Invalid command_id' };
+    }
+    const outcome = await this.#executeOnce(cmd, agentApiBin);
+    try {
+      await this.#postResult({ command_id: cmd.command_id, ...outcome });
+    } catch (err) {
       return {
-        status: 'error',
-        backoffMs: this.#nextBackoffMs(),
-        error: 'invalid sidecar command_id',
+        status: 'error', backoffMs: this.#nextBackoffMs(), commandId: cmd.command_id,
+        error: 'Failed to report command result: ' + err.message,
       };
     }
-    const commandId = cmd.command_id;
 
-    const seen = this.#getSeenCommand(commandId);
-    if (seen?.state === 'done') {
-      // Redelivery after a lost result POST: replay the cached result, never agentapi.
-      await this.#postResult(this.#resultPayload(commandId, seen.outcome));
-      return { status: 'ok', backoffMs: 0, commandId, duplicate: true };
-    }
-    if (seen?.state === 'started') {
-      // Another poll already claimed this command and is responsible for reporting it.
-      return { status: 'ok', backoffMs: 0, commandId, duplicate: true };
-    }
-
-    let outcome;
-    if (cmd.kind !== 'send_message' || !isValidSessionId(cmd.conversation_id)) {
-      const errorText =
-        cmd.kind !== 'send_message'
-          ? 'unsupported sidecar command kind: ' +
-            truncate(String(cmd.kind || 'unknown'), 64)
-          : 'invalid conversation_id: rejected by allowlist';
-      outcome = {
-        ok: false,
-        outcomeUncertain: false,
-        error: errorText,
-        stdout: '',
-        stderr: '',
-      };
-      this.#rememberSeenCommand(commandId, 'done', outcome);
-    } else {
-      this.#rememberSeenCommand(commandId, 'started');
-      try {
-        outcome = await runAgentApiSendMessage(
-          agentApiBin,
-          cmd.conversation_id,
-          String(cmd.prompt ?? ''),
-          this.#agentApiTimeoutMs,
-        );
-      } catch (err) {
-        outcome = {
-          ok: false,
-          outcomeUncertain: true,
-          error: err?.message || String(err),
-          stdout: '',
-          stderr: '',
-        };
-      }
-      this.#rememberSeenCommand(commandId, 'done', outcome);
-    }
-
-    await this.#postResult(this.#resultPayload(commandId, outcome));
-    return { status: 'ok', backoffMs: 0, commandId };
+    return { status: 'ok', backoffMs: 0, commandId: cmd.command_id };
   }
 
   async runLoop(signal) {

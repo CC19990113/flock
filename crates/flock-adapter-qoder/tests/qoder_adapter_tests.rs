@@ -11,22 +11,27 @@ use flock_adapter_qoder::{
 use flock_assets::paths::McpConfigFormat;
 use flock_assets::{AssetPaths, HarnessAssetProvider, McpTransport};
 use flock_core::{
-    AdapterDispatchRequest, AdapterRoutingContext, ChatMessage, DispatchPreference, HarnessKind,
-    HarnessRuntimeAdapter, PeerEndpoint, PeerPermissions, PeerProfile, RunState, SessionFilter,
-    SessionStrategy, StreamDeltaKind, WsUiEvent, now_unix_ms,
+    AdapterRoutingContext, DispatchPreference, HarnessKind, HarnessRuntimeAdapter, PeerEndpoint,
+    PeerPermissions, PeerProfile, SessionFilter, SessionStrategy, StreamDeltaKind,
 };
+#[cfg(unix)]
+use flock_core::{AdapterDispatchRequest, ChatMessage, RunState, WsUiEvent, now_unix_ms};
 use flock_installer::{HarnessInstallerAdapter, InstallerPaths};
 use flock_sessiongraph::{
     ParseLimits, SessionGraphConfig, SessionSourceScanner, WorkRecordRequest, WorkStepKind,
 };
+#[cfg(unix)]
 use flock_store::FlockStore;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
+#[cfg(unix)]
 use std::sync::Arc;
+#[cfg(unix)]
 use std::time::Duration;
 use tempfile::TempDir;
+#[cfg(unix)]
 use tokio::sync::broadcast;
 
 fn make_sandbox(tmp: &TempDir) -> InstallerPaths {
@@ -54,9 +59,11 @@ fn write_executable(path: &Path, contents: &str) {
 }
 
 fn make_qoder_peer(skip_permissions: bool, pref: DispatchPreference) -> PeerProfile {
-    let mut permissions = PeerPermissions::default();
-    permissions.skip_permissions = skip_permissions;
-    permissions.dispatch_preference = pref;
+    let permissions = PeerPermissions {
+        skip_permissions,
+        dispatch_preference: pref,
+        ..PeerPermissions::default()
+    };
     PeerProfile {
         id: QODER_PEER_ID.to_string(),
         display_name: QODER_DISPLAY_NAME.to_string(),
@@ -69,6 +76,7 @@ fn make_qoder_peer(skip_permissions: bool, pref: DispatchPreference) -> PeerProf
     }
 }
 
+#[cfg(unix)]
 fn make_chat_msg(id: &str, room_id: &str, from_peer: &str, content: &str, created_at: i64) -> ChatMessage {
     ChatMessage {
         id: id.to_string(),
@@ -375,8 +383,8 @@ fn installer_apply_idempotent_dry_run_drift_zero_interference_and_rollback() {
     // Drift detection: type_drift, url_drift, token_stale, permissions_drift
     let mut drifted = patched.clone();
     drifted["mcpServers"]["flock"]["type"] = json!("sse");
-    drifted["mcpServers"]["flock"]["url"] = json!("http://127.0.0.1:47200/mcp?peer=other&token=old");
-    drifted["mcpServers"]["flock"]["headers"]["Authorization"] = json!("Bearer old");
+    drifted["mcpServers"]["flock"]["url"] = json!("http://localhost/other");
+    drifted["mcpServers"]["flock"]["headers"] = json!({});
     drifted["mcpServers"]["flock"]["alwaysAllow"] = json!(["flock_send"]);
     fs::write(&settings_path, serde_json::to_vec_pretty(&drifted).unwrap()).unwrap();
 
@@ -629,7 +637,7 @@ fn assets_provider_targets_and_host_bound_filter() {
     assert!(provider.is_host_bound_mcp(&oauth_without_header, Some(&oauth_raw)));
 
     let mut auth_headers = BTreeMap::new();
-    auth_headers.insert("Authorization".to_string(), "Bearer tok".to_string());
+    auth_headers.insert("Authorization".to_string(), String::new());
     let portable_http = McpTransport::Http {
         url: "https://mcp.example.com".to_string(),
         headers: auth_headers,
@@ -752,6 +760,66 @@ fn cli_stream_parser_handles_all_event_shapes_and_echo_suppression() {
 // ============================================================================
 // 6. Runtime Adapter: Routing, Dispatch, Busy Guard & Dual Echo Suppression
 // ============================================================================
+
+#[tokio::test]
+async fn scanner_and_runtime_agree_on_workspace_identity() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    let root = home.join(".qoder");
+    let project = root.join("projects").join("repo-alpha");
+    fs::create_dir_all(&project).unwrap();
+    for (id, cwd) in [
+        ("drive", r"\\?\C:\Repo\.\sub\"),
+        ("unix", "///Repo//./sub/"),
+        ("unknown", ""),
+    ] {
+        let row = json!({"type":"user","text":"test","cwd":cwd});
+        fs::write(project.join(format!("{id}.jsonl")), row.to_string()).unwrap();
+    }
+
+    let layout = QoderLayout::from_roots(home, root);
+    let scanner = QoderSessionScanner::with_layout(layout.clone());
+    let runtime = QoderRuntimeAdapter::new().with_layout(layout);
+    let peer = make_qoder_peer(false, DispatchPreference::AppFirst);
+    let limits = ParseLimits {
+        max_entry_chars: 100,
+        tool_call_chars: 100,
+    };
+    let discovered = scanner.scan(&SessionGraphConfig::default());
+    assert_eq!(discovered.len(), 3);
+    for item in discovered {
+        let session = scanner.parse(&item, &limits).unwrap();
+        let expected = match session.id.as_str() {
+            "drive" => "C:/Repo/sub",
+            "unix" => "/Repo/sub",
+            "unknown" => "",
+            id => panic!("unexpected session {id}"),
+        };
+        assert_eq!(session.cwd, expected);
+    }
+
+    for (workspace, expected) in [
+        ("c:/REPO//sub/", Some("drive")),
+        ("/Repo/sub", Some("unix")),
+        ("/repo/sub", None),
+        ("repo-alpha", None),
+    ] {
+        let filter = SessionFilter {
+            workspace_path: Some(workspace.to_owned()),
+            ..SessionFilter::default()
+        };
+        let listed = runtime.list_sessions(&peer, &filter).await.unwrap();
+        assert_eq!(listed.len(), usize::from(expected.is_some()), "{workspace}");
+        assert_eq!(listed.first().map(|s| s.session_id.as_str()), expected);
+        let ctx = AdapterRoutingContext {
+            caller_workspace: filter.workspace_path,
+            room_id: "room-auto".to_owned(),
+            strategy: SessionStrategy::Auto,
+        };
+        let routed = runtime.resolve_auto_session(&peer, &ctx).await.unwrap();
+        assert_eq!(routed.as_deref(), expected, "{workspace}");
+    }
+}
 
 #[tokio::test]
 async fn runtime_list_sessions_and_workspace_aligned_auto_routing() {

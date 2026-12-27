@@ -45,8 +45,8 @@ export function moveOption(key: string, current: number, count: number) {
   if (!count) return -1;
   if (key === "Home") return 0;
   if (key === "End") return count - 1;
-  if (key === "ArrowUp") return current <= 0 ? count - 1 : current - 1;
-  if (key === "ArrowDown") return (current + 1) % count;
+  if (key === "ArrowUp" || key === "ArrowLeft") return current <= 0 ? count - 1 : current - 1;
+  if (key === "ArrowDown" || key === "ArrowRight") return (current + 1) % count;
   return current;
 }
 
@@ -103,19 +103,24 @@ function Dropdown(props: SelectDropdownProps | MultiSelectDropdownProps) {
       if (open) changeOpen(false);
       return;
     }
-    if (["ArrowDown", "ArrowUp", "Home", "End"].includes(key)) {
-      event.preventDefault();
+    const navigate = ["ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight", "Home", "End"].includes(key);
+    const confirm = ["Enter", " ", "Space", "Spacebar"].includes(key);
+    if (!navigate && !confirm && !(open && key === "Escape") && key.length !== 1) return;
+    event.preventDefault();
+    event.stopPropagation();
+
+    if (key === "Escape") {
+      if (!event.repeat) changeOpen(false);
+    } else if (navigate) {
       const start = !open && selected >= 0 && key.startsWith("Arrow")
         ? selected : moveOption(key, open ? active : -1, options.length);
       changeOpen(true);
       setHighlight(options[start]?.value);
-    } else if (key === "Enter" || key === " ") {
-      event.preventDefault();
+    } else if (confirm) {
       if (event.repeat) return;
       if (!open) changeOpen(true);
       else if (active >= 0) choose(options[active].value);
-    } else if (key.length === 1) {
-      event.preventDefault();
+    } else {
       const now = event.timeStamp;
       const prefix = (now - search.current.time < 600 ? search.current.text : "") + key.toLowerCase();
       const match = options.find(item => item.label.toLowerCase().startsWith(prefix));
@@ -228,9 +233,12 @@ function Dropdown(props: SelectDropdownProps | MultiSelectDropdownProps) {
           }}
           onCloseAutoFocus={event => event.preventDefault()}
           onEscapeKeyDown={event => {
+            event.preventDefault();
             event.stopPropagation();
-            if (event.repeat) event.preventDefault();
-            else trigger.current?.focus({ preventScroll: true });
+            if (!event.repeat) {
+              changeOpen(false);
+              trigger.current?.focus({ preventScroll: true });
+            }
           }}
         >
           {!options.length && (

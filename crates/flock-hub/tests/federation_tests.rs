@@ -1866,8 +1866,7 @@ async fn remote_cli_turn_finished_executes_verify_cmd_on_worker_not_origin() {
         Some("Unverified turn finish"),
         None,
     )
-    .await
-    .unwrap();
+    .await;
 
     let g2_detail: Value = http
         .get(format!("{}/api/v1/goals/{}", node_mac.base_url, g2_id))
@@ -3833,12 +3832,12 @@ async fn federated_sessiongraph_ws_timeout_not_masked_by_http_fallback_and_succe
                                 })),
                                 error: None,
                             }
-                        } else if op == "slow" {
+                        } else if op == "recall" {
                             tokio::time::sleep(Duration::from_millis(400)).await;
                             FederationFrame::RpcResponse {
                                 rpc_id,
                                 ok: true,
-                                result: Some(json!({ "operation": "slow" })),
+                                result: Some(json!({ "operation": "recall" })),
                                 error: None,
                             }
                         } else if op == "status" {
@@ -4061,7 +4060,7 @@ async fn federated_sessiongraph_ws_timeout_not_masked_by_http_fallback_and_succe
     );
     assert_eq!(mock_state.http_hits.load(Ordering::SeqCst), 0);
 
-    // 5. Genuine WS timeout on a live WS returns Timeout directly (no HTTP fallback / 403 masking)
+    // 5. A WS timeout on a live WS returns Timeout directly (no HTTP fallback / 403 masking)
     let hub = node_mac.state.store.get_remote_hub(&hub_id).unwrap().unwrap();
     let timeout_err = node_mac
         .state
@@ -4071,7 +4070,7 @@ async fn federated_sessiongraph_ws_timeout_not_masked_by_http_fallback_and_succe
             &hub,
             "sessiongraph_query",
             "/api/v1/federation/sessiongraph/query",
-            &json!({ "operation": "slow" }),
+            &json!({ "operation": "recall" }),
             Duration::from_millis(100),
         )
         .await
@@ -6775,7 +6774,8 @@ async fn federated_goal_answer_rejects_premature_and_duplicate_without_breaking_
     let win_addr = win_listener.local_addr().unwrap();
     let win_base_url = format!("http://{win_addr}");
     *base_url_slot.lock().unwrap() = win_base_url.clone();
-    let win_app = flock_hub::build_router(Arc::clone(&win_state));
+    let win_app = flock_hub::build_router(Arc::clone(&win_state))
+        .into_make_service_with_connect_info::<std::net::SocketAddr>();
     let win_srv = tokio::spawn(async move {
         let _ = axum::serve(win_listener, win_app).await;
     });
@@ -7397,7 +7397,7 @@ async fn federated_sessiongraph_touched_default_50_zero_limit_and_global_offset_
     assert_eq!(zero_res["files"].as_array().unwrap().len(), 0);
     assert_eq!(zero_res["truncated"], json!(true));
 
-    // 3. offset > 0 asks each node for offset=0, limit=offset+limit and paginates globally
+    // 3. Fetch a full candidate page per node before ranking and paginating globally.
     let paged_res = node_mac
         .state
         .federation
@@ -7415,8 +7415,9 @@ async fn federated_sessiongraph_touched_default_50_zero_limit_and_global_offset_
         .unwrap();
     let sent_q = mock_st.last_remote_query.lock().unwrap().clone().unwrap();
     assert_eq!(sent_q.offset, Some(0));
-    assert_eq!(sent_q.limit, Some(7));
+    assert_eq!(sent_q.limit, Some(200));
     assert_eq!(paged_res["files"].as_array().unwrap().len(), 4);
+    assert_eq!(paged_res["files"].as_array().unwrap(), &default_res["files"].as_array().unwrap()[3..7]);
     assert_eq!(paged_res["truncated"], json!(true));
     let _ = Ordering::SeqCst;
 }
@@ -8752,7 +8753,7 @@ async fn cross_machine_existing_waiting_idle_syncs_and_legacy_hub_stays_delivere
         .unwrap();
     http.put(format!("{}/api/v1/federation/config", worker.base_url))
         .bearer_auth(&worker.admin_token)
-        .json(&json!({ "enabled": true, "listen_mode": "loopback_only" }))
+        .json(&json!({ "enabled": true, "listen_mode": "loopback_only", "external_url": worker.base_url }))
         .send()
         .await
         .unwrap();

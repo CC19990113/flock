@@ -66,10 +66,11 @@ impl BlobStore {
                 continue;
             };
             for file in files.flatten() {
-                if let Some(name) = file.file_name().to_str() {
-                    if name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit()) {
-                        out.insert(name.to_ascii_lowercase());
-                    }
+                if let Some(name) = file.file_name().to_str()
+                    && name.len() == 64
+                    && name.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    out.insert(name.to_ascii_lowercase());
                 }
             }
         }
@@ -88,12 +89,11 @@ impl BlobStore {
             }
         }
         let target = self.blob_path(&actual)?;
-        if target.is_file() {
-            if let Ok(existing) = fs::read(&target) {
-                if blake3::hash(&existing).to_hex().to_string() == actual {
-                    return Ok(actual);
-                }
-            }
+        if target.is_file()
+            && let Ok(existing) = fs::read(&target)
+            && blake3::hash(&existing).to_hex().to_string() == actual
+        {
+            return Ok(actual);
         }
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).map_err(|e| {

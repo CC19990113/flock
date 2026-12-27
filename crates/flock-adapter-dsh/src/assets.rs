@@ -15,7 +15,9 @@
 
 use crate::layout::{DSH_PEER_ID, DshLayout};
 use flock_assets::paths::McpConfigFormat;
-use flock_assets::{AssetPaths, HarnessAssetProvider, McpScanTarget, McpTransport, SkillScanTarget};
+use flock_assets::{
+    AssetPaths, HarnessAssetProvider, McpScanTarget, McpTransport, SkillScanTarget,
+};
 use serde_json::Value as JsonValue;
 use std::path::PathBuf;
 
@@ -91,11 +93,7 @@ impl HarnessAssetProvider for DshAssetProvider {
         Some(layout.canonical_skills_dir())
     }
 
-    fn is_host_bound_mcp(
-        &self,
-        transport: &McpTransport,
-        raw_json: Option<&JsonValue>,
-    ) -> bool {
+    fn is_host_bound_mcp(&self, transport: &McpTransport, raw_json: Option<&JsonValue>) -> bool {
         let transport_has_auth_header = match transport {
             McpTransport::Http { headers, .. } | McpTransport::Sse { headers, .. } => headers
                 .keys()
@@ -103,10 +101,10 @@ impl HarnessAssetProvider for DshAssetProvider {
             McpTransport::Stdio { .. } => false,
         };
 
-        if let Some(raw) = raw_json {
-            if json_is_dsh_host_bound(raw, transport_has_auth_header) {
-                return true;
-            }
+        if let Some(raw) = raw_json
+            && json_is_dsh_host_bound(raw, transport_has_auth_header)
+        {
+            return true;
         }
         transport_is_dsh_host_bound(transport)
     }
@@ -134,19 +132,14 @@ fn contains_dsh_host_marker(s: &str) -> bool {
     // inside a `.dsh` or DSH profile directory).
     if let Some(idx) = norm.find("/profiles/") {
         let after_profiles = &norm[idx + "/profiles/".len()..];
-        if let Some((profile, rest)) = after_profiles.split_once('/') {
-            if !profile.is_empty()
-                && (rest == "node_modules" || rest.starts_with("node_modules/"))
-            {
-                return true;
-            }
+        if let Some((profile, rest)) = after_profiles.split_once('/')
+            && !profile.is_empty()
+            && (rest == "node_modules" || rest.starts_with("node_modules/"))
+        {
+            return true;
         }
     }
-    if norm.contains("$dsh_home/profiles/") && norm.contains("/node_modules") {
-        return true;
-    }
-
-    false
+    norm.contains("$dsh_home/profiles/") && norm.contains("/node_modules")
 }
 
 fn contains_token(haystack: &str, needle: &str) -> bool {

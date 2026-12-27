@@ -229,20 +229,17 @@ fn apply_antigravity(
             if let Some(args) = val
                 .pointer_mut("/mcpServers/flock/args")
                 .and_then(|a| a.as_array_mut())
+                && let Some(first) = args.first_mut()
+                && first
+                    .as_str()
+                    .is_some_and(|s| s.trim().ends_with("flock-mcp-bridge.mjs"))
             {
-                if let Some(first) = args.first_mut() {
-                    if first
-                        .as_str()
-                        .is_some_and(|s| s.trim().ends_with("flock-mcp-bridge.mjs"))
-                    {
-                        *first = serde_json::Value::String(
-                            dest.join("scripts")
-                                .join("flock-mcp-bridge.mjs")
-                                .to_string_lossy()
-                                .into_owned(),
-                        );
-                    }
-                }
+                *first = serde_json::Value::String(
+                    dest.join("scripts")
+                        .join("flock-mcp-bridge.mjs")
+                        .to_string_lossy()
+                        .into_owned(),
+                );
             }
             let mut out = serde_json::to_vec_pretty(&val)?;
             out.push(b'\n');

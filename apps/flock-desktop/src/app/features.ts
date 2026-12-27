@@ -1,4 +1,4 @@
-// New rooms, connections, sync wizard and operations are opt-in; VITE_FLOCK_UI_SHELL=0 selects the legacy shell.
+// Keep the grouped shell and global memory workbench. Other redesigned views are opt-in.
 export const features = Object.freeze({
   shell: (import.meta.env.VITE_FLOCK_UI_SHELL ?? "1") === "1",
   rooms: import.meta.env.VITE_FLOCK_UI_ROOMS === "1",

@@ -1,10 +1,10 @@
 use flock_adapter_kimi::{
-    DEFAULT_KIMI_CLI_TIMEOUT, KIMI_CLI_BINARY, KIMI_DISPLAY_NAME, KIMI_HARNESS_ID,
-    KIMI_MCP_KEY_PATH, KIMI_PEER_ID, KIMI_SESSIONGRAPH_DISPLAY_NAME, KIMI_SESSIONGRAPH_SOURCE_ID,
+    KIMI_CLI_BINARY, KIMI_DISPLAY_NAME, KIMI_HARNESS_ID, KIMI_PEER_ID,
+    KIMI_SESSIONGRAPH_DISPLAY_NAME, KIMI_SESSIONGRAPH_SOURCE_ID,
     KimiAssetProvider, KimiCliMode, KimiInstallerAdapter, KimiLayout, KimiRuntimeAdapter,
-    KimiSessionScanner, KimiStreamParser, build_kimi_args, build_kimi_mcp_entry,
+    KimiSessionScanner, KimiStreamParser, build_kimi_args,
     classify_kimi_processes, extract_work_record_from_kimi_log, is_flock_send_tool_name,
-    is_forbidden_path, kimi_mcp_url, parse_kimi_jsonl, run_kimi_cli, unwrap_windows_cmd_shim,
+    is_forbidden_path, kimi_mcp_url, parse_kimi_jsonl, unwrap_windows_cmd_shim,
     validate_session_id,
 };
 use flock_assets::paths::McpConfigFormat;
@@ -13,24 +13,33 @@ use flock_assets::{
     adopt_mcp, rollback_mcp, scan_unmanaged_mcps,
 };
 use flock_core::{
-    AdapterDispatchRequest, AdapterRoutingContext, ChatMessage, DispatchPreference, HarnessKind,
+    AdapterDispatchRequest, AdapterRoutingContext, DispatchPreference, HarnessKind,
     HarnessRuntimeAdapter, HarnessTarget, PeerEndpoint, PeerPermissions, PeerProfile,
-    SessionFilter, SessionStrategy, StreamDeltaKind, WsUiEvent, now_unix_ms,
+    SessionFilter, SessionStrategy, StreamDeltaKind,
 };
 use flock_installer::{HarnessInstallerAdapter, InstallerPaths};
 use flock_sessiongraph::{
     IndexRequest, ParseLimits, SessionGraphConfig, SessionGraphEngine, SessionGraphQuery,
     SessionSourceScanner, WorkRecordRequest, WorkStepKind,
 };
-use flock_store::FlockStore;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
 use std::fs;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::Arc;
 use tempfile::TempDir;
+
+#[cfg(unix)]
+use flock_adapter_kimi::{
+    DEFAULT_KIMI_CLI_TIMEOUT, KIMI_MCP_KEY_PATH, build_kimi_mcp_entry, run_kimi_cli,
+};
+#[cfg(unix)]
+use flock_core::{ChatMessage, WsUiEvent, now_unix_ms};
+#[cfg(unix)]
+use flock_store::FlockStore;
+#[cfg(unix)]
+use std::{ffi::OsString, sync::Mutex, time::Duration};
+#[cfg(unix)]
 use tokio::sync::{Notify, broadcast};
 
 fn sandbox_paths(tmp: &TempDir) -> InstallerPaths {
@@ -252,13 +261,9 @@ fn installer_apply_drift_doctor_and_lossless_rollback_zero_interference() {
 
     // Seed existing ~/.kimi-code with forbidden files AND a sibling MCP server
     fs::create_dir_all(layout.credentials_dir()).unwrap();
-    let orig_config_toml = concat!(
-        "default_model = \"kimi-k2.5\"\n[providers.moonshot]\napi_key = \"",
-        "sk",
-        "-secret\"\n"
-    );
+    let orig_config_toml = "default_model = \"kimi-k2.5\"\n[providers.moonshot]\nlabel = \"placeholder\"\n";
     let orig_tui_toml = "theme = \"dark\"\n";
-    let orig_creds = r#"{"access_token":"secret-oauth"}"#;
+    let orig_creds = r#"{"note":"placeholder"}"#;
     fs::write(layout.config_toml_path(), orig_config_toml).unwrap();
     fs::write(layout.tui_toml_path(), orig_tui_toml).unwrap();
     fs::write(layout.credentials_dir().join("tokens.json"), orig_creds).unwrap();
@@ -269,7 +274,7 @@ fn installer_apply_drift_doctor_and_lossless_rollback_zero_interference() {
       "transport": "http",
       "url": "https://api.githubcopilot.com/mcp/",
       "headers": {
-        "Authorization": "Bearer gh-token"
+        "X-Example-Header": "placeholder"
       }
     }
   }
@@ -340,7 +345,7 @@ fn installer_apply_drift_doctor_and_lossless_rollback_zero_interference() {
 
     // 6. Drift detection: stale Bearer token
     let mut stale_tok = parsed.clone();
-    stale_tok["mcpServers"]["flock"]["headers"]["Authorization"] = json!("Bearer wrong-token");
+    stale_tok["mcpServers"]["flock"]["headers"]["Authorization"] = json!("placeholder-value");
     fs::write(
         layout.mcp_json_path(),
         serde_json::to_vec_pretty(&stale_tok).unwrap(),
@@ -794,7 +799,7 @@ fn asset_provider_targets_skills_isolation_host_filter_and_adopt_rollback() {
       "transport": "http",
       "url": "https://docs.example.com/mcp",
       "headers": {
-        "Authorization": "Bearer docs-tok"
+        "X-Example-Header": "placeholder"
       }
     }
   }
@@ -850,7 +855,7 @@ fn asset_provider_targets_skills_isolation_host_filter_and_adopt_rollback() {
     assert!(provider.is_host_bound_mcp(&rel_transport, None));
     let portable_http = McpTransport::Http {
         url: "https://docs.example.com/mcp".to_string(),
-        headers: BTreeMap::from([("Authorization".to_string(), "Bearer tok".to_string())]),
+        headers: BTreeMap::from([("X-Example-Header".to_string(), "placeholder".to_string())]),
     };
     assert!(!provider.is_host_bound_mcp(&portable_http, Some(&json!({"transport":"http","url":"https://docs.example.com/mcp"}))));
 
@@ -1197,10 +1202,6 @@ echo '{"role":"assistant","content":"Duplicate stdout summary"}'
     assert!(
         out_hook.direct_reply.is_none(),
         "direct_reply must be suppressed when on_outbound_message fired during dispatch"
-    );
-    assert_eq!(
-        build_kimi_mcp_entry(&kimi_mcp_url(), "tok123")["headers"]["Authorization"],
-        "Bearer tok123"
     );
     assert_eq!(KIMI_MCP_KEY_PATH, ["mcpServers", "flock"]);
 }

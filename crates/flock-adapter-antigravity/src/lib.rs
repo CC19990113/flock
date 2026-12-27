@@ -43,9 +43,9 @@ pub use routes::{
 pub use runtime::{
     AntigravityEnvEntry, AntigravityInbox, AntigravityRegistry, AntigravityRuntimeAdapter,
     AntigravitySidecarBridge, AntigravityTailManager, AntigravityTurnReply, HookSessionState,
-    SidecarSendError, create_conversation, get_conversation, list_conversations,
+    create_conversation, get_conversation, list_conversations,
 };
-pub use sessiongraph::AntigravitySessionScanner;
+pub use sessiongraph::{AntigravitySessionScanner, ScanFailure, ScanHealth, ScanHealthStatus};
 pub use summaries_db::{
     AntigravitySessionOrigin, ConversationSummary, RegisteredAntigravityWorkspace, decode_file_uri,
     detect_session_origin, map_summary_run_state, parse_workspace_uris, read_all_summaries,
@@ -55,6 +55,6 @@ pub use summaries_db::{
 pub use transcript::{
     ParsedTranscript, TranscriptEvent, TranscriptEventKind, TranscriptToolCall, TranscriptTurn,
     clean_user_input, event_to_stream_deltas, extract_work_record_from_transcript,
-    has_truncated_fields, infer_workspace_from_paths, parse_transcript, parse_transcript_file,
-    parse_transcript_line,
+    has_truncated_fields, infer_workspace_from_paths, parse_transcript, parse_transcript_bytes,
+    parse_transcript_file, parse_transcript_line,
 };

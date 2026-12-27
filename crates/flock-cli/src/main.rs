@@ -730,13 +730,162 @@ struct SearchArgs {
     limit: usize,
 }
 
+#[derive(Subcommand)]
+enum SessiongraphAction {
+    Search(SessiongraphFilters),
+    Recall(SessiongraphFilters),
+    Session(SessiongraphFilters),
+    Event(SessiongraphFilters),
+    Trace(SessiongraphFilters),
+    Timeline(SessiongraphFilters),
+    Workspaces(SessiongraphFilters),
+    Status(SessiongraphFilters),
+    Touched(SessiongraphFilters),
+    /// Index configured SessionGraph sources
+    Index(SessiongraphFilters),
+    /// Run SessionGraph maintenance
+    Maintenance {
+        #[command(subcommand)]
+        action: SessiongraphMaintenanceAction,
+    },
+    /// Manage the SessionGraph memory vault
+    Vault {
+        #[command(subcommand)]
+        action: SessiongraphVaultAction,
+    },
+    /// Build a compact context for a workspace
+    Context {
+        #[arg(long)]
+        workspace: String,
+        /// Token budget sent as max_tokens to the daemon
+        #[arg(long, visible_alias = "max-tokens")]
+        budget_tokens: Option<usize>,
+    },
+}
+
 #[derive(Args)]
-struct SessiongraphArgs {
-    /// Query string (required for "search" and "recall")
+struct MaintenanceOptions {
+    #[arg(long)]
+    days: Option<u64>,
+    #[arg(long)]
+    max_mb: Option<u64>,
+    #[arg(long)]
+    dry_run: bool,
+}
+
+#[derive(Subcommand)]
+enum SessiongraphMaintenanceAction {
+    QuickCheck(MaintenanceOptions),
+    Vacuum(MaintenanceOptions),
+    Prune(MaintenanceOptions),
+}
+
+#[derive(Args, serde::Serialize)]
+struct VaultListArgs {
+    #[arg(long)]
+    scope: Option<String>,
+    #[arg(long = "type")]
+    #[serde(rename = "type")]
+    note_type: Option<String>,
+    #[arg(long)]
+    workspace: Option<String>,
+    #[arg(long)]
     query: Option<String>,
-    /// SessionGraph operation: recall, search, session, event, trace, timeline, workspaces, status, touched, index
+    #[arg(long)]
+    limit: Option<usize>,
+}
+
+#[derive(Subcommand)]
+enum SessiongraphVaultAction {
+    List(VaultListArgs),
+    /// Save a note. Reads UTF-8 from stdin when neither --content nor --file is set.
+    Save {
+        /// Existing note ID for updates
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long, default_value = "global")]
+        scope: String,
+        #[arg(long = "type", default_value = "reference")]
+        note_type: String,
+        #[arg(long, visible_alias = "name", default_value = "")]
+        title: String,
+        #[arg(long)]
+        workspace: Option<String>,
+        #[arg(long, conflicts_with = "file")]
+        content: Option<String>,
+        #[arg(long)]
+        file: Option<PathBuf>,
+        #[arg(long)]
+        if_match: Option<String>,
+    },
+    /// Delete by ID. Older hubs may ignore --scope.
+    Delete {
+        id: String,
+        #[arg(long)]
+        scope: Option<String>,
+        #[arg(long)]
+        if_match: Option<String>,
+    },
+    /// Consolidate notes. Hubs without scoped consolidation apply it vault-wide
+    /// and may ignore --scope, --workspace and --if-match.
+    Consolidate {
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        scope: Option<String>,
+        #[arg(long)]
+        workspace: Option<String>,
+        #[arg(long)]
+        if_match: Option<String>,
+    },
+}
+
+#[derive(Args)]
+#[command(args_conflicts_with_subcommands = true)]
+struct SessiongraphArgs {
+    #[command(subcommand)]
+    action: Option<SessiongraphAction>,
+    /// SessionGraph query or index operation (also available as a subcommand)
     #[arg(long, default_value = "search")]
     op: String,
+    #[command(flatten)]
+    filters: SessiongraphFilters,
+}
+
+fn sessiongraph_kind(value: &str) -> Result<String, String> {
+    let kind = value.trim();
+    if kind.is_empty() {
+        return Err("expected a non-empty event kind".into());
+    }
+    Ok(kind.to_owned())
+}
+
+impl SessiongraphArgs {
+    fn operation(&self) -> (&str, &SessiongraphFilters) {
+        use SessiongraphAction::*;
+        match &self.action {
+            None => (&self.op, &self.filters),
+            Some(Search(a)) => ("search", a),
+            Some(Recall(a)) => ("recall", a),
+            Some(Session(a)) => ("session", a),
+            Some(Event(a)) => ("event", a),
+            Some(Trace(a)) => ("trace", a),
+            Some(Timeline(a)) => ("timeline", a),
+            Some(Workspaces(a)) => ("workspaces", a),
+            Some(Status(a)) => ("status", a),
+            Some(Touched(a)) => ("touched", a),
+            Some(Index(a)) => ("index", a),
+            Some(Maintenance { .. }) => ("maintenance", &self.filters),
+            Some(Vault { .. }) => ("vault", &self.filters),
+            Some(Context { .. }) => ("context", &self.filters),
+        }
+    }
+}
+
+#[derive(Args)]
+struct SessiongraphFilters {
+    /// Query string (required for "search" and "recall")
+    query: Option<String>,
     /// Search mode ("cards" delegates search to recall)
     #[arg(long)]
     mode: Option<String>,
@@ -746,9 +895,9 @@ struct SessiongraphArgs {
     /// Workspace path filter
     #[arg(long)]
     workspace: Option<String>,
-    /// Source filter (dsh, antigravity, chatgpt, claude, grok, codebuddy, zcode, qoder, kimi, flock_rooms)
-    #[arg(long)]
-    source: Option<String>,
+    /// Filter by source. For index, repeat or separate sources with commas.
+    #[arg(long = "source", visible_alias = "sources", value_delimiter = ',')]
+    sources: Vec<String>,
     /// Maximum results to return
     #[arg(long)]
     limit: Option<usize>,
@@ -782,9 +931,12 @@ struct SessiongraphArgs {
     /// Force full re-index (when --op index)
     #[arg(long)]
     force: bool,
-    /// Filter recall results to chunks with error signals
+    /// Persist the selected sources via setup/sync (index only)
     #[arg(long)]
-    has_errors: bool,
+    save_setup: bool,
+    /// Filter recall results to chunks with error signals. Omit to leave unfiltered.
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", require_equals = true)]
+    has_errors: Option<bool>,
     /// Filter recall results to chunks touching this file path or basename
     #[arg(long)]
     file: Option<String>,
@@ -794,6 +946,26 @@ struct SessiongraphArgs {
     /// Federation node scope ("all", "local", or hub prefix/ID)
     #[arg(long)]
     node: Option<String>,
+    /// Inclusive lower timestamp bound in milliseconds
+    #[arg(long, alias = "since")]
+    after: Option<i64>,
+    /// Inclusive upper timestamp bound in milliseconds
+    #[arg(long, alias = "until")]
+    before: Option<i64>,
+    /// Event kinds (including session_link), repeatable or comma-separated
+    #[arg(long, value_delimiter = ',', value_parser = sessiongraph_kind)]
+    kinds: Vec<String>,
+    /// Explicitly enable or disable session deduplication
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    dedupe_by_session: Option<bool>,
+    #[arg(long)]
+    window_before: Option<usize>,
+    #[arg(long)]
+    window_after: Option<usize>,
+    #[arg(long)]
+    depth: Option<usize>,
+    #[arg(long)]
+    max_snippet_chars: Option<usize>,
 }
 
 #[derive(Args)]
@@ -1410,7 +1582,7 @@ fn command_label(cmd: &Commands) -> String {
             _ => "rooms list".to_string(),
         },
         Commands::Search(_) => "search".to_string(),
-        Commands::Sessiongraph(args) => format!("sessiongraph {}", args.op),
+        Commands::Sessiongraph(args) => format!("sessiongraph {}", args.operation().0),
         Commands::Send(_) => "send".to_string(),
         Commands::Pause => "pause".to_string(),
         Commands::Resume => "resume".to_string(),
@@ -1644,13 +1816,30 @@ async fn main() -> Result<()> {
     }
 
     let cmd_label = command_label(&cli.command);
+    // Do not persist vault contents or generated context in command history.
+    let private_memory = matches!(
+        &cli.command,
+        Commands::Sessiongraph(SessiongraphArgs {
+            action: Some(SessiongraphAction::Vault { .. } | SessiongraphAction::Context { .. }),
+            ..
+        })
+    );
+    let raw_args = if private_memory {
+        cmd_label.split_whitespace().map(str::to_owned).collect()
+    } else {
+        raw_args
+    };
     let source = detect_cli_source(false, false);
     let result = match build_http_client() {
         Ok(client) => execute_command(cli.command, cli.json, &client, &base_url).await,
         Err(err) => Err(err),
     };
 
-    let output = take_cli_stdout();
+    let output = if private_memory {
+        String::new()
+    } else {
+        take_cli_stdout()
+    };
     let (exit_code, ok, error) = match &result {
         Ok(()) => (0, true, None),
         Err(err) => (
@@ -2125,13 +2314,11 @@ async fn execute_command(
             Ok(())
         }
         Commands::Sessiongraph(args) => {
-            let payload = build_sessiongraph_payload(&args);
-            let v: Value =
-                post_json(client, &format!("{base_url}/api/v1/sessiongraph/query"), &payload)
-                    .await?;
-            print_output(&v, json_out, |val| {
-                println!("{}", format_sessiongraph_output(val));
-            });
+            let value = run_sessiongraph(client, base_url, &args, |request| {
+                send_sessiongraph(client, request, json_out)
+            })
+            .await?;
+            println!("{}", render_sessiongraph(&args, &value, json_out));
             Ok(())
         }
         Commands::Send(args) => {
@@ -5772,7 +5959,242 @@ fn print_iroh_update_hint(status: &Value) {
     }
 }
 
+async fn run_sessiongraph(
+    client: &reqwest::Client,
+    base_url: &str,
+    args: &SessiongraphArgs,
+    mut send: impl AsyncFnMut(reqwest::Request) -> Result<Value>,
+) -> Result<Value> {
+    let root = format!("{base_url}/api/v1/sessiongraph");
+    let (op, filters) = args.operation();
+    let setup = if filters.save_setup {
+        anyhow::ensure!(op == "index", "--save-setup requires index");
+        let get = client.get(format!("{root}/setup")).build()?;
+        Some(send(get).await?)
+    } else {
+        None
+    };
+    let request = sessiongraph_request(client, &root, args, setup.as_ref(), std::io::stdin())?;
+    send(request).await
+}
+
+async fn send_sessiongraph(
+    client: &reqwest::Client,
+    request: reqwest::Request,
+    json_out: bool,
+) -> Result<Value> {
+    let path = request.url().path().to_owned();
+    let response = client.execute(request).await.map_err(|err| {
+        if err.is_connect() || err.is_timeout() {
+            anyhow::anyhow!("Flock daemon offline or unreachable for {path}; start 'flock daemon' or check --url")
+        } else {
+            anyhow::anyhow!("SessionGraph request failed for {path}: {}", err.without_url())
+        }
+    })?;
+    let status = response.status();
+    let bytes = response.bytes().await?;
+    sessiongraph_response(&path, status, &bytes, json_out)
+}
+
+fn sessiongraph_response(
+    path: &str,
+    status: reqwest::StatusCode,
+    bytes: &[u8],
+    json_out: bool,
+) -> Result<Value> {
+    let parsed = serde_json::from_slice::<Value>(bytes);
+    if status.is_success() {
+        return parsed.with_context(|| format!("Invalid JSON from {path}"));
+    }
+    if json_out && let Ok(value) = &parsed {
+        ::std::println!("{value}");
+    }
+    let detail = parsed
+        .as_ref()
+        .ok()
+        .and_then(|v| v["error"].as_str())
+        .unwrap_or("request failed");
+    if status == reqwest::StatusCode::NOT_FOUND
+        && !(path.contains("/vault/") && detail.contains("vault note"))
+        && !path.ends_with("/query")
+    {
+        anyhow::bail!(
+            "HTTP 404: SessionGraph endpoint {path} unavailable; check the daemon version and --url ({detail})"
+        );
+    }
+    if status == reqwest::StatusCode::BAD_REQUEST && detail.contains("workspace path component") {
+        anyhow::bail!(
+            "HTTP {status} at {path}: {detail}. This hub requires a single workspace name for --workspace"
+        );
+    }
+    anyhow::bail!("HTTP {status} at {path}: {detail}")
+}
+
+fn sessiongraph_request(
+    client: &reqwest::Client,
+    root: &str,
+    args: &SessiongraphArgs,
+    setup: Option<&Value>,
+    stdin: impl Read,
+) -> Result<reqwest::Request> {
+    use SessiongraphAction::*;
+    let request = match &args.action {
+        Some(Maintenance { action }) => {
+            use SessiongraphMaintenanceAction::*;
+            let (name, opts) = match action {
+                QuickCheck(opts) => ("quick_check", opts),
+                Vacuum(opts) => ("vacuum", opts),
+                Prune(opts) => ("prune", opts),
+            };
+            client.post(format!("{root}/maintenance")).json(&json!({
+                "action": name, "days": opts.days, "max_mb": opts.max_mb, "dry_run": opts.dry_run
+            }))
+        }
+        Some(Vault { action }) => vault_request(client, &format!("{root}/vault"), action, stdin)?,
+        Some(Context {
+            workspace,
+            budget_tokens,
+        }) => {
+            let mut req = client
+                .get(format!("{root}/context"))
+                .query(&[("workspace", workspace)]);
+            if let Some(tokens) = budget_tokens {
+                req = req.query(&[("max_tokens", tokens)]);
+            }
+            req
+        }
+        _ => {
+            let (op, filters) = args.operation();
+            if op == "index" && (filters.save_setup || filters.sources.len() > 1) {
+                let body = sessiongraph_sync_payload(filters, setup)?;
+                client.post(format!("{root}/sync")).json(&body)
+            } else {
+                anyhow::ensure!(filters.sources.len() <= 1, "Multiple sources require index");
+                client
+                    .post(format!("{root}/query"))
+                    .json(&build_sessiongraph_payload(args))
+            }
+        }
+    };
+    Ok(request.build()?)
+}
+
+fn sessiongraph_sync_payload(
+    filters: &SessiongraphFilters,
+    setup: Option<&Value>,
+) -> Result<Value> {
+    let mut sources = Vec::new();
+    let mut add = |s: &str| {
+        let s = s.trim();
+        if !s.is_empty() && !sources.iter().any(|v| v == s) {
+            sources.push(s.to_owned());
+        }
+    };
+    if filters.sources.is_empty() {
+        if let Some(enabled) = setup.and_then(|v| v["enabled_sources"].as_array()) {
+            for source in enabled.iter().filter_map(Value::as_str) {
+                add(source);
+            }
+        }
+    } else {
+        for source in &filters.sources {
+            add(source);
+        }
+    }
+    anyhow::ensure!(
+        !sources.is_empty(),
+        "No enabled sources; specify --source for index"
+    );
+    Ok(json!({"sources": sources, "save_setup": filters.save_setup, "force": filters.force}))
+}
+
+fn vault_request(
+    client: &reqwest::Client,
+    url: &str,
+    action: &SessiongraphVaultAction,
+    mut stdin: impl Read,
+) -> Result<reqwest::RequestBuilder> {
+    use SessiongraphVaultAction::*;
+    let (mut request, if_match) = match action {
+        List(filters) => return Ok(client.get(url).query(filters)),
+        Save {
+            id,
+            scope,
+            note_type,
+            title,
+            workspace,
+            content,
+            file,
+            if_match,
+        } => {
+            let text = if let Some(text) = content {
+                text.clone()
+            } else if let Some(path) = file {
+                std::fs::read_to_string(path)
+                    .with_context(|| format!("Cannot read {}", path.display()))?
+            } else {
+                let mut text = String::new();
+                stdin
+                    .read_to_string(&mut text)
+                    .context("Cannot read vault note from stdin")?;
+                text
+            };
+            anyhow::ensure!(
+                !text.trim().is_empty(),
+                "Provide note text via --content, --file or stdin"
+            );
+            let mut body =
+                json!({"scope": scope, "type": note_type, "title": title, "content": text});
+            if let Some(id) = id {
+                body["id"] = json!(id);
+            }
+            if let Some(workspace) = workspace {
+                body["workspace"] = json!(workspace);
+            }
+            (client.post(url).json(&body), if_match)
+        }
+        Delete {
+            id,
+            scope,
+            if_match,
+        } => {
+            anyhow::ensure!(
+                !matches!(id.trim(), "" | "." | ".."),
+                "Invalid vault note id"
+            );
+            let mut req = client.delete(format!("{url}/{}", urlencoding_simple(id)));
+            if let Some(scope) = scope {
+                req = req.query(&[("scope", scope)]);
+            }
+            (req, if_match)
+        }
+        Consolidate {
+            dry_run,
+            scope,
+            workspace,
+            if_match,
+        } => {
+            let mut body = json!({"dry_run": dry_run});
+            if let Some(scope) = scope {
+                body["scope"] = json!(scope);
+            }
+            if let Some(workspace) = workspace {
+                body["workspace"] = json!(workspace);
+            }
+            (
+                client.post(format!("{url}/consolidate")).json(&body),
+                if_match,
+            )
+        }
+    };
+    if let Some(etag) = if_match {
+        request = request.header(reqwest::header::IF_MATCH, etag);
+    }
+    Ok(request)
+}
+
 fn build_sessiongraph_payload(args: &SessiongraphArgs) -> Value {
+    let (op, args) = args.operation();
     let fold_tools = if args.no_fold_tools {
         Some(false)
     } else if args.fold_tools {
@@ -5780,14 +6202,21 @@ fn build_sessiongraph_payload(args: &SessiongraphArgs) -> Value {
     } else {
         None
     };
-    let has_errors = if args.has_errors { Some(true) } else { None };
     json!({
-        "operation": args.op,
+        "operation": op,
         "mode": args.mode,
         "query": args.query,
         "session_id": args.session,
         "workspace": args.workspace,
-        "source": args.source,
+        "source": args.sources.first().map(|s| s.trim()),
+        "since": args.after,
+        "until": args.before,
+        "kinds": (!args.kinds.is_empty()).then_some(&args.kinds),
+        "dedupe_by_session": args.dedupe_by_session,
+        "window_before": args.window_before,
+        "window_after": args.window_after,
+        "depth": args.depth,
+        "max_snippet_chars": args.max_snippet_chars,
         "limit": args.limit,
         "offset": args.offset,
         "seq": args.seq,
@@ -5798,7 +6227,7 @@ fn build_sessiongraph_payload(args: &SessiongraphArgs) -> Value {
         "fold_tools": fold_tools,
         "max_chars": args.max_chars,
         "force": args.force,
-        "has_errors": has_errors,
+        "has_errors": args.has_errors,
         "file": args.file,
         "before_seq": args.before_seq,
         "node": args.node,
@@ -5840,7 +6269,153 @@ fn format_folded_tool_summary(entry: &Value, text: &str) -> String {
     }
 }
 
+fn sessiongraph_fields(value: &Value, fields: &[&str]) -> String {
+    fields
+        .iter()
+        .filter_map(|&field| {
+            let v = value.get(field).filter(|v| !v.is_null())?;
+            Some(match v.as_str() {
+                Some(s) => format!("{field}={s}"),
+                None => format!("{field}={v}"),
+            })
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn format_sessiongraph_context(val: &Value, text: &str, budget: Option<usize>) -> String {
+    // Match the v2 hub's conservative UTF-8 byte budget even if an older
+    // daemon ignores max_tokens. JSON always retains the complete response.
+    let end = text.floor_char_boundary(budget.unwrap_or(text.len()).min(text.len()));
+    let clipped = end < text.len();
+    let truncated = clipped || val["truncated"] == true;
+    let tokens = if clipped {
+        format!("tokens={end}")
+    } else {
+        sessiongraph_fields(val, &["tokens"])
+    };
+    format!(
+        "context {tokens} truncated={truncated}\n{}",
+        text[..end].trim_end()
+    )
+}
+
+fn format_memory_output(val: &Value) -> String {
+    let note_fields = [
+        "id",
+        "scope",
+        "type",
+        "title",
+        "workspace",
+        "updated_at",
+        "stale",
+        "etag",
+    ];
+    let mut lines = Vec::new();
+    if val.get("scanned").is_some() {
+        lines.push(sessiongraph_fields(
+            val,
+            &[
+                "dry_run",
+                "scanned",
+                "duplicates",
+                "merged",
+                "removed",
+                "stale_removed",
+                "index_lines",
+                "index_bytes",
+            ],
+        ));
+    } else if let Some(notes) = val["notes"].as_array() {
+        let fields = sessiongraph_fields(
+            val,
+            &[
+                "total",
+                "etag",
+                "indexLines",
+                "indexBytes",
+                "staleness_days",
+                "stale",
+            ],
+        );
+        lines.push(format!("notes: {} {fields}", notes.len()));
+        for note in notes {
+            lines.push(format!("  {}", sessiongraph_fields(note, &note_fields)));
+        }
+        if let Some(md) = val["memory_md"].as_str() {
+            lines.push(format!("memory_md:\n{}", md.trim_end()));
+        }
+    } else if val.get("deleted").is_some() {
+        lines.push(sessiongraph_fields(val, &["deleted", "id", "etag"]));
+    } else if let Some(note) = val.get("note") {
+        lines.push(sessiongraph_fields(note, &note_fields));
+        lines.push(sessiongraph_fields(val, &["etag", "indexLines", "indexBytes"]));
+    } else if val.get("id").is_some() {
+        lines.push(sessiongraph_fields(val, &note_fields));
+    } else {
+        lines.push(sessiongraph_fields(
+            val,
+            &[
+                "action", "ok", "status", "dry_run", "days", "max_mb", "details",
+            ],
+        ));
+    }
+    if let Some(warnings) = val["warnings"].as_array() {
+        for warning in warnings.iter().filter_map(Value::as_str) {
+            lines.push(format!("warning: {warning}"));
+        }
+    }
+    lines.join("\n")
+}
+
+fn render_sessiongraph(args: &SessiongraphArgs, val: &Value, json_out: bool) -> String {
+    if json_out {
+        return serde_json::to_string_pretty(val).unwrap_or_default();
+    }
+    if let Some(SessiongraphAction::Context { budget_tokens, .. }) = &args.action
+        && let Some(text) = val["context"].as_str()
+    {
+        return format_sessiongraph_context(val, text, *budget_tokens);
+    }
+    format_sessiongraph_output(val)
+}
+
 fn format_sessiongraph_output(val: &Value) -> String {
+    if val["notes"].is_array()
+        || (val.get("scanned").is_some() && val.get("merged").is_some())
+        || val.get("deleted").is_some()
+        || (val.get("id").is_some() && val.get("etag").is_some())
+        || (val.get("action").is_some() && val.get("status").is_some())
+    {
+        return format_memory_output(val);
+    }
+    let mut lines = vec![format_sessiongraph_results(val)];
+    let flags = sessiongraph_fields(val, &["truncated", "degraded", "vectorStatus", "hasMore"]);
+    if !flags.is_empty() {
+        lines.push(flags);
+    }
+    if !val["entries"].is_array()
+        && let Some(n) = val["nextSeq"].as_i64()
+    {
+        lines.push(format!("nextSeq: {n} (--start-seq {n})"));
+    }
+    if let Some(n) = val["nextOffset"].as_u64() {
+        lines.push(format!("nextOffset: {n} (--offset {n})"));
+    } else if val["hasMore"] == true && val["nextSeq"].is_null() {
+        lines.push("More results available; continue with --offset".to_owned());
+    }
+    if let Some(errors) = val["remoteErrors"].as_array()
+        && !errors.is_empty()
+    {
+        lines.push(format!("remoteErrors: {}", errors.len()));
+        for error in errors {
+            lines.push(format!("  {error}"));
+        }
+    }
+    lines.join("\n")
+}
+
+fn format_sessiongraph_results(val: &Value) -> String {
     if let Some(cards) = val.get("cards").and_then(Value::as_array) {
         let total = val
             .get("total")
@@ -5851,17 +6426,10 @@ fn format_sessiongraph_output(val: &Value) -> String {
             .get("estimatedTokens")
             .and_then(Value::as_u64)
             .unwrap_or(0);
-        let mut header = format!(
+        let header = format!(
             "cards: {} (total: {total}, totalChars: {total_chars}, estimatedTokens: {est_tokens})",
             cards.len()
         );
-        if val.get("truncated").and_then(Value::as_bool) == Some(true) {
-            header.push_str(" [truncated]");
-        }
-        if val.get("degraded").and_then(Value::as_bool) == Some(true) {
-            header.push_str(" [degraded]");
-        }
-
         let mut lines = vec![header];
         for c in cards {
             let source = c.get("source").and_then(Value::as_str).unwrap_or("");
@@ -5884,17 +6452,17 @@ fn format_sessiongraph_output(val: &Value) -> String {
             lines.push(format!(
                 "[{source}]{node_suffix} {session_id} chunk#{chunk_idx} seq[{start_seq}..{end_seq}] score={score_str} {digest}"
             ));
+            let details =
+                sessiongraph_fields(c, &["seq", "kind", "workspace", "time", "matchSignals"]);
+            if !details.is_empty() {
+                lines.push(format!("  {details}"));
+            }
             if let Some(files) = c.get("files").and_then(Value::as_array) {
                 let file_list: Vec<&str> = files.iter().filter_map(Value::as_str).collect();
                 if !file_list.is_empty() {
                     lines.push(format!("  files: {}", file_list.join(", ")));
                 }
             }
-        }
-        if let Some(remote_errors) = val.get("remoteErrors").and_then(Value::as_array)
-            && !remote_errors.is_empty()
-        {
-            lines.push(format!("remoteErrors: {}", remote_errors.len()));
         }
         lines.join("\n")
     } else if let Some(entries) = val.get("entries").and_then(Value::as_array) {
@@ -5910,10 +6478,16 @@ fn format_sessiongraph_output(val: &Value) -> String {
             if title.is_empty() {
                 lines.push(format!("session: [{source}] {session_id_for_hint}"));
             } else {
-                lines.push(format!("session: [{source}] {session_id_for_hint} ({title})"));
+                lines.push(format!(
+                    "session: [{source}] {session_id_for_hint} ({title})"
+                ));
             }
         }
 
+        let session_fields = sessiongraph_fields(&val["session"], &["workspace", "time"]);
+        if !session_fields.is_empty() {
+            lines.push(session_fields);
+        }
         let used_chars = val.get("usedChars").and_then(Value::as_u64).unwrap_or(0);
         let budget_chars = val.get("budgetChars").and_then(Value::as_u64).unwrap_or(0);
         let next_seq_str = match val.get("nextSeq").and_then(Value::as_i64) {
@@ -5926,9 +6500,6 @@ fn format_sessiongraph_output(val: &Value) -> String {
         );
         if let Some(prev_seq) = val.get("prevSeq").and_then(Value::as_i64) {
             meta_line.push_str(&format!(" | prevSeq: {prev_seq} (--before-seq {prev_seq})"));
-        }
-        if val.get("truncated").and_then(Value::as_bool) == Some(true) {
-            meta_line.push_str(" | truncated: true");
         }
         if let Some(win) = val.get("window").and_then(Value::as_object)
             && let (Some(s), Some(e)) = (
@@ -5948,11 +6519,15 @@ fn format_sessiongraph_output(val: &Value) -> String {
         for e in entries {
             let seq = e.get("seq").and_then(Value::as_i64).unwrap_or(0);
             let kind = e.get("kind").and_then(Value::as_str).unwrap_or("");
-            let turn_part = e
+            let mut turn_part = e
                 .get("turn")
                 .and_then(Value::as_i64)
                 .map(|t| format!(" turn={t}"))
                 .unwrap_or_default();
+            let metadata = sessiongraph_fields(e, &["time", "workspace", "matchSignals"]);
+            if !metadata.is_empty() {
+                turn_part.push_str(&format!(" {metadata}"));
+            }
             let text = e.get("text").and_then(Value::as_str).unwrap_or("");
             let folded = e.get("folded").and_then(Value::as_bool) == Some(true);
             if folded {
@@ -5984,10 +6559,11 @@ fn format_sessiongraph_output(val: &Value) -> String {
         let mut lines = vec![format!("hits: {} (total: {})", hits.len(), val["total"])];
         for h in hits {
             lines.push(format!(
-                "[{}] {} ({}) - {}",
+                "[{}] {} ({}) {} - {}",
                 h["source"].as_str().unwrap_or(""),
                 h["sessionId"].as_str().unwrap_or(""),
                 h["title"].as_str().unwrap_or(""),
+                sessiongraph_fields(h, &["seq", "kind", "workspace", "time", "matchSignals"]),
                 h["snippet"].as_str().unwrap_or("")
             ));
         }
@@ -6871,12 +7447,536 @@ mod tests {
         .unwrap();
         match sg.command {
             Commands::Sessiongraph(args) => {
-                assert_eq!(args.node.as_deref(), Some("all"));
-                assert_eq!(args.source.as_deref(), Some("claude"));
-                assert_eq!(args.query.as_deref(), Some("Vulkan"));
+                assert_eq!(args.filters.node.as_deref(), Some("all"));
+                assert_eq!(args.filters.sources, ["claude"]);
+                assert_eq!(args.filters.query.as_deref(), Some("Vulkan"));
             }
             _ => panic!("expected Commands::Sessiongraph"),
         }
+    }
+
+    fn sg_args(args: &[&str]) -> SessiongraphArgs {
+        let cli = Cli::try_parse_from(
+            ["flock", "sessiongraph"]
+                .into_iter()
+                .chain(args.iter().copied()),
+        )
+        .unwrap();
+        if args.contains(&"--json") {
+            assert!(cli.json);
+        }
+        let Commands::Sessiongraph(args) = cli.command else {
+            panic!("expected sessiongraph")
+        };
+        args
+    }
+
+    fn sg_request(args: &[&str], stdin: &str) -> Result<reqwest::Request> {
+        sessiongraph_request(
+            &reqwest::Client::new(),
+            "http://localhost/api/v1/sessiongraph",
+            &sg_args(args),
+            None,
+            stdin.as_bytes(),
+        )
+    }
+
+    fn sg_body(req: &reqwest::Request) -> Value {
+        serde_json::from_slice(req.body().unwrap().as_bytes().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn sessiongraph_query_filters_and_operation_forms_match() {
+        let filters = [
+            "needle",
+            "--after",
+            "100",
+            "--before",
+            "200",
+            "--kinds",
+            "user, session_link",
+            "--kinds",
+            "tool_result",
+            "--dedupe-by-session=false",
+            "--window-before",
+            "0",
+            "--window-after",
+            "4",
+            "--depth",
+            "3",
+            "--max-snippet-chars",
+            "85",
+            "--node",
+            "all",
+            "--source",
+            "claude",
+            "--has-errors=false",
+        ];
+        let sub = sg_args(&[&["recall"][..], &filters].concat());
+        let legacy = sg_args(&[&["--op", "recall"][..], &filters].concat());
+        let body = build_sessiongraph_payload(&sub);
+        assert_eq!(body, build_sessiongraph_payload(&legacy));
+        assert_eq!(body["since"], 100);
+        assert_eq!(body["until"], 200);
+        assert_eq!(
+            body["kinds"],
+            json!(["user", "session_link", "tool_result"])
+        );
+        assert_eq!(body["dedupe_by_session"], false);
+        assert_eq!(body["has_errors"], false);
+        assert_eq!(body["window_before"], 0);
+        assert_eq!(body["window_after"], 4);
+        assert_eq!(body["depth"], 3);
+        assert_eq!(body["max_snippet_chars"], 85);
+        assert_eq!(body["node"], "all");
+        assert_eq!(body["source"], "claude");
+        for op in [
+            "search",
+            "recall",
+            "session",
+            "event",
+            "trace",
+            "timeline",
+            "workspaces",
+            "status",
+            "touched",
+            "index",
+        ] {
+            let req = sg_request(&[op, "--json"], "").unwrap();
+            assert_eq!(req.method(), reqwest::Method::POST);
+            assert_eq!(req.url().path(), "/api/v1/sessiongraph/query");
+            assert_eq!(sg_body(&req)["operation"], op);
+        }
+        let reserved = sg_args(&["--op", "search", "index"]);
+        assert_eq!(build_sessiongraph_payload(&reserved)["query"], "index");
+        assert!(sg_request(&["search", "--source", "claude,dsh"], "").is_err());
+    }
+
+    #[test]
+    fn sessiongraph_boolean_filters_keep_null_false_and_bare_true_distinct() {
+        for (input, expected) in [
+            (vec!["needle"], Value::Null),
+            (vec!["--has-errors", "needle"], json!(true)),
+            (vec!["--has-errors=true", "needle"], json!(true)),
+            (vec!["--has-errors=false", "needle"], json!(false)),
+        ] {
+            let body = build_sessiongraph_payload(&sg_args(&input));
+            assert_eq!(body["query"], "needle");
+            assert_eq!(body.get("has_errors"), Some(&expected));
+            assert!(body["kinds"].is_null());
+            assert!(body["dedupe_by_session"].is_null());
+        }
+        for boolean in ["true", "false"] {
+            let args = sg_args(&["recall", "--dedupe-by-session", boolean, "needle"]);
+            assert_eq!(
+                build_sessiongraph_payload(&args)["dedupe_by_session"],
+                boolean == "true"
+            );
+        }
+        assert!(Cli::try_parse_from(["flock", "sessiongraph", "--has-errors=maybe"]).is_err());
+    }
+
+    #[tokio::test]
+    async fn sessiongraph_index_save_setup_get_then_sync_for_both_forms() {
+        let client = reqwest::Client::new();
+        for opts in [
+            vec![
+                "--op",
+                "index",
+                "--source",
+                "dsh,claude",
+                "--sources",
+                "dsh",
+                "--source",
+                " claude ",
+            ],
+            vec!["index"],
+        ] {
+            let args = sg_args(&[opts, vec!["--save-setup", "--force", "--json"]].concat());
+            let mut requests = Vec::new();
+            let result = run_sessiongraph(&client, "http://localhost", &args, async |req| {
+                requests.push(req);
+                Ok(if requests.len() == 1 {
+                    json!({"initialized": true, "enabled_sources": ["dsh", "claude", "dsh"]})
+                } else {
+                    json!({"started": true})
+                })
+            })
+            .await
+            .unwrap();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[0].method(), reqwest::Method::GET);
+            assert_eq!(requests[0].url().path(), "/api/v1/sessiongraph/setup");
+            assert_eq!(requests[1].method(), reqwest::Method::POST);
+            assert_eq!(requests[1].url().path(), "/api/v1/sessiongraph/sync");
+            assert_eq!(
+                sg_body(&requests[1]),
+                json!({"force": true, "sources": ["dsh", "claude"], "save_setup": true})
+            );
+            assert_eq!(result, json!({"started": true}));
+        }
+        let filters = sg_args(&["index", "--save-setup", "--source", "grok,grok"]);
+        let setup = json!({"enabled_sources":["dsh"]});
+        let body = sessiongraph_sync_payload(filters.operation().1, Some(&setup)).unwrap();
+        assert_eq!(body["sources"], json!(["grok"]));
+        let args = sg_args(&["index", "--save-setup"]);
+        assert!(sessiongraph_sync_payload(args.operation().1, Some(&json!({}))).is_err());
+        let req = sg_request(&["index", "--source", "dsh,dsh,claude"], "").unwrap();
+        assert_eq!(sg_body(&req)["save_setup"], false);
+    }
+
+    #[tokio::test]
+    async fn sessiongraph_setup_failure_does_not_start_sync() {
+        let client = reqwest::Client::new();
+        let mut calls = 0;
+        let args = sg_args(&["index", "--save-setup", "--source", "claude"]);
+        let result = run_sessiongraph(&client, "http://localhost", &args, async |req| {
+            calls += 1;
+            assert_eq!(req.method(), reqwest::Method::GET);
+            anyhow::bail!("setup unavailable")
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(calls, 1);
+        let args = sg_args(&["search", "--save-setup", "needle"]);
+        let result = run_sessiongraph(&client, "http://localhost", &args, async |_| {
+            panic!("invalid setup must not send requests")
+        })
+        .await;
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn sessiongraph_maintenance_contract() {
+        for (cmd, action) in [
+            ("quick-check", "quick_check"),
+            ("vacuum", "vacuum"),
+            ("prune", "prune"),
+        ] {
+            let req = sg_request(
+                &[
+                    "maintenance",
+                    cmd,
+                    "--days",
+                    "32",
+                    "--max-mb",
+                    "80",
+                    "--dry-run",
+                    "--json",
+                ],
+                "",
+            )
+            .unwrap();
+            assert_eq!(req.method(), reqwest::Method::POST);
+            assert_eq!(req.url().path(), "/api/v1/sessiongraph/maintenance");
+            assert_eq!(
+                sg_body(&req),
+                json!({"action":action, "days":32, "max_mb":80, "dry_run":true})
+            );
+        }
+        let req = sg_request(&["maintenance", "quick-check"], "").unwrap();
+        assert_eq!(
+            sg_body(&req),
+            json!({"action":"quick_check", "days":null, "max_mb":null, "dry_run":false})
+        );
+        assert!(Cli::try_parse_from(["flock", "sessiongraph", "maintenance", "other"]).is_err());
+    }
+
+    #[test]
+    fn sessiongraph_vault_list_delete_consolidate_and_if_match() {
+        let req = sg_request(
+            &[
+                "vault",
+                "list",
+                "--scope",
+                "workspace",
+                "--type",
+                "project",
+                "--workspace",
+                "A B",
+                "--query",
+                "a&b",
+                "--limit",
+                "9",
+                "--json",
+            ],
+            "",
+        )
+        .unwrap();
+        assert_eq!(req.method(), reqwest::Method::GET);
+        assert_eq!(req.url().path(), "/api/v1/sessiongraph/vault");
+        let query = req
+            .url()
+            .query_pairs()
+            .collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(query.len(), 5);
+        for (key, expected) in [
+            ("scope", "workspace"),
+            ("type", "project"),
+            ("workspace", "A B"),
+            ("query", "a&b"),
+            ("limit", "9"),
+        ] {
+            assert_eq!(query[key], expected);
+        }
+        let req = sg_request(
+            &[
+                "vault",
+                "delete",
+                "a/b ?#%",
+                "--scope",
+                "shared",
+                "--if-match",
+                "\"4\"",
+                "--json",
+            ],
+            "",
+        )
+        .unwrap();
+        assert_eq!(req.method(), reqwest::Method::DELETE);
+        assert_eq!(
+            req.url().path(),
+            "/api/v1/sessiongraph/vault/a%2Fb%20%3F%23%25"
+        );
+        assert_eq!(req.url().query(), Some("scope=shared"));
+        assert_eq!(req.headers()[reqwest::header::IF_MATCH], "\"4\"");
+        assert!(req.body().is_none());
+        assert!(sg_request(&["vault", "delete", ".."], "").is_err());
+        let req = sg_request(
+            &[
+                "vault",
+                "consolidate",
+                "--dry-run",
+                "--scope",
+                "workspace",
+                "--workspace",
+                "demo",
+                "--if-match",
+                "\"5\"",
+                "--json",
+            ],
+            "",
+        )
+        .unwrap();
+        assert_eq!(req.method(), reqwest::Method::POST);
+        assert_eq!(req.url().path(), "/api/v1/sessiongraph/vault/consolidate");
+        assert_eq!(req.headers()[reqwest::header::IF_MATCH], "\"5\"");
+        assert_eq!(
+            sg_body(&req),
+            json!({"dry_run":true, "scope":"workspace", "workspace":"demo"})
+        );
+    }
+
+    #[test]
+    fn sessiongraph_vault_save_content_file_stdin_and_defaults() {
+        let req = sg_request(
+            &[
+                "vault",
+                "save",
+                "--scope",
+                "workspace",
+                "--type",
+                "project",
+                "--workspace",
+                "demo",
+                "--name",
+                "Notes",
+                "--content",
+                "line\n",
+                "--id",
+                "n1",
+                "--if-match",
+                "\"6\"",
+                "--json",
+            ],
+            "unused",
+        )
+        .unwrap();
+        assert_eq!(req.method(), reqwest::Method::POST);
+        assert_eq!(req.url().path(), "/api/v1/sessiongraph/vault");
+        assert_eq!(req.headers()[reqwest::header::IF_MATCH], "\"6\"");
+        assert_eq!(
+            sg_body(&req),
+            json!({"scope":"workspace", "type":"project", "title":"Notes",
+            "workspace":"demo", "content":"line\n", "id":"n1"})
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note.md");
+        std::fs::write(&path, "一行\n").unwrap();
+        let req = sg_request(
+            &[
+                "vault",
+                "save",
+                "--file",
+                path.to_str().unwrap(),
+                "--title",
+                "Notes",
+            ],
+            "",
+        )
+        .unwrap();
+        assert_eq!(
+            sg_body(&req),
+            json!({"scope":"global", "type":"reference", "title":"Notes", "content":"一行\n"})
+        );
+        assert!(!req.headers().contains_key(reqwest::header::IF_MATCH));
+        let req = sg_request(&["vault", "save"], "from stdin\n").unwrap();
+        assert_eq!(sg_body(&req)["content"], "from stdin\n");
+        assert!(sg_request(&["vault", "save"], "").is_err());
+        assert!(
+            Cli::try_parse_from([
+                "flock",
+                "sessiongraph",
+                "vault",
+                "save",
+                "--content",
+                "a",
+                "--file",
+                "b"
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn sessiongraph_context_budget_aliases_and_unmodified_json() {
+        let value =
+            json!({"context":"一二三四五六", "tokens":18, "note_ids":["n1"], "truncated":false});
+        for flag in ["--max-tokens", "--budget-tokens"] {
+            let args = [
+                "context",
+                "--workspace",
+                "C:/demo space",
+                flag,
+                "13",
+                "--json",
+            ];
+            let req = sg_request(&args, "").unwrap();
+            assert_eq!(req.method(), reqwest::Method::GET);
+            assert_eq!(req.url().path(), "/api/v1/sessiongraph/context");
+            assert_eq!(
+                req.url().query(),
+                Some("workspace=C%3A%2Fdemo+space&max_tokens=13")
+            );
+            let args = sg_args(&args);
+            let text = render_sessiongraph(&args, &value, false);
+            assert!(text.contains("truncated=true") && text.ends_with("一二三四"));
+            assert_eq!(
+                serde_json::from_str::<Value>(&render_sessiongraph(&args, &value, true)).unwrap(),
+                value
+            );
+        }
+        assert!(Cli::try_parse_from(["flock", "sessiongraph", "context"]).is_err());
+        let args = sg_args(&["context", "--workspace", "demo"]);
+        assert!(render_sessiongraph(&args, &value, false).contains("tokens=18 truncated=false"));
+    }
+
+    #[test]
+    fn sessiongraph_result_details_and_continuation_hints() {
+        for key in ["hits", "cards", "entries"] {
+            let value = json!({
+                (key): [{"seq":9, "kind":"session_link", "workspace":"demo", "time":42, "matchSignals":{"exactAnd":true}}],
+                "total":5, "truncated":true, "degraded":true, "vectorStatus":{"state":"offline"},
+                "remoteErrors":[{"hubId":"north","error":"timeout"}], "nextSeq":10, "nextOffset":4, "hasMore":true
+            });
+            let text = format_sessiongraph_output(&value);
+            for part in [
+                "session_link",
+                "workspace=demo",
+                "time=42",
+                "matchSignals",
+                "exactAnd",
+                "truncated=true",
+                "degraded=true",
+                "vectorStatus",
+                "offline",
+                "remoteErrors: 1",
+                "north",
+                "timeout",
+                "--start-seq 10",
+                "--offset 4",
+                "hasMore=true",
+            ] {
+                assert!(text.contains(part), "missing {part} in {text}");
+            }
+            assert!(text.contains("seq=9") || text.contains("#9"));
+        }
+    }
+
+    #[test]
+    fn sessiongraph_memory_reports_and_error_messages() {
+        let snapshot = json!({
+            "notes":[{"id":"n1", "scope":"global", "type":"reference", "title":"Guide", "etag":"2"}],
+            "total":8, "etag":"3", "indexLines":3, "indexBytes":30, "staleness_days":30, "stale":true,
+            "memory_md":"# Guide", "warnings":["review notes"]
+        });
+        let text = format_sessiongraph_output(&snapshot);
+        let args = sg_args(&["vault", "list", "--json"]);
+        assert_eq!(
+            serde_json::from_str::<Value>(&render_sessiongraph(&args, &snapshot, true)).unwrap(),
+            snapshot
+        );
+        for part in [
+            "notes: 1",
+            "total=8",
+            "etag=3",
+            "indexLines=3",
+            "indexBytes=30",
+            "staleness_days=30",
+            "stale=true",
+            "memory_md:",
+            "# Guide",
+            "warning: review notes",
+            "id=n1",
+            "title=Guide",
+            "etag=2",
+        ] {
+            assert!(text.contains(part), "missing {part} in {text}");
+        }
+        let report = json!({"action":"prune","status":"ok","details":"done","warnings":["dry run"]});
+        assert!(format_sessiongraph_output(&report).contains("details=done"));
+        assert!(
+            format_sessiongraph_output(&json!({"scanned":5,"merged":3,"index_lines":2}))
+                .contains("merged=3")
+        );
+        assert!(
+            format_sessiongraph_output(&json!({"id":"n1","deleted":true})).contains("deleted=true")
+        );
+        assert!(format_sessiongraph_output(&snapshot["notes"][0]).contains("title=Guide"));
+
+        let path = "/api/v1/sessiongraph/vault";
+        let err = sessiongraph_response(path, reqwest::StatusCode::NOT_FOUND, b"", false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("404") && err.contains(path) && err.contains("daemon version"));
+        let err = sessiongraph_response(
+            "/api/v1/sessiongraph/vault/n1",
+            reqwest::StatusCode::NOT_FOUND,
+            br#"{"error":"vault note was not found"}"#,
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("vault note") && !err.contains("daemon version"));
+        let err = sessiongraph_response(
+            path,
+            reqwest::StatusCode::PRECONDITION_FAILED,
+            br#"{"error":"ETag mismatch"}"#,
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("412") && err.contains("ETag mismatch"));
+        let err = sessiongraph_response(
+            path,
+            reqwest::StatusCode::BAD_REQUEST,
+            br#"{"error":"invalid workspace path component"}"#,
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("single workspace name"));
+        assert!(sessiongraph_response(path, reqwest::StatusCode::OK, b"", false).is_err());
     }
 
     #[test]
@@ -7070,16 +8170,16 @@ mod tests {
         match default_cli.command {
             Commands::Sessiongraph(args) => {
                 assert_eq!(args.op, "search");
-                assert_eq!(args.query.as_deref(), Some("needle"));
-                assert!(args.mode.is_none());
-                assert!(args.around_seq.is_none());
-                assert!(args.start_seq.is_none());
-                assert!(args.end_seq.is_none());
-                assert!(args.window_turns.is_none());
-                assert!(!args.fold_tools);
-                assert!(!args.no_fold_tools);
-                assert!(args.max_chars.is_none());
-                assert!(args.offset.is_none());
+                assert_eq!(args.filters.query.as_deref(), Some("needle"));
+                assert!(args.filters.mode.is_none());
+                assert!(args.filters.around_seq.is_none());
+                assert!(args.filters.start_seq.is_none());
+                assert!(args.filters.end_seq.is_none());
+                assert!(args.filters.window_turns.is_none());
+                assert!(!args.filters.fold_tools);
+                assert!(!args.filters.no_fold_tools);
+                assert!(args.filters.max_chars.is_none());
+                assert!(args.filters.offset.is_none());
 
                 let payload = build_sessiongraph_payload(&args);
                 assert_eq!(payload["operation"], "search");
@@ -7107,9 +8207,9 @@ mod tests {
         match recall_cli.command {
             Commands::Sessiongraph(args) => {
                 assert_eq!(args.op, "recall");
-                assert_eq!(args.limit, Some(3));
-                assert_eq!(args.offset, Some(6));
-                assert_eq!(args.query.as_deref(), Some("rrf query"));
+                assert_eq!(args.filters.limit, Some(3));
+                assert_eq!(args.filters.offset, Some(6));
+                assert_eq!(args.filters.query.as_deref(), Some("rrf query"));
                 let payload = build_sessiongraph_payload(&args);
                 assert_eq!(payload["operation"], "recall");
                 assert_eq!(payload["limit"], 3);
@@ -7138,10 +8238,10 @@ mod tests {
         .unwrap();
         match uncapped_cli.command {
             Commands::Sessiongraph(args) => {
-                assert_eq!(args.around_seq, Some(15));
-                assert_eq!(args.window_turns, Some(2));
-                assert_eq!(args.max_chars, Some(0));
-                assert!(args.no_fold_tools);
+                assert_eq!(args.filters.around_seq, Some(15));
+                assert_eq!(args.filters.window_turns, Some(2));
+                assert_eq!(args.filters.max_chars, Some(0));
+                assert!(args.filters.no_fold_tools);
                 let payload = build_sessiongraph_payload(&args);
                 assert_eq!(payload["around_seq"], 15);
                 assert_eq!(payload["window_turns"], 2);

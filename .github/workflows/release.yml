@@ -27,7 +27,7 @@ on:
         default: false
         type: boolean
       allow_unsigned:
-        description: "Skip Windows code signing and use ad-hoc signing for macOS beta builds"
+        description: "Skip Windows code signing and use ad-hoc signing for macOS (no notarization)"
         required: false
         default: false
         type: boolean
@@ -58,8 +58,10 @@ jobs:
           cache: pnpm
           cache-dependency-path: apps/flock-desktop/pnpm-lock.yaml
 
-      - name: Test release checksum manifest rules
-        run: python3 -B -m unittest scripts.tests.test_release_checksums
+      - name: Check flock-wake Node resource and release manifest rules
+        run: |
+          node --check adapters/antigravity-flock/sidecars/flock-wake/flock-sidecar.mjs
+          python3 -B -m unittest scripts.tests.test_release_checksums
 
       - name: Resolve and verify release metadata
         id: meta
@@ -85,6 +87,8 @@ jobs:
 
           input_tag = os.environ.get("INPUT_TAG", "").strip()
           tag = input_tag if input_tag else f"v{cargo_ver}"
+          if tag.startswith("-") or "\r" in tag or "\n" in tag:
+              raise SystemExit("error: invalid release tag")
 
           input_pre = os.environ.get("INPUT_PRERELEASE", "auto").strip().lower()
           if input_pre == "true":
@@ -133,6 +137,8 @@ jobs:
     if: ${{ !inputs.skip_macos }}
     runs-on: macos-latest
     environment: release-signing
+    outputs:
+      signing_mode: ${{ steps.sign.outputs.mode || steps.stage.outputs.mode }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -188,23 +194,25 @@ jobs:
           (cd adapters/dsh-plugin-flock && pnpm install --frozen-lockfile)
           (cd apps/flock-desktop && pnpm install --frozen-lockfile)
 
-      - name: Build split-arch macOS DMGs, CLIs, and iroh sidecars
+      - name: Package macOS apps with flock-wake, CLIs and iroh gateways
         id: stage
         env:
           FLOCK_SKIP_WEB_BUILD: "1"
           FLOCK_BUILD_IROH: "1"
           ALLOW_UNSIGNED: ${{ inputs.allow_unsigned }}
         run: |
-          chmod +x scripts/package-macos-app.sh scripts/build-iroh-gateway.sh
+          set -euo pipefail
           if [[ "${ALLOW_UNSIGNED}" == "true" ]]; then
             ./scripts/package-macos-app.sh --target arm64
             ./scripts/package-macos-app.sh --target x86_64
+            echo "mode=ad-hoc" >> "$GITHUB_OUTPUT"
           else
             ./scripts/package-macos-app.sh --target arm64 --stage-only
             ./scripts/package-macos-app.sh --target x86_64 --stage-only
           fi
 
       - name: Sign, notarize and verify macOS payloads
+        id: sign
         if: ${{ !inputs.allow_unsigned }}
         env:
           APPLE_DEVELOPER_CERTIFICATE_BASE64: ${{ secrets.APPLE_DEVELOPER_CERTIFICATE_BASE64 }}
@@ -225,6 +233,7 @@ jobs:
             gateway="dist/flock-iroh-gateway-$target"
             bash scripts/sign-macos.sh gateway "$gateway"
           done
+          echo "mode=developer-id" >> "$GITHUB_OUTPUT"
 
       - name: Stage macOS release assets
         env:
@@ -239,7 +248,7 @@ jobs:
           tar -C target/x86_64-apple-darwin/release -czf "dist/release-macos/flock-v${VERSION}-x86_64-apple-darwin.tar.gz" flock
           ls -lh dist/release-macos/
 
-      - name: Hash final signed macOS artifacts
+      - name: Hash final macOS artifacts
         working-directory: dist/release-macos
         run: |
           set -euo pipefail
@@ -260,6 +269,8 @@ jobs:
     needs: prepare
     runs-on: windows-latest
     environment: windows-signing
+    outputs:
+      signing_mode: ${{ steps.bundle.outputs.mode }}
     permissions:
       contents: read
       id-token: write
@@ -342,10 +353,8 @@ jobs:
           Copy-Item -Recurse "adapters/antigravity-flock/rules" "$resDir/adapters/antigravity-flock/rules"
           Copy-Item -Recurse "adapters/antigravity-flock/scripts" "$resDir/adapters/antigravity-flock/scripts"
           Copy-Item -Recurse "adapters/antigravity-flock/skills" "$resDir/adapters/antigravity-flock/skills"
-          if (Test-Path "adapters/antigravity-flock/sidecars") {
-            Copy-Item -Recurse "adapters/antigravity-flock/sidecars" "$resDir/adapters/antigravity-flock/sidecars"
-            Get-ChildItem -LiteralPath "$resDir/adapters/antigravity-flock/sidecars" -Recurse -File -Filter "*.test.mjs" | Remove-Item -Force
-          }
+          python -B scripts/release_checksums.py --stage-wake "$resDir/adapters"
+          if ($LASTEXITCODE -ne 0) { throw "Failed to stage flock-wake" }
 
           Copy-Item "adapters/dsh-plugin-flock/package.json" "$resDir/adapters/dsh-plugin-flock/"
           Copy-Item "adapters/dsh-plugin-flock/cordis.patch.yml" "$resDir/adapters/dsh-plugin-flock/"
@@ -363,6 +372,7 @@ jobs:
           '{"build":{"beforeBuildCommand":""}}' | Set-Content -Path $noBuildCfg -Encoding utf8
           Push-Location apps/flock-desktop
           pnpm exec tauri build --no-bundle --config src-tauri/tauri.windows.bundle.conf.json --config $noBuildCfg
+          if ($LASTEXITCODE -ne 0) { throw "Tauri desktop build failed" }
           Pop-Location
 
       - name: Set up Microsoft Artifact Signing
@@ -377,15 +387,18 @@ jobs:
           profile: ${{ vars.WINDOWS_SIGNING_PROFILE }}
           subject: ${{ vars.WINDOWS_SIGNER_SUBJECT }}
 
-      - name: Sign, verify and bundle Windows release assets
+      - name: Bundle Windows assets with the requested signing policy
+        id: bundle
         shell: pwsh
         env:
           ALLOW_UNSIGNED: ${{ inputs.allow_unsigned }}
         run: |
-          if ($env:ALLOW_UNSIGNED -eq 'true') {
+          if ($env:ALLOW_UNSIGNED -ceq 'true') {
             ./scripts/bundle-windows.ps1 -AllowUnsigned
+            'mode=unsigned' >> $env:GITHUB_OUTPUT
           } else {
             ./scripts/bundle-windows.ps1
+            'mode=authenticode' >> $env:GITHUB_OUTPUT
           }
 
       - name: Stage Windows release assets
@@ -489,8 +502,16 @@ jobs:
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
           SKIP_MACOS: ${{ inputs.skip_macos }}
+          ALLOW_UNSIGNED: ${{ inputs.allow_unsigned }}
+          WINDOWS_MODE: ${{ needs.build-windows.outputs.signing_mode }}
+          MACOS_MODE: ${{ needs.build-macos.outputs.signing_mode }}
         run: |
           set -euo pipefail
+          case "$ALLOW_UNSIGNED/$SKIP_MACOS/$WINDOWS_MODE/$MACOS_MODE" in
+            true/false/unsigned/ad-hoc|false/false/authenticode/developer-id) ;;
+            true/true/unsigned/|false/true/authenticode/) MACOS_MODE=skipped ;;
+            *) echo "Signing mode mismatch or incomplete platform build" >&2; exit 1 ;;
+          esac
           CLI_FILES=(
             "flock-v${VERSION}-aarch64-unknown-linux-gnu.tar.gz"
             "flock-v${VERSION}-x86_64-unknown-linux-gnu.tar.gz"
@@ -504,13 +525,14 @@ jobs:
             )
           fi
           sha256sum "${CLI_FILES[@]}" > SHA256SUMS-cli.txt
-          if [[ "${SKIP_MACOS}" == "true" ]]; then
-            python3 ../scripts/release_checksums.py --skip-macos .
-            python3 ../scripts/release_checksums.py --check --skip-macos .
-          else
-            python3 ../scripts/release_checksums.py .
-            python3 ../scripts/release_checksums.py --check .
+          CHECKSUM_ARGS=(.)
+          if [[ "$SKIP_MACOS" == true ]]; then
+            CHECKSUM_ARGS=(--skip-macos .)
           fi
+          python3 ../scripts/release_checksums.py "${CHECKSUM_ARGS[@]}"
+          python3 ../scripts/release_checksums.py --check "${CHECKSUM_ARGS[@]}"
+          printf 'Verified SHA-256 manifests. allow_unsigned=%s, Windows=%s, macOS=%s.\n' \
+            "$ALLOW_UNSIGNED" "$WINDOWS_MODE" "$MACOS_MODE" >> "$GITHUB_STEP_SUMMARY"
           ls -lh
 
       - name: Upload combined backup artifact
@@ -532,35 +554,47 @@ jobs:
           ALLOW_UNSIGNED: ${{ inputs.allow_unsigned }}
         run: |
           set -euo pipefail
-          if gh release view "${TAG}" >/dev/null 2>&1; then
-            echo "Release ${TAG} already exists; uploading assets with --clobber..."
-            gh release upload "${TAG}" * --clobber
-          else
-            ARGS=(--target "${GITHUB_SHA}" --title "Flock ${TAG}")
-            if [[ "${DRAFT}" == "true" ]]; then
-              ARGS+=(--draft)
+          NOTES_FILE="$(mktemp)"
+          EXISTING="$(mktemp)"
+          trap 'rm -f "$NOTES_FILE" "$EXISTING"' EXIT
+          # Keep the CI notice separate from hand-written or generated release notes.
+          if [[ "$ALLOW_UNSIGNED" == true ]]; then
+            echo '<!-- flock-ci-signing --> **未签名 / Unsigned** — Windows 产物未签名。Windows assets are unsigned.' >> "$NOTES_FILE"
+            if [[ "$SKIP_MACOS" != true ]]; then
+              echo '<!-- flock-ci-signing --> macOS 仅使用 ad-hoc 签名，未经公证。macOS assets use ad-hoc signatures without notarization.' >> "$NOTES_FILE"
             fi
-            if [[ "${IS_PRERELEASE}" == "true" ]]; then
+          fi
+          if [[ "$SKIP_MACOS" == true ]]; then
+            echo '<!-- flock-ci-signing --> 本次构建跳过 macOS。This CI build skipped macOS assets.' >> "$NOTES_FILE"
+          fi
+
+          if gh release view "$TAG" --json body --jq '.body' > "$EXISTING"; then
+            UPDATE_NOTES=false
+            if [[ -s "$NOTES_FILE" ]] || grep -q '^<!-- flock-ci-signing -->' "$EXISTING"; then
+              sed '/^<!-- flock-ci-signing -->/d' "$EXISTING" >> "$NOTES_FILE"
+              UPDATE_NOTES=true
+            fi
+            # Warn before replacing signed assets. Remove old warnings only after a successful upload.
+            if [[ "$ALLOW_UNSIGNED" == true ]]; then
+              gh release edit "$TAG" --notes-file "$NOTES_FILE"
+            fi
+            gh release upload "$TAG" * --clobber
+            if [[ "$UPDATE_NOTES" == true && "$ALLOW_UNSIGNED" != true ]]; then
+              gh release edit "$TAG" --notes-file "$NOTES_FILE"
+            fi
+          else
+            ARGS=(--target "$GITHUB_SHA" --title "Flock ${TAG}")
+            if [[ "$IS_PRERELEASE" == true ]]; then
               ARGS+=(--prerelease)
             fi
-            if [[ "${DRAFT}" == "true" ]]; then
-              MAC_NOTE=""
-              if [[ "${SKIP_MACOS}" == "true" ]]; then
-                MAC_NOTE=$'\n- macOS assets skipped in CI; upload them locally before publishing.\n'
-              fi
-              UNSIGNED_NOTE=""
-              if [[ "${ALLOW_UNSIGNED}" == "true" ]]; then
-                UNSIGNED_NOTE=$'\n- 未签名/ad-hoc 构建：Windows 资产未进行代码签名；macOS 构建（如包含）采用 ad-hoc 签名。 / Unsigned/ad-hoc build: Windows assets are unsigned; macOS builds, when included, use ad-hoc signing.\n'
-              fi
-              NOTES_FILE="$(mktemp)"
-              cat > "${NOTES_FILE}" <<EOF
-          # Flock ${TAG}
-
-          > 草稿说明 / Draft Release — 请在发布前补充完整中英文双语 Release Notes。${MAC_NOTE}${UNSIGNED_NOTE}
-          EOF
-              ARGS+=(--notes-file "${NOTES_FILE}")
+            if [[ "$DRAFT" == true ]]; then
+              ARGS+=(--draft)
+              printf '\n# Flock %s\n\n> 草稿说明 / Draft Release — 请在发布前补充完整中英文双语 Release Notes。\n' "$TAG" >> "$NOTES_FILE"
             else
               ARGS+=(--generate-notes)
             fi
-            gh release create "${TAG}" * "${ARGS[@]}"
+            if [[ -s "$NOTES_FILE" ]]; then
+              ARGS+=(--notes-file "$NOTES_FILE")
+            fi
+            gh release create "$TAG" * "${ARGS[@]}"
           fi

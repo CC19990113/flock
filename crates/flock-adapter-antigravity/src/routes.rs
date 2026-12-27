@@ -171,10 +171,9 @@ pub struct SidecarNextCommandResponse {
 pub struct SidecarCommandResultRequest {
     pub command_id: String,
     pub ok: bool,
-    /// True when agentapi started but its outcome is ambiguous (for example, timeout/kill).
-    /// Omitted by legacy sidecars and defaults to false (explicit definite failure).
+    /// The process may have delivered the prompt before its status was lost.
     #[serde(default)]
-    pub outcome_uncertain: Option<bool>,
+    pub uncertain: bool,
     #[serde(default)]
     pub error: Option<String>,
     #[serde(default)]

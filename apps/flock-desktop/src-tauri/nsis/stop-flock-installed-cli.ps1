@@ -1,225 +1,103 @@
 param(
-    [Parameter(Mandatory = $true)]
-    [string]$InstallDir,
-
+    [Parameter(Mandatory)][string]$InstallDir,
     [ValidateSet('PreInstall', 'PreUninstall', 'PostInstall')]
     [string]$Mode = 'PreInstall'
 )
 
-$ErrorActionPreference = 'Stop'
 try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) } catch {}
+$ErrorActionPreference = 'Stop'
 
-$script:PathComparison = [StringComparison]::OrdinalIgnoreCase
-
-function Get-FlockFullPath([string]$Path) {
-    if ([string]::IsNullOrWhiteSpace($Path)) { return $null }
-    return [IO.Path]::GetFullPath($Path)
-}
-
-function Register-FlockDeleteOnReboot([string]$Path) {
-    if ([string]::IsNullOrWhiteSpace($Path)) { return }
+function Register-FlockRebootDelete([string]$Path) {
+    # Registration can require elevation. An orphan is safe to retry next run.
     try {
-        if (-not ('FlockPendingFileDelete' -as [type])) {
+        if (-not ('Flock.InstallerFiles' -as [type])) {
             Add-Type -TypeDefinition @'
-using System;
 using System.Runtime.InteropServices;
-public static class FlockPendingFileDelete {
-    [DllImport("kernel32.dll", EntryPoint = "MoveFileExW", CharSet = CharSet.Unicode, SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    public static extern bool MoveFileExW(string lpExistingFileName, string lpNewFileName, uint dwFlags);
+namespace Flock {
+    public static class InstallerFiles {
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        private static extern bool MoveFileExW(string source, string destination, uint flags);
+        public static bool DeleteOnReboot(string path) {
+            // Pass a native null pointer, including on x64.
+            return MoveFileExW(path, null, 4);
+        }
+    }
 }
 '@
         }
-        # Best effort only: MOVEFILE_DELAY_UNTIL_REBOOT commonly fails without
-        # elevation. The renamed backup remains harmless until the next boot.
-        [void][FlockPendingFileDelete]::MoveFileExW($Path, $null, [uint32]4)
+        if (-not [Flock.InstallerFiles]::DeleteOnReboot($Path)) {
+            Write-Warning "Could not register reboot deletion for $Path"
+        }
     } catch {
-        # Cleanup is intentionally best effort for both Windows PowerShell 5.1
-        # and PowerShell 7 when Add-Type or the native call is unavailable.
+        Write-Warning "Could not register reboot deletion for $Path"
     }
 }
 
-function Remove-FlockBackup([string]$Path) {
-    if ([string]::IsNullOrWhiteSpace($Path)) { return }
-    try {
-        if (Test-Path -LiteralPath $Path -PathType Leaf) {
-            Remove-Item -LiteralPath $Path -Force -ErrorAction Stop
-        }
-    } catch {}
-    try {
-        if (Test-Path -LiteralPath $Path -PathType Leaf) {
-            Register-FlockDeleteOnReboot $Path
-        }
-    } catch {}
+$root = [IO.Path]::GetFullPath($InstallDir)
+if (-not [IO.Directory]::Exists($root)) { exit 0 }
+$resources = Join-Path $root 'resources'
+$directories = @($root)
+if ([IO.Directory]::Exists($resources)) {
+    # Do not follow a junction into another installation.
+    if ([IO.File]::GetAttributes($resources) -band [IO.FileAttributes]::ReparsePoint) {
+        throw 'Unexpected reparse point at Flock resources directory'
+    }
+    $directories += $resources
 }
-
-function Remove-StaleFlockBackups([string]$Root) {
-    foreach ($directory in @($Root, (Join-Path $Root 'resources'))) {
-        try {
-            if (-not (Test-Path -LiteralPath $directory -PathType Container)) { continue }
-            $backups = @(Get-ChildItem -LiteralPath $directory -Filter '.flock-old-*.exe' `
-                -File -Force -ErrorAction SilentlyContinue)
-        } catch {
-            continue
-        }
-        foreach ($backup in $backups) {
-            Remove-FlockBackup $backup.FullName
-        }
-    }
+foreach ($directory in $directories) {
+    Get-ChildItem -LiteralPath $directory -Filter '.flock-old-*.exe' -File -Force |
+        ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
 }
+if ($Mode -eq 'PostInstall') { exit 0 }
 
-function Stop-FlockMatchingProcesses([string[]]$Paths) {
-    $targets = @(
-        foreach ($candidate in $Paths) {
-            try { Get-FlockFullPath $candidate } catch { $null }
-        }
-    ) | Where-Object { $_ }
-    if (@($targets).Count -eq 0) { return $true }
+$targets = @($directories | ForEach-Object { Join-Path $_ 'flock.exe' })
+if ($Mode -eq 'PreInstall') { $targets += Join-Path $root 'flock-desktop.exe' }
 
-    $deadline = [DateTime]::UtcNow.AddSeconds(5)
-    do {
-        $matched = $false
-        # Enumerate all processes because a running image can be renamed; its
-        # Get-Process name may no longer be flock/flock-desktop. Only full,
-        # normalized executable paths decide whether a process is ours.
-        foreach ($process in @(Get-Process -ErrorAction SilentlyContinue)) {
-            $processPath = $null
-            try {
-                # Pin the process object and never terminate by image name.
-                if ($process.HasExited -or -not $process.Handle) { continue }
-                $processPath = $process.Path
-            } catch {
-                # If Windows cannot disclose the path, leave a possible
-                # unrelated same-name process alone.
-                continue
-            }
-            if ([string]::IsNullOrWhiteSpace($processPath)) { continue }
-
-            try { $normalized = [IO.Path]::GetFullPath($processPath) } catch { continue }
-            $isMatch = $false
-            foreach ($target in $targets) {
-                if ([string]::Equals($normalized, $target, $script:PathComparison)) {
-                    $isMatch = $true
-                    break
-                }
-            }
-            if (-not $isMatch) { continue }
-
-            $matched = $true
-            try {
-                Stop-Process -InputObject $process -Force -ErrorAction Stop
-                if (-not $process.WaitForExit(5000)) {
-                    throw "Timed out waiting for process $($process.Id) to exit"
-                }
-            } catch {
-                $hasExited = $false
-                try { $hasExited = $process.HasExited } catch {}
-                if (-not $hasExited) {
-                    [Console]::Error.WriteLine("Failed to stop matching process PID $($process.Id): $($_.Exception.Message)")
-                    return $false
-                }
-            }
-        }
-        if (-not $matched) { return $true }
-        Start-Sleep -Milliseconds 100
-    } while ([DateTime]::UtcNow -lt $deadline)
-
-    foreach ($process in @(Get-Process -ErrorAction SilentlyContinue)) {
-        try {
-            if ($process.HasExited -or -not $process.Handle) { continue }
-            $normalized = [IO.Path]::GetFullPath($process.Path)
-            foreach ($target in $targets) {
-                if ([string]::Equals($normalized, $target, $script:PathComparison)) {
-                    [Console]::Error.WriteLine("Flock process is still running at $target (PID $($process.Id))")
-                    return $false
-                }
-            }
-        } catch {
-            continue
-        }
-    }
-    return $true
-}
-
-function Move-FlockTargetAside([string]$Target, [int]$Attempts = 3) {
-    $lastError = $null
-    $directory = Split-Path -Parent $Target
-    for ($attempt = 0; $attempt -lt $Attempts; $attempt++) {
-        if (-not (Test-Path -LiteralPath $Target -PathType Leaf)) {
-            return [pscustomobject]@{ Moved = $false; BackupPath = $null; Error = $null }
-        }
-        $backup = Join-Path $directory ('.flock-old-' + [guid]::NewGuid().ToString('N') + '.exe')
-        try {
-            # Same-directory rename is the atomic step that vacates the install
-            # path before any process is terminated or restarted.
-            [IO.File]::Move($Target, $backup)
-            return [pscustomobject]@{ Moved = $true; BackupPath = $backup; Error = $null }
-        } catch {
-            $lastError = $_.Exception.Message
-            if (-not (Test-Path -LiteralPath $Target -PathType Leaf)) {
-                return [pscustomobject]@{ Moved = $false; BackupPath = $null; Error = $null }
-            }
-            if (Test-Path -LiteralPath $backup -PathType Leaf) { continue }
-            if ($attempt + 1 -lt $Attempts) { Start-Sleep -Milliseconds 50 }
-        }
-    }
-    return [pscustomobject]@{ Moved = $false; BackupPath = $null; Error = $lastError }
-}
-
-function Invoke-FlockTarget([string]$Target) {
-    $target = Get-FlockFullPath $Target
-    if (-not (Test-Path -LiteralPath $target -PathType Leaf)) { return $true }
-
-    $move = Move-FlockTargetAside $target 3
-    if (-not $move.Moved) {
-        if (-not $move.Error) { return $true }
-        # Some sharing modes reject rename while still allowing the original
-        # process to be stopped. Fall back to the exact path, then retry move.
-        [void](Stop-FlockMatchingProcesses @($target))
-        if (-not (Test-Path -LiteralPath $target -PathType Leaf)) { return $true }
-        $move = Move-FlockTargetAside $target 5
-    }
-    if (-not $move.Moved) {
-        if ($move.Error -and (Test-Path -LiteralPath $target -PathType Leaf)) {
-            [Console]::Error.WriteLine("Failed to move Flock executable at $target`: $($move.Error)")
-            return $false
-        }
-        return $true
-    }
-
-    # Match both names: Windows may report either the original image path or
-    # the renamed backup for a process that was running during [IO.File]::Move.
-    $stopped = Stop-FlockMatchingProcesses @($target, $move.BackupPath)
-    if (-not $stopped) {
-        # The original path is already vacant. Keep the renamed backup and let
-        # best-effort cleanup/reboot deletion handle it so NSIS can proceed.
-    }
-    Remove-FlockBackup $move.BackupPath
-    return $true
-}
-
+# Move first, so a daemon restart cannot reopen the old image by its normal name.
+# If one rename is refused, restore the other names before failing the hook.
+$moved = @{}
 try {
-    $normalizedInstallDir = Get-FlockFullPath $InstallDir
-    if (-not $normalizedInstallDir) { throw 'InstallDir is empty' }
-
-    # Always sweep leftovers from earlier updates, including the resources
-    # subdirectory used by the bundled CLI.
-    Remove-StaleFlockBackups $normalizedInstallDir
-    if ($Mode -eq 'PostInstall') { exit 0 }
-
-    $targets = @(
-        (Join-Path $normalizedInstallDir 'flock.exe'),
-        (Join-Path $normalizedInstallDir 'resources\flock.exe')
-    )
-    if ($Mode -eq 'PreInstall') {
-        $targets += Join-Path $normalizedInstallDir 'flock-desktop.exe'
-    }
-
     foreach ($target in $targets) {
-        if (-not (Invoke-FlockTarget $target)) { exit 1 }
+        if (-not [IO.File]::Exists($target)) { continue }
+        $backup = Join-Path ([IO.Path]::GetDirectoryName($target)) ('.flock-old-' + [guid]::NewGuid() + '.exe')
+        [IO.File]::Move($target, $backup)
+        $moved[$target] = $backup
     }
-    exit 0
 } catch {
-    [Console]::Error.WriteLine("Failed to prepare Flock files at $($InstallDir): $($_.Exception.Message)")
-    exit 1
+    foreach ($target in $moved.Keys) {
+        try { [IO.File]::Move($moved[$target], $target) } catch {
+            Write-Warning "Could not restore $target from $($moved[$target])"
+        }
+    }
+    throw
 }
+if (-not $moved.Count) { exit 0 }
+
+# Windows can report either name after a rename. The name filter only narrows
+# enumeration. Pin the handle and match the entire image path before stopping.
+$paths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+$names = foreach ($path in @($moved.Keys) + @($moved.Values)) {
+    [void]$paths.Add([IO.Path]::GetFullPath($path))
+    [IO.Path]::GetFileNameWithoutExtension($path)
+}
+foreach ($process in Get-Process -Name ($names | Select-Object -Unique) -ErrorAction SilentlyContinue) {
+    try {
+        if (-not $process.Handle -or $process.HasExited) { continue }
+        $path = $process.Path
+        if (-not $path -or -not $paths.Contains([IO.Path]::GetFullPath($path))) { continue }
+        Stop-Process -InputObject $process -Force -ErrorAction Stop
+        [void]$process.WaitForExit(2000)
+    } catch {
+        # Inaccessible and concurrently exited processes need no further action.
+        # A busy image can remain under its unique backup name.
+    } finally {
+        $process.Dispose()
+    }
+}
+
+foreach ($backup in $moved.Values) {
+    try { Remove-Item -LiteralPath $backup -Force -ErrorAction Stop } catch {
+        if ([IO.File]::Exists($backup)) { Register-FlockRebootDelete $backup }
+    }
+}
+exit 0

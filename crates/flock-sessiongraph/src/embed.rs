@@ -7,9 +7,12 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
+use std::sync::{Arc, OnceLock, RwLock};
 
 /// Default embedding dimension (`512` floats -> `512` bytes when quantized to `i8`).
 pub const DEFAULT_EMBED_DIM: usize = 512;
+/// Maximum supported embedding dimension.
+pub const MAX_EMBED_DIM: usize = 4096;
 
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -27,6 +30,26 @@ const WEIGHT_SYNONYM: f32 = 2.2;
 const MAX_EN_NGRAM_WORD_LEN: usize = 48;
 
 const STATIC_WORD_TABLE_MAGIC: &[u8; 8] = b"FSGWT001";
+
+/// Return the stable model identifier for a hashed n-gram embedder dimension.
+///
+/// There are only `MAX_EMBED_DIM` possible identifiers. Each identifier is
+/// allocated once and retained for the process lifetime, so repeated calls for
+/// the same dimension return the same `&'static str` pointer.
+pub fn hashed_char_ngram_model_id(dim: usize) -> &'static str {
+    static IDS: [OnceLock<String>; MAX_EMBED_DIM] = [const { OnceLock::new() }; MAX_EMBED_DIM];
+    let dim = dim.clamp(1, MAX_EMBED_DIM);
+    IDS[dim - 1].get_or_init(|| format!("hashed-char-ngram-v2-{dim}d"))
+}
+
+fn parse_hashed_char_ngram_model_id(model_id: &str) -> Option<usize> {
+    let suffix = model_id.strip_prefix("hashed-char-ngram-v2-")?;
+    let dim = suffix.strip_suffix('d')?.parse::<usize>().ok()?;
+    if !(1..=MAX_EMBED_DIM).contains(&dim) {
+        return None;
+    }
+    (hashed_char_ngram_model_id(dim) == model_id).then_some(dim)
+}
 
 /// Pluggable offline local text embedder.
 ///
@@ -62,9 +85,11 @@ impl HashedCharNgramEmbedder {
         }
     }
 
-    /// Create an embedder with a custom dimension count (clamped to at least `1`).
+    /// Create an embedder with a dimension count clamped to `1..=MAX_EMBED_DIM`.
     pub fn with_dim(dim: usize) -> Self {
-        Self { dim: dim.max(1) }
+        Self {
+            dim: dim.clamp(1, MAX_EMBED_DIM),
+        }
     }
 }
 
@@ -108,7 +133,76 @@ impl LocalEmbedder for HashedCharNgramEmbedder {
     }
 
     fn model_id(&self) -> &'static str {
-        "hashed-char-ngram-v2-512d"
+        hashed_char_ngram_model_id(self.dim)
+    }
+}
+
+/// Thread-safe cache of deterministic hashed n-gram embedders keyed by model ID.
+///
+/// The cache owns one `Arc` per supported dimension and can resolve either a
+/// dimension or a generated `hashed-char-ngram-v2-{d}d` model ID. It does not
+/// perform I/O or network requests.
+#[derive(Debug, Default)]
+pub struct EmbedderCache {
+    embedders: RwLock<BTreeMap<&'static str, Arc<HashedCharNgramEmbedder>>>,
+}
+
+impl EmbedderCache {
+    /// Create an empty embedder cache.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Get or create the hashed n-gram embedder for `dim`.
+    pub fn get(&self, dim: usize) -> Arc<HashedCharNgramEmbedder> {
+        let embedder = HashedCharNgramEmbedder::with_dim(dim);
+        let model_id = embedder.model_id();
+
+        if let Some(cached) = self
+            .embedders
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(model_id)
+            .cloned()
+        {
+            return cached;
+        }
+
+        let mut embedders = self
+            .embedders
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Arc::clone(
+            embedders
+                .entry(model_id)
+                .or_insert_with(|| Arc::new(embedder)),
+        )
+    }
+
+    /// Resolve a generated hashed n-gram model ID and return its cached embedder.
+    pub fn get_by_model_id(&self, model_id: &str) -> Option<Arc<HashedCharNgramEmbedder>> {
+        let dim = parse_hashed_char_ngram_model_id(model_id)?;
+        Some(self.get(dim))
+    }
+
+    /// Resolve a generated model ID as a trait object for callers that use
+    /// multiple local embedder implementations.
+    pub fn get_dyn(&self, model_id: &str) -> Option<Arc<dyn LocalEmbedder>> {
+        self.get_by_model_id(model_id)
+            .map(|embedder| embedder as Arc<dyn LocalEmbedder>)
+    }
+
+    /// Number of cached hashed n-gram embedder instances.
+    pub fn len(&self) -> usize {
+        self.embedders
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+    }
+
+    /// Whether no embedders have been cached yet.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 }
 
@@ -138,30 +232,27 @@ impl StaticWordTableEmbedder {
         }
         let dim = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
         let count = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
-        if dim == 0 || dim > 4096 {
+        if dim == 0 || dim > MAX_EMBED_DIM {
             return Err(format!("invalid static word table dimension: {dim}"));
         }
-        let mut cursor = 16usize;
+        let mut remaining = &bytes[16..];
         let mut vectors = BTreeMap::new();
         for _ in 0..count {
-            if cursor + 2 > bytes.len() {
-                return Err("truncated static word table entry length".to_owned());
-            }
-            let word_len = u16::from_le_bytes(bytes[cursor..cursor + 2].try_into().unwrap()) as usize;
-            cursor += 2;
-            if cursor + word_len + dim > bytes.len() {
-                return Err("truncated static word table entry payload".to_owned());
-            }
-            let word = std::str::from_utf8(&bytes[cursor..cursor + word_len])
+            let (len, rest) = remaining
+                .split_first_chunk::<2>()
+                .ok_or("truncated static word table entry length")?;
+            let (word, rest) = rest
+                .split_at_checked(usize::from(u16::from_le_bytes(*len)))
+                .ok_or("truncated static word table entry payload")?;
+            let (vector, rest) = rest
+                .split_at_checked(dim)
+                .ok_or("truncated static word table entry payload")?;
+            let word = std::str::from_utf8(word)
                 .map_err(|err| format!("invalid utf8 in word table: {err}"))?
                 .to_ascii_lowercase();
-            cursor += word_len;
-            let vec_i8: Vec<i8> = bytes[cursor..cursor + dim]
-                .iter()
-                .map(|&b| b as i8)
-                .collect();
-            cursor += dim;
+            let vec_i8 = vector.iter().map(|&b| b as i8).collect();
             vectors.insert(word, vec_i8);
+            remaining = rest;
         }
         Ok(Self { dim, vectors })
     }
@@ -742,7 +833,12 @@ mod tests {
     #[test]
     fn default_embedder_is_deterministic_512d_and_unit_normalized() {
         let embedder = HashedCharNgramEmbedder::default();
-        assert_eq!(embedder.dim(), 512);
+        assert_eq!(DEFAULT_EMBED_DIM, 512);
+        assert_eq!(embedder.dim(), DEFAULT_EMBED_DIM);
+        assert!(std::ptr::eq(
+            embedder.model_id(),
+            hashed_char_ngram_model_id(DEFAULT_EMBED_DIM)
+        ));
         assert_eq!(embedder.model_id(), "hashed-char-ngram-v2-512d");
 
         let sample = "修复 crates/flock-sessiongraph/src/write.rs 的 v4->v5 迁移报错 panic";
@@ -757,6 +853,115 @@ mod tests {
         let empty = embedder.embed("   \n\t ");
         assert_eq!(empty.len(), 512);
         assert!(empty.iter().all(|&x| x == 0.0));
+    }
+
+    #[test]
+    fn model_ids_are_stable_and_match_the_clamped_dimension() {
+        for (requested, dim) in [
+            (0, 1),
+            (1, 1),
+            (256, 256),
+            (512, 512),
+            (1024, 1024),
+            (4096, 4096),
+            (4097, 4096),
+            (usize::MAX, 4096),
+        ] {
+            let embedder = HashedCharNgramEmbedder::with_dim(requested);
+            assert_eq!(embedder.dim(), dim);
+            assert_eq!(embedder.embed("hello").len(), dim);
+            assert_eq!(embedder.model_id(), format!("hashed-char-ngram-v2-{dim}d"));
+            assert!(std::ptr::eq(
+                hashed_char_ngram_model_id(requested),
+                embedder.model_id()
+            ));
+            let other = HashedCharNgramEmbedder::with_dim(dim);
+            assert!(std::ptr::eq(embedder.model_id(), other.model_id()));
+        }
+    }
+
+    #[test]
+    fn cache_reuses_only_canonical_model_ids_across_threads() {
+        let cache = EmbedderCache::new();
+        for invalid in [
+            "hashed-char-ngram-v2-0d",
+            "hashed-char-ngram-v2-4097d",
+            "hashed-char-ngram-v2-0256d",
+            "hashed-char-ngram-v2-+256d",
+            "hashed-char-ngram-v2-256",
+            "hashed-char-ngram-v2-256d ",
+            "hashed-char-ngram-v2-18446744073709551616d",
+            "hashed-char-ngram-v1-512d",
+            "",
+            "static-word-table-i8-v1",
+        ] {
+            assert!(cache.get_by_model_id(invalid).is_none());
+            assert!(cache.get_dyn(invalid).is_none());
+        }
+        assert!(cache.is_empty());
+        std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| cache.get_by_model_id("hashed-char-ngram-v2-256d").unwrap())
+                })
+                .collect();
+            let first = cache.get(256);
+            for thread in threads {
+                assert!(Arc::ptr_eq(&first, &thread.join().unwrap()));
+            }
+            let other = cache.get(1024);
+            assert_ne!(first.model_id(), other.model_id());
+            assert!(!Arc::ptr_eq(&first, &other));
+            let dynamic = cache.get_dyn(first.model_id()).unwrap();
+            assert!(Arc::ptr_eq(&dynamic, &(first as Arc<dyn LocalEmbedder>)));
+        });
+        assert_eq!(cache.len(), 2);
+    }
+
+    #[test]
+    fn cache_clamps_dimensions_but_never_aliases_out_of_range_ids() {
+        let cache = EmbedderCache::new();
+        for (requested, dim) in [(0, 1), (usize::MAX, MAX_EMBED_DIM)] {
+            let first = cache.get(requested);
+            assert_eq!(first.dim(), dim);
+            assert!(Arc::ptr_eq(&first, &cache.get(dim)));
+            let by_id = cache.get_by_model_id(first.model_id()).unwrap();
+            assert!(Arc::ptr_eq(&first, &by_id));
+            assert!(
+                cache
+                    .get_dyn(&format!("hashed-char-ngram-v2-{requested}d"))
+                    .is_none()
+            );
+        }
+        assert_eq!(cache.len(), 2);
+    }
+
+    #[test]
+    fn static_word_table_checks_dimensions_and_truncated_entries() {
+        let header = |dim: u32, count: u32| {
+            let mut bytes = STATIC_WORD_TABLE_MAGIC.to_vec();
+            bytes.extend_from_slice(&dim.to_le_bytes());
+            bytes.extend_from_slice(&count.to_le_bytes());
+            bytes
+        };
+        for dim in [0, MAX_EMBED_DIM as u32 + 1, u32::MAX] {
+            assert!(StaticWordTableEmbedder::from_bytes(&header(dim, 0)).is_err());
+        }
+        let mut full = header(MAX_EMBED_DIM as u32, 1);
+        full.extend_from_slice(&[1, 0, b'a']);
+        full.resize(full.len() + MAX_EMBED_DIM, 1);
+        let table = StaticWordTableEmbedder::from_bytes(&full).unwrap();
+        assert_eq!(table.dim(), MAX_EMBED_DIM);
+        assert_eq!(table.model_id(), "static-word-table-i8-v1");
+        assert_eq!(table.vocab_size(), 1);
+        assert!(StaticWordTableEmbedder::from_bytes(&full[..full.len() - 1]).is_err());
+        let mut bytes = header(4, u32::MAX);
+        assert!(StaticWordTableEmbedder::from_bytes(&bytes).is_err());
+        bytes.extend_from_slice(&u16::MAX.to_le_bytes());
+        assert!(StaticWordTableEmbedder::from_bytes(&bytes).is_err());
+        let mut bytes = header(4, 1);
+        bytes.extend_from_slice(&[1, 0, b'a', 1, 2, 3]);
+        assert!(StaticWordTableEmbedder::from_bytes(&bytes).is_err());
     }
 
     #[test]

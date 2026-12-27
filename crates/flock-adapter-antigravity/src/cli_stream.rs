@@ -9,6 +9,7 @@
 //!   `text_delta`, `tool_info`, `subagent_info`) -> `result` (`conversation_id`, `status`,
 //!   `response`, `usage`).
 
+use crate::layout::validate_session_id;
 use flock_core::{FlockError, Result, StreamDeltaKind, StreamDeltaPayload, WsUiEvent};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -46,9 +47,10 @@ impl AgyCliMode {
 
     pub fn project_id(&self) -> Option<&str> {
         match self {
-            Self::New { project_id, .. } => {
-                project_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
-            }
+            Self::New { project_id, .. } => project_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
             Self::Resume { .. } => None,
         }
     }
@@ -85,12 +87,11 @@ pub fn build_agy_args(mode: &AgyCliMode, prompt: &str, skip_permissions: bool) -
         args.push(dir.to_string());
     }
 
-    if let AgyCliMode::Resume { session_id, .. } = mode {
-        let trimmed = session_id.trim();
-        if !trimmed.is_empty() {
-            args.push("--resume".to_string());
-            args.push(trimmed.to_string());
-        }
+    if let AgyCliMode::Resume { session_id, .. } = mode
+        && validate_session_id(session_id)
+    {
+        args.push("--resume".to_string());
+        args.push(session_id.clone());
     }
 
     args
@@ -181,11 +182,6 @@ impl AgyStreamParser {
                     deltas.push(self.make_delta(
                         StreamDeltaKind::Status,
                         format!("Initialized Antigravity session {cid}"),
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
                     ));
                 }
             }
@@ -197,16 +193,23 @@ impl AgyStreamParser {
                     .get("status")
                     .and_then(Value::as_str)
                     .map(str::to_string);
-                let is_err = val.get("is_error").and_then(Value::as_bool).unwrap_or(false)
-                    || status
-                        .as_deref()
-                        .is_some_and(|s| s.eq_ignore_ascii_case("error") || s.eq_ignore_ascii_case("failed"));
+                let is_err = val
+                    .get("is_error")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    || status.as_deref().is_some_and(|s| {
+                        s.eq_ignore_ascii_case("error") || s.eq_ignore_ascii_case("failed")
+                    });
 
                 self.status = status;
                 self.is_error |= is_err;
                 if let Some(err_str) = val
                     .get("error")
-                    .and_then(|e| e.as_str().map(str::to_string).or_else(|| e.get("message").and_then(Value::as_str).map(str::to_string)))
+                    .and_then(|e| {
+                        e.as_str().map(str::to_string).or_else(|| {
+                            e.get("message").and_then(Value::as_str).map(str::to_string)
+                        })
+                    })
                     .filter(|s| !s.trim().is_empty())
                 {
                     self.is_error = true;
@@ -225,15 +228,7 @@ impl AgyStreamParser {
                     self.final_response = Some(resp.to_string());
                     if self.accumulated_text.trim().is_empty() {
                         self.accumulated_text.push_str(resp);
-                        deltas.push(self.make_delta(
-                            StreamDeltaKind::Text,
-                            resp.to_string(),
-                            None,
-                            None,
-                            None,
-                            None,
-                            None,
-                        ));
+                        deltas.push(self.make_delta(StreamDeltaKind::Text, resp.to_string()));
                     }
                 }
             }
@@ -246,15 +241,10 @@ impl AgyStreamParser {
                     .unwrap_or("agy stream error")
                     .to_string();
                 self.error_message = Some(msg.clone());
-                deltas.push(self.make_delta(
-                    StreamDeltaKind::Status,
-                    msg,
-                    None,
-                    None,
-                    None,
-                    None,
-                    Some(true),
-                ));
+                deltas.push(StreamDeltaPayload {
+                    is_error: Some(true),
+                    ..self.make_delta(StreamDeltaKind::Status, msg)
+                });
             }
             _ => {}
         }
@@ -292,15 +282,7 @@ impl AgyStreamParser {
             } else {
                 format!("Subagent {name} ({status}): {task}")
             };
-            deltas.push(self.make_delta(
-                StreamDeltaKind::Status,
-                msg,
-                None,
-                None,
-                None,
-                None,
-                None,
-            ));
+            deltas.push(self.make_delta(StreamDeltaKind::Status, msg));
         }
 
         match step_kind {
@@ -323,15 +305,7 @@ impl AgyStreamParser {
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
                 if let Some(msg) = label {
-                    deltas.push(self.make_delta(
-                        StreamDeltaKind::Status,
-                        msg.to_string(),
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                    ));
+                    deltas.push(self.make_delta(StreamDeltaKind::Status, msg.to_string()));
                 }
             }
             _ => {
@@ -353,15 +327,7 @@ impl AgyStreamParser {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
         {
-            deltas.push(self.make_delta(
-                StreamDeltaKind::Thinking,
-                thinking.to_string(),
-                None,
-                None,
-                None,
-                None,
-                None,
-            ));
+            deltas.push(self.make_delta(StreamDeltaKind::Thinking, thinking.to_string()));
         }
 
         if let Some(text) = val
@@ -373,15 +339,7 @@ impl AgyStreamParser {
             .filter(|s| !s.is_empty())
         {
             self.accumulated_text.push_str(text);
-            deltas.push(self.make_delta(
-                StreamDeltaKind::Text,
-                text.to_string(),
-                None,
-                None,
-                None,
-                None,
-                None,
-            ));
+            deltas.push(self.make_delta(StreamDeltaKind::Text, text.to_string()));
         }
     }
 
@@ -428,9 +386,9 @@ impl AgyStreamParser {
             .or_else(|| info.get("isError"))
             .and_then(Value::as_bool)
             .or_else(|| {
-                info.get("status").and_then(Value::as_str).map(|s| {
-                    s.eq_ignore_ascii_case("error") || s.eq_ignore_ascii_case("failed")
-                })
+                info.get("status")
+                    .and_then(Value::as_str)
+                    .map(|s| s.eq_ignore_ascii_case("error") || s.eq_ignore_ascii_case("failed"))
             });
 
         let dedup_key = call_id
@@ -442,40 +400,26 @@ impl AgyStreamParser {
             && (dedup_key.is_empty() || self.seen_tool_calls.insert(dedup_key));
 
         if should_emit_call {
-            deltas.push(self.make_delta(
-                StreamDeltaKind::ToolCall,
-                String::new(),
-                call_id.clone(),
-                tool_name.clone(),
-                input,
-                None,
-                None,
-            ));
+            deltas.push(StreamDeltaPayload {
+                call_id: call_id.clone(),
+                tool_name: tool_name.clone(),
+                tool_input: input,
+                ..self.make_delta(StreamDeltaKind::ToolCall, String::new())
+            });
         }
 
         if let Some(out) = output.filter(|s| !s.trim().is_empty()) {
-            deltas.push(self.make_delta(
-                StreamDeltaKind::ToolResult,
-                String::new(),
+            deltas.push(StreamDeltaPayload {
                 call_id,
                 tool_name,
-                None,
-                Some(out),
+                tool_output: Some(out),
                 is_error,
-            ));
+                ..self.make_delta(StreamDeltaKind::ToolResult, String::new())
+            });
         }
     }
 
-    fn make_delta(
-        &self,
-        kind: StreamDeltaKind,
-        delta: String,
-        call_id: Option<String>,
-        tool_name: Option<String>,
-        tool_input: Option<String>,
-        tool_output: Option<String>,
-        is_error: Option<bool>,
-    ) -> StreamDeltaPayload {
+    fn make_delta(&self, kind: StreamDeltaKind, delta: String) -> StreamDeltaPayload {
         StreamDeltaPayload {
             peer_id: self.peer_id.clone(),
             session_id: self.session_id.clone(),
@@ -483,11 +427,11 @@ impl AgyStreamParser {
             message_id: self.message_id.clone(),
             kind,
             delta,
-            call_id,
-            tool_name,
-            tool_input,
-            tool_output,
-            is_error,
+            call_id: None,
+            tool_name: None,
+            tool_input: None,
+            tool_output: None,
+            is_error: None,
         }
     }
 
@@ -531,17 +475,23 @@ pub async fn run_agy_cli(
     timeout: Duration,
     skip_permissions: bool,
 ) -> Result<AgyCliRunOutcome> {
-    let args = build_agy_args(mode, prompt, skip_permissions);
-    #[cfg(windows)]
-    let args = if agy_bin
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
+    if let AgyCliMode::Resume { session_id, .. } = mode
+        && !validate_session_id(session_id)
     {
-        normalize_windows_batch_args(args)
-    } else {
-        args
-    };
+        return Err(FlockError::InvalidRequest(
+            "Invalid Antigravity session ID".into(),
+        ));
+    }
+    let mut args = build_agy_args(mode, prompt, skip_permissions);
+    if cfg!(windows)
+        && agy_bin
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
+    {
+        for arg in &mut args {
+            *arg = arg.replace(['\r', '\n'], " ");
+        }
+    }
     let mut cmd = Command::new(agy_bin);
     cmd.args(&args)
         .stdin(Stdio::null())
@@ -665,26 +615,13 @@ pub async fn run_agy_cli(
     })
 }
 
-/// Rust rejects CR/LF in arguments passed to Windows `.cmd`/`.bat` shims because batch
-/// arguments cannot be escaped safely across newlines. Collapse them to spaces before spawn.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn normalize_windows_batch_args(args: Vec<String>) -> Vec<String> {
-    args.into_iter()
-        .map(|arg| {
-            arg.replace("\r\n", "  ")
-                .replace(['\r', '\n'], "  ")
-        })
-        .collect()
-}
-
 fn extract_conversation_id(val: &Value) -> Option<String> {
     val.get("conversation_id")
         .or_else(|| val.get("conversationId"))
         .or_else(|| val.get("session_id"))
         .or_else(|| val.get("sessionId"))
         .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| validate_session_id(s))
         .map(str::to_string)
 }
 
@@ -696,19 +633,4 @@ fn json_to_opt_string(v: &Value) -> Option<String> {
         return (!s.is_empty()).then(|| s.to_string());
     }
     serde_json::to_string(v).ok()
-}
-
-#[cfg(test)]
-mod batch_arg_tests {
-    use super::*;
-
-    #[test]
-    fn normalize_windows_batch_args_flattens_newlines_without_dropping_content() {
-        let args = normalize_windows_batch_args(vec![
-            "-p=line1\r\nline2\nline3\rline4".to_string(),
-            "--output-format".to_string(),
-        ]);
-        assert_eq!(args[0], "-p=line1  line2  line3  line4");
-        assert_eq!(args[1], "--output-format");
-    }
 }

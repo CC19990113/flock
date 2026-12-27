@@ -8,10 +8,11 @@
 use crate::layout::{APP_DATA_DIR_NAMES, AntigravityLayout, validate_session_id};
 use crate::summaries_db::{
     ConversationSummary, read_registered_workspaces, read_summaries_from_paths,
+    read_summaries_reporting,
 };
 use crate::transcript::{
-    TranscriptEventKind, extract_work_record_from_transcript, has_truncated_fields,
-    infer_workspace_from_paths, parse_transcript_file,
+    TranscriptEventKind, complete_utf8_lines, extract_work_record_from_transcript,
+    has_truncated_fields, infer_workspace_from_paths, parse_transcript_file,
 };
 use chrono::DateTime;
 use flock_sessiongraph::parse::format_tool_result_text;
@@ -23,18 +24,54 @@ use flock_sessiongraph::{
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{Error, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
+use std::sync::{Arc, Mutex, RwLock};
 
 /// First-class Antigravity scanner for Flock SessionGraph.
 #[derive(Debug, Default)]
 pub struct AntigravitySessionScanner {
     /// Optional explicit layout (used in hermetic tests or when injecting a custom `$GEMINI_HOME`).
     layout: Option<AntigravityLayout>,
-    /// Cached `conversation_summaries.db` entries populated during `scan()` so parallel `parse()`
-    /// calls do not re-open SQLite for every transcript file.
-    summaries_cache: RwLock<HashMap<String, ConversationSummary>>,
+    // A loaded empty map is a negative result for this DB, never for other roots.
+    summaries_cache: RwLock<HashMap<PathBuf, Arc<HashMap<String, ConversationSummary>>>>,
+    previous: Mutex<PreviousScan>,
+}
+
+#[derive(Debug, Default)]
+struct PreviousScan {
+    index: PathBuf,
+    roots: Vec<PathBuf>,
+    sessions: Vec<DiscoveredSession>,
+}
+
+/// Machine-readable outcome of an Antigravity filesystem scan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanHealthStatus {
+    Healthy,
+    Missing,
+    PermissionDenied,
+    SharingViolation,
+    PartialFailure,
+}
+
+/// One filesystem error retained by [`ScanHealth`] instead of being silently converted to an
+/// empty session list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanFailure {
+    pub path: PathBuf,
+    pub status: ScanHealthStatus,
+    pub message: String,
+}
+
+/// Health-aware scan result. Callers that only implement the legacy scanner trait can continue
+/// using `scan()`, while maintenance code can inspect `status` before replacing an old index.
+#[derive(Debug, Clone)]
+pub struct ScanHealth {
+    pub sessions: Vec<DiscoveredSession>,
+    pub status: ScanHealthStatus,
+    pub failures: Vec<ScanFailure>,
+    pub missing_roots: Vec<PathBuf>,
 }
 
 impl AntigravitySessionScanner {
@@ -47,7 +84,7 @@ impl AntigravitySessionScanner {
     pub fn with_layout(layout: AntigravityLayout) -> Self {
         Self {
             layout: Some(layout),
-            summaries_cache: RwLock::new(HashMap::new()),
+            ..Self::default()
         }
     }
 
@@ -79,17 +116,24 @@ impl AntigravitySessionScanner {
         (vec![root.to_path_buf()], dbs)
     }
 
-    fn lookup_summary(&self, conversation_id: &str, brain_dir: &Path) -> Option<ConversationSummary> {
-        if let Ok(cache) = self.summaries_cache.read() {
-            if let Some(found) = cache.get(conversation_id) {
-                return Some(found.clone());
-            }
+    fn lookup_summary(
+        &self,
+        conversation_id: &str,
+        brain_dir: &Path,
+    ) -> Option<ConversationSummary> {
+        let db_path = brain_dir
+            .parent()?
+            .parent()?
+            .join("conversation_summaries.db");
+        if let Some(cache) = self.summaries_cache.read().ok()?.get(&db_path) {
+            return cache.get(conversation_id).cloned();
         }
-        // Fallback for direct `parse()` calls without a preceding `scan()`.
-        let app_dir = brain_dir.parent().and_then(Path::parent)?;
-        let db_path = app_dir.join("conversation_summaries.db");
-        let summaries = read_summaries_from_paths(&[db_path]);
-        summaries.get(conversation_id).cloned()
+        // Direct parse without scan. Recheck under the write lock for concurrent callers.
+        let mut caches = self.summaries_cache.write().ok()?;
+        let cache = caches.entry(db_path).or_insert_with_key(|path| {
+            Arc::new(read_summaries_from_paths(std::slice::from_ref(path)))
+        });
+        cache.get(conversation_id).cloned()
     }
 }
 
@@ -117,32 +161,110 @@ impl SessionSourceScanner for AntigravitySessionScanner {
         config.antigravity_root.clone()
     }
 
-    fn scan(&self, config: &SessionGraphConfig) -> Vec<DiscoveredSession> {
-        let (brain_roots, db_paths) = self.resolve_brain_and_db_roots(config);
-        if brain_roots.is_empty() {
-            return Vec::new();
-        }
+    fn scan_with_health(
+        &self,
+        config: &SessionGraphConfig,
+    ) -> flock_sessiongraph::ScanOutcome<DiscoveredSession> {
+        self.scan_for_index(config, None)
+    }
 
-        let summaries = read_summaries_from_paths(&db_paths);
-        if let Ok(mut cache) = self.summaries_cache.write() {
-            *cache = summaries.clone();
-        }
-
-        let mut by_id: HashMap<String, DiscoveredSession> = HashMap::new();
-        for brain_root in brain_roots {
-            for discovered in scan_brain_root(&brain_root, &summaries) {
-                match by_id.get(&discovered.id_fallback) {
-                    Some(existing) if existing.mtime >= discovered.mtime => {}
-                    _ => {
-                        by_id.insert(discovered.id_fallback.clone(), discovered);
-                    }
+    fn scan_for_index(
+        &self,
+        config: &SessionGraphConfig,
+        previous: Option<&flock_sessiongraph::write::ExistingIndex>,
+    ) -> flock_sessiongraph::ScanOutcome<DiscoveredSession> {
+        use flock_sessiongraph::{ScanHealth as Health, ScanIssue, ScanOutcome};
+        let report = AntigravitySessionScanner::scan_with_health(self, config);
+        let issues = report
+            .failures
+            .into_iter()
+            .map(|f| ScanIssue {
+                path: f.path,
+                health: match f.status {
+                    ScanHealthStatus::SharingViolation => Health::SharingViolation,
+                    ScanHealthStatus::PermissionDenied => Health::PermissionDenied,
+                    ScanHealthStatus::Missing => Health::RootMissing,
+                    _ => Health::IoError,
+                },
+                message: f.message,
+            })
+            .collect();
+        let mut outcome = ScanOutcome::from_parts(report.sessions, issues, self.root_path(config));
+        // One absent app root may contain the only copy of a previously indexed conversation.
+        if outcome.issues.is_empty() {
+            if report.status == ScanHealthStatus::Missing {
+                outcome.health = Health::RootMissing;
+            } else if !report.missing_roots.is_empty() {
+                // Uninstalled siblings must not block pruning in a restored root.
+                // Without a snapshot we cannot rule out previously indexed sessions.
+                let missing: Vec<_> = report
+                    .missing_roots
+                    .iter()
+                    .map(|root| {
+                        flock_sessiongraph::write::normalize_source_key(&root.to_string_lossy())
+                    })
+                    .collect();
+                if previous.is_none_or(|rows| {
+                    rows.values().any(|row| {
+                        row.source == self.source_id()
+                            && missing.iter().any(|root| Path::new(&row.source_key).starts_with(root))
+                    })
+                }) {
+                    outcome.health = Health::Partial;
                 }
             }
         }
+        outcome
+    }
 
-        let mut out: Vec<DiscoveredSession> = by_id.into_values().collect();
-        out.sort_by(|a, b| a.id_fallback.cmp(&b.id_fallback));
-        out
+    fn scan(&self, config: &SessionGraphConfig) -> Vec<DiscoveredSession> {
+        let mut previous = self.previous.lock().unwrap_or_else(|e| e.into_inner());
+        let mut report = self.scan_with_health(config);
+        let (roots, _) = self.resolve_brain_and_db_roots(config);
+        if roots.is_empty() {
+            return report.sessions;
+        }
+        let same_source = previous.index == config.index_path && previous.roots == roots;
+        if !report.failures.is_empty() || !report.missing_roots.is_empty() {
+            // The legacy engine removes every unseen source_path. Retain watermarks
+            // on incomplete scans, including the first scan after process restart.
+            let old = if same_source {
+                std::mem::take(&mut previous.sessions)
+            } else {
+                indexed_sessions(&config.index_path, &roots)
+            };
+            let mut seen: std::collections::HashSet<_> = report
+                .sessions
+                .iter()
+                .map(|s| s.source_path.clone())
+                .collect();
+            let mut retained = 0;
+            for session in old {
+                if (!report.failures.is_empty()
+                    || report
+                        .missing_roots
+                        .iter()
+                        .any(|root| session.file_path.starts_with(root)))
+                    && seen.insert(session.source_path.clone())
+                {
+                    report.sessions.push(session);
+                    retained += 1;
+                }
+            }
+            if retained > 0 || report.status != ScanHealthStatus::Healthy {
+                tracing::warn!(status = ?report.status, failures = report.failures.len(), retained,
+                    "Incomplete Antigravity session scan");
+            }
+            report
+                .sessions
+                .sort_by(|a, b| a.id_fallback.cmp(&b.id_fallback));
+        }
+        *previous = PreviousScan {
+            index: config.index_path.clone(),
+            roots,
+            sessions: report.sessions.clone(),
+        };
+        report.sessions
     }
 
     fn scan_workspaces(&self, config: &SessionGraphConfig) -> Vec<DiscoveredWorkspace> {
@@ -183,10 +305,10 @@ impl SessionSourceScanner for AntigravitySessionScanner {
         let mut last_event_time = 0i64;
 
         for event in &parsed.events {
-            if let Some(ts) = event.time_ms {
-                if ts > last_event_time {
-                    last_event_time = ts;
-                }
+            if let Some(ts) = event.time_ms
+                && ts > last_event_time
+            {
+                last_event_time = ts;
             }
             let event_time = event.time_ms.unwrap_or(last_event_time);
 
@@ -214,18 +336,18 @@ impl SessionSourceScanner for AntigravitySessionScanner {
                     } else {
                         current_turn
                     };
-                    if let Some(c) = content {
-                        if !c.trim().is_empty() {
-                            push_entry(
-                                &mut entries,
-                                "assistant",
-                                c.clone(),
-                                event.step_index,
-                                event_time,
-                                Some(turn_num),
-                                limits.max_entry_chars,
-                            );
-                        }
+                    if let Some(c) = content
+                        && !c.trim().is_empty()
+                    {
+                        push_entry(
+                            &mut entries,
+                            "assistant",
+                            c.clone(),
+                            event.step_index,
+                            event_time,
+                            Some(turn_num),
+                            limits.max_entry_chars,
+                        );
                     }
                     for call in tool_calls {
                         let tool_text = if call.args_text.is_empty() {
@@ -258,12 +380,8 @@ impl SessionSourceScanner for AntigravitySessionScanner {
                     } else {
                         current_turn
                     };
-                    let text = format_tool_result_text(
-                        tool_name.as_deref(),
-                        None,
-                        *is_error,
-                        output,
-                    );
+                    let text =
+                        format_tool_result_text(tool_name.as_deref(), None, *is_error, output);
                     if !text.is_empty() {
                         push_entry(
                             &mut entries,
@@ -342,18 +460,18 @@ impl SessionSourceScanner for AntigravitySessionScanner {
             .as_ref()
             .and_then(|s| s.parent_conversation_id.clone());
 
-        if let Some(ref title_text) = title {
-            if !title_text.trim().is_empty() {
-                push_entry(
-                    &mut entries,
-                    "title",
-                    title_text.clone(),
-                    0,
-                    last_at,
-                    None,
-                    limits.max_entry_chars,
-                );
-            }
+        if let Some(ref title_text) = title
+            && !title_text.trim().is_empty()
+        {
+            push_entry(
+                &mut entries,
+                "title",
+                title_text.clone(),
+                0,
+                last_at,
+                None,
+                limits.max_entry_chars,
+            );
         }
 
         Ok(ParsedSession {
@@ -403,8 +521,101 @@ impl SessionSourceScanner for AntigravitySessionScanner {
     }
 }
 
+impl AntigravitySessionScanner {
+    /// Returns fresh discoveries and errors. Missing optional sibling roots are listed
+    /// separately. Never prune a failed or missing root from this result.
+    pub fn scan_with_health(&self, config: &SessionGraphConfig) -> ScanHealth {
+        let (brain_roots, db_paths) = self.resolve_brain_and_db_roots(config);
+        let mut failures = Vec::new();
+        let summaries = Arc::new(read_summaries_reporting(&db_paths, |path, error| {
+            failures.push(scan_failure(path, &error));
+        }));
+        if let Ok(mut cache) = self.summaries_cache.write() {
+            *cache = db_paths
+                .into_iter()
+                .map(|path| (path, summaries.clone()))
+                .collect();
+        }
+        let mut by_id: HashMap<String, DiscoveredSession> = HashMap::new();
+        let mut missing_roots = Vec::new();
+        let mut opened = 0;
+        for root in brain_roots {
+            let entries = match fs::read_dir(&root) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    missing_roots.push(root);
+                    continue;
+                }
+                Err(error) => {
+                    failures.push(scan_failure(&root, &error));
+                    continue;
+                }
+            };
+            opened += 1;
+            for discovered in scan_brain_root(&root, entries, &summaries, &mut failures) {
+                if by_id
+                    .get(&discovered.id_fallback)
+                    .is_none_or(|s| s.mtime < discovered.mtime)
+                {
+                    by_id.insert(discovered.id_fallback.clone(), discovered);
+                }
+            }
+        }
+        let mut sessions: Vec<_> = by_id.into_values().collect();
+        sessions.sort_by(|a, b| a.id_fallback.cmp(&b.id_fallback));
+        let status = scan_status(opened, &failures);
+        ScanHealth {
+            sessions,
+            status,
+            failures,
+            missing_roots,
+        }
+    }
+}
+
+// Use only transcript paths reconstructed from the configured roots and validated IDs.
+// Never open an arbitrary file path supplied by the index.
+fn indexed_sessions(index: &Path, roots: &[PathBuf]) -> Vec<DiscoveredSession> {
+    let Some(state) = flock_sessiongraph::write::read_index_state(index) else {
+        return Vec::new();
+    };
+    state
+        .sessions
+        .into_values()
+        .filter(|s| s.source == "antigravity")
+        .filter_map(|row| {
+            let file_path = roots
+                .iter()
+                .filter_map(|root| AntigravityLayout::transcript_path_in(root, &row.id))
+                .find(|path| path.as_path() == Path::new(&row.source_path))?;
+            Some(DiscoveredSession {
+                source: "antigravity",
+                source_path: row.source_path,
+                session_dir: file_path.ancestors().nth(3)?.to_path_buf(),
+                payload: DiscoveredPayload::File(file_path.clone()),
+                file_path,
+                workspace_fallback: row.workspace,
+                id_fallback: row.id,
+                mtime: row.mtime,
+                size: row.size,
+            })
+        })
+        .collect()
+}
+
+fn scan_status(opened: usize, failures: &[ScanFailure]) -> ScanHealthStatus {
+    match failures.first() {
+        None if opened == 0 => ScanHealthStatus::Missing,
+        None => ScanHealthStatus::Healthy,
+        Some(first) if opened == 0 && failures.iter().all(|f| f.status == first.status) => {
+            first.status
+        }
+        Some(_) => ScanHealthStatus::PartialFailure,
+    }
+}
+
 /// Reads one raw event from an Antigravity `transcript.jsonl` file at `seq` (`step_index`,
-/// falling back to 0-based line index), lazily hydrating `truncated_fields` from sibling
+/// falling back to the one-based physical line sequence), lazily hydrating `truncated_fields` from sibling
 /// `transcript_full.jsonl` when present.
 pub fn read_raw_event_from_source(
     source_path: &Path,
@@ -413,11 +624,11 @@ pub fn read_raw_event_from_source(
     if seq < 0 || !source_path.is_file() {
         return Ok(None);
     }
-    let text = fs::read_to_string(source_path)
+    let bytes = fs::read(source_path)
         .map_err(|e| SessionGraphError::Io(format!("read {}: {e}", source_path.display())))?;
 
-    let mut matched: Option<(usize, Value)> = None;
-    for (idx, raw_line) in text.split('\n').enumerate() {
+    let mut matched = None;
+    for (line_seq, raw_line) in complete_utf8_lines(&bytes, false) {
         let line = raw_line.trim();
         if line.is_empty() {
             continue;
@@ -428,24 +639,23 @@ pub fn read_raw_event_from_source(
         if !compact.is_object() {
             continue;
         }
-        let step_index = json_i64(&compact, "step_index").unwrap_or(idx as i64);
-        if step_index == seq {
-            matched = Some((idx, compact));
+        let step_index = json_i64(&compact, "step_index");
+        if step_index.unwrap_or(line_seq as i64) == seq {
+            matched = Some((line_seq, step_index, compact));
             break;
         }
     }
 
-    let Some((line_idx, compact)) = matched else {
+    let Some((line_seq, step_index, compact)) = matched else {
         return Ok(None);
     };
 
     let hydrated = if has_truncated_fields(&compact) {
-        hydrate_from_transcript_full(source_path, seq, line_idx, compact)
+        hydrate_from_transcript_full(source_path, step_index, line_seq, compact)
     } else {
         compact
     };
 
-    let event_seq = json_i64(&hydrated, "step_index").unwrap_or(seq);
     let event_time = hydrated
         .get("created_at")
         .and_then(Value::as_str)
@@ -460,7 +670,7 @@ pub fn read_raw_event_from_source(
         .to_owned();
 
     Ok(Some(json!({
-        "seq": event_seq,
+        "seq": seq,
         "time": event_time,
         "type": event_type,
         "record": hydrated,
@@ -469,16 +679,16 @@ pub fn read_raw_event_from_source(
 
 fn hydrate_from_transcript_full(
     transcript_path: &Path,
-    target_step: i64,
-    target_line_idx: usize,
+    target_step: Option<i64>,
+    target_line_seq: usize,
     compact: Value,
 ) -> Value {
     let full_path = AntigravityLayout::transcript_full_path_for(transcript_path);
-    let Ok(full_text) = fs::read_to_string(&full_path) else {
+    let Ok(full_bytes) = fs::read(&full_path) else {
         return compact;
     };
     let mut by_line_idx: Option<Value> = None;
-    for (idx, raw_line) in full_text.split('\n').enumerate() {
+    for (line_seq, raw_line) in complete_utf8_lines(&full_bytes, false) {
         let line = raw_line.trim();
         if line.is_empty() {
             continue;
@@ -489,10 +699,10 @@ fn hydrate_from_transcript_full(
         if !val.is_object() {
             continue;
         }
-        if json_i64(&val, "step_index") == Some(target_step) {
+        if target_step.is_some() && json_i64(&val, "step_index") == target_step {
             return val;
         }
-        if idx == target_line_idx {
+        if line_seq == target_line_seq {
             by_line_idx = Some(val);
         }
     }
@@ -519,34 +729,81 @@ fn detect_gemini_home_from_brain_root(root: &Path) -> Option<PathBuf> {
     app_dir.parent().map(Path::to_path_buf)
 }
 
+fn classify_scan_error(error: &Error) -> ScanHealthStatus {
+    // ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION have unrelated meanings on Unix.
+    #[cfg(windows)]
+    if matches!(error.raw_os_error(), Some(32 | 33)) {
+        return ScanHealthStatus::SharingViolation;
+    }
+    match error.kind() {
+        ErrorKind::NotFound => ScanHealthStatus::Missing,
+        ErrorKind::PermissionDenied => ScanHealthStatus::PermissionDenied,
+        _ => ScanHealthStatus::PartialFailure,
+    }
+}
+
+fn scan_failure(path: &Path, error: &Error) -> ScanFailure {
+    ScanFailure {
+        path: path.to_path_buf(),
+        status: classify_scan_error(error),
+        message: error.to_string(),
+    }
+}
+
 fn scan_brain_root(
     brain_root: &Path,
+    entries: fs::ReadDir,
     summaries: &HashMap<String, ConversationSummary>,
+    failures: &mut Vec<ScanFailure>,
 ) -> Vec<DiscoveredSession> {
-    let entries = match fs::read_dir(brain_root) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Vec::new(),
-        Err(_) => return Vec::new(),
-    };
-
     let mut found = Vec::new();
-    for entry in entries.flatten() {
-        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                failures.push(scan_failure(brain_root, &error));
+                continue;
+            }
+        };
+        let is_dir = match entry.file_type() {
+            Ok(file_type) => file_type.is_dir(),
+            Err(error) => {
+                failures.push(scan_failure(&entry.path(), &error));
+                continue;
+            }
+        };
         if !is_dir {
             continue;
         }
         let brain_dir = entry.path();
         let conversation_id = entry.file_name().to_string_lossy().into_owned();
-        if !validate_session_id(&conversation_id) {
+        let Some(transcript) = AntigravityLayout::transcript_path_in(brain_root, &conversation_id)
+        else {
             continue;
+        };
+        match fs::metadata(&transcript) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => {
+                failures.push(scan_failure(
+                    &transcript,
+                    &Error::other("transcript is not a file"),
+                ));
+                continue;
+            }
+            // Brain directories without a transcript are normal.
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => {
+                failures.push(scan_failure(&transcript, &error));
+                continue;
+            }
         }
-        let transcript = brain_dir
-            .join(".system_generated")
-            .join("logs")
-            .join("transcript.jsonl");
-        let metadata = match fs::metadata(&transcript) {
-            Ok(meta) if meta.is_file() => meta,
-            _ => continue,
+        // Metadata alone may succeed on an unreadable or exclusively locked file.
+        let metadata = match fs::File::open(&transcript).and_then(|file| file.metadata()) {
+            Ok(meta) => meta,
+            Err(error) => {
+                failures.push(scan_failure(&transcript, &error));
+                continue;
+            }
         };
         let file_mtime = mtime_millis(&metadata);
         let summary_mtime = summaries
@@ -740,8 +997,16 @@ mod tests {
             compact_lines[3].clone(),
         ];
 
-        fs::write(logs.join("transcript.jsonl"), format!("{}\n", compact_lines.join("\n"))).unwrap();
-        fs::write(logs.join("transcript_full.jsonl"), format!("{}\n", full_lines.join("\n"))).unwrap();
+        fs::write(
+            logs.join("transcript.jsonl"),
+            format!("{}\n", compact_lines.join("\n")),
+        )
+        .unwrap();
+        fs::write(
+            logs.join("transcript_full.jsonl"),
+            format!("{}\n", full_lines.join("\n")),
+        )
+        .unwrap();
 
         let index_path = tmp.path().join("sessiongraph.db");
         let mut cfg = SessionGraphConfig::isolated(&index_path);
@@ -772,10 +1037,12 @@ mod tests {
         assert_eq!(tr_heavy["toolSummary"]["toolName"], "run_command");
         assert_eq!(tr_heavy["toolSummary"]["status"], "error");
         assert_eq!(tr_heavy["toolSummary"]["exitCode"], 101);
-        assert!(tr_heavy["toolSummary"]["errorHint"]
-            .as_str()
-            .unwrap()
-            .contains("error[E0308]"));
+        assert!(
+            tr_heavy["toolSummary"]["errorHint"]
+                .as_str()
+                .unwrap()
+                .contains("error[E0308]")
+        );
 
         let tr_short = entries
             .iter()
@@ -800,10 +1067,12 @@ mod tests {
             .find(|e| e["kind"] == "tool_result" && e["eventSeq"] == 3)
             .unwrap();
         assert!(raw_tr.get("folded").is_none());
-        assert!(raw_tr["text"]
-            .as_str()
-            .unwrap()
-            .contains("note: compiler detail line"));
+        assert!(
+            raw_tr["text"]
+                .as_str()
+                .unwrap()
+                .contains("note: compiler detail line")
+        );
     }
 
     #[test]
@@ -865,12 +1134,206 @@ mod tests {
             "full untruncated compiler error output"
         );
 
-        assert!(read_raw_event_from_source(&transcript, 99).unwrap().is_none());
-        assert!(read_raw_event_from_source(&transcript, -1).unwrap().is_none());
+        assert!(
+            read_raw_event_from_source(&transcript, 99)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            read_raw_event_from_source(&transcript, -1)
+                .unwrap()
+                .is_none()
+        );
         assert!(
             read_raw_event_from_source(&tmp.path().join("missing.jsonl"), 1)
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn scan_with_health_reports_missing_root_without_returning_an_empty_healthy_scan() {
+        let tmp = TempDir::new().unwrap();
+        let missing = tmp.path().join("missing-brain");
+        let mut config = SessionGraphConfig::isolated(tmp.path().join("index.db"));
+        config.antigravity_root = Some(missing.clone());
+        let health = AntigravitySessionScanner::new().scan_with_health(&config);
+        assert_eq!(health.status, ScanHealthStatus::Missing);
+        assert!(health.sessions.is_empty());
+        assert_eq!(health.missing_roots, vec![missing]);
+        assert!(health.failures.is_empty());
+    }
+
+    fn fixture(root: &Path, id: &str) -> PathBuf {
+        let path = AntigravityLayout::transcript_path_in(root, id).unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"{\"type\":\"USER_INPUT\",\"content\":\"hello\"}\n").unwrap();
+        path
+    }
+
+    #[test]
+    fn scan_health_distinguishes_denied_roots_from_file_failures() {
+        let error = Error::from(ErrorKind::PermissionDenied);
+        let denied = scan_failure(Path::new("brain"), &error);
+        assert_eq!(
+            scan_status(0, std::slice::from_ref(&denied)),
+            ScanHealthStatus::PermissionDenied
+        );
+        assert_eq!(scan_status(1, &[denied]), ScanHealthStatus::PartialFailure);
+        #[cfg(windows)]
+        for code in [32, 33] {
+            let failure = scan_failure(Path::new("brain"), &Error::from_raw_os_error(code));
+            assert_eq!(
+                scan_status(0, &[failure]),
+                ScanHealthStatus::SharingViolation
+            );
+        }
+    }
+
+    #[test]
+    fn partial_scan_reports_the_bad_file_and_legacy_scan_preserves_then_prunes() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("brain");
+        let mut config = SessionGraphConfig::isolated(tmp.path().join("index.db"));
+        config.antigravity_root = Some(root.clone());
+        let scanner = AntigravitySessionScanner::new();
+        let bad = fixture(&root, "before");
+        assert_eq!(scanner.scan(&config).len(), 1);
+        fs::remove_file(&bad).unwrap();
+        fs::create_dir(&bad).unwrap();
+        fixture(&root, "after");
+        let health = scanner.scan_with_health(&config);
+        assert_eq!(health.status, ScanHealthStatus::PartialFailure);
+        assert_eq!(health.sessions.len(), 1);
+        assert_eq!(health.sessions[0].id_fallback, "after");
+        assert_eq!(health.failures[0].path, bad);
+        assert_eq!(scanner.scan(&config).len(), 2);
+        fs::remove_dir(&bad).unwrap();
+        assert_eq!(
+            scanner.scan_with_health(&config).status,
+            ScanHealthStatus::Healthy
+        );
+        assert_eq!(scanner.scan(&config).len(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn scan_reports_windows_exclusive_transcript_lock() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("brain");
+        let mut config = SessionGraphConfig::isolated(tmp.path().join("index.db"));
+        config.antigravity_root = Some(root.clone());
+        let path = fixture(&root, "locked");
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        let scanner = AntigravitySessionScanner::new();
+        let health = scanner.scan_with_health(&config);
+        assert_eq!(health.status, ScanHealthStatus::PartialFailure);
+        assert_eq!(
+            health.failures[0].status,
+            ScanHealthStatus::SharingViolation
+        );
+        assert_eq!(health.failures[0].path, path);
+        drop(lock);
+        assert_eq!(
+            scanner.scan_with_health(&config).status,
+            ScanHealthStatus::Healthy
+        );
+    }
+
+    #[test]
+    fn missing_root_after_restart_does_not_delete_incremental_index() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("antigravity").join("brain");
+        let transcript = fixture(&root, "preserved");
+        let index = tmp.path().join("index.db");
+        let run = || {
+            let mut config = SessionGraphConfig::isolated(&index);
+            config.antigravity_root = Some(root.clone());
+            let mut engine = flock_sessiongraph::SessionGraphEngine::new(config);
+            engine.replace_scanner(Box::new(AntigravitySessionScanner::new()));
+            engine
+                .index(flock_sessiongraph::IndexRequest::default())
+                .unwrap()
+        };
+        assert_eq!(run().sessions, 1);
+        fs::rename(&root, tmp.path().join("offline")).unwrap();
+        // One optional sibling remains accessible.
+        fs::create_dir_all(tmp.path().join("antigravity-cli/brain")).unwrap();
+        let report = run();
+        assert_eq!(report.removed, 0);
+        let state = flock_sessiongraph::write::read_index_state(&index).unwrap();
+        let key = flock_sessiongraph::write::normalize_source_key(transcript.to_str().unwrap());
+        assert_eq!(state.sessions[&key].id, "preserved");
+        fs::create_dir_all(&root).unwrap();
+        assert_eq!(run().removed, 1);
+    }
+
+    #[test]
+    fn unavailable_summaries_report_partial_failure_without_hiding_transcripts() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("brain");
+        let mut config = SessionGraphConfig::isolated(tmp.path().join("index.db"));
+        config.antigravity_root = Some(root.clone());
+        fixture(&root, "readable");
+        let db = tmp.path().join("conversation_summaries.db");
+        fs::write(&db, b"corrupted database").unwrap();
+        let report = AntigravitySessionScanner::new().scan_with_health(&config);
+        assert_eq!(report.status, ScanHealthStatus::PartialFailure);
+        assert_eq!(report.failures[0].path, db);
+        assert_eq!(report.sessions[0].id_fallback, "readable");
+    }
+
+    #[test]
+    fn summary_misses_are_cached_per_root_until_rescan() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("first/brain");
+        let other = tmp.path().join("second/brain");
+        let scanner = AntigravitySessionScanner::new();
+        assert!(scanner.lookup_summary("a", &root.join("a")).is_none());
+        for dir in [&root, &other] {
+            fs::create_dir_all(dir).unwrap();
+            let db = dir.parent().unwrap().join("conversation_summaries.db");
+            let conn = rusqlite::Connection::open(db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE conversation_summaries (conversation_id TEXT);
+                                INSERT INTO conversation_summaries VALUES ('a');",
+            )
+            .unwrap();
+        }
+        assert!(scanner.lookup_summary("a", &root.join("a")).is_none());
+        assert!(scanner.lookup_summary("a", &other.join("a")).is_some());
+        let mut config = SessionGraphConfig::isolated(tmp.path().join("index.db"));
+        config.antigravity_root = Some(root.clone());
+        scanner.scan_with_health(&config);
+        assert!(scanner.lookup_summary("a", &root.join("a")).is_some());
+    }
+
+    #[test]
+    fn raw_event_reader_skips_invalid_utf8_line_and_keeps_following_event() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("transcript.jsonl");
+        let mut bytes = b"{\"type\":\"USER_INPUT\",\"content\":\"\xff\"}\n".to_vec();
+        bytes.extend_from_slice(
+            b"{\"type\":\"USER_INPUT\",\"content\":\"short\",\"truncated_fields\":true}\r\n",
+        );
+        bytes.extend_from_slice(b"{\"type\":\"USER_INPUT\",\"content\":\"tail\"}");
+        fs::write(&path, bytes).unwrap();
+        let mut full = b"\xff\n".to_vec();
+        full.extend_from_slice("{\"type\":\"USER_INPUT\",\"content\":\"中文 😀\"}\r\n".as_bytes());
+        fs::write(tmp.path().join("transcript_full.jsonl"), full).unwrap();
+        assert!(read_raw_event_from_source(&path, 1).unwrap().is_none());
+        assert!(read_raw_event_from_source(&path, 3).unwrap().is_none());
+        let event = read_raw_event_from_source(&path, 2).unwrap().unwrap();
+        assert_eq!(event["seq"], 2);
+        assert_eq!(event["record"]["content"], "中文 😀");
+        let parsed = parse_transcript_file(&path).unwrap();
+        assert_eq!(parsed.events.len(), 1);
+        assert_eq!(parsed.events[0].step_index, 2);
+        assert_eq!(parsed.first_user_text.as_deref(), Some("中文 😀"));
     }
 }

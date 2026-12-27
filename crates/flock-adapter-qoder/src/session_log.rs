@@ -14,9 +14,12 @@ use flock_sessiongraph::{
 };
 use serde_json::Value;
 use std::collections::HashMap;
-use std::fs;
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
 
+/// Maximum bytes before LF. Read one extra byte to distinguish LF from overflow.
+const MAX_LOG_LINE_BYTES: usize = 1024 * 1024;
 const MAX_WORK_STEP_CHARS: usize = 8_000;
 const DEFAULT_MAX_WORK_STEPS: usize = 100;
 const TIME_MATCH_WINDOW_MS: i64 = 10 * 60 * 1_000;
@@ -107,14 +110,24 @@ pub struct ParsedQoderLog {
     pub turns: Vec<QoderParsedTurn>,
 }
 
+struct ToolCallOrigin {
+    turn_index: i64,
+    name: String,
+}
+
 /// Reads and parses a Qoder JSONL transcript file (strictly read-only).
 pub fn parse_qoder_log_file(path: &Path) -> Result<ParsedQoderLog, String> {
-    let text = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    Ok(parse_qoder_jsonl(&text))
+    File::open(path)
+        .and_then(|file| parse_qoder_reader(BufReader::new(file)))
+        .map_err(|e| format!("read {}: {e}", path.display()))
 }
 
 /// Parses Qoder JSONL text in a single pass.
 pub fn parse_qoder_jsonl(text: &str) -> ParsedQoderLog {
+    parse_qoder_reader(text.as_bytes()).expect("reading a byte slice cannot fail")
+}
+
+fn parse_qoder_reader(mut reader: impl BufRead) -> io::Result<ParsedQoderLog> {
     let mut session_id: Option<String> = None;
     let mut cwd: Option<String> = None;
     let mut title: Option<String> = None;
@@ -126,9 +139,28 @@ pub fn parse_qoder_jsonl(text: &str) -> ParsedQoderLog {
     let mut last_assistant_text: Option<String> = None;
     let mut entries: Vec<QoderLogEntry> = Vec::new();
     let mut turns: Vec<QoderParsedTurn> = Vec::new();
-    let mut tool_names: HashMap<String, String> = HashMap::new();
+    let mut calls = HashMap::new();
 
-    for (idx, raw_line) in text.split('\n').enumerate() {
+    let mut buf = Vec::new();
+    let mut seq = 0;
+    loop {
+        buf.clear();
+        let n = reader
+            .by_ref()
+            .take((MAX_LOG_LINE_BYTES + 1) as u64)
+            .read_until(b'\n', &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        // Keep physical line numbers even for discarded or partially written records.
+        seq += 1;
+        if n > MAX_LOG_LINE_BYTES && !buf.ends_with(b"\n") {
+            reader.skip_until(b'\n')?;
+            continue;
+        }
+        let Ok(raw_line) = std::str::from_utf8(&buf) else {
+            continue;
+        };
         let line = raw_line.trim();
         if line.is_empty() {
             continue;
@@ -150,15 +182,17 @@ pub fn parse_qoder_jsonl(text: &str) -> ParsedQoderLog {
         {
             session_id = Some(sid.to_owned());
         }
-        if cwd.is_none()
-            && let Some(dir) = string_field(&record, "cwd")
-                .or_else(|| string_field(&record, "workspace"))
-                .or_else(|| string_field(&record, "working_dir"))
-                .or_else(|| string_field(&record, "workingDir"))
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        {
-            cwd = Some(dir.to_owned());
+        if cwd.is_none() {
+            cwd = ["cwd", "working_dir", "workingDir"]
+                .into_iter()
+                .filter_map(|key| string_field(&record, key))
+                .map(normalize_workspace_path)
+                .find(|path| !path.is_empty())
+                .or_else(|| {
+                    string_field(&record, "workspace")
+                        .map(decode_workspace_slug)
+                        .filter(|path| !path.is_empty())
+                });
         }
 
         let time = time_field(&record);
@@ -171,7 +205,6 @@ pub fn parse_qoder_jsonl(text: &str) -> ParsedQoderLog {
             }
         }
         let event_time = time.unwrap_or(last_at);
-        let seq = (idx + 1) as i64;
 
         let rec_type = string_field(&record, "type")
             .or_else(|| string_field(&record, "role"))
@@ -227,7 +260,7 @@ pub fn parse_qoder_jsonl(text: &str) -> ParsedQoderLog {
                     continue;
                 };
 
-                // Record embedded tool_result blocks into the active turn's WorkRecord steps.
+                // Resolve embedded results before starting a turn for any new user text.
                 if let Some(blocks) = content.as_array() {
                     for block in blocks {
                         if string_field(block, "type") == Some("tool_result") {
@@ -235,7 +268,7 @@ pub fn parse_qoder_jsonl(text: &str) -> ParsedQoderLog {
                                 &mut turns,
                                 &mut turn_seq,
                                 &mut entries,
-                                &tool_names,
+                                &calls,
                                 block,
                                 seq,
                                 event_time,
@@ -327,11 +360,10 @@ pub fn parse_qoder_jsonl(text: &str) -> ParsedQoderLog {
                                 push_tool_use_step(
                                     turn,
                                     &mut entries,
-                                    &mut tool_names,
+                                    &mut calls,
                                     block,
                                     seq,
                                     event_time,
-                                    current_turn_idx,
                                 );
                             }
                             _ => {}
@@ -368,23 +400,14 @@ pub fn parse_qoder_jsonl(text: &str) -> ParsedQoderLog {
                 }
                 let turn = turns.last_mut().expect("turns non-empty");
                 turn.touch_time(event_time);
-                let current_turn_idx = turn.turn_index;
-                push_tool_use_step(
-                    turn,
-                    &mut entries,
-                    &mut tool_names,
-                    &record,
-                    seq,
-                    event_time,
-                    current_turn_idx,
-                );
+                push_tool_use_step(turn, &mut entries, &mut calls, &record, seq, event_time);
             }
             "tool_result" => {
                 push_tool_result_step(
                     &mut turns,
                     &mut turn_seq,
                     &mut entries,
-                    &tool_names,
+                    &calls,
                     &record,
                     seq,
                     event_time,
@@ -434,7 +457,7 @@ pub fn parse_qoder_jsonl(text: &str) -> ParsedQoderLog {
     let created_at = first_at.unwrap_or(0);
     let final_last_at = last_at.max(created_at);
 
-    ParsedQoderLog {
+    Ok(ParsedQoderLog {
         session_id,
         cwd: cwd.unwrap_or_default(),
         title: title.or(summary_title),
@@ -445,29 +468,87 @@ pub fn parse_qoder_jsonl(text: &str) -> ParsedQoderLog {
         last_assistant_text,
         entries,
         turns,
+    })
+}
+
+pub(crate) fn tool_call_id(block: &Value) -> Option<String> {
+    ["tool_use_id", "call_id", "id"]
+        .into_iter()
+        .filter_map(|key| string_field(block, key))
+        .map(str::trim)
+        .find(|id| !id.is_empty())
+        .map(str::to_owned)
+}
+
+fn tool_error(block: &Value) -> Option<&Value> {
+    block.get("error").filter(|value| match value {
+        Value::Null => false,
+        Value::Bool(flag) => *flag,
+        Value::Number(code) => code.as_f64() != Some(0.0),
+        Value::String(text) => !text.trim().is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(fields) => !fields.is_empty(),
+    })
+}
+
+pub(crate) fn tool_result_payload(block: &Value) -> Option<&Value> {
+    ["content", "result", "output"]
+        .into_iter()
+        .filter_map(|key| block.get(key))
+        .find(|value| !value.is_null() && !value.as_str().is_some_and(|s| s.trim().is_empty()))
+        .or_else(|| tool_error(block))
+}
+
+/// Logs and live deltas must agree, including when a failure contradicts a false flag.
+pub(crate) fn tool_result_is_error(block: &Value) -> Option<bool> {
+    let flag = block.get("is_error").and_then(Value::as_bool);
+    let camel_flag = block.get("isError").and_then(Value::as_bool);
+    let failed = string_field(block, "status")
+        .map(str::trim)
+        .is_some_and(|status| {
+            status.eq_ignore_ascii_case("error") || status.eq_ignore_ascii_case("failed")
+        });
+    let nonzero_exit = ["exit_code", "exitCode"].iter().any(|key| {
+        block.get(key).is_some_and(|code| {
+            code.as_f64().is_some_and(|n| n != 0.0)
+                || code
+                    .as_str()
+                    .is_some_and(|s| s.trim().parse::<i64>().is_ok_and(|n| n != 0))
+        })
+    });
+    if flag == Some(true)
+        || camel_flag == Some(true)
+        || failed
+        || nonzero_exit
+        || tool_error(block).is_some()
+    {
+        Some(true)
+    } else {
+        flag.or(camel_flag)
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn push_tool_use_step(
     turn: &mut QoderParsedTurn,
     entries: &mut Vec<QoderLogEntry>,
-    tool_names: &mut HashMap<String, String>,
+    calls: &mut HashMap<String, ToolCallOrigin>,
     block: &Value,
     seq: i64,
     event_time: i64,
-    current_turn_idx: i64,
 ) {
     let name = string_field(block, "name")
         .or_else(|| string_field(block, "tool_name"))
         .unwrap_or("tool")
         .to_owned();
-    let call_id = string_field(block, "id")
-        .or_else(|| string_field(block, "tool_use_id"))
-        .or_else(|| string_field(block, "call_id"))
-        .map(str::to_owned);
+    let call_id = tool_call_id(block);
     if let Some(ref cid) = call_id {
-        tool_names.insert(cid.clone(), name.clone());
+        calls.insert(
+            cid.clone(),
+            ToolCallOrigin {
+                turn_index: turn.turn_index,
+                name: name.clone(),
+            },
+        );
     }
     let input_val = block.get("input").or_else(|| block.get("arguments"));
     let args = argument_text(input_val);
@@ -485,7 +566,7 @@ fn push_tool_use_step(
         entries.push(QoderLogEntry {
             seq,
             time: event_time,
-            turn: current_turn_idx,
+            turn: turn.turn_index,
             kind: QoderLogEntryKind::Tool { text: tool_text },
         });
     }
@@ -502,12 +583,11 @@ fn push_tool_use_step(
     });
 }
 
-#[allow(clippy::too_many_arguments)]
 fn push_tool_result_step(
     turns: &mut Vec<QoderParsedTurn>,
     turn_seq: &mut i64,
     entries: &mut Vec<QoderLogEntry>,
-    tool_names: &HashMap<String, String>,
+    calls: &HashMap<String, ToolCallOrigin>,
     block: &Value,
     seq: i64,
     event_time: i64,
@@ -516,27 +596,19 @@ fn push_tool_result_step(
         *turn_seq = 1;
         turns.push(QoderParsedTurn::new(1, event_time));
     }
-    let turn = turns.last_mut().expect("turns non-empty");
+    let call_id = tool_call_id(block);
+    let origin = call_id.as_ref().and_then(|id| calls.get(id));
+    // Turns are append-only and numbered from one. A late result must not change
+    // the active turn or consume the mapping for subsequent output fragments.
+    let turn_index = origin.map_or(*turn_seq, |call| call.turn_index);
+    let turn = &mut turns[(turn_index - 1) as usize];
     turn.touch_time(event_time);
-    let call_id = string_field(block, "tool_use_id")
-        .or_else(|| string_field(block, "call_id"))
-        .or_else(|| string_field(block, "id"))
-        .map(str::to_owned);
     let tool_name = string_field(block, "name")
         .or_else(|| string_field(block, "tool_name"))
         .map(str::to_owned)
-        .or_else(|| {
-            call_id
-                .as_ref()
-                .and_then(|cid| tool_names.get(cid).cloned())
-        });
-    let output = argument_text(
-        block
-            .get("content")
-            .or_else(|| block.get("result"))
-            .or_else(|| block.get("output")),
-    );
-    let is_err = block.get("is_error").and_then(Value::as_bool);
+        .or_else(|| origin.map(|call| call.name.clone()));
+    let is_err = tool_result_is_error(block);
+    let output = argument_text(tool_result_payload(block));
     if !output.trim().is_empty() || is_err == Some(true) {
         turn.steps.push(WorkRecordStep {
             seq,
@@ -549,8 +621,6 @@ fn push_tool_result_step(
             tool_output: Some(output.clone()),
             is_error: is_err,
         });
-    }
-    if !output.trim().is_empty() {
         entries.push(QoderLogEntry {
             seq,
             time: event_time,
@@ -647,12 +717,7 @@ pub fn to_parsed_session(
                 output,
                 is_error,
             } => {
-                let text = format_tool_result_text(
-                    tool_name.as_deref(),
-                    None,
-                    *is_error,
-                    output,
-                );
+                let text = format_tool_result_text(tool_name.as_deref(), None, *is_error, output);
                 if !text.is_empty() {
                     push_entry(
                         &mut entries,
@@ -811,10 +876,7 @@ fn select_matching_turn<'a>(
             None => 0,
         };
 
-        if content_score == 0
-            && target_ms.is_some()
-            && time_distance > TIME_MATCH_WINDOW_MS
-        {
+        if content_score == 0 && target_ms.is_some() && time_distance > TIME_MATCH_WINDOW_MS {
             continue;
         }
 
@@ -884,16 +946,73 @@ fn argument_text(value: Option<&Value>) -> String {
     }
 }
 
-/// Decodes a dash-encoded project folder slug fallback when `cwd` is absent from the JSONL.
+fn has_drive_root(path: &str) -> bool {
+    matches!(path.as_bytes(), [letter, b':', b'/' | b'\\', ..] if letter.is_ascii_alphabetic())
+}
+
+/// Normalize log paths lexically, even when the host uses a different path syntax.
+/// Keep parent components intact since resolving them can depend on symlinks.
+pub fn normalize_workspace_path(path: &str) -> String {
+    let slashes = path.trim().replace('\\', "/");
+    let device = slashes
+        .strip_prefix("//?/")
+        .or_else(|| slashes.strip_prefix("//./"));
+    let path = device.unwrap_or(&slashes);
+    let unc_device = device.is_some()
+        && path
+            .get(..4)
+            .is_some_and(|s| s.eq_ignore_ascii_case("UNC/"));
+    let unc = unc_device || (path.starts_with("//") && !path.starts_with("///") && path.len() > 2);
+    let (root, rest) = if unc_device {
+        ("//", &path[4..])
+    } else if unc {
+        ("//", &path[2..])
+    } else if has_drive_root(path) {
+        path.split_at(3)
+    } else if path.starts_with('/') {
+        ("/", path)
+    } else {
+        ("", path)
+    };
+
+    let mut normalized = String::with_capacity(path.len());
+    normalized.push_str(root);
+    let mut count = 0;
+    for part in rest.split('/').filter(|p| !p.is_empty() && *p != ".") {
+        if count != 0 {
+            normalized.push('/');
+        }
+        normalized.push_str(part);
+        count += 1;
+    }
+    if unc && count == 2 {
+        normalized.push('/');
+    }
+    normalized
+}
+
+/// Build a comparison key without changing the display spelling of a logged workspace.
+pub fn workspace_path_key(path: &str) -> String {
+    let mut key = normalize_workspace_path(path);
+    if has_drive_root(&key) || key.starts_with("//") {
+        key.make_ascii_lowercase();
+    }
+    key
+}
+
+/// A project folder name cannot be decoded reliably. Only trust absolute fallbacks.
 pub fn decode_workspace_slug(slug: &str) -> String {
-    let trimmed = slug.trim();
-    if trimmed.is_empty() {
+    let raw = slug.trim();
+    if !raw.starts_with('/') && !raw.starts_with(r"\\") && !has_drive_root(raw) {
         return String::new();
     }
-    if trimmed.starts_with('/') || trimmed.contains('\\') || trimmed.contains(':') {
-        return trimmed.to_owned();
-    }
-    trimmed.to_owned()
+    let path = normalize_workspace_path(raw);
+    let absolute = if let Some(unc) = path.strip_prefix("//") {
+        unc.split('/').filter(|p| !p.is_empty()).take(2).count() == 2
+    } else {
+        path.starts_with('/') || has_drive_root(&path)
+    };
+    if absolute { path } else { String::new() }
 }
 
 fn string_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
@@ -1007,5 +1126,295 @@ pub fn fallback_title_from_text(text: &str) -> Option<String> {
         Some(format!("{clipped}…"))
     } else {
         Some(clipped)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::TempDir;
+
+    fn parse_bytes(bytes: &[u8]) -> ParsedQoderLog {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("log.jsonl");
+        fs::write(&path, bytes).unwrap();
+        parse_qoder_log_file(&path).unwrap()
+    }
+
+    #[test]
+    fn bad_utf8_record_does_not_hide_later_records() {
+        let log = parse_bytes(
+            b"{\"type\":\"user\",\"content\":\"\xff\"}\n{\"type\":\"user\",\"content\":\"ok\"}\n",
+        );
+        assert_eq!(log.turn_count, 1);
+        assert_eq!(log.entries[0].seq, 2);
+        assert_eq!(log.first_user_text.as_deref(), Some("ok"));
+    }
+
+    #[test]
+    fn truncated_multibyte_tail_keeps_complete_records() {
+        for ch in ["星", "🌏"] {
+            for cut in 1..ch.len() {
+                let mut bytes =
+                    b"{\"type\":\"user\",\"text\":\"ok\"}\n{\"type\":\"assistant\",\"text\":\""
+                        .to_vec();
+                bytes.extend_from_slice(&ch.as_bytes()[..cut]);
+                let log = parse_bytes(&bytes);
+                assert_eq!(log.entries.len(), 1);
+                assert_eq!(log.first_user_text.as_deref(), Some("ok"));
+                assert!(log.last_assistant_text.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn crlf_and_unterminated_utf8_records_are_valid() {
+        let text = concat!(
+            "{\"type\":\"user\",\"content\":\"你好🌏\"}\r\n",
+            "{\"type\":\"assistant\",\"text\":\"收到📌\"}"
+        );
+        let log = parse_bytes(text.as_bytes());
+        assert_eq!(log.first_user_text.as_deref(), Some("你好🌏"));
+        assert_eq!(log.last_assistant_text.as_deref(), Some("收到📌"));
+        assert_eq!(log.entries, parse_qoder_jsonl(text).entries);
+    }
+
+    #[test]
+    fn line_limit_is_inclusive_with_or_without_lf() {
+        let row = r#"{"type":"user","text":"ok"}"#;
+        let exact = row.to_owned() + &" ".repeat(MAX_LOG_LINE_BYTES - row.len());
+        let log = parse_qoder_jsonl(&format!("{exact}\n{exact} \n{exact}"));
+        assert_eq!(log.entries.len(), 2);
+        assert_eq!(log.entries[0].seq, 1);
+        assert_eq!(log.entries[1].seq, 3);
+    }
+
+    #[test]
+    fn oversized_line_is_drained_once_even_with_a_valid_json_suffix() {
+        // Generate the padding on demand so neither the fixture nor the parser
+        // needs a buffer the size of the discarded line.
+        let stream = io::repeat(b' ')
+            .take((MAX_LOG_LINE_BYTES * 8) as u64)
+            .chain(&b"{\"type\":\"user\",\"text\":\"drop\"}\n{\"type\":\"user\",\"text\":\"keep\"}"[..]);
+        let log = parse_qoder_reader(BufReader::with_capacity(509, stream)).unwrap();
+        assert_eq!(log.turn_count, 1);
+        assert_eq!(log.entries[0].seq, 2);
+        assert_eq!(log.first_user_text.as_deref(), Some("keep"));
+    }
+
+    #[test]
+    fn workspace_roots_and_separators_are_host_independent() {
+        for (raw, expected) in [
+            ("///a//./b/", "/a/b"),
+            ("/Repos//Alpha/./", "/Repos/Alpha"),
+            ("////", "/"),
+            (r"\\server\share\dir", "//server/share/dir"),
+            (r"\\server\share\", "//server/share/"),
+            (r"\\?\UNC\server\share\.\dir\", "//server/share/dir"),
+            (r"\\?\C:\Repo\.\sub\", "C:/Repo/sub"),
+            (r"\\.\D:\Repo\\thing\", "D:/Repo/thing"),
+            ("C:////./", "C:/"),
+            ("/repo/../other/", "/repo/../other"),
+        ] {
+            assert_eq!(normalize_workspace_path(raw), expected, "{raw}");
+            assert_eq!(normalize_workspace_path(expected), expected);
+            assert_eq!(decode_workspace_slug(raw), expected, "{raw}");
+        }
+        assert_eq!(workspace_path_key(r"\\?\C:\Repo\.\Sub\"), "c:/repo/sub");
+        assert_ne!(workspace_path_key("/Repo"), workspace_path_key("/repo"));
+        assert_ne!(workspace_path_key("C:/"), workspace_path_key("C:"));
+    }
+
+    #[test]
+    fn only_absolute_paths_can_replace_a_missing_workspace() {
+        for slug in [
+            "",
+            "repo-alpha",
+            "-work-repo-alpha",
+            "plain/name",
+            r"plain\name",
+            "C:relative",
+            "1:/name",
+            r"\rooted",
+            "//server",
+            "./C:/fake",
+        ] {
+            assert_eq!(decode_workspace_slug(slug), "", "{slug}");
+        }
+        let limits = ParseLimits {
+            max_entry_chars: 100,
+            tool_call_chars: 100,
+        };
+        let log = parse_qoder_jsonl(r#"{"type":"user","text":"hello","workspace":"repo-alpha"}"#);
+        assert!(log.cwd.is_empty());
+        let working_dir = parse_qoder_jsonl(
+            r#"{"cwd":"","workspace":"repo-alpha","workingDir":"/work//Alpha/."}"#,
+        );
+        assert_eq!(working_dir.cwd, "/work/Alpha");
+        assert!(
+            to_parsed_session(&log, "id", "repo-alpha", 0, &limits)
+                .cwd
+                .is_empty()
+        );
+        assert_eq!(
+            to_parsed_session(&log, "id", r"\\?\C:\Repo\.\sub\", 0, &limits).cwd,
+            "C:/Repo/sub"
+        );
+    }
+
+    #[test]
+    fn late_results_stay_with_the_call_without_switching_the_active_turn() {
+        let rows = [
+            r#"{"type":"user","text":"first","time":1}"#,
+            r#"{"type":"assistant","content":[{"type":"tool_use","id":"a","name":"Read"}]}"#,
+            r#"{"type":"user","text":"second","time":2}"#,
+            r#"{"type":"tool_call","call_id":"b","name":"Write"}"#,
+            r#"{"type":"tool_result","call_id":"b","output":"early","time":3}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"a","content":"late"}]},"time":5}"#,
+            r#"{"type":"tool_result","call_id":"unknown","output":"orphan","time":6}"#,
+            r#"{"type":"tool_result","call_id":"a","result":"more","time":7}"#,
+            r#"{"type":"tool_result","output":"no ID","time":8}"#,
+            r#"{"type":"assistant","text":"done","time":9}"#,
+        ].join("\n");
+        let log = parse_qoder_jsonl(&rows);
+        assert_eq!(log.turn_count, 2);
+        let first = &log.turns[0];
+        let second = &log.turns[1];
+        assert_eq!((first.end_time, second.end_time), (7000, 9000));
+        assert_eq!(first.steps.len(), 3);
+        for step in &first.steps[1..] {
+            assert_eq!(step.call_id.as_deref(), Some("a"));
+            assert_eq!(step.tool_name.as_deref(), Some("Read"));
+        }
+        assert_eq!(second.steps[1].tool_name.as_deref(), Some("Write"));
+        assert_eq!(second.steps[2].call_id.as_deref(), Some("unknown"));
+        assert_eq!(second.steps[3].call_id, None);
+        assert_eq!(second.assistant_texts, ["done"]);
+
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("turns.jsonl");
+        fs::write(&path, rows).unwrap();
+        let record = extract_work_record_from_qoder_log(
+            &path,
+            &WorkRecordRequest {
+                source: Some("qoder".into()),
+                session_id: "turns".into(),
+                message_content: None,
+                target_time_ms: Some(1),
+                max_steps: None,
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(record.turn, Some(1));
+        assert_eq!(record.steps, first.steps);
+
+        let parsed = to_parsed_session(
+            &log,
+            "id",
+            "",
+            0,
+            &ParseLimits {
+                max_entry_chars: 200,
+                tool_call_chars: 200,
+            },
+        );
+        let turns: Vec<_> = parsed
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == "tool_result")
+            .map(|entry| (entry.seq, entry.turn))
+            .collect();
+        assert_eq!(
+            turns,
+            [
+                (5, Some(2)),
+                (6, Some(1)),
+                (7, Some(2)),
+                (8, Some(1)),
+                (9, Some(2))
+            ]
+        );
+    }
+
+    #[test]
+    fn tool_error_signals_agree_in_logs_and_streams() {
+        use crate::QoderStreamParser;
+        use serde_json::json;
+
+        for mut result in [
+            json!({"is_error":true}),
+            json!({"isError":true}),
+            json!({"status":"ErRoR"}),
+            json!({"status":"FAILED"}),
+            json!({"exit_code":-1}),
+            json!({"exitCode":2}),
+            json!({"exitCode":"3","is_error":false}),
+            json!({"error":"unavailable","content":null}),
+            json!({"error":{"message":"unavailable"}}),
+            json!({"is_error":false,"isError":true}),
+        ] {
+            result["type"] = json!("tool_result");
+            result["name"] = json!("flock_send");
+            let line = result.to_string();
+            let log = parse_qoder_jsonl(&line);
+            let step = &log.turns[0].steps[0];
+            assert_eq!(step.is_error, Some(true), "{line}");
+            if let Some(error) = result["error"].as_str() {
+                assert_eq!(step.tool_output.as_deref(), Some(error));
+            }
+            assert!(matches!(
+                log.entries[0].kind,
+                QoderLogEntryKind::ToolResult {
+                    is_error: Some(true),
+                    ..
+                }
+            ));
+            let mut stream = QoderStreamParser::new("qoder", "session", None, None);
+            let deltas = stream.parse_line(&line);
+            assert_eq!(deltas[0].is_error, step.is_error, "{line}");
+            assert!(!stream.sent_via_flock_send(), "{line}");
+            stream.parse_line(r#"{"type":"result","result":"recovered"}"#);
+            let summary = stream.finish();
+            assert!(!summary.is_error, "{line}");
+            assert_eq!(summary.final_response.as_deref(), Some("recovered"));
+        }
+    }
+
+    #[test]
+    fn embedded_tool_failure_and_final_run_failure_are_distinct() {
+        let mut stream = crate::QoderStreamParser::new("qoder", "session", None, None);
+        let deltas = stream.parse_line(
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","name":"flock_send","status":"FAILED"}]}}"#,
+        );
+        assert_eq!(deltas[0].is_error, Some(true));
+        assert!(!stream.sent_via_flock_send());
+        stream.parse_line(r#"{"type":"result","is_error":true,"result":"stopped"}"#);
+        let summary = stream.finish();
+        assert!(summary.is_error);
+        assert_eq!(summary.error_message.as_deref(), Some("stopped"));
+    }
+
+    #[test]
+    fn empty_errors_and_zero_exits_do_not_indicate_failure() {
+        use serde_json::json;
+
+        for empty in [
+            json!(null),
+            json!(" "),
+            json!({}),
+            json!([]),
+            json!(false),
+            json!(0),
+        ] {
+            let block = json!({"exitCode":0,"exit_code":"0","status":"ok","error":empty});
+            assert_eq!(tool_result_is_error(&block), None);
+        }
+        assert_eq!(tool_result_is_error(&json!({"isError":false})), Some(false));
+        assert_eq!(
+            tool_result_is_error(&json!({"is_error":false})),
+            Some(false)
+        );
     }
 }

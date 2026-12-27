@@ -1,26 +1,20 @@
 import { useEffect, useRef, useState } from "react";
 import { Database, RefreshCw, SlidersHorizontal } from "lucide-react";
 import { api, formatBytes } from "../../../../api";
-import { Badge, Button, ConfirmDialog } from "../../../../components/ui";
+import { Badge, Button, ConfirmDialog, ProgressBar } from "../../../../components/ui";
 import { usePreferences } from "../../../../PreferencesContext";
 import { fmt } from "../../../../i18n";
 import { useDesktop, useViewState, type LegacyPageProps } from "../../../../runtime";
 import type {
-  PeerStatusSummary,
-  Room,
   SessionGraphIndexResponse, SessionGraphProgressPayload, SessionGraphStatusResponse,
   SessionGraphWorkspacesResponse,
 } from "../../../../types";
 import { selectProgress } from "../../sync/view";
 import { useQueryMessages } from "./messages";
-import { IndexProgress } from "./IndexProgress";
 import styles from "./query.module.css";
 
 export type SessionGraphPageProps = LegacyPageProps["sessiongraph"] & {
   progress?: SessionGraphProgressPayload | null;
-  rooms?: Room[];
-  peers?: PeerStatusSummary[];
-  onNavigateToRoom?: (roomId: string) => void;
 };
 
 export function useIndexInfo(online: boolean, syncing = false) {
@@ -93,7 +87,7 @@ export function useIndexInfo(online: boolean, syncing = false) {
 export function IndexPanel({ info, online, syncing = false, progress, onOpenWizard }:
   SessionGraphPageProps & { info: ReturnType<typeof useIndexInfo> }) {
   const { sg, m } = useQueryMessages();
-  const { reducedMotion } = usePreferences();
+  const { t, reducedMotion } = usePreferences();
   const { sleeping } = useDesktop();
   const sync = selectProgress({ syncing, progress }, { foreground: !sleeping, visible: true, reducedMotion });
   const [confirm, setConfirm] = useState(false);
@@ -118,7 +112,12 @@ export function IndexPanel({ info, online, syncing = false, progress, onOpenWiza
         {status && m.stale} {error}
         <Button disabled={!online || busy} onClick={info.refresh}>{m.retry}</Button>
       </div>}
-      <IndexProgress sync={sync} />
+      {sync.running && <>
+        <span role="status">{t.wizard.phaseLabels[sync.phase ?? ""] ?? m.syncing}
+          {sync.value != null && " " + sync.value + "%"}</span>
+        <ProgressBar aria-label={m.syncing} value={sync.value} />
+      </>}
+      {sync.phase === "error" && <div role="alert" className={styles.problem}>{sync.error || m.syncingError}</div>}
       <div className={styles.line}>
         {onOpenWizard && <Button onClick={onOpenWizard} disabled={!online || busy}>
           <SlidersHorizontal size={15} aria-hidden />{sync.running ? m.syncing : sg.setupSourcesBtn}

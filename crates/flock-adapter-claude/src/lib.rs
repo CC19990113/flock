@@ -19,10 +19,14 @@
 pub mod assets;
 pub mod cli_stream;
 pub mod installer;
+mod jsonl;
 pub mod layout;
+mod message;
 pub mod runtime;
 pub mod session_log;
 pub mod sessiongraph;
+mod tool_result;
+mod workspace;
 
 pub use assets::ClaudeAssetProvider;
 pub use cli_stream::{

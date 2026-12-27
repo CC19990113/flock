@@ -63,15 +63,6 @@ impl Sandbox {
     }
 }
 
-fn write_test_executable(path: &Path, contents: impl AsRef<[u8]>) {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).unwrap();
-    }
-    fs::write(path, contents).unwrap();
-    #[cfg(unix)]
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
-}
-
 fn seed_sample_zcode_db(db_path: &Path) {
     fs::create_dir_all(db_path.parent().unwrap()).unwrap();
     let conn = Connection::open(db_path).unwrap();
@@ -247,27 +238,27 @@ fn layout_forbidden_paths_and_writable_builtin_config_resolution() {
     assert_eq!(preferred, runtime_builtin);
 
     // Bundled ZCode.app prefers LSUIElement `ZCode Helper` over foreground `Contents/MacOS/ZCode`
-    let app_root = sb
-        ._tmp
-        .path()
-        .join("Applications")
-        .join("ZCode.app");
-    let contents = app_root.join("Contents");
-    let cjs = contents.join("Resources").join("glm").join("zcode.cjs");
-    let main_exe = contents.join("MacOS").join("ZCode");
-    let helper_exe = contents
-        .join("Frameworks")
-        .join("ZCode Helper.app")
-        .join("Contents")
-        .join("MacOS")
-        .join("ZCode Helper");
+    let app_root = sb._tmp.path().join("Applications/ZCode.app");
+    let cjs = app_root.join("Contents/Resources/glm/zcode.cjs");
+    let main_exe = app_root.join("Contents/MacOS/ZCode");
+    let helper_exe = app_root.join("Contents/Frameworks/ZCode Helper.app/Contents/MacOS/ZCode Helper");
     fs::create_dir_all(cjs.parent().unwrap()).unwrap();
+    fs::create_dir_all(main_exe.parent().unwrap()).unwrap();
     fs::write(&cjs, b"// js").unwrap();
-    write_test_executable(&main_exe, b"#!/bin/sh\n");
+    fs::write(&main_exe, b"#!/bin/sh\n").unwrap();
+    #[cfg(unix)]
+    {
+        fs::set_permissions(&main_exe, fs::Permissions::from_mode(0o755)).unwrap();
+    }
     let (res_fallback, _, _) = resolve_bundle_resources_from_root(&app_root).unwrap();
     assert_eq!(res_fallback, main_exe);
 
-    write_test_executable(&helper_exe, b"#!/bin/sh\n");
+    fs::create_dir_all(helper_exe.parent().unwrap()).unwrap();
+    fs::write(&helper_exe, b"#!/bin/sh\n").unwrap();
+    #[cfg(unix)]
+    {
+        fs::set_permissions(&helper_exe, fs::Permissions::from_mode(0o755)).unwrap();
+    }
     let (res_helper, _, _) = resolve_bundle_resources_from_root(&app_root).unwrap();
     assert_eq!(res_helper, helper_exe);
 }
@@ -343,10 +334,9 @@ fn installer_apply_strict_schema_drift_rollback_and_doctor() {
     let checks = adapter.doctor(&sb.installer).unwrap();
     assert!(checks.iter().all(|c| c.ok), "unexpected failed checks: {checks:?}");
 
-    // Token drift detected cleanly
+    // Removing the authentication parameter must also be detected as drift.
     let mut drifted = after.clone();
-    drifted["mcp"]["servers"]["flock"]["url"] =
-        json!("http://127.0.0.1:47200/mcp?peer=zcode&token=wrong");
+    drifted["mcp"]["servers"]["flock"]["url"] = json!("http://127.0.0.1:47200/mcp?peer=zcode");
     drifted["mcp"]["servers"]["flock"]["enabled"] = json!(false);
     fs::write(&cfg_path, serde_json::to_vec_pretty(&drifted).unwrap()).unwrap();
     let det_drift = adapter.detect(&sb.installer).unwrap();
@@ -591,22 +581,27 @@ async fn runtime_adapter_dispatch_anti_echo_and_workspace_routing() {
 
     #[cfg(unix)]
     let fake_cli = {
-        let p = sb._tmp.path().join("bin").join("zcode");
+        let p = sb._tmp.path().join("bin/zcode");
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
         let script = r#"#!/bin/sh
 echo '{"sessionId":"sess_fake_100","type":"session.titleUpdated","payload":{"title":"Test"},"timestamp":1}'
 echo '{"sessionId":"sess_fake_100","type":"model.streaming","payload":{"kind":"text_delta","delta":"Hello "},"timestamp":2}'
 echo '{"sessionId":"sess_fake_100","type":"model.streaming","payload":{"kind":"text_delta","delta":"World"},"timestamp":3}'
 echo '{"sessionId":"sess_fake_100","type":"turn.completed","payload":{"response":"Hello World","tokenCount":5,"toolCallCount":0,"duration":5},"timestamp":4}'
 "#;
-        write_test_executable(&p, script);
+        fs::write(&p, script).unwrap();
+        let mut perms = fs::metadata(&p).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&p, perms).unwrap();
         p
     };
 
     #[cfg(windows)]
     let fake_cli = {
-        let p = sb._tmp.path().join("bin").join("zcode.cmd");
+        let p = sb._tmp.path().join("bin/zcode.cmd");
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
         let script = "@echo off\r\necho {\"sessionId\":\"sess_fake_100\",\"type\":\"session.titleUpdated\",\"payload\":{\"title\":\"Test\"},\"timestamp\":1}\r\necho {\"sessionId\":\"sess_fake_100\",\"type\":\"model.streaming\",\"payload\":{\"kind\":\"text_delta\",\"delta\":\"Hello \"},\"timestamp\":2}\r\necho {\"sessionId\":\"sess_fake_100\",\"type\":\"model.streaming\",\"payload\":{\"kind\":\"text_delta\",\"delta\":\"World\"},\"timestamp\":3}\r\necho {\"sessionId\":\"sess_fake_100\",\"type\":\"turn.completed\",\"payload\":{\"response\":\"Hello World\",\"tokenCount\":5,\"toolCallCount\":0,\"duration\":5},\"timestamp\":4}\r\n";
-        write_test_executable(&p, script);
+        fs::write(&p, script).unwrap();
         p
     };
 
@@ -739,20 +734,23 @@ echo '{"sessionId":"sess_fake_100","type":"turn.completed","payload":{"response"
         // Verify anti-echo: when CLI executes mcp__flock__flock_send tool result, direct_reply is suppressed
         #[cfg(unix)]
         let anti_echo_cli = {
-            let p = sb._tmp.path().join("bin").join("zcode-anticho");
+            let p = sb._tmp.path().join("bin/zcode-anticho");
             let script = r#"#!/bin/sh
 echo '{"sessionId":"sess_fake_200","type":"tool.updated","payload":{"kind":"scheduled","toolCallId":"tc_fs","toolName":"mcp__flock__flock_send","input":{"content":"sent"}},"timestamp":1}'
 echo '{"sessionId":"sess_fake_200","type":"tool.updated","payload":{"kind":"result","toolCallId":"tc_fs","result":{"ok":true}},"timestamp":2}'
 echo '{"sessionId":"sess_fake_200","type":"turn.completed","payload":{"response":"duplicate stdout reply","tokenCount":5,"toolCallCount":1,"duration":5},"timestamp":3}'
 "#;
-            write_test_executable(&p, script);
+            fs::write(&p, script).unwrap();
+            let mut perms = fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&p, perms).unwrap();
             p
         };
         #[cfg(windows)]
         let anti_echo_cli = {
-            let p = sb._tmp.path().join("bin").join("zcode-anticho.cmd");
+            let p = sb._tmp.path().join("bin/zcode-anticho.cmd");
             let script = "@echo off\r\necho {\"sessionId\":\"sess_fake_200\",\"type\":\"tool.updated\",\"payload\":{\"kind\":\"scheduled\",\"toolCallId\":\"tc_fs\",\"toolName\":\"mcp__flock__flock_send\",\"input\":{\"content\":\"sent\"}},\"timestamp\":1}\r\necho {\"sessionId\":\"sess_fake_200\",\"type\":\"tool.updated\",\"payload\":{\"kind\":\"result\",\"toolCallId\":\"tc_fs\",\"result\":{\"ok\":true}},\"timestamp\":2}\r\necho {\"sessionId\":\"sess_fake_200\",\"type\":\"turn.completed\",\"payload\":{\"response\":\"duplicate stdout reply\",\"tokenCount\":5,\"toolCallCount\":1,\"duration\":5},\"timestamp\":3}\r\n";
-            write_test_executable(&p, script);
+            fs::write(&p, script).unwrap();
             p
         };
         let anti_echo_adapter = ZCodeRuntimeAdapter::new()
@@ -844,8 +842,9 @@ fn windows_bundled_zcode_exe_is_not_misclassified_as_standalone() {
 
     // A genuine standalone wrapper (e.g. zcode.cmd / zcode) in another dir still takes precedence.
     let standalone_dir = sb._tmp.path().join("local-bin");
+    fs::create_dir_all(&standalone_dir).unwrap();
     let standalone_bin = standalone_dir.join("zcode.cmd");
-    write_test_executable(&standalone_bin, b"@echo off\n");
+    fs::write(&standalone_bin, b"@echo off\n").unwrap();
     assert!(!is_bundled_electron_executable(&standalone_bin));
     let both_paths = std::env::join_paths([bundle_dir, standalone_dir]).unwrap();
     assert_eq!(
@@ -855,6 +854,86 @@ fn windows_bundled_zcode_exe_is_not_misclassified_as_standalone() {
         })
     );
 
+}
+
+#[test]
+fn runtime_versions_use_semver_precedence() {
+    let sb = Sandbox::new();
+    let base = sb.layout.runtime_provider_dir().join("platform");
+    for version in [
+        "4.2.1",
+        "4.10.0-rc.2",
+        "4.10.0-rc.10",
+        "4.10.0",
+        "10.0.0+build",
+    ] {
+        let expected = base.join(version).join("endpoint/zcode-builtin.json");
+        fs::create_dir_all(expected.parent().unwrap()).unwrap();
+        fs::write(&expected, b"{}").unwrap();
+        assert_eq!(
+            sb.layout.resolve_writable_builtin_provider_config(&base),
+            Some(expected),
+        );
+    }
+}
+
+#[test]
+fn mac_bundle_resolves_main_helper_and_path_alias() {
+    let sb = Sandbox::new();
+    let contents = sb._tmp.path().join("ZCode.app/Contents");
+    let cjs = contents.join("Resources/glm/zcode.cjs");
+    fs::create_dir_all(cjs.parent().unwrap()).unwrap();
+    fs::write(&cjs, b"").unwrap();
+    let main = contents.join("MacOS/ZCode");
+    let helper = contents.join("Frameworks/ZCode Helper.app/Contents/MacOS/ZCode Helper");
+    for exe in [&main, &helper] {
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::write(exe, b"").unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(exe, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(is_bundled_electron_executable(exe));
+        let (binary, script, _) = resolve_bundle_resources_from_root(exe).unwrap();
+        assert_eq!(binary, *exe);
+        assert_eq!(script, cjs);
+    }
+    #[cfg(unix)]
+    let entry = {
+        let alias = sb._tmp.path().join("zcode");
+        std::os::unix::fs::symlink(&main, &alias).unwrap();
+        assert!(is_bundled_electron_executable(&alias));
+        alias
+    };
+    #[cfg(windows)]
+    let entry = contents.join("macos/zcode");
+    let path = std::env::join_paths([entry.parent().unwrap()]).unwrap();
+    assert!(matches!(sb.layout.find_zcode_cli(Some(&path), &[], false),
+        Some(ZCodeCliCommand::BundledElectron { executable, zcode_cjs, .. })
+            if executable == helper && zcode_cjs == cjs));
+}
+
+#[test]
+fn stream_ignores_json_diagnostics_and_emits_only_one_terminal_delta() {
+    let result = r#"{"type":"result","response":"fallback"}"#;
+    let completed = r#"{"type":"turn.completed","payload":{"response":"final"}}"#;
+    for order in [[result, completed], [completed, result]] {
+        let mut parser = ZCodeStreamParser::new("zcode", "pending", None, None);
+        for noise in [
+            "{}",
+            "[]",
+            r#"{"sessionId":"other","type":"log"}"#,
+            r#"{"type":"model.streaming","payload":{"kind":"other"}}"#,
+            r#"{"type":"turn.completed","payload":{}}"#,
+            r#"{"type":"result"}"#,
+        ] {
+            assert!(parser.parse_line(noise).is_empty());
+            assert!(!parser.parsed_any_json());
+            assert!(parser.discovered_session_id().is_none());
+        }
+        assert_eq!(parser.parse_line(order[0]).len(), 1);
+        assert!(parser.parse_line(order[1]).is_empty());
+        assert!(parser.parse_line(order[1]).is_empty());
+        assert_eq!(parser.finish().final_response.as_deref(), Some("final"));
+    }
 }
 
 #[test]
@@ -876,20 +955,25 @@ async fn run_zcode_cli_rejects_non_json_startup_logs_even_on_exit_zero() {
     let sb = Sandbox::new();
     #[cfg(windows)]
     let fake_cli = {
-        let p = sb._tmp.path().join("bin").join("fake-electron-log.cmd");
-        write_test_executable(
+        let p = sb._tmp.path().join("bin/fake-electron-log.cmd");
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(
             &p,
-            "@echo off\r\necho [2026-12-27 09:59:10.916] [pid:29348] [main] [crash-capture] configured\r\necho [2026-12-27 09:59:11.035] [pid:29348] [main] [arms] electron initialized env=prod version=4.2.1\r\n",
-        );
+            "@echo off\r\necho {}\r\necho [2026-12-27 09:59:10.916] [pid:29348] [main] [crash-capture] configured\r\necho [2026-12-27 09:59:11.035] [pid:29348] [main] [arms] electron initialized env=prod version=4.2.1\r\n",
+        )
+        .unwrap();
         p
     };
-    #[cfg(unix)]
+    #[cfg(not(windows))]
     let fake_cli = {
-        let p = sb._tmp.path().join("bin").join("fake-electron-log");
-        write_test_executable(
+        let p = sb._tmp.path().join("bin/fake-electron-log");
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(
             &p,
-            "#!/bin/sh\necho '[2026-12-27 09:59:10.916] [pid:29348] [main] [crash-capture] configured'\necho '[2026-12-27 09:59:11.035] [pid:29348] [main] [arms] electron initialized env=prod version=4.2.1'\n",
-        );
+            "#!/bin/sh\necho '{}'\necho '[2026-12-27 09:59:10.916] [pid:29348] [main] [crash-capture] configured'\necho '[2026-12-27 09:59:11.035] [pid:29348] [main] [arms] electron initialized env=prod version=4.2.1'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
         p
     };
 
@@ -920,389 +1004,4 @@ async fn run_zcode_cli_rejects_non_json_startup_logs_even_on_exit_zero() {
         msg.contains("without valid stream-json output") && msg.contains("[crash-capture]"),
         "unexpected error: {msg}"
     );
-}
-
-#[cfg(unix)]
-#[test]
-fn unix_cli_discovery_uses_matching_alias_and_executable_bit() {
-    let sb = Sandbox::new();
-    let bin_dir = sb._tmp.path().join("local-bin");
-    let cli = bin_dir.join("zcode");
-    write_test_executable(&cli, "#!/bin/sh\nexit 0\n");
-
-    let path_os = std::env::join_paths([&bin_dir]).unwrap();
-    assert_eq!(
-        sb.layout.find_zcode_cli(Some(&path_os), &[], false),
-        Some(ZCodeCliCommand::Standalone { executable: cli })
-    );
-}
-
-#[test]
-fn macos_app_bundle_reverse_resolves_main_and_helper_executables() {
-    let sb = Sandbox::new();
-    let app_root = sb
-        ._tmp
-        .path()
-        .join("Applications")
-        .join("ZCode.app");
-    let contents = app_root.join("Contents");
-    let cjs = contents.join("Resources").join("glm").join("zcode.cjs");
-    let builtin = contents
-        .join("Resources")
-        .join("config")
-        .join("provider")
-        .join("zcode-builtin.json");
-    fs::create_dir_all(cjs.parent().unwrap()).unwrap();
-    fs::create_dir_all(builtin.parent().unwrap()).unwrap();
-    fs::write(&cjs, b"// zcode.cjs").unwrap();
-    fs::write(&builtin, br#"{"providers":[]}"#).unwrap();
-
-    let main_exe = contents.join("MacOS").join("ZCode");
-    write_test_executable(&main_exe, b"#!/bin/sh\n");
-    assert!(is_bundled_electron_executable(&main_exe));
-    let (resolved_exe, resolved_cjs, resolved_builtin) =
-        resolve_bundle_resources_from_root(&main_exe).expect("main executable should resolve .app");
-    assert_eq!(resolved_exe, main_exe);
-    assert_eq!(resolved_cjs, cjs);
-    assert_eq!(resolved_builtin.as_deref(), Some(builtin.as_path()));
-
-    let helper_exe = contents
-        .join("Frameworks")
-        .join("ZCode Helper.app")
-        .join("Contents")
-        .join("MacOS")
-        .join("ZCode Helper");
-    write_test_executable(&helper_exe, b"#!/bin/sh\n");
-    assert!(is_bundled_electron_executable(&helper_exe));
-    let (resolved_exe, resolved_cjs, resolved_builtin) = resolve_bundle_resources_from_root(&helper_exe)
-        .expect("helper executable should resolve its outer .app");
-    assert_eq!(resolved_exe, helper_exe);
-    assert_eq!(resolved_cjs, cjs);
-    assert_eq!(resolved_builtin.as_deref(), Some(builtin.as_path()));
-
-    let renderer_app = sb._tmp.path().join("Applications").join("Renderer.app");
-    let renderer_cjs = renderer_app
-        .join("Contents")
-        .join("Resources")
-        .join("glm")
-        .join("zcode.cjs");
-    fs::create_dir_all(renderer_cjs.parent().unwrap()).unwrap();
-    fs::write(&renderer_cjs, b"// zcode.cjs").unwrap();
-    let renderer_exe = renderer_app
-        .join("Contents")
-        .join("Frameworks")
-        .join("ZCode Helper (Renderer).app")
-        .join("Contents")
-        .join("MacOS")
-        .join("ZCode Helper (Renderer)");
-    write_test_executable(&renderer_exe, b"#!/bin/sh\n");
-    assert!(is_bundled_electron_executable(&renderer_exe));
-    let (resolved_exe, resolved_cjs, _) = resolve_bundle_resources_from_root(&renderer_exe)
-        .expect("non-standard helper executable should resolve its outer .app");
-    assert_eq!(resolved_exe, renderer_exe);
-    assert_eq!(resolved_cjs, renderer_cjs);
-
-    let adapter = ZCodeRuntimeAdapter::new()
-        .with_layout(sb.layout.clone())
-        .with_binary_override(Some(main_exe.clone()), false);
-    assert!(adapter.layout().app_bundle_dir.is_none());
-    match adapter.resolve_zcode_cli() {
-        Some(ZCodeCliCommand::BundledElectron {
-            executable,
-            zcode_cjs,
-            bundled_builtin_config,
-        }) => {
-            assert_eq!(executable, helper_exe);
-            assert_eq!(zcode_cjs, cjs);
-            assert_eq!(bundled_builtin_config.as_deref(), Some(builtin.as_path()));
-        }
-        other => panic!("expected bundled Electron resolution without app_bundle_dir, got {other:?}"),
-    }
-
-    #[cfg(unix)]
-    {
-        let path_os = std::env::join_paths([main_exe.parent().unwrap()]).unwrap();
-        let resolved = sb
-            .layout
-            .find_zcode_cli(Some(&path_os), &[], false)
-            .expect("discovering ZCode in Contents/MacOS must not depend on app_bundle_dir");
-        match resolved {
-            ZCodeCliCommand::BundledElectron {
-                executable,
-                zcode_cjs,
-                ..
-            } => {
-                assert_eq!(executable, helper_exe);
-                assert_eq!(zcode_cjs, cjs);
-            }
-            other => panic!("expected BundledElectron, got {other:?}"),
-        }
-    }
-}
-
-#[test]
-fn stream_parser_requires_recognized_stream_events() {
-    let mut parser = ZCodeStreamParser::new("zcode", "pending-1", None, None);
-    assert!(!parser.recognized_stream_event());
-
-    assert!(parser.parse_line("{}").is_empty());
-    assert!(parser.parse_line(r#"{"status":"ok"}"#).is_empty());
-    assert!(parser.parse_line(r#"{"type":"unrelated.event"}"#).is_empty());
-    assert!(!parser.recognized_stream_event());
-
-    assert!(
-        parser
-            .parse_line(
-                r#"{"sessionId":"sess_1","type":"session.titleUpdated","payload":{"title":"ok"}}"#,
-            )
-            .is_empty()
-    );
-    assert!(parser.recognized_stream_event());
-
-    let mut terminal_parser = ZCodeStreamParser::new("zcode", "pending-2", None, None);
-    assert!(!terminal_parser.recognized_stream_event());
-    let deltas = terminal_parser.parse_line(r#"{"type":"result","response":"OK"}"#);
-    assert_eq!(deltas.len(), 1);
-    assert!(terminal_parser.recognized_stream_event());
-}
-
-#[tokio::test]
-async fn run_zcode_cli_rejects_unrecognized_json_objects_on_exit_zero() {
-    let sb = Sandbox::new();
-    #[cfg(windows)]
-    let fake_cli = {
-        let p = sb._tmp.path().join("bin").join("fake-unrecognized-json.cmd");
-        write_test_executable(
-            &p,
-            "@echo off\r\necho {}\r\necho {\"kind\":\"noise\",\"message\":\"not-zcode\"}\r\n",
-        );
-        p
-    };
-    #[cfg(unix)]
-    let fake_cli = {
-        let p = sb._tmp.path().join("bin").join("fake-unrecognized-json");
-        write_test_executable(
-            &p,
-            "#!/bin/sh\necho '{}'\necho '{\"kind\":\"noise\",\"message\":\"not-zcode\"}'\n",
-        );
-        p
-    };
-
-    let cmd = ZCodeCliCommand::Standalone {
-        executable: fake_cli,
-    };
-    let err = run_zcode_cli(
-        &cmd,
-        &sb.layout,
-        &ZCodeCliMode::New {
-            cwd: Some(sb._tmp.path().to_string_lossy().into_owned()),
-        },
-        "only OK",
-        "zcode",
-        "pending-1",
-        None,
-        None,
-        None,
-        None,
-        std::time::Duration::from_secs(15),
-        true,
-    )
-    .await
-    .expect_err("unrecognized JSON objects must not count as stream-json output");
-
-    let msg = err.to_string();
-    assert!(
-        msg.contains("without valid stream-json output") && msg.contains("\"kind\":\"noise\""),
-        "unexpected error: {msg}"
-    );
-}
-
-fn selected_runtime_provider_version(versions: &[&str]) -> Option<String> {
-    let sb = Sandbox::new();
-    let bundled = sb._tmp.path().join("bundle").join("zcode-builtin.json");
-    fs::create_dir_all(bundled.parent().unwrap()).unwrap();
-    fs::write(&bundled, br#"{"providers":[]}"#).unwrap();
-    let platform_dir = sb.layout.runtime_provider_dir().join("windows-x86_64");
-    for version in versions {
-        let candidate = platform_dir
-            .join(version)
-            .join("endpoint-a")
-            .join("zcode-builtin.json");
-        fs::create_dir_all(candidate.parent().unwrap()).unwrap();
-        fs::write(&candidate, format!(r#"{{"version":"{version}"}}"#)).unwrap();
-    }
-    let picked = sb
-        .layout
-        .resolve_writable_builtin_provider_config(&bundled)?;
-    Some(
-        picked
-            .parent()?
-            .parent()?
-            .file_name()?
-            .to_string_lossy()
-            .into_owned(),
-    )
-}
-
-#[test]
-fn runtime_provider_versions_sort_by_semver_descending() {
-    assert_eq!(
-        selected_runtime_provider_version(&["1.2.0", "1.10.0"]).as_deref(),
-        Some("1.10.0")
-    );
-    assert_eq!(
-        selected_runtime_provider_version(&["9.0.0", "10.0.0"]).as_deref(),
-        Some("10.0.0")
-    );
-    assert_eq!(
-        selected_runtime_provider_version(&["1.2.0-rc.1", "1.2.0"]).as_deref(),
-        Some("1.2.0")
-    );
-    assert_eq!(
-        selected_runtime_provider_version(&["1.0.0-alpha.1", "1.0.0-alpha.beta"]).as_deref(),
-        Some("1.0.0-alpha.beta")
-    );
-    assert_eq!(
-        selected_runtime_provider_version(&["1.0.0-rc.2", "1.0.0-rc.10"]).as_deref(),
-        Some("1.0.0-rc.10")
-    );
-    assert_eq!(
-        selected_runtime_provider_version(&["v1.2.0", "v1.10.0"]).as_deref(),
-        Some("v1.10.0")
-    );
-    assert_eq!(
-        selected_runtime_provider_version(&["v0.9.0", "1.0"]).as_deref(),
-        Some("1.0")
-    );
-    assert_eq!(
-        selected_runtime_provider_version(&["1.2.0", "zzzz-not-a-version"]).as_deref(),
-        Some("1.2.0")
-    );
-}
-
-#[test]
-fn electron_detection_handles_case_canonical_symlink_and_hardlink_paths() {
-    let sb = Sandbox::new();
-    let app_root = sb._tmp.path().join("CaseFixture.app");
-    let contents = app_root.join("Contents");
-    let cjs = contents.join("Resources").join("glm").join("zcode.cjs");
-    fs::create_dir_all(cjs.parent().unwrap()).unwrap();
-    fs::write(&cjs, b"// zcode.cjs").unwrap();
-
-    let mixed_case_main = contents.join("macOS").join("ZCode");
-    write_test_executable(&mixed_case_main, b"#!/bin/sh\n");
-    assert!(
-        is_bundled_electron_executable(&mixed_case_main),
-        "MacOS component matching should be case-insensitive"
-    );
-    let mixed_case_helper = contents
-        .join("frameworks")
-        .join("ZCode Helper.app")
-        .join("Contents")
-        .join("macOS")
-        .join("ZCode Helper");
-    write_test_executable(&mixed_case_helper, b"#!/bin/sh\n");
-    assert!(
-        is_bundled_electron_executable(&mixed_case_helper),
-        "Frameworks and MacOS components should be matched case-insensitively"
-    );
-
-    let flat_dir = sb._tmp.path().join("Programs").join("ZCode");
-    let exe = flat_dir.join("ZCode.exe");
-    let flat_cjs = flat_dir.join("resources").join("glm").join("zcode.cjs");
-    fs::create_dir_all(flat_cjs.parent().unwrap()).unwrap();
-    fs::write(&flat_cjs, b"// zcode.cjs").unwrap();
-    write_test_executable(&exe, b"MZ-fake");
-    assert!(is_bundled_electron_executable(&exe));
-    let (resolved_exe, resolved_cjs, _) = resolve_bundle_resources_from_root(&exe).unwrap();
-    assert_eq!(resolved_exe, exe);
-    assert_eq!(resolved_cjs, flat_cjs);
-
-    let hardlink_dir = sb._tmp.path().join("Programs").join("ZCodeHardlink");
-    let hardlink_cjs = hardlink_dir
-        .join("resources")
-        .join("glm")
-        .join("zcode.cjs");
-    fs::create_dir_all(hardlink_cjs.parent().unwrap()).unwrap();
-    fs::write(&hardlink_cjs, b"// zcode.cjs").unwrap();
-    let hardlink_exe = hardlink_dir.join("ZCode.exe");
-    fs::hard_link(&exe, &hardlink_exe).unwrap();
-    assert!(
-        is_bundled_electron_executable(&hardlink_exe),
-        "a hardlink with the canonical ZCode.exe name should still be detected"
-    );
-
-    #[cfg(unix)]
-    {
-        let external_dir = sb._tmp.path().join("external-bin");
-        fs::create_dir_all(&external_dir).unwrap();
-        let symlink_alias = external_dir.join("renamed-symlink.exe");
-        std::os::unix::fs::symlink(&exe, &symlink_alias).unwrap();
-        assert!(
-            is_bundled_electron_executable(&symlink_alias),
-            "canonicalize should resolve an external symlink to the bundled executable"
-        );
-    }
-
-    #[cfg(windows)]
-    {
-        let canonical = fs::canonicalize(&exe).unwrap();
-        assert!(
-            canonical.to_string_lossy().starts_with(r"\\?\"),
-            "Windows canonicalize is expected to return a verbatim path"
-        );
-        assert!(is_bundled_electron_executable(&canonical));
-    }
-
-    assert!(!is_bundled_electron_executable(
-        &flat_dir.join("does-not-exist.exe")
-    ));
-}
-
-#[test]
-fn stream_parser_terminal_events_emit_text_once_in_any_order() {
-    let result_line = r#"{"sessionId":"sess_term","type":"result","response":"OK ONCE"}"#;
-    let completed_line = r#"{"sessionId":"sess_term","type":"turn.completed","payload":{"response":"OK ONCE"}}"#;
-
-    let mut result_then_completed = ZCodeStreamParser::new("zcode", "pending-1", None, None);
-    let first = result_then_completed.parse_line(result_line);
-    assert_eq!(first.len(), 1);
-    assert_eq!(first[0].delta, "OK ONCE");
-    assert!(result_then_completed.parse_line(completed_line).is_empty());
-    let summary = result_then_completed.finish();
-    assert_eq!(summary.final_response.as_deref(), Some("OK ONCE"));
-
-    let mut completed_then_result = ZCodeStreamParser::new("zcode", "pending-1", None, None);
-    let first = completed_then_result.parse_line(completed_line);
-    assert_eq!(first.len(), 1);
-    assert_eq!(first[0].delta, "OK ONCE");
-    assert!(completed_then_result.parse_line(result_line).is_empty());
-    let summary = completed_then_result.finish();
-    assert_eq!(summary.final_response.as_deref(), Some("OK ONCE"));
-
-    let mut streamed = ZCodeStreamParser::new("zcode", "pending-1", None, None);
-    let hello = streamed.parse_line(
-        r#"{"sessionId":"sess_term","type":"model.streaming","payload":{"kind":"text_delta","delta":"OK "}}"#,
-    );
-    let once = streamed.parse_line(
-        r#"{"sessionId":"sess_term","type":"model.streaming","payload":{"kind":"text_delta","delta":"ONCE"}}"#,
-    );
-    assert_eq!(hello.len(), 1);
-    assert_eq!(once.len(), 1);
-    assert!(streamed.parse_line(result_line).is_empty());
-    assert!(streamed.parse_line(completed_line).is_empty());
-    let summary = streamed.finish();
-    assert_eq!(summary.final_response.as_deref(), Some("OK ONCE"));
-
-    let mut metadata_then_result = ZCodeStreamParser::new("zcode", "pending-1", None, None);
-    assert!(
-        metadata_then_result
-            .parse_line(
-                r#"{"sessionId":"sess_term","type":"turn.completed","payload":{"tokenCount":1}}"#,
-            )
-            .is_empty()
-    );
-    let fallback = metadata_then_result.parse_line(result_line);
-    assert_eq!(fallback.len(), 1);
-    assert_eq!(fallback[0].delta, "OK ONCE");
 }

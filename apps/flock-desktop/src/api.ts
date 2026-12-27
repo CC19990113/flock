@@ -72,6 +72,18 @@ import type {
   UpdateRoomRequest,
   UpsertMcpServerRequest,
   UpsertSkillRequest,
+  MemoryVaultScope, MemoryVaultSnapshot, MemoryVaultListQuery, MemoryVaultDeleteResponse,
+  MemoryVaultSaveRequest, MemoryVaultSaveResponse,
+  MemoryVaultConsolidateRequest, MemoryVaultConsolidateResponse,
+  MemoryMaintenanceRequest, MemoryMaintenanceResponse, MemoryContextParams, MemoryContextResponse,
+} from "./types";
+
+export type {
+  MemoryVaultKind, MemoryVaultNote,
+  MemoryVaultScope, MemoryVaultSnapshot, MemoryVaultListQuery, MemoryVaultDeleteResponse,
+  MemoryVaultSaveRequest, MemoryVaultSaveResponse,
+  MemoryVaultConsolidateRequest, MemoryVaultConsolidateResponse,
+  MemoryMaintenanceRequest, MemoryMaintenanceResponse, MemoryContextParams, MemoryContextResponse,
 } from "./types";
 
 let baseHttpUrl = "http://127.0.0.1:47200";
@@ -224,6 +236,14 @@ export function hasAdminToken(): boolean {
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const origin = baseHttpUrl;
   let scopeId = getScopeId();
+  const ensureNotAborted = () => {
+    if (!init?.signal?.aborted) return;
+    const reason = init.signal.reason;
+    if (reason instanceof Error) throw reason;
+    const error = new Error("The operation was aborted.");
+    error.name = "AbortError";
+    throw error;
+  };
   function ensureCurrent() {
     if (scopeId !== getScopeId()) throw new Error("Desktop connection changed");
   }
@@ -243,38 +263,128 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     return headers;
   };
 
+  ensureNotAborted();
   let resp = await fetch(`${baseHttpUrl}${path}`, {
     ...init,
     headers: buildHeaders(),
   });
+  ensureNotAborted();
   ensureCurrent();
 
   if ((resp.status === 401 || resp.status === 403) && isTauriEnv()) {
     const prevToken = authToken;
     const wasAdmin = adminTokenReady;
+    ensureNotAborted();
     await initDaemonUrls();
     if (origin === baseHttpUrl && authToken && (authToken !== prevToken || (!wasAdmin && adminTokenReady))) {
       scopeId = getScopeId();
+      ensureNotAborted();
       resp = await fetch(`${baseHttpUrl}${path}`, {
         ...init,
         headers: buildHeaders(),
       });
+      ensureNotAborted();
     }
   }
 
+  ensureNotAborted();
   ensureCurrent();
   if (!resp.ok) {
-    const body = await resp.text().catch(() => "");
+    let body = "";
+    try {
+      body = await resp.text();
+    } catch {
+      ensureNotAborted();
+    }
+    ensureNotAborted();
     ensureCurrent();
     throw new ApiError(resp.status, body, resp.statusText);
   }
   if (resp.status === 204) {
+    ensureNotAborted();
     return undefined as T;
   }
+  ensureNotAborted();
   const text = await resp.text();
+  ensureNotAborted();
   ensureCurrent();
   if (!text) return undefined as T;
-  return JSON.parse(text) as T;
+  const data = JSON.parse(text) as T;
+  ensureNotAborted();
+  return data;
+}
+
+export function createVaultApi(send: <T>(path: string, init: RequestInit) => Promise<T>) {
+  return {
+    vaultList: (
+      params?: MemoryVaultListQuery,
+      opts?: { signal?: AbortSignal }
+    ) => {
+      const query = new URLSearchParams();
+      if (params?.scope && params.scope !== "all") query.set("scope", params.scope);
+      const kind = params?.kind ?? params?.type;
+      if (kind) query.set("kind", kind);
+      if (params?.stale_only != null) query.set("stale_only", String(params.stale_only));
+      if (params?.staleness_days != null) query.set("staleness_days", String(params.staleness_days));
+      if (params?.workspace?.trim()) query.set("workspace", params.workspace.trim());
+      if (params?.agent?.trim()) query.set("agent", params.agent.trim());
+      const term = params?.query?.trim() || params?.q?.trim();
+      if (term) query.set("query", term);
+      if (typeof params?.limit === "number" && Number.isFinite(params.limit) && params.limit > 0) {
+        query.set("limit", String(Math.floor(params.limit)));
+      }
+      const suffix = query.toString() ? `?${query.toString()}` : "";
+      return send<MemoryVaultSnapshot>(`/api/v1/sessiongraph/vault${suffix}`, {
+        method: "GET", signal: opts?.signal,
+      });
+    },
+    vaultSave: (
+      body: MemoryVaultSaveRequest,
+      opts?: { ifMatch?: string; signal?: AbortSignal }
+    ) => {
+      const headers: Record<string, string> = {};
+      if (opts?.ifMatch !== undefined) headers["If-Match"] = opts.ifMatch;
+      return send<MemoryVaultSaveResponse>("/api/v1/sessiongraph/vault", {
+        method: "POST",
+        headers,
+        body: JSON.stringify(body),
+        signal: opts?.signal,
+      });
+    },
+    vaultDelete: (
+      id: string,
+      params?: { scope?: MemoryVaultScope; workspace?: string; agent?: string },
+      opts?: { ifMatch?: string; signal?: AbortSignal }
+    ) => {
+      const query = new URLSearchParams();
+      if (params?.scope) query.set("scope", params.scope);
+      if (params?.workspace?.trim()) query.set("workspace", params.workspace.trim());
+      if (params?.agent?.trim()) query.set("agent", params.agent.trim());
+      const suffix = query.toString() ? `?${query.toString()}` : "";
+      const headers: Record<string, string> = {};
+      if (opts?.ifMatch !== undefined) headers["If-Match"] = opts.ifMatch;
+      return send<MemoryVaultDeleteResponse>(
+        `/api/v1/sessiongraph/vault/${encodeURIComponent(id)}${suffix}`,
+        { method: "DELETE", headers, signal: opts?.signal }
+      );
+    },
+    vaultConsolidate: (
+      body?: MemoryVaultConsolidateRequest,
+      opts?: { ifMatch?: string; signal?: AbortSignal }
+    ) => {
+      const headers: Record<string, string> = {};
+      if (opts?.ifMatch !== undefined) headers["If-Match"] = opts.ifMatch;
+      return send<MemoryVaultConsolidateResponse>(
+        "/api/v1/sessiongraph/vault/consolidate",
+        {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ ...body, dry_run: body?.dry_run ?? true }),
+          signal: opts?.signal,
+        }
+      );
+    },
+  };
 }
 
 export const api = {
@@ -301,7 +411,12 @@ export const api = {
     request<void>(`/api/v1/peers/${encodeURIComponent(id)}`, {
       method: "DELETE",
     }),
-  listPeerSessions: async (id: string, filter?: SessionFilter): Promise<SessionRef[]> => {
+  listPeerSessions: async (
+    id: string,
+    filter?: SessionFilter & { signal?: AbortSignal },
+    opts?: { signal?: AbortSignal }
+  ): Promise<SessionRef[]> => {
+    const signal = opts?.signal ?? filter?.signal;
     const params = new URLSearchParams();
     if (filter?.workspace_path?.trim()) {
       params.set("workspace_path", filter.workspace_path.trim());
@@ -321,7 +436,8 @@ export const api = {
     const qs = params.toString();
     return decodeList<SessionRef>(
       await request<unknown>(
-        `/api/v1/peers/${encodeURIComponent(id)}/sessions${qs ? `?${qs}` : ""}`
+        `/api/v1/peers/${encodeURIComponent(id)}/sessions${qs ? `?${qs}` : ""}`,
+        { signal }
       ),
       "sessions", rows.session
     );
@@ -374,17 +490,23 @@ export const api = {
       "hits", rows.hit
     );
   },
-  sendMessage: (body: SendMessageRequest) =>
+  sendMessage: (body: SendMessageRequest, opts?: { signal?: AbortSignal }) =>
     request<SendMessageResponse>("/api/v1/messages", {
       method: "POST",
       body: JSON.stringify(body),
+      signal: opts?.signal,
     }),
-  sendRoomMessage: (roomId: string, body: SendMessageRequest) =>
+  sendRoomMessage: (
+    roomId: string,
+    body: SendMessageRequest,
+    opts?: { signal?: AbortSignal }
+  ) =>
     request<SendMessageResponse>(
       `/api/v1/rooms/${encodeURIComponent(roomId)}/messages`,
       {
         method: "POST",
         body: JSON.stringify(body),
+        signal: opts?.signal,
       }
     ),
 
@@ -408,18 +530,39 @@ export const api = {
       }
     ),
 
-  querySessionGraph: <T = unknown>(req: SessionGraphQueryRequest) =>
-    request<T>("/api/v1/sessiongraph/query", {
+  querySessionGraph: async <T = unknown>(
+    req: SessionGraphQueryRequest,
+    opts?: { signal?: AbortSignal }
+  ) => {
+    const maxChars = req.max_chars;
+    if (
+      maxChars !== undefined &&
+      (!Number.isInteger(maxChars) || maxChars <= 0 || maxChars > 200_000)
+    ) {
+      throw new Error("max_chars must be an integer between 1 and 200000");
+    }
+    return request<T>("/api/v1/sessiongraph/query", {
       method: "POST",
       body: JSON.stringify(req),
-    }),
-  sessionGraphStatus: (node?: string) => {
+      signal: opts?.signal,
+    });
+  },
+  sessionGraphStatus: async (
+    nodeOrOpts?: string | { signal?: AbortSignal },
+    opts?: { signal?: AbortSignal }
+  ): Promise<SessionGraphStatusResponse> => {
+    const node = typeof nodeOrOpts === "string" ? nodeOrOpts : undefined;
+    const signal = typeof nodeOrOpts === "string" ? opts?.signal : nodeOrOpts?.signal;
     const trimmed = node?.trim();
     const qs =
       trimmed && trimmed !== "local"
         ? `?node=${encodeURIComponent(trimmed)}`
-        : "";
-    return request<SessionGraphStatusResponse>(`/api/v1/sessiongraph/status${qs}`);
+        : "?node=local";
+    const { schema_version, ...status } = await request<SessionGraphStatusResponse & { schema_version?: number }>(
+      `/api/v1/sessiongraph/status${qs}`,
+      { signal }
+    );
+    return { ...status, schemaVersion: status.schemaVersion ?? schema_version };
   },
   sessionGraphSetup: () =>
     request<SessionGraphSetupResponse>("/api/v1/sessiongraph/setup"),
@@ -438,6 +581,39 @@ export const api = {
       syncing: boolean;
       progress?: SessionGraphProgressPayload | null;
     }>("/api/v1/sessiongraph/sync-status"),
+
+  ...createVaultApi(request),
+  memoryContext: (
+    params?: MemoryContextParams,
+    opts?: { signal?: AbortSignal }
+  ) => {
+    const query = new URLSearchParams();
+    if (params?.workspace?.trim()) query.set("workspace", params.workspace.trim());
+    if (params?.agent?.trim()) query.set("agent", params.agent.trim());
+    if (params?.query?.trim()) query.set("query", params.query.trim());
+    if (params?.limit && Number.isSafeInteger(params.limit) && params.limit > 0) {
+      query.set("limit", String(params.limit));
+    }
+    if (params?.max_tokens !== undefined) {
+      const value = Number.isFinite(params.max_tokens)
+        ? Math.floor(params.max_tokens)
+        : 1;
+      query.set("max_tokens", String(Math.max(1, Math.min(1000, value))));
+    }
+    const suffix = query.toString() ? `?${query.toString()}` : "";
+    return request<MemoryContextResponse>(`/api/v1/sessiongraph/context${suffix}`, {
+      signal: opts?.signal,
+    });
+  },
+  memoryMaintenance: (
+    body: MemoryMaintenanceRequest,
+    opts?: { signal?: AbortSignal }
+  ) =>
+    request<MemoryMaintenanceResponse>("/api/v1/sessiongraph/maintenance", {
+      method: "POST",
+      body: JSON.stringify(body),
+      signal: opts?.signal,
+    }),
 
   pause: () =>
     request<{ paused: boolean }>("/api/v1/control/pause", { method: "POST" }),

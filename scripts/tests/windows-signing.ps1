@@ -6,8 +6,6 @@ $verifyUpdater = Join-Path $PSScriptRoot '../../apps/flock-desktop/src-tauri/src
 
 foreach ($psFile in @($sign, $bundle, $verifyUpdater,
     "$PSScriptRoot/../../apps/flock-desktop/src-tauri/src/stop-windows-daemon.ps1",
-    "$PSScriptRoot/../../apps/flock-desktop/src-tauri/nsis/stop-flock-installed-cli.ps1",
-    "$PSScriptRoot/../../apps/flock-desktop/src-tauri/tests/windows-nsis-hooks.ps1",
     "$PSScriptRoot/../../apps/flock-desktop/src-tauri/tests/windows-updater.ps1",
     "$PSScriptRoot/windows-bundle.ps1")) {
     $resolved = (Get-Item -LiteralPath $psFile -ErrorAction Stop).FullName
@@ -29,9 +27,23 @@ $subject = (Get-AuthenticodeSignature -LiteralPath $fixture.FullName).SignerCert
 $previous = $env:WINDOWS_SIGNER_SUBJECT
 $prevAppExe = $env:FLOCK_APP_EXE
 $prevInstaller = $env:FLOCK_INSTALLER
+$previousMode = $env:ALLOW_UNSIGNED
+$previousTool = $env:TAURI_WINDOWS_SIGNTOOL_PATH
 try {
     $env:WINDOWS_SIGNER_SUBJECT = $subject
     & $sign -VerifyOnly -Path $fixture.FullName
+    # A packaging opt-in must never bypass verification or enable signing
+    # without a configured publisher.
+    $env:ALLOW_UNSIGNED = 'true'
+    $env:WINDOWS_SIGNER_SUBJECT = $null
+    $env:TAURI_WINDOWS_SIGNTOOL_PATH = $null
+    $rejected = $false
+    try { & $sign -Path $sign } catch {
+        if ($_.Exception.Message -notmatch 'WINDOWS_SIGNER_SUBJECT') { throw }
+        $rejected = $true
+    }
+    if (-not $rejected) { throw 'Signing accepted missing publisher configuration' }
+
     foreach ($test in @(
         @{ Path = $sign; Subject = $subject }
         @{ Path = $fixture.FullName; Subject = 'CN=Unexpected Publisher' }
@@ -62,17 +74,20 @@ try {
     $env:FLOCK_INSTALLER = (Get-Item -LiteralPath $sign -ErrorAction Stop).FullName
     $rejected = $false
     try { & $verifyUpdater } catch {
-        if ($_.Exception.Message -notmatch 'Missing, invalid or untimestamped') { throw }
+        if ($_.Exception.Message -ne 'Flock installer publisher does not match the installed app') { throw }
         $rejected = $true
     }
     if (-not $rejected) { throw 'Unexpectedly accepted unsigned installer in verify-windows-update.ps1' }
 
+    $env:ALLOW_UNSIGNED = $previousMode
     if ($PSVersionTable.PSVersion.Major -ge 7) {
         & "$PSScriptRoot/windows-bundle.ps1"
     }
-    Write-Host 'Windows signing checks passed'
+    Write-Host 'Windows signing and updater checks passed (7 cases plus syntax checks)'
 } finally {
     $env:WINDOWS_SIGNER_SUBJECT = $previous
     $env:FLOCK_APP_EXE = $prevAppExe
     $env:FLOCK_INSTALLER = $prevInstaller
+    $env:TAURI_WINDOWS_SIGNTOOL_PATH = $previousTool
+    $env:ALLOW_UNSIGNED = $previousMode
 }

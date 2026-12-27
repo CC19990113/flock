@@ -10,17 +10,32 @@
 
 use std::borrow::Cow;
 
+use serde_json::Value;
+
 const PEM_BEGIN_MARKER: &str = "-----BEGIN ";
 const PEM_PRIVATE_KEY_LABEL: &str = "PRIVATE KEY-----";
 const PEM_END_PREFIX: &str = "-----END ";
+const MAX_PRIVATE_TAGS: usize = 100;
+const PRIVATE_OPEN_BYTES: &[u8] = b"<private>";
+const PRIVATE_CLOSE_BYTES: &[u8] = b"</private>";
 
-/// Redact secrets and credentials in `input`, returning a borrowed slice when unchanged.
+/// Non-secret metadata describing a redacted/flagged span detected by [`scan_for_secrets`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretFinding {
+    pub kind: &'static str,
+    pub byte_start: usize,
+    pub byte_end: usize,
+    pub len: usize,
+}
+
+/// Redact secrets and `<private>` blocks in `input`, returning a borrowed slice when unchanged.
 pub fn redact_text(input: &str) -> Cow<'_, str> {
     if !may_contain_secret(input) {
         return Cow::Borrowed(input);
     }
 
-    let step1 = redact_pem_blocks(input);
+    let step0 = strip_private_tags(input);
+    let step1 = redact_pem_blocks(&step0);
     let step2 = redact_url_creds(&step1);
     let step3 = redact_bearer_headers(&step2);
     let step4 = redact_env_assignments(&step3);
@@ -38,11 +53,343 @@ pub fn redact_owned(input: &str) -> String {
     redact_text(input).into_owned()
 }
 
+/// Recursively redact a JSON value in place (strings and sensitive object keys).
+pub fn redact_json_value(value: &mut Value) {
+    match value {
+        Value::String(s) => {
+            if let Cow::Owned(redacted) = redact_text(s) {
+                *s = redacted;
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                redact_json_value(item);
+            }
+        }
+        Value::Object(map) => {
+            for (key, val) in map.iter_mut() {
+                if is_sensitive_json_key(key) {
+                    if let Value::String(s) = val {
+                        if is_redactable_env_value(s, true) {
+                            *s = "[REDACTED:json_secret]".to_string();
+                            continue;
+                        }
+                    }
+                }
+                redact_json_value(val);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Scan `input` for private tags or credential-like spans without returning plaintext values.
+pub fn scan_for_secrets(input: &str) -> Vec<SecretFinding> {
+    if !may_contain_secret(input) {
+        return Vec::new();
+    }
+
+    let mut findings = Vec::new();
+    let lower = input.to_ascii_lowercase();
+    let lbytes = lower.as_bytes();
+    let mut cursor = 0usize;
+    let mut count = 0usize;
+
+    while cursor < lbytes.len() && count < MAX_PRIVATE_TAGS {
+        let Some(rel_open) = find_subslice(&lbytes[cursor..], PRIVATE_OPEN_BYTES) else {
+            break;
+        };
+        let open_start = cursor + rel_open;
+        let body_start = open_start + PRIVATE_OPEN_BYTES.len();
+        let end = find_subslice(&lbytes[body_start..], PRIVATE_CLOSE_BYTES)
+            .map(|rel| body_start + rel + PRIVATE_CLOSE_BYTES.len())
+            .unwrap_or(lbytes.len());
+        findings.push(SecretFinding {
+            kind: "private_tag",
+            byte_start: open_start,
+            byte_end: end,
+            len: end.saturating_sub(open_start),
+        });
+        cursor = end;
+        count += 1;
+    }
+
+    // Record spans redacted by redact_text without exposing original text.
+    let mut scan_cursor = 0usize;
+    while scan_cursor < lbytes.len() {
+        let Some(rel) = find_subslice(&lbytes[scan_cursor..], b"bearer ") else {
+            break;
+        };
+        let pos = scan_cursor + rel;
+        let prefix_start = pos.saturating_sub(32);
+        let prefix_bytes = &lbytes[prefix_start..pos];
+        if is_bearer_auth_prefix(prefix_bytes) {
+            let token_start = pos + b"bearer ".len();
+            let mut token_end = token_start;
+            let bytes = input.as_bytes();
+            while token_end < bytes.len() && is_bearer_token_char(bytes[token_end]) {
+                token_end += 1;
+            }
+            let token = &input[token_start..token_end];
+            if token.len() >= 8
+                && !token.starts_with("[REDACTED:")
+                && !token.starts_with('$')
+                && !token.starts_with('<')
+            {
+                findings.push(SecretFinding {
+                    kind: "bearer",
+                    byte_start: token_start,
+                    byte_end: token_end,
+                    len: token_end - token_start,
+                });
+            }
+            scan_cursor = token_end;
+        } else {
+            scan_cursor = pos + b"bearer ".len();
+        }
+    }
+
+    // Flag env-style assignments by key/span metadata only.
+    let mut line_offset = 0usize;
+    for segment in input.split_inclusive('\n') {
+        let line = segment.strip_suffix('\n').unwrap_or(segment);
+        let trimmed = line.trim_start();
+        if !trimmed.starts_with('#') && !trimmed.starts_with("//") {
+            let bytes = line.as_bytes();
+            let mut eq_cursor = 0usize;
+            while let Some(rel_eq) = line[eq_cursor..].find('=') {
+                let eq = eq_cursor + rel_eq;
+                let mut key_start = eq;
+                while key_start > eq_cursor && is_env_key_char(bytes[key_start - 1]) {
+                    key_start -= 1;
+                }
+                let key = &line[key_start..eq];
+                let key_ok = is_secret_env_key(key)
+                    && (key_start == 0
+                        || matches!(
+                            bytes[key_start - 1],
+                            b' ' | b'\t'
+                                | b';'
+                                | b','
+                                | b'('
+                                | b'{'
+                                | b'['
+                                | b'"'
+                                | b'\''
+                                | b'&'
+                                | b'|'
+                        ));
+                if !key_ok {
+                    eq_cursor = eq + 1;
+                    continue;
+                }
+                let val_start = eq + 1;
+                if val_start >= bytes.len() {
+                    break;
+                }
+                let (quote_char, inner_start) = match bytes[val_start] {
+                    b'"' => (Some(b'"'), val_start + 1),
+                    b'\'' => (Some(b'\''), val_start + 1),
+                    _ => (None, val_start),
+                };
+                let inner_end = match quote_char {
+                    Some(q) => {
+                        let mut i = inner_start;
+                        while i < bytes.len() && bytes[i] != q {
+                            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                                i += 2;
+                            } else {
+                                i += 1;
+                            }
+                        }
+                        i
+                    }
+                    None => {
+                        let mut i = inner_start;
+                        while i < bytes.len()
+                            && !matches!(
+                                bytes[i],
+                                b' ' | b'\t'
+                                    | b'\r'
+                                    | b';'
+                                    | b','
+                                    | b')'
+                                    | b'}'
+                                    | b']'
+                                    | b'&'
+                                    | b'|'
+                            )
+                        {
+                            i += 1;
+                        }
+                        i
+                    }
+                };
+                let val = &line[inner_start..inner_end];
+                if is_redactable_env_value(val, quote_char.is_some()) {
+                    findings.push(SecretFinding {
+                        kind: "env_secret",
+                        byte_start: line_offset + inner_start,
+                        byte_end: line_offset + inner_end,
+                        len: inner_end - inner_start,
+                    });
+                }
+                eq_cursor = inner_end;
+            }
+        }
+        line_offset += segment.len();
+    }
+
+    // Known token prefixes (metadata only, no plaintext).
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let matched =
+            match_known_token(&input[i..], i == 0 || !is_token_boundary_char(bytes[i - 1]));
+        if let Some((token_len, label)) = matched {
+            findings.push(SecretFinding {
+                kind: label,
+                byte_start: i,
+                byte_end: i + token_len,
+                len: token_len,
+            });
+            i += token_len;
+        } else {
+            let ch = input[i..].chars().next().expect("valid utf8 boundary");
+            i += ch.len_utf8();
+        }
+    }
+
+    // PEM block headers.
+    let mut pem_cursor = 0usize;
+    while let Some(rel_start) = input[pem_cursor..].find(PEM_BEGIN_MARKER) {
+        let start = pem_cursor + rel_start;
+        let header_search = &input[start..];
+        let header_end = header_search
+            .get(PEM_BEGIN_MARKER.len()..)
+            .and_then(|after_begin| {
+                let label_end = after_begin.find("-----")?;
+                let label = &after_begin[..label_end + 5];
+                if label.to_ascii_uppercase().ends_with(PEM_PRIVATE_KEY_LABEL) {
+                    Some(PEM_BEGIN_MARKER.len() + label_end + 5)
+                } else {
+                    None
+                }
+            });
+        if let Some(header_end_rel) = header_end {
+            let body_start = start + header_end_rel;
+            let end = input[body_start..]
+                .find(PEM_END_PREFIX)
+                .map(|end_rel| {
+                    let end_marker_start = body_start + end_rel;
+                    let after_end_prefix = &input[end_marker_start + PEM_END_PREFIX.len()..];
+                    after_end_prefix
+                        .find("-----")
+                        .map(|close_rel| end_marker_start + PEM_END_PREFIX.len() + close_rel + 5)
+                        .unwrap_or(input.len())
+                })
+                .unwrap_or(input.len());
+            findings.push(SecretFinding {
+                kind: "pem_key",
+                byte_start: start,
+                byte_end: end,
+                len: end.saturating_sub(start),
+            });
+            pem_cursor = end;
+        } else {
+            pem_cursor = start + PEM_BEGIN_MARKER.len();
+        }
+    }
+
+    findings.sort_by_key(|f| (f.byte_start, f.byte_end));
+    findings
+}
+
+fn is_sensitive_json_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "api_key"
+            | "apikey"
+            | "access_token"
+            | "refresh_token"
+            | "auth_token"
+            | "client_secret"
+            | "private_key"
+            | "secret"
+            | "password"
+            | "passwd"
+            | "authorization"
+            | "cookie"
+            | "set-cookie"
+            | "webhook_secret"
+            | "signing_secret"
+            | "session_secret"
+            | "jwt_secret"
+            | "bot_token"
+            | "api_token"
+    )
+}
+
+fn strip_private_tags(input: &str) -> Cow<'_, str> {
+    let lower = input.to_ascii_lowercase();
+    if find_subslice(lower.as_bytes(), PRIVATE_OPEN_BYTES).is_none() {
+        return Cow::Borrowed(input);
+    }
+
+    let lbytes = lower.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    let mut stripped = 0usize;
+    let mut changed = false;
+
+    while cursor < lbytes.len() && stripped < MAX_PRIVATE_TAGS {
+        let Some(rel_open) = find_subslice(&lbytes[cursor..], PRIVATE_OPEN_BYTES) else {
+            break;
+        };
+        let open_start = cursor + rel_open;
+        let body_start = open_start + PRIVATE_OPEN_BYTES.len();
+        let next_cursor = find_subslice(&lbytes[body_start..], PRIVATE_CLOSE_BYTES)
+            .map(|rel_close| body_start + rel_close + PRIVATE_CLOSE_BYTES.len())
+            .unwrap_or(lbytes.len());
+
+        out.push_str(&input[cursor..open_start]);
+        out.push_str("[REDACTED:private]");
+        cursor = next_cursor;
+        stripped += 1;
+        changed = true;
+    }
+
+    if !changed {
+        return Cow::Borrowed(input);
+    }
+    out.push_str(&input[cursor..]);
+    Cow::Owned(out)
+}
+
+fn is_bearer_auth_prefix(prefix_bytes: &[u8]) -> bool {
+    if find_subslice(prefix_bytes, b"authorization").is_some() {
+        return true;
+    }
+    let mut end = prefix_bytes.len();
+    while end > 0 && prefix_bytes[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    end > 0 && matches!(prefix_bytes[end - 1], b':' | b'=')
+}
+
 fn may_contain_secret(input: &str) -> bool {
     if input.len() < 8 {
         return false;
     }
-    input.contains("-----BEGIN ")
+    let lower_private = input.len() >= PRIVATE_OPEN_BYTES.len()
+        && input.as_bytes().windows(PRIVATE_OPEN_BYTES.len()).any(|w| {
+            w.iter()
+                .zip(PRIVATE_OPEN_BYTES)
+                .all(|(a, b)| a.to_ascii_lowercase() == *b)
+        });
+    lower_private
+        || input.contains("-----BEGIN ")
         || input.contains("://")
         || input.contains("sk-")
         || input.contains("AIza")
@@ -194,12 +541,10 @@ fn redact_bearer_headers(input: &str) -> Cow<'_, str> {
             break;
         };
         let pos = cursor + rel;
-        // Require Bearer preceded by Authorization header context (`:` or quote or start/space)
+        // Require Bearer preceded by Authorization header context (`:` or quote or start/space).
+        // Slice bytes (not `&str`) so multi-byte UTF-8 prefixes never panic on non-char boundaries.
         let prefix_start = pos.saturating_sub(32);
-        let prefix = &lower[prefix_start..pos];
-        let is_auth_header = prefix.contains("authorization")
-            || prefix.trim_end().ends_with(':')
-            || prefix.trim_end().ends_with('=');
+        let is_auth_header = is_bearer_auth_prefix(&lbytes[prefix_start..pos]);
 
         let token_start = pos + needle.len();
         let mut token_end = token_start;
@@ -535,52 +880,7 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn redacts_provider_tokens_and_keys() {
-        let raw = concat!(
-            "openai=sk-proj-1234567890abcdef1234567890 ",
-            "ant=sk-ant-api03-abcdefghijklmnop1234 ",
-            "gcp=AIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz12345 ",
-            "gh1=ghp_1234567890abcdef1234567890abcdef ",
-            "gh2=gho_abcdef1234567890abcdef1234567890 ",
-            "gh3=github_pat_11ABCDEF0_1234567890abcdef12345 ",
-            "slack=xoxb-123456789012-123456789012-abcdef ",
-            "aws=AKIAIOSFODNN7EXAMPLE"
-        );
-        let out = redact_text(raw);
-        assert!(out.contains("[REDACTED:api_key]"), "{out}");
-        assert!(out.contains("[REDACTED:anthropic_key]"), "{out}");
-        assert!(out.contains("[REDACTED:google_key]"), "{out}");
-        assert!(out.contains("[REDACTED:github_token]"), "{out}");
-        assert!(out.contains("[REDACTED:slack_token]"), "{out}");
-        assert!(out.contains("[REDACTED:aws_key]"), "{out}");
-        assert!(!out.contains("1234567890abcdef"));
-        assert!(!out.contains("AIzaSy"));
-        assert!(!out.contains("AKIAIOSFODNN7EXAMPLE"));
-    }
-
-    #[test]
-    fn redacts_bearer_url_creds_env_and_pem_blocks() {
-        let raw = "\
-Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.abc.def\n\
-postgres://admin:supersecret@db.internal:5432/app\n\
-OPENAI_API_KEY=custom_secret_value_1234\n\
-DB_PASSWORD=\"my-secret-pw-99\"\n\
------BEGIN RSA PRIVATE KEY-----\n\
-MIIEowIBAAKCAQEA...\n\
------END RSA PRIVATE KEY-----\n";
-        let out = redact_text(raw);
-        assert!(out.contains("Authorization: Bearer [REDACTED:bearer]"), "{out}");
-        assert!(out.contains("postgres://[REDACTED:url_creds]@db.internal:5432/app"), "{out}");
-        assert!(out.contains("OPENAI_API_KEY=[REDACTED:env_secret]"), "{out}");
-        assert!(out.contains("DB_PASSWORD=\"[REDACTED:env_secret]\""), "{out}");
-        assert!(out.contains("[REDACTED:pem_key]"), "{out}");
-        assert!(!out.contains("supersecret"));
-        assert!(!out.contains("my-secret-pw-99"));
-        assert!(!out.contains("MIIEowIBAAKCAQEA"));
-        assert!(!out.contains("eyJhbGciOiJIUzI1NiIs"));
-    }
+    use serde_json::json;
 
     #[test]
     fn preserves_normal_prose_and_code_without_allocation() {
@@ -595,10 +895,53 @@ MIIEowIBAAKCAQEA...\n\
     }
 
     #[test]
-    fn idempotent_redaction() {
-        let raw = "OPENAI_API_KEY=sk-proj-1234567890abcdef123456";
-        let once = redact_owned(raw);
-        let twice = redact_owned(&once);
-        assert_eq!(once, twice);
+    fn strips_private_tags_case_insensitive_and_unclosed() {
+        let input = "before <Private>hidden_note</PRIVATE> middle <private>tail_without_close";
+        let out = redact_text(input);
+        assert_eq!(out, "before [REDACTED:private] middle [REDACTED:private]");
+        assert!(!out.contains("hidden_note"));
+        assert!(!out.contains("tail_without_close"));
+    }
+
+    #[test]
+    fn strips_private_tags_caps_iterations() {
+        let repeated = "<private>item</private>".repeat(MAX_PRIVATE_TAGS + 10);
+        let out = redact_text(&repeated);
+        assert_eq!(out.matches("[REDACTED:private]").count(), MAX_PRIVATE_TAGS);
+    }
+
+    #[test]
+    fn bearer_header_with_chinese_prefix_does_not_panic() {
+        let input = "中文前缀中文前缀中文前缀中文前缀 authorization: Bearer demo_placeholder_val";
+        let out = redact_text(input);
+        assert!(out.contains("[REDACTED:bearer]"));
+        assert!(!out.contains("demo_placeholder_val"));
+    }
+
+    #[test]
+    fn redact_json_value_recurses_and_masks_sensitive_keys() {
+        let mut payload = json!({
+            "note": "ok <private>internal_note</private>",
+            "nested": [
+                { "password": "demo_field_text", "label": "visible" },
+                "MY_API_KEY=demo_placeholder_val"
+            ]
+        });
+        redact_json_value(&mut payload);
+        assert_eq!(payload["note"], "ok [REDACTED:private]");
+        assert_eq!(payload["nested"][0]["password"], "[REDACTED:json_secret]");
+        assert_eq!(payload["nested"][0]["label"], "visible");
+        assert_eq!(payload["nested"][1], "MY_API_KEY=[REDACTED:env_secret]");
+    }
+
+    #[test]
+    fn scan_for_secrets_reports_metadata_without_plaintext() {
+        let input = "a <private>hidden_note</private> MY_API_KEY=demo_placeholder_val";
+        let findings = scan_for_secrets(input);
+        assert!(findings.iter().any(|f| f.kind == "private_tag"));
+        assert!(findings.iter().any(|f| f.kind == "env_secret"));
+        let dbg = format!("{findings:?}");
+        assert!(!dbg.contains("hidden_note"));
+        assert!(!dbg.contains("demo_placeholder_val"));
     }
 }

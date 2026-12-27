@@ -44,6 +44,41 @@ case "${TARGET_ARCH}" in
     ;;
 esac
 
+# CI stages Developer ID builds before the separate signing job step.
+# Local builds without an identity retain the documented ad-hoc default.
+case "${ALLOW_UNSIGNED:-}" in
+  true|false|"") ;;
+  *) echo "error: ALLOW_UNSIGNED must be true or false" >&2; exit 1 ;;
+esac
+if [[ "${STAGE_ONLY}" == true ]]; then
+  SIGN_MODE=stage
+elif [[ "${ALLOW_UNSIGNED:-}" == true ]]; then
+  SIGN_MODE=adhoc
+elif [[ "${CI:-}" == true ]]; then
+  echo "error: signed CI builds require --stage-only before Developer ID signing" >&2
+  exit 1
+elif [[ "${ALLOW_UNSIGNED:-}" == false || -n "${MACOS_SIGNING_IDENTITY:-}${APPLE_TEAM_ID:-}${MACOS_NOTARY_PROFILE:-}" ]]; then
+  if [[ "${MACOS_SIGNING_IDENTITY:--}" == - ]]; then
+    echo "error: signed builds require MACOS_SIGNING_IDENTITY" >&2
+    exit 1
+  fi
+  SIGN_MODE=developer
+else
+  SIGN_MODE=adhoc
+fi
+echo "[package-macos-app] Signing mode: ${SIGN_MODE}"
+
+sign_binary() {
+  local kind="$1" path="$2"
+  case "${SIGN_MODE}" in
+    adhoc)
+      codesign --force --sign - "${path}"
+      codesign --verify --strict --all-architectures "${path}"
+      ;;
+    developer) bash "${SCRIPT_DIR}/sign-macos.sh" "${kind}" "${path}" ;;
+  esac
+}
+
 SKIP_WEB_BUILD="${FLOCK_SKIP_WEB_BUILD:-0}"
 BUILD_IROH="${FLOCK_BUILD_IROH:-0}"
 
@@ -100,15 +135,17 @@ if [[ "${BUILD_IROH}" == "1" ]]; then
     dst="${REPO_ROOT}/dist/flock-iroh-gateway-${rust_target}"
     cp "${src}" "${dst}"
     chmod +x "${dst}"
-    codesign --force --sign - "${dst}" 2>/dev/null || true
-    echo "[package-macos-app] Staged signed iroh gateway: ${dst}"
+    sign_binary gateway "${dst}"
+    echo "[package-macos-app] Staged iroh gateway: ${dst}"
   done
 fi
 
-if [[ ! -f "${CLI_BIN}" ]]; then
+if [[ ! -f "${CLI_BIN}" || ! -s "${CLI_BIN}" || ! -x "${CLI_BIN}" ]]; then
   echo "error: expected release binary not found at ${CLI_BIN}" >&2
   exit 1
 fi
+
+sign_binary cli "${CLI_BIN}"
 
 echo "[package-macos-app] Step 3/6: Building apps/flock-desktop (.app bundle, target=${TAURI_TARGET})..."
 TAURI_ARGS=(--target "${TAURI_TARGET}" --bundles app)
@@ -143,12 +180,8 @@ chmod +x "${RESOURCES_ADAPTERS}/antigravity-flock/scripts/flock-hook.mjs"
 chmod +x "${RESOURCES_ADAPTERS}/antigravity-flock/scripts/flock-mcp-bridge.mjs"
 cp -R "${REPO_ROOT}/adapters/antigravity-flock/skills" "${RESOURCES_ADAPTERS}/antigravity-flock/"
 
-SIDECARS_SRC="${REPO_ROOT}/adapters/antigravity-flock/sidecars"
-if [[ -d "${SIDECARS_SRC}" ]]; then
-  mkdir -p "${RESOURCES_ADAPTERS}/antigravity-flock/sidecars"
-  cp -R "${SIDECARS_SRC}/." "${RESOURCES_ADAPTERS}/antigravity-flock/sidecars/"
-  find "${RESOURCES_ADAPTERS}/antigravity-flock/sidecars" -type f -name '*.test.mjs' -exec rm -f {} +
-fi
+# The app signature seals the executable Node script and its JSON manifest.
+python3 -B "${SCRIPT_DIR}/release_checksums.py" --stage-wake "${RESOURCES_ADAPTERS}"
 
 cp "${REPO_ROOT}/adapters/dsh-plugin-flock/package.json" "${RESOURCES_ADAPTERS}/dsh-plugin-flock/"
 cp "${REPO_ROOT}/adapters/dsh-plugin-flock/cordis.patch.yml" "${RESOURCES_ADAPTERS}/dsh-plugin-flock/"
@@ -167,6 +200,10 @@ if [[ "${STAGE_ONLY}" == true ]]; then
     echo "${TARGET_ARCH}=${APP_BUNDLE}" >> "${GITHUB_OUTPUT}"
   fi
   exit 0
+fi
+
+if [[ "${SIGN_MODE}" == developer ]]; then
+  exec bash "${SCRIPT_DIR}/sign-macos.sh" app "${APP_BUNDLE}" "${TARGET_ARCH}"
 fi
 
 echo "[package-macos-app] Step 5/6: Ad-hoc signing complete Flock.app..."

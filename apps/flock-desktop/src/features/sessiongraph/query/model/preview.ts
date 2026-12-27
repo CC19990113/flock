@@ -2,7 +2,14 @@ import type {
   SessionGraphEventResponse, SessionGraphQueryRequest, SessionGraphSessionEntry,
   SessionGraphSessionResponse,
 } from "../../../../types";
-import { integer, record, type ResultRow } from "./results";
+import { integer, record, type QueryReadStatus, type ResultRow } from "./results";
+
+// The Hub returns the previous existing seq, while before_seq excludes its bound.
+export function earlierBoundary(page: SessionGraphSessionResponse): number | null {
+  const prev = page.prevSeq;
+  if (prev == null || !integer(prev) || prev < 0 || !integer(prev + 1)) return null;
+  return prev + 1;
+}
 
 export function windowRequest(
   row: ResultRow, foldTools: boolean, previous?: SessionGraphSessionResponse,
@@ -45,77 +52,6 @@ function isEntry(value: unknown): value is SessionGraphSessionEntry {
     && (value.eventSeq == null || integer(value.eventSeq));
 }
 
-// Session cursors address a range of sequences, never an individual row.
-// Include the entire boundary group, even when siblings look identical.
-// Only object reuse within this client proves an exact replay. The wire entry has
-// no unique record ID: seq, eventSeq and even identical text may belong to siblings.
-// A separately decoded overlap has to survive until the protocol can identify it.
-function inWindow(
-  entries: SessionGraphSessionEntry[], cursor: number, earlier: boolean,
-  previous: readonly SessionGraphSessionEntry[],
-) {
-  const retained = new Set(previous);
-  return entries.filter(entry =>
-    (earlier ? entry.seq <= cursor : entry.seq >= cursor) && !retained.has(entry));
-}
-
-function forwardCursor(
-  page: Pick<SessionGraphSessionResponse, "truncated" | "nextSeq">,
-  cursor: number | undefined,
-  last: number | undefined, end: number | null | undefined,
-) {
-  const next = page.nextSeq;
-  return page.truncated && next != null && (cursor == null || next > cursor)
-    && (last == null || next > last) && (end == null || next <= end) ? next : null;
-}
-
-export function isInspectorContinuationStalled(
-  page: Pick<SessionGraphSessionResponse, "entries" | "truncated" | "nextSeq">,
-  cursor: number,
-  end: number | null | undefined,
-): boolean {
-  if (!page.truncated) return false;
-  return forwardCursor(page, cursor, page.entries.at(-1)?.seq, end) == null;
-}
-
-export function mergeInspectorWindow(
-  current: SessionGraphSessionResponse,
-  page: SessionGraphSessionResponse,
-  direction: "earlier" | "more",
-  cursor: number,
-  budget: number,
-): SessionGraphSessionResponse {
-  const earlier = direction === "earlier";
-  if ((earlier ? current.prevSeq : current.nextSeq) !== cursor) return current;
-
-  const batch = inWindow(page.entries, cursor, earlier, current.entries);
-  const entries = earlier ? [...batch, ...current.entries] : [...current.entries, ...batch];
-  const first = entries[0]?.seq;
-  const last = entries.at(-1)?.seq;
-  const end = current.window.boundedEndSeq ?? page.window.boundedEndSeq;
-  const nextSeq = earlier ? current.nextSeq : forwardCursor(page, cursor, last, end);
-  const prev = page.prevSeq;
-  const prevSeq = earlier
-    ? (prev != null && prev < cursor && (first == null || prev < first) ? prev : null)
-    : current.prevSeq;
-
-  return {
-    ...current,
-    entries,
-    prevSeq,
-    nextSeq,
-    truncated: earlier ? current.truncated : nextSeq != null,
-    usedChars: current.usedChars + page.usedChars,
-    budgetChars: budget === 0 ? current.budgetChars + page.budgetChars : budget,
-    window: {
-      ...current.window,
-      startSeq: earlier ? page.window.startSeq ?? first ?? current.window.startSeq : current.window.startSeq,
-      endSeq: earlier ? current.window.endSeq : page.window.endSeq ?? last ?? current.window.endSeq,
-      boundedEndSeq: end,
-    },
-  };
-}
-
 export function readWindow(
   row: ResultRow, request: Readonly<SessionGraphQueryRequest>, response: unknown,
   previous: SessionGraphSessionResponse | null,
@@ -129,19 +65,79 @@ export function readWindow(
     || !Array.isArray(response.children) || typeof response.truncated !== "boolean") return null;
 
   const page = response as unknown as SessionGraphSessionResponse;
-  const cursor = request.start_seq;
-  const prior = cursor == null ? null : previous;
-  // L3's cursor advances by sequence, not by entry. Multiple tool calls
-  // legitimately share one seq, so only discard overlap with an older page.
-  const entries = cursor == null ? page.entries : inWindow(page.entries, cursor, false, prior?.entries ?? []);
-  const end = prior?.window.endSeq ?? page.window.endSeq;
+  const prior = request.start_seq == null && request.before_seq == null ? null : previous;
+  return mergeWindow(page, {
+    ...request, end_seq: request.end_seq ?? page.window.boundedEndSeq ?? page.window.endSeq ?? undefined,
+  }, prior);
+}
+
+export function windowStatus(page: SessionGraphSessionResponse): QueryReadStatus {
+  if (page.inspectorContinuationError) return "cursor-stalled";
+  if (page.nextSeq != null || page.prevSeq != null) return "ok";
+  return page.truncated || page.entries.some(entry => entry.clipped) ? "clipped" : "complete";
+}
+
+// One event can produce several distinct entries at the same sequence number.
+// Remove only matching objects at a page boundary, preserving sibling multiplicity.
+function entryIdentity(entry: SessionGraphSessionEntry) {
+  const tool = entry.toolSummary;
+  return JSON.stringify([entry.seq, entry.eventSeq, entry.kind, entry.turn, entry.time, entry.text,
+    entry.folded, entry.clipped, entry.originalChars, tool?.toolName, tool?.path, tool?.status,
+    tool?.exitCode, tool?.errorHint]);
+}
+
+function withoutOverlap(previous: SessionGraphSessionEntry[], incoming: SessionGraphSessionEntry[]) {
+  const counts = new Map<string, number>();
+  for (const entry of previous) {
+    const key = entryIdentity(entry);
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  return incoming.filter(entry => {
+    const key = entryIdentity(entry);
+    const n = counts.get(key) ?? 0;
+    if (!n) return true;
+    counts.set(key, n - 1);
+    return false;
+  });
+}
+
+export function mergeWindow(
+  page: SessionGraphSessionResponse, request: Readonly<SessionGraphQueryRequest>,
+  prior: SessionGraphSessionResponse | null,
+): SessionGraphSessionResponse {
+  const before = request.before_seq;
+  const start = request.start_seq;
+  const upwards = before != null;
+  const incoming = prior ? withoutOverlap(prior.entries, page.entries) : page.entries;
+  const fresh = incoming.filter(entry => upwards ? entry.seq < before : start == null || entry.seq >= start);
+  const first = fresh[0]?.seq;
+  const last = fresh.at(-1)?.seq;
+  const prev = page.prevSeq;
+  const next = page.nextSeq;
+  const end = request.end_seq ?? prior?.window.boundedEndSeq ?? page.window.boundedEndSeq;
+  // before_seq is exclusive. A null predecessor means we reached the beginning,
+  // even if the server also clipped the other end of this page.
+  const badPrev = (!prior || upwards) && prev != null &&
+    (!integer(prev) || prev < 0 || first == null || prev >= first ||
+      (upwards && prev >= (prior?.prevSeq ?? before)));
+  const badNext = !upwards && page.truncated && next != null &&
+    (!integer(next) || next < 0 || last == null || next <= last
+      || (start != null && next <= start) || (end != null && next > end));
+  const error = badPrev ? "Earlier continuation cursor did not move backward safely"
+    : badNext ? "Continuation cursor did not advance safely" : prior?.inspectorContinuationError;
+
+  const entries = !prior ? fresh : upwards ? [...fresh, ...prior.entries] : [...prior.entries, ...fresh];
+  const window = !prior ? page.window : upwards
+    ? { ...prior.window, startSeq: first ?? prior.window.startSeq }
+    : { ...prior.window, endSeq: prior.window.boundedEndSeq ?? page.window.endSeq ?? last ?? prior.window.endSeq };
   return {
-    ...page,
-    window: prior?.window ?? page.window,
-    entries: prior ? [...prior.entries, ...entries] : entries,
+    ...(prior ?? page), entries, window,
     usedChars: (prior?.usedChars ?? 0) + page.usedChars,
     budgetChars: (prior?.budgetChars ?? 0) + page.budgetChars,
-    nextSeq: forwardCursor(page, cursor, entries.at(-1)?.seq, end),
+    prevSeq: prior && !upwards ? prior.prevSeq : badPrev ? null : prev ?? null,
+    nextSeq: upwards && prior ? prior.nextSeq : page.truncated && !badNext ? next : null,
+    truncated: upwards && prior ? prior.truncated : page.truncated && !badNext,
+    inspectorContinuationError: error,
   };
 }
 

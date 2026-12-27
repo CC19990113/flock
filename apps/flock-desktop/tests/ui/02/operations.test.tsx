@@ -38,7 +38,7 @@ it.each([
 }) => {
   vi.stubEnv("VITE_FLOCK_UI_SHELL", shell);
   vi.stubEnv("VITE_FLOCK_UI_OPERATIONS", operations);
-  for (const domain of ["ROOMS", "GOALS", "CONNECTIONS", "SESSIONGRAPH", "SYNC_WIZARD"]) {
+  for (const domain of ["ROOMS", "GOALS", "CONNECTIONS", "SESSIONGRAPH"]) {
     vi.stubEnv(`VITE_FLOCK_UI_${domain}`, undefined);
   }
   vi.stubGlobal("navigator", { language: "en-US" });
@@ -57,7 +57,7 @@ it.each([
   expect(routes.rooms.Page.name).toBe("LegacyRooms");
   expect(routes.roster.Page.name).toBe("LegacyRoster");
   expect(routes.federation.Page.name).toBe("LegacyFederation");
-  expect(routes.sessiongraph.Page.name).toBe(workspace ? "SessionGraph" : "LegacySessiongraph");
+  expect(routes.sessiongraph.Page.name).toBe("SessionGraph");
   for (const [tab, operationPage, legacyPage] of operationsPages) {
     expect(routes[tab].Page.name).toBe(enabled ? operationPage : legacyPage);
   }
@@ -68,7 +68,8 @@ it.each([
   }
   const markup = renderToStaticMarkup(<PreferencesProvider><Screen /></PreferencesProvider>);
   expect(/<aside\b[^>]*\bdata-rail=/.test(markup)).toBe(workspace);
-  expect(markup.includes("data-rooms-page")).toBe(false);
+  expect(markup).not.toContain("data-rooms-page");
+  expect(markup).toContain('class="split-view"');
   expect(markup.match(/data-onboarding="[^"]+"/g)).toEqual([
     enabled ? 'data-onboarding="operations"' : 'data-onboarding="legacy"',
   ]);

@@ -356,18 +356,18 @@ fn matches_cli_process(args: &str, bins: &[&str], script_suffixes: &[&str]) -> b
         return true;
     }
 
-    if matches!(bin0.as_str(), "node" | "bun" | "deno") {
-        if let Some(script_tok) = parts.find(|tok| !tok.starts_with('-')) {
-            let norm = script_tok
-                .trim_matches(|c| c == '"' || c == '\'')
-                .replace('\\', "/")
-                .to_ascii_lowercase();
-            let script_base = basename_lower(script_tok);
-            if bins.iter().any(|b| script_base == *b)
-                || script_suffixes.iter().any(|s| norm.ends_with(s))
-            {
-                return true;
-            }
+    if matches!(bin0.as_str(), "node" | "bun" | "deno")
+        && let Some(script_tok) = parts.find(|tok| !tok.starts_with('-'))
+    {
+        let norm = script_tok
+            .trim_matches(|c| c == '"' || c == '\'')
+            .replace('\\', "/")
+            .to_ascii_lowercase();
+        let script_base = basename_lower(script_tok);
+        if bins.iter().any(|b| script_base == *b)
+            || script_suffixes.iter().any(|s| norm.ends_with(s))
+        {
+            return true;
         }
     }
     false
@@ -512,31 +512,32 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("npm");
         fs::create_dir_all(&dir).unwrap();
+        let dirs = std::slice::from_ref(&dir);
 
         fs::write(dir.join("agy"), "#!/bin/sh\n").unwrap();
-        assert_eq!(find_binary_in_dirs("agy", &[dir.clone()], true), None);
+        assert_eq!(find_binary_in_dirs("agy", dirs, true), None);
 
         fs::write(dir.join("agy.bat"), "@echo off\r\n").unwrap();
         assert_eq!(
-            find_binary_in_dirs("agy", &[dir.clone()], true),
+            find_binary_in_dirs("agy", dirs, true),
             Some(dir.join("agy.bat"))
         );
 
         fs::write(dir.join("agy.cmd"), "@echo off\r\n").unwrap();
         assert_eq!(
-            find_binary_in_dirs("agy", &[dir.clone()], true),
+            find_binary_in_dirs("agy", dirs, true),
             Some(dir.join("agy.cmd"))
         );
 
         fs::write(dir.join("agy.exe"), "MZ").unwrap();
         assert_eq!(
-            find_binary_in_dirs("agy", &[dir.clone()], true),
+            find_binary_in_dirs("agy", dirs, true),
             Some(dir.join("agy.exe"))
         );
 
         // Non-Windows mode matches bare binary
         assert_eq!(
-            find_binary_in_dirs("agy", &[dir.clone()], false),
+            find_binary_in_dirs("agy", dirs, false),
             Some(dir.join("agy"))
         );
     }

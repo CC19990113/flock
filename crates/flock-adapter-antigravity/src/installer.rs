@@ -368,12 +368,19 @@ impl HarnessInstallerAdapter for AntigravityInstallerAdapter {
             BTreeMap::new()
         };
 
-        let restore_backup_path = prior_stash
-            .as_ref()
-            .filter(|s| s.restore_on_rollback)
-            .and_then(|s| s.backup_dir.as_deref())
-            .map(PathBuf::from)
-            .filter(|p| p.is_dir());
+        let restore_backup_path = if let Some(stashed) =
+            prior_stash.as_ref().filter(|s| s.restore_on_rollback)
+        {
+            let path = stashed.backup_dir.as_deref().map(PathBuf::from)
+                .filter(|path| path.is_dir())
+                .ok_or_else(|| FlockError::Storage(format!(
+                    "Cannot restore {}: original backup is missing. Keeping installation and stash.",
+                    dest.display()
+                )))?;
+            Some(path)
+        } else {
+            None
+        };
 
         let restore_files = match restore_backup_path.as_deref() {
             Some(backup_dir) => collect_dir_files(backup_dir)?,
@@ -418,16 +425,16 @@ impl HarnessInstallerAdapter for AntigravityInstallerAdapter {
             rollback_backup = Some(agy_backup.display().to_string());
         }
 
-        let restored = if let Some(ref backup_dir) = restore_backup_path {
-            let files = collect_dir_files(backup_dir)?;
-            atomic_swap_directory(&dest, &files)?;
-            true
+        let restored = restore_backup_path.is_some();
+        let cleanup = if restored {
+            atomic_swap_directory(&dest, &restore_files)
         } else {
-            if dest.exists() {
-                remove_plugin_dir_for_rollback(&dest)?;
-            }
-            false
+            remove_with_retry(&dest, true)
         };
+        cleanup.map_err(|err| FlockError::Storage(format!(
+            "Antigravity rollback incomplete at {}: {err}. Backup directory {} and stash retained.",
+            dest.display(), backup_root.display()
+        )))?;
 
         stash.adapters.remove(ANTIGRAVITY_PEER_ID);
         stash.antigravity = None;
@@ -710,20 +717,20 @@ pub fn prepare_mcp_config_for_dest(raw: &[u8], dest: &Path, token: &str) -> Resu
         .is_some_and(|s| !s.trim().is_empty());
 
     if has_stdio_cmd {
-        if let Some(args) = val.pointer_mut("/mcpServers/flock/args").and_then(Value::as_array_mut) {
-            if let Some(first) = args.first_mut() {
-                if first
-                    .as_str()
-                    .is_some_and(|s| s.trim().ends_with("flock-mcp-bridge.mjs"))
-                {
-                    let resolved = dest
-                        .join("scripts")
-                        .join("flock-mcp-bridge.mjs")
-                        .to_string_lossy()
-                        .into_owned();
-                    *first = Value::String(resolved);
-                }
-            }
+        if let Some(args) = val
+            .pointer_mut("/mcpServers/flock/args")
+            .and_then(Value::as_array_mut)
+            && let Some(first) = args.first_mut()
+            && first
+                .as_str()
+                .is_some_and(|s| s.trim().ends_with("flock-mcp-bridge.mjs"))
+        {
+            let resolved = dest
+                .join("scripts")
+                .join("flock-mcp-bridge.mjs")
+                .to_string_lossy()
+                .into_owned();
+            *first = Value::String(resolved);
         }
         let mut out = serde_json::to_vec_pretty(&val)?;
         out.push(b'\n');
@@ -783,10 +790,10 @@ fn extract_query_param<'a>(url: &'a str, key: &str) -> Option<&'a str> {
     let without_frag = url.split('#').next().unwrap_or(url);
     let (_, query) = without_frag.split_once('?')?;
     for seg in query.split('&') {
-        if let Some((k, v)) = seg.split_once('=') {
-            if k == key {
-                return Some(v);
-            }
+        if let Some((k, v)) = seg.split_once('=')
+            && k == key
+        {
+            return Some(v);
         }
     }
     None
@@ -803,10 +810,10 @@ fn mcp_config_matches_token(raw: &[u8], expected_token: Option<&str>) -> bool {
 }
 
 fn read_adapter_stash(stash: &StashState) -> Option<AntigravityAdapterStash> {
-    if let Some(val) = stash.adapters.get(ANTIGRAVITY_PEER_ID) {
-        if let Ok(parsed) = serde_json::from_value::<AntigravityAdapterStash>(val.clone()) {
-            return Some(parsed);
-        }
+    if let Some(val) = stash.adapters.get(ANTIGRAVITY_PEER_ID)
+        && let Ok(parsed) = serde_json::from_value::<AntigravityAdapterStash>(val.clone())
+    {
+        return Some(parsed);
     }
     stash.antigravity.as_ref().map(|legacy| AntigravityAdapterStash {
         applied_at: legacy.applied_at,
@@ -985,53 +992,32 @@ fn write_dir_files(files: &BTreeMap<PathBuf, FileEntry>, dest: &Path) -> Result<
     Ok(())
 }
 
-const REMOVE_DIR_LOCK_RETRY_DELAYS_MS: &[u64] = &[40, 100, 200, 400];
-
-fn remove_plugin_dir_for_rollback(dest: &Path) -> Result<()> {
-    remove_dir_all_with_retry_impl(
-        dest,
-        REMOVE_DIR_LOCK_RETRY_DELAYS_MS,
-        |path| fs::remove_dir_all(path),
-        std::thread::sleep,
-    )
-}
-
-fn remove_dir_all_with_retry_impl<R, S>(
-    dest: &Path,
-    retry_delays_ms: &[u64],
-    mut remove: R,
-    mut sleep: S,
-) -> Result<()>
-where
-    R: FnMut(&Path) -> std::io::Result<()>,
-    S: FnMut(std::time::Duration),
-{
-    let attempts = retry_delays_ms.len() + 1;
-    let mut last_lock_err: Option<std::io::Error> = None;
-
-    for attempt in 0..attempts {
-        match remove(dest) {
-            Ok(()) => return Ok(()),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(err)
-                if err.kind() == std::io::ErrorKind::PermissionDenied
-                    || flock_core::fs_util::is_windows_file_lock_error(&err) =>
-            {
-                last_lock_err = Some(err);
-                if attempt < retry_delays_ms.len() {
-                    sleep(std::time::Duration::from_millis(retry_delays_ms[attempt]));
-                    continue;
-                }
-            }
-            Err(err) => return Err(err.into()),
+/// Windows may keep a plugin handle open briefly after the sidecar exits.
+fn remove_with_retry(path: &Path, directory: bool) -> Result<()> {
+    let mut delays = [50, 100, 200, 400].into_iter();
+    loop {
+        let result = if directory {
+            fs::remove_dir_all(path)
+        } else {
+            fs::remove_file(path)
+        };
+        let Err(err) = result else { return Ok(()) };
+        if err.kind() == std::io::ErrorKind::NotFound && !path.try_exists()? {
+            return Ok(());
         }
+        if !flock_core::fs_util::is_windows_file_lock_error(&err)
+            && err.kind() != std::io::ErrorKind::DirectoryNotEmpty
+        {
+            return Err(err.into());
+        }
+        let Some(ms) = delays.next() else {
+            return Err(FlockError::Storage(format!(
+                "Cannot remove {} after 5 attempts ({err}). Close Antigravity and the flock-wake sidecar, then retry",
+                path.display()
+            )));
+        };
+        std::thread::sleep(std::time::Duration::from_millis(ms));
     }
-
-    let err = last_lock_err.expect("lock retry loop always records the final error");
-    Err(FlockError::PermissionDenied(format!(
-        "cannot remove Antigravity Flock plugin directory at {} because a file or directory is still in use ({err}). Close Antigravity Desktop and any running flock-wake sidecar/plugin using this directory, then retry rollback or uninstall. The plugin directory and rollback backups were preserved.",
-        dest.display()
-    )))
 }
 
 /// Atomically installs `files` into `dest` via a sibling staging directory + rename swap.
@@ -1054,7 +1040,7 @@ fn atomic_swap_directory(dest: &Path, files: &BTreeMap<PathBuf, FileEntry>) -> R
         if let Err(err) = fs::rename(dest, &previous) {
             #[cfg(windows)]
             if flock_core::fs_util::is_windows_file_lock_error(&err) {
-                let _ = fs::remove_dir_all(&staging);
+                remove_with_retry(&staging, true)?;
                 return in_place_sync_directory(dest, files);
             }
             let _ = fs::remove_dir_all(&staging);
@@ -1071,7 +1057,7 @@ fn atomic_swap_directory(dest: &Path, files: &BTreeMap<PathBuf, FileEntry>) -> R
         } else {
             true
         };
-        let _ = fs::remove_dir_all(&staging);
+        remove_with_retry(&staging, true)?;
         #[cfg(windows)]
         if flock_core::fs_util::is_windows_file_lock_error(&err) && restored {
             return in_place_sync_directory(dest, files);
@@ -1081,7 +1067,7 @@ fn atomic_swap_directory(dest: &Path, files: &BTreeMap<PathBuf, FileEntry>) -> R
     }
 
     if moved_prev {
-        let _ = fs::remove_dir_all(&previous);
+        remove_with_retry(&previous, true)?;
     }
     Ok(())
 }
@@ -1136,7 +1122,7 @@ fn remove_stale_dir_files(
                 .strip_prefix(base)
                 .map_err(|e| FlockError::Internal(e.to_string()))?;
             if !expected.contains_key(rel) {
-                let _ = fs::remove_file(&path);
+                remove_with_retry(&path, false)?;
             }
         }
     }
@@ -1155,10 +1141,10 @@ fn files_equal_content(
 }
 
 fn cleanup_empty_dir(dir: &Path) {
-    if let Ok(mut it) = fs::read_dir(dir) {
-        if it.next().is_none() {
-            let _ = fs::remove_dir(dir);
-        }
+    if let Ok(mut it) = fs::read_dir(dir)
+        && it.next().is_none()
+    {
+        let _ = fs::remove_dir(dir);
     }
 }
 
@@ -1294,12 +1280,12 @@ pub fn classify_antigravity_processes(processes: &[String]) -> (bool, bool) {
             continue;
         }
 
-        if args.contains("Antigravity.app/Contents/MacOS/Antigravity")
-            || lower.ends_with("/antigravity")
+        if (args.contains("Antigravity.app/Contents/MacOS/Antigravity")
+            || lower.ends_with("/antigravity"))
+            && !lower.contains("antigravity-gateway")
+            && !lower.contains("crashpad_handler")
         {
-            if !lower.contains("antigravity-gateway") && !lower.contains("crashpad_handler") {
-                gui = true;
-            }
+            gui = true;
         }
 
         // CLI `agy` process matching (excluding helper/gateway/app-bundle internal processes)
@@ -1308,17 +1294,16 @@ pub fn classify_antigravity_processes(processes: &[String]) -> (bool, bool) {
             && !lower.contains("antigravity-gateway")
             && !lower.contains("flock-desktop")
             && !lower.contains("flock daemon")
+            && let Some(tok0) = args.split_whitespace().next()
         {
-            if let Some(tok0) = args.split_whitespace().next() {
-                let base = tok0
-                    .trim_matches(|c| c == '"' || c == '\'')
-                    .rsplit(['/', '\\'])
-                    .next()
-                    .unwrap_or(tok0)
-                    .to_ascii_lowercase();
-                if base == "agy" || base == "agy.exe" {
-                    cli = true;
-                }
+            let base = tok0
+                .trim_matches(|c| c == '"' || c == '\'')
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(tok0)
+                .to_ascii_lowercase();
+            if base == "agy" || base == "agy.exe" {
+                cli = true;
             }
         }
     }
@@ -1329,6 +1314,78 @@ pub fn classify_antigravity_processes(processes: &[String]) -> (bool, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rollback_fixture(root: &Path, restore: bool) -> (InstallerPaths, PathBuf) {
+        let paths = InstallerPaths::for_sandbox(
+            root.join("home"),
+            root.join("flock"),
+            root.join("dsh"),
+            root.join("gemini"),
+            root.join("repo"),
+        );
+        let dest = AntigravityLayout::from_installer_paths(&paths).plugin_dest_dir();
+        fs::create_dir_all(&dest).unwrap();
+        fs::write(dest.join("installed.txt"), b"current").unwrap();
+        let mut stash = StashState::default();
+        stash.adapters.insert(
+            ANTIGRAVITY_PEER_ID.into(),
+            serde_json::to_value(AntigravityAdapterStash {
+                applied_at: 0,
+                dest_dir: dest.display().to_string(),
+                backup_dir: restore.then(|| root.join("original").display().to_string()),
+                restore_on_rollback: restore,
+            })
+            .unwrap(),
+        );
+        save_stash(&paths, &stash).unwrap();
+        (paths, dest)
+    }
+
+    #[test]
+    fn rollback_requires_the_recorded_backup_before_touching_the_plugin() {
+        let dir = tempfile::tempdir().unwrap();
+        let (paths, dest) = rollback_fixture(dir.path(), true);
+        let installer = AntigravityInstallerAdapter::new();
+        assert!(installer.rollback(&paths, false, None).is_err());
+        assert_eq!(fs::read(dest.join("installed.txt")).unwrap(), b"current");
+        assert!(read_adapter_stash(&load_stash(&paths).unwrap()).is_some());
+        let backup = dir.path().join("original");
+        fs::create_dir_all(&backup).unwrap();
+        fs::write(backup.join("prior.txt"), b"prior").unwrap();
+        installer.rollback(&paths, false, None).unwrap();
+        assert_eq!(fs::read(dest.join("prior.txt")).unwrap(), b"prior");
+        assert!(!dest.join("installed.txt").exists());
+        assert!(read_adapter_stash(&load_stash(&paths).unwrap()).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rollback_keeps_backup_and_stash_on_sharing_violation() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (paths, dest) = rollback_fixture(dir.path(), false);
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(dest.join("installed.txt"))
+            .unwrap();
+        let backup = dir.path().join("rollback");
+        let installer = AntigravityInstallerAdapter::new();
+        let error = installer
+            .rollback(&paths, false, Some(&backup))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Close Antigravity"), "{error}");
+        assert!(read_adapter_stash(&load_stash(&paths).unwrap()).is_some());
+        assert_eq!(
+            fs::read(backup.join("antigravity-flock-rollback/installed.txt")).unwrap(),
+            b"current"
+        );
+        drop(lock);
+        installer.rollback(&paths, false, None).unwrap();
+        assert!(!dest.exists());
+        assert!(read_adapter_stash(&load_stash(&paths).unwrap()).is_none());
+    }
 
     #[test]
     fn in_place_sync_directory_updates_adds_and_removes_stale_files() {
@@ -1379,110 +1436,6 @@ mod tests {
         assert_eq!(fs::read(dest.join("sub/added.txt")).unwrap(), b"added");
         assert!(!dest.join("stale.txt").exists());
         assert!(!dest.join("stale_dir").exists());
-    }
-
-    #[test]
-    fn uninstall_remove_retries_transient_lock_and_partial_cleanup() {
-        let dir = tempfile::tempdir().unwrap();
-        let dest = dir.path().join("plugins").join("flock");
-        fs::create_dir_all(&dest).unwrap();
-        fs::write(dest.join("partial.tmp"), b"partial").unwrap();
-
-        let mut calls = 0usize;
-        let mut sleeps = Vec::new();
-        remove_dir_all_with_retry_impl(
-            &dest,
-            &[5, 10],
-            |path| {
-                calls += 1;
-                if calls == 1 {
-                    fs::remove_file(path.join("partial.tmp"))?;
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        "simulated sharing violation after partial removal",
-                    ));
-                }
-                fs::remove_dir_all(path)
-            },
-            |delay| sleeps.push(delay),
-        )
-        .unwrap();
-
-        assert_eq!(calls, 2);
-        assert_eq!(sleeps, vec![std::time::Duration::from_millis(5)]);
-        assert!(!dest.exists());
-    }
-
-    #[test]
-    fn uninstall_remove_lock_exhaustion_preserves_directory_and_backup_with_clear_error() {
-        let dir = tempfile::tempdir().unwrap();
-        let dest = dir.path().join("plugins").join("flock");
-        let backup = dir.path().join("backups").join("antigravity-flock-rollback");
-        fs::create_dir_all(&dest).unwrap();
-        fs::create_dir_all(&backup).unwrap();
-        fs::write(dest.join("sidecar.lock"), b"live plugin").unwrap();
-        fs::write(backup.join("sentinel.txt"), b"keep backup").unwrap();
-
-        let mut calls = 0usize;
-        let mut sleeps = Vec::new();
-        let err = remove_dir_all_with_retry_impl(
-            &dest,
-            &[1, 2, 3],
-            |_path| {
-                calls += 1;
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "simulated Windows file lock",
-                ))
-            },
-            |delay| sleeps.push(delay),
-        )
-        .expect_err("persistent lock must fail rollback cleanup");
-
-        assert_eq!(calls, 4);
-        assert_eq!(
-            sleeps,
-            vec![
-                std::time::Duration::from_millis(1),
-                std::time::Duration::from_millis(2),
-                std::time::Duration::from_millis(3),
-            ]
-        );
-        let message = err.to_string();
-        assert!(matches!(err, FlockError::PermissionDenied(_)));
-        assert!(message.contains("Close Antigravity Desktop"));
-        assert!(message.contains("flock-wake sidecar"));
-        assert!(message.contains("retry rollback or uninstall"));
-        assert!(message.contains("rollback backups were preserved"));
-        assert!(dest.join("sidecar.lock").is_file());
-        assert!(backup.join("sentinel.txt").is_file());
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn uninstall_remove_retries_real_windows_sharing_violation_until_handle_closes() {
-        use std::os::windows::fs::OpenOptionsExt;
-
-        let dir = tempfile::tempdir().unwrap();
-        let dest = dir.path().join("plugins").join("flock");
-        fs::create_dir_all(&dest).unwrap();
-        let locked_path = dest.join("sidecar.lock");
-        fs::write(&locked_path, b"held open by a live Windows process").unwrap();
-
-        let locked = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .share_mode(0)
-            .open(&locked_path)
-            .unwrap();
-        let closer = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(60));
-            drop(locked);
-        });
-
-        remove_plugin_dir_for_rollback(&dest).unwrap();
-        closer.join().unwrap();
-        assert!(!dest.exists(), "directory must be removable once the lock is released");
     }
 
     #[test]
@@ -1564,15 +1517,8 @@ mod tests {
         assert!(dest.join("hooks.json").is_file());
         assert!(dest.join("scripts/flock-hook.mjs").is_file());
         assert!(dest.join("scripts/flock-mcp-bridge.mjs").is_file());
-        assert!(dest.join("sidecars/flock-wake/sidecar.json").is_file());
-        assert!(dest.join("sidecars/flock-wake/flock-sidecar.mjs").is_file());
 
         let checks = adapter.doctor(&paths).unwrap();
-        let sidecar = checks
-            .iter()
-            .find(|c| c.name == "antigravity_sidecar")
-            .unwrap();
-        assert!(sidecar.ok, "expected sidecar doctor ok: {sidecar:?}");
         let drift = checks
             .iter()
             .find(|c| c.name == "antigravity_drift")

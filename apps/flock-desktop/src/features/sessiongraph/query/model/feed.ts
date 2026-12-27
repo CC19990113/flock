@@ -1,94 +1,146 @@
 import type {
-  SessionGraphHit, SessionGraphQueryRequest, SessionGraphRecallCard,
-  SessionGraphTimelineSession, SessionGraphTouchedFile,
+  SessionGraphHit, SessionGraphQueryRequest, SessionGraphRecallCard, SessionGraphRecallResponse,
+  SessionGraphRemoteError, SessionGraphSearchResponse, SessionGraphTimelineResponse,
+  SessionGraphTimelineSession, SessionGraphTouchedFile, SessionGraphTouchedResponse,
+  SessionGraphWarnings, SessionGraphUnavailableNode,
 } from "../../../../types";
+import { listProgress, mergeRemoteErrors, mergeUnavailableNodes, validDiagnostics, type QueryReadStatus } from "./results";
 
-type FeedItem = (SessionGraphHit | SessionGraphRecallCard | SessionGraphTimelineSession |
-  SessionGraphTouchedFile) & { nodeId?: string; peerPrefix?: string };
+export type FeedResponse = SessionGraphRecallResponse | SessionGraphSearchResponse
+  | SessionGraphTouchedResponse | SessionGraphTimelineResponse;
+export type FeedRequest = SessionGraphQueryRequest & { operation: FeedResponse["operation"] };
+type FeedItem = SessionGraphRecallCard | SessionGraphHit | SessionGraphTouchedFile | SessionGraphTimelineSession;
 
-export type FeedPauseReason = "cursor-stalled" | "identity-uncertain";
-
-export interface FeedPageResult<T extends FeedItem> {
-  added: T[];
-  next: FeedCursor | null;
-  retry: FeedCursor;
-  pauseReason: FeedPauseReason | null;
-}
-
-function hasSafeFeedIdentity(item: FeedItem) {
-  if ("path" in item) return typeof item.path === "string" && item.path.trim().length > 0;
-  if ("chunkIdx" in item) {
-    return Boolean(item.sessionId?.trim()) && Number.isSafeInteger(item.chunkIdx) &&
-      Number.isSafeInteger(item.startSeq) && Number.isSafeInteger(item.endSeq);
-  }
-  if ("seq" in item) {
-    return Boolean(item.sessionId?.trim()) && Number.isSafeInteger(item.seq) &&
-      Boolean(item.kind?.trim());
-  }
-  return Boolean(item.sessionId?.trim());
-}
-
-export function feedRowKey(item: FeedItem, scope: string) {
-  const node = item.nodeId?.trim() || item.peerPrefix?.trim() || scope;
-  const identity = !hasSafeFeedIdentity(item) ? ["unidentified", JSON.stringify(item)]
-    : "path" in item ? ["file", item.path]
-    : "chunkIdx" in item ? ["card", item.source, item.sessionId, item.chunkIdx, item.startSeq, item.endSeq]
-    : "seq" in item ? ["hit", item.source, item.sessionId, item.seq, item.kind]
-    : ["session", item.source, item.sessionId];
-  return JSON.stringify([scope, node, ...identity]);
-}
-
-export function appendFeedItems<T extends FeedItem>(
-  existing: readonly T[],
-  incoming: readonly T[],
-  scope: string,
-): T[] {
-  const seen = new Set(existing.map((item) => feedRowKey(item, scope)));
-  const merged = [...existing];
-  for (const item of incoming) {
-    const key = feedRowKey(item, scope);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    merged.push(item);
-  }
-  return merged;
-}
-export function continuationOffset(
-  response: object, offset: number, consumed: number, added: number,
-): number | null {
-  if (!("truncated" in response) || !response.truncated || !consumed || !added) return null;
-  // An explicit terminal or stalled cursor must not fall back to an inferred offset.
-  const next = "nextOffset" in response ? response.nextOffset : offset + consumed;
-  return typeof next === "number" && Number.isSafeInteger(next) && next > offset ? next : null;
-}
-
-export interface FeedCursor {
-  request: SessionGraphQueryRequest;
+export interface FeedPage {
+  cards: SessionGraphRecallCard[];
+  hits: SessionGraphHit[];
+  files: SessionGraphTouchedFile[];
+  sessions: SessionGraphTimelineSession[];
+  total: number;
+  totalChars: number;
+  estimatedTokens: number;
+  vectorUsed?: boolean;
+  vectorCount?: number;
+  vectorStatus?: string;
+  degradedReason?: string;
+  degraded: boolean;
+  remoteErrors: SessionGraphRemoteError[];
+  unavailableNodes: SessionGraphUnavailableNode[];
+  hasMore: boolean;
+  candidateCapped: boolean;
+  snippetsClipped: boolean;
+  status: QueryReadStatus;
+  nextOffset: number | null;
+  retryOffset: number | null;
+  /** Only raw page identities participate in loop detection. */
   seen: ReadonlySet<string>;
 }
 
-// Keep the exact query (including the original time boundary) for retries and continuations.
-export function readFeedPage<T extends FeedItem>(
-  request: SessionGraphQueryRequest, response: { truncated: boolean },
-  items: readonly T[], prior?: FeedCursor,
-): FeedPageResult<T> {
-  const seen = new Set(prior?.seen);
-  const added = items.filter(item => {
-    const key = feedRowKey(item, request.node ?? "");
-    if (seen.has(key)) return false;
+export function feedKey(item: FeedItem): string {
+  const node = [item.nodeId, item.peerPrefix].map(tag => tag?.trim())
+    .find(tag => tag && tag.toLowerCase() !== "all") ?? "local";
+  if ("path" in item) return JSON.stringify(["file", node, item.path]);
+  const identity = "chunkIdx" in item ? ["recall", item.chunkIdx, item.startSeq, item.endSeq]
+    : "seq" in item ? ["hit", item.seq, item.kind] : ["recent"];
+  return JSON.stringify([node, item.source, item.sessionId, ...identity]);
+}
+
+export function mergeWarnings(
+  prior: SessionGraphWarnings | undefined, page: SessionGraphWarnings, recoveredHub?: string,
+) {
+  const remoteErrors = mergeRemoteErrors(prior?.remoteErrors, page.remoteErrors, recoveredHub);
+  const unavailableNodes = mergeUnavailableNodes(prior?.unavailableNodes, page.unavailableNodes, recoveredHub);
+  const recovered = recoveredHub && prior?.remoteErrors?.some(error => error.hubId === recoveredHub)
+    && !remoteErrors.length && !unavailableNodes.length && !prior.degradedReason;
+  return {
+    remoteErrors, unavailableNodes,
+    degraded: Boolean((prior?.degraded && !recovered) || page.degraded),
+    degradedReason: page.degradedReason ?? page.degraded_reason ?? prior?.degradedReason,
+  };
+}
+
+export function appendRows<T extends FeedItem>(previous: T[], items: T[], retryHub?: string): T[] {
+  const seen = new Set(previous.map(feedKey));
+  const rows = previous.slice();
+  for (const item of items) {
+    const node = item.nodeId?.trim();
+    if (retryHub && node && node !== retryHub) throw new Error("Unexpected retry node");
+    const row = retryHub && !node ? { ...item, nodeId: retryHub } : item;
+    const key = feedKey(row);
+    if (seen.has(key)) continue;
     seen.add(key);
-    return true;
+    rows.push(row);
+  }
+  return rows;
+}
+
+export function readFeedPage(
+  response: FeedResponse, offset: number, prior?: FeedPage, retryHub?: string,
+): FeedPage {
+  if (!validDiagnostics(response)) throw new Error("Invalid memory diagnostics");
+  const page: FeedPage = {
+    cards: [], hits: [], files: [], sessions: [], total: 0, totalChars: 0, estimatedTokens: 0,
+    nextOffset: null, retryOffset: null, status: "complete", seen: new Set(),
+    hasMore: false, candidateCapped: false, snippetsClipped: false,
+    ...prior, ...mergeWarnings(prior, response, retryHub),
+  };
+  const incoming = response.operation === "recall" ? response.cards
+    : response.operation === "search" ? response.hits
+    : response.operation === "timeline" ? response.sessions : response.files;
+  // Do not commit a page that cannot be identified and replayed reliably.
+  if (!Array.isArray(incoming)) throw new Error("Invalid memory response");
+  if (incoming.some(row => !row || ("path" in row ? !row.path?.trim() : !row.sessionId?.trim() || !row.source?.trim()))) {
+    if (retryHub) throw new Error("Missing result identity");
+    return { ...page, status: "identity-uncertain", nextOffset: null, retryOffset: offset, hasMore: false };
+  }
+  page.candidateCapped ||= !!response.candidateCapped;
+  page.snippetsClipped ||= !!response.snippetsClipped;
+  let added: number;
+  switch (response.operation) {
+    case "recall": {
+      page.cards = appendRows(page.cards, response.cards, retryHub);
+      added = page.cards.length - (prior?.cards.length ?? 0);
+      // Ranking evidence belongs to this response, even on a stalled page.
+      page.vectorUsed = response.vectorUsed ?? response.vector_used;
+      page.vectorCount = response.vectorCount ?? response.vector_count;
+      page.vectorStatus = response.vectorStatus ?? response.vector_status;
+      if (added || !prior) {
+        page.totalChars += response.totalChars ?? 0;
+        page.estimatedTokens += response.estimatedTokens ?? 0;
+      }
+      break;
+    }
+    case "search":
+      page.hits = appendRows(page.hits, response.hits, retryHub);
+      added = page.hits.length - (prior?.hits.length ?? 0);
+      break;
+    case "touched":
+      page.files = appendRows(page.files, response.files, retryHub);
+      added = page.files.length - (prior?.files.length ?? 0);
+      break;
+    case "timeline":
+      page.sessions = appendRows(page.sessions, response.sessions, retryHub);
+      added = page.sessions.length - (prior?.sessions.length ?? 0);
+      break;
+    default:
+      throw new Error("Invalid memory response");
+  }
+
+  // A single-node retry enriches ALL results without moving the ALL cursor.
+  if (retryHub) {
+    page.total += added;
+    return page;
+  }
+  // Replay a stalled offset against a fresh baseline, retaining committed rows.
+  const baseline = prior?.retryOffset === offset ? undefined : prior?.seen;
+  const total = "total" in response && Number.isSafeInteger(response.total) ? response.total : null;
+  page.total = total ?? offset + incoming.length;
+  const progress = listProgress(offset, incoming.map(feedKey), total, response.truncated, baseline, {
+    hasMore: response.hasMore, nextOffset: response.nextOffset,
+    candidateCapped: page.candidateCapped, snippetsClipped: page.snippetsClipped,
   });
-  const offset = continuationOffset(response, request.offset ?? 0, items.length, added.length);
-  const identityUncertain = items.some(item => !hasSafeFeedIdentity(item));
-  const pauseReason = response.truncated
-    ? identityUncertain
-      ? "identity-uncertain"
-      : offset === null
-        ? "cursor-stalled"
-        : null
-    : null;
-  const retry = { request, seen };
-  const next = pauseReason || offset === null ? null : { request: { ...request, offset }, seen };
-  return { added, next, retry, pauseReason };
+  return {
+    ...page, ...progress, hasMore: progress.nextOffset != null,
+    retryOffset: progress.status === "cursor-stalled" ? offset : null,
+  };
 }

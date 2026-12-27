@@ -10,14 +10,13 @@
 
 use crate::layout::{
     CODEBUDDY_SESSIONGRAPH_DISPLAY_NAME, CODEBUDDY_SESSIONGRAPH_SOURCE_ID, CodeBuddyLayout,
-    validate_session_id,
+    normalize_cmp_path, validate_session_id,
 };
 use crate::session_log::{
-    CodeBuddyDbSnapshot, codebuddy_db_has_conversation, codebuddy_fallback_id,
-    decode_workspace_slug, extract_work_record_from_codebuddy_log, parse_codebuddy_log_file,
-    read_codebuddy_db_raw_event, read_codebuddy_db_snapshot, to_parsed_session,
+    BoundedJsonlLines, CodeBuddyDbSnapshot, codebuddy_fallback_id, decode_workspace_slug,
+    extract_work_record_from_codebuddy_log, header_session_id, parse_codebuddy_log_file,
+    read_codebuddy_db_raw_event, read_codebuddy_db_snapshot, time_field, to_parsed_session,
 };
-use chrono::DateTime;
 use flock_sessiongraph::{
     DiscoveredPayload, DiscoveredSession, DiscoveredWorkspace, ParseLimits, ParsedEntry,
     ParsedSession, SessionGraphConfig, SessionGraphError, SessionSourceScanner, WorkRecordRequest,
@@ -26,7 +25,7 @@ use flock_sessiongraph::{
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{BufRead, BufReader, ErrorKind};
 use std::path::{Path, PathBuf};
 
 const MAX_PROJECT_WALK_DEPTH: u32 = 6;
@@ -212,57 +211,31 @@ pub fn read_raw_event_with_layout(
     if source_path.extension().and_then(|e| e.to_str()) != Some("jsonl") || seq == 0 {
         return Ok(None);
     }
-    let text = fs::read_to_string(source_path)
-        .map_err(|e| SessionGraphError::Io(format!("read {}: {e}", source_path.display())))?;
-    for (idx, raw_line) in text.split('\n').enumerate() {
-        let line_seq = (idx + 1) as i64;
-        if line_seq != seq {
-            continue;
-        }
-        let line = raw_line.trim();
-        if line.is_empty() {
+    let read_error = |e| SessionGraphError::Io(format!("read {}: {e}", source_path.display()));
+    let mut reader = BufReader::new(fs::File::open(source_path).map_err(read_error)?);
+    // Skip earlier physical lines without allocating or decoding their payloads.
+    for _ in 1..seq {
+        if reader.skip_until(b'\n').map_err(read_error)? == 0 {
             return Ok(None);
         }
-        let Ok(record) = serde_json::from_str::<Value>(line) else {
-            return Ok(None);
-        };
-        if !record.is_object() {
-            return Ok(None);
-        }
-        let event_type = record
-            .get("type")
-            .or_else(|| record.get("role"))
-            .and_then(Value::as_str)
-            .unwrap_or("event")
-            .to_owned();
-        let event_time = ["timestamp", "time", "createdAt", "created_at"]
-            .into_iter()
-            .find_map(|k| record.get(k).and_then(value_time_ms))
-            .unwrap_or(0);
-        return Ok(Some(json!({
-            "seq": line_seq,
-            "time": event_time,
-            "type": event_type,
-            "record": record,
-        })));
     }
-    Ok(None)
-}
-
-fn value_time_ms(v: &Value) -> Option<i64> {
-    if let Some(n) = v.as_i64() {
-        return Some(if n > 0 && n < 100_000_000_000 {
-            n.saturating_mul(1_000)
-        } else {
-            n
-        });
-    }
-    if let Some(s) = v.as_str() {
-        return DateTime::parse_from_rfc3339(s.trim())
-            .ok()
-            .map(|dt| dt.timestamp_millis());
-    }
-    None
+    let Some((_, Some(record))) = BoundedJsonlLines::new(reader)
+        .next_line()
+        .map_err(read_error)?
+    else {
+        return Ok(None);
+    };
+    let event_type = record
+        .get("type")
+        .or_else(|| record.get("role"))
+        .and_then(Value::as_str)
+        .unwrap_or("event");
+    Ok(Some(json!({
+        "seq": seq,
+        "time": time_field(&record).unwrap_or(0),
+        "type": event_type,
+        "record": record,
+    })))
 }
 
 /// Scans `<codebuddy_home>/projects/**/*.jsonl` (primary CLI & IDE transcripts).
@@ -281,25 +254,25 @@ pub fn scan_codebuddy_sessions_with_layout(layout: &CodeBuddyLayout) -> Vec<Disc
 
     let mut seen_ids: HashSet<String> = HashSet::new();
     for d in &found {
-        seen_ids.insert(d.id_fallback.clone());
+        seen_ids.insert(session_identity(&d.id_fallback));
         if let Some(conv_id) = db_snap.runtime_to_conv_id.get(&d.id_fallback) {
-            seen_ids.insert(conv_id.clone());
+            seen_ids.insert(session_identity(conv_id));
         }
         if let Some(rt_id) = db_snap.conv_to_runtime_id.get(&d.id_fallback) {
-            seen_ids.insert(rt_id.clone());
+            seen_ids.insert(session_identity(rt_id));
         }
     }
 
     for conv in &db_snap.conversations {
-        if seen_ids.contains(&conv.id)
+        if seen_ids.contains(&session_identity(&conv.id))
             || conv
                 .runtime_session_id
                 .as_deref()
-                .is_some_and(|rt| seen_ids.contains(rt))
+                .is_some_and(|rt| seen_ids.contains(&session_identity(rt)))
         {
             continue;
         }
-        seen_ids.insert(conv.id.clone());
+        seen_ids.insert(session_identity(&conv.id));
 
         let mtime = conv.last_message_at.max(conv.created_at);
         let mut entries = Vec::new();
@@ -368,23 +341,101 @@ fn scan_codebuddy_jsonl_projects(
         }
         let project_dir = project.path();
         let slug_cwd = decode_workspace_slug(&project_slug);
-        collect_codebuddy_jsonl_files(
-            &project_dir,
-            &slug_cwd,
-            db_snap,
-            MAX_PROJECT_WALK_DEPTH,
-            &mut found,
-        );
+        collect_codebuddy_jsonl_files(&project_dir, &slug_cwd, MAX_PROJECT_WALK_DEPTH, &mut found);
     }
 
-    found.sort_by(|a, b| a.file_path.cmp(&b.file_path));
-    found
+    for item in &mut found {
+        item.id_fallback = transcript_id(item);
+        if let Some(conv) = lookup_db_conversation(db_snap, &item.id_fallback)
+            && !conv.cwd.trim().is_empty()
+        {
+            item.workspace_fallback.clone_from(&conv.cwd);
+        }
+    }
+    if db_snap.runtime_to_conv_id.is_empty() {
+        dedupe_codebuddy_jsonl_sessions(found)
+    } else {
+        dedupe_transcripts(found, |id| conversation_identity(db_snap, id))
+    }
+}
+
+fn conversation_identity(snapshot: &CodeBuddyDbSnapshot, id: &str) -> String {
+    let id = id.trim();
+    session_identity(
+        snapshot
+            .runtime_to_conv_id
+            .get(id)
+            .map_or(id, String::as_str),
+    )
+}
+
+fn transcript_id(item: &DiscoveredSession) -> String {
+    header_session_id(&item.file_path)
+        .filter(|id| validate_session_id(id))
+        .unwrap_or_else(|| item.id_fallback.clone())
+}
+
+fn normalized_jsonl_path(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let normal = if let Some(share) = raw.strip_prefix("//?/UNC/") {
+        format!("//{share}")
+    } else {
+        raw.strip_prefix("//?/").unwrap_or(&raw).to_owned()
+    };
+    let windows =
+        cfg!(windows) || normal.starts_with("//") || normal.as_bytes().get(1) == Some(&b':');
+    normalize_cmp_path(Path::new(&normal), windows)
+}
+
+fn session_identity(id: &str) -> String {
+    let id = id.trim();
+    // Preserve case for opaque IDs while accepting alternate UUID spellings.
+    uuid::Uuid::parse_str(id).map_or_else(|_| id.to_owned(), |uuid| uuid.to_string())
+}
+
+fn preferred_transcript(a: &DiscoveredSession, b: &DiscoveredSession) -> std::cmp::Ordering {
+    b.mtime
+        .cmp(&a.mtime)
+        .then_with(|| b.size.cmp(&a.size))
+        .then_with(|| a.file_path.as_os_str().cmp(b.file_path.as_os_str()))
+        .then_with(|| a.source_path.cmp(&b.source_path))
+        .then_with(|| a.id_fallback.cmp(&b.id_fallback))
+}
+
+/// Keep one transcript per session ID or normalized file path. Prefer the
+/// newest file, then the largest, then the lexically first path on ties.
+pub fn dedupe_codebuddy_jsonl_sessions(sessions: Vec<DiscoveredSession>) -> Vec<DiscoveredSession> {
+    dedupe_transcripts(sessions, session_identity)
+}
+
+fn dedupe_transcripts(
+    mut sessions: Vec<DiscoveredSession>,
+    identity: impl Fn(&str) -> String,
+) -> Vec<DiscoveredSession> {
+    sessions.sort_by(preferred_transcript);
+    let mut paths = HashSet::new();
+    let mut ids = HashSet::new();
+    sessions.retain(|session| {
+        let path = normalized_jsonl_path(&session.file_path);
+        let id = identity(&session.id_fallback);
+        if paths.contains(&path) || ids.contains(&id) {
+            return false;
+        }
+        if !id.is_empty() {
+            ids.insert(id);
+        }
+        if !path.is_empty() {
+            paths.insert(path);
+        }
+        true
+    });
+    sessions.sort_by(|a, b| a.file_path.as_os_str().cmp(b.file_path.as_os_str()));
+    sessions
 }
 
 fn collect_codebuddy_jsonl_files(
     dir: &Path,
     slug_cwd: &str,
-    db_snap: &CodeBuddyDbSnapshot,
     depth: u32,
     out: &mut Vec<DiscoveredSession>,
 ) {
@@ -402,7 +453,7 @@ fn collect_codebuddy_jsonl_files(
         let path = entry.path();
         if file_type.is_dir() {
             if depth > 0 {
-                collect_codebuddy_jsonl_files(&path, slug_cwd, db_snap, depth - 1, out);
+                collect_codebuddy_jsonl_files(&path, slug_cwd, depth - 1, out);
             }
             continue;
         }
@@ -415,20 +466,13 @@ fn collect_codebuddy_jsonl_files(
         let Ok(metadata) = fs::metadata(&path) else {
             continue;
         };
-        let id_fallback = codebuddy_fallback_id(&path);
-        let workspace_fallback = lookup_db_conversation(db_snap, &id_fallback)
-            .map(|c| c.cwd.as_str())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(slug_cwd)
-            .to_owned();
-
         out.push(DiscoveredSession {
             source: CODEBUDDY_SESSIONGRAPH_SOURCE_ID,
             source_path: path.to_string_lossy().into_owned(),
             session_dir: dir.to_path_buf(),
             file_path: path.clone(),
-            workspace_fallback,
-            id_fallback,
+            workspace_fallback: slug_cwd.to_owned(),
+            id_fallback: codebuddy_fallback_id(&path),
             mtime: mtime_millis(&metadata),
             size: metadata.len() as i64,
             payload: DiscoveredPayload::File(path),
@@ -442,27 +486,40 @@ pub fn locate_codebuddy_session_log(codebuddy_home: &Path, session_id: &str) -> 
     if !validate_session_id(session_id) {
         return None;
     }
-    let trimmed = session_id.trim();
-    let projects_root = codebuddy_home.join("projects");
-    walk_codebuddy_for_session(&projects_root, MAX_PROJECT_WALK_DEPTH, trimmed)
+    let target = session_identity(session_id);
+    locate_transcript(codebuddy_home, |id| session_identity(id) == target)
+}
+
+fn locate_transcript(codebuddy_home: &Path, matches: impl Fn(&str) -> bool) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    // Include the projects directory itself, then the same depth as discovery.
+    collect_codebuddy_jsonl_files(
+        &codebuddy_home.join("projects"),
+        "",
+        MAX_PROJECT_WALK_DEPTH + 1,
+        &mut candidates,
+    );
+    candidates.sort_by(preferred_transcript);
+    candidates
+        .into_iter()
+        .find(|item| matches(&transcript_id(item)))
+        .map(|item| item.file_path)
 }
 
 fn locate_codebuddy_session_or_db(layout: &CodeBuddyLayout, session_id: &str) -> Option<PathBuf> {
-    if let Some(jsonl) = locate_codebuddy_session_log(&layout.codebuddy_home, session_id) {
-        return Some(jsonl);
-    }
     let db_path = layout.db_path();
     let db_snap = read_codebuddy_db_snapshot(&db_path);
-    if let Some(rt_id) = db_snap.conv_to_runtime_id.get(session_id.trim())
-        && validate_session_id(rt_id)
-        && let Some(jsonl) = locate_codebuddy_session_log(&layout.codebuddy_home, rt_id)
-    {
-        return Some(jsonl);
-    }
-    if codebuddy_db_has_conversation(&db_path, session_id.trim()) {
-        return Some(db_path);
-    }
-    None
+    let target = conversation_identity(&db_snap, session_id);
+    locate_transcript(&layout.codebuddy_home, |id| {
+        conversation_identity(&db_snap, id) == target
+    })
+    .or_else(|| {
+        let id = session_id.trim();
+        (db_snap.by_id.contains_key(id)
+            || db_snap.runtime_to_conv_id.contains_key(id)
+            || db_snap.conv_to_runtime_id.contains_key(id))
+        .then_some(db_path)
+    })
 }
 
 fn lookup_db_conversation<'a>(
@@ -475,38 +532,6 @@ fn lookup_db_conversation<'a>(
             .get(session_id)
             .and_then(|cid| db_snap.by_id.get(cid))
     })
-}
-
-fn walk_codebuddy_for_session(dir: &Path, depth: u32, session_id: &str) -> Option<PathBuf> {
-    let entries = fs::read_dir(dir).ok()?;
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with('.') {
-            continue;
-        }
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        let path = entry.path();
-        if file_type.is_dir() {
-            if depth > 0
-                && let Some(found) = walk_codebuddy_for_session(&path, depth - 1, session_id)
-            {
-                return Some(found);
-            }
-            continue;
-        }
-        if !file_type.is_file() {
-            continue;
-        }
-        if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
-            continue;
-        }
-        if codebuddy_fallback_id(&path) == session_id {
-            return Some(path);
-        }
-    }
-    None
 }
 
 fn mtime_millis(metadata: &fs::Metadata) -> i64 {
@@ -627,6 +652,162 @@ mod tests {
             )
             .unwrap()
             .is_none()
+        );
+    }
+
+    #[test]
+    fn physical_lines_survive_oversize_invalid_utf8_and_partial_writes() {
+        use std::io::Write;
+
+        let tmp = TempDir::new().unwrap();
+        let layout = CodeBuddyLayout::from_codebuddy_home(tmp.path());
+        let path = tmp.path().join("mixed.jsonl");
+        let mut file = fs::File::create(&path).unwrap();
+        file.write_all(b"\r\n{\"type\":\"user\",\"content\":\"\xff\"}\n")
+            .unwrap();
+        file.write_all(b"{\"type\":\"user\",\"content\":\"")
+            .unwrap();
+        std::io::copy(
+            &mut std::io::Read::take(std::io::repeat(b'x'), 5 * 1024 * 1024),
+            &mut file,
+        )
+        .unwrap();
+        file.write_all(b"\"}\r\n[]\n").unwrap();
+        file.write_all(
+            concat!(
+                r#"{"type":"user","content":"你好🙂","timestamp":"1700000000123999999"}"#,
+                "\r\n",
+                r#"{"type":"assistant","content":"答复🚀","createdAt":1700000001.25}"#
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        file.flush().unwrap();
+
+        let raw = |seq| read_raw_event_with_layout(&layout, &path, seq).unwrap();
+        for seq in [-1, 0, 1, 2, 3, 4, 7] {
+            assert!(raw(seq).is_none(), "unexpected record on line {seq}");
+        }
+        for append in [false, true] {
+            if append {
+                file.write_all(b"\r\n{\"incomplete\":\n{\"text\":\"\xf0\x9f")
+                    .unwrap();
+                file.flush().unwrap();
+            }
+            let parsed = parse_codebuddy_log_file(&path).unwrap();
+            assert_eq!(parsed.first_user_text.as_deref(), Some("你好🙂"));
+            assert_eq!(parsed.last_assistant_text.as_deref(), Some("答复🚀"));
+            assert_eq!(parsed.entries.len(), 2);
+            for (entry, (seq, time)) in parsed
+                .entries
+                .iter()
+                .zip([(5, 1_700_000_000_123_i64), (6, 1_700_000_001_250)])
+            {
+                let value = raw(seq).unwrap();
+                assert_eq!((entry.seq, entry.time), (seq, time));
+                assert_eq!(value["seq"], seq);
+                assert_eq!(value["time"], time);
+            }
+            assert_eq!(raw(5).unwrap()["record"]["content"], "你好🙂");
+            assert_eq!(raw(6).unwrap()["record"]["content"], "答复🚀");
+            assert!(raw(7).is_none());
+            assert!(raw(8).is_none());
+        }
+    }
+
+    fn discovered_file(path: &str, id: &str, mtime: i64, size: i64) -> DiscoveredSession {
+        let file_path = PathBuf::from(path);
+        DiscoveredSession {
+            source: CODEBUDDY_SESSIONGRAPH_SOURCE_ID,
+            source_path: path.to_owned(),
+            session_dir: file_path.parent().unwrap().to_owned(),
+            file_path: file_path.clone(),
+            workspace_fallback: String::new(),
+            id_fallback: id.to_owned(),
+            mtime,
+            size,
+            payload: DiscoveredPayload::File(file_path),
+        }
+    }
+
+    #[test]
+    fn dedupe_resolves_id_path_and_ties_independently_of_input_order() {
+        for reverse in [false, true] {
+            let mut items = vec![
+                discovered_file("A/old.jsonl", "same", 10, 999),
+                discovered_file("B/small.jsonl", "same", 20, 1),
+                discovered_file("C/z.jsonl", "same", 20, 10),
+                discovered_file("C/a.jsonl", " same ", 20, 10),
+                discovered_file(r"\\?\D:\Repo\file.jsonl", "other", 15, 4),
+                discovered_file("d:/repo/folder/.././file.jsonl", "new", 16, 5),
+                discovered_file("X/one.jsonl", "", 10, 0),
+                discovered_file("X/two.jsonl", "", 10, 0),
+            ];
+            if reverse {
+                items.reverse();
+            }
+            let result = dedupe_codebuddy_jsonl_sessions(items);
+            let paths: Vec<_> = result.iter().map(|d| d.source_path.as_str()).collect();
+            assert_eq!(
+                paths,
+                [
+                    "C/a.jsonl",
+                    "X/one.jsonl",
+                    "X/two.jsonl",
+                    "d:/repo/folder/.././file.jsonl"
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn scan_and_lookup_prefer_the_same_copy_even_when_renamed() {
+        let tmp = TempDir::new().unwrap();
+        let layout = CodeBuddyLayout::from_codebuddy_home(tmp.path());
+        let a = layout.projects_dir().join("alpha");
+        let b = layout.projects_dir().join("beta");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        let original = a.join("current.jsonl");
+        let copy = b.join("renamed.jsonl");
+        let alias = a.join("conversation.jsonl");
+        fs::write(&alias, "{}").unwrap();
+        let record = r#"{"type":"session-meta","session_id":"current"}"#;
+        fs::write(&original, record).unwrap();
+        fs::write(&copy, format!("\n{record}\n")).unwrap();
+        let same_time = std::time::SystemTime::now();
+        for path in [&original, &copy, &alias] {
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(same_time)
+                .unwrap();
+        }
+        let db = Connection::open(layout.db_path()).unwrap();
+        db.execute_batch(
+            "CREATE TABLE conversations (id TEXT, workspace TEXT, title TEXT, created_at REAL, last_message_at TEXT, runtime_session_id TEXT);
+             INSERT INTO conversations VALUES ('conversation', '/repo', 'title', 1700000000.125, '2023-11-14T22:13:21Z', 'current');"
+        ).unwrap();
+        drop(db);
+        let snap = read_codebuddy_db_snapshot(&layout.db_path());
+        assert_eq!(snap.conversations[0].created_at, 1_700_000_000_125);
+        assert_eq!(snap.conversations[0].last_message_at, 1_700_000_001_000);
+        for found in [
+            scan_codebuddy_sessions(tmp.path()),
+            scan_codebuddy_sessions_with_layout(&layout),
+        ] {
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].file_path, copy);
+            assert_eq!(found[0].workspace_fallback, "/repo");
+        }
+        assert_eq!(
+            locate_codebuddy_session_log(tmp.path(), "current"),
+            Some(copy.clone())
+        );
+        assert_eq!(
+            locate_codebuddy_session_or_db(&layout, "conversation"),
+            Some(copy)
         );
     }
 }

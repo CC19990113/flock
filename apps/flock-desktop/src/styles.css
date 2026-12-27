@@ -4,4 +4,5 @@
 @import "./styles/themes.css" layer(themes);
 @import "./styles/base.css" layer(base);
 @import "./styles/legacy.css" layer(legacy);
+@import "./styles/memory.css" layer(legacy);
 @import "./styles/primitives.css" layer(primitives);

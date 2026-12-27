@@ -2,8 +2,7 @@
 //! binary/app/MSIX/VSCode/WSL discovery, `.cmd` shim unwrapping, and Zero-Interference guards.
 
 use flock_core::paths::{
-    extra_cli_bin_dirs, is_forbidden_write_path, is_forbidden_write_path_with_roots,
-    user_home_dir,
+    extra_cli_bin_dirs, is_forbidden_write_path, is_forbidden_write_path_with_roots, user_home_dir,
 };
 use flock_installer::InstallerPaths;
 use std::collections::HashSet;
@@ -621,17 +620,14 @@ pub fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
-    if !meta.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
     }
     #[cfg(not(unix))]
     {
-        true
+        meta.is_file()
     }
 }
 
@@ -794,9 +790,7 @@ pub fn parse_reg_query_msix_packages(output: &str, prefix: &str) -> Vec<(String,
         }
         if line.starts_with("HKEY_") {
             let pkg_name = line.rsplit('\\').next().unwrap_or("");
-            current_pkg = pkg_name
-                .starts_with(prefix)
-                .then(|| pkg_name.to_string());
+            current_pkg = pkg_name.starts_with(prefix).then(|| pkg_name.to_string());
             continue;
         }
         if let Some(ref pkg_name) = current_pkg
@@ -822,8 +816,7 @@ fn windows_msix_packages_from_reg(prefix: &str) -> Vec<(String, PathBuf)> {
     use std::process::{Command, Stdio};
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const REG_PATH: &str =
-        r"HKCU\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages";
+    const REG_PATH: &str = r"HKCU\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages";
 
     let Ok(output) = Command::new("reg")
         .args(["query", REG_PATH, "/s", "/v", "PackageRootFolder"])
@@ -848,19 +841,17 @@ fn windows_msix_packages_from_reg(prefix: &str) -> Vec<(String, PathBuf)> {
 /// Parses `wsl.exe --list --running --quiet` stdout, handling both UTF-16LE (with or
 /// without BOM, as Windows `wsl.exe` emits by default) and UTF-8.
 pub fn parse_wsl_list_output(raw: &[u8]) -> Vec<String> {
-    let text = if raw.starts_with(&[0xFF, 0xFE]) {
-        let u16s: Vec<u16> = raw[2..]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .collect();
-        String::from_utf16_lossy(&u16s)
-    } else if raw.len() >= 2
-        && raw.len().is_multiple_of(2)
-        && raw.iter().skip(1).step_by(2).any(|&b| b == 0)
-    {
-        let u16s: Vec<u16> = raw
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+    let utf16 = raw.strip_prefix(&[0xFF, 0xFE]).or_else(|| {
+        (raw.len().is_multiple_of(2) && raw.iter().skip(1).step_by(2).any(|&b| b == 0))
+            .then_some(raw)
+    });
+    let text = if let Some(bytes) = utf16 {
+        let u16s: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
             .collect();
         String::from_utf16_lossy(&u16s)
     } else {
@@ -884,7 +875,8 @@ pub fn should_probe_wsl(configured_root: &Path) -> bool {
     if home == Path::new(".") {
         return false;
     }
-    configured_root.starts_with(&home)
+    // Windows commonly places TempDir under the user's AppData directory.
+    configured_root.starts_with(&home) && !configured_root.starts_with(std::env::temp_dir())
 }
 
 /// Discovers `<wsl_home>/.claude` directories inside already-running WSL distributions without

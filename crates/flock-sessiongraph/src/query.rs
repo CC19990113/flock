@@ -1,25 +1,25 @@
 //! BM25 full-text and structural query engine over the sessiongraph SQLite index.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::types::Value as SqlValue;
-use rusqlite::{params, params_from_iter, Connection, OpenFlags, OptionalExtension};
-use serde_json::{json, Map, Value};
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
 
 use crate::antigravity::hydrate_antigravity_record;
 use crate::decode::decompress_session_log;
 use crate::digest::{
-    extract_digests_from_entries, extract_touched_paths, is_virtual_device_path,
-    line_has_error_signal, scan_source_paths, truncate_chars_with_ellipsis, DigestInputEntry,
-    MAX_DIGEST_TEXT_CHARS,
+    DigestInputEntry, MAX_DIGEST_TEXT_CHARS, extract_digests_from_entries, extract_touched_paths,
+    is_virtual_device_path, line_has_error_signal, scan_source_paths, truncate_chars_with_ellipsis,
 };
-use crate::embed::{cosine_similarity_i8, l2_norm, quantize_i8, LocalEmbedder};
-use crate::flock_rooms::{read_flock_room_raw_events, FLOCK_ROOM_SOURCE_PREFIX};
+use crate::embed::{LocalEmbedder, cosine_similarity_i8, l2_norm, quantize_i8};
+use crate::flock_rooms::{FLOCK_ROOM_SOURCE_PREFIX, read_flock_room_raw_events};
 use crate::parse::{number_field, parse_iso_millis, parse_record, string_field};
 use crate::redact;
 use crate::scan::SessionSourceScanner;
@@ -60,8 +60,8 @@ const RRF_BM25_WEIGHT: f64 = 1.0;
 const RRF_VEC_WEIGHT: f64 = 0.85;
 const BM25_CANDIDATE_LIMIT: usize = 200;
 const VEC_TOP_K: usize = 200;
+const SEARCH_CANDIDATE_LIMIT: usize = 500;
 const MIN_VEC_COSINE: f64 = 0.12;
-const MAX_FTS_QUERY_TOKENS: usize = 48;
 const RECENCY_HALF_LIFE_DAYS: f64 = 60.0;
 const MS_PER_DAY: f64 = 86_400_000.0;
 
@@ -166,6 +166,50 @@ pub(crate) fn run_query_with_context(
             let connection = open_index(index_path)?;
             session(&connection, request)
         }
+        "session_page" | "sessionPage" => {
+            let connection = open_index(index_path)?;
+            let session_id = request.session_id.clone().unwrap_or_default();
+            session_page(
+                &connection,
+                &SessionPageRequest {
+                    session_id,
+                    before_seq: request.before_seq,
+                    before_id: request.before_seq.and(request.seq),
+                    after_seq: request.start_seq,
+                    after_id: request.start_seq.and(request.seq),
+                    limit: request.limit,
+                    max_chars: request.max_chars,
+                    ..SessionPageRequest::default()
+                },
+            )
+        }
+        "memory_index" | "memoryIndex" => {
+            let connection = open_index(index_path)?;
+            memory_index(&connection, request)
+        }
+        "memory_timeline" | "memoryTimeline" => {
+            let connection = open_index(index_path)?;
+            memory_timeline(&connection, request)
+        }
+        "memory_details" | "memoryDetails" => {
+            let connection = open_index(index_path)?;
+            memory_details(&connection, request)
+        }
+        "memory_evidence" | "memoryEvidence" => {
+            let connection = open_index(index_path)?;
+            memory_evidence(&connection, request)
+        }
+        "build_session_start_context" | "session_start_context" | "buildSessionStartContext" => {
+            let connection = open_index(index_path)?;
+            let session_id = request.session_id.as_deref().unwrap_or("");
+            let context = build_session_start_context(&connection, session_id)?;
+            Ok(json!({
+                "operation": "build_session_start_context",
+                "sessionId": redact::redact_owned(session_id),
+                "context": context,
+                "estimatedTokens": context.len(),
+            }))
+        }
         "event" => {
             let connection = open_index(index_path)?;
             event(&connection, flock_db_path, request, scanners)
@@ -187,34 +231,15 @@ pub(crate) fn run_query_with_context(
             touched(&connection, request)
         }
         "status" => status(index_path),
-        other => Err(invalid(format!("unknown sessiongraph operation \"{other}\""))),
+        other => Err(invalid(format!(
+            "unknown sessiongraph operation \"{other}\""
+        ))),
     }
 }
 
 /// Open the index database read-only and verify schema version.
 pub(crate) fn open_index(index_path: &Path) -> QResult<Connection> {
-    let connection = Connection::open_with_flags(
-        index_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(|error| {
-        corrupt(format!(
-            "cannot open the session-graph index at \"{}\" ({error})",
-            index_path.display()
-        ))
-    })?;
-    let _ = connection.execute_batch("PRAGMA busy_timeout=5000;");
-    let version: Option<String> = connection
-        .query_row(
-            "SELECT value FROM meta WHERE key = ?1",
-            params![write::META_SCHEMA_VERSION],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(|error| corrupt(format!("read the schema version: {error}")))?;
-    let version = version
-        .and_then(|value| value.parse::<i64>().ok())
-        .ok_or_else(|| corrupt("the session-graph index records no readable schema version"))?;
+    let (connection, version) = write::open_existing(index_path)?;
     if !write::is_supported_schema_version(version) {
         return Err(corrupt(format!(
             "the session-graph index at \"{}\" is schema version {version}; expected {} or {}",
@@ -303,19 +328,23 @@ struct HitDetail {
 
 fn search(connection: &Connection, request: &SessionGraphQuery) -> QResult<Value> {
     let query = request.query.as_deref().unwrap_or("");
-    let Some(match_expr) = match_expression(query) else {
-        return Ok(search_result(Vec::new(), 0, false));
+    let tokenize::QueryTokens {
+        tokens,
+        query_truncated,
+    } = tokenize::query_tokens_with_status(query);
+    let Some(match_expr) = build_fts_match_expr(&tokens, "AND") else {
+        return Ok(search_result(Vec::new(), 0, false, false, query_truncated));
     };
     if let Some(kinds) = &request.kinds
         && kinds.is_empty()
     {
-        return Ok(search_result(Vec::new(), 0, false));
+        return Ok(search_result(Vec::new(), 0, false, false, query_truncated));
     }
 
     let transaction = connection
         .unchecked_transaction()
         .map_err(|error| corrupt(format!("begin search: {error}")))?;
-    let matches = scan_matches(&transaction, request, &match_expr)?;
+    let (matches, candidate_capped) = scan_matches(&transaction, request, &match_expr)?;
 
     let dedupe = request.dedupe_by_session != Some(false);
     let ranked = if dedupe {
@@ -340,7 +369,7 @@ fn search(connection: &Connection, request: &SessionGraphQuery) -> QResult<Value
         .commit()
         .map_err(|error| corrupt(format!("end search: {error}")))?;
 
-    let terms = highlight_terms(query);
+    let terms = highlight_terms(tokens);
     let cap = max_snippet_chars(request);
     let mut clipped = false;
     let mut hits = Vec::with_capacity(page.len());
@@ -349,60 +378,49 @@ fn search(connection: &Connection, request: &SessionGraphQuery) -> QResult<Value
             continue;
         };
         validate_kind(&detail.kind)?;
-        let units: Vec<u16> = detail.text.encode_utf16().collect();
-        let rendered = render_snippet(&units, &terms, cap);
+        let rendered = render_snippet(&detail.text, &terms, cap);
         if rendered.clipped {
             clipped = true;
         }
         let mut hit = Map::new();
         hit.insert("sessionId".to_owned(), json!(detail.session_id));
-        hit.insert("source".to_owned(), json!(detail.source));
+        hit.insert(
+            "source".to_owned(),
+            json!(redact::redact_owned(&detail.source)),
+        );
         if let Some(title) = optional_text(&detail.title) {
-            hit.insert("title".to_owned(), json!(title));
+            hit.insert("title".to_owned(), json!(redact::redact_owned(title)));
         }
-        hit.insert("workspace".to_owned(), json!(detail.workspace));
+        hit.insert(
+            "workspace".to_owned(),
+            json!(redact::redact_owned(&detail.workspace)),
+        );
         hit.insert("time".to_owned(), json!(detail.time));
         hit.insert("kind".to_owned(), json!(detail.kind));
         hit.insert("seq".to_owned(), json!(detail.seq));
+        // SQLite BM25 sorts ascending with better matches producing more-negative values.
+        hit.insert("score".to_owned(), json!((-row.weighted()).max(0.0)));
         if let Some(turn) = detail.turn {
             hit.insert("turn".to_owned(), json!(turn));
         }
         hit.insert("snippet".to_owned(), json!(rendered.snippet));
-        hit.insert("length".to_owned(), json!(units.len()));
+        hit.insert(
+            "length".to_owned(),
+            json!(detail.text.encode_utf16().count()),
+        );
         hits.push(Value::Object(hit));
     }
-    let truncated = total as i64 > (offset as i64 + hits.len() as i64) || clipped;
-    Ok(search_result(hits, total as i64, truncated))
+    let truncated = total > offset.saturating_add(hits.len()) || clipped || candidate_capped;
+    Ok(search_result(
+        hits,
+        total as i64,
+        truncated,
+        candidate_capped,
+        query_truncated,
+    ))
 }
 
-fn match_expression(query: &str) -> Option<String> {
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut tokens: Vec<String> = Vec::new();
-    for token in tokenize::tokenize(query) {
-        if seen.insert(token.clone()) {
-            tokens.push(token);
-        }
-    }
-    if tokens.is_empty() {
-        return None;
-    }
-    Some(
-        tokens
-            .iter()
-            .map(|token| format!("\"{}\"", token.replace('"', "\"\"")))
-            .collect::<Vec<_>>()
-            .join(" AND "),
-    )
-}
-
-fn highlight_terms(query: &str) -> Vec<String> {
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut terms: Vec<String> = Vec::new();
-    for token in tokenize::tokenize(query) {
-        if seen.insert(token.clone()) {
-            terms.push(token);
-        }
-    }
+fn highlight_terms(mut terms: Vec<String>) -> Vec<String> {
     terms.sort_by(|left, right| {
         right
             .encode_utf16()
@@ -412,14 +430,12 @@ fn highlight_terms(query: &str) -> Vec<String> {
     terms
 }
 
-fn scan_matches(
+fn build_entry_filters(
     connection: &Connection,
     request: &SessionGraphQuery,
-    match_expression: &str,
-) -> QResult<Vec<MatchRow>> {
-    let mut filters: Vec<String> = vec!["entry_fts MATCH ?".to_owned()];
-    let mut values: Vec<SqlValue> = vec![SqlValue::Text(match_expression.to_owned())];
-
+) -> QResult<(Vec<String>, Vec<SqlValue>)> {
+    let mut filters = Vec::new();
+    let mut values = Vec::new();
     if let Some(session_id) = &request.session_id {
         filters.push("e.session_id = ?".to_owned());
         values.push(SqlValue::Text(resolve_session_id(
@@ -435,7 +451,12 @@ fn scan_matches(
             values.push(SqlValue::Text(kind.clone()));
         }
     }
-    if let Some(source) = request.source.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(source) = request
+        .source
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         filters.push(
             "EXISTS (SELECT 1 FROM session src WHERE src.id = e.session_id AND src.source = ?)"
                 .to_owned(),
@@ -469,21 +490,38 @@ fn scan_matches(
         filters.push("lower(replace(e.text, '\\', '/')) LIKE ? ESCAPE '\\'".to_owned());
         values.push(SqlValue::Text(pattern));
     }
-    if request.has_errors == Some(true) {
-        filters.push(
-            "(lower(e.text) LIKE '%error[e%' OR lower(e.text) LIKE '%panicked at%' \
+    if let Some(has_errors) = request.has_errors {
+        let predicate = "(lower(e.text) LIKE '%error[e%' OR lower(e.text) LIKE '%panicked at%' \
              OR lower(e.text) LIKE '%exception:%' OR lower(e.text) LIKE '%errno%' \
              OR e.text LIKE '%FAILED%' OR lower(e.text) LIKE '%exit code%' \
-             OR lower(e.text) LIKE '%fatal:%')"
-                .to_owned(),
-        );
+             OR lower(e.text) LIKE '%fatal:%')";
+        filters.push(if has_errors {
+            predicate.to_owned()
+        } else {
+            format!("NOT {predicate}")
+        });
     }
+
+    Ok((filters, values))
+}
+
+fn scan_matches(
+    connection: &Connection,
+    request: &SessionGraphQuery,
+    match_expression: &str,
+) -> QResult<(Vec<MatchRow>, bool)> {
+    let (mut filters, mut values) = build_entry_filters(connection, request)?;
+    filters.push("entry_fts MATCH ?".to_owned());
+    values.push(SqlValue::Text(match_expression.to_owned()));
 
     let sql = format!(
         "SELECT e.id, e.session_id, e.kind, e.time, e.seq, bm25(entry_fts) AS score
            FROM entry_fts JOIN entry e ON e.id = entry_fts.rowid
-          WHERE {}",
-        filters.join(" AND ")
+          WHERE {}
+          ORDER BY bm25(entry_fts) ASC, e.time DESC, e.seq ASC, e.id ASC
+          LIMIT {}",
+        filters.join(" AND "),
+        SEARCH_CANDIDATE_LIMIT + 1
     );
     let mut statement = connection
         .prepare(&sql)
@@ -504,7 +542,9 @@ fn scan_matches(
     for row in rows {
         matches.push(row.map_err(|error| corrupt(format!("search: {error}")))?);
     }
-    Ok(matches)
+    let capped = matches.len() > SEARCH_CANDIDATE_LIMIT;
+    matches.truncate(SEARCH_CANDIDATE_LIMIT);
+    Ok((matches, capped))
 }
 
 fn rank_deduped(matches: Vec<MatchRow>) -> Vec<MatchRow> {
@@ -549,7 +589,7 @@ fn read_hit_details(connection: &Connection, ids: &[i64]) -> QResult<HashMap<i64
                         kind: row.get(6)?,
                         seq: row.get(7)?,
                         turn: row.get(8)?,
-                        text: row.get(9)?,
+                        text: redact::redact_owned(&row.get::<_, String>(9)?),
                     },
                 ))
             })
@@ -563,12 +603,27 @@ fn read_hit_details(connection: &Connection, ids: &[i64]) -> QResult<HashMap<i64
     Ok(details)
 }
 
-fn search_result(hits: Vec<Value>, total: i64, truncated: bool) -> Value {
+fn search_result(
+    hits: Vec<Value>,
+    total: i64,
+    truncated: bool,
+    candidate_capped: bool,
+    query_truncated: bool,
+) -> Value {
     let mut map = Map::new();
     map.insert("operation".to_owned(), json!("search"));
     map.insert("hits".to_owned(), Value::Array(hits));
     map.insert("total".to_owned(), json!(total));
-    map.insert("truncated".to_owned(), json!(truncated));
+    map.insert(
+        "truncated".to_owned(),
+        json!(truncated || query_truncated || candidate_capped),
+    );
+    RetrievalStatus {
+        candidate_capped,
+        query_truncated,
+        ..Default::default()
+    }
+    .write_json(&mut map);
     Value::Object(map)
 }
 
@@ -672,7 +727,12 @@ fn build_digest_filters(
         filters.push(format!("{alias}.session_id = ?"));
         values.push(SqlValue::Text(resolved));
     }
-    if let Some(source) = request.source.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(source) = request
+        .source
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         filters.push(format!("{alias}.source = ?"));
         values.push(SqlValue::Text(source.to_owned()));
     }
@@ -703,8 +763,13 @@ fn build_digest_filters(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let pattern = format!("%{}%", escape_like(&file_filter.replace('\\', "/").to_ascii_lowercase()));
-        filters.push(format!("lower(replace({alias}.files_json, '\\', '/')) LIKE ? ESCAPE '\\'"));
+        let pattern = format!(
+            "%{}%",
+            escape_like(&file_filter.replace('\\', "/").to_ascii_lowercase())
+        );
+        filters.push(format!(
+            "lower(replace({alias}.files_json, '\\', '/')) LIKE ? ESCAPE '\\'"
+        ));
         values.push(SqlValue::Text(pattern));
     }
     if let Some(kinds) = &request.kinds
@@ -722,20 +787,6 @@ fn build_digest_filters(
     }
 
     Ok((filters, values))
-}
-
-fn query_tokens_deduped(query: &str) -> Vec<String> {
-    let mut seen = HashSet::new();
-    let mut tokens = Vec::new();
-    for token in tokenize::tokenize(query) {
-        if seen.insert(token.clone()) {
-            tokens.push(token);
-            if tokens.len() >= MAX_FTS_QUERY_TOKENS {
-                break;
-            }
-        }
-    }
-    tokens
 }
 
 fn build_fts_match_expr(tokens: &[String], operator: &str) -> Option<String> {
@@ -809,28 +860,29 @@ fn scan_digest_bm25(
 
 fn scan_digest_bm25_with_or_fallback(
     connection: &Connection,
-    query: &str,
+    tokens: &[String],
     filters: &[String],
     filter_values: &[SqlValue],
-) -> QResult<(Vec<Bm25DigestRow>, HashSet<i64>)> {
-    let tokens = query_tokens_deduped(query);
+) -> QResult<(Vec<Bm25DigestRow>, HashSet<i64>, bool)> {
     if tokens.is_empty() {
-        return Ok((Vec::new(), HashSet::new()));
+        return Ok((Vec::new(), HashSet::new(), false));
     }
 
     let mut merged = Vec::new();
     let mut seen_ids = HashSet::new();
     let mut exact_and_ids = HashSet::new();
+    let mut candidate_capped = false;
 
-    if let Some(and_expr) = build_fts_match_expr(&tokens, "AND") {
+    if let Some(and_expr) = build_fts_match_expr(tokens, "AND") {
         let and_rows = scan_digest_bm25(
             connection,
             &and_expr,
             filters,
             filter_values,
-            BM25_CANDIDATE_LIMIT,
+            BM25_CANDIDATE_LIMIT + 1,
         )?;
-        for row in and_rows {
+        candidate_capped |= and_rows.len() > BM25_CANDIDATE_LIMIT;
+        for row in and_rows.into_iter().take(BM25_CANDIDATE_LIMIT) {
             if seen_ids.insert(row.digest_id) {
                 exact_and_ids.insert(row.digest_id);
                 merged.push(row);
@@ -839,27 +891,29 @@ fn scan_digest_bm25_with_or_fallback(
     }
 
     if tokens.len() > 1
-        && merged.len() < BM25_CANDIDATE_LIMIT
-        && let Some(or_expr) = build_fts_match_expr(&tokens, "OR")
+        && !candidate_capped
+        && let Some(or_expr) = build_fts_match_expr(tokens, "OR")
     {
         let or_rows = scan_digest_bm25(
             connection,
             &or_expr,
             filters,
             filter_values,
-            BM25_CANDIDATE_LIMIT,
+            BM25_CANDIDATE_LIMIT + 1,
         )?;
-        for row in or_rows {
+        candidate_capped |= or_rows.len() > BM25_CANDIDATE_LIMIT;
+        for row in or_rows.into_iter().take(BM25_CANDIDATE_LIMIT) {
             if seen_ids.insert(row.digest_id) {
-                merged.push(row);
-                if merged.len() >= BM25_CANDIDATE_LIMIT {
+                if merged.len() == BM25_CANDIDATE_LIMIT {
+                    candidate_capped = true;
                     break;
                 }
+                merged.push(row);
             }
         }
     }
 
-    Ok((merged, exact_and_ids))
+    Ok((merged, exact_and_ids, candidate_capped))
 }
 
 #[derive(Debug, Clone)]
@@ -870,6 +924,88 @@ struct VecDigestCandidate {
     end_time: i64,
     workspace: String,
     similarity: f64,
+}
+
+// The heap borrows entries so even an evicted candidate never needs a
+// session/workspace allocation. Only the final k results are materialized.
+struct VecHeapItem<'a> {
+    entry: &'a CachedDigestVector,
+    similarity: f64,
+}
+
+impl PartialEq for VecHeapItem<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for VecHeapItem<'_> {}
+
+impl PartialOrd for VecHeapItem<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for VecHeapItem<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // Reverse quality so BinaryHeap::peek is the worst retained result.
+        other
+            .similarity
+            .total_cmp(&self.similarity)
+            .then_with(|| other.entry.end_time.cmp(&self.entry.end_time))
+            .then_with(|| self.entry.chunk_idx.cmp(&other.entry.chunk_idx))
+            .then_with(|| self.entry.digest_id.cmp(&other.entry.digest_id))
+    }
+}
+
+#[derive(Default)]
+struct VectorMatches {
+    rows: Vec<VecDigestCandidate>,
+    capped: bool,
+    mismatch: Option<&'static str>,
+}
+
+impl VectorMatches {
+    fn mismatch(reason: &'static str) -> Self {
+        Self {
+            mismatch: Some(reason),
+            ..Self::default()
+        }
+    }
+}
+
+// The writer stores one model and dimension per index, with one signed
+// byte per component. Empty blobs are explicitly pending backfill.
+fn vector_model_mismatch(
+    connection: &Connection,
+    embedder: &dyn LocalEmbedder,
+) -> QResult<Option<&'static str>> {
+    if embedder.model_id().trim().is_empty()
+        || write::read_meta_value(connection, write::META_EMBEDDER_MODEL_ID).as_deref()
+            != Some(embedder.model_id())
+    {
+        return Ok(Some("missing or incompatible embedder_model_id"));
+    }
+    let dim = write::read_meta_value(connection, write::META_EMBEDDER_DIM)
+        .and_then(|value| value.parse::<usize>().ok());
+    if embedder.dim() == 0 || dim != Some(embedder.dim()) {
+        return Ok(Some("missing or incompatible embedder_dim"));
+    }
+    if !write::has_table_column(connection, "session_digest", "vec_blob")
+        || !write::has_table_column(connection, "session_digest", "vec_norm")
+    {
+        return Ok(Some("index has no quantized embedding columns"));
+    }
+    let mismatch: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM session_digest
+           WHERE length(vec_blob) > 0 AND (typeof(vec_blob) != 'blob' OR length(vec_blob) != ?1))",
+            params![as_sql_int(embedder.dim())],
+            |row| row.get(0),
+        )
+        .map_err(|e| corrupt(format!("check embedding dimensions: {e}")))?;
+    Ok(mismatch.then_some("stored vector length differs from embedder_dim"))
 }
 
 fn load_all_digest_vectors(
@@ -888,8 +1024,7 @@ fn load_all_digest_vectors(
             "SELECT d.id, d.session_id, d.source, d.workspace, d.chunk_idx,
                     d.start_time, d.end_time, d.errors, d.files_json, d.vec_blob, d.vec_norm
                FROM session_digest d
-              WHERE length(d.vec_blob) > 0 AND d.vec_norm > 0.0
-              ORDER BY d.end_time DESC, d.chunk_idx ASC, d.id ASC",
+              WHERE length(d.vec_blob) > 0 AND d.vec_norm > 0.0",
         )
         .map_err(|error| corrupt(format!("load digest vector cache: {error}")))?;
     let rows = stmt
@@ -919,17 +1054,11 @@ fn load_all_digest_vectors(
         entries.push(row.map_err(|error| corrupt(format!("load digest vector cache: {error}")))?);
     }
 
-    let resolved_dim = if dim > 0 {
-        dim
-    } else {
-        entries.first().map(|e| e.blob.len()).unwrap_or(0)
-    };
-
     Ok(CachedDigestVectors {
         index_path: index_path.to_path_buf(),
         indexed_at,
         model_id,
-        dim: resolved_dim,
+        dim,
         entries,
     })
 }
@@ -951,7 +1080,7 @@ fn ensure_vector_cache(
         && cached.index_path == index_path
         && cached.indexed_at == indexed_at
         && cached.model_id == model_id
-        && (dim == 0 || cached.dim == dim)
+        && cached.dim == dim
     {
         return Ok(());
     }
@@ -1013,7 +1142,7 @@ fn score_cached_vectors(
     resolved_session_id: Option<&str>,
     kinds_allowlist: Option<&HashSet<i64>>,
     top_k: usize,
-) -> Vec<VecDigestCandidate> {
+) -> VectorMatches {
     let source_filter = request
         .source
         .as_deref()
@@ -1026,9 +1155,24 @@ fn score_cached_vectors(
         .filter(|s| !s.is_empty())
         .map(|s| s.replace('\\', "/").to_ascii_lowercase());
 
-    let mut scored = Vec::new();
+    if top_k == 0
+        || query_q.is_empty()
+        || !query_norm.is_finite()
+        || query_norm <= 0.0
+        || request.kinds.as_ref().is_some_and(Vec::is_empty)
+    {
+        return VectorMatches::default();
+    }
+    if entries
+        .iter()
+        .any(|e| !e.blob.is_empty() && e.blob.len() != query_q.len())
+    {
+        return VectorMatches::mismatch("cached vector length differs from embedder_dim");
+    }
+    let mut scored = BinaryHeap::with_capacity(top_k.min(entries.len()));
+    let mut capped = false;
     for entry in entries {
-        if entry.blob.len() != query_q.len() {
+        if entry.blob.is_empty() || !entry.vec_norm.is_finite() || entry.vec_norm <= 0.0 {
             continue;
         }
         if let Some(sid) = resolved_session_id
@@ -1070,28 +1214,40 @@ fn score_cached_vectors(
             continue;
         }
         let similarity = cosine_similarity_i8(query_q, query_norm, &entry.blob, entry.vec_norm);
-        if similarity >= MIN_VEC_COSINE {
-            scored.push(VecDigestCandidate {
+        if !similarity.is_finite() || similarity < MIN_VEC_COSINE {
+            continue;
+        }
+        let candidate = VecHeapItem { entry, similarity };
+        if scored.len() < top_k {
+            scored.push(candidate);
+        } else if let Some(mut worst) = scored.peek_mut() {
+            capped = true;
+            if candidate < *worst {
+                *worst = candidate;
+            }
+        }
+    }
+
+    let rows = scored
+        .into_sorted_vec()
+        .into_iter()
+        .map(|item| {
+            let entry = item.entry;
+            VecDigestCandidate {
                 digest_id: entry.digest_id,
                 session_id: entry.session_id.clone(),
                 chunk_idx: entry.chunk_idx,
                 end_time: entry.end_time,
                 workspace: entry.workspace.clone(),
-                similarity,
-            });
-        }
+                similarity: item.similarity,
+            }
+        })
+        .collect();
+    VectorMatches {
+        rows,
+        capped,
+        mismatch: None,
     }
-
-    scored.sort_by(|a, b| {
-        b.similarity
-            .partial_cmp(&a.similarity)
-            .unwrap_or(Ordering::Equal)
-            .then_with(|| b.end_time.cmp(&a.end_time))
-            .then_with(|| a.chunk_idx.cmp(&b.chunk_idx))
-            .then_with(|| a.digest_id.cmp(&b.digest_id))
-    });
-    scored.truncate(top_k);
-    scored
 }
 
 fn scan_digest_vectors(
@@ -1102,14 +1258,22 @@ fn scan_digest_vectors(
     embedder: &dyn LocalEmbedder,
     vec_cache: Option<&DigestVectorCache>,
     top_k: usize,
-) -> QResult<Vec<VecDigestCandidate>> {
+) -> QResult<VectorMatches> {
+    if let Some(reason) = vector_model_mismatch(connection, embedder)? {
+        return Ok(VectorMatches::mismatch(reason));
+    }
     let query_vec = embedder.embed(query);
-    if l2_norm(&query_vec) <= 1e-12 || top_k == 0 {
-        return Ok(Vec::new());
+    if query_vec.len() != embedder.dim() {
+        return Ok(VectorMatches::mismatch(
+            "query vector length differs from embedder_dim",
+        ));
+    }
+    if query_vec.iter().any(|v| !v.is_finite()) || l2_norm(&query_vec) <= 1e-12 || top_k == 0 {
+        return Ok(VectorMatches::default());
     }
     let (query_blob, query_norm) = quantize_i8(&query_vec);
     if query_norm <= 1e-12 {
-        return Ok(Vec::new());
+        return Ok(VectorMatches::default());
     }
     let query_q: Vec<i8> = query_blob.into_iter().map(|b| b as i8).collect();
 
@@ -1123,34 +1287,32 @@ fn scan_digest_vectors(
     };
     let kinds_allowlist = resolve_kinds_digest_allowlist(connection, request)?;
 
+    let score = |cached: &CachedDigestVectors| {
+        if cached.model_id.as_deref() != Some(embedder.model_id()) || cached.dim != embedder.dim() {
+            return VectorMatches::mismatch(
+                "cached model or dimension differs from query embedder",
+            );
+        }
+        score_cached_vectors(
+            &cached.entries,
+            &query_q,
+            query_norm,
+            request,
+            resolved_session_id.as_deref(),
+            kinds_allowlist.as_ref(),
+            top_k,
+        )
+    };
     if let Some(cache) = vec_cache {
         ensure_vector_cache(connection, index_path, cache)?;
         if let Ok(guard) = cache.read()
             && let Some(cached) = guard.as_ref()
+            && cached.index_path == index_path
         {
-            return Ok(score_cached_vectors(
-                &cached.entries,
-                &query_q,
-                query_norm,
-                request,
-                resolved_session_id.as_deref(),
-                kinds_allowlist.as_ref(),
-                top_k,
-            ));
+            return Ok(score(cached));
         }
     }
-
-    // Fallback path when no persistent cache handle was passed (loads all rows with no 50k cliff).
-    let loaded = load_all_digest_vectors(connection, index_path)?;
-    Ok(score_cached_vectors(
-        &loaded.entries,
-        &query_q,
-        query_norm,
-        request,
-        resolved_session_id.as_deref(),
-        kinds_allowlist.as_ref(),
-        top_k,
-    ))
+    Ok(score(&load_all_digest_vectors(connection, index_path)?))
 }
 
 fn current_epoch_millis() -> i64 {
@@ -1285,38 +1447,87 @@ pub fn hybrid_search_digests_with_cache(
     embedder: &dyn LocalEmbedder,
     vec_cache: Option<&DigestVectorCache>,
 ) -> QResult<HybridDigestSearchResult> {
-    let query = request.query.as_deref().map(str::trim).unwrap_or("");
-    if query.is_empty() {
-        return Ok(HybridDigestSearchResult {
-            hits: Vec::new(),
-            total: 0,
-            truncated: false,
-        });
-    }
-
-    if !table_exists(connection, "session_digest")? || !table_exists(connection, "digest_fts")? {
-        return Ok(HybridDigestSearchResult {
-            hits: Vec::new(),
-            total: 0,
-            truncated: false,
-        });
-    }
-
-    let query_tokens = query_tokens_deduped(query);
-    let (filters, filter_values) = build_digest_filters(connection, request, "d")?;
-    let (bm25_rows, exact_and_ids) =
-        scan_digest_bm25_with_or_fallback(connection, query, &filters, &filter_values)?;
-    let limit = request.limit.unwrap_or(DEFAULT_PAGE_LIMIT);
-    let vec_top_k = VEC_TOP_K.max(limit.saturating_mul(4));
-    let vec_rows = scan_digest_vectors(
+    let mut status = RetrievalStatus::default();
+    hybrid_page(
         connection,
         index_path,
-        query,
         request,
         embedder,
         vec_cache,
-        vec_top_k,
+        request.limit.unwrap_or(DEFAULT_PAGE_LIMIT),
+        &mut status,
+    )
+}
+
+// Keep the public HybridDigestSearchResult shape compatible. The JSON
+// recall and search(cards) operations additionally expose these diagnostics.
+#[derive(Default)]
+struct RetrievalStatus {
+    query_truncated: bool,
+    candidate_capped: bool,
+    model_mismatch: Option<&'static str>,
+    legacy: bool,
+}
+
+impl RetrievalStatus {
+    fn truncated(&self) -> bool {
+        self.query_truncated || self.candidate_capped
+    }
+
+    fn write_json(&self, map: &mut Map<String, Value>) {
+        map.insert("candidateCapped".into(), json!(self.candidate_capped));
+        map.insert("candidate_capped".into(), json!(self.candidate_capped));
+        map.insert("queryTruncated".into(), json!(self.query_truncated));
+        map.insert("query_truncated".into(), json!(self.query_truncated));
+        let (status, reason) = if let Some(reason) = self.model_mismatch {
+            ("model_mismatch", reason)
+        } else if self.legacy {
+            ("unavailable", "digest index unavailable; using entry BM25")
+        } else {
+            return;
+        };
+        map.insert("degraded".into(), json!(true));
+        map.insert("vectorStatus".into(), json!(status));
+        map.insert("vector_status".into(), json!(status));
+        map.insert("degradedReason".into(), json!(reason));
+        map.insert("degraded_reason".into(), json!(reason));
+    }
+}
+
+fn hybrid_page(
+    connection: &Connection,
+    index_path: &Path,
+    request: &SessionGraphQuery,
+    embedder: &dyn LocalEmbedder,
+    vec_cache: Option<&DigestVectorCache>,
+    limit: usize,
+    status: &mut RetrievalStatus,
+) -> QResult<HybridDigestSearchResult> {
+    let raw = request.query.as_deref().unwrap_or_default();
+    let query = tokenize::query_prefix(raw).trim();
+    let query_tokens = tokenize::query_tokens_with_status(raw);
+    status.query_truncated = query_tokens.query_truncated;
+    status.legacy =
+        !table_exists(connection, "session_digest")? || !table_exists(connection, "digest_fts")?;
+    if status.legacy || query.is_empty() || request.kinds.as_ref().is_some_and(Vec::is_empty) {
+        return Ok(HybridDigestSearchResult {
+            hits: Vec::new(),
+            total: 0,
+            truncated: status.truncated(),
+        });
+    }
+
+    let query_tokens = query_tokens.tokens;
+    let (filters, filter_values) = build_digest_filters(connection, request, "d")?;
+    let (bm25_rows, exact_and_ids, bm25_candidate_capped) =
+        scan_digest_bm25_with_or_fallback(connection, &query_tokens, &filters, &filter_values)?;
+    let vec_top_k = VEC_TOP_K.max(limit.min(MAX_RECALL_LIMIT) * 4);
+    let vectors = scan_digest_vectors(
+        connection, index_path, query, request, embedder, vec_cache, vec_top_k,
     )?;
+    status.model_mismatch = vectors.mismatch;
+    status.candidate_capped = bm25_candidate_capped || vectors.capped;
+    let vec_rows = vectors.rows;
 
     let mut fused: HashMap<i64, DigestCandidateMeta> =
         HashMap::with_capacity(bm25_rows.len() + vec_rows.len());
@@ -1443,7 +1654,7 @@ pub fn hybrid_search_digests_with_cache(
         });
     }
 
-    let truncated = total > offset.saturating_add(hits.len());
+    let truncated = total > offset.saturating_add(hits.len()) || status.truncated();
     Ok(HybridDigestSearchResult {
         hits,
         total,
@@ -1482,15 +1693,6 @@ fn recall(
     embedder: &dyn LocalEmbedder,
     vec_cache: Option<&DigestVectorCache>,
 ) -> QResult<Value> {
-    let query = request.query.as_deref().map(str::trim).unwrap_or("");
-    let has_digests =
-        table_exists(connection, "session_digest")? && table_exists(connection, "digest_fts")?;
-    let degraded = !has_digests;
-
-    if query.is_empty() || matches!(&request.kinds, Some(k) if k.is_empty()) {
-        return Ok(recall_result(Vec::new(), 0, false, degraded));
-    }
-
     let limit = request
         .limit
         .unwrap_or(DEFAULT_RECALL_LIMIT)
@@ -1501,80 +1703,81 @@ fn recall(
         .map(|v| v.clamp(1, MAX_DIGEST_TEXT_CHARS))
         .unwrap_or(MAX_RECALL_CARD_DIGEST_CHARS);
 
-    let (mut cards, total, truncated) = if has_digests {
-        let mut effective_req = request.clone();
-        // Always enforce MAX_RECALL_LIMIT clamp unconditionally.
-        effective_req.limit = Some(limit);
-        let res = hybrid_search_digests_with_cache(
-            connection,
-            index_path,
-            &effective_req,
-            embedder,
-            vec_cache,
-        )?;
+    let mut status = RetrievalStatus::default();
+    let res = hybrid_page(
+        connection,
+        index_path,
+        request,
+        embedder,
+        vec_cache,
+        limit,
+        &mut status,
+    )?;
+    let (mut cards, total, mut truncated) = if !status.legacy {
         let specs = res
             .hits
             .into_iter()
-            .map(|hit| {
-                let redacted_digest = redact::redact_text(&hit.digest_text);
-                let redacted_title = hit.title.as_deref().map(redact::redact_owned);
-                RecallCardSpec {
-                    source: hit.source,
-                    session_id: hit.session_id,
-                    workspace: hit.workspace,
-                    title: redacted_title
-                        .as_deref()
-                        .map(|t| truncate_chars_with_ellipsis(t.trim(), MAX_RECALL_CARD_TITLE_CHARS))
-                        .filter(|t| !t.is_empty()),
-                    chunk_idx: hit.chunk_idx,
-                    start_seq: hit.start_seq,
-                    end_seq: hit.end_seq,
-                    start_turn: hit.start_turn,
-                    end_turn: hit.end_turn,
-                    time: hit.end_time,
-                    digest: truncate_chars_with_ellipsis(
-                        &clean_inline_space(redacted_digest.as_ref()),
-                        digest_cap,
-                    ),
-                    files: bound_card_files(
-                        &hit.files,
-                        MAX_RECALL_CARD_FILES,
-                        MAX_RECALL_CARD_FILES_CHARS,
-                    ),
-                    score: round_n(hit.rrf_score, 6),
-                    bm25_rank: hit.bm25_rank,
-                    vec_score: hit.vec_similarity.map(|v| round_n(v, 4)),
-                    exact_and: hit.exact_and,
-                    term_coverage: round_n(hit.term_coverage.clamp(0.0, 1.0), 4),
-                }
+            .map(|hit| RecallCardSpec {
+                source: hit.source,
+                session_id: hit.session_id,
+                workspace: hit.workspace,
+                title: hit.title,
+                chunk_idx: hit.chunk_idx,
+                start_seq: hit.start_seq,
+                end_seq: hit.end_seq,
+                start_turn: hit.start_turn,
+                end_turn: hit.end_turn,
+                time: hit.end_time,
+                digest: hit.digest_text,
+                files: hit.files,
+                score: round_n(hit.rrf_score, 6),
+                bm25_rank: hit.bm25_rank,
+                vec_score: hit.vec_similarity.map(|v| round_n(v, 4)),
+                exact_and: hit.exact_and,
+                term_coverage: round_n(hit.term_coverage.clamp(0.0, 1.0), 4),
             })
             .collect();
         (specs, res.total, res.truncated)
     } else {
-        recall_v4_fallback(connection, request, query, limit, offset, digest_cap)?
+        recall_v4_fallback(connection, request, limit, offset, digest_cap, &mut status)?
     };
 
-    if !cards.is_empty()
-        && request.max_snippet_chars.is_none()
-        && limit <= DEFAULT_RECALL_LIMIT
-    {
-        enforce_top5_char_budget(&mut cards, RECALL_TOP5_TARGET_CHARS);
+    for card in &mut cards {
+        truncated |= bound_recall_card(card, digest_cap);
     }
-
-    let card_values: Vec<Value> = cards.iter().map(recall_card_json).collect();
-    Ok(recall_result(card_values, total, truncated, degraded))
+    if !cards.is_empty() && request.max_snippet_chars.is_none() && limit <= DEFAULT_RECALL_LIMIT {
+        truncated |= enforce_top5_char_budget(&mut cards, RECALL_TOP5_TARGET_CHARS);
+    }
+    // An explicit character budget applies to the serialized card array,
+    // including punctuation and JSON escaping. Keep a ranked prefix only.
+    let budget = request.max_chars.filter(|&n| n != 0);
+    let mut used = 2; // array brackets
+    let mut card_values = Vec::with_capacity(cards.len());
+    for card in &cards {
+        let value = recall_card_json(card);
+        if let Some(max_chars) = budget {
+            used += usize::from(!card_values.is_empty()) + value.to_string().chars().count();
+            if used > max_chars {
+                truncated = true;
+                break;
+            }
+        }
+        card_values.push(value);
+    }
+    Ok(recall_result(card_values, total, truncated, &status))
 }
 
 fn recall_v4_fallback(
     connection: &Connection,
     request: &SessionGraphQuery,
-    query: &str,
     limit: usize,
     offset: usize,
     digest_cap: usize,
+    status: &mut RetrievalStatus,
 ) -> QResult<(Vec<RecallCardSpec>, usize, bool)> {
-    let tokens = query_tokens_deduped(query);
-    if tokens.is_empty() {
+    let query = request.query.as_deref().unwrap_or_default();
+    let tokens = tokenize::query_tokens_with_status(query).tokens;
+    if tokens.is_empty() || request.kinds.as_ref().is_some_and(Vec::is_empty) {
         return Ok((Vec::new(), 0, false));
     }
 
@@ -1589,7 +1792,8 @@ fn recall_v4_fallback(
     let mut exact_and_ids: HashSet<i64> = HashSet::new();
 
     if let Some(and_expr) = build_fts_match_expr(&tokens, "AND") {
-        let and_matches = scan_matches(&transaction, request, &and_expr)?;
+        let (and_matches, capped) = scan_matches(&transaction, request, &and_expr)?;
+        status.candidate_capped |= capped;
         let and_ranked = if dedupe {
             rank_deduped(and_matches)
         } else {
@@ -1597,7 +1801,8 @@ fn recall_v4_fallback(
             rows.sort_by(cmp_plain);
             rows
         };
-        for row in and_ranked {
+        status.candidate_capped |= and_ranked.len() > BM25_CANDIDATE_LIMIT;
+        for row in and_ranked.into_iter().take(BM25_CANDIDATE_LIMIT) {
             seen_sessions.insert(row.session_id.clone());
             seen_entry_ids.insert(row.id);
             exact_and_ids.insert(row.id);
@@ -1606,10 +1811,11 @@ fn recall_v4_fallback(
     }
 
     if tokens.len() > 1
-        && ranked.len() < BM25_CANDIDATE_LIMIT
+        && (ranked.len() < BM25_CANDIDATE_LIMIT || !status.candidate_capped)
         && let Some(or_expr) = build_fts_match_expr(&tokens, "OR")
     {
-        let or_matches = scan_matches(&transaction, request, &or_expr)?;
+        let (or_matches, capped) = scan_matches(&transaction, request, &or_expr)?;
+        status.candidate_capped |= capped;
         let filtered_or: Vec<MatchRow> = or_matches
             .into_iter()
             .filter(|row| {
@@ -1628,10 +1834,11 @@ fn recall_v4_fallback(
             rows
         };
         for row in or_ranked {
-            ranked.push(row);
             if ranked.len() >= BM25_CANDIDATE_LIMIT {
+                status.candidate_capped = true;
                 break;
             }
+            ranked.push(row);
         }
     }
 
@@ -1644,7 +1851,8 @@ fn recall_v4_fallback(
 
     let ids: Vec<i64> = page.iter().map(|r| r.id).collect();
     let details = read_hit_details(&transaction, &ids)?;
-    let terms = highlight_terms(query);
+    let terms = highlight_terms(tokens);
+    let mut clipped = false;
 
     let mut cards = Vec::with_capacity(page.len());
     for (idx, row) in page.iter().enumerate() {
@@ -1677,10 +1885,24 @@ fn recall_v4_fallback(
                         chunk.files,
                     )
                 } else {
-                    (detail.seq, detail.seq, detail.turn, detail.turn, String::new(), Vec::new())
+                    (
+                        detail.seq,
+                        detail.seq,
+                        detail.turn,
+                        detail.turn,
+                        String::new(),
+                        Vec::new(),
+                    )
                 }
             } else {
-                (detail.seq, detail.seq, detail.turn, detail.turn, String::new(), Vec::new())
+                (
+                    detail.seq,
+                    detail.seq,
+                    detail.turn,
+                    detail.turn,
+                    String::new(),
+                    Vec::new(),
+                )
             };
 
         let digest_raw = if !chunk_digest.is_empty()
@@ -1688,7 +1910,9 @@ fn recall_v4_fallback(
         {
             chunk_digest
         } else {
-            render_clean_excerpt(&detail.text, &terms, digest_cap)
+            let (excerpt, cut) = render_clean_excerpt(&detail.text, &terms, digest_cap);
+            clipped |= cut;
+            excerpt
         };
 
         let files = if !chunk_files.is_empty() {
@@ -1706,32 +1930,24 @@ fn recall_v4_fallback(
 
         let rank = offset + idx + 1;
         let is_exact_and = exact_and_ids.contains(&row.id);
-        let redacted_digest = redact::redact_text(&digest_raw);
-        let redacted_title = detail.title.as_deref().map(redact::redact_owned);
         let coverage = if is_exact_and {
             1.0
         } else {
-            compute_term_coverage(&tokens, redacted_digest.as_ref())
+            compute_term_coverage(&terms, &digest_raw)
         };
         cards.push(RecallCardSpec {
             source: detail.source.clone(),
             session_id: detail.session_id.clone(),
             workspace: detail.workspace.clone(),
-            title: redacted_title
-                .as_deref()
-                .map(|t| truncate_chars_with_ellipsis(t.trim(), MAX_RECALL_CARD_TITLE_CHARS))
-                .filter(|t| !t.is_empty()),
+            title: detail.title.clone(),
             chunk_idx: 0,
             start_seq,
             end_seq,
             start_turn,
             end_turn,
             time: detail.time,
-            digest: truncate_chars_with_ellipsis(
-                &clean_inline_space(redacted_digest.as_ref()),
-                digest_cap,
-            ),
-            files: bound_card_files(&files, MAX_RECALL_CARD_FILES, MAX_RECALL_CARD_FILES_CHARS),
+            digest: digest_raw,
+            files,
             score: round_n(1.0 / (RRF_K + rank as f64), 6),
             bm25_rank: Some(rank),
             vec_score: None,
@@ -1744,7 +1960,7 @@ fn recall_v4_fallback(
         .commit()
         .map_err(|error| corrupt(format!("end recall fallback: {error}")))?;
 
-    let truncated = total > offset.saturating_add(cards.len());
+    let truncated = clipped || total > offset.saturating_add(cards.len());
     Ok((cards, total, truncated))
 }
 
@@ -1768,7 +1984,7 @@ fn read_entry_window(
             "SELECT seq, time, turn, kind, text
                FROM entry
               WHERE session_id = ?1 AND seq >= ?2 AND seq <= ?3
-              ORDER BY seq ASC
+              ORDER BY seq ASC, id ASC
               LIMIT 8",
         )
         .map_err(|error| corrupt(format!("read recall entry window: {error}")))?;
@@ -1779,7 +1995,7 @@ fn read_entry_window(
                 time: row.get(1)?,
                 turn: row.get(2)?,
                 kind: row.get(3)?,
-                text: row.get(4)?,
+                text: redact::redact_owned(&row.get::<_, String>(4)?),
             })
         })
         .map_err(|error| corrupt(format!("read recall entry window: {error}")))?;
@@ -1791,34 +2007,17 @@ fn read_entry_window(
 }
 
 fn text_mentions_any_term(text: &str, terms: &[String]) -> bool {
-    let units: Vec<u16> = text.encode_utf16().collect();
-    let needles: Vec<Vec<u16>> = terms.iter().map(|t| t.encode_utf16().collect()).collect();
-    anchor_span(&units, &needles).is_some()
+    HighlightText::new(text.chars()).anchor(terms).is_some()
 }
 
-fn render_clean_excerpt(text: &str, terms: &[String], max_chars: usize) -> String {
-    let units: Vec<u16> = text.encode_utf16().collect();
+fn render_clean_excerpt(text: &str, terms: &[String], max_chars: usize) -> (String, bool) {
+    let chars: Vec<char> = text.chars().collect();
     let cap = max_chars.max(1);
-    let needles: Vec<Vec<u16>> = terms.iter().map(|t| t.encode_utf16().collect()).collect();
-    let anchor = anchor_span(&units, &needles);
-    let anchor_len = anchor.map(|s| s.end - s.start).unwrap_or(0);
-    let mut start = match anchor {
-        Some(span) => span
-            .start
-            .saturating_sub((cap.saturating_sub(anchor_len.min(cap))) / 2),
-        None => 0,
-    };
-    start = start.min(units.len().saturating_sub(cap));
-    let mut end = (start + cap).min(units.len());
-    if let Some(span) = anchor
-        && span.end > end
-    {
-        start = span.start;
-        end = (span.start + cap).min(units.len());
-    }
-    let raw = String::from_utf16_lossy(&units[start..end]);
+    let anchor = HighlightText::new(chars.iter().copied()).anchor(terms);
+    let (start, end) = select_char_window(&chars, anchor, cap);
+    let raw: String = chars[start..end].iter().collect();
     let cleaned = clean_inline_space(&raw);
-    truncate_chars_with_ellipsis(&cleaned, cap)
+    (cleaned, start > 0 || end < chars.len())
 }
 
 fn clean_inline_space(text: &str) -> String {
@@ -1830,6 +2029,37 @@ fn clean_inline_space(text: &str) -> String {
         out.push_str(word);
     }
     out
+}
+
+// Apply the same redaction and display limits to digest and legacy cards.
+// Record actual budget loss independently of the candidate scan ceiling.
+fn bound_recall_card(card: &mut RecallCardSpec, digest_cap: usize) -> bool {
+    card.source = redact::redact_owned(&card.source);
+    card.workspace = redact::redact_owned(&card.workspace);
+    let mut clipped = card.workspace.chars().count() > MAX_RECALL_CARD_WORKSPACE_CHARS;
+    let digest = clean_inline_space(&redact::redact_text(&card.digest));
+    clipped |= digest.chars().count() > digest_cap;
+    card.digest = truncate_chars_with_ellipsis(&digest, digest_cap);
+    card.title = card
+        .title
+        .as_deref()
+        .map(|t| {
+            let title = redact::redact_owned(t);
+            clipped |= title.trim().chars().count() > MAX_RECALL_CARD_TITLE_CHARS;
+            truncate_chars_with_ellipsis(title.trim(), MAX_RECALL_CARD_TITLE_CHARS)
+        })
+        .filter(|t| !t.is_empty());
+    for file in &mut card.files {
+        *file = redact::redact_owned(file);
+    }
+    let files = bound_card_files(
+        &card.files,
+        MAX_RECALL_CARD_FILES,
+        MAX_RECALL_CARD_FILES_CHARS,
+    );
+    clipped |= files != card.files;
+    card.files = files;
+    clipped
 }
 
 fn bound_card_files(files: &[String], max_count: usize, max_total_chars: usize) -> Vec<String> {
@@ -1865,7 +2095,7 @@ fn compact_tail_path(path: &str, max_chars: usize) -> String {
     format!("…{tail}")
 }
 
-fn enforce_top5_char_budget(cards: &mut [RecallCardSpec], target_chars: usize) {
+fn enforce_top5_char_budget(cards: &mut [RecallCardSpec], target_chars: usize) -> bool {
     let measure = |items: &[RecallCardSpec]| -> usize {
         let vals: Vec<Value> = items.iter().map(recall_card_json).collect();
         serde_json::to_string(&vals)
@@ -1875,7 +2105,7 @@ fn enforce_top5_char_budget(cards: &mut [RecallCardSpec], target_chars: usize) {
 
     let current = measure(cards);
     if current <= target_chars {
-        return;
+        return false;
     }
 
     let mut excess = current - target_chars;
@@ -1883,7 +2113,9 @@ fn enforce_top5_char_budget(cards: &mut [RecallCardSpec], target_chars: usize) {
     let per_card_trim = excess.div_ceil(count);
     for card in cards.iter_mut() {
         let len = card.digest.chars().count();
-        let next_cap = len.saturating_sub(per_card_trim).max(MIN_RECALL_CARD_DIGEST_CHARS);
+        let next_cap = len
+            .saturating_sub(per_card_trim)
+            .max(MIN_RECALL_CARD_DIGEST_CHARS);
         if next_cap < len {
             card.digest = truncate_chars_with_ellipsis(&card.digest, next_cap);
         }
@@ -1891,7 +2123,7 @@ fn enforce_top5_char_budget(cards: &mut [RecallCardSpec], target_chars: usize) {
 
     let after_digest = measure(cards);
     if after_digest <= target_chars {
-        return;
+        return true;
     }
 
     excess = after_digest - target_chars;
@@ -1946,7 +2178,7 @@ fn enforce_top5_char_budget(cards: &mut [RecallCardSpec], target_chars: usize) {
                 card.files.clear();
             }
             if measure(cards) <= target_chars {
-                return;
+                return true;
             }
         }
     }
@@ -1960,10 +2192,11 @@ fn enforce_top5_char_budget(cards: &mut [RecallCardSpec], target_chars: usize) {
                 }
             }
             if measure(cards) <= target_chars {
-                return;
+                return true;
             }
         }
     }
+    measure(cards) < current
 }
 
 fn round_n(value: f64, decimals: u32) -> f64 {
@@ -2046,7 +2279,12 @@ fn is_wide_token_char(ch: char) -> bool {
     )
 }
 
-fn recall_result(cards: Vec<Value>, total: usize, truncated: bool, degraded: bool) -> Value {
+fn recall_result(
+    cards: Vec<Value>,
+    total: usize,
+    truncated: bool,
+    status: &RetrievalStatus,
+) -> Value {
     let (total_chars, estimated_tokens) = if cards.is_empty() {
         (0, 0)
     } else {
@@ -2060,12 +2298,13 @@ fn recall_result(cards: Vec<Value>, total: usize, truncated: bool, degraded: boo
     map.insert("operation".to_owned(), json!("recall"));
     map.insert("cards".to_owned(), Value::Array(cards));
     map.insert("total".to_owned(), json!(total));
-    map.insert("truncated".to_owned(), json!(truncated));
+    map.insert(
+        "truncated".to_owned(),
+        json!(truncated || status.truncated()),
+    );
     map.insert("totalChars".to_owned(), json!(total_chars));
     map.insert("estimatedTokens".to_owned(), json!(estimated_tokens));
-    if degraded {
-        map.insert("degraded".to_owned(), json!(true));
-    }
+    status.write_json(&mut map);
     Value::Object(map)
 }
 
@@ -2169,40 +2408,41 @@ fn session(connection: &Connection, request: &SessionGraphQuery) -> QResult<Valu
 
     // Valve 1: resolve window / range / pagination bounds.
     let mut bounded_end_seq: Option<i64> = None;
-    let (mut range_start_seq, mut range_end_seq, is_window_mode) =
-        if let Some(before) = request.before_seq {
-            let end_cap = before.saturating_sub(1);
-            let effective_end = request.end_seq.map_or(end_cap, |e| e.min(end_cap));
-            if request.end_seq.is_some() {
-                bounded_end_seq = request.end_seq;
-            }
-            (request.start_seq, Some(effective_end), true)
-        } else if let Some(around) = request.around_seq {
-            let meta = read_session_entry_meta(connection, &id)?;
-            if meta.is_empty() {
-                bounded_end_seq = request.end_seq;
-                (request.start_seq, request.end_seq, true)
-            } else {
-                let win_turns = effective_window_turns.unwrap_or(DEFAULT_WINDOW_TURNS);
-                let (mut win_start, mut win_end) =
-                    resolve_around_seq_bounds(&meta, around, win_turns);
-                if let Some(s) = request.start_seq {
-                    win_start = win_start.max(s);
-                }
-                if let Some(e) = request.end_seq {
-                    win_end = win_end.min(e);
-                }
-                bounded_end_seq = Some(win_end);
-                (Some(win_start), Some(win_end), true)
-            }
-        } else if request.start_seq.is_some() || request.end_seq.is_some() {
+    let (mut range_start_seq, mut range_end_seq, is_window_mode) = if let Some(before) =
+        request.before_seq
+    {
+        let end_cap = before.saturating_sub(1);
+        let effective_end = request.end_seq.map_or(end_cap, |e| e.min(end_cap));
+        if request.end_seq.is_some() {
+            bounded_end_seq = request.end_seq;
+        }
+        (request.start_seq, Some(effective_end), true)
+    } else if let Some(around) = request.around_seq {
+        let meta = read_session_entry_meta(connection, &id)?;
+        if meta.is_empty() {
             bounded_end_seq = request.end_seq;
             (request.start_seq, request.end_seq, true)
         } else {
-            (None, None, false)
-        };
+            let win_turns = effective_window_turns.unwrap_or(DEFAULT_WINDOW_TURNS);
+            let (mut win_start, mut win_end) = resolve_around_seq_bounds(&meta, around, win_turns);
+            if let Some(s) = request.start_seq {
+                win_start = win_start.max(s);
+            }
+            if let Some(e) = request.end_seq {
+                win_end = win_end.min(e);
+            }
+            bounded_end_seq = Some(win_end);
+            (Some(win_start), Some(win_end), true)
+        }
+    } else if request.start_seq.is_some() || request.end_seq.is_some() {
+        bounded_end_seq = request.end_seq;
+        (request.start_seq, request.end_seq, true)
+    } else {
+        (None, None, false)
+    };
 
-    let empty_bounds = matches!((range_start_seq, range_end_seq), (Some(s), Some(e)) if s > e);
+    let empty_bounds = request.before_seq == Some(i64::MIN)
+        || matches!((range_start_seq, range_end_seq), (Some(s), Some(e)) if s > e);
 
     let (mut candidate_rows, trailing_next_seq) = if empty_bounds {
         (Vec::new(), None)
@@ -2231,8 +2471,19 @@ fn session(connection: &Connection, request: &SessionGraphQuery) -> QResult<Valu
     } else {
         let limit = request.limit.unwrap_or(DEFAULT_DETAIL_LIMIT);
         let offset = request.offset.unwrap_or(0);
-        fetch_session_entries_range(connection, &id, has_raw_seq, None, None, Some(limit), offset)?
+        fetch_session_entries_range(
+            connection,
+            &id,
+            has_raw_seq,
+            None,
+            None,
+            Some(limit),
+            offset,
+        )?
     };
+    let before_direction = request.before_seq.is_some();
+    // The before query already returns newest first. Charge in that order
+    // and reverse only the selected entries for presentation.
 
     // Valve 2 & Valve 3: heavy tool folding + hard UTF-8 char budget + strictly monotonic cursor.
     let mut entries: Vec<Value> = Vec::new();
@@ -2253,7 +2504,11 @@ fn session(connection: &Connection, request: &SessionGraphQuery) -> QResult<Valu
         base.saturating_add(meta_chars)
     };
 
-    let next_strictly_greater_seq = |rows: &[SessionEntryRow], from_idx: usize, last_seq: i64, trailing: Option<i64>| -> Option<i64> {
+    let next_strictly_greater_seq = |rows: &[SessionEntryRow],
+                                     from_idx: usize,
+                                     last_seq: i64,
+                                     trailing: Option<i64>|
+     -> Option<i64> {
         rows.iter()
             .skip(from_idx)
             .map(|r| r.seq)
@@ -2335,19 +2590,17 @@ fn session(connection: &Connection, request: &SessionGraphQuery) -> QResult<Valu
                 last_returned_seq = Some(cur_seq);
                 entries.push(rendered.into_json());
                 budget_truncated = true;
-                next_seq = next_strictly_greater_seq(
-                    &candidate_rows,
-                    idx + 1,
-                    cur_seq,
-                    trailing_next_seq,
-                );
+                next_seq =
+                    next_strictly_greater_seq(&candidate_rows, idx + 1, cur_seq, trailing_next_seq);
             } else {
                 budget_truncated = true;
                 // Ensure `start_seq = nextSeq` strictly advances past `last_returned_seq`
                 // so duplicate-seq entries (e.g. PLANNER_RESPONSE + tool calls) never loop forever.
                 next_seq = match last_returned_seq {
                     Some(prev) if rendered.seq > prev => Some(rendered.seq),
-                    Some(prev) => next_strictly_greater_seq(&candidate_rows, idx, prev, trailing_next_seq),
+                    Some(prev) => {
+                        next_strictly_greater_seq(&candidate_rows, idx, prev, trailing_next_seq)
+                    }
                     None => Some(rendered.seq),
                 };
             }
@@ -2360,7 +2613,12 @@ fn session(connection: &Connection, request: &SessionGraphQuery) -> QResult<Valu
         entries.push(rendered.into_json());
     }
 
-    let truncated = if budget_truncated {
+    if before_direction {
+        entries.reverse();
+        std::mem::swap(&mut first_returned_seq, &mut last_returned_seq);
+    }
+
+    let budget_or_forward_truncated = if budget_truncated {
         true
     } else if let Some(trailing) = trailing_next_seq {
         next_seq = match last_returned_seq {
@@ -2387,6 +2645,14 @@ fn session(connection: &Connection, request: &SessionGraphQuery) -> QResult<Valu
     } else {
         None
     };
+    let truncated = if before_direction {
+        budget_truncated || trailing_next_seq.is_some()
+    } else {
+        budget_or_forward_truncated
+    };
+    if before_direction {
+        next_seq = None;
+    }
 
     if range_start_seq.is_none() {
         range_start_seq = first_returned_seq;
@@ -2455,6 +2721,695 @@ fn session(connection: &Connection, request: &SessionGraphQuery) -> QResult<Valu
     );
     map.insert("window".to_owned(), Value::Object(window));
     Ok(Value::Object(map))
+}
+
+/// A stable composite cursor for session entry pagination. `id` is required
+/// to disambiguate multiple entries that share one logical `seq`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionCursor {
+    pub seq: i64,
+    pub id: i64,
+}
+
+/// Request for [`session_page`]. The flat `before_seq`/`after_seq` and id
+/// fields are accepted alongside the nested cursors for JSON clients that use
+/// snake_case query parameters.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionPageRequest {
+    #[serde(alias = "session_id")]
+    pub session_id: String,
+    #[serde(default)]
+    pub before: Option<SessionCursor>,
+    #[serde(default)]
+    pub after: Option<SessionCursor>,
+    #[serde(default, alias = "before_seq")]
+    pub before_seq: Option<i64>,
+    #[serde(default, alias = "before_id")]
+    pub before_id: Option<i64>,
+    #[serde(default, alias = "after_seq")]
+    pub after_seq: Option<i64>,
+    #[serde(default, alias = "after_id")]
+    pub after_id: Option<i64>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default, alias = "max_chars")]
+    pub max_chars: Option<usize>,
+}
+
+/// Read a page in chronological order. Pass prevCursor as before or nextCursor
+/// as after. Both bounds are exclusive. A sequence without an id excludes all
+/// entries at that sequence. For the generic operation dispatcher, use beforeSeq
+/// or startSeq for direction and seq for the optional row id.
+pub fn session_page(
+    connection: &Connection,
+    request: &SessionPageRequest,
+) -> Result<Value, SessionGraphError> {
+    fn bound(
+        cursor: Option<SessionCursor>,
+        seq: Option<i64>,
+        id: Option<i64>,
+    ) -> QResult<Option<(i64, Option<i64>)>> {
+        match (cursor, seq, id) {
+            (None, None, None) => Ok(None),
+            (Some(c), None, None) => Ok(Some((c.seq, Some(c.id)))),
+            (None, Some(seq), id) => Ok(Some((seq, id))),
+            _ => Err(invalid(
+                "use a nested cursor or a sequence with an optional id",
+            )),
+        }
+    }
+    let before = bound(request.before, request.before_seq, request.before_id)?;
+    let after = bound(request.after, request.after_seq, request.after_id)?;
+    if before.is_some() && after.is_some() {
+        return Err(invalid(
+            "session page accepts either before or after, not both",
+        ));
+    }
+    let session_id = resolve_session_id(connection, &request.session_id, SessionReference::Read)?;
+    let (comparison, order) = if before.is_some() {
+        ("<", "DESC")
+    } else {
+        (">", "ASC")
+    };
+    let mut values = vec![SqlValue::Text(session_id.clone())];
+    let mut predicate = String::new();
+    if let Some((seq, id)) = before.or(after) {
+        values.push(SqlValue::Integer(seq));
+        if let Some(id) = id {
+            values.push(SqlValue::Integer(id));
+            predicate = format!(" AND (seq, id) {comparison} (?, ?)");
+        } else {
+            predicate = format!(" AND seq {comparison} ?");
+        }
+    }
+    let limit = request.limit.unwrap_or(DEFAULT_DETAIL_LIMIT).max(1);
+    let budget = request.max_chars.unwrap_or(DEFAULT_SESSION_MAX_CHARS);
+    let event_seq = event_seq_column(connection);
+    let sql = format!(
+        "SELECT id, seq, {event_seq}, time, kind, turn, text, clipped
+           FROM entry WHERE session_id = ?{predicate}
+          ORDER BY seq {order}, id {order} LIMIT ?"
+    );
+    values.push(SqlValue::Integer(as_sql_int(limit)));
+    let mut stmt = connection
+        .prepare(&sql)
+        .map_err(|e| corrupt(format!("session page: {e}")))?;
+    let rows = stmt
+        .query_map(params_from_iter(&values), |row| {
+            Ok((
+                SessionCursor {
+                    id: row.get(0)?,
+                    seq: row.get(1)?,
+                },
+                RenderedSessionEntry {
+                    seq: row.get(1)?,
+                    event_seq: row.get(2)?,
+                    time: row.get(3)?,
+                    kind: row.get(4)?,
+                    turn: row.get(5)?,
+                    text: row.get(6)?,
+                    clipped: row.get::<_, bool>(7)?,
+                    folded: None,
+                },
+            ))
+        })
+        .map_err(|e| corrupt(format!("session page: {e}")))?;
+
+    let mut entries = Vec::new();
+    let mut used_chars = 0usize;
+    let mut first = None;
+    let mut last = None;
+    let mut clipped = false;
+    for row in rows {
+        let (cursor, mut entry) = row.map_err(|e| corrupt(format!("session page: {e}")))?;
+        validate_kind(&entry.kind)?;
+        entry.text = redact::redact_owned(&entry.text);
+        if budget > 0 && entry.text.chars().count() > budget.saturating_sub(used_chars) {
+            // An oversized first row still advances the cursor. Never consume
+            // a later row partially when it can fit on the next page.
+            if !entries.is_empty() {
+                break;
+            }
+            entry.text = truncate_chars_with_ellipsis(&entry.text, budget);
+            entry.clipped = true;
+            clipped = true;
+        }
+        used_chars += entry.text.chars().count();
+        first.get_or_insert(cursor);
+        last = Some(cursor);
+        let mut item = entry.into_json();
+        item["id"] = json!(cursor.id);
+        entries.push(item);
+        if clipped {
+            break;
+        }
+    }
+    if before.is_some() {
+        entries.reverse();
+        std::mem::swap(&mut first, &mut last);
+    }
+
+    // Test for a neighbour, but return the included boundary. Using the
+    // neighbour itself as an exclusive cursor would skip it on the next call.
+    let continuation = |edge: Option<SessionCursor>, op: &str| -> QResult<Option<SessionCursor>> {
+        let Some(edge) = edge else { return Ok(None) };
+        let sql = format!(
+            "SELECT EXISTS(SELECT 1 FROM entry WHERE session_id = ?1
+                            AND (seq, id) {op} (?2, ?3))"
+        );
+        let more: bool = connection
+            .query_row(&sql, params![session_id, edge.seq, edge.id], |row| {
+                row.get(0)
+            })
+            .map_err(|e| corrupt(format!("session page cursor: {e}")))?;
+        Ok(more.then_some(edge))
+    };
+    let previous = continuation(first, "<")?;
+    let next = continuation(last, ">")?;
+    let has_more = if before.is_some() {
+        previous.is_some()
+    } else {
+        next.is_some()
+    };
+    Ok(json!({
+        "operation": "session_page", "sessionId": redact::redact_owned(&session_id), "entries": entries,
+        "budgetChars": budget, "usedChars": used_chars, "truncated": has_more || clipped,
+        "before": request.before, "after": request.after,
+        "beforeSeq": before.map(|v| v.0), "afterSeq": after.map(|v| v.0),
+        "prevCursor": previous, "nextCursor": next,
+        "prevSeq": previous.map(|c| c.seq), "nextSeq": next.map(|c| c.seq),
+        "prevId": previous.map(|c| c.id), "nextId": next.map(|c| c.id),
+    }))
+}
+
+fn event_seq_column(connection: &Connection) -> &'static str {
+    if write::has_table_column(connection, "entry", "raw_seq") {
+        "COALESCE(raw_seq, seq)"
+    } else {
+        "seq"
+    }
+}
+
+/// L1: recent chunk references and a short preview, or one entry summary
+/// per session on indexes without materialized digests.
+pub fn memory_index(
+    connection: &Connection,
+    request: &SessionGraphQuery,
+) -> Result<Value, SessionGraphError> {
+    let mut page = memory_page(connection, request, MemoryLevel::Index)?;
+    let Some(query) = request
+        .query
+        .as_deref()
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+    else {
+        return Ok(page);
+    };
+    // The v7 tables contain natural text, unlike the pre-tokenized entry/digest indexes.
+    let terms = tokenize::query_prefix(query)
+        .split_whitespace()
+        .take(32)
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let Some(expr) = build_fts_match_expr(&terms, "AND") else {
+        return Ok(page);
+    };
+    let limit = as_sql_int(request.limit.unwrap_or(DEFAULT_PAGE_LIMIT).min(200));
+    let offset = as_sql_int(request.offset.unwrap_or_default());
+    let clean =
+        |s: String| truncate_chars_with_ellipsis(&redact::redact_owned(&s), MEMORY_PREVIEW_CHARS);
+    let mut observations = Vec::new();
+    let mut notes = Vec::new();
+    let err = |e| corrupt(format!("memory index: {e}"));
+    // Entry-specific filters cannot safely be applied to standalone memory rows.
+    if request.kinds.is_none() && request.file.is_none() && request.has_errors.is_none() {
+        if table_exists(connection, "observations_fts")? {
+            let session_id = page["sessionId"].as_str();
+            let mut stmt = connection.prepare(
+                "SELECT o.id, o.session_id, o.obs_type, o.title, o.evidence_seq_start, o.evidence_seq_end
+                 FROM observations_fts JOIN observations AS o ON o.rowid = observations_fts.rowid
+                 WHERE observations_fts MATCH ?1 AND (?2 IS NULL OR o.session_id = ?2)
+                   AND (?3 IS NULL OR o.source = ?3) AND (?4 IS NULL OR o.workspace = ?4)
+                   AND (?5 IS NULL OR o.created_at_ms >= ?5) AND (?6 IS NULL OR o.created_at_ms <= ?6)
+                 ORDER BY rank, o.id LIMIT ?7 OFFSET ?8"
+            ).map_err(err)?;
+            let rows = stmt.query_map(params![expr, session_id, request.source, request.workspace,
+                request.since, request.until, limit, offset], |row| Ok(json!({
+                    "id": clean(row.get(0)?), "sessionId": clean(row.get(1)?),
+                    "type": clean(row.get(2)?), "title": clean(row.get(3)?),
+                    "startSeq": row.get::<_, Option<i64>>(4)?, "endSeq": row.get::<_, Option<i64>>(5)?
+                }))).map_err(err)?;
+            observations = rows.collect::<rusqlite::Result<_>>().map_err(err)?;
+        }
+        if request.session_id.is_none()
+            && request.source.is_none()
+            && table_exists(connection, "memory_notes_fts")?
+        {
+            let mut stmt = connection.prepare(
+                "SELECT n.id, n.scope, n.note_type, n.name, n.description
+                 FROM memory_notes_fts JOIN memory_notes AS n ON n.rowid = memory_notes_fts.rowid
+                 WHERE memory_notes_fts MATCH ?1 AND n.archived = 0
+                   AND (?2 IS NULL OR (n.scope = 'workspace' AND n.scope_key = ?2))
+                   AND (?3 IS NULL OR n.updated_at_ms >= ?3) AND (?4 IS NULL OR n.updated_at_ms <= ?4)
+                 ORDER BY rank, n.id LIMIT ?5 OFFSET ?6"
+            ).map_err(err)?;
+            let rows = stmt.query_map(params![expr, request.workspace, request.since, request.until, limit, offset],
+                |row| Ok(json!({
+                    "id": clean(row.get(0)?), "scope": clean(row.get(1)?), "type": clean(row.get(2)?),
+                    "name": clean(row.get(3)?), "description": clean(row.get(4)?)
+                }))).map_err(err)?;
+            notes = rows.collect::<rusqlite::Result<_>>().map_err(err)?;
+        }
+    }
+    page["observations"] = json!(observations);
+    page["memoryNotes"] = json!(notes);
+    Ok(page)
+}
+
+/// L2: chronological chunks with intent, conclusion and files. Legacy indexes
+/// expose a chronological list of short entry previews instead.
+pub fn memory_timeline(
+    connection: &Connection,
+    request: &SessionGraphQuery,
+) -> Result<Value, SessionGraphError> {
+    memory_page(connection, request, MemoryLevel::Timeline)
+}
+
+/// L3: bounded redacted entry excerpts around seq or within startSeq..=endSeq.
+pub fn memory_details(
+    connection: &Connection,
+    request: &SessionGraphQuery,
+) -> Result<Value, SessionGraphError> {
+    memory_page(connection, request, MemoryLevel::Details)
+}
+
+/// L4: redacted indexed evidence with stable row id and original eventSeq.
+/// A seq selects just that event unless an explicit window is requested.
+/// Never reopens the source log. The evidence window is at most one
+/// default page, and the complete compact JSON response is at most 64 KiB.
+pub fn memory_evidence(
+    connection: &Connection,
+    request: &SessionGraphQuery,
+) -> Result<Value, SessionGraphError> {
+    if request.around_seq.or(request.seq).is_some()
+        && request
+            .window_before
+            .unwrap_or(0)
+            .saturating_add(request.window_after.unwrap_or(0))
+            >= DEFAULT_PAGE_LIMIT
+    {
+        return Err(invalid(
+            "evidence window including the anchor exceeds one page",
+        ));
+    }
+    memory_page(connection, request, MemoryLevel::Evidence)
+}
+
+// Enough for the default 10,000 characters even with six-byte JSON escapes,
+// plus normal row metadata. Also charge repeated identifiers and delimiters.
+const MAX_EVIDENCE_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MemoryLevel {
+    Index,
+    Timeline,
+    Details,
+    Evidence,
+}
+
+const MEMORY_PREVIEW_CHARS: usize = 96;
+
+fn memory_filters(
+    connection: &Connection,
+    request: &SessionGraphQuery,
+    level: MemoryLevel,
+    digests: bool,
+    status: &mut RetrievalStatus,
+) -> QResult<(String, Vec<SqlValue>)> {
+    let (mut filters, mut values) = if digests {
+        build_digest_filters(connection, request, "d")?
+    } else {
+        build_entry_filters(connection, request)?
+    };
+    if request.kinds.as_ref().is_some_and(Vec::is_empty) {
+        filters.push("0".into());
+    }
+    if let Some(query) = request.query.as_deref().filter(|q| !q.trim().is_empty()) {
+        let parsed = tokenize::query_tokens_with_status(query);
+        status.query_truncated = parsed.query_truncated;
+        let (alias, fts, column) = if digests {
+            ("d", "digest_fts", "digest_text")
+        } else {
+            ("e", "entry_fts", "text")
+        };
+        if let Some(expr) = build_fts_match_expr(&parsed.tokens, "AND") {
+            if table_exists(connection, fts)? {
+                filters.push(format!(
+                    "{alias}.id IN (SELECT rowid FROM {fts} WHERE {fts} MATCH ?)"
+                ));
+                values.push(SqlValue::Text(expr));
+            } else {
+                filters.push(format!("{alias}.{column} LIKE ? ESCAPE '\\'"));
+                values.push(SqlValue::Text(format!(
+                    "%{}%",
+                    escape_like(tokenize::query_prefix(query))
+                )));
+            }
+        } else {
+            filters.push("0".into());
+        }
+    }
+
+    let (mut start, mut end) = (request.start_seq, request.end_seq);
+    if let Some(seq) = request.around_seq.or(request.seq) {
+        let radius = if level == MemoryLevel::Details { 4 } else { 0 };
+        let low = seq.saturating_sub(as_sql_int(request.window_before.unwrap_or(radius)));
+        let high = seq.saturating_add(as_sql_int(request.window_after.unwrap_or(radius)));
+        start = Some(start.map_or(low, |s| s.max(low)));
+        end = Some(end.map_or(high, |s| s.min(high)));
+    }
+    if matches!((start,end), (Some(s),Some(e)) if s > e) {
+        filters.push("0".into());
+    }
+    if let Some(start) = start {
+        filters.push(
+            if digests {
+                "d.end_seq >= ?"
+            } else {
+                "e.seq >= ?"
+            }
+            .into(),
+        );
+        values.push(SqlValue::Integer(start));
+    }
+    if let Some(end) = end {
+        filters.push(
+            if digests {
+                "d.start_seq <= ?"
+            } else {
+                "e.seq <= ?"
+            }
+            .into(),
+        );
+        values.push(SqlValue::Integer(end));
+    }
+    let predicate = if filters.is_empty() {
+        String::new()
+    } else {
+        format!("WHERE {}", filters.join(" AND "))
+    };
+    Ok((predicate, values))
+}
+
+fn memory_page(
+    connection: &Connection,
+    request: &SessionGraphQuery,
+    level: MemoryLevel,
+) -> QResult<Value> {
+    let (operation, label) = match level {
+        MemoryLevel::Index => ("memory_index", "L1"),
+        MemoryLevel::Timeline => ("memory_timeline", "L2"),
+        MemoryLevel::Details => ("memory_details", "L3"),
+        MemoryLevel::Evidence => ("memory_evidence", "L4"),
+    };
+    let session_id = request
+        .session_id
+        .as_deref()
+        .map(|id| resolve_session_id(connection, id, SessionReference::SearchFilter))
+        .transpose()?;
+    if level != MemoryLevel::Index && session_id.is_none() {
+        return Err(invalid(format!("{operation} requires session_id")));
+    }
+    // A newly migrated database can have an empty digest table while
+    // backfill is pending. Probe the requested session before choosing it.
+    let digests = matches!(level, MemoryLevel::Index | MemoryLevel::Timeline)
+        && table_exists(connection, "session_digest")?
+        && connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM session_digest WHERE ?1 IS NULL OR session_id = ?1)",
+                params![session_id],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(|e| corrupt(format!("probe memory digests: {e}")))?;
+    let mut status = RetrievalStatus::default();
+    let (predicate, mut values) = memory_filters(connection, request, level, digests, &mut status)?;
+    let (projection, from, order) = if digests {
+        let order = if level == MemoryLevel::Index {
+            "d.end_time DESC, d.chunk_idx, d.id"
+        } else {
+            "d.start_time, d.chunk_idx, d.id"
+        };
+        (
+            "d.id, d.session_id, d.source, d.workspace, d.title, d.chunk_idx, d.start_seq,
+          d.end_seq, d.start_time, d.end_time, d.digest_text, d.intent, d.conclusion,
+          d.errors, d.files_json"
+                .to_owned(),
+            format!("session_digest d {predicate}"),
+            order,
+        )
+    } else if level == MemoryLevel::Index {
+        (
+            "s.id, s.source, s.workspace, s.title, MIN(e.seq), MAX(e.seq),
+          MIN(e.time), MAX(e.time), COUNT(*)"
+                .to_owned(),
+            format!("entry e JOIN session s ON s.id = e.session_id {predicate} GROUP BY s.id"),
+            "MAX(e.time) DESC, s.id",
+        )
+    } else {
+        (
+            format!(
+                "e.id, e.session_id, e.seq, {}, e.time, e.turn, e.kind, e.text, e.clipped",
+                event_seq_column(connection)
+            ),
+            format!("entry e {predicate}"),
+            "e.seq, e.id",
+        )
+    };
+    let total = count(
+        connection,
+        &format!("SELECT COUNT(*) FROM (SELECT 1 FROM {from})"),
+        params_from_iter(&values),
+    )? as usize;
+    let evidence = level == MemoryLevel::Evidence;
+    let page_cap = if evidence { DEFAULT_PAGE_LIMIT } else { 1000 };
+    let limit = request.limit.unwrap_or(DEFAULT_PAGE_LIMIT).min(page_cap);
+    let offset = request.offset.unwrap_or(0);
+    values.push(SqlValue::Integer(as_sql_int(limit)));
+    values.push(SqlValue::Integer(as_sql_int(offset)));
+    let sql = format!("SELECT {projection} FROM {from} ORDER BY {order} LIMIT ? OFFSET ?");
+    let err = |e| corrupt(format!("{operation}: {e}"));
+    let mut stmt = connection.prepare(&sql).map_err(err)?;
+    let mut rows = stmt.query(params_from_iter(&values)).map_err(err)?;
+    let mut truncated = status.truncated();
+    let mut items = Vec::new();
+    let mut response = Map::new();
+    response.insert("operation".into(), json!(operation));
+    response.insert("level".into(), json!(label));
+    response.insert("total".into(), json!(total));
+
+    if let Some(id) = session_id {
+        response.insert("sessionId".into(), json!(redact::redact_owned(&id)));
+    }
+    status.write_json(&mut response);
+    let field = if evidence { "evidence" } else { "items" };
+    let mut remaining = match request.max_chars {
+        Some(0) => usize::MAX,
+        Some(n) => n,
+        None => DEFAULT_SESSION_MAX_CHARS,
+    };
+    let mut bytes_left = MAX_EVIDENCE_BYTES;
+    if evidence {
+        // Neither a zero nor an oversized caller budget can disable L4 limits.
+        remaining = remaining.min(DEFAULT_SESSION_MAX_CHARS);
+        // Reserve the complete envelope. JSON false takes one more byte than true.
+        response.insert("truncated".into(), json!(false));
+        response.insert(field.into(), json!([]));
+        let envelope_bytes = serde_json::to_vec(&response)
+            .map_err(|e| corrupt(format!("serialize evidence: {e}")))?
+            .len();
+        bytes_left = bytes_left
+            .checked_sub(envelope_bytes)
+            .ok_or_else(|| invalid("evidence metadata exceeds the byte limit"))?;
+    }
+    while let Some(row) = rows.next().map_err(err)? {
+        let (item, clipped) = render_memory_row(row, request, level, digests, &mut remaining)?;
+        if evidence {
+            let charge = item.to_string().len() + usize::from(!items.is_empty());
+            if charge > bytes_left {
+                if items.is_empty() {
+                    return Err(invalid("evidence row exceeds the byte limit"));
+                }
+                truncated = true;
+                break;
+            }
+            bytes_left -= charge;
+        }
+        truncated |= clipped;
+        items.push(item);
+        if !digests && level != MemoryLevel::Index && remaining == 0 {
+            break;
+        }
+    }
+    truncated |= total > offset.saturating_add(items.len());
+    response.insert("truncated".into(), json!(truncated));
+    response.insert(field.into(), Value::Array(items));
+    Ok(Value::Object(response))
+}
+
+fn render_memory_row(
+    row: &rusqlite::Row<'_>,
+    request: &SessionGraphQuery,
+    level: MemoryLevel,
+    digests: bool,
+    remaining: &mut usize,
+) -> QResult<(Value, bool)> {
+    let err = |e| corrupt(format!("memory row: {e}"));
+    let mut truncated = false;
+    let text = |i: usize| {
+        row.get::<_, String>(i)
+            .map(|s| redact::redact_owned(&s))
+            .map_err(err)
+    };
+    let number = |i: usize| row.get::<_, i64>(i).map_err(err);
+    let title = |i: usize| {
+        row.get::<_, Option<String>>(i)
+            .map(|v| v.as_deref().map(redact::redact_owned))
+            .map_err(err)
+    };
+    let item = if digests {
+        let mut item = json!({
+            "id": number(0)?, "sessionId": text(1)?, "source": text(2)?,
+            "workspace": text(3)?, "title": title(4)?, "chunkIdx": number(5)?,
+            "startSeq": number(6)?, "endSeq": number(7)?,
+            "startTime": number(8)?, "endTime": number(9)?,
+        });
+        let digest = text(10)?;
+        if level == MemoryLevel::Index {
+            truncated = digest.chars().count() > MEMORY_PREVIEW_CHARS;
+            item["digest"] = json!(truncate_chars_with_ellipsis(&digest, MEMORY_PREVIEW_CHARS));
+        } else {
+            item["digest"] = json!(digest);
+            item["intent"] = json!(text(11)?);
+            item["conclusion"] = json!(text(12)?);
+            item["errors"] = json!(text(13)?);
+            let files_json: String = row.get(14).map_err(err)?;
+            let files: Vec<String> = serde_json::from_str(&files_json).unwrap_or_default();
+            item["files"] = json!(
+                files
+                    .iter()
+                    .map(|s| redact::redact_owned(s))
+                    .collect::<Vec<_>>()
+            );
+        }
+        item
+    } else if level == MemoryLevel::Index {
+        json!({
+            "id": text(0)?, "sessionId": text(0)?, "source": text(1)?,
+            "workspace": text(2)?, "title": title(3)?,
+            "startSeq": number(4)?, "endSeq": number(5)?,
+            "startTime": number(6)?, "endTime": number(7)?, "entries": number(8)?,
+        })
+    } else {
+        let kind = text(6)?;
+        validate_kind(&kind)?;
+        let content = text(7)?;
+        let cap = match level {
+            MemoryLevel::Timeline => MEMORY_PREVIEW_CHARS,
+            MemoryLevel::Details => max_snippet_chars(request),
+            _ => *remaining,
+        }
+        .min(*remaining);
+        let cut = content.chars().count() > cap;
+        let content = truncate_chars_with_ellipsis(&content, cap);
+        *remaining -= content.chars().count();
+        truncated = cut;
+        let mut item = json!({
+            "id": number(0)?, "sessionId": text(1)?, "seq": number(2)?,
+            "time": number(4)?, "turn": row.get::<_,Option<i64>>(5).map_err(err)?,
+            "kind": kind, "text": content, "clipped": cut || number(8)? != 0,
+        });
+        if level == MemoryLevel::Evidence {
+            let event_seq = number(3)?;
+            item["eventSeq"] = json!(event_seq);
+            item["event_seq"] = json!(event_seq);
+        }
+        item
+    };
+    Ok((item, truncated))
+}
+
+const START_CONTEXT_BUDGET: usize = 1000;
+
+fn bounded_utf8(text: &str, max_bytes: usize) -> &str {
+    let mut end = max_bytes.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// A conservative upper bound for byte-based tokenizers is one token per
+/// UTF-8 byte. Charge the entire returned text, including headings and newlines,
+/// and retain only complete scalars. Prioritize the newest indexed entries.
+pub fn build_session_start_context(
+    connection: &Connection,
+    session_id: &str,
+) -> Result<String, SessionGraphError> {
+    let resolved = resolve_session_id(connection, session_id, SessionReference::Read)?;
+    let summary = read_session_row(connection, &resolved)?;
+    let mut context = format!("Session: {}\n", redact::redact_owned(&resolved));
+    if let Some(title) = optional_text(&summary.title) {
+        context.push_str(&format!("Title: {}\n", redact::redact_owned(title)));
+    }
+    context.push_str(&format!(
+        "Workspace: {}\nSource: {}\nEntries: {}",
+        redact::redact_owned(&summary.workspace),
+        redact::redact_owned(&summary.source),
+        summary.entries
+    ));
+    let header_len = bounded_utf8(&context, START_CONTEXT_BUDGET / 3).len();
+    context.truncate(header_len);
+    let err = |e| corrupt(format!("session start context: {e}"));
+    let mut stmt = connection
+        .prepare(
+            "SELECT seq, kind, text FROM entry WHERE session_id = ?1
+         ORDER BY seq DESC, id DESC LIMIT 8",
+        )
+        .map_err(err)?;
+    let mut rows = stmt.query(params![resolved]).map_err(err)?;
+    let mut recent = Vec::new();
+    let heading = "\nRecent entries:";
+    let mut remaining = START_CONTEXT_BUDGET - context.len() - heading.len();
+    while let Some(row) = rows.next().map_err(err)? {
+        let seq: i64 = row.get(0).map_err(err)?;
+        let kind: String = row.get(1).map_err(err)?;
+        validate_kind(&kind)?;
+        let prefix = format!("\n- #{seq} {kind}: ");
+        if prefix.len() >= remaining {
+            break;
+        }
+        let text: String = row.get(2).map_err(err)?;
+        let text = clean_inline_space(&redact::redact_owned(&text));
+        let excerpt = bounded_utf8(&text, remaining - prefix.len());
+        if excerpt.is_empty() && !text.is_empty() {
+            break;
+        }
+        remaining -= prefix.len() + excerpt.len();
+        recent.push(format!("{prefix}{excerpt}"));
+        if excerpt.len() < text.len() {
+            break;
+        }
+    }
+    if !recent.is_empty() {
+        context.push_str(heading);
+        for line in recent.iter().rev() {
+            context.push_str(line);
+        }
+    }
+    debug_assert!(context.len() <= START_CONTEXT_BUDGET);
+    Ok(context)
 }
 
 fn read_session_entry_meta(
@@ -2550,7 +3505,7 @@ fn fetch_session_entries_before(
         "SELECT seq, {event_seq_expr}, time, kind, turn, text, clipped FROM entry
           WHERE {where_sql} ORDER BY seq DESC, id DESC LIMIT ?"
     );
-    values.push(SqlValue::Integer(as_sql_int(limit)));
+    values.push(SqlValue::Integer(as_sql_int(limit.saturating_add(1))));
 
     let mut statement = connection
         .prepare(&sql)
@@ -2573,8 +3528,12 @@ fn fetch_session_entries_before(
     for item in mapped {
         rows.push(item.map_err(|error| corrupt(format!("session entries before: {error}")))?);
     }
-    rows.reverse();
-    Ok((rows, None))
+    let trailing = if rows.len() > limit {
+        rows.pop().map(|row| row.seq)
+    } else {
+        None
+    };
+    Ok((rows, trailing))
 }
 
 fn fetch_session_entries_range(
@@ -2666,8 +3625,7 @@ fn build_folded_tool_entry(row: SessionEntryRow) -> RenderedSessionEntry {
     let original_chars = row.text.chars().count();
     let line_count = row.text.lines().count().max(1);
 
-    let (tool_name, path, status, exit_code, error_hint, fallback_preview) = if row.kind == "tool"
-    {
+    let (tool_name, path, status, exit_code, error_hint, fallback_preview) = if row.kind == "tool" {
         let (raw_name, touched) = extract_touched_paths(&row.text);
         let tool_name = (!raw_name.trim().is_empty())
             .then(|| truncate_chars_with_ellipsis(raw_name.trim(), MAX_FOLDED_TOOL_NAME_CHARS));
@@ -3237,7 +4195,12 @@ fn timeline(connection: &Connection, request: &SessionGraphQuery) -> QResult<Val
         filters.push(clause);
         values.push(SqlValue::Text(value));
     }
-    if let Some(source) = request.source.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(source) = request
+        .source
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         filters.push("s.source = ?".to_owned());
         values.push(SqlValue::Text(source.to_owned()));
     }
@@ -3483,7 +4446,10 @@ fn workspaces(connection: &Connection, request: &SessionGraphQuery) -> QResult<V
             .map(|agg| {
                 let mut fields = vec![
                     ("workspace", json!(agg.workspace)),
-                    ("sources", json!(agg.sources.into_iter().collect::<Vec<_>>())),
+                    (
+                        "sources",
+                        json!(agg.sources.into_iter().collect::<Vec<_>>()),
+                    ),
                     ("sessions", json!(agg.sessions)),
                     ("entries", json!(agg.entries)),
                     ("firstAt", json!(agg.first_at)),
@@ -3520,7 +4486,7 @@ fn status(index_path: &Path) -> QResult<Value> {
                 ("workspaces", json!(0)),
                 ("bytes", json!(0)),
                 ("bySource", json!([])),
-            ]))
+            ]));
         }
     };
     let connection = open_index(index_path)?;
@@ -3559,8 +4525,7 @@ fn status(index_path: &Path) -> QResult<Value> {
         )
         .optional()
         .map_err(|error| corrupt(format!("status: {error}")))?;
-    let indexed_at_num = indexed_at
-        .and_then(|value| value.parse::<i64>().ok());
+    let indexed_at_num = indexed_at.and_then(|value| value.parse::<i64>().ok());
 
     let mut digest_counts: HashMap<String, i64> = HashMap::new();
     if has_digest_table {
@@ -3568,7 +4533,9 @@ fn status(index_path: &Path) -> QResult<Value> {
             .prepare("SELECT source, COUNT(*) FROM session_digest GROUP BY source")
             .map_err(|error| corrupt(format!("status digests by source: {error}")))?;
         let d_rows = d_stmt
-            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
             .map_err(|error| corrupt(format!("status digests by source: {error}")))?;
         for row in d_rows {
             let (source, cnt) =
@@ -3667,7 +4634,8 @@ fn touched(connection: &Connection, request: &SessionGraphQuery) -> QResult<Valu
             filters.push("sf.session_id = ?".to_owned());
             values.push(SqlValue::Text(sid.clone()));
         }
-        if let Some((clause, val)) = workspace_clause("sf.workspace", request.workspace.as_deref()) {
+        if let Some((clause, val)) = workspace_clause("sf.workspace", request.workspace.as_deref())
+        {
             filters.push(clause);
             values.push(SqlValue::Text(val));
         }
@@ -3719,7 +4687,10 @@ fn touched(connection: &Connection, request: &SessionGraphQuery) -> QResult<Valu
                 continue;
             }
             if let Some(ref filter) = path_filter
-                && !path.replace('\\', "/").to_ascii_lowercase().contains(filter)
+                && !path
+                    .replace('\\', "/")
+                    .to_ascii_lowercase()
+                    .contains(filter)
             {
                 continue;
             }
@@ -3796,7 +4767,10 @@ fn touched(connection: &Connection, request: &SessionGraphQuery) -> QResult<Valu
                     continue;
                 }
                 if let Some(ref filter) = path_filter
-                    && !path.replace('\\', "/").to_ascii_lowercase().contains(filter)
+                    && !path
+                        .replace('\\', "/")
+                        .to_ascii_lowercase()
+                        .contains(filter)
                 {
                     continue;
                 }
@@ -4146,11 +5120,7 @@ fn parse_raw_events(text: &str, source_kind: &str) -> RawLog {
         && let Some(first_idx) = first
     {
         let record = parse_record(lines[first_idx].trim());
-        if record
-            .as_ref()
-            .and_then(|r| string_field(r, "type"))
-            == Some("session")
-        {
+        if record.as_ref().and_then(|r| string_field(r, "type")) == Some("session") {
             start = first_idx + 1;
         } else {
             start = first_idx;
@@ -4172,9 +5142,7 @@ fn parse_raw_events(text: &str, source_kind: &str) -> RawLog {
             .or_else(|| number_field(&record, "ordinal"))
             .unwrap_or_else(|| (idx + 1) as i64);
 
-        let event_type = string_field(&record, "type")
-            .unwrap_or("event")
-            .to_owned();
+        let event_type = string_field(&record, "type").unwrap_or("event").to_owned();
 
         let time = number_field(&record, "time")
             .or_else(|| string_field(&record, "created_at").and_then(parse_iso_millis))
@@ -4185,11 +5153,8 @@ fn parse_raw_events(text: &str, source_kind: &str) -> RawLog {
             Some(Value::Array(values)) => values
                 .iter()
                 .filter_map(|v| {
-                    v.as_i64().or_else(|| {
-                        v.as_f64()
-                            .filter(|f| f.is_finite())
-                            .map(|f| f as i64)
-                    })
+                    v.as_i64()
+                        .or_else(|| v.as_f64().filter(|f| f.is_finite()).map(|f| f as i64))
                 })
                 .collect(),
             _ => Vec::new(),
@@ -4293,40 +5258,6 @@ struct RenderedSnippet {
     clipped: bool,
 }
 
-fn unit_matches(left: u16, right: u16) -> bool {
-    if left == right {
-        return true;
-    }
-    let (left, right) = (left as u32, right as u32);
-    if left < 128 && right < 128 {
-        (left as u8).eq_ignore_ascii_case(&(right as u8))
-    } else {
-        false
-    }
-}
-
-fn find_spans(haystack: &[u16], term: &[u16], spans: &mut Vec<Span>) {
-    if term.is_empty() || term.len() > haystack.len() {
-        return;
-    }
-    let mut at = 0usize;
-    while at + term.len() <= haystack.len() {
-        let matched = haystack[at..at + term.len()]
-            .iter()
-            .zip(term)
-            .all(|(left, right)| unit_matches(*left, *right));
-        if matched {
-            spans.push(Span {
-                start: at,
-                end: at + term.len(),
-            });
-            at += term.len();
-        } else {
-            at += 1;
-        }
-    }
-}
-
 fn merge_spans(spans: &mut Vec<Span>) -> Vec<Span> {
     spans.sort_by(|left, right| left.start.cmp(&right.start).then(left.end.cmp(&right.end)));
     let mut merged: Vec<Span> = Vec::new();
@@ -4343,61 +5274,112 @@ fn merge_spans(spans: &mut Vec<Span>) -> Vec<Span> {
     merged
 }
 
-fn anchor_span(haystack: &[u16], terms: &[Vec<u16>]) -> Option<Span> {
-    for term in terms {
-        let mut spans = Vec::new();
-        find_spans(haystack, term, &mut spans);
-        if let Some(first) = spans.first() {
-            return Some(*first);
-        }
-    }
-    None
-}
-
-fn render_snippet(text: &[u16], terms: &[String], max_chars: usize) -> RenderedSnippet {
-    let cap = max_chars.max(1);
-    let needles: Vec<Vec<u16>> = terms
-        .iter()
-        .map(|term| term.encode_utf16().collect())
-        .collect();
-    let anchor = anchor_span(text, &needles);
-    let anchor_length = anchor.map(|span| span.end - span.start).unwrap_or(0);
-    let mut start = match anchor {
-        Some(span) => {
-            let shift = (cap.saturating_sub(anchor_length.min(cap))) / 2;
-            span.start.saturating_sub(shift)
-        }
-        None => 0,
-    };
-    let furthest = text.len().saturating_sub(cap);
-    start = start.min(furthest);
-    let mut end = (start + cap).min(text.len());
-    if let Some(span) = anchor
-        && span.end > end
-    {
-        start = span.start;
-        end = (span.start + cap).min(text.len());
-    }
-    let excerpt = &text[start..end];
-    let mut spans: Vec<Span> = Vec::new();
-    for needle in &needles {
-        find_spans(excerpt, needle, &mut spans);
-    }
+fn render_snippet(text: &str, terms: &[String], max_chars: usize) -> RenderedSnippet {
+    let chars: Vec<char> = text.chars().collect();
+    let normalized = HighlightText::new(chars.iter().copied());
+    let anchor = normalized.anchor(terms);
+    let (start, end) = select_char_window(&chars, anchor, max_chars.max(1));
+    let excerpt = &chars[start..end];
+    let mut spans = normalized.spans(terms, start, end);
     let merged = merge_spans(&mut spans);
     let mut snippet = String::new();
     let mut cursor = 0usize;
     for span in merged {
-        snippet.push_str(&String::from_utf16_lossy(&excerpt[cursor..span.start]));
+        snippet.extend(excerpt[cursor..span.start].iter());
         snippet.push('[');
-        snippet.push_str(&String::from_utf16_lossy(&excerpt[span.start..span.end]));
+        snippet.extend(excerpt[span.start..span.end].iter());
         snippet.push(']');
         cursor = span.end;
     }
-    snippet.push_str(&String::from_utf16_lossy(&excerpt[cursor..]));
+    snippet.extend(excerpt[cursor..].iter());
     RenderedSnippet {
         snippet,
-        clipped: start > 0 || end < text.len(),
+        clipped: start > 0 || end < chars.len(),
     }
+}
+
+// Map folded UTF-8 matches back to original scalar boundaries, including
+// case expansions (ß -> ss) and combining marks that fold to zero bytes.
+struct HighlightText {
+    folded: String,
+    ends: Vec<usize>,
+}
+
+impl HighlightText {
+    fn new(chars: impl Iterator<Item = char>) -> Self {
+        let mut folded = String::with_capacity(chars.size_hint().0);
+        let mut ends = Vec::with_capacity(chars.size_hint().0);
+        for c in chars {
+            tokenize::append_normalized(&mut folded, c);
+            ends.push(folded.len());
+        }
+        folded.make_ascii_lowercase();
+        Self { folded, ends }
+    }
+
+    fn original_span(&self, offset: usize, len: usize) -> Span {
+        let start = self.ends.partition_point(|&end| end <= offset);
+        let end = self.ends.partition_point(|&end| end <= offset + len);
+        // A match may finish inside a multi-letter expansion.
+        let partial = end == 0 || self.ends[end - 1] < offset + len;
+        Span {
+            start,
+            end: end + usize::from(partial),
+        }
+    }
+
+    fn anchor(&self, terms: &[String]) -> Option<Span> {
+        terms.iter().filter(|t| !t.is_empty()).find_map(|term| {
+            self.folded
+                .find(term)
+                .map(|offset| self.original_span(offset, term.len()))
+        })
+    }
+
+    fn spans(&self, terms: &[String], start: usize, end: usize) -> Vec<Span> {
+        let offset = |pos: usize| if pos == 0 { 0 } else { self.ends[pos - 1] };
+        let base = offset(start);
+        let window = &self.folded[base..offset(end)];
+        let mut spans = Vec::new();
+        for term in terms.iter().filter(|term| !term.is_empty()) {
+            for (at, _) in window.match_indices(term) {
+                let span = self.original_span(base + at, term.len());
+                spans.push(Span {
+                    start: span.start - start,
+                    end: span.end.min(end) - start,
+                });
+            }
+        }
+        spans
+    }
+}
+
+// The limit is in UTF-16 units, but both ends are indices into Unicode
+// scalars. Fill unused space on the left when the anchor is near the end.
+fn select_char_window(chars: &[char], anchor: Option<Span>, cap: usize) -> (usize, usize) {
+    let mut start = anchor.map_or(0, |s| s.start);
+    let anchor_units = anchor.map_or(0, |s| {
+        chars[s.start..s.end]
+            .iter()
+            .map(|c| c.len_utf16())
+            .sum::<usize>()
+    });
+    let mut left = cap.saturating_sub(anchor_units) / 2;
+    while start > 0 && chars[start - 1].len_utf16() <= left {
+        start -= 1;
+        left -= chars[start].len_utf16();
+    }
+    let mut remaining = cap;
+    let mut end = start;
+    while end < chars.len() && chars[end].len_utf16() <= remaining {
+        remaining -= chars[end].len_utf16();
+        end += 1;
+    }
+    while start > 0 && end > start && chars[start - 1].len_utf16() <= remaining {
+        start -= 1;
+        remaining -= chars[start].len_utf16();
+    }
+    (start, end)
 }
 
 fn max_snippet_chars(request: &SessionGraphQuery) -> usize {
@@ -4427,7 +5409,7 @@ fn envelope(entries: Vec<(&str, Value)>) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::{kind_weight, validate_kind, workspace_clause};
+    use super::*;
 
     #[test]
     fn workspace_clause_supports_windows_trailing_backslash() {
@@ -4448,11 +5430,806 @@ mod tests {
         assert!((kind_weight("tool_result") - 1.6).abs() < f64::EPSILON);
     }
 
+    fn fixture(digests: bool) -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        for statement in write::SCHEMA_STATEMENTS {
+            if digests || !statement.contains("digest") {
+                db.execute_batch(statement).unwrap();
+            }
+        }
+        db.execute_batch(
+            "INSERT INTO session (id, source, workspace, title, created_at, last_at, turns, entries,
+                                  source_path, source_mtime, source_size)
+             VALUES ('s', 'dsh', '/ws/a', 'Project', 1, 20, 1, 2, '/s', 0, 0);"
+        ).unwrap();
+        if digests {
+            db.execute_batch(
+                "INSERT INTO meta VALUES ('embedder_model_id','example-2'),('embedder_dim','2');",
+            )
+            .unwrap();
+        }
+        db
+    }
+
+    fn add_entry(db: &Connection, id: i64, seq: i64, text: &str) {
+        db.execute(
+            "INSERT INTO entry(id, session_id, seq, time, turn, kind, text, raw_seq)
+             VALUES (?1, 's', ?2, 10, 1, 'user', ?3, ?2 + 10)",
+            params![id, seq, text],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO entry_fts(rowid,tokens) VALUES (?1,?2)",
+            params![id, tokenize::joined(text)],
+        )
+        .unwrap();
+    }
+
+    fn add_digest(db: &Connection, id: i64, text: &str) {
+        db.execute(
+            "INSERT INTO session_digest(id, session_id, source, workspace, chunk_idx, title,
+                start_seq, end_seq, start_time, end_time, intent, conclusion,
+                digest_text, vec_blob, vec_norm)
+             VALUES (?1,'s','dsh','/ws/a',?1,'Project',?1,?1,10,20,'Investigate','Done',?2,?3,1.0)",
+            params![id, text, &[1u8, 0][..]],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO digest_fts(rowid,tokens) VALUES (?1,?2)",
+            params![id, tokenize::joined(text)],
+        )
+        .unwrap();
+    }
+
+    struct TestEmbedder;
+    impl LocalEmbedder for TestEmbedder {
+        fn dim(&self) -> usize {
+            2
+        }
+        fn model_id(&self) -> &'static str {
+            "example-2"
+        }
+        fn embed(&self, text: &str) -> Vec<f32> {
+            assert!(text.chars().count() <= 4096);
+            match text {
+                "badlength" => vec![1.0],
+                "noquery" => panic!("incompatible index must not embed"),
+                _ => vec![1.0, 0.0],
+            }
+        }
+    }
+
+    fn cards(db: &Connection, request: &SessionGraphQuery) -> Value {
+        recall(db, Path::new(""), request, &TestEmbedder, None).unwrap()
+    }
+
+    fn lookup(query: &str) -> SessionGraphQuery {
+        SessionGraphQuery {
+            query: Some(query.into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn legacy_bm25_matches_han_and_reports_query_and_card_limits() {
+        let db = fixture(false);
+        add_entry(&db, 1, 1, "v4 历史内容检索测试");
+        let mut req = lookup("历史内容");
+        let result = cards(&db, &req);
+        assert_eq!(result["total"], 1);
+        assert_eq!(result["degraded"], true);
+        assert_eq!(result["cards"][0]["matchSignals"]["bm25Rank"], 1);
+        assert!(result["cards"][0]["matchSignals"]["vecScore"].is_null());
+        assert_eq!(result["candidateCapped"], false);
+        req.max_snippet_chars = Some(3);
+        let short = cards(&db, &req);
+        assert_eq!(short["truncated"], true);
+        assert!(
+            short["cards"][0]["digest"]
+                .as_str()
+                .unwrap()
+                .chars()
+                .count()
+                <= 3
+        );
+        let long = lookup(&format!("历史内容{}", "🚀".repeat(4100)));
+        for result in [cards(&db, &long), search(&db, &long).unwrap()] {
+            assert_eq!(result["query_truncated"], true);
+            assert_eq!(result["queryTruncated"], true);
+            assert_eq!(result["truncated"], true);
+            assert_eq!(result["total"], 1);
+        }
+    }
+
+    #[test]
+    fn search_reports_real_overflow_and_positive_stable_scores() {
+        let db = fixture(false);
+        for id in 1..=SEARCH_CANDIDATE_LIMIT as i64 {
+            add_entry(&db, id, id, "target");
+        }
+        let mut req = lookup("target");
+        req.dedupe_by_session = Some(false);
+        req.limit = Some(SEARCH_CANDIDATE_LIMIT);
+        let exact = search(&db, &req).unwrap();
+        assert_eq!(exact["candidate_capped"], false);
+        assert_eq!(exact["truncated"], false);
+        assert_eq!(exact["hits"][0]["seq"], 1);
+        assert_eq!(exact["hits"][1]["seq"], 2);
+        assert!(exact["hits"][0]["score"].as_f64().unwrap() > 0.0);
+        add_entry(&db, 501, 501, "target");
+        req.dedupe_by_session = Some(true);
+        for result in [search(&db, &req).unwrap(), cards(&db, &req)] {
+            assert_eq!(result["total"], 1);
+            assert_eq!(result["candidateCapped"], true);
+            assert_eq!(result["truncated"], true);
+        }
+    }
+
+    #[test]
+    fn long_identifier_fingerprints_match_only_the_correct_fts_row() {
+        let db = fixture(false);
+        let stem = "a".repeat(128);
+        add_entry(&db, 1, 1, &format!("{stem}b"));
+        add_entry(&db, 2, 2, &format!("{stem}c"));
+        let result = search(
+            &db,
+            &SessionGraphQuery {
+                dedupe_by_session: Some(false),
+                ..lookup(&format!("{stem}c"))
+            },
+        )
+        .unwrap();
+        assert_eq!(result["total"], 1);
+        assert_eq!(result["hits"][0]["seq"], 2);
+        assert_eq!(result["queryTruncated"], true);
+        assert_eq!(result["candidateCapped"], false);
+    }
+
+    #[test]
+    fn or_fallback_does_not_overfill_a_full_and_page() {
+        let db = fixture(true);
+        for id in 1..=BM25_CANDIDATE_LIMIT as i64 {
+            add_digest(&db, id, "first second");
+        }
+        let tokens = tokenize::query_tokens_with_status("first second").tokens;
+        let scan = || scan_digest_bm25_with_or_fallback(&db, &tokens, &[], &[]).unwrap();
+        assert!(!scan().2);
+        add_digest(&db, BM25_CANDIDATE_LIMIT as i64 + 1, "first");
+        let (rows, exact, capped) = scan();
+        assert_eq!(rows.len(), BM25_CANDIDATE_LIMIT);
+        assert_eq!(exact.len(), BM25_CANDIDATE_LIMIT);
+        assert!(capped);
+    }
+
+    #[test]
+    fn mismatch_prevents_scoring_and_returns_only_lexical_hits() {
+        for change in [
+            "UPDATE meta SET value='other' WHERE key='embedder_model_id'",
+            "DELETE FROM meta WHERE key='embedder_model_id'",
+            "DELETE FROM meta WHERE key='embedder_dim'",
+            "UPDATE meta SET value='3' WHERE key='embedder_dim'",
+            "UPDATE meta SET value='0' WHERE key='embedder_dim'",
+            "UPDATE meta SET value='unknown' WHERE key='embedder_dim'",
+            "UPDATE session_digest SET vec_blob=zeroblob(3) WHERE id=2",
+            "UPDATE session_digest SET digest_text='badlength' WHERE id=1",
+        ] {
+            let db = fixture(true);
+            let word = if change.contains("badlength") {
+                "badlength"
+            } else {
+                "noquery"
+            };
+            add_digest(&db, 1, word);
+            add_digest(&db, 2, "unrelated");
+            db.execute(change, []).unwrap();
+            let mut req = lookup(word);
+            req.dedupe_by_session = Some(false);
+            let result = cards(&db, &req);
+            assert_eq!(result["total"], 1, "{change}");
+            assert_eq!(result["vectorStatus"], "model_mismatch");
+            assert_eq!(result["degraded"], true);
+            assert!(
+                result["degradedReason"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty())
+            );
+            let signals = &result["cards"][0]["matchSignals"];
+            assert_eq!(signals["bm25Rank"], 1);
+            assert!(signals["vecScore"].is_null());
+            let typed = hybrid_search_digests(&db, &req, &TestEmbedder).unwrap();
+            assert_eq!(typed.total, 1);
+            assert!(typed.hits[0].vec_rank.is_none());
+        }
+    }
+
+    #[test]
+    fn hybrid_reports_vector_and_bm25_caps_after_session_deduplication() {
+        let db = fixture(true);
+        for id in 1..=VEC_TOP_K as i64 {
+            add_digest(&db, id, "target");
+        }
+        let req = lookup("target");
+        let exact = cards(&db, &req);
+        assert_eq!(exact["candidateCapped"], false);
+        assert_eq!(exact["truncated"], false);
+        assert_eq!(exact["cards"][0]["matchSignals"]["vecScore"], 1.0);
+        add_digest(&db, VEC_TOP_K as i64 + 1, "target");
+        for word in ["target", "semantic"] {
+            let capped = cards(&db, &lookup(word));
+            assert_eq!(capped["candidate_capped"], true);
+            assert_eq!(capped["truncated"], true);
+            assert_eq!(capped["total"], 1);
+        }
+        db.execute("UPDATE session_digest SET vec_blob=zeroblob(0)", [])
+            .unwrap();
+        let lexical = cards(&db, &req);
+        assert_eq!(lexical["candidateCapped"], true);
+        assert!(lexical["cards"][0]["matchSignals"]["vecScore"].is_null());
+        let long = cards(&db, &lookup(&"target ".repeat(1000)));
+        assert_eq!(long["queryTruncated"], true);
+        assert_eq!(long["truncated"], true);
+    }
+
+    #[test]
+    fn snippet_keeps_supplementary_scalars_intact() {
+        let rendered = render_snippet("prefix 🚀 𠀀 target suffix", &["target".to_owned()], 12);
+        assert!(!rendered.snippet.contains('\u{fffd}'));
+        assert!(rendered.snippet.contains("target"));
+        assert!(rendered.snippet.contains('🚀') || rendered.snippet.contains('𠀀'));
+    }
+
+    #[test]
+    fn normalized_highlights_preserve_original_spelling_and_utf16_budget() {
+        let db = fixture(false);
+        let text = "🚀𠀀 Café cafe\u{301} Straße Ｔｅｓｔ";
+        add_entry(&db, 1, 1, text);
+        let result = search(&db, &lookup("cafe strasse test")).unwrap();
+        assert_eq!(
+            result["hits"][0]["snippet"],
+            "🚀𠀀 [Café] [cafe\u{301}] [Straße] [Ｔｅｓｔ]"
+        );
+        assert_eq!(result["hits"][0]["length"], text.encode_utf16().count());
+        assert_eq!(result["truncated"], false);
+        let end = render_snippet("ab🚀𠀀", &["𠀀".into()], 6);
+        assert_eq!(end.snippet, "ab🚀[𠀀]");
+        assert!(!end.clipped);
+        for cap in 1..=8 {
+            let result = render_snippet("🚀𠀀𠀁🚀", &["𠀀𠀁".into()], cap);
+            assert!(!result.snippet.contains('\u{fffd}'));
+            assert!(
+                result
+                    .snippet
+                    .replace(['[', ']'], "")
+                    .encode_utf16()
+                    .count()
+                    <= cap
+            );
+            if cap >= 4 {
+                assert!(result.snippet.contains("[𠀀𠀁]"));
+            }
+        }
+    }
+
+    #[test]
+    fn session_page_composite_cursor_and_before_budget_are_stable() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute("CREATE TABLE session (id TEXT PRIMARY KEY)", [])
+            .unwrap();
+        connection
+            .execute(
+                "CREATE TABLE entry (
+                id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, seq INTEGER NOT NULL,
+                time INTEGER NOT NULL, turn INTEGER, kind TEXT NOT NULL,
+                text TEXT NOT NULL, clipped INTEGER NOT NULL DEFAULT 0
+            )",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute("INSERT INTO session (id) VALUES ('s')", [])
+            .unwrap();
+        for (id, seq, text) in [(1_i64, 1_i64, "old"), (2, 1, "middle"), (3, 2, "new")] {
+            connection.execute(
+                "INSERT INTO entry (id, session_id, seq, time, turn, kind, text) VALUES (?1, 's', ?2, ?3, NULL, 'assistant', ?4)",
+                rusqlite::params![id, seq, id, text],
+            ).unwrap();
+        }
+        let after = session_page(
+            &connection,
+            &SessionPageRequest {
+                session_id: "s".to_owned(),
+                after: Some(SessionCursor { seq: 1, id: 1 }),
+                limit: Some(2),
+                ..SessionPageRequest::default()
+            },
+        )
+        .unwrap();
+        let ids: Vec<i64> = after["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(ids, vec![2, 3]);
+
+        let before = session_page(
+            &connection,
+            &SessionPageRequest {
+                session_id: "s".to_owned(),
+                before: Some(SessionCursor { seq: 2, id: 3 }),
+                max_chars: Some(6),
+                ..SessionPageRequest::default()
+            },
+        )
+        .unwrap();
+        let ids: Vec<i64> = before["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(ids, vec![2]);
+        assert_eq!(before["truncated"], true);
+    }
+
+    #[test]
+    fn round_trip_exclusive_cursors_do_not_drop_equal_sequences() {
+        let db = fixture(false);
+        // Emulate legacy indexes where the sequence was not unique.
+        db.execute_batch("DROP INDEX idx_entry_session").unwrap();
+        for (id, seq) in [(1, 1), (2, 1), (3, 1), (4, 1), (5, 2), (6, 3), (7, 3)] {
+            add_entry(&db, id, seq, "甲🚀");
+        }
+        for backwards in [false, true] {
+            let mut request = SessionPageRequest {
+                session_id: "s".into(),
+                before_seq: backwards.then_some(4),
+                limit: Some(2),
+                ..Default::default()
+            };
+            let mut collected = Vec::new();
+            for _ in 0..5 {
+                let page = session_page(&db, &request).unwrap();
+                let ids: Vec<_> = page["entries"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v["id"].as_i64().unwrap())
+                    .collect();
+                assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
+                let cursor = if backwards {
+                    collected.splice(..0, ids);
+                    &page["prevCursor"]
+                } else {
+                    collected.extend(ids);
+                    &page["nextCursor"]
+                };
+                if cursor.is_null() {
+                    assert_eq!(page["truncated"], false);
+                    break;
+                }
+                assert_eq!(page["truncated"], true);
+                let edge: SessionCursor = serde_json::from_value(cursor.clone()).unwrap();
+                request.before_seq = None;
+                if backwards {
+                    request.before = Some(edge);
+                } else {
+                    request.after = Some(edge);
+                }
+            }
+            assert_eq!(collected, [1, 2, 3, 4, 5, 6, 7]);
+        }
+        let req: SessionPageRequest = serde_json::from_value(json!({
+            "session_id":"s","before_seq":3,"before_id":7,"max_chars":4
+        }))
+        .unwrap();
+        let page = session_page(&db, &req).unwrap();
+        assert_eq!(page["entries"][0]["id"], 5);
+        assert_eq!(page["entries"][1]["id"], 6);
+        assert_eq!(page["usedChars"], 4);
+        assert_eq!(page["prevCursor"], json!({"seq":2,"id":5}));
+        let req: SessionPageRequest = serde_json::from_value(json!({
+            "sessionId":"s","afterSeq":1,"afterId":2,"maxChars":1
+        }))
+        .unwrap();
+        let page = session_page(&db, &req).unwrap();
+        assert_eq!(page["entries"][0]["id"], 3);
+        assert_eq!(page["entries"][0]["clipped"], true);
+        assert_eq!(page["entries"][0]["text"], "…");
+        assert_eq!(page["nextCursor"], json!({"seq":1,"id":3}));
+        let invalid = SessionPageRequest {
+            before_seq: Some(2),
+            ..req
+        };
+        assert!(session_page(&db, &invalid).is_err());
+        let old = session(
+            &db,
+            &SessionGraphQuery {
+                session_id: Some("s".into()),
+                before_seq: Some(4),
+                max_chars: Some(4),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(old["entries"][0]["seq"], 3);
+        assert_eq!(old["entries"][1]["seq"], 3);
+        assert_eq!(old["truncated"], true);
+    }
+
+    #[test]
+    fn vector_heap_filters_before_top_k_and_breaks_ties_deterministically() {
+        let req = SessionGraphQuery {
+            source: Some("dsh".into()),
+            workspace: Some("/ws/".into()),
+            since: Some(10),
+            until: Some(15),
+            has_errors: Some(true),
+            file: Some("src\\query".into()),
+            kinds: Some(vec!["user".into()]),
+            ..Default::default()
+        };
+        let mut entries: Vec<_> = (0..17)
+            .map(|digest_id| CachedDigestVector {
+                digest_id,
+                session_id: "s".into(),
+                source: "dsh".into(),
+                workspace: "/ws/a".into(),
+                chunk_idx: 0,
+                start_time: 10,
+                end_time: 15,
+                has_errors: true,
+                files_lower: "src/query.rs".into(),
+                blob: vec![1, 0],
+                vec_norm: 1.0,
+            })
+            .collect();
+        entries[0].session_id = "outside".into();
+        entries[1].source = "other".into();
+        entries[2].workspace = "/other".into();
+        entries[3].end_time = 9;
+        entries[4].start_time = 16;
+        entries[5].has_errors = false;
+        entries[6].files_lower.clear();
+        entries[7].vec_norm = f64::NAN;
+        entries[8].vec_norm = f64::NEG_INFINITY;
+        entries[9].blob[0] = -1;
+        // Id 10 is excluded by the kind allowlist.
+        entries[11].blob = vec![1, 1];
+        entries[11].vec_norm = 2.0_f64.sqrt();
+        entries[12].chunk_idx = 1;
+        entries[13].end_time = 16;
+        let allowed = (0..17).filter(|&id| id != 10).collect();
+        let score = |rows: &[CachedDigestVector], top_k| {
+            score_cached_vectors(rows, &[1, 0], 1.0, &req, Some("s"), Some(&allowed), top_k)
+        };
+        let ids = |matches: VectorMatches| {
+            matches
+                .rows
+                .into_iter()
+                .map(|r| r.digest_id)
+                .collect::<Vec<_>>()
+        };
+        assert!(score(&entries, 0).rows.is_empty());
+        assert!(!score(&entries, 6).capped);
+        assert_eq!(ids(score(&entries, 6)), [13, 14, 15, 16, 12, 11]);
+        for _ in 0..2 {
+            assert!(score(&entries, 3).capped);
+            assert_eq!(ids(score(&entries, 3)), [13, 14, 15]);
+            entries.reverse();
+        }
+    }
+
+    #[test]
+    fn cache_and_kind_allowlist_obey_model_and_metadata() {
+        let db = fixture(true);
+        add_digest(&db, 1, "first");
+        add_digest(&db, 2, "second");
+        add_entry(&db, 2, 2, "second");
+        let cache = Arc::new(RwLock::new(None));
+        let mut req = lookup("semantic");
+        req.kinds = Some(vec!["user".into()]);
+        let page = |req: &SessionGraphQuery| {
+            recall(&db, Path::new(""), req, &TestEmbedder, Some(&cache)).unwrap()
+        };
+        let result = page(&req);
+        assert_eq!(result["total"], 1);
+        assert_eq!(result["cards"][0]["chunkIdx"], 2);
+        assert_eq!(result["cards"][0]["matchSignals"]["vecScore"], 1.0);
+        req.kinds = Some(Vec::new());
+        assert_eq!(page(&req)["total"], 0);
+        req.kinds = None;
+        db.execute(
+            "UPDATE meta SET value='different' WHERE key='embedder_model_id'",
+            [],
+        )
+        .unwrap();
+        let missed = page(&req);
+        assert_eq!(missed["total"], 0);
+        assert_eq!(missed["vectorStatus"], "model_mismatch");
+    }
+
+    #[test]
+    fn explicit_card_budget_keeps_full_json_and_flags_only_actual_cuts() {
+        let db = fixture(true);
+        add_digest(&db, 1, "target 中文🚀");
+        add_digest(&db, 2, "target more");
+        let mut req = SessionGraphQuery {
+            dedupe_by_session: Some(false),
+            ..lookup("target")
+        };
+        let full = cards(&db, &req);
+        let first = json!([full["cards"][0]]);
+        req.max_chars = Some(full["totalChars"].as_u64().unwrap() as usize);
+        assert_eq!(cards(&db, &req)["truncated"], false);
+        req.max_chars = Some(first.to_string().chars().count());
+        let partial = cards(&db, &req);
+        assert_eq!(partial["total"], 2);
+        assert_eq!(partial["cards"], first);
+        assert_eq!(partial["truncated"], true);
+        assert_eq!(partial["candidateCapped"], false);
+        req.max_chars = Some(1);
+        let empty = cards(&db, &req);
+        assert_eq!(empty["truncated"], true);
+        assert_eq!(empty["totalChars"], 0);
+        assert_eq!(empty["cards"], json!([]));
+    }
+
+    #[test]
+    fn top_five_budget_reports_card_trimming_with_no_candidate_loss() {
+        let db = fixture(true);
+        for id in 1..=5 {
+            add_digest(&db, id, &"target ".repeat(21));
+        }
+        db.execute(
+            "UPDATE session_digest SET title=?1, workspace=?2",
+            params!["a".repeat(64), "b".repeat(72)],
+        )
+        .unwrap();
+        let result = cards(
+            &db,
+            &SessionGraphQuery {
+                dedupe_by_session: Some(false),
+                ..lookup("target")
+            },
+        );
+        assert_eq!(result["total"], 5);
+        assert_eq!(result["cards"].as_array().unwrap().len(), 5);
+        assert_eq!(result["candidateCapped"], false);
+        assert_eq!(result["truncated"], true);
+        assert!(result["totalChars"].as_u64().unwrap() <= RECALL_TOP5_TARGET_CHARS as u64);
+    }
+
+    #[test]
+    fn memory_levels_expand_from_references_to_redacted_indexed_evidence() {
+        let db = fixture(true);
+        add_entry(&db, 1, 1, "From the previous turn");
+        add_entry(&db, 2, 2, "Target 𠀀 🚀 full text");
+        add_entry(&db, 3, 3, "Second event at same raw sequence");
+        db.execute("UPDATE entry SET raw_seq=12 WHERE id=3", [])
+            .unwrap();
+        add_digest(&db, 2, "target summary");
+        add_digest(&db, 1, "older summary");
+        db.execute(
+            "UPDATE session_digest SET files_json=?1 WHERE id=2",
+            params![json!(["src/query.rs"]).to_string()],
+        )
+        .unwrap();
+        let mut req = SessionGraphQuery {
+            session_id: Some("s".into()),
+            workspace: Some("/ws/".into()),
+            ..lookup("target")
+        };
+        let index = memory_index(&db, &req).unwrap();
+        assert_eq!(index["level"], "L1");
+        assert_eq!(index["total"], 1);
+        assert_eq!(index["items"][0]["sessionId"], "s");
+        assert_eq!(index["items"][0]["startSeq"], 2);
+        assert!(index["items"][0].get("text").is_none());
+        assert!(index["items"][0].get("conclusion").is_none());
+        req.query = None;
+        req.limit = Some(1);
+        let timeline = memory_timeline(&db, &req).unwrap();
+        assert_eq!(timeline["level"], "L2");
+        assert_eq!(timeline["total"], 2);
+        assert_eq!(timeline["truncated"], true);
+        assert_eq!(timeline["items"][0]["chunkIdx"], 1);
+        req.offset = Some(1);
+        let timeline = memory_timeline(&db, &req).unwrap();
+        assert_eq!(timeline["items"][0]["files"][0], "src/query.rs");
+        assert_eq!(timeline["items"][0]["conclusion"], "Done");
+        req.offset = None;
+        req.limit = None;
+        req.start_seq = Some(2);
+        req.end_seq = Some(3);
+        req.max_snippet_chars = Some(8);
+        let details = memory_details(&db, &req).unwrap();
+        assert_eq!(details["level"], "L3");
+        assert_eq!(details["total"], 2);
+        assert_eq!(details["items"][0]["clipped"], true);
+        assert_eq!(details["items"][0]["text"], "Target…");
+        assert!(details["items"][0].get("eventSeq").is_none());
+        req.seq = Some(2);
+        req.start_seq = None;
+        req.end_seq = None;
+        req.window_after = Some(1);
+        let evidence = memory_evidence(&db, &req).unwrap();
+        assert_eq!(evidence["level"], "L4");
+        assert_eq!(evidence["total"], 2);
+        assert_eq!(evidence["evidence"][0]["eventSeq"], 12);
+        assert_eq!(evidence["evidence"][0]["text"], "Target 𠀀 🚀 full text");
+        assert_eq!(evidence["evidence"][1]["id"], 3);
+        assert_eq!(evidence["evidence"][1]["eventSeq"], 12);
+        req.workspace = Some("/other".into());
+        assert_eq!(memory_evidence(&db, &req).unwrap()["total"], 0);
+        assert!(memory_details(&db, &SessionGraphQuery::default()).is_err());
+    }
+
+    #[test]
+    fn memory_falls_back_to_entries_for_legacy_and_empty_digest_tables() {
+        for digests in [false, true] {
+            let db = fixture(digests);
+            add_entry(&db, 2, 2, "second");
+            add_entry(&db, 1, 1, "first");
+            db.execute(
+                "INSERT INTO session (id, source, workspace, title, created_at, last_at,
+                 parent_session, origin, agent_preset, turns, entries, source_path, source_mtime, source_size)
+                 SELECT 'other', source, workspace, title, created_at,
+                 last_at, parent_session, origin, agent_preset, turns, entries, '/other',
+                 source_mtime, source_size FROM session WHERE id='s'",
+                [],
+            )
+            .unwrap();
+            db.execute("INSERT INTO entry (session_id, seq, time, kind, text) VALUES ('other',1,10,'user','outside')",[]).unwrap();
+            let req = SessionGraphQuery {
+                session_id: Some("s".into()),
+                ..Default::default()
+            };
+            let index = memory_index(&db, &req).unwrap();
+            assert_eq!(index["total"], 1);
+            assert_eq!(index["items"][0]["sessionId"], "s");
+            assert_eq!(index["items"][0]["entries"], 2);
+            let timeline = memory_timeline(&db, &req).unwrap();
+            assert_eq!(timeline["items"][0]["text"], "first");
+            assert_eq!(timeline["items"][1]["text"], "second");
+            assert_eq!(memory_details(&db, &req).unwrap()["total"], 2);
+            assert_eq!(memory_evidence(&db, &req).unwrap()["total"], 2);
+        }
+    }
+
+    #[test]
+    fn evidence_enforces_window_and_serialized_byte_ceiling() {
+        let db = fixture(false);
+        let mut req = SessionGraphQuery {
+            session_id: Some("s".into()),
+            limit: Some(usize::MAX),
+            seq: Some(24),
+            window_before: Some(usize::MAX),
+            ..Default::default()
+        };
+        let text = "𠀀🚀".repeat(2000);
+        for n in 1..=24 {
+            add_entry(&db, n, n, &text);
+        }
+        assert!(matches!(
+            memory_evidence(&db, &req),
+            Err(SessionGraphError::InvalidRequest(_))
+        ));
+        req.window_before = Some(DEFAULT_PAGE_LIMIT - 1);
+        for cap in [None, Some(0), Some(usize::MAX)] {
+            req.max_chars = cap;
+            let result = memory_evidence(&db, &req).unwrap();
+            assert_eq!(result["truncated"], true);
+            assert!(result.to_string().len() <= MAX_EVIDENCE_BYTES);
+            let rows = result["evidence"].as_array().unwrap();
+            assert_eq!(rows.len(), 3);
+            assert!(rows[2]["text"].as_str().unwrap().ends_with('…'));
+        }
+        req.seq = None;
+        req.window_before = None;
+        db.execute("UPDATE entry SET text = 'short'", []).unwrap();
+        let page = memory_evidence(&db, &req).unwrap();
+        assert_eq!(
+            page["evidence"].as_array().unwrap().len(),
+            DEFAULT_PAGE_LIMIT
+        );
+        assert_eq!(page["truncated"], true);
+
+        // The body alone fits, but repeated JSON-escaped metadata does not.
+        let id = "会话\"🚀".repeat(600);
+        db.execute("UPDATE session SET id=?1", params![id]).unwrap();
+        db.execute("UPDATE entry SET session_id=?1", params![id])
+            .unwrap();
+        req.session_id = Some(id);
+        let result = memory_evidence(&db, &req).unwrap();
+        let count = result["evidence"].as_array().unwrap().len();
+        assert!((1..DEFAULT_PAGE_LIMIT).contains(&count));
+        assert!(serde_json::to_vec(&result).unwrap().len() <= MAX_EVIDENCE_BYTES);
+        assert_eq!(result["truncated"], true);
+    }
+
+    #[test]
+    fn start_context_charges_headers_and_every_utf8_byte() {
+        let db = fixture(false);
+        add_entry(&db, 1, 1, "old");
+        add_entry(&db, 2, 2, "new");
+        let short = build_session_start_context(&db, "s").unwrap();
+        assert!(short.find("old").unwrap() < short.find("new").unwrap());
+        for unit in ["abc", "中文", "🚀", "中𠀀English🚀"] {
+            let text = unit.repeat(1200);
+            db.execute("UPDATE entry SET text=?1 WHERE id=2", params![text])
+                .unwrap();
+            let context = build_session_start_context(&db, "s").unwrap();
+            assert!(
+                (997..=1000).contains(&context.len()),
+                "{} bytes",
+                context.len()
+            );
+            let body = context.split_once("#2 user: ").unwrap().1;
+            assert!(text.starts_with(body));
+            assert!(!context.contains('\u{fffd}'));
+        }
+    }
+
+    #[test]
+    fn generic_dispatch_supports_both_operation_spellings_and_flat_cursors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("dispatch.db");
+        let db = Connection::open(&path).unwrap();
+        for statement in write::SCHEMA_STATEMENTS {
+            db.execute_batch(statement).unwrap();
+        }
+        db.execute(
+            "INSERT INTO meta VALUES('schema_version',?1)",
+            params![write::SCHEMA_VERSION.to_string()],
+        )
+        .unwrap();
+        db.execute_batch(
+            "INSERT INTO session (id, source, workspace, created_at, last_at, source_path, source_mtime, source_size)
+             VALUES ('s','dsh','/ws/a',1,2,'',0,0);"
+        ).unwrap();
+        add_entry(&db, 1, 1, "first");
+        add_entry(&db, 2, 2, "second");
+        drop(db);
+        for (op, level) in [
+            ("memory_index", "L1"),
+            ("memoryTimeline", "L2"),
+            ("memoryDetails", "L3"),
+            ("memory_evidence", "L4"),
+        ] {
+            let req: SessionGraphQuery =
+                serde_json::from_value(json!({"operation":op,"session_id":"s"})).unwrap();
+            assert_eq!(
+                run_query(&path, None, &req, &TestEmbedder).unwrap()["level"],
+                level
+            );
+        }
+        let mut req = SessionGraphQuery {
+            operation: Some("buildSessionStartContext".into()),
+            session_id: Some("s".into()),
+            ..Default::default()
+        };
+        let result = run_query(&path, None, &req, &TestEmbedder).unwrap();
+        assert_eq!(
+            result["estimatedTokens"],
+            result["context"].as_str().unwrap().len()
+        );
+        req.operation = Some("sessionPage".into());
+        req.start_seq = Some(1);
+        req.seq = Some(1);
+        let page = run_query(&path, None, &req, &TestEmbedder).unwrap();
+        assert_eq!(page["entries"][0]["id"], 2);
+    }
+
     #[test]
     fn search_and_session_return_indexed_tool_result_entries() {
         let tmp = tempfile::tempdir().unwrap();
         let brain = tmp.path().join("brain");
-        let logs = brain.join("conv-tool-res").join(".system_generated").join("logs");
+        let logs = brain
+            .join("conv-tool-res")
+            .join(".system_generated")
+            .join("logs");
         std::fs::create_dir_all(&logs).unwrap();
         std::fs::write(
             logs.join("transcript.jsonl"),
@@ -4496,10 +6273,8 @@ mod tests {
             })
             .unwrap();
         let entries = sess_res["entries"].as_array().unwrap();
-        assert!(entries
-            .iter()
-            .any(|e| e["kind"] == "tool_result"
-                && e["text"] == "[run_command] unique_diagnostic_token passed"));
+        assert!(entries.iter().any(|e| e["kind"] == "tool_result"
+            && e["text"] == "[run_command] unique_diagnostic_token passed"));
     }
 
     fn write_test_zstd_jsonl(path: &std::path::Path, rows: &[serde_json::Value]) {
@@ -4718,10 +6493,12 @@ mod tests {
             heavy_tool["toolSummary"]["path"],
             "crates/flock-sessiongraph/src/query.rs"
         );
-        assert!(heavy_tool["text"]
-            .as_str()
-            .unwrap()
-            .contains("operation=\"event\", seq=3"));
+        assert!(
+            heavy_tool["text"]
+                .as_str()
+                .unwrap()
+                .contains("operation=\"event\", seq=3")
+        );
 
         // Heavy error tool_result at seq 4 IS folded with exitCode, status, path, and errorHint
         let heavy_err = &entries[3];
@@ -4738,10 +6515,12 @@ mod tests {
         let err_hint = heavy_err["toolSummary"]["errorHint"].as_str().unwrap();
         assert!(err_hint.contains("error[E0308]"));
         assert!(err_hint.contains("101"));
-        assert!(heavy_err["text"]
-            .as_str()
-            .unwrap()
-            .contains("operation=\"event\", seq=4"));
+        assert!(
+            heavy_err["text"]
+                .as_str()
+                .unwrap()
+                .contains("operation=\"event\", seq=4")
+        );
 
         // Multiline ok tool_result at seq 5 IS folded
         let multi_ok = &entries[4];
@@ -4760,10 +6539,12 @@ mod tests {
             })
             .unwrap();
         assert_eq!(expanded["event"]["seq"], 4);
-        assert!(expanded["event"]["data"]["output"]
-            .as_str()
-            .unwrap()
-            .contains("note: intermediate build output line"));
+        assert!(
+            expanded["event"]["data"]["output"]
+                .as_str()
+                .unwrap()
+                .contains("note: intermediate build output line")
+        );
 
         // 2. fold_tools = false returns raw unfolded text
         let raw_res = engine
@@ -4777,12 +6558,19 @@ mod tests {
         assert_eq!(raw_res["window"]["foldTools"], false);
         let raw_entries = raw_res["entries"].as_array().unwrap();
         assert!(raw_entries[2].get("folded").is_none());
-        assert!(raw_entries[2]["text"].as_str().unwrap().contains("fn heavy() {}"));
+        assert!(
+            raw_entries[2]["text"]
+                .as_str()
+                .unwrap()
+                .contains("fn heavy() {}")
+        );
         assert!(raw_entries[3].get("folded").is_none());
-        assert!(raw_entries[3]["text"]
-            .as_str()
-            .unwrap()
-            .contains("note: intermediate build output line"));
+        assert!(
+            raw_entries[3]["text"]
+                .as_str()
+                .unwrap()
+                .contains("note: intermediate build output line")
+        );
     }
 
     #[test]
@@ -4807,7 +6595,10 @@ mod tests {
                 "data": {"turn": i, "message": {"content": [{"type": "text", "text": text}]}}
             }));
         }
-        write_test_zstd_jsonl(&dsh_root.join("ws/sess-budget/session.v4.jsonl.zstd"), &rows);
+        write_test_zstd_jsonl(
+            &dsh_root.join("ws/sess-budget/session.v4.jsonl.zstd"),
+            &rows,
+        );
 
         let mut cfg = crate::SessionGraphConfig::isolated(tmp.path().join("sg.db"));
         cfg.dsh_sessions_root = Some(dsh_root);

@@ -25,7 +25,7 @@ it.each([
   { shellFlag: undefined, roomsFlag: "1", shell: true, rooms: true },
   { shellFlag: undefined, roomsFlag: "0", shell: true, rooms: false },
   { shellFlag: undefined, roomsFlag: "invalid", shell: true, rooms: false },
-])("defaults classic rooms and optional features off for SHELL=$shellFlag ROOMS=$roomsFlag", async ({ shellFlag, roomsFlag, shell, rooms }) => {
+])("defaults to the grouped shell and global memory for SHELL=$shellFlag ROOMS=$roomsFlag", async ({ shellFlag, roomsFlag, shell, rooms }) => {
   vi.resetModules();
   vi.stubEnv("VITE_FLOCK_UI_SHELL", shellFlag);
   vi.stubEnv("VITE_FLOCK_UI_ROOMS", roomsFlag);

@@ -1,25 +1,11 @@
-import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api } from "../../../../api";
 import { usePreferences } from "../../../../PreferencesContext";
 import { useDesktop, type LegacyOverlayProps } from "../../../../runtime";
 import type { SessionGraphSourceDiscovery } from "../../../../types";
-import { selectProgress } from "../model";
+import { selectProgress, UNCONFIRMED_STOP, validRunId } from "../model";
+import { useForeground } from "../model/foreground";
 import { syncMessages } from "./messages";
-
-function subscribeForeground(notify: () => void) {
-  document.addEventListener("visibilitychange", notify);
-  window.addEventListener("focus", notify);
-  window.addEventListener("blur", notify);
-  return () => {
-    document.removeEventListener("visibilitychange", notify);
-    window.removeEventListener("focus", notify);
-    window.removeEventListener("blur", notify);
-  };
-}
-
-function inForeground() {
-  return !document.hidden && document.hasFocus();
-}
 
 // The modal can scroll the orbit out of view while the user reads the log.
 export function useOrbitVisibility(animate: boolean) {
@@ -51,18 +37,23 @@ function describeError(reason: unknown) {
 
 // Both presentations mount this hook only for an open wizard. The shell owns
 // polling and WS delivery. A new POST must not reuse the previous run's result.
-export function useSyncWizard({ isOpen, syncing, progress: latest, initialSetup, onSyncStarted }: LegacyOverlayProps["sync"]) {
+export function useSyncWizard({
+  isOpen, syncing, progress: latest, expectedRunId, pollError, initialSetup, onSyncPending, onSyncStarted,
+}: LegacyOverlayProps["sync"]) {
   const { online } = useDesktop();
   const { reducedMotion, resolvedLocale } = usePreferences();
   const messages = syncMessages[resolvedLocale];
-  const foreground = useSyncExternalStore(subscribeForeground, inForeground, () => false);
-  const [previousRun, setPreviousRun] = useState<string>();
-  const progress = latest?.run_id === previousRun ? null : latest;
+  const foreground = useForeground();
+  const progress = validRunId(expectedRunId) && latest?.run_id === expectedRunId ? latest : null;
   const status = selectProgress({ syncing, progress }, {
     foreground: foreground && online, visible: isOpen, reducedMotion,
   });
-  const [editing, setEditing] = useState(!syncing && !status.terminal);
-  const selecting = editing && !status.running;
+  const unconfirmed = status.running && pollError === UNCONFIRMED_STOP;
+  const [editing, setEditing] = useState<"select" | "retry" | null>(
+    !syncing && !status.terminal ? "select" : null,
+  );
+  // A matching frame supersedes manual recovery, including a fast terminal.
+  const selecting = editing === "retry" ? unconfirmed : editing === "select" && !status.running;
   const [scan, setScan] = useState(0);
   const [discovered, setDiscovered] = useState<SessionGraphSourceDiscovery[]>([]);
   const [scanning, setScanning] = useState(true);
@@ -70,18 +61,12 @@ export function useSyncWizard({ isOpen, syncing, progress: latest, initialSetup,
   const [draft, setDraft] = useState<string[] | null>(null);
   const [starting, setStarting] = useState(false);
   const [startError, setStartError] = useState<string | null>(null);
-  const pending = useRef(false);
-  const mounted = useRef(false);
-  const terminalRun = useRef<string | undefined>(undefined);
+  const pending = useRef<(() => void) | null>(null);
 
+  useLayoutEffect(() => () => pending.current?.(), []);
   useLayoutEffect(() => {
-    mounted.current = true;
-    return () => { mounted.current = false; };
-  }, []);
-  useLayoutEffect(() => {
-    terminalRun.current = status.terminal ? progress?.run_id : undefined;
-    if (status.running) setEditing(false);
-  }, [progress?.run_id, status.running, status.terminal]);
+    if (editing && !selecting) setEditing(null);
+  }, [editing, selecting]);
 
   useEffect(() => {
     if (!selecting || !online) return;
@@ -109,13 +94,14 @@ export function useSyncWizard({ isOpen, syncing, progress: latest, initialSetup,
     sessions: selected.reduce((sum, row) => sum + row.session_count, 0),
     bytes: selected.reduce((sum, row) => sum + row.total_bytes, 0),
   };
-  const canStart = selecting && online && !syncing && !starting && !scanning && !discoverError && selected.length > 0;
+  const canStart = selecting && online && (!syncing || unconfirmed) &&
+    !starting && !scanning && !discoverError && selected.length > 0;
 
   function runDiscovery() {
-    if (pending.current || status.running) return;
+    if (pending.current || (status.running && !unconfirmed)) return;
     setStartError(null);
     setScanning(true);
-    setEditing(true);
+    setEditing(unconfirmed ? "retry" : "select");
     setScan(version => version + 1);
   }
 
@@ -133,24 +119,40 @@ export function useSyncWizard({ isOpen, syncing, progress: latest, initialSetup,
 
   async function handleStartSync() {
     if (!canStart || pending.current) return;
-    pending.current = true;
+    // The POST has no abort signal. Bound the UI wait and discard any late
+    // acknowledgement without assuming the server cancelled its work.
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<never>((_, reject) => {
+      const expire = () => reject(new Error(messages.startFailed));
+      timer = setTimeout(expire, 30_000);
+      pending.current = () => {
+        cancelled = true;
+        clearTimeout(timer);
+        onSyncPending(false);
+        expire();
+      };
+    });
+    onSyncPending(true);
     setStarting(true);
     setStartError(null);
     try {
-      const result = await api.startSessionGraphSync({
+      const result = await Promise.race([deadline, api.startSessionGraphSync({
         sources: selectedSources, force: Boolean(initialSetup?.initialized), save_setup: true,
-      });
-      if (!mounted.current) return;
-      if (!result?.started || !result.run_id) throw new Error(messages.startFailed);
-      setEditing(false);
-      if (latest && latest.run_id !== result.run_id) setPreviousRun(latest.run_id);
-      // A fast run can finish over WS before its start request resolves.
-      if (terminalRun.current !== result.run_id) onSyncStarted(result.run_id);
+      })]);
+      if (cancelled) return;
+      if (!result?.started || !validRunId(result.run_id)) throw new Error(messages.startFailed);
+      onSyncStarted(result.run_id);
+      setEditing(null);
     } catch (reason) {
-      if (mounted.current) setStartError(describeError(reason));
+      if (!cancelled) setStartError(describeError(reason));
     } finally {
-      pending.current = false;
-      if (mounted.current) setStarting(false);
+      clearTimeout(timer);
+      pending.current = null;
+      if (!cancelled) {
+        onSyncPending(false);
+        setStarting(false);
+      }
     }
   }
 

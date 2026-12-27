@@ -1,8 +1,5 @@
-; Based on Tauri bundler v2.11.0 installer.nsi (the template used by Tauri CLI 2.13.0).
-; Flock deliberately omits the reinstall/uninstall choice page below so a newer
-; NSIS package overwrites the existing installation in place. The desktop
-; process check runs before install/uninstall hooks so cancelling that prompt
-; never stops the bundled CLI daemon.
+; Based on Tauri's NSIS template. Flock overwrites in place and keeps the
+; previous install location, without running a previous uninstaller.
 Target {{installer_target}}
 Unicode {{unicode}}
 ManifestDPIAware true
@@ -27,6 +24,9 @@ ManifestDPIAwareness PerMonitorV2
 {{#each additional_plugins_paths}}
 !addplugindir "{{this}}"
 {{/each}}
+!ifdef ADDITIONALPLUGINSPATH
+!addplugindir "${ADDITIONALPLUGINSPATH}"
+!endif
 {{/if}}
 
 !include MUI2.nsh
@@ -87,10 +87,8 @@ ${StrLoc}
 !define ESTIMATEDSIZE "{{estimated_size}}"
 !define STARTMENUFOLDER "{{start_menu_folder}}"
 
-# additional plugins
-;
-; Keep above the includes below, they use plugin commands
-!addplugindir "${ADDITIONALPLUGINSPATH}"
+; Command line arguments without the executable path
+Var InstallerArgs
 
 ; Command line flags, set to 1 when the flag was passed to the installer
 Var PassiveMode    ; /P
@@ -100,10 +98,6 @@ Var NoShortcutMode ; /NS
 ; Start menu folder picked in the start menu page,
 ; also used by the uninstaller to find the shortcut to delete
 Var AppStartMenuFolder
-
-; Uninstall registry key of a previous WiX installation,
-; empty when we are not migrating away from WiX
-Var WixUninstallKey
 
 ; Install directory of a previous installation, read from the registry
 Var PreviousInstallDir
@@ -241,15 +235,11 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
   !insertmacro MULTIUSER_PAGE_INSTALLMODE
 !endif
 
-; 4. Keep the helper functions (FindWixInstall is used by .onInit) but omit the
-;    custom reinstall/uninstall page. Windows packages always update in place.
-!include "pages\reinstall.nsh"
-
-; 5. Choose install directory page
+; 4. Choose install directory page
 !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
 !insertmacro MUI_PAGE_DIRECTORY
 
-; 6. Start menu shortcut page
+; 5. Start menu shortcut page
 !if "${STARTMENUFOLDER}" != ""
   !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
   !define MUI_STARTMENUPAGE_DEFAULTFOLDER "${STARTMENUFOLDER}"
@@ -258,10 +248,10 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
 !endif
 !insertmacro MUI_PAGE_STARTMENU Application $AppStartMenuFolder
 
-; 7. Installation page
+; 6. Installation page
 !insertmacro MUI_PAGE_INSTFILES
 
-; 8. Finish page
+; 7. Finish page
 ;
 ; Don't auto jump to finish page after installation page,
 ; because the installation page has useful info that can be used debug any issues with the installer.
@@ -296,15 +286,8 @@ FunctionEnd
 !insertmacro MUI_UNPAGE_INSTFILES
 
 ;Languages
-; PageReinstall reads the misspelled `choowHowToInstall` as a fallback, and makensis warns
-; about a language string that is read but never set, so default it to an empty string for
-; every language. This runs before the language files are included, so a custom language
-; file that only defines the old spelling overrides the default and the fallback shows its
-; text. `0` as the language id means the language inserted right above.
-; TODO: remove the `choowHowToInstall` fallback in a future major version
 {{#each languages}}
 !insertmacro MUI_LANGUAGE "{{this}}"
-LangString choowHowToInstall 0 ""
 {{/each}}
 !insertmacro MUI_RESERVEFILE_LANGDLL
 {{#each language_files}}
@@ -312,17 +295,18 @@ LangString choowHowToInstall 0 ""
 {{/each}}
 
 Function .onInit
-  ${GetOptions} $CMDLINE "/P" $PassiveMode
+  ${GetParameters} $InstallerArgs
+  ${GetOptions} $InstallerArgs "/P" $PassiveMode
   ${IfNot} ${Errors}
     StrCpy $PassiveMode 1
   ${EndIf}
 
-  ${GetOptions} $CMDLINE "/NS" $NoShortcutMode
+  ${GetOptions} $InstallerArgs "/NS" $NoShortcutMode
   ${IfNot} ${Errors}
     StrCpy $NoShortcutMode 1
   ${EndIf}
 
-  ${GetOptions} $CMDLINE "/UPDATE" $UpdateMode
+  ${GetOptions} $InstallerArgs "/UPDATE" $UpdateMode
   ${IfNot} ${Errors}
     StrCpy $UpdateMode 1
   ${EndIf}
@@ -363,20 +347,11 @@ Function .onInit
     !insertmacro MULTIUSER_INIT
   !endif
 
-  ; Abort downgrades if they are disabled, in the modes that skip the reinstall page choice:
-  ; silent, passive and update
+  ; Enforce the configured downgrade policy in every installation mode.
   !if "${ALLOWDOWNGRADES}" == "false"
-  ${If} ${Silent}
-  ${OrIf} $PassiveMode = 1
-  ${OrIf} $UpdateMode = 1
-    ; Compare with the same installation the reinstall page would: a WiX one first
-    Call FindWixInstall
-    ${If} $WixSearchResult != ""
-      ReadRegStr $ExistingVersion HKLM "$WixSearchResult" "DisplayVersion"
-    ${Else}
-      ReadRegStr $ExistingVersion SHCTX "${UNINSTKEY}" "DisplayVersion"
-    ${EndIf}
-    nsis_tauri_utils::SemverCompare "${VERSION}" $ExistingVersion
+  ReadRegStr $ExistingVersion SHCTX "${UNINSTKEY}" "DisplayVersion"
+  ${If} $ExistingVersion != ""
+    nsis_tauri_utils::SemverCompare "${VERSION}" "$ExistingVersion"
     Pop $VersionCompareResult
     ; If downgrading
     ${If} $VersionCompareResult = -1
@@ -411,6 +386,7 @@ Section Install
   !endif
 
   ; Copy main executable
+  SetOverwrite on
   File "${MAINBINARYSRCPATH}"
 
   ; Copy resources
@@ -429,7 +405,9 @@ Section Install
   ; Create file associations
   {{#each file_associations as |association| ~}}
     {{#each association.ext as |ext| ~}}
-       !insertmacro APP_ASSOCIATE "{{ext}}" "{{or association.name ext}}" "{{association-description association.description ext}}" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\",0" "Open with ${PRODUCTNAME}" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\" $\"%1$\""
+      {{#with (association-description association.description ext) as |description| ~}}
+         !insertmacro APP_ASSOCIATE "{{ext}}" "{{or association.name ext}}" "{{description}}" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\",0" "Open with ${PRODUCTNAME}" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\" $\"%1$\""
+      {{/with}}
     {{/each}}
   {{/each}}
 
@@ -515,9 +493,10 @@ Function .onInstSuccess
   ; GUI installer has a toggle for the user to (re)start the app
   ${If} $PassiveMode = 1
   ${OrIf} ${Silent}
-    ${GetOptions} $CMDLINE "/R" $LaunchArgs
+    ${GetParameters} $InstallerArgs
+    ${GetOptions} $InstallerArgs "/R" $LaunchArgs
     ${IfNot} ${Errors}
-      ${GetOptions} $CMDLINE "/ARGS" $LaunchArgs
+      ${GetOptions} $InstallerArgs "/ARGS" $LaunchArgs
       nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" "$LaunchArgs"
     ${EndIf}
   ${EndIf}
@@ -532,19 +511,20 @@ Function un.onInit
 
   !insertmacro MUI_UNGETLANGUAGE
 
-  ${GetOptions} $CMDLINE "/P" $PassiveMode
+  ${un.GetParameters} $InstallerArgs
+  ${GetOptions} $InstallerArgs "/P" $PassiveMode
   ${IfNot} ${Errors}
     StrCpy $PassiveMode 1
   ${EndIf}
 
-  ${GetOptions} $CMDLINE "/UPDATE" $UpdateMode
+  ${GetOptions} $InstallerArgs "/UPDATE" $UpdateMode
   ${IfNot} ${Errors}
     StrCpy $UpdateMode 1
   ${EndIf}
 
   ; Delete app data without user interaction (e.g. in silent or passive mode),
   ; also pre-checks the `Delete app data` check box in interactive mode
-  ${GetOptions} $CMDLINE "/DELETEAPPDATA" $DeleteAppDataCheckboxState
+  ${GetOptions} $InstallerArgs "/DELETEAPPDATA" $DeleteAppDataCheckboxState
   ${IfNot} ${Errors}
     StrCpy $DeleteAppDataCheckboxState 1
   ${EndIf}
@@ -565,7 +545,6 @@ Section Uninstall
   !endif
 
   ; Delete the app directory and its content from disk
-  ; Copy main executable
   Delete "$INSTDIR\${MAINBINARYNAME}.exe"
 
   ; Delete resources
@@ -698,9 +677,17 @@ Function RestorePreviousInstallLocation
     Return
   ${EndIf}
 
-  ReadRegStr $PreviousInstallDir SHCTX "${MANUPRODUCTKEY}" ""
+  Call GetPreviousInstallLocation
   StrCmp $PreviousInstallDir "" +2 0
     StrCpy $INSTDIR $PreviousInstallDir
+FunctionEnd
+
+Function GetPreviousInstallLocation
+  ; The registered uninstaller path does not depend on the publisher, which may
+  ; have changed since the previous installation. Strip its surrounding quotes.
+  ReadRegStr $PreviousInstallDir SHCTX "${UNINSTKEY}" "UninstallString"
+  StrCpy $PreviousInstallDir $PreviousInstallDir -1 1
+  ${GetParent} $PreviousInstallDir $PreviousInstallDir
 FunctionEnd
 
 Function Skip

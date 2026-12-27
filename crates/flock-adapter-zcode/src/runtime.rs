@@ -15,12 +15,10 @@
 
 use crate::cli_stream::{DEFAULT_ZCODE_CLI_TIMEOUT, ZCodeCliMode, run_zcode_cli};
 use crate::layout::{
-    ZCODE_PEER_ID, ZCodeCliCommand, ZCodeLayout, is_bundled_electron_executable,
-    is_executable_file, resolve_bundle_resources_from_root,
+    ZCODE_PEER_ID, ZCodeCliCommand, ZCodeLayout, is_executable_file,
+    resolve_bundle_resources_from_root, workspace_path_key,
 };
-use crate::session_log::{
-    load_zcode_session_summaries, read_zcode_db_snapshot, read_zcode_session_data,
-};
+use crate::session_log::{ZCodeDbError, session_workspace, wal_path, with_snapshot};
 use async_trait::async_trait;
 use flock_core::paths::user_home_dir;
 use flock_core::{
@@ -35,10 +33,12 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tokio::sync::{Notify, broadcast};
 
+type ActiveSessions = Arc<StdMutex<HashSet<(String, String)>>>;
+
 /// Cancel-safe RAII guard holding active `(peer_id, session_key)` busy slot(s) and restoring
 /// `RunState::Idle` when dropped (including on cancellation or error).
 pub struct BusySessionGuard {
-    active_sessions: Arc<StdMutex<HashSet<(String, String)>>>,
+    active_sessions: ActiveSessions,
     key: (String, String),
     peer_id: String,
     workspace_path: Option<String>,
@@ -108,6 +108,14 @@ impl Drop for BusySessionGuard {
     }
 }
 
+type SessionScanCache = StdMutex<
+    Option<(
+        std::time::Instant,
+        Vec<(PathBuf, i64, i64)>,
+        Vec<SessionRef>,
+    )>,
+>;
+
 /// Runtime adapter for ZCode (`ZCode.app` + headless `zcode` / `zcode.cjs`).
 pub struct ZCodeRuntimeAdapter {
     layout: ZCodeLayout,
@@ -118,9 +126,9 @@ pub struct ZCodeRuntimeAdapter {
     search_system_path: bool,
     path_env: Option<String>,
     cli_timeout: Duration,
-    active_sessions: Arc<StdMutex<HashSet<(String, String)>>>,
+    active_sessions: ActiveSessions,
     sent_via_flock_send: StdMutex<HashMap<(String, String), i64>>,
-    scan_cache: Arc<StdMutex<Option<(std::time::Instant, Vec<(PathBuf, i64, i64)>, Vec<SessionRef>)>>>,
+    scan_cache: Arc<SessionScanCache>,
 }
 
 impl Default for ZCodeRuntimeAdapter {
@@ -200,9 +208,8 @@ impl ZCodeRuntimeAdapter {
             if !is_executable_file(bin) {
                 return None;
             }
-            if is_bundled_electron_executable(bin)
-                && let Some((executable, zcode_cjs, bundled_builtin_config)) =
-                    resolve_bundle_resources_from_root(bin)
+            if let Some((executable, zcode_cjs, bundled_builtin_config)) =
+                resolve_bundle_resources_from_root(bin)
             {
                 return Some(ZCodeCliCommand::BundledElectron {
                     executable,
@@ -295,10 +302,10 @@ impl ZCodeRuntimeAdapter {
     fn scan_local_sessions_cached(
         layout: &ZCodeLayout,
         peer_id: &str,
-        scan_cache: &StdMutex<Option<(std::time::Instant, Vec<(PathBuf, i64, i64)>, Vec<SessionRef>)>>,
+        scan_cache: &SessionScanCache,
     ) -> Vec<SessionRef> {
         let db = layout.cli_db_path();
-        let wal = PathBuf::from(format!("{}-wal", db.display()));
+        let wal = wal_path(&db);
         let fp = vec![Self::stat_stamp(&db), Self::stat_stamp(&wal)];
         if let Ok(guard) = scan_cache.lock()
             && let Some((ts, cached_fp, sessions)) = guard.as_ref()
@@ -314,40 +321,53 @@ impl ZCodeRuntimeAdapter {
                 })
                 .collect();
         }
-        let fresh = Self::scan_local_sessions_uncached(layout, peer_id);
+        let fresh = match Self::scan_local_sessions_uncached(layout, peer_id) {
+            Ok(sessions) => sessions,
+            Err(error) => {
+                tracing::warn!(%error, "ZCode session list unavailable");
+                return Vec::new();
+            }
+        };
         if let Ok(mut guard) = scan_cache.lock() {
             *guard = Some((std::time::Instant::now(), fp, fresh.clone()));
         }
         fresh
     }
 
-    fn scan_local_sessions_uncached(layout: &ZCodeLayout, peer_id: &str) -> Vec<SessionRef> {
-        let db_path = layout.cli_db_path();
-        let snap = read_zcode_db_snapshot(&db_path);
-        if snap.sessions.is_empty() {
-            return Vec::new();
-        }
-        let summaries = load_zcode_session_summaries(&db_path);
-        snap.sessions
-            .into_iter()
-            .map(|s| {
-                let updated_at = normalize_epoch_secs(s.time_updated.max(s.time_created));
-                let workspace_path = (!s.cwd.trim().is_empty()).then_some(s.cwd);
-                let summary = summaries.get(&s.id).cloned();
-                SessionRef {
-                    peer_id: peer_id.to_string(),
-                    session_id: s.id,
-                    title: s.title,
-                    workspace_path,
-                    run_state: RunState::Idle,
-                    updated_at,
-                    summary,
-                
-                    stalled: false,
-                    busy_since: None,
-                }
-            })
-            .collect()
+    fn scan_local_sessions_uncached(
+        layout: &ZCodeLayout,
+        peer_id: &str,
+    ) -> std::result::Result<Vec<SessionRef>, ZCodeDbError> {
+        with_snapshot(&layout.cli_db_path(), |reader| {
+            let snap = reader.snapshot()?;
+            if snap.sessions.is_empty() {
+                return Ok(Vec::new());
+            }
+            let summaries = reader.summaries().unwrap_or_else(|error| {
+                tracing::warn!(%error, "ZCode session summaries unavailable");
+                HashMap::new()
+            });
+            Ok(snap
+                .sessions
+                .into_iter()
+                .map(|s| {
+                    let updated_at = normalize_epoch_secs(s.time_updated.max(s.time_created));
+                    let workspace_path = (!s.cwd.trim().is_empty()).then_some(s.cwd);
+                    let summary = summaries.get(&s.id).cloned();
+                    SessionRef {
+                        peer_id: peer_id.to_string(),
+                        session_id: s.id,
+                        title: s.title,
+                        workspace_path,
+                        run_state: RunState::Idle,
+                        updated_at,
+                        summary,
+                        stalled: false,
+                        busy_since: None,
+                    }
+                })
+                .collect())
+        })
     }
 
     fn emit_session_state(
@@ -415,7 +435,10 @@ impl HarnessRuntimeAdapter for ZCodeRuntimeAdapter {
             Self::scan_local_sessions_cached(&layout, &peer_id_owned, &scan_cache)
         })
         .await
-        .unwrap_or_default();
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "ZCode session list worker failed");
+            Vec::new()
+        });
         for local in locals {
             merge_session_entry(&mut by_id, local);
         }
@@ -473,8 +496,7 @@ impl HarnessRuntimeAdapter for ZCodeRuntimeAdapter {
         if let Some(idle) = sessions.iter().find(|s| s.run_state == RunState::Idle) {
             return Ok(Some(idle.session_id.clone()));
         }
-        if let Some(active) = sessions.iter().find(|s| s.run_state != RunState::Offline)
-        {
+        if let Some(active) = sessions.iter().find(|s| s.run_state != RunState::Offline) {
             return Ok(Some(active.session_id.clone()));
         }
         Ok(None)
@@ -485,36 +507,75 @@ impl HarnessRuntimeAdapter for ZCodeRuntimeAdapter {
         peer: &PeerProfile,
         session_ids: &[String],
     ) -> Result<Vec<SessionRef>> {
-        let mut refreshed = Vec::new();
-        let db_path = self.layout.cli_db_path();
-        for sid in session_ids {
-            let busy = self.is_session_busy(&peer.id, sid);
-            if let Some(ref store) = self.store
-                && let Ok(Some(mut stored)) = store.get_session(&peer.id, sid)
-            {
-                if busy {
-                    stored.run_state = RunState::Busy;
+        let mut pending = Vec::new();
+        let mut refreshed: Vec<_> = session_ids
+            .iter()
+            .enumerate()
+            .map(|(index, sid)| {
+                let session = self
+                    .store
+                    .as_ref()
+                    .and_then(|store| store.get_session(&peer.id, sid).ok().flatten());
+                if session.is_none() {
+                    pending.push((index, sid.clone()));
                 }
-                refreshed.push(stored);
-                continue;
-            }
-            if let Ok(parsed) = read_zcode_session_data(&db_path, sid) {
-                let updated_at = normalize_epoch_secs(parsed.last_at.max(parsed.created_at));
-                refreshed.push(SessionRef {
-                    peer_id: peer.id.clone(),
-                    session_id: sid.clone(),
-                    title: parsed.title,
-                    workspace_path: (!parsed.cwd.trim().is_empty()).then_some(parsed.cwd),
-                    run_state: if busy { RunState::Busy } else { RunState::Idle },
-                    updated_at,
-                    summary: parsed.summary_text,
-                
-                    stalled: false,
-                    busy_since: None,
-                });
+                session
+            })
+            .collect();
+
+        if !pending.is_empty() {
+            let db_path = self.layout.cli_db_path();
+            let peer_id = peer.id.clone();
+            let local = tokio::task::spawn_blocking(move || {
+                with_snapshot(&db_path, |reader| {
+                    let mut sessions = Vec::with_capacity(pending.len());
+                    for (index, sid) in &pending {
+                        let parsed = match reader.parse_by_id(sid) {
+                            Ok(Some(data)) => data,
+                            Ok(None) => continue,
+                            Err(error) => {
+                                tracing::warn!(%error, "ZCode session refresh failed");
+                                continue;
+                            }
+                        };
+                        sessions.push((
+                            *index,
+                            SessionRef {
+                                peer_id: peer_id.clone(),
+                                session_id: sid.clone(),
+                                title: parsed.title,
+                                workspace_path: (!parsed.cwd.is_empty()).then_some(parsed.cwd),
+                                run_state: RunState::Idle,
+                                updated_at: normalize_epoch_secs(
+                                    parsed.last_at.max(parsed.created_at),
+                                ),
+                                summary: parsed.summary_text,
+                                stalled: false,
+                                busy_since: None,
+                            },
+                        ));
+                    }
+                    Ok(sessions)
+                })
+            })
+            .await;
+            match local {
+                Ok(Ok(sessions)) => {
+                    for (index, session) in sessions {
+                        refreshed[index] = Some(session);
+                    }
+                }
+                Ok(Err(error)) => tracing::warn!(%error, "ZCode refresh unavailable"),
+                Err(error) => tracing::warn!(%error, "ZCode refresh worker failed"),
             }
         }
-        Ok(refreshed)
+        let mut sessions: Vec<_> = refreshed.into_iter().flatten().collect();
+        for session in &mut sessions {
+            if self.is_session_busy(&peer.id, &session.session_id) {
+                session.run_state = RunState::Busy;
+            }
+        }
+        Ok(sessions)
     }
 
     async fn is_session_idle(&self, peer: &PeerProfile, session_key: &str) -> Result<bool> {
@@ -549,8 +610,7 @@ impl HarnessRuntimeAdapter for ZCodeRuntimeAdapter {
                 channel: "cli".to_string(),
                 delivered: false,
                 defer_reason: Some(
-                    "ZCode CLI (`zcode` or bundled `ZCode.app` `zcode.cjs`) not found"
-                        .to_string(),
+                    "ZCode CLI (`zcode` or bundled `ZCode.app` `zcode.cjs`) not found".to_string(),
                 ),
                 direct_reply: None,
             });
@@ -707,7 +767,6 @@ fn emit_session_state_with(
         run_state,
         updated_at: now_unix_secs(),
         summary: None,
-    
         stalled: false,
         busy_since: None,
     };
@@ -747,10 +806,7 @@ fn resolve_dispatch_cwd(req: &AdapterDispatchRequest, layout: &ZCodeLayout) -> O
     })
     .or_else(|| {
         if !req.is_new_session {
-            read_zcode_session_data(&layout.cli_db_path(), &req.session_key)
-                .ok()
-                .map(|parsed| parsed.cwd)
-                .filter(|s| !s.trim().is_empty())
+            session_workspace(&layout.cli_db_path(), &req.session_key)
         } else {
             None
         }
@@ -759,11 +815,7 @@ fn resolve_dispatch_cwd(req: &AdapterDispatchRequest, layout: &ZCodeLayout) -> O
 }
 
 fn normalize_epoch_secs(ts: i64) -> i64 {
-    if ts > 100_000_000_000 {
-        ts / 1_000
-    } else {
-        ts
-    }
+    if ts > 100_000_000_000 { ts / 1_000 } else { ts }
 }
 
 fn format_dispatch_prompt(req: &AdapterDispatchRequest) -> String {
@@ -810,22 +862,9 @@ fn merge_session_entry(by_id: &mut HashMap<String, SessionRef>, incoming: Sessio
         .or_insert(incoming);
 }
 
-fn normalize_ws_cmp(path: &str) -> String {
-    let mut norm = path.trim().replace('\\', "/");
-    while norm.len() > 1 && norm.ends_with('/') {
-        norm.pop();
-    }
-    if cfg!(any(windows, target_os = "macos")) {
-        norm.to_ascii_lowercase()
-    } else {
-        norm
-    }
-}
-
 fn workspace_matches(a: &str, b: &str) -> bool {
-    let na = normalize_ws_cmp(a);
-    let nb = normalize_ws_cmp(b);
-    !na.is_empty() && na == nb
+    let key = workspace_path_key(a);
+    !key.is_empty() && key == workspace_path_key(b)
 }
 
 fn apply_session_filter(sessions: &mut Vec<SessionRef>, filter: &SessionFilter) {

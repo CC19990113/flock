@@ -271,6 +271,12 @@ pub struct FederationInboundToken {
     pub remote_node_id: Option<String>,
     #[serde(default = "default_federation_scopes")]
     pub scopes: Vec<String>,
+    /// Omitted allows every workspace. An empty list denies all workspaces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_workspaces: Option<Vec<String>>,
+    /// Omitted allows every source. An empty list denies all sources.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_sources: Option<Vec<String>>,
 }
 
 impl FederationInboundToken {
@@ -282,6 +288,8 @@ impl FederationInboundToken {
             created_at: self.created_at,
             remote_node_id: self.remote_node_id.clone(),
             scopes: self.scopes.clone(),
+            allowed_workspaces: self.allowed_workspaces.clone(),
+            allowed_sources: self.allowed_sources.clone(),
         }
     }
 }
@@ -296,6 +304,12 @@ pub struct FederationInboundTokenSummary {
     pub remote_node_id: Option<String>,
     #[serde(default)]
     pub scopes: Vec<String>,
+    /// Omitted allows every workspace. An empty list denies all workspaces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_workspaces: Option<Vec<String>>,
+    /// Omitted allows every source. An empty list denies all sources.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_sources: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1894,6 +1908,32 @@ pub struct FederationGoalCancelRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn federation_inbound_acl_roundtrip_and_legacy_defaults() {
+        let legacy = serde_json::json!({
+            "id": "reader", "label": "reader", "token": String::new(), "created_at": 1
+        });
+        let mut entry: FederationInboundToken = serde_json::from_value(legacy).unwrap();
+        assert_eq!(entry.allowed_workspaces, None);
+        assert_eq!(entry.allowed_sources, None);
+        let summary = serde_json::to_value(entry.to_summary()).unwrap();
+        assert!(summary.get("allowed_workspaces").is_none());
+        assert!(summary.get("allowed_sources").is_none());
+        let old: FederationInboundTokenSummary = serde_json::from_value(summary).unwrap();
+        assert_eq!(old.allowed_sources, None);
+        entry.allowed_workspaces = Some(vec!["/repo".into()]);
+        entry.allowed_sources = Some(vec![]);
+        let saved = serde_json::to_value(&entry).unwrap();
+        assert_eq!(saved["allowed_sources"], serde_json::json!([]));
+        assert_eq!(
+            serde_json::from_value::<FederationInboundToken>(saved).unwrap(),
+            entry
+        );
+        let summary = entry.to_summary();
+        assert_eq!(summary.allowed_sources, Some(vec![]));
+        assert_eq!(summary.allowed_workspaces, entry.allowed_workspaces);
+    }
 
     #[test]
     fn federation_token_generation_and_redaction() {

@@ -3,8 +3,7 @@ import { expect, test, type Desktop } from "../shared/desktop";
 import { settle, visit } from "../shared/navigation";
 
 const shell = (process.env.VITE_FLOCK_UI_SHELL ?? "1") === "1";
-const pageWorkspace = shell &&
-  (process.env.VITE_FLOCK_UI_SESSIONGRAPH ?? "1") === "1";
+const pageWorkspace = shell && (process.env.VITE_FLOCK_UI_SESSIONGRAPH ?? "1") !== "1";
 const wizardWorkspace = shell && process.env.VITE_FLOCK_UI_SYNC_WIZARD === "1";
 
 const parsing: SessionGraphProgressPayload = {
@@ -17,29 +16,18 @@ async function openSync(desktop: Desktop, progress: SessionGraphProgressPayload)
   desktop.http.set("GET /api/v1/sessiongraph/setup", () => ({ json: {
     initialized: true, enabled_sources: [], updated_at: 1, syncing: true, progress,
   } }));
-  // The memory dashboard reads the timeline before a query is submitted.
-  const endpoint = "POST /api/v1/sessiongraph/query";
-  const read = desktop.http.get(endpoint)!;
-  desktop.http.set(endpoint, (url, body) => {
-    if (JSON.parse(body ?? "{}").operation === "timeline") {
-      return { json: { operation: "timeline", sessions: [], truncated: false } };
-    }
-    return read(url, body);
-  });
   await desktop.open();
   await visit(page, "sessiongraph");
   const main = page.locator("main");
-  await expect(main.locator("[data-query-layout]")).toHaveCount(pageWorkspace ? 0 : 1);
-  await expect(main.locator(".gm-workbench")).toHaveCount(pageWorkspace ? 1 : 0);
-  await expect(main.locator(".gm-mode-seg")).toHaveCount(pageWorkspace ? 1 : 0);
-  await expect(main.locator(".sg-mode-toggle")).toHaveCount(0);
+  await expect(main.locator("[data-query-layout]")).toHaveCount(pageWorkspace ? 1 : 0);
+  await expect(main.locator(".gm-workbench")).toHaveCount(pageWorkspace ? 0 : 1);
   const pill = page.locator("header .sync-pill");
   const index = main.locator('[role="progressbar"]');
   await expect(pill).toBeVisible();
-  await expect(index).toBeVisible();
+  if (pageWorkspace) await expect(index).toBeVisible();
+  else await expect(index).toHaveCount(0);
   const dialog = page.getByRole("dialog");
-  const wizard = dialog.locator(wizardWorkspace
-    ? '[data-sync-wizard="syncing"] [role="progressbar"]'
+  const wizard = dialog.locator(wizardWorkspace ? '[data-sync-wizard="syncing"] [role="progressbar"]'
     : '.sg-orbit-stage svg[role="img"]');
   async function openWizard() {
     await expect(dialog).toHaveCount(0);
@@ -48,7 +36,8 @@ async function openSync(desktop: Desktop, progress: SessionGraphProgressPayload)
     await expect(wizard).toBeVisible();
     await expect(dialog.locator(wizardWorkspace ? ".sg-orbit-stage" : "[data-sync-wizard]")).toHaveCount(0);
     test.info().annotations.push({ type: "sessiongraph", description:
-      `${pageWorkspace ? "SessionGraphPage" : "SessionGraphView"} + ${wizardWorkspace ? "SyncWizard" : "SessionGraphWizard"}` });
+      [pageWorkspace ? "SessionGraphPage" : "SessionGraphView",
+        wizardWorkspace ? "SyncWizard" : "SessionGraphWizard"].join(" + ") });
   }
   return { pill, index, wizard, openWizard };
 }
@@ -71,7 +60,7 @@ test("08 sessiongraph shares measured progress and ignores an older poll after a
     const { pill, index, wizard, openWizard } = await openSync(desktop, parsing);
     const check = async (value: string) => {
       await expect(pill).toContainText(value + "%");
-      await expect(index).toHaveAttribute("aria-valuenow", value);
+      if (pageWorkspace) await expect(index).toHaveAttribute("aria-valuenow", value);
       if (wizardWorkspace) {
         await expect(wizard).toHaveAttribute("aria-valuenow", value);
       } else {
@@ -92,9 +81,6 @@ test("08 sessiongraph shares measured progress and ignores an older poll after a
     expect(peak).toBe(1);
     expect(desktop.socketOpens).toBe(1);
     expect(desktop.peakSockets).toBe(1);
-    desktop.send({ type: "session_graph_progress", payload: { ...latest, phase: "done" } });
-    await expect(index).toHaveCount(0);
-    await expect(pill).toHaveCount(0);
     test.info().annotations.push({ type: "progress", description:
       "50% → 96% → 96% after stale poll, peak polls=" + peak + ", WS opens=" + desktop.socketOpens });
   } finally {
@@ -106,8 +92,10 @@ test("08 sessiongraph keeps an unknown total indeterminate on the page, wizard a
   const progress = { ...parsing, phase: "discovering", total_sessions: 0, processed_sessions: 0, entries_indexed: 0 };
   desktop.http.set("GET /api/v1/sessiongraph/sync-status", () => ({ json: { syncing: true, progress } }));
   const { pill, index, wizard, openWizard } = await openSync(desktop, progress);
-  await expect(index).toHaveAttribute("data-state", "indeterminate");
-  expect(await index.getAttribute("aria-valuenow")).toBeNull();
+  if (pageWorkspace) {
+    await expect(index).toHaveAttribute("data-state", "indeterminate");
+    expect(await index.getAttribute("aria-valuenow")).toBeNull();
+  }
   const title = await pill.innerText();
   await page.screenshot({ path: info.outputPath("discovery.png") });
   await openWizard();
@@ -118,7 +106,7 @@ test("08 sessiongraph keeps an unknown total indeterminate on the page, wizard a
     await expect(wizard).toContainText("—");
   }
   await info.attach("discovery", { contentType: "application/json", body: JSON.stringify({
-    progress, title, index: await index.getAttribute("data-state"),
+    progress, title, index: pageWorkspace ? await index.getAttribute("data-state") : null,
     wizard: wizardWorkspace ? await wizard.getAttribute("data-state") : await wizard.textContent(),
   }) });
   expect(title, "Unknown total must not imply a measured percentage").not.toMatch(/\d+\s*%/);

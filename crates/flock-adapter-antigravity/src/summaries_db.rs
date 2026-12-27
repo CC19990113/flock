@@ -2,14 +2,117 @@
 //! `<app_data_dir>` roots (`antigravity`, `antigravity-cli`, `antigravity-ide`), plus
 //! read-only project lookup from `$GEMINI_HOME/config/projects/*.json`.
 
-use crate::layout::AntigravityLayout;
+use crate::layout::{AntigravityLayout, validate_session_id};
 use chrono::DateTime;
 use flock_core::RunState;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+const WAL_SNAPSHOT_RETRIES: usize = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: SystemTime,
+}
+
+fn file_stamp(path: &Path) -> io::Result<Option<FileStamp>> {
+    let metadata = match fs::metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        result => result?,
+    };
+    Ok(Some(FileStamp {
+        len: metadata.len(),
+        modified: metadata.modified()?,
+    }))
+}
+
+fn wal_path(db: &Path) -> PathBuf {
+    let mut path = db.as_os_str().to_owned();
+    path.push("-wal");
+    path.into()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DbStamp {
+    db: FileStamp,
+    wal: Option<FileStamp>,
+}
+
+fn db_stamp(path: &Path) -> io::Result<Option<DbStamp>> {
+    let Some(db) = file_stamp(path)? else {
+        return Ok(None);
+    };
+    Ok(Some(DbStamp {
+        db,
+        wal: file_stamp(&wal_path(path))?,
+    }))
+}
+
+// Do not copy source ACLs or read-only attributes into the private directory.
+// Bound the copy even when a writer is continuously appending.
+fn copy_file(src: &Path, dest: &Path, stamp: FileStamp) -> io::Result<()> {
+    let mut src = fs::File::open(src)?.take(stamp.len);
+    let mut dest = fs::File::create_new(dest)?;
+    if io::copy(&mut src, &mut dest)? != stamp.len {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(())
+}
+
+struct ReadOnlyDbSnapshot {
+    // Fields drop in declaration order: release SQLite handles before cleanup on Windows.
+    conn: Connection,
+    _dir: tempfile::TempDir,
+}
+
+fn snapshot_db_with_wal(db_path: &Path) -> io::Result<Option<ReadOnlyDbSnapshot>> {
+    let mut result = try_snapshot(db_path);
+    for _ in 1..WAL_SNAPSHOT_RETRIES {
+        if result.is_ok() {
+            break;
+        }
+        result = try_snapshot(db_path);
+    }
+    result
+}
+
+fn try_snapshot(db_path: &Path) -> io::Result<Option<ReadOnlyDbSnapshot>> {
+    let Some(before) = db_stamp(db_path)? else {
+        return Ok(None);
+    };
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("flock-agy-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    let dir = builder.tempdir()?;
+    let copy = dir.path().join("conversation_summaries.db");
+    copy_file(db_path, &copy, before.db)?;
+    if let Some(wal) = before.wal {
+        copy_file(&wal_path(db_path), &wal_path(&copy), wal)?;
+    }
+    if db_stamp(db_path)? != Some(before) {
+        return Err(io::Error::other(
+            "source database or WAL changed during snapshot",
+        ));
+    }
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(copy, flags).map_err(io::Error::other)?;
+    conn.busy_timeout(Duration::from_millis(250))
+        .map_err(io::Error::other)?;
+    conn.execute_batch("PRAGMA query_only = ON;")
+        .map_err(io::Error::other)?;
+    Ok(Some(ReadOnlyDbSnapshot { conn, _dir: dir }))
+}
 
 /// Authoritative conversation metadata read from Antigravity's `conversation_summaries.db`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,49 +172,43 @@ pub fn map_summary_run_state(status: Option<&str>, not_fully_idle: bool) -> RunS
 /// macOS, Linux, and Windows. Non-`file://` absolute paths are returned as-is.
 pub fn decode_file_uri(uri: &str) -> Option<String> {
     let trimmed = uri.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.contains('\0') {
         return None;
     }
-    let rest = if let Some(after) = trimmed
-        .strip_prefix("file://")
-        .or_else(|| trimmed.strip_prefix("FILE://"))
+    let decoded = if trimmed
+        .get(..7)
+        .is_some_and(|s| s.eq_ignore_ascii_case("file://"))
     {
-        after
-    } else {
-        // Already a plain filesystem path (Unix `/` or Windows `C:\` / `C:/`).
-        if trimmed.starts_with('/') || is_windows_drive_path(trimmed) {
-            return Some(trimmed.to_string());
+        let rest = trimmed[7..].split(['?', '#']).next()?;
+        let raw = if rest
+            .get(..10)
+            .is_some_and(|s| s.eq_ignore_ascii_case("localhost/"))
+        {
+            rest[9..].to_owned()
+        } else if rest.starts_with('/') || is_windows_drive_path(rest) {
+            rest.to_owned()
+        } else {
+            format!("//{rest}")
+        };
+        let decoded = percent_decode(&raw)?;
+        if decoded.contains('\0') {
+            return None;
         }
+        // file:///C:/ and file:///c%3A/ denote a drive, not a Unix path.
+        if let Some(drive) = decoded.strip_prefix('/')
+            && is_windows_drive_path(drive)
+        {
+            return Some(drive.to_owned());
+        }
+        decoded
+    } else if trimmed.starts_with('/')
+        || trimmed.starts_with(r"\\")
+        || is_windows_drive_path(trimmed)
+    {
+        trimmed.to_owned()
+    } else {
         return None;
     };
-
-    // Strip optional query/fragment.
-    let without_qf = rest.split(['?', '#']).next().unwrap_or(rest);
-
-    let raw_path = if let Some(local) = without_qf
-        .strip_prefix("localhost/")
-        .or_else(|| without_qf.strip_prefix("LOCALHOST/"))
-    {
-        format!("/{local}")
-    } else if without_qf.starts_with('/') {
-        without_qf.to_string()
-    } else {
-        // UNC host path: `file://server/share/dir` -> `//server/share/dir`
-        format!("//{without_qf}")
-    };
-
-    let decoded = percent_decode(&raw_path);
-    if decoded.is_empty() {
-        return None;
-    }
-
-    // Windows file URI form: `/C:/Users/dev` or `/c:/Users/dev` -> `C:/Users/dev`
-    if let Some(stripped) = decoded.strip_prefix('/') {
-        if is_windows_drive_path(stripped) {
-            return Some(stripped.to_string());
-        }
-    }
-
     Some(decoded)
 }
 
@@ -143,10 +240,10 @@ pub fn parse_workspace_uris(raw: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for uri in raw_uris {
-        if let Some(path) = decode_file_uri(&uri) {
-            if seen.insert(path.clone()) {
-                out.push(path);
-            }
+        if let Some(path) = decode_file_uri(&uri)
+            && seen.insert(path.clone())
+        {
+            out.push(path);
         }
     }
     out
@@ -156,18 +253,20 @@ pub fn parse_workspace_uris(raw: &str) -> Vec<String> {
 /// SQLITE_OPEN_NO_MUTEX`). Gracefully returns an empty `Vec` if the file is absent, locked,
 /// corrupted, or has an unexpected schema.
 pub fn read_summaries_from_db(db_path: &Path) -> Vec<ConversationSummary> {
-    if !db_path.is_file() {
-        return Vec::new();
-    }
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let Ok(conn) = Connection::open_with_flags(db_path, flags) else {
-        return Vec::new();
-    };
-    let _ = conn.busy_timeout(std::time::Duration::from_millis(250));
+    try_read_summaries(db_path).unwrap_or_default()
+}
 
-    let existing_cols = inspect_table_columns(&conn, "conversation_summaries");
+fn try_read_summaries(db_path: &Path) -> io::Result<Vec<ConversationSummary>> {
+    let Some(snapshot) = snapshot_db_with_wal(db_path)? else {
+        return Ok(Vec::new());
+    };
+    let conn = &snapshot.conn;
+    let existing_cols = inspect_table_columns(conn, "conversation_summaries");
     if !existing_cols.contains("conversation_id") {
-        return Vec::new();
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unreadable conversation_summaries schema",
+        ));
     }
 
     // Dynamically build SELECT list so missing optional columns never fail the query.
@@ -195,59 +294,57 @@ pub fn read_summaries_from_db(db_path: &Path) -> Vec<ConversationSummary> {
         col_expr("app_data_dir"),
     );
 
-    let Ok(mut stmt) = conn.prepare(&sql) else {
-        return Vec::new();
-    };
+    let mut stmt = conn.prepare(&sql).map_err(io::Error::other)?;
 
     let default_app_dir = db_path
         .parent()
         .and_then(|p| p.file_name())
         .map(|n| n.to_string_lossy().into_owned());
 
-    let Ok(rows) = stmt.query_map([], |row| {
-        let conversation_id: String = row.get(0)?;
-        let title = get_opt_nonempty_string(row, 1);
-        let preview = get_opt_nonempty_string(row, 2);
-        let step_count = get_opt_i64(row, 3).unwrap_or(0);
-        let last_modified_time = get_opt_timestamp_ms(row, 4).unwrap_or(0);
-        let workspace_uris_raw = get_opt_nonempty_string(row, 5).unwrap_or_default();
-        let workspace_paths = parse_workspace_uris(&workspace_uris_raw);
-        let primary_workspace = workspace_paths.first().cloned();
-        let status = get_opt_nonempty_string(row, 6);
-        let project_id = get_opt_nonempty_string(row, 7);
-        let parent_conversation_id = get_opt_nonempty_string(row, 8);
-        let not_fully_idle = get_opt_bool(row, 9).unwrap_or(false);
-        let killed = get_opt_bool(row, 10).unwrap_or(false);
-        let app_data_dir = get_opt_nonempty_string(row, 11).or_else(|| default_app_dir.clone());
-        let run_state = map_summary_run_state(status.as_deref(), not_fully_idle);
+    let rows = stmt
+        .query_map([], |row| {
+            let conversation_id: String = row.get(0)?;
+            let title = get_opt_nonempty_string(row, 1);
+            let preview = get_opt_nonempty_string(row, 2);
+            let step_count = get_opt_i64(row, 3).unwrap_or(0);
+            let last_modified_time = get_opt_timestamp_ms(row, 4).unwrap_or(0);
+            let workspace_uris_raw = get_opt_nonempty_string(row, 5).unwrap_or_default();
+            let workspace_paths = parse_workspace_uris(&workspace_uris_raw);
+            let primary_workspace = workspace_paths.first().cloned();
+            let status = get_opt_nonempty_string(row, 6);
+            let project_id = get_opt_nonempty_string(row, 7);
+            let parent_conversation_id = get_opt_nonempty_string(row, 8);
+            let not_fully_idle = get_opt_bool(row, 9).unwrap_or(false);
+            let killed = get_opt_bool(row, 10).unwrap_or(false);
+            let app_data_dir = get_opt_nonempty_string(row, 11).or_else(|| default_app_dir.clone());
+            let run_state = map_summary_run_state(status.as_deref(), not_fully_idle);
 
-        Ok(ConversationSummary {
-            conversation_id,
-            title,
-            preview,
-            step_count,
-            last_modified_time,
-            workspace_paths,
-            primary_workspace,
-            status,
-            not_fully_idle,
-            run_state,
-            project_id,
-            parent_conversation_id,
-            killed,
-            app_data_dir,
+            Ok(ConversationSummary {
+                conversation_id,
+                title,
+                preview,
+                step_count,
+                last_modified_time,
+                workspace_paths,
+                primary_workspace,
+                status,
+                not_fully_idle,
+                run_state,
+                project_id,
+                parent_conversation_id,
+                killed,
+                app_data_dir,
+            })
         })
-    }) else {
-        return Vec::new();
-    };
+        .map_err(io::Error::other)?;
 
     let mut out = Vec::new();
     for row in rows.flatten() {
-        if !row.conversation_id.trim().is_empty() {
+        if validate_session_id(&row.conversation_id) {
             out.push(row);
         }
     }
-    out
+    Ok(out)
 }
 
 /// Storage provenance of an Antigravity conversation ID.
@@ -262,20 +359,17 @@ pub enum AntigravitySessionOrigin {
 }
 
 fn db_contains_conversation(db_path: &Path, session_id: &str) -> bool {
-    if !db_path.is_file() {
-        return false;
-    }
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let Ok(conn) = Connection::open_with_flags(db_path, flags) else {
+    let Ok(Some(snapshot)) = snapshot_db_with_wal(db_path) else {
         return false;
     };
-    let _ = conn.busy_timeout(std::time::Duration::from_millis(250));
-    conn.query_row(
-        "SELECT 1 FROM conversation_summaries WHERE conversation_id = ?1 LIMIT 1",
-        [session_id],
-        |_| Ok(()),
-    )
-    .is_ok()
+    snapshot
+        .conn
+        .query_row(
+            "SELECT 1 FROM conversation_summaries WHERE conversation_id = ?1 LIMIT 1",
+            [session_id],
+            |_| Ok(()),
+        )
+        .is_ok()
 }
 
 /// Inspects Antigravity's read-only `conversation_summaries.db` files to determine whether
@@ -285,15 +379,14 @@ pub fn detect_session_origin(
     layout: &AntigravityLayout,
     session_id: &str,
 ) -> AntigravitySessionOrigin {
-    let trimmed = session_id.trim();
-    if trimmed.is_empty() {
+    if !validate_session_id(session_id) {
         return AntigravitySessionOrigin::Unknown;
     }
     let cli_db = layout
         .gemini_home
         .join("antigravity-cli")
         .join("conversation_summaries.db");
-    if db_contains_conversation(&cli_db, trimmed) {
+    if db_contains_conversation(&cli_db, session_id) {
         return AntigravitySessionOrigin::CliResumable;
     }
     for app_dir in ["antigravity", "antigravity-ide"] {
@@ -301,7 +394,7 @@ pub fn detect_session_origin(
             .gemini_home
             .join(app_dir)
             .join("conversation_summaries.db");
-        if db_contains_conversation(&app_db, trimmed) {
+        if db_contains_conversation(&app_db, session_id) {
             return AntigravitySessionOrigin::AppOnly;
         }
     }
@@ -319,28 +412,112 @@ pub fn read_all_summaries(layout: &AntigravityLayout) -> HashMap<String, Convers
 pub fn read_summaries_from_paths<P: AsRef<Path>>(
     db_paths: &[P],
 ) -> HashMap<String, ConversationSummary> {
-    let mut merged: HashMap<String, ConversationSummary> = HashMap::new();
+    read_summaries_reporting(db_paths, |_, _| {})
+}
+
+pub(crate) fn read_summaries_reporting<P: AsRef<Path>>(
+    db_paths: &[P],
+    mut on_error: impl FnMut(&Path, io::Error),
+) -> HashMap<String, ConversationSummary> {
+    let mut merged = HashMap::new();
     for db_path in db_paths {
-        for summary in read_summaries_from_db(db_path.as_ref()) {
-            match merged.get(&summary.conversation_id) {
-                Some(existing) if existing.last_modified_time > summary.last_modified_time => {}
-                Some(existing) if existing.last_modified_time == summary.last_modified_time => {
-                    // On tie, prefer richer metadata (workspace or title present).
-                    let existing_score = usize::from(existing.primary_workspace.is_some())
-                        + usize::from(existing.title.is_some());
-                    let new_score = usize::from(summary.primary_workspace.is_some())
-                        + usize::from(summary.title.is_some());
-                    if new_score > existing_score {
-                        merged.insert(summary.conversation_id.clone(), summary);
-                    }
-                }
-                _ => {
-                    merged.insert(summary.conversation_id.clone(), summary);
+        match try_read_summaries(db_path.as_ref()) {
+            Ok(rows) => {
+                for summary in rows {
+                    merge_summary(&mut merged, summary);
                 }
             }
+            Err(error) => on_error(db_path.as_ref(), error),
         }
     }
     merged
+}
+
+fn merge_summary(merged: &mut HashMap<String, ConversationSummary>, summary: ConversationSummary) {
+    let rank = |s: &ConversationSummary| {
+        (
+            s.last_modified_time,
+            usize::from(s.primary_workspace.is_some()) + usize::from(s.title.is_some()),
+        )
+    };
+    if merged
+        .get(&summary.conversation_id)
+        .is_none_or(|old| rank(&summary) > rank(old))
+    {
+        merged.insert(summary.conversation_id.clone(), summary);
+    }
+}
+
+/// CLI membership must survive deduplication even when an app row is newer.
+#[derive(Default)]
+pub(crate) struct SummaryIndex {
+    pub(crate) summaries: HashMap<String, ConversationSummary>,
+    cli_ids: HashSet<String>,
+}
+
+impl SummaryIndex {
+    pub(crate) fn origin(&self, id: &str) -> AntigravitySessionOrigin {
+        if self.cli_ids.contains(id) {
+            AntigravitySessionOrigin::CliResumable
+        } else if self.summaries.contains_key(id) {
+            AntigravitySessionOrigin::AppOnly
+        } else {
+            AntigravitySessionOrigin::Unknown
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct SummaryCache {
+    stamps: Vec<(PathBuf, Option<DbStamp>)>,
+    index: Arc<SummaryIndex>,
+}
+
+impl SummaryCache {
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.stamps.is_empty()
+    }
+
+    /// Called under one lock on the blocking pool. A miss, including an empty database,
+    /// is conclusive until the source changes. Do not cache failed or racing reads.
+    pub(crate) fn load(&mut self, layout: &AntigravityLayout) -> Arc<SummaryIndex> {
+        let paths = layout.summaries_db_paths();
+        let stamps = || {
+            paths
+                .iter()
+                .map(|p| Ok((p.clone(), db_stamp(p)?)))
+                .collect::<io::Result<Vec<_>>>()
+        };
+        let before = stamps();
+        if before.as_ref().is_ok_and(|s| *s == self.stamps) {
+            return self.index.clone();
+        }
+        let mut fresh = SummaryIndex::default();
+        let mut loaded = true;
+        for path in &paths {
+            let Ok(rows) = try_read_summaries(path) else {
+                loaded = false;
+                continue;
+            };
+            let cli = path.parent() == Some(layout.gemini_home.join("antigravity-cli").as_path());
+            for row in rows {
+                if cli {
+                    fresh.cli_ids.insert(row.conversation_id.clone());
+                }
+                merge_summary(&mut fresh.summaries, row);
+            }
+        }
+        let index = Arc::new(fresh);
+        if loaded
+            && let Ok(before) = before
+            && stamps().is_ok_and(|after| after == before)
+        {
+            self.stamps = before;
+            self.index = index.clone();
+        }
+        index
+    }
 }
 
 /// One registered project workspace read strictly read-only from `$GEMINI_HOME/config/projects/*.json`.
@@ -405,10 +582,10 @@ pub fn read_registered_workspaces(projects_dir: &Path) -> Vec<RegisteredAntigrav
             collect_project_resource_paths(resources, &mut candidate_paths);
         }
         for key in ["workspaceUri", "workspacePath", "rootPath", "path", "cwd"] {
-            if let Some(s) = val.get(key).and_then(Value::as_str) {
-                if let Some(decoded) = decode_file_uri(s) {
-                    candidate_paths.push(decoded);
-                }
+            if let Some(s) = val.get(key).and_then(Value::as_str)
+                && let Some(decoded) = decode_file_uri(s)
+            {
+                candidate_paths.push(decoded);
             }
         }
 
@@ -484,10 +661,10 @@ pub fn resolve_project_id_for_cwd(projects_dir: &Path, cwd: &str) -> Option<Stri
             collect_project_resource_paths(resources, &mut candidate_paths);
         }
         for key in ["workspaceUri", "workspacePath", "rootPath", "path", "cwd"] {
-            if let Some(s) = val.get(key).and_then(Value::as_str) {
-                if let Some(decoded) = decode_file_uri(s) {
-                    candidate_paths.push(decoded);
-                }
+            if let Some(s) = val.get(key).and_then(Value::as_str)
+                && let Some(decoded) = decode_file_uri(s)
+            {
+                candidate_paths.push(decoded);
             }
         }
 
@@ -498,7 +675,10 @@ pub fn resolve_project_id_for_cwd(projects_dir: &Path, cwd: &str) -> Option<Stri
             }
             if path_matches_or_contains(&norm, &target) {
                 let score = norm.len();
-                if best.as_ref().is_none_or(|(best_score, _)| score > *best_score) {
+                if best
+                    .as_ref()
+                    .is_none_or(|(best_score, _)| score > *best_score)
+                {
                     best = Some((score, project_id.clone()));
                 }
             }
@@ -537,10 +717,10 @@ fn collect_project_resource_paths(val: &Value, out: &mut Vec<String>) {
                         | "directory"
                         | "cwd"
                 ) {
-                    if let Some(s) = v.as_str() {
-                        if let Some(decoded) = decode_file_uri(s) {
-                            out.push(decoded);
-                        }
+                    if let Some(s) = v.as_str()
+                        && let Some(decoded) = decode_file_uri(s)
+                    {
+                        out.push(decoded);
                     }
                 } else if v.is_array() || v.is_object() {
                     collect_project_resource_paths(v, out);
@@ -551,27 +731,51 @@ fn collect_project_resource_paths(val: &Value, out: &mut Vec<String>) {
     }
 }
 
-fn normalize_path_for_match(raw: &str) -> String {
-    let decoded = decode_file_uri(raw).unwrap_or_else(|| raw.trim().to_string());
-    let mut s = decoded.replace('\\', "/");
-    while s.len() > 1 && s.ends_with('/') {
-        s.pop();
+/// Lexical comparison only. Never resolve a UNC host or collapse a device prefix
+/// into a local path. Keep drive roots distinct from drive-relative names.
+pub(crate) fn normalize_path_for_match(raw: &str) -> String {
+    let Some(decoded) = decode_file_uri(raw) else {
+        return String::new();
+    };
+    let mut path = decoded.replace('\\', "/");
+    if let Some(verbatim) = path.strip_prefix("//?/") {
+        if let Some(share) = verbatim.get(..4).filter(|s| s.eq_ignore_ascii_case("UNC/")) {
+            path = format!("//{}", &verbatim[share.len()..]);
+        } else if is_windows_drive_path(verbatim) {
+            path = verbatim.to_owned();
+        } else {
+            return String::new();
+        }
     }
-    if cfg!(windows) || cfg!(target_os = "macos") {
-        s.to_ascii_lowercase()
-    } else {
-        s
+    let unc = path.starts_with("//");
+    if unc {
+        let mut parts = path[2..].split('/');
+        let host = parts.next().unwrap_or_default();
+        let share = parts.next().unwrap_or_default();
+        if matches!(host, "" | "." | "?") || host.contains(':') || share.is_empty() {
+            return String::new();
+        }
     }
+    if path.split('/').any(|part| matches!(part, "." | "..")) {
+        return String::new();
+    }
+    let drive = is_windows_drive_path(&path);
+    let min_len = if drive { 3 } else { 1 };
+    while path.len() > min_len && path.ends_with('/') {
+        path.pop();
+    }
+    if drive || unc || cfg!(windows) || cfg!(target_os = "macos") {
+        path.make_ascii_lowercase();
+    }
+    path
 }
 
-fn path_matches_or_contains(project_root: &str, cwd: &str) -> bool {
-    if project_root == cwd {
-        return true;
-    }
-    if let Some(rest) = cwd.strip_prefix(project_root) {
-        return rest.starts_with('/');
-    }
-    false
+pub(crate) fn path_matches_or_contains(root: &str, cwd: &str) -> bool {
+    !root.is_empty()
+        && root.starts_with("//") == cwd.starts_with("//")
+        && cwd
+            .strip_prefix(root)
+            .is_some_and(|rest| rest.is_empty() || root.ends_with('/') || rest.starts_with('/'))
 }
 
 fn inspect_table_columns(conn: &Connection, table: &str) -> HashSet<String> {
@@ -667,22 +871,23 @@ fn is_windows_drive_path(s: &str) -> bool {
         && (bytes[2] == b'/' || bytes[2] == b'\\')
 }
 
-fn percent_decode(input: &str) -> String {
+fn percent_decode(input: &str) -> Option<String> {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
-                out.push((hi << 4) | lo);
-                i += 3;
-                continue;
-            }
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
         }
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    String::from_utf8(out).ok()
 }
 
 fn hex_val(b: u8) -> Option<u8> {
@@ -698,6 +903,30 @@ fn hex_val(b: u8) -> Option<u8> {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn windows_and_unc_comparisons_keep_roots_and_component_boundaries() {
+        let norm = normalize_path_for_match;
+        assert_eq!(
+            norm(r"\\?\UNC\Server\Share\Work\"),
+            norm("file://server/share/work")
+        );
+        assert_eq!(norm(r"\\Server\Share"), "//server/share");
+        assert_eq!(norm(r"\\?\C:\Projects"), norm("file:///c:/projects/"));
+        assert_eq!(norm("C:/"), "c:/");
+        assert!(path_matches_or_contains(&norm("C:/"), &norm("C:/repo")));
+        assert!(!path_matches_or_contains("/", "//server/share"));
+        assert!(!path_matches_or_contains(
+            "//server/share",
+            "//server/share2"
+        ));
+        assert!(norm(r"\\.\pipe\thing").is_empty());
+        assert!(norm(r"\\server").is_empty());
+        assert!(norm(r"D:relative").is_empty());
+        assert!(norm("file://server/share/%2e%2e/elsewhere").is_empty());
+        assert!(norm("file:///C:/dir%00tail").is_empty());
+        assert!(norm("file:///C:/%FF").is_empty());
+    }
 
     #[test]
     fn resolve_project_id_for_cwd_matches_git_folder_uri() {
@@ -750,13 +979,20 @@ mod tests {
     #[test]
     fn detect_session_origin_distinguishes_app_only_and_cli_resumable() {
         let dir = TempDir::new().unwrap();
-        let layout = AntigravityLayout::from_roots(dir.path().join("home"), dir.path().join("gemini"));
+        let layout =
+            AntigravityLayout::from_roots(dir.path().join("home"), dir.path().join("gemini"));
         seed_summary_db(
-            &layout.gemini_home.join("antigravity").join("conversation_summaries.db"),
+            &layout
+                .gemini_home
+                .join("antigravity")
+                .join("conversation_summaries.db"),
             &["conv-app-only", "conv-mirrored"],
         );
         seed_summary_db(
-            &layout.gemini_home.join("antigravity-cli").join("conversation_summaries.db"),
+            &layout
+                .gemini_home
+                .join("antigravity-cli")
+                .join("conversation_summaries.db"),
             &["conv-mirrored", "conv-cli-only"],
         );
 
@@ -776,6 +1012,108 @@ mod tests {
             detect_session_origin(&layout, "conv-missing"),
             AntigravitySessionOrigin::Unknown
         );
+    }
+
+    #[test]
+    fn read_summaries_sees_uncheckpointed_wal_without_touching_source_shm() {
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join("conversation_summaries.db");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "PRAGMA locking_mode = EXCLUSIVE;
+             PRAGMA journal_mode = WAL;
+             PRAGMA wal_autocheckpoint = 0;
+             CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY);
+             INSERT INTO conversation_summaries (conversation_id) VALUES ('conv-wal-only');",
+        )
+        .unwrap();
+        let wal = wal_path(&db);
+        let shm = dir.path().join("conversation_summaries.db-shm");
+        assert!(wal.is_file(), "fixture must retain an uncheckpointed WAL");
+        assert!(
+            !shm.exists(),
+            "the source directory must not need a shared-memory sidecar"
+        );
+
+        let before = db_stamp(&db).unwrap();
+        let db_bytes = fs::read(&db).unwrap();
+        let wal_bytes = fs::read(&wal).unwrap();
+        let snapshot = snapshot_db_with_wal(&db).unwrap().unwrap();
+        let scratch = snapshot._dir.path().to_owned();
+        assert!(
+            snapshot
+                .conn
+                .is_readonly(rusqlite::DatabaseName::Main)
+                .unwrap()
+        );
+        assert_eq!(
+            snapshot
+                .conn
+                .query_row("PRAGMA query_only", [], |r| r.get::<_, i32>(0))
+                .unwrap(),
+            1
+        );
+        drop(snapshot);
+        assert!(!scratch.exists());
+        assert!(db_contains_conversation(&db, "conv-wal-only"));
+        let rows = read_summaries_from_db(&db);
+        assert_eq!(
+            rows.iter()
+                .map(|row| row.conversation_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["conv-wal-only"]
+        );
+        assert!(!shm.exists());
+        assert_eq!(db_stamp(&db).unwrap(), before);
+        assert_eq!(fs::read(&db).unwrap(), db_bytes);
+        assert_eq!(fs::read(&wal).unwrap(), wal_bytes);
+        drop(conn);
+    }
+
+    #[test]
+    fn runtime_cache_reuses_misses_and_invalidates_on_wal_changes() {
+        let dir = TempDir::new().unwrap();
+        let layout = AntigravityLayout::from_gemini_home(dir.path());
+        let mut cache = SummaryCache::default();
+        let empty = cache.load(&layout);
+        assert!(Arc::ptr_eq(&empty, &cache.load(&layout)));
+        let open_db = |name: &str| {
+            let root = dir.path().join(name);
+            fs::create_dir_all(&root).unwrap();
+            let writer = Connection::open(root.join("conversation_summaries.db")).unwrap();
+            writer.execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 PRAGMA wal_autocheckpoint = 0;
+                 CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT);"
+            ).unwrap();
+            writer
+        };
+        let app = open_db("antigravity");
+        let cli = open_db("antigravity-cli");
+        let first = cache.load(&layout);
+        assert_eq!(first.origin("conv"), AntigravitySessionOrigin::Unknown);
+        assert!(Arc::ptr_eq(&first, &cache.load(&layout)));
+        app.execute(
+            "INSERT INTO conversation_summaries VALUES ('conv', 'title')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            cache.load(&layout).origin("conv"),
+            AntigravitySessionOrigin::AppOnly
+        );
+        cli.execute(
+            "INSERT INTO conversation_summaries VALUES ('conv', NULL)",
+            [],
+        )
+        .unwrap();
+        let mirrored = cache.load(&layout);
+        assert_eq!(
+            mirrored.origin("conv"),
+            AntigravitySessionOrigin::CliResumable
+        );
+        assert_eq!(mirrored.summaries["conv"].title.as_deref(), Some("title"));
+        assert!(Arc::ptr_eq(&mirrored, &cache.load(&layout)));
     }
 
     #[test]

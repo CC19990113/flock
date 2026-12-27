@@ -8,7 +8,7 @@ import { features, operationsEnabled } from "./features";
 import { RoomsPage, selectRoomItems, useRoomSnapshot, type RoomsPageProps } from "../features/rooms";
 import { RosterPage, type RosterPageProps } from "../features/roster";
 import { FederationPage, type FederationPageProps } from "../features/federation";
-import { SessionGraphPage, SharedSessionGraphPage, type SessionGraphPageProps } from "../features/sessiongraph";
+import { SessionGraphPage, type SessionGraphPageProps } from "../features/sessiongraph";
 import { HarnessesPage } from "../features/harnesses";
 import { McpPage } from "../features/mcp";
 import { SkillsPage } from "../features/skills";
@@ -16,6 +16,7 @@ import { LogsPage, type LogsDataSource } from "../features/logs";
 import { SettingsPage } from "../features/settings";
 import { RoomsView } from "../components/RoomsView";
 import { GoalsView } from "../components/GoalsView";
+import { SessionGraphView } from "../components/SessionGraphView";
 import { RosterView } from "../components/RosterView";
 import { FederationView } from "../components/FederationView";
 import { HarnessesView } from "../components/HarnessesView";
@@ -35,7 +36,8 @@ interface Destination {
 }
 
 const connectionsEnabled = features.shell && features.connections;
-const sessionGraphEnabled = features.shell && features.sessiongraph;
+// The global memory workbench is the default, including in the classic shell.
+const queryPageEnabled = features.shell && !features.sessiongraph;
 
 const operationsLogsDataSource: LogsDataSource = {
   getCommandLogs: (params) => api.getCommandLogs(params),
@@ -49,7 +51,7 @@ export const routes: Record<NavTab, Destination> = {
     badge: (c) => c.activeRoomsCount,
   },
   goals: { group: "work", icon: Target, Page: LegacyGoals, badge: (c) => c.goalsAttentionCount },
-  sessiongraph: { group: "work", icon: Brain, Page: sessionGraphEnabled ? SessionGraph : LegacySessiongraph },
+  sessiongraph: { group: "work", icon: Brain, Page: queryPageEnabled ? SessionGraphQuery : SessionGraph },
   roster: {
     group: "connections", icon: Users,
     Page: connectionsEnabled ? ConnectionsRoster : LegacyRoster,
@@ -131,8 +133,26 @@ function LegacyGoals({ model }: ShellProps) {
   );
 }
 
-function LegacySessiongraph({ model }: ShellProps) {
-  return <SharedSessionGraphPage {...sessionGraphProps(model)} />;
+function SessionGraph({ model }: ShellProps) {
+  const {
+    online, sgSyncing, handleOpenWizard, federationStatus,
+  } = model;
+  return (
+    <SessionGraphView
+      online={online}
+      syncing={sgSyncing}
+      onOpenWizard={handleOpenWizard}
+      remoteHubs={federationStatus?.hubs}
+      rooms={model.rooms}
+      peers={model.peers}
+      roomsLoading={model.roomRead.status === "loading"}
+      roomsError={model.roomRead.error?.message}
+      peersLoading={model.peersLoading}
+      peersError={model.peersError}
+      existingSessions={model.sessions}
+      onNavigateToRoom={roomId => model.navigate({ tab: "rooms", roomId })}
+    />
+  );
 }
 
 function sessionGraphProps(model: Controller): SessionGraphPageProps {
@@ -145,15 +165,8 @@ function sessionGraphProps(model: Controller): SessionGraphPageProps {
   };
 }
 
-function SessionGraph({ model }: ShellProps) {
-  return (
-    <SessionGraphPage
-      {...sessionGraphProps(model)}
-      rooms={model.rooms}
-      peers={model.peers}
-      onNavigateToRoom={(roomId) => model.navigate({ tab: "rooms", roomId })}
-    />
-  );
+function SessionGraphQuery({ model }: ShellProps) {
+  return <SessionGraphPage {...sessionGraphProps(model)} />;
 }
 
 function connectionRosterProps(model: Controller): RosterPageProps {

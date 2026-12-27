@@ -1,8 +1,12 @@
 //! Normalized session/entry types, DSH JSONL parser, and shared text/timestamp helpers.
 
-use serde_json::Value;
+use std::io::Read;
 
-use crate::decode::decompress_session_log;
+use serde_json::Value;
+use zstd::stream::read::Decoder;
+
+/// Maximum decompressed bytes across all frames of a DSH log by default.
+pub const DEFAULT_MAX_DECOMPRESSED_BYTES: usize = crate::DEFAULT_MAX_FILE_BYTES as usize;
 
 /// Bounds applied while normalizing one session's entries.
 #[derive(Debug, Clone, Copy)]
@@ -61,8 +65,86 @@ pub fn parse_session_log(
     fallback_id: &str,
     limits: &ParseLimits,
 ) -> Result<ParsedSession, String> {
-    let raw = decompress_session_log(buffer)?;
-    Ok(parse_jsonl(&String::from_utf8_lossy(&raw), fallback_id, limits))
+    parse_session_log_with_limit(buffer, fallback_id, limits, DEFAULT_MAX_DECOMPRESSED_BYTES)
+}
+
+/// Parse a DSH log with a caller-supplied cumulative decompression budget.
+pub fn parse_session_log_with_limit(
+    buffer: &[u8],
+    fallback_id: &str,
+    limits: &ParseLimits,
+    max_bytes: usize,
+) -> Result<ParsedSession, String> {
+    let raw = decompress_zstd_bounded_prefix(buffer, max_bytes)?;
+    Ok(parse_jsonl(
+        &String::from_utf8_lossy(&raw),
+        fallback_id,
+        limits,
+    ))
+}
+
+/// Decode consecutive complete zstd frames. An interrupted append leaves the last
+/// complete prefix usable. Exceeding the byte budget is always a hard failure.
+pub fn decompress_zstd_bounded_prefix(
+    mut input: &[u8],
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let mut output = Vec::new();
+    let mut complete = false;
+    let mut chunk = [0_u8; 16 * 1024];
+    while !input.is_empty() {
+        // ZSTD_findFrameCompressedSize walks the RFC 8878 frame and block headers
+        // (including RLE blocks and checksum trailers), never scanning payload for magic.
+        let size = match zstd::zstd_safe::find_frame_compressed_size(input) {
+            Ok(n) if n >= 4 && n <= input.len() => n,
+            _ if complete => break,
+            _ => return Err("invalid or truncated zstd frame".into()),
+        };
+        let (frame, rest) = input.split_at(size);
+        input = rest;
+        if matches!(&frame[..4], [0x50..=0x5f, 0x2a, 0x4d, 0x18]) {
+            continue;
+        }
+        let start = output.len();
+        let mut decoder = Decoder::with_buffer(frame)
+            .map_err(|e| format!("zstd decoder: {e}"))?
+            .single_frame();
+        loop {
+            // Probe one extra byte so finishing exactly at the limit is allowed.
+            let remaining = max_bytes - output.len();
+            let read_len = chunk.len().min(remaining.saturating_add(1));
+            match decoder.read(&mut chunk[..read_len]) {
+                Ok(0) => {
+                    complete = true;
+                    break;
+                }
+                Ok(n) if n > remaining => {
+                    return Err(format!(
+                        "zstd decompressed size exceeds limit of {max_bytes} bytes"
+                    ));
+                }
+                Ok(n) => {
+                    // Grow geometrically within the caller's budget, including non-power-of-two caps.
+                    if output.capacity() - output.len() < n {
+                        let additional = output.len().max(n).min(remaining);
+                        output
+                            .try_reserve_exact(additional)
+                            .map_err(|e| format!("zstd output allocation: {e}"))?;
+                    }
+                    output.extend_from_slice(&chunk[..n]);
+                }
+                Err(_) if complete => {
+                    output.truncate(start);
+                    return Ok(output);
+                }
+                Err(e) => return Err(format!("zstd: {e}")),
+            }
+        }
+    }
+    if !complete {
+        return Err("session log contains no zstd data frame".into());
+    }
+    Ok(output)
 }
 
 /// Parse the decompressed JSONL text of one DSH session log.
@@ -148,12 +230,12 @@ pub fn parse_jsonl(text: &str, fallback_id: &str, limits: &ParseLimits) -> Parse
             "turn/start" => turns += 1,
             "session/title" => {
                 let data = record.get("data");
-                if let Some(next) = data.and_then(|data| string_field(data, "title")) {
-                    if !next.trim().is_empty() {
-                        title = Some(next.to_owned());
-                        title_seq = seq;
-                        title_time = event_time;
-                    }
+                if let Some(next) = data.and_then(|data| string_field(data, "title"))
+                    && !next.trim().is_empty()
+                {
+                    title = Some(next.to_owned());
+                    title_seq = seq;
+                    title_time = event_time;
                 }
             }
             "user/message" => {
@@ -271,10 +353,10 @@ pub fn parse_jsonl(text: &str, fallback_id: &str, limits: &ParseLimits) -> Parse
         }
     }
 
-    if created_at == 0 {
-        if let Some(time) = first_event_time {
-            created_at = time;
-        }
+    if created_at == 0
+        && let Some(time) = first_event_time
+    {
+        created_at = time;
     }
     if last_at < created_at {
         last_at = created_at;
@@ -495,10 +577,7 @@ pub(crate) fn number_field(value: &Value, key: &str) -> Option<i64> {
 pub(crate) fn strip_tag_blocks(text: &str, blocks: &[(&str, &str)]) -> String {
     let mut clean = text.to_owned();
     for &(open, close) in blocks {
-        loop {
-            let Some(start) = clean.find(open) else {
-                break;
-            };
+        while let Some(start) = clean.find(open) {
             let after_open = start + open.len();
             let Some(offset) = clean[after_open..].find(close) else {
                 break;
@@ -623,12 +702,143 @@ pub(crate) fn fallback_title_from_text(text: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{clip_text, parse_iso_millis, parse_jsonl, ParseLimits};
+    use super::{
+        clip_text, decompress_zstd_bounded_prefix, parse_iso_millis, parse_jsonl,
+        parse_session_log, parse_session_log_with_limit, ParseLimits,
+    };
 
     const LIMITS: ParseLimits = ParseLimits {
         max_entry_chars: 4_000,
         tool_call_chars: 2_000,
     };
+
+    fn frame(raw: &[u8]) -> Vec<u8> {
+        zstd::stream::encode_all(raw, 1).unwrap()
+    }
+
+    #[test]
+    fn parses_single_and_concatenated_frames_across_jsonl_lines() {
+        let raw = br#"{"type":"session","id":"example"}
+{"type":"user/message","data":{"source":{"kind":"user"},"content":[{"type":"text","text":"hi"}]}}"#;
+        let one = frame(raw);
+        let many = [frame(&raw[..12]), frame(&raw[12..])].concat();
+        for log in [&one, &many] {
+            assert_eq!(decompress_zstd_bounded_prefix(log, raw.len()).unwrap(), raw);
+            let parsed = parse_session_log(log, "fallback", &LIMITS).unwrap();
+            assert_eq!(parsed.id, "example");
+            assert_eq!(parsed.entries[0].text, "hi");
+            assert!(parse_session_log_with_limit(log, "fallback", &LIMITS, raw.len() - 1).is_err());
+        }
+    }
+
+    #[test]
+    fn skips_only_complete_skippable_frames_at_frame_boundaries() {
+        let embedded = frame(b"ignored");
+        for magic in [0x184d_2a50u32, 0x184d_2a5f] {
+            let skip = [
+                magic.to_le_bytes().as_slice(),
+                &(embedded.len() as u32).to_le_bytes(),
+                &embedded,
+            ]
+            .concat();
+            let log = [
+                skip.clone(),
+                frame(b"first"),
+                skip.clone(),
+                frame(b"last"),
+                skip,
+            ]
+            .concat();
+            assert_eq!(
+                decompress_zstd_bounded_prefix(&log, 9).unwrap(),
+                b"firstlast"
+            );
+            assert_eq!(
+                decompress_zstd_bounded_prefix(&log[..log.len() - 1], 9).unwrap(),
+                b"firstlast"
+            );
+        }
+    }
+
+    #[test]
+    fn enforces_one_budget_even_after_complete_prefix() {
+        let large = frame(&vec![0; 1024 * 1024]);
+        for log in [
+            large.clone(),
+            [frame(b"good"), large].concat(),
+            [frame(&[0; 512]), frame(&[1; 513])].concat(),
+        ] {
+            let err = decompress_zstd_bounded_prefix(&log, 1024).unwrap_err();
+            assert!(err.contains("limit"), "{err}");
+        }
+        assert!(decompress_zstd_bounded_prefix(&frame(b"x"), 0).is_err());
+        assert!(decompress_zstd_bounded_prefix(&frame(b""), 0)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn default_parser_rejects_a_single_frame_one_byte_over_budget() {
+        use std::io::Read;
+
+        let raw_len = super::DEFAULT_MAX_DECOMPRESSED_BYTES as u64 + 1;
+        let input = zstd::stream::encode_all(std::io::repeat(0).take(raw_len), 1).unwrap();
+        let error = parse_session_log(&input, "fallback", &LIMITS).unwrap_err();
+        assert!(error.contains("exceeds limit"), "{error}");
+    }
+
+    #[test]
+    fn non_power_of_two_budget_includes_all_data_frames_but_no_skippable_payload() {
+        let max = 100_003;
+        let bytes = vec![b'a'; max];
+        let skip = [0x50, 0x2a, 0x4d, 0x18, 1, 0, 0, 0, 42];
+        let input = [frame(&bytes[..1]), skip.to_vec(), frame(&bytes[1..])].concat();
+        let decoded = decompress_zstd_bounded_prefix(&input, max).unwrap();
+        assert_eq!(decoded, bytes);
+        assert!(decompress_zstd_bounded_prefix(&input, max - 1).is_err());
+        let mut partial = input;
+        partial.extend_from_slice(&skip[..6]);
+        assert_eq!(
+            decompress_zstd_bounded_prefix(&partial, max).unwrap(),
+            bytes
+        );
+    }
+
+    #[test]
+    fn damaged_tail_rolls_back_even_after_streaming_partial_output() {
+        use std::io::Write;
+        let good = frame(b"prefix");
+        let mut encoder = zstd::stream::Encoder::new(Vec::new(), 1).unwrap();
+        encoder.include_checksum(true).unwrap();
+        encoder.write_all(&vec![b'x'; 256 * 1024]).unwrap();
+        let mut bad = encoder.finish().unwrap();
+        *bad.last_mut().unwrap() ^= 1;
+        assert!(decompress_zstd_bounded_prefix(&bad, usize::MAX).is_err());
+        for tail in [&bad[..1], &bad[..bad.len() - 1], &bad, b"corrupt"] {
+            let log = [good.as_slice(), tail, &frame(b"never resume")].concat();
+            assert_eq!(
+                decompress_zstd_bounded_prefix(&log, usize::MAX).unwrap(),
+                b"prefix"
+            );
+        }
+        let log = [good, bad[..bad.len() - 1].to_vec()].concat();
+        assert_eq!(
+            decompress_zstd_bounded_prefix(&log, usize::MAX).unwrap(),
+            b"prefix"
+        );
+    }
+
+    #[test]
+    fn rejects_missing_or_invalid_first_frame_without_magic_resync() {
+        for input in [
+            Vec::new(),
+            b"not compressed".to_vec(),
+            frame(b"log")[..5].to_vec(),
+            [b"junk".to_vec(), frame(b"valid")].concat(),
+        ] {
+            assert!(parse_session_log(&input, "fallback", &LIMITS).is_err());
+        }
+    }
 
     #[test]
     fn reads_header_fields_and_final_title() {
