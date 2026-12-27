@@ -494,35 +494,32 @@ impl SyncingGuard {
         request: IndexRequest,
         cancel: Arc<AtomicBool>,
         tx: mpsc::Sender<IndexProgress>,
-        staged: Option<tempfile::NamedTempFile>,
     ) -> (Result<IndexReport>, bool) {
         let _writer = self.state.sessiongraph.lock_writer();
         let result = catch_unwind(AssertUnwindSafe(|| -> Result<IndexReport> {
             let check_cancel = || {
-                if cancel.load(Ordering::Acquire) {
+                if cancel.load(Ordering::Acquire) || tx.is_closed() {
                     // The typed unwind skips the panic hook and is caught below.
                     std::panic::resume_unwind(Box::new(SyncCancelled));
                 }
             };
             check_cancel();
             let engine = self.state.sessiongraph.job_engine();
-            let report = engine
+            engine
                 .index_with_progress(request, |p| {
-                    if p.phase == "writing" && p.current_source.is_none() {
-                        // Linearize the final cancellation check before SQLite starts.
-                        self.state.sync_state().cancel = None;
+                    match p.phase.as_str() {
+                        "done" => return,
+                        // Once SQLite is writing, even a lost consumer must let it finish.
+                        "writing" if p.current_source.is_some() => {}
+                        "writing" => {
+                            self.state.sync_state().cancel = None;
+                            check_cancel();
+                        }
+                        _ => check_cancel(),
                     }
-                    check_cancel();
-                    if p.phase != "done" {
-                        let _ = tx.blocking_send(p);
-                    }
+                    let _ = tx.blocking_send(p);
                 })
-                .map_err(|e| FlockError::Internal(e.to_string()))?;
-            if let Some(file) = staged {
-                file.persist(&self.state.sessiongraph_config_path)
-                    .map_err(|e| e.error)?;
-            }
-            Ok(report)
+                .map_err(|e| FlockError::Internal(e.to_string()))
         }));
         match result {
             Ok(result) => (result, false),
@@ -1543,7 +1540,7 @@ impl HubState {
         let task = tokio::spawn(async move {
             // Ownership follows the blocking task even if this consumer is aborted.
             let worker = tokio::task::spawn_blocking(move || {
-                let (result, cancelled) = guard.run_blocking(request, cancel, tx, staged);
+                let (result, cancelled) = guard.run_blocking(request, cancel, tx);
                 (guard, result, cancelled)
             });
             while let Some(progress) = rx.recv().await {
@@ -1552,6 +1549,15 @@ impl HubState {
             let (guard, result, cancelled) = worker
                 .await
                 .map_err(|e| FlockError::Internal(e.to_string()))?;
+            // Only the live consumer owns the staged setup. No await between
+            // atomic replacement and publishing success, even if abort races us.
+            let result = result.and_then(|report| {
+                if let Some(file) = staged {
+                    file.persist(&state.sessiongraph_config_path)
+                        .map_err(|e| e.error)?;
+                }
+                Ok(report)
+            });
             match &result {
                 Ok(report) => guard.finish(Ok(report), false),
                 Err(err) => guard.finish(Err(&err.to_string()), cancelled),
@@ -2568,6 +2574,46 @@ pub(crate) mod sessiongraph_tests {
         assert!(!snapshot.syncing);
         assert!(snapshot.last_error.is_some());
         assert!(state.sessiongraph_config_path.is_dir());
+    }
+
+    #[tokio::test]
+    async fn abort_during_scan_keeps_previous_setup() {
+        let (entered, ready) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let gate = Mutex::new(Some((entered, wait)));
+        let (_dir, state) = fixture(move || {
+            if let Some((entered, wait)) = gate.lock().unwrap().take() {
+                entered.send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(10)).unwrap();
+            }
+        });
+        state
+            .save_sessiongraph_user_config(&SessionGraphUserConfig {
+                initialized: true,
+                enabled_sources: vec!["dsh".into()],
+                updated_at: 1,
+            })
+            .unwrap();
+        let original = std::fs::read(&state.sessiongraph_config_path).unwrap();
+        let mut rx = state.ui_tx.subscribe();
+        let start = state.request_sync(sync_request()).unwrap();
+        let task = start.task.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), ready)
+            .await
+            .unwrap()
+            .unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(state.sessiongraph_snapshot().syncing);
+        release.send(()).unwrap();
+        let end = terminal(&mut rx).await;
+        assert_eq!(end.run_id, start.run_id);
+        assert_eq!(end.phase, "error");
+        let snapshot = state.sessiongraph_snapshot();
+        assert!(!snapshot.syncing);
+        assert!(snapshot.last_error.is_some());
+        assert!(std::fs::read(&state.sessiongraph_config_path).unwrap() == original);
+        assert!(!state.sessiongraph.index_path().exists());
     }
 
     #[tokio::test]
