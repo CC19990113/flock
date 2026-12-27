@@ -78,13 +78,12 @@ fn cached_live_file_tokens(home: &Path) -> Vec<String> {
 
     let lock = FILE_TOKEN_CACHE.get_or_init(|| Mutex::new(None));
     if let Ok(mut guard) = lock.lock() {
-        if let Some(ref cached) = *guard {
-            if cached.home == home
-                && cached.admin_mtime == admin_mtime
-                && cached.auth_mtime == auth_mtime
-            {
-                return cached.tokens.clone();
-            }
+        if let Some(ref cached) = *guard
+            && cached.home == home
+            && cached.admin_mtime == admin_mtime
+            && cached.auth_mtime == auth_mtime
+        {
+            return cached.tokens.clone();
         }
         let tokens: Vec<String> = [read_admin_token(home), read_auth_token(home)]
             .into_iter()
@@ -567,10 +566,10 @@ pub fn read_daemon_log_tail_at(
     let mut total_lines = 0usize;
     for line in text.lines() {
         total_lines += 1;
-        if let Some(ref q) = needle {
-            if !line.to_lowercase().contains(q) {
-                continue;
-            }
+        if let Some(ref q) = needle
+            && !line.to_lowercase().contains(q)
+        {
+            continue;
         }
         matched.push(line.to_string());
     }

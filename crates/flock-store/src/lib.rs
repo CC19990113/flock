@@ -608,39 +608,39 @@ impl FlockStore {
     fn sync_peers_on_boot(&self) -> Result<()> {
         let mut toml_existed = false;
         let mut pruned = false;
-        if let Some(ref toml_path) = self.peers_toml_path {
-            if toml_path.exists() {
-                toml_existed = true;
-                let raw = std::fs::read_to_string(toml_path)?;
-                let mut root: toml::Value = toml::from_str(&raw)
-                    .map_err(|e| FlockError::Storage(format!("invalid peers.toml: {e}")))?;
-                if let Some(peers_val) = root.get_mut("peers").and_then(toml::Value::as_array_mut) {
-                    let before_len = peers_val.len();
-                    peers_val.retain(|entry| {
-                        let id_deprecated = entry
-                            .get("id")
-                            .and_then(toml::Value::as_str)
-                            .is_some_and(is_deprecated_peer_id);
-                        let kind_deprecated_or_unknown = entry.get("harness_kind").is_some_and(|val| {
-                            val.as_str().is_some_and(is_deprecated_harness_kind_raw)
-                                || !is_valid_harness_kind_toml(val)
-                        });
-                        !id_deprecated && !kind_deprecated_or_unknown
+        if let Some(ref toml_path) = self.peers_toml_path
+            && toml_path.exists()
+        {
+            toml_existed = true;
+            let raw = std::fs::read_to_string(toml_path)?;
+            let mut root: toml::Value = toml::from_str(&raw)
+                .map_err(|e| FlockError::Storage(format!("invalid peers.toml: {e}")))?;
+            if let Some(peers_val) = root.get_mut("peers").and_then(toml::Value::as_array_mut) {
+                let before_len = peers_val.len();
+                peers_val.retain(|entry| {
+                    let id_deprecated = entry
+                        .get("id")
+                        .and_then(toml::Value::as_str)
+                        .is_some_and(is_deprecated_peer_id);
+                    let kind_deprecated_or_unknown = entry.get("harness_kind").is_some_and(|val| {
+                        val.as_str().is_some_and(is_deprecated_harness_kind_raw)
+                            || !is_valid_harness_kind_toml(val)
                     });
-                    if peers_val.len() != before_len {
-                        pruned = true;
-                    }
+                    !id_deprecated && !kind_deprecated_or_unknown
+                });
+                if peers_val.len() != before_len {
+                    pruned = true;
                 }
-                let cfg: PeersConfig = root
-                    .try_into()
-                    .map_err(|e| FlockError::Storage(format!("invalid peers.toml: {e}")))?;
-                for peer in cfg.peers {
-                    if is_deprecated_peer_id(&peer.id) {
-                        pruned = true;
-                        continue;
-                    }
-                    self.upsert_peer_db_only(&peer)?;
+            }
+            let cfg: PeersConfig = root
+                .try_into()
+                .map_err(|e| FlockError::Storage(format!("invalid peers.toml: {e}")))?;
+            for peer in cfg.peers {
+                if is_deprecated_peer_id(&peer.id) {
+                    pruned = true;
+                    continue;
                 }
+                self.upsert_peer_db_only(&peer)?;
             }
         }
         if self.prune_deprecated_peers_db_only()? > 0 {
@@ -1209,7 +1209,7 @@ impl FlockStore {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
-            .unwrap_or_else(|| format!("Room {}", &id.chars().take(12).collect::<String>()));
+            .unwrap_or_else(|| format!("Room {}", id.chars().take(12).collect::<String>()));
         conn.execute(
             "INSERT INTO rooms (id, title, archived, created_at, updated_at, cloud_opt_in_peers_json) VALUES (?1, ?2, 0, ?3, ?4, '[]')",
             params![id, room_title, now, now],
@@ -1267,17 +1267,17 @@ impl FlockStore {
         };
 
         let mut changed = false;
-        if let Some(new_title) = title.map(str::trim).filter(|s| !s.is_empty()) {
-            if cur.title != new_title {
-                cur.title = new_title.to_string();
-                changed = true;
-            }
+        if let Some(new_title) = title.map(str::trim).filter(|s| !s.is_empty())
+            && cur.title != new_title
+        {
+            cur.title = new_title.to_string();
+            changed = true;
         }
-        if let Some(new_archived) = archived {
-            if cur.archived != new_archived {
-                cur.archived = new_archived;
-                changed = true;
-            }
+        if let Some(new_archived) = archived
+            && cur.archived != new_archived
+        {
+            cur.archived = new_archived;
+            changed = true;
         }
         if changed {
             cur.updated_at = now_unix_ms();
@@ -2026,6 +2026,7 @@ impl FlockStore {
         Ok(out)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn update_delivery(
         &self,
         delivery_id: &str,
@@ -2083,7 +2084,7 @@ impl FlockStore {
                 ],
             )
             .map_err(|e| FlockError::Storage(e.to_string()))?;
-            return Ok(Some(cur));
+            Ok(Some(cur))
         }
     }
 

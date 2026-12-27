@@ -62,9 +62,10 @@ flowchart LR
 
 ![Cross-machine Remote Federation connecting a Windows PC and macOS desktop via a cloud relay with Flock messenger birds](./docs/assets/03-dual-machine-cloud.webp)
 
-### 4. 10-Source Cross-Harness SessionGraph
+### 4. 10-Source Cross-Harness SessionGraph & Memory v2
 - Pure-Rust read-only incremental indexing across all 9 harnesses plus pointer-only `flock_rooms` (never duplicating message bodies; full room transcripts live in `flock.db` FTS5).
 - Built-in Chinese bigram tokenization + BM25 ranking and on-demand raw `/work-record` extraction let agents align on past decisions before delegating tasks.
+- See the [SessionGraph & Flock Memory v2 architecture guide](./docs/sessiongraph.md#english) for baseline (`SCHEMA_VERSION=6`) behavior vs. the Memory v2 contract (`SCHEMA_VERSION=7`, L1–L4 progressive disclosure, `<flock_home>/memory/` Markdown Vault, Auto-Dream `consolidate(dry_run)`, HTTP/CLI contracts, and the 6 read-only `flock doctor` checks).
 
 ### 5. Unified MCP Gateway & Skills Hub
 - Three flat proxy tools (`flock_mcp_list` / `flock_mcp_schema` / `flock_mcp_call`) front downstream `stdio`, Streamable HTTP, and SSE MCP servers so you never maintain duplicate configs across 9 clients.

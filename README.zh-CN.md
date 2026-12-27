@@ -62,9 +62,10 @@ flowchart LR
 
 ![跨机互联与 Cloud Peer 协同：Windows 与 macOS 双机通过云端通道与 Flock 信使鸟双向同步](./docs/assets/03-dual-machine-cloud.webp)
 
-### 4. 10 源跨端历史图谱（SessionGraph）
+### 4. 10 源跨端历史图谱（SessionGraph & Memory v2）
 - 纯 Rust 只读增量索引 9 个接入端的原生会话记录与纯指针 `flock_rooms`（不重复复制消息正文，完整房间消息保存在 `flock.db` FTS5）。
 - 内置中文二元组分词 + BM25 排序，支持按需提取原始工作记录（`/work-record`），帮助 Agent 在派活前先对齐历史上下文。
+- 详见 [SessionGraph 与 Flock Memory v2 架构文档](./docs/sessiongraph.md)，明确区分基线（`SCHEMA_VERSION=6`）与 Memory v2 目标契约（`SCHEMA_VERSION=7`、L1–L4 渐进披露、`<flock_home>/memory/` Markdown Vault、Auto-Dream `consolidate(dry_run)`、HTTP/CLI 契约与 `flock doctor` 6 项只读体检）。
 
 ### 5. 统一 MCP 网关与 Skills 资产中心
 - 通过 3 个扁平代理工具（`flock_mcp_list` / `flock_mcp_schema` / `flock_mcp_call`）统一代理下游 `stdio`、Streamable HTTP 与 SSE MCP 服务，避免在 9 个客户端里重复维护配置。

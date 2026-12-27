@@ -207,9 +207,7 @@ impl FlockStore {
             .map_err(|e| FlockError::Storage(e.to_string()))?;
 
         match existing {
-            Some((holder, epoch, until)) if holder != holder_task_id && until > now => {
-                return Ok(None);
-            }
+            Some((holder, _epoch, until)) if holder != holder_task_id && until > now => Ok(None),
             Some((holder, epoch, _)) if holder == holder_task_id => {
                 tx.execute(
                     "UPDATE workspace_projection_locks SET lease_until = ?2 WHERE projection_id = ?1",
@@ -217,13 +215,13 @@ impl FlockStore {
                 )
                 .map_err(|e| FlockError::Storage(e.to_string()))?;
                 tx.commit().map_err(|e| FlockError::Storage(e.to_string()))?;
-                return Ok(Some(ProjectionLockLease {
+                Ok(Some(ProjectionLockLease {
                     projection_id: projection_id.to_string(),
                     holder_task_id: holder_task_id.to_string(),
                     writer_epoch: epoch.max(1) as u64,
                     locked_at: now,
                     lease_until,
-                }));
+                }))
             }
             Some((_, epoch, _)) => {
                 let next_epoch = epoch.max(0) + 1;
@@ -235,13 +233,13 @@ impl FlockStore {
                 )
                 .map_err(|e| FlockError::Storage(e.to_string()))?;
                 tx.commit().map_err(|e| FlockError::Storage(e.to_string()))?;
-                return Ok(Some(ProjectionLockLease {
+                Ok(Some(ProjectionLockLease {
                     projection_id: projection_id.to_string(),
                     holder_task_id: holder_task_id.to_string(),
                     writer_epoch: next_epoch as u64,
                     locked_at: now,
                     lease_until,
-                }));
+                }))
             }
             None => {
                 tx.execute(
@@ -252,13 +250,13 @@ impl FlockStore {
                 )
                 .map_err(|e| FlockError::Storage(e.to_string()))?;
                 tx.commit().map_err(|e| FlockError::Storage(e.to_string()))?;
-                return Ok(Some(ProjectionLockLease {
+                Ok(Some(ProjectionLockLease {
                     projection_id: projection_id.to_string(),
                     holder_task_id: holder_task_id.to_string(),
                     writer_epoch: 1,
                     locked_at: now,
                     lease_until,
-                }));
+                }))
             }
         }
     }
@@ -471,10 +469,10 @@ impl FlockStore {
             {
                 if let Ok(manifest) = serde_json::from_str::<WorkspaceManifest>(&raw) {
                     for entry in manifest.entries {
-                        if entry.kind == ManifestEntryKind::Regular {
-                            if let Some(h) = entry.blake3 {
-                                keep.insert(h.to_ascii_lowercase());
-                            }
+                        if entry.kind == ManifestEntryKind::Regular
+                            && let Some(h) = entry.blake3
+                        {
+                            keep.insert(h.to_ascii_lowercase());
                         }
                     }
                 }

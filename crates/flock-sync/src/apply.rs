@@ -154,12 +154,11 @@ pub fn plan_apply(
         });
 
         // Already matches remote desired content -> idempotent no-op.
-        if local_hash.as_deref() == Some(remote_hash) {
-            if let Ok(meta) = fs::metadata(&local_path) {
-                if is_executable(&meta) == cand_entry.executable {
-                    continue;
-                }
-            }
+        if local_hash.as_deref() == Some(remote_hash)
+            && let Ok(meta) = fs::metadata(&local_path)
+            && is_executable(&meta) == cand_entry.executable
+        {
+            continue;
         }
 
         let conflict_reason = match (base_hash, local_hash.as_deref()) {

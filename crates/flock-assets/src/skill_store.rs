@@ -984,9 +984,7 @@ pub fn rollback_skill(
                 remove_link_only(&canon)?;
             }
         }
-        if is_link_entry(&target_path) && points_into_dir(&target_path, &flock_skills_root) {
-            remove_link_only(&target_path)?;
-        } else if is_link_entry(&target_path) {
+        if is_link_entry(&target_path) {
             remove_link_only(&target_path)?;
         } else if target_path.exists() {
             fs::remove_dir_all(&target_path)?;
