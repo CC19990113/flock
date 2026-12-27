@@ -98,6 +98,7 @@ async fn antigravity_adapter_hook_bridge(
 
     let parsed_req = serde_json::from_slice::<AntigravityHookRequest>(&body_bytes).ok();
     let mut staged_deliveries: Vec<(DeliveryRecord, String)> = Vec::new();
+    let mut staged_for_pre_invocation = false;
 
     if let Some(ref hook_req) = parsed_req {
         let event = if !hook_req.event.trim().is_empty() {
@@ -111,6 +112,8 @@ async fn antigravity_adapter_hook_bridge(
                 .unwrap_or("")
         };
         let is_stop = matches!(event, "Stop" | "stop");
+        let is_pre_invocation_first = matches!(event, "PreInvocation" | "pre_invocation")
+            && hook_req.payload.invocation_num == Some(0);
         let continuation_active = hook_req.payload.continuation_active.unwrap_or(false);
         let conv_id = hook_req
             .payload
@@ -119,13 +122,12 @@ async fn antigravity_adapter_hook_bridge(
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
-        if is_stop
-            && !continuation_active
+        if ((is_stop && !continuation_active) || is_pre_invocation_first)
             && !state.store.is_paused().unwrap_or(false)
         {
             if let Some(conv_id) = conv_id {
                 // If an active wait-inbox / flock_wait_inbox waiter is listening on `conv_id`,
-                // skip staging in the Stop bridge to avoid waking the waiter and then resetting
+                // skip staging in the hook bridge to avoid waking the waiter and then resetting
                 // deliveries to WaitingIdle (which would cause duplicate delivery).
                 if !state.antigravity_adapter().inbox().has_waiter(conv_id).await {
                     if let Ok(pending) = state.store.list_pending_deliveries() {
@@ -147,7 +149,10 @@ async fn antigravity_adapter_hook_bridge(
                             let matches_session = match d.target_session.as_deref() {
                                 Some(sid) => sid == conv_id,
                                 None => {
-                                    matches!(d.session_strategy, SessionStrategy::Auto)
+                                    // On PreInvocation only drain deliveries explicitly pinned to
+                                    // this conversation so Auto deliveries are never hijacked.
+                                    !is_pre_invocation_first
+                                        && matches!(d.session_strategy, SessionStrategy::Auto)
                                         && peer.permissions.allow_reuse_session
                                 }
                             };
@@ -172,6 +177,7 @@ async fn antigravity_adapter_hook_bridge(
                             }
                         }
                         if !staged_msgs.is_empty() {
+                            staged_for_pre_invocation = is_pre_invocation_first;
                             state
                                 .antigravity_adapter()
                                 .inbox()
@@ -229,14 +235,19 @@ async fn antigravity_adapter_hook_bridge(
     let resp_bytes = to_bytes(resp_body, 2 * 1024 * 1024)
         .await
         .unwrap_or_default();
-    let continued = resp_parts.status.is_success()
-        && serde_json::from_slice::<AntigravityHookResponse>(&resp_bytes)
-            .ok()
-            .and_then(|r| r.decision)
-            .as_deref()
-            == Some("continue");
+    let parsed_hook_resp = serde_json::from_slice::<AntigravityHookResponse>(&resp_bytes).ok();
+    let accepted = resp_parts.status.is_success()
+        && parsed_hook_resp.as_ref().is_some_and(|r| {
+            if staged_for_pre_invocation {
+                r.inject_steps
+                    .as_ref()
+                    .is_some_and(|steps| !steps.is_empty())
+            } else {
+                r.decision.as_deref() == Some("continue")
+            }
+        });
 
-    if continued {
+    if accepted {
         let now = now_unix_ms();
         for (d, conv_id) in &staged_deliveries {
             if let Ok(Some(updated)) = state.store.update_delivery(
@@ -248,6 +259,12 @@ async fn antigravity_adapter_hook_bridge(
                 Some(None),
                 Some(Some(now)),
             ) {
+                let updated = state
+                    .store
+                    .set_delivery_wait_reason(&updated.id, None)
+                    .ok()
+                    .flatten()
+                    .unwrap_or(updated);
                 state.broadcast_ui(WsUiEvent::DeliveryUpdated(updated.clone()));
                 crate::queue::notify_origin_delivery_status(&state, &updated);
             }
@@ -270,6 +287,11 @@ async fn antigravity_adapter_hook_bridge(
                 state.schedule_background_index_with_delay(std::time::Duration::from_secs(5));
             }
         }
+        let rejected_reason = if staged_for_pre_invocation {
+            "app_hook_rejected: PreInvocation hook did not inject queued message"
+        } else {
+            "app_hook_rejected: Stop hook did not continue turn"
+        };
         for (d, _) in &staged_deliveries {
             if let Ok(Some(updated)) = state.store.update_delivery(
                 &d.id,
@@ -280,10 +302,9 @@ async fn antigravity_adapter_hook_bridge(
                 Some(None),
                 None,
             ) {
-                let _ = state.store.set_delivery_wait_reason(
-                    &updated.id,
-                    Some("app_hook_rejected: Stop hook did not continue turn"),
-                );
+                let _ = state
+                    .store
+                    .set_delivery_wait_reason(&updated.id, Some(rejected_reason));
                 let refreshed = state
                     .store
                     .get_delivery(&updated.id)
@@ -702,7 +723,8 @@ fn is_passive_request(req: &Request) -> bool {
             || path == "/"
             || path == "/index.html"
             || path == "/favicon.png"
-            || path.starts_with("/assets/"))
+            || path.starts_with("/assets/")
+            || path.ends_with("/sidecar/next-command"))
     {
         return true;
     }

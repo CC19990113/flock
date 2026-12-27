@@ -9,6 +9,8 @@
 //! - `POST /register-env`
 //! - `GET /wait-inbox`
 //! - `POST /hook`
+//! - `GET /sidecar/next-command`
+//! - `POST /sidecar/result`
 
 use crate::runtime::AntigravityRuntimeAdapter;
 use axum::extract::{Query, State};
@@ -130,16 +132,65 @@ pub struct AntigravityHookRequest {
     pub ls_env: Option<AntigravityHookLsEnv>,
 }
 
+/// Query parameters for `GET /sidecar/next-command`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SidecarNextCommandQuery {
+    #[serde(default = "default_sidecar_timeout")]
+    pub timeout_secs: u64,
+    #[serde(default = "default_true")]
+    pub agentapi_available: bool,
+}
+
+fn default_sidecar_timeout() -> u64 {
+    60
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Command pushed from `flockd` to the Antigravity `flock-wake` plugin sidecar.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SidecarCommand {
+    pub command_id: String,
+    pub kind: String,
+    pub conversation_id: String,
+    pub prompt: String,
+}
+
+/// Response payload for `GET /sidecar/next-command`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SidecarNextCommandResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<SidecarCommand>,
+    pub timed_out: bool,
+}
+
+/// Result reported back by the Antigravity `flock-wake` sidecar via `POST /sidecar/result`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SidecarCommandResultRequest {
+    pub command_id: String,
+    pub ok: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub stdout: Option<String>,
+    #[serde(default)]
+    pub stderr: Option<String>,
+}
+
 /// Response body returned by `POST /hook` — directly emitted on stdout by `flock agy hook`
 /// and consumed by Antigravity's `hooks.json` runner.
 ///
-/// Serializes to `{}` when neither `decision` nor `reason` is set.
+/// Serializes to `{}` when no fields are set.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AntigravityHookResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "injectSteps")]
+    pub inject_steps: Option<Vec<Value>>,
 }
 
 impl AntigravityHookResponse {
@@ -151,6 +202,20 @@ impl AntigravityHookResponse {
         Self {
             decision: Some("continue".to_string()),
             reason: Some(reason),
+            inject_steps: None,
+        }
+    }
+
+    /// Returns a strict `PreInvocationHookResult` payload injecting a single `systemMessage` step.
+    pub fn inject_system_message(text: String) -> Self {
+        Self {
+            decision: None,
+            reason: None,
+            inject_steps: Some(vec![json!({
+                "systemMessage": {
+                    "systemMessage": text
+                }
+            })]),
         }
     }
 }
@@ -179,12 +244,37 @@ impl IntoResponse for RouteError {
 /// - `POST /register-env`
 /// - `GET /wait-inbox`
 /// - `POST /hook`
+/// - `GET /sidecar/next-command`
+/// - `POST /sidecar/result`
 pub fn router(adapter: Arc<AntigravityRuntimeAdapter>) -> Router {
     Router::new()
         .route("/register-env", post(handle_register_env))
         .route("/wait-inbox", get(handle_wait_inbox))
         .route("/hook", post(handle_hook))
+        .route("/sidecar/next-command", get(handle_sidecar_next_command))
+        .route("/sidecar/result", post(handle_sidecar_result))
         .with_state(adapter)
+}
+
+async fn handle_sidecar_next_command(
+    Query(query): Query<SidecarNextCommandQuery>,
+    State(adapter): State<Arc<AntigravityRuntimeAdapter>>,
+) -> Json<SidecarNextCommandResponse> {
+    let resp = adapter
+        .poll_sidecar_command(query.timeout_secs.clamp(1, 300), query.agentapi_available)
+        .await;
+    Json(resp)
+}
+
+async fn handle_sidecar_result(
+    State(adapter): State<Arc<AntigravityRuntimeAdapter>>,
+    Json(req): Json<SidecarCommandResultRequest>,
+) -> Json<Value> {
+    let matched = adapter.report_sidecar_result(req).await;
+    Json(json!({
+        "ok": true,
+        "matched": matched,
+    }))
 }
 
 async fn handle_register_env(

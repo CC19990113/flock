@@ -20,7 +20,8 @@ use crate::layout::{
 };
 use crate::routes::{
     AntigravityHookLsEnv, AntigravityHookPayload, AntigravityHookResponse,
-    RegisterAntigravityEnvRequest, WaitInboxResponse,
+    RegisterAntigravityEnvRequest, SidecarCommand, SidecarCommandResultRequest,
+    SidecarNextCommandResponse, WaitInboxResponse,
 };
 use crate::summaries_db::{
     AntigravitySessionOrigin, detect_session_origin, read_all_summaries,
@@ -56,6 +57,8 @@ const DAEMON_DISCOVERY_MAX_CANDIDATES: usize = 8;
 const DAEMON_PROBE_DISPATCH_TIMEOUT: Duration = Duration::from_millis(800);
 const DAEMON_PROBE_STATUS_TIMEOUT: Duration = Duration::from_millis(500);
 const DAEMON_PROBE_HOOK_TIMEOUT: Duration = Duration::from_millis(400);
+const SIDECAR_RECONNECT_GRACE_MS: i64 = 10_000;
+const SIDECAR_DISPATCH_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Purely in-memory Language Server registration entry (never persisted or logged).
 #[derive(Clone)]
@@ -450,6 +453,184 @@ impl AntigravityInbox {
     }
 }
 
+/// RAII guard tracking active long-pollers on the `flock-wake` plugin sidecar bridge.
+struct SidecarPollerGuard {
+    active_pollers: Arc<std::sync::Mutex<usize>>,
+    last_seen_ms: Arc<AtomicI64>,
+}
+
+impl SidecarPollerGuard {
+    fn acquire(active_pollers: Arc<std::sync::Mutex<usize>>, last_seen_ms: Arc<AtomicI64>) -> Self {
+        {
+            let mut count = active_pollers.lock().unwrap_or_else(|e| e.into_inner());
+            *count += 1;
+        }
+        last_seen_ms.store(now_unix_ms(), Ordering::Release);
+        Self {
+            active_pollers,
+            last_seen_ms,
+        }
+    }
+}
+
+impl Drop for SidecarPollerGuard {
+    fn drop(&mut self) {
+        let mut count = self
+            .active_pollers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *count = count.saturating_sub(1);
+        self.last_seen_ms.store(now_unix_ms(), Ordering::Release);
+    }
+}
+
+/// Long-poll command bridge between `flockd` and the Antigravity `flock-wake` plugin sidecar,
+/// allowing Flock to wake idle existing Desktop conversations via `agentapi send-message`.
+#[derive(Default)]
+pub struct AntigravitySidecarBridge {
+    pending: Mutex<VecDeque<SidecarCommand>>,
+    notify: Arc<Notify>,
+    inflight: Mutex<HashMap<String, tokio::sync::oneshot::Sender<SidecarCommandResultRequest>>>,
+    active_pollers: Arc<std::sync::Mutex<usize>>,
+    last_seen_ms: Arc<AtomicI64>,
+}
+
+impl AntigravitySidecarBridge {
+    /// Returns `true` when the sidecar has an active long-poll connection or disconnected
+    /// within the reconnect grace window.
+    pub fn is_connected(&self) -> bool {
+        let active = *self
+            .active_pollers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if active > 0 {
+            return true;
+        }
+        let last = self.last_seen_ms.load(Ordering::Acquire);
+        last > 0 && now_unix_ms().saturating_sub(last) <= SIDECAR_RECONNECT_GRACE_MS
+    }
+
+    /// Clears the reconnect grace timestamp when no pollers are active (useful for tests).
+    pub fn disconnect(&self) {
+        let active = *self
+            .active_pollers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if active == 0 {
+            self.last_seen_ms.store(0, Ordering::Release);
+        }
+    }
+
+    /// Cancel-safe, lost-wakeup-free long-poll for the next sidecar command.
+    pub async fn poll_next_command<F>(
+        &self,
+        timeout_secs: u64,
+        on_connected: F,
+    ) -> SidecarNextCommandResponse
+    where
+        F: FnOnce(),
+    {
+        let _guard = SidecarPollerGuard::acquire(
+            Arc::clone(&self.active_pollers),
+            Arc::clone(&self.last_seen_ms),
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs.max(1));
+        let mut on_connected = Some(on_connected);
+
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            if let Some(hook) = on_connected.take() {
+                hook();
+            }
+
+            if let Some(cmd) = self.pending.lock().await.pop_front() {
+                return SidecarNextCommandResponse {
+                    command: Some(cmd),
+                    timed_out: false,
+                };
+            }
+
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                let cmd = self.pending.lock().await.pop_front();
+                let timed_out = cmd.is_none();
+                return SidecarNextCommandResponse {
+                    command: cmd,
+                    timed_out,
+                };
+            }
+        }
+    }
+
+    /// Enqueues a `send_message` command for the sidecar and waits up to `timeout` for its result.
+    pub async fn send_message(
+        &self,
+        conversation_id: &str,
+        prompt: &str,
+        timeout: Duration,
+    ) -> Result<()> {
+        let command_id = format!("scmd-{}", uuid::Uuid::new_v4());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        {
+            let mut inflight = self.inflight.lock().await;
+            inflight.insert(command_id.clone(), tx);
+        }
+        {
+            let mut pending = self.pending.lock().await;
+            pending.push_back(SidecarCommand {
+                command_id: command_id.clone(),
+                kind: "send_message".to_string(),
+                conversation_id: conversation_id.to_string(),
+                prompt: prompt.to_string(),
+            });
+        }
+        self.notify.notify_one();
+
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(res)) if res.ok => Ok(()),
+            Ok(Ok(res)) => {
+                let detail = res
+                    .error
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        res.stderr
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
+                    .unwrap_or("agentapi send-message failed");
+                Err(FlockError::Internal(detail.to_string()))
+            }
+            Ok(Err(_)) => Err(FlockError::Internal(
+                "sidecar result channel closed".to_string(),
+            )),
+            Err(_) => {
+                self.inflight.lock().await.remove(&command_id);
+                self.pending
+                    .lock()
+                    .await
+                    .retain(|c| c.command_id != command_id);
+                Err(FlockError::Internal(
+                    "Antigravity sidecar send-message timed out".to_string(),
+                ))
+            }
+        }
+    }
+
+    /// Delivers a sidecar command result back to the awaiting `send_message` caller.
+    pub async fn report_result(&self, res: SidecarCommandResultRequest) -> bool {
+        let tx = self.inflight.lock().await.remove(&res.command_id);
+        match tx {
+            Some(sender) => sender.send(res).is_ok(),
+            None => false,
+        }
+    }
+}
+
 /// Near-real-time tailer for Antigravity `transcript.jsonl`, emitting `Thinking`, `ToolCall`,
 /// `ToolResult` (including `("MODEL", "GENERIC")`), and `Text` deltas via the unified
 /// Final assistant reply captured from an Antigravity GUI turn's `transcript.jsonl` on `Stop`.
@@ -697,6 +878,7 @@ pub struct AntigravityRuntimeAdapter {
     http_client: reqwest::Client,
     registry: AntigravityRegistry,
     inbox: AntigravityInbox,
+    sidecar: AntigravitySidecarBridge,
     tailer: AntigravityTailManager,
     store: Option<FlockStore>,
     ui_tx: Option<broadcast::Sender<WsUiEvent>>,
@@ -736,6 +918,7 @@ impl AntigravityRuntimeAdapter {
             http_client,
             registry: AntigravityRegistry::default(),
             inbox: AntigravityInbox::default(),
+            sidecar: AntigravitySidecarBridge::default(),
             tailer: AntigravityTailManager::default(),
             store: None,
             ui_tx: None,
@@ -805,6 +988,34 @@ impl AntigravityRuntimeAdapter {
 
     pub fn inbox(&self) -> &AntigravityInbox {
         &self.inbox
+    }
+
+    pub fn sidecar(&self) -> &AntigravitySidecarBridge {
+        &self.sidecar
+    }
+
+    /// Long-polls for the next command destined for the `flock-wake` plugin sidecar.
+    pub async fn poll_sidecar_command(
+        &self,
+        timeout_secs: u64,
+        agentapi_available: bool,
+    ) -> SidecarNextCommandResponse {
+        if !agentapi_available {
+            return SidecarNextCommandResponse {
+                command: None,
+                timed_out: true,
+            };
+        }
+        self.sidecar
+            .poll_next_command(timeout_secs, || {
+                self.notify_queue();
+            })
+            .await
+    }
+
+    /// Reports the completion status of a command executed by the `flock-wake` plugin sidecar.
+    pub async fn report_sidecar_result(&self, res: SidecarCommandResultRequest) -> bool {
+        self.sidecar.report_result(res).await
     }
 
     pub fn tailer(&self) -> &AntigravityTailManager {
@@ -1099,7 +1310,7 @@ impl AntigravityRuntimeAdapter {
                     .upsert_live_session(
                         conv_id,
                         workspace_path,
-                        transcript_path,
+                        transcript_path.clone(),
                         RunState::Busy,
                         None,
                         "PreInvocation",
@@ -1109,6 +1320,28 @@ impl AntigravityRuntimeAdapter {
                     ANTIGRAVITY_PEER_ID,
                     &state,
                 ));
+                if payload.invocation_num == Some(0) {
+                    let drained = self.inbox.try_drain_nonblocking(conv_id).await;
+                    if !drained.is_empty() {
+                        if let Some(last) = drained.last() {
+                            self.maybe_start_tail(
+                                ANTIGRAVITY_PEER_ID,
+                                conv_id,
+                                &last.room_id,
+                                &last.id,
+                                &last.from_peer,
+                                last.hop_count,
+                                now_unix_ms(),
+                                transcript_path,
+                                false,
+                            )
+                            .await;
+                        }
+                        return Ok(AntigravityHookResponse::inject_system_message(
+                            format_hook_pre_invocation_notice(&drained),
+                        ));
+                    }
+                }
                 Ok(AntigravityHookResponse::empty())
             }
             "Stop" | "stop" => {
@@ -1570,7 +1803,8 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
                 .is_some();
         let app_live = has_ls
             || self.registry.has_live_sessions().await
-            || !self.inbox.waiter_session_ids().await.is_empty();
+            || !self.inbox.waiter_session_ids().await.is_empty()
+            || self.sidecar.is_connected();
         let cli_ready = self.resolve_agy_binary().is_some();
 
         match peer.permissions.dispatch_preference {
@@ -2019,9 +2253,10 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
             return Ok(true);
         }
         // Desktop App-only sessions cannot be resumed via `agy --resume`; park deliveries in
-        // `WaitingIdle` until `flock_wait_inbox` attaches or the App hits its `Stop` hook.
+        // `WaitingIdle` unless `flock_wait_inbox` or the `flock-wake` sidecar is active.
         if peer.permissions.dispatch_preference != DispatchPreference::CliOnly
             && self.is_app_only_session(session_key).await
+            && !self.sidecar.is_connected()
         {
             return Ok(false);
         }
@@ -2047,6 +2282,7 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
         if peer.permissions.dispatch_preference != DispatchPreference::CliOnly
             && self.is_app_only_session(session_key).await
             && !self.inbox.has_waiter(session_key).await
+            && !self.sidecar.is_connected()
         {
             if self.registry.is_active_hook_turn(session_key).await {
                 return Some(
@@ -2055,7 +2291,7 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
                 );
             }
             return Some(
-                "app_only_no_waiter: Antigravity Desktop session is idle without flock_wait_inbox (use auto/new or existing.fallback_to_new=true)"
+                "app_only_no_waiter: Antigravity Desktop session is idle without flock_wait_inbox or active flock-wake sidecar (run `flock apply antigravity` + restart Antigravity App, or use auto/new or existing.fallback_to_new=true)"
                     .to_string(),
             );
         }
@@ -2094,6 +2330,7 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
         }
         if self.inbox.has_waiter(session_key).await
             || self.registry.is_active_hook_turn(session_key).await
+            || self.sidecar.is_connected()
         {
             return true;
         }
@@ -2168,6 +2405,122 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
                     defer_reason: None,
                     direct_reply: None,
                 });
+            }
+
+            // 2b-sidecar. Active `flock-wake` plugin sidecar -> wake idle Desktop conversation
+            // directly via official `agentapi send-message <conversation_id> <prompt>`.
+            if self.sidecar.is_connected() && validate_session_id(&req.session_key) {
+                let transcript_override = self
+                    .registry
+                    .get_live_session(&req.session_key)
+                    .await
+                    .and_then(|s| s.transcript_path);
+                let prev_run_state = self
+                    .registry
+                    .get_live_session(&req.session_key)
+                    .await
+                    .map(|s| s.run_state)
+                    .unwrap_or(RunState::Idle);
+                if let Some(last) = req.messages.last() {
+                    self.maybe_start_tail(
+                        &req.peer.id,
+                        &req.session_key,
+                        &req.room_id,
+                        &last.id,
+                        &last.from_peer,
+                        last.hop_count,
+                        now_unix_ms(),
+                        transcript_override.clone(),
+                        false,
+                    )
+                    .await;
+                }
+                // Optimistically mark Busy BEFORE `send_message` so a fast turn whose `Stop`
+                // hook fires before `agentapi` exits is never clobbered back to `Busy`.
+                let busy_state = self
+                    .registry
+                    .upsert_live_session(
+                        &req.session_key,
+                        None,
+                        transcript_override.clone(),
+                        RunState::Busy,
+                        None,
+                        "SidecarDispatch",
+                    )
+                    .await;
+                self.persist_and_broadcast_session(&hook_state_to_session_ref(
+                    &req.peer.id,
+                    &busy_state,
+                ));
+
+                match self
+                    .sidecar
+                    .send_message(&req.session_key, &prompt, SIDECAR_DISPATCH_TIMEOUT)
+                    .await
+                {
+                    Ok(()) => {
+                        return Ok(AdapterDispatchOutcome {
+                            actual_session_id: req.session_key,
+                            channel: "app_sidecar".to_string(),
+                            delivered: true,
+                            defer_reason: None,
+                            direct_reply: None,
+                        });
+                    }
+                    Err(err) => {
+                        self.tailer.stop_tail(&req.session_key).await;
+                        // Roll back optimistic Busy only if no hook updated the session meanwhile.
+                        if self
+                            .registry
+                            .get_live_session(&req.session_key)
+                            .await
+                            .is_some_and(|s| s.last_event == "SidecarDispatch")
+                        {
+                            let reverted = self
+                                .registry
+                                .upsert_live_session(
+                                    &req.session_key,
+                                    None,
+                                    transcript_override,
+                                    prev_run_state,
+                                    None,
+                                    "SidecarDispatchRollback",
+                                )
+                                .await;
+                            self.persist_and_broadcast_session(&hook_state_to_session_ref(
+                                &req.peer.id,
+                                &reverted,
+                            ));
+                        }
+                        tracing::warn!(
+                            session_id = %req.session_key,
+                            error = %err,
+                            "Antigravity sidecar agentapi send-message failed"
+                        );
+                        let allows_new = matches!(
+                            req.strategy,
+                            SessionStrategy::Auto
+                                | SessionStrategy::New { .. }
+                                | SessionStrategy::Existing {
+                                    fallback_to_new: true,
+                                    ..
+                                }
+                        ) && req.peer.permissions.allow_new_session;
+                        let app_only = self.is_app_only_session(&req.session_key).await;
+                        let allows_cli = pref == DispatchPreference::AppFirst && !app_only;
+                        if !allows_new && !allows_cli {
+                            return Ok(AdapterDispatchOutcome {
+                                actual_session_id: req.session_key,
+                                channel: "app_sidecar".to_string(),
+                                delivered: false,
+                                defer_reason: Some(format!(
+                                    "Antigravity sidecar agentapi send-message failed: {err}"
+                                )),
+                                direct_reply: None,
+                            });
+                        }
+                    }
+                }
             }
 
             // 2c. For `Auto`, `New`, or `Existing { fallback_to_new: true }`, open a visible App conversation via LS RPC.
@@ -2659,10 +3012,21 @@ fn format_dispatch_prompt(req: &AdapterDispatchRequest) -> String {
 }
 
 fn format_hook_continue_reason(messages: &[ChatMessage]) -> String {
-    let mut out = vec![
-        "[Flock incoming message(s) drained via Stop hook — please read and reply via flock_send]"
-            .to_string(),
-    ];
+    format_hook_notice(
+        "[Flock incoming message(s) drained via Stop hook — please read and reply via flock_send]",
+        messages,
+    )
+}
+
+fn format_hook_pre_invocation_notice(messages: &[ChatMessage]) -> String {
+    format_hook_notice(
+        "[Flock incoming message(s) delivered via PreInvocation hook — please read and reply via flock_send]",
+        messages,
+    )
+}
+
+fn format_hook_notice(header: &str, messages: &[ChatMessage]) -> String {
+    let mut out = vec![header.to_string()];
     for msg in messages {
         out.push(format!(
             "[room={} from={} message_id={}] {}",
