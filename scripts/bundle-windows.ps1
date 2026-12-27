@@ -33,11 +33,12 @@ if (-not $AllowUnsigned) {
     # Tauri patches and signs the main EXE separately for each installer format.
     # The on-disk original may be restored after bundling. Verify in the callback.
     $config = Get-Content "$tauri/tauri.windows.bundle.conf.json" -Raw | ConvertFrom-Json -AsHashtable
-    $config.bundle.windows = @{
-        signCommand = @{
-            cmd = 'pwsh.exe'
-            args = @('-NoProfile', '-NonInteractive', '-File', $sign, '-Path', '%1')
-        }
+    if ($null -eq $config.bundle.windows -or -not ($config.bundle.windows -is [hashtable])) {
+        $config.bundle.windows = @{}
+    }
+    $config.bundle.windows.signCommand = @{
+        cmd = 'pwsh.exe'
+        args = @('-NoProfile', '-NonInteractive', '-File', $sign, '-Path', '%1')
     }
     $overlay = Join-Path $env:RUNNER_TEMP 'tauri.windows.signing.json'
     $config | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $overlay -Encoding utf8
