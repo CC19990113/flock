@@ -1,14 +1,18 @@
-import { CheckCircle2, ChevronDown, CircleAlert, Orbit, Terminal } from "lucide-react";
-import type { ReactNode } from "react";
+import { CheckCircle2, ChevronDown, CircleAlert, Orbit, Terminal, TriangleAlert } from "lucide-react";
+import type { CSSProperties, ReactNode } from "react";
 import { SessionGraphRingParticles } from "../../../../components/SessionGraphRingParticles";
 import { Badge, Button, Collapsible, ProgressBar } from "../../../../components/ui";
 import { fmt } from "../../../../i18n";
 import { usePreferences } from "../../../../PreferencesContext";
 import type { SessionGraphSourceProgress } from "../../../../types";
-import type { SyncProgress } from "../model";
+import { sourceProgress, type SyncProgress } from "../model";
+import { computeOrbitLayout } from "../model/orbit";
+import { SyncReport, syncFailures } from "./SyncReport";
 import { useFeed } from "./useFeed";
 import { useOrbitVisibility, type Wizard } from "./useSyncWizard";
 import styles from "./sync.module.css";
+
+const warningAccent = { "--accent": "var(--amber)" } as CSSProperties;
 
 type ProgressProps = { wizard: Pick<Wizard, "status" | "messages" | "progress"> };
 
@@ -25,25 +29,30 @@ function Disclosure({ label, icon, children }: { label: string; icon: ReactNode;
   );
 }
 
-function OrbitGraphic({ sources, status }: {
+function OrbitGraphic({ sources, status, partial }: {
+  partial: boolean;
   sources: SessionGraphSourceProgress[];
   status: SyncProgress;
 }) {
   const { ref, moving } = useOrbitVisibility(status.animate);
   const pct = status.value;
+  const layout = computeOrbitLayout(sources, undefined, true);
+  const completedColor = partial ? "var(--amber)" : "var(--status-success-fg)";
   return (
-    <div className={styles.orbit} ref={ref} aria-hidden="true" data-sync-orbit={moving ? "live" : "static"}>
-      <svg viewBox="0 0 520 240" focusable="false">
-        <ellipse cx="260" cy="124" rx="188" ry="96" fill="none" stroke="var(--border-control)" strokeDasharray="2 6" />
+    <div className={styles.orbit} ref={ref} aria-hidden="true" data-sync-orbit={moving ? "live" : "static"}
+      style={{ aspectRatio: `${layout.width} / ${layout.height}` }}>
+      <svg viewBox={layout.viewBox} focusable="false">
+        {layout.rings.map(({ rx, ry }) => (
+          <ellipse key={rx} rx={rx} ry={ry} fill="none" stroke="var(--border-control)" strokeDasharray="2 6" />
+        ))}
         {sources.map((source, index) => {
-          const a = 2 * Math.PI * index / sources.length - Math.PI / 2;
-          const x = 260 + 188 * Math.cos(a);
-          const y = 124 + 96 * Math.sin(a);
+          const { x, y, title } = layout.nodes[index];
           const active = source.status === "parsing" || source.status === "scanning";
           const done = source.status === "done" || status.phase === "done";
-          const path = `M${x},${y} Q260,${y} 260,124`;
+          const path = `M${x},${y} Q0,${y} 0,0`;
           return (
-            <g key={source.source} fill={done ? "var(--status-success-fg)" : "var(--accent)"}>
+            <g key={source.source} fill={done ? completedColor : "var(--accent)"}>
+              <title>{title}</title>
               <path d={path} fill="none" stroke="var(--border-control)" strokeDasharray={active ? undefined : "3 5"} />
               {moving && active && !done && (
                 <circle r="3"><animateMotion dur="1.8s" repeatCount="indefinite" path={path} /></circle>
@@ -53,10 +62,10 @@ function OrbitGraphic({ sources, status }: {
             </g>
           );
         })}
-        <g transform="translate(260 124)">
+        <g>
           <circle r="40" fill="var(--bg-surface)" stroke="var(--border-strong)" strokeWidth="5" />
           {pct !== null && (
-            <circle r="40" fill="none" stroke="var(--accent)" strokeWidth="5" pathLength="100"
+            <circle r="40" fill="none" stroke={status.phase === "done" ? completedColor : "var(--accent)"} strokeWidth="5" pathLength="100"
               strokeDasharray={`${pct} 100`} transform="rotate(-90)" />
           )}
           <text textAnchor="middle" y="6" fontSize="18" fontWeight="650" fill="currentColor">
@@ -64,7 +73,7 @@ function OrbitGraphic({ sources, status }: {
           </text>
         </g>
       </svg>
-      <SessionGraphRingParticles className={styles.canvas} pct={pct ?? 0}
+      <SessionGraphRingParticles viewWidth={layout.width} viewHeight={layout.height} className={styles.canvas} pct={pct ?? 0}
         active={moving} isDone={status.phase === "done"} isError={status.phase === "error"} />
     </div>
   );
@@ -74,20 +83,19 @@ function SourceActivity({ wizard }: ProgressProps) {
   const { t: { wizard: t } } = usePreferences();
   const { progress, status, messages } = wizard;
   const sources = progress?.per_source ?? [];
+  const partial = status.phase === "done" && syncFailures(progress?.report).length > 0;
   return (
     <div className={styles.details}>
-      <OrbitGraphic sources={sources} status={status} />
-      <ol className={styles.legend}>
+      <OrbitGraphic sources={sources} status={status} partial={partial} />
+      <ol className={styles.legend} style={partial ? warningAccent : undefined}>
         {sources.map(source => {
-          const done = source.status === "done" || status.phase === "done";
-          const value = done ? 100 : source.discovered > 0
-            ? (source.processed / source.discovered) * 100 : null;
-          const label = done ? t.sourceStatus.done : t.sourceStatus[source.status] ?? source.status;
+          const { done, value, status: sourceStatus } = sourceProgress(source, status.phase === "done");
+          const label = t.sourceStatus[sourceStatus] ?? sourceStatus;
           return (
             <li key={source.source}>
               <div className={styles.row}>
                 <strong>{source.source}</strong>
-                <Badge tone={done ? "success" : "neutral"}>{label}</Badge>
+                <Badge tone={partial ? "warning" : done ? "success" : "neutral"}>{label}</Badge>
               </div>
               <span className={styles.secondary}>{fmt(messages.sourceStats, {
                 processed: source.processed, total: source.discovered || "—", entries: source.entries,
@@ -122,7 +130,9 @@ export function ProgressPanel({ wizard }: ProgressProps) {
   const { status, messages, progress } = wizard;
   const { phase, value, running, animate } = status;
   const done = phase === "done";
-  const failed = !running && !done;
+  const failed = phase === "error";
+  const stopped = !running && !done && !failed;
+  const failures = done ? syncFailures(progress?.report).length : 0;
   const phaseName = phase ? t.phaseLabels[phase] ?? phase : messages.waiting;
   const report = progress?.report;
   const elapsed = report?.elapsedMs ?? progress?.elapsed_ms;
@@ -136,29 +146,23 @@ export function ProgressPanel({ wizard }: ProgressProps) {
   return (
     <div className={styles.stack} data-animate={animate} data-sync-phase={phase ?? "waiting"}>
       <div className={styles.row}>
-        <div className={styles.phase} role="status">
-          {failed ? <CircleAlert size={18} aria-hidden /> : done ? <CheckCircle2 size={18} aria-hidden /> : null}
-          {done ? t.doneTitle : failed ? messages.failed : fmt(t.syncingSubtitle, { phase: phaseName })}
+        <div className={styles.phase} role="status" aria-live="polite" style={failures ? { color: "var(--amber)" } : undefined}>
+          {failures ? <TriangleAlert size={18} aria-hidden /> : failed ? <CircleAlert size={18} aria-hidden />
+            : done ? <CheckCircle2 size={18} aria-hidden /> : null}
+          {failures ? fmt(messages.partial, { count: failures }) : done ? t.doneTitle :
+            failed ? messages.failed : stopped ? messages.stopped : fmt(t.syncingSubtitle, { phase: phaseName })}
         </div>
-        {value !== null && <strong className={styles.percent}>{value}%</strong>}
+        {value !== null && <strong className={styles.percent} style={failures ? { color: "var(--amber)" } : undefined}>{value}%</strong>}
       </div>
       {failed ? (
         <div role="alert" className={styles.error}>
-          {status.error || (phase === "error" ? t.phaseLabels.error : messages.stopped)}
+          {status.error || messages.failed}
         </div>
-      ) : <ProgressBar aria-label={t.syncingTitle} value={value} />}
+      ) : !stopped && <div style={failures ? warningAccent : undefined}>
+        <ProgressBar aria-label={t.syncingTitle} value={value} />
+      </div>}
       {detail && <span className={styles.path}>{detail}</span>}
-      {done && report && (
-        <div>{fmt(t.doneSummary, {
-          sessions: report.sessions, entries: report.entries, workspaces: report.workspaces, elapsed: duration,
-        })}</div>
-      )}
-      {done && !!report?.failed?.length && (
-        <details className={styles.warning}>
-          <summary>{fmt(messages.incomplete, { count: report.failed.length })}</summary>
-          {report.failed.map(({ path, reason }, i) => <div key={i}>{path} · {reason}</div>)}
-        </details>
-      )}
+      {done && progress && <SyncReport progress={progress} />}
       {progress && (
         <dl className={styles.metrics}>
           <div><dt>{t.metricProcessed}</dt><dd>{progress.processed_sessions ?? "—"} / {progress.total_sessions || "—"}</dd></div>

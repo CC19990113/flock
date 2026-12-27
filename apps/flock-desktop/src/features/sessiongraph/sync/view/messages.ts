@@ -3,6 +3,12 @@ import type { ResolvedLocale } from "../../../../preferences";
 export const syncMessages = {
   en: {
     rescan: "Scan again",
+    retrySetup: "Retry setup",
+    setupFailed: "Could not load sync settings.",
+    pollFailed: "Could not refresh sync progress. Retrying automatically.",
+    partial: "Sync completed with failures ({count})",
+    totals: "{sessions} sessions · {entries} entries · {workspaces} workspaces · {elapsed}",
+    changes: "Added {added} · Updated {updated} · Removed {removed} · Skipped {skipped}",
     empty: "No history sources were found.",
     offline: "Connection lost. Reconnect to refresh sync status or start a sync.",
     startFailed: "The hub did not confirm the sync. Check its status before retrying.",
@@ -18,6 +24,12 @@ export const syncMessages = {
   },
   "zh-CN": {
     rescan: "重新扫描",
+    retrySetup: "重试同步设置",
+    setupFailed: "同步设置加载失败。",
+    pollFailed: "同步进度刷新失败，正在自动重试。",
+    partial: "同步部分失败（{count} 个会话）",
+    totals: "{sessions} 个会话 · {entries} 条记录 · {workspaces} 个工作区 · {elapsed}",
+    changes: "新增 {added} · 更新 {updated} · 移除 {removed} · 跳过 {skipped}",
     empty: "未发现历史会话来源。",
     offline: "连接已断开。重新连接后可刷新同步状态或开始同步。",
     startFailed: "未收到 Hub 的同步确认。请先核对同步状态再重试。",

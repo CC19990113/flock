@@ -4,6 +4,7 @@ import { Badge, Button, Dialog } from "../../../../components/ui";
 import { fmt } from "../../../../i18n";
 import { usePreferences } from "../../../../PreferencesContext";
 import { useDesktop, type LegacyOverlayProps } from "../../../../runtime";
+import { SyncAlerts } from "./SyncAlerts";
 import { ProgressPanel } from "./ProgressPanel";
 import { useSyncWizard, type Wizard } from "./useSyncWizard";
 import styles from "./sync.module.css";
@@ -17,7 +18,7 @@ function Sources({ wizard }: { wizard: Wizard }) {
   const available = discovered.filter(row => row.available);
   if (stage === "discovering") {
     return (
-      <div className={styles.stack} role="status">
+      <div className={styles.stack} role="status" aria-live="polite">
         <strong>{t.discoveringTitle}</strong>
         <span className={styles.secondary}>{t.discoveringDesc}</span>
       </div>
@@ -26,7 +27,7 @@ function Sources({ wizard }: { wizard: Wizard }) {
   return (
     <>
       <div className={styles.row}>
-        <strong>{t.selectTitle}</strong>
+        <strong role="status" aria-live="polite">{t.selectTitle}</strong>
         <div className={styles.actions}>
           <Button variant="ghost" disabled={starting || !available.length}
             onClick={() => setSelectedSources(available.map(row => row.source))}>{t.selectAll}</Button>
@@ -37,7 +38,7 @@ function Sources({ wizard }: { wizard: Wizard }) {
       {(discoverError || startError) && (
         <div className={styles.error} role="alert">{discoverError || startError}</div>
       )}
-      {online && !discovered.length && !discoverError && <div role="status">{messages.empty}</div>}
+      {online && !discovered.length && !discoverError && <div role="status" aria-live="polite">{messages.empty}</div>}
       {online && (discoverError || !available.length || scanning) && (
         <Button onClick={runDiscovery} busy={scanning} disabled={starting}>
           <RefreshCw size={15} aria-hidden />{messages.rescan}
@@ -131,7 +132,8 @@ function OpenWizard(props: LegacyOverlayProps["sync"]) {
       footer={<WizardFooter wizard={wizard} onClose={props.onClose} onOpenSearch={props.onOpenSearch} />}
     >
       <div className={styles.stack} data-sync-wizard={wizard.stage}>
-        {!wizard.online && <div role="alert" className={styles.error}>{wizard.messages.offline}</div>}
+        <SyncAlerts online={wizard.online} setupError={props.setupError} pollError={props.pollError}
+          onRetrySetup={props.onRetrySetup} />
         {wizard.stage === "select" || wizard.stage === "discovering"
           ? <Sources wizard={wizard} />
           : <ProgressPanel wizard={wizard} />}

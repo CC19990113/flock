@@ -1,4 +1,8 @@
 import type React from "react";
+import { sourceProgress } from "../features/sessiongraph/sync/model";
+import { computeOrbitLayout } from "../features/sessiongraph/sync/model/orbit";
+import { SyncAlerts } from "../features/sessiongraph/sync/view/SyncAlerts";
+import { SyncReport, syncFailures } from "../features/sessiongraph/sync/view/SyncReport";
 import { useFeed } from "../features/sessiongraph/sync/view/useFeed";
 import { useOrbitVisibility, useSyncWizard } from "../features/sessiongraph/sync/view/useSyncWizard";
 import {
@@ -11,6 +15,7 @@ import {
   ShieldCheck,
   Sparkles,
   Terminal,
+  TriangleAlert,
 } from "lucide-react";
 import { formatBytes } from "../api";
 import { usePreferences } from "../PreferencesContext";
@@ -27,6 +32,11 @@ interface SessionGraphWizardProps {
   isOpen: boolean;
   initialSetup: SessionGraphSetupResponse | null;
   syncing: boolean;
+  expectedRunId: string | null;
+  setupError: string | null;
+  pollError: string | null;
+  onRetrySetup: () => void;
+  onSyncPending: (pending: boolean) => void;
   progress: SessionGraphProgressPayload | null;
   onClose: () => void;
   onOpenSearch: () => void;
@@ -73,22 +83,6 @@ const SOURCE_SHORT: Record<string, string> = {
   flock_rooms: "Rooms",
 };
 
-const ORBIT_CENTER_X = 260;
-const ORBIT_CENTER_Y = 124;
-const ORBIT_RADIUS_X = 186;
-const ORBIT_RADIUS_Y = 100;
-
-function computeOrbitCoords(count: number): Array<{ x: number; y: number }> {
-  if (count <= 0) return [];
-  return Array.from({ length: count }, (_, idx) => {
-    const angle = -Math.PI / 2 + (idx / count) * Math.PI * 2;
-    return {
-      x: Math.round(ORBIT_CENTER_X + ORBIT_RADIUS_X * Math.cos(angle)),
-      y: Math.round(ORBIT_CENTER_Y + ORBIT_RADIUS_Y * Math.sin(angle)),
-    };
-  });
-}
-
 function getFeedTagColor(tag: string): string {
   if (tag === "sqlite") return "var(--green)";
   if (tag === "scan") return "var(--blue)";
@@ -117,7 +111,11 @@ function LegacyWizard(props: SessionGraphWizardProps) {
   const { value: pct, animate } = status;
   const { ref: orbitRef, moving } = useOrbitVisibility(animate);
   const isDone = stage === "done";
-  const hasSyncError = !status.running && !isDone;
+  const hasSyncError = status.phase === "error";
+  const stopped = !status.running && !isDone;
+  const failures = isDone ? syncFailures(progress?.report).length : 0;
+  const doneColor = failures ? "var(--amber)" : "var(--green)";
+  const ringColor = isDone ? doneColor : hasSyncError ? "var(--red)" : "var(--accent)";
   const pctLabel = pct === null ? "—" : pct + "%";
   const activePerSource: SessionGraphSourceProgress[] =
     progress?.per_source && progress.per_source.length > 0
@@ -136,21 +134,14 @@ function LegacyWizard(props: SessionGraphWizardProps) {
       ? (progress.processed_sessions / (progress.elapsed_ms / 1000)).toFixed(1)
       : "0.0";
 
-  const report = progress?.report;
-  const doneSessions =
-    report?.sessions ?? progress?.processed_sessions ?? progress?.total_sessions ?? 0;
-  const doneEntries = report?.entries ?? progress?.entries_indexed ?? 0;
-  const doneWorkspaces = report?.workspaces ?? 0;
-  const doneElapsed = `${(((report?.elapsedMs ?? progress?.elapsed_ms ?? 0) as number) / 1000).toFixed(1)}s`;
-
   const phaseKey = status.phase ?? messages.waiting;
   const phaseLabel = t.wizard.phaseLabels[phaseKey] ?? phaseKey;
 
   const ringRadius = 40;
   const ringCircumference = 2 * Math.PI * ringRadius;
   const ringOffset = ringCircumference * (1 - (pct ?? 0) / 100);
-  const orbitCoords = computeOrbitCoords(activePerSource.length);
-  const compactOrbit = activePerSource.length > 8;
+  const orbit = computeOrbitLayout(activePerSource, source => SOURCE_SHORT[source] ?? source);
+  const compactOrbit = orbit.compact;
 
   return (
     <ModalDialog
@@ -221,7 +212,7 @@ function LegacyWizard(props: SessionGraphWizardProps) {
             <>
               <span />
               <div style={{ display: "flex", gap: 8 }}>
-                {hasSyncError && (
+                {stopped && (
                   <button
                     type="button"
                     className="btn"
@@ -231,7 +222,7 @@ function LegacyWizard(props: SessionGraphWizardProps) {
                   </button>
                 )}
                 <button type="button" className="btn btn-primary" disabled={starting} onClick={onClose}>
-                  {hasSyncError ? t.wizard.enterConsoleBtn : t.wizard.runInBgBtn}
+                  {stopped ? t.wizard.enterConsoleBtn : t.wizard.runInBgBtn}
                 </button>
               </div>
             </>
@@ -266,8 +257,10 @@ function LegacyWizard(props: SessionGraphWizardProps) {
         </>
       }
     >
+      <SyncAlerts online={online} setupError={props.setupError} pollError={props.pollError}
+        onRetrySetup={props.onRetrySetup} />
       {stage === "discovering" && (
-            <div className="sg-radar-stage">
+            <div className="sg-radar-stage" role="status" aria-live="polite">
               <div className="sg-radar-rings" aria-hidden="true">
                 <span className="sg-radar-ring r1" />
                 <span className="sg-radar-ring r2" />
@@ -297,7 +290,7 @@ function LegacyWizard(props: SessionGraphWizardProps) {
                 }}
               >
                 <div>
-                  <div style={{ fontWeight: 650 }}>{t.wizard.selectTitle}</div>
+                  <div role="status" aria-live="polite" style={{ fontWeight: 650 }}>{t.wizard.selectTitle}</div>
                   <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
                     {t.wizard.selectDesc}
                   </div>
@@ -326,9 +319,9 @@ function LegacyWizard(props: SessionGraphWizardProps) {
                 </div>
               </div>
 
-              {(!online || discoverError || startError) && (
-                <div style={{ color: "var(--red)", fontSize: "var(--text-sm)" }}>
-                  {!online ? messages.offline : discoverError || startError}
+              {(discoverError || startError) && (
+                <div role="alert" style={{ color: "var(--red)", fontSize: "var(--text-sm)" }}>
+                  {discoverError || startError}
                   {online && discoverError && (
                     <button type="button" className="btn" onClick={runDiscovery}>{messages.rescan}</button>
                   )}
@@ -432,14 +425,17 @@ function LegacyWizard(props: SessionGraphWizardProps) {
                 }}
               >
                 <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                  {isDone ? (
+                  {failures || hasSyncError ? (
+                    <TriangleAlert aria-hidden size={18} style={{ color: ringColor }} />
+                  ) : isDone ? (
                     <CheckCircle2 size={18} style={{ color: "var(--green)" }} />
                   ) : (
                     <RefreshCw size={16} className={animate ? "spin" : undefined} style={{ color: "var(--accent)" }} />
                   )}
-                  <div>
-                    <div style={{ fontWeight: 650 }}>
-                      {isDone ? t.wizard.doneTitle : hasSyncError ? messages.failed : t.wizard.syncingTitle}
+                  <div role="status" aria-live="polite">
+                    <div style={{ fontWeight: 650, color: failures ? doneColor : undefined }}>
+                      {failures ? fmt(messages.partial, { count: failures }) : isDone ? t.wizard.doneTitle :
+                        hasSyncError ? messages.failed : stopped ? messages.stopped : t.wizard.syncingTitle}
                     </div>
                     <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
                       {fmt(t.wizard.syncingSubtitle, { phase: phaseLabel })}
@@ -447,22 +443,25 @@ function LegacyWizard(props: SessionGraphWizardProps) {
                     </div>
                   </div>
                 </div>
-                <span className={`pill ${isDone ? "green" : hasSyncError ? "red" : "accent"}`}>
+                <span className={`pill ${failures ? "amber" : isDone ? "green" : hasSyncError ? "red" : stopped ? "slate" : "accent"}`}
+                  role="progressbar" aria-label={t.wizard.syncingTitle}
+                  aria-valuemin={0} aria-valuemax={100} aria-valuenow={pct ?? undefined}>
                   {pctLabel}
                 </span>
               </div>
 
               {hasSyncError && (
-                <div style={{ color: "var(--red)", fontSize: "var(--text-sm)" }}>
-                  {status.error || (status.phase === "error" ? messages.failed : messages.stopped)}
+                <div role="alert" style={{ color: "var(--red)", fontSize: "var(--text-sm)" }}>
+                  {status.error || messages.failed}
                 </div>
               )}
 
               {/* Animated Orbital Constellation SVG Graph + Ring Particles */}
               <div className="sg-orbit-wrap">
-                <div className="sg-orbit-stage" ref={orbitRef}>
+                <div className="sg-orbit-stage" ref={orbitRef}
+                  style={{ aspectRatio: `${orbit.width} / ${orbit.height}`, maxWidth: compactOrbit ? "100%" : undefined }}>
                   <svg
-                    viewBox="0 0 520 240"
+                    viewBox={orbit.viewBox}
                     className="sg-orbit-svg"
                     role="img"
                     aria-label={t.wizard.syncingTitle}
@@ -471,12 +470,12 @@ function LegacyWizard(props: SessionGraphWizardProps) {
                       <radialGradient id="sgCoreGlow" cx="50%" cy="50%" r="50%">
                         <stop
                           offset="0%"
-                          stopColor={isDone ? "var(--green)" : "var(--accent)"}
+                          stopColor={ringColor}
                           stopOpacity="0.34"
                         />
                         <stop
                           offset="100%"
-                          stopColor={isDone ? "var(--green)" : "var(--accent)"}
+                          stopColor={ringColor}
                           stopOpacity="0"
                         />
                       </radialGradient>
@@ -489,21 +488,22 @@ function LegacyWizard(props: SessionGraphWizardProps) {
                       </filter>
                     </defs>
 
-                    <circle cx="260" cy="124" r="82" fill="url(#sgCoreGlow)" />
+                    <circle r="82" fill="url(#sgCoreGlow)" />
+                    {orbit.rings.map(({ rx, ry }) => (
+                      <ellipse key={rx} rx={rx} ry={ry} fill="none" stroke={ringColor}
+                        strokeOpacity="0.28" strokeDasharray="2 6" />
+                    ))}
 
                     {activePerSource.map((sp, idx) => {
-                      const pos = orbitCoords[idx];
-                      const cx = ORBIT_CENTER_X;
-                      const cy = ORBIT_CENTER_Y;
-                      const midX = (pos.x + cx) / 2;
-                      const midY = (pos.y + cy) / 2 - (pos.y < cy ? 16 : -16);
-                      const pathD = `M ${pos.x} ${pos.y} Q ${midX} ${midY} ${cx} ${cy}`;
+                      const pos = orbit.nodes[idx];
+                      const midY = pos.y / 2 - (pos.y < 0 ? 16 : -16);
+                      const pathD = `M ${pos.x} ${pos.y} Q ${pos.x / 2} ${midY} 0 0`;
                       const pathId = `sg-conduit-${sp.source}`;
-                      const isSourceActive =
-                        sp.status === "parsing" || sp.status === "scanning";
                       const isSourceDone = sp.status === "done" || isDone;
+                      const isSourceActive = status.running && !isSourceDone &&
+                        (sp.status === "parsing" || sp.status === "scanning");
                       const color = isSourceDone
-                        ? "var(--green)"
+                        ? doneColor
                         : isSourceActive
                           ? SOURCE_COLOR[sp.source] ?? "var(--accent)"
                           : "var(--border-strong)";
@@ -534,11 +534,11 @@ function LegacyWizard(props: SessionGraphWizardProps) {
                     })}
 
                     {/* Central Flock Core Hub */}
-                    <g transform="translate(260, 124)">
+                    <g>
                       <circle
                         r={ringRadius + 9}
                         fill="none"
-                        stroke={isDone ? "var(--green)" : "var(--accent)"}
+                        stroke={ringColor}
                         strokeOpacity="0.28"
                         strokeWidth="1.2"
                         strokeDasharray="3 6"
@@ -553,14 +553,14 @@ function LegacyWizard(props: SessionGraphWizardProps) {
                       <circle
                         r={ringRadius}
                         fill="none"
-                        stroke={isDone ? "var(--green)" : "var(--accent)"}
+                        stroke={ringColor}
                         strokeWidth="6"
                         strokeLinecap="round"
                         strokeDasharray={ringCircumference}
                         strokeDashoffset={ringOffset}
                         transform="rotate(-90)"
                         filter="url(#sgRingGlow)"
-                        style={{ transition: "stroke-dashoffset 220ms ease, stroke 240ms ease" }}
+                        style={{ transition: moving ? "stroke-dashoffset 220ms ease, stroke 240ms ease" : "none" }}
                       />
                       <text
                         textAnchor="middle"
@@ -585,28 +585,21 @@ function LegacyWizard(props: SessionGraphWizardProps) {
 
                     {/* Radial Source Nodes */}
                     {activePerSource.map((sp, idx) => {
-                      const pos = orbitCoords[idx];
-                      const isSourceActive =
-                        sp.status === "parsing" || sp.status === "scanning";
+                      const pos = orbit.nodes[idx];
                       const isSourceDone = sp.status === "done" || isDone;
+                      const isSourceActive = status.running && !isSourceDone &&
+                        (sp.status === "parsing" || sp.status === "scanning");
                       const nodeColor = isSourceDone
-                        ? "var(--green)"
+                        ? doneColor
                         : SOURCE_COLOR[sp.source] ?? "var(--accent)";
-                      const label = SOURCE_SHORT[sp.source] ?? sp.source;
-                      const countText = `${sp.processed}/${sp.discovered}`;
-                      const estTextWidth = compactOrbit
-                        ? Math.max(label.length * 5.8, countText.length * 5.4)
-                        : Math.max(label.length * 6.8, countText.length * 6.4);
-                      const pillW = compactOrbit
-                        ? Math.max(88, Math.min(118, Math.ceil(estTextWidth + 32)))
-                        : Math.max(110, Math.min(152, Math.ceil(estTextWidth + 42)));
-                      const pillH = compactOrbit ? 32 : 38;
+                      const { label, countText, width: pillW, height: pillH } = pos;
                       const halfH = pillH / 2;
                       const halfW = pillW / 2;
                       const dotX = -halfW + (compactOrbit ? 12 : 15);
                       const textX = -halfW + (compactOrbit ? 21 : 26);
                       return (
                         <g key={sp.source} transform={`translate(${pos.x}, ${pos.y})`}>
+                          <title>{pos.title}</title>
                           <rect
                             x={-halfW}
                             y={-halfH}
@@ -641,6 +634,8 @@ function LegacyWizard(props: SessionGraphWizardProps) {
                     })}
                   </svg>
                   <SessionGraphRingParticles
+                    viewWidth={orbit.width}
+                    viewHeight={orbit.height}
                     pct={pct ?? 0}
                     isDone={isDone}
                     isError={hasSyncError}
@@ -678,22 +673,18 @@ function LegacyWizard(props: SessionGraphWizardProps) {
               {/* Per-Source Progress Bars */}
               <div className="sg-per-source-list">
                 {activePerSource.map((sp) => {
-                  const ratio =
-                    sp.discovered > 0
-                      ? Math.min(100, Math.round((sp.processed / sp.discovered) * 100))
-                      : sp.status === "done" || isDone
-                        ? 100
-                        : 0;
-                  const statusLabel =
-                    t.wizard.sourceStatus[sp.status] ?? sp.status;
+                  const { done, value: ratio, status: sourceStatus } = sourceProgress(sp, isDone);
+                  const statusLabel = t.wizard.sourceStatus[sourceStatus] ?? sourceStatus;
+                  const counts = `${sp.processed}/${sp.discovered} · ${sp.entries?.toLocaleString() ?? "—"}`;
                   return (
                     <div key={sp.source} className="sg-per-source-row">
                       <div className="sg-per-source-top">
-                        <span style={{ fontWeight: 600, flexShrink: 0, whiteSpace: "nowrap" }}>
+                        <span title={sp.source} style={{ fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis" }}>
                           {SOURCE_SHORT[sp.source] ?? sp.source}
                         </span>
                         <span
                           className="mono"
+                          title={counts}
                           style={{
                             color: "var(--text-muted)",
                             whiteSpace: "nowrap",
@@ -701,17 +692,22 @@ function LegacyWizard(props: SessionGraphWizardProps) {
                             textOverflow: "ellipsis",
                           }}
                         >
-                          {sp.processed}/{sp.discovered} · {sp.entries.toLocaleString()} · {statusLabel}
+                          {counts}
+                        </span>
+                        <span style={{ flexShrink: 0, color: done ? doneColor : "var(--text-secondary)" }}>
+                          {statusLabel}{ratio !== null && ` · ${ratio}%`}
                         </span>
                       </div>
-                      <div className="sg-progress-track">
+                      <div className="sg-progress-track" role="progressbar" aria-label={sp.source}
+                        aria-valuemin={0} aria-valuemax={100} aria-valuenow={ratio ?? undefined}>
                         <div
                           className="sg-progress-fill"
                           style={{
-                            width: `${ratio}%`,
+                            width: `${ratio ?? 0}%`,
+                            transition: animate ? undefined : "none",
                             background:
-                              sp.status === "done" || isDone
-                                ? "var(--green)"
+                              done
+                                ? doneColor
                                 : SOURCE_COLOR[sp.source] ?? "var(--accent)",
                           }}
                         />
@@ -767,7 +763,7 @@ function LegacyWizard(props: SessionGraphWizardProps) {
                       {t.wizard.liveFeedEmpty}
                     </div>
                   )}
-                  {!isDone && !hasSyncError && (
+                  {status.running && (
                     <div className="sg-feed-active-line">
                       {animate && <span className="sg-feed-cursor" aria-hidden="true" />}
                       <span className="sg-feed-text">
@@ -778,19 +774,7 @@ function LegacyWizard(props: SessionGraphWizardProps) {
                 </div>
               </div>
 
-              {isDone && (
-                <div className="sg-zero-bar" style={{ borderColor: "var(--green)" }}>
-                  <CheckCircle2 size={15} style={{ color: "var(--green)", flexShrink: 0 }} />
-                  <span>
-                    {fmt(t.wizard.doneSummary, {
-                      sessions: doneSessions,
-                      entries: doneEntries,
-                      workspaces: doneWorkspaces,
-                      elapsed: doneElapsed,
-                    })}
-                  </span>
-                </div>
-              )}
+              {isDone && progress && <SyncReport progress={progress} classic />}
             </>
           )}
     </ModalDialog>

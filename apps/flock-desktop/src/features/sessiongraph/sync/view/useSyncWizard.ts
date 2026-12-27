@@ -1,25 +1,11 @@
-import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api } from "../../../../api";
 import { usePreferences } from "../../../../PreferencesContext";
 import { useDesktop, type LegacyOverlayProps } from "../../../../runtime";
 import type { SessionGraphSourceDiscovery } from "../../../../types";
-import { selectProgress } from "../model";
+import { selectProgress, validRunId } from "../model";
+import { useForeground } from "../model/foreground";
 import { syncMessages } from "./messages";
-
-function subscribeForeground(notify: () => void) {
-  document.addEventListener("visibilitychange", notify);
-  window.addEventListener("focus", notify);
-  window.addEventListener("blur", notify);
-  return () => {
-    document.removeEventListener("visibilitychange", notify);
-    window.removeEventListener("focus", notify);
-    window.removeEventListener("blur", notify);
-  };
-}
-
-function inForeground() {
-  return !document.hidden && document.hasFocus();
-}
 
 // The modal can scroll the orbit out of view while the user reads the log.
 export function useOrbitVisibility(animate: boolean) {
@@ -51,13 +37,14 @@ function describeError(reason: unknown) {
 
 // Both presentations mount this hook only for an open wizard. The shell owns
 // polling and WS delivery. A new POST must not reuse the previous run's result.
-export function useSyncWizard({ isOpen, syncing, progress: latest, initialSetup, onSyncStarted }: LegacyOverlayProps["sync"]) {
+export function useSyncWizard({
+  isOpen, syncing, progress: latest, expectedRunId, initialSetup, onSyncPending, onSyncStarted,
+}: LegacyOverlayProps["sync"]) {
   const { online } = useDesktop();
   const { reducedMotion, resolvedLocale } = usePreferences();
   const messages = syncMessages[resolvedLocale];
-  const foreground = useSyncExternalStore(subscribeForeground, inForeground, () => false);
-  const [previousRun, setPreviousRun] = useState<string>();
-  const progress = latest?.run_id === previousRun ? null : latest;
+  const foreground = useForeground();
+  const progress = validRunId(expectedRunId) && latest?.run_id === expectedRunId ? latest : null;
   const status = selectProgress({ syncing, progress }, {
     foreground: foreground && online, visible: isOpen, reducedMotion,
   });
@@ -72,16 +59,14 @@ export function useSyncWizard({ isOpen, syncing, progress: latest, initialSetup,
   const [startError, setStartError] = useState<string | null>(null);
   const pending = useRef(false);
   const mounted = useRef(false);
-  const terminalRun = useRef<string | undefined>(undefined);
 
   useLayoutEffect(() => {
     mounted.current = true;
     return () => { mounted.current = false; };
   }, []);
   useLayoutEffect(() => {
-    terminalRun.current = status.terminal ? progress?.run_id : undefined;
     if (status.running) setEditing(false);
-  }, [progress?.run_id, status.running, status.terminal]);
+  }, [status.running]);
 
   useEffect(() => {
     if (!selecting || !online) return;
@@ -134,22 +119,21 @@ export function useSyncWizard({ isOpen, syncing, progress: latest, initialSetup,
   async function handleStartSync() {
     if (!canStart || pending.current) return;
     pending.current = true;
+    onSyncPending(true);
     setStarting(true);
     setStartError(null);
     try {
       const result = await api.startSessionGraphSync({
         sources: selectedSources, force: Boolean(initialSetup?.initialized), save_setup: true,
       });
-      if (!mounted.current) return;
-      if (!result?.started || !result.run_id) throw new Error(messages.startFailed);
-      setEditing(false);
-      if (latest && latest.run_id !== result.run_id) setPreviousRun(latest.run_id);
-      // A fast run can finish over WS before its start request resolves.
-      if (terminalRun.current !== result.run_id) onSyncStarted(result.run_id);
+      if (!result?.started || !validRunId(result.run_id)) throw new Error(messages.startFailed);
+      onSyncStarted(result.run_id);
+      if (mounted.current) setEditing(false);
     } catch (reason) {
       if (mounted.current) setStartError(describeError(reason));
     } finally {
       pending.current = false;
+      onSyncPending(false);
       if (mounted.current) setStarting(false);
     }
   }
