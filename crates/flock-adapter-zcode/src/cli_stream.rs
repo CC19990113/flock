@@ -149,10 +149,37 @@ impl ZCodeStreamParser {
         let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
             return Vec::new();
         };
-        if !val.is_object() {
+        let ev_type = val.get("type").and_then(Value::as_str).unwrap_or("");
+        let payload = val.get("payload").filter(|v| v.is_object());
+        let kind = payload.and_then(|p| p.get("kind")).and_then(Value::as_str);
+        // Startup diagnostics may themselves be JSON. Only consume protocol frames,
+        // including for the early session notification.
+        let supported = match ev_type {
+            "session.titleUpdated" => payload.is_some_and(|p| p["title"].is_string()),
+            "model.streaming" => match kind {
+                Some("text_delta" | "reasoning_delta") => {
+                    payload.is_some_and(|p| p["delta"].as_str().is_some_and(|s| !s.is_empty()))
+                }
+                Some("tool_call") => payload.is_some_and(has_tool_identity),
+                _ => false,
+            },
+            "tool.updated" => {
+                matches!(kind, Some("scheduled" | "started" | "result" | "error"))
+                    && payload.is_some_and(has_tool_identity)
+            }
+            "permission.requested" => {
+                payload.is_some_and(|p| has_tool_identity(p) || p["reason"].is_string())
+            }
+            "turn.completed" => payload.is_some_and(|p| p["response"].is_string()),
+            "result" => val["response"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty()),
+            "turn.failed" | "session.failed" | "error" => true,
+            _ => false,
+        };
+        if !supported {
             return Vec::new();
         }
-        self.parsed_any_json = true;
 
         if let Some(sid) = val
             .get("sessionId")
@@ -166,8 +193,10 @@ impl ZCodeStreamParser {
         }
 
         let mut deltas = Vec::new();
-        let ev_type = val.get("type").and_then(Value::as_str).unwrap_or("");
-        let payload = val.get("payload");
+        if ev_type == "session.titleUpdated" {
+            return deltas;
+        }
+        self.parsed_any_json = true;
 
         match ev_type {
             "model.streaming" => {
@@ -319,26 +348,23 @@ impl ZCodeStreamParser {
                     deltas.push(delta);
                 }
             }
-            "turn.completed" => {
-                if let Some(p) = payload
-                    && let Some(resp) = p.get("response").and_then(Value::as_str)
-                    && !resp.trim().is_empty()
+            "turn.completed" | "result" => {
+                let response = if ev_type == "turn.completed" {
+                    payload.and_then(|p| p.get("response"))
+                } else {
+                    val.get("response")
+                };
+                if let Some(resp) = response
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
                 {
-                    if !self.saw_text_delta {
+                    if !self.saw_text_delta && self.authoritative_result.is_none() {
                         deltas.push(self.make_delta(StreamDeltaKind::Text, resp.to_string()));
                     }
-                    self.authoritative_result = Some(resp.to_string());
-                }
-            }
-            "result" => {
-                if self.authoritative_result.is_none()
-                    && let Some(resp) = val.get("response").and_then(Value::as_str)
-                    && !resp.trim().is_empty()
-                {
-                    if !self.saw_text_delta {
-                        deltas.push(self.make_delta(StreamDeltaKind::Text, resp.to_string()));
+                    // Prefer turn.completed over a top-level fallback in either order.
+                    if ev_type == "turn.completed" || self.authoritative_result.is_none() {
+                        self.authoritative_result = Some(resp.to_string());
                     }
-                    self.authoritative_result = Some(resp.to_string());
                 }
             }
             "turn.failed" => {
@@ -441,7 +467,11 @@ pub async fn run_zcode_cli(
     let mut cmd = match cli_cmd {
         ZCodeCliCommand::Standalone { executable } => {
             let mut c = Command::new(executable);
-            c.args(&raw_args);
+            if cfg!(windows) && crate::layout::is_windows_batch_file(executable) {
+                c.args(raw_args.iter().map(|arg| arg.replace(['\r', '\n'], " ")));
+            } else {
+                c.args(&raw_args);
+            }
             c
         }
         ZCodeCliCommand::BundledElectron {
@@ -642,6 +672,12 @@ pub async fn run_zcode_cli(
         reply_text,
         sent_via_flock_send: summary.sent_via_flock_send,
     })
+}
+
+fn has_tool_identity(payload: &Value) -> bool {
+    ["toolCallId", "toolName"]
+        .iter()
+        .any(|key| payload[*key].as_str().is_some_and(|s| !s.trim().is_empty()))
 }
 
 fn is_flock_send_tool_name(name: &str) -> bool {

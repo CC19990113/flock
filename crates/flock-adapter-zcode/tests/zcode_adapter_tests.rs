@@ -786,6 +786,7 @@ echo '{"sessionId":"sess_fake_200","type":"turn.completed","payload":{"response"
     let _ = (ZCODE_MCP_KEY_PATH, ZCodeCliCommand::Standalone { executable: fake_cli }, classify_zcode_processes(&[]), HashMap::<String, String>::new());
 }
 
+#[cfg(windows)]
 #[test]
 fn windows_bundled_zcode_exe_is_not_misclassified_as_standalone() {
     let sb = Sandbox::new();
@@ -843,15 +844,8 @@ fn windows_bundled_zcode_exe_is_not_misclassified_as_standalone() {
     // A genuine standalone wrapper (e.g. zcode.cmd / zcode) in another dir still takes precedence.
     let standalone_dir = sb._tmp.path().join("local-bin");
     fs::create_dir_all(&standalone_dir).unwrap();
-    #[cfg(windows)]
     let standalone_bin = standalone_dir.join("zcode.cmd");
-    #[cfg(not(windows))]
-    let standalone_bin = standalone_dir.join("zcode");
     fs::write(&standalone_bin, b"@echo off\n").unwrap();
-    #[cfg(unix)]
-    {
-        fs::set_permissions(&standalone_bin, fs::Permissions::from_mode(0o755)).unwrap();
-    }
     assert!(!is_bundled_electron_executable(&standalone_bin));
     let both_paths = std::env::join_paths([bundle_dir, standalone_dir]).unwrap();
     assert_eq!(
@@ -861,26 +855,86 @@ fn windows_bundled_zcode_exe_is_not_misclassified_as_standalone() {
         })
     );
 
-    // Multiple runtime provider versions prefer the newest version directory.
-    let v_old = sb
-        .layout
-        .runtime_provider_dir()
-        .join("windows-x86_64/3.14.0/endpoint-a/zcode-builtin.json");
-    let v_new = sb
-        .layout
-        .runtime_provider_dir()
-        .join("windows-x86_64/4.2.1/endpoint-a/zcode-builtin.json");
-    fs::create_dir_all(v_old.parent().unwrap()).unwrap();
-    fs::create_dir_all(v_new.parent().unwrap()).unwrap();
-    fs::write(&v_old, br#"{"ver":"3.14.0"}"#).unwrap();
-    fs::write(&v_new, br#"{"ver":"4.2.1"}"#).unwrap();
-    let picked = sb
-        .layout
-        .resolve_writable_builtin_provider_config(
-            &sb._tmp.path().join("Programs/ZCode/resources/config/provider/zcode-builtin.json"),
-        )
-        .unwrap();
-    assert_eq!(picked, v_new);
+}
+
+#[test]
+fn runtime_versions_use_semver_precedence() {
+    let sb = Sandbox::new();
+    let base = sb.layout.runtime_provider_dir().join("platform");
+    for version in [
+        "4.2.1",
+        "4.10.0-rc.2",
+        "4.10.0-rc.10",
+        "4.10.0",
+        "10.0.0+build",
+    ] {
+        let expected = base.join(version).join("endpoint/zcode-builtin.json");
+        fs::create_dir_all(expected.parent().unwrap()).unwrap();
+        fs::write(&expected, b"{}").unwrap();
+        assert_eq!(
+            sb.layout.resolve_writable_builtin_provider_config(&base),
+            Some(expected),
+        );
+    }
+}
+
+#[test]
+fn mac_bundle_resolves_main_helper_and_path_alias() {
+    let sb = Sandbox::new();
+    let contents = sb._tmp.path().join("ZCode.app/Contents");
+    let cjs = contents.join("Resources/glm/zcode.cjs");
+    fs::create_dir_all(cjs.parent().unwrap()).unwrap();
+    fs::write(&cjs, b"").unwrap();
+    let main = contents.join("MacOS/ZCode");
+    let helper = contents.join("Frameworks/ZCode Helper.app/Contents/MacOS/ZCode Helper");
+    for exe in [&main, &helper] {
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::write(exe, b"").unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(exe, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(is_bundled_electron_executable(exe));
+        let (binary, script, _) = resolve_bundle_resources_from_root(exe).unwrap();
+        assert_eq!(binary, *exe);
+        assert_eq!(script, cjs);
+    }
+    #[cfg(unix)]
+    let entry = {
+        let alias = sb._tmp.path().join("zcode");
+        std::os::unix::fs::symlink(&main, &alias).unwrap();
+        assert!(is_bundled_electron_executable(&alias));
+        alias
+    };
+    #[cfg(windows)]
+    let entry = contents.join("macos/zcode");
+    let path = std::env::join_paths([entry.parent().unwrap()]).unwrap();
+    assert!(matches!(sb.layout.find_zcode_cli(Some(&path), &[], false),
+        Some(ZCodeCliCommand::BundledElectron { executable, zcode_cjs, .. })
+            if executable == helper && zcode_cjs == cjs));
+}
+
+#[test]
+fn stream_ignores_json_diagnostics_and_emits_only_one_terminal_delta() {
+    let result = r#"{"type":"result","response":"fallback"}"#;
+    let completed = r#"{"type":"turn.completed","payload":{"response":"final"}}"#;
+    for order in [[result, completed], [completed, result]] {
+        let mut parser = ZCodeStreamParser::new("zcode", "pending", None, None);
+        for noise in [
+            "{}",
+            "[]",
+            r#"{"sessionId":"other","type":"log"}"#,
+            r#"{"type":"model.streaming","payload":{"kind":"other"}}"#,
+            r#"{"type":"turn.completed","payload":{}}"#,
+            r#"{"type":"result"}"#,
+        ] {
+            assert!(parser.parse_line(noise).is_empty());
+            assert!(!parser.parsed_any_json());
+            assert!(parser.discovered_session_id().is_none());
+        }
+        assert_eq!(parser.parse_line(order[0]).len(), 1);
+        assert!(parser.parse_line(order[1]).is_empty());
+        assert!(parser.parse_line(order[1]).is_empty());
+        assert_eq!(parser.finish().final_response.as_deref(), Some("final"));
+    }
 }
 
 #[test]
@@ -906,7 +960,7 @@ async fn run_zcode_cli_rejects_non_json_startup_logs_even_on_exit_zero() {
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(
             &p,
-            "@echo off\r\necho [2026-12-27 09:59:10.916] [pid:29348] [main] [crash-capture] configured\r\necho [2026-12-27 09:59:11.035] [pid:29348] [main] [arms] electron initialized env=prod version=4.2.1\r\n",
+            "@echo off\r\necho {}\r\necho [2026-12-27 09:59:10.916] [pid:29348] [main] [crash-capture] configured\r\necho [2026-12-27 09:59:11.035] [pid:29348] [main] [arms] electron initialized env=prod version=4.2.1\r\n",
         )
         .unwrap();
         p
@@ -917,7 +971,7 @@ async fn run_zcode_cli_rejects_non_json_startup_logs_even_on_exit_zero() {
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(
             &p,
-            "#!/bin/sh\necho '[2026-12-27 09:59:10.916] [pid:29348] [main] [crash-capture] configured'\necho '[2026-12-27 09:59:11.035] [pid:29348] [main] [arms] electron initialized env=prod version=4.2.1'\n",
+            "#!/bin/sh\necho '{}'\necho '[2026-12-27 09:59:10.916] [pid:29348] [main] [crash-capture] configured'\necho '[2026-12-27 09:59:11.035] [pid:29348] [main] [arms] electron initialized env=prod version=4.2.1'\n",
         )
         .unwrap();
         fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();

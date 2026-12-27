@@ -259,10 +259,8 @@ impl ZCodeLayout {
 
         let mut bundled_fallback: Option<(PathBuf, PathBuf, Option<PathBuf>)> = None;
         for executable in collect_binaries_in_dirs(&search_dirs, ZCODE_CLI_BINARY_ALIASES) {
-            if is_bundled_electron_executable(&executable) {
-                if bundled_fallback.is_none() {
-                    bundled_fallback = resolve_bundle_resources_from_root(&executable);
-                }
+            if let Some(bundle) = resolve_bundle_resources_from_root(&executable) {
+                bundled_fallback.get_or_insert(bundle);
                 continue;
             }
             return Some(ZCodeCliCommand::Standalone { executable });
@@ -356,60 +354,140 @@ fn find_system_zcode_app(home_dir: &Path) -> Option<PathBuf> {
 pub fn resolve_bundle_resources_from_root(
     root: &Path,
 ) -> Option<(PathBuf, PathBuf, Option<PathBuf>)> {
-    let macos_cjs = root.join("Contents").join("Resources").join("glm").join("zcode.cjs");
-    if macos_cjs.is_file() {
-        let macos_helper = root
-            .join("Contents")
-            .join("Frameworks")
-            .join("ZCode Helper.app")
-            .join("Contents")
-            .join("MacOS")
-            .join("ZCode Helper");
-        let macos_exe = root.join("Contents").join("MacOS").join("ZCode");
-        let chosen = if is_executable_file(&macos_helper) {
-            Some(macos_helper)
-        } else if is_executable_file(&macos_exe) {
-            Some(macos_exe)
-        } else {
-            None
-        };
-        if let Some(exe) = chosen {
-            let builtin = root
-                .join("Contents")
-                .join("Resources")
-                .join("config")
-                .join("provider")
-                .join("zcode-builtin.json");
-            return Some((exe, macos_cjs, builtin.is_file().then_some(builtin)));
+    if root.is_file() {
+        // Resolve symlinks and 8.3 aliases when the visible path hides the bundle.
+        return bundle_for_binary(root).or_else(|| {
+            let real = fs::canonicalize(root).ok()?;
+            bundle_for_binary(&real)
+        });
+    }
+    let contents = root.join("Contents");
+    mac_bundle(&contents, None).or_else(|| flat_bundle(&root.join("ZCode.exe")))
+}
+
+type BundleResources = (PathBuf, PathBuf, Option<PathBuf>);
+
+fn bundle_for_binary(exe: &Path) -> Option<BundleResources> {
+    if is_windows_batch_file(exe) || !is_executable_file(exe) {
+        return None;
+    }
+    let parent = exe.parent()?;
+    if parent.file_name()?.eq_ignore_ascii_case("MacOS") {
+        let contents = parent.parent()?;
+        if let Some(frameworks) = contents.parent().and_then(Path::parent)
+            && frameworks
+                .file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case("Frameworks"))
+            && let Some(bundle) = mac_bundle(frameworks.parent()?, Some(exe))
+        {
+            return Some(bundle);
         }
+        return mac_bundle(contents, Some(exe));
+    }
+    if !exe.file_stem()?.eq_ignore_ascii_case("zcode")
+        || exe
+            .extension()
+            .is_some_and(|ext| !ext.eq_ignore_ascii_case("exe"))
+    {
+        return None;
+    }
+    flat_bundle(exe)
+}
+
+fn mac_bundle(contents: &Path, discovered: Option<&Path>) -> Option<BundleResources> {
+    let resources = contents.join("Resources");
+    let helper = contents.join("Frameworks/ZCode Helper.app/Contents/MacOS/ZCode Helper");
+    let main = contents.join("MacOS/ZCode");
+    let exe = [Some(helper.as_path()), Some(main.as_path()), discovered]
+        .into_iter()
+        .flatten()
+        .find(|path| is_executable_file(path))?;
+    bundle_files(exe, &resources)
+}
+
+fn flat_bundle(exe: &Path) -> Option<BundleResources> {
+    let base = exe.parent()?;
+    let preferred = base.join("ZCode.exe");
+    let exe = if is_executable_file(&preferred) {
+        &preferred
+    } else {
+        exe
+    };
+    bundle_files(exe, &base.join("resources"))
+}
+
+fn bundle_files(exe: &Path, resources: &Path) -> Option<BundleResources> {
+    let cjs = resources.join("glm/zcode.cjs");
+    if !cjs.is_file() || !is_executable_file(exe) {
+        return None;
+    }
+    let builtin = resources.join("config/provider/zcode-builtin.json");
+    Some((exe.to_path_buf(), cjs, builtin.is_file().then_some(builtin)))
+}
+
+// SemVer orders numeric identifiers before text and releases after prereleases.
+// Length first compares arbitrary-size decimal identifiers without overflow.
+#[derive(Eq, PartialEq, Ord, PartialOrd)]
+enum Identifier<'a> {
+    Number(usize, &'a str),
+    Text(&'a str),
+}
+
+#[derive(Eq, PartialEq, Ord, PartialOrd)]
+struct Version<'a> {
+    core: [Identifier<'a>; 3],
+    release: bool,
+    pre: Vec<Identifier<'a>>,
+}
+
+fn directory_version(path: &Path) -> Option<Version<'_>> {
+    fn identifier(value: &str) -> Option<Identifier<'_>> {
+        if value.is_empty()
+            || !value
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        {
+            return None;
+        }
+        if value.bytes().all(|c| c.is_ascii_digit()) {
+            return (value == "0" || !value.starts_with('0'))
+                .then_some(Identifier::Number(value.len(), value));
+        }
+        Some(Identifier::Text(value))
     }
 
-    let base_dir = if root.is_file() {
-        root.parent()?
-    } else {
-        root
-    };
-    let canonical_win_exe = base_dir.join("ZCode.exe");
-    let win_exe = if root.is_file() {
-        if is_executable_file(&canonical_win_exe) {
-            canonical_win_exe
-        } else {
-            root.to_path_buf()
+    let name = path.file_name()?.to_str()?;
+    let name = name.strip_prefix('v').unwrap_or(name);
+    let version = if let Some((version, build)) = name.split_once('+') {
+        if !build
+            .split('.')
+            .all(|id| !id.is_empty() && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'))
+        {
+            return None;
         }
+        version
     } else {
-        canonical_win_exe
+        name
     };
-    let win_cjs = base_dir.join("resources").join("glm").join("zcode.cjs");
-    if is_executable_file(&win_exe) && win_cjs.is_file() {
-        let builtin = base_dir
-            .join("resources")
-            .join("config")
-            .join("provider")
-            .join("zcode-builtin.json");
-        return Some((win_exe, win_cjs, builtin.is_file().then_some(builtin)));
+    let mut parts = version.splitn(2, '-');
+    let mut core = parts.next()?.split('.');
+    let mut number = || match identifier(core.next()?)? {
+        n @ Identifier::Number(..) => Some(n),
+        _ => None,
+    };
+    let numbers = [number()?, number()?, number()?];
+    if core.next().is_some() {
+        return None;
     }
-
-    None
+    let pre = match parts.next() {
+        Some(s) => s.split('.').map(identifier).collect::<Option<Vec<_>>>()?,
+        None => Vec::new(),
+    };
+    Some(Version {
+        core: numbers,
+        release: pre.is_empty(),
+        pre,
+    })
 }
 
 fn find_existing_zcode_builtin_json(dir: &Path, max_depth: usize) -> Option<PathBuf> {
@@ -429,8 +507,11 @@ fn find_existing_zcode_builtin_json(dir: &Path, max_depth: usize) -> Option<Path
             subdirs.push(path);
         }
     }
-    subdirs.sort();
-    subdirs.reverse();
+    subdirs.sort_by(|a, b| {
+        directory_version(b)
+            .cmp(&directory_version(a))
+            .then_with(|| b.cmp(a))
+    });
     for sub in subdirs {
         if let Some(found) = find_existing_zcode_builtin_json(&sub, max_depth - 1) {
             return Some(found);
@@ -470,19 +551,14 @@ fn expand_tilde_path(path: &Path, home_dir: &Path) -> PathBuf {
 
 /// Checks whether `path` is an existing executable file (unix `+x` or Windows `.exe/.cmd/.bat`).
 pub fn is_executable_file(path: &Path) -> bool {
-    if !path.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::metadata(path)
-            .map(|m| m.permissions().mode() & 0o111 != 0)
-            .unwrap_or(false)
+        fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
     }
     #[cfg(not(unix))]
     {
-        true
+        path.is_file()
     }
 }
 
@@ -497,47 +573,7 @@ pub fn is_windows_batch_file(path: &Path) -> bool {
 /// `ZCode.app/.../ZCode`) inside a bundle containing `glm/zcode.cjs`, rather than a
 /// standalone CLI executable or `.cmd`/`.bat` wrapper.
 pub fn is_bundled_electron_executable(path: &Path) -> bool {
-    if is_windows_batch_file(path) || !is_executable_file(path) {
-        return false;
-    }
-
-    let Some(parent) = path.parent() else {
-        return false;
-    };
-
-    // Windows / flat desktop bundle: `<dir>/ZCode.exe` + `<dir>/resources/glm/zcode.cjs`.
-    let win_cjs = parent.join("resources").join("glm").join("zcode.cjs");
-    if win_cjs.is_file() {
-        let stem_is_zcode = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .is_some_and(|s| s.eq_ignore_ascii_case("zcode"));
-        let ext_is_exe_or_none = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_none_or(|e| e.eq_ignore_ascii_case("exe"));
-        if stem_is_zcode && ext_is_exe_or_none {
-            return true;
-        }
-    }
-
-    // macOS `.app` bundle: `Contents/MacOS/ZCode` or `Contents/Frameworks/ZCode Helper.app/...`
-    if parent.file_name().and_then(|n| n.to_str()) == Some("MacOS")
-        && let Some(contents) = parent.parent()
-    {
-        if contents.join("Resources").join("glm").join("zcode.cjs").is_file() {
-            return true;
-        }
-        if let Some(frameworks) = contents.parent().and_then(|p| p.parent())
-            && frameworks.file_name().and_then(|n| n.to_str()) == Some("Frameworks")
-            && let Some(app_contents) = frameworks.parent()
-            && app_contents.join("Resources").join("glm").join("zcode.cjs").is_file()
-        {
-            return true;
-        }
-    }
-
-    false
+    path.is_file() && resolve_bundle_resources_from_root(path).is_some()
 }
 
 fn collect_binaries_in_dirs(dirs: &[PathBuf], names: &[&str]) -> Vec<PathBuf> {

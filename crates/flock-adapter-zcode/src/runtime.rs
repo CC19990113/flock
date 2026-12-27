@@ -15,8 +15,8 @@
 
 use crate::cli_stream::{DEFAULT_ZCODE_CLI_TIMEOUT, ZCodeCliMode, run_zcode_cli};
 use crate::layout::{
-    ZCODE_PEER_ID, ZCodeCliCommand, ZCodeLayout, is_bundled_electron_executable,
-    is_executable_file, resolve_bundle_resources_from_root,
+    ZCODE_PEER_ID, ZCodeCliCommand, ZCodeLayout, is_executable_file,
+    resolve_bundle_resources_from_root,
 };
 use crate::session_log::{
     load_zcode_session_summaries, read_zcode_db_snapshot, read_zcode_session_data,
@@ -108,6 +108,14 @@ impl Drop for BusySessionGuard {
     }
 }
 
+type SessionScanCache = StdMutex<
+    Option<(
+        std::time::Instant,
+        Vec<(PathBuf, i64, i64)>,
+        Vec<SessionRef>,
+    )>,
+>;
+
 /// Runtime adapter for ZCode (`ZCode.app` + headless `zcode` / `zcode.cjs`).
 pub struct ZCodeRuntimeAdapter {
     layout: ZCodeLayout,
@@ -120,7 +128,7 @@ pub struct ZCodeRuntimeAdapter {
     cli_timeout: Duration,
     active_sessions: Arc<StdMutex<HashSet<(String, String)>>>,
     sent_via_flock_send: StdMutex<HashMap<(String, String), i64>>,
-    scan_cache: Arc<StdMutex<Option<(std::time::Instant, Vec<(PathBuf, i64, i64)>, Vec<SessionRef>)>>>,
+    scan_cache: Arc<SessionScanCache>,
 }
 
 impl Default for ZCodeRuntimeAdapter {
@@ -200,8 +208,7 @@ impl ZCodeRuntimeAdapter {
             if !is_executable_file(bin) {
                 return None;
             }
-            if is_bundled_electron_executable(bin)
-                && let Some((executable, zcode_cjs, bundled_builtin_config)) =
+            if let Some((executable, zcode_cjs, bundled_builtin_config)) =
                     resolve_bundle_resources_from_root(bin)
             {
                 return Some(ZCodeCliCommand::BundledElectron {
@@ -295,7 +302,7 @@ impl ZCodeRuntimeAdapter {
     fn scan_local_sessions_cached(
         layout: &ZCodeLayout,
         peer_id: &str,
-        scan_cache: &StdMutex<Option<(std::time::Instant, Vec<(PathBuf, i64, i64)>, Vec<SessionRef>)>>,
+        scan_cache: &SessionScanCache,
     ) -> Vec<SessionRef> {
         let db = layout.cli_db_path();
         let wal = PathBuf::from(format!("{}-wal", db.display()));
