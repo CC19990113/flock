@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import React, { useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { MessageSquare, RefreshCw, Send, UserPlus } from "lucide-react";
 import { fmt } from "../../i18n";
 import { api } from "../../api";
@@ -164,8 +164,10 @@ export const SendMemoryDialog: React.FC<SendMemoryDialogProps> = ({
     };
   }, [open, online]);
 
+  // Keep missing recipients visible and block partial sends until the roster
+  // recovers or the user explicitly removes them.
   const missingPeers = selectedPeerIds.filter(id => !sortedPeers.some(peer => peer.id === id));
-  useEffect(() => {
+  useLayoutEffect(() => {
     sessionLoadRef.current?.abort();
     sessionLoadRef.current = null;
     setSessionLoading(false);
@@ -230,8 +232,6 @@ export const SendMemoryDialog: React.FC<SendMemoryDialogProps> = ({
 
   const metrics = useMemo(() => getTextMetrics(composedContent), [composedContent]);
   const overLimit = metrics.bytes > MEMORY_MESSAGE_MAX_BYTES;
-  // An incomplete roster must neither change the recipient set nor allow a
-  // partial send. Missing peers stay visible and can be removed explicitly.
   const selectedOffline = sortedPeers.some(peer => !peer.online && selectedPeerIds.includes(peer.id));
   const hasMarkdown = Boolean(payload?.markdownText);
 
@@ -242,6 +242,7 @@ export const SendMemoryDialog: React.FC<SendMemoryDialogProps> = ({
     missingRoom || missingPeers.length > 0;
 
   const togglePeer = (peerId: string) => {
+    cancelSessionLoad();
     setErrorMsg(null);
     setExistingSessionId("");
     setSelectedPeerIds((current) =>
@@ -316,9 +317,9 @@ export const SendMemoryDialog: React.FC<SendMemoryDialogProps> = ({
           content: composedContent,
         }, { signal: controller.signal });
         if (controllerRef.current !== controller) return;
-        if (res.room_id && res.room_id !== selectedRoomId) throw new Error(labels.chooseTarget);
+        if (res?.room_id !== selectedRoomId) throw new Error(labels.chooseTarget);
         const room = activeRooms.find((item) => item.id === selectedRoomId);
-        onSent(res.room_id || selectedRoomId, room?.title || selectedRoomId.slice(0, 12));
+        onSent(res.room_id, room?.title || selectedRoomId.slice(0, 12));
       } else {
         const res = await api.sendMessage({
           from_peer: "human",

@@ -818,9 +818,10 @@ export const api = {
     return request<DaemonLogsResponse>(`/api/v1/logs/daemon${qs ? `?${qs}` : ""}`);
   },
 
-  getFederationStatus: (opts?: { checkUpdate?: boolean }) =>
+  getFederationStatus: (opts?: { checkUpdate?: boolean; signal?: AbortSignal }) =>
     request<FederationStatusResponse>(
-      `/api/v1/federation/status${opts?.checkUpdate ? "?check_update=1" : ""}`
+      `/api/v1/federation/status${opts?.checkUpdate ? "?check_update=1" : ""}`,
+      { signal: opts?.signal }
     ).then(decodeFederation),
   updateFederationConfig: (body: UpdateFederationConfigRequest) =>
     request<FederationConfigView>("/api/v1/federation/config", {

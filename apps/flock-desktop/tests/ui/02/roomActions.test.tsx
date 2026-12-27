@@ -158,8 +158,8 @@ it("keeps draft, room and complete recipient set through disconnect, incomplete 
   expect(ui.onClose).toHaveBeenCalledOnce();
 });
 
-it("blocks a temporarily missing room and keeps the draft on a mismatched send acknowledgement", async () => {
-  vi.spyOn(api, "sendRoomMessage").mockResolvedValueOnce({ ...sent, room_id: room.id });
+it.each([room.id, "", "   "])("blocks a missing room and keeps the draft on an invalid acknowledgement %#", async id => {
+  vi.spyOn(api, "sendRoomMessage").mockResolvedValueOnce({ ...sent, room_id: id });
   const ui = await dialog();
   await ui.render({ rooms: [room] });
   expect(ui.submit().attrs.has("disabled")).toBe(true);
@@ -168,6 +168,27 @@ it("blocks a temporarily missing room and keeps the draft on a mismatched send a
   expect(ui.onSent).not.toHaveBeenCalled();
   expect(ui.onClose).not.toHaveBeenCalled();
   expect(ui.note().value).toBe("Do not lose this draft");
+});
+
+it("cannot route a draft through the previous peer's late existing-session lookup", async () => {
+  const first = Promise.withResolvers<Awaited<ReturnType<typeof api.listPeerSessions>>>();
+  const session = { peer_id: partner.id, session_id: "chosen", run_state: "idle", updated_at: 12 } as const;
+  const read = vi.spyOn(api, "listPeerSessions").mockReturnValueOnce(first.promise).mockResolvedValueOnce([session]);
+  const send = vi.spyOn(api, "sendRoomMessage").mockResolvedValueOnce(sent);
+  const ui = await dialog();
+  const toggle = (name: string) => ui.fire(ui.nodes("button").find(n => n.textContent.includes(name))!);
+  await toggle(partner.display_name);
+  const strategies = ui.nodes("button").filter(n => n.attrs.get("class")?.split(" ").includes("gm-time-pill"));
+  await ui.fire(strategies[2]);
+  await toggle(partner.display_name);
+  await toggle(peer.display_name);
+  expect(read.mock.calls.map(([id]) => id)).toEqual([peer.id, partner.id]);
+  expect(read.mock.calls[0][2]?.signal?.aborted).toBe(true);
+  await act(async () => first.resolve([{ ...session, peer_id: peer.id, session_id: "old" }]));
+  await ui.fire(ui.submit());
+  expect(send.mock.calls[0][1].targets).toEqual([{
+    peer_id: partner.id, session_strategy: { kind: "existing", session_id: "chosen" },
+  }]);
 });
 
 it("releases a timed-out submission immediately and ignores it during retry and after replacing a draft", async () => {

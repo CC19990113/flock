@@ -4,9 +4,9 @@ import { api } from "../../../src/api";
 import { useDesktopController, type Controller } from "../../../src/app/controller";
 import type { useHubEvents } from "../../../src/app/useHubEvents";
 import { getScopeId, publishWs, resetScope } from "../../../src/runtime/scope";
-import type { ChatMessage, StatusResponse, WsUiEvent } from "../../../src/types";
+import type { ChatMessage, Room, StatusResponse, WsUiEvent } from "../../../src/types";
 import { createHost } from "../06/S2/mount";
-import { federation, message, room, status } from "../shared/data";
+import { federation, message, peer, room, status } from "../shared/data";
 
 let connection: Parameters<typeof useHubEvents>[0];
 let model: Controller;
@@ -21,7 +21,7 @@ const other = { ...room, id: "room-b" };
 const rooms = [room, other];
 const snapshot = {
   type: "snapshot", payload: { paused: false, peers: [], sessions: [], rooms, deliveries: [] },
-} as const;
+} satisfies WsUiEvent;
 
 function push(event: WsUiEvent) {
   publishWs(getScopeId(), event);
@@ -50,6 +50,176 @@ beforeEach(() => {
   vi.spyOn(api, "getFederationStatus").mockResolvedValue(federation);
 });
 afterEach(() => resetScope());
+
+it("merges LAN pushes into an in-flight federation bootstrap without losing the rest of the status", async () => {
+  const pending = Promise.withResolvers<typeof federation>();
+  vi.mocked(api.getFederationStatus).mockReturnValueOnce(pending.promise);
+  await mount();
+  await act(async () => { void model.refreshFederation(); });
+  const nodes: typeof federation.discovered_lan_nodes = [];
+  await act(async () => {
+    push({ type: "federation_lan_updated", payload: nodes });
+    pending.resolve(federation);
+  });
+  expect(model.federationStatus?.config).toEqual(federation.config);
+  expect(model.federationStatus?.discovered_lan_nodes).toBe(nodes);
+  expect(model.failedReads).not.toContain("federation");
+});
+
+it("limits a stalled peer lookup to its own error, releases the poll, and recovers on retry", async () => {
+  vi.useFakeTimers();
+  vi.mocked(api.status).mockResolvedValue({ ...status, peers: [peer] });
+  const pending = Promise.withResolvers<Awaited<ReturnType<typeof api.listPeerSessions>>>();
+  const sessions = vi.spyOn(api, "listPeerSessions").mockReturnValueOnce(pending.promise).mockResolvedValue([]);
+  vi.spyOn(api, "listRoomMessages").mockResolvedValue([]);
+  const host = await mount();
+  await act(async () => { void model.refreshAll(); });
+  await act(async () => vi.advanceTimersByTimeAsync(30000));
+  expect(model.online).toBe(true);
+  expect(model.failedReads).toEqual(["sessions"]);
+  expect(sessions.mock.calls[0][2]?.signal?.aborted).toBe(true);
+  await act(async () => model.refreshAll());
+  await act(async () => pending.reject(new Error("old peer error")));
+  expect(model.failedReads).toEqual([]);
+  await host.render(null);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it("keeps empty and ready accurate on live updates and rejects mismatched room acknowledgements", async () => {
+  await mount();
+  await act(async () => push({ type: "snapshot", payload: { ...snapshot.payload, rooms: [] } }));
+  await act(async () => push({ type: "room_updated", payload: room }));
+  expect(model.roomRead.status).toBe("ready");
+  vi.spyOn(api, "updateRoom").mockResolvedValue(other);
+  vi.spyOn(api, "deleteRoom").mockResolvedValue({ id: room.id, deleted: false });
+  await act(async () => {
+    await expect(model.handleUpdateRoom(room.id, { title: "rename" })).rejects.toThrow();
+    await expect(model.handleDeleteRoom(room.id)).rejects.toThrow();
+  });
+  expect(model.rooms).toEqual([room]);
+  await act(async () => push({ type: "room_deleted", payload: { id: room.id } }));
+  expect(model.roomRead.status).toBe("empty");
+});
+
+it("lets a hung history request time out, retry and ignore a late successful response", async () => {
+  vi.useFakeTimers();
+  const stalled = Promise.withResolvers<ChatMessage[]>();
+  const read = vi.spyOn(api, "listRoomMessages").mockReturnValueOnce(stalled.promise).mockResolvedValue([message]);
+  await mount();
+  await act(async () => push(snapshot));
+  await act(async () => vi.advanceTimersByTimeAsync(30000));
+  expect(read.mock.calls[0][2]?.signal?.aborted).toBe(true);
+  expect(model.messageReads.getSnapshot(room.id)).toMatchObject({ status: "error", refreshing: false });
+  await act(async () => model.messageReads.getSnapshot(room.id).retry());
+  await act(async () => stalled.resolve([]));
+  expect(model.messages).toEqual([message]);
+  expect(model.failedReads).not.toContain("messages");
+});
+
+it("allows a second poll after a hung first status request without waiting for a socket event", async () => {
+  vi.useFakeTimers();
+  const stalled = Promise.withResolvers<StatusResponse>();
+  vi.mocked(api.status).mockReturnValueOnce(stalled.promise);
+  vi.spyOn(api, "listRoomMessages").mockResolvedValue([]);
+  await mount();
+  await act(async () => { void model.refreshAll(); });
+  await act(async () => vi.advanceTimersByTimeAsync(30000));
+  expect(model.roomRead.status).toBe("error");
+  await act(async () => model.refreshAll());
+  await act(async () => stalled.reject(new Error("too late")));
+  expect(model.online).toBe(true);
+  expect(model.roomRead.status).toBe("ready");
+  expect(model.peersError).toBeNull();
+});
+
+it("finishes bootstrap and merges per-room changes made before the first HTTP list arrives", async () => {
+  const list = Promise.withResolvers<Room[]>();
+  vi.mocked(api.listRooms).mockReturnValueOnce(list.promise);
+  const incoming = { ...message, created_at: room.updated_at + 5 };
+  vi.spyOn(api, "listRoomMessages").mockResolvedValue([incoming]);
+  await mount();
+  await act(async () => { void model.refreshAll(); });
+  const edited = { ...other, title: "live title" };
+  const untouched = { ...room, id: "untouched" };
+  await act(async () => {
+    push({ type: "message_created", payload: incoming });
+    push({ type: "room_updated", payload: edited });
+    push({ type: "room_deleted", payload: { id: "gone" } });
+    list.resolve([room, other, { ...room, id: "gone" }, untouched]);
+  });
+  expect(model.roomRead).toMatchObject({ status: "ready", refreshing: false });
+  expect(model.rooms).toEqual([{ ...room, updated_at: incoming.created_at }, edited, untouched]);
+  expect(model.selectedRoomId).toBe(room.id);
+});
+
+it("retires a visit even when React batches both navigations into one render", async () => {
+  const delayed = Promise.withResolvers<ChatMessage[]>();
+  const read = vi.spyOn(api, "listRoomMessages").mockReturnValueOnce(delayed.promise)
+    .mockResolvedValueOnce([message]);
+  await mount();
+  await act(async () => push(snapshot));
+  await act(async () => {
+    model.navigate({ tab: "rooms", roomId: other.id });
+    model.navigate({ tab: "rooms", roomId: room.id });
+    delayed.resolve([{ ...message, content: "old visit" }]);
+  });
+  expect(read.mock.calls[0][2]?.signal?.aborted).toBe(true);
+  expect(read.mock.calls.map(([id]) => id)).toEqual([room.id, room.id]);
+  expect(model.messages).toEqual([message]);
+});
+
+it.each(["WS", "HTTP"])("purges missed room deletions and deep links on the next %s list", async source => {
+  vi.spyOn(api, "listRoomMessages").mockImplementation(async id => id === room.id ? [message] : []);
+  await mount();
+  await act(async () => push(snapshot));
+  await act(async () => {
+    model.navigate({ tab: "rooms", roomId: room.id, messageId: message.id });
+    const session = { room_id: room.id, peer_id: "peer", session_id: "session" };
+    push({ type: "stream_delta", payload: { ...session, delta: "live" } });
+    push({ type: "approval_blocked", payload: { ...session, reason: "pending" } });
+  });
+  expect(model.messages).toEqual([message]);
+  expect(model.approvalAlerts).toHaveLength(1);
+  expect(Object.values(model.roomStore.getSnapshot(room.id).liveStreams)).toHaveLength(1);
+  if (source === "WS") {
+    await act(async () => push({ type: "snapshot", payload: { ...snapshot.payload, rooms: [other] } }));
+  } else {
+    vi.mocked(api.listRooms).mockResolvedValueOnce([other]);
+    await act(async () => model.refreshAll());
+  }
+  expect(model.selectedRoomId).toBe(other.id);
+  expect(model.desktop.route).toEqual({ tab: "rooms", roomId: other.id });
+  expect(model.messages).toEqual([]);
+  expect(model.approvalAlerts).toEqual([]);
+  expect(model.roomStore.getSnapshot(room.id).liveStreams).toEqual({});
+});
+
+it("does not let an unavailable federation read block room bootstrap and later health polls", async () => {
+  const stalled = Promise.withResolvers<typeof federation>();
+  vi.mocked(api.getFederationStatus).mockReturnValueOnce(stalled.promise);
+  vi.spyOn(api, "listRoomMessages").mockResolvedValue([]);
+  await mount();
+  await act(async () => { void model.refreshAll(); });
+  expect(model.roomRead.status).toBe("ready");
+  await act(async () => model.refreshAll());
+  await act(async () => stalled.reject(new Error("stale federation error")));
+  expect(api.status).toHaveBeenCalledTimes(2);
+  expect(model.failedReads).not.toContain("federation");
+  expect(model.federationStatus).toEqual(federation);
+});
+
+it("releases callers on snapshot retirement even if the HTTP transport ignores cancellation", async () => {
+  const stalled = Promise.withResolvers<Room[]>();
+  vi.mocked(api.listRooms).mockReturnValueOnce(stalled.promise);
+  vi.spyOn(api, "listRoomMessages").mockResolvedValue([]);
+  await mount();
+  const settled = vi.fn();
+  await act(async () => { void model.refreshAll().then(settled); });
+  await act(async () => push(snapshot));
+  expect(settled).toHaveBeenCalledOnce();
+  await act(async () => stalled.resolve([]));
+  expect(model.rooms).toEqual(rooms);
+});
 
 it("does not rejoin A's old read on A -> B -> A, even when transport ignores abort", async () => {
   const a = Promise.withResolvers<ChatMessage[]>();

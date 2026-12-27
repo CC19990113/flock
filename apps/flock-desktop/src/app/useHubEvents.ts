@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef } from "react";
+import { useLayoutEffect, useRef } from "react";
 import { getAuthToken, getWsUrl, initDaemonUrls, isTauriEnv } from "../api";
 import { decodeWsEvent } from "../runtime/decode";
 import { getScopeId, publishWs, subscribeScope } from "../runtime/scope";
@@ -20,7 +20,8 @@ interface Connection {
 // (e.g. command log seq) are independent and old hubs can omit sequencing.
 function envelopeSequence(frame: Record<string, unknown>) {
   const value = frame.seq ?? frame.sequence;
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+  if (value === undefined) return undefined;
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
 }
 
 export function useHubEvents(options: Connection) {
@@ -28,13 +29,14 @@ export function useHubEvents(options: Connection) {
   const latest = useRef(options);
   useLayoutEffect(() => { latest.current = options; });
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     let stopped = false;
     let socket: WebSocket | undefined;
     let retry: ReturnType<typeof setTimeout> | undefined;
     let deadline: ReturnType<typeof setTimeout> | undefined;
     let poll: ReturnType<typeof setInterval> | undefined;
     let delay = 1000;
+    let snapshotCapable = false;
     let awaitingSnapshot = false;
     const current = () => !stopped && getScopeId() === scopeId;
     const refresh = (includeSessions: boolean) => {
@@ -58,12 +60,11 @@ export function useHubEvents(options: Connection) {
       state.retireReads();
       state.setOnline(false);
       state.setReconnecting(true);
-      if (lostHistory) {
-        // Do not let further deltas reach either the controller or subscribers
-        // until the next connection supplies its authoritative snapshot.
-        awaitingSnapshot = true;
-        refresh(true);
-      }
+      // A normal close also loses events. Once this hub has sent a snapshot,
+      // require a new one before resuming fan-out. Older delta-only hubs can
+      // still use their existing HTTP bootstrap until they report a gap.
+      awaitingSnapshot ||= snapshotCapable || lostHistory;
+      if (lostHistory) refresh(true);
       retry = setTimeout(() => {
         retry = undefined;
         void connect();
@@ -103,7 +104,11 @@ export function useHubEvents(options: Connection) {
       let sequence: number | undefined;
       deadline = setTimeout(() => { if (active()) reconnect(); }, 30_000);
       ws.onopen = () => {
-        if (!active() || awaitingSnapshot) return;
+        if (!active()) return;
+        if (awaitingSnapshot) {
+          refresh(false);
+          return;
+        }
         clearTimeout(deadline);
         latest.current.setOnline(true);
         latest.current.setReconnecting(false);
@@ -127,6 +132,7 @@ export function useHubEvents(options: Connection) {
         const event = decodeWsEvent(frame);
         if (!event || (awaitingSnapshot && event.type !== "snapshot")) return;
         const next = envelopeSequence(frame);
+        if (next === null) return;
         if (sequence !== undefined && next !== undefined) {
           if (next <= sequence) return;
           if (next !== sequence + 1 && event.type !== "snapshot") {
@@ -135,6 +141,7 @@ export function useHubEvents(options: Connection) {
           }
         }
         if (event.type === "snapshot") {
+          snapshotCapable = true;
           awaitingSnapshot = false;
           clearTimeout(deadline);
         }
