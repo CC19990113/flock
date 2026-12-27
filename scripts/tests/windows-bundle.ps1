@@ -13,6 +13,7 @@ try {
     New-Item -ItemType Directory -Path 'scripts', 'target/release', "$tauriDir/win-resources" | Out-Null
     Copy-Item -LiteralPath "$source/scripts/bundle-windows.ps1" -Destination scripts
     Copy-Item -LiteralPath "$source/$tauriDir/tauri.windows.bundle.conf.json" -Destination $tauriDir
+    Copy-Item -LiteralPath "$source/$tauriDir/nsis" -Destination "$tauriDir/nsis" -Recurse
     $tauriRoot = (Resolve-Path -LiteralPath $tauriDir).Path
     $unsignedConfig = (Resolve-Path -LiteralPath "$tauriDir/tauri.windows.bundle.conf.json").Path
     Set-Content -LiteralPath target/release/flock.exe -Value 'cli'
@@ -34,11 +35,42 @@ if ((Get-Content -LiteralPath $Path -Tail 1) -ne 'signed') { throw "Unverified f
                 throw "Tauri config is not accessible from pnpm --dir: $configPath"
             }
             $config = Get-Content -LiteralPath $configPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+            $nsis = $config.bundle.windows.nsis
+            if ($null -eq $nsis -or $nsis.template -ne 'nsis/installer.nsi' -or
+                $nsis.installerHooks -ne 'nsis/installer-hooks.nsh') {
+                throw 'Windows bundle config is missing the Flock NSIS template or hooks'
+            }
+            $template = Get-Content -LiteralPath (Join-Path $tauriRoot $nsis.template) -Raw
+            if ($template -match '(?m)^\s*Page\s+custom\s+PageReinstall\b' -or
+                $template -notmatch '!ifmacrodef NSIS_HOOK_PREINSTALL' -or
+                $template -notmatch '!insertmacro NSIS_HOOK_PREUNINSTALL') {
+                throw 'Custom NSIS template must overwrite in place and retain install hooks'
+            }
+            foreach ($sectionName in @('Install', 'Uninstall')) {
+                $section = [regex]::Match($template,
+                    "(?ms)^Section $sectionName\r?\n(?<body>.*?)^SectionEnd")
+                $check = if ($section.Success) {
+                    $section.Groups['body'].Value.IndexOf(
+                        '!insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"')
+                } else { -1 }
+                $hook = if ($section.Success) {
+                    $section.Groups['body'].Value.IndexOf("!insertmacro NSIS_HOOK_PRE$($sectionName.ToUpperInvariant())")
+                } else { -1 }
+                if ($check -lt 0 -or $hook -lt 0 -or $check -ge $hook) {
+                    throw "NSIS $sectionName section must check the desktop process before its hook"
+                }
+            }
+            $hooks = Get-Content -LiteralPath (Join-Path $tauriRoot $nsis.installerHooks) -Raw
+            if ($hooks -notmatch 'NSIS_HOOK_PREINSTALL' -or
+                $hooks -notmatch 'NSIS_HOOK_PREUNINSTALL' -or
+                $hooks -notmatch 'flock-stop-installed-cli\.ps1') {
+                throw 'NSIS hooks must stop the installed CLI before overwrite and uninstall'
+            }
             if ($expectUnsigned) {
                 if (-not [IO.Path]::IsPathRooted($configPath) -or $configPath -ne $unsignedConfig) {
                     throw "Unsigned bundle used unexpected Tauri config $configPath"
                 }
-                if ($null -ne $config.bundle.windows) {
+                if ($null -ne $config.bundle.windows.signCommand) {
                     throw 'Unsigned bundle must not inject a signing command'
                 }
             } else {

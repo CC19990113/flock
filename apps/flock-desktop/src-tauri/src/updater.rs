@@ -685,6 +685,9 @@ struct GithubRelease {
     body: Option<String>,
     #[serde(default)]
     draft: bool,
+    // Published prereleases participate in update checks for every channel;
+    // retain the API field so release metadata stays complete.
+    #[allow(dead_code)]
     #[serde(default)]
     prerelease: bool,
     #[serde(default)]
@@ -828,6 +831,9 @@ fn parse_semver(raw: &str) -> Option<ParsedSemVer<'_>> {
     })
 }
 
+// Release selection accepts published prereleases for every channel, but keep
+// this SemVer classifier covered for callers and diagnostics.
+#[allow(dead_code)]
 pub(crate) fn is_prerelease_version(raw: &str) -> bool {
     parse_semver(raw).is_some_and(|v| !v.prerelease.is_empty())
 }
@@ -933,11 +939,8 @@ fn validate_release_download(
         .ok_or("Expected a Flock release download URL")?;
     let decode_plus = |s: &str| s.replace("%2B", "+").replace("%2b", "+");
     let version = decode_plus(tag);
-    if !is_safe_asset_name(&version)
-        || !is_newer_version(current, &version)
-        || (!is_prerelease_version(current) && is_prerelease_version(&version))
-    {
-        return Err("Update is not a newer release for this channel".into());
+    if !is_safe_asset_name(&version) || !is_newer_version(current, &version) {
+        return Err("Update is not a newer release".into());
     }
     if !is_safe_asset_name(asset_name)
         || expected_asset_name(&version, os, arch).as_deref() != Some(asset_name)
@@ -983,16 +986,14 @@ fn emit_progress(
 }
 
 fn select_best_release<'a>(
-    current_version: &str,
+    _current_version: &str,
     releases: &'a [GithubRelease],
 ) -> Option<&'a GithubRelease> {
-    let include_prereleases = is_prerelease_version(current_version);
     let mut best: Option<(ParsedSemVer<'a>, &'a GithubRelease)> = None;
     for release in releases {
-        if release.draft
-            || (!include_prereleases
-                && (release.prerelease || is_prerelease_version(&release.tag_name)))
-        {
+        // Drafts are unpublished. Every published SemVer release, including
+        // Beta/RC prereleases, is a candidate for stable and prerelease users.
+        if release.draft {
             continue;
         }
         let Some(ver) = parse_semver(&release.tag_name) else {
@@ -1083,21 +1084,20 @@ async fn fetch_release_from_api(
     current_version: &str,
 ) -> Result<GithubRelease, String> {
     let user_agent = format!("Flock-Desktop/{current_version}");
-    let include_prereleases = is_prerelease_version(current_version);
 
-    if include_prereleases {
-        if let Ok(resp) = client
-            .get(GITHUB_RELEASES_LIST_URL)
-            .header("User-Agent", &user_agent)
-            .header("Accept", "application/vnd.github+json")
-            .send()
-            .await
-        {
-            if resp.status().is_success() {
-                if let Ok(releases) = resp.json::<Vec<GithubRelease>>().await {
-                    if let Some(selected) = select_best_release(current_version, &releases) {
-                        return Ok(selected.clone());
-                    }
+    // Always inspect the release list first so published Beta/RC releases are
+    // visible even though GitHub's /releases/latest endpoint omits prereleases.
+    if let Ok(resp) = client
+        .get(GITHUB_RELEASES_LIST_URL)
+        .header("User-Agent", &user_agent)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(releases) = resp.json::<Vec<GithubRelease>>().await {
+                if let Some(selected) = select_best_release(current_version, &releases) {
+                    return Ok(selected.clone());
                 }
             }
         }
@@ -1123,11 +1123,8 @@ async fn fetch_release_from_api(
         .await
         .map_err(|e| format!("Failed to parse release metadata: {e}"))?;
 
-    if release.draft
-        || (!include_prereleases
-            && (release.prerelease || is_prerelease_version(&release.tag_name)))
-    {
-        return Err("Latest GitHub release is not eligible for this update channel".to_string());
+    if release.draft {
+        return Err("Latest GitHub release is a draft".to_string());
     }
 
     Ok(release)
@@ -1186,9 +1183,6 @@ async fn check_update_via_web_fallback(
     let tag = extract_tag_from_release_redirect(&loc).ok_or_else(|| {
         "Fallback redirect did not contain a valid SemVer release tag".to_string()
     })?;
-    if !is_prerelease_version(current_version) && is_prerelease_version(&tag) {
-        return Err("Fallback release is not eligible for the stable channel".into());
-    }
 
     let latest_version = strip_v_prefix(&tag).to_string();
     let has_update = is_newer_version(current_version, &latest_version);
@@ -2431,21 +2425,22 @@ mod tests {
     }
 
     #[test]
-    fn select_best_release_respects_prerelease_channel_and_skips_drafts() {
-        let only_beta_and_draft = vec![
+    fn select_best_release_prefers_highest_published_semver_and_skips_drafts() {
+        let beta_and_draft = vec![
             make_release("v0.4.0", true, false),
             make_release("v0.3.1-beta.1", false, false),
             make_release("v0.3.1-beta.2", false, true),
             make_release("v0.3.0", false, false),
+            make_release("not-a-semver", false, true),
         ];
-        // Stable ignores drafts and prereleases
+        // Stable users discover the newest published Beta while drafts stay hidden.
         assert_eq!(
-            select_best_release("0.3.0", &only_beta_and_draft).map(|r| r.tag_name.as_str()),
-            Some("v0.3.0")
+            select_best_release("0.3.0", &beta_and_draft).map(|r| r.tag_name.as_str()),
+            Some("v0.3.1-beta.2")
         );
-        // Prerelease picks newer beta over older stable, still skipping drafts
+        // Prerelease users select the same highest SemVer release.
         assert_eq!(
-            select_best_release("0.3.1-beta.1", &only_beta_and_draft).map(|r| r.tag_name.as_str()),
+            select_best_release("0.3.1-beta.1", &beta_and_draft).map(|r| r.tag_name.as_str()),
             Some("v0.3.1-beta.2")
         );
 
@@ -2461,6 +2456,29 @@ mod tests {
         assert_eq!(
             select_best_release("0.3.0", &with_stable).map(|r| r.tag_name.as_str()),
             Some("v0.3.1")
+        );
+        assert_eq!(
+            select_best_release("0.3.1", &with_stable).map(|r| r.tag_name.as_str()),
+            Some("v0.3.1")
+        );
+
+        // A final release never treats an older prerelease of itself as an update.
+        let prerelease_only = vec![make_release("v0.3.1-beta.2", false, true)];
+        let selected = select_best_release("0.3.1", &prerelease_only).unwrap();
+        assert!(!build_update_check_result("0.3.1", selected, "windows", "x86_64").has_update);
+
+        // SemVer precedence: 0.3.7 < 0.4.0-beta.1 < 0.4.0-beta.2 < 0.4.0.
+        assert!(is_newer_version("0.3.7", "0.4.0-beta.1"));
+        assert!(is_newer_version("0.4.0-beta.1", "0.4.0-beta.2"));
+        assert!(is_newer_version("0.4.0-beta.2", "0.4.0"));
+        assert!(!is_newer_version("0.4.0", "0.4.0-beta.1"));
+        let newer_beta = vec![
+            make_release("v0.3.7", false, false),
+            make_release("v0.4.0-beta.1", false, true),
+        ];
+        assert_eq!(
+            select_best_release("0.3.7", &newer_beta).map(|r| r.tag_name.as_str()),
+            Some("v0.4.0-beta.1")
         );
     }
 
@@ -2707,7 +2725,8 @@ notavalidhash  Flock_0.2.6_x64-setup.exe
                 &sums.replace("1.2.3", version),
             )
         };
-        assert!(tagged("1.2.2", "1.2.3-beta.1").is_err());
+        assert!(tagged("1.2.2", "1.2.3-beta.1").is_ok());
+        assert!(tagged("1.2.3", "1.2.3-beta.1").is_err());
         assert!(tagged("1.2.2-beta.1", "1.2.3-beta.1").is_ok());
         for invalid in ["1.2.3+", "1.2.3+a+b", "1.2.3+a..b", "1.2.3+a/b"] {
             assert!(tagged("1.2.2", invalid).is_err());
@@ -2914,6 +2933,62 @@ notavalidhash  Flock_0.2.6_x64-setup.exe
         assert!(script.contains("update-sync.log"));
         assert!(script.contains("$flockApp = $env:FLOCK_APP_EXE"));
         assert!(script.contains("Start-Process -FilePath $flockApp"));
+    }
+
+    #[test]
+    fn windows_nsis_package_overwrites_in_place_and_hooks_cli_stop() {
+        let template = include_str!("../nsis/installer.nsi");
+        assert!(!template
+            .lines()
+            .any(|line| line.trim_start().starts_with("Page custom PageReinstall")));
+        assert!(template.contains("!insertmacro CheckIfAppIsRunning"));
+        assert!(template.contains("!ifmacrodef NSIS_HOOK_PREINSTALL"));
+        assert!(template.contains("!insertmacro NSIS_HOOK_PREUNINSTALL"));
+
+        let hooks = include_str!("../nsis/installer-hooks.nsh");
+        let preinstall = hooks.find("!macro NSIS_HOOK_PREINSTALL").unwrap();
+        let preuninstall = hooks.find("!macro NSIS_HOOK_PREUNINSTALL").unwrap();
+        assert!(hooks[..preinstall].contains("flock-stop-installed-cli.ps1"));
+        assert!(hooks[..preinstall].contains("$INSTDIR"));
+        assert!(preinstall < preuninstall);
+        assert!(hooks[preinstall..preuninstall].contains("!insertmacro FlockStopInstalledCli"));
+        assert!(hooks[preuninstall..].contains("!insertmacro FlockStopInstalledCli"));
+
+        let windows_config: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.windows.bundle.conf.json")).unwrap();
+        let nsis = &windows_config["bundle"]["windows"]["nsis"];
+        assert_eq!(nsis["template"], "nsis/installer.nsi");
+        assert_eq!(nsis["installerHooks"], "nsis/installer-hooks.nsh");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_nsis_hook_stops_only_the_installed_cli() {
+        use std::os::windows::process::CommandExt;
+        let root = tempfile::tempdir().unwrap();
+        let harness = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/windows-nsis-hooks.ps1");
+        let stop_script =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("nsis/stop-flock-installed-cli.ps1");
+        let mut command = Command::new(windows_powershell());
+        let diagnostics = capture_update_output(&mut command, root.path()).unwrap();
+        let status = command
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+            ])
+            .arg(harness)
+            .env("FLOCK_TEST_ROOT", root.path())
+            .env("FLOCK_STOP_SCRIPT", stop_script)
+            .status()
+            .expect("failed to launch powershell.exe");
+        let output = std::fs::read_to_string(diagnostics).unwrap();
+        assert!(status.success(), "NSIS hook check failed: {output}");
+        assert!(output.contains("NSIS CLI stop hook checks passed"));
     }
 
     #[cfg(target_os = "windows")]

@@ -6,6 +6,8 @@ $verifyUpdater = Join-Path $PSScriptRoot '../../apps/flock-desktop/src-tauri/src
 
 foreach ($psFile in @($sign, $bundle, $verifyUpdater,
     "$PSScriptRoot/../../apps/flock-desktop/src-tauri/src/stop-windows-daemon.ps1",
+    "$PSScriptRoot/../../apps/flock-desktop/src-tauri/nsis/stop-flock-installed-cli.ps1",
+    "$PSScriptRoot/../../apps/flock-desktop/src-tauri/tests/windows-nsis-hooks.ps1",
     "$PSScriptRoot/../../apps/flock-desktop/src-tauri/tests/windows-updater.ps1",
     "$PSScriptRoot/windows-bundle.ps1")) {
     $resolved = (Get-Item -LiteralPath $psFile -ErrorAction Stop).FullName
