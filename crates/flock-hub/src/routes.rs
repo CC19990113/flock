@@ -916,8 +916,8 @@ impl SessionGraphQueryPayload {
                 return Err(invalid_sg("query exceeds 48 tokens").into());
             }
         }
-        if self.limit.is_some_and(|n| n > 200) {
-            return Err(invalid_sg("limit exceeds 200").into());
+        if self.limit.is_some_and(|n| !(1..=200).contains(&n)) {
+            return Err(invalid_sg("limit must be between 1 and 200").into());
         }
         if self.max_chars.is_some_and(|n| !(1..=200_000).contains(&n)) {
             return Err(invalid_sg("max_chars must be between 1 and 200000").into());
@@ -1111,12 +1111,46 @@ pub async fn sessiongraph_sync(
     })))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CancelPayload {
+    #[serde(default, alias = "runId", deserialize_with = "cancel_run_id")]
+    run_id: Option<String>,
+}
+
+// An omitted ID preserves the legacy cancel-current request. An explicit
+// null or blank ID must never silently become an unqualified cancellation.
+fn cancel_run_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    let id = String::deserialize(d)?;
+    if id.trim().is_empty() {
+        return Err(serde::de::Error::custom("empty run_id"));
+    }
+    Ok(Some(id))
+}
+
 pub async fn sessiongraph_cancel(
     State(state): State<Arc<HubState>>,
     Extension(role): Extension<AuthRole>,
+    Query(query): Query<CancelPayload>,
+    body: axum::body::Bytes,
 ) -> ApiResult<Value> {
     SessionGraphCapability::Index.require(role)?;
-    let (run_id, cancelled) = state.cancel_sessiongraph_sync();
+    let mut expected = query.run_id;
+    if !body.is_empty() {
+        // Serde also accepts positional arrays for structs, including [].
+        if !body.trim_ascii_start().starts_with(b"{") {
+            return Err(invalid_sg("expected a cancellation object"));
+        }
+        let payload: CancelPayload =
+            serde_json::from_slice(&body).map_err(|_| invalid_sg("invalid cancellation body"))?;
+        if let Some(id) = payload.run_id {
+            if expected.as_ref().is_some_and(|query_id| query_id != &id) {
+                return Err(invalid_sg("conflicting run_id"));
+            }
+            expected = Some(id);
+        }
+    }
+    let (run_id, cancelled) = state.cancel_sessiongraph_sync(expected.as_deref());
     Ok(Json(json!({ "run_id": run_id, "cancelled": cancelled })))
 }
 
