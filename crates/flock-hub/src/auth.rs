@@ -295,6 +295,13 @@ pub async fn host_origin_middleware(
     mut req: Request,
     next: Next,
 ) -> Response {
+    if req.headers().get_all(HOST).iter().nth(1).is_some() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "multiple Host headers" })),
+        )
+            .into_response();
+    }
     let host_raw = match req.headers().get(HOST) {
         Some(val) => val.to_str().ok(),
         None => req.uri().authority().map(|a| a.as_str()),

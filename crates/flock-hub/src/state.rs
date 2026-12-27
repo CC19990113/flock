@@ -1574,12 +1574,20 @@ impl HubState {
         })
     }
 
-    pub(crate) fn cancel_sessiongraph_sync(&self) -> (Option<String>, bool) {
+    pub(crate) fn cancel_sessiongraph_sync(
+        &self,
+        expected_id: Option<&str>,
+    ) -> (Option<String>, bool) {
         let sync = self.sync_state();
         if !sync.snapshot.syncing {
             return (None, false);
         }
         let id = sync.snapshot.progress.as_ref().map(|p| p.run_id.clone());
+        // Compare and flag under the same lock so a delayed cancel cannot
+        // cross the boundary between two runs.
+        if expected_id.is_some() && expected_id != id.as_deref() {
+            return (id, false);
+        }
         let accepted = sync
             .cancel
             .as_ref()
