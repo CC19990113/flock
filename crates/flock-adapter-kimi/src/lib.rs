@@ -6,8 +6,13 @@ pub mod cli_stream;
 pub mod installer;
 pub mod layout;
 pub mod runtime;
+mod session_io;
 pub mod session_log;
 pub mod sessiongraph;
+mod workspace;
+
+#[cfg(test)]
+mod session_tests;
 
 pub use assets::KimiAssetProvider;
 pub use cli_stream::{
@@ -30,7 +35,8 @@ pub use session_log::{
     KimiIndexEntry, KimiLogEntry, KimiLogEntryKind, KimiParsedTurn, KimiSessionState,
     ParsedKimiLog, extract_work_record_from_kimi_log, fallback_title_from_text, kimi_fallback_id,
     normalize_epoch_ms, parse_kimi_jsonl, parse_kimi_log_file, read_kimi_session_index,
-    read_kimi_session_state, session_dir_from_log_path, to_parsed_session,
+    read_kimi_session_state, read_kimi_session_state_with_limits, session_dir_from_log_path,
+    to_parsed_session,
 };
 pub use sessiongraph::{
     KimiSessionScanner, LocalKimiSessionInfo, list_local_kimi_sessions, locate_kimi_session_log,

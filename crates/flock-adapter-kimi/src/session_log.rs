@@ -11,7 +11,8 @@
 //! - Archived legacy `MoonshotAI/kimi-cli` read-only fallback (`~/.kimi/`):
 //!   - `sessions/<hash>/<sid>/{wire.jsonl, context.jsonl}`
 
-use crate::layout::KIMI_SESSIONGRAPH_SOURCE_ID;
+use crate::layout::{KIMI_SESSIONGRAPH_SOURCE_ID, validate_session_id};
+use crate::session_io::{JsonlReader, read_json};
 use chrono::DateTime;
 use flock_sessiongraph::parse::format_tool_result_text;
 use flock_sessiongraph::{
@@ -19,9 +20,17 @@ use flock_sessiongraph::{
     WorkStepKind,
 };
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::fs;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+
+// Callers without a SessionGraph config still receive bounded display text.
+pub(crate) const DEFAULT_PARSE_LIMITS: ParseLimits = ParseLimits {
+    max_entry_chars: 4_000,
+    tool_call_chars: 2_000,
+};
 
 const MAX_WORK_STEP_CHARS: usize = 8_000;
 const DEFAULT_MAX_WORK_STEPS: usize = 100;
@@ -51,6 +60,9 @@ pub struct KimiSessionState {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct KimiParsedTurn {
     pub turn_index: i64,
+    /// Inclusive bounds in physical JSONL lines. Late results can overlap later turns.
+    pub start_seq: i64,
+    pub end_seq: i64,
     pub start_time: i64,
     pub end_time: i64,
     pub steps: Vec<WorkRecordStep>,
@@ -59,9 +71,11 @@ pub struct KimiParsedTurn {
 }
 
 impl KimiParsedTurn {
-    fn new(turn_index: i64, time: i64) -> Self {
+    fn new(turn_index: i64, seq: i64, time: i64) -> Self {
         Self {
             turn_index,
+            start_seq: seq,
+            end_seq: seq,
             start_time: time,
             end_time: time,
             steps: Vec::new(),
@@ -70,7 +84,9 @@ impl KimiParsedTurn {
         }
     }
 
-    fn touch_time(&mut self, time: i64) {
+    fn touch_time(&mut self, seq: i64, time: i64) {
+        self.start_seq = self.start_seq.min(seq);
+        self.end_seq = self.end_seq.max(seq);
         if time <= 0 {
             return;
         }
@@ -105,6 +121,8 @@ pub enum KimiLogEntryKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KimiLogEntry {
     pub seq: i64,
+    /// Last physical line contributing to a streamed entry, inclusive.
+    pub end_seq: i64,
     pub time: i64,
     pub turn: i64,
     pub kind: KimiLogEntryKind,
@@ -125,15 +143,58 @@ pub struct ParsedKimiLog {
     pub turns: Vec<KimiParsedTurn>,
 }
 
-/// Reads `<kimi_home>/session_index.jsonl` strictly read-only, returning valid entries.
+/// Compare canonical paths before removing Windows extended-length prefixes.
+pub(crate) struct SessionRoot(PathBuf);
+
+impl SessionRoot {
+    pub(crate) fn new(root: &Path) -> Option<Self> {
+        let root = fs::canonicalize(root).ok()?;
+        root.is_dir().then_some(Self(root))
+    }
+
+    pub(crate) fn resolve_dir(&self, candidate: &Path) -> Option<PathBuf> {
+        let path = fs::canonicalize(candidate).ok()?;
+        if path == self.0 || !path.starts_with(&self.0) || !path.is_dir() {
+            return None;
+        }
+        Some(strip_verbatim_path(path))
+    }
+}
+
+fn strip_verbatim_path(path: PathBuf) -> PathBuf {
+    let Some(rest) = path.to_str().and_then(|s| s.strip_prefix(r"\\?\")) else {
+        return path;
+    };
+    if rest
+        .get(..4)
+        .is_some_and(|s| s.eq_ignore_ascii_case(r"UNC\"))
+    {
+        PathBuf::from(format!(r"\\{}", &rest[4..]))
+    } else {
+        PathBuf::from(rest)
+    }
+}
+
+/// Avoid following a state file, log or intermediate directory link outside the session.
+pub(crate) fn is_session_file(session_dir: &Path, file: &Path) -> bool {
+    file.is_file()
+        && fs::canonicalize(session_dir)
+            .is_ok_and(|root| fs::canonicalize(file).is_ok_and(|path| path.starts_with(root)))
+}
+
+/// Reads the Kimi session index strictly read-only, returning valid entries.
 /// Duplicate `session_id` rows keep the latest entry (append-only index semantics).
 pub fn read_kimi_session_index(kimi_home: &Path) -> HashMap<String, KimiIndexEntry> {
     let index_path = kimi_home.join("session_index.jsonl");
-    let Ok(text) = fs::read_to_string(&index_path) else {
+    let Some(root) = SessionRoot::new(&kimi_home.join("sessions")) else {
         return HashMap::new();
     };
+    let Ok(file) = fs::File::open(index_path) else {
+        return HashMap::new();
+    };
+    let mut lines = JsonlReader::new(file);
     let mut map = HashMap::new();
-    for raw_line in text.lines() {
+    while let Ok(Some((_, raw_line))) = lines.next_line() {
         let line = raw_line.trim();
         if line.is_empty() {
             continue;
@@ -145,24 +206,17 @@ pub fn read_kimi_session_index(kimi_home: &Path) -> HashMap<String, KimiIndexEnt
             .or_else(|| string_field(&val, "session_id"))
             .or_else(|| string_field(&val, "id"))
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| validate_session_id(s))
         else {
             continue;
         };
-        let raw_dir = string_field(&val, "sessionDir")
+        let Some(session_dir) = string_field(&val, "sessionDir")
             .or_else(|| string_field(&val, "session_dir"))
             .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let session_dir = match raw_dir {
-            Some(d) => {
-                let p = PathBuf::from(d);
-                if p.is_absolute() {
-                    p
-                } else {
-                    kimi_home.join(p)
-                }
-            }
-            None => PathBuf::new(),
+            .filter(|s| !s.is_empty())
+            .and_then(|dir| root.resolve_dir(&kimi_home.join(dir)))
+        else {
+            continue;
         };
         let work_dir = string_field(&val, "workDir")
             .or_else(|| string_field(&val, "work_dir"))
@@ -184,9 +238,31 @@ pub fn read_kimi_session_index(kimi_home: &Path) -> HashMap<String, KimiIndexEnt
 
 /// Reads `<session_dir>/state.json` strictly read-only, returning `None` if absent or unreadable.
 pub fn read_kimi_session_state(session_dir: &Path) -> Option<KimiSessionState> {
+    read_kimi_session_state_with_limits(session_dir, &DEFAULT_PARSE_LIMITS)
+}
+
+/// Reads state for display using the same UTF-16 limits as SessionGraph entries.
+pub fn read_kimi_session_state_with_limits(
+    session_dir: &Path,
+    limits: &ParseLimits,
+) -> Option<KimiSessionState> {
+    let mut state = read_state_file(session_dir)?;
+    for text in [&mut state.title, &mut state.last_prompt]
+        .into_iter()
+        .flatten()
+    {
+        *text = clip_utf16(text, limits.max_entry_chars).0;
+    }
+    Some(state)
+}
+
+// Keep the original bounded strings until entry construction so clipped remains accurate.
+pub(crate) fn read_state_file(session_dir: &Path) -> Option<KimiSessionState> {
     let state_path = session_dir.join("state.json");
-    let bytes = fs::read(&state_path).ok()?;
-    let val: Value = serde_json::from_slice(&bytes).ok()?;
+    if !is_session_file(session_dir, &state_path) {
+        return None;
+    }
+    let val = read_json(&state_path).ok()??;
     if !val.is_object() {
         return None;
     }
@@ -270,920 +346,611 @@ pub fn kimi_fallback_id(log_path: &Path) -> String {
 
 /// Reads and parses a Kimi `wire.jsonl` or legacy `context.jsonl` file.
 pub fn parse_kimi_log_file(path: &Path) -> Result<ParsedKimiLog, String> {
-    let text = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    Ok(parse_kimi_jsonl(&text))
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+    {
+        return Err("Kimi JSON metadata must be read as a bounded state file".into());
+    }
+    fs::File::open(path)
+        .and_then(parse_kimi_reader)
+        .map_err(|e| format!("read {}: {e}", path.display()))
 }
 
-/// Parses Kimi `wire.jsonl` (modern `kimi-code` & legacy `kimi-cli`) or `context.jsonl` text
-/// in a single pass.
+/// Parses modern and legacy transcripts with the same physical line numbering as file input.
 pub fn parse_kimi_jsonl(text: &str) -> ParsedKimiLog {
-    let mut session_id: Option<String> = None;
-    let mut cwd: Option<String> = None;
-    let mut title: Option<String> = None;
+    parse_kimi_reader(text.as_bytes()).expect("reading a byte slice cannot fail")
+}
+
+fn parse_kimi_reader(input: impl Read) -> io::Result<ParsedKimiLog> {
+    let mut lines = JsonlReader::new(input);
+    let mut parser = LogParser::default();
     let mut first_at: Option<i64> = None;
-    let mut last_at = 0i64;
-    let mut turn_seq = 0i64;
-    let mut first_user_text: Option<String> = None;
-    let mut last_assistant_text: Option<String> = None;
-    let mut entries: Vec<KimiLogEntry> = Vec::new();
-    let mut turns: Vec<KimiParsedTurn> = Vec::new();
-    let mut tool_names: HashMap<String, String> = HashMap::new();
-    let mut seen_tool_calls: HashSet<String> = HashSet::new();
-
-    // Streaming loop-event accumulators for the active turn, flushed when a message/turn closes.
-    let mut loop_text_buf = String::new();
-    let mut loop_text_seq = 0i64;
-    let mut loop_text_time = 0i64;
-    let mut loop_think_buf = String::new();
-    let mut loop_think_seq = 0i64;
-    let mut loop_think_time = 0i64;
-    let mut last_turn_prompt_text: Option<String> = None;
-
-    let flush_loop_buffers = |turns: &mut Vec<KimiParsedTurn>,
-                              entries: &mut Vec<KimiLogEntry>,
-                              last_assistant_text: &mut Option<String>,
-                              turn_seq: i64,
-                              loop_text_buf: &mut String,
-                              loop_text_seq: &mut i64,
-                              loop_text_time: &mut i64,
-                              loop_think_buf: &mut String,
-                              loop_think_seq: &mut i64,
-                              loop_think_time: &mut i64| {
-        if !loop_think_buf.trim().is_empty() {
-            let think = std::mem::take(loop_think_buf);
-            let t = ensure_active_turn(turns, turn_seq, *loop_think_time);
-            t.touch_time(*loop_think_time);
-            t.steps.push(WorkRecordStep {
-                seq: *loop_think_seq,
-                time: *loop_think_time,
-                kind: WorkStepKind::Thinking,
-                text: Some(think),
-                call_id: None,
-                tool_name: None,
-                tool_input: None,
-                tool_output: None,
-                is_error: None,
-            });
-            *loop_think_seq = 0;
-            *loop_think_time = 0;
-        } else {
-            loop_think_buf.clear();
-        }
-        if !loop_text_buf.trim().is_empty() {
-            let text_out = std::mem::take(loop_text_buf);
-            let t = ensure_active_turn(turns, turn_seq, *loop_text_time);
-            t.touch_time(*loop_text_time);
-            *last_assistant_text = Some(text_out.clone());
-            t.assistant_texts.push(text_out.clone());
-            t.steps.push(WorkRecordStep {
-                seq: *loop_text_seq,
-                time: *loop_text_time,
-                kind: WorkStepKind::Text,
-                text: Some(text_out.clone()),
-                call_id: None,
-                tool_name: None,
-                tool_input: None,
-                tool_output: None,
-                is_error: None,
-            });
-            entries.push(KimiLogEntry {
-                seq: *loop_text_seq,
-                time: *loop_text_time,
-                turn: t.turn_index,
-                kind: KimiLogEntryKind::Assistant { text: text_out },
-            });
-            *loop_text_seq = 0;
-            *loop_text_time = 0;
-        } else {
-            loop_text_buf.clear();
-        }
-    };
-
-    for (idx, raw_line) in text.split('\n').enumerate() {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let Ok(record) = serde_json::from_str::<Value>(line) else {
+    while let Some((seq, raw_line)) = lines.next_line()? {
+        let Ok(record) = serde_json::from_str::<Value>(raw_line.trim()) else {
             continue;
         };
         if !record.is_object() {
             continue;
         }
-
-        if session_id.is_none()
-            && let Some(sid) = string_field(&record, "session_id")
+        let log = &mut parser.log;
+        if log.session_id.is_none() {
+            log.session_id = string_field(&record, "session_id")
                 .or_else(|| string_field(&record, "sessionId"))
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-        {
-            session_id = Some(sid.to_owned());
+                .map(str::to_owned);
         }
-        if cwd.is_none()
+        if log.cwd.is_empty()
             && let Some(dir) = string_field(&record, "cwd")
                 .or_else(|| string_field(&record, "workDir"))
                 .or_else(|| string_field(&record, "work_dir"))
+        {
+            log.cwd = dir.trim().to_owned();
+        }
+        if log.title.is_none() {
+            log.title = string_field(&record, "title")
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-        {
-            cwd = Some(dir.to_owned());
+                .map(str::to_owned);
         }
-        if title.is_none()
-            && let Some(t) = string_field(&record, "title")
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        {
-            title = Some(t.to_owned());
-        }
-
         let time = record_time_ms(&record);
         if let Some(ts) = time {
-            if first_at.is_none_or(|first| ts < first) {
-                first_at = Some(ts);
-            }
-            if ts > last_at {
-                last_at = ts;
-            }
+            first_at = Some(first_at.map_or(ts, |first| first.min(ts)));
+            log.last_at = log.last_at.max(ts);
         }
-        let event_time = time.unwrap_or(last_at);
-        let seq = (idx + 1) as i64;
+        let event_time = time.unwrap_or(log.last_at);
+        parser.record(&record, seq, event_time);
+    }
+    parser.flush_loop_buffers();
+    parser.log.created_at = first_at.unwrap_or(0);
+    parser.log.last_at = parser.log.last_at.max(parser.log.created_at);
+    // Only the vector allocates turn indices, including implicit turns before a prompt.
+    parser.log.turn_count = parser.log.turns.len() as i64;
+    Ok(parser.log)
+}
 
-        let rec_type = string_field(&record, "type").unwrap_or("");
-        match rec_type {
-            "metadata" => {
-                // Metadata line sets created_at/session_id/cwd (already extracted above).
-            }
-            "usage.record" => {
-                // Token usage telemetry: timestamps already tracked; no transcript noise.
-            }
+#[derive(Default)]
+struct ContentBuffer {
+    text: String,
+    seq: i64,
+    end_seq: i64,
+    time: i64,
+    end_time: i64,
+}
+
+impl ContentBuffer {
+    fn append(&mut self, text: &str, seq: i64, time: i64) {
+        if text.is_empty() {
+            return;
+        }
+        if self.seq == 0 {
+            self.seq = seq;
+            self.time = time;
+        }
+        self.end_seq = seq;
+        self.end_time = self.end_time.max(time);
+        self.text.push_str(text);
+    }
+}
+
+struct ToolCall {
+    name: String,
+    turn_index: i64,
+}
+
+#[derive(Default)]
+struct LogParser {
+    log: ParsedKimiLog,
+    tool_calls: HashMap<String, ToolCall>,
+    last_turn_prompt_text: Option<String>,
+    text: ContentBuffer,
+    thinking: ContentBuffer,
+}
+
+impl LogParser {
+    fn record(&mut self, record: &Value, seq: i64, time: i64) {
+        let kind = string_field(record, "type").unwrap_or("");
+        match kind {
+            "metadata" | "usage.record" => {}
             "turn.prompt" => {
-                flush_loop_buffers(
-                    &mut turns,
-                    &mut entries,
-                    &mut last_assistant_text,
-                    turn_seq,
-                    &mut loop_text_buf,
-                    &mut loop_text_seq,
-                    &mut loop_text_time,
-                    &mut loop_think_buf,
-                    &mut loop_think_seq,
-                    &mut loop_think_time,
-                );
-                let user_text = record
+                self.flush_loop_buffers();
+                let input = record
                     .get("input")
                     .or_else(|| record.get("prompt"))
-                    .or_else(|| record.get("content"))
-                    .map(extract_content_text)
-                    .unwrap_or_default();
-                let trimmed = user_text.trim();
-                if !trimmed.is_empty() {
-                    turn_seq += 1;
-                    turns.push(KimiParsedTurn::new(turn_seq, event_time));
-                    if first_user_text.is_none() {
-                        first_user_text = Some(trimmed.to_owned());
-                    }
-                    last_turn_prompt_text = Some(trimmed.to_owned());
-                    entries.push(KimiLogEntry {
-                        seq,
-                        time: event_time,
-                        turn: turn_seq,
-                        kind: KimiLogEntryKind::User {
-                            text: trimmed.to_owned(),
-                        },
-                    });
-                }
+                    .or_else(|| record.get("content"));
+                self.prompt(input, seq, time);
             }
             "context.append_loop_event" => {
                 if let Some(event) = record.get("event").filter(|v| v.is_object()) {
-                    let ev_type = string_field(event, "type").unwrap_or("");
-                    match ev_type {
-                        "content.part" | "ContentPart" => {
-                            let part = event.get("part").unwrap_or(event);
-                            let ptype = string_field(part, "type").unwrap_or("text");
-                            match ptype {
-                                "think" | "thinking" | "reasoning" => {
-                                    if let Some(t) = string_field(part, "think")
-                                        .or_else(|| string_field(part, "thinking"))
-                                        .or_else(|| string_field(part, "text"))
-                                        .or_else(|| string_field(part, "reasoning"))
-                                        && !t.is_empty()
-                                    {
-                                        if loop_think_seq == 0 {
-                                            loop_think_seq = seq;
-                                            loop_think_time = event_time;
-                                        }
-                                        loop_think_buf.push_str(t);
-                                    }
-                                }
-                                _ => {
-                                    if let Some(t) = string_field(part, "text")
-                                        && !t.is_empty()
-                                    {
-                                        if loop_text_seq == 0 {
-                                            loop_text_seq = seq;
-                                            loop_text_time = event_time;
-                                        }
-                                        loop_text_buf.push_str(t);
-                                    }
-                                }
-                            }
-                        }
-                        "tool.call" | "tool_call" | "ToolCall" => {
-                            flush_loop_buffers(
-                                &mut turns,
-                                &mut entries,
-                                &mut last_assistant_text,
-                                turn_seq,
-                                &mut loop_text_buf,
-                                &mut loop_text_seq,
-                                &mut loop_text_time,
-                                &mut loop_think_buf,
-                                &mut loop_think_seq,
-                                &mut loop_think_time,
-                            );
-                            let tc = event.get("tool_call").or_else(|| event.get("call")).unwrap_or(event);
-                            let t = ensure_active_turn(&mut turns, turn_seq, event_time);
-                            turn_seq = t.turn_index;
-                            record_tool_call(
-                                tc,
-                                seq,
-                                event_time,
-                                t,
-                                &mut entries,
-                                &mut tool_names,
-                                &mut seen_tool_calls,
-                            );
-                        }
-                        "tool.result" | "tool_result" | "ToolResult" => {
-                            flush_loop_buffers(
-                                &mut turns,
-                                &mut entries,
-                                &mut last_assistant_text,
-                                turn_seq,
-                                &mut loop_text_buf,
-                                &mut loop_text_seq,
-                                &mut loop_text_time,
-                                &mut loop_think_buf,
-                                &mut loop_think_seq,
-                                &mut loop_think_time,
-                            );
-                            let tr = event.get("result").filter(|v| v.is_object()).unwrap_or(event);
-                            let t = ensure_active_turn(&mut turns, turn_seq, event_time);
-                            turn_seq = t.turn_index;
-                            record_tool_result(
-                                tr,
-                                seq,
-                                event_time,
-                                t,
-                                &mut entries,
-                                &tool_names,
-                            );
-                        }
-                        _ => {}
-                    }
+                    self.loop_event(string_field(event, "type").unwrap_or(""), event, seq, time);
                 }
             }
             "context.append_message" => {
-                flush_loop_buffers(
-                    &mut turns,
-                    &mut entries,
-                    &mut last_assistant_text,
-                    turn_seq,
-                    &mut loop_text_buf,
-                    &mut loop_text_seq,
-                    &mut loop_text_time,
-                    &mut loop_think_buf,
-                    &mut loop_think_seq,
-                    &mut loop_think_time,
-                );
-                let msg = record
-                    .get("message")
-                    .filter(|v| v.is_object())
-                    .unwrap_or(&record);
-                process_chat_message(
-                    msg,
+                self.flush_loop_buffers();
+                self.chat_message(
+                    record
+                        .get("message")
+                        .filter(|v| v.is_object())
+                        .unwrap_or(record),
                     seq,
-                    event_time,
-                    &mut turn_seq,
-                    &mut first_user_text,
-                    &mut last_assistant_text,
-                    &mut last_turn_prompt_text,
-                    &mut entries,
-                    &mut turns,
-                    &mut tool_names,
-                    &mut seen_tool_calls,
+                    time,
                 );
             }
-            // Legacy kimi-cli wire.jsonl envelope: `{"timestamp":..., "message":{"type":"TurnBegin"|"ContentPart"|"ToolCall"|"ToolResult","payload":{...}}}`
+            // Legacy wire events can also be wrapped in a timestamped message.
             "" if record
                 .get("message")
-                .and_then(|m| m.get("type"))
-                .and_then(Value::as_str)
+                .and_then(|m| string_field(m, "type"))
                 .is_some() =>
             {
-                let msg = &record["message"];
-                let mtype = string_field(msg, "type").unwrap_or("");
-                let payload = msg.get("payload").unwrap_or(msg);
-                handle_legacy_wire_event(
-                    mtype,
-                    payload,
+                let message = &record["message"];
+                self.loop_event(
+                    string_field(message, "type").unwrap_or(""),
+                    message.get("payload").unwrap_or(message),
                     seq,
-                    event_time,
-                    &mut turn_seq,
-                    &mut first_user_text,
-                    &mut last_assistant_text,
-                    &mut last_turn_prompt_text,
-                    &mut entries,
-                    &mut turns,
-                    &mut tool_names,
-                    &mut seen_tool_calls,
-                    &mut loop_text_buf,
-                    &mut loop_text_seq,
-                    &mut loop_text_time,
-                    &mut loop_think_buf,
-                    &mut loop_think_seq,
-                    &mut loop_think_time,
-                    &flush_loop_buffers,
+                    time,
                 );
             }
-            "TurnBegin" | "ContentPart" | "ToolCall" | "ToolResult" => {
-                let payload = record.get("payload").unwrap_or(&record);
-                handle_legacy_wire_event(
-                    rec_type,
-                    payload,
-                    seq,
-                    event_time,
-                    &mut turn_seq,
-                    &mut first_user_text,
-                    &mut last_assistant_text,
-                    &mut last_turn_prompt_text,
-                    &mut entries,
-                    &mut turns,
-                    &mut tool_names,
-                    &mut seen_tool_calls,
-                    &mut loop_text_buf,
-                    &mut loop_text_seq,
-                    &mut loop_text_time,
-                    &mut loop_think_buf,
-                    &mut loop_think_seq,
-                    &mut loop_think_time,
-                    &flush_loop_buffers,
-                );
+            "TurnBegin" | "ContentPart" | "ToolCall" | "ToolResult" | "content.part"
+            | "tool.call" | "tool_call" | "tool.result" | "tool_result" => {
+                self.loop_event(kind, record.get("payload").unwrap_or(record), seq, time);
             }
-            _ => {
-                // Legacy `context.jsonl` / flat role-based JSONL (`{"role":"user"|"assistant"|"tool", ...}`)
-                if record.get("role").and_then(Value::as_str).is_some() {
-                    flush_loop_buffers(
-                        &mut turns,
-                        &mut entries,
-                        &mut last_assistant_text,
-                        turn_seq,
-                        &mut loop_text_buf,
-                        &mut loop_text_seq,
-                        &mut loop_text_time,
-                        &mut loop_think_buf,
-                        &mut loop_think_seq,
-                        &mut loop_think_time,
-                    );
-                    process_chat_message(
-                        &record,
-                        seq,
-                        event_time,
-                        &mut turn_seq,
-                        &mut first_user_text,
-                        &mut last_assistant_text,
-                        &mut last_turn_prompt_text,
-                        &mut entries,
-                        &mut turns,
-                        &mut tool_names,
-                        &mut seen_tool_calls,
-                    );
-                }
+            _ if string_field(record, "role").is_some() => {
+                self.flush_loop_buffers();
+                self.chat_message(record, seq, time);
             }
+            _ => {}
         }
     }
 
-    flush_loop_buffers(
-        &mut turns,
-        &mut entries,
-        &mut last_assistant_text,
-        turn_seq,
-        &mut loop_text_buf,
-        &mut loop_text_seq,
-        &mut loop_text_time,
-        &mut loop_think_buf,
-        &mut loop_think_seq,
-        &mut loop_think_time,
-    );
-
-    let created_at = first_at.unwrap_or(0);
-    let last_at = last_at.max(created_at);
-
-    ParsedKimiLog {
-        session_id,
-        cwd: cwd.unwrap_or_default(),
-        title,
-        created_at,
-        last_at,
-        turn_count: turn_seq,
-        first_user_text,
-        last_assistant_text,
-        entries,
-        turns,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn handle_legacy_wire_event<F>(
-    mtype: &str,
-    payload: &Value,
-    seq: i64,
-    event_time: i64,
-    turn_seq: &mut i64,
-    first_user_text: &mut Option<String>,
-    last_assistant_text: &mut Option<String>,
-    last_turn_prompt_text: &mut Option<String>,
-    entries: &mut Vec<KimiLogEntry>,
-    turns: &mut Vec<KimiParsedTurn>,
-    tool_names: &mut HashMap<String, String>,
-    seen_tool_calls: &mut HashSet<String>,
-    loop_text_buf: &mut String,
-    loop_text_seq: &mut i64,
-    loop_text_time: &mut i64,
-    loop_think_buf: &mut String,
-    loop_think_seq: &mut i64,
-    loop_think_time: &mut i64,
-    flush_loop_buffers: &F,
-) where
-    F: Fn(
-        &mut Vec<KimiParsedTurn>,
-        &mut Vec<KimiLogEntry>,
-        &mut Option<String>,
-        i64,
-        &mut String,
-        &mut i64,
-        &mut i64,
-        &mut String,
-        &mut i64,
-        &mut i64,
-    ),
-{
-    match mtype {
-        "TurnBegin" => {
-            flush_loop_buffers(
-                turns,
-                entries,
-                last_assistant_text,
-                *turn_seq,
-                loop_text_buf,
-                loop_text_seq,
-                loop_text_time,
-                loop_think_buf,
-                loop_think_seq,
-                loop_think_time,
-            );
-            let user_text = payload
-                .get("user_input")
-                .or_else(|| payload.get("input"))
-                .or_else(|| payload.get("prompt"))
-                .map(extract_content_text)
-                .unwrap_or_default();
-            let trimmed = user_text.trim();
-            if !trimmed.is_empty() {
-                *turn_seq += 1;
-                turns.push(KimiParsedTurn::new(*turn_seq, event_time));
-                if first_user_text.is_none() {
-                    *first_user_text = Some(trimmed.to_owned());
-                }
-                *last_turn_prompt_text = Some(trimmed.to_owned());
-                entries.push(KimiLogEntry {
-                    seq,
-                    time: event_time,
-                    turn: *turn_seq,
-                    kind: KimiLogEntryKind::User {
-                        text: trimmed.to_owned(),
-                    },
-                });
+    fn loop_event(&mut self, kind: &str, event: &Value, seq: i64, time: i64) {
+        match kind {
+            "TurnBegin" => {
+                self.flush_loop_buffers();
+                let input = event
+                    .get("user_input")
+                    .or_else(|| event.get("input"))
+                    .or_else(|| event.get("prompt"));
+                self.prompt(input, seq, time);
             }
+            "content.part" | "ContentPart" => {
+                let part = event.get("part").unwrap_or(event);
+                if is_thinking(part) {
+                    if let Some(text) = thinking_text(part) {
+                        self.thinking.append(text, seq, time);
+                    }
+                } else if let Some(text) = string_field(part, "text") {
+                    self.text.append(text, seq, time);
+                }
+            }
+            "tool.call" | "tool_call" | "ToolCall" => {
+                self.flush_loop_buffers();
+                self.record_tool_call(event, seq, time);
+            }
+            "tool.result" | "tool_result" | "ToolResult" => {
+                self.flush_loop_buffers();
+                self.record_tool_result(event, seq, time);
+            }
+            _ => {}
         }
-        "ContentPart" => {
-            let ptype = string_field(payload, "type").unwrap_or("text");
-            if matches!(ptype, "think" | "thinking" | "reasoning") {
-                if let Some(t) = string_field(payload, "think")
-                    .or_else(|| string_field(payload, "thinking"))
-                    .or_else(|| string_field(payload, "text"))
-                    && !t.is_empty()
+    }
+
+    fn prompt(&mut self, input: Option<&Value>, seq: i64, time: i64) {
+        let text = input.map(extract_content_text).unwrap_or_default();
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            self.last_turn_prompt_text = Some(trimmed.to_owned());
+            self.start_turn(trimmed, seq, time);
+        }
+    }
+
+    fn start_turn(&mut self, text: &str, seq: i64, time: i64) {
+        let turn = self.log.turns.len() as i64 + 1;
+        self.log.turns.push(KimiParsedTurn::new(turn, seq, time));
+        self.log
+            .first_user_text
+            .get_or_insert_with(|| text.to_owned());
+        self.log.entries.push(KimiLogEntry {
+            seq,
+            end_seq: seq,
+            time,
+            turn,
+            kind: KimiLogEntryKind::User {
+                text: text.to_owned(),
+            },
+        });
+    }
+
+    fn flush_loop_buffers(&mut self) {
+        let mut buffers = [
+            (&mut self.thinking, WorkStepKind::Thinking),
+            (&mut self.text, WorkStepKind::Text),
+        ];
+        buffers.sort_by_key(|(buf, _)| buf.seq);
+        for (buf, kind) in buffers {
+            if buf.seq == 0 {
+                continue;
+            }
+            let part = std::mem::take(buf);
+            if part.text.trim().is_empty() {
+                continue;
+            }
+            self.log.record_content(part, kind);
+        }
+    }
+
+    fn chat_message(&mut self, msg: &Value, seq: i64, time: i64) {
+        match string_field(msg, "role") {
+            Some("user") => {
+                let text = msg
+                    .get("content")
+                    .map(extract_content_text)
+                    .unwrap_or_default();
+                let trimmed = text.trim();
+                if trimmed.is_empty()
+                    || (trimmed.starts_with("<system-reminder>")
+                        && trimmed.ends_with("</system-reminder>"))
                 {
-                    if *loop_think_seq == 0 {
-                        *loop_think_seq = seq;
-                        *loop_think_time = event_time;
+                    return;
+                }
+                if self.last_turn_prompt_text.take().as_deref() == Some(trimmed) {
+                    // The prompt and its echo are a single logical entry.
+                    if let Some(turn) = self.log.turns.last_mut() {
+                        turn.touch_time(seq, time);
                     }
-                    loop_think_buf.push_str(t);
+                    return;
                 }
-            } else if let Some(t) = string_field(payload, "text")
-                && !t.is_empty()
-            {
-                if *loop_text_seq == 0 {
-                    *loop_text_seq = seq;
-                    *loop_text_time = event_time;
-                }
-                loop_text_buf.push_str(t);
+                self.start_turn(trimmed, seq, time);
             }
-        }
-        "ToolCall" => {
-            flush_loop_buffers(
-                turns,
-                entries,
-                last_assistant_text,
-                *turn_seq,
-                loop_text_buf,
-                loop_text_seq,
-                loop_text_time,
-                loop_think_buf,
-                loop_think_seq,
-                loop_think_time,
-            );
-            let t = ensure_active_turn(turns, *turn_seq, event_time);
-            *turn_seq = t.turn_index;
-            record_tool_call(payload, seq, event_time, t, entries, tool_names, seen_tool_calls);
-        }
-        "ToolResult" => {
-            flush_loop_buffers(
-                turns,
-                entries,
-                last_assistant_text,
-                *turn_seq,
-                loop_text_buf,
-                loop_text_seq,
-                loop_text_time,
-                loop_think_buf,
-                loop_think_seq,
-                loop_think_time,
-            );
-            let t = ensure_active_turn(turns, *turn_seq, event_time);
-            *turn_seq = t.turn_index;
-            record_tool_result(payload, seq, event_time, t, entries, tool_names);
-        }
-        _ => {}
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn process_chat_message(
-    msg: &Value,
-    seq: i64,
-    event_time: i64,
-    turn_seq: &mut i64,
-    first_user_text: &mut Option<String>,
-    last_assistant_text: &mut Option<String>,
-    last_turn_prompt_text: &mut Option<String>,
-    entries: &mut Vec<KimiLogEntry>,
-    turns: &mut Vec<KimiParsedTurn>,
-    tool_names: &mut HashMap<String, String>,
-    seen_tool_calls: &mut HashSet<String>,
-) {
-    let role = string_field(msg, "role").unwrap_or("");
-    match role {
-        "user" => {
-            let text = msg
-                .get("content")
-                .map(extract_content_text)
-                .unwrap_or_default();
-            let trimmed = text.trim();
-            if trimmed.is_empty()
-                || (trimmed.starts_with("<system-reminder>")
-                    && trimmed.ends_with("</system-reminder>"))
-            {
-                return;
-            }
-            // Deduplicate if `turn.prompt` immediately preceded `context.append_message` with the same text.
-            if last_turn_prompt_text.as_deref() == Some(trimmed) {
-                *last_turn_prompt_text = None;
-                return;
-            }
-            *last_turn_prompt_text = None;
-            *turn_seq += 1;
-            turns.push(KimiParsedTurn::new(*turn_seq, event_time));
-            if first_user_text.is_none() {
-                *first_user_text = Some(trimmed.to_owned());
-            }
-            entries.push(KimiLogEntry {
-                seq,
-                time: event_time,
-                turn: *turn_seq,
-                kind: KimiLogEntryKind::User {
-                    text: trimmed.to_owned(),
-                },
-            });
-        }
-        "assistant" => {
-            *last_turn_prompt_text = None;
-            let turn = ensure_active_turn(turns, *turn_seq, event_time);
-            *turn_seq = turn.turn_index;
-            turn.touch_time(event_time);
-
-            // Optional reasoning/thinking fields
-            for key in ["reasoning_content", "thinking", "reasoning"] {
-                if let Some(think) = string_field(msg, key)
-                    && !think.trim().is_empty()
-                {
-                    let dup = turn
-                        .steps
-                        .iter()
-                        .any(|s| s.kind == WorkStepKind::Thinking && s.text.as_deref() == Some(think));
-                    if !dup {
-                        turn.steps.push(WorkRecordStep {
-                            seq,
-                            time: event_time,
-                            kind: WorkStepKind::Thinking,
-                            text: Some(think.to_owned()),
-                            call_id: None,
-                            tool_name: None,
-                            tool_input: None,
-                            tool_output: None,
-                            is_error: None,
-                        });
+            Some("assistant") => {
+                self.last_turn_prompt_text = None;
+                self.log.active_turn(seq, time).touch_time(seq, time);
+                for key in ["reasoning_content", "thinking", "reasoning"] {
+                    if let Some(text) = string_field(msg, key) {
+                        self.log
+                            .message_content(text, WorkStepKind::Thinking, seq, time);
                     }
                 }
-            }
-
-            if let Some(content) = msg.get("content") {
-                match content {
-                    Value::String(s) => {
-                        let trimmed = s.trim();
-                        if !trimmed.is_empty() {
-                            let already_recorded = turn
-                                .assistant_texts
-                                .iter()
-                                .any(|existing| existing.trim() == trimmed);
-                            if !already_recorded {
-                                *last_assistant_text = Some(trimmed.to_owned());
-                                turn.assistant_texts.push(trimmed.to_owned());
-                                turn.steps.push(WorkRecordStep {
-                                    seq,
-                                    time: event_time,
-                                    kind: WorkStepKind::Text,
-                                    text: Some(trimmed.to_owned()),
-                                    call_id: None,
-                                    tool_name: None,
-                                    tool_input: None,
-                                    tool_output: None,
-                                    is_error: None,
-                                });
-                                entries.push(KimiLogEntry {
-                                    seq,
-                                    time: event_time,
-                                    turn: turn.turn_index,
-                                    kind: KimiLogEntryKind::Assistant {
-                                        text: trimmed.to_owned(),
-                                    },
-                                });
-                            }
-                        }
+                match msg.get("content") {
+                    Some(Value::String(text)) => {
+                        self.log
+                            .message_content(text, WorkStepKind::Text, seq, time)
                     }
-                    Value::Array(parts) => {
+                    Some(Value::Array(parts)) => {
                         for part in parts {
-                            let ptype = string_field(part, "type").unwrap_or("text");
-                            match ptype {
-                                "think" | "thinking" | "reasoning" => {
-                                    if let Some(t) = string_field(part, "think")
-                                        .or_else(|| string_field(part, "thinking"))
-                                        .or_else(|| string_field(part, "text"))
-                                        .or_else(|| string_field(part, "reasoning"))
-                                        && !t.trim().is_empty()
-                                    {
-                                        let dup = turn.steps.iter().any(|s| {
-                                            s.kind == WorkStepKind::Thinking
-                                                && s.text.as_deref().map(str::trim)
-                                                    == Some(t.trim())
-                                        });
-                                        if !dup {
-                                            turn.steps.push(WorkRecordStep {
-                                                seq,
-                                                time: event_time,
-                                                kind: WorkStepKind::Thinking,
-                                                text: Some(t.to_owned()),
-                                                call_id: None,
-                                                tool_name: None,
-                                                tool_input: None,
-                                                tool_output: None,
-                                                is_error: None,
-                                            });
-                                        }
-                                    }
-                                }
-                                "tool_use" | "tool_call" | "function_call" => {
-                                    record_tool_call(
-                                        part,
+                            if is_thinking(part) {
+                                if let Some(text) = thinking_text(part) {
+                                    self.log.message_content(
+                                        text,
+                                        WorkStepKind::Thinking,
                                         seq,
-                                        event_time,
-                                        turn,
-                                        entries,
-                                        tool_names,
-                                        seen_tool_calls,
+                                        time,
                                     );
                                 }
-                                _ => {
-                                    if let Some(t) = string_field(part, "text")
-                                        .or_else(|| part.as_str())
-                                        && !t.trim().is_empty()
-                                    {
-                                        let trimmed = t.trim();
-                                        let already_recorded = turn
-                                            .assistant_texts
-                                            .iter()
-                                            .any(|existing| existing.trim() == trimmed);
-                                        if !already_recorded {
-                                            *last_assistant_text = Some(trimmed.to_owned());
-                                            turn.assistant_texts.push(trimmed.to_owned());
-                                            turn.steps.push(WorkRecordStep {
-                                                seq,
-                                                time: event_time,
-                                                kind: WorkStepKind::Text,
-                                                text: Some(trimmed.to_owned()),
-                                                call_id: None,
-                                                tool_name: None,
-                                                tool_input: None,
-                                                tool_output: None,
-                                                is_error: None,
-                                            });
-                                            entries.push(KimiLogEntry {
-                                                seq,
-                                                time: event_time,
-                                                turn: turn.turn_index,
-                                                kind: KimiLogEntryKind::Assistant {
-                                                    text: trimmed.to_owned(),
-                                                },
-                                            });
-                                        }
-                                    }
-                                }
+                            } else if matches!(
+                                string_field(part, "type"),
+                                Some("tool_use" | "tool_call" | "function_call")
+                            ) {
+                                self.record_tool_call(part, seq, time);
+                            } else if let Some(text) =
+                                string_field(part, "text").or_else(|| part.as_str())
+                            {
+                                self.log
+                                    .message_content(text, WorkStepKind::Text, seq, time);
                             }
                         }
                     }
                     _ => {}
                 }
-            }
-
-            if let Some(tool_calls) = msg.get("tool_calls").and_then(Value::as_array) {
-                for tc in tool_calls {
-                    record_tool_call(
-                        tc,
-                        seq,
-                        event_time,
-                        turn,
-                        entries,
-                        tool_names,
-                        seen_tool_calls,
-                    );
+                if let Some(calls) = msg.get("tool_calls").and_then(Value::as_array) {
+                    for call in calls {
+                        self.record_tool_call(call, seq, time);
+                    }
                 }
             }
+            Some("tool") => {
+                self.last_turn_prompt_text = None;
+                self.record_tool_result(msg, seq, time);
+            }
+            _ => {}
         }
-        "tool" => {
-            *last_turn_prompt_text = None;
-            let turn = ensure_active_turn(turns, *turn_seq, event_time);
-            *turn_seq = turn.turn_index;
-            record_tool_result(msg, seq, event_time, turn, entries, tool_names);
+    }
+
+    fn record_tool_call(&mut self, event: &Value, seq: i64, time: i64) {
+        let tc = event
+            .get("tool_call")
+            .or_else(|| event.get("call"))
+            .filter(|v| v.is_object())
+            .unwrap_or(event);
+        let call_id = string_field(tc, "id")
+            .or_else(|| string_field(tc, "call_id"))
+            .or_else(|| string_field(tc, "tool_call_id"))
+            .or_else(|| string_field(event, "call_id"))
+            .or_else(|| string_field(event, "tool_call_id"))
+            .or_else(|| string_field(event, "id"))
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+        let func = tc.get("function").filter(|v| v.is_object());
+        let name = func
+            .and_then(|f| string_field(f, "name"))
+            .or_else(|| string_field(tc, "name"))
+            .or_else(|| string_field(tc, "tool_name"))
+            .unwrap_or("tool")
+            .to_owned();
+        let turn = self.log.active_turn(seq, time);
+        if let Some(ref cid) = call_id {
+            // Replayed assistant messages must not change the original owner.
+            let std::collections::hash_map::Entry::Vacant(slot) =
+                self.tool_calls.entry(cid.clone())
+            else {
+                return;
+            };
+            slot.insert(ToolCall {
+                name: name.clone(),
+                turn_index: turn.turn_index,
+            });
         }
-        _ => {}
-    }
-}
-
-fn ensure_active_turn(
-    turns: &mut Vec<KimiParsedTurn>,
-    turn_seq: i64,
-    event_time: i64,
-) -> &mut KimiParsedTurn {
-    if turns.is_empty() {
-        let next_idx = turn_seq.max(1);
-        turns.push(KimiParsedTurn::new(next_idx, event_time));
-    }
-    turns.last_mut().expect("turns non-empty")
-}
-
-fn record_tool_call(
-    tc: &Value,
-    seq: i64,
-    event_time: i64,
-    turn: &mut KimiParsedTurn,
-    entries: &mut Vec<KimiLogEntry>,
-    tool_names: &mut HashMap<String, String>,
-    seen_tool_calls: &mut HashSet<String>,
-) {
-    let call_id = string_field(tc, "id")
-        .or_else(|| string_field(tc, "call_id"))
-        .or_else(|| string_field(tc, "tool_call_id"))
-        .map(str::to_owned);
-    if let Some(ref cid) = call_id
-        && !seen_tool_calls.insert(cid.clone())
-    {
-        return;
-    }
-
-    let func = tc.get("function").filter(|v| v.is_object());
-    let name = func
-        .and_then(|f| string_field(f, "name"))
-        .or_else(|| string_field(tc, "name"))
-        .or_else(|| string_field(tc, "tool_name"))
-        .unwrap_or("tool")
-        .to_owned();
-    let input_val = func
-        .and_then(|f| f.get("arguments"))
-        .or_else(|| tc.get("input"))
-        .or_else(|| tc.get("arguments"));
-    let args = argument_text(input_val);
-
-    if let Some(ref cid) = call_id {
-        tool_names.insert(cid.clone(), name.clone());
-    }
-    if name.to_ascii_lowercase().contains("flock_send")
-        && let Some(c) = extract_flock_send_content(input_val)
-    {
-        turn.flock_send_contents.push(c);
-    }
-
-    let tool_text = if args.is_empty() {
-        name.clone()
-    } else {
-        format!("{name} {args}")
-    };
-    if !tool_text.trim().is_empty() {
-        entries.push(KimiLogEntry {
+        let input = func
+            .and_then(|f| f.get("arguments"))
+            .or_else(|| tc.get("input"))
+            .or_else(|| tc.get("arguments"));
+        let args = argument_text(input);
+        if name.to_ascii_lowercase().contains("flock_send")
+            && let Some(content) = extract_flock_send_content(input)
+        {
+            turn.flock_send_contents.push(content);
+        }
+        let text = if args.is_empty() {
+            name.clone()
+        } else {
+            format!("{name} {args}")
+        };
+        turn.touch_time(seq, time);
+        turn.steps.push(WorkRecordStep {
             seq,
-            time: event_time,
-            turn: turn.turn_index,
-            kind: KimiLogEntryKind::Tool { text: tool_text },
+            time,
+            kind: WorkStepKind::ToolCall,
+            text: None,
+            call_id,
+            tool_name: Some(name),
+            tool_input: (!args.trim().is_empty()).then_some(args),
+            tool_output: None,
+            is_error: None,
         });
+        if !text.trim().is_empty() {
+            let turn = turn.turn_index;
+            self.log.entries.push(KimiLogEntry {
+                seq,
+                end_seq: seq,
+                time,
+                turn,
+                kind: KimiLogEntryKind::Tool { text },
+            });
+        }
     }
-    turn.touch_time(event_time);
-    turn.steps.push(WorkRecordStep {
-        seq,
-        time: event_time,
-        kind: WorkStepKind::ToolCall,
-        text: None,
-        call_id,
-        tool_name: Some(name),
-        tool_input: (!args.trim().is_empty()).then_some(args),
-        tool_output: None,
-        is_error: None,
-    });
+
+    fn record_tool_result(&mut self, event: &Value, seq: i64, time: i64) {
+        // A wrapped result may keep its call id or status on the outer event.
+        let inner = event.get("result").filter(|v| v.is_object());
+        let field = |key: &str| inner.and_then(|v| v.get(key)).or_else(|| event.get(key));
+        let call_id = ["tool_call_id", "call_id", "id"]
+            .into_iter()
+            .find_map(|key| {
+                field(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .map(str::to_owned);
+        let call = call_id.as_ref().and_then(|id| self.tool_calls.get(id));
+        let tool_name = ["name", "tool_name"]
+            .into_iter()
+            .find_map(|key| {
+                field(key)
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .map(str::to_owned)
+            .or_else(|| call.map(|c| c.name.clone()));
+        let is_error = tool_result_error(event);
+        let output = ["content", "return_value", "output"]
+            .into_iter()
+            .filter_map(field)
+            .chain(inner.unwrap_or(event).get("result"))
+            .map(extract_content_text)
+            .find(|s| !s.trim().is_empty())
+            .or_else(|| {
+                if is_error != Some(true) {
+                    return None;
+                }
+                [
+                    "error",
+                    "status",
+                    "exit_code",
+                    "exitCode",
+                    "returncode",
+                    "is_error",
+                    "isError",
+                ]
+                .into_iter()
+                .find_map(|key| {
+                    let value = field(key)?;
+                    let text = extract_content_text(value);
+                    (!text.trim().is_empty()).then(|| format!("{key}: {text}"))
+                })
+            });
+
+        // Never move the active turn backward when a result arrives late.
+        let turn = match call {
+            Some(owner) => &mut self.log.turns[(owner.turn_index - 1) as usize],
+            None => self.log.active_turn(seq, time),
+        };
+        turn.touch_time(seq, time);
+        turn.steps.push(WorkRecordStep {
+            seq,
+            time,
+            kind: WorkStepKind::ToolResult,
+            text: None,
+            call_id,
+            tool_name: tool_name.clone(),
+            tool_input: None,
+            tool_output: output.clone(),
+            is_error,
+        });
+        if let Some(output) = output {
+            let turn = turn.turn_index;
+            self.log.entries.push(KimiLogEntry {
+                seq,
+                end_seq: seq,
+                time,
+                turn,
+                kind: KimiLogEntryKind::ToolResult {
+                    tool_name,
+                    output,
+                    is_error,
+                },
+            });
+        }
+    }
 }
 
-fn record_tool_result(
-    tr: &Value,
-    seq: i64,
-    event_time: i64,
-    turn: &mut KimiParsedTurn,
-    entries: &mut Vec<KimiLogEntry>,
-    tool_names: &HashMap<String, String>,
-) {
-    let call_id = string_field(tr, "tool_call_id")
-        .or_else(|| string_field(tr, "call_id"))
-        .or_else(|| string_field(tr, "id"))
-        .map(str::to_owned);
-    let tool_name = string_field(tr, "name")
-        .or_else(|| string_field(tr, "tool_name"))
-        .map(str::to_owned)
-        .or_else(|| call_id.as_ref().and_then(|cid| tool_names.get(cid).cloned()));
-    let output = tr
-        .get("content")
-        .or_else(|| tr.get("return_value"))
-        .or_else(|| tr.get("output"))
-        .or_else(|| tr.get("result"))
-        .map(extract_content_text)
-        .filter(|s| !s.trim().is_empty());
-    let is_error = tr
-        .get("is_error")
-        .or_else(|| tr.get("isError"))
-        .and_then(Value::as_bool)
-        .or_else(|| {
-            tr.get("return_value")
-                .and_then(|rv| rv.get("is_error"))
-                .and_then(Value::as_bool)
-        });
-    turn.touch_time(event_time);
-    turn.steps.push(WorkRecordStep {
-        seq,
-        time: event_time,
-        kind: WorkStepKind::ToolResult,
-        text: None,
-        call_id,
-        tool_name: tool_name.clone(),
-        tool_input: None,
-        tool_output: output.clone(),
-        is_error,
-    });
-    if let Some(output_text) = output {
-        entries.push(KimiLogEntry {
-            seq,
-            time: event_time,
-            turn: turn.turn_index,
-            kind: KimiLogEntryKind::ToolResult {
-                tool_name,
-                output: output_text,
-                is_error,
+fn tool_result_error(event: &Value) -> Option<bool> {
+    let mut explicit = None;
+    let result = event.get("result");
+    for obj in [
+        Some(event),
+        result,
+        event.get("return_value"),
+        result.and_then(|v| v.get("return_value")),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for key in ["is_error", "isError"] {
+            if let Some(flag) = obj.get(key).and_then(Value::as_bool) {
+                if flag {
+                    return Some(true);
+                }
+                explicit = Some(false);
+            }
+        }
+        if let Some(status) = string_field(obj, "status").map(str::trim)
+            && (status.eq_ignore_ascii_case("error") || status.eq_ignore_ascii_case("failed"))
+        {
+            return Some(true);
+        }
+        if obj.get("error").is_some_and(|value| match value {
+            Value::Null => false,
+            Value::Bool(b) => *b,
+            Value::Number(n) => n.as_f64() != Some(0.0),
+            Value::String(s) => !s.trim().is_empty(),
+            Value::Array(a) => !a.is_empty(),
+            Value::Object(o) => !o.is_empty(),
+        }) {
+            return Some(true);
+        }
+        for key in ["exit_code", "exitCode", "returncode"] {
+            if let Some(code) = obj.get(key).and_then(|v| {
+                v.as_f64()
+                    .or_else(|| v.as_str()?.trim().parse::<i64>().ok().map(|n| n as f64))
+            }) {
+                if code != 0.0 {
+                    return Some(true);
+                }
+                explicit = Some(false);
+            }
+        }
+    }
+    explicit
+}
+
+fn is_thinking(part: &Value) -> bool {
+    matches!(
+        string_field(part, "type"),
+        Some("think" | "thinking" | "reasoning")
+    )
+}
+
+fn thinking_text(part: &Value) -> Option<&str> {
+    ["think", "thinking", "text", "reasoning"]
+        .into_iter()
+        .find_map(|key| string_field(part, key))
+}
+
+impl ParsedKimiLog {
+    fn active_turn(&mut self, seq: i64, time: i64) -> &mut KimiParsedTurn {
+        if self.turns.is_empty() {
+            self.turns.push(KimiParsedTurn::new(1, seq, time));
+        }
+        self.turns.last_mut().expect("turns non-empty")
+    }
+
+    fn message_content(&mut self, text: &str, kind: WorkStepKind, seq: i64, time: i64) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let turn = self.active_turn(seq, time);
+        if turn
+            .steps
+            .iter()
+            .any(|step| step.kind == kind && step.text.as_deref().map(str::trim) == Some(trimmed))
+        {
+            return;
+        }
+        let text = if kind == WorkStepKind::Text {
+            trimmed
+        } else {
+            text
+        };
+        self.record_content(
+            ContentBuffer {
+                text: text.to_owned(),
+                seq,
+                end_seq: seq,
+                time,
+                end_time: time,
             },
+            kind,
+        );
+    }
+
+    fn record_content(&mut self, part: ContentBuffer, kind: WorkStepKind) {
+        let ContentBuffer {
+            text,
+            seq,
+            end_seq,
+            time,
+            end_time,
+        } = part;
+        let turn = self.active_turn(seq, time);
+        turn.touch_time(seq, time);
+        turn.touch_time(end_seq, end_time);
+        let assistant = kind == WorkStepKind::Text;
+        turn.steps.push(WorkRecordStep {
+            seq,
+            time,
+            kind,
+            text: Some(text.clone()),
+            call_id: None,
+            tool_name: None,
+            tool_input: None,
+            tool_output: None,
+            is_error: None,
         });
+        if assistant {
+            turn.assistant_texts.push(text.clone());
+            let turn = turn.turn_index;
+            self.last_assistant_text = Some(text.clone());
+            self.entries.push(KimiLogEntry {
+                seq,
+                end_seq,
+                time,
+                turn,
+                kind: KimiLogEntryKind::Assistant { text },
+            });
+        }
     }
 }
 
@@ -1220,22 +987,8 @@ pub fn to_parsed_session(
     let title = parsed
         .title
         .as_deref()
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .map(str::to_owned)
-        .or_else(|| {
-            title_fallback
-                .map(str::trim)
-                .filter(|t| !t.is_empty())
-                .map(str::to_owned)
-        })
-        .or_else(|| {
-            parsed
-                .first_user_text
-                .as_deref()
-                .and_then(fallback_title_from_text)
-        });
-
+        .filter(|t| !t.trim().is_empty())
+        .or(title_fallback);
     let mut entries = Vec::with_capacity(parsed.entries.len() + 1);
     for e in &parsed.entries {
         match &e.kind {
@@ -1277,12 +1030,7 @@ pub fn to_parsed_session(
                 output,
                 is_error,
             } => {
-                let text = format_tool_result_text(
-                    tool_name.as_deref(),
-                    None,
-                    *is_error,
-                    output,
-                );
+                let text = format_tool_result_text(tool_name.as_deref(), None, *is_error, output);
                 if !text.is_empty() {
                     push_entry(
                         &mut entries,
@@ -1298,19 +1046,13 @@ pub fn to_parsed_session(
         }
     }
 
-    if let Some(ref t) = title
-        && !t.trim().is_empty()
-    {
-        push_entry(
-            &mut entries,
-            "title",
-            t,
-            0,
-            last_at,
-            None,
-            limits.max_entry_chars,
-        );
-    }
+    let title = push_title_entry(
+        &mut entries,
+        title,
+        parsed.first_user_text.as_deref(),
+        last_at,
+        limits,
+    );
 
     ParsedSession {
         id,
@@ -1456,10 +1198,7 @@ fn select_matching_turn<'a>(
             None => 0,
         };
 
-        if content_score == 0
-            && target_ms.is_some()
-            && time_distance > TIME_MATCH_WINDOW_MS
-        {
+        if content_score == 0 && target_ms.is_some() && time_distance > TIME_MATCH_WINDOW_MS {
             continue;
         }
 
@@ -1481,16 +1220,17 @@ fn select_matching_turn<'a>(
 
 /// Derives a concise fallback title from the first user prompt.
 pub fn fallback_title_from_text(text: &str) -> Option<String> {
-    let first_line = text
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())?;
-    let collapsed: String = first_line.split_whitespace().collect::<Vec<_>>().join(" ");
-    if collapsed.is_empty() {
-        return None;
-    }
-    let clipped: String = collapsed.chars().take(80).collect();
-    Some(clipped)
+    let first_line = text.lines().map(str::trim).find(|l| !l.is_empty())?;
+    // Stop once the display title is full even for a very large prompt.
+    let mut words = first_line.split_whitespace();
+    let first = words.next()?;
+    Some(
+        first
+            .chars()
+            .chain(words.flat_map(|word| std::iter::once(' ').chain(word.chars())))
+            .take(80)
+            .collect(),
+    )
 }
 
 /// Normalizes Unix timestamps (seconds or milliseconds) to milliseconds.
@@ -1632,7 +1372,31 @@ fn extract_flock_send_content(val: Option<&Value>) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn push_entry(
+pub(crate) fn push_title_entry(
+    entries: &mut Vec<ParsedEntry>,
+    title: Option<&str>,
+    prompt: Option<&str>,
+    time: i64,
+    limits: &ParseLimits,
+) -> Option<String> {
+    let title = title
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(Cow::Borrowed)
+        .or_else(|| prompt.and_then(fallback_title_from_text).map(Cow::Owned))?;
+    let (text, clipped) = clip_utf16(&title, limits.max_entry_chars);
+    entries.push(ParsedEntry {
+        seq: 0,
+        time,
+        turn: None,
+        kind: "title",
+        text: text.clone(),
+        clipped,
+    });
+    Some(text)
+}
+
+pub(crate) fn push_entry(
     entries: &mut Vec<ParsedEntry>,
     kind: &'static str,
     text: &str,
@@ -1656,7 +1420,11 @@ fn push_entry(
     });
 }
 
-fn clip_utf16(s: &str, max_units: usize) -> (String, bool) {
+pub(crate) fn display_text(text: &str) -> String {
+    clip_utf16(text, DEFAULT_PARSE_LIMITS.max_entry_chars).0
+}
+
+pub(crate) fn clip_utf16(s: &str, max_units: usize) -> (String, bool) {
     if max_units == 0 {
         return (String::new(), !s.is_empty());
     }
@@ -1716,4 +1484,24 @@ fn text_similarity_matches(candidate: &str, needle: &str) -> bool {
     !cand_prefix.is_empty()
         && !needle_prefix.is_empty()
         && (candidate.contains(&needle_prefix) || needle.contains(&cand_prefix))
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+
+    #[test]
+    fn strip_canonical_windows_prefixes_without_losing_the_share() {
+        for (raw, expected) in [
+            (r"\\?\C:\folder\中文", r"C:\folder\中文"),
+            (r"\\?\UNC\server\share\dir", r"\\server\share\dir"),
+            (r"\\server\share\dir", r"\\server\share\dir"),
+            ("/home/用户", "/home/用户"),
+        ] {
+            assert_eq!(
+                strip_verbatim_path(PathBuf::from(raw)),
+                PathBuf::from(expected)
+            );
+        }
+    }
 }
