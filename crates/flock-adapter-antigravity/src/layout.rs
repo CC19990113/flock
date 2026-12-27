@@ -146,7 +146,9 @@ impl AntigravityLayout {
     pub fn discover_daemon_hub_candidates(&self) -> Vec<DaemonHubCandidate> {
         let mut out = Vec::new();
         for dir in self.daemon_dirs() {
-            let Ok(entries) = std::fs::read_dir(&dir) else {
+            let Ok(entries) = flock_sessiongraph::scan::source_metadata(&dir, 1)
+                .and_then(|_| std::fs::read_dir(&dir))
+            else {
                 continue;
             };
             for entry in entries.flatten() {
@@ -158,12 +160,9 @@ impl AntigravityLayout {
                 if !lower.starts_with("hub_") || !lower.ends_with(".json") {
                     continue;
                 }
-                let Ok(meta) = entry.metadata() else {
+                let Ok(meta) = flock_sessiongraph::scan::source_file_metadata(&path, 2) else {
                     continue;
                 };
-                if !meta.is_file() {
-                    continue;
-                }
                 let Ok(raw) = std::fs::read_to_string(&path) else {
                     continue;
                 };
@@ -271,10 +270,7 @@ impl AntigravityLayout {
     pub fn transcript_path_in(brain_root: &Path, session_id: &str) -> Option<PathBuf> {
         // A drive prefix would replace the base directory on Windows.
         if !validate_session_id(session_id)
-            || !matches!(
-                Path::new(session_id).components().next(),
-                Some(std::path::Component::Normal(_))
-            )
+            || !flock_sessiongraph::scan::is_safe_source_segment(session_id)
         {
             return None;
         }
@@ -306,12 +302,9 @@ impl AntigravityLayout {
             let Some(candidate) = Self::transcript_path_in(&brain, session_id) else {
                 continue;
             };
-            let Ok(meta) = std::fs::metadata(&candidate) else {
+            let Ok(meta) = flock_sessiongraph::antigravity::transcript_metadata(&candidate) else {
                 continue;
             };
-            if !meta.is_file() {
-                continue;
-            }
             let mtime = meta
                 .modified()
                 .ok()

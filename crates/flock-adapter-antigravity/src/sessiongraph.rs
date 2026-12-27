@@ -15,7 +15,9 @@ use crate::transcript::{
     has_truncated_fields, infer_workspace_from_paths, parse_transcript_file,
 };
 use chrono::DateTime;
+use flock_sessiongraph::antigravity::transcript_metadata;
 use flock_sessiongraph::parse::format_tool_result_text;
+use flock_sessiongraph::scan::source_metadata;
 use flock_sessiongraph::{
     DiscoveredPayload, DiscoveredSession, DiscoveredWorkspace, ParseLimits, ParsedEntry,
     ParsedSession, SessionGraphConfig, SessionGraphError, SessionSourceScanner, WorkRecordRequest,
@@ -498,12 +500,9 @@ impl SessionSourceScanner for AntigravitySessionScanner {
             let Some(candidate) = AntigravityLayout::transcript_path_in(&root, session_id) else {
                 continue;
             };
-            let Ok(meta) = fs::metadata(&candidate) else {
+            let Ok(meta) = transcript_metadata(&candidate) else {
                 continue;
             };
-            if !meta.is_file() {
-                continue;
-            }
             let mtime = mtime_millis(&meta);
             if best.as_ref().is_none_or(|(_, best_m)| mtime >= *best_m) {
                 best = Some((candidate, mtime));
@@ -540,7 +539,7 @@ impl AntigravitySessionScanner {
         let mut missing_roots = Vec::new();
         let mut opened = 0;
         for root in brain_roots {
-            let entries = match fs::read_dir(&root) {
+            let entries = match source_metadata(&root, 1).and_then(|_| fs::read_dir(&root)) {
                 Ok(entries) => entries,
                 Err(error) if error.kind() == ErrorKind::NotFound => {
                     missing_roots.push(root);
@@ -621,7 +620,7 @@ pub fn read_raw_event_from_source(
     source_path: &Path,
     seq: i64,
 ) -> flock_sessiongraph::Result<Option<Value>> {
-    if seq < 0 || !source_path.is_file() {
+    if seq < 0 || transcript_metadata(source_path).is_err() {
         return Ok(None);
     }
     let bytes = fs::read(source_path)
@@ -684,7 +683,7 @@ fn hydrate_from_transcript_full(
     compact: Value,
 ) -> Value {
     let full_path = AntigravityLayout::transcript_full_path_for(transcript_path);
-    let Ok(full_bytes) = fs::read(&full_path) else {
+    let Ok(full_bytes) = transcript_metadata(&full_path).and_then(|_| fs::read(&full_path)) else {
         return compact;
     };
     let mut by_line_idx: Option<Value> = None;
@@ -765,7 +764,7 @@ fn scan_brain_root(
                 continue;
             }
         };
-        let is_dir = match entry.file_type() {
+        let is_dir = match source_metadata(&entry.path(), 2) {
             Ok(file_type) => file_type.is_dir(),
             Err(error) => {
                 failures.push(scan_failure(&entry.path(), &error));
@@ -781,15 +780,8 @@ fn scan_brain_root(
         else {
             continue;
         };
-        match fs::metadata(&transcript) {
-            Ok(meta) if meta.is_file() => {}
-            Ok(_) => {
-                failures.push(scan_failure(
-                    &transcript,
-                    &Error::other("transcript is not a file"),
-                ));
-                continue;
-            }
+        match transcript_metadata(&transcript) {
+            Ok(_) => {}
             // Brain directories without a transcript are normal.
             Err(error) if error.kind() == ErrorKind::NotFound => continue,
             Err(error) => {
@@ -833,7 +825,9 @@ fn scan_brain_root(
 fn read_brain_title(brain_dir: &Path) -> Option<String> {
     for candidate in ["task.md", "implementation_plan.md"] {
         let path = brain_dir.join(candidate);
-        let Ok(content) = fs::read_to_string(path) else {
+        let Ok(content) = flock_sessiongraph::scan::source_file_metadata(&path, 3)
+            .and_then(|_| fs::read_to_string(path))
+        else {
             continue;
         };
         for line in content.lines() {

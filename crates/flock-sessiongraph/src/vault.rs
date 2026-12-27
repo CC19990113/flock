@@ -362,6 +362,7 @@ impl MemoryVault {
             metadata.scope_key.as_deref(),
             current_time_ms(),
         ) {
+            self.ensure_existing_within_root(&path)?;
             restore_file(&path, old.as_deref())?;
             return Err(error);
         }
@@ -605,6 +606,7 @@ impl MemoryVault {
         if scan_for_secrets(&index) {
             return Err(VaultError::SecretDetected);
         }
+        self.ensure_existing_within_root(&path)?;
         atomic_write(&path, index.as_bytes())?;
         Ok(path)
     }
@@ -749,42 +751,8 @@ fn validate_inline(value: &str, field: &str) -> Result<()> {
 }
 
 fn validate_segment(value: &str, field: &str) -> Result<()> {
-    if value.is_empty()
-        || value == "."
-        || value == ".."
-        || value.ends_with('.')
-        || value.ends_with(' ')
-        || value.chars().any(|ch| {
-            is_line_break_or_control(ch)
-                || ch == '/'
-                || ch == '\\'
-                || ch == ':'
-                || ch == '*'
-                || ch == '?'
-                || ch == '"'
-                || ch == '<'
-                || ch == '>'
-                || ch == '|'
-        })
-        || Path::new(value).is_absolute()
-    {
+    if !crate::scan::is_safe_source_segment(value) {
         return Err(VaultError::InvalidPath(format!("{field} is unsafe")));
-    }
-    let stem = value
-        .split('.')
-        .next()
-        .unwrap_or(value)
-        .trim_end_matches(' ')
-        .to_ascii_uppercase();
-    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || (stem.len() == 4
-            && (stem.starts_with("COM") || stem.starts_with("LPT"))
-            && stem.as_bytes()[3].is_ascii_digit()
-            && stem.as_bytes()[3] != b'0')
-    {
-        return Err(VaultError::InvalidPath(format!(
-            "{field} is a reserved name"
-        )));
     }
     Ok(())
 }

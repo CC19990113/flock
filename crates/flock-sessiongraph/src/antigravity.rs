@@ -14,7 +14,8 @@ use crate::parse::{
 };
 use crate::path_identity::{normalize_epoch_millis, PathIdentity};
 use crate::scan::{
-    file_set_fingerprint, mtime_millis, scan_entries, scan_mtime, DiscoveredPayload,
+    file_set_fingerprint_with, mtime_millis, scan_entries, scan_mtime, source_file_metadata,
+    source_metadata, DiscoveredPayload,
     DiscoveredSession, DiscoveredWorkspace, FileSetFingerprint, ScanIssue, ScanOutcome,
     SessionSourceScanner,
 };
@@ -70,7 +71,8 @@ impl SessionSourceScanner for AntigravityScanner {
         discovered: &DiscoveredSession,
         limits: &ParseLimits,
     ) -> Result<ParsedSession, String> {
-        let bytes = fs::read(&discovered.file_path)
+        let bytes = transcript_metadata(&discovered.file_path)
+            .and_then(|_| fs::read(&discovered.file_path))
             .map_err(|error| format!("read {}: {error}", discovered.file_path.display()))?;
         let brain_dir = discovered.session_dir.as_path();
         Ok(parse_antigravity_bytes(
@@ -113,7 +115,7 @@ fn record_time(record: &Value) -> Option<i64> {
 /// 1-based line ordinal fallback), hydrating `truncated_fields` from sibling
 /// `transcript_full.jsonl` when present.
 pub fn read_antigravity_raw_event(source_path: &Path, seq: i64) -> crate::Result<Option<Value>> {
-    if !source_path.is_file() {
+    if transcript_metadata(source_path).is_err() {
         return Ok(None);
     }
     let bytes = fs::read(source_path).map_err(|error| {
@@ -179,7 +181,7 @@ fn has_truncated_fields(record: &Value) -> bool {
 
 fn find_antigravity_full_record(source_path: &Path, seq: i64) -> Option<Value> {
     let full_path = source_path.parent()?.join("transcript_full.jsonl");
-    if !full_path.is_file() {
+    if transcript_metadata(&full_path).is_err() {
         return None;
     }
     let bytes = fs::read(&full_path).ok()?;
@@ -196,7 +198,7 @@ fn find_antigravity_full_record(source_path: &Path, seq: i64) -> Option<Value> {
 
 /// Discover registered workspaces from `<gemini_home>/config/projects/*.json` strictly read-only.
 pub fn scan_antigravity_registered_workspaces(projects_dir: &Path) -> Vec<DiscoveredWorkspace> {
-    let entries = match fs::read_dir(projects_dir) {
+    let entries = match source_metadata(projects_dir, 1).and_then(|_| fs::read_dir(projects_dir)) {
         Ok(entries) => entries,
         Err(_) => return Vec::new(),
     };
@@ -204,10 +206,10 @@ pub fn scan_antigravity_registered_workspaces(projects_dir: &Path) -> Vec<Discov
     let mut seen = std::collections::HashSet::new();
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("json") {
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
-        let Ok(meta) = fs::metadata(&path) else {
+        let Ok(meta) = source_file_metadata(&path, 2) else {
             continue;
         };
         let mtime = mtime_millis(&meta);
@@ -289,6 +291,12 @@ fn workspace_identity(raw: &str) -> Option<PathIdentity> {
     PathIdentity::parse(raw.trim()).filter(PathIdentity::is_absolute)
 }
 
+/// Check the same application directory and brain root as discovery, including
+/// custom layouts, then the conversation, generated logs and regular file.
+pub fn transcript_metadata(path: &Path) -> std::io::Result<fs::Metadata> {
+    source_file_metadata(path, 5)
+}
+
 fn transcript_path(brain_dir: &Path) -> PathBuf {
     brain_dir
         .join(".system_generated")
@@ -307,10 +315,13 @@ pub fn antigravity_transcript_fingerprint(
     transcript: &Path,
 ) -> std::io::Result<FileSetFingerprint> {
     let full = transcript.with_file_name("transcript_full.jsonl");
-    if full.try_exists()? {
-        file_set_fingerprint([transcript, full.as_path()])
-    } else {
-        file_set_fingerprint([transcript])
+    let validate = |p: &Path| transcript_metadata(p).map(|_| ());
+    match transcript_metadata(&full) {
+        Ok(_) => file_set_fingerprint_with([transcript, full.as_path()], validate),
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            file_set_fingerprint_with([transcript], validate)
+        }
+        Err(e) => Err(e),
     }
 }
 
@@ -322,22 +333,16 @@ pub fn scan_antigravity_sessions(brain_root: &Path) -> Vec<DiscoveredSession> {
 pub fn scan_antigravity_sessions_with_health(brain_root: &Path) -> ScanOutcome<DiscoveredSession> {
     let mut found = Vec::new();
     let mut issues = Vec::new();
+    if let Err(error) = source_metadata(brain_root, 1) {
+        issues.push(ScanIssue::io(brain_root, error));
+        return ScanOutcome::from_parts(found, issues, Some(brain_root.to_owned()));
+    }
     for entry in scan_entries(brain_root, fs::FileType::is_dir, &mut issues) {
         let brain_dir = entry.path();
         let conversation_id = entry.file_name().to_string_lossy().into_owned();
         let transcript = transcript_path(&brain_dir);
-        let metadata = match fs::metadata(&transcript) {
-            Ok(meta) if meta.is_file() => meta,
-            Ok(_) => {
-                issues.push(ScanIssue::metadata(
-                    &transcript,
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "expected a regular transcript file",
-                    ),
-                ));
-                continue;
-            }
+        let metadata = match transcript_metadata(&transcript) {
+            Ok(meta) => meta,
             // Conversation directories can exist before the first transcript write.
             Err(error) if error.kind() == ErrorKind::NotFound => continue,
             Err(error) => {
@@ -594,7 +599,8 @@ fn clean_user_input(raw: &str) -> String {
 fn read_brain_title(brain_dir: &Path) -> Option<String> {
     for candidate in ["task.md", "implementation_plan.md"] {
         let path = brain_dir.join(candidate);
-        let Ok(content) = fs::read_to_string(path) else {
+        let Ok(content) = source_file_metadata(&path, 3).and_then(|_| fs::read_to_string(path))
+        else {
             continue;
         };
         for line in content.lines() {
@@ -640,15 +646,30 @@ fn collect_candidate_paths(args: Option<&Value>, out: &mut Vec<String>) {
     }
 }
 
-fn infer_workspace_from_paths(paths: &[String]) -> Option<String> {
+/// Walk from the filesystem root down so a workspace hint never requires
+/// looking up a child of a linked directory. Prefer the closest repository.
+pub fn infer_workspace_from_paths(paths: &[String]) -> Option<String> {
     for raw in paths {
-        let p = PathBuf::from(raw);
-        let mut cur = if p.is_file() { p.parent() } else { Some(p.as_path()) };
-        while let Some(dir) = cur {
-            if dir.join(".git").exists() {
-                return Some(dir.to_string_lossy().into_owned());
+        let path = Path::new(raw);
+        if !path.is_absolute() || !crate::scan::is_local_workspace_hint(raw) {
+            continue;
+        }
+        let mut repo = None;
+        let mut dir = PathBuf::new();
+        for component in path.components() {
+            dir.push(component);
+            if !matches!(component, std::path::Component::Normal(_)) {
+                continue;
             }
-            cur = dir.parent();
+            if !source_metadata(&dir, 0).is_ok_and(|meta| meta.is_dir()) {
+                break;
+            }
+            if source_metadata(&dir.join(".git"), 0).is_ok() {
+                repo = Some(dir.to_string_lossy().into_owned());
+            }
+        }
+        if repo.is_some() {
+            return repo;
         }
     }
     None

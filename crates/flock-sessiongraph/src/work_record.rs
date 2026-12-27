@@ -122,14 +122,12 @@ impl SessionGraphEngine {
 
 /// Validates that `session_id` is safe to join onto a filesystem path (no path separators or `..`).
 pub(crate) fn is_safe_session_id(session_id: &str) -> bool {
-    let trimmed = session_id.trim();
-    !trimmed.is_empty()
-        && trimmed != "."
-        && trimmed != ".."
-        && !trimmed.contains('/')
-        && !trimmed.contains('\\')
-        && !trimmed.contains('\0')
-        && !trimmed.contains("..")
+    // DSH encodes colon-separated IDs on disk. Never treat a drive prefix
+    // as an ID, and do not pass encoded-only IDs to a raw Path::join.
+    session_id.trim() == session_id
+        && !session_id.contains("..")
+        && !matches!(session_id.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic())
+        && crate::scan::is_safe_source_segment(&session_id.replace(':', "_"))
 }
 
 pub fn read_work_record_with_config(
@@ -169,7 +167,7 @@ fn extract_work_record(
         return unavailable(req.source.clone(), "session_id is required".to_owned());
     }
 
-    if !is_safe_session_id(session_id) {
+    if !is_safe_session_id(&req.session_id) {
         return unavailable(
             req.source.clone(),
             "invalid session_id: path traversal segments are not allowed".to_owned(),
@@ -268,7 +266,7 @@ fn locate_source_log_with_scanners(
             && !source_path.starts_with(write::LIVE_SOURCE_PREFIX)
         {
             let p = PathBuf::from(&source_path);
-            if p.is_file() {
+            if crate::scan::source_log_is_file(&source, &p) {
                 return Some((source, p));
             }
         }
@@ -281,7 +279,7 @@ fn locate_source_log_with_scanners(
             continue;
         }
         if let Some(path) = scanner.locate_session_log(config, session_id)
-            && path.is_file()
+            && crate::scan::source_log_is_file(sid, &path)
         {
             return Some((sid.to_owned(), path));
         }
@@ -296,20 +294,25 @@ fn locate_source_log_with_scanners(
     for src in order {
         match src {
             "antigravity" => {
-                if let Some(root) = config.antigravity_root.as_deref() {
+                if crate::scan::is_safe_source_segment(session_id)
+                    && let Some(root) = config.antigravity_root.as_deref()
+                {
                     let p = root
                         .join(session_id)
                         .join(".system_generated")
                         .join("logs")
                         .join("transcript.jsonl");
-                    if p.is_file() {
+                    if crate::scan::source_log_is_file("antigravity", &p) {
                         return Some(("antigravity".to_owned(), p));
                     }
                 }
             }
             "dsh" => {
-                if let Some(root) = config.dsh_sessions_root.as_deref()
-                    && let Some(p) = find_dsh_session_file(root, session_id)
+                // A raw colon must never reach Path::join, even without an adapter.
+                let name = session_id.replace(':', "~003A");
+                if crate::scan::is_safe_source_segment(&name)
+                    && let Some(root) = config.dsh_sessions_root.as_deref()
+                    && let Some(p) = find_dsh_session_file(root, &name)
                 {
                     return Some(("dsh".to_owned(), p));
                 }
@@ -322,19 +325,20 @@ fn locate_source_log_with_scanners(
 }
 
 fn find_dsh_session_file(sessions_root: &Path, session_id: &str) -> Option<PathBuf> {
+    crate::scan::source_metadata(sessions_root, 0).ok()?;
     let workspaces = fs::read_dir(sessions_root).ok()?;
     for ws in workspaces.flatten() {
         if !ws.file_type().map(|t| t.is_dir()).unwrap_or(false) {
             continue;
         }
         let session_dir = ws.path().join(session_id);
-        if !session_dir.is_dir() {
+        if !crate::scan::source_metadata(&session_dir, 2).is_ok_and(|m| m.is_dir()) {
             continue;
         }
         let entries = fs::read_dir(&session_dir).ok()?;
         let mut best: Option<(PathBuf, u32)> = None;
         for entry in entries.flatten() {
-            if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            if !crate::scan::source_log_is_file("dsh", &entry.path()) {
                 continue;
             }
             let name = entry.file_name().to_string_lossy().into_owned();
@@ -375,6 +379,9 @@ fn parse_session_log_with_limit(
         output_limit
     };
     let mut buffer = Vec::new();
+    if !crate::scan::source_log_is_file(source, path) {
+        return Err("source log unavailable".to_owned());
+    }
     fs::File::open(path)
         .and_then(|file| {
             file.take(read_limit.saturating_add(1))

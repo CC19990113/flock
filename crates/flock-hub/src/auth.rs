@@ -79,7 +79,7 @@ fn is_valid_port(port: &str) -> bool {
 
 /// Checks whether an HTTP `Origin` header is an allowed local/Tauri origin.
 pub fn is_allowed_origin(origin: &str) -> bool {
-    let lower = origin.trim().to_ascii_lowercase();
+    let lower = origin.to_ascii_lowercase();
     if matches!(
         lower.as_str(),
         "tauri://localhost" | "https://tauri.localhost" | "http://tauri.localhost"
@@ -97,7 +97,7 @@ pub fn is_allowed_origin(origin: &str) -> bool {
 
 /// Checks whether an HTTP `Host` header (or URI authority) is a local loopback host.
 pub fn is_allowed_host(host: &str) -> bool {
-    let lower = host.trim().to_ascii_lowercase();
+    let lower = host.to_ascii_lowercase();
     for base in ["127.0.0.1", "localhost", "[::1]"] {
         if let Some(rest) = lower.strip_prefix(base) {
             return rest.is_empty() || rest.strip_prefix(':').is_some_and(is_valid_port);
@@ -107,11 +107,11 @@ pub fn is_allowed_host(host: &str) -> bool {
 }
 
 fn split_host_and_port(raw: &str) -> Option<(String, Option<u16>)> {
-    let trimmed = raw.trim().to_ascii_lowercase();
+    let trimmed = raw.to_ascii_lowercase();
     if trimmed.is_empty()
         || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
-        || trimmed.contains('/')
-        || trimmed.contains('@')
+        || !trimmed.is_ascii()
+        || trimmed.contains(['/', '@', ','])
     {
         return None;
     }
@@ -295,9 +295,12 @@ pub async fn host_origin_middleware(
     mut req: Request,
     next: Next,
 ) -> Response {
-    let host_raw = match req.headers().get(HOST) {
-        Some(val) => val.to_str().ok(),
-        None => req.uri().authority().map(|a| a.as_str()),
+    // Host and Origin are singletons. Only a missing Host may use URI authority.
+    let mut hosts = req.headers().get_all(HOST).iter();
+    let host_raw = match (hosts.next(), hosts.next()) {
+        (Some(val), None) => val.to_str().ok(),
+        (None, None) => req.uri().authority().map(|a| a.as_str()),
+        _ => return forbidden("forbidden Host header"),
     };
     let (host_ok, is_loopback_host) = match host_raw {
         Some(h) if is_allowed_host(h) => (true, true),
@@ -329,11 +332,11 @@ pub async fn host_origin_middleware(
         }
     }
 
-    if let Some(origin_hdr) = req.headers().get(ORIGIN) {
-        let origin_ok = origin_hdr.to_str().ok().is_some_and(is_allowed_origin);
-        if !origin_ok {
-            return forbidden("forbidden Origin header");
-        }
+    let mut origins = req.headers().get_all(ORIGIN).iter();
+    if let Some(origin) = origins.next()
+        && (origins.next().is_some() || !origin.to_str().is_ok_and(is_allowed_origin))
+    {
+        return forbidden("forbidden Origin header");
     }
 
     req.extensions_mut().insert(LoopbackHost(local_peer && is_loopback_host));
