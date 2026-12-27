@@ -1,9 +1,22 @@
 import hashlib
+import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from scripts.release_checksums import MANIFEST, ROOT, assemble, release_files, release_version
+from scripts.release_checksums import (
+    MANIFEST,
+    ROOT,
+    WAKE_PATH,
+    WAKE_SCRIPT,
+    assemble,
+    main,
+    release_files,
+    release_version,
+    stage_wake,
+)
 
 
 class ReleaseChecksumsTest(unittest.TestCase):
@@ -13,14 +26,73 @@ class ReleaseChecksumsTest(unittest.TestCase):
         self.directory = Path(temp.name)
         self.manifest = self.directory / MANIFEST
 
-    def fixtures(self, version):
-        for source, names in release_files(version).items():
+    def fixtures(self, version, *, skip_macos=False):
+        for source, names in release_files(version, skip_macos=skip_macos).items():
             rows = []
             for name in sorted(names, reverse=True):
                 data = name.encode("ascii")
                 (self.directory / name).write_bytes(data)
                 rows.append(f"{hashlib.sha256(data).hexdigest()}  {name}\n")
             (self.directory / source).write_bytes("".join(rows).encode("ascii"))
+
+    def test_stage_wake_from_checkout(self):
+        with mock.patch("sys.argv", ["release_checksums.py", "--stage-wake", str(self.directory)]):
+            self.assertEqual(main(), 0)
+        wake = self.directory / WAKE_PATH
+        self.assertEqual({p.name for p in wake.iterdir()}, {"sidecar.json", "flock-sidecar.mjs"})
+        for path in wake.iterdir():
+            self.assertEqual(path.read_bytes(), (ROOT / "adapters" / WAKE_PATH / path.name).read_bytes())
+        if os.name != "nt":
+            self.assertTrue(os.access(wake / WAKE_SCRIPT, os.X_OK))
+        stage_wake(self.directory)
+        (wake / WAKE_SCRIPT).write_text("changed", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Invalid staged"):
+            stage_wake(self.directory)
+
+    def test_rejects_missing_empty_or_redirected_wake(self):
+        source = self.directory / "adapters" / WAKE_PATH
+        source.mkdir(parents=True)
+        staged = self.directory / "staged"
+        staged.mkdir()
+        manifest = source / "sidecar.json"
+        script = source / WAKE_SCRIPT
+        with mock.patch("scripts.release_checksums.ROOT", self.directory):
+            with self.assertRaisesRegex(ValueError, "sidecar.json"):
+                stage_wake(staged)
+            manifest.write_text("{}", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "flock-sidecar.mjs"):
+                stage_wake(staged)
+            script.touch()
+            with self.assertRaisesRegex(ValueError, "empty"):
+                stage_wake(staged)
+            script.write_text("export {}", encoding="utf-8")
+            for data in ("{", "[]", "{}", json.dumps({"command": "node", "args": ["../other.mjs"]})):
+                with self.subTest(data=data), self.assertRaises(ValueError):
+                    manifest.write_text(data, encoding="utf-8")
+                    stage_wake(staged)
+            self.assertFalse((staged / WAKE_PATH / WAKE_SCRIPT).exists())
+
+    def test_rejects_non_directory_and_non_file_wake_paths(self):
+        wrong_root = self.directory / "file"
+        wrong_root.touch()
+        with self.assertRaisesRegex(ValueError, "real directory"):
+            stage_wake(wrong_root)
+        (self.directory / WAKE_PATH / WAKE_SCRIPT).mkdir(parents=True)
+        with self.assertRaisesRegex(ValueError, "Invalid staged"):
+            stage_wake(self.directory)
+        with self.assertRaisesRegex(ValueError, "regular file"):
+            assemble(self.directory, "1.0.0")
+
+    def test_rejects_unexpected_wake_resources_and_standalone_artifacts(self):
+        stage_wake(self.directory)
+        (self.directory / WAKE_PATH / "flock-sidecar.test.mjs").touch()
+        with self.assertRaisesRegex(ValueError, "unexpected"):
+            stage_wake(self.directory)
+        release = self.directory / "release"
+        release.mkdir()
+        (release / "flock-wake.exe").touch()
+        with self.assertRaisesRegex(ValueError, "flock-wake.exe"):
+            assemble(release, "1.0.0")
 
     def test_project_versions_and_round_trip(self):
         version = release_version(ROOT)
@@ -45,6 +117,39 @@ class ReleaseChecksumsTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing files"):
             assemble(self.directory, "1.0.0-beta.2")
 
+    def test_skip_macos_excludes_macos_assets_and_darwin_cli(self):
+        version = "1.0.0-beta.1"
+        groups = release_files(version, skip_macos=True)
+        self.assertEqual(set(groups), {"SHA256SUMS-windows.txt", "SHA256SUMS-cli.txt"})
+        self.assertEqual(
+            set().union(*groups.values()),
+            {
+                "flock.exe",
+                "flock-iroh-gateway-x86_64-pc-windows-msvc.exe",
+                f"Flock_{version}_x64-setup.exe",
+                f"flock-v{version}-aarch64-unknown-linux-gnu.tar.gz",
+                f"flock-v{version}-x86_64-unknown-linux-gnu.tar.gz",
+                f"flock-v{version}-x86_64-pc-windows-msvc.zip",
+            },
+        )
+        self.fixtures(version, skip_macos=True)
+        count = assemble(self.directory, version, skip_macos=True)
+        self.assertEqual(count, 6)
+        content = self.manifest.read_bytes()
+        self.assertNotIn(b"darwin", content)
+        self.assertNotIn(b".dmg", content)
+        self.assertEqual(assemble(self.directory, version, check=True, skip_macos=True), count)
+        with self.assertRaisesRegex(ValueError, "missing files"):
+            assemble(self.directory, version)
+
+    def test_skip_macos_cli_flag(self):
+        version = release_version(ROOT)
+        self.fixtures(version, skip_macos=True)
+        expected = sum(len(names) for names in release_files(version, skip_macos=True).values())
+        with mock.patch("sys.argv", ["release_checksums.py", "--skip-macos", str(self.directory)]):
+            self.assertEqual(main(), 0)
+        self.assertEqual(assemble(self.directory, version, check=True, skip_macos=True), expected)
+
     def test_stable_requires_msi_even_if_omitted_from_windows_list(self):
         self.fixtures("1.0.0")
         self.assertEqual(assemble(self.directory, "1.0.0"), 13)
@@ -64,12 +169,28 @@ class ReleaseChecksumsTest(unittest.TestCase):
         self.fixtures("1.0.0")
         source = self.directory / "SHA256SUMS-macos.txt"
         data = source.read_bytes()
-        for invalid in (data + data, b"", data.replace(b"  Flock_", b"  ../Flock_")):
+        for invalid in (
+            data + data, b"", data.replace(b"  Flock_", b"  ../Flock_"),
+            data.replace(b"  Flock_", b"  ..\\Flock_"), data.replace(b"  Flock_", b"  /Flock_"),
+        ):
             with self.subTest(invalid=invalid):
                 source.write_bytes(invalid)
                 with self.assertRaises(ValueError):
                     assemble(self.directory, "1.0.0")
                 self.assertFalse(self.manifest.exists())
+
+    def test_skip_macos_still_checks_installer_and_rejects_extra_assets(self):
+        version = "1.0.0+build-1"
+        self.fixtures(version, skip_macos=True)
+        self.assertEqual(assemble(self.directory, version, skip_macos=True), 7)
+        extra = self.directory / "SHA256SUMS-macos.txt"
+        extra.touch()
+        with self.assertRaisesRegex(ValueError, "unexpected"):
+            assemble(self.directory, version, skip_macos=True)
+        extra.unlink()
+        next(self.directory.glob("*setup.exe")).write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+            assemble(self.directory, version, check=True, skip_macos=True)
 
     def test_unlisted_file_and_empty_archive(self):
         self.fixtures("1.0.0")
