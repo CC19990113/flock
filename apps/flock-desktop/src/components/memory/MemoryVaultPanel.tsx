@@ -93,6 +93,19 @@ const rowKey = (n: MemoryVaultNote, index: number) => noteId(n) ?? index;
 const noteKind = (n: MemoryVaultNote) => n.kind ?? n.type;
 const noteBody = (n: MemoryVaultNote) => n.body ?? n.content;
 
+const count = (value: unknown) =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+
+// A malformed row must not become a selectable write target or reach JSX as an object.
+function validNote(note: MemoryVaultNote) {
+  if (!note || !scopes.includes(note.scope)) return false;
+  const kind = noteKind(note);
+  return (kind == null || kinds.includes(kind))
+    && [note.id, note.key, note.slug, note.path, note.title, note.body, note.content, note.summary,
+      note.workspace, note.agent].every(value => value == null || typeof value === "string")
+    && (note.tags == null || (Array.isArray(note.tags) && note.tags.every(tag => typeof tag === "string")));
+}
+
 class VaultError extends Error {
   constructor(readonly status: number, message: string) { super(message); }
 }
@@ -114,40 +127,44 @@ async function request<T>(client: Client, path: string, init: RequestInit): Prom
 }
 
 function Warnings({ items }: { items?: string[] }) {
-  return items?.length ? (
+  const warnings = Array.isArray(items) ? items.filter(item => typeof item === "string") : [];
+  return warnings.length ? (
     <ul className="gm-remote-warn" role="status" style={{ margin: 0, paddingInlineStart: 26 }}>
-      {items.map((warning, i) => <li key={i}>{warning}</li>)}
+      {warnings.map((warning, i) => <li key={i}>{warning}</li>)}
     </ul>
   ) : null;
 }
 
 function Age({ item, zh }: { item: Pick<MemoryVaultNote, "stale" | "staleness_days">; zh: boolean }) {
-  const days = item.staleness_days;
-  if (!item.stale && !days) return null;
+  const days = count(item.staleness_days);
+  const stale = item.stale === true;
+  if (!stale && !days) return null;
   // A positive threshold alone does not mean the note has expired.
   return (
-    <span className={item.stale ? "gm-remote-warn" : "gm-dash-sub"}>
-      {item.stale && (zh ? "已过期" : "Stale")}
-      {item.stale && days != null && " · "}
+    <span className={stale ? "gm-remote-warn" : "gm-dash-sub"}>
+      {stale && (zh ? "已过期" : "Stale")}
+      {stale && days != null && " · "}
       {days != null && (zh ? `过期阈值 ${days} 天` : `Review after ${days} ${days === 1 ? "day" : "days"}`)}
     </span>
   );
 }
 
 function Capacity({ value, limit, unit, zh }: { value: number; limit: number; unit: string; zh: boolean }) {
-  const percent = value / limit * 100;
+  const reading = count(value);
+  const used = reading ?? 0;
+  const percent = used / limit * 100;
   const full = percent >= 100;
   const tone = full ? "danger" : percent >= 80 ? "warn" : "ok";
-  const usage = `${value} / ${limit} ${unit}`;
+  const usage = `${reading ?? (zh ? "未知" : "Unknown")} / ${limit} ${unit}`;
   return (
     <div className="gm-kpi-card" style={{ minWidth: 0, gap: 6 }}>
       <div className="gm-card-foot">
         <span className="gm-budget-text mono">{usage}</span>
-        <strong>{Math.floor(percent)}%</strong>
+        <strong>{reading == null ? "—" : `${Math.floor(percent)}%`}</strong>
       </div>
       <div className="gm-budget-track" style={{ width: "100%" }} role="progressbar"
         aria-label={`MEMORY.md · ${unit}`} aria-valuemin={0} aria-valuemax={limit}
-        aria-valuenow={Math.min(value, limit)} aria-valuetext={usage}>
+        aria-valuenow={Math.min(used, limit)} aria-valuetext={usage}>
         <div className={`gm-budget-fill ${tone}`} style={{ width: Math.min(percent, 100) + "%" }} />
       </div>
       {tone !== "ok" && (
@@ -216,7 +233,7 @@ function upsertBody(draft: Draft) {
     agent: draft.scope === "agent" ? draft.agent.trim() : context?.agent,
     tags: note?.tags,
     draft: note?.draft,
-    staleness_days: note?.staleness_days,
+    staleness_days: count(note?.staleness_days),
   };
 }
 
@@ -282,7 +299,7 @@ function Outcome({ result, zh }: { result: Result; zh: boolean }) {
     [zh ? "重复" : "Duplicates", report.duplicates],
     [zh ? "合并" : "Merged", report.merged],
     [zh ? "移除" : "Removed", report.removed],
-  ].filter(([, count]) => count != null).map(pair => pair.join(" ")).join(" · ");
+  ].filter(([, value]) => count(value) != null).map(pair => pair.join(" ")).join(" · ");
   return (
     <>
       <div className="gm-notice-bar ok" role="status" style={{ flexWrap: "wrap" }}>
@@ -291,7 +308,7 @@ function Outcome({ result, zh }: { result: Result; zh: boolean }) {
             <strong>{report.dry_run ? (zh ? "预演预览，未落盘" : "Preview only · No changes written")
               : (zh ? "已执行整合" : "Consolidation applied")}</strong>
             {counts && <span>{counts}</span>}
-            {report.summary && <span>{report.summary}</span>}
+            {typeof report.summary === "string" && <span>{report.summary}</span>}
           </>
         ) : result.action === "save" ? (zh ? "笔记已保存" : "Note saved") : (zh ? "笔记已删除" : "Note deleted")}
       </div>
@@ -317,7 +334,7 @@ export function MemoryVaultPanel({ client = fetch, lang = "en", fallbackCards, r
   const [result, setResult] = useState<Result | null>(null);
   const [draft, setDraft] = useState<Draft>();
   const [compare, setCompare] = useState(false);
-  const [confirm, setConfirm] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<MemoryVaultNote>();
   const [dryRun, setDryRun] = useState(true);
   const [pending, setPending] = useState<Action>();
   const writing = useRef<AbortController | null>(null);
@@ -329,13 +346,17 @@ export function MemoryVaultPanel({ client = fetch, lang = "en", fallbackCards, r
     if (kind !== "all") query.set("kind", kind);
     setLoading(true);
     setSnapshot(null);
-    setConfirm(false);
+    setDeleteTarget(undefined);
     setPending(undefined);
     request<MemoryVaultSnapshot>(client, query.size ? "?" + query : "", { method: "GET", signal: read.signal })
       .then(data => {
         if (read.signal.aborted) return;
-        if (!Array.isArray(data?.notes)) throw new VaultError(502, "");
-        setSnapshot(data);
+        if (!Array.isArray(data?.notes) || !data.notes.every(validNote)) throw new VaultError(502, "");
+        setSnapshot({
+          ...data,
+          total: Math.max(count(data.total) ?? 0, data.notes.length),
+          memory_md: typeof data.memory_md === "string" ? data.memory_md : "",
+        });
         setError(null);
       })
       .catch(reason => { if (!read.signal.aborted) setError(asError(reason)); })
@@ -350,6 +371,7 @@ export function MemoryVaultPanel({ client = fetch, lang = "en", fallbackCards, r
   const notes = snapshot?.notes.filter(n => (scope === "all" || n.scope === scope)
     && (kind === "all" || noteKind(n) === kind)) ?? [];
   const selected = notes.find((note, i) => rowKey(note, i) === selection) ?? notes[0];
+  const confirm = !!deleteTarget && deleteTarget === selected;
   const originalId = draft?.original && noteId(draft.original);
   const latest = originalId && notes.find(note => noteId(note) === originalId);
   const busy = loading || !!pending;
@@ -365,7 +387,7 @@ export function MemoryVaultPanel({ client = fetch, lang = "en", fallbackCards, r
   function edit(original?: MemoryVaultNote) {
     setError(null);
     setResult(null);
-    setConfirm(false);
+    setDeleteTarget(undefined);
     setDraft({
       original, etag: original?.etag || snapshot?.etag,
       scope: original?.scope ?? (scope === "all" ? "global" : scope),
@@ -377,6 +399,7 @@ export function MemoryVaultPanel({ client = fetch, lang = "en", fallbackCards, r
 
   async function write(action: Action) {
     if (writing.current || !snapshot || busy || conflict || compare) return;
+    if (action === "delete" && !confirm) return;
     const controller = new AbortController();
     const { signal } = controller;
     writing.current = controller;
@@ -397,12 +420,12 @@ export function MemoryVaultPanel({ client = fetch, lang = "en", fallbackCards, r
         setDryRun(true);
         if (preview) return;
       } else {
-        const target = action === "delete" ? selected : draft?.original;
+        const target = action === "delete" ? deleteTarget : draft?.original;
         const tag = action === "delete" ? target?.etag || snapshot.etag : draft?.etag;
         const headers: Record<string, string> = {};
         const targetId = target && noteId(target);
         if (target) {
-          if (!tag || !targetId) throw new VaultError(412, "");
+          if (typeof tag !== "string" || !tag.trim() || !targetId) throw new VaultError(412, "");
           headers["If-Match"] = tag.startsWith('"') ? tag : `"${tag}"`;
         }
         if (action === "delete") {
@@ -410,7 +433,7 @@ export function MemoryVaultPanel({ client = fetch, lang = "en", fallbackCards, r
           await request(client, "/" + encodeURIComponent(targetId), { method: "DELETE", headers, signal });
           if (signal.aborted) return;
           setSelection(undefined);
-          setConfirm(false);
+          setDeleteTarget(undefined);
           setResult({ action });
         } else if (draft) {
           // The hub generates the ID for new notes. If-Match requires an existing note.
@@ -420,8 +443,11 @@ export function MemoryVaultPanel({ client = fetch, lang = "en", fallbackCards, r
             signal, body: JSON.stringify(body),
           });
           if (signal.aborted) return;
-          if (!saved) throw new VaultError(502, "");
-          setSelection(noteId("note" in saved ? saved.note : saved));
+          if (!saved || typeof saved !== "object") throw new VaultError(502, "");
+          const note = "note" in saved ? saved.note : saved;
+          const savedId = validNote(note) && noteId(note);
+          if (!savedId || (targetId && savedId !== targetId)) throw new VaultError(502, "");
+          setSelection(savedId);
           setResult({ action, warnings: "note" in saved ? saved.warnings : undefined });
           if (scope !== "all") setScope(draft.scope);
           if (kind !== "all") setKind(draft.kind);
@@ -482,10 +508,10 @@ export function MemoryVaultPanel({ client = fetch, lang = "en", fallbackCards, r
         <>
           <FilterTabs choices={["all", ...scopes]} value={scope} label={zh ? "作用域" : "Scope"}
             prefix={id + "scope"} panel={id} lang={lang} disabled={locked}
-            change={value => { setScope(value); setSelection(undefined); }} />
+            change={value => { setScope(value); setSelection(undefined); setDeleteTarget(undefined); }} />
           <FilterTabs choices={["all", ...kinds]} value={kind} label={zh ? "类型" : "Kind"}
             prefix={id + "kind"} panel={id} lang={lang} disabled={locked}
-            change={value => { setKind(value); setSelection(undefined); }} />
+            change={value => { setKind(value); setSelection(undefined); setDeleteTarget(undefined); }} />
           {error && (
             <div role="alert" className="gm-notice-bar error" style={{ flexWrap: "wrap" }}>
               <span>
@@ -543,7 +569,7 @@ export function MemoryVaultPanel({ client = fetch, lang = "en", fallbackCards, r
                         <button type="button" key={rowKey(note, i)} aria-pressed={note === selected && !draft}
                           className={`gm-card${note === selected && !draft ? " selected" : ""}`}
                           style={{ textAlign: "start", flexShrink: 0 }} disabled={locked}
-                          onClick={() => { setSelection(rowKey(note, i)); setConfirm(false); }}>
+                          onClick={() => { setSelection(rowKey(note, i)); setDeleteTarget(undefined); }}>
                           <span className="gm-card-title">{note.title || noteId(note) || (zh ? "无标题" : "Untitled")}</span>
                           <span className="gm-quick-pills">
                             <span className="gm-meta-chip">{labels[lang][note.scope]}</span>
@@ -599,7 +625,7 @@ export function MemoryVaultPanel({ client = fetch, lang = "en", fallbackCards, r
                               : "Delete only this note? Other notes and sessions will be kept."}</span>
                             <button type="button" className="btn btn-sm btn-danger" disabled={busy || conflict}
                               onClick={() => write("delete")}>{zh ? "确认删除" : "Confirm delete"}</button>
-                            <button type="button" className="btn btn-sm" disabled={busy} onClick={() => setConfirm(false)}>
+                            <button type="button" className="btn btn-sm" disabled={busy} onClick={() => setDeleteTarget(undefined)}>
                               {zh ? "取消" : "Cancel"}
                             </button>
                           </div>
@@ -611,7 +637,7 @@ export function MemoryVaultPanel({ client = fetch, lang = "en", fallbackCards, r
                               onClick={() => edit(selected)}>{zh ? "编辑" : "Edit"}</button>
                             <button type="button" className="btn btn-sm btn-danger"
                               disabled={busy || conflict || !noteId(selected)}
-                              onClick={() => setConfirm(true)}>{zh ? "删除" : "Delete"}</button>
+                              onClick={() => setDeleteTarget(selected)}>{zh ? "删除" : "Delete"}</button>
                           </div>
                         )}
                       </>

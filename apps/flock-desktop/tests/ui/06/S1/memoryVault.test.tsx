@@ -499,3 +499,135 @@ describe("Vault note compatibility", () => {
     });
   });
 });
+
+describe("Vault response and deletion boundaries", () => {
+  it("never transfers a pending delete to the first note when a filter is reselected", async () => {
+    const second = { ...sample, id: "second", title: "Second", content: "Second note" };
+    const ui = await mount(mockClient(snapshot({ notes: [sample, second] })));
+    const rows = () => ui.nodes("button").filter(n => n.attrs.has("aria-pressed"));
+    await ui.fire(rows()[1], "click");
+    await ui.click("Delete");
+    expect(ui.button("Confirm delete")).toBeDefined();
+    await ui.select(0, "All");
+    expect(ui.button("Confirm delete")).toBeUndefined();
+    await ui.fire(rows()[1], "click");
+    await ui.click("Delete");
+    await ui.fire(rows()[0], "click");
+    expect(ui.button("Confirm delete")).toBeUndefined();
+    await ui.click("Delete");
+    await ui.select(1, "Reference");
+    expect(ui.button("Confirm delete")).toBeUndefined();
+    expect(ui.client.mock.calls.every(([, init]) => init.method === "GET")).toBe(true);
+  });
+
+  it.each([{ warnings: "notice" }, { warnings: [null, {}, "notice"] }, { memory_md: {}, total: {} }])(
+    "keeps valid notes readable with malformed display fields %#", async fields => {
+      const ui = await mount(mockClient().mockResolvedValueOnce(Response.json({ ...snapshot(), ...fields })));
+      expect(ui.text()).toContain("sample note content");
+      expect(ui.text()).toContain("Notes · 1 / 1");
+    });
+
+  it.each([{ notes: null }, { notes: {} }, { notes: [null] }, { notes: [{ ...sample, tags: {} }] }])(
+    "offers retry for an invalid note list %#", async ({ notes }) => {
+      const client = mockClient().mockResolvedValueOnce(Response.json({ ...snapshot(), notes }));
+      const ui = await mount(client);
+      expect(ui.role("alert")).toHaveLength(1);
+      expect(ui.button("Delete")).toBeUndefined();
+      await ui.click("Reload latest version");
+      expect(ui.text()).toContain("sample note content");
+    });
+
+  it("keeps progress and age values valid for incomplete or nonnumeric metadata", async () => {
+    const client = mockClient().mockResolvedValueOnce(Response.json({
+      notes: [sample], indexLines: -4, indexBytes: "NaN", stale: "false", staleness_days: -2,
+      memory_md: null, total: null, etag: null, warnings: null,
+    }));
+    const ui = await mount(client);
+    expect(ui.text()).not.toMatch(/NaN|Stale|-2 days|undefined/);
+    expect(ui.role("progressbar").map(n => n.attrs.get("aria-valuenow"))).toEqual(["0", "0"]);
+    expect(ui.text()).toContain("Notes · 1 / 1");
+  });
+
+  it.each([{}, { note: null }, { note: { ...sample, id: "other" } }])(
+    "keeps a draft when HTTP 200 does not identify the saved note %#", async response => {
+      const ui = await mount();
+      await ui.click("Edit");
+      await ui.change("Markdown body", "Unconfirmed changes");
+      ui.client.mockResolvedValueOnce(Response.json(response));
+      await ui.submit();
+      expect(ui.text()).not.toContain("Note saved");
+      expect(ui.field("Markdown body").value).toBe("Unconfirmed changes");
+      expect(ui.role("alert")).toHaveLength(1);
+    });
+
+  it.each([412, 422, 502])("handles non-JSON %i responses during both save and delete", async status => {
+    const ui = await mount();
+    const text = status === 502 ? "<h1>Gateway unavailable</h1>" : "Review this note";
+    const failure = () => new Response(text, { status });
+    await ui.click("Edit");
+    await ui.change("Markdown body", "Retain this draft");
+    ui.client.mockResolvedValueOnce(failure());
+    await ui.submit();
+    expect(ui.role("alert")[0].textContent).toContain(`(${status}) ${text}`);
+    expect(ui.nodes("h1")).toHaveLength(0);
+    expect(ui.field("Markdown body").value).toBe("Retain this draft");
+    await ui.click("Discard draft");
+    await ui.click("Delete");
+    ui.client.mockResolvedValueOnce(failure());
+    await ui.click("Confirm delete");
+    expect(ui.role("alert")[0].textContent).toContain(`(${status}) ${text}`);
+    expect(ui.nodes("h1")).toHaveLength(0);
+    expect(ui.text()).toContain("sample note content");
+    expect(ui.text()).not.toContain("Note deleted");
+  });
+
+  it("clears conflict comparison on discard and deletion confirmation on unmount", async () => {
+    const ui = await mount();
+    await ui.click("Edit");
+    ui.client.mockResolvedValueOnce(new Response("Changed", { status: 412 }))
+      .mockResolvedValueOnce(Response.json(snapshot({ notes: [
+        { ...sample, content: "Latest text" }, { ...sample, id: "another", title: "Other" },
+      ] })));
+    await ui.submit();
+    await ui.click("Reload latest version");
+    expect(ui.text()).toContain("Latest server version");
+    await ui.click("Discard draft");
+    await ui.fire(ui.nodes("button").find(n => n.textContent.startsWith("Other"))!, "click");
+    expect(ui.text()).not.toMatch(/Latest server version|Latest text/);
+    await ui.click("Delete");
+    await unmount();
+    const fresh = await mount();
+    expect(fresh.button("Confirm delete")).toBeUndefined();
+  });
+
+  it.each(["404", "offline"])("recovers with explicitly empty recall cards after %s", async problem => {
+    const client = mockClient();
+    if (problem === "404") client.mockResolvedValueOnce(new Response(null, { status: 404 }));
+    else client.mockRejectedValueOnce(new TypeError("Network unavailable"));
+    const ui = await mount(client, problem === "404" ? { fallbackCards: [] } : { recallCards: [] });
+    expect(ui.text()).toContain("No recall cards available");
+    await ui.click("Retry connection");
+    expect(ui.text()).toContain("sample note content");
+    expect(ui.role("alert")).toHaveLength(0);
+  });
+
+  it("preserves long Markdown as inert text without turning link syntax into navigation", async () => {
+    const content = "sample note content ".repeat(65536) + "[Index](MEMORY.md)";
+    const ui = await mount(mockClient(snapshot({ notes: [{ ...sample, content }] })));
+    expect(ui.nodes("pre").at(-1)?.textContent.length).toBe(content.length);
+    expect(ui.nodes("a")).toHaveLength(0);
+  });
+
+  it("blocks an update without a usable note or snapshot ETag", async () => {
+    const client = mockClient().mockResolvedValueOnce(Response.json({
+      notes: [{ ...sample, etag: null }], etag: {}, indexBytes: null,
+    }));
+    const ui = await mount(client);
+    expect(ui.role("progressbar").every(bar => bar.attrs.get("aria-valuenow") === "0")).toBe(true);
+    await ui.click("Edit");
+    await ui.submit();
+    expect(client).toHaveBeenCalledTimes(1);
+    expect(ui.text()).toContain("Draft preserved");
+    expect(ui.button("Reload latest version")).toBeDefined();
+  });
+});
