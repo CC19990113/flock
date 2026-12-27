@@ -33,19 +33,21 @@ const LIST_SESSIONS_RPC_TIMEOUT: Duration = Duration::from_secs(3);
 const CREATE_SESSION_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 const INJECT_PROMPT_RPC_TIMEOUT: Duration = Duration::from_secs(15);
 const LIST_CACHE_TTL: Duration = Duration::from_secs(5);
-const TIMESTAMP_MS_THRESHOLD: i64 = 100_000_000_000; // 1e11
-
 /// Normalizes a DSH session timestamp into Unix seconds.
 ///
-/// Values `> 1e11` are treated as Unix milliseconds and divided by `1_000`;
-/// non-positive timestamps fall back to `now_unix_secs()`.
+/// DSH may report timestamps in seconds, milliseconds, microseconds, or nanoseconds.
+/// Positive values are normalized by the shared session-log helper. The historical
+/// runtime contract for missing or invalid timestamps is preserved by falling back
+/// to the current Unix time in seconds.
 pub fn normalize_dsh_timestamp_secs(ts: i64) -> i64 {
     if ts <= 0 {
-        now_unix_secs()
-    } else if ts > TIMESTAMP_MS_THRESHOLD {
-        ts / 1_000
+        return now_unix_secs();
+    }
+    let normalized = crate::session_log::normalize_dsh_timestamp_secs(ts);
+    if normalized > 0 {
+        normalized
     } else {
-        ts
+        now_unix_secs()
     }
 }
 
@@ -216,7 +218,12 @@ impl DshRuntimeAdapter {
 
         match self
             .ws
-            .send_rpc(peer_id, "list_sessions", json!({}), LIST_SESSIONS_RPC_TIMEOUT)
+            .send_rpc(
+                peer_id,
+                "list_sessions",
+                json!({}),
+                LIST_SESSIONS_RPC_TIMEOUT,
+            )
             .await
         {
             Ok(val) => {
@@ -432,10 +439,10 @@ impl HarnessRuntimeAdapter for DshRuntimeAdapter {
         }
 
         let cache = self.list_cache.lock().await;
-        if let Some((_, sessions)) = cache.get(&peer.id) {
-            if let Some(found) = sessions.iter().find(|s| s.session_id == session_key) {
-                return Ok(found.run_state == RunState::Idle);
-            }
+        if let Some((_, sessions)) = cache.get(&peer.id)
+            && let Some(found) = sessions.iter().find(|s| s.session_id == session_key)
+        {
+            return Ok(found.run_state == RunState::Idle);
         }
         Ok(true)
     }
@@ -560,11 +567,8 @@ impl HarnessRuntimeAdapter for DshRuntimeAdapter {
                 },
             );
         }
-        let mut active_rollback_guard = ActiveDispatchRollbackGuard::new(
-            &self.active_dispatches,
-            dispatch_key,
-            dispatch_id,
-        );
+        let mut active_rollback_guard =
+            ActiveDispatchRollbackGuard::new(&self.active_dispatches, dispatch_key, dispatch_id);
 
         self.ws
             .send_rpc(
@@ -599,7 +603,7 @@ impl HarnessRuntimeAdapter for DshRuntimeAdapter {
             run_state: RunState::Busy,
             updated_at: now_unix_secs(),
             summary: existing.and_then(|s| s.summary),
-        
+
             stalled: false,
             busy_since: None,
         };
@@ -652,11 +656,11 @@ impl HarnessRuntimeAdapter for DshRuntimeAdapter {
 
         if let Some(ref sid) = message.from_session {
             let key = inflight_key(peer_id, sid);
-            if let Some(entry) = active.get_mut(&key) {
-                if entry.room_id == message.room_id {
-                    entry.reply_already_posted = true;
-                    return;
-                }
+            if let Some(entry) = active.get_mut(&key)
+                && entry.room_id == message.room_id
+            {
+                entry.reply_already_posted = true;
+                return;
             }
         }
 
@@ -707,7 +711,7 @@ impl HarnessRuntimeAdapter for DshRuntimeAdapter {
                     run_state: RunState::Idle,
                     updated_at: now_unix_secs(),
                     summary: existing.and_then(|s| s.summary),
-                
+
                     stalled: false,
                     busy_since: None,
                 };
@@ -727,10 +731,7 @@ impl HarnessRuntimeAdapter for DshRuntimeAdapter {
 
                 // 3. Echo-safe fallback room reply persistence ONLY when an active Flock dispatch
                 //    exists for this exact room and DSH did not already reply via `flock_send`.
-                let reported_room = room_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
+                let reported_room = room_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
                 let trimmed_content = content.trim();
 
                 if let Some(active) = active {
@@ -743,25 +744,26 @@ impl HarnessRuntimeAdapter for DshRuntimeAdapter {
                         let already_in_store =
                             self.has_peer_replied_in_store(rid, peer_id, active.started_at_ms);
 
-                        if !active.reply_already_posted && !already_in_store {
-                            if let Some(ref store) = self.store {
-                                if store.get_room(rid)?.is_none() {
-                                    let _ = store.ensure_room(Some(rid), None)?;
-                                }
-                                let reply_msg = ChatMessage {
-                                    id: format!("msg-{}", Uuid::new_v4()),
-                                    room_id: rid.to_string(),
-                                    from_peer: peer_id.to_string(),
-                                    from_session: Some(session_id.clone()),
-                                    content: trimmed_content.to_string(),
-                                    reply_to: active.reply_to.clone(),
-                                    hop_count: active.hop_count.saturating_add(1),
-                                    attachments: Vec::new(),
-                                    created_at: now_unix_ms(),
-                                };
-                                store.insert_message(&reply_msg)?;
-                                self.broadcast_ui(WsUiEvent::MessageCreated(reply_msg));
+                        if !active.reply_already_posted
+                            && !already_in_store
+                            && let Some(ref store) = self.store
+                        {
+                            if store.get_room(rid)?.is_none() {
+                                let _ = store.ensure_room(Some(rid), None)?;
                             }
+                            let reply_msg = ChatMessage {
+                                id: format!("msg-{}", Uuid::new_v4()),
+                                room_id: rid.to_string(),
+                                from_peer: peer_id.to_string(),
+                                from_session: Some(session_id.clone()),
+                                content: trimmed_content.to_string(),
+                                reply_to: active.reply_to.clone(),
+                                hop_count: active.hop_count.saturating_add(1),
+                                attachments: Vec::new(),
+                                created_at: now_unix_ms(),
+                            };
+                            store.insert_message(&reply_msg)?;
+                            self.broadcast_ui(WsUiEvent::MessageCreated(reply_msg));
                         }
                     }
                 }

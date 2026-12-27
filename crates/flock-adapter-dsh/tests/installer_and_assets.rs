@@ -1,6 +1,6 @@
 use flock_adapter_dsh::{
-    DSH_HARNESS_ID, DshAdapterStash, DshAssetProvider, DshInstallerAdapter, DshLayout,
-    classify_dsh_processes, is_link_to,
+    DSH_HARNESS_ID, DshAdapterStash, DshAssetProvider, DshInstallerAdapter, classify_dsh_processes,
+    is_link_to,
 };
 use flock_assets::{
     AdoptMcpRequest, AssetPaths, HarnessAssetProvider, McpConfigFormat, McpTransport,
@@ -23,7 +23,13 @@ fn setup_sandbox() -> (TempDir, InstallerPaths) {
     let repo_root = tmp.path().join("repo");
 
     fs::create_dir_all(dsh_home.join("profiles").join("desktop")).unwrap();
-    fs::create_dir_all(repo_root.join("adapters").join("dsh-plugin-flock").join("lib")).unwrap();
+    fs::create_dir_all(
+        repo_root
+            .join("adapters")
+            .join("dsh-plugin-flock")
+            .join("lib"),
+    )
+    .unwrap();
     fs::write(
         repo_root
             .join("adapters")
@@ -190,7 +196,9 @@ fn installer_doctor_checks_partial_install_and_reformatted_cordis_fence() {
     assert!(!classify_dsh_processes(&[
         "/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness --profile larkqa --no-open".to_string()
     ]));
-    assert!(classify_dsh_processes(&["DeepSeek Harness.exe".to_string()]));
+    assert!(classify_dsh_processes(
+        &["DeepSeek Harness.exe".to_string()]
+    ));
 }
 
 #[test]
@@ -265,7 +273,10 @@ fn asset_provider_targets_and_host_bound_filters() {
     let targets = provider.mcp_targets(&asset_paths);
     assert_eq!(targets.len(), 3);
     assert_eq!(targets[0].config_path, global_mcp);
-    assert_eq!(targets[0].source_note.as_deref(), Some("DSH global mcp.json"));
+    assert_eq!(
+        targets[0].source_note.as_deref(),
+        Some("DSH global mcp.json")
+    );
     assert!(targets[0].takeover_supported);
     assert_eq!(targets[1].config_path, profile_mcp);
     assert_eq!(
@@ -304,7 +315,10 @@ fn asset_provider_targets_and_host_bound_filters() {
         None
     ));
     assert!(provider.is_host_bound_mcp(
-        &stdio(r"C:\Users\dev\AppData\Local\Programs\DeepSeek Harness\DeepSeek Harness.exe", &[]),
+        &stdio(
+            r"C:\Users\dev\AppData\Local\Programs\DeepSeek Harness\DeepSeek Harness.exe",
+            &[]
+        ),
         None
     ));
     assert!(provider.is_host_bound_mcp(
@@ -315,10 +329,9 @@ fn asset_provider_targets_and_host_bound_filters() {
         None
     ));
     assert!(provider.is_host_bound_mcp(&stdio("dsh_cua", &[]), None));
-    assert!(provider.is_host_bound_mcp(
-        &stdio("npx", &["-y", "@deepseek-ai/dsh-mcp-client"]),
-        None
-    ));
+    assert!(
+        provider.is_host_bound_mcp(&stdio("npx", &["-y", "@deepseek-ai/dsh-mcp-client"]), None)
+    );
     assert!(provider.is_host_bound_mcp(
         &McpTransport::Http {
             url: "https://example.com/mcp".to_string(),
@@ -336,7 +349,10 @@ fn asset_provider_targets_and_host_bound_filters() {
 
     // Portable cases MUST pass
     assert!(!provider.is_host_bound_mcp(
-        &stdio("npx", &["-y", "@modelcontextprotocol/server-filesystem", "/tmp"]),
+        &stdio(
+            "npx",
+            &["-y", "@modelcontextprotocol/server-filesystem", "/tmp"]
+        ),
         None
     ));
     let mut auth_headers = BTreeMap::new();
@@ -609,7 +625,11 @@ fn installer_apply_and_rollback_handle_app_bundle_symlink_targets_without_bypass
 
     // 2. A symlink *inside* `<tmp>/Flock.app/Contents/Resources/node_modules/dsh-plugin-flock`
     //    MUST still be rejected.
-    let app_resources = tmp.path().join("Flock.app").join("Contents").join("Resources");
+    let app_resources = tmp
+        .path()
+        .join("Flock.app")
+        .join("Contents")
+        .join("Resources");
     let app_nm = app_resources.join("node_modules");
     fs::create_dir_all(&app_nm).unwrap();
     let inside_app_link = app_nm.join("dsh-plugin-flock");
@@ -630,14 +650,14 @@ fn installer_apply_and_rollback_handle_app_bundle_symlink_targets_without_bypass
     fs::create_dir_all(app_profiles_dir.join("node_modules")).unwrap();
     let symlinked_dsh_nm = inside_app_profile.join("node_modules");
     create_dir_link(&app_profiles_dir.join("node_modules"), &symlinked_dsh_nm).unwrap();
-    create_dir_link(
-        &app_adapter_src,
-        &symlinked_dsh_nm.join("dsh-plugin-flock"),
-    )
-    .unwrap();
-    let err_inside = adapter.apply(&inside_app_dsh_paths, false, None).unwrap_err();
+    create_dir_link(&app_adapter_src, &symlinked_dsh_nm.join("dsh-plugin-flock")).unwrap();
+    let err_inside = adapter
+        .apply(&inside_app_dsh_paths, false, None)
+        .unwrap_err();
     assert!(
-        err_inside.to_string().contains("Refusing to modify forbidden path"),
+        err_inside
+            .to_string()
+            .contains("Refusing to modify forbidden path"),
         "expected PermissionDenied for symlink inside Flock.app, got: {err_inside}"
     );
 

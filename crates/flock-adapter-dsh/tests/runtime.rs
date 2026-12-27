@@ -121,6 +121,22 @@ fn sample_msg(id: &str, room_id: &str, from_peer: &str, content: &str) -> ChatMe
     }
 }
 
+#[test]
+fn runtime_timestamp_normalization_supports_seconds_millis_micros_and_nanos() {
+    let seconds = 1_774_576_703_i64;
+    assert_eq!(normalize_dsh_timestamp_secs(seconds), seconds);
+    assert_eq!(normalize_dsh_timestamp_secs(seconds * 1_000), seconds);
+    assert_eq!(normalize_dsh_timestamp_secs(seconds * 1_000_000), seconds);
+    assert_eq!(
+        normalize_dsh_timestamp_secs(seconds * 1_000_000_000),
+        seconds
+    );
+    let now = flock_core::now_unix_secs();
+    for ts in [0, -1, i64::MIN] {
+        let normalized = normalize_dsh_timestamp_secs(ts);
+        assert!((now..=flock_core::now_unix_secs()).contains(&normalized));
+    }
+}
 #[tokio::test]
 async fn runtime_is_online_and_capabilities_respect_cli_only() {
     let tmp = TempDir::new().unwrap();
@@ -192,7 +208,10 @@ async fn runtime_list_sessions_normalizes_ms_timestamps_and_routes_by_workspace(
         }
     ]);
 
-    assert_eq!(normalize_dsh_timestamp_secs(1_774_576_703_000), 1_774_576_703);
+    assert_eq!(
+        normalize_dsh_timestamp_secs(1_774_576_703_000),
+        1_774_576_703
+    );
     assert_eq!(normalize_dsh_timestamp_secs(1_774_576_702), 1_774_576_702);
 
     let adapter = DshRuntimeAdapter::new(DshLayout::from_dsh_home(tmp.path()), ws.clone())
@@ -214,7 +233,11 @@ async fn runtime_list_sessions_normalizes_ms_timestamps_and_routes_by_workspace(
     );
     // Persisted into store
     assert_eq!(
-        store.get_session("dsh", "s-beta-idle").unwrap().unwrap().updated_at,
+        store
+            .get_session("dsh", "s-beta-idle")
+            .unwrap()
+            .unwrap()
+            .updated_at,
         1_774_576_703
     );
 
@@ -310,7 +333,7 @@ async fn runtime_inflight_guard_blocks_double_dispatch_and_releases_on_cancel() 
             run_state: RunState::Idle,
             updated_at: 100,
             summary: None,
-        
+
             stalled: false,
             busy_since: None,
         })
@@ -330,7 +353,7 @@ async fn runtime_inflight_guard_blocks_double_dispatch_and_releases_on_cancel() 
         session_key: "s-1".to_string(),
         strategy: SessionStrategy::Existing {
             session_id: "s-1".to_string(),
-        
+
             fallback_to_new: false,
         },
         messages: vec![sample_msg("m1", "room-1", "human", "first")],
@@ -376,7 +399,9 @@ async fn runtime_inflight_guard_blocks_double_dispatch_and_releases_on_cancel() 
 async fn runtime_create_session_inject_prompt_and_echo_safe_turn_completed() {
     let tmp = TempDir::new().unwrap();
     let store = FlockStore::open_in_memory().unwrap();
-    let room = store.ensure_room(Some("room-echo"), Some("Echo Test")).unwrap();
+    let room = store
+        .ensure_room(Some("room-echo"), Some("Echo Test"))
+        .unwrap();
     let (ui_tx, mut ui_rx) = broadcast::channel::<WsUiEvent>(32);
     let notify = Arc::new(Notify::new());
 
@@ -400,7 +425,7 @@ async fn runtime_create_session_inject_prompt_and_echo_safe_turn_completed() {
             messages: vec![sample_msg("m-in-1", &room.id, "human", "Audit crate")],
             caller_workspace: Some("/repo/alpha".to_string()),
             is_new_session: true,
-        timeout_secs: None,
+            timeout_secs: None,
         })
         .await
         .unwrap();
@@ -460,10 +485,10 @@ async fn runtime_create_session_inject_prompt_and_echo_safe_turn_completed() {
     // Verify MessageCreated was broadcast
     let mut saw_message_created = false;
     while let Ok(ev) = ui_rx.try_recv() {
-        if let WsUiEvent::MessageCreated(m) = ev {
-            if m.content == "Fallback summary reply." {
-                saw_message_created = true;
-            }
+        if let WsUiEvent::MessageCreated(m) = ev
+            && m.content == "Fallback summary reply."
+        {
+            saw_message_created = true;
         }
     }
     assert!(saw_message_created);
@@ -476,13 +501,13 @@ async fn runtime_create_session_inject_prompt_and_echo_safe_turn_completed() {
             session_key: "dsh-created-1".to_string(),
             strategy: SessionStrategy::Existing {
                 session_id: "dsh-created-1".to_string(),
-            
+
                 fallback_to_new: false,
             },
             messages: vec![sample_msg("m-in-2", &room.id, "human", "Second turn")],
             caller_workspace: Some("/repo/alpha".to_string()),
             is_new_session: false,
-        timeout_secs: None,
+            timeout_secs: None,
         })
         .await
         .unwrap();
@@ -553,7 +578,12 @@ async fn runtime_new_session_inflight_guard_blocks_duplicate_session_spawn() {
     let handle = tokio::spawn(async move { bg.dispatch(req_bg).await });
 
     ws.inject_started.notified().await;
-    assert!(!adapter.is_session_idle(&peer, "__new__:room-new").await.unwrap());
+    assert!(
+        !adapter
+            .is_session_idle(&peer, "__new__:room-new")
+            .await
+            .unwrap()
+    );
 
     let dup = adapter.dispatch(req).await.unwrap();
     assert!(!dup.delivered);
@@ -572,7 +602,12 @@ async fn runtime_new_session_inflight_guard_blocks_duplicate_session_spawn() {
 
     handle.abort();
     let _ = handle.await;
-    assert!(adapter.is_session_idle(&peer, "__new__:room-new").await.unwrap());
+    assert!(
+        adapter
+            .is_session_idle(&peer, "__new__:room-new")
+            .await
+            .unwrap()
+    );
 }
 
 #[tokio::test]
@@ -617,13 +652,13 @@ async fn runtime_turn_completed_ignores_human_initiated_turns_and_clears_stale_d
             session_key: "dsh-sess-stale".to_string(),
             strategy: SessionStrategy::Existing {
                 session_id: "dsh-sess-stale".to_string(),
-            
+
                 fallback_to_new: false,
             },
             messages: vec![sample_msg("m-a1", &room_a.id, "human", "Room A prompt")],
             caller_workspace: None,
             is_new_session: false,
-        timeout_secs: None,
+            timeout_secs: None,
         })
         .await
         .unwrap();
@@ -670,13 +705,13 @@ async fn runtime_turn_completed_ignores_human_initiated_turns_and_clears_stale_d
             session_key: "dsh-sess-cross".to_string(),
             strategy: SessionStrategy::Existing {
                 session_id: "dsh-sess-cross".to_string(),
-            
+
                 fallback_to_new: false,
             },
             messages: vec![sample_msg("m-a2", &room_a.id, "human", "Room A prompt 2")],
             caller_workspace: None,
             is_new_session: false,
-        timeout_secs: None,
+            timeout_secs: None,
         })
         .await
         .unwrap();
@@ -709,13 +744,13 @@ async fn runtime_turn_completed_ignores_human_initiated_turns_and_clears_stale_d
             session_key: "dsh-sess-cancel".to_string(),
             strategy: SessionStrategy::Existing {
                 session_id: "dsh-sess-cancel".to_string(),
-            
+
                 fallback_to_new: false,
             },
             messages: vec![sample_msg("m-cancel", "room-a", "human", "Cancel me")],
             caller_workspace: None,
             is_new_session: false,
-        timeout_secs: None,
+            timeout_secs: None,
         })
         .await
     });
@@ -749,7 +784,16 @@ fn workspace_matches_does_not_treat_root_slash_as_wildcard() {
     assert!(!workspace_matches("/Users/admin/www/flock", "/"));
     assert!(workspace_matches("/", "/"));
     assert!(!workspace_matches("", "/"));
-    assert!(workspace_matches("/Users/admin/www/flock", "/Users/admin/www/flock/"));
-    assert!(workspace_matches("/Users/admin/www/flock/crates", "/Users/admin/www/flock"));
-    assert!(!workspace_matches("/Users/admin/www/flock2", "/Users/admin/www/flock"));
+    assert!(workspace_matches(
+        "/Users/admin/www/flock",
+        "/Users/admin/www/flock/"
+    ));
+    assert!(workspace_matches(
+        "/Users/admin/www/flock/crates",
+        "/Users/admin/www/flock"
+    ));
+    assert!(!workspace_matches(
+        "/Users/admin/www/flock2",
+        "/Users/admin/www/flock"
+    ));
 }
