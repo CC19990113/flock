@@ -23,6 +23,7 @@ pub mod digest;
 pub mod embed;
 pub mod flock_rooms;
 pub mod parse;
+pub mod path_identity;
 pub mod query;
 pub mod redact;
 pub mod scan;
