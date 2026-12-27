@@ -14,10 +14,9 @@
 
 use crate::cli_stream::{ClaudeCliMode, DEFAULT_CLAUDE_CLI_TIMEOUT, run_claude_cli};
 use crate::layout::{CLAUDE_PEER_ID, ClaudeLayout};
-use crate::session_log::{
-    claude_fallback_id, fallback_title_from_text, parse_claude_log_file,
-};
+use crate::session_log::{SUBAGENT_SEPARATOR, fallback_title_from_text, parse_claude_log_file};
 use crate::sessiongraph::{locate_claude_session_log, scan_claude_sessions};
+use crate::workspace::{normalize_workspace, workspace_key};
 use async_trait::async_trait;
 use flock_core::paths::user_home_dir;
 use flock_core::{
@@ -31,6 +30,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tokio::sync::{Notify, broadcast};
+
+type SessionFileCache = StdMutex<HashMap<PathBuf, (i64, i64, SessionRef)>>;
 
 /// Cancel-safe RAII guard holding active `(peer_id, session_key)` busy slot(s) (both the
 /// initial dispatch key and any mid-flight `init`-event `session_id`) and restoring
@@ -153,7 +154,7 @@ pub struct ClaudeRuntimeAdapter {
     /// `(room_id, peer_id) -> latest outbound message timestamp_ms` recorded via `on_outbound_message`.
     sent_via_flock_send: StdMutex<HashMap<(String, String), i64>>,
     /// Incremental parse cache keyed by JSONL file path: `(mtime_ms, size_bytes, session_ref)`.
-    session_file_cache: Arc<StdMutex<HashMap<PathBuf, (i64, i64, SessionRef)>>>,
+    session_file_cache: Arc<SessionFileCache>,
 }
 
 impl ClaudeRuntimeAdapter {
@@ -235,11 +236,8 @@ impl ClaudeRuntimeAdapter {
             return None;
         }
         let extra_bin_dirs = self.effective_extra_bin_dirs();
-        self.layout.find_claude_binary(
-            self.path_env.as_deref(),
-            &extra_bin_dirs,
-            true,
-        )
+        self.layout
+            .find_claude_binary(self.path_env.as_deref(), &extra_bin_dirs, true)
     }
 
     fn search_dirs(&self) -> Vec<PathBuf> {
@@ -282,7 +280,7 @@ impl ClaudeRuntimeAdapter {
     fn scan_local_sessions_cached(
         layout: &ClaudeLayout,
         peer_id: &str,
-        file_cache: &StdMutex<HashMap<PathBuf, (i64, i64, SessionRef)>>,
+        file_cache: &SessionFileCache,
     ) -> Vec<SessionRef> {
         let discovered = scan_claude_sessions(&layout.claude_home);
         if discovered.is_empty() {
@@ -309,13 +307,7 @@ impl ClaudeRuntimeAdapter {
             let Ok(parsed) = parse_claude_log_file(&d.file_path) else {
                 continue;
             };
-            let sid = parsed
-                .session_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| claude_fallback_id(&d.file_path));
+            let sid = parsed.effective_id(&d.id_fallback);
 
             let title = parsed
                 .title
@@ -349,7 +341,7 @@ impl ClaudeRuntimeAdapter {
                 run_state: RunState::Idle,
                 updated_at,
                 summary,
-            
+
                 stalled: false,
                 busy_since: None,
             };
@@ -430,6 +422,7 @@ impl HarnessRuntimeAdapter for ClaudeRuntimeAdapter {
         {
             for mut s in stored {
                 s.peer_id = peer.id.clone();
+                s.workspace_path = s.workspace_path.as_deref().and_then(normalize_workspace);
                 by_id.insert(s.session_id.clone(), s);
             }
         }
@@ -464,7 +457,9 @@ impl HarnessRuntimeAdapter for ClaudeRuntimeAdapter {
         peer: &PeerProfile,
         ctx: &AdapterRoutingContext,
     ) -> Result<Option<String>> {
-        let sessions = self.list_sessions(peer, &SessionFilter::default()).await?;
+        let mut sessions = self.list_sessions(peer, &SessionFilter::default()).await?;
+        // Child transcript identities are searchable but are not CLI resume IDs.
+        sessions.retain(|s| !s.session_id.contains(SUBAGENT_SEPARATOR));
         let target_ws = ctx
             .caller_workspace
             .as_deref()
@@ -502,8 +497,7 @@ impl HarnessRuntimeAdapter for ClaudeRuntimeAdapter {
         if let Some(idle) = sessions.iter().find(|s| s.run_state == RunState::Idle) {
             return Ok(Some(idle.session_id.clone()));
         }
-        if let Some(active) = sessions.iter().find(|s| s.run_state != RunState::Offline)
-        {
+        if let Some(active) = sessions.iter().find(|s| s.run_state != RunState::Offline) {
             return Ok(Some(active.session_id.clone()));
         }
         Ok(None)
@@ -520,6 +514,10 @@ impl HarnessRuntimeAdapter for ClaudeRuntimeAdapter {
             if let Some(ref store) = self.store
                 && let Ok(Some(mut stored)) = store.get_session(&peer.id, sid)
             {
+                stored.workspace_path = stored
+                    .workspace_path
+                    .as_deref()
+                    .and_then(normalize_workspace);
                 if busy {
                     stored.run_state = RunState::Busy;
                 }
@@ -548,7 +546,7 @@ impl HarnessRuntimeAdapter for ClaudeRuntimeAdapter {
                     run_state: if busy { RunState::Busy } else { RunState::Idle },
                     updated_at,
                     summary: parsed.last_assistant_text,
-                
+
                     stalled: false,
                     busy_since: None,
                 });
@@ -578,6 +576,18 @@ impl HarnessRuntimeAdapter for ClaudeRuntimeAdapter {
                 defer_reason: Some(
                     "Claude.app has no external window injection protocol; switch dispatch_preference to app_first or cli_only so incoming turns run via Claude Code CLI sharing ~/.claude/projects/"
                         .to_string(),
+                ),
+                direct_reply: None,
+            });
+        }
+
+        if !req.is_new_session && req.session_key.contains(SUBAGENT_SEPARATOR) {
+            return Ok(AdapterDispatchOutcome {
+                actual_session_id: req.session_key,
+                channel: "cli".to_string(),
+                delivered: false,
+                defer_reason: Some(
+                    "Claude subagent transcripts cannot be resumed independently".to_string(),
                 ),
                 direct_reply: None,
             });
@@ -753,7 +763,7 @@ fn emit_session_state_with(
         run_state,
         updated_at: now_unix_secs(),
         summary: None,
-    
+
         stalled: false,
         busy_since: None,
     };
@@ -777,19 +787,13 @@ fn emit_session_state_with(
 
 fn resolve_dispatch_cwd(req: &AdapterDispatchRequest, claude_home: &Path) -> Option<String> {
     match &req.strategy {
-        SessionStrategy::New { cwd, .. } => cwd
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string),
+        SessionStrategy::New { cwd, .. } => cwd.as_deref().and_then(normalize_workspace),
         _ => None,
     }
     .or_else(|| {
         req.caller_workspace
             .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
+            .and_then(normalize_workspace)
     })
     .or_else(|| {
         if !req.is_new_session {
@@ -848,22 +852,8 @@ fn merge_session_entry(by_id: &mut HashMap<String, SessionRef>, incoming: Sessio
         .or_insert(incoming);
 }
 
-fn normalize_ws_cmp(path: &str) -> String {
-    let mut norm = path.trim().replace('\\', "/");
-    while norm.len() > 1 && norm.ends_with('/') {
-        norm.pop();
-    }
-    if cfg!(any(windows, target_os = "macos")) {
-        norm.to_ascii_lowercase()
-    } else {
-        norm
-    }
-}
-
 fn workspace_matches(a: &str, b: &str) -> bool {
-    let na = normalize_ws_cmp(a);
-    let nb = normalize_ws_cmp(b);
-    !na.is_empty() && na == nb
+    matches!((workspace_key(a), workspace_key(b)), (Some(a), Some(b)) if a == b)
 }
 
 fn apply_session_filter(sessions: &mut Vec<SessionRef>, filter: &SessionFilter) {

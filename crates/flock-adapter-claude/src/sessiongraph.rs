@@ -8,13 +8,17 @@
 //! Supports safe `locate_session_log` (with path-traversal rejection) and delegates both FTS
 //! indexing and on-demand `WorkRecordResult` extraction to [`crate::session_log`].
 
+use crate::jsonl::LineBuffer;
 use crate::layout::{
     CLAUDE_PEER_ID, ClaudeLayout, running_wsl_claude_homes, should_probe_wsl, validate_session_id,
 };
+use crate::message::is_noise_event;
 use crate::session_log::{
-    claude_fallback_id, extract_work_record_from_claude_log, parse_claude_log_file,
-    to_parsed_session,
+    claude_fallback_id, extract_work_record_from_claude_log, parse_claude_log_file, subagent_path,
+    time_field, to_parsed_session,
 };
+use crate::tool_result::tool_result_text;
+use crate::workspace::{normalize_workspace, workspace_key};
 use flock_sessiongraph::{
     DiscoveredPayload, DiscoveredSession, DiscoveredWorkspace, ParseLimits, ParsedSession,
     SessionGraphConfig, SessionSourceScanner, WorkRecordRequest, WorkRecordResult,
@@ -22,7 +26,7 @@ use flock_sessiongraph::{
 use serde_json::Value;
 use std::collections::HashSet;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{BufReader, ErrorKind};
 use std::path::{Path, PathBuf};
 
 const MAX_PROJECT_WALK_DEPTH: u32 = 6;
@@ -129,18 +133,18 @@ impl SessionSourceScanner for ClaudeSessionScanner {
                     continue;
                 };
                 for folder in folders.iter().filter_map(Value::as_str) {
-                    let trimmed = folder.trim();
-                    if trimmed.is_empty() {
+                    let Some(key) = workspace_key(folder) else {
                         continue;
-                    }
-                    let norm = trimmed.replace('\\', "/").trim_end_matches('/').to_owned();
-                    if seen.insert(norm) {
+                    };
+                    if seen.insert(key)
+                        && let Some(workspace) = normalize_workspace(folder)
+                    {
                         out.push(DiscoveredWorkspace {
                             source: CLAUDE_PEER_ID,
-                            workspace: trimmed.to_owned(),
-                            name: Path::new(trimmed)
+                            name: Path::new(&workspace)
                                 .file_name()
                                 .map(|n| n.to_string_lossy().into_owned()),
+                            workspace,
                             updated_at,
                         });
                     }
@@ -166,7 +170,11 @@ impl SessionSourceScanner for ClaudeSessionScanner {
         ))
     }
 
-    fn locate_session_log(&self, _config: &SessionGraphConfig, session_id: &str) -> Option<PathBuf> {
+    fn locate_session_log(
+        &self,
+        _config: &SessionGraphConfig,
+        session_id: &str,
+    ) -> Option<PathBuf> {
         if !validate_session_id(session_id) {
             return None;
         }
@@ -184,6 +192,80 @@ impl SessionSourceScanner for ClaudeSessionScanner {
         req: &WorkRecordRequest,
     ) -> flock_sessiongraph::Result<Option<WorkRecordResult>> {
         extract_work_record_from_claude_log(source_path, req)
+    }
+
+    fn read_raw_event(
+        &self,
+        source_path: &Path,
+        seq: i64,
+    ) -> flock_sessiongraph::Result<Option<Value>> {
+        if seq < 1 {
+            return Ok(None);
+        }
+        let io_error = |e| {
+            flock_sessiongraph::SessionGraphError::Io(format!(
+                "read {}: {e}",
+                source_path.display()
+            ))
+        };
+        let mut reader = BufReader::new(fs::File::open(source_path).map_err(io_error)?);
+        let mut lines = LineBuffer::default();
+        for current in 1..=seq {
+            let Some(line) = lines.read(&mut reader).map_err(io_error)? else {
+                return Ok(None);
+            };
+            if current == seq {
+                // None delegates to a lossy whole-file reader. Explicit null
+                // claims a physical line that was discarded by this scanner.
+                let event = serde_json::from_str::<Value>(line.trim())
+                    .ok()
+                    .filter(|v| v.is_object() && !is_noise_event(v))
+                    .map(|record| event_json(seq, record))
+                    .unwrap_or(Value::Null);
+                return Ok(Some(event));
+            }
+        }
+        Ok(None)
+    }
+}
+
+fn event_json(seq: i64, mut record: Value) -> Value {
+    let mut event = serde_json::json!({
+        "seq": seq,
+        "time": time_field(&record).unwrap_or_default(),
+        "type": record.get("type").and_then(Value::as_str).unwrap_or("event"),
+    });
+    if let Some(blocks) = record
+        .pointer_mut("/message/content")
+        .and_then(Value::as_array_mut)
+    {
+        for block in blocks {
+            if block.get("type").and_then(Value::as_str) == Some("tool_result") {
+                summarize_result_fields(block);
+            }
+        }
+    }
+    if record.get("type").and_then(Value::as_str) == Some("tool_result") {
+        summarize_result_fields(&mut record);
+    }
+    if let Some(extra) = record.get_mut("toolUseResult").filter(|v| !v.is_null()) {
+        *extra = Value::String(tool_result_text(Some(extra)));
+        if let Some(text) = record
+            .pointer_mut("/message/content")
+            .filter(|v| v.is_string())
+        {
+            *text = Value::String(tool_result_text(Some(text)));
+        }
+    }
+    event["record"] = record;
+    event
+}
+
+fn summarize_result_fields(block: &mut Value) {
+    for key in ["content", "output"] {
+        if let Some(value) = block.get_mut(key) {
+            *value = Value::String(tool_result_text(Some(value)));
+        }
     }
 }
 
@@ -206,25 +288,14 @@ pub fn scan_claude_sessions(claude_home: &Path) -> Vec<DiscoveredSession> {
         if project_name.starts_with('.') {
             continue;
         }
-        let project_dir = project.path();
-        collect_claude_jsonl_files(
-            &project_dir,
-            &project_name,
-            MAX_PROJECT_WALK_DEPTH,
-            &mut found,
-        );
+        collect_claude_jsonl_files(&project.path(), MAX_PROJECT_WALK_DEPTH, &mut found);
     }
 
     found.sort_by(|a, b| a.file_path.cmp(&b.file_path));
     found
 }
 
-fn collect_claude_jsonl_files(
-    dir: &Path,
-    workspace_fallback: &str,
-    depth: u32,
-    out: &mut Vec<DiscoveredSession>,
-) {
+fn collect_claude_jsonl_files(dir: &Path, depth: u32, out: &mut Vec<DiscoveredSession>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -239,14 +310,14 @@ fn collect_claude_jsonl_files(
         let path = entry.path();
         if file_type.is_dir() {
             if depth > 0 {
-                collect_claude_jsonl_files(&path, workspace_fallback, depth - 1, out);
+                collect_claude_jsonl_files(&path, depth - 1, out);
             }
             continue;
         }
         if !file_type.is_file() {
             continue;
         }
-        if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+        if !is_transcript(&path) {
             continue;
         }
         let Ok(metadata) = fs::metadata(&path) else {
@@ -258,7 +329,9 @@ fn collect_claude_jsonl_files(
             source_path: path.to_string_lossy().into_owned(),
             session_dir: dir.to_path_buf(),
             file_path: path.clone(),
-            workspace_fallback: workspace_fallback.to_owned(),
+            // Claude's lossy project slug is not a path. The engine will
+            // unconditionally copy any nonempty fallback into a missing cwd.
+            workspace_fallback: String::new(),
             id_fallback,
             mtime: mtime_millis(&metadata),
             size: metadata.len() as i64,
@@ -267,14 +340,23 @@ fn collect_claude_jsonl_files(
     }
 }
 
-/// Locates a Claude Code `.jsonl` transcript for `session_id` under `<claude_home>/projects/`.
+fn is_transcript(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext == "jsonl")
+        && (path
+            .parent()
+            .and_then(Path::file_name)
+            .is_none_or(|d| d != "subagents")
+            || subagent_path(path).is_some())
+}
+
+/// Locate a transcript using the same identity and walk depth as discovery.
 pub fn locate_claude_session_log(claude_home: &Path, session_id: &str) -> Option<PathBuf> {
     if !validate_session_id(session_id) {
         return None;
     }
     let trimmed = session_id.trim();
     let projects_root = claude_home.join("projects");
-    walk_claude_for_session(&projects_root, MAX_PROJECT_WALK_DEPTH, trimmed)
+    walk_claude_for_session(&projects_root, MAX_PROJECT_WALK_DEPTH + 1, trimmed)
 }
 
 fn walk_claude_for_session(dir: &Path, depth: u32, session_id: &str) -> Option<PathBuf> {
@@ -299,7 +381,7 @@ fn walk_claude_for_session(dir: &Path, depth: u32, session_id: &str) -> Option<P
         if !file_type.is_file() {
             continue;
         }
-        if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+        if !is_transcript(&path) {
             continue;
         }
         if claude_fallback_id(&path) == session_id {

@@ -5,7 +5,11 @@
 //! tag blocks (`<system-reminder>`, `<ide_opened_file>`, `<ide_selection>`) and extracting
 //! per-turn thinking, tool calls, tool results, and text steps for `WorkRecord`.
 
-use crate::layout::CLAUDE_PEER_ID;
+use crate::jsonl::LineBuffer;
+use crate::layout::{CLAUDE_PEER_ID, validate_session_id};
+use crate::message::{assistant_blocks, clean_message_text, is_noise_event, nonempty_field};
+use crate::tool_result;
+use crate::workspace::normalize_workspace;
 use chrono::DateTime;
 use flock_sessiongraph::parse::format_tool_result_text;
 use flock_sessiongraph::{
@@ -14,21 +18,37 @@ use flock_sessiongraph::{
 };
 use serde_json::Value;
 use std::collections::HashMap;
-use std::fs;
+use std::fs::File;
+use std::io::{self, BufRead, BufReader};
 use std::path::Path;
 
 const MAX_WORK_STEP_CHARS: usize = 8_000;
 const DEFAULT_MAX_WORK_STEPS: usize = 100;
-const TIME_MATCH_WINDOW_MS: i64 = 10 * 60 * 1_000;
+const TIME_MATCH_WINDOW_MS: u64 = 10 * 60 * 1_000;
 
-const CLAUDE_INJECTED_BLOCKS: [(&str, &str); 3] = [
-    ("<system-reminder>", "</system-reminder>"),
-    ("<ide_opened_file>", "</ide_opened_file>"),
-    ("<ide_selection>", "</ide_selection>"),
-];
+pub(crate) const SUBAGENT_SEPARATOR: &str = ":subagent:";
 
-/// Derives a fallback session ID from a Claude JSONL filename (`<session_id>.jsonl` -> `<session_id>`).
+fn valid_part(id: &str) -> bool {
+    validate_session_id(id) && !id.contains(':')
+}
+
+/// A child shares its parent's sessionId. The directory and file name remain
+/// available even before Claude has finished writing the first event.
+pub(crate) fn subagent_path(path: &Path) -> Option<(&str, &str)> {
+    let dir = path.parent()?;
+    if dir.file_name()? != "subagents" {
+        return None;
+    }
+    let parent = dir.parent()?.file_name()?.to_str()?;
+    let agent = path.file_stem()?.to_str()?.strip_prefix("agent-")?;
+    (valid_part(parent) && valid_part(agent)).then_some((parent, agent))
+}
+
+/// Derives the scan-time identity without reading the transcript.
 pub fn claude_fallback_id(file_path: &Path) -> String {
+    if let Some((parent, agent)) = subagent_path(file_path) {
+        return format!("{parent}{SUBAGENT_SEPARATOR}{agent}");
+    }
     file_path
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
@@ -101,7 +121,14 @@ pub struct ClaudeLogEntry {
 /// Complete single-pass parse of a Claude Code project JSONL log.
 #[derive(Debug, Clone, Default)]
 pub struct ParsedClaudeLog {
+    /// Effective identity, including the parent and agent for sidechains.
     pub session_id: Option<String>,
+    pub parent_session: Option<String>,
+    pub is_sidechain: bool,
+    pub agent_id: Option<String>,
+    /// First recorded message and tool links, distinct from the session id.
+    pub parent_uuid: Option<String>,
+    pub source_tool_use_id: Option<String>,
     pub cwd: String,
     pub title: Option<String>,
     pub created_at: i64,
@@ -115,285 +142,361 @@ pub struct ParsedClaudeLog {
 
 /// Reads and parses a Claude Code JSONL transcript file.
 pub fn parse_claude_log_file(path: &Path) -> Result<ParsedClaudeLog, String> {
-    let text = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    Ok(parse_claude_jsonl(&text))
+    File::open(path)
+        .and_then(|file| parse_reader(BufReader::new(file), Some(path)))
+        .map_err(|e| format!("read {}: {e}", path.display()))
 }
 
 /// Parses Claude Code JSONL text in a single pass.
 pub fn parse_claude_jsonl(text: &str) -> ParsedClaudeLog {
-    let mut session_id: Option<String> = None;
-    let mut cwd: Option<String> = None;
-    let mut title: Option<String> = None;
-    let mut summary_title: Option<String> = None;
-    let mut first_at: Option<i64> = None;
-    let mut last_at = 0i64;
-    let mut turn_seq = 0i64;
-    let mut first_user_text: Option<String> = None;
-    let mut last_assistant_text: Option<String> = None;
-    let mut entries: Vec<ClaudeLogEntry> = Vec::new();
-    let mut turns: Vec<ClaudeParsedTurn> = Vec::new();
-    let mut tool_names: HashMap<String, String> = HashMap::new();
+    // Reading from a byte slice cannot fail with an I/O error.
+    parse_reader(text.as_bytes(), None).unwrap_or_default()
+}
 
-    for (idx, raw_line) in text.split('\n').enumerate() {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
+impl ParsedClaudeLog {
+    pub(crate) fn effective_id(&self, fallback: &str) -> String {
+        if let Some(id) = &self.session_id {
+            return id.clone();
         }
-        let Ok(record) = serde_json::from_str::<Value>(line) else {
+        if self.is_sidechain && !fallback.contains(SUBAGENT_SEPARATOR) {
+            // Even an incomplete child must not replace its parent in the index.
+            let parent = self.parent_session.as_deref().unwrap_or(fallback);
+            let agent = self.agent_id.as_deref().unwrap_or(fallback);
+            return format!("{parent}{SUBAGENT_SEPARATOR}{agent}");
+        }
+        fallback.to_owned()
+    }
+}
+
+#[derive(Default)]
+struct Transcript {
+    parsed: ParsedClaudeLog,
+    custom_title: Option<String>,
+    ai_title: Option<String>,
+    summary_title: Option<String>,
+    // Results can arrive after another user turn has started.
+    calls: HashMap<String, (usize, usize)>,
+}
+
+fn parse_reader(mut reader: impl BufRead, path: Option<&Path>) -> io::Result<ParsedClaudeLog> {
+    let child = path.and_then(subagent_path);
+    let mut log = Transcript::default();
+    let mut sidechain = child.map(|_| true);
+    log.parsed.agent_id = child.map(|(_, agent)| agent.to_owned());
+    let mut lines = LineBuffer::default();
+    let mut seq = 0;
+    while let Some(raw_line) = lines.read(&mut reader)? {
+        seq += 1;
+        let Ok(record) = serde_json::from_str::<Value>(raw_line.trim()) else {
             continue;
         };
-        if !record.is_object() {
+        if !record.is_object() || is_noise_event(&record) {
             continue;
         }
 
-        if session_id.is_none()
-            && let Some(sid) = string_field(&record, "sessionId")
-                .or_else(|| string_field(&record, "session_id"))
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
+        let kind = string_field(&record, "type").unwrap_or_default();
+        let agent = nonempty_field(&record, "agentId");
+        // Invalid ownership must not silently inherit the current transcript.
+        if agent.is_some_and(|id| !valid_part(id)) {
+            continue;
+        }
+        let explicit = record.get("isSidechain").and_then(Value::as_bool);
+        if matches!(kind, "user" | "assistant" | "tool_result")
+            || explicit.is_some()
+            || agent.is_some()
         {
-            session_id = Some(sid.to_owned());
-        }
-        if cwd.is_none()
-            && let Some(dir) = string_field(&record, "cwd")
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        {
-            cwd = Some(dir.to_owned());
-        }
-
-        let time = time_field(&record);
-        if let Some(ts) = time {
-            if first_at.is_none_or(|first| ts < first) {
-                first_at = Some(ts);
+            let is_child = explicit.unwrap_or(agent.is_some() || sidechain == Some(true));
+            // Prefer the main conversation in a mixed transcript, even if the
+            // first complete line was an inline sidechain. Dedicated child
+            // files stay pinned to the directory and filename throughout.
+            if sidechain == Some(true) && !is_child && child.is_none() {
+                log = Transcript::default();
+                sidechain = Some(false);
             }
-            if ts > last_at {
-                last_at = ts;
+            if *sidechain.get_or_insert(is_child) != is_child {
+                continue;
             }
-        }
-        let event_time = time.unwrap_or(last_at);
-        let seq = (idx + 1) as i64;
-
-        match string_field(&record, "type").unwrap_or("") {
-            "ai-title" => {
-                if let Some(t) = string_field(&record, "aiTitle")
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
+            if is_child && let Some(id) = agent {
+                if log
+                    .parsed
+                    .agent_id
+                    .as_deref()
+                    .is_some_and(|current| current != id)
                 {
-                    title = Some(t.to_owned());
+                    continue;
+                }
+                log.parsed.agent_id.get_or_insert_with(|| id.to_owned());
+            }
+        }
+        log.record(&record, kind, seq);
+    }
+
+    let mut parsed = log.parsed;
+    parsed.turn_count = parsed.turns.len() as i64;
+    parsed.title = log
+        .custom_title
+        .or(log.ai_title)
+        .or(parsed.title)
+        .or(log.summary_title);
+    parsed.is_sidechain = sidechain == Some(true);
+    if parsed.is_sidechain {
+        parsed.parent_session = child
+            .map(|(parent, _)| parent.to_owned())
+            .or(parsed.session_id.take());
+        if parsed.agent_id.is_none() {
+            parsed.agent_id = path
+                .and_then(|p| p.file_stem()?.to_str()?.strip_prefix("agent-"))
+                .filter(|id| valid_part(id))
+                .map(str::to_owned);
+        }
+        if let (Some(parent), Some(agent)) = (&parsed.parent_session, &parsed.agent_id) {
+            parsed.session_id = Some(format!("{parent}{SUBAGENT_SEPARATOR}{agent}"));
+        }
+    }
+    Ok(parsed)
+}
+
+impl Transcript {
+    fn record(&mut self, record: &Value, kind: &str, seq: i64) {
+        let parsed = &mut self.parsed;
+        if parsed.parent_uuid.is_none() {
+            parsed.parent_uuid = nonempty_field(record, "parentUuid").map(str::to_owned);
+        }
+        if parsed.source_tool_use_id.is_none() {
+            parsed.source_tool_use_id =
+                nonempty_field(record, "sourceToolUseID").map(str::to_owned);
+        }
+        if parsed.session_id.is_none() {
+            parsed.session_id = nonempty_field(record, "sessionId")
+                .or_else(|| nonempty_field(record, "session_id"))
+                .filter(|id| valid_part(id))
+                .map(str::to_owned);
+        }
+        if parsed.cwd.is_empty()
+            && let Some(dir) = nonempty_field(record, "cwd").and_then(normalize_workspace)
+        {
+            parsed.cwd = dir;
+        }
+        let time = time_field(record);
+        if let Some(ts) = time {
+            if parsed.created_at == 0 || ts < parsed.created_at {
+                parsed.created_at = ts;
+            }
+            parsed.last_at = parsed.last_at.max(ts);
+        }
+        let event_time = time.unwrap_or(parsed.last_at);
+        match kind {
+            "ai-title" => {
+                if let Some(t) = title_field(record, "aiTitle") {
+                    self.ai_title = Some(t);
                 }
             }
             "custom-title" => {
-                if let Some(t) = string_field(&record, "customTitle")
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    title = Some(t.to_owned());
+                if let Some(t) = title_field(record, "customTitle") {
+                    self.custom_title = Some(t);
                 }
             }
             "summary" => {
-                if let Some(t) = string_field(&record, "summary")
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    summary_title = Some(t.to_owned());
+                if let Some(t) = title_field(record, "summary") {
+                    self.summary_title = Some(t);
                 }
             }
-            "user" => {
-                if record.get("isMeta").and_then(Value::as_bool) == Some(true) {
-                    continue;
+            "user" | "tool_result" => {
+                for result in tool_result::results(record) {
+                    self.record_result(result, seq, event_time);
                 }
-                let Some(content) = record.get("message").and_then(|m| m.get("content")) else {
-                    continue;
-                };
-
-                // Record tool_result blocks into the active turn's WorkRecord steps.
-                if let Some(blocks) = content.as_array() {
-                    for block in blocks {
-                        if string_field(block, "type") == Some("tool_result") {
-                            if turns.is_empty() {
-                                turn_seq = 1;
-                                turns.push(ClaudeParsedTurn::new(1, event_time));
-                            }
-                            let turn = turns.last_mut().expect("turns non-empty");
-                            turn.touch_time(event_time);
-                            let call_id =
-                                string_field(block, "tool_use_id").map(str::to_owned);
-                            let tool_name = string_field(block, "name")
-                                .map(str::to_owned)
-                                .or_else(|| {
-                                    call_id
-                                        .as_ref()
-                                        .and_then(|cid| tool_names.get(cid).cloned())
-                                });
-                            let output = argument_text(block.get("content"));
-                            let is_err = block.get("is_error").and_then(Value::as_bool);
-                            if !output.trim().is_empty() || is_err == Some(true) {
-                                turn.steps.push(WorkRecordStep {
-                                    seq,
-                                    time: event_time,
-                                    kind: WorkStepKind::ToolResult,
-                                    text: None,
-                                    call_id,
-                                    tool_name: tool_name.clone(),
-                                    tool_input: None,
-                                    tool_output: Some(output.clone()),
-                                    is_error: is_err,
-                                });
-                            }
-                            if !output.trim().is_empty() {
-                                entries.push(ClaudeLogEntry {
-                                    seq,
-                                    time: event_time,
-                                    turn: turn.turn_index,
-                                    kind: ClaudeLogEntryKind::ToolResult {
-                                        tool_name,
-                                        output,
-                                        is_error: is_err,
-                                    },
-                                });
-                            }
-                        }
-                    }
-                }
-
-                let user_text = extract_claude_user_text(content);
-                let clean = strip_tag_blocks(&user_text, &CLAUDE_INJECTED_BLOCKS);
-                if !clean.is_empty() {
-                    turn_seq += 1;
-                    turns.push(ClaudeParsedTurn::new(turn_seq, event_time));
-                    if first_user_text.is_none() {
-                        first_user_text = Some(clean.clone());
-                    }
-                    entries.push(ClaudeLogEntry {
-                        seq,
-                        time: event_time,
-                        turn: turn_seq,
-                        kind: ClaudeLogEntryKind::User { text: clean },
-                    });
+                if kind == "user"
+                    && record.get("toolUseResult").is_none_or(Value::is_null)
+                    && let Some(content) = record.pointer("/message/content")
+                {
+                    self.record_user(content, seq, event_time);
                 }
             }
             "assistant" => {
-                let Some(blocks) = record
-                    .get("message")
-                    .and_then(|m| m.get("content"))
-                    .and_then(Value::as_array)
-                else {
-                    continue;
-                };
-                if turns.is_empty() {
-                    turn_seq = 1;
-                    turns.push(ClaudeParsedTurn::new(1, event_time));
-                }
-                let turn = turns.last_mut().expect("turns non-empty");
-                turn.touch_time(event_time);
-                let current_turn_idx = turn.turn_index;
-
-                for block in blocks {
-                    match string_field(block, "type").unwrap_or("") {
-                        "thinking" => {
-                            if let Some(t) = string_field(block, "thinking")
-                                .or_else(|| string_field(block, "text"))
-                                && !t.trim().is_empty()
-                            {
-                                turn.steps.push(WorkRecordStep {
-                                    seq,
-                                    time: event_time,
-                                    kind: WorkStepKind::Thinking,
-                                    text: Some(t.to_owned()),
-                                    call_id: None,
-                                    tool_name: None,
-                                    tool_input: None,
-                                    tool_output: None,
-                                    is_error: None,
-                                });
-                            }
-                        }
-                        "text" => {
-                            if let Some(t) = string_field(block, "text")
-                                && !t.trim().is_empty()
-                            {
-                                last_assistant_text = Some(t.to_owned());
-                                turn.assistant_texts.push(t.to_owned());
-                                turn.steps.push(WorkRecordStep {
-                                    seq,
-                                    time: event_time,
-                                    kind: WorkStepKind::Text,
-                                    text: Some(t.to_owned()),
-                                    call_id: None,
-                                    tool_name: None,
-                                    tool_input: None,
-                                    tool_output: None,
-                                    is_error: None,
-                                });
-                                entries.push(ClaudeLogEntry {
-                                    seq,
-                                    time: event_time,
-                                    turn: current_turn_idx,
-                                    kind: ClaudeLogEntryKind::Assistant { text: t.to_owned() },
-                                });
-                            }
-                        }
-                        "tool_use" => {
-                            let name = string_field(block, "name").unwrap_or("tool").to_owned();
-                            let call_id = string_field(block, "id").map(str::to_owned);
-                            if let Some(ref cid) = call_id {
-                                tool_names.insert(cid.clone(), name.clone());
-                            }
-                            let input_val = block.get("input");
-                            let args = argument_text(input_val);
-                            if name.contains("flock_send")
-                                && let Some(content) = extract_flock_send_content(input_val)
-                            {
-                                turn.flock_send_contents.push(content);
-                            }
-                            let tool_text = if args.is_empty() {
-                                name.clone()
-                            } else {
-                                format!("{name} {args}")
-                            };
-                            if !tool_text.trim().is_empty() {
-                                entries.push(ClaudeLogEntry {
-                                    seq,
-                                    time: event_time,
-                                    turn: current_turn_idx,
-                                    kind: ClaudeLogEntryKind::Tool { text: tool_text },
-                                });
-                            }
-                            turn.steps.push(WorkRecordStep {
-                                seq,
-                                time: event_time,
-                                kind: WorkStepKind::ToolCall,
-                                text: None,
-                                call_id,
-                                tool_name: Some(name),
-                                tool_input: (!args.trim().is_empty()).then_some(args),
-                                tool_output: None,
-                                is_error: None,
-                            });
-                        }
-                        _ => {}
-                    }
+                if let Some(content) = record.pointer("/message/content") {
+                    self.record_assistant(content, seq, event_time);
                 }
             }
             _ => {}
         }
     }
 
-    let created_at = first_at.unwrap_or(0);
-    let final_last_at = last_at.max(created_at);
+    fn record_result(&mut self, result: tool_result::ToolResult<'_>, seq: i64, event_time: i64) {
+        let turns = &mut self.parsed.turns;
+        let call_id = result.call_id;
+        let output = result.output;
+        let is_err = result.is_error;
+        if output.trim().is_empty() && is_err.is_none() {
+            return;
+        }
+        if turns.is_empty() {
+            turns.push(ClaudeParsedTurn::new(1, event_time));
+        }
+        let owner = call_id.and_then(|id| self.calls.get(id));
+        let turn_index = owner.map_or(turns.len() - 1, |&(idx, _)| idx);
+        let turn = &mut turns[turn_index];
+        turn.touch_time(event_time);
+        let tool_name = owner
+            .and_then(|&(_, step)| {
+                let call = &mut turn.steps[step];
+                if call.is_error != Some(true) {
+                    call.is_error = is_err.or(call.is_error);
+                }
+                call.tool_name.clone()
+            })
+            .or_else(|| result.name.map(str::to_owned));
+        turn.steps.push(WorkRecordStep {
+            seq,
+            time: event_time,
+            kind: WorkStepKind::ToolResult,
+            text: None,
+            call_id: call_id.map(str::to_owned),
+            tool_name: tool_name.clone(),
+            tool_input: None,
+            tool_output: Some(output.clone()),
+            is_error: is_err,
+        });
+        self.parsed.entries.push(ClaudeLogEntry {
+            seq,
+            time: event_time,
+            turn: turn.turn_index,
+            kind: ClaudeLogEntryKind::ToolResult {
+                tool_name,
+                output,
+                is_error: is_err,
+            },
+        });
+    }
 
-    ParsedClaudeLog {
-        session_id,
-        cwd: cwd.unwrap_or_default(),
-        title: title.or(summary_title),
-        created_at,
-        last_at: final_last_at,
-        turn_count: turn_seq,
-        first_user_text,
-        last_assistant_text,
-        entries,
-        turns,
+    fn record_user(&mut self, content: &Value, seq: i64, event_time: i64) {
+        let parsed = &mut self.parsed;
+        let clean = extract_claude_user_text(content);
+        if !clean.is_empty() {
+            let turn_seq = parsed.turns.len() as i64 + 1;
+            parsed
+                .turns
+                .push(ClaudeParsedTurn::new(turn_seq, event_time));
+            if parsed.first_user_text.is_none() {
+                parsed.first_user_text = Some(clean.clone());
+            }
+            if parsed.title.is_none() {
+                parsed.title = fallback_title_from_clean_text(&clean);
+            }
+            parsed.entries.push(ClaudeLogEntry {
+                seq,
+                time: event_time,
+                turn: turn_seq,
+                kind: ClaudeLogEntryKind::User { text: clean },
+            });
+        }
+    }
+
+    fn record_assistant(&mut self, content: &Value, seq: i64, event_time: i64) {
+        let parsed = &mut self.parsed;
+        let turns = &mut parsed.turns;
+        let entries = &mut parsed.entries;
+        for (kind, block) in assistant_blocks(content) {
+            let text = match kind {
+                "text" => clean_message_text(
+                    block
+                        .as_str()
+                        .or_else(|| string_field(block, "text"))
+                        .unwrap_or_default(),
+                ),
+                "thinking" => clean_message_text(
+                    nonempty_field(block, "thinking")
+                        .or_else(|| nonempty_field(block, "text"))
+                        .unwrap_or_default(),
+                ),
+                "tool_use" => String::new(),
+                _ => continue,
+            };
+            if text.is_empty() && kind != "tool_use" {
+                continue;
+            }
+            if turns.is_empty() {
+                turns.push(ClaudeParsedTurn::new(1, event_time));
+            }
+            let turn_idx = turns.len() - 1;
+            let turn = &mut turns[turn_idx];
+            turn.touch_time(event_time);
+            let current_turn_idx = turn.turn_index;
+            match kind {
+                "thinking" => {
+                    turn.steps.push(WorkRecordStep {
+                        seq,
+                        time: event_time,
+                        kind: WorkStepKind::Thinking,
+                        text: Some(text),
+                        call_id: None,
+                        tool_name: None,
+                        tool_input: None,
+                        tool_output: None,
+                        is_error: None,
+                    });
+                }
+                "text" => {
+                    parsed.last_assistant_text = Some(text.clone());
+                    turn.assistant_texts.push(text.clone());
+                    turn.steps.push(WorkRecordStep {
+                        seq,
+                        time: event_time,
+                        kind: WorkStepKind::Text,
+                        text: Some(text.clone()),
+                        call_id: None,
+                        tool_name: None,
+                        tool_input: None,
+                        tool_output: None,
+                        is_error: None,
+                    });
+                    entries.push(ClaudeLogEntry {
+                        seq,
+                        time: event_time,
+                        turn: current_turn_idx,
+                        kind: ClaudeLogEntryKind::Assistant { text },
+                    });
+                }
+                "tool_use" => {
+                    let name = string_field(block, "name").unwrap_or("tool").to_owned();
+                    let call_id = nonempty_field(block, "id").map(str::to_owned);
+                    if let Some(ref cid) = call_id {
+                        self.calls.insert(cid.clone(), (turn_idx, turn.steps.len()));
+                    }
+                    let input_val = block.get("input");
+                    let args = argument_text(input_val);
+                    if name.contains("flock_send")
+                        && let Some(content) = extract_flock_send_content(input_val)
+                    {
+                        turn.flock_send_contents.push(content);
+                    }
+                    let tool_text = if args.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{name} {args}")
+                    };
+                    if !tool_text.trim().is_empty() {
+                        entries.push(ClaudeLogEntry {
+                            seq,
+                            time: event_time,
+                            turn: current_turn_idx,
+                            kind: ClaudeLogEntryKind::Tool { text: tool_text },
+                        });
+                    }
+                    turn.steps.push(WorkRecordStep {
+                        seq,
+                        time: event_time,
+                        kind: WorkStepKind::ToolCall,
+                        text: None,
+                        call_id,
+                        tool_name: Some(name),
+                        tool_input: (!args.trim().is_empty()).then_some(args),
+                        tool_output: None,
+                        is_error: None,
+                    });
+                }
+                _ => {}
+            }
+        }
     }
 }
 
@@ -405,13 +508,7 @@ pub fn to_parsed_session(
     mtime_ms: i64,
     limits: &ParseLimits,
 ) -> ParsedSession {
-    let id = parsed
-        .session_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(fallback_id)
-        .to_owned();
+    let id = parsed.effective_id(fallback_id);
 
     let created_at = if parsed.created_at > 0 {
         parsed.created_at
@@ -420,11 +517,9 @@ pub fn to_parsed_session(
     };
     let last_at = parsed.last_at.max(created_at).max(mtime_ms.max(0));
 
-    let cwd = if !parsed.cwd.trim().is_empty() {
-        parsed.cwd.clone()
-    } else {
-        workspace_fallback.to_owned()
-    };
+    let cwd = normalize_workspace(&parsed.cwd)
+        .or_else(|| normalize_workspace(workspace_fallback))
+        .unwrap_or_default();
 
     let title = parsed
         .title
@@ -484,7 +579,11 @@ pub fn to_parsed_session(
                     tool_name.as_deref(),
                     None,
                     *is_error,
-                    output,
+                    if output.is_empty() && *is_error == Some(true) {
+                        "[no output]"
+                    } else {
+                        output
+                    },
                 );
                 if !text.is_empty() {
                     push_entry(
@@ -521,8 +620,15 @@ pub fn to_parsed_session(
         created_at,
         last_at,
         title,
-        parent_session: None,
-        origin: Some(CLAUDE_PEER_ID.to_owned()),
+        parent_session: parsed.parent_session.clone(),
+        origin: Some(
+            if parsed.is_sidechain {
+                "subagent"
+            } else {
+                CLAUDE_PEER_ID
+            }
+            .to_owned(),
+        ),
         agent_preset: None,
         turns: parsed.turn_count,
         entries,
@@ -607,11 +713,30 @@ fn select_matching_turn<'a>(
         .filter(|s| !s.is_empty())
         .map(normalize_match_text);
 
-    let mut best: Option<(&ClaudeParsedTurn, i64, i64)> = None;
+    let mut best: Option<(&ClaudeParsedTurn, i64, u64)> = None;
     for turn in turns {
         if turn.steps.is_empty() {
             continue;
         }
+        // Content may rank candidates inside the window, never widen it.
+        let time_distance = if let Some(target) = target_ms {
+            if turn.start_time <= 0 && turn.end_time <= 0 {
+                continue;
+            }
+            let distance = if (turn.start_time..=turn.end_time).contains(&target) {
+                0
+            } else {
+                target
+                    .abs_diff(turn.start_time)
+                    .min(target.abs_diff(turn.end_time))
+            };
+            if distance > TIME_MATCH_WINDOW_MS {
+                continue;
+            }
+            distance
+        } else {
+            0
+        };
         let mut content_score = 0i64;
         if let Some(ref needle) = content_needle {
             if turn
@@ -629,28 +754,6 @@ fn select_matching_turn<'a>(
             }
         }
 
-        let time_distance = match target_ms {
-            Some(target) => {
-                if turn.start_time <= 0 && turn.end_time <= 0 {
-                    i64::MAX / 4
-                } else if target >= turn.start_time && target <= turn.end_time {
-                    0
-                } else {
-                    (target - turn.start_time)
-                        .abs()
-                        .min((target - turn.end_time).abs())
-                }
-            }
-            None => 0,
-        };
-
-        if content_score == 0
-            && target_ms.is_some()
-            && time_distance > TIME_MATCH_WINDOW_MS
-        {
-            continue;
-        }
-
         let is_better = match best {
             None => true,
             Some((_, best_score, best_dist)) => {
@@ -664,17 +767,17 @@ fn select_matching_turn<'a>(
     }
 
     best.map(|(t, _, _)| t)
-        .or_else(|| turns.iter().rev().find(|t| !t.steps.is_empty()))
 }
 
 fn extract_claude_user_text(content: &Value) -> String {
     match content {
-        Value::String(text) => text.clone(),
+        Value::String(text) => clean_message_text(text),
         Value::Array(blocks) => {
-            let parts: Vec<&str> = blocks
+            let parts: Vec<String> = blocks
                 .iter()
-                .filter(|b| string_field(b, "type") == Some("text"))
+                .filter(|b| string_field(b, "type") == Some("text") && !is_noise_event(b))
                 .filter_map(|b| string_field(b, "text"))
+                .map(clean_message_text)
                 .filter(|t| !t.is_empty())
                 .collect();
             parts.join("\n")
@@ -712,31 +815,16 @@ fn argument_text(value: Option<&Value>) -> String {
     }
 }
 
-fn strip_tag_blocks(text: &str, blocks: &[(&str, &str)]) -> String {
-    let mut current = text.to_owned();
-    for (open, close) in blocks {
-        loop {
-            let Some(start) = current.find(open) else {
-                break;
-            };
-            let after_open = start + open.len();
-            if let Some(rel_end) = current[after_open..].find(close) {
-                let end = after_open + rel_end + close.len();
-                current.replace_range(start..end, "");
-            } else {
-                current.truncate(start);
-                break;
-            }
-        }
-    }
-    current.trim().to_owned()
+fn title_field(record: &Value, key: &str) -> Option<String> {
+    let title = clean_message_text(nonempty_field(record, key)?);
+    (!title.is_empty()).then_some(title)
 }
 
 fn string_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     value.get(key).and_then(Value::as_str)
 }
 
-fn time_field(record: &Value) -> Option<i64> {
+pub(crate) fn time_field(record: &Value) -> Option<i64> {
     let ts = string_field(record, "timestamp")?;
     DateTime::parse_from_rfc3339(ts)
         .ok()
@@ -821,6 +909,10 @@ fn clip_utf16(text: &str, max_units: usize) -> (String, bool) {
 }
 
 pub fn fallback_title_from_text(text: &str) -> Option<String> {
+    fallback_title_from_clean_text(&clean_message_text(text))
+}
+
+fn fallback_title_from_clean_text(text: &str) -> Option<String> {
     let first_line = text
         .lines()
         .map(str::trim)

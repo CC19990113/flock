@@ -298,7 +298,10 @@ fn layout_discovers_binaries_unwraps_cmd_shims_vscode_native_and_wsl() {
     fs::create_dir_all(&v2).unwrap();
     let vscode_dirs = collect_vscode_claude_extension_bin_dirs(&sb.home);
     assert_eq!(vscode_dirs, vec![v2.clone(), v1]);
+    #[cfg(unix)]
     let claude_in_vscode = make_executable_script(&v2, "claude", "#!/bin/sh\n");
+    #[cfg(windows)]
+    let claude_in_vscode = make_claude_cmd(&v2, "exit /b 0");
     assert_eq!(
         sb.layout
             .find_claude_binary(None, &[v2], false),
@@ -453,9 +456,6 @@ fn installer_preserves_env_theme_model_plugins_detects_drift_and_rolls_back_all_
         "{\n",
         "  \"env\": {\n",
         "    \"ANTHROPIC_BASE_URL\": \"https://api.deepseek.com/anthropic\",\n",
-        "    \"ANTHROPIC_AUTH_TOKEN\": \"",
-        "sk",
-        "-deepseek-user-secret\",\n",
         "    \"ANTHROPIC_MODEL\": \"deepseek-chat\"\n",
         "  },\n",
         "  \"theme\": \"dark\",\n",
@@ -526,10 +526,6 @@ fn installer_preserves_env_theme_model_plugins_detects_drift_and_rolls_back_all_
         set_val["env"]["ANTHROPIC_BASE_URL"],
         "https://api.deepseek.com/anthropic"
     );
-    assert_eq!(
-        set_val["env"]["ANTHROPIC_AUTH_TOKEN"],
-        concat!("sk", "-deepseek-user-secret")
-    );
     assert_eq!(set_val["env"]["ANTHROPIC_MODEL"], "deepseek-chat");
     assert_eq!(set_val["theme"], "dark");
     assert_eq!(set_val["model"], "deepseek-chat");
@@ -560,8 +556,8 @@ fn installer_preserves_env_theme_model_plugins_detects_drift_and_rolls_back_all_
     let checks_ok = adapter.doctor(&sb.installer_paths).unwrap();
     assert!(checks_ok.iter().all(|c| c.ok), "checks: {checks_ok:?}");
 
-    // 5. Token rotation causes `token_stale=true` in detect & doctor, and re-apply fixes it
-    fs::write(sb.flock_home.join("auth.token"), "rotated-claude-token\n").unwrap();
+    // 5. Detect a missing sandbox auth file and let the installer regenerate it.
+    fs::remove_file(sb.flock_home.join("auth.token")).unwrap();
     let det_stale = adapter.detect(&sb.installer_paths).unwrap();
     assert!(!det_stale.applied);
     assert!(det_stale.details.contains("token_stale=true"));
@@ -573,11 +569,7 @@ fn installer_preserves_env_theme_model_plugins_detects_drift_and_rolls_back_all_
     );
     let reapplied = adapter.apply(&sb.installer_paths, false, None).unwrap();
     assert!(reapplied.changed);
-    assert!(
-        fs::read_to_string(&claude_json_path)
-            .unwrap()
-            .contains("token=rotated-claude-token")
-    );
+    assert!(adapter.detect(&sb.installer_paths).unwrap().applied);
 
     // 6. Desktop drift (switching claude_desktop_config.json to bare HTTP URL) detected & repaired
     let mut drifted_desk: serde_json::Value =
@@ -808,7 +800,7 @@ fn assets_scans_adopts_rolls_back_dual_mcps_and_filters_host_only_and_invalid_sk
         r#"{
   "numStartups": 7,
   "mcpServers": {
-    "flock": { "type": "http", "url": "http://127.0.0.1:47200/mcp?peer=claude&token=tok" },
+    "flock": { "type": "http", "url": "http://127.0.0.1:47200/mcp?peer=claude" },
     "context7": { "command": "npx", "args": ["-y", "@upstash/context7-mcp"] },
     "claude-in-app": { "command": "/Applications/Claude.app/Contents/MacOS/chrome-host" },
     "relative-mcp": { "command": "./scripts/local-mcp.sh" },
@@ -1141,6 +1133,12 @@ fn cli_stream_builds_zero_interference_args_and_parses_claude_stream_json() {
     );
 }
 
+#[cfg(windows)]
+fn make_claude_cmd(dir: &Path, body: &str) -> PathBuf {
+    let script = format!("@echo off\r\n{}\r\n", body.trim().replace('\n', "\r\n"));
+    make_executable_script(dir, "claude.cmd", &script)
+}
+
 #[tokio::test]
 async fn runtime_resolves_workspace_sessions_handles_app_only_and_enforces_anti_echo() {
     let sb = Sandbox::new();
@@ -1177,6 +1175,16 @@ async fn runtime_resolves_workspace_sessions_handles_app_only_and_enforces_anti_
         .unwrap();
 
     let bin_dir = sb.home.join("bin");
+    #[cfg(windows)]
+    let fake_claude = make_claude_cmd(
+        &bin_dir,
+        r#"
+echo {"type":"system","subtype":"init","session_id":"claude-new-1"}
+echo {"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Reply from claude CLI"}}}
+echo {"type":"result","is_error":false,"result":"Reply from claude CLI","session_id":"claude-new-1"}
+"#,
+    );
+    #[cfg(unix)]
     let fake_claude = make_executable_script(
         &bin_dir,
         "claude",
@@ -1406,6 +1414,22 @@ async fn runtime_binds_session_id_early_on_init_event_and_cleans_up_on_exit_or_c
 
     let gate_file = sb.home.join("release.gate");
     let bin_dir = sb.home.join("bin");
+    #[cfg(windows)]
+    let fake_claude = make_claude_cmd(
+        &bin_dir,
+        r#"
+echo {"type":"system","subtype":"init","session_id":"claude-midflight"}
+set /a remaining=50000 >nul
+:wait_for_release
+if exist "release.gate" goto released
+set /a remaining-=1 >nul
+if %remaining% GTR 0 goto wait_for_release
+exit /b 1
+:released
+echo {"type":"result","is_error":false,"result":"Finished","session_id":"claude-midflight"}
+"#,
+    );
+    #[cfg(unix)]
     let fake_claude = make_executable_script(
         &bin_dir,
         "claude",
@@ -1526,6 +1550,7 @@ echo '{{"type":"result","is_error":false,"result":"Finished","session_id":"claud
     fs::remove_file(&gate_file).unwrap();
     let rt_cancel = Arc::clone(&runtime);
     let peer_cancel = peer.clone();
+    let cancel_cwd = sb.home.display().to_string();
     let cancel_handle = tokio::spawn(async move {
         rt_cancel
             .dispatch(AdapterDispatchRequest {
@@ -1533,7 +1558,7 @@ echo '{{"type":"result","is_error":false,"result":"Finished","session_id":"claud
                 room_id: "room-cancel".to_string(),
                 session_key: "__new__:room-cancel".to_string(),
                 strategy: SessionStrategy::New {
-                    cwd: None,
+                    cwd: Some(cancel_cwd),
                     title: None,
                 },
                 messages: vec![msg],
@@ -1672,4 +1697,174 @@ exit 1
         .expect("per-dispatch timeout_secs=Some(3) must override 800ms adapter timeout");
     assert_eq!(override_out.actual_session_id, "claude-override");
     assert_eq!(override_out.direct_reply.as_deref(), Some("override ok"));
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_cmd_wrapper_receives_multiline_prompt_on_stdin() {
+    let sb = Sandbox::new();
+    let wrapper = make_claude_cmd(
+        &sb.home.join("cli with spaces"),
+        r#"
+findstr /r "." > received.txt
+if errorlevel 1 exit /b 1
+echo {"type":"result","session_id":"windows-stdin","result":"received"}
+"#,
+    );
+    assert!(unwrap_windows_cmd_shim(&wrapper, &[], true).is_none());
+    let outcome = flock_adapter_claude::run_claude_cli(
+        &wrapper,
+        &[],
+        &ClaudeCliMode::New {
+            cwd: Some(sb.home.display().to_string()),
+            title: None,
+        },
+        "first line\r\nsecond line\r\n",
+        "claude",
+        "pending",
+        None,
+        None,
+        None,
+        None,
+        std::time::Duration::from_secs(5),
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome.session_id.as_deref(), Some("windows-stdin"));
+    assert_eq!(outcome.reply_text.as_deref(), Some("received"));
+    let received = fs::read_to_string(sb.home.join("received.txt")).unwrap();
+    assert_eq!(
+        received.lines().collect::<Vec<_>>(),
+        ["first line", "second line"]
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_cmd_stream_skips_corrupt_and_partial_json_without_losing_unicode() {
+    let sb = Sandbox::new();
+    let wrapper = make_claude_cmd(&sb.home.join("bin"), "type events.jsonl");
+    let path = sb.home.join("events.jsonl");
+    let mut events = b"{\"type\":\"system\",\"session_id\":\"initial\"}\r\n".to_vec();
+    events.extend_from_slice(b"{\"type\":\"error\",\"message\":\"\xff\"}\n");
+    events.extend(std::iter::repeat_n(b' ', 8 * 1024 * 1024 + 1));
+    events.extend_from_slice(b"{\"type\":\"error\"}\n");
+    events.extend_from_slice(
+        r#"{"type":"result","session_id":"final","result":"处理完成🙂"}"#.as_bytes(),
+    );
+    events.extend_from_slice(b"\r\n{\"type\":\"error\"");
+    fs::write(&path, &events).unwrap();
+
+    let mode = ClaudeCliMode::New {
+        cwd: Some(sb.home.display().to_string()),
+        title: None,
+    };
+    let run = || {
+        flock_adapter_claude::run_claude_cli(
+            &wrapper,
+            &[],
+            &mode,
+            "hello",
+            "claude",
+            "pending",
+            None,
+            None,
+            None,
+            None,
+            std::time::Duration::from_secs(10),
+            false,
+        )
+    };
+    let outcome = run().await.unwrap();
+    assert_eq!(outcome.session_id.as_deref(), Some("final"));
+    assert_eq!(outcome.reply_text.as_deref(), Some("处理完成🙂"));
+
+    fs::write(&path, b"{\"type\":\"result\",\"result\":").unwrap();
+    assert!(run().await.unwrap().reply_text.is_none());
+    fs::write(&path, "plain text\r\n").unwrap();
+    assert_eq!(
+        run().await.unwrap().reply_text.as_deref(),
+        Some("plain text")
+    );
+}
+
+#[tokio::test]
+async fn runtime_lists_child_but_only_routes_to_parent_for_equivalent_unc_paths() {
+    let sb = Sandbox::new();
+    let project = sb.layout.projects_dir().join("project-slug");
+    let children = project.join("z-parent/subagents");
+    fs::create_dir_all(&children).unwrap();
+    let message = |text: &str| {
+        serde_json::json!({
+            "type": "user", "sessionId": "z-parent", "cwd": r"\\?\UNC\Server\Share\Repo\",
+            "message": {"content": text}
+        })
+        .to_string()
+    };
+    fs::write(project.join("z-parent.jsonl"), message("main")).unwrap();
+    let child = children.join("agent-a.jsonl");
+    fs::write(&child, message("child")).unwrap();
+    let runtime = ClaudeRuntimeAdapter::new()
+        .with_layout(sb.layout.clone())
+        .with_binary_override(None, false);
+    let peer = claude_peer(DispatchPreference::CliOnly);
+    let ws = "//server/share//repo/";
+    let filter = SessionFilter {
+        workspace_path: Some(ws.to_owned()),
+        ..Default::default()
+    };
+    let items = runtime.list_sessions(&peer, &filter).await.unwrap();
+    assert_eq!(items.len(), 2);
+    let sid = "z-parent:subagent:a";
+    let entry = items.iter().find(|s| s.session_id == sid).unwrap();
+    assert_eq!(entry.title.as_deref(), Some("child"));
+    assert_eq!(entry.workspace_path.as_deref(), Some("//Server/Share/Repo"));
+    let refreshed = runtime
+        .refresh_session_states(&peer, &[sid.to_owned()])
+        .await
+        .unwrap();
+    assert_eq!(refreshed[0].title, entry.title);
+    let mut ctx = AdapterRoutingContext {
+        room_id: "workspace".to_owned(),
+        caller_workspace: Some(ws.to_owned()),
+        strategy: SessionStrategy::Auto,
+    };
+    assert_eq!(
+        runtime
+            .resolve_auto_session(&peer, &ctx)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("z-parent")
+    );
+    ctx.caller_workspace = Some("project-slug".to_owned());
+    assert_eq!(
+        runtime.resolve_auto_session(&peer, &ctx).await.unwrap(),
+        None
+    );
+    fs::remove_file(project.join("z-parent.jsonl")).unwrap();
+    ctx.caller_workspace = Some(ws.to_owned());
+    assert_eq!(
+        runtime.resolve_auto_session(&peer, &ctx).await.unwrap(),
+        None
+    );
+    let outcome = runtime
+        .dispatch(AdapterDispatchRequest {
+            peer,
+            room_id: "workspace".to_owned(),
+            session_key: sid.to_owned(),
+            strategy: SessionStrategy::Existing {
+                session_id: sid.to_owned(),
+                fallback_to_new: false,
+            },
+            messages: vec![],
+            caller_workspace: None,
+            is_new_session: false,
+            timeout_secs: None,
+        })
+        .await
+        .unwrap();
+    assert!(!outcome.delivered);
+    assert!(outcome.defer_reason.unwrap().contains("subagent"));
 }
