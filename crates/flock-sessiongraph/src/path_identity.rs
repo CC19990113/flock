@@ -74,9 +74,12 @@ impl PathIdentity {
         if root.key == "/" && self.key.starts_with("//") {
             return false;
         }
-        self.key
-            .strip_prefix(&root.key)
-            .is_some_and(|rest| rest.is_empty() || root.key.ends_with('/') || rest.starts_with('/'))
+        self.key.strip_prefix(&root.key).is_some_and(|rest| {
+            // A remaining parent component climbs above a relative root such as "..".
+            rest.is_empty()
+                || root.key.ends_with('/')
+                || (rest.starts_with('/') && rest != "/.." && !rest.starts_with("/../"))
+        })
     }
 }
 
@@ -304,6 +307,10 @@ mod tests {
         assert!(same_path("../../a/../b", "../../b"));
         assert!(is_within_root("a/b", "."));
         assert!(!is_within_root("../a", "."));
+        assert!(!is_within_root("../../a", ".."));
+        assert!(!is_within_root("../..", ".."));
+        assert!(is_within_root("../a", ".."));
+        assert!(is_within_root("../..a", ".."));
         assert!(!is_within_root("/a", "."));
     }
 

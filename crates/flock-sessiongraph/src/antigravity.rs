@@ -388,18 +388,17 @@ pub fn parse_antigravity_bytes(
     let mut inferred_paths: Vec<String> = Vec::new();
 
     for (line_idx, record) in transcript_records(bytes) {
-        if explicit_cwd.is_none() {
-            if let Some(cwd) = string_field(&record, "cwd")
+        if explicit_cwd.is_none()
+            && let Some(cwd) = string_field(&record, "cwd")
                 .or_else(|| string_field(&record, "workspace"))
                 .filter(|s| !s.trim().is_empty())
-            {
-                explicit_cwd = PathIdentity::parse(cwd.trim()).map(|path| path.to_string());
-            }
+        {
+            explicit_cwd = PathIdentity::parse(cwd.trim()).map(|path| path.to_string());
         }
-        if explicit_title.is_none() {
-            if let Some(t) = string_field(&record, "title").filter(|s| !s.trim().is_empty()) {
-                explicit_title = Some(t.trim().to_owned());
-            }
+        if explicit_title.is_none()
+            && let Some(t) = string_field(&record, "title").filter(|s| !s.trim().is_empty())
+        {
+            explicit_title = Some(t.trim().to_owned());
         }
 
         let seq = number_field(&record, "step_index").unwrap_or(line_idx as i64);
@@ -435,18 +434,18 @@ pub fn parse_antigravity_bytes(
                 }
             }
             "PLANNER_RESPONSE" => {
-                if let Some(content) = string_field(&record, "content") {
-                    if !content.trim().is_empty() {
-                        push_entry(
-                            &mut entries,
-                            "assistant",
-                            content.to_owned(),
-                            seq,
-                            event_time,
-                            Some(turns),
-                            limits.max_entry_chars,
-                        );
-                    }
+                if let Some(content) =
+                    string_field(&record, "content").filter(|s| !s.trim().is_empty())
+                {
+                    push_entry(
+                        &mut entries,
+                        "assistant",
+                        content.to_owned(),
+                        seq,
+                        event_time,
+                        Some(turns),
+                        limits.max_entry_chars,
+                    );
                 }
                 if let Some(calls) = record.get("tool_calls").and_then(Value::as_array) {
                     for call in calls {

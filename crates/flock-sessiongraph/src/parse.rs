@@ -123,7 +123,16 @@ pub fn decompress_zstd_bounded_prefix(
                         "zstd decompressed size exceeds limit of {max_bytes} bytes"
                     ));
                 }
-                Ok(n) => output.extend_from_slice(&chunk[..n]),
+                Ok(n) => {
+                    // Grow geometrically within the caller's budget, including non-power-of-two caps.
+                    if output.capacity() - output.len() < n {
+                        let additional = output.len().max(n).min(remaining);
+                        output
+                            .try_reserve_exact(additional)
+                            .map_err(|e| format!("zstd output allocation: {e}"))?;
+                    }
+                    output.extend_from_slice(&chunk[..n]);
+                }
                 Err(_) if complete => {
                     output.truncate(start);
                     return Ok(output);
@@ -221,12 +230,12 @@ pub fn parse_jsonl(text: &str, fallback_id: &str, limits: &ParseLimits) -> Parse
             "turn/start" => turns += 1,
             "session/title" => {
                 let data = record.get("data");
-                if let Some(next) = data.and_then(|data| string_field(data, "title")) {
-                    if !next.trim().is_empty() {
-                        title = Some(next.to_owned());
-                        title_seq = seq;
-                        title_time = event_time;
-                    }
+                if let Some(next) = data.and_then(|data| string_field(data, "title"))
+                    && !next.trim().is_empty()
+                {
+                    title = Some(next.to_owned());
+                    title_seq = seq;
+                    title_time = event_time;
                 }
             }
             "user/message" => {
@@ -344,10 +353,10 @@ pub fn parse_jsonl(text: &str, fallback_id: &str, limits: &ParseLimits) -> Parse
         }
     }
 
-    if created_at == 0 {
-        if let Some(time) = first_event_time {
-            created_at = time;
-        }
+    if created_at == 0
+        && let Some(time) = first_event_time
+    {
+        created_at = time;
     }
     if last_at < created_at {
         last_at = created_at;
@@ -568,10 +577,7 @@ pub(crate) fn number_field(value: &Value, key: &str) -> Option<i64> {
 pub(crate) fn strip_tag_blocks(text: &str, blocks: &[(&str, &str)]) -> String {
     let mut clean = text.to_owned();
     for &(open, close) in blocks {
-        loop {
-            let Some(start) = clean.find(open) else {
-                break;
-            };
+        while let Some(start) = clean.find(open) {
             let after_open = start + open.len();
             let Some(offset) = clean[after_open..].find(close) else {
                 break;
@@ -769,6 +775,33 @@ mod tests {
         assert!(decompress_zstd_bounded_prefix(&frame(b""), 0)
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn default_parser_rejects_a_single_frame_one_byte_over_budget() {
+        use std::io::Read;
+
+        let raw_len = super::DEFAULT_MAX_DECOMPRESSED_BYTES as u64 + 1;
+        let input = zstd::stream::encode_all(std::io::repeat(0).take(raw_len), 1).unwrap();
+        let error = parse_session_log(&input, "fallback", &LIMITS).unwrap_err();
+        assert!(error.contains("exceeds limit"), "{error}");
+    }
+
+    #[test]
+    fn non_power_of_two_budget_includes_all_data_frames_but_no_skippable_payload() {
+        let max = 100_003;
+        let bytes = vec![b'a'; max];
+        let skip = [0x50, 0x2a, 0x4d, 0x18, 1, 0, 0, 0, 42];
+        let input = [frame(&bytes[..1]), skip.to_vec(), frame(&bytes[1..])].concat();
+        let decoded = decompress_zstd_bounded_prefix(&input, max).unwrap();
+        assert_eq!(decoded, bytes);
+        assert!(decompress_zstd_bounded_prefix(&input, max - 1).is_err());
+        let mut partial = input;
+        partial.extend_from_slice(&skip[..6]);
+        assert_eq!(
+            decompress_zstd_bounded_prefix(&partial, max).unwrap(),
+            bytes
+        );
     }
 
     #[test]

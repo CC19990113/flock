@@ -19,6 +19,8 @@ pub enum ScanHealth {
     Ok,
     Healthy,
     Empty,
+    /// A legacy scanner cannot confirm that discovery was complete.
+    Unverified,
     RootMissing,
     PermissionDenied,
     SharingViolation,
@@ -67,6 +69,11 @@ impl<T> ScanOutcome<T> {
             issues,
             root,
         }
+    }
+
+    /// Only a complete scan in the same scope can establish that a previous key disappeared.
+    pub fn is_complete(&self) -> bool {
+        self.issues.is_empty() && (self.health.is_healthy() || self.health == ScanHealth::Empty)
     }
 
     pub(crate) fn unconfigured() -> Self {
@@ -218,15 +225,23 @@ pub trait SessionSourceScanner: Send + Sync {
     /// Discover available sessions from this source under `config`.
     fn scan(&self, config: &SessionGraphConfig) -> Vec<DiscoveredSession>;
 
-    /// Legacy scanners can report root failures here. Override for per-entry diagnostics.
+    /// A legacy Vec cannot distinguish an empty store from swallowed I/O errors.
+    /// Override this method to report completeness and enable deletion reconciliation.
     fn scan_with_health(&self, config: &SessionGraphConfig) -> ScanOutcome<DiscoveredSession> {
         let root = self.root_path(config);
+        // A scanner may have additional stores outside its primary root.
+        let items = self.scan(config);
         if let Some(path) = &root
             && let Err(error) = fs::metadata(path)
         {
-            return ScanOutcome::from_parts(Vec::new(), vec![ScanIssue::io(path, error)], root);
+            return ScanOutcome::from_parts(items, vec![ScanIssue::io(path, error)], root);
         }
-        ScanOutcome::from_parts(self.scan(config), Vec::new(), root)
+        ScanOutcome {
+            items,
+            health: ScanHealth::Unverified,
+            issues: Vec::new(),
+            root,
+        }
     }
 
     /// Discover registered/known workspaces from this source (e.g. IDE project registries)
@@ -331,14 +346,16 @@ impl SessionSourceScanner for DshScanner {
     }
 
     fn scan(&self, config: &SessionGraphConfig) -> Vec<DiscoveredSession> {
-        let mut outcome = self.scan_with_health(config);
-        // The legacy indexer looks up source_path verbatim. Directory enumeration
-        // can change separator spelling on Windows even for an unchanged file.
-        if cfg!(windows)
-            && !outcome.items.is_empty()
-            && let Some(state) = crate::write::read_index_state(&config.index_path)
+        let outcome = self.scan_with_health(config);
+        // The legacy indexer looks up source_path verbatim. Preserve a unique
+        // Windows separator spelling without changing file_path or the comparison key.
+        #[cfg(windows)]
+        if !outcome.items.is_empty()
+            && let Some(previous) = legacy_dsh_index_paths(config)
         {
-            preserve_dsh_index_keys(&mut outcome.items, &state.sessions);
+            let mut items = outcome.items;
+            preserve_dsh_index_keys(&mut items, previous);
+            return items;
         }
         outcome.items
     }
@@ -366,19 +383,89 @@ impl SessionSourceScanner for DshScanner {
     }
 }
 
-/// Only the legacy scan entry point needs this bridge. Health-aware callers
-/// receive native discovery paths and can apply migrations in the writer.
-fn preserve_dsh_index_keys(
-    items: &mut [DiscoveredSession],
-    previous: &crate::write::ExistingIndex,
-) {
+/// Best-effort compatibility for the old exact-string indexer. A read-only SQLite
+/// connection alone can create WAL sidecars. Only use immutable mode while holding
+/// a nonblocking Windows shared file lock on a clean, local index.
+#[cfg(windows)]
+fn legacy_dsh_index_paths(config: &SessionGraphConfig) -> Option<Vec<String>> {
+    use rusqlite::{Connection, OpenFlags};
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::path::{Component, Prefix};
+
+    let path = &config.index_path;
+    let Component::Prefix(prefix) = path.components().next()? else {
+        return None;
+    };
+    if !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+        || !path.is_absolute()
+        || config.flock_db_path.as_ref().is_some_and(|db| {
+            crate::path_identity::same_path(&db.to_string_lossy(), &path.to_string_lossy())
+        })
+    {
+        return None;
+    }
+    crate::ensure_safe_index_path(path, config.dsh_sessions_root.as_deref()).ok()?;
+    if !path.symlink_metadata().ok()?.is_file() {
+        return None;
+    }
+    let path = path.canonicalize().ok()?;
+    let name = path.to_str()?;
+    let local = name.strip_prefix(r"\\?\").unwrap_or(name);
+    // A junction can resolve a local drive path to a UNC or volume path.
+    if !matches!(
+        local.as_bytes(),
+        [b'A'..=b'Z' | b'a'..=b'z', b':', b'\\', ..]
+    ) {
+        return None;
+    }
+
+    // Allow readers and writers to open the file, but prevent path replacement
+    // during the lookup. Abandon the hint if a writer already holds a lock.
+    const FILE_SHARE_READ_WRITE: u32 = 0x01 | 0x02;
+    let guard = fs::File::options()
+        .read(true)
+        .share_mode(FILE_SHARE_READ_WRITE)
+        .open(&path)
+        .ok()?;
+    guard.try_lock_shared().ok()?;
+    for suffix in ["-wal", "-journal"] {
+        if Path::new(&format!("{name}{suffix}")).try_exists().ok()? {
+            return None;
+        }
+    }
+    let escaped = local
+        .replace('\\', "/")
+        .replace('%', "%25")
+        .replace('?', "%3F")
+        .replace('#', "%23");
+    let conn = Connection::open_with_flags(
+        format!("file:/{escaped}?immutable=1"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+    )
+    .ok()?;
+    conn.busy_timeout(std::time::Duration::ZERO).ok()?;
+    let version = crate::write::read_schema_version(&conn)?;
+    if !crate::write::is_supported_schema_version(version) {
+        return None;
+    }
+    let mut stmt = conn
+        .prepare("SELECT source_path FROM session WHERE source = 'dsh'")
+        .ok()?;
+    let rows = stmt.query_map([], |row| row.get(0)).ok()?;
+    rows.collect::<rusqlite::Result<Vec<String>>>().ok()
+}
+
+/// Health-aware callers receive native paths and can reconcile against their own snapshot.
+#[cfg(any(windows, test))]
+fn preserve_dsh_index_keys(items: &mut [DiscoveredSession], keys: Vec<String>) {
+    let previous: BTreeSet<_> = keys.into_iter().collect();
     if items
         .iter()
-        .all(|item| previous.contains_key(&item.source_path))
+        .all(|item| previous.contains(&item.source_path))
     {
         return;
     }
-    let old = previous.values().filter(|row| row.source == "dsh");
+    let old = previous.iter().map(|key| ("dsh", key));
     let plan = reconcile_legacy_source_paths(old, items.iter());
     let mut by_new: BTreeMap<_, _> = plan
         .migrations
@@ -387,7 +474,7 @@ fn preserve_dsh_index_keys(
         .map(|(old, new)| (new.source_path, old.source_path))
         .collect();
     for item in items {
-        if !previous.contains_key(&item.source_path)
+        if !previous.contains(&item.source_path)
             && let Some(key) = by_new.remove(&item.source_path)
         {
             item.source_path = key;
@@ -687,28 +774,37 @@ impl From<&DiscoveredSession> for SourcePath {
     }
 }
 
-impl SourcePath {
-    fn canonical(&self) -> Option<(&'static str, String)> {
-        let source = canonical_sessiongraph_source(&self.source)?;
-        let path = self.source_path.as_str();
-        // Database identifiers are opaque, including on Windows.
-        if path.starts_with(crate::flock_rooms::FLOCK_ROOM_SOURCE_PREFIX)
-            || path.starts_with("codebuddy-db://")
-            || path.starts_with("cursor-vscdb://")
-        {
-            return Some((source, path.to_owned()));
-        }
-        if source == "zcode"
-            && let Some((db, id)) = path.rsplit_once('#')
-        {
-            let key = PathIdentity::parse(db)?;
-            return Some((source, format!("{}#{id}", key.canonical_key())));
-        }
-        Some((
-            source,
-            PathIdentity::parse(path)?.canonical_key().to_owned(),
-        ))
+/// Comparison key for an index row. Preserve opaque database IDs exactly, even on
+/// Windows. Pass the original source_path to storage and event readers.
+pub fn source_key(source: &str, path: &str) -> Option<(&'static str, String)> {
+    let source = canonical_sessiongraph_source(source)?;
+    if path.contains('\0') {
+        return None;
     }
+    let valid_id = |s: &str| !matches!(s.trim(), "" | "." | "..") && !s.contains(['/', '\\']);
+    if let Some(id) = path.strip_prefix(crate::flock_rooms::FLOCK_ROOM_SOURCE_PREFIX) {
+        return (source == "flock_rooms" && valid_id(id)).then(|| (source, path.to_owned()));
+    }
+    if let Some(id) = path.strip_prefix("codebuddy-db://conversations/") {
+        return (source == "codebuddy" && valid_id(id)).then(|| (source, path.to_owned()));
+    }
+    if let Some(route) = path.strip_prefix("cursor-vscdb://") {
+        let valid = route.strip_prefix("global/").is_some_and(valid_id)
+            || route
+                .strip_prefix("workspace/")
+                .and_then(|s| s.split_once('/'))
+                .is_some_and(|(ws, id)| valid_id(ws) && valid_id(id));
+        return (source == "grok" && valid).then(|| (source, path.to_owned()));
+    }
+    if source == "zcode" {
+        let (db, id) = path.rsplit_once('#')?;
+        let key = PathIdentity::parse(db)?;
+        return valid_id(id).then(|| (source, format!("{}#{id}", key.canonical_key())));
+    }
+    Some((
+        source,
+        PathIdentity::parse(path)?.canonical_key().to_owned(),
+    ))
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -743,7 +839,9 @@ pub fn reconcile_legacy_source_paths<L: Into<SourcePath>, D: Into<SourcePath>>(
     let mut incomplete_sources = BTreeSet::new();
     for item in discovered {
         let row = item.into();
-        if let Some(key) = row.canonical() {
+        // The SQL writer also matches exact source_path across source families.
+        occupied.insert(row.source_path.clone());
+        if let Some(key) = source_key(&row.source, &row.source_path) {
             occupied.insert(key.1.clone());
             groups.entry(key).or_default().discovered.insert(row);
         } else {
@@ -752,13 +850,12 @@ pub fn reconcile_legacy_source_paths<L: Into<SourcePath>, D: Into<SourcePath>>(
             } else if let Some(path) = PathIdentity::parse(&row.source_path) {
                 occupied.insert(path.canonical_key().to_owned());
             }
-            occupied.insert(row.source_path.clone());
             invalid.insert(row);
         }
     }
     for item in legacy {
         let row = item.into();
-        if let Some(key) = row.canonical() {
+        if let Some(key) = source_key(&row.source, &row.source_path) {
             groups.entry(key).or_default().legacy.insert(row);
         } else if invalid.contains(&row) {
             result.exact.insert(row);
@@ -776,7 +873,13 @@ pub fn reconcile_legacy_source_paths<L: Into<SourcePath>, D: Into<SourcePath>>(
         if group.discovered.is_empty() {
             // The backing index is keyed only by source_path. Never prune a key
             // occupied by a different source, or infer absence from invalid input.
-            if occupied.contains(&path) || incomplete_sources.contains(source) {
+            if occupied.contains(&path)
+                || incomplete_sources.contains(source)
+                || group
+                    .legacy
+                    .iter()
+                    .any(|row| occupied.contains(&row.source_path))
+            {
                 result.unresolved.extend(group.legacy);
             } else {
                 result.deleted.extend(group.legacy);
@@ -807,6 +910,8 @@ mod tests {
         fs::create_dir(&root).unwrap();
         let empty = scan_dsh_sessions_with_health(&root);
         assert_eq!(empty.health, ScanHealth::Empty);
+        assert!(empty.is_complete());
+        assert!(!missing.is_complete());
         assert!(empty.issues.is_empty());
         assert!(empty.sessions().is_empty());
     }
@@ -959,6 +1064,20 @@ mod tests {
             observed.duration_since(UNIX_EPOCH).unwrap().as_nanos() as i128
         );
         assert_eq!(fp.modified_ms as i128, fp.modified_ns / 1_000_000);
+        let before = file_set_fingerprint([&path]).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(time + Duration::from_micros(100))
+            .unwrap();
+        let after = file_set_fingerprint([&path]).unwrap();
+        let changed = after.files.values().next().unwrap();
+        // Some temp volumes only store whole milliseconds.
+        if changed.modified_ns != fp.modified_ns && changed.modified_ms == fp.modified_ms {
+            assert_eq!(changed.content_hash_128, fp.content_hash_128);
+            assert_ne!(before.digest, after.digest);
+        }
         assert_eq!(epoch_nanos(time), 1_700_000_000_123_456_700);
         assert_eq!(epoch_nanos(UNIX_EPOCH - Duration::from_nanos(500)), -500);
     }
@@ -1042,6 +1161,79 @@ mod tests {
         assert_eq!(plan.deleted, BTreeSet::from([old[4].into()]));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn dsh_legacy_probe_avoids_forbidden_or_locked_indexes_and_side_effects() {
+        use rusqlite::Connection;
+        use std::time::{Duration, Instant};
+
+        let temp = tempfile::tempdir().unwrap();
+        let sessions = temp.path().join("sessions");
+        let dir = sessions.join("project/session");
+        fs::create_dir_all(&dir).unwrap();
+        let name = "session.v4.jsonl.zstd";
+        fs::write(dir.join(name), b"one").unwrap();
+        let native = scan_dsh_sessions(&sessions).remove(0).source_path;
+        let legacy = format!("{}/./{name}", dir.display());
+        let mut config = SessionGraphConfig::isolated(temp.path().join("索引 #100%.db"));
+        config.dsh_sessions_root = Some(sessions);
+        let scan = |cfg: &SessionGraphConfig| DshScanner.scan(cfg).remove(0).source_path;
+        assert_eq!(scan(&config), native);
+        assert!(!config.index_path.exists());
+
+        let conn = Connection::open(&config.index_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+            INSERT INTO meta VALUES ('schema_version','4');
+            CREATE TABLE session (id, source, workspace, source_path, source_mtime, source_size);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session VALUES ('one','dsh','project',?1,1,3)",
+            [&legacy],
+        )
+        .unwrap();
+        assert_eq!(scan(&config), legacy);
+        assert_eq!(
+            DshScanner.scan_with_health(&config).items[0].source_path,
+            native
+        );
+        conn.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        let start = Instant::now();
+        assert_eq!(scan(&config), native);
+        let elapsed = start.elapsed();
+        conn.execute_batch("ROLLBACK").unwrap();
+
+        conn.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
+        drop(conn);
+        let siblings = || {
+            fs::read_dir(temp.path())
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect::<BTreeSet<_>>()
+        };
+        let before = siblings();
+        assert_eq!(scan(&config), legacy);
+        let side_effects = siblings() != before;
+        config.flock_db_path = Some(config.index_path.clone());
+        assert_eq!(scan(&config), native);
+        config.flock_db_path = None;
+        let conn = Connection::open(&config.index_path).unwrap();
+        conn.execute("INSERT INTO meta VALUES ('test','1')", [])
+            .unwrap();
+        assert_eq!(scan(&config), native);
+        drop(conn);
+        let forbidden = temp.path().join("sessiongraph/index.db");
+        fs::create_dir_all(forbidden.parent().unwrap()).unwrap();
+        fs::copy(&config.index_path, &forbidden).unwrap();
+        config.index_path = forbidden;
+        let reused_forbidden = scan(&config) != native;
+        assert!(
+            elapsed < Duration::from_secs(2) && !side_effects && !reused_forbidden,
+            "lock wait {elapsed:?}, changed siblings {side_effects}, read forbidden keys {reused_forbidden}"
+        );
+    }
+
     #[test]
     fn legacy_dsh_keys_require_one_unambiguous_match_and_preserve_native_file_path() {
         let root = tempfile::tempdir().unwrap();
@@ -1052,25 +1244,101 @@ mod tests {
         let mut items = scan_dsh_sessions(root.path());
         let file = items[0].file_path.clone();
         let native = items[0].source_path.clone();
-        let previous = |key: String| crate::write::ExistingSession {
-            id: "session".to_owned(),
-            source: "dsh".to_owned(),
-            workspace: "project".to_owned(),
-            source_path: key,
-            mtime: 0,
-            size: 3,
-        };
         let legacy = format!("{}/./{name}", dir.display());
-        let mut index =
-            crate::write::ExistingIndex::from([(legacy.clone(), previous(legacy.clone()))]);
-        preserve_dsh_index_keys(&mut items, &index);
+        preserve_dsh_index_keys(&mut items, vec![legacy.clone()]);
         assert_eq!(items[0].source_path, legacy);
         assert_eq!(items[0].file_path, file);
         let alternate = format!("{}//{name}", dir.display());
-        index.insert(alternate.clone(), previous(alternate));
         let mut fresh = scan_dsh_sessions(root.path());
-        preserve_dsh_index_keys(&mut fresh, &index);
+        preserve_dsh_index_keys(&mut fresh, vec![legacy, alternate]);
         assert_eq!(fresh[0].source_path, native);
+    }
+
+    #[test]
+    fn source_keys_preserve_virtual_ids_and_normalize_only_file_components() {
+        for (source, path) in [
+            ("grok", "cursor-vscdb://global/Item"),
+            ("grok", "cursor-vscdb://workspace/MyWorkspace/Item"),
+            ("flock_rooms", "flock-room://MyRoom"),
+            ("codebuddy", "codebuddy-db://conversations/Item"),
+        ] {
+            assert_eq!(source_key(source, path), Some((source, path.to_owned())));
+            assert_ne!(
+                source_key(source, path),
+                source_key(source, &path.to_lowercase())
+            );
+        }
+        assert_eq!(
+            source_key("xai", "file:///C:/Logs/Item.jsonl"),
+            source_key("grok", r"c:\logs\item.jsonl")
+        );
+        assert_eq!(
+            source_key("zai", r"C:\Dir#part\Db#Session"),
+            Some(("zcode", "c:/dir#part/db#Session".to_owned()))
+        );
+        let old = [
+            ("grok", "cursor-vscdb://global/Item"),
+            ("zcode", "C:/db#Item"),
+            ("grok", "live://Item"),
+        ];
+        assert!(source_key("zai", "C:/db").is_none());
+        let malformed = [("grok", "cursor-vscdb://workspace/ws/"), ("zai", "C:/db#")];
+        let plan = reconcile_legacy_source_paths(old, malformed);
+        assert!(plan.deleted.is_empty());
+        assert_eq!(plan.unresolved.len(), 3);
+    }
+
+    #[test]
+    fn exact_storage_key_is_occupied_even_if_source_specific_case_rules_differ() {
+        let key = r"C:\Db#Item";
+        let plan = reconcile_legacy_source_paths([("zcode", key)], [("grok", key)]);
+        assert!(plan.deleted.is_empty());
+        assert!(plan.unresolved.contains(&("zcode", key).into()));
+    }
+
+    #[test]
+    fn legacy_multi_root_scan_keeps_secondary_results_when_primary_is_missing() {
+        struct LegacyScanner(PathBuf);
+        impl SessionSourceScanner for LegacyScanner {
+            fn source_id(&self) -> &'static str {
+                "secondary"
+            }
+            fn root_path(&self, _: &SessionGraphConfig) -> Option<PathBuf> {
+                Some(self.0.join("missing"))
+            }
+            fn scan(&self, _: &SessionGraphConfig) -> Vec<DiscoveredSession> {
+                scan_dsh_sessions(&self.0)
+            }
+            fn parse(
+                &self,
+                _: &DiscoveredSession,
+                _: &ParseLimits,
+            ) -> Result<ParsedSession, String> {
+                unreachable!()
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("project/session");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("session.v4.jsonl.zstd"), b"one").unwrap();
+        let config = SessionGraphConfig::isolated(temp.path().join("index"));
+        let report = LegacyScanner(temp.path().to_owned()).scan_with_health(&config);
+        assert_eq!(report.items.len(), 1);
+        assert_eq!(report.health, ScanHealth::Partial);
+        assert_eq!(report.issues[0].health, ScanHealth::RootMissing);
+    }
+
+    #[test]
+    fn unreadable_room_schema_is_not_an_authoritative_empty_scan() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("rooms.db");
+        fs::write(&path, b"invalid database").unwrap();
+        let mut config = SessionGraphConfig::isolated(temp.path().join("index"));
+        config.flock_db_path = Some(path);
+        let report = FlockRoomsScanner.scan_with_health(&config);
+        assert!(report.items.is_empty());
+        assert_eq!(report.health, ScanHealth::Unverified);
+        assert!(!report.is_complete());
     }
 
     #[test]
