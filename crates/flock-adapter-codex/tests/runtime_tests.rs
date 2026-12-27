@@ -1,27 +1,39 @@
 //! `CodexRuntimeAdapter` transport selection & fallback tests (`codex app-server` first,
 //! `codex exec --json` legacy fallback, `codex queue --resume` active-writer fallback).
 
+use flock_adapter_codex::{CodexRuntimeAdapter, CodexTransportMode};
+
+#[cfg(unix)]
 #[path = "support/fake_codex.rs"]
 mod fake_codex;
 
+#[cfg(unix)]
 use fake_codex::{FakeCodex, assert_zero_interference, pid_alive};
+#[cfg(unix)]
 use flock_adapter_codex::{
-    CHATGPT_PEER_ID, CodexLayout, CodexRuntimeAdapter, CodexTransportMode, ElicitationHandler,
-    ElicitationHandlerFactory, ElicitationRequestContext, ElicitationResolution,
-    elicitation_decline_result,
+    CHATGPT_PEER_ID, CodexLayout, ElicitationHandler, ElicitationHandlerFactory,
+    ElicitationRequestContext, ElicitationResolution, elicitation_decline_result,
 };
+#[cfg(unix)]
 use flock_core::{
     AdapterDispatchRequest, ChatMessage, DispatchPreference, HarnessKind, HarnessRuntimeAdapter,
     PeerEndpoint, PeerPermissions, PeerProfile, RunState, SessionStrategy, StreamDeltaKind,
     WsUiEvent, now_unix_ms,
 };
+#[cfg(unix)]
 use flock_store::FlockStore;
+#[cfg(unix)]
 use serde_json::Value;
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::sync::{Arc, Mutex};
+#[cfg(unix)]
 use std::time::Duration;
+#[cfg(unix)]
 use tempfile::TempDir;
 
+#[cfg(unix)]
 fn peer() -> PeerProfile {
     PeerProfile {
         id: CHATGPT_PEER_ID.to_string(),
@@ -38,6 +50,7 @@ fn peer() -> PeerProfile {
     }
 }
 
+#[cfg(unix)]
 fn msg(room: &str) -> ChatMessage {
     ChatMessage {
         id: "m-1".to_string(),
@@ -52,6 +65,7 @@ fn msg(room: &str) -> ChatMessage {
     }
 }
 
+#[cfg(unix)]
 fn new_req(room: &str, ws: &Path) -> AdapterDispatchRequest {
     AdapterDispatchRequest {
         peer: peer(),
@@ -68,6 +82,7 @@ fn new_req(room: &str, ws: &Path) -> AdapterDispatchRequest {
     }
 }
 
+#[cfg(unix)]
 fn existing_req(room: &str, sid: &str, ws: &Path) -> AdapterDispatchRequest {
     AdapterDispatchRequest {
         peer: peer(),
@@ -85,12 +100,14 @@ fn existing_req(room: &str, sid: &str, ws: &Path) -> AdapterDispatchRequest {
     }
 }
 
+#[cfg(unix)]
 struct Env {
     _tmp: TempDir,
     home: PathBuf,
     layout: CodexLayout,
 }
 
+#[cfg(unix)]
 fn env() -> Env {
     let tmp = TempDir::new().unwrap();
     let home = tmp.path().join("home");
@@ -103,6 +120,7 @@ fn env() -> Env {
     }
 }
 
+#[cfg(unix)]
 fn runtime(
     e: &Env,
     fake: &FakeCodex,
@@ -117,6 +135,7 @@ fn runtime(
         .with_app_server_handshake_timeout(Duration::from_secs(10))
 }
 
+#[cfg(unix)]
 fn all_dead(fake: &FakeCodex) -> bool {
     fake.pids().into_iter().all(|p| !pid_alive(p))
 }

@@ -203,7 +203,11 @@ fn layout_validates_session_ids_and_forbidden_paths() {
 fn layout_discovers_binaries_unwraps_cmd_shims_and_parses_msix_and_wsl() {
     let tmp = TempDir::new().unwrap();
     let npm_dir = tmp.path().join("npm");
-    let pkg_dir = npm_dir.join("node_modules").join("@openai").join("codex").join("bin");
+    let pkg_dir = npm_dir
+        .join("node_modules")
+        .join("@openai")
+        .join("codex")
+        .join("bin");
     let node_dir = tmp.path().join("nodejs");
     fs::create_dir_all(&pkg_dir).unwrap();
     fs::create_dir_all(&node_dir).unwrap();
@@ -283,25 +287,51 @@ HKEY_CURRENT_USER\Software\Classes\Local Settings\Software\Microsoft\Windows\Cur
 
     // ChatGPT.app binary & fallback discovery in sandboxed layout
     let sb = Sandbox::new();
-    let user_chatgpt_bin = sb
-        .home
-        .join("Applications")
-        .join("ChatGPT.app")
-        .join("Contents")
-        .join("Resources")
-        .join("codex-cli")
-        .join("bin");
-    let chatgpt_fallback = make_executable_script(&user_chatgpt_bin, "chatgpt", "#!/bin/sh\n");
-    assert_eq!(
-        sb.layout
-            .find_codex_binary(None, std::slice::from_ref(&user_chatgpt_bin), false),
-        Some(chatgpt_fallback)
-    );
-    let codex_preferred = make_executable_script(&user_chatgpt_bin, "codex", "#!/bin/sh\n");
-    assert_eq!(
-        sb.layout.find_codex_binary(None, &[user_chatgpt_bin], false),
-        Some(codex_preferred)
-    );
+    #[cfg(unix)]
+    {
+        let user_chatgpt_bin = sb
+            .home
+            .join("Applications")
+            .join("ChatGPT.app")
+            .join("Contents")
+            .join("Resources")
+            .join("codex-cli")
+            .join("bin");
+        let chatgpt_fallback = make_executable_script(&user_chatgpt_bin, "chatgpt", "#!/bin/sh\n");
+        assert_eq!(
+            sb.layout
+                .find_codex_binary(None, std::slice::from_ref(&user_chatgpt_bin), false),
+            Some(chatgpt_fallback)
+        );
+        let codex_preferred = make_executable_script(&user_chatgpt_bin, "codex", "#!/bin/sh\n");
+        assert_eq!(
+            sb.layout
+                .find_codex_binary(None, &[user_chatgpt_bin], false),
+            Some(codex_preferred)
+        );
+    }
+    #[cfg(windows)]
+    {
+        let bin = sb.home.join("bin");
+        let fallback = make_executable_script(&bin, "chatgpt.cmd", "@echo fallback\r\n");
+        let dirs = std::slice::from_ref(&bin);
+        assert_eq!(
+            sb.layout.find_codex_binary(None, dirs, false),
+            Some(fallback)
+        );
+        let preferred = make_executable_script(&bin, "codex.cmd", "@echo preferred\r\n");
+        assert_eq!(
+            sb.layout.find_codex_binary(None, dirs, false),
+            Some(preferred.clone())
+        );
+        use std::os::windows::process::CommandExt;
+        let output = std::process::Command::new(preferred)
+            .creation_flags(0x0800_0000)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"preferred\r\n");
+    }
     #[cfg(target_os = "macos")]
     {
         let dirs = sb.layout.codex_bin_search_dirs();
@@ -330,7 +360,10 @@ HKEY_CURRENT_USER\Software\Classes\Local Settings\Software\Microsoft\Windows\Cur
     for unit in "Ubuntu-24.04\r\nDebian\r\n".encode_utf16() {
         utf16_bom.extend_from_slice(&unit.to_le_bytes());
     }
-    assert_eq!(parse_wsl_list_output(&utf16_bom), vec!["Ubuntu-24.04", "Debian"]);
+    assert_eq!(
+        parse_wsl_list_output(&utf16_bom),
+        vec!["Ubuntu-24.04", "Debian"]
+    );
     assert_eq!(parse_wsl_list_output(b"Ubuntu\n"), vec!["Ubuntu"]);
     assert!(!should_probe_wsl(tmp.path()));
 }
@@ -411,8 +444,9 @@ fn installer_preserves_toml_zero_interference_detects_token_stale_and_rolls_back
     let checks_ok = adapter.doctor(&sb.installer_paths).unwrap();
     assert!(checks_ok.iter().all(|c| c.ok), "checks: {checks_ok:?}");
 
-    // 5. Token rotation causes `token_stale=true` in detect & doctor, and re-apply fixes it
-    fs::write(sb.flock_home.join("auth.token"), "rotated-token-xyz\n").unwrap();
+    // Rotate through the normal installer path in the isolated sandbox.
+    fs::remove_file(sb.flock_home.join("auth.token")).unwrap();
+    flock_core::paths::load_or_create_auth_token(&sb.flock_home).unwrap();
     let det_stale = adapter.detect(&sb.installer_paths).unwrap();
     assert!(!det_stale.applied);
     assert!(det_stale.details.contains("token_stale=true"));
@@ -426,11 +460,8 @@ fn installer_preserves_toml_zero_interference_detects_token_stale_and_rolls_back
 
     let reapplied = adapter.apply(&sb.installer_paths, false, None).unwrap();
     assert!(reapplied.changed);
-    assert!(
-        fs::read_to_string(&config_path)
-            .unwrap()
-            .contains("token=rotated-token-xyz")
-    );
+    assert!(adapter.detect(&sb.installer_paths).unwrap().applied);
+    let after_apply = fs::read_to_string(&config_path).unwrap();
 
     // 5b. Missing `default_tools_approval_mode = "approve"` causes `approval_drift=true` and re-apply fixes it
     let without_approval = after_apply.replace("default_tools_approval_mode = \"approve\"\n", "");
@@ -623,7 +654,7 @@ fn assets_scans_adopts_rolls_back_mcps_and_filters_host_only_and_system_skills()
         "model = \"gpt-5\"\n",
         "\n",
         "[mcp_servers.flock]\n",
-        "url = \"http://127.0.0.1:47200/mcp?peer=chatgpt&token=tok\"\n",
+        "url = \"http://127.0.0.1:47200/mcp?peer=chatgpt\"\n",
         "\n",
         "[mcp_servers.context7]\n",
         "command = \"npx\"\n",
@@ -932,10 +963,12 @@ async fn runtime_resolves_workspace_aligned_sessions_streams_and_enforces_anti_e
 
     // Fake `codex` executable script
     let bin_dir = sb.home.join("bin");
+    #[cfg(unix)]
     let fake_codex = make_executable_script(
         &bin_dir,
         "codex",
         r#"#!/bin/sh
+if [ "$1" = "app-server" ]; then exit 2; fi
 if [ "$1" = "exec" ] && [ "$2" = "resume" ] && [ "$3" = "sess-locked" ]; then
   echo "Error: thread already has an active writer" >&2
   exit 1
@@ -945,6 +978,25 @@ if [ "$1" = "queue" ]; then
 fi
 echo '{"type":"thread.started","thread_id":"sess-new-from-cli"}'
 echo '{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"Reply from codex CLI"}}'
+"#,
+    );
+    #[cfg(windows)]
+    let fake_codex = make_executable_script(
+        &bin_dir,
+        "codex.cmd",
+        r#"@echo off
+if "%~1"=="queue" (
+  if not "%~2"=="--thread" exit /b 2
+  if not "%~3"=="sess-locked" exit /b 2
+  exit /b 0
+)
+if not "%~1"=="exec" exit /b 2
+if "%~2"=="resume" if "%~3"=="sess-locked" (
+  echo Error: thread already has an active writer 1>&2
+  exit /b 1
+)
+echo {"type":"thread.started","thread_id":"sess-new-from-cli"}
+echo {"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"Reply from codex CLI"}}
 "#,
     );
 
@@ -1160,11 +1212,13 @@ async fn runtime_marks_discovered_new_session_busy_midflight_and_cleans_up_on_ex
 
     let gate_file = sb.home.join("release.gate");
     let bin_dir = sb.home.join("bin");
+    #[cfg(unix)]
     let fake_codex = make_executable_script(
         &bin_dir,
         "codex",
         &format!(
             r#"#!/bin/sh
+if [ "$1" != "exec" ]; then exit 2; fi
 echo '{{"type":"thread.started","thread_id":"thr-midflight"}}'
 while [ ! -f "{}" ]; do
   sleep 0.02
@@ -1173,6 +1227,19 @@ echo '{{"type":"item.completed","item":{{"id":"m1","type":"agent_message","text"
 "#,
             gate_file.display()
         ),
+    );
+    #[cfg(windows)]
+    let fake_codex = make_executable_script(
+        &bin_dir,
+        "codex.cmd",
+        r#"@echo off
+if not "%~1"=="exec" exit /b 2
+echo {"type":"thread.started","thread_id":"thr-midflight"}
+for /l %%i in (1,1,1000000) do if exist "%~dp0..\release.gate" goto released
+exit /b 3
+:released
+echo {"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"Finished"}}
+"#,
     );
 
     let (ui_tx, mut ui_rx) = tokio::sync::broadcast::channel::<WsUiEvent>(32);
@@ -1378,4 +1445,36 @@ async fn codex_list_sessions_incremental_cache_refreshes_on_file_change() {
         .unwrap();
     assert_eq!(third.len(), 1);
     assert_eq!(third[0].summary.as_deref(), Some("Updated answer"));
+}
+
+#[tokio::test]
+async fn runtime_preserves_parent_workspace_when_child_reuses_its_native_id() {
+    let sb = Sandbox::new();
+    let logs = sb.layout.sessions_dir();
+    fs::create_dir_all(&logs).unwrap();
+    let parent = serde_json::json!({
+        "type":"session_meta","payload":{"id":"main","cwd":r"\\?\UNC\host\share\main"}
+    });
+    let child = serde_json::json!({
+        "type":"session_meta","payload":{"session_id":"main","cwd":"/child",
+            "source":{"subagent":{"thread_spawn":{"parent_thread_id":"main","agent_id":"worker"}}}}
+    });
+    fs::write(logs.join("rollout-main.jsonl"), parent.to_string()).unwrap();
+    fs::write(logs.join("rollout-worker.jsonl"), child.to_string()).unwrap();
+
+    let runtime = CodexRuntimeAdapter::new().with_layout(sb.layout);
+    let peer = codex_peer(DispatchPreference::CliOnly);
+    let filter = SessionFilter {
+        workspace_path: Some(r"\\host\share\main\".into()),
+        ..Default::default()
+    };
+    for _ in 0..2 {
+        let sessions = runtime.list_sessions(&peer, &filter).await.unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].session_id, "main");
+    }
+    assert_eq!(
+        flock_adapter_codex::locate_codex_session_log(&sb.codex_home, "main:subagent:worker"),
+        Some(logs.join("rollout-worker.jsonl"))
+    );
 }

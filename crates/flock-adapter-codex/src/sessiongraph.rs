@@ -9,11 +9,12 @@
 //! and delegates both indexing and on-demand `WorkRecordResult` extraction to [`crate::session_log`].
 
 use crate::layout::{
-    CHATGPT_PEER_ID, CodexLayout, running_wsl_codex_homes, should_probe_wsl, validate_session_id,
+    CHATGPT_PEER_ID, CodexLayout, is_absolute_workspace, normalize_workspace_key,
+    running_wsl_codex_homes, should_probe_wsl, validate_session_id,
 };
 use crate::session_log::{
     codex_fallback_id, extract_work_record_from_codex_log, is_codex_rollout, parse_codex_log_file,
-    read_codex_titles, to_parsed_session,
+    read_codex_titles, read_identity, rollout_stem, to_parsed_session,
 };
 use flock_sessiongraph::{
     DiscoveredPayload, DiscoveredSession, DiscoveredWorkspace, ParseLimits, ParsedSession,
@@ -124,7 +125,7 @@ impl SessionSourceScanner for CodexSessionScanner {
         let mut seen: HashSet<String> = HashSet::new();
         for root in &self.resolve_codex_roots() {
             for ws in scan_codex_registered_workspaces(root) {
-                let norm = normalize_ws_key(&ws.workspace);
+                let norm = normalize_workspace_key(&ws.workspace);
                 if seen.insert(norm) {
                     out.push(ws);
                 }
@@ -175,25 +176,23 @@ impl SessionSourceScanner for CodexSessionScanner {
 /// Scans `<codex_root>/archived_sessions/` (depth 0) and `<codex_root>/sessions/` (depth 3)
 /// for Codex rollout logs (`rollout-*.jsonl` and `rollout-*.jsonl.zst`).
 pub fn scan_codex_sessions(codex_root: &Path) -> Vec<DiscoveredSession> {
-    let mut raw_files = Vec::new();
-    collect_codex_logs(&codex_root.join("archived_sessions"), 0, &mut raw_files);
-    collect_codex_logs(&codex_root.join("sessions"), 3, &mut raw_files);
-
-    let mut found: Vec<DiscoveredSession> = raw_files
+    let mut found: Vec<DiscoveredSession> = rollout_paths(codex_root)
         .into_iter()
-        .map(|(session_dir, file_path, mtime, size)| {
+        .filter_map(|file_path| {
+            let metadata = fs::metadata(&file_path).ok()?;
+            let session_dir = file_path.parent()?.to_owned();
             let id_fallback = codex_fallback_id(&file_path);
-            DiscoveredSession {
+            Some(DiscoveredSession {
                 source: CHATGPT_PEER_ID,
                 source_path: file_path.to_string_lossy().into_owned(),
                 session_dir,
                 file_path: file_path.clone(),
-                workspace_fallback: CHATGPT_PEER_ID.to_owned(),
+                workspace_fallback: String::new(),
                 id_fallback,
-                mtime,
-                size,
+                mtime: mtime_millis(&metadata),
+                size: metadata.len() as i64,
                 payload: DiscoveredPayload::File(file_path),
-            }
+            })
         })
         .collect();
 
@@ -206,48 +205,40 @@ pub fn locate_codex_session_log(codex_root: &Path, session_id: &str) -> Option<P
     if !validate_session_id(session_id) {
         return None;
     }
-    let trimmed = session_id.trim();
-    for (dir, depth) in [
-        (codex_root.join("sessions"), 3u32),
-        (codex_root.join("archived_sessions"), 0u32),
-    ] {
-        if let Some(found) = walk_codex_for_session(&dir, depth, trimmed) {
-            return Some(found);
-        }
-    }
-    None
-}
-
-fn walk_codex_for_session(dir: &Path, depth: u32, session_id: &str) -> Option<PathBuf> {
-    let entries = fs::read_dir(dir).ok()?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        if file_type.is_dir() {
-            if depth > 0
-                && let Some(found) = walk_codex_for_session(&path, depth - 1, session_id)
-            {
-                return Some(found);
-            }
-            continue;
-        }
-        if !file_type.is_file() {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if is_codex_rollout(&name).is_none() {
-            continue;
-        }
-        if codex_fallback_id(&path) == session_id || name.contains(session_id) {
+    let id = session_id.trim();
+    // Check exact filenames first, without statting or opening unrelated
+    // files. Only inspect their headers when looking up a metadata alias.
+    let (named, others): (Vec<_>, Vec<_>) =
+        rollout_paths(codex_root).into_iter().partition(|path| {
+            codex_fallback_id(path) == id
+                || path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| rollout_stem(name) == id)
+        });
+    for path in named {
+        // A delegated rollout may repeat the parent's filename suffix.
+        if !read_identity(&path).is_some_and(|meta| meta.parent_session.as_deref() == Some(id)) {
             return Some(path);
         }
     }
-    None
+    others.into_iter().find(|path| {
+        read_identity(path).is_some_and(|meta| {
+            meta.parent_session.as_deref() != Some(id)
+                && (meta.session_id.as_deref() == Some(id)
+                    || meta.index_id(&codex_fallback_id(path)) == id)
+        })
+    })
 }
 
-fn collect_codex_logs(directory: &Path, depth: u32, out: &mut Vec<(PathBuf, PathBuf, i64, i64)>) {
+fn rollout_paths(codex_root: &Path) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    collect_codex_logs(&codex_root.join("sessions"), 3, &mut paths);
+    collect_codex_logs(&codex_root.join("archived_sessions"), 0, &mut paths);
+    paths
+}
+
+fn collect_codex_logs(directory: &Path, depth: u32, out: &mut Vec<PathBuf>) {
     let entries = match fs::read_dir(directory) {
         Ok(entries) => entries,
         Err(_) => return,
@@ -269,15 +260,7 @@ fn collect_codex_logs(directory: &Path, depth: u32, out: &mut Vec<(PathBuf, Path
         if is_codex_rollout(&entry.file_name().to_string_lossy()).is_none() {
             continue;
         }
-        let Ok(metadata) = fs::metadata(&path) else {
-            continue;
-        };
-        out.push((
-            directory.to_path_buf(),
-            path,
-            mtime_millis(&metadata),
-            metadata.len() as i64,
-        ));
+        out.push(path);
     }
 }
 
@@ -290,24 +273,6 @@ fn mtime_millis(metadata: &fs::Metadata) -> i64 {
         .unwrap_or(0)
 }
 
-fn normalize_ws_key(path: &str) -> String {
-    let t = path.trim().replace('\\', "/");
-    let t = t.trim_end_matches('/');
-    if t.is_empty() {
-        "/".to_owned()
-    } else if cfg!(windows) {
-        t.to_ascii_lowercase()
-    } else {
-        t.to_owned()
-    }
-}
-
-fn is_absolute_workspace(path: &str) -> bool {
-    let t = path.trim();
-    t.starts_with('/')
-        || (t.len() >= 3 && t.as_bytes()[1] == b':' && (t.as_bytes()[2] == b'\\' || t.as_bytes()[2] == b'/'))
-}
-
 fn merge_codex_workspace(
     by_key: &mut HashMap<String, DiscoveredWorkspace>,
     workspace: &str,
@@ -318,7 +283,7 @@ fn merge_codex_workspace(
     if !is_absolute_workspace(trimmed) {
         return;
     }
-    let key = normalize_ws_key(trimmed);
+    let key = normalize_workspace_key(trimmed);
     let entry = by_key.entry(key).or_insert_with(|| DiscoveredWorkspace {
         source: CHATGPT_PEER_ID,
         workspace: trimmed.to_owned(),
@@ -359,13 +324,12 @@ fn ingest_codex_state_kv(
                 }
             }
         }
-    } else if key.starts_with("electron-owner-value:electron-saved-workspace-roots:")
-        || key.starts_with("electron-owner-value:active-workspace-roots:")
+    } else if (key.starts_with("electron-owner-value:electron-saved-workspace-roots:")
+        || key.starts_with("electron-owner-value:active-workspace-roots:"))
+        && let Some(arr) = val.as_array()
     {
-        if let Some(arr) = val.as_array() {
-            for rp in arr.iter().filter_map(Value::as_str) {
-                merge_codex_workspace(by_key, rp, None, fallback_mtime);
-            }
+        for rp in arr.iter().filter_map(Value::as_str) {
+            merge_codex_workspace(by_key, rp, None, fallback_mtime);
         }
     }
 }

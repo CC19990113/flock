@@ -1,25 +1,28 @@
 //! Unified OpenAI Codex rollout log parser shared by [`crate::sessiongraph::CodexSessionScanner`],
 //! on-demand [`WorkRecordResult`] extraction, and [`crate::runtime::CodexRuntimeAdapter`].
 //!
-//! Supports both plain `.jsonl` and compressed `.jsonl.zst` (including multi-frame zstd via
-//! [`flock_sessiongraph::decode::decompress_session_log`]).
+//! Plain and multi-frame zstd inputs share the same strict physical-line decoder.
 
-use crate::layout::CHATGPT_PEER_ID;
+mod tool_result;
+
+use crate::layout::{CHATGPT_PEER_ID, is_absolute_workspace};
 use chrono::DateTime;
-use flock_sessiongraph::decode::decompress_session_log;
 use flock_sessiongraph::parse::format_tool_result_text;
 use flock_sessiongraph::{
     ParseLimits, ParsedEntry, ParsedSession, WorkRecordRequest, WorkRecordResult, WorkRecordStep,
     WorkStepKind,
 };
-use serde_json::Value;
-use std::collections::HashMap;
+use serde::Deserialize;
+use serde_json::{Value, value::RawValue};
+use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
 
 const MAX_WORK_STEP_CHARS: usize = 8_000;
 const DEFAULT_MAX_WORK_STEPS: usize = 100;
-const TIME_MATCH_WINDOW_MS: i64 = 10 * 60 * 1_000;
+const MAX_DECOMPRESSED_BYTES: u64 = 64 * 1024 * 1024;
+const TIME_MATCH_WINDOW_MS: u64 = 10 * 60 * 1_000;
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
 
 const INJECTED_BLOCKS: [(&str, &str); 4] = [
@@ -51,11 +54,14 @@ pub fn codex_fallback_id(file_path: &Path) -> String {
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let stem = name
-        .strip_suffix(".jsonl.zst")
-        .or_else(|| name.strip_suffix(".jsonl"))
-        .unwrap_or(&name);
+    let stem = rollout_stem(&name);
     trailing_uuid(stem).unwrap_or(stem).to_owned()
+}
+
+pub(super) fn rollout_stem(name: &str) -> &str {
+    name.strip_suffix(".jsonl.zst")
+        .or_else(|| name.strip_suffix(".jsonl"))
+        .unwrap_or(name)
 }
 
 fn trailing_uuid(text: &str) -> Option<&str> {
@@ -69,7 +75,11 @@ fn trailing_uuid(text: &str) -> Option<&str> {
             at += 1;
         }
         let end = at + width;
-        if !tail[at..end].bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        if !tail
+            .get(at..end)?
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit())
+        {
             return None;
         }
         at = end;
@@ -77,33 +87,53 @@ fn trailing_uuid(text: &str) -> Option<&str> {
     Some(tail)
 }
 
-/// Reads `<codex_root>/session_index.jsonl` into a `session_id -> thread_name` map.
-pub fn read_codex_titles(codex_root: &Path) -> HashMap<String, String> {
-    let mut titles = HashMap::new();
-    let Ok(text) = fs::read_to_string(codex_root.join("session_index.jsonl")) else {
-        return titles;
-    };
-    for line in text.split('\n') {
-        let line = line.trim();
+// Consume the BOM opportunity before discarding a corrupt first line.
+// Keep physical line numbers for records without an explicit ordinal.
+fn visit_lines(
+    mut reader: impl BufRead,
+    mut visit: impl FnMut(i64, &str) -> bool,
+) -> io::Result<()> {
+    let mut bytes = Vec::new();
+    let mut first = true;
+    let mut seq = 0;
+    loop {
+        bytes.clear();
+        if reader.read_until(b'\n', &mut bytes)? == 0 {
+            break;
+        }
+        seq += 1;
+        let Ok(line) = std::str::from_utf8(&bytes) else {
+            first = false;
+            continue;
+        };
+        let mut line = line.trim();
         if line.is_empty() {
             continue;
         }
-        let Ok(record) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        if !record.is_object() {
-            continue;
+        if first {
+            first = false;
+            line = line.strip_prefix('\u{feff}').unwrap_or(line).trim_start();
         }
-        let Some(id) = record.get("id").and_then(Value::as_str) else {
-            continue;
-        };
-        let Some(title) = record.get("thread_name").and_then(Value::as_str) else {
-            continue;
-        };
-        let trimmed = title.trim();
-        if !trimmed.is_empty() {
-            titles.insert(id.to_owned(), trimmed.to_owned());
+        if !visit(seq, line) {
+            break;
         }
+    }
+    Ok(())
+}
+
+/// Read titles without losing earlier records when the last write was interrupted.
+pub fn read_codex_titles(codex_root: &Path) -> HashMap<String, String> {
+    let mut titles = HashMap::new();
+    if let Ok(file) = fs::File::open(codex_root.join("session_index.jsonl")) {
+        let _ = visit_lines(BufReader::new(file), |_, line| {
+            if let Ok(record) = serde_json::from_str::<Value>(line)
+                && let Some(id) = nonempty(&record, "id")
+                && let Some(title) = nonempty(&record, "thread_name")
+            {
+                titles.insert(id.to_owned(), title.to_owned());
+            }
+            true
+        });
     }
     titles
 }
@@ -174,7 +204,13 @@ pub struct CodexLogEntry {
 /// Complete single-pass parse of a Codex rollout log.
 #[derive(Debug, Clone, Default)]
 pub struct ParsedCodexLog {
+    /// Native Codex ID for CLI resume. SessionGraph uses index_id for delegated sessions.
     pub session_id: Option<String>,
+    pub parent_session: Option<String>,
+    pub origin: Option<String>,
+    pub agent_preset: Option<String>,
+    pub agent_id: Option<String>,
+    pub agent_nickname: Option<String>,
     pub cwd: String,
     pub originator: Option<String>,
     pub created_at: i64,
@@ -186,305 +222,519 @@ pub struct ParsedCodexLog {
     pub turns: Vec<CodexParsedTurn>,
 }
 
-/// Reads and parses a Codex rollout log file (`.jsonl` or `.jsonl.zst`).
-pub fn parse_codex_log_file(path: &Path) -> Result<ParsedCodexLog, String> {
-    let buffer = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    let is_zst = path.to_string_lossy().ends_with(".zst")
-        || path.to_string_lossy().ends_with(".zstd")
-        || buffer.starts_with(&ZSTD_MAGIC);
-    parse_codex_log_bytes(&buffer, !is_zst)
+fn nonempty<'a>(v: &'a Value, field: &str) -> Option<&'a str> {
+    string_field(v, field)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
 }
 
-/// Parses raw bytes (plain JSONL or zstd-compressed JSONL) into [`ParsedCodexLog`].
-pub fn parse_codex_log_bytes(buffer: &[u8], is_plain_jsonl: bool) -> Result<ParsedCodexLog, String> {
-    if is_plain_jsonl {
-        Ok(parse_codex_jsonl(&String::from_utf8_lossy(buffer)))
-    } else {
-        let raw = decompress_session_log(buffer)?;
-        Ok(parse_codex_jsonl(&String::from_utf8_lossy(&raw)))
+impl ParsedCodexLog {
+    fn set_identity(&mut self, meta: &Value) {
+        self.session_id = nonempty(meta, "session_id")
+            .or_else(|| nonempty(meta, "id"))
+            .map(str::to_owned);
+        self.originator = nonempty(meta, "originator").map(str::to_owned);
+        let source = &meta["source"];
+        let sub = &source["subagent"];
+        let spawn = &sub["thread_spawn"];
+        let field = |key: &str| {
+            [spawn, sub, meta, source]
+                .into_iter()
+                .find_map(|v| nonempty(v, key))
+        };
+        let parent = field("parent_thread_id")
+            .or_else(|| field("parent_session_id"))
+            .or_else(|| field("parent_session"))
+            .or_else(|| field("parent_id"));
+        let fork = field("forked_from_id");
+        self.parent_session = parent.or(fork).map(str::to_owned);
+        self.agent_id = field("agent_id")
+            .or_else(|| nonempty(spawn, "thread_id"))
+            .or_else(|| nonempty(spawn, "session_id"))
+            .map(str::to_owned);
+        self.agent_nickname = field("agent_nickname").map(str::to_owned);
+        self.agent_preset = field("agent_role")
+            .or_else(|| field("agent_preset"))
+            .or_else(|| field("agent_nickname"))
+            .map(str::to_owned);
+        self.origin = if !sub.is_null()
+            || source.as_str() == Some("subagent")
+            || (parent.is_some() && fork.is_none())
+        {
+            Some("subagent".into())
+        } else if fork.is_some() {
+            Some("fork".into())
+        } else {
+            None
+        };
     }
+
+    pub(super) fn index_id(&self, fallback: &str) -> String {
+        let native = self
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let Some(parent) = self.parent_session.as_deref() else {
+            return native.unwrap_or(fallback).to_owned();
+        };
+        let kind = self.origin.as_deref().unwrap_or("subagent");
+        let agent = self
+            .agent_id
+            .as_deref()
+            .or(native.filter(|id| *id != parent))
+            .or(self.agent_nickname.as_deref())
+            .unwrap_or(fallback);
+        format!("{parent}:{kind}:{agent}")
+    }
+}
+
+#[derive(Deserialize)]
+struct Record<'a> {
+    #[serde(rename = "type")]
+    kind: String,
+    timestamp: Option<String>,
+    ordinal: Option<i64>,
+    #[serde(borrow)]
+    payload: &'a RawValue,
+}
+
+// The default zstd reader continues across frame boundaries. Apply one budget
+// to the entire decoded stream, including lines skipped by the JSON parser.
+fn visit_zstd(
+    reader: impl BufRead,
+    max_bytes: u64,
+    visit: impl FnMut(i64, &str) -> bool,
+) -> io::Result<()> {
+    let mut decoder = zstd::stream::read::Decoder::with_buffer(reader)?;
+    decoder.window_log_max(MAX_DECOMPRESSED_BYTES.ilog2())?;
+    let mut limited = decoder.take(max_bytes + 1);
+    visit_lines(BufReader::new(&mut limited), visit)?;
+    if limited.limit() == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Codex rollout exceeds decompression limit of {max_bytes} bytes"),
+        ));
+    }
+    Ok(())
+}
+
+fn visit_file(path: &Path, visit: impl FnMut(i64, &str) -> bool) -> io::Result<()> {
+    let mut reader = BufReader::new(fs::File::open(path)?);
+    if matches!(
+        path.extension().and_then(|e| e.to_str()),
+        Some("zst" | "zstd")
+    ) || reader.fill_buf()?.starts_with(&ZSTD_MAGIC)
+    {
+        visit_zstd(reader, MAX_DECOMPRESSED_BYTES, visit)
+    } else {
+        visit_lines(reader, visit)
+    }
+}
+
+/// Stop at the metadata header when locating a session without indexing its history.
+pub(super) fn read_identity(path: &Path) -> Option<ParsedCodexLog> {
+    let mut identity = None;
+    visit_file(path, |_, line| {
+        if let Ok(record) = serde_json::from_str::<Record>(line)
+            && record.kind == "session_meta"
+            && let Ok(meta) = serde_json::from_str::<Value>(record.payload.get())
+            && meta.is_object()
+        {
+            let mut log = ParsedCodexLog::default();
+            log.set_identity(&meta);
+            identity = Some(log);
+            return false;
+        }
+        true
+    })
+    .ok()?;
+    identity
+}
+
+/// Reads and parses a plain or zstd-compressed Codex rollout.
+pub fn parse_codex_log_file(path: &Path) -> Result<ParsedCodexLog, String> {
+    let mut parser = RolloutParser::default();
+    visit_file(path, |seq, line| parser.line(seq, line))
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    Ok(parser.finish())
+}
+
+/// Parses raw bytes, validating each physical line independently.
+pub fn parse_codex_log_bytes(
+    buffer: &[u8],
+    is_plain_jsonl: bool,
+) -> Result<ParsedCodexLog, String> {
+    let mut parser = RolloutParser::default();
+    let visit = |seq, line: &str| parser.line(seq, line);
+    if is_plain_jsonl {
+        visit_lines(buffer, visit)
+    } else {
+        visit_zstd(buffer, MAX_DECOMPRESSED_BYTES, visit)
+    }
+    .map_err(|e| e.to_string())?;
+    Ok(parser.finish())
 }
 
 /// Parses decompressed Codex rollout JSONL text in a single pass.
 pub fn parse_codex_jsonl(text: &str) -> ParsedCodexLog {
-    let mut meta: Option<Value> = None;
-    let mut turn_seq = 0i64;
-    let mut last_turn_id: Option<String> = None;
-    let mut last_at = 0i64;
-    let mut first_at: Option<i64> = None;
-    let mut entries: Vec<CodexLogEntry> = Vec::new();
-    let mut turns: Vec<CodexParsedTurn> = Vec::new();
-    let mut tool_names: HashMap<String, String> = HashMap::new();
-    let mut first_user_text: Option<String> = None;
-    let mut last_assistant_text: Option<String> = None;
+    parse_codex_log_bytes(text.as_bytes(), true).expect("reading a byte slice cannot fail")
+}
 
-    for (idx, raw_line) in text.split('\n').enumerate() {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let Ok(record) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        if !record.is_object() {
-            continue;
-        }
+#[derive(Default)]
+struct TurnState {
+    id: Option<String>,
+    started: bool,
+    closed: bool,
+    // Track the two representations of one user message, in either order.
+    user: Option<(usize, Option<bool>)>,
+    last_assistant_was_event: bool,
+}
 
-        let time = time_field(&record);
+#[derive(Default)]
+struct RolloutParser {
+    log: ParsedCodexLog,
+    first_at: Option<i64>,
+    state: TurnState,
+    // Coordinates of the initiating step retain its name and failure state
+    // without copying either into another per-call record.
+    calls: HashMap<String, (usize, usize)>,
+    completed: HashSet<String>,
+}
+
+#[derive(Clone, Copy)]
+struct Stamp {
+    seq: i64,
+    time: i64,
+}
+
+impl Stamp {
+    fn step(self, kind: WorkStepKind) -> WorkRecordStep {
+        WorkRecordStep {
+            seq: self.seq,
+            time: self.time,
+            kind,
+            text: None,
+            call_id: None,
+            tool_name: None,
+            tool_input: None,
+            tool_output: None,
+            is_error: None,
+        }
+    }
+
+    fn entry(self, turn: usize, kind: CodexLogEntryKind) -> CodexLogEntry {
+        CodexLogEntry {
+            seq: self.seq,
+            time: self.time,
+            turn: turn as i64 + 1,
+            kind,
+        }
+    }
+}
+
+impl RolloutParser {
+    fn finish(mut self) -> ParsedCodexLog {
+        if self.log.created_at == 0 {
+            self.log.created_at = self.first_at.unwrap_or_default();
+        }
+        self.log.last_at = self.log.last_at.max(self.log.created_at);
+        self.log.turn_count = self.log.turns.len() as i64;
+        self.log
+    }
+
+    fn line(&mut self, seq: i64, line: &str) -> bool {
+        if let Ok(record) = serde_json::from_str::<Record>(line) {
+            self.record(seq, record);
+        }
+        true
+    }
+
+    fn record(&mut self, seq: i64, record: Record<'_>) {
+        let time = record.timestamp.as_deref().and_then(parse_time);
         if let Some(t) = time {
-            if first_at.is_none_or(|first| t < first) {
-                first_at = Some(t);
-            }
-            if t > last_at {
-                last_at = t;
-            }
+            self.first_at = Some(self.first_at.map_or(t, |first| first.min(t)));
+            self.log.last_at = self.log.last_at.max(t);
         }
-        let event_time = time.unwrap_or(last_at);
-        let seq = number_field(&record, "ordinal").unwrap_or((idx + 1) as i64);
-        let payload = record.get("payload").filter(|value| value.is_object());
-
-        match string_field(&record, "type").unwrap_or("") {
-            "session_meta" => {
-                meta = payload.cloned();
-            }
-            "turn_context" => {
-                if let Some(p) = payload
-                    && let Some(turn_id) = string_field(p, "turn_id")
-                    && last_turn_id.as_deref() != Some(turn_id)
-                {
-                    turn_seq += 1;
-                    last_turn_id = Some(turn_id.to_owned());
-                    turns.push(CodexParsedTurn::new(turn_seq, event_time));
+        let stamp = Stamp {
+            seq: record.ordinal.unwrap_or(seq),
+            time: time.unwrap_or(self.log.last_at),
+        };
+        let raw = record.payload.get();
+        // Route results before constructing a Value: media data must stay borrowed.
+        if record.kind == "response_item"
+            && let Some(result) = tool_result::parse(raw)
+        {
+            self.result(stamp, result);
+            return;
+        }
+        let Ok(p) = serde_json::from_str::<Value>(raw) else {
+            return;
+        };
+        let turn_id = nonempty(&p, "turn_id");
+        match record.kind.as_str() {
+            "session_meta" | "turn_context" => {
+                if let Some(cwd) = nonempty(&p, "cwd").filter(|s| is_absolute_workspace(s)) {
+                    self.log.cwd = cwd.to_owned();
+                }
+                if record.kind == "session_meta" && p.is_object() {
+                    self.log.set_identity(&p);
+                    self.log.created_at = time_field(&p).unwrap_or_default();
+                } else if turn_id.is_some() {
+                    self.turn(stamp, turn_id, self.state.closed);
                 }
             }
-            "response_item" => {
-                let Some(p) = payload else {
-                    continue;
-                };
-                if turns.is_empty() {
-                    turn_seq = 1;
-                    turns.push(CodexParsedTurn::new(1, event_time));
-                }
-                let turn = turns.last_mut().expect("turns non-empty");
-                turn.touch_time(event_time);
-                let current_turn_idx = turn.turn_index;
+            "event_msg" => self.event(stamp, &p),
+            "response_item" => self.response(stamp, &p),
+            _ => {}
+        }
+    }
 
-                match string_field(p, "type").unwrap_or("") {
-                    "message" => {
-                        let role = string_field(p, "role").unwrap_or("");
-                        if role == "developer" {
-                            continue;
-                        }
-                        let raw_msg = message_text(p.get("content"));
-                        if role == "user" {
-                            let cleaned = strip_tag_blocks(&raw_msg, &INJECTED_BLOCKS);
-                            if !cleaned.trim().is_empty() {
-                                if first_user_text.is_none() {
-                                    first_user_text = Some(cleaned.clone());
-                                }
-                                entries.push(CodexLogEntry {
-                                    seq,
-                                    time: event_time,
-                                    turn: current_turn_idx,
-                                    kind: CodexLogEntryKind::User { text: cleaned },
-                                });
-                            }
-                        } else if role == "assistant" && !raw_msg.trim().is_empty() {
-                            last_assistant_text = Some(raw_msg.clone());
-                            turn.assistant_texts.push(raw_msg.clone());
-                            turn.steps.push(WorkRecordStep {
-                                seq,
-                                time: event_time,
-                                kind: WorkStepKind::Text,
-                                text: Some(raw_msg.clone()),
-                                call_id: None,
-                                tool_name: None,
-                                tool_input: None,
-                                tool_output: None,
-                                is_error: None,
-                            });
-                            entries.push(CodexLogEntry {
-                                seq,
-                                time: event_time,
-                                turn: current_turn_idx,
-                                kind: CodexLogEntryKind::Assistant { text: raw_msg },
-                            });
-                        }
-                    }
-                    "reasoning" => {
-                        let thinking = extract_codex_reasoning(p);
-                        if !thinking.trim().is_empty() {
-                            turn.steps.push(WorkRecordStep {
-                                seq,
-                                time: event_time,
-                                kind: WorkStepKind::Thinking,
-                                text: Some(thinking),
-                                call_id: None,
-                                tool_name: None,
-                                tool_input: None,
-                                tool_output: None,
-                                is_error: None,
-                            });
-                        }
-                    }
-                    "function_call" => {
-                        let name = string_field(p, "name").unwrap_or("tool").to_owned();
-                        let call_id = string_field(p, "call_id").map(str::to_owned);
-                        if let Some(ref cid) = call_id {
-                            tool_names.insert(cid.clone(), name.clone());
-                        }
-                        let args_val = p.get("arguments");
-                        let input = argument_text(args_val);
-                        if name.contains("flock_send")
-                            && let Some(content) = extract_flock_send_content(args_val)
-                        {
-                            turn.flock_send_contents.push(content);
-                        }
-                        let tool_entry = call_text(&name, (!input.trim().is_empty()).then_some(input.as_str()));
-                        entries.push(CodexLogEntry {
-                            seq,
-                            time: event_time,
-                            turn: current_turn_idx,
-                            kind: CodexLogEntryKind::Tool { text: tool_entry },
-                        });
-                        turn.steps.push(WorkRecordStep {
-                            seq,
-                            time: event_time,
-                            kind: WorkStepKind::ToolCall,
-                            text: None,
-                            call_id,
-                            tool_name: Some(name),
-                            tool_input: (!input.trim().is_empty()).then_some(input),
-                            tool_output: None,
-                            is_error: None,
-                        });
-                    }
-                    "function_call_output" | "custom_tool_call_output" => {
-                        let call_id = string_field(p, "call_id").map(str::to_owned);
-                        let tool_name = string_field(p, "name")
-                            .map(str::to_owned)
-                            .or_else(|| {
-                                call_id
-                                    .as_ref()
-                                    .and_then(|cid| tool_names.get(cid).cloned())
-                            });
-                        let output = argument_text(p.get("output"));
-                        let is_err = p.get("is_error").and_then(Value::as_bool);
-                        if !output.trim().is_empty() {
-                            entries.push(CodexLogEntry {
-                                seq,
-                                time: event_time,
-                                turn: current_turn_idx,
-                                kind: CodexLogEntryKind::ToolResult {
-                                    tool_name: tool_name.clone(),
-                                    output: output.clone(),
-                                    is_error: is_err,
-                                },
-                            });
-                            turn.steps.push(WorkRecordStep {
-                                seq,
-                                time: event_time,
-                                kind: WorkStepKind::ToolResult,
-                                text: None,
-                                call_id,
-                                tool_name,
-                                tool_input: None,
-                                tool_output: Some(output),
-                                is_error: is_err,
-                            });
-                        }
-                    }
-                    "custom_tool_call" => {
-                        let name = string_field(p, "name").unwrap_or("tool").to_owned();
-                        let call_id = string_field(p, "call_id").map(str::to_owned);
-                        if let Some(ref cid) = call_id {
-                            tool_names.insert(cid.clone(), name.clone());
-                        }
-                        let input = argument_text(p.get("input"));
-                        let tool_entry = call_text(&name, (!input.trim().is_empty()).then_some(input.as_str()));
-                        entries.push(CodexLogEntry {
-                            seq,
-                            time: event_time,
-                            turn: current_turn_idx,
-                            kind: CodexLogEntryKind::Tool { text: tool_entry },
-                        });
-                        turn.steps.push(WorkRecordStep {
-                            seq,
-                            time: event_time,
-                            kind: WorkStepKind::ToolCall,
-                            text: None,
-                            call_id,
-                            tool_name: Some(name),
-                            tool_input: (!input.trim().is_empty()).then_some(input),
-                            tool_output: None,
-                            is_error: None,
-                        });
-                    }
-                    "web_search_call" => {
-                        let action = p.get("action").filter(|v| v.is_object());
-                        let query = action
-                            .and_then(|a| string_field(a, "query"))
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| {
-                                string_list(action.and_then(|a| a.get("queries"))).join(" ")
-                            });
-                        let trimmed_q = query.trim();
-                        if !trimmed_q.is_empty() {
-                            entries.push(CodexLogEntry {
-                                seq,
-                                time: event_time,
-                                turn: current_turn_idx,
-                                kind: CodexLogEntryKind::Tool {
-                                    text: format!("web_search {trimmed_q}"),
-                                },
-                            });
-                        }
-                        turn.steps.push(WorkRecordStep {
-                            seq,
-                            time: event_time,
-                            kind: WorkStepKind::ToolCall,
-                            text: None,
-                            call_id: None,
-                            tool_name: Some("web_search".to_owned()),
-                            tool_input: (!trimmed_q.is_empty()).then(|| trimmed_q.to_owned()),
-                            tool_output: None,
-                            is_error: None,
-                        });
-                    }
-                    _ => {}
+    fn turn(&mut self, stamp: Stamp, id: Option<&str>, boundary: bool) -> usize {
+        let changed = id.is_some() && self.state.id.is_some() && self.state.id.as_deref() != id;
+        if self.log.turns.is_empty() || changed || boundary {
+            self.state = TurnState::default();
+            self.log.turns.push(CodexParsedTurn::new(
+                self.log.turns.len() as i64 + 1,
+                stamp.time,
+            ));
+        }
+        if let Some(id) = id {
+            self.state.id = Some(id.to_owned());
+        }
+        let idx = self.log.turns.len() - 1;
+        self.log.turns[idx].touch_time(stamp.time);
+        idx
+    }
+
+    fn event(&mut self, stamp: Stamp, p: &Value) {
+        let id = nonempty(p, "turn_id");
+        let kind = string_field(p, "type").unwrap_or_default();
+        match kind {
+            "task_started" | "turn_started" => {
+                let repeated = id.is_some() && self.state.id.as_deref() == id;
+                let boundary = self.state.closed
+                    || (!repeated
+                        && (self.state.started
+                            || self
+                                .log
+                                .turns
+                                .last()
+                                .is_some_and(|turn| !turn.steps.is_empty())));
+                self.turn(stamp, id, boundary);
+                self.state.started = true;
+            }
+            "task_complete" | "turn_complete" => {
+                self.turn(stamp, id, false);
+                if let Some(text) = nonempty(p, "last_agent_message") {
+                    self.message(stamp, id, "assistant", text.to_owned(), true);
+                }
+                self.state.closed = true;
+            }
+            "turn_aborted" | "error" | "turn_error" => {
+                let idx = self.turn(stamp, id, false);
+                let message = nonempty(p, "message")
+                    .or_else(|| nonempty(p, "reason"))
+                    .or_else(|| nonempty(p, "error"))
+                    .or_else(|| nonempty(&p["error"], "message"))
+                    .unwrap_or(kind);
+                let mut step = stamp.step(WorkStepKind::Text);
+                step.is_error = Some(true);
+                step.text = Some(message.to_owned());
+                self.log.turns[idx].steps.push(step);
+                if kind == "turn_aborted" {
+                    self.state.closed = true;
+                }
+            }
+            "user_message" | "agent_message" => {
+                if let Some(text) = nonempty(p, "message") {
+                    let role = if kind == "user_message" {
+                        "user"
+                    } else {
+                        "assistant"
+                    };
+                    self.message(stamp, id, role, text.to_owned(), true);
                 }
             }
             _ => {}
         }
     }
 
-    let created_at = match &meta {
-        None => first_at.unwrap_or(0),
-        Some(m) => time_field(m).or(first_at).unwrap_or(0),
-    };
-    let final_last_at = last_at.max(created_at);
+    fn message(&mut self, stamp: Stamp, id: Option<&str>, role: &str, text: String, event: bool) {
+        let same_turn = id.is_none() || self.state.id.is_none() || self.state.id.as_deref() == id;
+        if role == "user" {
+            let text = strip_tag_blocks(&text, &INJECTED_BLOCKS);
+            if text.is_empty() {
+                return;
+            }
+            let has_steps = self.log.turns.last().is_some_and(|t| !t.steps.is_empty());
+            if same_turn
+                && !self.state.closed
+                && !has_steps
+                && let Some((idx, source)) = &mut self.state.user
+                && *source == Some(!event)
+                && let CodexLogEntryKind::User { text: previous } = &self.log.entries[*idx].kind
+                && *previous == text
+            {
+                *source = None;
+                return;
+            }
+            let boundary =
+                self.state.closed || (id.is_none() && (self.state.user.is_some() || has_steps));
+            let idx = self.turn(stamp, id, boundary);
+            self.state.user = Some((self.log.entries.len(), Some(event)));
+            self.log.first_user_text.get_or_insert_with(|| text.clone());
+            self.log
+                .entries
+                .push(stamp.entry(idx, CodexLogEntryKind::User { text }));
+        } else if role == "assistant" && !text.trim().is_empty() {
+            let idx = self.turn(stamp, id, false);
+            let turn = &mut self.log.turns[idx];
+            // A completion event can echo the last message. Preserve repeated
+            // response items, which may legitimately carry identical text.
+            if (event || self.state.last_assistant_was_event)
+                && turn
+                    .assistant_texts
+                    .last()
+                    .is_some_and(|t| t.trim() == text.trim())
+            {
+                self.state.last_assistant_was_event = event && self.state.last_assistant_was_event;
+                return;
+            }
+            self.state.last_assistant_was_event = event;
+            self.log.last_assistant_text = Some(text.clone());
+            turn.assistant_texts.push(text.clone());
+            let mut step = stamp.step(WorkStepKind::Text);
+            step.text = Some(text.clone());
+            turn.steps.push(step);
+            self.log
+                .entries
+                .push(stamp.entry(idx, CodexLogEntryKind::Assistant { text }));
+        }
+    }
 
-    ParsedCodexLog {
-        session_id: meta
+    fn response(&mut self, stamp: Stamp, p: &Value) {
+        let kind = string_field(p, "type").unwrap_or_default();
+        let id = nonempty(p, "turn_id");
+        match kind {
+            "message" => self.message(
+                stamp,
+                id,
+                string_field(p, "role").unwrap_or_default(),
+                message_text(p.get("content")),
+                false,
+            ),
+            "reasoning" => {
+                let thinking = extract_codex_reasoning(p);
+                if !thinking.trim().is_empty() {
+                    let idx = self.turn(stamp, id, self.state.closed);
+                    let mut step = stamp.step(WorkStepKind::Thinking);
+                    step.text = Some(thinking);
+                    self.log.turns[idx].steps.push(step);
+                }
+            }
+            "function_call" | "custom_tool_call" | "local_shell_call" | "web_search_call" => {
+                let idx = self.turn(stamp, id, self.state.closed);
+                let turn = &mut self.log.turns[idx];
+                let action = &p["action"];
+                let (name, input) = match kind {
+                    "web_search_call" => (
+                        "web_search",
+                        nonempty(action, "query")
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| string_list(action.get("queries")).join(" ")),
+                    ),
+                    "local_shell_call" => {
+                        let command = action
+                            .get("command")
+                            .or_else(|| p.get("command"))
+                            .or_else(|| p.get("action"));
+                        let input = if command.is_some_and(Value::is_array) {
+                            string_list(command).join(" ")
+                        } else {
+                            argument_text(command)
+                        };
+                        ("local_shell", input)
+                    }
+                    _ => {
+                        let name = nonempty(p, "name").unwrap_or("tool");
+                        let args = p.get(if kind == "function_call" {
+                            "arguments"
+                        } else {
+                            "input"
+                        });
+                        if name.contains("flock_send")
+                            && let Some(content) = extract_flock_send_content(args)
+                        {
+                            turn.flock_send_contents.push(content);
+                        }
+                        (name, argument_text(args))
+                    }
+                };
+                let mut step = stamp.step(WorkStepKind::ToolCall);
+                step.call_id = nonempty(p, "call_id")
+                    .or_else(|| nonempty(p, "id"))
+                    .map(str::to_owned);
+                if let Some(cid) = &step.call_id {
+                    self.calls.insert(cid.clone(), (idx, turn.steps.len()));
+                }
+                step.tool_name = Some(name.to_owned());
+                step.tool_input = (!input.trim().is_empty()).then_some(input);
+                step.is_error = tool_result::failed(p).then_some(true);
+                let text = call_text(name, step.tool_input.as_deref());
+                self.log
+                    .entries
+                    .push(stamp.entry(idx, CodexLogEntryKind::Tool { text }));
+                turn.steps.push(step);
+            }
+            _ => {}
+        }
+    }
+
+    fn result(&mut self, stamp: Stamp, mut result: tool_result::Output) {
+        let origin = result
+            .call_id
             .as_ref()
-            .and_then(|m| string_field(m, "session_id"))
-            .map(str::to_owned),
-        cwd: meta
-            .as_ref()
-            .and_then(|m| string_field(m, "cwd"))
-            .unwrap_or_default()
-            .to_owned(),
-        originator: meta
-            .as_ref()
-            .and_then(|m| string_field(m, "originator"))
-            .map(str::to_owned),
-        created_at,
-        last_at: final_last_at,
-        turn_count: turn_seq,
-        first_user_text,
-        last_assistant_text,
-        entries,
-        turns,
+            .and_then(|id| self.calls.get(id))
+            .copied();
+        if let Some((idx, step)) = origin {
+            let call = &self.log.turns[idx].steps[step];
+            result.name.clone_from(&call.tool_name);
+            if call.is_error == Some(true) {
+                result.is_error = Some(true);
+            }
+        }
+        if result.text.trim().is_empty() {
+            if result.is_error != Some(true) {
+                return;
+            }
+            result.text = "[tool error]".into();
+        }
+        if let Some(id) = &result.call_id
+            && !self.completed.insert(id.clone())
+        {
+            return;
+        }
+        let idx = match origin {
+            Some((idx, _)) => idx,
+            None => self.turn(stamp, result.turn_id.as_deref(), false),
+        };
+        let turn = &mut self.log.turns[idx];
+        turn.touch_time(stamp.time);
+        let mut step = stamp.step(WorkStepKind::ToolResult);
+        step.tool_name = result.name.clone();
+        step.tool_output = Some(result.text.clone());
+        step.is_error = result.is_error;
+        step.call_id = result.call_id;
+        turn.steps.push(step);
+        self.log.entries.push(stamp.entry(
+            idx,
+            CodexLogEntryKind::ToolResult {
+                tool_name: result.name,
+                output: result.text,
+                is_error: result.is_error,
+            },
+        ));
     }
 }
 
@@ -497,13 +747,7 @@ pub fn to_parsed_session(
     titles: &HashMap<String, String>,
     limits: &ParseLimits,
 ) -> ParsedSession {
-    let id = parsed
-        .session_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(fallback_id)
-        .to_owned();
+    let id = parsed.index_id(fallback_id);
 
     let created_at = if parsed.created_at > 0 {
         parsed.created_at
@@ -512,14 +756,22 @@ pub fn to_parsed_session(
     };
     let last_at = parsed.last_at.max(created_at).max(mtime_ms.max(0));
 
-    let cwd = if !parsed.cwd.trim().is_empty() {
-        parsed.cwd.clone()
-    } else {
-        workspace_fallback.to_owned()
-    };
+    let cwd = [parsed.cwd.as_str(), workspace_fallback]
+        .into_iter()
+        .map(str::trim)
+        .find(|s| is_absolute_workspace(s))
+        .unwrap_or_default()
+        .to_owned();
 
     let title = titles
         .get(&id)
+        .or_else(|| {
+            parsed
+                .session_id
+                .as_ref()
+                .filter(|native| Some(*native) != parsed.parent_session.as_ref())
+                .and_then(|native| titles.get(native))
+        })
         .map(|t| t.trim())
         .filter(|t| !t.is_empty())
         .map(str::to_owned)
@@ -571,12 +823,11 @@ pub fn to_parsed_session(
                 output,
                 is_error,
             } => {
-                let text = format_tool_result_text(
-                    tool_name.as_deref(),
-                    None,
-                    *is_error,
-                    output,
-                );
+                let text = if *is_error == Some(true) && output == "[tool error]" {
+                    output.clone()
+                } else {
+                    format_tool_result_text(tool_name.as_deref(), None, *is_error, output)
+                };
                 if !text.is_empty() {
                     push_entry(
                         &mut entries,
@@ -612,12 +863,13 @@ pub fn to_parsed_session(
         created_at,
         last_at,
         title,
-        parent_session: None,
+        parent_session: parsed.parent_session.clone(),
         origin: parsed
-            .originator
+            .origin
             .clone()
+            .or_else(|| parsed.originator.clone())
             .or_else(|| Some(CHATGPT_PEER_ID.to_owned())),
-        agent_preset: None,
+        agent_preset: parsed.agent_preset.clone(),
         turns: parsed.turn_count,
         entries,
     }
@@ -701,7 +953,7 @@ fn select_matching_turn<'a>(
         .filter(|s| !s.is_empty())
         .map(normalize_match_text);
 
-    let mut best: Option<(&CodexParsedTurn, i64, i64)> = None;
+    let mut best: Option<(&CodexParsedTurn, i64, u64)> = None;
     for turn in turns {
         if turn.steps.is_empty() {
             continue;
@@ -726,31 +978,29 @@ fn select_matching_turn<'a>(
         let time_distance = match target_ms {
             Some(target) => {
                 if turn.start_time <= 0 && turn.end_time <= 0 {
-                    i64::MAX / 4
+                    u64::MAX
                 } else if target >= turn.start_time && target <= turn.end_time {
                     0
                 } else {
-                    (target - turn.start_time)
-                        .abs()
-                        .min((target - turn.end_time).abs())
+                    target
+                        .abs_diff(turn.start_time)
+                        .min(target.abs_diff(turn.end_time))
                 }
             }
             None => 0,
         };
 
-        if content_score == 0
-            && target_ms.is_some()
-            && time_distance > TIME_MATCH_WINDOW_MS
-        {
+        if content_score == 0 && target_ms.is_some() && time_distance > TIME_MATCH_WINDOW_MS {
             continue;
         }
 
+        // With an explicit timestamp prefer the nearest eligible turn.
+        // Otherwise rank by content. Iteration order resolves ties in favor
+        // of the most recent nonempty turn in either case.
         let is_better = match best {
             None => true,
-            Some((_, best_score, best_dist)) => {
-                content_score > best_score
-                    || (content_score == best_score && time_distance < best_dist)
-            }
+            Some((_, _, best_dist)) if target_ms.is_some() => time_distance <= best_dist,
+            Some((_, best_score, _)) => content_score >= best_score,
         };
         if is_better {
             best = Some((turn, content_score, time_distance));
@@ -758,7 +1008,6 @@ fn select_matching_turn<'a>(
     }
 
     best.map(|(t, _, _)| t)
-        .or_else(|| turns.iter().rev().find(|t| !t.steps.is_empty()))
 }
 
 fn normalize_epoch_ms(ts: i64) -> i64 {
@@ -854,6 +1103,9 @@ fn extract_flock_send_content(args_val: Option<&Value>) -> Option<String> {
 }
 
 fn message_text(content: Option<&Value>) -> String {
+    if let Some(text) = content.and_then(Value::as_str) {
+        return text.to_owned();
+    }
     let Some(blocks) = content.and_then(Value::as_array) else {
         return String::new();
     };
@@ -861,7 +1113,7 @@ fn message_text(content: Option<&Value>) -> String {
         .iter()
         .filter_map(|block| {
             let kind = string_field(block, "type")?;
-            if kind != "input_text" && kind != "output_text" {
+            if !matches!(kind, "input_text" | "output_text" | "text") {
                 return None;
             }
             let text = string_field(block, "text")?;
@@ -889,10 +1141,7 @@ fn call_text(name: &str, argument: Option<&str>) -> String {
 fn strip_tag_blocks(text: &str, blocks: &[(&str, &str)]) -> String {
     let mut current = text.to_owned();
     for (open, close) in blocks {
-        loop {
-            let Some(start) = current.find(open) else {
-                break;
-            };
+        while let Some(start) = current.find(open) {
             let after_open = start + open.len();
             if let Some(rel_end) = current[after_open..].find(close) {
                 let end = after_open + rel_end + close.len();
@@ -910,10 +1159,6 @@ fn string_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     value.get(key).and_then(Value::as_str)
 }
 
-fn number_field(value: &Value, key: &str) -> Option<i64> {
-    value.get(key).and_then(Value::as_i64)
-}
-
 fn string_list(value: Option<&Value>) -> Vec<&str> {
     match value.and_then(Value::as_array) {
         Some(items) => items.iter().filter_map(Value::as_str).collect(),
@@ -922,7 +1167,10 @@ fn string_list(value: Option<&Value>) -> Vec<&str> {
 }
 
 fn time_field(record: &Value) -> Option<i64> {
-    let ts = string_field(record, "timestamp")?;
+    parse_time(string_field(record, "timestamp")?)
+}
+
+fn parse_time(ts: &str) -> Option<i64> {
     DateTime::parse_from_rfc3339(ts)
         .ok()
         .map(|dt| dt.timestamp_millis())
@@ -1002,5 +1250,44 @@ pub fn fallback_title_from_text(text: &str) -> Option<String> {
         Some(format!("{clipped}…"))
     } else {
         Some(clipped)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_parser_enforces_the_production_limit_across_many_frames() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rollout-limit.jsonl.zst");
+        // Keep the fixture small and every physical line short.
+        let mut line = vec![b' '; 65_536];
+        *line.last_mut().unwrap() = b'\n';
+        let frame = zstd::encode_all(line.as_slice(), 1).unwrap();
+        let mut encoded = frame.repeat(MAX_DECOMPRESSED_BYTES as usize / line.len());
+        encoded.extend(zstd::encode_all(&b"\n"[..], 1).unwrap());
+        fs::write(&path, encoded).unwrap();
+        assert!(
+            parse_codex_log_file(&path)
+                .unwrap_err()
+                .contains("decompression limit")
+        );
+    }
+
+    #[test]
+    fn zstd_uses_one_byte_limit_across_frames() {
+        let frame = zstd::encode_all(&b"1234\n"[..], 1).unwrap();
+        let two = [frame.as_slice(), frame.as_slice()].concat();
+        let mut lines = 0;
+        visit_zstd(&two[..], 10, |_, _| {
+            lines += 1;
+            true
+        })
+        .unwrap();
+        assert_eq!(lines, 2);
+        let err = visit_zstd(&two[..], 9, |_, _| true).unwrap_err();
+        assert!(err.to_string().contains("decompression limit"));
+        assert!(parse_codex_log_bytes(&two[..two.len() - 1], false).is_err());
     }
 }
