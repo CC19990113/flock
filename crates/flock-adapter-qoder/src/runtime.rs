@@ -13,9 +13,13 @@
 //!   `outcome.sent_via_flock_send` is true OR `on_outbound_message`/`FlockStore` shows a
 //!   `flock_send` post during the turn.
 
-use crate::cli_stream::{DEFAULT_QODER_CLI_TIMEOUT, QoderCliMode, run_qoder_command};
+use crate::cli_stream::{
+    DEFAULT_QODER_CLI_TIMEOUT, QoderCliMode, QoderStreamParser, run_qoder_command_with_delivery,
+};
 use crate::layout::{QODER_PEER_ID, QoderCliCommand, QoderLayout, is_executable_file};
-use crate::session_log::{fallback_title_from_text, parse_qoder_log_file, qoder_fallback_id};
+use crate::session_log::{
+    fallback_title_from_text, parse_qoder_log_file, qoder_fallback_id, workspace_path_key,
+};
 use crate::sessiongraph::{locate_qoder_session_log_with_layout, scan_qoder_sessions_with_layout};
 use async_trait::async_trait;
 use flock_core::paths::user_home_dir;
@@ -138,6 +142,8 @@ impl Drop for BusySessionGuard {
     }
 }
 
+type SessionFileCache = StdMutex<HashMap<PathBuf, (i64, i64, SessionRef)>>;
+
 /// Runtime adapter for Qoder (`Qoder.app` / `QoderCN.app` outbound + headless `qoder` CLI inbound).
 pub struct QoderRuntimeAdapter {
     layout: QoderLayout,
@@ -152,7 +158,7 @@ pub struct QoderRuntimeAdapter {
     /// `(room_id, peer_id) -> latest outbound message timestamp_ms` recorded via `on_outbound_message`.
     sent_via_flock_send: StdMutex<HashMap<(String, String), i64>>,
     /// Incremental parse cache keyed by JSONL file path: `(mtime_ms, size_bytes, session_ref)`.
-    session_file_cache: Arc<StdMutex<HashMap<PathBuf, (i64, i64, SessionRef)>>>,
+    session_file_cache: Arc<SessionFileCache>,
 }
 
 impl QoderRuntimeAdapter {
@@ -285,7 +291,7 @@ impl QoderRuntimeAdapter {
     fn scan_local_sessions_cached(
         layout: &QoderLayout,
         peer_id: &str,
-        file_cache: &StdMutex<HashMap<PathBuf, (i64, i64, SessionRef)>>,
+        file_cache: &SessionFileCache,
     ) -> Vec<SessionRef> {
         let discovered = scan_qoder_sessions_with_layout(layout);
         if discovered.is_empty() {
@@ -667,19 +673,23 @@ impl HarnessRuntimeAdapter for QoderRuntimeAdapter {
             .map(Duration::from_secs)
             .unwrap_or(self.cli_timeout);
 
-        let outcome = run_qoder_command(
-            &qoder_cmd,
-            &search_dirs,
-            &mode,
-            &prompt,
+        let parser = QoderStreamParser::new(
             &req.peer.id,
             &req.session_key,
             Some(req.room_id.clone()),
             first_msg.map(|m| m.id.clone()),
+        );
+        let outcome = run_qoder_command_with_delivery(
+            &qoder_cmd,
+            &search_dirs,
+            &mode,
+            &prompt,
+            parser,
             self.ui_tx.as_ref(),
             Some(&on_session_discovered),
             effective_timeout,
             req.peer.permissions.skip_permissions,
+            || self.was_sent_via_flock_send(&req.room_id, &req.peer.id, dispatch_started_at),
         )
         .await?;
 
@@ -697,9 +707,7 @@ impl HarnessRuntimeAdapter for QoderRuntimeAdapter {
 
         // Dual echo suppression: suppress duplicate stdout `direct_reply` if Qoder already
         // called `flock_send` during the stream OR posted via MCP into `FlockStore`.
-        let direct_reply = if outcome.sent_via_flock_send
-            || self.was_sent_via_flock_send(&req.room_id, &req.peer.id, dispatch_started_at)
-        {
+        let direct_reply = if outcome.sent_via_flock_send {
             None
         } else {
             outcome.reply_text
@@ -848,22 +856,9 @@ fn merge_session_entry(by_id: &mut HashMap<String, SessionRef>, incoming: Sessio
         .or_insert(incoming);
 }
 
-fn normalize_ws_cmp(path: &str) -> String {
-    let mut norm = path.trim().replace('\\', "/");
-    while norm.len() > 1 && norm.ends_with('/') {
-        norm.pop();
-    }
-    if cfg!(any(windows, target_os = "macos")) {
-        norm.to_ascii_lowercase()
-    } else {
-        norm
-    }
-}
-
 fn workspace_matches(a: &str, b: &str) -> bool {
-    let na = normalize_ws_cmp(a);
-    let nb = normalize_ws_cmp(b);
-    !na.is_empty() && na == nb
+    let key = workspace_path_key(a);
+    !key.is_empty() && key == workspace_path_key(b)
 }
 
 fn apply_session_filter(sessions: &mut Vec<SessionRef>, filter: &SessionFilter) {
