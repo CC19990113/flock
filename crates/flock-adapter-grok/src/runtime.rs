@@ -18,7 +18,8 @@
 use crate::cli_stream::{DEFAULT_GROK_CLI_TIMEOUT, GrokCliMode, run_grok_cli};
 use crate::layout::{GROK_PEER_ID, GrokLayout, is_executable_file};
 use crate::session_log::{
-    fallback_title_from_text, grok_fallback_id, parse_grok_log_file, read_global_vscdb_composer_log,
+    fallback_title_from_text, grok_fallback_id, has_windows_drive, normalize_workspace_path,
+    parse_grok_log_file, read_global_vscdb_composer_log,
 };
 use crate::sessiongraph::{locate_grok_session_log, scan_grok_sessions_with_layout};
 use async_trait::async_trait;
@@ -110,6 +111,12 @@ impl Drop for BusySessionGuard {
     }
 }
 
+struct SessionScan {
+    timestamp: std::time::Instant,
+    fingerprint: Vec<(PathBuf, i64, i64)>,
+    sessions: Vec<SessionRef>,
+}
+
 /// Runtime adapter for Grok Build (formerly Cursor).
 pub struct GrokRuntimeAdapter {
     layout: GrokLayout,
@@ -124,7 +131,7 @@ pub struct GrokRuntimeAdapter {
     /// `(room_id, peer_id) -> latest outbound message timestamp_ms` recorded via `on_outbound_message`.
     sent_via_flock_send: StdMutex<HashMap<(String, String), i64>>,
     /// Snapshot cache keyed by filesystem fingerprint + short TTL to avoid repeatedly scanning Cursor `state.vscdb`.
-    scan_cache: Arc<StdMutex<Option<(std::time::Instant, Vec<(PathBuf, i64, i64)>, Vec<SessionRef>)>>>,
+    scan_cache: Arc<StdMutex<Option<SessionScan>>>,
 }
 
 impl GrokRuntimeAdapter {
@@ -306,15 +313,16 @@ impl GrokRuntimeAdapter {
     fn scan_local_sessions_cached(
         layout: &GrokLayout,
         peer_id: &str,
-        scan_cache: &StdMutex<Option<(std::time::Instant, Vec<(PathBuf, i64, i64)>, Vec<SessionRef>)>>,
+        scan_cache: &StdMutex<Option<SessionScan>>,
     ) -> Vec<SessionRef> {
         let fp = Self::layout_fingerprint(layout);
         if let Ok(guard) = scan_cache.lock()
-            && let Some((ts, cached_fp, sessions)) = guard.as_ref()
-            && ts.elapsed() < Duration::from_secs(10)
-            && *cached_fp == fp
+            && let Some(cached) = guard.as_ref()
+            && cached.timestamp.elapsed() < Duration::from_secs(10)
+            && cached.fingerprint == fp
         {
-            return sessions
+            return cached
+                .sessions
                 .iter()
                 .map(|s| {
                     let mut c = s.clone();
@@ -325,7 +333,11 @@ impl GrokRuntimeAdapter {
         }
         let fresh = Self::scan_local_sessions_uncached(layout, peer_id);
         if let Ok(mut guard) = scan_cache.lock() {
-            *guard = Some((std::time::Instant::now(), fp, fresh.clone()));
+            *guard = Some(SessionScan {
+                timestamp: std::time::Instant::now(),
+                fingerprint: fp,
+                sessions: fresh.clone(),
+            });
         }
         fresh
     }
@@ -926,15 +938,15 @@ fn merge_session_entry(by_id: &mut HashMap<String, SessionRef>, incoming: Sessio
 }
 
 fn normalize_ws_cmp(path: &str) -> String {
-    let mut norm = path.trim().replace('\\', "/");
+    let mut norm = normalize_workspace_path(path.trim());
     while norm.len() > 1 && norm.ends_with('/') {
         norm.pop();
     }
-    if cfg!(any(windows, target_os = "macos")) {
-        norm.to_ascii_lowercase()
-    } else {
-        norm
+    if cfg!(any(windows, target_os = "macos")) || has_windows_drive(&norm) || norm.starts_with("//")
+    {
+        norm.make_ascii_lowercase();
     }
+    norm
 }
 
 fn workspace_matches(a: &str, b: &str) -> bool {
@@ -991,5 +1003,28 @@ fn apply_session_filter(sessions: &mut Vec<SessionRef>, filter: &SessionFilter) 
     }
     if let Some(limit) = filter.limit {
         sessions.truncate(limit);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_verbatim_windows_paths_without_matching_children() {
+        assert!(workspace_matches(r"\\?\D:\Work\Repo\", "d:/work/repo"));
+        assert!(workspace_matches(
+            r"\\?\UNC\Server\Share\Repo",
+            "//server/share/repo/"
+        ));
+        assert!(workspace_matches(r"\\?\unc\host\Share", r"\\host\share"));
+        assert!(!workspace_matches(
+            r"\\?\D:\Work\Repo",
+            "d:/work/repo/child"
+        ));
+        assert!(!workspace_matches(
+            r"\\?\UNC\host\share\app",
+            "//host/share/app2"
+        ));
     }
 }
