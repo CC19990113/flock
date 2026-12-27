@@ -56,13 +56,13 @@ pub use layout::{
 };
 pub use runtime::{BusySessionGuard, CodeBuddyRuntimeAdapter};
 pub use session_log::{
-    CodeBuddyDbConversation, CodeBuddyDbSnapshot, CodeBuddyLogEntry, CodeBuddyLogEntryKind,
-    CodeBuddyParsedTurn, ParsedCodeBuddyLog, codebuddy_db_has_conversation, codebuddy_fallback_id,
-    decode_workspace_slug, extract_work_record_from_codebuddy_log, fallback_title_from_text,
-    open_sqlite_read_only, parse_codebuddy_jsonl, parse_codebuddy_log_file, parse_file_uri,
-    read_codebuddy_db_snapshot, to_parsed_session,
+    BoundedJsonlLines, CodeBuddyDbConversation, CodeBuddyDbSnapshot, CodeBuddyLogEntry,
+    CodeBuddyLogEntryKind, CodeBuddyParsedTurn, ParsedCodeBuddyLog, codebuddy_db_has_conversation,
+    codebuddy_fallback_id, decode_workspace_slug, extract_work_record_from_codebuddy_log,
+    fallback_title_from_text, open_sqlite_read_only, parse_codebuddy_jsonl,
+    parse_codebuddy_log_file, parse_file_uri, read_codebuddy_db_snapshot, to_parsed_session,
 };
 pub use sessiongraph::{
-    CodeBuddySessionScanner, locate_codebuddy_session_log, scan_codebuddy_sessions,
-    scan_codebuddy_sessions_with_layout,
+    CodeBuddySessionScanner, dedupe_codebuddy_jsonl_sessions, locate_codebuddy_session_log,
+    scan_codebuddy_sessions, scan_codebuddy_sessions_with_layout,
 };

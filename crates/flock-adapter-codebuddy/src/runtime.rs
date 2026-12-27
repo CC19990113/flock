@@ -116,6 +116,12 @@ impl Drop for BusySessionGuard {
     }
 }
 
+type CachedSessionScan = (
+    std::time::Instant,
+    Vec<(PathBuf, i64, i64)>,
+    Vec<SessionRef>,
+);
+
 /// Parameterized runtime adapter for both unified CodeBuddy peers.
 pub struct CodeBuddyRuntimeAdapter {
     variant: CodeBuddyVariant,
@@ -131,7 +137,7 @@ pub struct CodeBuddyRuntimeAdapter {
     active_sessions: Arc<StdMutex<HashSet<(String, String)>>>,
     /// `(room_id, peer_id) -> latest outbound message timestamp_ms` recorded via `on_outbound_message`.
     sent_via_flock_send: StdMutex<HashMap<(String, String), i64>>,
-    scan_cache: Arc<StdMutex<Option<(std::time::Instant, Vec<(PathBuf, i64, i64)>, Vec<SessionRef>)>>>,
+    scan_cache: Arc<StdMutex<Option<CachedSessionScan>>>,
 }
 
 impl CodeBuddyRuntimeAdapter {
@@ -321,7 +327,7 @@ impl CodeBuddyRuntimeAdapter {
     fn scan_local_sessions_cached(
         layout: &CodeBuddyLayout,
         peer_id: &str,
-        scan_cache: &StdMutex<Option<(std::time::Instant, Vec<(PathBuf, i64, i64)>, Vec<SessionRef>)>>,
+        scan_cache: &StdMutex<Option<CachedSessionScan>>,
     ) -> Vec<SessionRef> {
         let db = layout.db_path();
         let wal = PathBuf::from(format!("{}-wal", db.display()));
