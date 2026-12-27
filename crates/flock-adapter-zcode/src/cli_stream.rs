@@ -86,7 +86,7 @@ pub struct ZCodeStreamParser {
     room_id: Option<String>,
     message_id: Option<String>,
     discovered_session_id: Option<String>,
-    parsed_any_json: bool,
+    recognized_stream_event: bool,
     emitted_any_delta: bool,
     saw_text_delta: bool,
     text_chunks: Vec<String>,
@@ -111,7 +111,7 @@ impl ZCodeStreamParser {
             room_id,
             message_id,
             discovered_session_id: None,
-            parsed_any_json: false,
+            recognized_stream_event: false,
             emitted_any_delta: false,
             saw_text_delta: false,
             text_chunks: Vec::new(),
@@ -128,8 +128,8 @@ impl ZCodeStreamParser {
         self.discovered_session_id.as_deref()
     }
 
-    pub fn parsed_any_json(&self) -> bool {
-        self.parsed_any_json
+    pub fn recognized_stream_event(&self) -> bool {
+        self.recognized_stream_event
     }
 
     pub fn emitted_any_delta(&self) -> bool {
@@ -152,8 +152,6 @@ impl ZCodeStreamParser {
         if !val.is_object() {
             return Vec::new();
         }
-        self.parsed_any_json = true;
-
         if let Some(sid) = val
             .get("sessionId")
             .or_else(|| val.get("session_id"))
@@ -168,8 +166,12 @@ impl ZCodeStreamParser {
         let mut deltas = Vec::new();
         let ev_type = val.get("type").and_then(Value::as_str).unwrap_or("");
         let payload = val.get("payload");
+        if is_recognized_stream_event_type(ev_type) {
+            self.recognized_stream_event = true;
+        }
 
         match ev_type {
+            "session.titleUpdated" => {}
             "model.streaming" => {
                 if let Some(p) = payload {
                     let kind = p.get("kind").and_then(Value::as_str).unwrap_or("");
@@ -320,26 +322,18 @@ impl ZCodeStreamParser {
                 }
             }
             "turn.completed" => {
-                if let Some(p) = payload
-                    && let Some(resp) = p.get("response").and_then(Value::as_str)
-                    && !resp.trim().is_empty()
-                {
-                    if !self.saw_text_delta {
-                        deltas.push(self.make_delta(StreamDeltaKind::Text, resp.to_string()));
-                    }
-                    self.authoritative_result = Some(resp.to_string());
-                }
+                self.record_terminal_response(
+                    payload
+                        .and_then(|p| p.get("response"))
+                        .and_then(Value::as_str),
+                    &mut deltas,
+                );
             }
             "result" => {
-                if self.authoritative_result.is_none()
-                    && let Some(resp) = val.get("response").and_then(Value::as_str)
-                    && !resp.trim().is_empty()
-                {
-                    if !self.saw_text_delta {
-                        deltas.push(self.make_delta(StreamDeltaKind::Text, resp.to_string()));
-                    }
-                    self.authoritative_result = Some(resp.to_string());
-                }
+                self.record_terminal_response(
+                    val.get("response").and_then(Value::as_str),
+                    &mut deltas,
+                );
             }
             "turn.failed" => {
                 let err = payload
@@ -370,6 +364,23 @@ impl ZCodeStreamParser {
             self.emitted_any_delta = true;
         }
         deltas
+    }
+
+    fn record_terminal_response(
+        &mut self,
+        response: Option<&str>,
+        deltas: &mut Vec<StreamDeltaPayload>,
+    ) {
+        if self.authoritative_result.is_some() {
+            return;
+        }
+        let Some(response) = response.filter(|resp| !resp.trim().is_empty()) else {
+            return;
+        };
+        if !self.saw_text_delta {
+            deltas.push(self.make_delta(StreamDeltaKind::Text, response.to_string()));
+        }
+        self.authoritative_result = Some(response.to_string());
     }
 
     fn make_delta(&self, kind: StreamDeltaKind, delta: String) -> StreamDeltaPayload {
@@ -534,9 +545,9 @@ pub async fn run_zcode_cli(
                     continue;
                 }
                 idle_deadline = tokio::time::Instant::now() + timeout;
-                let prev_parsed = parser.parsed_any_json();
+                let prev_recognized = parser.recognized_stream_event();
                 let deltas = parser.parse_line(trimmed);
-                if !prev_parsed && !parser.parsed_any_json() {
+                if !prev_recognized && !parser.recognized_stream_event() {
                     plain_lines.push(trimmed.to_string());
                 }
                 if !notified_session
@@ -600,7 +611,7 @@ pub async fn run_zcode_cli(
     };
 
     let stderr_text = stderr_handle.await.unwrap_or_default();
-    let parsed_any_json = parser.parsed_any_json();
+    let recognized_stream_event = parser.recognized_stream_event();
     let summary = parser.finish();
 
     if summary.is_error || !status.success() {
@@ -619,7 +630,7 @@ pub async fn run_zcode_cli(
         return Err(FlockError::Internal(format!("zcode CLI failed: {detail}")));
     }
 
-    if !parsed_any_json {
+    if !recognized_stream_event {
         let detail = {
             let plain = plain_lines.join("\n");
             if !plain.trim().is_empty() {
@@ -642,6 +653,21 @@ pub async fn run_zcode_cli(
         reply_text,
         sent_via_flock_send: summary.sent_via_flock_send,
     })
+}
+
+fn is_recognized_stream_event_type(event_type: &str) -> bool {
+    matches!(
+        event_type,
+        "session.titleUpdated"
+            | "model.streaming"
+            | "tool.updated"
+            | "permission.requested"
+            | "turn.completed"
+            | "result"
+            | "turn.failed"
+            | "session.failed"
+            | "error"
+    )
 }
 
 fn is_flock_send_tool_name(name: &str) -> bool {
