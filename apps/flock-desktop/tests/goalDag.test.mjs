@@ -2,6 +2,7 @@
 // node --test tests/goalDag.test.mjs
 import assert from "node:assert/strict";
 import test from "node:test";
+import { createGoalActions, createGoalSync } from "../src/goalSync.ts";
 import {
   buildGoalDag, dagBlocker, dagCenter, dagStatus, dagViewport, findDagMatches, nextDagNode,
   NODE_HEIGHT, NODE_WIDTH, resolveGoalDetail, summarizeDag, traceDag,
@@ -281,4 +282,108 @@ test("focus view retains a clamped center and follows deliberate pans at manual 
   assert.equal(dagCenter(300, 900, 800, 1.5, 740), 740);
   assert.equal(dagCenter(240, 900, 800, 1.5, anchor), 460);
   assert.equal(dagCenter(150.4, 300, 800, 1.5, anchor), anchor);
+});
+
+function detail(id, status, taskStatus, time, events = []) {
+  return {
+    goal: { id, status, updated_at: time },
+    tasks: [{ ...task(id, [], taskStatus), goal_id: id, updated_at: time, attempt: 1, retry_count: 0 }],
+    recent_events: events.map(key => ({ id: key, goal_id: id, created_at: time })),
+  };
+}
+
+test("late controls and snapshots cannot reverse a newer WS transition in the same millisecond", () => {
+  const sync = createGoalSync();
+  const active = detail("a", "active", "running", 50, ["start"]);
+  const paused = detail("a", "paused", "pending", 50, ["pause", "start"]);
+  const resumed = detail("a", "active", "running", 50, ["again", "resume", "pause", "start"]);
+  resumed.tasks[0].attempt = 2;
+  sync.snapshot([active]);
+  assert.deepEqual(sync.upsert(paused), [paused]);
+  assert.deepEqual(sync.upsert(resumed), [resumed]);
+  assert.equal(sync.upsert(paused), undefined);
+  assert.equal(sync.upsert(structuredClone(resumed)), undefined);
+  assert.deepEqual(sync.snapshot([active]), [resumed]);
+});
+
+test("task-only updates beat old polls and equal-time polls refresh cross-goal lock annotations", () => {
+  const sync = createGoalSync();
+  const old = detail("one", "active", "pending", 1);
+  const running = structuredClone(old);
+  Object.assign(running.tasks[0], { status: "running", updated_at: 3 });
+  const waiting = detail("two", "active", "pending", 1);
+  waiting.tasks[0].blocked_by_lock_holder = "one:id:one";
+  sync.snapshot([running, waiting]);
+  assert.equal(sync.upsert(old), undefined);
+  const free = detail("two", "active", "pending", 1);
+  assert.deepEqual(sync.snapshot([old, free]), [running, free]);
+});
+
+test("terminal goals resist stale pushes, failed goals may retry, and deletion survives late replies", () => {
+  const sync = createGoalSync();
+  const done = detail("a", "completed", "done", 3);
+  const failed = detail("b", "failed", "failed", 4);
+  const retry = detail("b", "active", "pending", 5);
+  retry.tasks[0].retry_count++;
+  sync.snapshot([done, failed]);
+  assert.equal(sync.upsert(detail("a", "active", "pending", 4)), undefined);
+  assert.deepEqual(sync.upsert(retry), [done, retry]);
+  assert.deepEqual(sync.remove("a"), [retry]);
+  assert.equal(sync.upsert(done), undefined);
+  assert.deepEqual(sync.snapshot([done, retry]), [retry]);
+  assert.deepEqual(sync.snapshot([]), []);
+});
+
+test("duplicate and stale attention is suppressed without swallowing a fresh question or host approval", () => {
+  const sync = createGoalSync();
+  const asking = detail("a", "needs_attention", "needs_input", 1);
+  const event = { goal_id: "a", task_id: "id:a", kind: "needs_input", message: "continue?" };
+  sync.upsert(asking);
+  assert.equal(sync.acceptAttention(event), true);
+  assert.equal(sync.acceptAttention(event), false);
+  sync.upsert(detail("a", "active", "running", 2));
+  assert.equal(sync.acceptAttention(event), false);
+  assert.equal(sync.acceptAttention({ ...event, kind: "needs_review" }), true);
+  const again = detail("a", "needs_attention", "needs_input", 3);
+  again.tasks[0].attempt++;
+  sync.upsert(again);
+  assert.equal(sync.acceptAttention(event), true);
+  sync.remove("a");
+  assert.equal(sync.acceptAttention(event), false);
+});
+
+test("duplicate actions share the goal guard, unrelated writes finish independently, failures unblock retry", async () => {
+  const changes = [];
+  const write = createGoalActions(ids => changes.push([...ids]));
+  const { promise, resolve } = Promise.withResolvers();
+  const first = write("a", () => promise);
+  await write("a", async () => assert.fail("duplicate request"));
+  await assert.rejects(write("b", async () => { throw new Error("offline"); }), /offline/);
+  assert.deepEqual(changes, [["a"], ["a", "b"], ["a"]]);
+  await write("b", async () => {});
+  assert.deepEqual(changes.at(-1), ["a"]);
+  resolve();
+  await first;
+  assert.deepEqual(changes.at(-1), []);
+});
+
+test("bounded deletion history isolates new goals and protects the current attempt under churn", () => {
+  const sync = createGoalSync();
+  const ongoing = detail("online", "active", "running", 5);
+  const removed = detail("removed", "cancelled", "cancelled", 6);
+  const replacement = detail("replacement", "active", "running", 6);
+  removed.goal.title = replacement.goal.title = "build";
+  sync.snapshot([ongoing, removed]);
+  for (let i = 0; i < 1024; i++) sync.remove("old-" + i);
+  sync.remove(removed.goal.id);
+  assert.equal(sync.upsert(removed), undefined);
+  assert.deepEqual(sync.upsert(replacement), [replacement, ongoing]);
+  const next = structuredClone(replacement);
+  next.tasks[0].attempt++;
+  assert.deepEqual(sync.upsert(next), [next, ongoing]);
+  assert.equal(sync.upsert(replacement), undefined);
+  assert.deepEqual(sync.snapshot([removed, replacement, ongoing]), [next, ongoing]);
+  // Forgotten IDs can be loaded again, but recent deletions still block late traffic.
+  assert.ok(sync.upsert(detail("old-0", "active", "running", 7)));
+  assert.equal(sync.acceptAttention({ goal_id: removed.goal.id, kind: "completed" }), false);
 });

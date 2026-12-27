@@ -195,6 +195,18 @@ pub async fn validate_and_create_goal(
         ));
     }
 
+    if req.tasks.is_empty() {
+        return Err(FlockError::InvalidRequest(
+            "goal must contain at least one task".to_string(),
+        ));
+    }
+    if req.tasks.len() > MAX_TASKS_PER_GOAL {
+        return Err(FlockError::InvalidRequest(format!(
+            "goal cannot exceed {MAX_TASKS_PER_GOAL} tasks (got {})",
+            req.tasks.len()
+        )));
+    }
+
     // Pass 1 prelude: inspect assignees first so all-remote Goals can specify a remote-OS workspace_path
     let mut assignee_profiles: Vec<PeerProfile> = Vec::with_capacity(req.tasks.len());
     let mut has_local_task_without_override = false;
@@ -240,18 +252,6 @@ pub async fn validate_and_create_goal(
             raw_ws.clone()
         }
     };
-
-    if req.tasks.is_empty() {
-        return Err(FlockError::InvalidRequest(
-            "goal must contain at least one task".to_string(),
-        ));
-    }
-    if req.tasks.len() > MAX_TASKS_PER_GOAL {
-        return Err(FlockError::InvalidRequest(format!(
-            "goal cannot exceed {MAX_TASKS_PER_GOAL} tasks (got {})",
-            req.tasks.len()
-        )));
-    }
 
     let body_from_peer = req
         .from_peer
@@ -349,7 +349,9 @@ pub async fn validate_and_create_goal(
         for dep_raw in &t.blocked_by {
             let dep = dep_raw.trim();
             if dep.is_empty() {
-                continue;
+                return Err(FlockError::InvalidRequest(format!(
+                    "task '{key}' has an empty blocked_by key"
+                )));
             }
             if dep == key {
                 return Err(FlockError::InvalidRequest(format!(
@@ -704,11 +706,14 @@ pub fn spawn_goal_worker(state: Arc<HubState>) {
                 state.sleep_wake_notify.notified().await;
                 continue;
             }
-            if let Ok(expired) = state.store.expire_stale_leases(now_unix_ms()) {
+            if let Ok(expired) = state.store.expire_stale_leases_mark_only(now_unix_ms()) {
                 if !expired.is_empty() {
                     let expired_tasks: Vec<GoalTask> =
                         expired.iter().map(|(_, t)| t.clone()).collect();
                     abort_and_cancel_running_tasks(&state, &expired_tasks).await;
+                    if let Err(error) = state.store.release_stopped_task_locks(&expired_tasks) {
+                        tracing::error!("failed to release expired task locks: {error}");
+                    }
                 }
                 for (detail, task) in expired {
                     emit_goal_attention(
@@ -839,6 +844,13 @@ fn spawn_tracked_task_dispatch(
         .active_goal_dispatches
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    // Claims can be paused and reclaimed before their dispatch is registered.
+    // Never replace (and then abort) the newer attempt's handle.
+    if !matches!(state.store.get_goal_task(&task_id), Ok(Some(ref current))
+        if current.attempt == task.attempt && current.status == GoalTaskStatus::Running)
+    {
+        return;
+    }
     let prev = map
         .get(&task_id)
         .map(|d| (d.abort_handle.clone(), d.done_rx.clone()));
@@ -894,7 +906,7 @@ async fn dispatch_claimed_task(
 
     let Some(peer) = state.store.resolve_peer(&task.assignee_peer).ok().flatten() else {
         drop(inflight_guard);
-        let _ = fail_dispatched_task(&state, &task.id, "assignee peer disappeared").await;
+        let _ = fail_dispatched_task(&state, &task, "assignee peer disappeared").await;
         return;
     };
 
@@ -911,7 +923,7 @@ async fn dispatch_claimed_task(
         Ok(m) => m,
         Err(e) => {
             drop(inflight_guard);
-            let _ = fail_dispatched_task(&state, &task.id, &format!("failed to insert room message: {e}")).await;
+            let _ = fail_dispatched_task(&state, &task, &format!("failed to insert room message: {e}")).await;
             return;
         }
     };
@@ -930,7 +942,7 @@ async fn dispatch_claimed_task(
                 if let Some(ref sid) = discovered {
                     let _ = state
                         .store
-                        .record_task_dispatch_binding(&task.id, Some(sid), None, None);
+                        .record_attempt_binding(&task.id, Some(task.attempt), Some(sid), None, None);
                 }
                 discovered
             })
@@ -993,12 +1005,16 @@ async fn dispatch_claimed_task(
         remote_wait_reason: None,
     };
 
-    let _ = state.store.record_task_dispatch_binding(
+    let binding = state.store.record_attempt_binding(
         &task.id,
+        Some(task.attempt),
         ephemeral_delivery.target_session.as_deref(),
         Some(&msg.id),
         Some(&ephemeral_delivery.id),
     );
+    if !matches!(binding, Ok(Some(t)) if t.status == GoalTaskStatus::Running) {
+        return;
+    }
 
     let dispatch_res: Result<(Option<String>, String)> = match &peer.endpoint {
         PeerEndpoint::Remote { .. } => {
@@ -1163,29 +1179,20 @@ async fn dispatch_claimed_task(
 
     match dispatch_res {
         Ok((delivered_session, channel)) => {
-            let latest_task = state.store.get_goal_task(&task.id).ok().flatten();
-            let same_attempt = latest_task
-                .as_ref()
-                .is_some_and(|t| t.attempt == task.attempt);
-            if same_attempt
-                || latest_task
-                    .as_ref()
-                    .is_some_and(|t| t.status == GoalTaskStatus::NeedsInput)
-            {
-                let _ = state.store.record_task_dispatch_binding(
-                    &task.id,
-                    delivered_session.as_deref(),
-                    Some(&msg.id),
-                    Some(&ephemeral_delivery.id),
-                );
-            }
+            let latest_task = state.store.record_attempt_binding(
+                &task.id,
+                Some(task.attempt),
+                delivered_session.as_deref(),
+                Some(&msg.id),
+                Some(&ephemeral_delivery.id),
+            );
             drop(inflight_guard);
             if let Ok(Some(detail)) = state.store.get_goal_detail(&goal.id) {
                 state.broadcast_ui(WsUiEvent::GoalUpdated(detail));
             }
             if channel == "cli"
                 // Synchronous CLI process exited; check if worker forgot to call flock_goal(report)
-                && let Some(latest_task) = latest_task
+                && let Ok(Some(latest_task)) = latest_task
                 && latest_task.attempt == task.attempt
                 && latest_task.status == GoalTaskStatus::Running
             {
@@ -1200,7 +1207,7 @@ async fn dispatch_claimed_task(
                             .map(|m| m.content)
                     })
                     .unwrap_or_default();
-                handle_task_turn_finished(&state, &task.id, &trailing).await;
+                finish_task_attempt(&state, &latest_task, &trailing).await;
             }
         }
         Err(e) => {
@@ -1209,16 +1216,17 @@ async fn dispatch_claimed_task(
                 && latest_task.attempt == task.attempt
                 && latest_task.status == GoalTaskStatus::Running
             {
-                let _ = fail_dispatched_task(&state, &task.id, &e.to_string()).await;
+                let _ = fail_dispatched_task(&state, &task, &e.to_string()).await;
             }
         }
     }
 }
 
-async fn fail_dispatched_task(state: &Arc<HubState>, task_id: &str, err_msg: &str) -> Result<()> {
+async fn fail_dispatched_task(state: &Arc<HubState>, task: &GoalTask, err_msg: &str) -> Result<()> {
     let summary = truncate_utf8_head(err_msg, MAX_TEXT_FIELD_BYTES);
-    if let Some((detail, task, _)) = state.store.transition_task_and_release_lock(
-        task_id,
+    if let Some((detail, task, _)) = state.store.transition_attempt_and_release_lock(
+        &task.id,
+        Some(task.attempt),
         &[GoalTaskStatus::Running],
         GoalTaskStatus::Failed,
         Some(summary.clone()),
@@ -1239,6 +1247,19 @@ async fn fail_dispatched_task(state: &Arc<HubState>, task_id: &str, err_msg: &st
         .await;
     }
     Ok(())
+}
+
+// A task ID survives pause/resume and retries. A concrete session from an
+// earlier attempt must not overwrite an already bound replacement.
+fn conflicting_worker_session(task: &GoalTask, incoming: Option<&str>) -> bool {
+    fn concrete(id: Option<&str>) -> Option<&str> {
+        id.map(str::trim)
+            .filter(|s| !s.is_empty() && !s.starts_with("__new__:"))
+    }
+    matches!(
+        (concrete(task.worker_session_id.as_deref()), concrete(incoming)),
+        (Some(bound), Some(reported)) if task.attempt > 1 && bound != reported
+    )
 }
 
 pub async fn handle_task_report(
@@ -1344,6 +1365,11 @@ pub async fn handle_task_report(
         ));
     }
 
+    if conflicting_worker_session(&task, req.session_id.as_deref()) {
+        return Err(FlockError::InvalidRequest(
+            "report session does not match the current task attempt".into(),
+        ));
+    }
     let effective_sid = req
         .session_id
         .as_deref()
@@ -1360,12 +1386,6 @@ pub async fn handle_task_report(
         .or_else(|| {
             state.latest_active_room_peer_session(&goal_detail.goal.room_id, &task.assignee_peer)
         });
-    if let Some(ref sid) = effective_sid {
-        let _ = state
-            .store
-            .record_task_dispatch_binding(&task.id, Some(sid), None, None);
-    }
-
     if task.status == GoalTaskStatus::Cancelled || goal_detail.goal.status == GoalStatus::Cancelled {
         return Err(FlockError::InvalidRequest(format!(
             "task '{}' is cancelled and no longer accepts reports",
@@ -1380,18 +1400,16 @@ pub async fn handle_task_report(
     // Recover gracefully if an interactive worker (e.g. DSH) had a premature turn-end fallback
     // (`needs_review` with no failed `verify_output`) and then submitted its real `flock_goal(report)`.
     let recoverable_fallback_review =
-        task.status == GoalTaskStatus::NeedsReview && task.verify_output.is_none();
+        task.status == GoalTaskStatus::NeedsReview
+            && task.verify_output.is_none()
+            && state.store.is_turn_end_review(task_id)?;
     if task.status != GoalTaskStatus::Running && !recoverable_fallback_review {
         return Err(FlockError::InvalidRequest(format!(
             "task '{}' is '{}' (expected 'running')",
             task.key, task.status
         )));
     }
-    let allowed_from: &[GoalTaskStatus] = if recoverable_fallback_review {
-        &[GoalTaskStatus::Running, GoalTaskStatus::NeedsReview]
-    } else {
-        &[GoalTaskStatus::Running]
-    };
+    let allowed_from = &[task.status];
 
     let summary_opt = req
         .summary
@@ -1406,21 +1424,37 @@ pub async fn handle_task_report(
         .filter(|s| !s.is_empty())
         .map(|s| truncate_utf8_head(s, MAX_TEXT_FIELD_BYTES));
 
+    let question = question_opt
+        .or_else(|| summary_opt.clone())
+        .unwrap_or_default();
+    if req.status == GoalTaskStatus::NeedsInput && question.is_empty() {
+        return Err(FlockError::InvalidRequest(
+            "question cannot be empty when reporting needs_input".to_string(),
+        ));
+    }
+    if let Some(ref sid) = effective_sid
+        && state
+            .store
+            .record_attempt_binding(&task.id, Some(task.attempt), Some(sid), None, None)?
+            .is_none()
+    {
+        return Err(FlockError::InvalidRequest(
+            "task attempt is no longer current".into(),
+        ));
+    }
+
     match req.status {
         GoalTaskStatus::NeedsInput => {
-            let q = question_opt.or_else(|| summary_opt.clone()).ok_or_else(|| {
-                FlockError::InvalidRequest(
-                    "question cannot be empty when reporting needs_input".to_string(),
-                )
-            })?;
-            if let Some((detail, updated_task, _)) = state.store.transition_task_and_release_lock(
+            let q = question;
+            if let Some((detail, updated_task, _)) = state.store.transition_attempt_and_release_lock(
                 &task.id,
+                Some(task.attempt),
                 allowed_from,
                 GoalTaskStatus::NeedsInput,
                 summary_opt,
                 Some(q.clone()),
                 None,
-                false,
+                true,
                 "needs_input",
                 &format!("Worker '{}' asked: {}", task.assignee_peer, truncate_utf8_head(&q, 240)),
                 now_unix_ms(),
@@ -1439,8 +1473,9 @@ pub async fn handle_task_report(
         }
         GoalTaskStatus::Failed => {
             let err_summary = summary_opt.unwrap_or_else(|| "Reported failed without summary".to_string());
-            if let Some((detail, updated_task, _)) = state.store.transition_task_and_release_lock(
+            if let Some((detail, updated_task, _)) = state.store.transition_attempt_and_release_lock(
                 &task.id,
+                Some(task.attempt),
                 allowed_from,
                 GoalTaskStatus::Failed,
                 Some(err_summary.clone()),
@@ -1472,7 +1507,7 @@ pub async fn handle_task_report(
                     .unwrap_or(&goal_detail.goal.canonical_workspace);
                 let verify = run_verify_cmd_with_lease_renewal(
                     state,
-                    &task.id,
+                    &task,
                     verify_ws,
                     cmd,
                     DEFAULT_VERIFY_TIMEOUT_SECS,
@@ -1484,8 +1519,9 @@ pub async fn handle_task_report(
                 );
                 let verify_tail = truncate_utf8_tail(&verify_note, MAX_VERIFY_OUTPUT_BYTES);
                 if verify.passed {
-                    if let Some((detail, updated_task, _)) = state.store.transition_task_and_release_lock(
+                    if let Some((detail, updated_task, _)) = state.store.transition_attempt_and_release_lock(
                         &task.id,
+                        Some(task.attempt),
                         allowed_from,
                         GoalTaskStatus::Done,
                         summary_opt,
@@ -1499,8 +1535,9 @@ pub async fn handle_task_report(
                         after_task_done(state, &detail, &updated_task).await;
                         return Ok(detail);
                     }
-                } else if let Some((detail, updated_task, _)) = state.store.transition_task_and_release_lock(
+                } else if let Some((detail, updated_task, _)) = state.store.transition_attempt_and_release_lock(
                     &task.id,
+                    Some(task.attempt),
                     allowed_from,
                     GoalTaskStatus::NeedsReview,
                     summary_opt,
@@ -1524,8 +1561,9 @@ pub async fn handle_task_report(
                     .await;
                     return Ok(detail);
                 }
-            } else if let Some((detail, updated_task, _)) = state.store.transition_task_and_release_lock(
+            } else if let Some((detail, updated_task, _)) = state.store.transition_attempt_and_release_lock(
                 &task.id,
+                Some(task.attempt),
                 allowed_from,
                 GoalTaskStatus::Done,
                 summary_opt,
@@ -1543,10 +1581,21 @@ pub async fn handle_task_report(
         _ => {}
     }
 
-    state
+    let fresh = state
         .store
         .get_goal_detail(&task.goal_id)?
-        .ok_or_else(|| FlockError::NotFound(format!("goal '{}' disappeared", task.goal_id)))
+        .ok_or_else(|| FlockError::NotFound(format!("goal '{}' disappeared", task.goal_id)))?;
+    if fresh
+        .tasks
+        .iter()
+        .any(|t| t.id == task.id && t.attempt == task.attempt && t.status == req.status)
+    {
+        Ok(fresh)
+    } else {
+        Err(FlockError::InvalidRequest(
+            "task changed during report".into(),
+        ))
+    }
 }
 
 async fn after_task_done(state: &Arc<HubState>, detail: &GoalDetail, task: &GoalTask) {
@@ -1583,10 +1632,20 @@ pub async fn handle_task_turn_finished(
     let Ok(Some(task)) = state.store.get_goal_task(task_id) else {
         return;
     };
-    if task.status != GoalTaskStatus::Running {
+    finish_task_attempt(state, &task, trailing_output).await;
+}
+
+async fn finish_task_attempt(state: &Arc<HubState>, observed: &GoalTask, trailing_output: &str) {
+    let Ok(Some(goal_detail)) = state.store.get_goal_detail(&observed.goal_id) else {
         return;
-    }
-    let Ok(Some(goal_detail)) = state.store.get_goal_detail(&task.goal_id) else {
+    };
+    // Use the generation captured before the settle delay or CLI shutdown.
+    // The store also checks it inside the eventual transition transaction.
+    let Some(task) = goal_detail.tasks.iter().find(|task| {
+        task.id == observed.id
+            && task.attempt == observed.attempt
+            && task.status == GoalTaskStatus::Running
+    }) else {
         return;
     };
     let trailing_trimmed = trailing_output.trim();
@@ -1607,15 +1666,16 @@ pub async fn handle_task_turn_finished(
                     "Remote worker finished turn without calling flock_goal(report); verify_cmd `{cmd}` was not auto-verified."
                 )
             });
-            if let Ok(Some((detail, updated_task, _))) = state.store.transition_task_and_release_lock(
+            if let Ok(Some((detail, updated_task, _))) = state.store.transition_attempt_and_release_lock(
                 &task.id,
+                Some(task.attempt),
                 &[GoalTaskStatus::Running],
                 GoalTaskStatus::NeedsReview,
                 Some(summary_text),
                 None,
                 None,
                 false,
-                "needs_review",
+                "turn_end_review",
                 &format!(
                     "Remote task [{}] turn ended without report; awaiting review",
                     task.key
@@ -1644,7 +1704,7 @@ pub async fn handle_task_turn_finished(
             .unwrap_or(&goal_detail.goal.canonical_workspace);
         let verify = run_verify_cmd_with_lease_renewal(
             state,
-            &task.id,
+            task,
             verify_ws,
             cmd,
             DEFAULT_VERIFY_TIMEOUT_SECS,
@@ -1656,8 +1716,9 @@ pub async fn handle_task_turn_finished(
         );
         let verify_tail = truncate_utf8_tail(&verify_note, MAX_VERIFY_OUTPUT_BYTES);
         if verify.passed {
-            if let Ok(Some((detail, updated_task, _))) = state.store.transition_task_and_release_lock(
+            if let Ok(Some((detail, updated_task, _))) = state.store.transition_attempt_and_release_lock(
                 &task.id,
+                Some(task.attempt),
                 &[GoalTaskStatus::Running],
                 GoalTaskStatus::Done,
                 snippet.or_else(|| Some("Verified by verify_cmd after turn completion.".to_string())),
@@ -1670,8 +1731,9 @@ pub async fn handle_task_turn_finished(
             ) {
                 after_task_done(state, &detail, &updated_task).await;
             }
-        } else if let Ok(Some((detail, updated_task, _))) = state.store.transition_task_and_release_lock(
+        } else if let Ok(Some((detail, updated_task, _))) = state.store.transition_attempt_and_release_lock(
             &task.id,
+            Some(task.attempt),
             &[GoalTaskStatus::Running],
             GoalTaskStatus::NeedsReview,
             snippet,
@@ -1701,15 +1763,16 @@ pub async fn handle_task_turn_finished(
         "Worker turn completed without calling flock_goal(report); review output before approving."
             .to_string()
     });
-    if let Ok(Some((detail, updated_task, _))) = state.store.transition_task_and_release_lock(
+    if let Ok(Some((detail, updated_task, _))) = state.store.transition_attempt_and_release_lock(
         &task.id,
+        Some(task.attempt),
         &[GoalTaskStatus::Running],
         GoalTaskStatus::NeedsReview,
         Some(summary_text.clone()),
         None,
         None,
         false,
-        "needs_review",
+        "turn_end_review",
         &format!("Task [{}] turn ended without flock_goal(report); awaiting approval", task.key),
         now_unix_ms(),
     ) {
@@ -1780,15 +1843,7 @@ pub async fn on_session_turn_completed(
     }
 
     if let Some((_goal, task)) = local_match {
-        let still_running = state
-            .store
-            .get_goal_task(&task.id)
-            .ok()
-            .flatten()
-            .is_some_and(|t| t.status == GoalTaskStatus::Running);
-        if still_running {
-            handle_task_turn_finished(&state, &task.id, content).await;
-        }
+        finish_task_attempt(&state, &task, content).await;
     } else if let Some(inbound) = inbound_match {
         let still_active = state
             .store
@@ -2039,7 +2094,7 @@ pub async fn handle_goal_control(
                             .unwrap_or_else(|| existing.goal.workspace_path.clone());
                         let outcome = run_verify_cmd_with_lease_renewal(
                             state,
-                            &task.id,
+                            task,
                             &ws_for_verify,
                             cmd,
                             existing.goal.lease_timeout_secs,
@@ -2049,8 +2104,9 @@ pub async fn handle_goal_control(
                             Some(truncate_utf8_tail(&outcome.output_tail, MAX_VERIFY_OUTPUT_BYTES));
                         if outcome.passed {
                             if let Some((detail, updated_task, _)) =
-                                state.store.transition_task_and_release_lock(
+                                state.store.transition_attempt_and_release_lock(
                                     &task.id,
+                                    Some(task.attempt),
                                     &[GoalTaskStatus::NeedsReview],
                                     GoalTaskStatus::Done,
                                     task.summary.clone(),
@@ -2067,8 +2123,9 @@ pub async fn handle_goal_control(
                             }
                         } else {
                             if let Some((detail, _, _)) =
-                                state.store.transition_task_and_release_lock(
+                                state.store.transition_attempt_and_release_lock(
                                     &task.id,
+                                    Some(task.attempt),
                                     &[GoalTaskStatus::NeedsReview],
                                     GoalTaskStatus::NeedsReview,
                                     task.summary.clone(),
@@ -2152,8 +2209,17 @@ pub async fn handle_goal_control(
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(|s| truncate_utf8_head(s, MAX_TEXT_FIELD_BYTES))
                 .ok_or_else(|| FlockError::InvalidRequest("answer requires non-empty text".to_string()))?;
+            if answer_text.len() > MAX_TEXT_FIELD_BYTES {
+                return Err(FlockError::InvalidRequest(format!(
+                    "answer cannot exceed {MAX_TEXT_FIELD_BYTES} UTF-8 bytes"
+                )));
+            }
+            if !existing.tasks.iter().any(|t| t.id == task_id && t.status == GoalTaskStatus::NeedsInput) {
+                return Err(FlockError::InvalidRequest(format!(
+                    "answer requires a task in 'needs_input' in goal '{goal_id}'"
+                )));
+            }
 
             // If the first turn called flock_goal(report, needs_input) over MCP while its CLI
             // subprocess is still exiting, wait briefly so worker_session_id persists first.
@@ -2169,7 +2235,7 @@ pub async fn handle_goal_control(
             let (detail, claimed_task, claimed_now) =
                 state
                     .store
-                    .answer_needs_input_task(goal_id, task_id, &answer_text, now)?;
+                    .answer_needs_input_task(goal_id, task_id, answer_text, now_unix_ms())?;
             state.broadcast_ui(WsUiEvent::GoalUpdated(detail.clone()));
 
             if claimed_now {
@@ -2233,110 +2299,76 @@ pub async fn handle_goal_control(
                 )
                 .await;
             }
-            let detail = state.store.retry_task(goal_id, task_id, now)?;
+            let detail = state.store.retry_task(goal_id, task_id, now_unix_ms())?;
             state.broadcast_ui(WsUiEvent::GoalUpdated(detail.clone()));
             state.goal_notify.notify_one();
             Ok(detail)
         }
-        "pause" => {
-            let detail = state.store.set_goal_pause_state(goal_id, true, now)?;
-            state.broadcast_ui(WsUiEvent::GoalUpdated(detail.clone()));
-            if let Ok(descendants) = state.store.list_descendant_goal_ids(goal_id) {
-                for child_id in descendants {
-                    if let Ok(Some(child)) = state.store.get_goal_detail(&child_id)
-                        && !child.goal.status.is_terminal()
-                        && child.goal.status != GoalStatus::Paused
-                        && let Ok(paused_child) =
-                            state.store.set_goal_pause_state(&child_id, true, now)
-                    {
-                        state.broadcast_ui(WsUiEvent::GoalUpdated(paused_child));
-                    }
-                }
-            }
-            Ok(detail)
-        }
-        "resume" => {
-            let detail = state.store.set_goal_pause_state(goal_id, false, now)?;
-            state.broadcast_ui(WsUiEvent::GoalUpdated(detail.clone()));
-            if let Ok(descendants) = state.store.list_descendant_goal_ids(goal_id) {
-                for child_id in descendants {
-                    if let Ok(Some(child)) = state.store.get_goal_detail(&child_id)
-                        && child.goal.status == GoalStatus::Paused
-                        && let Ok(resumed_child) =
-                            state.store.set_goal_pause_state(&child_id, false, now)
-                    {
-                        state.broadcast_ui(WsUiEvent::GoalUpdated(resumed_child));
-                    }
-                }
-            }
-            state.goal_notify.notify_one();
-            Ok(detail)
-        }
-        "cancel" => {
-            let (detail, prev_running) =
-                state
+        "pause" | "resume" | "cancel" => {
+            let (changed, running) = state.store.control_goal_tree_mark_only(
+                goal_id,
+                &action,
+                req.text.as_deref(),
+                now,
+            )?;
+            if changed.is_empty() {
+                return state
                     .store
-                    .cancel_goal_mark_only(goal_id, req.text.as_deref(), now)?;
-
-            // Abort running CLI dispatch futures and send cancel_session RPCs to GUI/WS workers
-            // BEFORE releasing workspace `goal_locks` so cancelled workers cannot race with new tasks.
-            abort_and_cancel_running_tasks(state, &prev_running).await;
-
-            let _ = state.store.release_goal_locks(goal_id);
-            let _ = insert_goal_room_message(
-                state,
-                &detail.goal.room_id,
-                format!("[flock-goal] Goal \"{}\" cancelled.", detail.goal.title),
-                GOAL_SYSTEM_PEER,
-            );
-            state.hub_inbox.notify_room(&detail.goal.room_id).await;
-            state.broadcast_ui(WsUiEvent::GoalUpdated(detail.clone()));
-
-            // Cascade cancellation to all non-terminal descendant goals so sub-DAGs never
-            // keep running or writing to the workspace after their parent goal is cancelled.
-            if let Ok(descendants) = state.store.list_descendant_goal_ids(goal_id) {
-                let cascade_reason = format!("Cascaded from cancelled parent goal '{goal_id}'");
-                for child_id in descendants {
-                    if let Ok(Some(child)) = state.store.get_goal_detail(&child_id)
-                        && !child.goal.status.is_terminal()
-                        && let Ok((cancelled_child, child_running)) = state
-                            .store
-                            .cancel_goal_mark_only(&child_id, Some(&cascade_reason), now)
-                    {
-                        abort_and_cancel_running_tasks(state, &child_running).await;
-                        let _ = state.store.release_goal_locks(&child_id);
-                        let _ = insert_goal_room_message(
-                            state,
-                            &cancelled_child.goal.room_id,
-                            format!(
-                                "[flock-goal] Child goal \"{}\" cancelled ({cascade_reason}).",
-                                cancelled_child.goal.title
-                            ),
-                            GOAL_SYSTEM_PEER,
-                        );
-                        state.hub_inbox.notify_room(&cancelled_child.goal.room_id).await;
-                        state.broadcast_ui(WsUiEvent::GoalUpdated(cancelled_child));
-                    }
+                    .get_goal_detail(goal_id)?
+                    .ok_or_else(|| FlockError::NotFound(format!("unknown goal '{goal_id}'")));
+            }
+            if !running.is_empty() {
+                // A disconnected HTTP client must not strand locks during worker shutdown.
+                let cleanup = Arc::clone(state);
+                tokio::spawn(async move {
+                    abort_and_cancel_running_tasks(&cleanup, &running).await;
+                    cleanup.store.release_stopped_task_locks(&running)
+                })
+                .await
+                .map_err(|e| FlockError::Storage(e.to_string()))??;
+            }
+            state.goal_notify.notify_one();
+            for detail in changed {
+                if action == "cancel" {
+                    let text = if detail.goal.id == goal_id {
+                        format!("[flock-goal] Goal \"{}\" cancelled.", detail.goal.title)
+                    } else {
+                        format!(
+                            "[flock-goal] Child goal \"{}\" cancelled (Cascaded from cancelled parent goal '{goal_id}').",
+                            detail.goal.title
+                        )
+                    };
+                    let _ = insert_goal_room_message(
+                        state,
+                        &detail.goal.room_id,
+                        text,
+                        GOAL_SYSTEM_PEER,
+                    );
+                    state.hub_inbox.notify_room(&detail.goal.room_id).await;
+                }
+                if let Some(fresh) = state.store.get_goal_detail(&detail.goal.id)? {
+                    state.broadcast_ui(WsUiEvent::GoalUpdated(fresh));
                 }
             }
-
-            if let Some(ref pgid) = detail.goal.parent_goal_id
-                && let Ok(Some(parent)) = state.store.get_goal_detail(pgid)
+            if action == "cancel"
+                && let Some(ref pgid) = existing.goal.parent_goal_id
+                && let Some(parent) = state.store.get_goal_detail(pgid)?
             {
                 let _ = insert_goal_room_message(
                     state,
                     &parent.goal.room_id,
                     format!(
                         "[flock-goal:child:cancelled] Child goal \"{}\" ({}) cancelled.",
-                        detail.goal.title, detail.goal.id
+                        existing.goal.title, goal_id
                     ),
                     GOAL_SYSTEM_PEER,
                 );
                 state.hub_inbox.notify_room(&parent.goal.room_id).await;
             }
-
-            state.goal_notify.notify_one();
-            Ok(detail)
+            state
+                .store
+                .get_goal_detail(goal_id)?
+                .ok_or_else(|| FlockError::NotFound(format!("unknown goal '{goal_id}'")))
         }
         "renew_lease" => {
             let task_id = req
@@ -2355,9 +2387,17 @@ pub async fn handle_goal_control(
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(existing.goal.lease_timeout_secs)
                 .clamp(60, 7200);
-            let detail = state.store.renew_task_lease(
+            let task = existing
+                .tasks
+                .iter()
+                .find(|task| task.id == task_id)
+                .ok_or_else(|| {
+                    FlockError::NotFound(format!("unknown task '{task_id}' in goal '{goal_id}'"))
+                })?;
+            let detail = state.store.renew_attempt_lease(
                 goal_id,
                 task_id,
+                Some(task.attempt),
                 extend_secs,
                 &canonical_caller,
                 now,
@@ -2571,7 +2611,7 @@ impl Drop for LeaseRenewalGuard {
 
 async fn run_verify_cmd_with_lease_renewal(
     state: &Arc<HubState>,
-    task_id: &str,
+    task: &GoalTask,
     canonical_workspace: &str,
     cmd: &str,
     timeout_secs: u64,
@@ -2579,21 +2619,44 @@ async fn run_verify_cmd_with_lease_renewal(
     let clamped_secs = timeout_secs.clamp(5, MAX_VERIFY_TIMEOUT_SECS);
     let now = now_unix_ms();
     let initial_extend_ms = (clamped_secs.saturating_add(60) as i64).saturating_mul(1000);
-    let _ = state
-        .store
-        .extend_task_lease(task_id, now.saturating_add(initial_extend_ms), now);
+    // Manual review has no running lease. A verifier for a running task,
+    // however, must never start or renew against a replacement attempt.
+    if task.status != GoalTaskStatus::Running {
+        return run_verify_cmd(canonical_workspace, cmd, clamped_secs).await;
+    }
+    let attempt = Some(task.attempt);
+    if !matches!(
+        state.store.extend_attempt_lease(
+            &task.id,
+            attempt,
+            now.saturating_add(initial_extend_ms),
+            now
+        ),
+        Ok(true)
+    ) {
+        return VerifyOutcome {
+            passed: false,
+            exit_code: None,
+            timed_out: false,
+            output_tail: "Could not renew the current task attempt before verification".into(),
+        };
+    }
 
     let st = Arc::clone(state);
-    let tid = task_id.to_string();
+    let tid = task.id.clone();
     let renew_handle = tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(30));
         interval.tick().await; // skip immediate tick
         loop {
             interval.tick().await;
             let t = now_unix_ms();
-            let _ = st
-                .store
-                .extend_task_lease(&tid, t.saturating_add(90_000), t);
+            if !matches!(
+                st.store
+                    .extend_attempt_lease(&tid, attempt, t.saturating_add(90_000), t),
+                Ok(true)
+            ) {
+                break;
+            }
         }
     });
     let _lease_guard = LeaseRenewalGuard {
@@ -2834,13 +2897,24 @@ pub async fn handle_remote_task_report(
     let Some(task) = state.store.get_goal_task(task_id)? else {
         return Err(FlockError::NotFound(format!("unknown goal task '{task_id}'")));
     };
-    if let Some(sid) = session_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let _ = state
-            .store
-            .record_task_dispatch_binding(&task.id, Some(sid), None, None);
-    }
-    if task.status == GoalTaskStatus::Cancelled || task.status == GoalTaskStatus::Done {
+    if conflicting_worker_session(&task, session_id.as_deref())
+        || !matches!(
+            task.status,
+            GoalTaskStatus::Running | GoalTaskStatus::NeedsReview
+        )
+        || (task.status == GoalTaskStatus::NeedsReview
+            && !state.store.is_turn_end_review(task_id)?)
+    {
         return Ok(());
+    }
+    if let Some(sid) = session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        state
+            .store
+            .record_attempt_binding(&task.id, Some(task.attempt), Some(sid), None, None)?;
     }
     let summary_opt = summary
         .as_deref()
@@ -2858,7 +2932,7 @@ pub async fn handle_remote_task_report(
         .filter(|s| !s.is_empty())
         .map(|s| truncate_utf8_tail(s, MAX_VERIFY_OUTPUT_BYTES));
 
-    let allowed_from = &[GoalTaskStatus::Running, GoalTaskStatus::NeedsReview];
+    let allowed_from = &[task.status];
     match status {
         GoalTaskStatus::Done => {
             if let Some(ref proj_ref) = task.projection {
@@ -2872,8 +2946,9 @@ pub async fn handle_remote_task_report(
                         "Remote worker '{}' finished, but pulling projection '{}' failed: {err}",
                         task.assignee_peer, proj_ref.projection_id
                     );
-                    if let Some((detail, _, _)) = state.store.transition_task_and_release_lock(
+                    if let Some((detail, _, _)) = state.store.transition_attempt_and_release_lock(
                         &task.id,
+                        Some(task.attempt),
                         allowed_from,
                         GoalTaskStatus::NeedsReview,
                         summary_opt,
@@ -2895,8 +2970,9 @@ pub async fn handle_remote_task_report(
                         "Remote worker '{}' finished; candidate pulled for projection '{}'. Manual apply required (projection_auto_apply=false).",
                         task.assignee_peer, proj_ref.projection_id
                     );
-                    if let Some((detail, _, _)) = state.store.transition_task_and_release_lock(
+                    if let Some((detail, _, _)) = state.store.transition_attempt_and_release_lock(
                         &task.id,
+                        Some(task.attempt),
                         allowed_from,
                         GoalTaskStatus::NeedsReview,
                         summary_opt,
@@ -2925,8 +3001,9 @@ pub async fn handle_remote_task_report(
                             "Auto-apply failed for projection '{}': {err}",
                             proj_ref.projection_id
                         );
-                        if let Some((detail, _, _)) = state.store.transition_task_and_release_lock(
+                        if let Some((detail, _, _)) = state.store.transition_attempt_and_release_lock(
                             &task.id,
+                            Some(task.attempt),
                             allowed_from,
                             GoalTaskStatus::NeedsReview,
                             summary_opt,
@@ -2948,8 +3025,9 @@ pub async fn handle_remote_task_report(
                         proj_ref.projection_id,
                         apply_out.conflicts.len()
                     );
-                    if let Some((detail, _, _)) = state.store.transition_task_and_release_lock(
+                    if let Some((detail, _, _)) = state.store.transition_attempt_and_release_lock(
                         &task.id,
+                        Some(task.attempt),
                         allowed_from,
                         GoalTaskStatus::NeedsReview,
                         summary_opt,
@@ -2981,7 +3059,7 @@ pub async fn handle_remote_task_report(
                             .unwrap_or(900);
                         let outcome = run_verify_cmd_with_lease_renewal(
                             state,
-                            &task.id,
+                            &task,
                             &ws_for_verify,
                             cmd,
                             timeout_secs,
@@ -2990,8 +3068,9 @@ pub async fn handle_remote_task_report(
                         let truncated = Some(truncate_utf8_tail(&outcome.output_tail, MAX_VERIFY_OUTPUT_BYTES));
                         if outcome.passed {
                             if let Some((detail, updated_task, _)) =
-                                state.store.transition_task_and_release_lock(
+                                state.store.transition_attempt_and_release_lock(
                                     &task.id,
+                                    Some(task.attempt),
                                     allowed_from,
                                     GoalTaskStatus::Done,
                                     summary_opt,
@@ -3011,8 +3090,9 @@ pub async fn handle_remote_task_report(
                                 after_task_done(state, &detail, &updated_task).await;
                             }
                         } else if let Some((detail, _, _)) =
-                            state.store.transition_task_and_release_lock(
+                            state.store.transition_attempt_and_release_lock(
                                 &task.id,
+                                Some(task.attempt),
                                 allowed_from,
                                 GoalTaskStatus::NeedsReview,
                                 summary_opt,
@@ -3036,8 +3116,9 @@ pub async fn handle_remote_task_report(
                     }
                 }
             }
-            if let Some((detail, updated_task, _)) = state.store.transition_task_and_release_lock(
+            if let Some((detail, updated_task, _)) = state.store.transition_attempt_and_release_lock(
                 &task.id,
+                Some(task.attempt),
                 allowed_from,
                 GoalTaskStatus::Done,
                 summary_opt,
@@ -3059,14 +3140,15 @@ pub async fn handle_remote_task_report(
             let q = question_opt
                 .or_else(|| summary_opt.clone())
                 .unwrap_or_else(|| "Remote worker requested input".to_string());
-            if let Some((detail, updated_task, _)) = state.store.transition_task_and_release_lock(
+            if let Some((detail, updated_task, _)) = state.store.transition_attempt_and_release_lock(
                 &task.id,
+                Some(task.attempt),
                 allowed_from,
                 GoalTaskStatus::NeedsInput,
                 summary_opt,
                 Some(q.clone()),
                 None,
-                false,
+                true,
                 "needs_input",
                 &format!("Remote worker '{}' asked: {}", task.assignee_peer, truncate_utf8_head(&q, 240)),
                 now_unix_ms(),
@@ -3104,8 +3186,9 @@ pub async fn handle_remote_task_report(
                     }
                 }
             }
-            if let Some((detail, updated_task, _)) = state.store.transition_task_and_release_lock(
+            if let Some((detail, updated_task, _)) = state.store.transition_attempt_and_release_lock(
                 &task.id,
+                Some(task.attempt),
                 allowed_from,
                 GoalTaskStatus::NeedsReview,
                 summary_opt,
@@ -3160,8 +3243,9 @@ pub async fn handle_remote_task_report(
                 }
             }
             let err_summary = summary_opt.unwrap_or_else(|| "Remote worker reported failed".to_string());
-            if let Some((detail, updated_task, _)) = state.store.transition_task_and_release_lock(
+            if let Some((detail, updated_task, _)) = state.store.transition_attempt_and_release_lock(
                 &task.id,
+                Some(task.attempt),
                 allowed_from,
                 GoalTaskStatus::Failed,
                 Some(err_summary.clone()),
@@ -3204,9 +3288,10 @@ pub async fn handle_remote_task_lease_renew(
     let secs = extend_secs
         .unwrap_or(detail.goal.lease_timeout_secs)
         .clamp(60, 7200);
-    let updated = state.store.renew_task_lease(
+    let updated = state.store.renew_attempt_lease(
         &task.goal_id,
         task_id,
+        Some(task.attempt),
         secs,
         &task.assignee_peer,
         now_unix_ms(),
@@ -3222,14 +3307,20 @@ pub async fn handle_remote_task_turn_finished(
     output_text: Option<&str>,
     error_text: Option<&str>,
 ) {
+    let Ok(Some(task)) = state.store.get_goal_task(task_id) else {
+        return;
+    };
+    if task.status != GoalTaskStatus::Running || conflicting_worker_session(&task, session_id) {
+        return;
+    }
     if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
         let _ = state
             .store
-            .record_task_dispatch_binding(task_id, Some(sid), None, None);
+            .record_attempt_binding(task_id, Some(task.attempt), Some(sid), None, None);
     }
     if let Some(err) = error_text.map(str::trim).filter(|s| !s.is_empty()) {
-        let _ = fail_dispatched_task(state, task_id, err).await;
+        let _ = fail_dispatched_task(state, &task, err).await;
         return;
     }
-    handle_task_turn_finished(state, task_id, output_text.unwrap_or("")).await;
+    finish_task_attempt(state, &task, output_text.unwrap_or("")).await;
 }

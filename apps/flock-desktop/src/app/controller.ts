@@ -8,6 +8,7 @@ import type { Navigate, RouteTarget } from "../contracts/desktop";
 import { createResourceStore, subscribeWs, type Resource } from "../runtime";
 import { rows } from "../runtime/decode";
 import { bindNavigation, getScopeId, subscribeScope } from "../runtime/scope";
+import { createGoalSync } from "../goalSync";
 import { createCommandLogQueue } from "../runtime/commandLogs";
 import { useConnection } from "../runtime/connection";
 import { createDeliveryLock, createRoomStore } from "../features/rooms";
@@ -108,6 +109,7 @@ export function useDesktopController(scopeId: number) {
     (snapshot) => snapshot.items.length === 0
   ), []);
   const [deliveries, setDeliveries] = useState<DeliveryRecord[]>([]);
+  const [goalSync] = useState(createGoalSync);
   const [goals, setGoals] = useState<GoalDetail[]>([]);
   const [federationStatus, setFederationStatus] = useState<FederationStatusResponse | null>(null);
   const [selectedGoalId, setSelectedGoalId] = useState<string>("");
@@ -295,7 +297,7 @@ export function useDesktopController(scopeId: number) {
         }
         if (rms && current("rooms")) setRooms(rms);
         if (delivs && current("deliveries")) setDeliveries(delivs);
-        if (gls && current("goals")) setGoals(gls);
+        if (gls && current("goals")) setGoals(goalSync.snapshot(gls));
         setOnline(true);
         setReconnecting(false);
         setAuthSyncing(false);
@@ -354,7 +356,7 @@ export function useDesktopController(scopeId: number) {
         setRoomRead(prev => prev.refreshing ? { ...prev, refreshing: false } : prev);
       }
     },
-    [markRead, messageReads, scopeId, refreshFederation]
+    [markRead, messageReads, scopeId, refreshFederation, goalSync]
   );
 
   // Selection and polling share the same flight. Never replace messages on a failed read.
@@ -399,6 +401,27 @@ export function useDesktopController(scopeId: number) {
     });
   }
 
+  // A control response and its WS echo can arrive in either order.
+  // Whichever wins also owns clearing any now-obsolete attention toast.
+  function applyGoalUpdate(detail: GoalDetail) {
+    const next = goalSync.upsert(detail);
+    if (!next) return;
+    revision.current.goals++;
+    setGoals(next);
+    const hasAttentionTask = detail.tasks.some(
+      (tk) => tk.status === "needs_input" || tk.status === "needs_review"
+    );
+    const terminalOrCleared =
+      detail.goal.status === "cancelled" ||
+      detail.goal.status === "paused" ||
+      detail.goal.status === "completed" ||
+      detail.goal.status === "failed" ||
+      (detail.goal.status === "active" && !hasAttentionTask);
+    if (terminalOrCleared) {
+      dismissGoalToasts(detail.goal.id);
+    }
+  }
+
   function receive(parsed: WsUiEvent) {
     switch (parsed.type) {
       case "snapshot": {
@@ -424,7 +447,7 @@ export function useDesktopController(scopeId: number) {
         if (snap.goals) {
           rev.goals++;
           markRead("goals", false);
-          setGoals(snap.goals);
+          setGoals(goalSync.snapshot(snap.goals));
         }
         if (typeof snap.sleeping === "boolean") {
           setSleeping(snap.sleeping);
@@ -570,39 +593,19 @@ export function useDesktopController(scopeId: number) {
         break;
       }
       case "goal_updated": {
-        revision.current.goals++;
-        const detail = parsed.payload;
-        setGoals((prev) => {
-          const idx = prev.findIndex((g) => g.goal.id === detail.goal.id);
-          if (idx === -1) return [detail, ...prev];
-          const next = [...prev];
-          next[idx] = detail;
-          return next;
-        });
-        const hasAttentionTask = detail.tasks.some(
-          (tk) => tk.status === "needs_input" || tk.status === "needs_review"
-        );
-        const terminalOrCleared =
-          detail.goal.status === "cancelled" ||
-          detail.goal.status === "paused" ||
-          detail.goal.status === "completed" ||
-          detail.goal.status === "failed" ||
-          (detail.goal.status === "active" && !hasAttentionTask);
-        if (terminalOrCleared) {
-          dismissGoalToasts(detail.goal.id);
-        }
+        applyGoalUpdate(parsed.payload);
         break;
       }
       case "goal_deleted": {
         revision.current.goals++;
         const deletedId = parsed.payload.id;
-        setGoals((prev) => prev.filter((g) => g.goal.id !== deletedId));
+        setGoals(goalSync.remove(deletedId));
         setSelectedGoalId((prev) => (prev === deletedId ? "" : prev));
         dismissGoalToasts(deletedId);
         break;
       }
       case "goal_attention": {
-        notifyGoal(parsed.payload);
+        if (goalSync.acceptAttention(parsed.payload)) notifyGoal(parsed.payload);
         break;
       }
       case "command_logged":
@@ -812,19 +815,17 @@ export function useDesktopController(scopeId: number) {
 
   const handleControlGoal = async (goalId: string, req: GoalControlRequest) => {
     const updated = await api.controlGoal(goalId, req);
-    setGoals((prev) => {
-      const idx = prev.findIndex((g) => g.goal.id === updated.goal.id);
-      if (idx === -1) return [updated, ...prev];
-      const next = [...prev];
-      next[idx] = updated;
-      return next;
-    });
+    if (scopeId !== getScopeId()) return;
+    applyGoalUpdate(updated);
   };
 
   const handleDeleteGoal = async (goalId: string) => {
     await api.deleteGoal(goalId);
-    setGoals((prev) => prev.filter((g) => g.goal.id !== goalId));
+    if (scopeId !== getScopeId()) return;
+    revision.current.goals++;
+    setGoals(goalSync.remove(goalId));
     setSelectedGoalId((prev) => (prev === goalId ? "" : prev));
+    dismissGoalToasts(goalId);
   };
 
   async function handleTogglePause() {
