@@ -5,6 +5,7 @@
 use crate::layout::{AntigravityLayout, validate_session_id};
 use chrono::DateTime;
 use flock_core::RunState;
+use flock_sessiongraph::scan::{source_file_metadata, source_metadata};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -23,7 +24,7 @@ struct FileStamp {
 }
 
 fn file_stamp(path: &Path) -> io::Result<Option<FileStamp>> {
-    let metadata = match fs::metadata(path) {
+    let metadata = match source_file_metadata(path, 1) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         result => result?,
     };
@@ -58,6 +59,9 @@ fn db_stamp(path: &Path) -> io::Result<Option<DbStamp>> {
 // Do not copy source ACLs or read-only attributes into the private directory.
 // Bound the copy even when a writer is continuously appending.
 fn copy_file(src: &Path, dest: &Path, stamp: FileStamp) -> io::Result<()> {
+    if file_stamp(src)? != Some(stamp) {
+        return Err(io::Error::other("source changed before snapshot copy"));
+    }
     let mut src = fs::File::open(src)?.take(stamp.len);
     let mut dest = fs::File::create_new(dest)?;
     if io::copy(&mut src, &mut dest)? != stamp.len {
@@ -532,7 +536,9 @@ pub struct RegisteredAntigravityWorkspace {
 /// Reads `$GEMINI_HOME/config/projects/*.json` strictly read-only to list registered Antigravity
 /// project workspaces (even before any conversation exists).
 pub fn read_registered_workspaces(projects_dir: &Path) -> Vec<RegisteredAntigravityWorkspace> {
-    let Ok(entries) = fs::read_dir(projects_dir) else {
+    let Ok(entries) = source_metadata(projects_dir, 1)
+        .and_then(|_| fs::read_dir(projects_dir))
+    else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -540,12 +546,15 @@ pub fn read_registered_workspaces(projects_dir: &Path) -> Vec<RegisteredAntigrav
 
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("json") {
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
-        let updated_at_ms = fs::metadata(&path)
+        let Ok(meta) = source_file_metadata(&path, 2) else {
+            continue;
+        };
+        let updated_at_ms = meta
+            .modified()
             .ok()
-            .and_then(|m| m.modified().ok())
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
@@ -626,12 +635,15 @@ pub fn resolve_project_id_for_cwd(projects_dir: &Path, cwd: &str) -> Option<Stri
     if target.is_empty() {
         return None;
     }
+    source_metadata(projects_dir, 1).ok()?;
     let entries = fs::read_dir(projects_dir).ok()?;
     let mut best: Option<(usize, String)> = None;
 
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("json") {
+        if path.extension().and_then(|e| e.to_str()) != Some("json")
+            || source_file_metadata(&path, 2).is_err()
+        {
             continue;
         }
         let Ok(raw) = fs::read_to_string(&path) else {

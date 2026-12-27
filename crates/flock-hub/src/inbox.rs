@@ -1,10 +1,10 @@
 use crate::state::HubState;
 use flock_core::{
-    now_unix_ms, ChatMessage, DeliveryStatus, FlockError, GoalDetail, GoalTaskStatus,
-    PeerEndpoint, Result, RunState, WsUiEvent,
+    ChatMessage, DeliveryRecord, DeliveryStatus, FlockError, GoalDetail, GoalTaskStatus,
+    PeerEndpoint, Result, RunState, SessionStrategy, WsUiEvent, now_unix_ms,
 };
 use flock_store::FlockStore;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
@@ -312,22 +312,16 @@ impl HubInbox {
             return Err(FlockError::NotFound(format!("unknown room '{room_id}'")));
         }
 
-        let anchor_id = after_message_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or_else(|| {
-                store
-                    .list_room_messages(room_id, 1)
-                    .ok()
-                    .and_then(|mut v| v.pop())
-                    .map(|m| m.id)
-            });
-
-        let anchor_created_at = match anchor_id.as_deref() {
-            Some(aid) => store.get_message(aid)?.map(|m| m.created_at),
-            None => Some(now_unix_ms().saturating_sub(1)),
+        let anchor_id = match after_message_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(id) => {
+                if store.get_message(id)?.is_none_or(|m| m.room_id != room_id) {
+                    return Err(invalid_room_cursor());
+                }
+                Some(id.to_string())
+            }
+            None => store.list_room_messages(room_id, 1)?.pop().map(|m| m.id),
         };
+        let waiter_session_id = waiter_session_id.map(str::trim).filter(|s| !s.is_empty());
 
         let notify = self.room_notify(room_id).await;
         let _guard = self.register_room_waiter(room_id);
@@ -337,103 +331,141 @@ impl HubInbox {
             exclude_peer.map(|pid| self.register_room_peer_waiter(room_id, pid, waiter_session_id));
         let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs.max(1));
 
+        let mut expired = false;
         loop {
             let notified = notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
 
-            let matched = collect_room_messages_after(
+            let messages = collect_room_messages_after(
                 store,
                 room_id,
                 anchor_id.as_deref(),
-                anchor_created_at,
                 exclude_peer,
+                waiter_session_id,
             )?;
-            if !matched.is_empty() {
-                if let Some(peer) = exclude_peer {
-                    let ids: Vec<String> = matched.iter().map(|m| m.id.clone()).collect();
+            if expired || !messages.is_empty() {
+                if let Some(peer) = exclude_peer
+                    && !messages.is_empty()
+                {
+                    let ids: Vec<String> = messages.iter().map(|m| m.id.clone()).collect();
                     self.remove_room_messages_from_peer_queue(peer, &ids).await;
                 }
                 return Ok(HubWaitResult {
                     room_id: Some(room_id.to_string()),
                     peer_id: exclude_peer.map(str::to_string),
-                    messages: matched,
-                    timed_out: false,
+                    timed_out: messages.is_empty(),
+                    messages,
                 });
             }
 
             tokio::select! {
                 _ = &mut notified => {}
-                _ = tokio::time::sleep_until(deadline) => {
-                    let final_matched = collect_room_messages_after(
-                        store,
-                        room_id,
-                        anchor_id.as_deref(),
-                        anchor_created_at,
-                        exclude_peer,
-                    )?;
-                    if !final_matched.is_empty() {
-                        if let Some(peer) = exclude_peer {
-                            let ids: Vec<String> = final_matched.iter().map(|m| m.id.clone()).collect();
-                            self.remove_room_messages_from_peer_queue(peer, &ids).await;
-                        }
-                        return Ok(HubWaitResult {
-                            room_id: Some(room_id.to_string()),
-                            peer_id: exclude_peer.map(str::to_string),
-                            messages: final_matched,
-                            timed_out: false,
-                        });
-                    }
-                    return Ok(HubWaitResult {
-                        room_id: Some(room_id.to_string()),
-                        peer_id: exclude_peer.map(str::to_string),
-                        messages: Vec::new(),
-                        timed_out: true,
-                    });
-                }
+                _ = tokio::time::sleep_until(deadline) => expired = true,
             }
         }
     }
+}
+
+fn invalid_room_cursor() -> FlockError {
+    FlockError::InvalidRequest("after_message_id must identify a message in this room".into())
+}
+
+fn matches_waiter(d: &DeliveryRecord, session: Option<&str>) -> bool {
+    match d.target_session.as_deref() {
+        Some(target) => session.is_none_or(|sid| sid == target),
+        None => !matches!(d.session_strategy, SessionStrategy::New { .. }),
+    }
+}
+
+const ROOM_WAIT_PAGE: usize = 200;
+const MAX_WAIT_SCAN: usize = ROOM_WAIT_PAGE * 16;
+
+// The store returns the newest N rows. Fail explicitly if locating a cursor or
+// proving session ownership would require reading more than the scan budget.
+fn expand_wait_window(limit: usize) -> Result<usize> {
+    if limit >= MAX_WAIT_SCAN {
+        return Err(FlockError::InvalidRequest(format!(
+            "after_message_id exceeds the room wait scan limit ({MAX_WAIT_SCAN} rows); use a more recent cursor"
+        )));
+    }
+    Ok((limit * 2).min(MAX_WAIT_SCAN))
 }
 
 fn collect_room_messages_after(
     store: &FlockStore,
     room_id: &str,
     anchor_id: Option<&str>,
-    anchor_created_at: Option<i64>,
     exclude_peer: Option<&str>,
+    session: Option<&str>,
 ) -> Result<Vec<ChatMessage>> {
-    let msgs = store.list_room_messages(room_id, 200)?;
-    let slice = match anchor_id {
-        Some(aid) => {
-            if let Some(pos) = msgs.iter().position(|m| m.id == aid) {
-                &msgs[pos + 1..]
-            } else if let Some(ts) = anchor_created_at {
-                let start = msgs.partition_point(|m| m.created_at <= ts);
-                &msgs[start..]
-            } else {
-                &msgs[..]
+    // A timestamp cannot disambiguate messages in the same millisecond. Locate the
+    // actual anchor, then return the oldest unread page so callers can advance safely.
+    let mut limit = ROOM_WAIT_PAGE;
+    let (messages, start) = loop {
+        let messages =
+            store.list_room_messages(room_id, limit + usize::from(anchor_id.is_none()))?;
+        if let Some(id) = anchor_id {
+            if let Some(pos) = messages.iter().position(|m| m.id == id) {
+                break (messages, pos + 1);
             }
+            if messages.len() < limit {
+                return Err(invalid_room_cursor());
+            }
+        } else if messages.len() <= limit {
+            break (messages, 0);
         }
-        None => match anchor_created_at {
-            Some(ts) => {
-                let start = msgs.partition_point(|m| m.created_at <= ts);
-                &msgs[start..]
-            }
-            None => &msgs[..],
-        },
+        limit = expand_wait_window(limit)?;
+    };
+    let Some(first) = messages.get(start) else {
+        return Ok(Vec::new());
+    };
+    let Some(peer) = exclude_peer else {
+        return Ok(messages
+            .into_iter()
+            .skip(start)
+            .take(ROOM_WAIT_PAGE)
+            .collect());
     };
 
-    let filtered = slice
-        .iter()
+    // Keep untargeted room events visible. For messages addressed to this peer,
+    // apply the same session predicate used for ACK and pull-queue removal.
+    let mut limit = ROOM_WAIT_PAGE;
+    let deliveries = loop {
+        let rows =
+            store.list_deliveries_filtered(None, Some(peer), Some(room_id), false, limit + 1)?;
+        if rows.len() <= limit || rows.iter().any(|d| d.created_at < first.created_at) {
+            break rows;
+        }
+        limit = expand_wait_window(limit)?;
+    };
+    let mut addressed = HashSet::new();
+    let mut matching = HashSet::new();
+    let mut explicit = HashSet::new();
+    for d in &deliveries {
+        if d.target_peer != peer {
+            continue;
+        }
+        let id = d.message_id.as_str();
+        addressed.insert(id);
+        if matches_waiter(d, session) {
+            matching.insert(id);
+            if session.is_some() && d.target_session.is_some() {
+                explicit.insert(id);
+            }
+        }
+    }
+    Ok(messages
+        .into_iter()
+        .skip(start)
         .filter(|m| {
-            exclude_peer
-                .map(|p| m.from_peer != p)
-                .unwrap_or(true)
+            if m.from_peer == peer {
+                return m.from_session.as_deref() != session && explicit.contains(m.id.as_str());
+            }
+            !addressed.contains(m.id.as_str()) || matching.contains(m.id.as_str())
         })
-        .cloned()
-        .collect();
-    Ok(filtered)
+        .take(ROOM_WAIT_PAGE)
+        .collect())
 }
 
 /// Serializes a compact Goal snapshot suitable for `flock_wait_inbox` wakeups and timeout diagnostics.
@@ -512,32 +544,41 @@ pub async fn ack_consumed_room_deliveries(
     if trimmed_peer.is_empty() || message_ids.is_empty() {
         return;
     }
-    if state
-        .store
-        .resolve_peer(trimmed_peer)
-        .ok()
-        .flatten()
-        .is_some_and(|p| matches!(p.endpoint, PeerEndpoint::CloudPull { .. }))
-    {
+    let Ok(Some(peer)) = state.store.resolve_peer(trimmed_peer) else {
+        return;
+    };
+    if !matches!(peer.endpoint, PeerEndpoint::Local) {
         return;
     }
+    let trimmed_peer = peer.id.as_str();
     let session_opt = session_id.map(str::trim).filter(|s| !s.is_empty());
     let id_set: HashSet<&str> = message_ids.iter().map(String::as_str).collect();
     let mut updated_any = false;
 
-    if let Ok(pending) = state.store.list_pending_deliveries() {
+    {
+        let _guard = state.lock_delivery_updates();
+        // The adapter may still be awaiting its response when the room reader consumes
+        // the message. Include in-flight local claims, never completed or remote deliveries.
+        let pending = state.store.list_pending_deliveries().unwrap_or_default();
+        let dispatched = state
+            .store
+            .list_deliveries_filtered(
+                Some(DeliveryStatus::Dispatched),
+                Some(trimmed_peer),
+                Some(room_id),
+                false,
+                i64::MAX as usize,
+            )
+            .unwrap_or_default();
         let now = now_unix_ms();
-        for d in pending {
+        for d in pending.into_iter().chain(dispatched) {
             if d.room_id != room_id || d.target_peer != trimmed_peer {
                 continue;
             }
             if !id_set.contains(d.message_id.as_str()) {
                 continue;
             }
-            if let Some(sid) = session_opt
-                && let Some(ref target_sid) = d.target_session
-                && target_sid != sid
-            {
+            if !matches_waiter(&d, session_opt) {
                 continue;
             }
             if let Ok(Some(updated)) = state.store.update_delivery(
@@ -549,6 +590,13 @@ pub async fn ack_consumed_room_deliveries(
                 Some(None),
                 Some(Some(now)),
             ) {
+                let updated = state
+                    .store
+                    .set_delivery_wait_reason(&updated.id, None)
+                    .ok()
+                    .flatten()
+                    .unwrap_or(updated);
+                crate::queue::notify_origin_delivery_status(state, &updated);
                 state.broadcast_ui(WsUiEvent::DeliveryUpdated(updated));
                 updated_any = true;
             }
@@ -583,7 +631,7 @@ async fn refresh_peer_session_state(
             .await
             && let Some(sess) = refreshed.into_iter().next()
         {
-            let _ = state.store.upsert_session(&sess);
+            // A timeout snapshot is observational. Queue refresh owns persistence.
             return sess.run_state;
         }
         if let Ok(Some(stored)) = state.store.get_session(peer_id, sid) {
@@ -617,10 +665,7 @@ pub async fn build_room_wait_snapshot(
         .store
         .list_room_messages(room_id, 30)
         .unwrap_or_default();
-    let recent_deliveries = state
-        .store
-        .list_deliveries(None, 200)
-        .unwrap_or_default();
+    let recent_deliveries = state.store.list_deliveries(None, 200).unwrap_or_default();
 
     let mut targets: BTreeMap<String, Option<String>> = BTreeMap::new();
     for m in recent_msgs.iter().rev() {
@@ -665,7 +710,10 @@ pub async fn build_room_wait_snapshot(
     let mut unresolved_deliveries = Vec::new();
     let mut any_failed_delivery = false;
     for d in &recent_deliveries {
-        if d.room_id != room_id || d.status == DeliveryStatus::Delivered || d.status == DeliveryStatus::Cancelled {
+        if d.room_id != room_id
+            || d.status == DeliveryStatus::Delivered
+            || d.status == DeliveryStatus::Cancelled
+        {
             continue;
         }
         if d.status == DeliveryStatus::Failed {
@@ -681,11 +729,7 @@ pub async fn build_room_wait_snapshot(
         }));
     }
 
-    let goal_detail = state
-        .store
-        .get_goal_by_room(room_id)
-        .ok()
-        .flatten();
+    let goal_detail = state.store.get_goal_by_room(room_id).ok().flatten();
     let goal_snapshot = goal_detail.as_ref().map(compact_goal_snapshot);
 
     let hint = if let Some(ref g) = goal_detail {
@@ -705,9 +749,7 @@ pub async fn build_room_wait_snapshot(
                 "Goal '{}' needs attention/approval; call `flock_goal(operation=\"get\", goal_id=\"{}\")` or `flock_goal(operation=\"control\", ...)`.",
                 g.goal.id, g.goal.id
             )
-        } else if any_busy
-            || g.tasks.iter().any(|t| t.status == GoalTaskStatus::Running)
-        {
+        } else if any_busy || g.tasks.iter().any(|t| t.status == GoalTaskStatus::Running) {
             format!(
                 "Goal '{}' tasks or peer sessions are still busy; call `flock_wait_inbox` again to keep waiting.",
                 g.goal.id
@@ -805,11 +847,9 @@ pub async fn build_session_wait_snapshot(state: &Arc<HubState>, session_id: &str
         }));
     }
 
-    let any_goal_busy = active_goals.iter().any(|g| {
-        g.tasks
-            .iter()
-            .any(|t| t.status == GoalTaskStatus::Running)
-    });
+    let any_goal_busy = active_goals
+        .iter()
+        .any(|g| g.tasks.iter().any(|t| t.status == GoalTaskStatus::Running));
     let any_goal_attention = active_goals.iter().any(|g| {
         g.goal.status == flock_core::GoalStatus::NeedsAttention
             || g.goal.status == flock_core::GoalStatus::PendingApproval

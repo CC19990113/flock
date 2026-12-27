@@ -16,7 +16,7 @@ Many developers juggle Antigravity, Claude, ChatGPT / Codex, Grok Build, DSH, Qo
 
 Flock is **not another chat aggregator shell**. You stay inside your native coding apps while agents autonomously inspect peer workspaces and past sessions, **resume an existing session (`Existing`) or spin up a fresh workspace session (`New { cwd }`)**, and collaborate safely through a busy-aware idle-debounce queue.
 
-> **At a Glance**: **9** bidirectional on-demand peers · **10**-source SessionGraph · **11** MCP collaboration tools · **17** Rust crates (8 core incl. `flock-iroh-gateway` + 9 standalone adapters) · **10**-view Desktop & Embedded Loopback Web Console
+> **At a Glance**: **9** bidirectional on-demand peers · **10**-source SessionGraph · **13** Hub MCP tools · **17** Rust crates (8 core incl. `flock-iroh-gateway` + 9 standalone adapters) · **10**-view Desktop & Embedded Loopback Web Console
 
 ---
 
@@ -65,7 +65,8 @@ flowchart LR
 ### 4. 10-Source Cross-Harness SessionGraph & Memory v2
 - Pure-Rust read-only incremental indexing across all 9 harnesses plus pointer-only `flock_rooms` (never duplicating message bodies; full room transcripts live in `flock.db` FTS5).
 - Built-in Chinese bigram tokenization + BM25 ranking and on-demand raw `/work-record` extraction let agents align on past decisions before delegating tasks.
-- See the [SessionGraph & Flock Memory v2 architecture guide](./docs/sessiongraph.md#english) for baseline (`SCHEMA_VERSION=6`) behavior vs. the Memory v2 contract (`SCHEMA_VERSION=7`, L1–L4 progressive disclosure, `<flock_home>/memory/` Markdown Vault, Auto-Dream `consolidate(dry_run)`, HTTP/CLI contracts, and the 6 read-only `flock doctor` checks).
+- [SessionGraph & Flock Memory v2](./docs/sessiongraph.md#english) covers the schema 7 upgrade from schema 6, L1–L4 retrieval, Markdown Vault edits, Auto-Dream previews and the `flock_memory` MCP tool.
+- See the [federation protocol](./docs/federation-protocol.md#english) for permissions and ranking, and the [operations runbook](./docs/operations-runbook.md#english) for Windows updates, the six Session Memory checks in `flock doctor` and index maintenance.
 
 ### 5. Unified MCP Gateway & Skills Hub
 - Three flat proxy tools (`flock_mcp_list` / `flock_mcp_schema` / `flock_mcp_call`) front downstream `stdio`, Streamable HTTP, and SSE MCP servers so you never maintain duplicate configs across 9 clients.
@@ -78,18 +79,22 @@ flowchart LR
 - **Isolated Runtime Logs (`logs.db`)**: Dedicated `$FLOCK_HOME/logs/logs.db` capturing CLI / MCP / Hook / Worker invocations and daemon logs (3-day default retention, 24h for hooks; capped at `2000` non-hook / `300` hook entries) with end-to-end secret redaction, level filters, and cursor pagination.
 
 <details>
-<summary>Expand all 11 MCP collaboration & gateway tools</summary>
+<summary>Explore the 13 Hub MCP tools</summary>
+
+The Hub registers 13 tools. The Claude, CodeBuddy CN and Qoder installers preauthorize 11 of them. Their default lists omit `flock_memory` and `flock_workspace`.
 
 | Tool | Purpose |
 | --- | --- |
 | `flock_roster` | List registered local & remote peers, online status, aliases, inbound mode, and permissions |
 | `flock_list_sessions` | Discover live and historical sessions (idle/busy state & workspace path) for any peer |
 | `flock_sessiongraph` | Cross-harness and federated history (`search` / `recall` / `session` / `event` / `trace` / `timeline` / `workspaces` / `status` / `touched` / `index`, with `node` scope) |
+| `flock_memory` | Retrieve history in stages, assemble startup context and manage local Markdown notes with [9 actions](./docs/sessiongraph.md#english) |
 | `flock_send` | Non-blocking send to one or more peers (or `human`) via the busy-aware idle-debounce queue |
 | `flock_wait_inbox` | Universal long-poll waiter for room replies, Goal progress, or Antigravity native background wakeup |
 | `flock_room_history` | Read recent message history and metadata for a collaboration room |
 | `flock_report_status` | Manually report session run state (fallback when native lifecycle hooks are unavailable) |
 | `flock_goal` | Create and control multi-peer Goal DAGs (`create` / `get` / `report` / `control`) |
+| `flock_workspace` | Preview and manage cross-machine workspace projections, compare changes and inspect storage |
 | `flock_mcp_list` | List downstream MCP servers and cached tool catalogs enabled for the calling peer |
 | `flock_mcp_schema` | Fetch full `inputSchema` and description for a downstream MCP tool |
 | `flock_mcp_call` | Invoke a downstream MCP tool through the unified Flock gateway |
@@ -244,7 +249,7 @@ flowchart LR
   end
 
   subgraph Hub["flockd Core Bus (127.0.0.1:47200)"]
-    MCP["/mcp Streamable HTTP (11 tools)\nREST · WsAdapterBus · Dual-Token Auth"]
+    MCP["/mcp Streamable HTTP (13 tools)\nREST · WsAdapterBus · Dual-Token Auth"]
     Q["Busy-Aware Queue\n& Unified HubInbox / Goal DAG"]
     GW["Unified MCP Gateway\n& Skills Engine"]
     DB[("flock.db (WAL + FTS5)\nsessiongraph.db (10-Source BM25)\nlogs.db (Redacted Runtime Logs)")]
@@ -269,7 +274,7 @@ flowchart LR
   - [`crates/flock-sessiongraph`](./crates/flock-sessiongraph) — Pluggable `SessionSourceScanner`, Chinese bigram + BM25 search, hybrid recall, and work-record extraction.
   - [`crates/flock-installer`](./crates/flock-installer) — Pluggable `HarnessInstallerAdapter`, `detect` / `apply` / `rollback` / `doctor`, and `stash.json`.
   - [`crates/flock-assets`](./crates/flock-assets) — Pluggable `HarnessAssetProvider`, unified MCP / Skills library, and `assets-stash.json`.
-  - [`crates/flock-hub`](./crates/flock-hub) — Axum HTTP/WS server, `WsAdapterBus`, `/mcp` (11 tools), embedded loopback Web Console (`web_ui.rs`), Goal DAG scheduler, federation gateway, `McpHubRuntime`, and idle-debounce queue.
+  - [`crates/flock-hub`](./crates/flock-hub) — Axum HTTP/WS server, `WsAdapterBus`, `/mcp` (13 tools), embedded loopback Web Console (`web_ui.rs`), Goal DAG scheduler, federation gateway, `McpHubRuntime`, and idle-debounce queue.
   - [`crates/flock-iroh-gateway`](./crates/flock-iroh-gateway) — Optional on-demand Iroh P2P QUIC NAT-traversal sidecar (`ALPN_PAIRING` + relay fallback).
   - [`crates/flock-cli`](./crates/flock-cli) — Zero-external-file standalone `flock` CLI and `flockd` daemon (`init`, `web`/`ui`, `self-update`, `service`, `goal`, `federation`, `mcp`, `skill`, `sessiongraph`, `wait-inbox`, `agy`).
 - **9 Standalone Adapter Crates**: `crates/flock-adapter-{antigravity,dsh,codex,claude,grok,codebuddy,zcode,qoder,kimi}` (Antigravity adapter runtime files are embedded via `include_bytes!`).
@@ -291,7 +296,7 @@ flowchart LR
 - Never modifies signed third-party `.app` bundles or `~/.gemini/config/config.json`.
 - Never writes to `~/.dsh/sessiongraph/index.db` (Flock maintains its own `~/.config/flock/sessiongraph.db`) or `cordis.yml`; `cordis.patch.yml` touches only the fenced `# >>> flock-managed >>>` block.
 - Never touches Grok Build / Cursor `auth.json`, `acp-sessions/`, `chats/`, `state.vscdb`, or model settings (`~/.cursor/cli-config.json` incrementally manages only `"Mcp(flock:*)"` under `permissions.allow`).
-- Never touches ZCode `~/.zcode/v2/{credentials.json,provider_config.json,setting.json}`, `cli/db/`, or `tasks-index.sqlite`.
+- SessionGraph reads ZCode `cli/db/db.sqlite` through a private snapshot. Flock leaves the original database, `~/.zcode/v2/{credentials.json,provider_config.json,setting.json}` and `tasks-index.sqlite` unchanged.
 - Never touches Qoder `~/.qoder[-cn]/{credentials/,shared_client/bin/,shared_client/cache/machine_token.json,shared_client/cache/db/local.db,.auth.json.lock,.shared-login.json.lock}` or `model` / `general` / `permissions` / `hooks` inside `settings.json`.
 - Never touches Kimi Code `~/.kimi-code/{config.toml,tui.toml,credentials/}` or legacy `~/.kimi/{config.toml,mcp-oauth/}`.
 - Never writes Flock symlinks into `~/.agents/skills/`.

@@ -53,7 +53,7 @@ pub use work_record::{
 
 pub use write::{
     IndexState, PruneStats, QuickCheckResult, SCHEMA_VERSION, db_quick_check, index_state,
-    normalize_source_key, prune_older_than, vacuum_and_checkpoint,
+    normalize_source_key, prune_older_than, sync_vault, vacuum_and_checkpoint,
 };
 
 /// Default cap on stored message text, in UTF-16 code units.
@@ -155,6 +155,14 @@ impl SessionGraphConfig {
             index_path: index_path.into(),
             ..Self::default()
         }
+    }
+
+    // Follow the configured Flock home. Isolated engines have no implicit sources.
+    fn vault_root(&self) -> Option<PathBuf> {
+        self.flock_db_path
+            .as_ref()?
+            .parent()
+            .map(|home| home.join("memory"))
     }
 
     /// Create an isolated config targeting `index_path` with all source roots disabled.
@@ -449,6 +457,20 @@ impl SessionGraphEngine {
     /// Scan configured sources, parse changed/new sessions on the bounded pool, and emit throttled
     /// [`IndexProgress`] updates across `"discovering"`, `"parsing"`, `"writing"`, and `"done"` phases.
     pub fn index_with_progress<F>(&self, opts: IndexRequest, on_progress: F) -> Result<IndexReport>
+    where
+        F: Fn(IndexProgress) + Send + Sync,
+    {
+        self.index_with_vault(opts, self.config.vault_root().as_deref(), on_progress)
+    }
+
+    /// Index with the caller's actual memory directory, even when the index
+    /// lives elsewhere or session source discovery is disabled.
+    pub fn index_with_vault<F>(
+        &self,
+        opts: IndexRequest,
+        vault_root: Option<&Path>,
+        on_progress: F,
+    ) -> Result<IndexReport>
     where
         F: Fn(IndexProgress) + Send + Sync,
     {
@@ -903,6 +925,21 @@ impl SessionGraphEngine {
                 || !failed.is_empty()
                 || (scoped && !(opts.force && opts.sources.is_some())));
 
+        let vault = if let Some(root) = vault_root {
+            match write::VaultSnapshot::read(root) {
+                Ok(snapshot) => snapshot,
+                Err(reason) => {
+                    tracing::warn!(%reason, "Incomplete Markdown vault scan, retaining SQLite notes");
+                    failed.push(FailedSession {
+                        path: root.to_string_lossy().into_owned(),
+                        reason: truncate_reason(&format!("Incomplete vault scan: {reason}")),
+                    });
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let indexed_at = now_millis();
         let mut last_write_emit = Instant::now();
         let write_plan = write::WritePlan {
@@ -922,6 +959,7 @@ impl SessionGraphEngine {
                 &write_plan,
                 &fingerprints,
                 self.embedder.as_ref(),
+                vault.as_ref(),
                 None,
                 |written, total, entries_written, item| {
                     let should_emit = written == 1
@@ -954,6 +992,7 @@ impl SessionGraphEngine {
             )
             .map_err(SessionGraphError::Io)?;
 
+        drop(vault);
         drop(writer);
 
         // Invalidate the in-memory vector cache after any successful index write.
@@ -996,6 +1035,15 @@ impl SessionGraphEngine {
     /// `trace`, `timeline`, `workspaces`, `status`, `touched`, `index`, `session_page`,
     /// `memory_index`, `memory_timeline`, `memory_details`, `memory_evidence`, `build_session_start_context`.
     pub fn query(&self, req: SessionGraphQuery) -> Result<serde_json::Value> {
+        self.query_with_vault(req, self.config.vault_root().as_deref())
+    }
+
+    /// Use the same vault for a query's index operation as for direct indexing.
+    pub fn query_with_vault(
+        &self,
+        req: SessionGraphQuery,
+        vault_root: Option<&Path>,
+    ) -> Result<serde_json::Value> {
         ensure_safe_index_path(
             &self.config.index_path,
             self.config.dsh_sessions_root.as_deref(),
@@ -1009,12 +1057,16 @@ impl SessionGraphEngine {
             .unwrap_or("search");
 
         if op == "index" {
-            let report = self.index(IndexRequest {
-                force: req.force.unwrap_or(false),
-                workspace_filter: req.workspace.clone(),
-                session_filter: req.session_id.clone(),
-                sources: req.source.clone().map(|s| vec![s]),
-            })?;
+            let report = self.index_with_vault(
+                IndexRequest {
+                    force: req.force.unwrap_or(false),
+                    workspace_filter: req.workspace.clone(),
+                    session_filter: req.session_id.clone(),
+                    sources: req.source.clone().map(|s| vec![s]),
+                },
+                vault_root,
+                |_| {},
+            )?;
             let mut val = serde_json::to_value(&report)
                 .map_err(|e| SessionGraphError::Io(format!("serialize index report: {e}")))?;
             if let Some(obj) = val.as_object_mut() {

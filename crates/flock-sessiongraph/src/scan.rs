@@ -117,7 +117,7 @@ pub fn classify_scan_error(error: &Error) -> ScanHealth {
 }
 
 impl ScanIssue {
-    fn io(path: &Path, error: Error) -> Self {
+    pub(crate) fn io(path: &Path, error: Error) -> Self {
         Self {
             path: path.to_owned(),
             health: classify_scan_error(&error),
@@ -134,13 +134,113 @@ impl ScanIssue {
     }
 }
 
+/// A single portable file name, including Windows device aliases with extensions.
+pub fn is_safe_source_segment(value: &str) -> bool {
+    if value.is_empty()
+        || value.ends_with(['.', ' '])
+        || value.chars().any(|ch| {
+            ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') || "/\\:*?\"<>|".contains(ch)
+        })
+    {
+        return false;
+    }
+    let stem = value
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    !matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CLOCK$" | "CONIN$" | "CONOUT$"
+    ) && !["COM", "LPT"].iter().any(|prefix| {
+        stem.strip_prefix(prefix).is_some_and(|n| {
+            matches!(
+                n,
+                "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
+    })
+}
+
+/// Untrusted workspace names and transcript arguments must not trigger
+/// UNC/device lookups or traverse parents when probing for a repository.
+pub fn is_local_workspace_hint(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let tail = match bytes {
+        [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic() => &raw[3..],
+        [b'/', b'/' | b'\\', ..] => return false,
+        [b'/', ..] => &raw[1..],
+        _ => return false,
+    };
+    tail.split(['/', '\\'])
+        .all(|name| name.is_empty() || name == "." || is_safe_source_segment(name))
+}
+
+/// Check the source root and each child before descending. Checking only the
+/// leaf would follow a junction in an intermediate directory. Recheck cached
+/// paths at read time because a scan can predate a directory replacement.
+pub fn source_metadata(path: &Path, parents: usize) -> std::io::Result<fs::Metadata> {
+    fn checked(path: &Path) -> std::io::Result<fs::Metadata> {
+        let meta = fs::symlink_metadata(path)?;
+        #[cfg(windows)]
+        let linked = {
+            use std::os::windows::fs::MetadataExt;
+            meta.file_attributes() & 0x400 != 0
+        };
+        #[cfg(not(windows))]
+        let linked = meta.is_symlink();
+        if linked || !(meta.is_file() || meta.is_dir()) {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "linked or special source path",
+            ));
+        }
+        Ok(meta)
+    }
+
+    let ancestors: Vec<_> = path.ancestors().skip(1).take(parents).collect();
+    for parent in ancestors.into_iter().rev() {
+        if !parent.as_os_str().is_empty() {
+            checked(parent)?;
+        }
+    }
+    checked(path)
+}
+
+/// Only open regular files after checking the source directory chain.
+pub fn source_file_metadata(path: &Path, parents: usize) -> std::io::Result<fs::Metadata> {
+    let metadata = source_metadata(path, parents)?;
+    if !metadata.is_file() {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "expected a regular source file",
+        ));
+    }
+    Ok(metadata)
+}
+
+/// A DSH log is nested below the root, workspace and session directories.
+pub fn dsh_log_metadata(path: &Path) -> std::io::Result<fs::Metadata> {
+    source_file_metadata(path, 3)
+}
+
+pub(crate) fn source_log_is_file(source: &str, path: &Path) -> bool {
+    let meta = match source {
+        "antigravity" => crate::antigravity::transcript_metadata(path),
+        "dsh" => dsh_log_metadata(path),
+        _ => return path.is_file(),
+    };
+    meta.is_ok()
+}
+
 /// Keep directory enumeration and entry metadata failures visible to both scanners.
 pub(crate) fn scan_entries(
     dir: &Path,
     keep: fn(&fs::FileType) -> bool,
     issues: &mut Vec<ScanIssue>,
 ) -> Vec<fs::DirEntry> {
-    let entries = match fs::read_dir(dir) {
+    let entries = match source_metadata(dir, 0).and_then(|_| fs::read_dir(dir)) {
         Ok(entries) => entries,
         Err(e) => {
             issues.push(ScanIssue::io(dir, e));
@@ -150,8 +250,8 @@ pub(crate) fn scan_entries(
     let mut found = Vec::new();
     for result in entries {
         match result {
-            Ok(entry) => match entry.file_type() {
-                Ok(kind) if keep(&kind) => found.push(entry),
+            Ok(entry) => match source_metadata(&entry.path(), 0) {
+                Ok(meta) if keep(&meta.file_type()) => found.push(entry),
                 Ok(_) => {}
                 Err(e) => issues.push(ScanIssue::metadata(&entry.path(), e)),
             },
@@ -232,7 +332,7 @@ pub trait SessionSourceScanner: Send + Sync {
         // A scanner may have additional stores outside its primary root.
         let items = self.scan(config);
         if let Some(path) = &root
-            && let Err(error) = fs::metadata(path)
+            && let Err(error) = source_metadata(path, 0)
         {
             return ScanOutcome::from_parts(items, vec![ScanIssue::io(path, error)], root);
         }
@@ -383,7 +483,8 @@ impl SessionSourceScanner for DshScanner {
         discovered: &DiscoveredSession,
         limits: &ParseLimits,
     ) -> Result<ParsedSession, String> {
-        let buffer = fs::read(&discovered.file_path)
+        let buffer = dsh_log_metadata(&discovered.file_path)
+            .and_then(|_| fs::read(&discovered.file_path))
             .map_err(|error| format!("read {}: {error}", discovered.file_path.display()))?;
         let mut parsed = parse_session_log(&buffer, &discovered.id_fallback, limits)?;
         if parsed.cwd.is_empty() {
@@ -518,7 +619,7 @@ pub fn scan_dsh_sessions_with_health(sessions_root: &Path) -> ScanOutcome<Discov
             let Some((file_path, _version)) = pick_dsh_log_file(&session_dir, &mut issues) else {
                 continue;
             };
-            let metadata = match fs::metadata(&file_path) {
+            let metadata = match dsh_log_metadata(&file_path) {
                 Ok(metadata) => metadata,
                 Err(error) => {
                     issues.push(ScanIssue::metadata(&file_path, error));
@@ -723,6 +824,13 @@ pub struct FileSetFingerprint {
 pub fn file_set_fingerprint<P: AsRef<Path>>(
     paths: impl IntoIterator<Item = P>,
 ) -> std::io::Result<FileSetFingerprint> {
+    file_set_fingerprint_with(paths, |_| Ok(()))
+}
+
+pub(crate) fn file_set_fingerprint_with<P: AsRef<Path>>(
+    paths: impl IntoIterator<Item = P>,
+    validate: impl Fn(&Path) -> std::io::Result<()>,
+) -> std::io::Result<FileSetFingerprint> {
     let mut files = BTreeMap::new();
     for path in paths {
         let path = path.as_ref();
@@ -730,6 +838,7 @@ pub fn file_set_fingerprint<P: AsRef<Path>>(
             .to_str()
             .and_then(PathIdentity::parse)
             .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "invalid fingerprint path"))?;
+        validate(path)?;
         let fp = file_fingerprint(path)?;
         if let Some(previous) = files.get(id.canonical_key()) {
             if previous != &fp {
@@ -766,7 +875,7 @@ pub(crate) fn session_fingerprint(
     };
     match item.source {
         "antigravity" => crate::antigravity::antigravity_transcript_fingerprint(path).map(Some),
-        "dsh" => file_set_fingerprint([path]).map(Some),
+        "dsh" => file_set_fingerprint_with([path], |p| dsh_log_metadata(p).map(|_| ())).map(Some),
         _ => Ok(None),
     }
 }

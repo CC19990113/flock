@@ -17,8 +17,11 @@ import {
   X,
 } from "lucide-react";
 import { formatDateTime } from "../../api";
+import { memoryError } from "./memoryMessages";
+import { formatCounts } from "../../formatCounts";
 import { fmt } from "../../i18n";
 import { usePreferences } from "../../PreferencesContext";
+import { ignoreKey } from "../ui/keyboard";
 import { UiTooltip } from "../ui/Tooltip";
 import type {
   SessionGraphSessionResponse,
@@ -72,6 +75,7 @@ interface MemoryInspectorProps {
   inspectorLoadingMore: boolean;
   inspectorLoadingEarlier: boolean;
   inspectorError: string | null;
+  tabError?: string | null;
   inspectorData: SessionGraphSessionResponse | null;
   expandedEvents: Record<string, ExpandedEventState>;
   sessionFiles: SessionGraphTouchedFile[] | null;
@@ -130,7 +134,7 @@ function RawEventDetail({ state, seq, online, blocked, copied, onRetry, onCopy }
   );
   if (!raw?.ok) return (
     <div className="gm-inspector-error" role="alert">
-      <span>{state.error || raw?.error}</span>
+      <span>{memoryError(state.error || raw?.error, resolvedLocale)}</span>
       <button type="button" className="btn btn-sm" disabled={!online || blocked} onClick={onRetry}>
         <RefreshCw size={12} />
         <span>{t.app.retry}</span>
@@ -181,6 +185,7 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
   inspectorLoadingMore,
   inspectorLoadingEarlier,
   inspectorError,
+  tabError,
   inspectorData: response,
   reducedMotion,
   expandedEvents,
@@ -250,7 +255,7 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
   };
 
   const handleEscape = (event: React.KeyboardEvent) => {
-    if (event.key !== "Escape" || event.defaultPrevented || event.nativeEvent.isComposing) return;
+    if (event.key !== "Escape" || event.repeat || ignoreKey(event)) return;
     event.preventDefault();
     event.stopPropagation();
     onClose();
@@ -263,6 +268,7 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
     tabIndex: inspectorTab === tab ? 0 : -1,
     onClick: () => onTabChange(tab),
     onKeyDown: (event: React.KeyboardEvent<HTMLButtonElement>) => {
+      if (ignoreKey(event) || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
       const index = tabs.indexOf(tab);
       let next: InspectorTab;
       switch (event.key) {
@@ -350,7 +356,7 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
               {s.workspace && <span>· {shortBaseName(s.workspace)}</span>}
               <span>
                 ·{" "}
-                {fmt(t.sessiongraph.recentSessionMeta, {
+                {formatCounts(t.sessiongraph.recentSessionMeta, {
                   turns: s.turns,
                   entries: s.entries,
                 })}
@@ -395,7 +401,7 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
             <ArrowLeft size={13} />
             <span>{t.sessiongraph.inspectorBackBtn}</span>
           </button>
-          <span className={`pill ${SOURCE_TONE[selected.source] ?? "slate"}`}>
+          <span className={`pill ${SOURCE_TONE[selected.source] ?? "slate"}`} title={sourceLabel(selected.source)}>
             {sourceLabel(selected.source)}
           </span>
           <div className="gm-inspector-title" title={selected.title}>
@@ -407,7 +413,7 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
               className="gm-mini-action gm-send-header-btn"
               aria-label={t.sessiongraph.sendToCollabBtn}
               disabled={blocked}
-              onClick={handleShareInspector}
+              onClick={event => { event.currentTarget.focus({ preventScroll: true }); handleShareInspector(); }}
             >
               <Send size={12} />
               <span className="gm-hide-narrow">{t.sessiongraph.sendToCollabBtn}</span>
@@ -609,7 +615,9 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
                 )}
                 {inspectorData && inspectorData.budgetChars > 0 && (
                   <div className="gm-budget-meter" title={t.sessiongraph.budgetLabel}>
-                    <div className="gm-budget-track">
+                    <div className="gm-budget-track" role="meter" aria-label={t.sessiongraph.budgetLabel}
+                      aria-valuemin={0} aria-valuemax={inspectorData.budgetChars}
+                      aria-valuenow={Math.max(0, Math.min(inspectorData.usedChars, inspectorData.budgetChars))}>
                       <div
                         className={`gm-budget-fill ${budgetTone}`}
                         style={{ width: `${Math.round(budgetRatio * 100)}%` }}
@@ -646,7 +654,7 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
         )}
         {error && (
           <div className="gm-inspector-error" role="alert">
-            <span>{error}</span>
+            <span>{memoryError(error, resolvedLocale)}</span>
             <button type="button" className="btn btn-sm" disabled={!online || busy} onClick={() => refetch()}>
               <RefreshCw size={12} />
               <span>{t.app.retry}</span>
@@ -667,7 +675,15 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
         aria-labelledby={`${id}-tab-${inspectorTab}`}
         onKeyDown={handleEscape}
       >
-        {inspectorTab === "files" ? (
+        {tabError ? (
+          <div className="gm-inspector-error" role="alert">
+            <span>{tabError}</span>
+            <button type="button" className="btn btn-sm" onClick={() => {
+              document.getElementById(id + "-tab-" + inspectorTab)?.focus();
+              onTabChange(inspectorTab);
+            }}>{t.app.retry}</button>
+          </div>
+        ) : inspectorTab === "files" ? (
           sessionFilesLoading ? (
             <div className="gm-feed-loading" role="status" aria-live="polite">
               <RefreshCw size={14} className="spin" />
@@ -692,7 +708,7 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
                   </div>
                   <div className="gm-session-file-right">
                     <span className="gm-meta-chip mono">
-                      {fmt(t.sessiongraph.touchedCountBadge, { count: file.count })}
+                      {formatCounts(t.sessiongraph.touchedCountBadge, { count: file.count })}
                     </span>
                     <button
                       type="button"
@@ -894,7 +910,7 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
                                 </span>
                               )}
                               <span className="gm-meta-chip mono">
-                                {fmt(t.sessiongraph.foldedBadge, {
+                                {formatCounts(t.sessiongraph.foldedBadge, {
                                   chars: entry.originalChars ?? entry.text.length,
                                 })}
                               </span>
@@ -903,6 +919,7 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
                             <button
                               type="button"
                               className="btn btn-sm gm-expand-btn"
+                          aria-expanded={!!evState?.open}
                               disabled={!online || blocked || Boolean(evState?.loading)}
                               onClick={() => onToggleRawEvent(entryKey, eventSeq)}
                             >
@@ -946,6 +963,7 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
                           text={entry.text}
                           highlightTerms={highlightTerms}
                           copyDisabled={blocked}
+                          plainTextLabel={zh ? "纯文本" : "text"}
                           copyLabel={t.sessiongraph.codeCopyBtn}
                           copiedLabel={t.sessiongraph.codeCopiedBadge}
                         />

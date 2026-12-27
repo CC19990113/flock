@@ -2,6 +2,7 @@ import React from "react";
 import { X } from "lucide-react";
 import { Dialog as RadixDialog } from "radix-ui";
 import { IconButton } from "./Controls";
+import { guardButtonActivation } from "./keyboard";
 import { useDialogFocus } from "./focus";
 import { useUiMessages } from "./messages";
 import type { DialogProps, DrawerProps } from "./index";
@@ -51,6 +52,7 @@ function Panel({
             aria-label={ariaLabel}
             aria-busy={busy || undefined}
             aria-modal="true"
+            onKeyDownCapture={guardButtonActivation}
             onPointerDownOutside={(e) => {
               if (locked) e.preventDefault();
             }}

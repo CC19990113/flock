@@ -30,7 +30,10 @@ if ($WorkerCase) {
 }
 $update = [scriptblock]::Create($env:FLOCK_TEST_SCRIPT)
 if (-not $WorkerCase) { $stopDaemon = [scriptblock]::Create($env:FLOCK_TEST_STOP_DAEMON) }
-$appDir = Join-Path $root 'Flock Test'
+# Keep this file ASCII: Windows PowerShell also runs it from disk without a BOM.
+$testLabel = -join [char[]](0x6D4B, 0x8BD5)
+$packageLabel = -join [char[]](0x5B89, 0x88C5)
+$appDir = Join-Path $root "Flock $testLabel Test"
 $resources = Join-Path $appDir 'resources'
 New-Item -ItemType Directory -Path $resources -Force | Out-Null
 $env:FLOCK_APP_EXE = Join-Path $appDir 'flock-desktop.exe'
@@ -38,14 +41,18 @@ $env:FLOCK_OLD_PID = '999'
 $env:FLOCK_CLI_HINT = Join-Path $root 'unrelated\flock.exe'
 $env:LOCALAPPDATA = $root
 $cli = Join-Path $resources 'flock.exe'
+$rootCli = Join-Path $appDir 'flock.exe'
 Set-Content -LiteralPath $env:FLOCK_APP_EXE -Value 'desktop fixture'
 $source = @'
 using System;
 public class TestCli {
     public static int Main(string[] args) {
         if (String.Join(" ", args) != "apply all") return 92;
+        Console.OutputEncoding = new System.Text.UTF8Encoding(false);
+        string extra = Environment.GetEnvironmentVariable("FLOCK_TEST_ADD_CLI");
+        if (!String.IsNullOrEmpty(extra)) System.IO.File.WriteAllText(extra, "new file");
         Console.WriteLine("applied");
-        Console.Error.WriteLine("native warning");
+        Console.Error.WriteLine("native warning: \u6d4b\u8bd5");
         return Int32.Parse(Environment.GetEnvironmentVariable("FLOCK_TEST_CLI_EXIT"));
     }
 }
@@ -60,42 +67,47 @@ if ($PSVersionTable.PSVersion.Major -eq 5) {
     if ($LASTEXITCODE -ne 0) { throw 'Failed to compile CLI fixture with Windows PowerShell' }
 }
 
+function Assert-InstalledLocks {
+    foreach ($path in $env:FLOCK_APP_EXE, $rootCli, $cli) {
+        try {
+            $writer = [IO.File]::OpenWrite($path)
+            $writer.Dispose()
+            throw "Installed file writable during verification or launch: $path"
+        } catch [IO.IOException] {}
+    }
+}
+
 function Get-AuthenticodeSignature {
     param([string]$LiteralPath)
-    $publisher = 'CN=Flock Test'
-    $original = $LiteralPath -eq $env:FLOCK_APP_EXE -and -not $script:installed
-    if ($original -and $case -eq 'unreadable-app') { throw 'Signature query failed' }
-    if ($case -eq 'unsigned-to-unsigned' -or ($original -and $case -like 'unsigned-*') -or
-        ($case -eq 'unsigned-tampered-cli' -and $LiteralPath -ne $cli) -or
-        ($case -eq 'signed-to-unsigned' -and $LiteralPath -eq $env:FLOCK_INSTALLER) -or
-        ($case -eq 'signed-to-unsigned-cli' -and $LiteralPath -eq $cli)) {
-        return [pscustomobject]@{ Status = 'NotSigned' }
-    }
-    if (($case -eq 'invalid-app' -and $original) -or
-        ($case -eq 'unsigned-tampered-installer' -and $LiteralPath -eq $env:FLOCK_INSTALLER) -or
-        ($case -eq 'unsigned-tampered-cli' -and $LiteralPath -eq $cli) -or
-        ($case -eq 'unsigned-tampered-app' -and $script:installed -and $LiteralPath -eq $env:FLOCK_APP_EXE)) {
-        return [pscustomobject]@{ Status = 'HashMismatch' }
-    }
-    if (($case -eq 'foreign-installer' -and $LiteralPath -eq $env:FLOCK_INSTALLER) -or
-        ($case -eq 'foreign-cli' -and $LiteralPath -eq $cli) -or
-        ($case -eq 'foreign-app' -and $script:installed -and $LiteralPath -eq $env:FLOCK_APP_EXE)) {
-        $publisher = 'CN=Other'
-    }
+    $role = if ($LiteralPath -eq $env:FLOCK_INSTALLER) { 'Installer' }
+        elseif ($LiteralPath -eq $env:FLOCK_APP_EXE) {
+            if ($script:installed) { 'Desktop' } else { 'Original' }
+        } elseif ($LiteralPath -eq $cli) { 'Cli' }
+        elseif ($LiteralPath -eq $rootCli) { 'RootCli' }
+        else { throw "Unexpected signature path $LiteralPath" }
+    $script:checked += $role
+    if ($case -eq 'dual-locked' -and $role -eq 'Desktop') { Assert-InstalledLocks }
+    if ($case -eq 'added-before-apply' -and $role -eq 'Cli') { [IO.File]::Copy($cli, $rootCli) }
+    $state = $signatures[$case][$role]
     $signature = [pscustomobject]@{
         Status = 'Valid'
         SignatureType = 'Authenticode'
-        SignerCertificate = [pscustomobject]@{ Subject = $publisher }
+        SignerCertificate = [pscustomobject]@{ Subject = 'CN=Flock Test' }
         TimeStamperCertificate = 'timestamp'
     }
-    if ($LiteralPath -eq $env:FLOCK_INSTALLER) {
-        switch ($case) {
-            'other-case' { $signature.SignerCertificate.Subject = $publisher.ToLowerInvariant() }
-            'no-timestamp' { $signature.TimeStamperCertificate = $null }
-            'no-signer' { $signature.SignerCertificate = $null }
-            'blank-subject' { $signature.SignerCertificate.Subject = '  ' }
-            'catalog' { $signature.SignatureType = 'Catalog' }
-        }
+    switch ($state) {
+        'Valid' {}
+        'Other' { $signature.SignerCertificate.Subject = 'CN=Other' }
+        'Case' { $signature.SignerCertificate.Subject = 'CN=flock Test' }
+        'SoftHyphen' { $signature.SignerCertificate.Subject = "CN=Flock$([char]0xad) Test" }
+        'NoTimestamp' { $signature.TimeStamperCertificate = $null }
+        'NoSigner' { $signature.SignerCertificate = $null }
+        'BlankSubject' { $signature.SignerCertificate.Subject = '  ' }
+        'EmptySubject' { $signature.SignerCertificate.Subject = '' }
+        'UnicodeSpace' { $signature.SignerCertificate.Subject = [string][char]0x3000 }
+        'Catalog' { $signature.SignatureType = 'Catalog' }
+        'Unreadable' { throw 'Signature query failed' }
+        default { return [pscustomobject]@{ Status = $state } }
     }
     return $signature
 }
@@ -112,6 +124,9 @@ function Get-Process {
         [pscustomobject]@{ Id = 104; Path = (Join-Path $appDir 'other\flock.exe'); Handle = 4 }
         [pscustomobject]@{ Id = 105; Path = $cli; Handle = 0 }
         [pscustomobject]@{ Id = 106; Path = $cli; Handle = 6; HasExited = $true }
+        if ($case -eq 'ordinal-path') {
+            [pscustomobject]@{ Id = 108; Path = $cli.Replace('Flock ', "Flock$([char]0xad) "); Handle = 8 }
+        }
     } elseif ($case -eq 'already-running') {
         [pscustomobject]@{ Id = 107; Path = $env:FLOCK_APP_EXE }
     }
@@ -129,7 +144,14 @@ function Stop-Process {
 function Start-Process {
     [CmdletBinding()]
     param($FilePath, $ArgumentList, [switch]$Wait, [switch]$PassThru)
-    if ($FilePath -eq $env:FLOCK_APP_EXE) { $script:launches++; return }
+    if ($FilePath -eq $env:FLOCK_APP_EXE) {
+        if ($case -eq 'dual-locked') {
+            Assert-InstalledLocks
+            if ($flockExe -cne $rootCli) { throw 'Root CLI lost priority' }
+        }
+        $script:launches++
+        return
+    }
     if ($FilePath -ne $env:FLOCK_INSTALLER -or $ArgumentList -ne '/S' -or -not $Wait -or -not $PassThru) {
         throw 'Unexpected installer invocation'
     }
@@ -140,6 +162,10 @@ function Start-Process {
     } catch [IO.IOException] { $blocked = $true }
     if (-not $blocked) { throw 'Verified installer was writable at launch' }
     $script:installed = $true
+    if ($case -eq 'redirected-resources') {
+        [IO.Directory]::Move($resources, $relocated)
+        [void](New-Item -ItemType Junction -Path $resources -Target $relocated)
+    }
     if ($case -eq 'dual-failure') {
         # Both destinations were available when the helper started. Lock the
         # primary after its first append and close the fallback writer.
@@ -153,15 +179,114 @@ function Start-Process {
     [pscustomobject]@{ ExitCode = $status }
 }
 
-$precheckFailures = @('wrong-hash', 'foreign-installer', 'other-case', 'signed-to-unsigned', 'unreadable-app',
-        'unsigned-tampered-installer', 'invalid-app', 'no-timestamp', 'no-signer', 'blank-subject', 'catalog')
-$installedFailures = @('foreign-cli', 'foreign-app', 'unsigned-tampered-cli',
-        'unsigned-tampered-app', 'signed-to-unsigned-cli')
-$applyCases = @('success', 'exited', 'already-running', 'apply-failed', 'dir-blocked',
-        'unsigned-to-unsigned', 'unsigned-to-signed')
-$cases = $precheckFailures + $installedFailures + $applyCases + @('denied', 'install-failed', 'file-locked')
+$signatures = [ordered]@{}
+function Add-SignatureCase($Name, $Phase, $Original = 'Valid', $Installer = 'Valid',
+                           $Desktop = 'Valid', $Cli = 'Valid', $Channel = 'auto', $RootCli = $null) {
+    $signatures.Add($Name, @{
+        Original = $Original; Installer = $Installer; Desktop = $Desktop; Cli = $Cli
+        Phase = $Phase; Channel = $Channel; RootCli = $RootCli
+    })
+}
+# Expected columns: same publisher, another publisher, unsigned, invalid.
+$transitions = @{
+    Valid = @('complete', 'publisher', 'publisher', 'publisher')
+    NotSigned = @('complete', 'complete', 'complete', 'publisher')
+    HashMismatch = @('publisher', 'publisher', 'publisher', 'publisher')
+}
+foreach ($original in 'Valid', 'NotSigned', 'HashMismatch') {
+    $column = 0
+    foreach ($installer in 'Valid', 'Other', 'NotSigned', 'HashMismatch') {
+        $phase = $transitions[$original][$column++]
+        Add-SignatureCase "pre-$original-$installer" $phase $original $installer $installer $installer
+    }
+}
+# Both executables must keep the publisher, including on the first signed upgrade.
+foreach ($original in 'Valid', 'NotSigned') {
+    foreach ($desktop in 'Valid', 'Other', 'NotSigned', 'HashMismatch') {
+        foreach ($payload in 'Valid', 'Other', 'NotSigned', 'HashMismatch') {
+            $phase = if ($desktop -eq 'Valid' -and $payload -eq 'Valid') { 'complete' } else { 'installed_publisher' }
+            Add-SignatureCase "post-$original-$desktop-$payload" $phase $original 'Valid' $desktop $payload
+        }
+    }
+}
+foreach ($state in 'NoTimestamp', 'NoSigner', 'BlankSubject', 'EmptySubject', 'UnicodeSpace', 'Catalog', 'NotTrusted', 'Unreadable') {
+    Add-SignatureCase "app-$state" publisher -Original $state
+    Add-SignatureCase "installer-$state" publisher -Installer $state
+    Add-SignatureCase "unsigned-installer-$state" publisher -Original NotSigned -Installer $state
+    Add-SignatureCase "desktop-$state" installed_publisher -Desktop $state
+    Add-SignatureCase "cli-$state" installed_publisher -Cli $state
+}
+foreach ($state in 'Case', 'SoftHyphen') {
+    Add-SignatureCase "installer-$state" publisher -Installer $state
+    Add-SignatureCase "desktop-$state" installed_publisher -Desktop $state
+    Add-SignatureCase "cli-$state" installed_publisher -Cli $state
+}
+foreach ($channel in 'stable', 'beta', 'prerelease', 'all', 'unknown') {
+    foreach ($state in 'NotSigned', 'Other') {
+        Add-SignatureCase "channel-$channel-$state" publisher -Installer $state -Channel $channel
+    }
+}
+# With no prior signer, a newly signed desktop still anchors the CLI it runs.
+$unsignedPayloads = @{
+    Valid = @('complete', 'installed_publisher', 'installed_publisher', 'installed_publisher')
+    Other = @('installed_publisher', 'complete', 'installed_publisher', 'installed_publisher')
+    NotSigned = @('complete', 'complete', 'complete', 'installed_publisher')
+    HashMismatch = @('installed_publisher', 'installed_publisher', 'installed_publisher', 'installed_publisher')
+}
+foreach ($desktop in 'Valid', 'Other', 'NotSigned', 'HashMismatch') {
+    $column = 0
+    foreach ($payload in 'Valid', 'Other', 'NotSigned', 'HashMismatch') {
+        $phase = $unsignedPayloads[$desktop][$column++]
+        Add-SignatureCase "unsigned-post-$desktop-$payload" $phase NotSigned NotSigned $desktop $payload
+    }
+}
+# The first existing CLI wins execution priority, but both must be trusted.
+foreach ($origin in 'signed', 'first-signed', 'embedded') {
+    $before = if ($origin -eq 'signed') { 'Valid' } else { 'NotSigned' }
+    $setup = if ($origin -eq 'embedded') { 'NotSigned' } else { 'Valid' }
+    foreach ($bad in 'Other', 'NotSigned', 'HashMismatch', 'Case', 'SoftHyphen', 'BlankSubject', 'EmptySubject') {
+        Add-SignatureCase "$origin-nested-$bad" installed_publisher $before $setup -RootCli Valid -Cli $bad
+        Add-SignatureCase "$origin-root-$bad" installed_publisher $before $setup -RootCli $bad
+    }
+}
+Add-SignatureCase dual-locked complete -RootCli Valid
+Add-SignatureCase root-only complete -RootCli Valid
+Add-SignatureCase redirected-resources installed_files -RootCli Valid
+Add-SignatureCase added-before-apply installed_publisher
+Add-SignatureCase added-during-apply relaunch
+# Each pair is internally consistent, but differs from the signed preflight.
+Add-SignatureCase changed-to-unsigned publisher NotSigned NotSigned NotSigned NotSigned
+Add-SignatureCase changed-publisher publisher Other Other Other Other
+Add-SignatureCase changed-case publisher Case Case Case Case
+Add-SignatureCase missing-preflight publisher
+Add-SignatureCase wrong-hash digest
+foreach ($name in 'success', 'exited', 'already-running', 'ordinal-path', 'apply-failed', 'dir-blocked',
+                   'denied', 'install-failed', 'file-locked', 'dual-failure', 'late-failure') {
+    $phase = switch ($name) {
+        'denied' { 'process' }
+        'apply-failed' { 'cli' }
+        'dir-blocked' { 'log' }
+        { $_ -in 'install-failed', 'file-locked', 'dual-failure' } { 'installer' }
+        default { 'complete' }
+    }
+    Add-SignatureCase $name $phase
+}
+$cases = @($signatures.Keys | Where-Object { $_ -notin 'dual-failure', 'late-failure' })
 if ($WorkerCase) { $cases = @($WorkerCase) }
 foreach ($case in $cases) {
+    $script:checked = @()
+    $states = $signatures[$case]
+    [IO.File]::Delete($rootCli)
+    if ($case -eq 'root-only') { [IO.File]::Move($cli, $rootCli) }
+    elseif ($states.RootCli) { [IO.File]::Copy($cli, $rootCli) }
+    $relocated = Join-Path $root 'relocated'
+    $env:FLOCK_TEST_ADD_CLI = if ($case -eq 'added-during-apply') { $rootCli } else { $null }
+    $env:FLOCK_UPDATE_CHANNEL = $signatures[$case].Channel
+    $env:FLOCK_UPDATE_PREFLIGHT = if ($case -eq 'missing-preflight') { $null }
+        elseif ($case -like 'changed-*' -or $states.Original -ne 'NotSigned') { 'Valid|Valid|CN=Flock Test' }
+        elseif ($states.Installer -eq 'NotSigned') { 'NotSigned|NotSigned|' }
+        elseif ($states.Installer -eq 'Other') { 'NotSigned|Valid|CN=Other' }
+        else { 'NotSigned|Valid|CN=Flock Test' }
     $script:stops = 0
     $script:launches = 0
     $script:installed = $false
@@ -171,9 +296,9 @@ foreach ($case in $cases) {
     }
     $env:FLOCK_TEST_CLI_EXIT = if ($case -eq 'apply-failed') { '13' } else { '0' }
     $env:FLOCK_LOG_DIR = Join-Path $root "logs-$case"
-    $env:FLOCK_STAGE_DIR = Join-Path $root "stage-$case"
+    $env:FLOCK_STAGE_DIR = Join-Path $root "$packageLabel stage-$case"
     New-Item -ItemType Directory -Path $env:FLOCK_STAGE_DIR | Out-Null
-    $env:FLOCK_INSTALLER = Join-Path $env:FLOCK_STAGE_DIR 'setup.exe'
+    $env:FLOCK_INSTALLER = Join-Path $env:FLOCK_STAGE_DIR "$packageLabel setup.exe"
     Set-Content -LiteralPath $env:FLOCK_INSTALLER -Value 'installer fixture'
     $sha = [Security.Cryptography.SHA256]::Create()
     try {
@@ -206,19 +331,54 @@ foreach ($case in $cases) {
     $failure = $null
     try { & $update } catch { $failure = $_.Exception.Message } finally {
         if ($lock) { $lock.Dispose() }
+        if ($case -eq 'root-only') { [IO.File]::Move($rootCli, $cli) }
+        if ($case -eq 'redirected-resources' -and [IO.Directory]::Exists($relocated)) {
+            if ([IO.Directory]::Exists($resources)) { [IO.Directory]::Delete($resources) }
+            [IO.Directory]::Move($relocated, $resources)
+        }
     }
-    $phase = (Get-Content -LiteralPath $report -Raw | ConvertFrom-Json).phase
-    $precheckFailed = $case -in $precheckFailures
-    if (($precheckFailed -and $case -ne 'wrong-hash' -and $phase -ne 'publisher') -or
-        ($case -in $installedFailures -and $phase -ne 'installed_publisher') -or
-        ($case -in @('invalid-app', 'unreadable-app') -and $failure -notlike 'Invalid Authenticode state for installed app*')) {
-        throw "$case failed at unexpected phase $phase with error $failure"
+    $outcome = Get-Content -LiteralPath $report -Raw | ConvertFrom-Json
+    $expected = $signatures[$case].Phase
+    $precheckFailed = $expected -in 'publisher', 'digest'
+    $apply = $expected -in 'complete', 'cli', 'log', 'relaunch'
+    $expectError = $expected -ne 'complete'
+    if ($outcome.phase -ne $expected -or ($null -ne $outcome.cli) -ne $apply) {
+        throw "$case expected $expected, got $($outcome.phase) (CLI=$($outcome.cli)): $failure"
     }
-    $apply = $case -in $applyCases
-    $expectError = -not $apply -or $case -in @('apply-failed', 'dir-blocked')
+    if ($expected -eq 'digest' -and ($script:checked.Count -or $failure -ne 'Flock installer SHA-256 changed after download')) {
+        throw "$case did not stop at digest verification"
+    }
+    if ($expected -eq 'publisher') {
+        $original = $signatures[$case].Original
+        $expectedFailure = if ($case -like 'changed-*' -or $case -eq 'missing-preflight') { 'Flock signatures changed after preflight' }
+            elseif ($original -eq 'Valid') { 'Flock installer publisher does not match the installed app' }
+            elseif ($original -eq 'NotSigned') { "Invalid Authenticode state for installer: $env:FLOCK_INSTALLER" }
+            else { "Invalid Authenticode state for installed app: $env:FLOCK_APP_EXE" }
+        if (-not [string]::Equals($failure, $expectedFailure, [StringComparison]::Ordinal)) {
+            throw "$case wrong preflight failure: $failure"
+        }
+    }
+    if ($case -in 'added-before-apply', 'added-during-apply') {
+        if ($failure -ne "Installed CLI paths changed: $rootCli") { throw "$case wrong failure: $failure" }
+    } elseif ($expected -eq 'installed_publisher') {
+        $validDesktop = $states.Desktop -eq 'Valid' -or
+            ($states.Installer -eq 'NotSigned' -and $states.Desktop -in 'Other', 'NotSigned')
+        $badPath = if (-not $validDesktop) { $env:FLOCK_APP_EXE }
+            elseif ($states.RootCli -and $states.RootCli -ne 'Valid') { $rootCli } else { $cli }
+        if (-not $failure.EndsWith($badPath, [StringComparison]::Ordinal)) { throw "$case wrong failure: $failure" }
+    }
+    if ($expected -eq 'installed_files' -and $failure -ne "Unexpected installed reparse point: $resources") {
+        throw "$case wrong failure: $failure"
+    }
+    $order = if ($case -eq 'root-only') { 'Original,Installer,Desktop,RootCli' }
+        elseif ($states.RootCli) { 'Original,Installer,Desktop,RootCli,Cli' }
+        else { 'Original,Installer,Desktop,Cli' }
+    if ($apply -and ($script:checked -join ',') -ne $order) {
+        throw "$case incomplete signature checks: $script:checked"
+    }
     if ([bool]$failure -ne $expectError -or $script:stops -ne [int](-not $precheckFailed) -or
         $script:installed -ne (-not $precheckFailed -and $case -ne 'denied') -or
-        $script:launches -ne [int]($apply -and $case -ne 'already-running')) {
+        $script:launches -ne [int]($apply -and $case -notin 'already-running', 'added-during-apply')) {
         throw "$case failed: stops=$script:stops installed=$script:installed launches=$script:launches error=$failure"
     }
     if (Test-Path -LiteralPath $env:FLOCK_STAGE_DIR) { throw "$case left its staging directory" }
@@ -232,7 +392,11 @@ foreach ($case in $cases) {
         }
         continue
     }
-    $log = Get-Content -LiteralPath $log -Raw
+    $log = [IO.File]::ReadAllText($log, [Text.UTF8Encoding]::new($false, $true))
+    if ($apply -and (($expected -ne 'relaunch' -and -not $log.Contains($env:FLOCK_APP_EXE)) -or
+            -not $log.Contains("native warning: $testLabel"))) {
+        throw "$case lost the Unicode desktop path or native CLI stderr: $log"
+    }
     if (($log -match 'ERROR:') -ne $expectError -or ($log -match 'native warning') -ne $apply) {
         throw "$case unexpected log: $log"
     }
@@ -249,7 +413,32 @@ $script:target.Path = $env:FLOCK_CLI_HINT
 $rejected = $false
 try { & $stopDaemon } catch { $rejected = $_.Exception.Message -match 'does not match' }
 if (-not $rejected -or $script:stops -ne 0) { throw 'Unrelated health PID accepted' }
-$script:target.Path = $cli.ToUpperInvariant()
+$script:target.Path = '\\?\' + $cli.ToUpperInvariant()
+$env:FLOCK_DAEMON_IP = '127.0.0.1'
+$env:FLOCK_DAEMON_PORT = '47200'
+function Get-NetTCPConnection {
+    [CmdletBinding()]
+    param($State, $LocalPort)
+    if ($State -ne 'Listen' -or $LocalPort -ne 47200) { throw 'Unexpected listener query' }
+    [pscustomobject]@{ OwningProcess = $script:owner; LocalAddress = $script:address }
+}
+foreach ($row in @(@(102, '127.0.0.1'), @(101, '127.0.0.2'))) {
+    $script:owner, $script:address = $row
+    $rejected = $false
+    try { & $stopDaemon } catch { $rejected = $_.Exception.Message -match 'listener does not match' }
+    if (-not $rejected -or $script:stops -ne 0) { throw 'Unrelated listener accepted' }
+}
+$script:owner = 101
+$script:address = '127.0.0.1'
+# Verification-only mode must never stop a process, even on legacy health data.
+$readOnly = [scriptblock]::Create("& {`n$env:FLOCK_TEST_STOP_DAEMON`n} -CheckOnly")
+if ((& $readOnly) -ne 101 -or $script:stops -ne 0) { throw 'Identity check changed the daemon' }
+$env:FLOCK_DAEMON_PID = $null
+if ((& $readOnly) -ne 101 -or $script:stops -ne 0) { throw 'Legacy identity check failed' }
+$rejected = $false
+try { & $stopDaemon } catch { $rejected = $_.Exception.Message -match 'Invalid daemon PID' }
+if (-not $rejected -or $script:stops -ne 0) { throw 'Missing PID authorized a stop' }
+$env:FLOCK_DAEMON_PID = '101'
 & $stopDaemon
 if ($script:stops -ne 1) { throw 'Matching daemon was not stopped' }
-Write-Host "Windows update and daemon checks passed ($($cases.Count) update cases, 2 daemon cases)"
+Write-Host "Windows update and daemon checks passed ($($cases.Count) update cases, 7 daemon cases)"

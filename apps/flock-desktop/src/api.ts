@@ -388,16 +388,16 @@ export function createVaultApi(send: <T>(path: string, init: RequestInit) => Pro
 }
 
 export const api = {
-  healthz: async () => {
-    const health = await request<HealthResponse>("/healthz");
+  healthz: async (opts?: { signal?: AbortSignal }) => {
+    const health = await request<HealthResponse>("/healthz", opts);
     if (!Number.isInteger(health?.pid) || health.ok !== true) throw new Error("Invalid health response");
     observeProcess(health.pid);
     return health;
   },
-  status: (opts?: { passive?: boolean }) =>
+  status: (opts?: { passive?: boolean; signal?: AbortSignal }) =>
     request<StatusResponse>(
       opts?.passive ? "/api/v1/status?passive=1" : "/api/v1/status",
-      opts?.passive ? { headers: { "x-flock-passive": "1" } } : undefined
+      { signal: opts?.signal, headers: opts?.passive ? { "x-flock-passive": "1" } : undefined }
     ).then(decodeStatus),
 
   listPeers: async (): Promise<PeerStatusSummary[]> =>
@@ -443,8 +443,8 @@ export const api = {
     );
   },
 
-  listRooms: async (): Promise<Room[]> =>
-    decodeList<Room>(await request<unknown>("/api/v1/rooms"), "rooms", rows.room),
+  listRooms: async (opts?: { signal?: AbortSignal }): Promise<Room[]> =>
+    decodeList<Room>(await request<unknown>("/api/v1/rooms", opts), "rooms", rows.room),
   updateRoom: (id: string, body: UpdateRoomRequest) =>
     request<Room>(`/api/v1/rooms/${encodeURIComponent(id)}`, {
       method: "PATCH",
@@ -457,11 +457,11 @@ export const api = {
         method: "DELETE",
       }
     ),
-  listRoomMessages: async (roomId: string, limit?: number): Promise<ChatMessage[]> => {
+  listRoomMessages: async (roomId: string, limit?: number, opts?: { signal?: AbortSignal }): Promise<ChatMessage[]> => {
     const query = limit !== undefined && Number.isFinite(limit)
       ? `?limit=${Math.max(1, Math.min(500, Math.floor(limit)))}`
       : "";
-    const data = await request<unknown>(`/api/v1/rooms/${encodeURIComponent(roomId)}/messages${query}`);
+    const data = await request<unknown>(`/api/v1/rooms/${encodeURIComponent(roomId)}/messages${query}`, opts);
     const messages = decodeList<ChatMessage>(data, "messages", rows.message);
     const owner = (data as { room?: { id?: unknown } }).room;
     if ((owner !== undefined && owner?.id !== roomId) ||
@@ -470,14 +470,15 @@ export const api = {
     }
     return messages;
   },
-  getMessageWorkRecord: (roomId: string, messageId: string) =>
+  getMessageWorkRecord: (roomId: string, messageId: string, opts?: { signal?: AbortSignal }) =>
     request<MessageWorkRecordResponse>(
-      `/api/v1/rooms/${encodeURIComponent(roomId)}/messages/${encodeURIComponent(messageId)}/work-record`
+      `/api/v1/rooms/${encodeURIComponent(roomId)}/messages/${encodeURIComponent(messageId)}/work-record`, opts
     ),
   searchMessages: async (
     query: string,
     roomId?: string,
-    limit?: number
+    limit?: number,
+    opts?: { signal?: AbortSignal }
   ): Promise<MessageSearchHit[]> => {
     const params = new URLSearchParams();
     params.set("q", query);
@@ -485,10 +486,14 @@ export const api = {
     if (typeof limit === "number" && limit > 0) {
       params.set("limit", String(Math.floor(limit)));
     }
-    return decodeList<MessageSearchHit>(
-      await request<unknown>(`/api/v1/messages/search?${params.toString()}`),
+    const hits = decodeList<MessageSearchHit>(
+      await request<unknown>(`/api/v1/messages/search?${params.toString()}`, opts),
       "hits", rows.hit
     );
+    if (roomId?.trim() && hits.some(hit => hit.message.room_id !== roomId.trim())) {
+      throw new Error("Search results belong to a different room");
+    }
+    return hits;
   },
   sendMessage: (body: SendMessageRequest, opts?: { signal?: AbortSignal }) =>
     request<SendMessageResponse>("/api/v1/messages", {
@@ -510,9 +515,9 @@ export const api = {
       }
     ),
 
-  listDeliveries: async (): Promise<DeliveryRecord[]> =>
+  listDeliveries: async (opts?: { signal?: AbortSignal }): Promise<DeliveryRecord[]> =>
     decodeList<DeliveryRecord>(
-      await request<unknown>("/api/v1/deliveries"),
+      await request<unknown>("/api/v1/deliveries", opts),
       "deliveries", rows.delivery
     ),
   cancelDelivery: (id: string) =>
@@ -755,9 +760,9 @@ export const api = {
       { method: "DELETE" }
     ),
 
-  listGoals: async (status?: GoalStatus) => {
+  listGoals: async (status?: GoalStatus, opts?: { signal?: AbortSignal }) => {
     const qs = status ? `?status=${encodeURIComponent(status)}` : "";
-    return decodeList<GoalDetail>(await request<unknown>(`/api/v1/goals${qs}`), "goals", rows.goal);
+    return decodeList<GoalDetail>(await request<unknown>(`/api/v1/goals${qs}`, opts), "goals", rows.goal);
   },
   getGoal: (id: string) =>
     request<GoalDetail>(`/api/v1/goals/${encodeURIComponent(id)}`),
@@ -813,9 +818,10 @@ export const api = {
     return request<DaemonLogsResponse>(`/api/v1/logs/daemon${qs ? `?${qs}` : ""}`);
   },
 
-  getFederationStatus: (opts?: { checkUpdate?: boolean }) =>
+  getFederationStatus: (opts?: { checkUpdate?: boolean; signal?: AbortSignal }) =>
     request<FederationStatusResponse>(
-      `/api/v1/federation/status${opts?.checkUpdate ? "?check_update=1" : ""}`
+      `/api/v1/federation/status${opts?.checkUpdate ? "?check_update=1" : ""}`,
+      { signal: opts?.signal }
     ).then(decodeFederation),
   updateFederationConfig: (body: UpdateFederationConfigRequest) =>
     request<FederationConfigView>("/api/v1/federation/config", {
@@ -937,10 +943,17 @@ export const api = {
     ),
 };
 
+function dateFromTimestamp(ts: number): Date | null {
+  if (!Number.isFinite(ts) || ts <= 0) return null;
+  // Legacy Unix seconds have at most ten digits. Milliseconds before
+  // September 2001 can have fewer than thirteen digits.
+  const date = new Date(ts < 10_000_000_000 ? ts * 1000 : ts);
+  return Number.isFinite(date.getTime()) ? date : null;
+}
+
 export function formatTimestamp(ts: number, locale?: string): string {
-  if (!ts) return "—";
-  const ms = ts > 1_000_000_000_000 ? ts : ts * 1000;
-  const d = new Date(ms);
+  const d = dateFromTimestamp(ts);
+  if (!d) return "—";
   return d.toLocaleTimeString(locale || undefined, {
     hour: "2-digit",
     minute: "2-digit",
@@ -949,9 +962,8 @@ export function formatTimestamp(ts: number, locale?: string): string {
 }
 
 export function formatDateTime(ts: number, locale?: string): string {
-  if (!ts) return "—";
-  const ms = ts > 1_000_000_000_000 ? ts : ts * 1000;
-  const d = new Date(ms);
+  const d = dateFromTimestamp(ts);
+  if (!d) return "—";
   return d.toLocaleString(locale || undefined, {
     month: "short",
     day: "numeric",
@@ -969,9 +981,13 @@ export function formatUptime(secs: number): string {
 }
 
 export function formatBytes(bytes: number): string {
-  if (!bytes || bytes <= 0) return "0 B";
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
   if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  let value = bytes / 1024;
+  for (const unit of ["KB", "MB"]) {
+    const rounded = value.toFixed(1);
+    if (Number(rounded) < 1024) return rounded + " " + unit;
+    value /= 1024;
+  }
+  return value.toFixed(2) + " GB";
 }

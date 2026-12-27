@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   AlertCircle,
   Brain,
@@ -76,7 +76,11 @@ function mergeToolResults(rawSteps: WorkRecordStep[]): WorkRecordStep[] {
   return merged;
 }
 
-export const WorkRecordPanel: React.FC<WorkRecordPanelProps> = ({
+export const WorkRecordPanel: React.FC<WorkRecordPanelProps> = (props) => (
+  <RecordDetails key={JSON.stringify([props.roomId, props.messageId])} {...props} />
+);
+
+const RecordDetails: React.FC<WorkRecordPanelProps> = ({
   roomId,
   messageId,
   streaming,
@@ -95,28 +99,23 @@ export const WorkRecordPanel: React.FC<WorkRecordPanelProps> = ({
     return mergeToolResults(raw);
   }, [propSteps, fetched]);
 
-  const handleOpenChange = async (next: boolean) => {
-    setExpanded(next);
-    if (
-      next &&
-      !streaming &&
-      (!propSteps || propSteps.length === 0) &&
-      fetched === null &&
-      !loading &&
-      messageId
-    ) {
-      setLoading(true);
+  const needsHistory = expanded && !streaming && !propSteps?.length && !fetched;
+  useEffect(() => {
+    if (!needsHistory || !messageId) {
+      setLoading(false);
       setFetchError(null);
-      try {
-        const res = await api.getMessageWorkRecord(roomId, messageId);
-        setFetched(res);
-      } catch (err) {
-        setFetchError(String(err));
-      } finally {
-        setLoading(false);
-      }
+      return;
     }
-  };
+    const controller = new AbortController();
+    const { signal } = controller;
+    setLoading(true);
+    setFetchError(null);
+    void api.getMessageWorkRecord(roomId, messageId, { signal })
+      .then(res => { if (!signal.aborted) setFetched(res); })
+      .catch(err => { if (!signal.aborted) setFetchError(String(err)); })
+      .finally(() => { if (!signal.aborted) setLoading(false); });
+    return () => controller.abort();
+  }, [roomId, messageId, needsHistory]);
 
   const toggleDetail = (idx: number) => {
     setOpenDetails((prev) => ({ ...prev, [idx]: !prev[idx] }));
@@ -135,7 +134,7 @@ export const WorkRecordPanel: React.FC<WorkRecordPanelProps> = ({
   return (
     <Collapsible.Root
       open={expanded}
-      onOpenChange={(next) => void handleOpenChange(next)}
+      onOpenChange={setExpanded}
       className={`work-record ${streaming ? "is-live" : ""}`}
     >
       <Collapsible.Trigger asChild>

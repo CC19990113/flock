@@ -117,12 +117,11 @@ pub async fn create_ui_session_route(
 
 async fn resolve_loopback_port(state: &HubState) -> u16 {
     let live = state.federation.live_bind_addr().await;
-    if let Some((_, p)) = live.rsplit_once(':') {
-        if let Ok(port) = p.parse::<u16>() {
-            if port > 0 {
-                return port;
-            }
-        }
+    if let Some((_, p)) = live.rsplit_once(':')
+        && let Ok(port) = p.parse::<u16>()
+        && port > 0
+    {
+        return port;
     }
     let fallback = flock_core::flock_addr();
     fallback

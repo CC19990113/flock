@@ -29,12 +29,9 @@ use rmcp::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::sync::Arc;
 #[cfg(test)]
-use std::fs;
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{fs, path::Path};
 
 const SESSIONGRAPH_OPERATIONS: [&str; 10] = [
     "search",
@@ -214,53 +211,7 @@ fn map_flock_err(err: flock_core::FlockError) -> ErrorData {
 }
 
 fn map_sg_err(err: SessionGraphError) -> ErrorData {
-    let (msg, category, code, http_status, retryable) = match err {
-        SessionGraphError::InvalidRequest(msg) => (
-            msg,
-            "invalid_request",
-            ErrorCode::INVALID_PARAMS,
-            400,
-            false,
-        ),
-        SessionGraphError::NotFound(msg) => (msg, "not_found", ErrorCode(-32004), 404, false),
-        SessionGraphError::Corrupt(msg) => (msg, "corrupt", ErrorCode::INTERNAL_ERROR, 500, false),
-        // Federation wraps remote failures in Io. Match explicit diagnostics only.
-        SessionGraphError::Io(msg) => {
-            let lower = msg.to_ascii_lowercase();
-            let words = |word| {
-                lower
-                    .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
-                    .any(|part| part == word)
-            };
-            if msg.starts_with("SESSIONGRAPH_BUSY:") {
-                (msg, "busy", ErrorCode(-32009), 503, true)
-            } else if msg.starts_with("SESSIONGRAPH_UNSUPPORTED_NEWER:") {
-                (msg, "unsupported_newer", ErrorCode(-32010), 409, false)
-            } else if lower.contains("permission denied")
-                || words("permission_denied")
-                || words("forbidden")
-                || lower.contains("access denied")
-            {
-                (msg, "permission_denied", ErrorCode(-32003), 403, false)
-            } else if words("timeout") || lower.contains("timed out") {
-                (msg, "timeout", ErrorCode(-32008), 408, true)
-            } else if words("unavailable") || lower.contains("connection refused") {
-                (msg, "unavailable", ErrorCode(-32009), 503, true)
-            } else {
-                (msg, "io", ErrorCode::INTERNAL_ERROR, 500, false)
-            }
-        }
-    };
-    ErrorData::new(
-        code,
-        msg,
-        Some(json!({
-            "code": format!("SESSIONGRAPH_{}", category.to_ascii_uppercase()),
-            "category": category,
-            "http_status": http_status,
-            "retryable": retryable,
-        })),
-    )
+    crate::error::SessionGraphFailure(err).into()
 }
 
 fn sg_invalid(message: impl Into<String>) -> ErrorData {
@@ -1147,7 +1098,7 @@ pub struct GoalParams {
     /// Inline DAG tasks (required for "create").
     #[serde(default)]
     pub tasks: Option<Vec<GoalTaskInputParam>>,
-    /// Goal ID (for "get" or "control").
+    /// Goal ID (for "get" or "control", optional ownership check for "report").
     #[serde(default)]
     pub goal_id: Option<String>,
     /// Room ID filter (for "get").
@@ -1177,10 +1128,6 @@ pub struct GoalParams {
     /// Clarification question (for "report" with status="needs_input").
     #[serde(default)]
     pub question: Option<String>,
-}
-
-fn vault_root(state: &HubState) -> PathBuf {
-    VaultStore::from_state(state).root().to_owned()
 }
 
 fn validate_memory_params(params: &FlockMemoryParams) -> Result<(), ErrorData> {
@@ -1265,9 +1212,8 @@ fn map_memory_error(error: MemoryError) -> ErrorData {
     )
 }
 
-fn run_vault_action(root: &Path, params: &FlockMemoryParams) -> Result<Value, ErrorData> {
+fn run_vault_action(store: &VaultStore, params: &FlockMemoryParams) -> Result<Value, ErrorData> {
     validate_memory_params(params)?;
-    let store = VaultStore::new(root);
     let scope = params.scope.as_deref().unwrap_or("global");
     let condition = params.if_match.as_deref();
     match params.action {
@@ -1357,14 +1303,11 @@ fn run_vault_action(root: &Path, params: &FlockMemoryParams) -> Result<Value, Er
             };
             let report = store
                 .consolidate_if_match(&req, condition)
-                .map_err(map_memory_error)?;
+                .map_err(map_memory_error)?
+                .for_response();
             let mut result = json!(report);
             result["indexLines"] = json!(report.index_lines);
             result["indexBytes"] = json!(report.index_bytes);
-            if req.dry_run {
-                result["removed"] = json!(0);
-                result["stale_removed"] = json!(0);
-            }
             Ok(result)
         }
         _ => Err(sg_invalid("expected a vault action")),
@@ -1674,8 +1617,8 @@ impl FlockMcpServer {
         if let Some(graph) = params.graph_params()? {
             return self.flock_sessiongraph(Parameters(graph)).await;
         }
-        let root = vault_root(&self.state);
-        let value = tokio::task::spawn_blocking(move || run_vault_action(&root, &params))
+        let store = VaultStore::from_state(&self.state);
+        let value = tokio::task::spawn_blocking(move || run_vault_action(&store, &params))
             .await
             .map_err(|e| ErrorData::internal_error(e.to_string(), None))??;
         json_result(value)
@@ -2188,6 +2131,28 @@ impl FlockMcpServer {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| ErrorData::invalid_params("report requires task_id", None))?;
+                if let Some(expected) = params.goal_id.as_deref().map(str::trim) {
+                    let owner = match self
+                        .state
+                        .store
+                        .get_goal_task(task_id)
+                        .map_err(map_flock_err)?
+                    {
+                        Some(task) => Some(task.goal_id),
+                        None => self
+                            .state
+                            .store
+                            .get_federation_inbound_task(task_id)
+                            .map_err(map_flock_err)?
+                            .map(|t| t.origin_goal_id),
+                    };
+                    if owner.as_deref() != Some(expected) {
+                        return Err(ErrorData::invalid_params(
+                            "task_id does not belong to goal_id",
+                            None,
+                        ));
+                    }
+                }
                 let status = params
                     .status
                     .ok_or_else(|| ErrorData::invalid_params("report requires status", None))?
@@ -2530,17 +2495,20 @@ impl rmcp::ServerHandler for FlockMcpServer {
             .unwrap_or_default();
 
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
-        let res = Self::tool_router().call(tcc).await.map_err(|err| {
-            // Include deserialization failures (negative unsigned values, explicit null, etc.).
-            if tool_name == "flock_sessiongraph"
-                && err.code == ErrorCode::INVALID_PARAMS
-                && err.data.is_none()
-            {
-                sg_invalid(err.message)
-            } else {
-                err
-            }
-        });
+        let router = Self::tool_router();
+        // ToolRouter::call turns decoding failures into isError text. Use
+        // the enabled route's typed error before rmcp drops its error code.
+        let res = if tool_name == "flock_sessiongraph" && router.has_route(&tool_name) {
+            (router.map[tool_name.as_str()].call)(tcc).await.map_err(|err| {
+                if err.code == ErrorCode::INVALID_PARAMS && err.data.is_none() {
+                    sg_invalid(err.message)
+                } else {
+                    err
+                }
+            })
+        } else {
+            router.call(tcc).await
+        };
 
         let (ok, exit_code, mut output, mut error) = extract_mcp_tool_outcome(&res);
         if memory_call {
@@ -3224,20 +3192,43 @@ mod tests {
     }
 
     fn vault(root: &Path, args: Value) -> Result<Value, ErrorData> {
-        run_vault_action(root, &memory_params(args))
+        run_vault_action(&VaultStore::new(root), &memory_params(args))
     }
 
     #[tokio::test]
     async fn vault_round_trips_all_scopes_and_types_under_flock_home() {
         let home = tempfile::tempdir().unwrap();
-        let mut state = HubState::new(flock_store::FlockStore::open_in_memory().unwrap());
-        Arc::get_mut(&mut state)
+        let dir = home.path();
+        let index = dir.join("custom-index.db");
+        let state = HubState::with_all_options_and_assets(
+            flock_store::FlockStore::open_in_memory().unwrap(),
+            None,
+            crate::new_sessiongraph_engine(flock_sessiongraph::SessionGraphConfig::isolated(&index)),
+            dir.join("sessiongraph.json"),
+            Arc::new(crate::LiveHarnessManager),
+            flock_assets::AssetPaths::for_sandbox(
+                dir.into(),
+                dir.into(),
+                dir.join("dsh"),
+                dir.join("gemini"),
+                dir.join("repo"),
+            ),
+        );
+        let root = dir.join("memory");
+        assert_eq!(VaultStore::from_state(&state).root(), root);
+        let indexed = || {
+            let db = rusqlite::Connection::open_with_flags(
+                &index,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            db.query_row(
+                "SELECT count(*) FROM memory_notes WHERE id GLOB 'vault:v1:*'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
             .unwrap()
-            .asset_paths
-            .installer
-            .flock_home = home.path().into();
-        let root = home.path().join("memory");
-        assert_eq!(vault_root(&state), root);
+        };
         let server = FlockMcpServer::new(state);
         let content = "标题 🐦\n---\nid: body\nscope: body\n  ";
         for (scope, kind, subdir) in [
@@ -3289,6 +3280,7 @@ mod tests {
             assert!(snapshot.get(field).is_some(), "{field}");
         }
         assert_eq!(snapshot["total"], 4);
+        assert_eq!(indexed(), 4);
         assert_eq!(snapshot["indexLines"], 4);
         assert_eq!(snapshot["warnings"], json!([]));
         let preview = memory(
@@ -3312,6 +3304,8 @@ mod tests {
         assert!(!root.join("agents/editor/feedback/brief.md").exists());
         assert!(root.join("global/user/brief.md").is_file());
         assert_eq!(deleted["indexLines"], 3);
+        assert_eq!(indexed(), 3);
+        assert!(!dir.join("sessiongraph.db").exists());
     }
 
     #[test]

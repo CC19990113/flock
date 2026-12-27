@@ -45,9 +45,11 @@ import {
   type DagBlocker,
   type GoalDag,
 } from "../goalDag";
+import { formatCounts } from "../formatCounts";
 import { fmt } from "../i18n";
 import { usePreferences } from "../PreferencesContext";
 import type { GoalStatus } from "../types";
+import { guardActivation, ignoreKey } from "./ui/keyboard";
 import { GoalDagMinimap } from "./GoalDagMinimap";
 import "./GoalDagView.css";
 
@@ -243,6 +245,7 @@ function GoalDagPanel({ ref, goalTitle, goalStatus, graph, selectedId, onSelect,
   useImperativeHandle(ref, () => ({ locate }));
 
   const selected = nodes.find((node) => node.id === selectedId);
+  const tabStop = focus ?? selected?.id ?? nodes[order[0]].id;
   const active = nodes.findIndex((node) => node.id === (hover ?? focus ?? selectedId));
   const trace = active >= 0 ? traceDag(nodes, active) : null;
   const activeBlocker = blockers[active];
@@ -307,7 +310,12 @@ function GoalDagPanel({ ref, goalTitle, goalStatus, graph, selectedId, onSelect,
     <section className="goal-dag" aria-labelledby={expanded ? undefined : heading}
       onKeyDown={(event) => {
         if (expanded) event.stopPropagation();
-        if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+        if (event.defaultPrevented) return;
+        if (ignoreKey(event) || (event.repeat && event.key === "Escape")) {
+          if (event.key === "Escape") event.preventDefault();
+          return;
+        }
+        if (event.altKey || event.ctrlKey || event.metaKey) return;
         if (event.key === "Escape") {
           if (query) {
             event.stopPropagation();
@@ -320,12 +328,18 @@ function GoalDagPanel({ ref, goalTitle, goalStatus, graph, selectedId, onSelect,
             changeView();
             return;
           }
+          if (selected) {
+            event.preventDefault();
+            event.stopPropagation();
+          }
           onSelect(null);
           setHover(null);
           setFocus(null);
         }
         if (expanded && event.key === "Tab") {
-          const items = event.currentTarget.querySelectorAll<HTMLElement>("button:enabled, input:enabled, summary, [tabindex='0']");
+          const items = event.currentTarget.querySelectorAll<HTMLElement>(
+            "button:enabled:not([tabindex='-1']), input:enabled, summary, [tabindex='0']:not(:disabled)"
+          );
           const first = items[0];
           const last = items[items.length - 1];
           if (event.target === (event.shiftKey ? first : last)) {
@@ -336,10 +350,11 @@ function GoalDagPanel({ ref, goalTitle, goalStatus, graph, selectedId, onSelect,
         if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) {
           const button = (event.target as HTMLElement).closest<HTMLButtonElement>(".goal-dag-node");
           const index = button?.dataset.nodeIndex ? Number(button.dataset.nodeIndex) : -1;
-          if (index >= 0) {
+          if (index >= 0 && !event.shiftKey) {
+            event.preventDefault();
+            event.stopPropagation();
             const next = moveNode(index, event.key);
             if (next !== undefined) {
-              event.preventDefault();
               onSelect(nodes[next].id);
               centerNode(nodes[next].id);
             }
@@ -383,14 +398,14 @@ function GoalDagPanel({ ref, goalTitle, goalStatus, graph, selectedId, onSelect,
           placeholder={labels.searchPlaceholder} aria-label={labels.search}
           onChange={(event) => setQuery(event.target.value)}
           onKeyDown={(event) => {
-            if (event.key === "Enter" && !event.nativeEvent.isComposing && event.keyCode !== 229) {
+            if (event.key === "Enter" && !ignoreKey(event) && !event.repeat) {
               event.preventDefault();
               cycle(matches, true);
             }
           }} />
         <span className="goal-dag-search-count" aria-live="polite">
-          {searchNeedle ? fmt(labels.searchCount, { matches: matches.length, total: nodes.length })
-            : fmt(labels.searchAll, { total: nodes.length })}
+          {searchNeedle ? formatCounts(labels.searchCount, { matches: matches.length, total: nodes.length })
+            : formatCounts(labels.searchAll, { total: nodes.length })}
         </span>
         <span className="goal-dag-search-result" role="status">
           {selected && currentMatch >= 0 && `${currentMatch + 1}/${matches.length} · [${selected.key}] ${selected.task.title}`}
@@ -407,7 +422,7 @@ function GoalDagPanel({ ref, goalTitle, goalStatus, graph, selectedId, onSelect,
         </button>
       </div>
       <div className="goal-dag-track" role="progressbar" aria-label={progress}
-        aria-valuenow={groups.done.length} aria-valuemax={nodes.length} aria-valuetext={progress}>
+        aria-valuemin={0} aria-valuenow={groups.done.length} aria-valuemax={nodes.length} aria-valuetext={progress}>
         <div style={{ width: `${100 * groups.done.length / nodes.length}%` }} />
       </div>
       <div className="goal-dag-summary" role="group" aria-label={labels.distribution}>
@@ -483,7 +498,8 @@ function GoalDagPanel({ ref, goalTitle, goalStatus, graph, selectedId, onSelect,
               ].filter(Boolean).join(" · ");
               return (
                 <button key={node.id} type="button" data-status={status}
-                  data-node-index={i}
+                  data-node-index={i} tabIndex={node.id === tabStop ? 0 : -1}
+                  onKeyDown={guardActivation}
                   ref={(el) => {
                     if (el) buttons.current.set(node.id, el);
                     else buttons.current.delete(node.id);
@@ -553,7 +569,13 @@ function GoalDagPanel({ ref, goalTitle, goalStatus, graph, selectedId, onSelect,
     <>
       <div aria-hidden="true" style={{ height: placeholder.current }} />
       <dialog ref={dialog} className="goal-dag-workspace" aria-modal="true" aria-labelledby={heading}
-        onCancel={(event) => { event.preventDefault(); if (query) clearSearch(); else changeView(); }}>
+        onCancel={event => {
+        if (event.defaultPrevented) return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (query) clearSearch();
+        else changeView();
+      }}>
         {panel}
       </dialog>
     </>

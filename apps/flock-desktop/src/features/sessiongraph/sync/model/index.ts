@@ -146,7 +146,9 @@ export function reduceSyncRun(state: SyncRunState, action: SyncAction): SyncRunS
 
 export function sourceProgress(source: SessionGraphSourceProgress, completed: boolean) {
   const done = completed || source.status === "done";
-  const value = done ? 100 : source.discovered > 0
+  const measurable = Number.isSafeInteger(source.discovered) && source.discovered > 0 &&
+    Number.isSafeInteger(source.processed) && source.processed >= 0;
+  const value = done ? 100 : measurable
     ? Math.max(0, Math.min(100, Math.round(source.processed * 100 / source.discovered))) : null;
   return { done, value, status: done ? "done" : source.status };
 }

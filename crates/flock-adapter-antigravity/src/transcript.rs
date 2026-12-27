@@ -8,7 +8,7 @@ use flock_sessiongraph::{WorkRecordRequest, WorkRecordResult, WorkRecordStep, Wo
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 const INJECTED_USER_BLOCKS: [(&str, &str); 3] = [
     ("<ADDITIONAL_METADATA>", "</ADDITIONAL_METADATA>"),
@@ -18,7 +18,7 @@ const INJECTED_USER_BLOCKS: [(&str, &str); 3] = [
 
 const MAX_WORK_STEP_CHARS: usize = 8_000;
 const DEFAULT_MAX_WORK_STEPS: usize = 100;
-const TIME_MATCH_WINDOW_MS: i64 = 10 * 60 * 1_000;
+const TIME_MATCH_WINDOW_MS: u64 = 10 * 60 * 1_000;
 
 /// One tool call recorded inside a `PLANNER_RESPONSE` transcript line.
 #[derive(Debug, Clone, PartialEq)]
@@ -429,14 +429,17 @@ fn parse_transcript_bytes_inner(
 /// Reads `transcript_path` from disk and lazily loads sibling `transcript_full.jsonl`
 /// ONLY when at least one line declares `truncated_fields`.
 pub fn parse_transcript_file(transcript_path: &Path) -> Result<ParsedTranscript, String> {
-    let bytes = fs::read(transcript_path)
+    let bytes = flock_sessiongraph::antigravity::transcript_metadata(transcript_path)
+        .and_then(|_| fs::read(transcript_path))
         .map_err(|e| format!("read {}: {e}", transcript_path.display()))?;
     let needs_full = bytes
         .windows(b"\"truncated_fields\"".len())
         .any(|window| window == b"\"truncated_fields\"");
     let full_bytes = if needs_full {
         let full_path = AntigravityLayout::transcript_full_path_for(transcript_path);
-        fs::read(&full_path).ok()
+        flock_sessiongraph::antigravity::transcript_metadata(&full_path)
+            .and_then(|_| fs::read(&full_path))
+            .ok()
     } else {
         None
     };
@@ -596,21 +599,7 @@ pub fn extract_work_record_from_transcript(
 
 /// Infers a workspace root directory by walking ancestors of tool-argument paths for `.git`.
 pub fn infer_workspace_from_paths(paths: &[String]) -> Option<String> {
-    for raw in paths {
-        let p = PathBuf::from(raw);
-        let mut cur = if p.is_file() {
-            p.parent()
-        } else {
-            Some(p.as_path())
-        };
-        while let Some(dir) = cur {
-            if dir.join(".git").exists() {
-                return Some(dir.to_string_lossy().into_owned());
-            }
-            cur = dir.parent();
-        }
-    }
-    None
+    flock_sessiongraph::antigravity::infer_workspace_from_paths(paths)
 }
 
 struct FullLineIndex<'a> {
@@ -655,6 +644,11 @@ pub(crate) fn complete_utf8_lines(
             let line = part
                 .strip_suffix(b"\n")
                 .or_else(|| include_tail.then_some(part))?;
+            let line = if idx == 0 {
+                line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(line)
+            } else {
+                line
+            };
             let text = std::str::from_utf8(line).ok()?;
             Some((idx + 1, text.strip_suffix('\r').unwrap_or(text)))
         })
@@ -700,7 +694,7 @@ fn select_matching_turn<'a>(
     }
 
     if let Some(target) = target_ms {
-        let mut best: Option<(&TranscriptTurn, i64)> = None;
+        let mut best: Option<(&TranscriptTurn, u64)> = None;
         for t in turns.iter().filter(|t| !t.steps.is_empty()) {
             let dist = turn_distance_ms(t, target);
             if dist <= TIME_MATCH_WINDOW_MS
@@ -717,16 +711,16 @@ fn select_matching_turn<'a>(
     turns.iter().rev().find(|t| !t.steps.is_empty())
 }
 
-fn turn_distance_ms(turn: &TranscriptTurn, target_ms: i64) -> i64 {
+fn turn_distance_ms(turn: &TranscriptTurn, target_ms: i64) -> u64 {
     if turn.start_time == 0 && turn.end_time == 0 {
-        return i64::MAX / 2;
+        return u64::MAX / 2;
     }
     if target_ms >= turn.start_time && target_ms <= turn.end_time {
         return 0;
     }
-    (target_ms - turn.end_time)
-        .abs()
-        .min((target_ms - turn.start_time).abs())
+    target_ms
+        .abs_diff(turn.end_time)
+        .min(target_ms.abs_diff(turn.start_time))
 }
 
 fn normalize_for_match(s: &str) -> String {

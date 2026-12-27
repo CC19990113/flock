@@ -201,12 +201,12 @@ fn ensure_caller_token_still_active(
     cfg: &flock_core::FederationConfig,
     caller: FederationCallerContext<'_>,
 ) -> Result<()> {
-    if let Some(tid) = caller.token_id.map(str::trim).filter(|s| !s.is_empty()) {
-        if !cfg.inbound_tokens.iter().any(|t| t.id == tid) {
-            return Err(FlockError::PermissionDenied(
-                "federation token has been revoked".into(),
-            ));
-        }
+    if let Some(tid) = caller.token_id.map(str::trim).filter(|s| !s.is_empty())
+        && !cfg.inbound_tokens.iter().any(|t| t.id == tid)
+    {
+        return Err(FlockError::PermissionDenied(
+            "federation token has been revoked".into(),
+        ));
     }
     Ok(())
 }
@@ -316,11 +316,12 @@ fn b64_decode(input: &str) -> Result<Vec<u8>> {
         .bytes()
         .filter(|b| !b.is_ascii_whitespace())
         .collect();
-    if !clean.len().is_multiple_of(4) {
+    let (quads, remainder) = clean.as_chunks::<4>();
+    if !remainder.is_empty() {
         return Err(FlockError::InvalidRequest("invalid base64 length".into()));
     }
-    let mut out = Vec::with_capacity(clean.len() / 4 * 3);
-    for quad in clean.chunks_exact(4) {
+    let mut out = Vec::with_capacity(quads.len() * 3);
+    for quad in quads {
         let a = val(quad[0])
             .ok_or_else(|| FlockError::InvalidRequest("invalid base64 byte".into()))?;
         let b = val(quad[1])
@@ -390,13 +391,13 @@ pub async fn handle_worker_seed_manifest(
     if let Some(ref rec) = existing {
         verify_worker_projection_owner(rec, &origin_node_id)?;
         // Strict CAS: once a worker projection has a committed head_revision, callers MUST supply matching expected_head_revision.
-        if let Some(ref actual_head) = rec.head_revision {
-            if expected_head_revision != Some(actual_head.as_str()) {
-                return Err(FlockError::InvalidRequest(format!(
-                    "CAS conflict on projection '{proj_id}': expected head {:?}, current head is '{actual_head}'",
-                    expected_head_revision
-                )));
-            }
+        if let Some(ref actual_head) = rec.head_revision
+            && expected_head_revision != Some(actual_head.as_str())
+        {
+            return Err(FlockError::InvalidRequest(format!(
+                "CAS conflict on projection '{proj_id}': expected head {:?}, current head is '{actual_head}'",
+                expected_head_revision
+            )));
         }
     } else if expected_head_revision.is_some() {
         return Err(FlockError::NotFound(format!(
@@ -593,13 +594,13 @@ pub async fn handle_worker_seed_commit(
         )));
     }
     // Strict CAS check (rejects omitted expected_head_revision when head already committed).
-    if let Some(ref actual_head) = rec.head_revision {
-        if req.expected_head_revision.as_deref() != Some(actual_head.as_str()) {
-            return Err(FlockError::InvalidRequest(format!(
-                "CAS conflict committing projection '{proj_id}': expected {:?}, got '{actual_head}'",
-                req.expected_head_revision
-            )));
-        }
+    if let Some(ref actual_head) = rec.head_revision
+        && req.expected_head_revision.as_deref() != Some(actual_head.as_str())
+    {
+        return Err(FlockError::InvalidRequest(format!(
+            "CAS conflict committing projection '{proj_id}': expected {:?}, got '{actual_head}'",
+            req.expected_head_revision
+        )));
     }
 
     // Acquire short exclusive lock during sandbox materialization.
@@ -641,10 +642,10 @@ pub async fn handle_worker_seed_commit(
         let staging_dir =
             sandbox_root.join(format!(".staging-{proj_id}-{}", Uuid::new_v4().simple()));
         materialize_manifest_to_dir(&req.manifest, &bs, &target_dir, &staging_dir)?;
-        if req.init_git_baseline {
-            if let Err(err) = init_sandbox_git_baseline(&target_dir, &req.manifest.revision) {
-                tracing::warn!(projection_id = %proj_id, error = %err, "sandbox git init baseline skipped");
-            }
+        if req.init_git_baseline
+            && let Err(err) = init_sandbox_git_baseline(&target_dir, &req.manifest.revision)
+        {
+            tracing::warn!(projection_id = %proj_id, error = %err, "sandbox git init baseline skipped");
         }
         let disk_bytes = compute_dir_size(&target_dir);
         let now = now_unix_ms();
@@ -738,12 +739,11 @@ pub async fn handle_worker_candidate_manifest(
     // Ingest new/modified sandbox files into worker blob store so origin can fetch them.
     let bs = blob_store()?;
     for entry in &scan.manifest.entries {
-        if entry.kind == ManifestEntryKind::Regular {
-            if let Some(h) = entry.blake3.as_deref() {
-                if !bs.has_blob(h) {
-                    bs.ingest_file(&sb_path.join(&entry.path))?;
-                }
-            }
+        if entry.kind == ManifestEntryKind::Regular
+            && let Some(h) = entry.blake3.as_deref()
+            && !bs.has_blob(h)
+        {
+            bs.ingest_file(&sb_path.join(&entry.path))?;
         }
     }
 
@@ -861,12 +861,12 @@ pub async fn handle_worker_ack(
     }
 
     // NEVER drop an unrelated task's lock — only release when explicit holder_task_id matches.
-    if req.release_lock {
-        if let Some(ref holder) = req.holder_task_id {
-            let _ = state
-                .store
-                .release_projection_lock(&proj_id, Some(holder.as_str()));
-        }
+    if req.release_lock
+        && let Some(ref holder) = req.holder_task_id
+    {
+        let _ = state
+            .store
+            .release_projection_lock(&proj_id, Some(holder.as_str()));
     }
 
     Ok(json!({
@@ -955,13 +955,11 @@ pub async fn handle_worker_seed_blob_chunk_rpc(
             ));
         }
         let existing_total = guard.entries.get(&key).map(|e| e.total);
-        if let Some(et) = existing_total {
-            if et != total {
-                guard.remove(&key);
-                return Err(FlockError::InvalidRequest(
-                    "chunk total changed mid-upload; upload reset".into(),
-                ));
-            }
+        if existing_total.is_some_and(|et| et != total) {
+            guard.remove(&key);
+            return Err(FlockError::InvalidRequest(
+                "chunk total changed mid-upload; upload reset".into(),
+            ));
         }
         let added_bytes = chunk.len();
         let (prev_chunk_len, entry_bytes, is_complete) = {
@@ -1469,76 +1467,75 @@ pub async fn pull_candidate_for_projection(
 
     let bs = blob_store()?;
     for entry in &cand.manifest.entries {
-        if entry.kind == ManifestEntryKind::Regular {
-            if let Some(h) = entry.blake3.as_deref() {
-                if !bs.has_blob(h) {
-                    let zbytes = if use_http {
-                        state
-                            .federation
-                            .http_get_bytes_hub(
-                                &state.http_client,
-                                &hub,
-                                &format!("/api/v1/federation/workspaces/{projection_id}/candidate/blobs/{h}"),
-                                Duration::from_secs(60),
-                            )
-                            .await?
-                    } else {
-                        let mut full = Vec::new();
-                        let mut offset = 0usize;
-                        loop {
-                            let res = state
-                                .federation
-                                .rpc_to_hub(
-                                    state,
-                                    &hub,
-                                    "workspace_candidate_blob_chunk",
-                                    &format!("/api/v1/federation/workspaces/{projection_id}/candidate/blobs/{h}"),
-                                    &json!({
-                                        "projection_id": projection_id,
-                                        "blake3": h,
-                                        "offset": offset,
-                                    }),
-                                    Duration::from_secs(30),
-                                )
-                                .await?;
-                            let chunk_b64 = res
-                                .get("data_b64")
-                                .and_then(Value::as_str)
-                                .unwrap_or("");
-                            let chunk = b64_decode(chunk_b64)?;
-                            if full.len().saturating_add(chunk.len())
-                                > cfg.projection_max_file_bytes as usize
-                            {
-                                return Err(FlockError::InvalidRequest(
-                                    "remote candidate chunk stream exceeded max_file_bytes".into(),
-                                ));
-                            }
-                            full.extend_from_slice(&chunk);
-                            if res.get("done").and_then(Value::as_bool).unwrap_or(true) {
-                                break;
-                            }
-                            let next = res
-                                .get("next_offset")
-                                .and_then(Value::as_u64)
-                                .unwrap_or(0) as usize;
-                            if next <= offset {
-                                return Err(FlockError::InvalidRequest(
-                                    "remote candidate chunk stream returned non-increasing offset"
-                                        .into(),
-                                ));
-                            }
-                            offset = next;
-                        }
-                        full
-                    };
-                    let raw_len = bs.put_zstd_bytes(h, &zbytes, cfg.projection_max_file_bytes)?;
-                    if raw_len != entry.size {
-                        return Err(FlockError::InvalidRequest(format!(
-                            "candidate blob '{h}' size mismatch: declared {}, actual {raw_len}",
-                            entry.size
-                        )));
+        if entry.kind == ManifestEntryKind::Regular
+            && let Some(h) = entry.blake3.as_deref()
+            && !bs.has_blob(h)
+        {
+            let zbytes = if use_http {
+                state
+                    .federation
+                    .http_get_bytes_hub(
+                        &state.http_client,
+                        &hub,
+                        &format!("/api/v1/federation/workspaces/{projection_id}/candidate/blobs/{h}"),
+                        Duration::from_secs(60),
+                    )
+                    .await?
+            } else {
+                let mut full = Vec::new();
+                let mut offset = 0usize;
+                loop {
+                    let res = state
+                        .federation
+                        .rpc_to_hub(
+                            state,
+                            &hub,
+                            "workspace_candidate_blob_chunk",
+                            &format!("/api/v1/federation/workspaces/{projection_id}/candidate/blobs/{h}"),
+                            &json!({
+                                "projection_id": projection_id,
+                                "blake3": h,
+                                "offset": offset,
+                            }),
+                            Duration::from_secs(30),
+                        )
+                        .await?;
+                    let chunk_b64 = res
+                        .get("data_b64")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let chunk = b64_decode(chunk_b64)?;
+                    if full.len().saturating_add(chunk.len())
+                        > cfg.projection_max_file_bytes as usize
+                    {
+                        return Err(FlockError::InvalidRequest(
+                            "remote candidate chunk stream exceeded max_file_bytes".into(),
+                        ));
                     }
+                    full.extend_from_slice(&chunk);
+                    if res.get("done").and_then(Value::as_bool).unwrap_or(true) {
+                        break;
+                    }
+                    let next = res
+                        .get("next_offset")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0) as usize;
+                    if next <= offset {
+                        return Err(FlockError::InvalidRequest(
+                            "remote candidate chunk stream returned non-increasing offset"
+                                .into(),
+                        ));
+                    }
+                    offset = next;
                 }
+                full
+            };
+            let raw_len = bs.put_zstd_bytes(h, &zbytes, cfg.projection_max_file_bytes)?;
+            if raw_len != entry.size {
+                return Err(FlockError::InvalidRequest(format!(
+                    "candidate blob '{h}' size mismatch: declared {}, actual {raw_len}",
+                    entry.size
+                )));
             }
         }
     }
@@ -1701,10 +1698,10 @@ pub async fn apply_origin_candidate_and_promote(
     projection_id: &str,
 ) -> Result<ProjectionApplyResult> {
     let result = apply_origin_candidate(state, projection_id)?;
-    if result.applied {
-        if let Ok(Some(rec)) = state.store.get_workspace_projection(projection_id) {
-            notify_worker_promote_revision(state, &rec, &result.revision).await;
-        }
+    if result.applied
+        && let Ok(Some(rec)) = state.store.get_workspace_projection(projection_id)
+    {
+        notify_worker_promote_revision(state, &rec, &result.revision).await;
     }
     Ok(result)
 }
@@ -1823,14 +1820,14 @@ pub fn delete_projection_and_gc(
     let mut deleted_sandboxes = Vec::new();
     let mut reclaimed = 0u64;
     if let Some(rec) = state.store.get_workspace_projection(projection_id)? {
-        if rec.role == ProjectionRole::Worker {
-            if let Some(sp) = rec.sandbox_path {
-                let p = PathBuf::from(&sp);
-                let sz = compute_dir_size(&p);
-                if remove_sandbox_dir(&projection_sandboxes_root(), &p)? {
-                    deleted_sandboxes.push(sp);
-                    reclaimed = reclaimed.saturating_add(sz);
-                }
+        if rec.role == ProjectionRole::Worker
+            && let Some(sp) = rec.sandbox_path
+        {
+            let p = PathBuf::from(&sp);
+            let sz = compute_dir_size(&p);
+            if remove_sandbox_dir(&projection_sandboxes_root(), &p)? {
+                deleted_sandboxes.push(sp);
+                reclaimed = reclaimed.saturating_add(sz);
             }
         }
         let _ = state.store.delete_workspace_projection(projection_id)?;
@@ -1887,15 +1884,15 @@ pub fn spawn_projection_ttl_sweeper(state: Arc<HubState>) {
         interval.tick().await;
         loop {
             interval.tick().await;
-            if let Ok(res) = run_projection_gc(&state) {
-                if !res.deleted_sandboxes.is_empty() || res.removed_blobs > 0 {
-                    tracing::info!(
-                        deleted = res.deleted_sandboxes.len(),
-                        removed_blobs = res.removed_blobs,
-                        reclaimed_bytes = res.reclaimed_bytes,
-                        "workspace projection TTL GC completed"
-                    );
-                }
+            if let Ok(res) = run_projection_gc(&state)
+                && (!res.deleted_sandboxes.is_empty() || res.removed_blobs > 0)
+            {
+                tracing::info!(
+                    deleted = res.deleted_sandboxes.len(),
+                    removed_blobs = res.removed_blobs,
+                    reclaimed_bytes = res.reclaimed_bytes,
+                    "workspace projection TTL GC completed"
+                );
             }
         }
     });

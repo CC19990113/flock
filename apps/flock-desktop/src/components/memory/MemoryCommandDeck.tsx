@@ -14,9 +14,10 @@ import {
   X,
 } from "lucide-react";
 import { formatBytes } from "../../api";
-import { fmt } from "../../i18n";
+import { countValue, formatCounts } from "../../formatCounts";
 import { usePreferences } from "../../PreferencesContext";
 import { SelectDropdown, type DropdownOption } from "../Dropdown";
+import { composing } from "../ui/keyboard";
 import { UiTooltip } from "../ui/Tooltip";
 import type { SessionGraphStatusResponse } from "../../types";
 import {
@@ -125,6 +126,12 @@ export const MemoryCommandDeck: React.FC<MemoryCommandDeckProps> = ({
             ref={searchInputRef}
             type="text"
             className="gm-search-input"
+            aria-label={isTouchedMode ? t.sessiongraph.touchedSearchPlaceholder : t.sessiongraph.searchPlaceholder}
+            data-dialog-fallback=""
+            aria-keyshortcuts="Control+k Meta+k"
+            onKeyDown={event => {
+              if (event.key === "Enter" && (event.repeat || composing(event.nativeEvent))) event.preventDefault();
+            }}
             placeholder={
               isTouchedMode
                 ? t.sessiongraph.touchedSearchPlaceholder
@@ -138,8 +145,8 @@ export const MemoryCommandDeck: React.FC<MemoryCommandDeckProps> = ({
               type="button"
               disabled={!online}
               className="gm-search-clear"
-              onClick={onClearQuery}
-              aria-label="Clear query"
+              onClick={() => { onClearQuery(); searchInputRef.current?.focus(); }}
+              aria-label={resolvedLocale === "zh-CN" ? "清空查询" : "Clear query"}
             >
               <X size={13} />
             </button>
@@ -210,6 +217,7 @@ export const MemoryCommandDeck: React.FC<MemoryCommandDeckProps> = ({
               className="btn btn-sm"
               disabled={!online}
               onClick={onOpenWizard}
+              aria-label={t.sessiongraph.setupSourcesBtn}
               title={t.sessiongraph.setupSourcesBtn}
             >
               <SlidersHorizontal size={13} />
@@ -221,6 +229,7 @@ export const MemoryCommandDeck: React.FC<MemoryCommandDeckProps> = ({
             className="btn btn-sm"
             disabled={!online || reindexing}
             onClick={onReindex}
+            aria-label={reindexing ? t.sessiongraph.reindexing : t.sessiongraph.reindexBtn}
             title={t.sessiongraph.reindexBtn}
           >
             <RefreshCw size={13} className={reindexing ? "spin" : ""} />
@@ -260,6 +269,7 @@ export const MemoryCommandDeck: React.FC<MemoryCommandDeckProps> = ({
                 type="button"
                 disabled={!online}
                 className={`gm-time-pill ${timeRange === item.key ? "active" : ""}`}
+                aria-pressed={timeRange === item.key}
                 onClick={() => onTimeRangeChange(item.key)}
               >
                 {item.label}
@@ -288,6 +298,7 @@ export const MemoryCommandDeck: React.FC<MemoryCommandDeckProps> = ({
                 type="button"
                 disabled={!online}
                 className={`gm-time-pill ${roleFilter === "" ? "active" : ""}`}
+                aria-pressed={roleFilter === ""}
                 onClick={() => onRoleChange("")}
               >
                 {t.sessiongraph.roleAll}
@@ -298,6 +309,7 @@ export const MemoryCommandDeck: React.FC<MemoryCommandDeckProps> = ({
                   type="button"
                   disabled={!online}
                   className={`gm-time-pill ${roleFilter === kind ? "active" : ""}`}
+                  aria-pressed={roleFilter === kind}
                   onClick={() => onRoleChange(kind)}
                 >
                   {entryKindLabel(kind)}
@@ -330,18 +342,18 @@ export const MemoryCommandDeck: React.FC<MemoryCommandDeckProps> = ({
           {status?.indexed ? (
             <>
               <span className="gm-telemetry-text mono">
-                {fmt(t.sessiongraph.statsIndexed, {
+                {formatCounts(t.sessiongraph.statsIndexed, {
                   sessions: status.sessions,
                   entries: status.entries,
                   workspaces: status.workspaces,
                   size: formatBytes(status.bytes),
                 })}
               </span>
-              {typeof status.digests === "number" && (
+              {countValue(status.digests) != null && (
                 <span className="gm-digest-chip mono">
                   {resolvedLocale === "zh-CN"
                     ? `${status.digests} 卡`
-                    : `${status.digests} cards`}
+                    : `${status.digests} ${status.digests === 1 ? "card" : "cards"}`}
                 </span>
               )}
               {Number.isInteger(status.schemaVersion) && (status.schemaVersion ?? 0) > 0 && (
@@ -352,7 +364,7 @@ export const MemoryCommandDeck: React.FC<MemoryCommandDeckProps> = ({
             </>
           ) : (
             <span className="gm-telemetry-text">
-              {!online ? "Offline" : status || statusError ? t.sessiongraph.statsNotIndexed : "—"}
+              {!online ? (resolvedLocale === "zh-CN" ? "离线" : "Offline") : status || statusError ? t.sessiongraph.statsNotIndexed : "—"}
             </span>
           )}
         </div>
@@ -360,10 +372,11 @@ export const MemoryCommandDeck: React.FC<MemoryCommandDeckProps> = ({
 
       {(reindexNotice || errorMsg) && (
         <div className={`gm-notice-bar ${errorMsg ? "error" : "ok"}`}>
-          <span>{errorMsg || reindexNotice}</span>
+          <span role={errorMsg ? "alert" : "status"}>{errorMsg || reindexNotice}</span>
           <button
             type="button"
             className="gm-notice-close"
+            aria-label={t.sessiongraph.sendCloseBtn}
             onClick={onDismissNotice}
           >
             <X size={12} />

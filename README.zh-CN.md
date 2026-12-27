@@ -16,7 +16,7 @@
 
 Flock **不是又一个聊天聚合壳**。它保留你熟悉的原生工作流，只让各个 Agent 自主查清彼此的工作区与历史会话，按需**复用已有会话（`Existing`）或新建工作区会话（`New { cwd }`）**直接协作，并通过空闲防抖队列安全投递。
 
-> **架构一览**：**9** 个双向可唤醒节点 · **10** 源 SessionGraph · **11** 个 MCP 协作工具 · **17** 个 Rust Crates（8 核心含 `flock-iroh-gateway` + 9 独立适配器） · **10** 视图桌面端 / 内嵌本机 Web 控制台
+> **架构一览**：**9** 个双向可唤醒节点 · **10** 源 SessionGraph · **13** 个 Hub MCP 工具 · **17** 个 Rust Crates（8 核心含 `flock-iroh-gateway` + 9 独立适配器） · **10** 视图桌面端 / 内嵌本机 Web 控制台
 
 ---
 
@@ -65,7 +65,8 @@ flowchart LR
 ### 4. 10 源跨端历史图谱（SessionGraph & Memory v2）
 - 纯 Rust 只读增量索引 9 个接入端的原生会话记录与纯指针 `flock_rooms`（不重复复制消息正文，完整房间消息保存在 `flock.db` FTS5）。
 - 内置中文二元组分词 + BM25 排序，支持按需提取原始工作记录（`/work-record`），帮助 Agent 在派活前先对齐历史上下文。
-- 详见 [SessionGraph 与 Flock Memory v2 架构文档](./docs/sessiongraph.md)，明确区分基线（`SCHEMA_VERSION=6`）与 Memory v2 目标契约（`SCHEMA_VERSION=7`、L1–L4 渐进披露、`<flock_home>/memory/` Markdown Vault、Auto-Dream `consolidate(dry_run)`、HTTP/CLI 契约与 `flock doctor` 6 项只读体检）。
+- [SessionGraph 与 Flock Memory v2](./docs/sessiongraph.md) 介绍从 schema 6 升级到 schema 7、L1–L4 检索、Markdown Vault 编辑、Auto-Dream 预演和 MCP 工具 `flock_memory`。
+- 跨机权限与排序见[联邦协议](./docs/federation-protocol.md)。Windows 更新、`flock doctor` 的六项会话记忆检查与索引维护见[运维手册](./docs/operations-runbook.md)。
 
 ### 5. 统一 MCP 网关与 Skills 资产中心
 - 通过 3 个扁平代理工具（`flock_mcp_list` / `flock_mcp_schema` / `flock_mcp_call`）统一代理下游 `stdio`、Streamable HTTP 与 SSE MCP 服务，避免在 9 个客户端里重复维护配置。
@@ -78,18 +79,22 @@ flowchart LR
 - **隔离运行日志（`logs.db`）**：独立 `$FLOCK_HOME/logs/logs.db` 记录 CLI / MCP / Hook / Worker 调用与守护进程日志（默认保留 3 天，Hook 保留 24 小时；条目上限非 Hook `2000` / Hook `300`），全链路密钥脱敏，支持级别筛选与游标分页。
 
 <details>
-<summary>展开查看全部 11 个 MCP 协作工具速查</summary>
+<summary>展开查看 Hub 的 13 个 MCP 工具</summary>
+
+Hub 注册了 13 个工具。Claude、CodeBuddy CN 和 Qoder 安装器各预授权其中 11 个，默认清单不含 `flock_memory` 和 `flock_workspace`。
 
 | 工具名 | 作用 |
 | --- | --- |
 | `flock_roster` | 查询已注册节点（含远端节点）、在线状态、别名、入站模式与权限 |
 | `flock_list_sessions` | 查询指定节点的实时与历史会话（含空闲/忙碌状态与工作区路径） |
 | `flock_sessiongraph` | 跨端与跨机历史检索（`search` / `recall` / `session` / `event` / `trace` / `timeline` / `workspaces` / `status` / `touched` / `index`，支持 `node` 参数） |
+| `flock_memory` | 通过 [9 个动作](./docs/sessiongraph.md)分层检索历史、生成启动上下文和管理本机 Markdown 笔记 |
 | `flock_send` | 非阻塞向一个或多个节点（或 `human`）发送消息，触发排队与空闲防抖投递 |
 | `flock_wait_inbox` | 全端统一长轮询等待房间回复、Goal 进展或 Antigravity 原生后台唤醒 |
 | `flock_room_history` | 读取指定协作房间的近期消息记录与元数据 |
 | `flock_report_status` | 手动上报当前会话运行状态（生命周期 Hook 不可用时的兜底） |
 | `flock_goal` | 创建与管控多端 Goal DAG（`create` / `get` / `report` / `control`） |
+| `flock_workspace` | 预览和管理跨机工作区投影、比较改动并查看存储情况 |
 | `flock_mcp_list` | 列出网关授权给当前端的下游 MCP 服务及缓存工具清单 |
 | `flock_mcp_schema` | 获取指定下游 MCP 工具的完整 `inputSchema` 与描述 |
 | `flock_mcp_call` | 经统一网关代理调用下游 MCP 工具 |
@@ -244,7 +249,7 @@ flowchart LR
   end
 
   subgraph Hub["flockd 核心总线 (127.0.0.1:47200)"]
-    MCP["/mcp Streamable HTTP (11 tools)\nREST · WsAdapterBus · 双 Token 鉴权"]
+    MCP["/mcp Streamable HTTP (13 tools)\nREST · WsAdapterBus · 双 Token 鉴权"]
     Q["Busy-Aware 队列\n& 统一 HubInbox / Goal DAG"]
     GW["统一 MCP 网关\n& Skills 引擎"]
     DB[("flock.db (WAL + FTS5)\nsessiongraph.db (10 源 BM25)\nlogs.db (脱敏运行日志)")]
@@ -269,7 +274,7 @@ flowchart LR
   - [`crates/flock-sessiongraph`](./crates/flock-sessiongraph) — 可插拔 `SessionSourceScanner`、中文二元组 + BM25、混合召回与工作记录提取。
   - [`crates/flock-installer`](./crates/flock-installer) — 可插拔 `HarnessInstallerAdapter`、`detect` / `apply` / `rollback` / `doctor` 与 `stash.json`。
   - [`crates/flock-assets`](./crates/flock-assets) — 可插拔 `HarnessAssetProvider`、统一 MCP / Skills 资产库与 `assets-stash.json`。
-  - [`crates/flock-hub`](./crates/flock-hub) — Axum HTTP/WS、`WsAdapterBus`、`/mcp`（11 工具）、内嵌回环 Web 控制台（`web_ui.rs`）、Goal DAG、联邦网关、`McpHubRuntime` 与防抖队列。
+  - [`crates/flock-hub`](./crates/flock-hub) — Axum HTTP/WS、`WsAdapterBus`、`/mcp`（13 工具）、内嵌回环 Web 控制台（`web_ui.rs`）、Goal DAG、联邦网关、`McpHubRuntime` 与防抖队列。
   - [`crates/flock-iroh-gateway`](./crates/flock-iroh-gateway) — 可选按需下载的 Iroh P2P QUIC 内网穿透侧车网关（`ALPN_PAIRING` + 中继兜底）。
   - [`crates/flock-cli`](./crates/flock-cli) — 零外部文件独立 `flock` CLI 与 `flockd` 守护进程（`init`、`web`/`ui`、`self-update`、`service`、`goal`、`federation`、`mcp`、`skill`、`sessiongraph`、`wait-inbox`、`agy`）。
 - **独立适配器 9 Crates**：`crates/flock-adapter-{antigravity,dsh,codex,claude,grok,codebuddy,zcode,qoder,kimi}`（其中 Antigravity 适配器运行资源已通过 `include_bytes!` 内嵌进二进制）。
@@ -291,7 +296,7 @@ flowchart LR
 - 绝不修改已签名第三方 `.app` 本体或 `~/.gemini/config/config.json`。
 - 绝不写入 `~/.dsh/sessiongraph/index.db`（独立维护 `~/.config/flock/sessiongraph.db`）或 `cordis.yml`；`cordis.patch.yml` 仅维护 `# >>> flock-managed >>>` 围栏块。
 - 绝不触碰 Grok Build / Cursor 的 `auth.json`、`acp-sessions/`、`chats/`、`state.vscdb` 或模型配置（`~/.cursor/cli-config.json` 仅在 `permissions.allow` 增量管理 `"Mcp(flock:*)"`）。
-- 绝不触碰 ZCode `~/.zcode/v2/{credentials.json,provider_config.json,setting.json}`、`cli/db/` 与 `tasks-index.sqlite`。
+- SessionGraph 通过私有快照只读查询 ZCode 的 `cli/db/db.sqlite`。Flock 不修改原库、`~/.zcode/v2/{credentials.json,provider_config.json,setting.json}` 或 `tasks-index.sqlite`。
 - 绝不触碰 Qoder `~/.qoder[-cn]/{credentials/,shared_client/bin/,shared_client/cache/machine_token.json,shared_client/cache/db/local.db,.auth.json.lock,.shared-login.json.lock}` 及 `settings.json` 中的 `model` / `general` / `permissions` / `hooks`。
 - 绝不触碰 Kimi Code `~/.kimi-code/{config.toml,tui.toml,credentials/}` 与旧版 `~/.kimi/{config.toml,mcp-oauth/}`。
 - 绝不向 `~/.agents/skills/` 写入 Flock 软链。

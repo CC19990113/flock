@@ -60,28 +60,28 @@ async fn connect_mock_adapter(
 
     tokio::spawn(async move {
         while let Some(Ok(WsMsg::Text(txt))) = read.next().await {
-            if let Ok(msg) = serde_json::from_str::<WsAdapterMessage>(&txt) {
-                if let WsAdapterMessage::RpcRequest { id, method, params } = msg {
-                    if method == "inject_prompt" {
-                        injected_clone.lock().unwrap().push((id.clone(), params.clone()));
-                        let _ = out_tx_clone
-                            .send(WsAdapterMessage::RpcResponse {
-                                id,
-                                ok: true,
-                                result: Some(json!({ "accepted": true })),
-                                error: None,
-                            })
-                            .await;
-                    } else if method == "list_sessions" {
-                        let _ = out_tx_clone
-                            .send(WsAdapterMessage::RpcResponse {
-                                id,
-                                ok: true,
-                                result: Some(json!([])),
-                                error: None,
-                            })
-                            .await;
-                    }
+            if let Ok(WsAdapterMessage::RpcRequest { id, method, params }) =
+                serde_json::from_str::<WsAdapterMessage>(&txt)
+            {
+                if method == "inject_prompt" {
+                    injected_clone.lock().unwrap().push((id.clone(), params.clone()));
+                    let _ = out_tx_clone
+                        .send(WsAdapterMessage::RpcResponse {
+                            id,
+                            ok: true,
+                            result: Some(json!({ "accepted": true })),
+                            error: None,
+                        })
+                        .await;
+                } else if method == "list_sessions" {
+                    let _ = out_tx_clone
+                        .send(WsAdapterMessage::RpcResponse {
+                            id,
+                            ok: true,
+                            result: Some(json!([])),
+                            error: None,
+                        })
+                        .await;
                 }
             }
         }
@@ -529,10 +529,10 @@ async fn parse_mcp_json_or_sse(resp: reqwest::Response) -> Value {
             let trimmed = line.trim();
             if let Some(data) = trimmed.strip_prefix("data:") {
                 let data = data.trim();
-                if !data.is_empty() {
-                    if let Ok(val) = serde_json::from_str::<Value>(data) {
-                        return val;
-                    }
+                if !data.is_empty()
+                    && let Ok(val) = serde_json::from_str::<Value>(data)
+                {
+                    return val;
                 }
             }
         }
@@ -1549,13 +1549,12 @@ async fn test_room_update_delete_and_message_search() {
     while tokio::time::Instant::now() < deadline && !(saw_updated && saw_deleted) {
         if let Ok(Some(Ok(WsMsg::Text(txt)))) =
             tokio::time::timeout(Duration::from_millis(200), ui_read.next()).await
+            && let Ok(ev) = serde_json::from_str::<WsUiEvent>(&txt)
         {
-            if let Ok(ev) = serde_json::from_str::<WsUiEvent>(&txt) {
-                match ev {
-                    WsUiEvent::RoomUpdated(r) if r.id == "room-search-1" => saw_updated = true,
-                    WsUiEvent::RoomDeleted(d) if d.id == "room-search-1" => saw_deleted = true,
-                    _ => {}
-                }
+            match ev {
+                WsUiEvent::RoomUpdated(r) if r.id == "room-search-1" => saw_updated = true,
+                WsUiEvent::RoomDeleted(d) if d.id == "room-search-1" => saw_deleted = true,
+                _ => {}
             }
         }
     }
@@ -2478,14 +2477,13 @@ async fn test_sessiongraph_first_run_gate_discover_and_streaming_sync() {
     while tokio::time::Instant::now() < deadline && !saw_done {
         if let Ok(Some(Ok(WsMsg::Text(txt)))) =
             tokio::time::timeout(Duration::from_millis(250), ui_read.next()).await
+            && let Ok(WsUiEvent::SessionGraphProgress(prog)) =
+                serde_json::from_str::<WsUiEvent>(&txt)
         {
-            if let Ok(WsUiEvent::SessionGraphProgress(prog)) = serde_json::from_str::<WsUiEvent>(&txt)
-            {
-                assert_eq!(prog.run_id, run_id);
-                if prog.phase == "done" {
-                    saw_done = true;
-                    done_report = prog.report;
-                }
+            assert_eq!(prog.run_id, run_id);
+            if prog.phase == "done" {
+                saw_done = true;
+                done_report = prog.report;
             }
         }
     }
@@ -2606,17 +2604,16 @@ async fn test_schedule_background_index_debounces_and_respects_initialization() 
     let mut found = false;
     for _ in 0..40 {
         tokio::time::sleep(Duration::from_millis(40)).await;
-        if sg_db_path.is_file() {
-            if let Ok(res) = engine.query(flock_sessiongraph::SessionGraphQuery {
+        if sg_db_path.is_file()
+            && let Ok(res) = engine.query(flock_sessiongraph::SessionGraphQuery {
                 operation: Some("session".to_string()),
                 session_id: Some("room-auto-idx".to_string()),
                 ..Default::default()
-            }) {
-                if res["session"]["sessionId"] == "room-auto-idx" {
-                    found = true;
-                    break;
-                }
-            }
+            })
+            && res["session"]["sessionId"] == "room-auto-idx"
+        {
+            found = true;
+            break;
         }
     }
     assert!(found, "schedule_background_index must index new room automatically");
@@ -3196,12 +3193,12 @@ async fn test_dispatch_preference_app_first_fallback_app_only_and_cli_only() {
 
     let mut delivered = false;
     for _ in 0..80 {
-        if let Some(d) = state.store.get_delivery(&del_id).unwrap() {
-            if d.status == DeliveryStatus::Delivered {
-                assert_eq!(d.target_session.as_deref(), Some("agy-cli-conv-1"));
-                delivered = true;
-                break;
-            }
+        if let Some(d) = state.store.get_delivery(&del_id).unwrap()
+            && d.status == DeliveryStatus::Delivered
+        {
+            assert_eq!(d.target_session.as_deref(), Some("agy-cli-conv-1"));
+            delivered = true;
+            break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -3306,12 +3303,12 @@ async fn test_dispatch_preference_app_first_fallback_app_only_and_cli_only() {
 
     let mut delivered3 = false;
     for _ in 0..80 {
-        if let Some(d) = state.store.get_delivery(&del_id3).unwrap() {
-            if d.status == DeliveryStatus::Delivered {
-                assert_eq!(d.target_session.as_deref(), Some("agy-cli-conv-1"));
-                delivered3 = true;
-                break;
-            }
+        if let Some(d) = state.store.get_delivery(&del_id3).unwrap()
+            && d.status == DeliveryStatus::Delivered
+        {
+            assert_eq!(d.target_session.as_deref(), Some("agy-cli-conv-1"));
+            delivered3 = true;
+            break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -4354,10 +4351,10 @@ async fn test_dsh_ws_snapshot_normalizes_ms_timestamps_and_records_hello_metadat
     // Wait briefly for WS frames to be processed
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     loop {
-        if let Ok(Some(s)) = state.store.get_session("dsh", "dsh-ms-1") {
-            if s.updated_at == expected_secs {
-                break;
-            }
+        if let Ok(Some(s)) = state.store.get_session("dsh", "dsh-ms-1")
+            && s.updated_at == expected_secs
+        {
+            break;
         }
         assert!(
             tokio::time::Instant::now() < deadline,

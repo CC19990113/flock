@@ -8,6 +8,7 @@
     "build": "tsc --noEmit && vite build",
     "test:ui": "vitest run --config vitest.config.ts",
     "test:e2e": "playwright test --project=e2e",
+    "test:e2e:live": "playwright test --config playwright.live.config.ts",
     "test:matrix": "playwright test --project=matrix",
     "preview": "vite preview",
     "tauri": "tauri"

@@ -12,6 +12,7 @@ use crate::layout::{
 use crate::session_log::{
     extract_work_record_from_dsh_log, log_version, parse_dsh_log_file, to_parsed_session,
 };
+use flock_sessiongraph::scan::{dsh_log_metadata, is_safe_source_segment, source_metadata};
 use flock_sessiongraph::{
     DiscoveredPayload, DiscoveredSession, DiscoveredWorkspace, ParseLimits, ParsedSession,
     SessionGraphConfig, SessionSourceScanner, WorkRecordRequest, WorkRecordResult,
@@ -210,13 +211,16 @@ impl SessionSourceScanner for DshSessionScanner {
         let Some(root) = self.resolve_sessions_root(config) else {
             return Vec::new();
         };
-        let Ok(entries) = fs::read_dir(&root) else {
+        let Ok(entries) = source_metadata(&root, 0).and_then(|_| fs::read_dir(&root)) else {
             return Vec::new();
         };
         let mut out = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for entry in entries.flatten() {
-            if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            let Ok(metadata) = source_metadata(&entry.path(), 1) else {
+                continue;
+            };
+            if !metadata.is_dir() {
                 continue;
             }
             let dir_name = entry.file_name().to_string_lossy().into_owned();
@@ -224,16 +228,20 @@ impl SessionSourceScanner for DshSessionScanner {
                 continue;
             };
             let trimmed = decoded.trim();
-            if trimmed.is_empty() || !Path::new(trimmed).is_dir() {
+            let workspace = Path::new(trimmed);
+            if !workspace.is_absolute()
+                || !flock_sessiongraph::scan::is_local_workspace_hint(trimmed)
+                || !source_metadata(workspace, workspace.components().count()).is_ok_and(|m| m.is_dir())
+            {
                 continue;
             }
             let norm = trimmed.replace('\\', "/").trim_end_matches('/').to_owned();
             if !seen.insert(norm) {
                 continue;
             }
-            let updated_at = fs::metadata(entry.path())
+            let updated_at = metadata
+                .modified()
                 .ok()
-                .and_then(|m| m.modified().ok())
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|d| d.as_millis() as i64)
                 .unwrap_or(0);
@@ -255,6 +263,7 @@ impl SessionSourceScanner for DshSessionScanner {
         discovered: &DiscoveredSession,
         limits: &ParseLimits,
     ) -> Result<ParsedSession, String> {
+        dsh_log_metadata(&discovered.file_path).map_err(|e| e.to_string())?;
         let parsed = parse_dsh_log_file(&discovered.file_path)?;
         Ok(to_parsed_session(
             &parsed,
@@ -278,6 +287,9 @@ impl SessionSourceScanner for DshSessionScanner {
         source_path: &Path,
         req: &WorkRecordRequest,
     ) -> flock_sessiongraph::Result<Option<WorkRecordResult>> {
+        if dsh_log_metadata(source_path).is_err() {
+            return Ok(None);
+        }
         extract_work_record_from_dsh_log(source_path, req)
     }
 }
@@ -299,7 +311,8 @@ pub fn scan_dsh_sessions_with_health(sessions_root: &Path) -> DshScanOutcome {
         workspaces_seen: 0,
         session_directories_seen: 0,
     };
-    let workspaces = match fs::read_dir(sessions_root) {
+    let entries = source_metadata(sessions_root, 0).and_then(|_| fs::read_dir(sessions_root));
+    let workspaces = match entries {
         Ok(entries) => entries,
         Err(error) => {
             outcome.health = if error.kind() == ErrorKind::NotFound {
@@ -333,7 +346,7 @@ pub fn scan_dsh_sessions_with_health(sessions_root: &Path) -> DshScanOutcome {
             }
         };
         let workspace_path = workspace.path();
-        let is_dir = match workspace.file_type() {
+        let is_dir = match source_metadata(&workspace_path, 1) {
             Ok(file_type) => file_type.is_dir(),
             Err(error) => {
                 record_failure(&mut outcome, workspace_path, "workspace_type", &error);
@@ -364,7 +377,7 @@ pub fn scan_dsh_sessions_with_health(sessions_root: &Path) -> DshScanOutcome {
                 }
             };
             let session_dir = session.path();
-            let is_dir = match session.file_type() {
+            let is_dir = match source_metadata(&session_dir, 2) {
                 Ok(file_type) => file_type.is_dir(),
                 Err(error) => {
                     record_failure(&mut outcome, session_dir, "session_type", &error);
@@ -380,7 +393,7 @@ pub fn scan_dsh_sessions_with_health(sessions_root: &Path) -> DshScanOutcome {
             else {
                 continue;
             };
-            let metadata = match fs::metadata(&file_path) {
+            let metadata = match dsh_log_metadata(&file_path) {
                 Ok(metadata) => metadata,
                 Err(error) => {
                     record_failure(&mut outcome, file_path, "log_metadata", &error);
@@ -426,7 +439,7 @@ fn pick_dsh_log_file_with_diagnostics(
     session_dir: &Path,
     outcome: &mut DshScanOutcome,
 ) -> Option<(PathBuf, u32)> {
-    let entries = match fs::read_dir(session_dir) {
+    let entries = match source_metadata(session_dir, 2).and_then(|_| fs::read_dir(session_dir)) {
         Ok(entries) => entries,
         Err(error) => {
             record_failure(outcome, session_dir.to_path_buf(), "read_session", &error);
@@ -442,7 +455,7 @@ fn pick_dsh_log_file_with_diagnostics(
                 continue;
             }
         };
-        let is_file = match entry.file_type() {
+        let is_file = match source_metadata(&entry.path(), 3) {
             Ok(file_type) => file_type.is_file(),
             Err(error) => {
                 record_failure(outcome, entry.path(), "log_type", &error);
@@ -480,6 +493,7 @@ pub fn locate_dsh_session_log(sessions_root: &Path, session_id: &str) -> Option<
         vec![trimmed, encoded.as_str()]
     };
 
+    source_metadata(sessions_root, 0).ok()?;
     let workspaces = fs::read_dir(sessions_root).ok()?;
     let mut best: Option<(PathBuf, u32, i64)> = None;
 
@@ -490,16 +504,20 @@ pub fn locate_dsh_session_log(sessions_root: &Path, session_id: &str) -> Option<
         }
         let ws_path = ws_entry.path();
         for name in &candidate_names {
+            if !is_safe_source_segment(name) {
+                continue;
+            }
             let session_dir = ws_path.join(name);
-            if !session_dir.is_dir() {
+            if !source_metadata(&session_dir, 2).is_ok_and(|m| m.is_dir()) {
                 continue;
             }
             let Some((file_path, version)) = pick_dsh_log_file(&session_dir) else {
                 continue;
             };
-            let mtime = fs::metadata(&file_path)
-                .map(|m| mtime_millis(&m))
-                .unwrap_or(0);
+            let Ok(metadata) = dsh_log_metadata(&file_path) else {
+                continue;
+            };
+            let mtime = mtime_millis(&metadata);
             let is_better = match &best {
                 None => true,
                 Some((_, best_ver, best_mtime)) => {
@@ -518,10 +536,11 @@ pub fn locate_dsh_session_log(sessions_root: &Path, session_id: &str) -> Option<
 /// Picks the highest-version DSH log file inside `session_dir` (`session.v4.jsonl.zstd` >
 /// `session.v3.jsonl.zstd` > `session.jsonl.zstd`).
 pub fn pick_dsh_log_file(session_dir: &Path) -> Option<(PathBuf, u32)> {
+    source_metadata(session_dir, 2).ok()?;
     let entries = fs::read_dir(session_dir).ok()?;
     let mut chosen: Option<(PathBuf, u32)> = None;
     for entry in entries.flatten() {
-        let is_file = entry.file_type().map(|k| k.is_file()).unwrap_or(false);
+        let is_file = source_metadata(&entry.path(), 3).is_ok_and(|m| m.is_file());
         if !is_file {
             continue;
         }

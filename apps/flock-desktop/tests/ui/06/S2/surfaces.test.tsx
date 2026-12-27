@@ -65,6 +65,20 @@ describe.each([
     }
   });
 
+  it("never exposes an invalid source percentage and makes the classic log keyboard scrollable", () => {
+    const html = show({ total_sessions: 0, per_source: [{ ...source, processed: NaN }] });
+    expect(html).not.toContain("aria-valuenow");
+    if (name === "classic") {
+      expect(html).toMatch(/class="sg-live-feed-body mono" role="region" aria-label="[^"]+" tabindex="0"/);
+    }
+  });
+
+  it.each([0, -1, NaN])("leaves parsing progress indeterminate with total %s", total => {
+    const html = show({ total_sessions: total, per_source: [{ ...source, discovered: total }] });
+    expect(html).toContain('role="progressbar"');
+    expect(html).not.toContain("aria-valuenow");
+  });
+
   it("tolerates older reports with missing fields", () => {
     const html = show({ phase: "done", report: { ...report, failed: undefined, removed: undefined } as unknown as typeof report });
     expect(html).toContain(t.doneTitle);

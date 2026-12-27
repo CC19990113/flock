@@ -1,6 +1,6 @@
 import { act } from "react";
-import type { Root } from "react-dom/client";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { keyboardHost, unmount } from "../../shared/keyboardHost";
+import { describe, expect, it, vi } from "vitest";
 import {
   MemoryVaultPanel,
   type MemoryVaultPanelProps,
@@ -21,101 +21,61 @@ function snapshot(fields: Partial<MemoryVaultSnapshot> = {}): MemoryVaultSnapsho
   };
 }
 
-// Same Node-only approach as the logs interaction suite. Drive React DOM's
-// delegated events and effects without a browser, timers or a network.
-class Host extends EventTarget {
-  readonly ownerDocument = document;
-  readonly nodeType: number;
-  readonly children: Host[] = [];
-  readonly attrs = new Map<string, string>();
-  readonly style = {};
-  nodeValue = "";
-  value = "";
-  checked = false;
-  type = "text";
-  selected = false;
-
-  constructor(readonly tagName: string) {
-    super();
-    this.nodeType = tagName === "#text" ? 3 : 1;
-  }
-  get nodeName() { return this.tagName; }
-  get textContent(): string { return this.nodeValue + this.children.map(n => n.textContent).join(""); }
-  set textContent(value: string) { this.nodeValue = value; this.children.length = 0; }
-  // React initializes a newly mounted textarea via its default text.
-  set defaultValue(value: string) { if (this.tagName === "TEXTAREA") this.textContent = value; }
-  get defaultValue() { return this.textContent; }
-  get options() { return this.children; }
-  setAttribute(name: string, value: string) { this.attrs.set(name, String(value)); }
-  getAttribute(name: string) { return this.attrs.get(name); }
-  removeAttribute(name: string) { this.attrs.delete(name); }
-  appendChild(node: Host) { this.insertBefore(node, null); }
-  removeChild(node: Host) { this.children.splice(this.children.indexOf(node), 1); }
-  insertBefore(node: Host, before: Host | null) {
-    if (this.children.includes(node)) this.removeChild(node);
-    this.children.splice(before ? this.children.indexOf(before) : this.children.length, 0, node);
-  }
-  focus() { Object.assign(document, { activeElement: this }); }
-  all(): Host[] { return [this, ...this.children.flatMap(n => n.all())]; }
-}
-
-let root: Root | undefined;
-async function unmount() {
-  await act(() => root?.unmount());
-  root = undefined;
-}
-afterEach(unmount);
-
 type Client = NonNullable<MemoryVaultPanelProps["client"]>;
 function mockClient(data = snapshot()) {
   return vi.fn<Client>(async () => Response.json(data));
 }
 
 async function mount(client = mockClient(), props: MemoryVaultPanelProps = {}) {
-  const createElement = (tag: string) => new Host(tag.toUpperCase());
-  const doc = Object.assign(new EventTarget(), {
-    nodeType: 9, createElement, oninput: null,
-    createElementNS: (_ns: string, tag: string) => createElement(tag),
-    createTextNode: (text: string) => Object.assign(new Host("#text"), { nodeValue: text }),
-    getElementById: (id: string) => container.all().find(n => n.attrs.get("id") === id),
-  });
-  vi.stubGlobal("document", doc);
-  vi.stubGlobal("window", Object.assign(new EventTarget(), {
-    document: doc, HTMLIFrameElement: class {}, location: { protocol: "http:" }, setTimeout, clearTimeout,
-  }));
-  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
-  const container = createElement("div");
-  const { createRoot } = await import("react-dom/client");
-  root = createRoot(container as unknown as HTMLElement);
-  await act(async () => root!.render(<MemoryVaultPanel client={client} {...props} />));
-
-  const nodes = (tag: string) => container.all().filter(n => n.tagName === tag.toUpperCase());
-  const role = (name: string) => container.all().filter(n => n.attrs.get("role") === name);
-  const button = (text: string) => nodes("button").find(n => n.textContent === text)!;
-  const field = (label: string) => {
-    const target = nodes("label").find(n => n.textContent === label)!;
-    return doc.getElementById(target.attrs.get("for")!)!;
-  };
-  const fire = (target: Host, name: string, key?: string) => act(async () => {
-    expect(target.attrs.has("disabled")).toBe(false);
-    const event = new Event(name, { bubbles: true, cancelable: true });
-    Object.defineProperty(event, "target", { value: target });
-    container.dispatchEvent(Object.assign(event, { key }));
-  });
-  const click = (text: string) => fire(button(text), "click");
-  const change = (label: string, value: string) => {
-    const input = field(label);
-    input.value = value;
-    return fire(input, input.tagName === "SELECT" ? "change" : "input");
-  };
+  const { container, render, nodes, role, button, field, fire, click, change, press } = await keyboardHost();
+  await render(<MemoryVaultPanel client={client} {...props} />);
   const submit = () => fire(nodes("form")[0], "submit");
   const tab = (list: number, text: string) => role("tablist")[list].children.find(n => n.textContent === text)!;
   const select = (list: number, text: string) => fire(tab(list, text), "click");
-  return { client, nodes, role, button, field, fire, click, change, submit, tab, select,
+  return { client, press, nodes, role, button, field, fire, click, change, submit, tab, select,
     text: () => container.textContent };
 }
 
 describe("Memory vault", () => {
+  it("roves between notes and keeps modified or composing navigation inside the current control", async () => {
+    const ui = await mount(mockClient(snapshot({ notes: [sample, { ...sample, id: "next", title: "Next" }] })));
+    const rows = ui.nodes("button").filter(row => row.attrs.has("aria-pressed"));
+    const tabs = ui.role("tablist")[0].children;
+    for (const flags of [{ defaultPrevented: true }, { keyCode: 229 }, { isComposing: true }, { altKey: true }]) {
+      await ui.press(tabs[0], "End", flags);
+      await ui.press(rows[0], "ArrowDown", flags);
+      expect(tabs[0].attrs.get("aria-selected")).toBe("true");
+      expect(rows[0].attrs.get("aria-pressed")).toBe("true");
+    }
+    for (const [key, next] of [["End", 1], ["ArrowDown", 0], ["ArrowUp", 1], ["Home", 0]] as const) {
+      const previous = rows[1 - next];
+      expect((await ui.press(previous, key)).defaultPrevented).toBe(true);
+      expect(document.activeElement === rows[next]).toBe(true);
+      expect(rows[next].attrs.get("tabindex")).toBe("0");
+      expect(previous.attrs.get("tabindex")).toBe("-1");
+    }
+  });
+
+  it("focuses the safe confirmation action, returns on Escape or discard, and describes a blank draft", async () => {
+    const ui = await mount();
+    await ui.click("Delete");
+    expect(document.activeElement === ui.button("Cancel")).toBe(true);
+    await ui.press(ui.button("Cancel"), "Escape", { keyCode: 229 });
+    expect(ui.button("Confirm delete")).toBeDefined();
+    await ui.press(ui.button("Cancel"), "Escape");
+    expect(document.activeElement === ui.button("Delete")).toBe(true);
+    await ui.click("Edit");
+    expect(document.activeElement === ui.field("Title")).toBe(true);
+    expect((await ui.press(ui.field("Title"), "Enter", { isComposing: true })).defaultPrevented).toBe(true);
+    await ui.change("Markdown body", "  ");
+    const body = ui.field("Markdown body");
+    expect(body.attrs.get("aria-invalid")).toBe("true");
+    expect(body.attrs.get("aria-describedby")).toBe(ui.role("alert")[0].attrs.get("id"));
+    await ui.click("Discard draft");
+    expect(document.activeElement === ui.button("Edit")).toBe(true);
+    expect(ui.client).toHaveBeenCalledTimes(1);
+  });
+
   it("renders both hub and panel note shapes as plain text and shows the collapsible index and warnings", async () => {
     const ui = await mount(mockClient(snapshot({
       notes: [sample, { key: "intro", scope: "shared", kind: "user", body: "<strong>plain</strong>", title: "Intro" }],
@@ -181,7 +141,7 @@ describe("Vault filters and index", () => {
   it("supports tab key navigation, empty results, and a Chinese panel", async () => {
     const ui = await mount(mockClient(), { lang: "zh" });
     await ui.fire(ui.tab(0, "全部"), "keydown", "ArrowLeft");
-    expect(document.activeElement).toBe(ui.tab(0, "共享"));
+    expect(document.activeElement === ui.tab(0, "共享")).toBe(true);
     expect(ui.tab(0, "共享").attrs.get("tabindex")).toBe("0");
     expect(ui.role("status")[0].textContent).toContain("没有符合筛选条件");
     expect(ui.text()).not.toContain("sample note content");
@@ -271,6 +231,7 @@ describe("Vault writes", () => {
     expect([path, init.method, new Headers(init.headers).get("If-Match")])
       .toEqual([url + "/reading%20list", "DELETE", '"initial"']);
     expect(ui.text()).toContain("Note deleted");
+    expect(document.activeElement === ui.button("New note")).toBe(true);
     expect(ui.text()).toContain("No notes match");
   });
 

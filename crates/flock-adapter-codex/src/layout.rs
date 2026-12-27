@@ -504,6 +504,12 @@ fn workspace_slashes(path: &str) -> String {
         normalized.replace_range(..8, "//");
     } else if normalized.starts_with("//?/") {
         normalized.replace_range(..4, "");
+    } else if normalized.starts_with("///") {
+        // Exactly two leading slashes identify a UNC path.
+        normalized.replace_range(
+            ..normalized.len() - normalized.trim_start_matches('/').len(),
+            "/",
+        );
     }
     normalized
 }
@@ -512,6 +518,16 @@ fn workspace_slashes(path: &str) -> String {
 /// double slash of UNC paths and distinguish drive roots from relative drives.
 pub fn normalize_workspace_key(path: &str) -> String {
     let mut normalized = workspace_slashes(path);
+    if normalized.starts_with('/') && !normalized.starts_with("//") {
+        let mut key = String::from("/");
+        for part in normalized.split('/').filter(|p| !p.is_empty() && *p != ".") {
+            if key.len() > 1 {
+                key.push('/');
+            }
+            key.push_str(part);
+        }
+        normalized = key;
+    }
     let root = if normalized.as_bytes().get(1..3) == Some(b":/") {
         3
     } else {

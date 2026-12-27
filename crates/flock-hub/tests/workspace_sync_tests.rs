@@ -75,10 +75,12 @@ async fn workspace_projection_scopes_default_off_and_unknown_rpc_fail_closed() {
         std::env::set_var("FLOCK_HOME", tmp.path().join("flock-home"));
     }
 
-    let mut cfg = FederationConfig::default();
-    cfg.enabled = true;
-    cfg.listen_mode = FederationListenMode::LoopbackOnly;
-    cfg.workspace_projection_enabled = false;
+    let cfg = FederationConfig {
+        enabled: true,
+        listen_mode: FederationListenMode::LoopbackOnly,
+        workspace_projection_enabled: false,
+        ..Default::default()
+    };
     let (worker, worker_url) = spawn_test_hub(&tmp, "worker-auth", cfg, Some("adm".into())).await;
 
     // Mint a legacy wildcard token ("federation") and an explicit workspace token.
@@ -149,7 +151,7 @@ async fn workspace_projection_scopes_default_off_and_unknown_rpc_fail_closed() {
         FederationCallerContext {
             token_id: Some("tok"),
             verified_node_id: Some("origin-1"),
-            scopes: Some(&vec!["federation".into()]),
+            scopes: Some(&["federation".into()]),
         },
         "totally_unknown_method",
         json!({}),
@@ -185,16 +187,20 @@ async fn workspace_projection_two_hub_e2e_apply_conflict_and_gc() {
         std::env::set_var("FLOCK_HOME", tmp.path().join("flock-home"));
     }
 
-    let mut w_cfg = FederationConfig::default();
-    w_cfg.enabled = true;
-    w_cfg.listen_mode = FederationListenMode::LoopbackOnly;
-    w_cfg.workspace_projection_enabled = true;
+    let w_cfg = FederationConfig {
+        enabled: true,
+        listen_mode: FederationListenMode::LoopbackOnly,
+        workspace_projection_enabled: true,
+        ..Default::default()
+    };
     let (worker, worker_url) = spawn_test_hub(&tmp, "worker-e2e", w_cfg, Some("wadm".into())).await;
     let w_node_id = worker.federation.config_snapshot().await.node_id;
 
-    let mut o_cfg = FederationConfig::default();
-    o_cfg.enabled = true;
-    o_cfg.listen_mode = FederationListenMode::LoopbackOnly;
+    let o_cfg = FederationConfig {
+        enabled: true,
+        listen_mode: FederationListenMode::LoopbackOnly,
+        ..Default::default()
+    };
     let (origin, _origin_url) = spawn_test_hub(&tmp, "origin-e2e", o_cfg, Some("oadm".into())).await;
     let o_node_id = origin.federation.config_snapshot().await.node_id;
 
@@ -336,17 +342,21 @@ async fn workspace_projection_mixed_conflict_halts_batch_and_goal_verify_runs_on
         std::env::set_var("FLOCK_HOME", tmp.path().join("flock-home"));
     }
 
-    let mut w_cfg = FederationConfig::default();
-    w_cfg.enabled = true;
-    w_cfg.listen_mode = FederationListenMode::LoopbackOnly;
-    w_cfg.workspace_projection_enabled = true;
+    let w_cfg = FederationConfig {
+        enabled: true,
+        listen_mode: FederationListenMode::LoopbackOnly,
+        workspace_projection_enabled: true,
+        ..Default::default()
+    };
     let (worker, worker_url) = spawn_test_hub(&tmp, "worker-goal", w_cfg, Some("wadm".into())).await;
     let w_node_id = worker.federation.config_snapshot().await.node_id;
 
-    let mut o_cfg = FederationConfig::default();
-    o_cfg.enabled = true;
-    o_cfg.listen_mode = FederationListenMode::LoopbackOnly;
-    o_cfg.projection_auto_apply = true;
+    let o_cfg = FederationConfig {
+        enabled: true,
+        listen_mode: FederationListenMode::LoopbackOnly,
+        projection_auto_apply: true,
+        ..Default::default()
+    };
     let (origin, _origin_url) =
         spawn_test_hub(&tmp, "origin-goal", o_cfg, Some("oadm".into())).await;
     let o_node_id = origin.federation.config_snapshot().await.node_id;
@@ -539,17 +549,21 @@ async fn needs_review_approve_applies_verifies_and_remote_verify_fail_pulls_diff
         std::env::set_var("FLOCK_HOME", tmp.path().join("flock-home"));
     }
 
-    let mut w_cfg = FederationConfig::default();
-    w_cfg.enabled = true;
-    w_cfg.listen_mode = FederationListenMode::LoopbackOnly;
-    w_cfg.workspace_projection_enabled = true;
+    let w_cfg = FederationConfig {
+        enabled: true,
+        listen_mode: FederationListenMode::LoopbackOnly,
+        workspace_projection_enabled: true,
+        ..Default::default()
+    };
     let (worker, worker_url) = spawn_test_hub(&tmp, "worker-nr", w_cfg, Some("wadm".into())).await;
     let w_node_id = worker.federation.config_snapshot().await.node_id;
 
-    let mut o_cfg = FederationConfig::default();
-    o_cfg.enabled = true;
-    o_cfg.listen_mode = FederationListenMode::LoopbackOnly;
-    o_cfg.projection_auto_apply = false;
+    let o_cfg = FederationConfig {
+        enabled: true,
+        listen_mode: FederationListenMode::LoopbackOnly,
+        projection_auto_apply: false,
+        ..Default::default()
+    };
     let (origin, _origin_url) = spawn_test_hub(&tmp, "origin-nr", o_cfg, Some("oadm".into())).await;
     let o_node_id = origin.federation.config_snapshot().await.node_id;
 
@@ -771,10 +785,12 @@ async fn token_revocation_purges_chunks_candidate_cache_works_and_http_peer_rout
         std::env::set_var("FLOCK_HOME", tmp.path().join("flock-home"));
     }
 
-    let mut cfg = FederationConfig::default();
-    cfg.enabled = true;
-    cfg.listen_mode = FederationListenMode::LoopbackOnly;
-    cfg.workspace_projection_enabled = true;
+    let cfg = FederationConfig {
+        enabled: true,
+        listen_mode: FederationListenMode::LoopbackOnly,
+        workspace_projection_enabled: true,
+        ..Default::default()
+    };
     let (worker, worker_url) = spawn_test_hub(&tmp, "worker-rev", cfg, Some("wadm".into())).await;
 
     // 1. Verify peer token vs admin token route split on /api/v1/workspaces/*.
