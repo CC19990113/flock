@@ -4472,7 +4472,7 @@ fn workspaces(connection: &Connection, request: &SessionGraphQuery) -> QResult<V
 }
 
 fn status(index_path: &Path) -> QResult<Value> {
-    let bytes = match fs::metadata(index_path) {
+    let bytes = match crate::scan::source_file_metadata(index_path, 0) {
         Ok(metadata) => metadata.len(),
         Err(_) => {
             return Ok(envelope(vec![
@@ -5085,6 +5085,11 @@ fn read_raw_log(
         return Ok(RawLog { events });
     }
 
+    if matches!(source_kind.as_str(), "antigravity" | "dsh")
+        && !crate::scan::source_log_is_file(&source_kind, Path::new(&source_path))
+    {
+        return Err(not_found("source log unavailable"));
+    }
     let buffer = fs::read(&source_path).map_err(|error| {
         io_error(format!(
             "cannot read the source log of session \"{id}\" ({error})"

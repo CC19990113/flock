@@ -8,7 +8,7 @@ use flock_sessiongraph::{WorkRecordRequest, WorkRecordResult, WorkRecordStep, Wo
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 const INJECTED_USER_BLOCKS: [(&str, &str); 3] = [
     ("<ADDITIONAL_METADATA>", "</ADDITIONAL_METADATA>"),
@@ -429,14 +429,17 @@ fn parse_transcript_bytes_inner(
 /// Reads `transcript_path` from disk and lazily loads sibling `transcript_full.jsonl`
 /// ONLY when at least one line declares `truncated_fields`.
 pub fn parse_transcript_file(transcript_path: &Path) -> Result<ParsedTranscript, String> {
-    let bytes = fs::read(transcript_path)
+    let bytes = flock_sessiongraph::antigravity::transcript_metadata(transcript_path)
+        .and_then(|_| fs::read(transcript_path))
         .map_err(|e| format!("read {}: {e}", transcript_path.display()))?;
     let needs_full = bytes
         .windows(b"\"truncated_fields\"".len())
         .any(|window| window == b"\"truncated_fields\"");
     let full_bytes = if needs_full {
         let full_path = AntigravityLayout::transcript_full_path_for(transcript_path);
-        fs::read(&full_path).ok()
+        flock_sessiongraph::antigravity::transcript_metadata(&full_path)
+            .and_then(|_| fs::read(&full_path))
+            .ok()
     } else {
         None
     };
@@ -596,21 +599,7 @@ pub fn extract_work_record_from_transcript(
 
 /// Infers a workspace root directory by walking ancestors of tool-argument paths for `.git`.
 pub fn infer_workspace_from_paths(paths: &[String]) -> Option<String> {
-    for raw in paths {
-        let p = PathBuf::from(raw);
-        let mut cur = if p.is_file() {
-            p.parent()
-        } else {
-            Some(p.as_path())
-        };
-        while let Some(dir) = cur {
-            if dir.join(".git").exists() {
-                return Some(dir.to_string_lossy().into_owned());
-            }
-            cur = dir.parent();
-        }
-    }
-    None
+    flock_sessiongraph::antigravity::infer_workspace_from_paths(paths)
 }
 
 struct FullLineIndex<'a> {

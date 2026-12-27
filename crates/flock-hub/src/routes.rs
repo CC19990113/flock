@@ -817,6 +817,8 @@ pub struct SessionGraphQueryPayload {
     pub file: Option<String>,
     #[serde(alias = "before_seq")]
     pub before_seq: Option<i64>,
+    #[serde(alias = "after_seq")]
+    pub after_seq: Option<i64>,
     #[serde(default)]
     pub node: Option<String>,
 }
@@ -910,6 +912,14 @@ impl SessionGraphQueryPayload {
         }
         if self.limit.is_some_and(|n| !(1..=200).contains(&n)) {
             return Err(invalid_sg("limit must be between 1 and 200").into());
+        }
+        // The HTTP session operation takes an inclusive startSeq. Never silently
+        // drop an exclusive cursor or reinterpret it as an inclusive bound.
+        if self.after_seq.is_some() {
+            return Err(invalid_sg("afterSeq is unsupported here, use inclusive startSeq").into());
+        }
+        if self.before_seq.is_some_and(|seq| seq < 0) {
+            return Err(invalid_sg("beforeSeq must be non-negative").into());
         }
         if self.max_chars.is_some_and(|n| !(1..=200_000).contains(&n)) {
             return Err(invalid_sg("max_chars must be between 1 and 200000").into());

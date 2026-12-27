@@ -791,6 +791,7 @@ impl MemoryVault {
         if scan_for_secrets(&index) {
             return Err(VaultError::SecretDetected);
         }
+        self.ensure_existing_within_root(&path)?;
         atomic_write(&self.root, &path, index.as_bytes(), prior.as_deref())?;
         Ok(path)
     }
@@ -962,47 +963,8 @@ fn validate_segment(value: &str, field: &str) -> Result<()> {
             return Err(component_too_long(field));
         }
     }
-    if value.is_empty()
-        || value == "."
-        || value == ".."
-        || value.ends_with('.')
-        || value.ends_with(' ')
-        || value.chars().any(|ch| {
-            is_line_break_or_control(ch)
-                || ch == '/'
-                || ch == '\\'
-                || ch == ':'
-                || ch == '*'
-                || ch == '?'
-                || ch == '"'
-                || ch == '<'
-                || ch == '>'
-                || ch == '|'
-        })
-        || Path::new(value).is_absolute()
-    {
+    if !crate::scan::is_safe_source_segment(value) {
         return Err(VaultError::InvalidPath(format!("{field} is unsafe")));
-    }
-    let stem = value
-        .split('.')
-        .next()
-        .unwrap_or(value)
-        .trim_end()
-        .to_ascii_uppercase();
-    if matches!(
-        stem.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$"
-    ) || ["COM", "LPT"].iter().any(|prefix| {
-        stem.strip_prefix(prefix).is_some_and(|n| {
-            matches!(
-                n,
-                "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
-            )
-        })
-    }) {
-        return Err(VaultError::InvalidPath(format!(
-            "{field} is a reserved name"
-        )));
     }
     Ok(())
 }
