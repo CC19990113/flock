@@ -12,7 +12,8 @@ use crate::layout::{
 };
 use crate::session_log::{
     ZCodeDbError, clip_entry, extract_work_record_from_zcode_db, read_zcode_raw_event,
-    read_zcode_session_data, to_parsed_session, with_snapshot, zcode_db_has_session,
+    read_zcode_session_data, split_zcode_source_path, to_parsed_session, with_snapshot,
+    zcode_db_has_session,
 };
 use flock_sessiongraph::{
     DiscoveredPayload, DiscoveredSession, ParseLimits, ParsedSession, SessionGraphConfig,
@@ -160,15 +161,10 @@ pub fn read_raw_event_from_source(
     if seq < 0 {
         return Ok(None);
     }
-    let raw = source_path.to_string_lossy();
-    let Some((db_str, session_id)) = raw.rsplit_once('#') else {
+    let Some((db, sid)) = split_zcode_source_path(source_path) else {
         return Ok(None);
     };
-    let sid = session_id.trim();
-    if db_str.is_empty() || !validate_session_id(sid) {
-        return Ok(None);
-    }
-    read_zcode_raw_event(Path::new(db_str), sid, seq).map_err(SessionGraphError::Io)
+    read_zcode_raw_event(db, sid, seq).map_err(SessionGraphError::Io)
 }
 
 /// Scans `<zcode_home>/cli/db/db.sqlite` strictly read-only for SessionGraph indexing.

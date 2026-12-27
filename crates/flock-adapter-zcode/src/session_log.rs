@@ -567,14 +567,17 @@ pub fn read_zcode_raw_event(
     }
 }
 
+// A physical database path can contain '#' in any parent directory. Only a
+// final, valid session id denotes a synthetic source. Keep the DB path verbatim.
+pub(crate) fn split_zcode_source_path(source_path: &Path) -> Option<(&Path, &str)> {
+    let (db, id) = source_path.to_str()?.rsplit_once('#')?;
+    let id = id.trim();
+    (!db.is_empty() && crate::layout::validate_session_id(id)).then_some((Path::new(db), id))
+}
+
 /// Strips optional `#<session_id>` suffix from synthetic ZCode DB source paths.
 pub fn unwrap_zcode_db_path(source_path: &Path) -> &Path {
-    if let Some(raw) = source_path.to_str()
-        && let Some((left, _)) = raw.rsplit_once('#')
-    {
-        return Path::new(left);
-    }
-    source_path
+    split_zcode_source_path(source_path).map_or(source_path, |(db, _)| db)
 }
 
 /// Extracts a per-turn [`WorkRecordResult`] from ZCode's `db.sqlite`.

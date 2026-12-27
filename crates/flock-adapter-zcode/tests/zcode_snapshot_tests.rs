@@ -143,6 +143,9 @@ fn workspace_keys_distinguish_unc_drive_and_unix() {
         (r"\\.\C:\Repo\\", "C:/Repo"),
         (r"\\?\UNC\Server\Share\", "//Server/Share/"),
         (r"\\.\UNC\Server\Share\Dir", "//Server/Share/Dir"),
+        (r"\\?\UNC\server\share\dir", "//server/share/dir"),
+        (r"C:\", "C:/"),
+        ("C:/", "C:/"),
         ("C:////./", "C:/"),
         ("////", "/"),
         (" /A/./B// ", "/A/B"),
@@ -246,6 +249,7 @@ fn only_truthy_runtime_metadata_is_hidden_across_readers() {
         json!("\""),
         json!(0),
         json!(true),
+        json!({}),
         json!({"source":"internal"}),
         json!("active"),
         json!(1),
@@ -307,7 +311,7 @@ fn sql_byte_limit_skips_oversized_json_and_marks_partial_messages() {
     "#,
     )
     .unwrap();
-    let padding = "文".repeat(100_000);
+    let padding = "文\u{1f600}".repeat(40_000);
     let large_message = json!({"role":"assistant", "padding":padding}).to_string();
     let large_part = json!({"type":"text", "text":padding}).to_string();
     conn.execute(
@@ -564,7 +568,9 @@ fn byte_boundary_and_joined_unicode_parts_preserve_character_limits() {
     "#,
     )
     .unwrap();
-    let mut part = json!({"type":"text", "text":"界".repeat(21_000)}).to_string();
+    // The index byte budget lands inside a four-byte character after the first one.
+    let text = format!("界{}", "\u{1f600}".repeat(20_999));
+    let mut part = json!({"type":"text", "text":text}).to_string();
     part.push_str(&" ".repeat(256 * 1024 - part.len()));
     for i in 0..3 {
         conn.execute(
@@ -583,7 +589,57 @@ fn byte_boundary_and_joined_unicode_parts_preserve_character_limits() {
         panic!()
     };
     assert!(parsed.entries[0].clipped);
-    assert_eq!(parsed.entries[0].text, "界".repeat(16_384));
+    assert_eq!(
+        parsed.entries[0].text,
+        text.chars().take(16_384).collect::<String>()
+    );
     let full = read_zcode_session_data(&db, "multi").unwrap();
     assert_eq!(full.last_assistant_text.unwrap().chars().count(), 63_002);
+}
+
+#[test]
+fn work_record_preserves_hash_in_source_directory() {
+    use flock_adapter_zcode::unwrap_zcode_db_path;
+    use flock_sessiongraph::WorkRecordRequest;
+
+    let tmp = TempDir::new().unwrap();
+    // canonicalize also exercises a verbatim path on Windows.
+    let home = tmp.path().canonicalize().unwrap();
+    let layout = ZCodeLayout::from_roots(&home, home.join("projects#1").join("z#code"));
+    let db = layout.cli_db_path();
+    fs::create_dir_all(db.parent().unwrap()).unwrap();
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(SCHEMA).unwrap();
+    conn.execute_batch(
+        r#"
+        INSERT INTO session (id) VALUES ('s1');
+        INSERT INTO message VALUES ('m','s1',1,'{"role":"assistant"}');
+        INSERT INTO part VALUES ('m',2,'{"type":"reasoning","text":"first step"}');
+    "#,
+    )
+    .unwrap();
+    drop(conn);
+
+    let scanner = ZCodeSessionScanner::with_layout(layout);
+    let config = SessionGraphConfig::isolated(home.join("index"));
+    let found = scanner.scan(&config).pop().unwrap();
+    let synthetic = Path::new(&found.source_path);
+    assert_eq!(unwrap_zcode_db_path(synthetic), db);
+    assert_eq!(unwrap_zcode_db_path(&found.file_path), db);
+    let event = scanner.read_raw_event(synthetic, 1).unwrap().unwrap();
+    assert_eq!(event["data"]["text"], "first step");
+    assert!(scanner.read_raw_event(&db, 1).unwrap().is_none());
+
+    let req = WorkRecordRequest {
+        source: Some("zcode".into()),
+        session_id: "s1".into(),
+        target_time_ms: None,
+        message_content: None,
+        max_steps: None,
+    };
+    for path in [found.file_path.as_path(), synthetic] {
+        let record = scanner.extract_work_record(path, &req).unwrap().unwrap();
+        assert!(record.available, "{:?}", record.note);
+        assert_eq!(record.steps[0].text.as_deref(), Some("first step"));
+    }
 }
