@@ -1902,3 +1902,302 @@ async fn orphaned_stored_busy_session_missing_from_ls_reconciles_to_idle() {
     assert!(!persisted.stalled);
     assert!(persisted.busy_since.is_none());
 }
+
+#[tokio::test]
+async fn sidecar_connected_wakes_idle_app_only_existing_session() {
+    use rusqlite::Connection;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let gemini = dir.path().join(".gemini");
+    let layout = AntigravityLayout {
+        home_dir: dir.path().to_path_buf(),
+        gemini_home: gemini.clone(),
+    };
+    let db_path = gemini.join("antigravity").join("conversation_summaries.db");
+    fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+    let conn = Connection::open(&db_path).unwrap();
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS conversation_summaries (conversation_id TEXT PRIMARY KEY)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO conversation_summaries (conversation_id) VALUES (?1)",
+        ["conv-sidecar-app-only"],
+    )
+    .unwrap();
+    drop(conn);
+
+    let adapter = Arc::new(
+        AntigravityRuntimeAdapter::with_layout(layout).without_system_agy_probe(),
+    );
+    let peer = make_peer(DispatchPreference::AppOnly);
+
+    // 0. Before LS/sidecar/waiter is present, peer is offline.
+    assert!(!adapter.is_online(&peer).await);
+
+    // Simulate Antigravity Desktop running (live LS registered) while the target
+    // conversation is idle without flock_wait_inbox or an active flock-wake sidecar.
+    adapter
+        .register_env(RegisterAntigravityEnvRequest {
+            conversation_id: "conv-sidecar-app-only".to_string(),
+            ls_address: "127.0.0.1:1".to_string(),
+            csrf_token: "tok".to_string(),
+            project_id: None,
+        })
+        .await
+        .unwrap();
+
+    // 1. Online Desktop peer without sidecar or flock_wait_inbox: not idle, not resumable, wait reason is app_only_no_waiter.
+    assert!(adapter.is_online(&peer).await);
+    assert!(!adapter.is_session_idle(&peer, "conv-sidecar-app-only").await.unwrap());
+    assert!(!adapter.can_resume_session(&peer, "conv-sidecar-app-only").await);
+    let reason = adapter
+        .session_wait_reason(&peer, "conv-sidecar-app-only")
+        .await
+        .expect("must explain app_only_no_waiter");
+    assert!(reason.contains("app_only_no_waiter"), "got: {reason}");
+
+    // 2. agentapi_available=false does not mark sidecar connected.
+    let no_api = adapter.poll_sidecar_command(5, false).await;
+    assert!(no_api.timed_out);
+    assert!(!adapter.sidecar().is_connected());
+
+    // 3. Connect sidecar poller in background.
+    let adapter_poll = Arc::clone(&adapter);
+    let poller = tokio::spawn(async move {
+        let next = adapter_poll.poll_sidecar_command(5, true).await;
+        assert!(!next.timed_out);
+        let cmd = next.command.expect("must receive send_message command");
+        assert_eq!(cmd.kind, "send_message");
+        assert_eq!(cmd.conversation_id, "conv-sidecar-app-only");
+        assert!(cmd.prompt.contains("Wake via sidecar!"));
+        assert!(
+            adapter_poll
+                .report_sidecar_result(flock_adapter_antigravity::SidecarCommandResultRequest {
+                    command_id: cmd.command_id.clone(),
+                    ok: true,
+                    error: None,
+                    stdout: Some("sent".to_string()),
+                    stderr: None,
+                })
+                .await
+        );
+        cmd
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !adapter.sidecar().is_connected() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(adapter.is_online(&peer).await);
+    assert!(adapter.is_session_idle(&peer, "conv-sidecar-app-only").await.unwrap());
+    assert!(adapter.can_resume_session(&peer, "conv-sidecar-app-only").await);
+    assert!(adapter.session_wait_reason(&peer, "conv-sidecar-app-only").await.is_none());
+
+    // 4. Dispatch Existing { fallback_to_new: false } succeeds via app_sidecar and marks session Busy.
+    let out = adapter
+        .dispatch(AdapterDispatchRequest {
+            peer: peer.clone(),
+            room_id: "room-sidecar".to_string(),
+            session_key: "conv-sidecar-app-only".to_string(),
+            strategy: SessionStrategy::Existing {
+                session_id: "conv-sidecar-app-only".to_string(),
+                fallback_to_new: false,
+            },
+            messages: vec![make_msg("m-sc-1", "room-sidecar", "dsh", "Wake via sidecar!")],
+            caller_workspace: None,
+            is_new_session: false,
+            timeout_secs: None,
+        })
+        .await
+        .unwrap();
+    let _cmd = poller.await.unwrap();
+    assert!(out.delivered);
+    assert_eq!(out.channel, "app_sidecar");
+    assert_eq!(out.actual_session_id, "conv-sidecar-app-only");
+    assert!(adapter.registry().is_active_hook_turn("conv-sidecar-app-only").await);
+}
+
+#[tokio::test]
+async fn sidecar_error_respects_fallback_to_new_flag() {
+    use rusqlite::Connection;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let gemini = dir.path().join(".gemini");
+    let layout = AntigravityLayout {
+        home_dir: dir.path().to_path_buf(),
+        gemini_home: gemini.clone(),
+    };
+    let db_path = gemini.join("antigravity").join("conversation_summaries.db");
+    fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+    let conn = Connection::open(&db_path).unwrap();
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS conversation_summaries (conversation_id TEXT PRIMARY KEY)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO conversation_summaries (conversation_id) VALUES (?1)",
+        ["conv-sc-err"],
+    )
+    .unwrap();
+    drop(conn);
+
+    let created_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let cc = Arc::clone(&created_count);
+    let ls_app = axum::Router::new().route(
+        "/product.v1.ConversationService/CreateConversation",
+        axum::routing::post(move || {
+            let cc = Arc::clone(&cc);
+            async move {
+                cc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                axum::Json(serde_json::json!({
+                    "conversation": { "id": "conv-sc-fallback" }
+                }))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ls_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, ls_app).await;
+    });
+
+    let adapter = Arc::new(
+        AntigravityRuntimeAdapter::with_layout(layout).without_system_agy_probe(),
+    );
+    adapter
+        .register_env(RegisterAntigravityEnvRequest {
+            conversation_id: "conv-sc-err".to_string(),
+            ls_address: ls_addr.to_string(),
+            csrf_token: "tok".to_string(),
+            project_id: None,
+        })
+        .await
+        .unwrap();
+
+    // Poller fails both send_message attempts.
+    let adapter_poll = Arc::clone(&adapter);
+    let poller = tokio::spawn(async move {
+        for _ in 0..2 {
+            let next = adapter_poll.poll_sidecar_command(5, true).await;
+            let cmd = next.command.expect("must receive command");
+            adapter_poll
+                .report_sidecar_result(flock_adapter_antigravity::SidecarCommandResultRequest {
+                    command_id: cmd.command_id,
+                    ok: false,
+                    error: Some("cross-project denied".to_string()),
+                    stdout: None,
+                    stderr: None,
+                })
+                .await;
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !adapter.sidecar().is_connected() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let peer = make_peer(DispatchPreference::AppOnly);
+    let strict_out = adapter
+        .dispatch(AdapterDispatchRequest {
+            peer: peer.clone(),
+            room_id: "r-sc".to_string(),
+            session_key: "conv-sc-err".to_string(),
+            strategy: SessionStrategy::Existing {
+                session_id: "conv-sc-err".to_string(),
+                fallback_to_new: false,
+            },
+            messages: vec![make_msg("m1", "r-sc", "dsh", "strict")],
+            caller_workspace: None,
+            is_new_session: false,
+            timeout_secs: None,
+        })
+        .await
+        .unwrap();
+    assert!(!strict_out.delivered);
+    assert_eq!(strict_out.channel, "app_sidecar");
+    assert!(
+        strict_out
+            .defer_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("cross-project denied")
+    );
+    assert_eq!(created_count.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    let fallback_out = adapter
+        .dispatch(AdapterDispatchRequest {
+            peer,
+            room_id: "r-sc".to_string(),
+            session_key: "conv-sc-err".to_string(),
+            strategy: SessionStrategy::Existing {
+                session_id: "conv-sc-err".to_string(),
+                fallback_to_new: true,
+            },
+            messages: vec![make_msg("m2", "r-sc", "dsh", "fallback")],
+            caller_workspace: None,
+            is_new_session: false,
+            timeout_secs: None,
+        })
+        .await
+        .unwrap();
+    poller.await.unwrap();
+    assert!(fallback_out.delivered);
+    assert_eq!(fallback_out.actual_session_id, "conv-sc-fallback");
+    assert_eq!(created_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn pre_invocation_zero_drains_staged_inbox_into_inject_steps() {
+    let adapter = AntigravityRuntimeAdapter::new();
+    adapter
+        .inbox()
+        .push_messages(
+            "conv-pre-inv",
+            vec![make_msg("m-pre-1", "room-pre", "dsh", "hello on turn start")],
+        )
+        .await;
+
+    // invocationNum == 1 must NOT drain inbox.
+    let mid_turn = adapter
+        .handle_hook(
+            "PreInvocation",
+            &AntigravityHookPayload {
+                conversation_id: Some("conv-pre-inv".to_string()),
+                invocation_num: Some(1),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(mid_turn, AntigravityHookResponse::empty());
+    assert_eq!(adapter.inbox().pending_count("conv-pre-inv").await, 1);
+
+    // invocationNum == 0 MUST drain inbox into injectSteps[0].systemMessage.systemMessage.
+    let first_call = adapter
+        .handle_hook(
+            "PreInvocation",
+            &AntigravityHookPayload {
+                conversation_id: Some("conv-pre-inv".to_string()),
+                invocation_num: Some(0),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(first_call.decision.is_none());
+    assert!(first_call.reason.is_none());
+    let steps = first_call.inject_steps.expect("must return injectSteps");
+    assert_eq!(steps.len(), 1);
+    let text = steps[0]
+        .pointer("/systemMessage/systemMessage")
+        .and_then(serde_json::Value::as_str)
+        .expect("must contain nested systemMessage");
+    assert!(text.contains("hello on turn start"));
+    assert!(text.contains("room=room-pre"));
+    assert_eq!(adapter.inbox().pending_count("conv-pre-inv").await, 0);
+}

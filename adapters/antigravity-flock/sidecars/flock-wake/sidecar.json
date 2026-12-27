@@ -1,0 +1,9 @@
+{
+  "display_name": "Flock Session Wake Bridge",
+  "description": "Wakes idle Antigravity Desktop conversations for Flock deliveries via agentapi send-message",
+  "command": "node",
+  "args": [
+    "flock-sidecar.mjs"
+  ],
+  "restart_policy": "always"
+}
