@@ -1,11 +1,11 @@
-use crate::auth::AuthRole;
+use crate::auth::{AuthRole, SessionGraphCapability};
 use crate::error::HubHttpError;
 use crate::goal::CallerIdentity;
 use crate::queue::validate_and_enqueue;
-use crate::state::{sessiongraph_source_for_harness, HubState};
+use crate::state::{sessiongraph_source_for_harness, HubState, SG_LIST_LIMIT};
 use axum::{
-    extract::{Extension, Path, Query, State},
-    http::HeaderMap,
+    extract::{rejection::JsonRejection, Extension, Path, Query, State},
+    http::{HeaderMap, StatusCode},
     Json,
 };
 use flock_assets::{
@@ -30,7 +30,7 @@ use flock_core::{
 };
 use flock_store::CommandLogFilter;
 use flock_sessiongraph::{
-    SessionGraphError, SessionGraphQuery, WorkRecordRequest,
+    IndexRequest, SessionGraphError, SessionGraphQuery, WorkRecordRequest,
     WorkStepKind as SgWorkStepKind,
 };
 use serde::Deserialize;
@@ -809,6 +809,7 @@ pub struct SessionGraphQueryPayload {
     pub depth: Option<usize>,
     pub workspace: Option<String>,
     pub source: Option<String>,
+    pub sources: Option<Vec<String>>,
     #[serde(alias = "after")]
     pub since: Option<i64>,
     #[serde(alias = "before")]
@@ -877,30 +878,151 @@ fn map_sg_error(err: SessionGraphError) -> HubHttpError {
     }
 }
 
+type SgBody<T> = std::result::Result<Json<T>, JsonRejection>;
+
+fn sg_body<T>(body: SgBody<T>) -> axum::response::Result<T> {
+    match body {
+        Ok(Json(req)) => Ok(req),
+        Err(err) => {
+            let status = if err.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                StatusCode::PAYLOAD_TOO_LARGE
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            Err((
+                status,
+                Json(json!({"error": "invalid sessiongraph request body"})),
+            )
+                .into())
+        }
+    }
+}
+
+fn invalid_sg(message: &str) -> HubHttpError {
+    FlockError::InvalidRequest(message.to_string()).into()
+}
+
+impl SessionGraphQueryPayload {
+    fn validate(&self) -> axum::response::Result<()> {
+        if let Some(text) = &self.query {
+            if text.len() > 4096 {
+                return Err((
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    Json(json!({"error": "query exceeds 4096 bytes"})),
+                )
+                    .into());
+            }
+            if flock_sessiongraph::tokenize::tokenize(text).len() > 48 {
+                return Err(invalid_sg("query exceeds 48 tokens").into());
+            }
+        }
+        if self.limit.is_some_and(|n| n > 200) {
+            return Err(invalid_sg("limit exceeds 200").into());
+        }
+        if self.max_chars.is_some_and(|n| !(1..=200_000).contains(&n)) {
+            return Err(invalid_sg("max_chars must be between 1 and 200000").into());
+        }
+        if self.kinds.as_ref().is_some_and(|v| v.len() > SG_LIST_LIMIT) {
+            return Err(invalid_sg("kinds exceeds 32 items").into());
+        }
+        if self.source.is_some() && self.sources.is_some() {
+            return Err(invalid_sg("specify either source or sources").into());
+        }
+        Ok(())
+    }
+}
+
 pub async fn sessiongraph_query(
     State(state): State<Arc<HubState>>,
-    Json(mut req): Json<SessionGraphQueryPayload>,
-) -> ApiResult<Value> {
+    Extension(role): Extension<AuthRole>,
+    body: SgBody<SessionGraphQueryPayload>,
+) -> axum::response::Result<Json<Value>> {
+    let mut req = sg_body(body)?;
+    let operation = req
+        .operation
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("search")
+        .to_ascii_lowercase();
+    SessionGraphCapability::for_query(&operation, req.mode.as_deref())
+        .require(role)
+        .map_err(HubHttpError::from)?;
+    req.validate()?;
     let node = req.node.take();
-    let query: SessionGraphQuery = req.into();
+    let sources = req
+        .sources
+        .take()
+        .or_else(|| req.source.take().map(|s| vec![s]));
+    if operation == "index" {
+        let cfg = state.federation.config_snapshot().await;
+        if let Some(target) = node.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            && !target.eq_ignore_ascii_case("local")
+            && !target.eq_ignore_ascii_case(&cfg.node_id)
+            && !target.eq_ignore_ascii_case(&cfg.display_name)
+        {
+            return Err(invalid_sg("index must target the local node").into());
+        }
+        let start = state
+            .request_query_index(IndexRequest {
+                sources,
+                workspace_filter: req.workspace,
+                session_filter: req.session_id,
+                force: req.force.unwrap_or(false),
+            })
+            .map_err(HubHttpError::from)?;
+        // Preserve the synchronous report contract for the winner. Contenders
+        // return the actual owner immediately and never wait on another run.
+        let started = start.task.is_some();
+        let mut result = if let Some(task) = start.task {
+            let report = task
+                .await
+                .map_err(|e| HubHttpError(FlockError::Internal(e.to_string())))?
+                .map_err(HubHttpError::from)?;
+            json!(report)
+        } else {
+            json!({})
+        };
+        result["operation"] = json!("index");
+        result["run_id"] = json!(start.run_id);
+        result["run_seq"] = json!(start.run_seq);
+        result["started"] = json!(started);
+        result["nodeId"] = json!("local");
+        result["nodeName"] = json!(cfg.display_name);
+        result["peerPrefix"] = json!("local");
+        return Ok(Json(result));
+    }
+    if let Some(sources) = sources {
+        let mut sources = state
+            .normalize_sources(sources)
+            .map_err(HubHttpError::from)?;
+        if sources.len() != 1 {
+            return Err(invalid_sg("this operation supports one source").into());
+        }
+        req.source = sources.pop();
+    }
+    req.operation = Some(operation);
     let res = state
         .federation
-        .query_federated_sessiongraph(&state, query, node.as_deref())
+        .query_federated_sessiongraph(&state, req.into(), node.as_deref())
         .await
         .map_err(map_sg_error)?;
     Ok(Json(res))
 }
 
+fn status_node(node: Option<&str>) -> &str {
+    node.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("local")
+}
+
 pub async fn sessiongraph_status(
     State(state): State<Arc<HubState>>,
+    Extension(role): Extension<AuthRole>,
     Query(params): Query<SessionGraphStatusQuery>,
 ) -> ApiResult<Value> {
-    let node = params
-        .node
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or(Some("all"));
+    SessionGraphCapability::Read.require(role)?;
+    let node = Some(status_node(params.node.as_deref()));
     let res = state
         .federation
         .query_federated_sessiongraph(
@@ -918,20 +1040,25 @@ pub async fn sessiongraph_status(
 
 pub async fn sessiongraph_setup(
     State(state): State<Arc<HubState>>,
+    Extension(role): Extension<AuthRole>,
 ) -> ApiResult<SessionGraphSetupResponse> {
+    SessionGraphCapability::Read.require(role)?;
     let cfg = state.load_sessiongraph_user_config();
-    let syncing = state.sg_syncing.load(Ordering::SeqCst);
-    let progress = state.sg_sync_state.read().await.clone();
+    let snapshot = state.sessiongraph_snapshot();
     Ok(Json(SessionGraphSetupResponse {
         initialized: cfg.initialized,
         enabled_sources: cfg.enabled_sources,
         updated_at: cfg.updated_at,
-        syncing,
-        progress,
+        syncing: snapshot.syncing,
+        progress: snapshot.progress,
     }))
 }
 
-pub async fn sessiongraph_discover(State(state): State<Arc<HubState>>) -> ApiResult<Value> {
+pub async fn sessiongraph_discover(
+    State(state): State<Arc<HubState>>,
+    Extension(role): Extension<AuthRole>,
+) -> ApiResult<Value> {
+    SessionGraphCapability::Index.require(role)?;
     let sg = Arc::clone(&state.sessiongraph);
     let discovered = tokio::task::spawn_blocking(move || sg.discover())
         .await
@@ -951,24 +1078,54 @@ pub async fn sessiongraph_discover(State(state): State<Arc<HubState>>) -> ApiRes
     Ok(Json(json!({ "sources": sources })))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SyncPayload {
+    sources: Vec<String>,
+    #[serde(default)]
+    force: bool,
+    #[serde(alias = "saveSetup")]
+    save_setup: Option<bool>,
+}
+
 pub async fn sessiongraph_sync(
     State(state): State<Arc<HubState>>,
-    Json(req): Json<SessionGraphSyncRequest>,
-) -> ApiResult<Value> {
-    let run_id = state.start_sessiongraph_sync(req)?;
+    Extension(role): Extension<AuthRole>,
+    body: SgBody<SyncPayload>,
+) -> axum::response::Result<Json<Value>> {
+    SessionGraphCapability::Index
+        .require(role)
+        .map_err(HubHttpError::from)?;
+    let req = sg_body(body)?;
+    let start = state
+        .request_sync(SessionGraphSyncRequest {
+            sources: req.sources,
+            force: req.force,
+            save_setup: req.save_setup.unwrap_or(true),
+        })
+        .map_err(HubHttpError::from)?;
     Ok(Json(json!({
-        "run_id": run_id,
-        "started": true,
+        "run_id": start.run_id,
+        "run_seq": start.run_seq,
+        "started": start.task.is_some(),
     })))
 }
 
-pub async fn sessiongraph_sync_status(State(state): State<Arc<HubState>>) -> ApiResult<Value> {
-    let syncing = state.sg_syncing.load(Ordering::SeqCst);
-    let progress = state.sg_sync_state.read().await.clone();
-    Ok(Json(json!({
-        "syncing": syncing,
-        "progress": progress,
-    })))
+pub async fn sessiongraph_cancel(
+    State(state): State<Arc<HubState>>,
+    Extension(role): Extension<AuthRole>,
+) -> ApiResult<Value> {
+    SessionGraphCapability::Index.require(role)?;
+    let (run_id, cancelled) = state.cancel_sessiongraph_sync();
+    Ok(Json(json!({ "run_id": run_id, "cancelled": cancelled })))
+}
+
+pub async fn sessiongraph_sync_status(
+    State(state): State<Arc<HubState>>,
+    Extension(role): Extension<AuthRole>,
+) -> ApiResult<Value> {
+    SessionGraphCapability::Read.require(role)?;
+    Ok(Json(json!(state.sessiongraph_snapshot())))
 }
 
 pub async fn control_pause(State(state): State<Arc<HubState>>) -> ApiResult<Value> {
@@ -1805,6 +1962,186 @@ pub async fn get_daemon_logs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::state::sessiongraph_tests::{fixture, serve, terminal};
+
+    #[tokio::test]
+    async fn sessiongraph_status_defaults_local_and_query_and_sync_enforce_bounds() {
+        let (_dir, state) = fixture(|| {});
+        let addr = serve(crate::build_router(state.clone())).await;
+        let url = format!("http://{addr}/api/v1/sessiongraph");
+        let client = reqwest::Client::new();
+        for (input, suffix) in [
+            (None, ""),
+            (Some(""), "?node="),
+            (Some(" local "), "?node=local"),
+        ] {
+            assert_eq!(status_node(input), "local");
+            let response = client
+                .get(format!("{url}/status{suffix}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.json::<Value>().await.unwrap()["nodeId"], "local");
+        }
+        assert_eq!(status_node(Some(" all ")), "all");
+        for body in [
+            json!({"query":"a".repeat(4096), "limit":200, "max_chars":200_000}),
+            json!({"query":"x ".repeat(48), "kinds":vec!["user";32], "maxChars":1}),
+            json!({"query":"中".repeat(49)}),
+        ] {
+            let req: SessionGraphQueryPayload = serde_json::from_value(body).unwrap();
+            req.validate().unwrap();
+        }
+        use StatusCode as Code;
+        for (route, body, status) in [
+            (
+                "query",
+                json!({"query":"a".repeat(4097)}),
+                Code::PAYLOAD_TOO_LARGE,
+            ),
+            (
+                "query",
+                json!({"query":"é".repeat(2049)}),
+                Code::PAYLOAD_TOO_LARGE,
+            ),
+            ("query", json!({"query":"x ".repeat(49)}), Code::BAD_REQUEST),
+            ("query", json!({"query":"中".repeat(50)}), Code::BAD_REQUEST),
+            ("query", json!({"limit":201}), Code::BAD_REQUEST),
+            ("query", json!({"limit":-1}), Code::BAD_REQUEST),
+            ("query", json!({"max_chars":0}), Code::BAD_REQUEST),
+            ("query", json!({"maxChars":200001}), Code::BAD_REQUEST),
+            ("query", json!({"kinds":vec!["user";33]}), Code::BAD_REQUEST),
+            (
+                "query",
+                json!({"operation":"index","sources":vec!["test";33]}),
+                Code::BAD_REQUEST,
+            ),
+            (
+                "query",
+                json!({"operation":"index","source":"unknown"}),
+                Code::BAD_REQUEST,
+            ),
+            ("query", json!({"sources":["unknown"]}), Code::BAD_REQUEST),
+            (
+                "sync",
+                json!({"sources":vec!["test";33]}),
+                Code::BAD_REQUEST,
+            ),
+            (
+                "sync",
+                json!({"sources":["test","unknown"]}),
+                Code::BAD_REQUEST,
+            ),
+            ("sync", json!({"sources":[" "]}), Code::BAD_REQUEST),
+            ("sync", json!({"sources":[]}), Code::BAD_REQUEST),
+            ("sync", json!({"sources":"test"}), Code::BAD_REQUEST),
+        ] {
+            let response = client
+                .post(format!("{url}/{route}"))
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status);
+            assert!(response.json::<Value>().await.unwrap()["error"].is_string());
+        }
+        assert!(!state.sessiongraph_config_path.exists());
+        assert_eq!(state.sessiongraph_snapshot().run_seq, 0);
+        assert_eq!(
+            state.normalize_sources(vec!["test".into(); 32]).unwrap(),
+            ["test"]
+        );
+    }
+
+    #[tokio::test]
+    async fn sessiongraph_http_single_flight_and_cooperative_cancel_preserve_setup() {
+        let (entered, ready) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let gate = std::sync::Mutex::new(Some((entered, wait)));
+        let (_dir, state) = fixture(move || {
+            if let Some((entered, wait)) = gate.lock().unwrap().take() {
+                entered.send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(10)).unwrap();
+            }
+        });
+        let addr = serve(crate::build_router(state.clone())).await;
+        let url = format!("http://{addr}/api/v1/sessiongraph");
+        let client = reqwest::Client::new();
+        let mut rx = state.ui_tx.subscribe();
+        let start: Value = client
+            .post(format!("{url}/sync"))
+            .json(&json!({"sources":[" test ", "test"]}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(start["started"], true);
+        tokio::time::timeout(Duration::from_secs(5), ready)
+            .await
+            .unwrap()
+            .unwrap();
+        let snapshot = state.sessiongraph_snapshot();
+        assert!(snapshot.syncing);
+        let progress = snapshot.progress.unwrap();
+        assert_eq!(progress.phase, "discovering");
+        assert_eq!(progress.per_source.len(), 1);
+        assert_eq!(start["run_id"], progress.run_id);
+        let index = json!({"operation":"index", "source":"test"});
+        let sync = json!({"sources":["dsh"]});
+        let (a, b) = tokio::join!(
+            client.post(format!("{url}/query")).json(&index).send(),
+            client.post(format!("{url}/sync")).json(&sync).send(),
+        );
+        for response in [a, b] {
+            let result: Value = response.unwrap().json().await.unwrap();
+            assert_eq!(result["started"], false);
+            assert_eq!(result["run_id"], start["run_id"]);
+            assert_eq!(result["run_seq"], start["run_seq"]);
+        }
+        let invalid = client
+            .post(format!("{url}/sync"))
+            .json(&json!({"sources":["unknown"]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+        let cancel: Value = client
+            .post(format!("{url}/sync/cancel"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(cancel["cancelled"], true);
+        assert_eq!(cancel["run_id"], start["run_id"]);
+        assert!(state.sessiongraph_snapshot().syncing);
+        release.send(()).unwrap();
+        let end = terminal(&mut rx).await;
+        assert_eq!(end.phase, "error");
+        assert!(end.error.unwrap().contains("cancelled"));
+        assert!(!state.sessiongraph_snapshot().syncing);
+        assert!(!state.sessiongraph_config_path.exists());
+        assert!(!state.sessiongraph.index_path().exists());
+        let report: Value = client
+            .post(format!("{url}/query"))
+            .json(&index)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(report["started"], true);
+        assert_eq!(report["sessions"], 0);
+        assert_eq!(report["operation"], "index");
+        assert_ne!(report["run_id"], start["run_id"]);
+        assert!(!state.sessiongraph_config_path.exists());
+    }
 
     #[test]
     fn sessiongraph_query_payload_supports_camel_and_snake_case_v5_fields() {

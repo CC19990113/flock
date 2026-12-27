@@ -1,6 +1,6 @@
 use crate::state::HubState;
 use axum::{
-    extract::{Request, State},
+    extract::{ConnectInfo, Request, State},
     http::{
         header::{AUTHORIZATION, HOST, ORIGIN, HeaderName},
         HeaderValue, Method, StatusCode,
@@ -16,7 +16,7 @@ use flock_core::{
     WORK_RECORD, WS,
 };
 use serde_json::json;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 
@@ -29,6 +29,39 @@ pub enum AuthRole {
     Peer,
     /// Remote federated Flock node holding a scoped `flk_fed_*` inbound token.
     Federation,
+}
+
+/// Local SessionGraph endpoints use a separate policy from federation scopes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionGraphCapability {
+    Read,
+    Raw,
+    Index,
+    Admin,
+}
+
+impl SessionGraphCapability {
+    pub(crate) fn for_query(operation: &str, mode: Option<&str>) -> Self {
+        match operation {
+            "index" | "rebuild" | "sync" | "cancel" | "discover" => Self::Index,
+            "delete" | "reset" | "purge" => Self::Admin,
+            "event" | "raw" => Self::Raw,
+            _ if mode.is_some_and(|m| m.trim().eq_ignore_ascii_case("raw")) => Self::Raw,
+            "search" | "recall" | "session" | "trace" | "timeline" | "workspaces" | "touched"
+            | "status" => Self::Read,
+            // New operations must be classified before becoming available to peers.
+            _ => Self::Admin,
+        }
+    }
+
+    pub(crate) fn require(self, role: AuthRole) -> flock_core::Result<()> {
+        match (role, self) {
+            (AuthRole::Admin, _) | (AuthRole::Peer, Self::Read) => Ok(()),
+            _ => Err(flock_core::FlockError::PermissionDenied(format!(
+                "sessiongraph requires {self:?} permission"
+            ))),
+        }
+    }
 }
 
 /// Authenticated remote node metadata attached when `AuthRole::Federation` is used.
@@ -277,7 +310,14 @@ pub async fn host_origin_middleware(
     if !host_ok {
         return forbidden("forbidden Host header");
     }
-    if !is_loopback_host {
+    // A local authority is necessary for rebinding protection, but only the
+    // transport can establish loopback. Missing connection metadata fails closed.
+    let peer = req.extensions().get::<ConnectInfo<SocketAddr>>();
+    let local_peer = peer.is_some_and(|peer| peer.0.ip().to_canonical().is_loopback());
+    if peer.is_some() && !local_peer && is_loopback_host {
+        return forbidden("loopback Host requires a loopback connection");
+    }
+    if !local_peer || !is_loopback_host {
         let method = req.method();
         let path = req.uri().path();
         let allowed = (method == Method::GET && path == "/healthz")
@@ -285,7 +325,7 @@ pub async fn host_origin_middleware(
             || is_public_lan_pairing_route(method, path)
             || is_public_invite_redeem_route(method, path);
         if !allowed {
-            return forbidden("non-loopback Host is restricted to federation endpoints");
+            return forbidden("non-loopback access is restricted to federation endpoints");
         }
     }
 
@@ -296,7 +336,7 @@ pub async fn host_origin_middleware(
         }
     }
 
-    req.extensions_mut().insert(LoopbackHost(is_loopback_host));
+    req.extensions_mut().insert(LoopbackHost(local_peer && is_loopback_host));
     next.run(req).await
 }
 
@@ -524,7 +564,7 @@ pub async fn bearer_auth_middleware(
     let is_loopback_host = req
         .extensions()
         .get::<LoopbackHost>()
-        .is_none_or(|h| h.0);
+        .is_some_and(|h| h.0);
 
     let insecure_local = std::env::var("FLOCK_ALLOW_INSECURE_LOCAL")
         .ok()
@@ -656,6 +696,88 @@ pub(crate) fn constant_time_eq(a: &str, b: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sessiongraph_capabilities_separate_local_roles_and_raw_operations() {
+        use SessionGraphCapability::*;
+        for capability in [Read, Raw, Index, Admin] {
+            assert!(capability.require(AuthRole::Admin).is_ok());
+            assert_eq!(
+                capability.require(AuthRole::Peer).is_ok(),
+                capability == Read
+            );
+            assert!(capability.require(AuthRole::Federation).is_err());
+        }
+        for (op, expected) in [
+            ("recall", Read),
+            ("event", Raw),
+            ("raw", Raw),
+            ("index", Index),
+            ("rebuild", Index),
+            ("delete", Admin),
+            ("reset", Admin),
+        ] {
+            assert_eq!(SessionGraphCapability::for_query(op, None), expected);
+        }
+        assert_eq!(
+            SessionGraphCapability::for_query("session", Some(" RAW ")),
+            Raw
+        );
+    }
+
+    #[tokio::test]
+    async fn sessiongraph_loopback_host_cannot_override_transport_identity() {
+        use crate::state::sessiongraph_tests::{fixture, serve};
+        let (_dir, state) = fixture(|| {});
+        let remote: SocketAddr = "192.0.2.1:1234".parse().unwrap();
+        let router = crate::build_router(state).layer(axum::Extension(ConnectInfo(remote)));
+        let addr = serve(router).await;
+        let client = reqwest::Client::new();
+        for path in ["/", "/healthz", "/api/v1/sessiongraph/status"] {
+            let response = client
+                .get(format!("http://{addr}{path}"))
+                .header(HOST, "127.0.0.1")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        }
+    }
+
+    #[tokio::test]
+    async fn sessiongraph_peer_can_read_but_cannot_index_discover_cancel_or_read_raw() {
+        use crate::state::sessiongraph_tests::{fixture, serve};
+        let (_dir, state) = fixture(|| {});
+        let addr = serve(crate::build_router(state.clone())).await;
+        let url = format!("http://{addr}/api/v1/sessiongraph");
+        let client = reqwest::Client::new();
+        let mut denied = vec![
+            client.get(format!("{url}/discover")),
+            client
+                .post(format!("{url}/sync"))
+                .json(&json!({"sources":["test"]})),
+            client.post(format!("{url}/sync/cancel")),
+        ];
+        for op in [" Index ", "rebuild", "delete", "event", "raw"] {
+            denied.push(
+                client
+                    .post(format!("{url}/query"))
+                    .json(&json!({"operation":op})),
+            );
+        }
+        for request in denied {
+            let response = request.header("x-flock-peer", "dsh").send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        }
+        let response = client
+            .get(format!("{url}/status"))
+            .header("x-flock-peer", "dsh")
+            .send()
+            .await
+            .unwrap();
+        assert!(response.status().is_success());
+        assert_eq!(state.sessiongraph_snapshot().run_seq, 0);
+    }
 
     fn lan_cfg() -> FederationConfig {
         FederationConfig {
