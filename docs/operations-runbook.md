@@ -2,7 +2,7 @@
 
 [English](#english) · [会话与 Vault 接口](sessiongraph.md) · [联邦协议](federation-protocol.md) · [发布签名](release-signing.md)
 
-适用于 `bf6bb4a`。先记录 Desktop、CLI 和 Hub 版本、失败时间、操作阶段及实际数据根目录。本文用 `<flock_home>` 表示非空 `FLOCK_HOME` 指定的目录，默认是用户目录下的 `.config/flock`。诊断材料先在本机保存，分享前移除敏感内容、个人路径和会话正文。
+适用于基于 `bf6bb4a` 的加固分支。先记录 Desktop、CLI 和 Hub 版本、失败时间、操作阶段及实际数据根目录。本文用 `<flock_home>` 表示非空 `FLOCK_HOME` 指定的目录，默认是用户目录下的 `.config/flock`。诊断材料先在本机保存，分享前移除敏感内容、个人路径和会话正文。
 
 | 现象 | 第一项检查 |
 | --- | --- |
@@ -101,9 +101,11 @@ flock sessiongraph --op status --node local
 
 `prune_drafts` 是独立的 Vault 操作。按 `days`（默认 30）清理达到年龄的草稿。指定 `max_mb` 后，为满足总容量还可能删除更年轻的草稿，从最旧的开始。已发布笔记会保留，仍超限时返回 `over_budget`。先预演并备份。整理根索引可先运行 `flock sessiongraph vault consolidate --dry-run`，参见 [Vault 整理规则](sessiongraph.md)。
 
+**笔记搜索结果过旧**　Hub 会在发布 Markdown 后自动同步 `memory_notes`，实际删除草稿时也会同步。先用 `flock sessiongraph vault list` 确认磁盘内容。若日志或响应提示 SQLite 同步失败，请检查写锁、目录可读性和笔记格式，修复后重新执行本机 SessionGraph 索引，再用原查询复核。无需重复提交已保存的笔记。
+
 ## 错误码速查
 
-`flock_sessiongraph` 的 MCP 错误数据含 `code, category, http_status, retryable`。下表状态取自 MCP 映射。普通 HTTP 查询可能只返回 `error`。带明确前缀的忙和新版本错误由 HTTP 另映射为 503 和 409。Vault 的 409、412 等按[接口契约](sessiongraph.md)解释。
+`flock_sessiongraph` 的 MCP 错误数据含 `code, category, http_status, retryable`。下表状态取自 MCP 映射。HTTP 的 `SessionGraphFailure` 响应含 `code, error, retryable`，其他错误可能只返回 `error`。MCP 将无效参数映射为 `-32602`。Vault 的 409、412 等按[接口契约](sessiongraph.md)解释。
 
 | `code` | 状态 | 可重试 | 处置 |
 | --- | --- | --- | --- |
@@ -139,7 +141,7 @@ flock sessiongraph --op status --node local
 
 [Session and Vault APIs](sessiongraph.md#english) · [Federation protocol](federation-protocol.md#english) · [Release signing](release-signing.md)
 
-For `bf6bb4a`, record the Desktop, CLI and Hub versions, failure time, phase and actual data directory. Here `<flock_home>` means a nonempty `FLOCK_HOME` override or the default `.config/flock` under the user's home directory. Keep diagnostics local and remove sensitive content, personal paths and transcripts before sharing.
+For the hardening branch based on `bf6bb4a`, record the Desktop, CLI and Hub versions, failure time, phase and actual data directory. Here `<flock_home>` means a nonempty `FLOCK_HOME` override or the default `.config/flock` under the user's home directory. Keep diagnostics local and remove sensitive content, personal paths and transcripts before sharing.
 
 | Symptom | Start here |
 | --- | --- |
@@ -238,9 +240,11 @@ Admins can send `{"action":"prune","days":30,"dry_run":true}` to `POST /api/v1/s
 
 The separate `prune_drafts` Vault action deletes drafts at least `days` old (default 30). With `max_mb` it may remove younger drafts too, oldest first, to meet the size target. Published notes survive and can yield `over_budget`. Preview and back up first. For the root index, start with `flock sessiongraph vault consolidate --dry-run` and review the [Vault consolidation rules](sessiongraph.md#english).
 
+**Stale note search results**　The Hub syncs `memory_notes` after publishing Markdown, including after draft removal. Verify the saved notes with `flock sessiongraph vault list`. If the logs or response report a SQLite sync failure, check for a busy writer, unreadable directories or malformed notes. Resolve the issue, run local SessionGraph indexing again and repeat the search. There is no need to resubmit a saved edit.
+
 ### Error reference
 
-MCP `flock_sessiongraph` errors carry `code, category, http_status, retryable`. The table uses MCP status metadata. Ordinary HTTP query failures may have only an `error` field. The HTTP handler maps explicit busy and newer-schema prefixes to 503 and 409. For Vault responses such as 409 and 412, consult the [API guide](sessiongraph.md#english).
+MCP `flock_sessiongraph` errors carry `code, category, http_status, retryable`. The table uses MCP status metadata. HTTP `SessionGraphFailure` responses contain `code, error, retryable`. Other failures may return only `error`. MCP maps invalid parameters to `-32602`. For Vault responses such as 409 and 412, consult the [API guide](sessiongraph.md#english).
 
 | `code` | Status | Retryable | Response |
 | --- | --- | --- | --- |

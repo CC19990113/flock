@@ -29,12 +29,9 @@ use rmcp::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::sync::Arc;
 #[cfg(test)]
-use std::fs;
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{fs, path::Path};
 
 const SESSIONGRAPH_OPERATIONS: [&str; 10] = [
     "search",
@@ -1133,10 +1130,6 @@ pub struct GoalParams {
     pub question: Option<String>,
 }
 
-fn vault_root(state: &HubState) -> PathBuf {
-    VaultStore::from_state(state).root().to_owned()
-}
-
 fn validate_memory_params(params: &FlockMemoryParams) -> Result<(), ErrorData> {
     validate_bounded("limit", params.limit, 1, 200)?;
     validate_bounded(
@@ -1219,9 +1212,8 @@ fn map_memory_error(error: MemoryError) -> ErrorData {
     )
 }
 
-fn run_vault_action(root: &Path, params: &FlockMemoryParams) -> Result<Value, ErrorData> {
+fn run_vault_action(store: &VaultStore, params: &FlockMemoryParams) -> Result<Value, ErrorData> {
     validate_memory_params(params)?;
-    let store = VaultStore::new(root);
     let scope = params.scope.as_deref().unwrap_or("global");
     let condition = params.if_match.as_deref();
     match params.action {
@@ -1625,8 +1617,8 @@ impl FlockMcpServer {
         if let Some(graph) = params.graph_params()? {
             return self.flock_sessiongraph(Parameters(graph)).await;
         }
-        let root = vault_root(&self.state);
-        let value = tokio::task::spawn_blocking(move || run_vault_action(&root, &params))
+        let store = VaultStore::from_state(&self.state);
+        let value = tokio::task::spawn_blocking(move || run_vault_action(&store, &params))
             .await
             .map_err(|e| ErrorData::internal_error(e.to_string(), None))??;
         json_result(value)
@@ -3200,20 +3192,43 @@ mod tests {
     }
 
     fn vault(root: &Path, args: Value) -> Result<Value, ErrorData> {
-        run_vault_action(root, &memory_params(args))
+        run_vault_action(&VaultStore::new(root), &memory_params(args))
     }
 
     #[tokio::test]
     async fn vault_round_trips_all_scopes_and_types_under_flock_home() {
         let home = tempfile::tempdir().unwrap();
-        let mut state = HubState::new(flock_store::FlockStore::open_in_memory().unwrap());
-        Arc::get_mut(&mut state)
+        let dir = home.path();
+        let index = dir.join("custom-index.db");
+        let state = HubState::with_all_options_and_assets(
+            flock_store::FlockStore::open_in_memory().unwrap(),
+            None,
+            crate::new_sessiongraph_engine(flock_sessiongraph::SessionGraphConfig::isolated(&index)),
+            dir.join("sessiongraph.json"),
+            Arc::new(crate::LiveHarnessManager),
+            flock_assets::AssetPaths::for_sandbox(
+                dir.into(),
+                dir.into(),
+                dir.join("dsh"),
+                dir.join("gemini"),
+                dir.join("repo"),
+            ),
+        );
+        let root = dir.join("memory");
+        assert_eq!(VaultStore::from_state(&state).root(), root);
+        let indexed = || {
+            let db = rusqlite::Connection::open_with_flags(
+                &index,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            db.query_row(
+                "SELECT count(*) FROM memory_notes WHERE id GLOB 'vault:v1:*'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
             .unwrap()
-            .asset_paths
-            .installer
-            .flock_home = home.path().into();
-        let root = home.path().join("memory");
-        assert_eq!(vault_root(&state), root);
+        };
         let server = FlockMcpServer::new(state);
         let content = "标题 🐦\n---\nid: body\nscope: body\n  ";
         for (scope, kind, subdir) in [
@@ -3265,6 +3280,7 @@ mod tests {
             assert!(snapshot.get(field).is_some(), "{field}");
         }
         assert_eq!(snapshot["total"], 4);
+        assert_eq!(indexed(), 4);
         assert_eq!(snapshot["indexLines"], 4);
         assert_eq!(snapshot["warnings"], json!([]));
         let preview = memory(
@@ -3288,6 +3304,8 @@ mod tests {
         assert!(!root.join("agents/editor/feedback/brief.md").exists());
         assert!(root.join("global/user/brief.md").is_file());
         assert_eq!(deleted["indexLines"], 3);
+        assert_eq!(indexed(), 3);
+        assert!(!dir.join("sessiongraph.db").exists());
     }
 
     #[test]

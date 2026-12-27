@@ -1135,19 +1135,21 @@ pub async fn sessiongraph_cancel(
     Extension(role): Extension<AuthRole>,
     Query(query): Query<CancelPayload>,
     body: axum::body::Bytes,
-) -> ApiResult<Value> {
-    SessionGraphCapability::Index.require(role)?;
+) -> axum::response::Result<Json<Value>> {
+    SessionGraphCapability::Index
+        .require(role)
+        .map_err(HubHttpError::from)?;
     let mut expected = query.run_id;
     if !body.is_empty() {
         // Serde also accepts positional arrays for structs, including [].
         if !body.trim_ascii_start().starts_with(b"{") {
-            return Err(invalid_sg("expected a cancellation object"));
+            return Err(invalid_sg("expected a cancellation object").into());
         }
         let payload: CancelPayload =
             serde_json::from_slice(&body).map_err(|_| invalid_sg("invalid cancellation body"))?;
         if let Some(id) = payload.run_id {
             if expected.as_ref().is_some_and(|query_id| query_id != &id) {
-                return Err(invalid_sg("conflicting run_id"));
+                return Err(invalid_sg("conflicting run_id").into());
             }
             expected = Some(id);
         }

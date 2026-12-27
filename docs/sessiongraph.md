@@ -43,7 +43,7 @@ Hub MCP 与 DSH [工具定义](../adapters/dsh-plugin-flock/src/tools.ts) 的 `f
 
 | 用途 | 字段 | 传参建议 |
 | --- | --- | --- |
-| 选择查询 | `operation`、`mode`、`query`、`node` | 默认 `search`。`mode=cards` 切到 `recall`。显式指定 `node=local`。 |
+| 选择查询 | `operation`、`mode`、`query`、`node` | 默认 `search`。`mode=cards` 切到 `recall`。`node` 默认为 `local`。 |
 | 筛选 | `source`、`workspace`、`since`、`until`、`kinds`、`has_errors`、`file` | 时间是含边界的 Unix 毫秒，起点不晚于终点。后两项筛选召回卡片。 |
 | 分页与片段 | `limit`、`offset`、`dedupe_by_session`、`max_snippet_chars` | MCP 限制为 1–200 条，偏移从 0 开始。片段 1–280，搜索按 UTF-16 单元、召回按字符计。 |
 | 会话 | `session_id`、`around_seq`、`start_seq`、`end_seq`、`before_seq`、`window_turns`、`fold_tools`、`max_chars` | `session`、`event`、`trace` 要求会话 ID。序号区间含两端，`before_seq` 不含上界。窗口 0–20 轮，默认 4。 |
@@ -52,7 +52,7 @@ Hub MCP 与 DSH [工具定义](../adapters/dsh-plugin-flock/src/tools.ts) 的 `f
 
 `source` 使用下方来源表中的检索名。MCP 还规范化 `codex→chatgpt`、`cc→claude`、`codebuddy_cn→codebuddy`、`zc→zcode`、`qodercli→qoder`、`kimi-code→kimi`、`agy→antigravity`。`kinds` 枚举为 `user`、`assistant`、`tool`、`tool_result`、`title`、`session_link`。不筛选就省略它，MCP 拒绝空数组。
 
-HTTP `query` 限制查询串为 4,096 字节、48 个分词，`kinds` 最多 32 项，`limit` 至多 200。HTTP 独有的 `sources` 与 `source` 互斥，除 `index` 外只能选一个去重后的来源。DSH 描述中 `max_chars=0` 表示无限，但 HTTP 与 MCP 都要求 1–200,000 个字符（`1..=200000`）。跨端调用请遵循较严的范围。
+HTTP `query` 限制查询串为 4,096 字节、48 个分词，`kinds` 最多 32 项，`limit` 为 1–200。HTTP 独有的 `sources` 与 `source` 互斥，除 `index` 外只能选一个去重后的来源。DSH 描述中 `max_chars=0` 表示无限，但 HTTP 与 MCP 都要求 1–200,000 个字符（`1..=200000`）。跨端调用请遵循较严的范围。
 
 ### 同步与状态
 
@@ -62,12 +62,12 @@ HTTP `query` 限制查询串为 4,096 字节、48 个分词，`kinds` 最多 32 
 | `GET /api/v1/sessiongraph/setup`、`GET /api/v1/sessiongraph/discover` | 查看已选来源和同步状态，或只读发现可用来源。 |
 | `POST /api/v1/sessiongraph/sync` | 异步同步。`sources` 至少指定一个已注册源。默认 `force=false`、`save_setup=true`。只同步一次且不保存选择时传 `save_setup=false`。 |
 | `GET /api/v1/sessiongraph/sync-status` | 查看 `syncing` 和 `progress`。上一步返回 `run_id` 只表示请求已受理。 |
-| `POST /api/v1/sessiongraph/sync/cancel` | 无需请求体。返回 `{run_id, cancelled}`，空闲时分别为 `null` 和 `false`。 |
+| `POST /api/v1/sessiongraph/sync/cancel` | 建议在查询参数或 JSON 对象中传 `run_id`（也接受 `runId`）。省略时取消当前任务。返回 `{run_id, cancelled}`，空闲时分别为 `null` 和 `false`。 |
 | `GET /api/v1/rooms/{id}/messages/{message_id}/work-record` | 按房间消息提取工作记录。 |
 
 `sync` 要求 1–32 个已注册来源，返回 `{run_id, run_seq, started}`。并发请求复用当前任务，此时 `started=false`。`save_setup=false` 只控制配置保存。强制同步部分来源可能移除未选来源的索引记录。
 
-取消是协作式的。`cancelled=true` 表示首次接受请求。继续查看 `sync-status` 的 `run_seq, syncing, progress, last_error, consecutive_failures`，用 `run_seq` 识别快照顺序，用 `progress.run_id` 对齐 WebSocket 进度事件，等 `syncing=false` 再判断结果。
+取消是协作式的。过期 ID 返回当前任务 ID 和 `cancelled=false`，不会取消新任务。空白 ID、显式 `null` 或请求体与查询参数冲突返回 400。`cancelled=true` 表示首次接受请求。继续查看 `sync-status` 的 `run_seq, syncing, progress, last_error, consecutive_failures`，用 `run_seq` 识别快照顺序，用 `progress.run_id` 对齐 WebSocket 进度事件，等 `syncing=false` 再判断结果。
 
 ## 数据目录与来源
 
@@ -121,7 +121,7 @@ Hub 注册九个适配器并保留内置的 `flock_rooms` 指针源。增量索�
 | --- | --- |
 | `local` | 只查本机。 |
 | 配对 Hub ID 或前缀 | 定向请求。展开记录时沿用该条结果的 `nodeId`。 |
-| 省略节点 | MCP 和 HTTP 状态接口默认查本机。HTTP `query` 的普通检索可访问在线远端，限定本机时显式传 `local`。 |
+| 省略节点 | MCP 及 HTTP 的 `query`、`status` 默认查本机。要合并远端检索结果，请显式传 `all`。 |
 | `all` | 可联邦的列表检索合并已授权结果。单会话查询优先查本机。检查 `remoteErrors` 了解未返回的节点。 |
 | `operation=index` 的目标 | 仅允许本机。指定远端或 `all` 会被拒绝。 |
 
@@ -161,9 +161,13 @@ L1 带有效查询词时另查 `observations` 和 `memoryNotes`。指定 `kinds`
 
 ## Markdown Vault 单一真相源
 
-长期笔记以 `<flock_home>/memory/` 下的 Markdown 为准。HTTP 和 MCP 直接读取 Vault。**保存、删除和整理不自动同步 SQLite 的 `memory_notes`**。FTS 触发器只响应数据库行变化。看到空结果或旧笔记时，先用 `vault list` 复核。
+HTTP 和 MCP 直接读取 `<flock_home>/memory/` 下的 Markdown。**Hub 保存、删除或实际整理笔记后，会自动将 Vault 同步到 SQLite 的 `memory_notes`**。`prune_drafts` 实际删除草稿后也会同步。预演不会写库。
 
-完整 `force` 重建可能丢弃派生行。若依赖 SQL 笔记检索，须从 Vault 重新导入并核对路径、版本与归档状态。不要把 `sync` 或 `consolidate` 当作导入命令。仅当已有 v7 库且写入计划设置 `preserve_existing` 时，重建才通过 `copy_existing` 复制这些表，例如扫描不完整的保留路径。
+同步按 `vault:v1:<根目录哈希>/<scope>/<scope_key>/<id>` 标识笔记，键统一转为小写。根目录哈希是规范化绝对路径的 SHA-256。`meta` 保存对应的 ETag。普通同步跳过版本未变的笔记，仅删除确认归属本 Vault 且已从完整快照中消失的行。触发器维护 `memory_notes_fts`，仅索引 `archived=0` 的笔记。
+
+Hub 执行 SessionGraph 索引时也会扫描 Vault，可补录手动编辑。即使 `force` 重建已有 v7 库，也会保留其他 Vault 和非托管笔记。根目录缺失或扫描不完整时，保留已有笔记。扫描后发现文件变化会中止本次写入。
+
+Markdown 先提交，SQLite 同步失败不会撤销已发布的修改。检查 Hub 日志和响应中的 `warnings`（如有），用 `vault list` 核对笔记，排除写锁或文件问题后重新执行本机索引。独立构造的 `VaultStore::new` 不关联数据库。
 
 | 维度 | 取值与用途 |
 | --- | --- |
@@ -174,7 +178,7 @@ L1 带有效查询词时另查 `observations` 和 `memoryNotes`。指定 `kinds`
 
 - **读取**　`MemoryHeader` 只有 `metadata, path, age_days, is_stale, staleness_notice`。单篇版本取完整笔记的 `etag`。新笔记的 `staleness_days` 默认 30，年龄严格超过阈值才标记 `stale`。
 - **并发**　读取快照后在写请求的 `If-Match` 中回传 HTTP ETag。该条件可省略，建议始终带上。支持多个候选值。修改或删除已有笔记也可用单篇版本，`*` 仅匹配存在的目标。新建和整理使用快照版本。遇到 409 或 412，重读并合并后再提交。
-- **路径与删除**　拒绝路径穿越、越界链接、绝对路径和 Windows 设备名。删除只移除选中的本机笔记并更新 Markdown 索引，不级联删除其他笔记、来源或远端副本。底层返回 `propagates_remote=false`。
+- **路径与删除**　拒绝路径穿越、越界链接、绝对路径和 Windows 设备名。删除只移除选中的本机笔记并更新 Markdown 索引及对应的 SQLite 记录，不级联删除其他笔记、来源或远端副本。底层返回 `propagates_remote=false`。
 - **写入门禁**　`scan_for_secrets` 配合默认 `SecretPolicy::Reject` 拒绝疑似敏感内容。共享笔记还有额外的内容检查。
 
 ### 根索引和 Auto-Dream
@@ -210,7 +214,7 @@ ConsolidateReport { etag, memory_md, would_remove, dry_run, scanned, duplicates,
 | `GET /vault` | `id, scope, type, workspace, agent, query, stale_only, staleness_days, offset, limit` 均可选。`limit` 默认及最大 200。返回快照，`total` 为分页前匹配数，`stale` 表示匹配项中有过期笔记。筛选不缩小根索引或快照 ETag 的范围。 |
 | `POST /vault` | 必填 `scope, type, content`，别名 `kind, body`。可传 `id, title, workspace, agent, tags, draft, staleness_days`。命名作用域仅传对应名称。无 `id` 时自动生成。返回 `MemoryVaultSaveResponse`。 |
 | `DELETE /vault/{id}` | 同名时传 `scope` 及对应的 `workspace` 或 `agent`。返回 `{deleted, id, etag}`。上述三个端点的 HTTP ETag 和顶层 `etag` 都表示响应时的快照。 |
-| `POST /vault/consolidate` | 支持 `id, scope, kind`（或 `type`）、`workspace, agent, query, stale_only, staleness_days, dry_run, prune_stale`。返回 `ConsolidateReport`，版本在响应体。HTTP 预演的 `removed, stale_removed` 为计划数。 |
+| `POST /vault/consolidate` | 支持 `id, scope, kind`（或 `type`）、`workspace, agent, query, stale_only, staleness_days, dry_run, prune_stale`。返回 `ConsolidateReport`，响应头 `ETag` 和响应体 `etag` 均携带快照版本。预演时 `removed`、`stale_removed` 均为 0，计划见 `would_remove`。 |
 | `GET /context` | `workspace, agent, query, limit, max_tokens`。选择非草稿的全局、共享及匹配名称的笔记。默认及最大 200 篇，文本预算最多 1,000 UTF-8 字节。返回 `{context, note_ids, tokens, truncated}`。 |
 | `POST /maintenance` | 必填 `action`，可传 `days, max_mb, dry_run`。返回 `{ok, status, details, warnings, action, days, max_mb, dry_run}`。即使 HTTP 200 也要检查 `ok`。 |
 
@@ -287,7 +291,7 @@ The Hub MCP tool and [DSH plugin](../adapters/dsh-plugin-flock/src/tools.ts) sha
 
 | Purpose | Fields | Usage |
 | --- | --- | --- |
-| Select a query | `operation`, `mode`, `query`, `node` | Defaults to `search`. Use `mode=cards` for `recall` and `node=local` for local retrieval. |
+| Select a query | `operation`, `mode`, `query`, `node` | Defaults to `search`. Use `mode=cards` for `recall`. The default node is `local`. |
 | Filter | `source`, `workspace`, `since`, `until`, `kinds`, `has_errors`, `file` | Inclusive Unix milliseconds in ascending order. The last two filter recall cards. |
 | Page and clip | `limit`, `offset`, `dedupe_by_session`, `max_snippet_chars` | MCP accepts 1–200 rows. The offset starts at 0. Snippets take 1–280 UTF-16 units for search or characters for recall. |
 | Session | `session_id`, `around_seq`, `start_seq`, `end_seq`, `before_seq`, `window_turns`, `fold_tools`, `max_chars` | `session`, `event` and `trace` require a session ID. Ranges are inclusive, `before_seq` exclusive. Windows span 0–20 turns per side, default 4. |
@@ -296,7 +300,7 @@ The Hub MCP tool and [DSH plugin](../adapters/dsh-plugin-flock/src/tools.ts) sha
 
 Use canonical `source` values from the adapters table below. MCP also maps `codex→chatgpt`, `cc→claude`, `codebuddy_cn→codebuddy`, `zc→zcode`, `qodercli→qoder`, `kimi-code→kimi` and `agy→antigravity`. Choose `kinds` from `user`, `assistant`, `tool`, `tool_result`, `title` and `session_link`. Omit the filter to include all kinds. MCP rejects an empty list.
 
-HTTP limits `query` text to 4,096 bytes and 48 tokens, `kinds` to 32 items and `limit` to 200. HTTP also accepts `sources` in place of `source`. Only `index` accepts multiple distinct sources. The DSH schema describes `max_chars=0` as unlimited, but HTTP and MCP both enforce 1–200,000 characters (`1..=200000`).
+HTTP limits `query` text to 4,096 bytes and 48 tokens, `kinds` to 32 items and `limit` to 1–200. HTTP also accepts `sources` in place of `source`. Only `index` accepts multiple distinct sources. The DSH schema describes `max_chars=0` as unlimited, but HTTP and MCP both enforce 1–200,000 characters (`1..=200000`).
 
 #### Sync and status
 
@@ -306,12 +310,12 @@ HTTP limits `query` text to 4,096 bytes and 48 tokens, `kinds` to 32 items and `
 | `GET /api/v1/sessiongraph/setup`, `GET /api/v1/sessiongraph/discover` | Inspect saved sources and sync state, or discover available sources. |
 | `POST /api/v1/sessiongraph/sync` | Start an asynchronous sync. Include at least one registered source in `sources`. Defaults are `force=false` and `save_setup=true`. Use `save_setup=false` for a one-off sync. |
 | `GET /api/v1/sessiongraph/sync-status` | Check `syncing` and `progress`. A `run_id` from the sync request only confirms acceptance. |
-| `POST /api/v1/sessiongraph/sync/cancel` | No body required. Returns `{run_id, cancelled}`, respectively `null` and `false` when idle. |
+| `POST /api/v1/sessiongraph/sync/cancel` | Pass `run_id` (alias `runId`) in the query or a JSON object to target a run. Omitting it targets the current run. Returns `{run_id, cancelled}`, respectively `null` and `false` when idle. |
 | `GET /api/v1/rooms/{id}/messages/{message_id}/work-record` | Retrieve a work record for a room message. |
 
 Pass 1–32 registered sources to `sync`. The response contains `{run_id, run_seq, started}`. A concurrent request returns the active run with `started=false`. For a one-off sync, `save_setup=false` leaves the saved selection unchanged. A forced sync of selected sources can remove index rows for unselected sources.
 
-Cancellation is cooperative. `cancelled=true` acknowledges the first cancellation request. Inspect `run_seq, syncing, progress, last_error, consecutive_failures` on `sync-status`. Order snapshots by `run_seq`, match WebSocket progress events by `progress.run_id` and wait for `syncing=false` before evaluating the outcome.
+Cancellation is cooperative. A stale ID returns the active run ID and `cancelled=false` without affecting that run. Blank IDs, explicit JSON `null` IDs and conflicting query and body IDs return 400. `cancelled=true` acknowledges the first cancellation request. Inspect `run_seq, syncing, progress, last_error, consecutive_failures` on `sync-status`. Order snapshots by `run_seq`, match WebSocket progress events by `progress.run_id` and wait for `syncing=false` before evaluating the outcome.
 
 ### Paths and sources
 
@@ -365,7 +369,7 @@ SessionGraph strips `<private>` blocks and their contents before indexing, summa
 | --- | --- |
 | `local` | This Hub only. |
 | Paired Hub ID or prefix | Target that Hub. Reuse the selected result's `nodeId` when opening it. |
-| Omitted | MCP and HTTP status default to local. An HTTP `query` may include online remotes. Pass `local` explicitly to limit it to this Hub. |
+| Omitted | MCP and the HTTP `query` and `status` endpoints default to this Hub. Pass `all` to include authorized remote results. |
 | `all` | Federated list queries combine authorized results. Single-session queries try local first. Inspect `remoteErrors`. |
 | Target for `operation=index` | Local only. The Hub rejects remote targets and `all`. |
 
@@ -405,9 +409,13 @@ With a usable query, L1 also searches `observations` and `memoryNotes`. Specifyi
 
 ### Markdown Vault
 
-HTTP and MCP read notes directly from `<flock_home>/memory/`. **Saving, deleting and consolidating Markdown do not synchronize SQLite `memory_notes`.** FTS triggers respond only to database changes. Check `vault list` if SQL results are missing or stale.
+HTTP and MCP read Markdown directly from `<flock_home>/memory/`. **The Hub automatically syncs the Vault to SQLite `memory_notes` after a save, deletion or applied consolidation.** `prune_drafts` also syncs after removing drafts. Previews leave the database untouched.
 
-A full `force` rebuild can discard derived rows. If you rely on SQL note retrieval, reimport from the Vault and verify paths, revisions and archive flags. Neither `sync` nor `consolidate` performs that import. A rebuild uses `copy_existing` only with an existing v7 index and a `preserve_existing` plan, for example after incomplete discovery.
+Each note has a lowercase key `vault:v1:<root-hash>/<scope>/<scope_key>/<id>`. The root hash is the SHA-256 of the canonical Vault path. The `meta` table tracks each owned ETag. Ordinary sync skips unchanged notes and removes only rows owned by this Vault and absent from a complete snapshot. Triggers maintain `memory_notes_fts` for notes with `archived=0`.
+
+Hub SessionGraph indexing also scans the Vault and picks up manual edits. Even a `force` rebuild of a v7 index preserves other Vaults and unmanaged notes. A missing root or incomplete scan preserves existing notes. A detected change between scan and publication aborts the write.
+
+Markdown commits first. If SQLite sync fails, the published edit stands. Check Hub logs and response `warnings` where available, verify the note with `vault list`, resolve any lock or file issue and repeat local indexing. A standalone `VaultStore::new` has no database attached.
 
 | Dimension | Values |
 | --- | --- |
@@ -418,7 +426,7 @@ Notes live under `global/<type>/<id>.md`, `workspaces/<workspace>/<type>/<id>.md
 
 - **Review**　`MemoryHeader` contains only `metadata, path, age_days, is_stale, staleness_notice`. Read the full note for its `etag`. For new notes, `staleness_days` defaults to 30. Age must exceed the threshold to set `stale`.
 - **Concurrency**　Send the HTTP snapshot ETag in the optional `If-Match` header on each write. Multiple candidates are accepted. For updates and deletes, the existing note ETag also works. `*` matches an existing target only. Use a snapshot for creation and consolidation. On 409 or 412, reload and reconcile before retrying.
-- **Paths and deletion**　Traversal, escaping links, absolute paths and Windows device names are rejected. Deleting a local note refreshes Markdown indexes and leaves other notes, source files and remote copies alone. The engine returns `propagates_remote=false`.
+- **Paths and deletion**　Traversal, escaping links, absolute paths and Windows device names are rejected. Deleting a local note updates the Markdown indexes and corresponding SQLite row and leaves other notes, source files and remote copies alone. The engine returns `propagates_remote=false`.
 - **Write gate**　`scan_for_secrets` and the default `SecretPolicy::Reject` reject suspected sensitive content. Shared notes have an additional content check.
 
 #### Root index and Auto-Dream
@@ -454,7 +462,7 @@ ConsolidateReport { etag, memory_md, would_remove, dry_run, scanned, duplicates,
 | `GET /vault` | Optional `id, scope, type, workspace, agent, query, stale_only, staleness_days, offset, limit`. The default and maximum `limit` are 200. Returns a snapshot with pre-pagination `total` and `stale` if any match is stale. Filters leave the root index and snapshot ETag global. |
 | `POST /vault` | Requires `scope, type, content`. Aliases include `kind, body`. Optional `id, title, workspace, agent, tags, draft, staleness_days`. Supply the matching name only for a named scope. Omitting `id` generates one. Returns `MemoryVaultSaveResponse`. |
 | `DELETE /vault/{id}` | Disambiguate with `scope` and the corresponding `workspace` or `agent`. Returns `{deleted, id, etag}`. These three endpoints return the resulting snapshot version in both the HTTP ETag and top-level `etag`. |
-| `POST /vault/consolidate` | Accepts `id, scope, kind` (or `type`), `workspace, agent, query, stale_only, staleness_days, dry_run, prune_stale`. Returns `ConsolidateReport` with the version in the body. HTTP preview counts `removed, stale_removed` describe planned changes. |
+| `POST /vault/consolidate` | Accepts `id, scope, kind` (or `type`), `workspace, agent, query, stale_only, staleness_days, dry_run, prune_stale`. Returns `ConsolidateReport` with the snapshot version in the `ETag` header and `etag` field. Previews report zero for `removed` and `stale_removed`. Inspect `would_remove` for the plan. |
 | `GET /context` | `workspace, agent, query, limit, max_tokens`. Includes published global, shared and matching named notes. Defaults to at most 200 notes and 1,000 UTF-8 bytes of text, both hard caps. Returns `{context, note_ids, tokens, truncated}`. |
 | `POST /maintenance` | Requires `action`. Optional `days, max_mb, dry_run`. Returns `{ok, status, details, warnings, action, days, max_mb, dry_run}`. Inspect `ok` even on HTTP 200. |
 

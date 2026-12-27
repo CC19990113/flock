@@ -227,11 +227,12 @@ async fn host_and_origin_must_be_single_valid_values() {
             ("Origin", origin, "https://evil.example"),
             ("Origin", origin, origin),
         ] {
-            status(
-                hub.get(path).header(name, first).header(name, second),
-                StatusCode::FORBIDDEN,
-            )
-            .await;
+            let expected = if name == "Host" {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::FORBIDDEN
+            };
+            status(hub.get(path).header(name, first).header(name, second), expected).await;
         }
         for value in [
             &b"local host:47200"[..],
