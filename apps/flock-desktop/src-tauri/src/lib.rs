@@ -1,5 +1,7 @@
 use std::fs::OpenOptions;
-use std::path::PathBuf;
+use std::io::{self, Read};
+use std::net::{SocketAddr, TcpListener};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -16,20 +18,146 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 mod updater;
 
-fn flock_base_addr() -> String {
-    std::env::var("FLOCK_ADDR")
-        .ok()
-        .map(|s| s.trim().trim_start_matches("http://").trim_start_matches("https://").to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "127.0.0.1:47200".to_string())
+use updater::probe_daemon;
+
+fn parse_daemon_addr(raw: &str) -> Result<SocketAddr, &'static str> {
+    const INVALID: &str = "Invalid local daemon address";
+    if raw.is_empty() {
+        return Ok(SocketAddr::from(([127, 0, 0, 1], 47200)));
+    }
+    if raw.len() > 128 || raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(INVALID);
+    }
+    let authority = raw.strip_prefix("http://").unwrap_or(raw);
+    let (host, port) = authority.rsplit_once(':').ok_or(INVALID)?;
+    if !port.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(INVALID);
+    }
+    let addr = if host.eq_ignore_ascii_case("localhost") {
+        SocketAddr::from(([127, 0, 0, 1], port.parse().map_err(|_| INVALID)?))
+    } else {
+        authority.parse::<SocketAddr>().map_err(|_| INVALID)?
+    };
+    if !addr.ip().is_loopback() || addr.port() == 0 || host.contains('%') {
+        return Err(INVALID);
+    }
+    Ok(addr)
 }
 
-pub(crate) fn flock_http_url() -> String {
-    format!("http://{}", flock_base_addr())
+fn daemon_addr() -> Result<SocketAddr, &'static str> {
+    match std::env::var("FLOCK_ADDR") {
+        Ok(raw) => parse_daemon_addr(&raw),
+        Err(std::env::VarError::NotPresent) => parse_daemon_addr(""),
+        Err(_) => Err("Invalid local daemon address"),
+    }
 }
 
-fn flock_ws_url() -> String {
-    format!("ws://{}/ws/ui", flock_base_addr())
+fn daemon_client(timeout: Duration) -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout)
+        .build()
+}
+
+fn local_absolute(path: &Path) -> bool {
+    let Some(raw) = path.to_str() else {
+        return false;
+    };
+    if !path.is_absolute()
+        || raw.chars().any(char::is_control)
+        || raw.split(['/', '\\']).any(|p| p == "..")
+    {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        if !matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)))
+            || raw[2..].contains(':')
+            || raw[2..]
+                .split(['/', '\\'])
+                .any(|p| p != "." && p.ends_with([' ', '.']))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_link(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return true;
+        }
+    }
+    meta.is_symlink()
+}
+
+fn plain_directory(path: &Path) -> bool {
+    path.symlink_metadata()
+        .is_ok_and(|m| m.is_dir() && !is_link(&m))
+}
+
+// Inspect from the root down so validation never probes through a junction
+// before checking the junction itself.
+fn plain_directory_tree(path: &Path) -> bool {
+    path.ancestors()
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .all(plain_directory)
+}
+
+fn regular_file(path: &Path) -> bool {
+    path.symlink_metadata()
+        .is_ok_and(|m| m.is_file() && !is_link(&m))
+}
+
+fn regular_or_missing(path: &Path) -> bool {
+    match path.symlink_metadata() {
+        Ok(m) => m.is_file() && !is_link(&m),
+        Err(e) => e.kind() == io::ErrorKind::NotFound,
+    }
+}
+
+fn read_bounded(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    let meta = path.symlink_metadata()?;
+    if is_link(&meta) || !meta.is_file() || meta.len() > limit {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut bytes = Vec::new();
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    let file = options.open(path)?;
+    let opened = file.metadata()?;
+    if is_link(&opened) || !opened.is_file() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(bytes)
+}
+
+fn open_log(name: &str) -> io::Result<std::fs::File> {
+    let dir = flock_home_dir().join("logs");
+    if !plain_directory(&dir) {
+        std::fs::create_dir(&dir)?;
+    }
+    let path = dir.join(name);
+    if !regular_or_missing(&path) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    OpenOptions::new().create(true).append(true).open(path)
 }
 
 fn resolve_home_dir(
@@ -96,8 +224,9 @@ fn read_admin_token_strict() -> Option<String> {
         }
     }
     let path = flock_home_dir().join("admin.token");
-    std::fs::read_to_string(path)
+    read_bounded(&path, 16 * 1024)
         .ok()
+        .and_then(|b| String::from_utf8(b).ok())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
 }
@@ -114,8 +243,9 @@ fn read_auth_token() -> Option<String> {
         }
     }
     let path = flock_home_dir().join("auth.token");
-    std::fs::read_to_string(path)
+    read_bounded(&path, 16 * 1024)
         .ok()
+        .and_then(|b| String::from_utf8(b).ok())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
 }
@@ -128,12 +258,14 @@ pub(crate) fn with_auth(req: reqwest::RequestBuilder) -> reqwest::RequestBuilder
     }
 }
 
-fn flock_ws_url_with_token() -> String {
-    let base = flock_ws_url();
-    match read_admin_token() {
-        Some(token) => format!("{base}?token={token}"),
-        None => base,
+fn flock_ws_url_with_token(addr: SocketAddr, token: Option<&str>) -> String {
+    let mut url = format!("ws://{addr}/ws/ui");
+    if let Some(token) = token {
+        let mut parsed = reqwest::Url::parse(&url).expect("numeric loopback socket address");
+        parsed.query_pairs_mut().append_pair("token", token);
+        url = parsed.into();
     }
+    url
 }
 
 #[derive(Clone, Default)]
@@ -156,33 +288,109 @@ struct TrayHandles {
     locale: Mutex<String>,
 }
 
-struct DaemonChild(Mutex<Option<Child>>);
+#[derive(Default)]
+struct DaemonProcess {
+    child: Option<Child>,
+    exiting: bool,
+}
+
+#[derive(Default)]
+struct DaemonChild {
+    process: Mutex<DaemonProcess>,
+    startup: tokio::sync::Mutex<()>,
+    refresh: tokio::sync::Mutex<()>,
+}
 
 impl DaemonChild {
-    fn kill_if_owned(&self) {
-        if let Ok(mut guard) = self.0.lock() {
-            if let Some(mut child) = guard.take() {
-                #[cfg(unix)]
-                {
-                    let pid = child.id();
-                    let _ = Command::new("kill")
-                        .args(["-TERM", &pid.to_string()])
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status();
-                    let deadline = std::time::Instant::now() + Duration::from_millis(1500);
-                    while std::time::Instant::now() < deadline {
-                        match child.try_wait() {
-                            Ok(Some(_)) => return,
-                            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-                            Err(_) => break,
-                        }
-                    }
-                }
-                let _ = child.kill();
-                let _ = child.wait();
+    fn process(&self) -> std::sync::MutexGuard<'_, DaemonProcess> {
+        self.process.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn is_exiting(&self) -> bool {
+        self.process().exiting
+    }
+
+    fn running_pid(&self) -> Option<u32> {
+        let mut state = self.process();
+        let child = state.child.as_mut()?;
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            state.child = None;
+            return None;
+        }
+        Some(child.id())
+    }
+
+    fn owns(&self, pid: u32) -> bool {
+        self.running_pid() == Some(pid)
+    }
+
+    fn spawn_if_idle(&self, cmd: &mut Command, addr: SocketAddr) -> Option<u32> {
+        let mut state = self.process();
+        if state.exiting {
+            return None;
+        }
+        if let Some(child) = &mut state.child {
+            child.try_wait().ok()??;
+            state.child = None;
+        }
+        // A failed health check alone cannot distinguish an unused port
+        // from an unrelated listener or a daemon still starting up.
+        drop(TcpListener::bind(addr).ok()?);
+        let child = cmd.spawn().ok()?;
+        let pid = child.id();
+        state.child = Some(child);
+        Some(pid)
+    }
+
+    fn shutdown(&self) {
+        self.process().exiting = true;
+        self.stop_owned(None);
+    }
+
+    fn stop_owned(&self, expected: Option<u32>) {
+        let mut state = self.process();
+        if expected.is_some_and(|id| state.child.as_ref().map(Child::id) != Some(id)) {
+            return;
+        }
+        let Some(mut child) = state.child.take() else {
+            return;
+        };
+        // Keep ownership serialized until the bounded wait finishes. Otherwise
+        // exit can race timeout recovery and leave before the child is reaped.
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            // An unreaped child retains its PID. Never signal a PID from HTTP.
+            unsafe extern "C" {
+                fn kill(pid: i32, signal: i32) -> i32;
             }
+            // SAFETY: the child is still owned and has no other waiter.
+            if unsafe { kill(child.id() as i32, 15) } == 0
+                && wait_for_exit(&mut child, Duration::from_millis(1500))
+            {
+                return;
+            }
+        }
+        let _ = child.kill();
+        if !wait_for_exit(&mut child, Duration::from_millis(750)) {
+            // Retain the original handle so a later cleanup can retry.
+            state.child = Some(child);
+            eprintln!("Flock daemon exit timed out");
+        }
+    }
+}
+
+fn wait_for_exit(child: &mut Child, timeout: Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            _ => return false,
         }
     }
 }
@@ -195,11 +403,39 @@ struct StatusResponse {
     queued_deliveries: Option<usize>,
 }
 
+async fn ready_pid(state: &DaemonChild, client: &reqwest::Client, addr: SocketAddr) -> Option<u32> {
+    probe_daemon(state, client, addr).await.map(|(_, pid)| pid)
+}
+
+async fn wait_for_endpoint(
+    state: &DaemonChild,
+    client: &reqwest::Client,
+    addr: SocketAddr,
+) -> Result<(String, u32), &'static str> {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            // Wait out a pending restart, but never block startup while
+            // waiting for HTTP or the OS to verify the listening process.
+            drop(state.startup.lock().await);
+            if state.is_exiting() {
+                return Err("Desktop is exiting");
+            }
+            if let Some(endpoint) = probe_daemon(state, client, addr).await {
+                return Ok(endpoint);
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .map_err(|_| "Local daemon health check timed out")?
+}
+
 #[tauri::command]
-async fn get_daemon_urls() -> serde_json::Value {
-    // On first upgrade/startup, flock-desktop can invoke `get_daemon_urls` a couple of
-    // seconds before `flockd` finishes generating `admin.token`. Wait briefly for the
-    // admin credential instead of immediately caching the lower-privilege peer `auth.token`.
+async fn get_daemon_urls(app: AppHandle) -> Result<serde_json::Value, String> {
+    let addr = daemon_addr()?;
+    let client = daemon_client(Duration::from_secs(2)).map_err(|_| "Daemon client unavailable")?;
+    let state = app.state::<DaemonChild>();
+    let (_, pid) = wait_for_endpoint(&state, &client, addr).await?;
     let mut admin_tok = read_admin_token_strict();
     if admin_tok.is_none() {
         for _ in 0..25 {
@@ -212,12 +448,15 @@ async fn get_daemon_urls() -> serde_json::Value {
     }
     let is_admin = admin_tok.is_some();
     let token = admin_tok.or_else(read_auth_token);
-    serde_json::json!({
-        "httpUrl": flock_http_url(),
-        "wsUrl": flock_ws_url(),
+    if ready_pid(&state, &client, addr).await != Some(pid) {
+        return Err("Local daemon changed during startup".into());
+    }
+    Ok(serde_json::json!({
+        "httpUrl": format!("http://{addr}"),
+        "wsUrl": format!("ws://{addr}/ws/ui"),
         "authToken": token,
         "isAdminToken": is_admin,
-    })
+    }))
 }
 
 fn base64_encode(input: &[u8]) -> String {
@@ -244,28 +483,55 @@ fn base64_encode(input: &[u8]) -> String {
     out
 }
 
-fn image_mime_for_path(path: &std::path::Path) -> &'static str {
-    match path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("png") => "image/png",
-        Some("jpg") | Some("jpeg") => "image/jpeg",
-        Some("webp") => "image/webp",
-        Some("svg") => "image/svg+xml",
-        _ => "image/png",
+const AVATAR_LIMIT: u64 = 2 * 1024 * 1024;
+
+fn image_mime_for_path(path: &Path) -> Option<&'static str> {
+    match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "svg" => Some("image/svg+xml"),
+        _ => None,
     }
 }
 
-fn file_to_data_url(path: &std::path::Path) -> Option<String> {
-    let bytes = std::fs::read(path).ok()?;
-    if bytes.is_empty() || bytes.len() > 2 * 1024 * 1024 {
+fn file_to_data_url(path: &Path) -> Option<String> {
+    let mime = image_mime_for_path(path)?;
+    let bytes = read_bounded(path, AVATAR_LIMIT).ok()?;
+    if bytes.is_empty() {
         return None;
     }
-    let mime = image_mime_for_path(path);
     Some(format!("data:{mime};base64,{}", base64_encode(&bytes)))
+}
+
+fn local_avatar(home: &Path, path: &Path) -> Option<String> {
+    let dir = home.join("avatars");
+    if !local_absolute(path) {
+        return None;
+    }
+    let parent = path.parent()?;
+    if parent != dir && !(cfg!(windows) && parent.as_os_str().eq_ignore_ascii_case(dir.as_os_str()))
+    {
+        return None;
+    }
+    // Always open relative to the configured avatar directory, including
+    // on case-sensitive Windows volumes.
+    if !plain_directory(&dir) {
+        return None;
+    }
+    file_to_data_url(&dir.join(path.file_name()?))
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn avatar_cache(home: &Path) -> Option<PathBuf> {
+    let cache = home.join("cache");
+    let dir = cache.join("avatars");
+    for path in [&cache, &dir] {
+        if !plain_directory(path) {
+            std::fs::create_dir(path).ok()?;
+        }
+    }
+    Some(dir)
 }
 
 fn expand_tilde_with_home(raw: &str, home: Option<PathBuf>) -> PathBuf {
@@ -282,7 +548,9 @@ fn expand_tilde(raw: &str) -> PathBuf {
 }
 
 fn resolve_peers_toml_avatar(flock_home: &std::path::Path, key: &str) -> Option<String> {
-    let raw = std::fs::read_to_string(flock_home.join("peers.toml")).ok()?;
+    let raw =
+        String::from_utf8(read_bounded(&flock_home.join("peers.toml"), 4 * 1024 * 1024).ok()?)
+            .ok()?;
     let mut in_target_peer = false;
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -296,14 +564,16 @@ fn resolve_peers_toml_avatar(flock_home: &std::path::Path, key: &str) -> Option<
             if k == "id" {
                 in_target_peer = v == key;
             } else if in_target_peer && k == "avatar" && !v.is_empty() {
-                if v.starts_with("data:image/")
-                    || v.starts_with("http://")
-                    || v.starts_with("https://")
-                {
+                if v.starts_with("data:image/") {
                     return Some(v.to_string());
                 }
                 let path = expand_tilde(v);
-                if let Some(url) = file_to_data_url(&path) {
+                let path = if path.is_relative() {
+                    flock_home.join(path)
+                } else {
+                    path
+                };
+                if let Some(url) = local_avatar(flock_home, &path) {
                     return Some(url);
                 }
             }
@@ -316,10 +586,8 @@ fn resolve_custom_avatar(flock_home: &std::path::Path, key: &str) -> Option<Stri
     let avatars_dir = flock_home.join("avatars");
     for ext in ["png", "jpg", "jpeg", "webp", "svg"] {
         let candidate = avatars_dir.join(format!("{key}.{ext}"));
-        if candidate.is_file() {
-            if let Some(url) = file_to_data_url(&candidate) {
-                return Some(url);
-            }
+        if let Some(url) = local_avatar(flock_home, &candidate) {
+            return Some(url);
         }
     }
     resolve_peers_toml_avatar(flock_home, key)
@@ -329,25 +597,28 @@ fn resolve_custom_avatar(flock_home: &std::path::Path, key: &str) -> Option<Stri
 fn resolve_macos_app_icns_path(app: &std::path::Path) -> Option<PathBuf> {
     let contents_dir = app.join("Contents");
     let res_dir = contents_dir.join("Resources");
-    if !res_dir.is_dir() {
+    if !plain_directory(&contents_dir) || !plain_directory(&res_dir) {
         return None;
     }
 
-    if let Ok(plist) = std::fs::read_to_string(contents_dir.join("Info.plist")) {
+    if let Some(plist) = read_bounded(&contents_dir.join("Info.plist"), AVATAR_LIMIT)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+    {
         if let Some(idx) = plist.find("<key>CFBundleIconFile</key>") {
             let after_key = &plist[idx + "<key>CFBundleIconFile</key>".len()..];
             if let Some(start) = after_key.find("<string>") {
                 let after_start = &after_key[start + "<string>".len()..];
                 if let Some(end) = after_start.find("</string>") {
                     let raw_name = after_start[..end].trim();
-                    if !raw_name.is_empty() {
+                    if !raw_name.is_empty() && !raw_name.contains(['/', '\\', ':']) {
                         let file_name = if raw_name.to_ascii_lowercase().ends_with(".icns") {
                             raw_name.to_string()
                         } else {
                             format!("{raw_name}.icns")
                         };
                         let p = res_dir.join(file_name);
-                        if p.is_file() {
+                        if regular_file(&p) {
                             return Some(p);
                         }
                     }
@@ -365,7 +636,7 @@ fn resolve_macos_app_icns_path(app: &std::path::Path) -> Option<PathBuf> {
         "electron.icns",
     ] {
         let p = res_dir.join(name);
-        if p.is_file() {
+        if regular_file(&p) {
             return Some(p);
         }
     }
@@ -373,7 +644,7 @@ fn resolve_macos_app_icns_path(app: &std::path::Path) -> Option<PathBuf> {
     if let Ok(entries) = std::fs::read_dir(&res_dir) {
         for entry in entries.flatten() {
             let p = entry.path();
-            if p.extension().and_then(|e| e.to_str()) == Some("icns") && p.is_file() {
+            if p.extension().and_then(|e| e.to_str()) == Some("icns") && regular_file(&p) {
                 return Some(p);
             }
         }
@@ -453,9 +724,11 @@ fn resolve_macos_app_icon(flock_home: &std::path::Path, key: &str) -> Option<Str
                     .and_then(|app| resolve_macos_app_icns_path(&app))
             }
         })?;
-    let cache_dir = flock_home.join("cache").join("avatars");
-    let _ = std::fs::create_dir_all(&cache_dir);
+    let cache_dir = avatar_cache(flock_home)?;
     let cache_png = cache_dir.join(format!("{key}.png"));
+    if !regular_or_missing(&cache_png) {
+        return None;
+    }
 
     let need_refresh = match (
         std::fs::metadata(&cache_png).and_then(|m| m.modified()),
@@ -466,11 +739,15 @@ fn resolve_macos_app_icon(flock_home: &std::path::Path, key: &str) -> Option<Str
     };
 
     if need_refresh {
+        let tmp = tempfile::Builder::new()
+            .suffix(".png")
+            .tempfile_in(&cache_dir)
+            .ok()?;
         let status = Command::new("/usr/bin/sips")
             .args(["-s", "format", "png", "-z", "96", "96"])
             .arg(&icns)
             .arg("--out")
-            .arg(&cache_png)
+            .arg(tmp.path())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -479,6 +756,7 @@ fn resolve_macos_app_icon(flock_home: &std::path::Path, key: &str) -> Option<Str
         if !status.success() {
             return None;
         }
+        tmp.persist(&cache_png).ok()?;
     }
 
     file_to_data_url(&cache_png)
@@ -525,10 +803,9 @@ fn resolve_windows_app_icons(
         return out;
     }
 
-    let cache_dir = flock_home.join("cache").join("avatars");
-    if std::fs::create_dir_all(&cache_dir).is_err() {
+    let Some(cache_dir) = avatar_cache(flock_home) else {
         return out;
-    }
+    };
 
     let keys_joined = keys.join(",");
     let script = r#"
@@ -583,11 +860,11 @@ function Find-RegIcon([string]$pattern, [string[]]$exeNames) {
     $dn = [string]$item.DisplayName
     if (-not $dn -or ($dn -notmatch $pattern)) { continue }
     $parsed = Parse-DisplayIcon ([string]$item.DisplayIcon)
-    if ($parsed -and (Test-Path -LiteralPath $parsed.Path -PathType Leaf)) {
+    if ($parsed -and $parsed.Path -match '^[A-Za-z]:[\\/]' -and (Test-Path -LiteralPath $parsed.Path -PathType Leaf)) {
       return $parsed
     }
     $loc = ([string]$item.InstallLocation).Trim().Trim('"', "'").Trim()
-    if ($loc) {
+    if ($loc -match '^[A-Za-z]:[\\/]') {
       foreach ($exe in $exeNames) {
         $cand = Join-Path $loc $exe
         if (Test-Path -LiteralPath $cand -PathType Leaf) {
@@ -645,7 +922,7 @@ function Resolve-Source([string]$key) {
         } }, @{ Expression = { $_.PSChildName } }
         foreach ($pkg in $pkgs) {
           $root = (Get-ItemProperty -LiteralPath $pkg.PSPath -Name 'PackageRootFolder' -ErrorAction SilentlyContinue).PackageRootFolder
-          if ($root) {
+          if ($root -match '^[A-Za-z]:[\\/]') {
             foreach ($rel in @('app\ChatGPT.exe', 'app\Codex.exe', 'app\resources\codex.exe')) {
               $cand = Join-Path $root $rel
               if (Test-Path -LiteralPath $cand -PathType Leaf) { return @{ Path = $cand; Index = 0 } }
@@ -685,7 +962,7 @@ function Resolve-Source([string]$key) {
         } }, @{ Expression = { $_.PSChildName } }
         foreach ($pkg in $pkgs) {
           $root = (Get-ItemProperty -LiteralPath $pkg.PSPath -Name 'PackageRootFolder' -ErrorAction SilentlyContinue).PackageRootFolder
-          if ($root) {
+          if ($root -match '^[A-Za-z]:[\\/]') {
             foreach ($rel in @('app\Claude.exe', 'Claude.exe')) {
               $cand = Join-Path $root $rel
               if (Test-Path -LiteralPath $cand -PathType Leaf) { return @{ Path = $cand; Index = 0 } }
@@ -772,8 +1049,10 @@ foreach ($key in ($keysRaw -split ',')) {
   $idx = [int]$resolved.Index
   $outFile = Join-Path $cacheDir "$key.png"
 
+  if ($src -notmatch '^[A-Za-z]:[\\/]') { continue }
   $srcItem = Get-Item -LiteralPath $src -ErrorAction SilentlyContinue
   $outItem = Get-Item -LiteralPath $outFile -ErrorAction SilentlyContinue
+  if ($outItem -and ($outItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
   if ($outItem -and $srcItem -and $outItem.Length -gt 0 -and ($outItem.LastWriteTimeUtc -ge $srcItem.LastWriteTimeUtc)) {
     continue
   }
@@ -794,7 +1073,7 @@ foreach ($key in ($keysRaw -split ',')) {
   try {
     $bmp = $icon.ToBitmap()
     try {
-      $tmp = "$outFile.tmp.$PID"
+      $tmp = "$outFile.tmp.$([guid]::NewGuid())"
       $bmp.Save($tmp, [System.Drawing.Imaging.ImageFormat]::Png)
       if (Test-Path -LiteralPath $tmp -PathType Leaf) {
         Move-Item -LiteralPath $tmp -Destination $outFile -Force
@@ -811,7 +1090,7 @@ foreach ($key in ($keysRaw -split ',')) {
 }
 "#;
 
-    let _ = Command::new("powershell.exe")
+    let _ = Command::new(updater::windows_powershell())
         .args([
             "-NoProfile",
             "-NonInteractive",
@@ -901,7 +1180,8 @@ fn show_console(app: AppHandle) {
 }
 
 #[tauri::command]
-fn sync_app_preferences(app: AppHandle, theme: String, locale: String) {
+fn sync_app_preferences(app: AppHandle, theme: String, locale: String) -> Result<(), String> {
+    validate_preferences(&theme, &locale)?;
     if let Some(win) = app.get_webview_window("main") {
         let native_theme = match theme.as_str() {
             "light" => Some(tauri::Theme::Light),
@@ -917,6 +1197,24 @@ fn sync_app_preferences(app: AppHandle, theme: String, locale: String) {
         }
     }
     update_tray_ui(&app);
+    Ok(())
+}
+
+fn validate_preferences(theme: &str, locale: &str) -> Result<(), String> {
+    if !matches!(theme, "light" | "dark" | "system" | "auto") {
+        return Err("Invalid theme".into());
+    }
+    let language = locale.split(['-', '_']).next().unwrap_or_default();
+    if !(2..=8).contains(&language.len())
+        || !language.bytes().all(|c| c.is_ascii_alphabetic())
+        || locale.len() > 35
+        || locale
+            .split(['-', '_'])
+            .any(|s| s.is_empty() || s.len() > 8 || !s.bytes().all(|b| b.is_ascii_alphanumeric()))
+    {
+        return Err("Invalid locale".into());
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1134,7 +1432,10 @@ fn macos_app_bundle_candidates(app_name: &str, home: Option<&std::path::Path>) -
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn find_first_existing_dir(candidates: &[PathBuf]) -> Option<PathBuf> {
-    candidates.iter().find(|p| p.is_dir()).cloned()
+    candidates
+        .iter()
+        .find(|p| local_absolute(p) && plain_directory(p))
+        .cloned()
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -1330,7 +1631,10 @@ fn windows_app_exe_candidates(
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn find_first_existing_file(candidates: &[PathBuf]) -> Option<PathBuf> {
-    candidates.iter().find(|p| p.is_file()).cloned()
+    candidates
+        .iter()
+        .find(|p| local_absolute(p) && p.parent().is_some_and(binary_directory) && regular_file(p))
+        .cloned()
 }
 
 #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
@@ -1366,7 +1670,7 @@ fn cli_binary_search_dirs(
         }
     }
     if let Some(p) = path_var {
-        dirs.extend(std::env::split_paths(p).filter(|d| !d.as_os_str().is_empty()));
+        dirs.extend(std::env::split_paths(p).filter(|d| local_absolute(d)));
     }
     if windows_mode {
         if let Some(h) = home {
@@ -1472,7 +1776,7 @@ fn find_cli_binary_in_dirs(
             } else {
                 dir.join(format!("{bin_name}{ext}"))
             };
-            if candidate.is_file() {
+            if local_absolute(&candidate) && plain_directory(dir) && regular_file(&candidate) {
                 return Some(candidate);
             }
         }
@@ -1500,7 +1804,7 @@ fn resolve_bundled_zcode_cjs_for_exe(exe_path: &std::path::Path) -> Option<PathB
         if let Some(contents) = parent.parent() {
             // macOS: <app>/Contents/MacOS/ZCode -> <app>/Contents/Resources/glm/zcode.cjs
             let macos_cjs = contents.join("Resources").join("glm").join("zcode.cjs");
-            if macos_cjs.is_file() {
+            if regular_file(&macos_cjs) {
                 return Some(macos_cjs);
             }
             // macOS Helper: <app>/Contents/Frameworks/ZCode Helper.app/Contents/MacOS/ZCode Helper
@@ -1508,9 +1812,11 @@ fn resolve_bundled_zcode_cjs_for_exe(exe_path: &std::path::Path) -> Option<PathB
                 if let Some(frameworks) = helper_app.parent() {
                     if frameworks.file_name().and_then(|n| n.to_str()) == Some("Frameworks") {
                         if let Some(outer_contents) = frameworks.parent() {
-                            let helper_cjs =
-                                outer_contents.join("Resources").join("glm").join("zcode.cjs");
-                            if helper_cjs.is_file() {
+                            let helper_cjs = outer_contents
+                                .join("Resources")
+                                .join("glm")
+                                .join("zcode.cjs");
+                            if regular_file(&helper_cjs) {
                                 return Some(helper_cjs);
                             }
                         }
@@ -1521,7 +1827,7 @@ fn resolve_bundled_zcode_cjs_for_exe(exe_path: &std::path::Path) -> Option<PathB
     }
     // Windows: <dir>/ZCode.exe -> <dir>/resources/glm/zcode.cjs
     let win_cjs = parent.join("resources").join("glm").join("zcode.cjs");
-    if win_cjs.is_file() {
+    if regular_file(&win_cjs) {
         return Some(win_cjs);
     }
     None
@@ -1540,11 +1846,14 @@ fn find_bundled_zcode_binary() -> Option<PathBuf> {
                 .join("Contents")
                 .join("MacOS")
                 .join("ZCode Helper");
-            if helper.is_file() && resolve_bundled_zcode_cjs_for_exe(&helper).is_some() {
+            if allowed_binary(&helper, &["ZCode Helper"])
+                && resolve_bundled_zcode_cjs_for_exe(&helper).is_some()
+            {
                 return Some(helper);
             }
             let exe = app.join("Contents").join("MacOS").join("ZCode");
-            if exe.is_file() && resolve_bundled_zcode_cjs_for_exe(&exe).is_some() {
+            if allowed_binary(&exe, &["ZCode"]) && resolve_bundled_zcode_cjs_for_exe(&exe).is_some()
+            {
                 return Some(exe);
             }
         }
@@ -1555,7 +1864,9 @@ fn find_bundled_zcode_binary() -> Option<PathBuf> {
         let local_appdata = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
         let pf = std::env::var_os("ProgramFiles").map(PathBuf::from);
         for exe in windows_app_exe_candidates("zcode", local_appdata.as_deref(), pf.as_deref()) {
-            if exe.is_file() && resolve_bundled_zcode_cjs_for_exe(&exe).is_some() {
+            if allowed_binary(&exe, &["ZCode.exe"])
+                && resolve_bundled_zcode_cjs_for_exe(&exe).is_some()
+            {
                 return Some(exe);
             }
         }
@@ -1578,7 +1889,19 @@ fn resolve_cli_binary_for_kind(kind: &str) -> Option<PathBuf> {
             .or_else(find_bundled_zcode_binary),
         "qoder" => std::env::var_os("QODERCLI_PATH")
             .map(PathBuf::from)
-            .filter(|p| p.is_file())
+            .filter(|p| {
+                allowed_binary(
+                    p,
+                    &[
+                        "qoder",
+                        "qodercli",
+                        "qoderclicn",
+                        "qoder.exe",
+                        "qodercli.exe",
+                        "qoderclicn.exe",
+                    ],
+                )
+            })
             .or_else(|| find_cli_binary("qoder"))
             .or_else(|| find_cli_binary("qodercli"))
             .or_else(|| find_cli_binary("qoderclicn")),
@@ -1595,6 +1918,63 @@ fn normalize_dispatch_preference(raw: Option<&str>) -> &str {
     }
 }
 
+fn valid_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 256
+        && !id.starts_with(['-', '.'])
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-.:".contains(&b))
+}
+
+fn validate_workspace(raw: &str) -> Result<(), String> {
+    let path = Path::new(raw);
+    if raw.len() > 4096 || raw.trim() != raw || !local_absolute(path) || !plain_directory_tree(path)
+    {
+        return Err("Invalid local workspace directory".into());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn open_in_harness(
+    harness_kind: String,
+    session_id: Option<String>,
+    workspace_path: Option<String>,
+    dispatch_preference: Option<String>,
+) -> Result<OpenInHarnessResult, String> {
+    if harness_kind.len() > 64
+        || harness_kind.chars().any(char::is_control)
+        || normalize_open_kind(&harness_kind).is_empty()
+    {
+        return Err("Unsupported harness".into());
+    }
+    if !matches!(
+        dispatch_preference.as_deref(),
+        None | Some("app_first" | "app_only" | "cli_only")
+    ) {
+        return Err("Invalid dispatch preference".into());
+    }
+    let session_id = session_id.filter(|s| !s.is_empty());
+    if session_id.as_deref().is_some_and(|s| !valid_session_id(s)) {
+        return Err("Invalid session ID".into());
+    }
+    let workspace_path = workspace_path.filter(|p| !p.is_empty());
+    tokio::task::spawn_blocking(move || {
+        if let Some(path) = &workspace_path {
+            validate_workspace(path)?;
+        }
+        open_harness_platform(
+            harness_kind,
+            session_id,
+            workspace_path,
+            dispatch_preference,
+        )
+    })
+    .await
+    .map_err(|_| "Harness launch task failed".to_string())?
+}
+
 fn resolve_deep_link_url(kind: &str, session_id: Option<&str>) -> Option<String> {
     let normalized = normalize_open_kind(kind);
     if normalized == "codebuddy_cn" {
@@ -1606,18 +1986,10 @@ fn resolve_deep_link_url(kind: &str, session_id: Option<&str>) -> Option<String>
     if normalized == "qoder" {
         return Some("qoder://".to_string());
     }
-    let sid = session_id.map(str::trim).filter(|s| !s.is_empty())?;
+    let sid = session_id.filter(|s| valid_session_id(s))?;
     match normalized {
-        "chatgpt" if !sid.chars().any(|c| c.is_whitespace() || c.is_control()) => {
-            Some(format!("codex://threads/{sid}"))
-        }
-        "claude"
-            if !sid
-                .chars()
-                .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '&' | '?' | '#')) =>
-        {
-            Some(format!("claude://resume?session={sid}"))
-        }
+        "chatgpt" => Some(format!("codex://threads/{sid}")),
+        "claude" => Some(format!("claude://resume?session={sid}")),
         _ => None,
     }
 }
@@ -1701,12 +2073,7 @@ fn open_cli_in_macos_terminal(
             message: format!("Opened {kind} session in {term_name}."),
         }),
         Ok(out) => {
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            let detail = if stderr.is_empty() {
-                format!("exit status {}", out.status)
-            } else {
-                stderr
-            };
+            let detail = out.status;
             Ok(OpenInHarnessResult {
                 mode: "copied_fallback".to_string(),
                 target: term_name.to_string(),
@@ -1723,7 +2090,8 @@ fn open_cli_in_macos_terminal(
             session_id,
             command: Some(cmd),
             message: format!(
-                "Could not run osascript for {term_name} ({e}); command ready to copy."
+                "Could not run osascript for {term_name} ({:?}). Command ready to copy.",
+                e.kind()
             ),
         }),
     }
@@ -1745,15 +2113,9 @@ fn try_open_macos_app_bundle(
         .arg(&app_path)
         .stdin(Stdio::null())
         .output()
-        .map_err(|e| format!("Failed to launch {target}: {e}"))?;
+        .map_err(|e| format!("Failed to launch {target} ({:?})", e.kind()))?;
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let detail = if stderr.is_empty() {
-            format!("exit status {}", output.status)
-        } else {
-            stderr
-        };
-        return Err(format!("Failed to open {target}: {detail}"));
+        return Err(format!("Failed to open {target} ({})", output.status));
     }
     Ok(Some(OpenInHarnessResult {
         mode: "app_activated".to_string(),
@@ -1770,15 +2132,9 @@ fn run_macos_open(target: &str, args: &[&std::ffi::OsStr]) -> Result<(), String>
         .args(args)
         .stdin(Stdio::null())
         .output()
-        .map_err(|e| format!("Failed to launch {target}: {e}"))?;
+        .map_err(|e| format!("Failed to launch {target} ({:?})", e.kind()))?;
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let detail = if stderr.is_empty() {
-            format!("exit status {}", output.status)
-        } else {
-            stderr
-        };
-        return Err(format!("Failed to open {target}: {detail}"));
+        return Err(format!("Failed to open {target} ({})", output.status));
     }
     Ok(())
 }
@@ -1954,8 +2310,7 @@ fn buddy_macos_spec(
 }
 
 #[cfg(target_os = "macos")]
-#[tauri::command]
-fn open_in_harness(
+fn open_harness_platform(
     harness_kind: String,
     session_id: Option<String>,
     workspace_path: Option<String>,
@@ -2151,7 +2506,7 @@ foreach ($rp in @(
     $dn = [string]$item.DisplayName
     if (-not $dn -or ($dn -notmatch $pattern)) { continue }
     $loc = ([string]$item.InstallLocation).Trim().Trim('"', "'").Trim()
-    if ($loc) {
+    if ($loc -match '^[A-Za-z]:[\\/]') {
       foreach ($exe in $exeNames) {
         $cand = Join-Path $loc $exe
         if (Test-Path -LiteralPath $cand -PathType Leaf) {
@@ -2172,7 +2527,7 @@ foreach ($rp in @(
         }
       }
       $p = $p.Trim().Trim('"', "'").Trim()
-      if ($p -and $p.ToLowerInvariant().EndsWith('.exe') -and (Test-Path -LiteralPath $p -PathType Leaf)) {
+      if ($p -match '^[A-Za-z]:[\\/]' -and ($exeNames -contains [IO.Path]::GetFileName($p)) -and (Test-Path -LiteralPath $p -PathType Leaf)) {
         Write-Output $p
         exit 0
       }
@@ -2181,7 +2536,7 @@ foreach ($rp in @(
 }
 "#;
 
-    let output = Command::new("powershell.exe")
+    let output = Command::new(updater::windows_powershell())
         .args([
             "-NoProfile",
             "-NonInteractive",
@@ -2207,7 +2562,7 @@ foreach ($rp in @(
         .map(str::trim)
         .find(|line| !line.is_empty())
         .map(PathBuf::from)?;
-    found.is_file().then_some(found)
+    allowed_binary(&found, exe_names).then_some(found)
 }
 
 #[cfg(target_os = "windows")]
@@ -2241,7 +2596,7 @@ $pkgs = Get-ChildItem -LiteralPath $pkgReg -ErrorAction SilentlyContinue | Where
 
 foreach ($pkg in $pkgs) {
   $root = (Get-ItemProperty -LiteralPath $pkg.PSPath -Name 'PackageRootFolder' -ErrorAction SilentlyContinue).PackageRootFolder
-  if (-not $root) { continue }
+  if ($root -notmatch '^[A-Za-z]:[\\/]') { continue }
   foreach ($rel in $rels) {
     $cand = Join-Path $root $rel
     if (Test-Path -LiteralPath $cand -PathType Leaf) {
@@ -2252,7 +2607,7 @@ foreach ($pkg in $pkgs) {
 }
 "#;
 
-    let output = Command::new("powershell.exe")
+    let output = Command::new(updater::windows_powershell())
         .args([
             "-NoProfile",
             "-NonInteractive",
@@ -2278,7 +2633,11 @@ foreach ($pkg in $pkgs) {
         .map(str::trim)
         .find(|line| !line.is_empty())
         .map(PathBuf::from)?;
-    found.is_file().then_some(found)
+    let names: Vec<_> = rel_exes
+        .iter()
+        .filter_map(|p| Path::new(p).file_name()?.to_str())
+        .collect();
+    allowed_binary(&found, &names).then_some(found)
 }
 
 #[cfg(target_os = "windows")]
@@ -2320,8 +2679,7 @@ fn resolve_windows_app_exe(kind: &str) -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "windows")]
-#[tauri::command]
-fn open_in_harness(
+fn open_harness_platform(
     harness_kind: String,
     session_id: Option<String>,
     workspace_path: Option<String>,
@@ -2359,7 +2717,7 @@ fn open_in_harness(
                         .stdout(Stdio::null())
                         .stderr(Stdio::null())
                         .spawn()
-                        .map_err(|e| format!("Failed to launch {target}: {e}"))?;
+                        .map_err(|e| format!("Failed to launch {target} ({:?})", e.kind()))?;
                     return Ok(OpenInHarnessResult {
                         mode: "app_activated".to_string(),
                         target: target.to_string(),
@@ -2423,8 +2781,7 @@ fn open_in_harness(
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-#[tauri::command]
-fn open_in_harness(
+fn open_harness_platform(
     harness_kind: String,
     session_id: Option<String>,
     workspace_path: Option<String>,
@@ -2454,26 +2811,43 @@ fn open_in_harness(
     })
 }
 
-fn show_main_window(app: &AppHandle) {
+fn is_exiting(app: &AppHandle) -> bool {
+    app.state::<DaemonChild>().is_exiting()
+}
+
+fn show_main_window(app: &AppHandle) -> bool {
+    if is_exiting(app) {
+        return false;
+    }
     #[cfg(target_os = "macos")]
     {
         let _ = app.set_activation_policy(tauri::ActivationPolicy::Regular);
+        let _ = app.show();
     }
-    if let Some(win) = app.get_webview_window("main") {
-        let _ = win.show();
-        let _ = win.unminimize();
-        let _ = win.set_focus();
+    let Some(win) = app.get_webview_window("main") else {
+        return false;
+    };
+    if win.show().is_err() || win.unminimize().is_err() {
+        return false;
     }
+    let _ = win.set_focus();
+    true
 }
 
-fn hide_main_window(app: &AppHandle) {
-    if let Some(win) = app.get_webview_window("main") {
-        let _ = win.hide();
-    }
+fn should_hide_on_close(label: &str, exiting: bool) -> bool {
+    label == "main" && !exiting
+}
+
+fn hide_main_window(app: &AppHandle) -> bool {
+    let hidden = !is_exiting(app)
+        && app
+            .get_webview_window("main")
+            .is_some_and(|win| win.hide().is_ok());
     #[cfg(target_os = "macos")]
-    {
+    if hidden {
         let _ = app.set_activation_policy(tauri::ActivationPolicy::Accessory);
     }
+    hidden
 }
 
 fn update_tray_ui(app: &AppHandle) {
@@ -2562,44 +2936,65 @@ fn update_tray_ui(app: &AppHandle) {
     let _ = handles.tray.set_tooltip(Some(&tooltip));
 }
 
-pub(crate) fn resolve_flock_binary() -> Option<PathBuf> {
-    const FLOCK_BIN_NAME: &str = if cfg!(windows) { "flock.exe" } else { "flock" };
+fn binary_directory(dir: &Path) -> bool {
+    if cfg!(windows) {
+        plain_directory_tree(dir)
+    } else {
+        plain_directory(dir)
+    }
+}
 
+fn allowed_binary(path: &Path, names: &[&str]) -> bool {
+    local_absolute(path)
+        && path.parent().is_some_and(binary_directory)
+        && path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|name| {
+                names.iter().any(|n| {
+                    if cfg!(windows) {
+                        name.eq_ignore_ascii_case(n)
+                    } else {
+                        name == *n
+                    }
+                })
+            })
+        && regular_file(path)
+}
+
+pub(crate) fn resolve_flock_binary() -> Option<PathBuf> {
+    const NAME: &str = if cfg!(windows) { "flock.exe" } else { "flock" };
     if let Ok(env_bin) = std::env::var("FLOCK_BIN") {
-        let p = PathBuf::from(env_bin.trim());
-        if p.exists() {
-            return Some(p);
+        if !env_bin.trim().is_empty() {
+            let p = PathBuf::from(env_bin.trim());
+            return allowed_binary(&p, &[NAME]).then_some(p);
         }
     }
-
+    let mut candidates = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            let sibling = dir.join(FLOCK_BIN_NAME);
-            if sibling.exists() {
-                return Some(sibling);
-            }
-            let resource_bin = dir.join("resources").join(FLOCK_BIN_NAME);
-            if resource_bin.exists() {
-                return Some(resource_bin);
-            }
+            candidates.push(dir.join(NAME));
+            candidates.push(dir.join("resources").join(NAME));
         }
     }
-
     if let Some(home) = user_home_dir_fallback() {
-        let cargo_bin = home.join(".cargo").join("bin").join(FLOCK_BIN_NAME);
-        if cargo_bin.exists() {
-            return Some(cargo_bin);
-        }
+        candidates.push(home.join(".cargo").join("bin").join(NAME));
     }
-
-    Some(PathBuf::from(FLOCK_BIN_NAME))
+    if let Some(path) = std::env::var_os("PATH") {
+        candidates.extend(
+            std::env::split_paths(&path)
+                .filter(|p| local_absolute(p))
+                .map(|p| p.join(NAME)),
+        );
+    }
+    candidates.into_iter().find(|p| allowed_binary(p, &[NAME]))
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
 fn normalize_windows_path_entry(dir: &std::path::Path) -> Option<String> {
     let raw = dir.to_string_lossy();
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.contains([';', '%']) || trimmed.chars().any(char::is_control) {
         return None;
     }
     let stripped = trimmed.trim_end_matches(['\\', '/']);
@@ -2640,8 +3035,15 @@ fn ensure_flock_dir_on_user_path(bin_path: &std::path::Path) {
     }
 
     let script = r#"$d=$env:FLOCK_PATH_DIR; if(-not $d){exit 0}; $cur=[Environment]::GetEnvironmentVariable('Path','User'); $parts=@(); if($cur){$parts=$cur -split ';' | Where-Object { $_.Trim() -ne '' }}; $exists=$false; foreach($p in $parts){ $np=$p.Trim().TrimEnd('\','/'); if($np -match '^[A-Za-z]:$'){$np=$np+'\'}; if($np -ieq $d){ $exists=$true; break } }; if(-not $exists){ $next=($parts + $d) -join ';'; [Environment]::SetEnvironmentVariable('Path',$next,'User') }"#;
-    let _ = Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script])
+    let _ = Command::new(updater::windows_powershell())
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            script,
+        ])
         .env("FLOCK_PATH_DIR", &dir_str)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -2650,99 +3052,122 @@ fn ensure_flock_dir_on_user_path(bin_path: &std::path::Path) {
         .status();
 }
 
-async fn ensure_daemon_running(app: AppHandle) {
-    #[cfg(windows)]
-    if let Some(bin) = resolve_flock_binary() {
-        if bin.is_file() {
-            tokio::task::spawn_blocking(move || ensure_flock_dir_on_user_path(&bin));
+fn daemon_log_stdio() -> (Stdio, Stdio) {
+    match open_log("flockd-app.log") {
+        Ok(file) => {
+            let stderr = file
+                .try_clone()
+                .map(Stdio::from)
+                .unwrap_or_else(|_| Stdio::null());
+            (Stdio::from(file), stderr)
         }
-    }
-
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_millis(1200))
-        .build()
-        .unwrap_or_default();
-    let health_url = format!("{}/healthz", flock_http_url());
-
-    if let Ok(resp) = client.get(&health_url).send().await {
-        if resp.status().is_success() {
-            if let Ok(body) = resp.json::<Value>().await {
-                if body["version"]
-                    .as_str()
-                    .is_some_and(|v| updater::is_newer_version(v, env!("CARGO_PKG_VERSION")))
-                {
-                    let _ = updater::restart_daemon_service_and_wait(
-                        &client,
-                        &health_url,
-                        Duration::from_secs(6),
-                    )
-                    .await;
-                }
-            }
-            return;
-        }
-    }
-
-    let Some(bin) = resolve_flock_binary() else {
-        return;
-    };
-
-    let logs_dir = flock_home_dir().join("logs");
-    let _ = std::fs::create_dir_all(&logs_dir);
-    let log_path = logs_dir.join("flockd-app.log");
-    let (stdout_cfg, stderr_cfg) = match OpenOptions::new().create(true).append(true).open(&log_path) {
-        Ok(file) => match file.try_clone() {
-            Ok(err_file) => (Stdio::from(file), Stdio::from(err_file)),
-            Err(_) => (Stdio::from(file), Stdio::null()),
-        },
         Err(_) => (Stdio::null(), Stdio::null()),
-    };
+    }
+}
 
-    let mut cmd = Command::new(&bin);
+// Called under DaemonChild::startup by both startup and update recovery.
+async fn start_daemon(
+    state: &DaemonChild,
+    bin: &Path,
+    addr: SocketAddr,
+    client: &reqwest::Client,
+    timeout: Duration,
+    expected_version: Option<&str>,
+) -> Option<String> {
+    let (stdout, stderr) = daemon_log_stdio();
+    let mut cmd = Command::new(bin);
     cmd.arg("daemon")
+        .env("FLOCK_ADDR", addr.to_string())
         .stdin(Stdio::null())
-        .stdout(stdout_cfg)
-        .stderr(stderr_cfg);
+        .stdout(stdout)
+        .stderr(stderr);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
+    let pid = state.spawn_if_idle(&mut cmd, addr)?;
+    wait_for_owned_daemon(state, pid, addr, client, timeout, expected_version).await
+}
 
-    match cmd.spawn()
-    {
-        Ok(child) => {
-            if let Some(state) = app.try_state::<DaemonChild>() {
-                if let Ok(mut guard) = state.0.lock() {
-                    *guard = Some(child);
-                }
+async fn wait_for_owned_daemon(
+    state: &DaemonChild,
+    pid: u32,
+    addr: SocketAddr,
+    client: &reqwest::Client,
+    timeout: Duration,
+    expected_version: Option<&str>,
+) -> Option<String> {
+    let ready = tokio::time::timeout(timeout, async {
+        loop {
+            if !state.owns(pid) {
+                return None;
             }
-            // Wait briefly for daemon startup
-            for _ in 0..10 {
-                tokio::time::sleep(Duration::from_millis(250)).await;
-                if client
-                    .get(&health_url)
-                    .send()
-                    .await
-                    .map(|r| r.status().is_success())
-                    .unwrap_or(false)
+            if let Some((version, reported)) = probe_daemon(state, client, addr).await {
+                if expected_version
+                    .is_some_and(|v| version.trim().trim_start_matches(['v', 'V']) != v)
                 {
-                    break;
+                    return None;
                 }
+                return (reported == pid && state.owns(pid)).then_some(version);
             }
+            tokio::time::sleep(Duration::from_millis(200)).await;
         }
-        Err(_) => {
-            // Daemon binary not installed yet; UI and tray handle offline state gracefully.
-        }
+    })
+    .await
+    .ok()
+    .flatten();
+    if ready.is_none() {
+        state.stop_owned(Some(pid));
     }
+    ready
+}
+
+async fn ensure_daemon_running(app: AppHandle) {
+    let (Ok(addr), Ok(client)) = (daemon_addr(), daemon_client(Duration::from_secs(3))) else {
+        return;
+    };
+    let state = app.state::<DaemonChild>();
+    let _startup = state.startup.lock().await;
+    if state.is_exiting() {
+        return;
+    }
+    let Some(bin) = resolve_flock_binary() else {
+        return;
+    };
+    #[cfg(windows)]
+    {
+        let path = bin.clone();
+        tokio::task::spawn_blocking(move || ensure_flock_dir_on_user_path(&path));
+    }
+    if let Some((version, _)) = probe_daemon(&state, &client, addr).await {
+        if updater::is_newer_version(&version, env!("CARGO_PKG_VERSION")) {
+            updater::restart_daemon_service_and_wait(&state, &client, addr, Duration::from_secs(8))
+                .await;
+        }
+        return;
+    }
+    start_daemon(&state, &bin, addr, &client, Duration::from_secs(8), None).await;
 }
 
 async fn refresh_status_from_rest(app: &AppHandle, client: &reqwest::Client) {
-    let url = format!("{}/api/v1/status?passive=1", flock_http_url());
+    let Ok(addr) = daemon_addr() else { return };
+    let state = app.state::<DaemonChild>();
+    // Coalesce bursts of delivery events while checking an external daemon.
+    let Ok(_refresh) = state.refresh.try_lock() else {
+        return;
+    };
+    if ready_pid(&state, client, addr).await.is_none() {
+        return;
+    }
+    let url = format!("http://{addr}/api/v1/status?passive=1");
     if let Ok(resp) = with_auth(client.get(&url).header("x-flock-passive", "1"))
         .send()
         .await
     {
+        if !resp.status().is_success() {
+            return;
+        }
         if let Ok(status) = resp.json::<StatusResponse>().await {
             if let Some(handles) = app.try_state::<TrayHandles>() {
                 if let Ok(mut snap) = handles.snapshot.lock() {
@@ -2766,54 +3191,52 @@ async fn refresh_status_from_rest(app: &AppHandle, client: &reqwest::Client) {
     }
 }
 
-async fn toggle_sleep_via_rest(app: AppHandle) {
-    let is_sleeping = app
+async fn tray_control(app: AppHandle, sleep: bool) {
+    let Some(snapshot) = app
         .try_state::<TrayHandles>()
-        .and_then(|h| h.snapshot.lock().ok().map(|s| s.sleeping))
-        .unwrap_or(false);
-
-    let endpoint = if is_sleeping {
-        format!("{}/api/v1/control/wake", flock_http_url())
-    } else {
-        format!("{}/api/v1/control/sleep", flock_http_url())
+        .and_then(|h| h.snapshot.lock().ok().map(|s| s.clone()))
+    else {
+        return;
     };
-
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(3))
-        .build()
-        .unwrap_or_default();
-
-    let req = if is_sleeping {
-        with_auth(client.post(&endpoint))
-    } else {
-        with_auth(client.post(&endpoint)).json(&serde_json::json!({ "force": false }))
+    let Some(action) = snapshot.control(sleep) else {
+        return;
     };
-
-    if req.send().await.is_ok() {
+    let (Ok(addr), Ok(client)) = (daemon_addr(), daemon_client(Duration::from_secs(3))) else {
+        return;
+    };
+    if ready_pid(&app.state::<DaemonChild>(), &client, addr)
+        .await
+        .is_none()
+    {
+        return;
+    }
+    let mut req = with_auth(client.post(format!("http://{addr}/api/v1/control/{action}")));
+    if action == "sleep" {
+        req = req.json(&serde_json::json!({ "force": false }));
+    }
+    if control_succeeded(req).await {
         refresh_status_from_rest(&app, &client).await;
+        if !sleep {
+            let _ = app.emit("flock:pause-toggled", !snapshot.paused);
+        }
     }
 }
 
-async fn toggle_pause_via_rest(app: AppHandle) {
-    let is_paused = app
-        .try_state::<TrayHandles>()
-        .and_then(|h| h.snapshot.lock().ok().map(|s| s.paused))
-        .unwrap_or(false);
+async fn control_succeeded(req: reqwest::RequestBuilder) -> bool {
+    req.send()
+        .await
+        .is_ok_and(|resp| resp.status().is_success())
+}
 
-    let endpoint = if is_paused {
-        format!("{}/api/v1/control/resume", flock_http_url())
-    } else {
-        format!("{}/api/v1/control/pause", flock_http_url())
-    };
-
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(3))
-        .build()
-        .unwrap_or_default();
-
-    if with_auth(client.post(&endpoint)).send().await.is_ok() {
-        refresh_status_from_rest(&app, &client).await;
-        let _ = app.emit("flock:pause-toggled", !is_paused);
+impl TrayStatusSnapshot {
+    fn control(&self, sleep: bool) -> Option<&'static str> {
+        match (self.online, sleep, self.sleeping, self.paused) {
+            (false, ..) | (_, false, true, _) => None,
+            (_, true, true, _) => Some("wake"),
+            (_, true, false, _) => Some("sleep"),
+            (_, false, _, true) => Some("resume"),
+            (_, false, _, false) => Some("pause"),
+        }
     }
 }
 
@@ -2894,20 +3317,10 @@ fn handle_ws_event(app: &AppHandle, raw: &str, client: &reqwest::Client) {
                     .unwrap_or("")
                     .to_ascii_lowercase();
                 if status == "failed" {
-                    let target = payload
-                        .get("target_peer")
-                        .or_else(|| payload.get("peer_id"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("peer");
-                    let err = payload
-                        .get("last_error")
-                        .or_else(|| payload.get("error"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("Delivery could not be dispatched");
                     notify_user(
                         app,
-                        &format!("Flock Delivery Failed ({})", target),
-                        err,
+                        "Flock Delivery Failed",
+                        "Check delivery details in Flock.",
                     );
                 }
             }
@@ -2975,57 +3388,129 @@ fn handle_ws_event(app: &AppHandle, raw: &str, client: &reqwest::Client) {
 }
 
 async fn run_ws_listener(app: AppHandle) {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(3))
-        .build()
-        .unwrap_or_default();
-
+    let (Ok(addr), Ok(client)) = (daemon_addr(), daemon_client(Duration::from_secs(3))) else {
+        return;
+    };
     let mut backoff_secs = 1u64;
-
-    loop {
-        let ws_url = flock_ws_url_with_token();
-        match connect_async(&ws_url).await {
-            Ok((ws_stream, _)) => {
+    while !is_exiting(&app) {
+        if ready_pid(&app.state::<DaemonChild>(), &client, addr)
+            .await
+            .is_some()
+        {
+            let ws_url = flock_ws_url_with_token(addr, read_admin_token().as_deref());
+            if let Ok(Ok((ws_stream, _))) =
+                tokio::time::timeout(Duration::from_secs(4), connect_async(&ws_url)).await
+            {
                 backoff_secs = 1;
-                if let Some(handles) = app.try_state::<TrayHandles>() {
-                    if let Ok(mut snap) = handles.snapshot.lock() {
-                        snap.online = true;
-                    }
-                }
-                update_tray_ui(&app);
                 refresh_status_from_rest(&app, &client).await;
-
                 let (_write, mut read) = ws_stream.split();
                 while let Some(msg) = read.next().await {
                     match msg {
-                        Ok(Message::Text(text)) => {
-                            handle_ws_event(&app, text.as_ref(), &client);
-                        }
+                        Ok(Message::Text(text)) => handle_ws_event(&app, text.as_ref(), &client),
                         Ok(Message::Close(_)) | Err(_) => break,
                         _ => {}
                     }
                 }
             }
-            Err(_) => {
-                if let Some(handles) = app.try_state::<TrayHandles>() {
-                    if let Ok(mut snap) = handles.snapshot.lock() {
-                        snap.online = false;
-                    }
-                }
-                update_tray_ui(&app);
+        }
+        if let Some(handles) = app.try_state::<TrayHandles>() {
+            if let Ok(mut snap) = handles.snapshot.lock() {
+                snap.online = false;
             }
         }
-
+        update_tray_ui(&app);
         tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
         backoff_secs = (backoff_secs * 2).min(6);
     }
 }
 
+// Per-profile OS lock. A second launch can only request focus, never supply
+// a URL, command line or working directory. A crash releases the file lock.
+struct DesktopInstance {
+    _lock: std::fs::File,
+    wake: PathBuf,
+}
+
+impl DesktopInstance {
+    fn acquire(home: &Path) -> std::io::Result<Option<Self>> {
+        use std::fs::TryLockError;
+        if !local_absolute(home) {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        #[cfg(windows)]
+        {
+            // Check existing ancestors before creating any missing subdirectory.
+            for dir in home.ancestors().collect::<Vec<_>>().into_iter().rev() {
+                match dir.symlink_metadata() {
+                    Ok(m) if m.is_dir() && !is_link(&m) => (),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+                    _ => return Err(io::ErrorKind::InvalidInput.into()),
+                }
+            }
+        }
+        std::fs::create_dir_all(home)?;
+        if !plain_directory(home) {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        let lock_path = home.join("desktop.lock");
+        let wake = home.join("desktop.wake");
+        if !regular_or_missing(&lock_path) {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(lock_path)?;
+        match lock.try_lock() {
+            Ok(()) => Ok(Some(Self { _lock: lock, wake })),
+            Err(TryLockError::WouldBlock) => {
+                match std::fs::File::create_new(wake) {
+                    Ok(_) => (),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+                    Err(e) => return Err(e),
+                }
+                Ok(None)
+            }
+            Err(TryLockError::Error(e)) => Err(e),
+        }
+    }
+
+    fn deliver_wake(path: &Path, show: impl FnOnce() -> bool) -> bool {
+        // A missing or not-yet-ready window must leave the marker pending.
+        regular_file(path) && show() && std::fs::remove_file(path).is_ok()
+    }
+}
+
+fn main_only(
+    handler: impl Fn(tauri::ipc::Invoke<Wry>) -> bool,
+) -> impl Fn(tauri::ipc::Invoke<Wry>) -> bool {
+    move |invoke| {
+        if invoke.message.webview().label() != "main" {
+            invoke
+                .resolver
+                .reject("Desktop commands require the main window");
+            return true;
+        }
+        handler(invoke)
+    }
+}
+
 pub fn run() {
+    let instance = match DesktopInstance::acquire(&flock_home_dir()) {
+        Ok(Some(instance)) => instance,
+        Ok(None) => return,
+        Err(err) => {
+            eprintln!("Cannot acquire Flock desktop lock ({:?})", err.kind());
+            return;
+        }
+    };
+    let wake = instance.wake.clone();
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
-        .manage(DaemonChild(Mutex::new(None)))
-        .invoke_handler(tauri::generate_handler![
+        .manage(DaemonChild::default())
+        .invoke_handler(main_only(tauri::generate_handler![
             get_daemon_urls,
             get_peer_avatars,
             hide_to_tray,
@@ -3036,15 +3521,10 @@ pub fn run() {
             updater::download_and_install_update,
             updater::open_external_url,
             updater::run_post_update_sync
-        ])
-        .setup(|app| {
-            let status_item = MenuItem::with_id(
-                app,
-                "status",
-                "flockd: Connecting...",
-                false,
-                None::<&str>,
-            )?;
+        ]))
+        .setup(move |app| {
+            let status_item =
+                MenuItem::with_id(app, "status", "flockd: Connecting...", false, None::<&str>)?;
             let sep1 = PredefinedMenuItem::separator(app)?;
             let toggle_item = MenuItem::with_id(
                 app,
@@ -3084,22 +3564,24 @@ pub fn run() {
                 .show_menu_on_left_click(false)
                 .tooltip("Flock — Agent Communication Bus")
                 .on_menu_event(|app, event| match event.id.as_ref() {
-                    "open_console" => show_main_window(app),
+                    "open_console" => {
+                        show_main_window(app);
+                    }
                     "toggle_pause" => {
                         let app_handle = app.clone();
                         tauri::async_runtime::spawn(async move {
-                            toggle_pause_via_rest(app_handle).await;
+                            tray_control(app_handle, false).await;
                         });
                     }
                     "toggle_sleep" => {
                         let app_handle = app.clone();
                         tauri::async_runtime::spawn(async move {
-                            toggle_sleep_via_rest(app_handle).await;
+                            tray_control(app_handle, true).await;
                         });
                     }
                     "quit" => {
                         if let Some(child) = app.try_state::<DaemonChild>() {
-                            child.kill_if_owned();
+                            child.shutdown();
                         }
                         app.exit(0);
                     }
@@ -3131,6 +3613,21 @@ pub fn run() {
                 locale: Mutex::new("en".to_string()),
             });
 
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                while !is_exiting(&handle) {
+                    if regular_file(&wake) {
+                        let app = handle.clone();
+                        let path = wake.clone();
+                        // Serialize with window close/hide and acknowledge only
+                        // after the window has actually been restored.
+                        let _ = handle.run_on_main_thread(move || {
+                            DesktopInstance::deliver_wake(&path, || show_main_window(&app));
+                        });
+                    }
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+            });
             let app_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 ensure_daemon_running(app_handle.clone()).await;
@@ -3141,25 +3638,491 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
-                api.prevent_close();
-                hide_main_window(window.app_handle());
+                if should_hide_on_close(window.label(), is_exiting(window.app_handle()))
+                    && hide_main_window(window.app_handle())
+                {
+                    api.prevent_close();
+                }
             }
         })
         .build(tauri::generate_context!())
         .expect("error while building Flock Desktop");
 
-    app.run(|app_handle, event| {
-        if let RunEvent::Exit = event {
-            if let Some(child) = app_handle.try_state::<DaemonChild>() {
-                child.kill_if_owned();
-            }
+    let mut instance = Some(instance);
+    app.run(move |app_handle, event| match event {
+        RunEvent::Exit => {
+            app_handle.state::<DaemonChild>().shutdown();
+            instance.take();
         }
+        #[cfg(target_os = "macos")]
+        RunEvent::Reopen { .. } => {
+            show_main_window(app_handle);
+        }
+        _ => {}
     });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn daemon_addresses_are_numeric_loopback_and_nonzero() {
+        assert_eq!(
+            parse_daemon_addr("").unwrap().to_string(),
+            "127.0.0.1:47200"
+        );
+        assert_eq!(
+            parse_daemon_addr("http://LOCALHOST:81")
+                .unwrap()
+                .to_string(),
+            "127.0.0.1:81"
+        );
+        assert_eq!(
+            parse_daemon_addr("[::1]:65535").unwrap().to_string(),
+            "[::1]:65535"
+        );
+        for raw in [
+            "127.0.0.1:0",
+            "localhost:65536",
+            "localhost:+80",
+            "[::1%1]:90",
+            "http://localhost:10/path",
+            "localhost:80?name=value",
+            "localhost:80#abc",
+            "localhost:42\n",
+            "http://localhost@localhost:80",
+            "https://127.0.0.1:80",
+            "0.0.0.0:5000",
+            "[::]:1234",
+            "192.0.2.1:443",
+            "example.org:443",
+            "file:///tmp",
+            "javascript:void(0)",
+            "127.1:80",
+        ] {
+            assert!(parse_daemon_addr(raw).is_err(), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn ws_query_value_is_encoded_as_one_field() {
+        let addr = parse_daemon_addr("127.0.0.1:8080").unwrap();
+        let url = flock_ws_url_with_token(addr, Some("sample_header_value & #"));
+        let parsed = reqwest::Url::parse(&url).unwrap();
+        assert_eq!(parsed.query_pairs().count(), 1);
+        assert_eq!(
+            parsed.query_pairs().next().unwrap().1,
+            "sample_header_value & #"
+        );
+        assert!(parsed.fragment().is_none());
+        assert_eq!(
+            flock_ws_url_with_token(addr, None),
+            "ws://127.0.0.1:8080/ws/ui"
+        );
+    }
+
+    #[test]
+    fn instance_recovers_after_owner_exits_without_running_destructors() {
+        const HOME_VAR: &str = "FLOCK_DESKTOP_TEST_LOCK_HOME";
+        if let Some(home) = std::env::var_os(HOME_VAR) {
+            let instance = DesktopInstance::acquire(Path::new(&home)).unwrap().unwrap();
+            std::fs::File::create_new(&instance.wake).unwrap();
+            // Skip Drop just as an abruptly terminated owner would.
+            std::process::exit(23);
+        }
+        let home = tempfile::tempdir().unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::instance_recovers_after_owner_exits_without_running_destructors",
+            ])
+            .env(HOME_VAR, home.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(23));
+        let next = DesktopInstance::acquire(home.path()).unwrap().unwrap();
+        assert!(DesktopInstance::deliver_wake(&next.wake, || true));
+        assert!(DesktopInstance::acquire(home.path()).unwrap().is_none());
+    }
+
+    #[test]
+    fn instance_lock_coalesces_wake_and_allows_relaunch_after_drop() {
+        let home = tempfile::tempdir().unwrap();
+        let first = DesktopInstance::acquire(home.path()).unwrap().unwrap();
+        assert!(!DesktopInstance::deliver_wake(&first.wake, || panic!(
+            "no wake requested"
+        )));
+        for _ in 0..2 {
+            assert!(DesktopInstance::acquire(home.path()).unwrap().is_none());
+        }
+        assert!(!DesktopInstance::deliver_wake(&first.wake, || false));
+        assert!(first.wake.is_file());
+        assert!(DesktopInstance::deliver_wake(&first.wake, || true));
+        assert!(!DesktopInstance::deliver_wake(&first.wake, || panic!(
+            "duplicate wake"
+        )));
+        drop(first);
+        assert!(DesktopInstance::acquire(home.path()).unwrap().is_some());
+    }
+
+    #[test]
+    fn daemon_ownership_blocks_duplicates_conflicts_and_late_spawn() {
+        if std::env::var_os("FLOCK_DESKTOP_TEST_CHILD").is_some() {
+            std::thread::sleep(Duration::from_secs(10));
+            return;
+        }
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "tests::daemon_ownership_blocks_duplicates_conflicts_and_late_spawn",
+        ])
+        .env("FLOCK_DESKTOP_TEST_CHILD", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = DaemonChild::default();
+        assert!(state.spawn_if_idle(&mut cmd, addr).is_none());
+        drop(listener);
+        let pid = state.spawn_if_idle(&mut cmd, addr).unwrap();
+        assert!(state.spawn_if_idle(&mut cmd, addr).is_none());
+        state.stop_owned(Some(pid.wrapping_add(1)));
+        assert!(state.owns(pid));
+        state.shutdown();
+        state.shutdown();
+        assert!(!state.owns(pid));
+        assert!(state.spawn_if_idle(&mut cmd, addr).is_none());
+    }
+
+    #[tokio::test]
+    async fn startup_timeout_reaps_only_the_owned_child() {
+        let addr = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "tests::daemon_ownership_blocks_duplicates_conflicts_and_late_spawn",
+        ])
+        .env("FLOCK_DESKTOP_TEST_CHILD", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+        let state = DaemonChild::default();
+        let pid = state.spawn_if_idle(&mut cmd, addr).unwrap();
+        let client = daemon_client(Duration::from_secs(1)).unwrap();
+        assert_eq!(
+            wait_for_owned_daemon(&state, pid, addr, &client, Duration::from_millis(100), None)
+                .await,
+            None
+        );
+        assert!(state.running_pid().is_none());
+        assert!(!state.is_exiting());
+    }
+
+    #[tokio::test]
+    async fn restart_reaps_healthy_child_reporting_the_wrong_version() {
+        const ENDPOINT_VAR: &str = "FLOCK_DESKTOP_TEST_RESTART_ADDR";
+        if let Ok(raw) = std::env::var(ENDPOINT_VAR) {
+            use std::io::Write;
+            let addr = parse_daemon_addr(&raw).unwrap();
+            let listener = TcpListener::bind(addr).unwrap();
+            let body = serde_json::json!({
+                "ok": true, "version": "1.0.0", "pid": std::process::id()
+            })
+            .to_string();
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut request = [0; 1024];
+                let n = socket.read(&mut request).unwrap();
+                assert!(request[..n].starts_with(b"GET /healthz "));
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+            std::thread::sleep(Duration::from_secs(10));
+            return;
+        }
+        let addr = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "tests::restart_reaps_healthy_child_reporting_the_wrong_version",
+        ])
+        .env(ENDPOINT_VAR, addr.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+        let state = DaemonChild::default();
+        let pid = state.spawn_if_idle(&mut cmd, addr).unwrap();
+        let timeout = Duration::from_secs(5);
+        let client = daemon_client(timeout).unwrap();
+        // The same legacy binary is acceptable for launch but cannot satisfy
+        // a restart which specifically requires the newly installed version.
+        let version = wait_for_owned_daemon(&state, pid, addr, &client, timeout, None).await;
+        assert_eq!(version.as_deref(), Some("1.0.0"));
+        assert!(state.owns(pid));
+        let restart =
+            wait_for_owned_daemon(&state, pid, addr, &client, timeout, Some("2.0.0")).await;
+        assert!(restart.is_none());
+        assert!(state.running_pid().is_none());
+        assert!(TcpListener::bind(addr).is_ok());
+    }
+
+    #[tokio::test]
+    async fn tray_control_reports_only_http_success() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let client = daemon_client(Duration::from_secs(2)).unwrap();
+        for (status, success) in [
+            ("204 No Content", true),
+            ("403 Forbidden", false),
+            ("502 Bad Gateway", false),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0; 1024];
+                let mut used = 0;
+                while !buf[..used].ends_with(b"\r\n\r\n") {
+                    let n = socket.read(&mut buf[used..]).await.unwrap();
+                    assert!(n > 0);
+                    used += n;
+                }
+                assert_eq!(&buf[..4], b"POST");
+                let reply =
+                    format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                socket.write_all(reply.as_bytes()).await.unwrap();
+                socket.shutdown().await.unwrap();
+            });
+            assert_eq!(
+                control_succeeded(client.post(format!("http://{addr}/control"))).await,
+                success
+            );
+            server.await.unwrap();
+        }
+    }
+
+    #[test]
+    fn daemon_reaps_early_exit_before_retry() {
+        let addr = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.arg("--list")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let state = DaemonChild::default();
+        let pid = state.spawn_if_idle(&mut cmd, addr).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while state.owns(pid) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!state.owns(pid));
+        assert!(state.spawn_if_idle(&mut cmd, addr).is_some());
+        state.shutdown();
+    }
+
+    #[test]
+    fn tray_and_close_follow_current_lifecycle_state() {
+        assert!(should_hide_on_close("main", false));
+        assert!(!should_hide_on_close("main", true));
+        assert!(!should_hide_on_close("other", false));
+        let mut snap = TrayStatusSnapshot::default();
+        assert_eq!(snap.control(true), None);
+        assert_eq!(snap.control(false), None);
+        snap.online = true;
+        assert_eq!(snap.control(false), Some("pause"));
+        assert_eq!(snap.control(true), Some("sleep"));
+        snap.paused = true;
+        assert_eq!(snap.control(false), Some("resume"));
+        snap.sleeping = true;
+        assert_eq!(snap.control(false), None);
+        assert_eq!(snap.control(true), Some("wake"));
+    }
+
+    #[test]
+    fn preferences_bound_theme_and_locale() {
+        assert!(validate_preferences("system", "zh-CN").is_ok());
+        assert!(validate_preferences("dark", "en").is_ok());
+        assert!(validate_preferences("unrecognized", "en").is_err());
+        assert!(validate_preferences("system", "zh_Hans_CN").is_ok());
+        for value in [
+            "",
+            "en\n",
+            "zh--CN",
+            "0123456789",
+            "en/US",
+            "123",
+            "1a-CN",
+            "a",
+        ] {
+            assert!(validate_preferences("light", value).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn harness_rejects_unknown_dispatch_and_unsafe_identifiers_before_launch() {
+        for sid in [
+            "--help", "../dir", "a/b", "a\\b", "a%2Fb", "a?b", "a#b", "a&b", "a\nb", "x; y",
+        ] {
+            assert_eq!(resolve_deep_link_url("codex", Some(sid)), None);
+            assert_eq!(resolve_deep_link_url("claude", Some(sid)), None);
+            assert_eq!(
+                open_in_harness("codex".into(), Some(sid.into()), None, None)
+                    .await
+                    .unwrap_err(),
+                "Invalid session ID"
+            );
+        }
+        assert!(valid_session_id("thread-123_4"));
+        assert!(!valid_session_id(&"a".repeat(257)));
+        assert!(open_in_harness("unknown".into(), None, None, None)
+            .await
+            .is_err());
+        assert!(
+            open_in_harness("codex".into(), None, None, Some("unknown".into()))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn waiting_webview_yields_the_daemon_startup_lock() {
+        let state = DaemonChild::default();
+        let client = daemon_client(Duration::from_secs(2)).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let startup = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            // Keep the HTTP request pending until startup gets the lock.
+            let _guard = tokio::time::timeout(Duration::from_millis(300), state.startup.lock())
+                .await
+                .expect("startup lock held during HTTP probe");
+            state.shutdown();
+            drop(socket);
+        };
+        let (result, ()) = tokio::join!(wait_for_endpoint(&state, &client, addr), startup);
+        assert_eq!(result.unwrap_err(), "Desktop is exiting");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn workspace_and_cache_reject_directory_junctions() {
+        use std::os::windows::process::CommandExt;
+        let home = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let junction = home.path().join("cache");
+        let status = Command::new(updater::windows_powershell())
+            .args(["-NoProfile", "-NonInteractive", "-Command",
+                "$ErrorActionPreference = 'Stop'; New-Item -ItemType Junction -Path $env:FLOCK_TEST_LINK -Target $env:FLOCK_TEST_ROOT | Out-Null"])
+            .env("FLOCK_TEST_LINK", &junction)
+            .env("FLOCK_TEST_ROOT", target.path())
+            .creation_flags(0x0800_0000)
+            .status().unwrap();
+        assert!(status.success());
+        assert!(validate_workspace(junction.to_str().unwrap()).is_err());
+        assert!(avatar_cache(home.path()).is_none());
+        assert!(!target.path().join("avatars").exists());
+        assert!(DesktopInstance::acquire(&junction.join("profile")).is_err());
+        assert!(!target.path().join("profile").exists());
+        std::fs::remove_dir(junction).unwrap();
+    }
+
+    #[test]
+    fn workspace_requires_existing_local_directory_without_traversal() {
+        let root = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        let dir = root.path().canonicalize().unwrap().join("demo dir");
+        #[cfg(windows)]
+        let dir = root.path().join("demo dir");
+        std::fs::create_dir(&dir).unwrap();
+        assert!(validate_workspace(dir.to_str().unwrap()).is_ok());
+        assert!(validate_workspace(dir.join("..").to_str().unwrap()).is_err());
+        assert!(validate_workspace(dir.join("absent").to_str().unwrap()).is_err());
+        for raw in ["relative", "../dir", "file:///dir", "folder\nname"] {
+            assert!(validate_workspace(raw).is_err());
+        }
+        #[cfg(windows)]
+        for raw in [
+            r"C:\repo\..\windows",
+            r"\\server\share",
+            r"\\?\C:\dir",
+            r"\\.\C:\dir",
+            r"C:\dir:stream",
+        ] {
+            assert!(!local_absolute(Path::new(raw)));
+        }
+    }
+
+    #[test]
+    fn local_reads_are_bounded_and_avatar_paths_stay_scoped() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("notes.txt");
+        std::fs::write(&path, "sample_header_value").unwrap();
+        assert!(read_bounded(&path, 3).is_err());
+        assert!(read_bounded(&path, 32).is_ok());
+        assert!(file_to_data_url(&path).is_none());
+        std::fs::create_dir(home.path().join("avatars")).unwrap();
+        let outside = home.path().join("outside.png");
+        assert!(local_avatar(home.path(), &outside).is_none());
+        assert!(local_avatar(home.path(), &home.path().join("avatars/../outside.png")).is_none());
+        std::fs::write(
+            home.path().join("peers.toml"),
+            "[[peers]]\nid = 'human'\navatar = 'notes.txt'",
+        )
+        .unwrap();
+        assert!(resolve_peers_toml_avatar(home.path(), "human").is_none());
+    }
+
+    #[test]
+    fn binaries_require_absolute_regular_files_and_expected_names() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("sample.exe");
+        std::fs::write(&path, "sample").unwrap();
+        assert!(allowed_binary(&path, &["sample.exe"]));
+        assert!(!allowed_binary(&path, &["different.exe"]));
+        assert!(!allowed_binary(Path::new("sample.exe"), &["sample.exe"]));
+        assert!(!allowed_binary(root.path(), &["sample.exe"]));
+        assert!(normalize_windows_path_entry(Path::new("dir;other")).is_none());
+        #[cfg(windows)]
+        {
+            assert!(allowed_binary(&path, &["SAMPLE.EXE"]));
+            let alias = root.path().join(r".\SAMPLE.EXE");
+            assert!(allowed_binary(&alias, &["sample.exe"]));
+            let lower = path.to_string_lossy().to_lowercase();
+            assert!(allowed_binary(Path::new(&lower), &["sample.exe"]));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_are_rejected_by_scoped_file_and_workspace_checks() {
+        use std::os::unix::fs::symlink;
+        let home = tempfile::tempdir().unwrap();
+        let target = home.path().join("notes.txt");
+        std::fs::write(&target, "sample").unwrap();
+        let link = home.path().join("alias");
+        symlink(&target, &link).unwrap();
+        assert!(read_bounded(&link, 100).is_err());
+        assert!(!allowed_binary(&link, &["alias"]));
+        let alias = home.path().join("workspace");
+        symlink(home.path(), &alias).unwrap();
+        assert!(validate_workspace(alias.to_str().unwrap()).is_err());
+    }
 
     #[test]
     fn shell_single_quote_handles_spaces_quotes_and_cjk() {
