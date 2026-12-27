@@ -204,6 +204,18 @@ pub struct ConsolidateReport {
     pub warnings: Vec<String>,
 }
 
+impl ConsolidateReport {
+    // The planner counts proposed removals. Both public transports report
+    // actual deletions and keep the preview in would_remove.
+    pub(crate) fn for_response(mut self) -> Self {
+        if self.dry_run {
+            self.removed = 0;
+            self.stale_removed = 0;
+        }
+        self
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ContextQuery {
     pub workspace: Option<String>,
@@ -1726,13 +1738,14 @@ pub async fn vault_consolidate(
     State(state): State<Arc<HubState>>,
     headers: HeaderMap,
     payload: Payload<ConsolidateRequest>,
-) -> Result<Json<ConsolidateReport>> {
+) -> Result<Response> {
     let Json(req) = payload.map_err(invalid_json)?;
     let store = VaultStore::from_state(&state);
     let cond = condition(&headers)?;
-    blocking(move || store.consolidate_if_match(&req, cond.as_deref()))
-        .await
-        .map(Json)
+    let report = blocking(move || store.consolidate_if_match(&req, cond.as_deref()))
+        .await?
+        .for_response();
+    Ok(tagged(&report.etag, &report))
 }
 pub async fn context_get(
     State(state): State<Arc<HubState>>,

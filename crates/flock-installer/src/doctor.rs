@@ -178,6 +178,78 @@ fn memory_check(name: &str, ok: bool, message: impl Into<String>) -> DoctorCheck
     }
 }
 
+// SQLite may create or update both sidecars even with -readonly. Use one
+// private snapshot for both SQL probes when an index has live WAL state.
+struct ProbeDir(std::path::PathBuf);
+
+impl Drop for ProbeDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn sqlite_input(db: &Path) -> io::Result<(std::path::PathBuf, Option<ProbeDir>)> {
+    let mut header = [0; 20];
+    if fs::File::open(db)?.read_exact(&mut header).is_err()
+        || &header[..16] != b"SQLite format 3\0"
+        || header[18..] != [2, 2]
+    {
+        return Ok((db.to_owned(), None));
+    }
+
+    let wal = db.with_extension("db-wal");
+    let shm = db.with_extension("db-shm");
+    // Immutable SQLite ignores committed WAL frames. Use it only on a
+    // checkpointed file with neither sidecar present.
+    if !wal.try_exists()?
+        && !shm.try_exists()?
+        && let Some(path) = db.to_str()
+    {
+        #[cfg(windows)]
+        let path = path.replace('\\', "/");
+        let path = path
+            .replace('%', "%25")
+            .replace('?', "%3F")
+            .replace('#', "%23");
+        return Ok((format!("file:{path}?immutable=1").into(), None));
+    }
+
+    let stamp = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("flock-doctor-{}-{stamp}", std::process::id()));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    }
+    #[cfg(not(unix))]
+    fs::create_dir(&dir)?;
+    let scratch = ProbeDir(dir);
+    let copy = scratch.0.join("index.db");
+    // SQLite rebuilds the transient shared-memory index from the WAL.
+    let revision = || -> io::Result<_> {
+        let wal_info = match fs::metadata(&wal) {
+            Ok(meta) => Some((meta.len(), meta.modified()?)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        Ok((fs::metadata(db)?.modified()?, wal_info))
+    };
+    let before = revision()?;
+    fs::copy(db, &copy)?;
+    if before.1.is_some() {
+        fs::copy(&wal, copy.with_extension("db-wal"))?;
+    }
+    if revision()? != before {
+        return Err(io::Error::other(
+            "index changed during snapshot; retry doctor",
+        ));
+    }
+    Ok((copy, Some(scratch)))
+}
+
 fn sqlite_command(sqlite: &Path, db: &Path, sql: &str) -> Command {
     let mut command = Command::new(sqlite);
     command
@@ -243,32 +315,33 @@ fn session_memory_checks(
         ),
     };
 
+    let wal_name = wal.file_name().unwrap().to_string_lossy();
     let wal_check = match fs::metadata(&wal) {
         Ok(meta) if meta.is_file() && meta.len() > MAX_WAL_BYTES => memory_check(
             "sessiongraph_wal",
             false,
             format!(
-                "index.db-wal is {} bytes (> 64 MiB); run flock sessiongraph maintenance vacuum",
+                "{wal_name} is {} bytes (> 64 MiB); run flock sessiongraph maintenance vacuum",
                 meta.len()
             ),
         ),
         Ok(meta) if meta.is_file() => memory_check(
             "sessiongraph_wal",
             true,
-            format!("index.db-wal is {} bytes", meta.len()),
+            format!("{wal_name} is {} bytes", meta.len()),
         ),
         Ok(_) => memory_check(
             "sessiongraph_wal",
             false,
-            "index.db-wal is not a regular file",
+            format!("{wal_name} is not a regular file"),
         ),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            memory_check("sessiongraph_wal", true, "No index.db-wal present")
+            memory_check("sessiongraph_wal", true, format!("No {wal_name} present"))
         }
         Err(e) => memory_check(
             "sessiongraph_wal",
             false,
-            format!("Cannot inspect index.db-wal: {e}"),
+            format!("Cannot inspect {wal_name}: {e}"),
         ),
     };
     let sync = sync_freshness(&dir, now);
@@ -291,8 +364,14 @@ fn session_sql_checks(
         )
     };
     if !readable {
-        return skipped(true, "Skipped: index.db unavailable");
+        let name = db.file_name().unwrap().to_string_lossy();
+        return skipped(true, &format!("Skipped: {name} unavailable"));
     }
+    let (input, _scratch) = match sqlite_input(db) {
+        Ok(input) => input,
+        Err(e) => return skipped(false, &format!("Cannot prepare read-only SQL checks: {e}")),
+    };
+    let db = input.as_path();
     let probe = sql(db, "PRAGMA quick_check;");
     if probe
         .as_ref()
@@ -325,7 +404,7 @@ fn session_sql_checks(
         Ok(v) if v > SESSION_SCHEMA => memory_check(
             schema,
             false,
-            format!("Schema {v} is newer than this client ({SESSION_SCHEMA}); update Flock"),
+            format!("SESSIONGRAPH_UNSUPPORTED_NEWER: Schema {v} is newer than this client ({SESSION_SCHEMA}); update Flock"),
         ),
         Ok(v) => memory_check(schema, true, format!("Schema {v}")),
         Err(e) => memory_check(
