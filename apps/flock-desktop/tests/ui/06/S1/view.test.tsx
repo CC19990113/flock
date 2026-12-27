@@ -175,6 +175,21 @@ describe("memory workbench states", () => {
       .toContain("BM25 · offline index");
   });
 
+  it.each([true, false])("refreshes ranking evidence even with no new cards (empty=%s)", empty => {
+    const first = readFeedPage({ ...recall, vectorUsed: true, vectorCount: 7 }, 0);
+    const page = readFeedPage({
+      ...recall, cards: empty ? [] : recall.cards, vector_used: false,
+      degraded: true, degraded_reason: "index offline",
+    }, first.nextOffset!, first);
+    const html = feedHtml(recall, { feed: page });
+    expect(html).not.toContain("Hybrid · 512d RRF");
+    expect(html).toContain("BM25 · index offline");
+    expect(page.vectorCount).toBeUndefined();
+    expect(page.totalChars).toBe(first.totalChars);
+    expect(page.estimatedTokens).toBe(first.estimatedTokens);
+    expect(page.cards).toEqual(first.cards);
+  });
+
   it("renders offline and error states before empty results or stale budgets", () => {
     const empty = { ...recall, cards: [], truncated: false, total: 0 };
     const failed = feedHtml(empty, { errorMsg: "503 unavailable" });

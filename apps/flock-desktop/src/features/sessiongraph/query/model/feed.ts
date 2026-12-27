@@ -80,12 +80,13 @@ export function readFeedPage(
       items = response.cards;
       page.cards = appendRows(page.cards, response.cards, retryHub);
       added = page.cards.length - (prior?.cards.length ?? 0);
+      // Ranking evidence belongs to this response, even on a stalled page.
+      page.vectorUsed = response.vectorUsed ?? response.vector_used;
+      page.vectorCount = response.vectorCount ?? response.vector_count;
+      page.vectorStatus = response.vectorStatus ?? response.vector_status;
       if (added || !prior) {
         page.totalChars += response.totalChars ?? 0;
         page.estimatedTokens += response.estimatedTokens ?? 0;
-        page.vectorUsed = response.vectorUsed ?? response.vector_used;
-        page.vectorCount = response.vectorCount ?? response.vector_count;
-        page.vectorStatus = response.vectorStatus ?? response.vector_status;
       }
       break;
     }

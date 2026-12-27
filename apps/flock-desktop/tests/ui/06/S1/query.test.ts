@@ -274,6 +274,17 @@ describe("workbench pagination", () => {
     expect(boundary.cards).toHaveLength(2);
   });
 
+  it("allows retry when a repeated page reaches the reported total", () => {
+    const first = readFeedPage({ ...recall, total: 4 }, 0);
+    const stalled = readFeedPage({ ...recall, total: 4 }, 2, first);
+    expect(stalled.status).toBe("cursor-stalled");
+    expect(stalled.retryOffset).toBe(2);
+    const done = readFeedPage({ ...overlap, total: 4 }, stalled.retryOffset!, stalled);
+    expect(done.status).toBe("clipped");
+    expect(done.cards).toHaveLength(3);
+    expect(done.retryOffset).toBeNull();
+  });
+
   it("isolates ALL node retries, preserving pagination and unrelated warnings", () => {
     const other = { ...warning, hubId: "hub-n", displayName: "North" };
     const first = readFeedPage({ ...recall, remoteErrors: [warning], degraded: true }, 0);
@@ -321,6 +332,7 @@ describe("workbench pagination", () => {
     for (const [response, status] of [
       [{ ...recall, cards: [] }, "cursor-stalled"],
       [recall, "cursor-stalled"],
+      [{ ...recall, total: 4 }, "cursor-stalled"],
       [{ ...overlap, total: 4 }, "clipped"],
       [{ ...overlap, truncated: false }, "complete"],
     ] as const) {

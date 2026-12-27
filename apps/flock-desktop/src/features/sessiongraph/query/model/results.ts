@@ -53,12 +53,11 @@ export function listProgress(
   const result = (status: QueryReadStatus, nextOffset: number | null = null) => ({ status, nextOffset, seen });
   if (!truncated) return result("complete");
   const next = offset + received;
-  if (!received || !Number.isSafeInteger(next) || next <= offset) {
+  if (repeated || !received || !Number.isSafeInteger(next) || next <= offset) {
     return result("cursor-stalled");
   }
   // A clipped snippet can set truncated even when the last row has been read.
   if (total != null && next >= total) return result("clipped");
-  if (repeated) return result("cursor-stalled");
   return result("ok", next);
 }
 
