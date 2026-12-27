@@ -249,6 +249,30 @@ fn scanner_indexes_children_separately_and_locates_the_right_work_record() {
 }
 
 #[test]
+fn malformed_agent_ids_cannot_inherit_parent_or_sibling_ownership() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().join("main/subagents");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("agent-a.jsonl");
+    let lines = r#"
+{"type":"user","agentId":"a:subagent:b","message":{"content":"unrelated"}}
+{"type":"user","agentId":"a/b","message":{"content":"unrelated"}}
+{"type":"user","agentId":"a\\b","message":{"content":"unrelated"}}
+{"type":"user","agentId":"A","message":{"content":"different case"}}
+{"type":"user","agentId":"a","message":{"content":"child"}}
+"#;
+    fs::write(&path, lines).unwrap();
+    let child = parse_claude_log_file(&path).unwrap();
+    assert_eq!(child.session_id.as_deref(), Some("main:subagent:a"));
+    assert_eq!(child.turn_count, 1);
+    assert_eq!(child.title.as_deref(), Some("child"));
+    let main = parse_claude_jsonl(&format!(
+        "{{\"type\":\"user\",\"sessionId\":\"main\",\"message\":{{\"content\":\"parent\"}}}}\n{lines}"
+    ));
+    assert_eq!(main.turn_count, 1);
+}
+
+#[test]
 fn sidechain_metadata_alone_identifies_the_child_without_using_message_ids() {
     let parsed = parse_claude_jsonl(
         r#"{"type":"user","isSidechain":true,"agentId":"child","sessionId":"main","parentUuid":"msg","sourceToolUseID":"use","message":{"content":"work"}}"#,

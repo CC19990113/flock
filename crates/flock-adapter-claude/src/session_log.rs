@@ -195,7 +195,11 @@ fn parse_reader(mut reader: impl BufRead, path: Option<&Path>) -> io::Result<Par
         }
 
         let kind = string_field(&record, "type").unwrap_or_default();
-        let agent = nonempty_field(&record, "agentId").filter(|id| valid_part(id));
+        let agent = nonempty_field(&record, "agentId");
+        // Invalid ownership must not silently inherit the current transcript.
+        if agent.is_some_and(|id| !valid_part(id)) {
+            continue;
+        }
         let explicit = record.get("isSidechain").and_then(Value::as_bool);
         if matches!(kind, "user" | "assistant" | "tool_result")
             || explicit.is_some()
