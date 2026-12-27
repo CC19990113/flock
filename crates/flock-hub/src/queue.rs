@@ -1,16 +1,16 @@
 use crate::state::HubState;
 use flock_core::{
-    now_unix_ms, now_unix_secs, AdapterDispatchRequest, AdapterRoutingContext, ChatMessage,
+    AdapterDispatchRequest, AdapterRoutingContext, ChatMessage, DEFAULT_MAX_AUTONOMOUS_HOPS,
     DeliveryRecord, DeliveryStatus, DispatchPreference, FlockError, HarnessRuntimeAdapter,
     PeerEndpoint, PeerProfile, Result, RunState, SendMessageRequest, SendMessageResponse,
-    SessionRef, SessionStrategy, TargetRoute, WsAdapterTransport, WsUiEvent,
-    DEFAULT_MAX_AUTONOMOUS_HOPS,
+    SessionRef, SessionStrategy, TargetRoute, WsAdapterTransport, WsUiEvent, now_unix_ms,
+    now_unix_secs,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::time::{sleep_until, Instant};
+use tokio::time::{Instant, sleep_until};
 use uuid::Uuid;
 
 const ECHO_GUARD_WINDOW_MS: i64 = 60_000;
@@ -94,7 +94,9 @@ async fn validate_and_enqueue_inner(
         .clone()
         .or_else(|| {
             req.targets.iter().find_map(|t| match &t.session_strategy {
-                SessionStrategy::New { title: Some(tit), .. } => {
+                SessionStrategy::New {
+                    title: Some(tit), ..
+                } => {
                     let trimmed = tit.trim();
                     if trimmed.is_empty() {
                         None
@@ -149,16 +151,31 @@ async fn validate_and_enqueue_inner(
         .and_then(|id| state.store.get_room(id).ok().flatten());
     let existed = existing_room_before.is_some();
 
+    // Validate the parent before creating a room or inheriting hops or session affinity.
+    let parent_msg = match req.reply_to.as_deref() {
+        Some(id) => Some(
+            state
+                .store
+                .get_message(id)?
+                .filter(|m| Some(m.room_id.as_str()) == resolved_room_id.as_deref())
+                .ok_or_else(|| {
+                    FlockError::InvalidRequest(
+                        "reply_to must identify a message in this room".into(),
+                    )
+                })?,
+        ),
+        None => None,
+    };
+
     // Pre-enqueue guard: validate callability and CloudPull room opt-in BEFORE ensure_room(),
     // so a rejected send can never create an orphan room or partial state.
     for target in &req.targets {
         if target.peer_id.trim().eq_ignore_ascii_case("human") {
             continue;
         }
-        let target_peer = state
-            .store
-            .resolve_peer(&target.peer_id)?
-            .ok_or_else(|| FlockError::NotFound(format!("unknown target peer '{}'", target.peer_id)))?;
+        let target_peer = state.store.resolve_peer(&target.peer_id)?.ok_or_else(|| {
+            FlockError::NotFound(format!("unknown target peer '{}'", target.peer_id))
+        })?;
         if target_peer.harness_kind == flock_core::HarnessKind::Antigravity
             && let SessionStrategy::Existing { session_id, .. } = &target.session_strategy
             && !flock_adapter_antigravity::validate_session_id(session_id)
@@ -175,9 +192,9 @@ async fn validate_and_enqueue_inner(
         }
         if matches!(target_peer.endpoint, PeerEndpoint::CloudPull { .. }) {
             let room_label = resolved_room_id.as_deref().unwrap_or("<new>");
-            let opted_in = existing_room_before.as_ref().is_some_and(|room| {
-                room.cloud_opt_in_peers.iter().any(|p| p == &target_peer.id)
-            });
+            let opted_in = existing_room_before
+                .as_ref()
+                .is_some_and(|room| room.cloud_opt_in_peers.iter().any(|p| p == &target_peer.id));
             if !opted_in {
                 return Err(FlockError::PermissionDenied(format!(
                     "room '{}' has not opted in for cloud peer '{}'",
@@ -216,16 +233,13 @@ async fn validate_and_enqueue_inner(
         }
     }
 
-    if existed {
-        if let Some(ref new_title) = explicit_title {
-            if room.title == room.id || room.title.starts_with("Room ") {
-                if let Some(updated) = state.store.update_room(&room.id, Some(new_title), None)? {
-                    room = updated;
-                    state.broadcast_ui(WsUiEvent::RoomUpdated(room.clone()));
-                }
-            }
-        }
-    } else {
+    if !existed {
+        state.broadcast_ui(WsUiEvent::RoomUpdated(room.clone()));
+    } else if let Some(ref new_title) = explicit_title
+        && (room.title == room.id || room.title.starts_with("Room "))
+        && let Some(updated) = state.store.update_room(&room.id, Some(new_title), None)?
+    {
+        room = updated;
         state.broadcast_ui(WsUiEvent::RoomUpdated(room.clone()));
     }
 
@@ -234,14 +248,6 @@ async fn validate_and_enqueue_inner(
     // Compute autonomous hop count (reset across quiet inter-round gaps so multi-round rooms never brick)
     let latest_room_msg = if !is_human {
         state.store.list_room_messages(&room.id, 1)?.pop()
-    } else {
-        None
-    };
-    let parent_msg = if !is_human {
-        match req.reply_to.as_deref() {
-            Some(parent_id) => state.store.get_message(parent_id)?,
-            None => None,
-        }
     } else {
         None
     };
@@ -272,6 +278,9 @@ async fn validate_and_enqueue_inner(
 
     for target in &req.targets {
         if target.peer_id.trim().eq_ignore_ascii_case("human") {
+            if is_human && req.targets.len() > 1 {
+                continue;
+            }
             if is_human {
                 return Err(FlockError::InvalidRequest(
                     "human cannot send a message to human".to_string(),
@@ -299,6 +308,9 @@ async fn validate_and_enqueue_inner(
                     )));
                 }
             }
+            if validated_targets.iter().any(|(_, p, _)| p.is_none()) {
+                continue;
+            }
             validated_targets.push((
                 TargetRoute {
                     peer_id: "human".to_string(),
@@ -310,11 +322,22 @@ async fn validate_and_enqueue_inner(
             continue;
         }
 
-        let target_peer = state
-            .store
-            .resolve_peer(&target.peer_id)?
-            .ok_or_else(|| FlockError::NotFound(format!("unknown target peer '{}'", target.peer_id)))?;
+        let target_peer = state.store.resolve_peer(&target.peer_id)?.ok_or_else(|| {
+            FlockError::NotFound(format!("unknown target peer '{}'", target.peer_id))
+        })?;
         let canonical_target_id = target_peer.id.clone();
+        if !is_human && from_peer == canonical_target_id {
+            let self_echo = match &target.session_strategy {
+                SessionStrategy::Auto => true,
+                SessionStrategy::Existing { session_id, .. } => {
+                    sanitized_from_session.as_deref() == Some(session_id.trim())
+                }
+                SessionStrategy::New { .. } => false,
+            };
+            if self_echo {
+                continue;
+            }
+        }
 
         if !target_peer.permissions.can_be_called {
             return Err(FlockError::PermissionDenied(format!(
@@ -322,22 +345,20 @@ async fn validate_and_enqueue_inner(
             )));
         }
 
-        if !is_human {
-            if let Some(ref allowed) = target_peer.permissions.allowed_callers {
-                let caller_allowed = allowed.iter().any(|c| {
-                    c == &from_peer
-                        || state
-                            .store
-                            .resolve_peer(c)
-                            .ok()
-                            .flatten()
-                            .is_some_and(|p| p.id == from_peer)
-                });
-                if !caller_allowed {
-                    return Err(FlockError::PermissionDenied(format!(
-                        "peer '{from_peer}' is not in allowed_callers of '{canonical_target_id}'"
-                    )));
-                }
+        if !is_human && let Some(ref allowed) = target_peer.permissions.allowed_callers {
+            let caller_allowed = allowed.iter().any(|c| {
+                c == &from_peer
+                    || state
+                        .store
+                        .resolve_peer(c)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|p| p.id == from_peer)
+            });
+            if !caller_allowed {
+                return Err(FlockError::PermissionDenied(format!(
+                    "peer '{from_peer}' is not in allowed_callers of '{canonical_target_id}'"
+                )));
             }
         }
 
@@ -384,36 +405,16 @@ async fn validate_and_enqueue_inner(
         .await?;
 
         // Echo guard for autonomous peers
-        if !is_human {
-            if from_peer == canonical_target_id {
-                match &target.session_strategy {
-                    SessionStrategy::Auto => {
-                        return Err(FlockError::EchoGuard(format!(
-                            "peer '{from_peer}' cannot self-send with Auto session strategy"
-                        )));
-                    }
-                    SessionStrategy::Existing { session_id, .. }
-                        if sanitized_from_session.as_deref() == Some(session_id.as_str()) =>
-                    {
-                        return Err(FlockError::EchoGuard(format!(
-                            "peer '{from_peer}' cannot send to its own session '{session_id}'"
-                        )));
-                    }
-                    _ => {}
-                }
-            }
-
-            if !normalized_content.is_empty() {
-                let is_echo = recent_msgs.iter().any(|m| {
-                    (now_ms - m.created_at) <= ECHO_GUARD_WINDOW_MS
-                        && m.content.trim() == normalized_content
-                        && (m.from_peer == from_peer || m.from_peer == canonical_target_id)
-                });
-                if is_echo {
-                    return Err(FlockError::EchoGuard(format!(
-                        "duplicate or echoed message between '{from_peer}' and '{canonical_target_id}' suppressed"
-                    )));
-                }
+        if !is_human && !normalized_content.is_empty() {
+            let is_echo = recent_msgs.iter().any(|m| {
+                (now_ms - m.created_at) <= ECHO_GUARD_WINDOW_MS
+                    && m.content.trim() == normalized_content
+                    && (m.from_peer == from_peer || m.from_peer == canonical_target_id)
+            });
+            if is_echo {
+                return Err(FlockError::EchoGuard(format!(
+                    "duplicate or echoed message between '{from_peer}' and '{canonical_target_id}' suppressed"
+                )));
             }
         }
 
@@ -421,7 +422,19 @@ async fn validate_and_enqueue_inner(
             peer_id: canonical_target_id,
             session_strategy: target.session_strategy.clone(),
         };
+        if validated_targets.iter().any(|(route, _, sid)| {
+            route.peer_id == canonical_target.peer_id
+                && (route.session_strategy == canonical_target.session_strategy
+                    || (sid.is_some() && *sid == resolved_session))
+        }) {
+            continue;
+        }
         validated_targets.push((canonical_target, Some(target_peer), resolved_session));
+    }
+    if validated_targets.is_empty() {
+        return Err(FlockError::EchoGuard(format!(
+            "peer '{from_peer}' cannot send to its own session"
+        )));
     }
 
     let message = ChatMessage {
@@ -436,10 +449,10 @@ async fn validate_and_enqueue_inner(
         created_at: now_ms,
     };
     state.store.insert_message(&message)?;
-    if let Some(ref caller) = caller_profile {
-        if let Some(adapter) = state.runtime_adapter(caller.harness_kind) {
-            adapter.on_outbound_message(&from_peer, &message).await;
-        }
+    if let Some(ref caller) = caller_profile
+        && let Some(adapter) = state.runtime_adapter(caller.harness_kind)
+    {
+        adapter.on_outbound_message(&from_peer, &message).await;
     }
     state.broadcast_ui(WsUiEvent::MessageCreated(message.clone()));
 
@@ -505,9 +518,11 @@ async fn validate_and_enqueue_inner(
                     SessionStrategy::Existing { session_id, .. } => state
                         .hub_inbox
                         .has_room_peer_waiter(&room.id, &tp.id, Some(session_id)),
-                    SessionStrategy::Auto => {
-                        state.hub_inbox.has_room_peer_waiter(&room.id, &tp.id, None)
-                    }
+                    SessionStrategy::Auto => state.hub_inbox.has_room_peer_waiter(
+                        &room.id,
+                        &tp.id,
+                        resolved_session.as_deref(),
+                    ),
                 }
             })
         };
@@ -567,7 +582,7 @@ async fn validate_and_enqueue_inner(
     }
     state.schedule_background_index();
 
-    let hints = build_send_workspace_hints(&state, &deliveries).await;
+    let hints = build_send_workspace_hints(state, &deliveries).await;
 
     Ok(SendMessageResponse {
         message_id: message.id,
@@ -660,7 +675,10 @@ async fn format_missing_workspace_hint(
         peer.id, peer.id, sg_src
     );
     if !matches!(peer.endpoint, PeerEndpoint::Remote { .. }) {
-        let stored_sessions = state.store.list_sessions(Some(&peer.id)).unwrap_or_default();
+        let stored_sessions = state
+            .store
+            .list_sessions(Some(&peer.id))
+            .unwrap_or_default();
         let ws_vals = state
             .list_known_workspaces_for_peer(&peer.id, &stored_sessions, 5)
             .await;
@@ -727,13 +745,12 @@ fn is_session_owned_by_other_peer(
     {
         return false;
     }
-    if let Ok(all_sessions) = state.store.list_sessions(None) {
-        if all_sessions
+    if let Ok(all_sessions) = state.store.list_sessions(None)
+        && all_sessions
             .iter()
             .any(|s| s.session_id == trimmed && s.peer_id != peer_id)
-        {
-            return true;
-        }
+    {
+        return true;
     }
     if recent_msgs
         .iter()
@@ -885,38 +902,35 @@ async fn resolve_initial_session(
             let mut fallback_room_workspace: Option<String> = None;
 
             // 1. Reply-to affinity: if replying to a specific message from `peer`, route back to its `from_session`
-            if let Some(parent_id) = reply_to {
-                if let Some(parent) = state.store.get_message(parent_id)? {
-                    if parent.from_peer == peer.id {
-                        if let Some(sid) = parent.from_session.filter(|s| !s.trim().is_empty()) {
-                            if !is_session_owned_by_other_peer(
-                                state,
-                                &peer.id,
-                                &sid,
-                                room_id,
-                                &room_msgs,
-                                &recent_deliveries,
-                            ) {
-                                let can_resume = if peer.permissions.allow_new_session
-                                    && let Some(adapter) = state.runtime_adapter(peer.harness_kind)
-                                {
-                                    adapter.can_resume_session(peer, &sid).await
-                                } else {
-                                    true
-                                };
-                                if can_resume {
-                                    return Ok(Some(sid));
-                                }
-                                if fallback_room_workspace.is_none()
-                                    && let Some(ws) =
-                                        state.resolve_session_workspace(&peer.id, &sid).await
-                                    && !is_scratch_or_sentinel_workspace(&ws)
-                                {
-                                    fallback_room_workspace = Some(ws);
-                                }
-                            }
-                        }
-                    }
+            if let Some(parent_id) = reply_to
+                && let Some(parent) = state.store.get_message(parent_id)?
+                && parent.room_id == room_id
+                && parent.from_peer == peer.id
+                && let Some(sid) = parent.from_session.filter(|s| !s.trim().is_empty())
+                && !is_session_owned_by_other_peer(
+                    state,
+                    &peer.id,
+                    &sid,
+                    room_id,
+                    &room_msgs,
+                    &recent_deliveries,
+                )
+            {
+                let can_resume = if peer.permissions.allow_new_session
+                    && let Some(adapter) = state.runtime_adapter(peer.harness_kind)
+                {
+                    adapter.can_resume_session(peer, &sid).await
+                } else {
+                    true
+                };
+                if can_resume {
+                    return Ok(Some(sid));
+                }
+                if fallback_room_workspace.is_none()
+                    && let Some(ws) = state.resolve_session_workspace(&peer.id, &sid).await
+                    && !is_scratch_or_sentinel_workspace(&ws)
+                {
+                    fallback_room_workspace = Some(ws);
                 }
             }
 
@@ -1084,7 +1098,11 @@ fn workspace_paths_match(a: &str, b: &str) -> bool {
     fn norm(p: &str) -> String {
         let t = p.trim().replace('\\', "/");
         let t = t.trim_end_matches('/');
-        if t.is_empty() { "/".to_string() } else { t.to_string() }
+        if t.is_empty() {
+            "/".to_string()
+        } else {
+            t.to_string()
+        }
     }
     norm(a) == norm(b)
 }
@@ -1253,17 +1271,25 @@ pub async fn run_queue_tick(state: &Arc<HubState>) -> Result<Option<Instant>> {
     }
 
     if paused {
+        let _guard = state.lock_delivery_updates();
+        if !state.store.is_paused()? {
+            state.queue_notify.notify_one();
+            return Ok(None);
+        }
         let paused_reason = "global_paused: Flock global kill switch is active";
         for d in pending {
-            if delivery_targets_cloud_pull(state, &d) {
+            if delivery_targets_cloud_pull(state, &d)
+                || state.store.get_delivery(&d.id)?.as_ref() != Some(&d)
+            {
                 continue;
             }
-            if d.status == DeliveryStatus::Debouncing
-                || d.status == DeliveryStatus::Queued
-                || (d.status == DeliveryStatus::WaitingIdle
-                    && d.wait_reason.as_deref() != Some(paused_reason))
-            {
-                if let Some(updated) = state.store.update_delivery(
+            let needs_update = matches!(
+                d.status,
+                DeliveryStatus::Debouncing | DeliveryStatus::Queued
+            ) || (d.status == DeliveryStatus::WaitingIdle
+                && d.wait_reason.as_deref() != Some(paused_reason));
+            if needs_update
+                && let Some(updated) = state.store.update_delivery(
                     &d.id,
                     DeliveryStatus::WaitingIdle,
                     None,
@@ -1271,14 +1297,14 @@ pub async fn run_queue_tick(state: &Arc<HubState>) -> Result<Option<Instant>> {
                     None,
                     Some(None),
                     None,
-                )? {
-                    let updated = state
-                        .store
-                        .set_delivery_wait_reason(&updated.id, Some(paused_reason))?
-                        .unwrap_or(updated);
-                    state.broadcast_ui(WsUiEvent::DeliveryUpdated(updated.clone()));
-                    notify_origin_delivery_status(state, &updated);
-                }
+                )?
+            {
+                let updated = state
+                    .store
+                    .set_delivery_wait_reason(&updated.id, Some(paused_reason))?
+                    .unwrap_or(updated);
+                state.broadcast_ui(WsUiEvent::DeliveryUpdated(updated.clone()));
+                notify_origin_delivery_status(state, &updated);
             }
         }
         return Ok(None);
@@ -1297,46 +1323,50 @@ pub async fn run_queue_tick(state: &Arc<HubState>) -> Result<Option<Instant>> {
         if delivery_targets_cloud_pull(state, &d) {
             continue;
         }
-        if let Some(retry_at) = d.next_retry_at {
-            if retry_at > now_ms {
-                earliest_deadline_ms =
-                    Some(earliest_deadline_ms.map_or(retry_at, |m| m.min(retry_at)));
-                continue;
-            }
+        if let Some(retry_at) = d.next_retry_at
+            && retry_at > now_ms
+        {
+            earliest_deadline_ms = Some(earliest_deadline_ms.map_or(retry_at, |m| m.min(retry_at)));
+            continue;
         }
-        if d.target_session.is_none() && matches!(d.session_strategy, SessionStrategy::Auto) {
-            if let Ok(Some(peer)) = state.store.get_peer(&d.target_peer) {
-                let msg = state.store.get_message(&d.message_id).ok().flatten();
-                let reply_to = msg.as_ref().and_then(|m| m.reply_to.as_deref());
-                let from_peer = msg
-                    .as_ref()
-                    .map(|m| m.from_peer.as_str())
-                    .unwrap_or(d.from_peer.as_str());
-                let from_session = msg.as_ref().and_then(|m| m.from_session.as_deref());
-                if let Ok(Some(resolved)) = resolve_initial_session(
-                    state,
-                    &peer,
-                    &d.session_strategy,
-                    &d.room_id,
-                    reply_to,
-                    from_peer,
-                    from_session,
-                )
-                .await
-                {
-                    if let Ok(Some(updated)) = state.store.update_delivery(
-                        &d.id,
-                        d.status,
-                        Some(&resolved),
-                        None,
-                        None,
-                        None,
-                        None,
-                    ) {
-                        d = updated;
-                    } else {
-                        d.target_session = Some(resolved);
-                    }
+        if d.target_session.is_none()
+            && matches!(d.session_strategy, SessionStrategy::Auto)
+            && let Ok(Some(peer)) = state.store.get_peer(&d.target_peer)
+        {
+            let msg = state.store.get_message(&d.message_id).ok().flatten();
+            let reply_to = msg.as_ref().and_then(|m| m.reply_to.as_deref());
+            let from_peer = msg
+                .as_ref()
+                .map(|m| m.from_peer.as_str())
+                .unwrap_or(d.from_peer.as_str());
+            let from_session = msg.as_ref().and_then(|m| m.from_session.as_deref());
+            if let Ok(Some(resolved)) = resolve_initial_session(
+                state,
+                &peer,
+                &d.session_strategy,
+                &d.room_id,
+                reply_to,
+                from_peer,
+                from_session,
+            )
+            .await
+            {
+                let _guard = state.lock_delivery_updates();
+                if state.store.get_delivery(&d.id)?.as_ref() != Some(&d) {
+                    continue;
+                }
+                if let Some(updated) = state.store.update_delivery(
+                    &d.id,
+                    d.status,
+                    Some(&resolved),
+                    None,
+                    None,
+                    None,
+                    None,
+                )? {
+                    d = updated;
+                } else {
+                    continue;
                 }
             }
         }
@@ -1352,7 +1382,11 @@ pub async fn run_queue_tick(state: &Arc<HubState>) -> Result<Option<Instant>> {
 
     for ((peer_id, session_key), deliveries) in groups {
         let Some(peer) = state.store.get_peer(&peer_id)? else {
+            let _guard = state.lock_delivery_updates();
             for d in deliveries {
+                if state.store.get_delivery(&d.id)?.as_ref() != Some(&d) {
+                    continue;
+                }
                 if let Some(updated) = state.store.update_delivery(
                     &d.id,
                     DeliveryStatus::Failed,
@@ -1391,15 +1425,32 @@ pub async fn run_queue_tick(state: &Arc<HubState>) -> Result<Option<Instant>> {
         {
             is_idle = true;
         }
-        if !is_idle {
-            // Busy / WaitingApproval / Offline / AppOnly without waiter -> persist reason and notify origin hub.
-            let reason = describe_wait_reason(state, &peer, &session_key).await;
-            for d in deliveries {
+        let wait_reason = if is_idle {
+            None
+        } else {
+            Some(describe_wait_reason(state, &peer, &session_key).await)
+        };
+
+        // A room ACK, pause, or concurrent tick may have won while the adapter was probed.
+        // Keep the final snapshot check and claim together, without locking across awaits.
+        let _guard = state.lock_delivery_updates();
+        if state.store.is_paused()? {
+            state.queue_notify.notify_one();
+            return Ok(None);
+        }
+        let mut current = Vec::with_capacity(deliveries.len());
+        for d in deliveries {
+            if state.store.get_delivery(&d.id)?.as_ref() == Some(&d) {
+                current.push(d);
+            }
+        }
+        if let Some(reason) = wait_reason {
+            for d in current {
                 let needs_update = d.status != DeliveryStatus::WaitingIdle
                     || d.debounce_until.is_some()
                     || d.wait_reason.as_deref() != Some(reason.as_str());
-                if needs_update {
-                    if let Some(updated) = state.store.update_delivery(
+                if needs_update
+                    && let Some(updated) = state.store.update_delivery(
                         &d.id,
                         DeliveryStatus::WaitingIdle,
                         None,
@@ -1407,14 +1458,14 @@ pub async fn run_queue_tick(state: &Arc<HubState>) -> Result<Option<Instant>> {
                         None,
                         Some(None),
                         None,
-                    )? {
-                        let updated = state
-                            .store
-                            .set_delivery_wait_reason(&updated.id, Some(&reason))?
-                            .unwrap_or(updated);
-                        state.broadcast_ui(WsUiEvent::DeliveryUpdated(updated.clone()));
-                        notify_origin_delivery_status(state, &updated);
-                    }
+                    )?
+                {
+                    let updated = state
+                        .store
+                        .set_delivery_wait_reason(&updated.id, Some(&reason))?
+                        .unwrap_or(updated);
+                    state.broadcast_ui(WsUiEvent::DeliveryUpdated(updated.clone()));
+                    notify_origin_delivery_status(state, &updated);
                 }
             }
             continue;
@@ -1423,9 +1474,8 @@ pub async fn run_queue_tick(state: &Arc<HubState>) -> Result<Option<Instant>> {
         // Target is IDLE: move Queued/WaitingIdle -> Debouncing, or dispatch ready Debouncing batch
         let debounce_ms = peer.permissions.debounce_ms as i64;
         let mut debouncing_batch: Vec<DeliveryRecord> = Vec::new();
-        let mut group_deadline_ms: Option<i64> = None;
 
-        for d in deliveries {
+        for d in current {
             match d.status {
                 DeliveryStatus::Queued | DeliveryStatus::WaitingIdle => {
                     let dl = now_ms + debounce_ms;
@@ -1443,51 +1493,68 @@ pub async fn run_queue_tick(state: &Arc<HubState>) -> Result<Option<Instant>> {
                             .set_delivery_wait_reason(&updated.id, None)?
                             .unwrap_or(updated);
                         state.broadcast_ui(WsUiEvent::DeliveryUpdated(updated.clone()));
-                        group_deadline_ms = Some(group_deadline_ms.map_or(dl, |m| m.max(dl)));
                         debouncing_batch.push(updated);
                     }
                 }
-                DeliveryStatus::Debouncing => {
-                    let dl = d.debounce_until.unwrap_or(now_ms + debounce_ms);
-                    group_deadline_ms = Some(group_deadline_ms.map_or(dl, |m| m.max(dl)));
-                    debouncing_batch.push(d);
-                }
+                DeliveryStatus::Debouncing => debouncing_batch.push(d),
                 _ => {}
             }
         }
 
-        let Some(deadline_ms) = group_deadline_ms else {
-            continue;
-        };
+        // Debounce each room independently. Traffic in one room must not keep
+        // extending another room's deadline on this session.
+        let mut deadlines = BTreeMap::new();
+        for d in &debouncing_batch {
+            let deadline = d.debounce_until.unwrap_or(now_ms + debounce_ms);
+            let latest = deadlines.entry(d.room_id.as_str()).or_insert(deadline);
+            *latest = (*latest).max(deadline);
+        }
 
-        if now_ms >= deadline_ms && !debouncing_batch.is_empty() {
-            // Mark all deliveries in this batch Dispatched synchronously before spawning task
-            let mut dispatched = Vec::with_capacity(debouncing_batch.len());
-            for d in debouncing_batch {
-                if let Some(updated) = state.store.update_delivery(
-                    &d.id,
-                    DeliveryStatus::Dispatched,
-                    None,
-                    Some(d.attempts + 1),
-                    None,
-                    Some(None),
-                    None,
-                )? {
-                    state.broadcast_ui(WsUiEvent::DeliveryUpdated(updated.clone()));
-                    dispatched.push(updated);
+        // Claim ready rows in their original order, then serialize their adapter calls.
+        let mut dispatched = Vec::new();
+        for d in &debouncing_batch {
+            let deadline = deadlines[d.room_id.as_str()];
+            if deadline > now_ms {
+                earliest_deadline_ms =
+                    Some(earliest_deadline_ms.map_or(deadline, |m| m.min(deadline)));
+                continue;
+            }
+            if let Some(updated) = state.store.update_delivery(
+                &d.id,
+                DeliveryStatus::Dispatched,
+                None,
+                Some(d.attempts + 1),
+                None,
+                Some(None),
+                None,
+            )? {
+                state.broadcast_ui(WsUiEvent::DeliveryUpdated(updated.clone()));
+                dispatched.push(updated);
+            }
+        }
+
+        if !dispatched.is_empty() {
+            let state_clone = Arc::clone(state);
+            tokio::spawn(async move {
+                // Each adapter request carries one room ID. Preserve session order when
+                // consecutive messages belong to different rooms.
+                for batch in dispatched.chunk_by(|a, b| a.room_id == b.room_id) {
+                    let active: Vec<_> = batch
+                        .iter()
+                        .filter(|d| still_dispatched(&state_clone, d))
+                        .cloned()
+                        .collect();
+                    if !active.is_empty() {
+                        dispatch_batch(
+                            Arc::clone(&state_clone),
+                            peer.clone(),
+                            session_key.clone(),
+                            &active,
+                        )
+                        .await;
+                    }
                 }
-            }
-
-            if !dispatched.is_empty() {
-                let state_clone = Arc::clone(state);
-                let peer_clone = peer.clone();
-                let sk_clone = session_key.clone();
-                tokio::spawn(async move {
-                    dispatch_batch(state_clone, peer_clone, sk_clone, dispatched).await;
-                });
-            }
-        } else {
-            earliest_deadline_ms = Some(earliest_deadline_ms.map_or(deadline_ms, |m| m.min(deadline_ms)));
+            });
         }
     }
 
@@ -1575,23 +1642,29 @@ pub(crate) async fn is_target_idle(
     Ok(session.is_some_and(|s| s.run_state == RunState::Idle))
 }
 
+// An ACK or cancellation may finish a delivery before the adapter returns.
+fn still_dispatched(state: &HubState, claim: &DeliveryRecord) -> bool {
+    matches!(state.store.get_delivery(&claim.id), Ok(Some(current))
+        if current.status == DeliveryStatus::Dispatched && current.attempts == claim.attempts)
+}
+
 async fn dispatch_batch(
     state: Arc<HubState>,
     peer: PeerProfile,
     session_key: String,
-    batch: Vec<DeliveryRecord>,
+    batch: &[DeliveryRecord],
 ) {
     let mut messages = Vec::with_capacity(batch.len());
-    for d in &batch {
+    for d in batch {
         if let Ok(Some(m)) = state.store.get_message(&d.message_id) {
             messages.push(m);
         }
     }
-    if messages.is_empty() {
+    if messages.len() != batch.len() {
         handle_batch_failure(
             &state,
             &peer,
-            &batch,
+            batch,
             &FlockError::Internal("messages missing from store".into()),
         )
         .await;
@@ -1605,13 +1678,7 @@ async fn dispatch_batch(
         let remote_content = format_remote_dispatch_content(&messages);
         let outcome = state
             .federation
-            .dispatch_message_to_remote(
-                &state,
-                &peer,
-                first_msg,
-                first_delivery,
-                &remote_content,
-            )
+            .dispatch_message_to_remote(&state, &peer, first_msg, first_delivery, &remote_content)
             .await;
         match outcome {
             Ok(remote_out) => {
@@ -1620,7 +1687,7 @@ async fn dispatch_batch(
                     remote_out.remote_status,
                 ) && !remote_status.is_terminal()
                 {
-                    for d in &batch {
+                    for d in batch {
                         if let Ok(Some(updated)) = state.store.set_delivery_remote_waiting(
                             &d.id,
                             remote_out.delivered_session.as_deref(),
@@ -1633,7 +1700,7 @@ async fn dispatch_batch(
                     }
                 } else {
                     let now = now_unix_ms();
-                    for d in &batch {
+                    for d in batch {
                         if let Ok(Some(updated)) = state.store.update_delivery(
                             &d.id,
                             DeliveryStatus::Delivered,
@@ -1658,7 +1725,7 @@ async fn dispatch_batch(
                 state.schedule_background_index();
             }
             Err(e) => {
-                handle_batch_failure(&state, &peer, &batch, &e).await;
+                handle_batch_failure(&state, &peer, batch, &e).await;
                 state.broadcast_peer_update(&peer.id).await;
             }
         }
@@ -1698,7 +1765,11 @@ async fn dispatch_batch(
     match result {
         Ok(delivered_session) => {
             let now = now_unix_ms();
-            for d in &batch {
+            for d in batch {
+                let _guard = state.lock_delivery_updates();
+                if !still_dispatched(&state, d) {
+                    continue;
+                }
                 if let Ok(Some(updated)) = state.store.update_delivery(
                     &d.id,
                     DeliveryStatus::Delivered,
@@ -1722,7 +1793,7 @@ async fn dispatch_batch(
             state.schedule_background_index();
         }
         Err(e) => {
-            handle_batch_failure(&state, &peer, &batch, &e).await;
+            handle_batch_failure(&state, &peer, batch, &e).await;
             state.broadcast_peer_update(&peer.id).await;
         }
     }
@@ -1873,9 +1944,12 @@ pub(crate) async fn dispatch_runtime_adapter_with_timeout_or_busy(
     timeout_secs: Option<u64>,
 ) -> Result<RuntimeDispatchResult> {
     let first_msg = &messages[0];
-    let caller_workspace =
-        resolve_caller_workspace(state, &first_msg.from_peer, first_msg.from_session.as_deref())
-            .await;
+    let caller_workspace = resolve_caller_workspace(
+        state,
+        &first_msg.from_peer,
+        first_msg.from_session.as_deref(),
+    )
+    .await;
     let is_new_session = is_new_session_key(session_key);
     let dispatch_started_at = now_unix_ms();
 
@@ -1923,29 +1997,29 @@ pub(crate) async fn dispatch_runtime_adapter_with_timeout_or_busy(
         .await?;
     }
 
-    if outcome.channel == "cli" {
-        if let Some(ref sid) = delivered_session {
-            let existing = state.store.get_session(&peer.id, sid).ok().flatten();
-            let idle_session = SessionRef {
-                peer_id: peer.id.clone(),
-                session_id: sid.clone(),
-                title: existing.as_ref().and_then(|s| s.title.clone()),
-                workspace_path: existing.as_ref().and_then(|s| s.workspace_path.clone()),
-                run_state: RunState::Idle,
-                updated_at: now_unix_secs(),
-                summary: outcome
-                    .direct_reply
-                    .as_deref()
-                    .and_then(|r| summarize_cli_reply(r.trim()))
-                    .or_else(|| existing.and_then(|s| s.summary)),
-            
-                    stalled: false,
-                    busy_since: None,
-                };
-            let _ = state.store.upsert_session(&idle_session);
-            state.broadcast_ui(WsUiEvent::SessionUpdated(idle_session));
-            state.queue_notify.notify_one();
-        }
+    if outcome.channel == "cli"
+        && let Some(ref sid) = delivered_session
+    {
+        let existing = state.store.get_session(&peer.id, sid).ok().flatten();
+        let idle_session = SessionRef {
+            peer_id: peer.id.clone(),
+            session_id: sid.clone(),
+            title: existing.as_ref().and_then(|s| s.title.clone()),
+            workspace_path: existing.as_ref().and_then(|s| s.workspace_path.clone()),
+            run_state: RunState::Idle,
+            updated_at: now_unix_secs(),
+            summary: outcome
+                .direct_reply
+                .as_deref()
+                .and_then(|r| summarize_cli_reply(r.trim()))
+                .or_else(|| existing.and_then(|s| s.summary)),
+
+            stalled: false,
+            busy_since: None,
+        };
+        let _ = state.store.upsert_session(&idle_session);
+        state.broadcast_ui(WsUiEvent::SessionUpdated(idle_session));
+        state.queue_notify.notify_one();
     }
 
     Ok(RuntimeDispatchResult::Delivered {
@@ -2051,10 +2125,7 @@ fn derive_room_title_from_content(content: &str) -> Option<String> {
 }
 
 fn summarize_cli_reply(text: &str) -> Option<String> {
-    let first_line = text
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())?;
+    let first_line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
     let mut summary: String = first_line.chars().take(120).collect();
     if first_line.chars().count() > 120 {
         summary.push_str("...");
@@ -2080,6 +2151,10 @@ async fn handle_batch_failure(
     let now_ms = now_unix_ms();
     let mut scheduled_retry = false;
     for d in batch {
+        let _guard = state.lock_delivery_updates();
+        if !still_dispatched(state, d) {
+            continue;
+        }
         if retryable && d.attempts < peer.permissions.max_retries {
             let shift = d.attempts.saturating_sub(1).min(16);
             let backoff_ms = peer
@@ -2258,10 +2333,10 @@ fn compute_autonomous_hop_count(
     if is_human {
         return 0;
     }
-    if let Some(latest) = latest_room_msg {
-        if now_ms.saturating_sub(latest.created_at) >= HOP_ROOM_COOLDOWN_MS {
-            return 1;
-        }
+    if let Some(latest) = latest_room_msg
+        && now_ms.saturating_sub(latest.created_at) >= HOP_ROOM_COOLDOWN_MS
+    {
+        return 1;
     }
     if let Some(parent) = parent_msg {
         return parent.hop_count.saturating_add(1);
@@ -2294,7 +2369,9 @@ mod tests {
     #[test]
     fn should_skip_cli_stdout_reply_only_when_peer_posted_during_turn() {
         let store = FlockStore::open_in_memory().unwrap();
-        store.ensure_room(Some("room-1"), Some("Test Room")).unwrap();
+        store
+            .ensure_room(Some("room-1"), Some("Test Room"))
+            .unwrap();
         let started_at = 1_000_000i64;
 
         store
@@ -2397,7 +2474,12 @@ mod tests {
 
         // Explicit reply_to after >= 5m room-wide silence also resets to hop=1
         let stale_latest = make_msg("m-stale", "dsh", 8, now - HOP_ROOM_COOLDOWN_MS);
-        let stale_parent = make_msg("m-stale-p", "antigravity", 8, now - HOP_ROOM_COOLDOWN_MS - 1_000);
+        let stale_parent = make_msg(
+            "m-stale-p",
+            "antigravity",
+            8,
+            now - HOP_ROOM_COOLDOWN_MS - 1_000,
+        );
         assert_eq!(
             compute_autonomous_hop_count(false, now, Some(&stale_parent), Some(&stale_latest)),
             1
@@ -2424,53 +2506,61 @@ mod tests {
         let chatgpt = test_peer("chatgpt", flock_core::HarnessKind::ChatGpt);
         store.upsert_peer(&agy).unwrap();
         store.upsert_peer(&chatgpt).unwrap();
-        store.upsert_session(&SessionRef {
-            peer_id: "antigravity".to_string(),
-            session_id: "agy-sess-1".to_string(),
-            title: None,
-            workspace_path: None,
-            run_state: RunState::Idle,
-            updated_at: 100,
-            summary: None,
-        
-            stalled: false,
-            busy_since: None,
-        }).unwrap();
-        store.ensure_room(Some("room-clean"), Some("Clean")).unwrap();
-        store.insert_message(&ChatMessage {
-            id: "msg-init".to_string(),
-            room_id: "room-clean".to_string(),
-            from_peer: "antigravity".to_string(),
-            from_session: Some("agy-origin".to_string()),
-            content: "hi".to_string(),
-            reply_to: None,
-            hop_count: 1,
-            attachments: Vec::new(),
-            created_at: 1_000,
-        }).unwrap();
-        store.insert_delivery(&DeliveryRecord {
-            id: "del-real-cg".to_string(),
-            message_id: "msg-init".to_string(),
-            room_id: "room-clean".to_string(),
-            from_peer: "antigravity".to_string(),
-            target_peer: "chatgpt".to_string(),
-            target_session: Some("codex-real-1".to_string()),
-            session_strategy: SessionStrategy::Auto,
-            status: DeliveryStatus::Delivered,
-            attempts: 1,
-            last_error: None,
-            debounce_until: None,
-            next_retry_at: None,
-            created_at: 1_001,
-            updated_at: 1_002,
-            delivered_at: Some(1_002),
-            lease_until: None,
-        
-            wait_reason: None,
-            remote_delivery_id: None,
-            remote_status: None,
-            remote_wait_reason: None,
-        }).unwrap();
+        store
+            .upsert_session(&SessionRef {
+                peer_id: "antigravity".to_string(),
+                session_id: "agy-sess-1".to_string(),
+                title: None,
+                workspace_path: None,
+                run_state: RunState::Idle,
+                updated_at: 100,
+                summary: None,
+
+                stalled: false,
+                busy_since: None,
+            })
+            .unwrap();
+        store
+            .ensure_room(Some("room-clean"), Some("Clean"))
+            .unwrap();
+        store
+            .insert_message(&ChatMessage {
+                id: "msg-init".to_string(),
+                room_id: "room-clean".to_string(),
+                from_peer: "antigravity".to_string(),
+                from_session: Some("agy-origin".to_string()),
+                content: "hi".to_string(),
+                reply_to: None,
+                hop_count: 1,
+                attachments: Vec::new(),
+                created_at: 1_000,
+            })
+            .unwrap();
+        store
+            .insert_delivery(&DeliveryRecord {
+                id: "del-real-cg".to_string(),
+                message_id: "msg-init".to_string(),
+                room_id: "room-clean".to_string(),
+                from_peer: "antigravity".to_string(),
+                target_peer: "chatgpt".to_string(),
+                target_session: Some("codex-real-1".to_string()),
+                session_strategy: SessionStrategy::Auto,
+                status: DeliveryStatus::Delivered,
+                attempts: 1,
+                last_error: None,
+                debounce_until: None,
+                next_retry_at: None,
+                created_at: 1_001,
+                updated_at: 1_002,
+                delivered_at: Some(1_002),
+                lease_until: None,
+
+                wait_reason: None,
+                remote_delivery_id: None,
+                remote_status: None,
+                remote_wait_reason: None,
+            })
+            .unwrap();
 
         let state = Arc::new(HubState::new(store));
         let resp = validate_and_enqueue(
@@ -2503,89 +2593,104 @@ mod tests {
         let chatgpt = test_peer("chatgpt", flock_core::HarnessKind::ChatGpt);
         store.upsert_peer(&agy).unwrap();
         store.upsert_peer(&chatgpt).unwrap();
-        store.upsert_session(&SessionRef {
-            peer_id: "antigravity".to_string(),
-            session_id: "agy-88bf".to_string(),
-            title: None,
-            workspace_path: None,
-            run_state: RunState::Idle,
-            updated_at: 100,
-            summary: None,
-        
-            stalled: false,
-            busy_since: None,
-        }).unwrap();
-        store.ensure_room(Some("room-poison"), Some("Poison")).unwrap();
-        store.insert_message(&ChatMessage {
-            id: "msg-1".to_string(),
-            room_id: "room-poison".to_string(),
-            from_peer: "antigravity".to_string(),
-            from_session: Some("agy-origin".to_string()),
-            content: "ask".to_string(),
-            reply_to: None,
-            hop_count: 1,
-            attachments: Vec::new(),
-            created_at: 1_000,
-        }).unwrap();
-        store.insert_delivery(&DeliveryRecord {
-            id: "del-ok".to_string(),
-            message_id: "msg-1".to_string(),
-            room_id: "room-poison".to_string(),
-            from_peer: "antigravity".to_string(),
-            target_peer: "chatgpt".to_string(),
-            target_session: Some("codex-01a2".to_string()),
-            session_strategy: SessionStrategy::New { title: None, cwd: None },
-            status: DeliveryStatus::Delivered,
-            attempts: 1,
-            last_error: None,
-            debounce_until: None,
-            next_retry_at: None,
-            created_at: 1_001,
-            updated_at: 1_002,
-            delivered_at: Some(1_002),
-            lease_until: None,
-        
-            wait_reason: None,
-            remote_delivery_id: None,
-            remote_status: None,
-            remote_wait_reason: None,
-        }).unwrap();
+        store
+            .upsert_session(&SessionRef {
+                peer_id: "antigravity".to_string(),
+                session_id: "agy-88bf".to_string(),
+                title: None,
+                workspace_path: None,
+                run_state: RunState::Idle,
+                updated_at: 100,
+                summary: None,
+
+                stalled: false,
+                busy_since: None,
+            })
+            .unwrap();
+        store
+            .ensure_room(Some("room-poison"), Some("Poison"))
+            .unwrap();
+        store
+            .insert_message(&ChatMessage {
+                id: "msg-1".to_string(),
+                room_id: "room-poison".to_string(),
+                from_peer: "antigravity".to_string(),
+                from_session: Some("agy-origin".to_string()),
+                content: "ask".to_string(),
+                reply_to: None,
+                hop_count: 1,
+                attachments: Vec::new(),
+                created_at: 1_000,
+            })
+            .unwrap();
+        store
+            .insert_delivery(&DeliveryRecord {
+                id: "del-ok".to_string(),
+                message_id: "msg-1".to_string(),
+                room_id: "room-poison".to_string(),
+                from_peer: "antigravity".to_string(),
+                target_peer: "chatgpt".to_string(),
+                target_session: Some("codex-01a2".to_string()),
+                session_strategy: SessionStrategy::New {
+                    title: None,
+                    cwd: None,
+                },
+                status: DeliveryStatus::Delivered,
+                attempts: 1,
+                last_error: None,
+                debounce_until: None,
+                next_retry_at: None,
+                created_at: 1_001,
+                updated_at: 1_002,
+                delivered_at: Some(1_002),
+                lease_until: None,
+
+                wait_reason: None,
+                remote_delivery_id: None,
+                remote_status: None,
+                remote_wait_reason: None,
+            })
+            .unwrap();
         // Legacy poisoned row already in DB (e.g. before sanitization)
-        store.insert_message(&ChatMessage {
-            id: "msg-bad".to_string(),
-            room_id: "room-poison".to_string(),
-            from_peer: "chatgpt".to_string(),
-            from_session: Some("agy-88bf".to_string()),
-            content: "answer".to_string(),
-            reply_to: Some("msg-1".to_string()),
-            hop_count: 2,
-            attachments: Vec::new(),
-            created_at: 2_000,
-        }).unwrap();
+        store
+            .insert_message(&ChatMessage {
+                id: "msg-bad".to_string(),
+                room_id: "room-poison".to_string(),
+                from_peer: "chatgpt".to_string(),
+                from_session: Some("agy-88bf".to_string()),
+                content: "answer".to_string(),
+                reply_to: Some("msg-1".to_string()),
+                hop_count: 2,
+                attachments: Vec::new(),
+                created_at: 2_000,
+            })
+            .unwrap();
         // Failed delivery with poisoned target_session
-        store.insert_delivery(&DeliveryRecord {
-            id: "del-fail".to_string(),
-            message_id: "msg-bad".to_string(),
-            room_id: "room-poison".to_string(),
-            from_peer: "claude".to_string(),
-            target_peer: "chatgpt".to_string(),
-            target_session: Some("agy-88bf".to_string()),
-            session_strategy: SessionStrategy::Auto,
-            status: DeliveryStatus::Failed,
-            attempts: 3,
-            last_error: Some("no rollout found".to_string()),
-            debounce_until: None,
-            next_retry_at: None,
-            created_at: 2_001,
-            updated_at: 2_002,
-            delivered_at: None,
-            lease_until: None,
-        
-            wait_reason: None,
-            remote_delivery_id: None,
-            remote_status: None,
-            remote_wait_reason: None,
-        }).unwrap();
+        store
+            .insert_delivery(&DeliveryRecord {
+                id: "del-fail".to_string(),
+                message_id: "msg-bad".to_string(),
+                room_id: "room-poison".to_string(),
+                from_peer: "claude".to_string(),
+                target_peer: "chatgpt".to_string(),
+                target_session: Some("agy-88bf".to_string()),
+                session_strategy: SessionStrategy::Auto,
+                status: DeliveryStatus::Failed,
+                attempts: 3,
+                last_error: Some("no rollout found".to_string()),
+                debounce_until: None,
+                next_retry_at: None,
+                created_at: 2_001,
+                updated_at: 2_002,
+                delivered_at: None,
+                lease_until: None,
+
+                wait_reason: None,
+                remote_delivery_id: None,
+                remote_status: None,
+                remote_wait_reason: None,
+            })
+            .unwrap();
 
         let state = Arc::new(HubState::new(store));
         let resolved = resolve_initial_session(
@@ -2607,44 +2712,50 @@ mod tests {
     async fn mid_turn_new_session_infers_from_session_from_stream_delta() {
         let dir = tempfile::tempdir().unwrap();
         let store = FlockStore::open(dir.path()).unwrap();
-        store.ensure_room(Some("room-mid"), Some("Mid-turn New Session")).unwrap();
-        store.insert_message(&ChatMessage {
-            id: "msg-req".to_string(),
-            room_id: "room-mid".to_string(),
-            from_peer: "antigravity".to_string(),
-            from_session: Some("agy-1".to_string()),
-            content: "run check".to_string(),
-            reply_to: None,
-            hop_count: 1,
-            attachments: Vec::new(),
-            created_at: 1_000,
-        }).unwrap();
-        store.insert_delivery(&DeliveryRecord {
-            id: "del-mid".to_string(),
-            message_id: "msg-req".to_string(),
-            room_id: "room-mid".to_string(),
-            from_peer: "antigravity".to_string(),
-            target_peer: "claude".to_string(),
-            target_session: Some("__new__:room-mid:msg-req".to_string()),
-            session_strategy: SessionStrategy::New {
-                title: Some("Mid".to_string()),
-                cwd: None,
-            },
-            status: DeliveryStatus::Dispatched,
-            attempts: 1,
-            last_error: None,
-            debounce_until: None,
-            next_retry_at: None,
-            created_at: 1_001,
-            updated_at: 1_001,
-            delivered_at: None,
-            lease_until: None,
-        
-            wait_reason: None,
-            remote_delivery_id: None,
-            remote_status: None,
-            remote_wait_reason: None,
-        }).unwrap();
+        store
+            .ensure_room(Some("room-mid"), Some("Mid-turn New Session"))
+            .unwrap();
+        store
+            .insert_message(&ChatMessage {
+                id: "msg-req".to_string(),
+                room_id: "room-mid".to_string(),
+                from_peer: "antigravity".to_string(),
+                from_session: Some("agy-1".to_string()),
+                content: "run check".to_string(),
+                reply_to: None,
+                hop_count: 1,
+                attachments: Vec::new(),
+                created_at: 1_000,
+            })
+            .unwrap();
+        store
+            .insert_delivery(&DeliveryRecord {
+                id: "del-mid".to_string(),
+                message_id: "msg-req".to_string(),
+                room_id: "room-mid".to_string(),
+                from_peer: "antigravity".to_string(),
+                target_peer: "claude".to_string(),
+                target_session: Some("__new__:room-mid:msg-req".to_string()),
+                session_strategy: SessionStrategy::New {
+                    title: Some("Mid".to_string()),
+                    cwd: None,
+                },
+                status: DeliveryStatus::Dispatched,
+                attempts: 1,
+                last_error: None,
+                debounce_until: None,
+                next_retry_at: None,
+                created_at: 1_001,
+                updated_at: 1_001,
+                delivered_at: None,
+                lease_until: None,
+
+                wait_reason: None,
+                remote_delivery_id: None,
+                remote_status: None,
+                remote_wait_reason: None,
+            })
+            .unwrap();
 
         let state = Arc::new(HubState::new(store));
         state.broadcast_ui(WsUiEvent::StreamDelta(flock_core::StreamDeltaPayload {
@@ -2704,7 +2815,10 @@ mod tests {
         let batch = format_remote_dispatch_content(&[m1, m2]);
         assert!(batch.contains("[Flock batch: 2 messages]"));
         assert!(!batch.contains("origin-secret-room-42"));
-        assert!(batch.contains("--- Message 1 from @claude (session: sess-a) (message_id: msg-101) ---"));
+        assert!(
+            batch
+                .contains("--- Message 1 from @claude (session: sess-a) (message_id: msg-101) ---")
+        );
         assert!(batch.contains("--- Message 2 from @codex (session: sess-b) (message_id: msg-102, reply_to: msg-101) ---"));
         assert!(batch.contains("First part"));
         assert!(batch.contains("Follow-up reply"));
@@ -2727,7 +2841,7 @@ mod tests {
                 run_state: RunState::Idle,
                 updated_at: 100,
                 summary: None,
-            
+
                 stalled: false,
                 busy_since: None,
             })
@@ -2794,7 +2908,7 @@ mod tests {
                     peer_id: "antigravity".to_string(),
                     session_strategy: SessionStrategy::Existing {
                         session_id: "agy-ws-1".to_string(),
-                    
+
                         fallback_to_new: false,
                     },
                 }],
@@ -2897,12 +3011,14 @@ mod tests {
                 run_state: RunState::Idle,
                 updated_at: 100,
                 summary: None,
-            
+
                 stalled: false,
                 busy_since: None,
             })
             .unwrap();
-        store.ensure_room(Some("room-app-only"), Some("App")).unwrap();
+        store
+            .ensure_room(Some("room-app-only"), Some("App"))
+            .unwrap();
         store
             .insert_message(&ChatMessage {
                 id: "msg-app-1".to_string(),
@@ -2952,7 +3068,7 @@ mod tests {
                     peer_id: "antigravity".to_string(),
                     session_strategy: SessionStrategy::Existing {
                         session_id: "app-only-idle".to_string(),
-                    
+
                         fallback_to_new: false,
                     },
                 }],
@@ -2963,7 +3079,10 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(resp.deliveries[0].target_session.as_deref(), Some("app-only-idle"));
+        assert_eq!(
+            resp.deliveries[0].target_session.as_deref(),
+            Some("app-only-idle")
+        );
         assert!(resp.hints.iter().any(|h| h.contains("waiting_idle")));
     }
 }

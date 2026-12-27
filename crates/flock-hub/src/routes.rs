@@ -2,41 +2,39 @@ use crate::auth::{AuthRole, SessionGraphCapability};
 use crate::error::{HubHttpError, SessionGraphFailure};
 use crate::goal::CallerIdentity;
 use crate::queue::validate_and_enqueue;
-use crate::state::{sessiongraph_source_for_harness, HubState, SG_LIST_LIMIT};
+use crate::state::{HubState, SG_LIST_LIMIT, sessiongraph_source_for_harness};
 use axum::{
-    extract::{rejection::JsonRejection, Extension, Path, Query, State},
-    http::{HeaderMap, StatusCode},
     Json,
+    extract::{Extension, Path, Query, State, rejection::JsonRejection},
+    http::{HeaderMap, StatusCode},
 };
 use flock_assets::{
+    AdoptMcpRequest, AdoptSkillRequest, AssetMutationResult, CustomAssetSource, ManagedMcpServer,
+    ManagedSkill, McpServerView, McpTransport, RollbackMcpRequest, RollbackSkillRequest,
     add_custom_source, adopt_mcp, adopt_skill, create_or_update_skill, delete_managed_mcp,
     delete_skill, import_skill_from_path, list_external_sources, load_mcp_cache, load_mcp_library,
     load_skill_library, read_skill_content, remove_custom_source, rollback_mcp, rollback_skill,
-    scan_unmanaged_mcps, scan_unmanaged_skills, set_mcp_peers, set_skill_peers,
-    upsert_managed_mcp, AdoptMcpRequest, AdoptSkillRequest, AssetMutationResult,
-    CustomAssetSource, ManagedMcpServer, ManagedSkill, McpServerView, McpTransport,
-    RollbackMcpRequest, RollbackSkillRequest,
+    scan_unmanaged_mcps, scan_unmanaged_skills, set_mcp_peers, set_skill_peers, upsert_managed_mcp,
 };
 use flock_core::{
-    read_daemon_log_tail_at, ApplyResult, CommandLogsResponse, CreateGoalRequest,
-    DaemonLogsResponse, DeliveryRecord, DeliveryStatus, DoctorReport, FlockError,
-    GoalControlRequest, GoalDetail, GoalEventsPage, GoalStatus, GoalTaskReportRequest,
-    HarnessActionRequest, HarnessDetection, HealthResponse, MessageSearchHit,
-    MessageWorkRecordResponse, PeerEndpoint, PeerProfile, PeerStatusSummary, Room, RoomDeletedPayload,
-    RunState,
-    SendMessageRequest, SendMessageResponse, SessionFilter, SessionGraphSetupResponse,
-    SessionGraphSourceDiscovery, SessionGraphSyncRequest, SleepStatusPayload, StatusResponse,
-    UpdateRoomRequest, WorkRecordStep, WorkStepKind, WsUiEvent,
+    ApplyResult, CommandLogsResponse, CreateGoalRequest, DaemonLogsResponse, DeliveryRecord,
+    DeliveryStatus, DoctorReport, FlockError, GoalControlRequest, GoalDetail, GoalEventsPage,
+    GoalStatus, GoalTaskReportRequest, HarnessActionRequest, HarnessDetection, HealthResponse,
+    MessageSearchHit, MessageWorkRecordResponse, PeerEndpoint, PeerProfile, PeerStatusSummary,
+    Room, RoomDeletedPayload, RunState, SendMessageRequest, SendMessageResponse, SessionFilter,
+    SessionGraphSetupResponse, SessionGraphSourceDiscovery, SessionGraphSyncRequest,
+    SleepStatusPayload, StatusResponse, UpdateRoomRequest, WorkRecordStep, WorkStepKind, WsUiEvent,
+    read_daemon_log_tail_at,
 };
-use flock_store::CommandLogFilter;
 use flock_sessiongraph::{
     IndexRequest, SessionGraphError, SessionGraphQuery, WorkRecordRequest,
     WorkStepKind as SgWorkStepKind,
 };
+use flock_store::CommandLogFilter;
 use serde::Deserialize;
-use serde_json::{json, Value};
-use std::sync::atomic::Ordering;
+use serde_json::{Value, json};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 pub type ApiResult<T> = std::result::Result<Json<T>, HubHttpError>;
@@ -98,9 +96,8 @@ pub async fn upsert_peer(
         .get("permissions")
         .and_then(|p| p.get("can_be_called"))
         .is_some();
-    let mut profile: PeerProfile = serde_json::from_value(raw).map_err(|e| {
-        FlockError::InvalidRequest(format!("invalid peer payload: {e}"))
-    })?;
+    let mut profile: PeerProfile = serde_json::from_value(raw)
+        .map_err(|e| FlockError::InvalidRequest(format!("invalid peer payload: {e}")))?;
     let existed = state.store.get_peer(&id)?.is_some();
     profile.id = id.clone();
     if let PeerEndpoint::CloudPull { node_id, token_id } = &mut profile.endpoint {
@@ -213,11 +210,7 @@ pub async fn list_peer_sessions(
     Query(q): Query<PeerSessionsQuery>,
     State(state): State<Arc<HubState>>,
 ) -> ApiResult<Value> {
-    let canonical_id = state
-        .store
-        .resolve_peer(&id)?
-        .map(|p| p.id)
-        .unwrap_or(id);
+    let canonical_id = state.store.resolve_peer(&id)?.map(|p| p.id).unwrap_or(id);
     let filter = SessionFilter {
         workspace_path: q.workspace_path,
         query: q.query,
@@ -287,7 +280,9 @@ pub async fn delete_room(
     if !deleted {
         return Err(FlockError::NotFound(format!("unknown room '{id}'")).into());
     }
-    state.broadcast_ui(WsUiEvent::RoomDeleted(RoomDeletedPayload { id: id.clone() }));
+    state.broadcast_ui(WsUiEvent::RoomDeleted(RoomDeletedPayload {
+        id: id.clone(),
+    }));
     Ok(Json(json!({ "deleted": true, "id": id })))
 }
 
@@ -499,10 +494,7 @@ pub async fn wait_goal_events(
         .await;
     }
 
-    let latest_detail = state
-        .store
-        .get_goal_detail(&id)?
-        .unwrap_or(detail);
+    let latest_detail = state.store.get_goal_detail(&id)?.unwrap_or(detail);
     let messages = format_wait_messages_json(&res.messages);
     let mut payload = json!({
         "goal_id": latest_detail.goal.id,
@@ -618,9 +610,7 @@ pub async fn compute_message_work_record(
         match msg.from_peer.as_str() {
             "dsh" | "antigravity" | "chatgpt" | "claude" | "grok" | "codebuddy" | "zcode"
             | "qoder" | "kimi" | "flock_rooms" => Some(msg.from_peer.clone()),
-            "codebuddy_cn" | "codebuddy_cn_cli" | "codebuddy_cli" => {
-                Some("codebuddy".to_string())
-            }
+            "codebuddy_cn" | "codebuddy_cn_cli" | "codebuddy_cli" => Some("codebuddy".to_string()),
             _ => None,
         }
     };
@@ -756,6 +746,7 @@ pub async fn cancel_delivery(
     Path(id): Path<String>,
     State(state): State<Arc<HubState>>,
 ) -> ApiResult<DeliveryRecord> {
+    let _guard = state.lock_delivery_updates();
     let updated = state
         .store
         .cancel_delivery(&id)?
@@ -770,6 +761,7 @@ pub async fn retry_delivery(
     Path(id): Path<String>,
     State(state): State<Arc<HubState>>,
 ) -> ApiResult<DeliveryRecord> {
+    let _guard = state.lock_delivery_updates();
     let updated = state
         .store
         .retry_delivery(&id)?
@@ -1163,6 +1155,7 @@ pub async fn sessiongraph_sync_status(
 }
 
 pub async fn control_pause(State(state): State<Arc<HubState>>) -> ApiResult<Value> {
+    let _guard = state.lock_delivery_updates();
     state.store.set_paused(true)?;
     state.broadcast_ui(WsUiEvent::PauseChanged(flock_core::PauseChangedPayload {
         paused: true,
@@ -1172,6 +1165,7 @@ pub async fn control_pause(State(state): State<Arc<HubState>>) -> ApiResult<Valu
 }
 
 pub async fn control_resume(State(state): State<Arc<HubState>>) -> ApiResult<Value> {
+    let _guard = state.lock_delivery_updates();
     state.store.set_paused(false)?;
     state.broadcast_ui(WsUiEvent::PauseChanged(flock_core::PauseChangedPayload {
         paused: false,
@@ -1191,9 +1185,7 @@ pub struct SleepConfigRequest {
     pub idle_sleep_minutes: u32,
 }
 
-pub async fn get_sleep_status(
-    State(state): State<Arc<HubState>>,
-) -> ApiResult<SleepStatusPayload> {
+pub async fn get_sleep_status(State(state): State<Arc<HubState>>) -> ApiResult<SleepStatusPayload> {
     Ok(Json(state.sleep_status()))
 }
 
@@ -1290,15 +1282,13 @@ pub async fn mcp_overview(State(state): State<Arc<HubState>>) -> ApiResult<Value
                 .filter(|e| e.server_id == id)
                 .map(|e| e.harness.clone())
                 .collect();
-            let runtime_status = rt
-                .map(|r| r.status.clone())
-                .unwrap_or_else(|| {
-                    if cached.is_some() {
-                        "cached".to_string()
-                    } else {
-                        "idle".to_string()
-                    }
-                });
+            let runtime_status = rt.map(|r| r.status.clone()).unwrap_or_else(|| {
+                if cached.is_some() {
+                    "cached".to_string()
+                } else {
+                    "idle".to_string()
+                }
+            });
             views.push(McpServerView {
                 server: srv.masked(),
                 tool_count: cached.map(|c| c.tools.len()).unwrap_or(0),
@@ -1380,7 +1370,8 @@ pub async fn mcp_upsert_server(
 }
 
 async fn best_effort_refresh_mcp_tools(hub: &crate::mcp_hub::McpHubRuntime, server_id: &str) {
-    let _ = tokio::time::timeout(Duration::from_secs(12), hub.refresh_server_tools(server_id)).await;
+    let _ =
+        tokio::time::timeout(Duration::from_secs(12), hub.refresh_server_tools(server_id)).await;
 }
 
 pub async fn mcp_delete_server(
@@ -1411,10 +1402,9 @@ pub async fn mcp_set_peers(
 ) -> ApiResult<ManagedMcpServer> {
     let paths = state.asset_paths.clone();
     let server_id = id.clone();
-    let saved =
-        tokio::task::spawn_blocking(move || set_mcp_peers(&paths, &id, body.enabled_peers))
-            .await
-            .map_err(|e| FlockError::Internal(format!("set mcp peers task failed: {e}")))??;
+    let saved = tokio::task::spawn_blocking(move || set_mcp_peers(&paths, &id, body.enabled_peers))
+        .await
+        .map_err(|e| FlockError::Internal(format!("set mcp peers task failed: {e}")))??;
     if !saved.enabled_peers.is_empty() {
         best_effort_refresh_mcp_tools(&state.mcp_hub, &server_id).await;
     }
@@ -1486,7 +1476,11 @@ pub async fn mcp_tools_list(
     let peer = peer_from_headers(&headers);
     let val = state
         .mcp_hub
-        .list_tools_for_peer(peer.as_deref(), body.server.as_deref(), body.query.as_deref())
+        .list_tools_for_peer(
+            peer.as_deref(),
+            body.server.as_deref(),
+            body.query.as_deref(),
+        )
         .await?;
     Ok(Json(val))
 }
