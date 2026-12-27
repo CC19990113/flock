@@ -41,6 +41,7 @@ if ((Get-Content -LiteralPath $Path -Tail 1) -ne 'signed') { throw "Unverified f
     $env:WINDOWS_SIGNER_SUBJECT = 'Local test publisher'
     $env:TAURI_WINDOWS_SIGNTOOL_PATH = (Resolve-Path -LiteralPath scripts/sign-windows.ps1).Path
     $expectUnsigned = $false
+    $useNsisFixture = $false
     $simulation = 'success'
     $out = 'dist/windows-release'
     $passed = 0
@@ -80,12 +81,19 @@ if ((Get-Content -LiteralPath $Path -Tail 1) -ne 'signed') { throw "Unverified f
             if ($config.bundle.resources.'win-resources/adapters' -cne 'adapters') {
                 throw 'Missing adapters resource mapping'
             }
+            $windows = $config.bundle.windows
+            if ($useNsisFixture -and (
+                $windows.nsis.template -cne 'nsis/installer.nsi' -or
+                $windows.nsis.installerHooks -cne 'nsis/hooks.nsh' -or
+                $windows.allowDowngrades -isnot [bool] -or $windows.allowDowngrades)) {
+                throw 'Windows bundle lost the NSIS template, hooks or downgrade policy'
+            }
             if ($expectUnsigned) {
                 if (-not [IO.Path]::IsPathRooted($configPath) -or $configPath -ne $unsignedConfig) {
                     throw "Unsigned bundle used unexpected Tauri config $configPath"
                 }
-                if ($null -ne $config.bundle.windows) {
-                    throw 'Unsigned bundle must not inject a signing command'
+                if ($null -ne $windows.signCommand -or $null -ne $windows.certificateThumbprint) {
+                    throw 'Unsigned bundle must not inject signing settings'
                 }
             } else {
                 $command = $config.bundle.windows.signCommand
@@ -144,7 +152,18 @@ if ((Get-Content -LiteralPath $Path -Tail 1) -ne 'signed') { throw "Unverified f
             Copy-Item -LiteralPath "$source/$platform" -Destination $platform -Force
         }
         foreach ($version in @('1.2.3-beta.1', '1.2.3')) {
-            $expectedBundles = if ($version -eq '1.2.3') { 'nsis,msi' } else { 'nsis' }
+            # Keep the repository config for prereleases and exercise #241 on stable builds.
+            $useNsisFixture = $version -eq '1.2.3'
+            $expectedBundles = if ($useNsisFixture) { 'nsis,msi' } else { 'nsis' }
+            if ($useNsisFixture) {
+                $fixture = Get-Content -LiteralPath $unsignedConfig -Raw | ConvertFrom-Json -AsHashtable
+                if (-not $fixture.bundle.windows) { $fixture.bundle.windows = @{} }
+                $fixture.bundle.windows.nsis = @{ template = 'nsis/installer.nsi'; installerHooks = 'nsis/hooks.nsh' }
+                $fixture.bundle.windows.allowDowngrades = $false
+                $fixture | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $unsignedConfig
+            } else {
+                Copy-Item -LiteralPath "$source/$tauriDir/tauri.windows.bundle.conf.json" -Destination $unsignedConfig -Force
+            }
             @{version=$version} | ConvertTo-Json | Set-Content -LiteralPath "$tauriDir/tauri.conf.json"
             Set-Content -LiteralPath target/release/flock.exe -Value 'cli'
             Set-Content -LiteralPath target/release/flock-iroh-gateway.exe -Value 'gateway'
