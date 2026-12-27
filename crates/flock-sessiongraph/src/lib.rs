@@ -27,6 +27,7 @@ pub mod query;
 pub mod redact;
 pub mod scan;
 pub mod tokenize;
+pub mod vault;
 pub mod work_record;
 pub mod write;
 
