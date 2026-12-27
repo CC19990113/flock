@@ -1,8 +1,12 @@
-import { createRef, type ReactNode } from "react";
+import { createRef, type ComponentProps, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PreferencesProvider } from "../../../../src/PreferencesContext";
 import { DesktopProvider, assertMessageParity, type Desktop } from "../../../../src/runtime";
+import { MemoryFeed } from "../../../../src/components/memory/MemoryFeed";
+import { MemoryDashboard } from "../../../../src/components/memory/MemoryDashboard";
+import { UiTooltipProvider } from "../../../../src/components/ui/Tooltip";
+import { readFeedPage, type FeedResponse } from "../../../../src/features/sessiongraph/query/model/feed";
 import { SessionGraphView } from "../../../../src/components/SessionGraphView";
 import { SessionGraphPage, SyncWizard, selectProgress } from "../../../../src/features/sessiongraph";
 import * as sync from "../../../../src/features/sessiongraph/sync/view";
@@ -12,7 +16,7 @@ import { ResultList } from "../../../../src/features/sessiongraph/query/view/Res
 import { layoutFor } from "../../../../src/features/sessiongraph/query/view/SessionGraphPage";
 import { queryMessages } from "../../../../src/features/sessiongraph/query/view/messages";
 import type { Workspace } from "../../../../src/features/sessiongraph/query/view/useQueryWorkspace";
-import { filters, raw, recall, untagged, warning, windowPage } from "./cases";
+import { filters, raw, recall, search, timeline, untagged, warning, windowPage } from "./cases";
 
 const desktop: Desktop = {
   scopeId: 7, route: { tab: "sessiongraph" }, online: true, paused: false, sleeping: false,
@@ -21,7 +25,7 @@ const desktop: Desktop = {
 
 function render(content: ReactNode) {
   return renderToStaticMarkup(<PreferencesProvider>
-    <DesktopProvider value={desktop}>{content}</DesktopProvider>
+    <DesktopProvider value={desktop}><UiTooltipProvider>{content}</UiTooltipProvider></DesktopProvider>
   </PreferencesProvider>);
 }
 
@@ -129,5 +133,119 @@ describe("SessionGraph view contract", () => {
     expect(inspect(expanded)).toContain("command");
     expect(inspect(reduceQuery(expanded, { type: "closeEvent" }))).not.toContain("command");
     expect(eventText({ seq: 9, time: 1, type: "test", record: "original" })).toBe("original");
+  });
+});
+
+describe("memory workbench states", () => {
+  // The assertions below exercise English labels, independent of the host locale.
+  beforeEach(() => { vi.stubGlobal("navigator", { language: "en-US" }); });
+  afterEach(() => { vi.unstubAllGlobals(); });
+
+  const status = {
+    operation: "status" as const, indexed: true, entries: 12, sessions: 2,
+    indexPath: "", liveSessions: 1, workspaces: 1, bytes: 300,
+  };
+  function feedHtml(response: FeedResponse, props: Partial<ComponentProps<typeof MemoryFeed>> = {}) {
+    const timelineMode = response.operation === "timeline";
+    return render(<UiTooltipProvider>
+      <MemoryFeed
+        online status={status} searchMode={response.operation === "timeline" ? "recall" : response.operation}
+        activeQuery={timelineMode ? "" : "build"} sourceFilter="" workspaceFilter=""
+        recentSearches={[]} sourceStats={[]} topWorkspaces={[]} totalSourceSessions={0}
+        feed={readFeedPage(response, 0)} errorMsg={null} continuationError={null}
+        onRetry={vi.fn()} onRetryNode={vi.fn()} searching={false} loadingMoreResults={false}
+        selected={null} copiedKey={null} onQuickQuery={vi.fn()} onClearHistory={vi.fn()}
+        onSourceChange={vi.fn()} onWorkspaceChange={vi.fn()} onSelectRecent={vi.fn()}
+        onSelectRecallCard={vi.fn()} onSelectHit={vi.fn()} onSelectSessionById={vi.fn()}
+        onLoadMoreResults={vi.fn()} onTraceFile={vi.fn()} onCopyText={vi.fn()} onShareMemory={vi.fn()}
+        sourceLabel={source => source} entryKindLabel={kind => kind} {...props}
+      />
+    </UiTooltipProvider>);
+  }
+
+  it("requires an explicit boolean vector signal and honors snake_case responses", () => {
+    for (const response of [
+      recall, { ...recall, vectorStatus: "ready", vectorCount: 9 },
+      { ...recall, vectorUsed: false, vector_used: true },
+      { ...recall, vectorUsed: "true" as unknown as boolean },
+    ]) {
+      const html = feedHtml(response);
+      expect(html).toContain("BM25");
+      expect(html).not.toContain("Hybrid · 512d RRF");
+    }
+    expect(feedHtml({ ...recall, vector_used: true, vector_count: 2 })).toContain("Hybrid · 512d RRF (2)");
+    expect(feedHtml({ ...recall, vectorUsed: true })).toContain("Hybrid · 512d RRF");
+    expect(feedHtml({ ...recall, vector_used: false, degraded_reason: "offline index" }))
+      .toContain("BM25 · offline index");
+  });
+
+  it.each([true, false])("refreshes ranking evidence even with no new cards (empty=%s)", empty => {
+    const first = readFeedPage({ ...recall, vectorUsed: true, vectorCount: 7 }, 0);
+    const page = readFeedPage({
+      ...recall, cards: empty ? [] : recall.cards, vector_used: false,
+      degraded: true, degraded_reason: "index offline",
+    }, first.nextOffset!, first);
+    const html = feedHtml(recall, { feed: page });
+    expect(html).not.toContain("Hybrid · 512d RRF");
+    expect(html).toContain("BM25 · index offline");
+    expect(page.vectorCount).toBeUndefined();
+    expect(page.totalChars).toBe(first.totalChars);
+    expect(page.estimatedTokens).toBe(first.estimatedTokens);
+    expect(page.cards).toEqual(first.cards);
+  });
+
+  it("renders offline and error states before empty results or stale budgets", () => {
+    const empty = { ...recall, cards: [], truncated: false, total: 0 };
+    const failed = feedHtml(empty, { errorMsg: "503 unavailable" });
+    expect(failed).toContain("503 unavailable");
+    expect(failed).not.toMatch(/gm-empty-inline|gm-token-pill|No matching entries/);
+    const offline = feedHtml(empty, { online: false, errorMsg: "503 unavailable" });
+    expect(offline).toContain("Offline");
+    expect(offline).not.toMatch(/503|gm-empty-inline|gm-token-pill/);
+    const loading = feedHtml(empty, { searching: true });
+    expect(loading).not.toMatch(/gm-empty-inline|gm-token-pill/);
+    const dashboard = render(<UiTooltipProvider><SessionGraphView online={false} /></UiTooltipProvider>);
+    expect(dashboard).toMatch(/gm-submit-btn" disabled/);
+    expect(dashboard).not.toContain("gm-empty-inline");
+  });
+
+  it.each([true, false])("shows a stalled cursor outside the row branch (empty=%s) and retains retry errors", empty => {
+    const page = readFeedPage({ ...recall, cards: [], total: 10 }, empty ? 0 : 2,
+      empty ? undefined : readFeedPage(recall, 0));
+    const stalled = feedHtml(recall, { feed: page });
+    expect(stalled).toContain("Result cursor stalled");
+    expect(stalled).toContain("Retry page");
+    expect(stalled.includes("gm-recall-card")).toBe(!empty);
+    const failed = feedHtml(recall, { feed: page, continuationError: "503 retry failed" });
+    expect(failed).toContain("503 retry failed");
+    expect(failed).toContain("Retry page");
+    expect(failed).not.toContain("gm-empty-inline");
+  });
+
+  it.each<FeedResponse>([
+    recall, search, timeline, {
+      operation: "touched", total: 1, truncated: false,
+      files: [{ path: "main.ts", count: 1, lastAt: 5, sessionIds: ["shared"], tools: [], nodeId: "hub-e" }],
+    },
+  ])("offers node-specific retries alongside $operation data", response => {
+    const html = feedHtml({ ...response, remoteErrors: [warning], degraded: true, degradedReason: "partial read" });
+    expect(html).toContain("partial read");
+    expect(html).toContain("Retry South");
+    expect(html).toContain("timeout");
+    expect(html).toContain("data-memory-row");
+  });
+
+  it("announces dashboard failures and degraded nodes even without any cards", () => {
+    const html = render(<UiTooltipProvider>
+      <MemoryDashboard
+        online status={status} sourceStats={[]} totalSourceSessions={0} sourceFilter=""
+        warnings={{ degraded: true, remoteErrors: [warning] }} busy={false} errorMsg="503 history"
+        onRetry={vi.fn()} onRetryNode={vi.fn()} recentErrors={[]} recentErrorsLoading={false}
+        onSourceChange={vi.fn()} onSelectErrorCard={vi.fn()} sourceLabel={source => source}
+      />
+    </UiTooltipProvider>);
+    expect(html).toContain("Retry South");
+    expect(html).toContain("503 history");
+    expect(html).toContain('role="status"');
   });
 });

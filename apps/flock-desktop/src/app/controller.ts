@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from "react";
 import { toast } from "sonner";
 import { api, ApiError, getAuthToken, isTauriEnv, setWebSessionToken } from "../api";
 import { usePreferences } from "../PreferencesContext";
@@ -14,11 +14,12 @@ import { createDeliveryLock, createRoomStore } from "../features/rooms";
 import { selectPairQueue } from "../features/federation";
 import { useNotifications } from "../runtime/notifications";
 import { useUpdates } from "../runtime/updates";
+import { initialSyncRun, reduceSyncRun } from "../features/sessiongraph/sync/model";
 import { useSyncPoll } from "../runtime/polling";
 import type {
   ApprovalBlockedPayload, ChatMessage, DeliveryRecord, FederationStatusResponse,
   GoalControlRequest, GoalDetail, HarnessDetection, HarnessKind, HealthResponse,
-  PeerProfile, PeerStatusSummary, Room, SessionGraphProgressPayload, SessionGraphSetupResponse,
+  PeerProfile, PeerStatusSummary, Room, SessionGraphSetupResponse,
   SessionRef, SleepStatusPayload, UpdateRoomRequest, WsUiEvent,
 } from "../types";
 import type { ReadKey } from "./messages";
@@ -74,7 +75,7 @@ export function useDesktopController(scopeId: number) {
   // HTTP reads may finish after a newer WS snapshot, push or explicit refresh.
   const revision = useRef({
     peers: 0, sessions: 0, rooms: 0, deliveries: 0, goals: 0, federation: 0,
-    harnesses: 0, pause: 0, sleep: 0, progress: 0,
+    harnesses: 0, pause: 0, sleep: 0,
   });
   const [failedReads, setFailedReads] = useState<ReadKey[]>([]);
   const markRead = useCallback((key: ReadKey, failed: boolean) => {
@@ -84,6 +85,8 @@ export function useDesktopController(scopeId: number) {
     });
   }, []);
 
+  const [peersLoading, setPeersLoading] = useState(true);
+  const [peersError, setPeersError] = useState<string | null>(null);
   const [peers, setPeers] = useState<PeerStatusSummary[]>([]);
   const [harnesses, setHarnesses] = useState<HarnessDetection[]>([]);
   const [sessions, setSessions] = useState<SessionRef[]>([]);
@@ -115,8 +118,14 @@ export function useDesktopController(scopeId: number) {
   const [deliveryLock] = useState(createDeliveryLock);
   const writes = useRef(new Set<string>());
   const [sgSetup, setSgSetup] = useState<SessionGraphSetupResponse | null>(null);
-  const [sgSyncing, setSgSyncing] = useState(false);
-  const [sgProgress, setSgProgress] = useState<SessionGraphProgressPayload | null>(null);
+  const [sgRun, dispatchSync] = useReducer(reduceSyncRun, initialSyncRun);
+  const setupGeneration = useRef(0);
+  const [setupRequest, setSetupRequest] = useState(0);
+  const retrySetup = useCallback(() => {
+    setSetupRequest(++setupGeneration.current);
+  }, []);
+  const handleSyncPending = (pending: boolean) => dispatchSync({ type: "pending", pending });
+  const handleSyncStarted = (runId: string) => dispatchSync({ type: "started", runId });
   const [wizardOpen, setWizardOpen] = useState(false);
   const [wizardDismissed, setWizardDismissed] = useState(false);
   const [onboardingState, setOnboardingState] = useState<OnboardingState>(readOnboardingState);
@@ -273,7 +282,11 @@ export function useDesktopController(scopeId: number) {
         setHealth(h);
         if (current("pause")) setPaused(st.paused);
         setUptimeSecs(st.uptime_secs);
-        if (current("peers")) setPeers(st.peers);
+        if (current("peers")) {
+          setPeers(st.peers);
+          setPeersLoading(false);
+          setPeersError(null);
+        }
         if (current("sleep") && typeof st.sleeping === "boolean") {
           setSleeping(st.sleeping);
         }
@@ -332,6 +345,8 @@ export function useDesktopController(scopeId: number) {
         } else {
           setAuthSyncing(false);
         }
+        setPeersLoading(false);
+        setPeersError(err instanceof Error ? err.message : String(err));
         setOnline(false);
         setReconnecting(true);
       } finally {
@@ -400,6 +415,8 @@ export function useDesktopController(scopeId: number) {
         markRead("sessions", false);
         setPaused(snap.paused);
         setPeers(snap.peers);
+        setPeersLoading(false);
+        setPeersError(null);
         setSessions(snap.sessions);
         setRooms(snap.rooms);
         setRoomRead({ status: snap.rooms.length ? "ready" : "empty", refreshing: false, error: null });
@@ -549,18 +566,7 @@ export function useDesktopController(scopeId: number) {
         break;
       }
       case "session_graph_progress": {
-        revision.current.progress++;
-        const prog = parsed.payload;
-        setSgProgress(prog);
-        if (prog.phase === "done" || prog.phase === "error") {
-          setSgSyncing(false);
-          void api
-            .sessionGraphSetup()
-            .then((st) => setSgSetup(st))
-            .catch(() => {});
-        } else {
-          setSgSyncing(true);
-        }
+        dispatchSync({ type: "push", progress: parsed.payload });
         break;
       }
       case "goal_updated": {
@@ -656,45 +662,57 @@ export function useDesktopController(scopeId: number) {
     };
   }, [online, refreshHarnesses, refreshAll]);
 
-  // First-run SessionGraph onboarding check when daemon comes online
+  // Refresh setup after a terminal push/poll, but not after restoring that
+  // very same report from setup. Onboarding can close before or after either.
+  const refreshedRun = useRef<string | null>(null);
+  useEffect(() => {
+    if (sgRun.active || !sgRun.progress || refreshedRun.current === sgRun.expectedRunId) return;
+    refreshedRun.current = sgRun.expectedRunId;
+    if (sgRun.progress !== sgSetup?.progress) retrySetup();
+  }, [sgRun.active, sgRun.progress, sgRun.expectedRunId, sgSetup, retrySetup]);
+
+  const progressRevision = useRef(sgRun.revision);
+  useLayoutEffect(() => { progressRevision.current = sgRun.revision; }, [sgRun.revision]);
   useEffect(() => {
     if (!online) return;
-    let cancelled = false;
-    const started = revision.current.progress;
-    api
-      .sessionGraphSetup()
-      .then((setup) => {
-        if (cancelled) return;
+    let disposed = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const current = () => !disposed && scopeId === getScopeId() && setupGeneration.current === setupRequest;
+    async function load(attempt: number) {
+      if (!current()) return;
+      const revision = progressRevision.current;
+      try {
+        const setup = await api.sessionGraphSetup();
+        if (!current()) return;
         setSgSetup(setup);
-        if (started === revision.current.progress && setup.syncing) {
-          setSgSyncing(true);
-        }
-        if (started === revision.current.progress && setup.progress) {
-          setSgProgress(setup.progress);
-        }
-        if (!setupCheckedRef.current && !onboardingOpen) {
-          setupCheckedRef.current = true;
-          if (!setup.initialized && !wizardDismissed) {
-            setWizardOpen(true);
-          }
-        }
-      })
-      .catch(() => {});
+        dispatchSync({ type: "setup", setup, revision });
+      } catch (reason) {
+        if (!current()) return;
+        dispatchSync({ type: "setupError", error: String(reason) });
+        if (attempt < 3) timer = setTimeout(() => void load(attempt + 1), 1000 * 2 ** attempt);
+      }
+    }
+    void load(0);
     return () => {
-      cancelled = true;
+      disposed = true;
+      clearTimeout(timer);
     };
-  }, [online, wizardDismissed, onboardingOpen]);
+  }, [online, scopeId, setupRequest]);
 
+  useEffect(() => {
+    if (!online || !sgSetup || onboardingOpen || setupCheckedRef.current) return;
+    setupCheckedRef.current = true;
+    if (!sgSetup.initialized && !wizardDismissed) setWizardOpen(true);
+  }, [online, sgSetup, wizardDismissed, onboardingOpen]);
 
-  useSyncPoll(online && sgSyncing, async (cancelled) => {
-    const started = revision.current.progress;
-    const result = await api.sessionGraphSyncStatus();
-    if (cancelled() || started !== revision.current.progress) return;
-    if (result.progress) setSgProgress(result.progress);
-    if (!result.syncing) {
-      setSgSyncing(false);
-      const setup = await api.sessionGraphSetup();
-      if (scopeId === getScopeId() && started === revision.current.progress) setSgSetup(setup);
+  useSyncPoll(online && sgRun.active, async (cancelled) => {
+    const revision = sgRun.revision;
+    const current = () => !cancelled() && scopeId === getScopeId();
+    try {
+      const { syncing, progress } = await api.sessionGraphSyncStatus();
+      if (current()) dispatchSync({ type: "poll", revision, syncing, progress });
+    } catch (reason) {
+      if (current()) dispatchSync({ type: "pollError", revision, error: String(reason) });
     }
   });
 
@@ -937,10 +955,7 @@ export function useDesktopController(scopeId: number) {
 
   function finishOnboarding(jumpTo?: RouteTarget["tab"]) {
     completeOnboarding();
-    if (jumpTo) {
-      setupCheckedRef.current = true;
-      navigate({ tab: jumpTo });
-    }
+    if (jumpTo) navigate({ tab: jumpTo });
   }
 
   return {
@@ -951,7 +966,7 @@ export function useDesktopController(scopeId: number) {
     onSleepDaemon: () => changePower(() => api.sleepDaemon(false)),
     onWakeDaemon: () => changePower(api.wakeDaemon, true),
     refreshAll, refreshHarnesses, refreshFederation, applyHarnessesSnapshot,
-    peers, visiblePeers, peersOnlineCount, peerAvatars, harnesses, sessions, federationStatus,
+    peers, peersLoading, peersError, visiblePeers, peersOnlineCount, peerAvatars, harnesses, sessions, federationStatus,
     rooms, selectedRoomId, messages, deliveries, currentRoomGoal, roomStore, approvalAlerts,
     roomRead: { ...roomRead, retry: refreshAll }, messageReads,
     handleUpdateRoom, handleDeleteRoom, handleSavePeer, handleDeletePeer,
@@ -960,7 +975,8 @@ export function useDesktopController(scopeId: number) {
     queueAttentionDeliveries, deliveryLock, pendingDeliveriesCount, handleCancelDelivery, handleRetryDelivery,
     onboardingOpen, setOnboardingOpen, onboardingStep: onboardingState.step,
     dismissOnboarding, skipOnboarding, completeOnboarding, finishOnboarding, wizardOpen, sgSetup,
-    sgSyncing, setSgSyncing, sgProgress, handleOpenWizard, handleCloseWizard,
+    sgRun, sgSyncing: sgRun.active, sgProgress: sgRun.progress, retrySetup,
+    handleSyncPending, handleSyncStarted, handleOpenWizard, handleCloseWizard,
     handleOpenSearchFromWizard, ...updates,
   };
 }

@@ -1,5 +1,6 @@
 import React from "react";
 import {
+  AlertTriangle,
   Brain,
   Check,
   Clock,
@@ -22,15 +23,17 @@ import type {
   SessionGraphSourceStat,
   SessionGraphStatusResponse,
   SessionGraphTimelineSession,
-  SessionGraphTouchedFile,
   SessionGraphWorkspaceStat,
 } from "../../types";
+import { feedKey, type FeedPage } from "../../features/sessiongraph/query/model/feed";
+import { MemoryWarnings } from "./MemoryDashboard";
 import { HighlightedSnippet } from "./MarkdownLite";
 import {
   buildCardDigestMarkdown,
   ENTRY_KIND_TONE,
   isRealFilePath,
   parseDigestSegments,
+  resolveTargetNode,
   shortBaseName,
   SOURCE_COLOR_VAR,
   SOURCE_TONE,
@@ -38,6 +41,13 @@ import {
   type SelectedTarget,
   type ShareMemoryPayload,
 } from "./memoryUtils";
+
+function activatesCard(event: React.KeyboardEvent) {
+  return event.target === event.currentTarget && !event.defaultPrevented && !event.repeat &&
+    !event.nativeEvent.isComposing && event.keyCode !== 229 &&
+    !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey &&
+    (event.key === "Enter" || event.key === " ");
+}
 
 interface MemoryFeedProps {
   online: boolean;
@@ -50,19 +60,11 @@ interface MemoryFeedProps {
   sourceStats: SessionGraphSourceStat[];
   totalSourceSessions: number;
   topWorkspaces: SessionGraphWorkspaceStat[];
-  recentSessions: SessionGraphTimelineSession[];
-  recentTruncated: boolean;
-  loadingRecent: boolean;
-  loadingMoreRecent: boolean;
-  recallCards: SessionGraphRecallCard[] | null;
-  recallTotalChars: number;
-  recallEstimatedTokens: number;
-  recallDegraded: boolean;
-  recallRemoteErrors: SessionGraphRemoteError[];
-  hits: SessionGraphHit[] | null;
-  touchedFiles: SessionGraphTouchedFile[] | null;
-  totalHits: number;
-  truncated: boolean;
+  feed?: FeedPage;
+  errorMsg: string | null;
+  continuationError: string | null;
+  onRetry: () => void;
+  onRetryNode: (error: SessionGraphRemoteError) => void;
   searching: boolean;
   loadingMoreResults: boolean;
   selected: SelectedTarget | null;
@@ -73,10 +75,9 @@ interface MemoryFeedProps {
   onSourceChange: (src: string) => void;
   onWorkspaceChange: (ws: string) => void;
   onSelectRecent: (sess: SessionGraphTimelineSession) => void;
-  onLoadMoreRecent: () => void;
   onSelectRecallCard: (card: SessionGraphRecallCard, rowKey: string) => void;
   onSelectHit: (hit: SessionGraphHit, rowKey: string) => void;
-  onSelectSessionById: (sessionId: string) => void;
+  onSelectSessionById: (sessionId: string, node: string | undefined, rowKey: string) => void;
   onLoadMoreResults: () => void;
   onTraceFile: (filePath: string) => void;
   onCopyText: (key: string, value: string) => void;
@@ -96,19 +97,11 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
   sourceStats,
   totalSourceSessions,
   topWorkspaces,
-  recentSessions,
-  recentTruncated,
-  loadingRecent,
-  loadingMoreRecent,
-  recallCards,
-  recallTotalChars,
-  recallEstimatedTokens,
-  recallDegraded,
-  recallRemoteErrors,
-  hits,
-  touchedFiles,
-  totalHits,
-  truncated,
+  feed,
+  errorMsg,
+  continuationError,
+  onRetry,
+  onRetryNode,
   searching,
   loadingMoreResults,
   selected,
@@ -119,7 +112,6 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
   onSourceChange,
   onWorkspaceChange,
   onSelectRecent,
-  onLoadMoreRecent,
   onSelectRecallCard,
   onSelectHit,
   onSelectSessionById,
@@ -134,17 +126,53 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
   const isTouchedMode = searchMode === "touched";
   const isQueryMode = activeQuery.length > 0 || isTouchedMode;
 
+  const recentSessions = feed?.sessions ?? [];
+  const visibleRecallCards = feed?.cards ?? [];
+  const visibleHits = feed?.hits ?? [];
   const visibleTouchedFiles = React.useMemo(
-    () => (touchedFiles ?? []).filter((file) => isRealFilePath(file.path)),
-    [touchedFiles]
+    () => (feed?.files ?? []).filter(file => isRealFilePath(file.path)), [feed?.files]
   );
+  const { vectorUsed, vectorCount, vectorStatus, degradedReason } = feed ?? {};
+  const totalHits = feed?.total ?? 0;
+  const truncated = feed?.nextOffset != null || feed?.status === "clipped";
+  const stalled = feed?.status === "cursor-stalled" || feed?.status === "identity-uncertain";
+  const partial = stalled || !!feed?.unavailableNodes.length || !!feed?.remoteErrors.length || !!continuationError || !!feed?.degraded || !!degradedReason;
+  const ready = online && !errorMsg && !searching && status?.indexed;
 
   return (
     <section
-      className={`gm-feed-pane ${searching || loadingRecent ? "is-refreshing" : ""}`}
-      aria-busy={searching || loadingRecent}
+      className={`gm-feed-pane ${searching ? "is-refreshing" : ""}`}
+      aria-busy={searching}
     >
-      {!status?.indexed && !isQueryMode ? (
+      {ready && (
+        <MemoryWarnings
+          warnings={vectorUsed !== true && degradedReason && searchMode === "recall" && isQueryMode
+            ? { remoteErrors: feed?.remoteErrors, unavailableNodes: feed?.unavailableNodes } : feed}
+          busy={loadingMoreResults}
+          onRetryNode={onRetryNode}
+        />
+      )}
+      {ready && continuationError && (
+        <div className="gm-notice-bar error" role="alert">{continuationError}</div>
+      )}
+      {!online ? (
+        <div className="gm-empty-card" role="status">
+          <div className="gm-empty-icon"><Brain size={24} /></div>
+          <div className="gm-empty-title">Offline</div>
+          <div className="gm-empty-desc">Session graph requests are unavailable while offline.</div>
+        </div>
+      ) : errorMsg ? (
+        <div className={isQueryMode ? "gm-empty-card" : "gm-recent-section"} role="alert">
+          <div className="gm-empty-icon"><AlertTriangle size={24} /></div>
+          <div className="gm-empty-title">Unable to load memory</div>
+          <div className={isQueryMode ? "gm-notice-bar error" : "gm-empty-inline gm-notice-bar error"}>
+            {errorMsg}
+          </div>
+          <button type="button" className="btn btn-sm" onClick={onRetry}>{t.app.retry}</button>
+        </div>
+      ) : !status || searching || (status.indexed && !feed) ? (
+        <div className="gm-feed-loading" role="status">{t.sessiongraph.searching}</div>
+      ) : !status.indexed ? (
         <div className="gm-empty-card">
           <div className="gm-empty-icon">
             <Brain size={24} />
@@ -284,26 +312,21 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
               </span>
               <span className="gm-section-count mono">
                 {fmt(t.sessiongraph.recentMemoriesCount, { count: recentSessions.length })}
-                {recentTruncated ? "+" : ""}
+                {truncated ? "+" : ""}
               </span>
             </div>
 
-            {loadingRecent && recentSessions.length === 0 ? (
-              <div className="gm-feed-loading">
-                <RefreshCw size={14} className="spin" />
-                <span>{t.sessiongraph.searching}</span>
-              </div>
-            ) : recentSessions.length === 0 ? (
-              <div className="gm-empty-inline">
-                {fmt(t.sessiongraph.noResults, {
-                  query: sourceFilter || workspaceFilter || "*",
-                })}
-              </div>
+            {recentSessions.length === 0 ? (
+              !partial && (
+                <div className="gm-empty-inline">
+                  {fmt(t.sessiongraph.noResults, { query: sourceFilter || workspaceFilter || "*" })}
+                </div>
+              )
             ) : (
               <>
                 <div className="gm-card-list">
                   {recentSessions.map((sess) => {
-                    const rowKey = `recent:${sess.source}:${sess.sessionId}`;
+                    const rowKey = feedKey(sess);
                     const isSelected = selected?.rowKey === rowKey;
                     const tone = SOURCE_TONE[sess.source] ?? "slate";
                     const accentColor = SOURCE_COLOR_VAR[sess.source] ?? "var(--text-muted)";
@@ -311,13 +334,14 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
                     return (
                       <article
                         key={rowKey}
+                        data-memory-row={rowKey}
                         role="button"
                         tabIndex={0}
                         className={`gm-card gm-recent-card ${isSelected ? "selected" : ""}`}
                         style={{ "--gm-src-color": accentColor } as React.CSSProperties}
                         onClick={() => onSelectRecent(sess)}
                         onKeyDown={(e) => {
-                          if (e.key === "Enter" || e.key === " ") {
+                          if (activatesCard(e)) {
                             e.preventDefault();
                             onSelectRecent(sess);
                           }
@@ -326,6 +350,7 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
                         <div className="gm-card-head">
                           <div className="gm-card-title-group">
                             <span className={`pill ${tone}`}>{sourceLabel(sess.source)}</span>
+                            {sess.nodeName && <span className="pill slate">{sess.nodeName}</span>}
                             <span className="gm-card-title">
                               {sess.title || t.sessiongraph.untitledSession}
                             </span>
@@ -397,19 +422,6 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
                     );
                   })}
                 </div>
-                {recentTruncated && (
-                  <div className="gm-feed-footer">
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      disabled={!online || loadingMoreRecent}
-                      onClick={onLoadMoreRecent}
-                    >
-                      {loadingMoreRecent && <RefreshCw size={12} className="spin" />}
-                      <span>{t.sessiongraph.loadMoreHistoryBtn}</span>
-                    </button>
-                  </div>
-                )}
               </>
             )}
           </div>
@@ -430,13 +442,15 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
           </div>
 
           {visibleTouchedFiles.length === 0 ? (
-            <div className="gm-empty-inline">{t.sessiongraph.touchedEmpty}</div>
+            !partial && (
+              <div className="gm-empty-inline">{t.sessiongraph.touchedEmpty}</div>
+            )
           ) : (
             <>
               <div className="gm-card-list">
                 {visibleTouchedFiles.map((file) => (
                   <article
-                    key={file.path}
+                    key={feedKey(file)}
                     className="gm-card gm-file-trail-card"
                     style={{ "--gm-src-color": "var(--purple)" } as React.CSSProperties}
                   >
@@ -448,6 +462,7 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
                         </span>
                       </div>
                       <div className="gm-card-head-right">
+                        {file.nodeName && <span className="pill slate">{file.nodeName}</span>}
                         <span className="gm-meta-chip mono">
                           {fmt(t.sessiongraph.touchedCountBadge, { count: file.count })}
                         </span>
@@ -477,7 +492,8 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
                           key={sid}
                           type="button"
                           className="gm-id-btn mono"
-                          onClick={() => onSelectSessionById(sid)}
+                          data-memory-row={`${feedKey(file)}:${sid}`}
+                          onClick={() => onSelectSessionById(sid, resolveTargetNode(file, ""), `${feedKey(file)}:${sid}`)}
                         >
                           <span>{sid.slice(0, 12)}</span>
                         </button>
@@ -489,72 +505,51 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
                   </article>
                 ))}
               </div>
-              {truncated && (
-                <div className="gm-feed-footer">
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    disabled={!online || loadingMoreResults}
-                    onClick={onLoadMoreResults}
-                  >
-                    {loadingMoreResults && <RefreshCw size={12} className="spin" />}
-                    <span>
-                      {loadingMoreResults
-                        ? t.sessiongraph.loadingMoreBtn
-                        : t.sessiongraph.loadMoreResultsBtn}
-                    </span>
-                  </button>
-                </div>
-              )}
             </>
           )}
         </div>
-      ) : recallCards !== null ? (
+      ) : searchMode === "recall" ? (
         <div className="gm-results-wrap">
           <div className="gm-results-bar">
             <div className="gm-results-bar-left">
               <span className="gm-results-title">
                 {fmt(t.sessiongraph.resultsHeading, {
-                  count: recallCards.length,
+                  count: visibleRecallCards.length,
                   total: totalHits,
                 })}
               </span>
               <span className="gm-token-pill mono">
                 {fmt(t.sessiongraph.recallMeta, {
-                  cards: recallCards.length,
-                  tokens: recallEstimatedTokens,
-                  chars: recallTotalChars,
+                  cards: visibleRecallCards.length,
+                  tokens: feed?.estimatedTokens ?? 0,
+                  chars: feed?.totalChars ?? 0,
                 })}
               </span>
-              <UiTooltip content={t.sessiongraph.modeRecallHint}>
+              <UiTooltip content={vectorUsed === true ? t.sessiongraph.modeRecallHint : degradedReason || vectorStatus || "BM25"}>
                 <span className="gm-hybrid-badge mono">
-                  {t.sessiongraph.searchModeRecallBadge}
+                  {vectorUsed === true
+                    ? "Hybrid · 512d RRF"
+                    : degradedReason || vectorStatus
+                      ? `BM25 · ${degradedReason || vectorStatus}`
+                      : "BM25"}
+                  {vectorUsed === true && typeof vectorCount === "number" ? ` (${vectorCount})` : ""}
                 </span>
               </UiTooltip>
-              {recallDegraded && (
-                <span className="pill amber">{t.sessiongraph.degradedBadge}</span>
-              )}
             </div>
             {truncated && <span className="pill slate">{t.sessiongraph.truncatedNote}</span>}
           </div>
 
-          {recallRemoteErrors.length > 0 && (
-            <div className="gm-remote-warn">
-              {recallRemoteErrors
-                .map((err) => `${err.displayName || err.hubId}: ${err.error}`)
-                .join(" · ")}
-            </div>
-          )}
-
-          {recallCards.length === 0 ? (
-            <div className="gm-empty-inline">
-              {fmt(t.sessiongraph.noResults, { query: activeQuery })}
-            </div>
+          {visibleRecallCards.length === 0 ? (
+            !partial && (
+              <div className="gm-empty-inline">
+                {fmt(t.sessiongraph.noResults, { query: activeQuery })}
+              </div>
+            )
           ) : (
             <>
               <div className="gm-card-list">
-                {recallCards.map((card, index) => {
-                  const rowKey = `recall:${card.source}:${card.sessionId}:${card.chunkIdx}:${card.startSeq}:${index}`;
+                {visibleRecallCards.map((card) => {
+                  const rowKey = feedKey(card);
                   const isSelected = selected?.rowKey === rowKey;
                   const tone = SOURCE_TONE[card.source] ?? "slate";
                   const accentColor = SOURCE_COLOR_VAR[card.source] ?? "var(--text-muted)";
@@ -576,13 +571,14 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
                   return (
                     <article
                       key={rowKey}
+                      data-memory-row={rowKey}
                       role="button"
                       tabIndex={0}
                       className={`gm-card gm-recall-card ${isSelected ? "selected" : ""}`}
                       style={{ "--gm-src-color": accentColor } as React.CSSProperties}
                       onClick={() => onSelectRecallCard(card, rowKey)}
                       onKeyDown={(e) => {
-                        if (e.key === "Enter" || e.key === " ") {
+                        if (activatesCard(e)) {
                           e.preventDefault();
                           onSelectRecallCard(card, rowKey);
                         }
@@ -757,23 +753,6 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
                   );
                 })}
               </div>
-              {truncated && (
-                <div className="gm-feed-footer">
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    disabled={!online || loadingMoreResults}
-                    onClick={onLoadMoreResults}
-                  >
-                    {loadingMoreResults && <RefreshCw size={12} className="spin" />}
-                    <span>
-                      {loadingMoreResults
-                        ? t.sessiongraph.loadingMoreBtn
-                        : t.sessiongraph.loadMoreResultsBtn}
-                    </span>
-                  </button>
-                </div>
-              )}
             </>
           )}
         </div>
@@ -783,7 +762,7 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
             <div className="gm-results-bar-left">
               <span className="gm-results-title">
                 {fmt(t.sessiongraph.resultsHeading, {
-                  count: hits?.length ?? 0,
+                  count: visibleHits.length,
                   total: totalHits,
                 })}
               </span>
@@ -791,15 +770,17 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
             {truncated && <span className="pill slate">{t.sessiongraph.truncatedNote}</span>}
           </div>
 
-          {!hits || hits.length === 0 ? (
-            <div className="gm-empty-inline">
-              {fmt(t.sessiongraph.noResults, { query: activeQuery })}
-            </div>
+          {visibleHits.length === 0 ? (
+            !partial && (
+              <div className="gm-empty-inline">
+                {fmt(t.sessiongraph.noResults, { query: activeQuery })}
+              </div>
+            )
           ) : (
             <>
               <div className="gm-card-list">
-                {hits.map((hit, index) => {
-                  const rowKey = `hit:${hit.source}:${hit.sessionId}:${hit.seq}:${index}`;
+                {visibleHits.map((hit) => {
+                  const rowKey = feedKey(hit);
                   const isSelected = selected?.rowKey === rowKey;
                   const tone = SOURCE_TONE[hit.source] ?? "slate";
                   const accentColor = SOURCE_COLOR_VAR[hit.source] ?? "var(--text-muted)";
@@ -808,13 +789,14 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
                   return (
                     <article
                       key={rowKey}
+                      data-memory-row={rowKey}
                       role="button"
                       tabIndex={0}
                       className={`gm-card gm-hit-card ${isSelected ? "selected" : ""}`}
                       style={{ "--gm-src-color": accentColor } as React.CSSProperties}
                       onClick={() => onSelectHit(hit, rowKey)}
                       onKeyDown={(e) => {
-                        if (e.key === "Enter" || e.key === " ") {
+                        if (activatesCard(e)) {
                           e.preventDefault();
                           onSelectHit(hit, rowKey);
                         }
@@ -902,25 +884,29 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
                   );
                 })}
               </div>
-              {truncated && (
-                <div className="gm-feed-footer">
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    disabled={!online || loadingMoreResults}
-                    onClick={onLoadMoreResults}
-                  >
-                    {loadingMoreResults && <RefreshCw size={12} className="spin" />}
-                    <span>
-                      {loadingMoreResults
-                        ? t.sessiongraph.loadingMoreBtn
-                        : t.sessiongraph.loadMoreResultsBtn}
-                    </span>
-                  </button>
-                </div>
-              )}
             </>
           )}
+        </div>
+      )}
+      {ready && stalled && (
+        <div className="gm-feed-footer" role="status">
+          <span>{feed.status === "identity-uncertain"
+            ? (resolvedLocale === "zh-CN" ? "结果标识不完整，已暂停翻页。" : "Missing result identity. Pagination paused.")
+            : (resolvedLocale === "zh-CN" ? "分页游标未前进。" : "Result cursor stalled.")}</span>
+          <button type="button" className="btn btn-sm" disabled={loadingMoreResults} onClick={onLoadMoreResults}>
+            {resolvedLocale === "zh-CN" ? "重试本页" : "Retry page"}
+          </button>
+        </div>
+      )}
+      {ready && feed?.nextOffset != null && (
+        <div className="gm-feed-footer">
+          <button type="button" className="btn btn-sm" disabled={loadingMoreResults} onClick={onLoadMoreResults}>
+            {loadingMoreResults && <RefreshCw size={12} className="spin" />}
+            <span>
+              {loadingMoreResults ? t.sessiongraph.loadingMoreBtn
+                : isQueryMode ? t.sessiongraph.loadMoreResultsBtn : t.sessiongraph.loadMoreHistoryBtn}
+            </span>
+          </button>
         </div>
       )}
     </section>

@@ -145,6 +145,11 @@ function SessionGraph({ model }: ShellProps) {
       remoteHubs={federationStatus?.hubs}
       rooms={model.rooms}
       peers={model.peers}
+      roomsLoading={model.roomRead.status === "loading"}
+      roomsError={model.roomRead.error?.message}
+      peersLoading={model.peersLoading}
+      peersError={model.peersError}
+      existingSessions={model.sessions}
       onNavigateToRoom={roomId => model.navigate({ tab: "rooms", roomId })}
     />
   );

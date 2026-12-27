@@ -8,10 +8,56 @@ import type {
   SessionGraphRecallCard,
   SessionGraphSourceStat,
   SessionGraphStatusResponse,
+  SessionGraphRemoteError,
+  SessionGraphWarnings,
 } from "../../types";
+import { feedKey } from "../../features/sessiongraph/query/model/feed";
 import { parseDigestSegments, SOURCE_COLOR_VAR, SOURCE_TONE } from "./memoryUtils";
 
-interface MemoryDashboardProps {
+interface MemoryWarningsProps {
+  warnings?: SessionGraphWarnings;
+  busy: boolean;
+  onRetryNode: (error: SessionGraphRemoteError) => void;
+}
+
+export function MemoryWarnings({ warnings, busy, onRetryNode }: MemoryWarningsProps) {
+  const { t } = usePreferences();
+  const reason = warnings?.degradedReason ?? warnings?.degraded_reason;
+  return (
+    <>
+      {(warnings?.degraded || reason) && (
+        <div className="pill amber" role="status">
+          {reason || t.sessiongraph.degradedBadge}
+        </div>
+      )}
+      {warnings?.unavailableNodes?.map(node => (
+        <div className="gm-remote-warn" role="status" key={node.hubId}>
+          {node.displayName || node.hubId} · {node.reason}
+        </div>
+      ))}
+      {warnings?.remoteErrors?.map(error => (
+        <div className="gm-remote-warn" role="alert" key={error.hubId}>
+          <span>{error.displayName || error.hubId}: {error.error}</span>
+          <button
+            type="button"
+            className="btn btn-sm"
+            aria-label={t.app.retry}
+            title={`${t.app.retry} ${error.displayName || error.hubId}`}
+            disabled={busy || !error.hubId.trim() || /^all$/i.test(error.hubId.trim())}
+            onClick={() => onRetryNode(error)}
+          >
+            {t.app.retry}
+          </button>
+        </div>
+      ))}
+    </>
+  );
+}
+
+interface MemoryDashboardProps extends MemoryWarningsProps {
+  online: boolean;
+  errorMsg?: string | null;
+  onRetry: () => void;
   status: SessionGraphStatusResponse | null;
   sourceStats: SessionGraphSourceStat[];
   totalSourceSessions: number;
@@ -24,6 +70,12 @@ interface MemoryDashboardProps {
 }
 
 export const MemoryDashboard: React.FC<MemoryDashboardProps> = ({
+  online,
+  errorMsg,
+  warnings,
+  busy,
+  onRetryNode,
+  onRetry,
   status,
   sourceStats,
   totalSourceSessions,
@@ -36,8 +88,19 @@ export const MemoryDashboard: React.FC<MemoryDashboardProps> = ({
 }) => {
   const { t, resolvedLocale } = usePreferences();
 
+  if (!online) {
+    return <div className="gm-dashboard" role="status">Offline</div>;
+  }
+
   return (
     <div className="gm-dashboard">
+      {errorMsg && (
+        <div className="gm-remote-warn" role="alert">
+          <AlertTriangle size={18} /> {errorMsg}
+          <button type="button" className="btn btn-sm" disabled={busy} onClick={onRetry}>Retry</button>
+        </div>
+      )}
+      <MemoryWarnings warnings={warnings} busy={busy} onRetryNode={onRetryNode} />
       <div className="gm-dash-hero">
         <div className="gm-inspector-emblem">
           <Brain size={22} />
@@ -165,7 +228,7 @@ export const MemoryDashboard: React.FC<MemoryDashboardProps> = ({
                 </div>
               ) : (
                 <div className="gm-err-list">
-                  {recentErrors.slice(0, 4).map((card, idx) => {
+                  {recentErrors.slice(0, 4).map((card) => {
                     const errSeg = parseDigestSegments(card.digest).find(
                       (s) => s.kind === "error"
                     );
@@ -176,7 +239,8 @@ export const MemoryDashboard: React.FC<MemoryDashboardProps> = ({
                       t.sessiongraph.untitledSession;
                     return (
                       <button
-                        key={`err:${card.source}:${card.sessionId}:${card.startSeq}:${idx}`}
+                        key={feedKey(card)}
+                        data-memory-row={`dashboard:${feedKey(card)}`}
                         type="button"
                         className="gm-err-item"
                         onClick={() => onSelectErrorCard(card)}

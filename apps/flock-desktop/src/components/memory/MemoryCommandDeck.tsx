@@ -1,6 +1,7 @@
 import React from "react";
 import {
   AlertTriangle,
+  BookOpen,
   Database,
   FileCode2,
   FileText,
@@ -57,6 +58,9 @@ interface MemoryCommandDeckProps {
   onRoleChange: (val: string) => void;
   onErrorsOnlyChange: (next: boolean) => void;
   onResetFilters: () => void;
+  statusError?: boolean;
+  vaultOpen?: boolean;
+  onToggleVault?: () => void;
   onOpenWizard?: () => void;
   onReindex: () => void;
   onDismissNotice: () => void;
@@ -96,6 +100,7 @@ export const MemoryCommandDeck: React.FC<MemoryCommandDeckProps> = ({
   onRoleChange,
   onErrorsOnlyChange,
   onResetFilters,
+  statusError, vaultOpen, onToggleVault,
   onOpenWizard,
   onReindex,
   onDismissNotice,
@@ -131,6 +136,7 @@ export const MemoryCommandDeck: React.FC<MemoryCommandDeckProps> = ({
           {query ? (
             <button
               type="button"
+              disabled={!online}
               className="gm-search-clear"
               onClick={onClearQuery}
               aria-label="Clear query"
@@ -146,6 +152,7 @@ export const MemoryCommandDeck: React.FC<MemoryCommandDeckProps> = ({
           <UiTooltip content={t.sessiongraph.modeRecallHint}>
             <button
               type="button"
+              disabled={!online}
               className={`gm-mode-btn ${searchMode === "recall" ? "active" : ""}`}
               aria-pressed={searchMode === "recall"}
               onClick={() => onModeChange("recall")}
@@ -157,6 +164,7 @@ export const MemoryCommandDeck: React.FC<MemoryCommandDeckProps> = ({
           <UiTooltip content={t.sessiongraph.modeSearchHint}>
             <button
               type="button"
+              disabled={!online}
               className={`gm-mode-btn ${searchMode === "search" ? "active" : ""}`}
               aria-pressed={searchMode === "search"}
               onClick={() => onModeChange("search")}
@@ -168,6 +176,7 @@ export const MemoryCommandDeck: React.FC<MemoryCommandDeckProps> = ({
           <UiTooltip content={t.sessiongraph.modeTouchedHint}>
             <button
               type="button"
+              disabled={!online}
               className={`gm-mode-btn ${searchMode === "touched" ? "active" : ""}`}
               aria-pressed={searchMode === "touched"}
               onClick={() => onModeChange("touched")}
@@ -188,6 +197,13 @@ export const MemoryCommandDeck: React.FC<MemoryCommandDeckProps> = ({
         </button>
 
         <div className="gm-deck-actions">
+          {onToggleVault && (
+            <button type="button" className="btn btn-sm" onClick={onToggleVault}
+              aria-pressed={vaultOpen} aria-label={t.sessiongraph.vault.title} title={t.sessiongraph.vault.title}>
+              <BookOpen size={13} />
+              <span className="gm-hide-narrow">{resolvedLocale === "zh-CN" ? "记忆库" : "Vault"}</span>
+            </button>
+          )}
           {onOpenWizard && (
             <button
               type="button"
@@ -218,6 +234,7 @@ export const MemoryCommandDeck: React.FC<MemoryCommandDeckProps> = ({
       <div className="gm-filter-strip">
         <div className="gm-filters-left">
           <SelectDropdown
+            disabled={!online}
             value={sourceFilter}
             options={sourceOptions}
             onChange={onSourceChange}
@@ -227,6 +244,7 @@ export const MemoryCommandDeck: React.FC<MemoryCommandDeckProps> = ({
 
           {hasWorkspaces && (
             <SelectDropdown
+              disabled={!online}
               value={workspaceFilter}
               options={workspaceOptions}
               onChange={onWorkspaceChange}
@@ -240,6 +258,7 @@ export const MemoryCommandDeck: React.FC<MemoryCommandDeckProps> = ({
               <button
                 key={item.key}
                 type="button"
+                disabled={!online}
                 className={`gm-time-pill ${timeRange === item.key ? "active" : ""}`}
                 onClick={() => onTimeRangeChange(item.key)}
               >
@@ -252,6 +271,7 @@ export const MemoryCommandDeck: React.FC<MemoryCommandDeckProps> = ({
             <UiTooltip content={t.sessiongraph.errorsOnlyHint}>
               <button
                 type="button"
+                disabled={!online}
                 className={`gm-error-toggle ${errorsOnly ? "active" : ""}`}
                 aria-pressed={errorsOnly}
                 onClick={() => onErrorsOnlyChange(!errorsOnly)}
@@ -266,6 +286,7 @@ export const MemoryCommandDeck: React.FC<MemoryCommandDeckProps> = ({
             <div className="gm-time-pills" role="group" aria-label={t.sessiongraph.roleFilterLabel}>
               <button
                 type="button"
+                disabled={!online}
                 className={`gm-time-pill ${roleFilter === "" ? "active" : ""}`}
                 onClick={() => onRoleChange("")}
               >
@@ -275,6 +296,7 @@ export const MemoryCommandDeck: React.FC<MemoryCommandDeckProps> = ({
                 <button
                   key={kind}
                   type="button"
+                  disabled={!online}
                   className={`gm-time-pill ${roleFilter === kind ? "active" : ""}`}
                   onClick={() => onRoleChange(kind)}
                 >
@@ -286,6 +308,7 @@ export const MemoryCommandDeck: React.FC<MemoryCommandDeckProps> = ({
 
           {hasRemoteHubs && (
             <SelectDropdown
+              disabled={!online}
               value={nodeFilter}
               options={nodeOptions}
               onChange={onNodeChange}
@@ -295,7 +318,7 @@ export const MemoryCommandDeck: React.FC<MemoryCommandDeckProps> = ({
           )}
 
           {hasActiveFilters && (
-            <button type="button" className="gm-reset-btn" onClick={onResetFilters}>
+            <button type="button" disabled={!online} className="gm-reset-btn" onClick={onResetFilters}>
               <RotateCcw size={11} />
               <span>{t.sessiongraph.clearFiltersBtn}</span>
             </button>
@@ -330,7 +353,9 @@ export const MemoryCommandDeck: React.FC<MemoryCommandDeckProps> = ({
               </UiTooltip>
             </>
           ) : (
-            <span className="gm-telemetry-text">{t.sessiongraph.statsNotIndexed}</span>
+            <span className="gm-telemetry-text">
+              {!online ? "Offline" : status || statusError ? t.sessiongraph.statsNotIndexed : "—"}
+            </span>
           )}
         </div>
       </div>

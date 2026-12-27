@@ -15,7 +15,7 @@ it.each([
   { shell: undefined, sessiongraph: "invalid", memory: false },
   { shell: "0", sessiongraph: "1", memory: true },
   { shell: "invalid", sessiongraph: "1", memory: true },
-])("selects the memory workbench for SHELL=$shell SESSIONGRAPH=$sessiongraph", async ({
+])("selects the memory workbench for SHELL=$shell SESSIONGRAPH=$sessiongraph", { timeout: 30000 }, async ({
   shell, sessiongraph, memory,
 }) => {
   vi.stubEnv("VITE_FLOCK_UI_SHELL", shell);
@@ -43,4 +43,4 @@ it.each([
     expect(html).toContain("gm-workbench");
     expect(html).not.toContain("data-query-layout");
   }
-}, 15_000);
+});

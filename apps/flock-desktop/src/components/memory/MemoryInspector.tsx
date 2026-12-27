@@ -1,4 +1,4 @@
-import React, { useMemo } from "react";
+import React, { useId, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
   Check,
@@ -26,6 +26,12 @@ import type {
   SessionGraphTraceNode,
   SessionGraphTraceResponse,
 } from "../../types";
+import {
+  decodeInspectorEvent,
+  decodeInspectorSessionResponse,
+  isInspectorAnchorMismatch,
+  previewRawEvent,
+} from "./inspectorDecoder";
 import { MarkdownLite } from "./MarkdownLite";
 import {
   BUDGET_OPTIONS,
@@ -33,7 +39,6 @@ import {
   countTraceDescendants,
   ENTRY_KIND_TONE,
   extractHighlightTerms,
-  formatRawEventPayload,
   isRealFilePath,
   shortBaseName,
   SOURCE_TONE,
@@ -44,7 +49,18 @@ import {
   type ShareMemoryPayload,
 } from "./memoryUtils";
 
+const MAX_BUDGET = 200_000;
+function boundedBudget(value: number) {
+  return Number.isSafeInteger(value) && value > 0 && value <= MAX_BUDGET ? value : MAX_BUDGET;
+}
+
+const budgets = BUDGET_OPTIONS.map(option =>
+  option.value === 0 ? { value: MAX_BUDGET, label: "200K" } : option
+);
+const tabs: InspectorTab[] = ["context", "files", "lineage"];
+
 interface MemoryInspectorProps {
+  reducedMotion?: boolean;
   online: boolean;
   selected: SelectedTarget;
   activeQuery: string;
@@ -85,6 +101,74 @@ interface MemoryInspectorProps {
   entryKindLabel: (kind: string) => string;
 }
 
+function RawEventDetail({ state, seq, online, blocked, copied, onRetry, onCopy }: {
+  state: ExpandedEventState;
+  seq: number;
+  online: boolean;
+  blocked: boolean;
+  copied: boolean;
+  onRetry: () => void;
+  onCopy: (text: string) => void;
+}) {
+  const { t, resolvedLocale } = usePreferences();
+  const zh = resolvedLocale === "zh-CN";
+  const [expandedEvent, setExpandedEvent] = useState<ExpandedEventState["event"]>(null);
+  const expanded = expandedEvent !== null && state.event === expandedEvent;
+  const raw = useMemo(() => {
+    if (state.loading || state.error) return null;
+    const result = decodeInspectorEvent(state.event, seq);
+    if (!result.ok) return result;
+    const preview = previewRawEvent(result.data);
+    return preview.ok ? { ...preview, type: result.data.type } : preview;
+  }, [seq, state.loading, state.error, state.event]);
+
+  if (state.loading) return (
+    <div className="gm-feed-loading" role="status" aria-live="polite">
+      <RefreshCw size={12} className="spin" />
+      <span>{t.sessiongraph.loadingEvent}</span>
+    </div>
+  );
+  if (!raw?.ok) return (
+    <div className="gm-inspector-error" role="alert">
+      <span>{state.error || raw?.error}</span>
+      <button type="button" className="btn btn-sm" disabled={!online || blocked} onClick={onRetry}>
+        <RefreshCw size={12} />
+        <span>{t.app.retry}</span>
+      </button>
+    </div>
+  );
+  return (
+    <>
+      <div className="gm-raw-head mono">
+        <span>{`${raw.type} · seq #${seq}`}</span>
+        <button
+          type="button"
+          className={`gm-id-btn mono ${copied ? "copied" : ""}`}
+          disabled={blocked}
+          onClick={() => onCopy(raw.full)}
+        >
+          {copied ? <Check size={11} /> : <Copy size={11} />}
+          <span>{copied ? t.sessiongraph.copiedBadge : t.sessiongraph.copyRawBtn}</span>
+        </button>
+      </div>
+      {raw.truncated && (
+        <div className="gm-raw-head">
+          <span>{zh ? `共 ${raw.totalChars} 个字符` : `${raw.totalChars} characters total`}</span>
+          <button
+            type="button"
+            className="btn btn-sm"
+            aria-expanded={expanded}
+            onClick={() => setExpandedEvent(expanded ? null : state.event)}
+          >
+            {expanded ? (zh ? "收起" : "Collapse") : (zh ? "展开全文" : "Show full event")}
+          </button>
+        </div>
+      )}
+      <pre className="gm-raw-pre mono">{expanded ? raw.full : raw.preview}</pre>
+    </>
+  );
+}
+
 export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
   online,
   selected,
@@ -97,7 +181,8 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
   inspectorLoadingMore,
   inspectorLoadingEarlier,
   inspectorError,
-  inspectorData,
+  inspectorData: response,
+  reducedMotion,
   expandedEvents,
   sessionFiles,
   sessionFilesLoading,
@@ -119,7 +204,80 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
   sourceLabel,
   entryKindLabel,
 }) => {
-  const { t, resolvedLocale } = usePreferences();
+  const { t, resolvedLocale, reducedMotion: preferReducedMotion } = usePreferences();
+  const zh = resolvedLocale === "zh-CN";
+  const id = useId();
+  const decoded = useMemo(() => response === null ? null : decodeInspectorSessionResponse(response), [response]);
+  const inspectorData = decoded?.ok ? decoded.data : null;
+  const blocked = isInspectorAnchorMismatch(inspectorData, selected, inspectorLoading);
+  const busy = inspectorLoading || inspectorLoadingEarlier || inspectorLoadingMore;
+  const safeBudget = boundedBudget(budgetChars);
+  const unsafeBudget = budgetChars !== safeBudget;
+  const refetch = (opts?: { turns?: number; foldTools?: boolean; maxChars?: number }) =>
+    onRefetch({ ...opts, maxChars: boundedBudget(opts?.maxChars ?? budgetChars) });
+
+  let error = inspectorError;
+  if (decoded && !decoded.ok) {
+    error = decoded.error;
+  } else if (!inspectorLoading && !error && blocked) {
+    error = inspectorData
+      ? (zh ? "会话或锚点不匹配，复制和分享已停用。" : "Session or anchor mismatch. Copy and share disabled.")
+      : (zh ? "未收到会话数据，请重试。" : "Missing session response. Please retry.");
+  }
+
+  // Paging and lineage navigation capture the parent's budget. Refetch first if invalid.
+  const pageDisabled = !online || blocked || busy || unsafeBudget;
+  const pageLock = useRef(false);
+  const loadPage = async (load: () => void | Promise<void>) => {
+    if (pageDisabled || pageLock.current) return;
+    pageLock.current = true;
+    try {
+      // Legacy callbacks discard their promise. Keep the lock through this task's
+      // microtasks so React can commit the parent's loading flags.
+      await (load() ?? new Promise<void>(resolve => setTimeout(resolve, 0)));
+    } finally {
+      pageLock.current = false;
+    }
+  };
+
+  const jumpToAnchor = () => {
+    if (reducedMotion || preferReducedMotion) {
+      inspectorScrollRef.current?.querySelector(".gm-msg.anchored")
+        ?.scrollIntoView({ behavior: "auto", block: "center" });
+    } else {
+      onJumpToAnchor();
+    }
+  };
+
+  const handleEscape = (event: React.KeyboardEvent) => {
+    if (event.key !== "Escape" || event.defaultPrevented || event.nativeEvent.isComposing) return;
+    event.preventDefault();
+    event.stopPropagation();
+    onClose();
+  };
+
+  const tabProps = (tab: InspectorTab) => ({
+    id: `${id}-tab-${tab}`,
+    "aria-controls": `${id}-panel-${tab}`,
+    "aria-selected": inspectorTab === tab,
+    tabIndex: inspectorTab === tab ? 0 : -1,
+    onClick: () => onTabChange(tab),
+    onKeyDown: (event: React.KeyboardEvent<HTMLButtonElement>) => {
+      const index = tabs.indexOf(tab);
+      let next: InspectorTab;
+      switch (event.key) {
+        case "Home": next = tabs[0]; break;
+        case "End": next = tabs[tabs.length - 1]; break;
+        case "ArrowLeft": next = tabs[(index + tabs.length - 1) % tabs.length]; break;
+        case "ArrowRight": next = tabs[(index + 1) % tabs.length]; break;
+        default: return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      event.currentTarget.ownerDocument.getElementById(`${id}-tab-${next}`)?.focus();
+      onTabChange(next);
+    },
+  });
 
   const highlightTerms = useMemo(
     () => extractHighlightTerms(activeQuery),
@@ -163,6 +321,7 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
           <button
             type="button"
             className="gm-lineage-card"
+            disabled={unsafeBudget}
             onClick={() =>
               onSelectSessionById(
                 s.sessionId,
@@ -204,23 +363,14 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
     });
 
   const handleShareInspector = () => {
-    const windowStart =
-      inspectorData?.window?.startSeq ??
-      (inspectorData && inspectorData.entries.length > 0
-        ? inspectorData.entries[0].seq
-        : Math.max(0, selected.anchorStartSeq));
-    const windowEnd =
-      inspectorData?.window?.endSeq ??
-      (inspectorData && inspectorData.entries.length > 0
-        ? inspectorData.entries[inspectorData.entries.length - 1].seq
-        : Math.max(0, selected.anchorEndSeq));
-    const seqRange = inspectorData ? `seq ${windowStart}..${windowEnd}` : undefined;
-    const digestPreview = inspectorData
-      ? inspectorData.entries
-          .slice(0, 3)
-          .map((e) => `- **${entryKindLabel(e.kind)} (#${e.seq}):** ${e.text.slice(0, 200)}`)
-          .join("\n")
-      : `**${selected.title}** (\`${selected.source}\` · \`${selected.sessionId}\`)`;
+    if (blocked || !inspectorData) return;
+    const { window, entries } = inspectorData;
+    const start = window.startSeq ?? entries[0]?.seq ?? Math.max(0, selected.anchorStartSeq);
+    const end = window.endSeq ?? entries.at(-1)?.seq ?? Math.max(0, selected.anchorEndSeq);
+    const seqRange = `seq ${start}..${end}`;
+    const digestPreview = entries.slice(0, 3)
+      .map(e => `- **${entryKindLabel(e.kind)} (#${e.seq}):** ${e.text.slice(0, 200)}`)
+      .join("\n");
 
     onShareMemory({
       title: selected.title,
@@ -229,15 +379,13 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
       workspace: selected.workspace,
       seqRange,
       digestText: `**${selected.title}**\n${digestPreview}`,
-      markdownText: inspectorData
-        ? buildContextMarkdown(selected, inspectorData)
-        : undefined,
+      markdownText: buildContextMarkdown(selected, inspectorData),
     });
   };
 
   return (
     <>
-      <div className="gm-inspector-head">
+      <div className="gm-inspector-head" onKeyDown={handleEscape}>
         <div className="gm-inspector-title-row">
           <button
             type="button"
@@ -257,6 +405,8 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
             <button
               type="button"
               className="gm-mini-action gm-send-header-btn"
+              aria-label={t.sessiongraph.sendToCollabBtn}
+              disabled={blocked}
               onClick={handleShareInspector}
             >
               <Send size={12} />
@@ -267,6 +417,7 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
             type="button"
             className="gm-icon-close"
             title={t.sessiongraph.inspectorCloseBtn}
+            aria-label={t.sessiongraph.inspectorCloseBtn}
             onClick={onClose}
           >
             <X size={14} />
@@ -280,6 +431,8 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
               copiedKey === `insp:${selected.sessionId}` ? "copied" : ""
             }`}
             title={t.sessiongraph.copySessionTooltip}
+            aria-label={t.sessiongraph.copySessionTooltip}
+            disabled={blocked}
             onClick={() => onCopyText(`insp:${selected.sessionId}`, selected.sessionId)}
           >
             {copiedKey === `insp:${selected.sessionId}` ? (
@@ -299,13 +452,12 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
 
         {/* Inspector Sub-Tabs & Export Actions */}
         <div className="gm-insp-tabs-row">
-          <div className="gm-insp-tabs" role="tablist">
+          <div className="gm-insp-tabs" role="tablist" aria-label={selected.title}>
             <button
               type="button"
               role="tab"
-              aria-selected={inspectorTab === "context"}
+              {...tabProps("context")}
               className={`gm-insp-tab ${inspectorTab === "context" ? "active" : ""}`}
-              onClick={() => onTabChange("context")}
             >
               <Layers size={12} />
               <span>{t.sessiongraph.inspectorTabContext}</span>
@@ -313,9 +465,8 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
             <button
               type="button"
               role="tab"
-              aria-selected={inspectorTab === "files"}
+              {...tabProps("files")}
               className={`gm-insp-tab ${inspectorTab === "files" ? "active" : ""}`}
-              onClick={() => onTabChange("files")}
             >
               <FileCode2 size={12} />
               <span>{t.sessiongraph.inspectorTabFiles}</span>
@@ -326,9 +477,8 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
             <button
               type="button"
               role="tab"
-              aria-selected={inspectorTab === "lineage"}
+              {...tabProps("lineage")}
               className={`gm-insp-tab ${inspectorTab === "lineage" ? "active" : ""}`}
-              onClick={() => onTabChange("lineage")}
             >
               <GitBranch size={12} />
               <span>{t.sessiongraph.inspectorTabLineage}</span>
@@ -345,7 +495,9 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
                   type="button"
                   className="gm-mini-action"
                   title={t.sessiongraph.jumpToAnchorBtn}
-                  onClick={onJumpToAnchor}
+                  aria-label={t.sessiongraph.jumpToAnchorBtn}
+                  disabled={blocked}
+                  onClick={jumpToAnchor}
                 >
                   <Crosshair size={12} />
                 </button>
@@ -356,6 +508,8 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
                   copiedKey === `md:${selected.sessionId}` ? "copied" : ""
                 }`}
                 title={t.sessiongraph.copyMarkdownBtn}
+                aria-label={t.sessiongraph.copyMarkdownBtn}
+                disabled={blocked}
                 onClick={() =>
                   onCopyText(
                     `md:${selected.sessionId}`,
@@ -404,8 +558,9 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
                         key={n}
                         type="button"
                         className={`gm-mini-seg-btn mono ${windowTurns === n ? "active" : ""}`}
-                        disabled={inspectorLoading}
-                        onClick={() => onRefetch({ turns: n })}
+                        aria-pressed={windowTurns === n}
+                        disabled={busy}
+                        onClick={() => refetch({ turns: n })}
                       >
                         ±{n}
                       </button>
@@ -416,17 +571,18 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
 
               <div className="gm-valves-right">
                 <div className="gm-mini-seg" title={t.sessiongraph.budgetLabel}>
-                  {BUDGET_OPTIONS.map((opt) => (
+                  {budgets.map((opt) => (
                     <button
                       key={opt.value}
                       type="button"
                       className={`gm-mini-seg-btn mono ${
-                        budgetChars === opt.value ? "active" : ""
+                        safeBudget === opt.value ? "active" : ""
                       }`}
-                      disabled={inspectorLoading}
-                      onClick={() => onRefetch({ maxChars: opt.value })}
+                      aria-pressed={safeBudget === opt.value}
+                      disabled={busy}
+                      onClick={() => refetch({ maxChars: opt.value })}
                     >
-                      {opt.value === 0 ? t.sessiongraph.budgetUnlimited : opt.label}
+                      {opt.label}
                     </button>
                   ))}
                 </div>
@@ -438,8 +594,8 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
                 <input
                   type="checkbox"
                   checked={inspectorFoldTools}
-                  disabled={inspectorLoading || inspectorLoadingMore || inspectorLoadingEarlier}
-                  onChange={() => onRefetch({ foldTools: !inspectorFoldTools })}
+                  disabled={busy}
+                  onChange={() => refetch({ foldTools: !inspectorFoldTools })}
                 />
                 <ShieldCheck size={13} />
                 <span>{t.sessiongraph.foldToolsLabel}</span>
@@ -474,12 +630,46 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
             </div>
           </div>
         )}
+        {unsafeBudget && (
+          <div role="status" aria-live="polite">
+            {zh
+              ? "预算无效。请在上下文中选择不超过 200K 的预算，再翻页或切换会话。"
+              : "Invalid budget. Select 200K or less in Context before paging or switching sessions."}
+          </div>
+        )}
+        {inspectorLoading && (
+          <div className="gm-feed-loading" role="status" aria-live="polite">
+            <RefreshCw size={14} className="spin" />
+            <span>{t.sessiongraph.loadingWindow}</span>
+            {inspectorData && (zh ? "复制和分享已停用。" : "Copy and share disabled.")}
+          </div>
+        )}
+        {error && (
+          <div className="gm-inspector-error" role="alert">
+            <span>{error}</span>
+            <button type="button" className="btn btn-sm" disabled={!online || busy} onClick={() => refetch()}>
+              <RefreshCw size={12} />
+              <span>{t.app.retry}</span>
+            </button>
+          </div>
+        )}
       </div>
 
-      <div className="gm-inspector-scroll" ref={inspectorScrollRef}>
+      {tabs.filter(tab => tab !== inspectorTab).map(tab => (
+        <div key={tab} role="tabpanel" id={`${id}-panel-${tab}`} aria-labelledby={`${id}-tab-${tab}`} hidden />
+      ))}
+      <div
+        className="gm-inspector-scroll"
+        ref={inspectorScrollRef}
+        role="tabpanel"
+        tabIndex={0}
+        id={`${id}-panel-${inspectorTab}`}
+        aria-labelledby={`${id}-tab-${inspectorTab}`}
+        onKeyDown={handleEscape}
+      >
         {inspectorTab === "files" ? (
           sessionFilesLoading ? (
-            <div className="gm-feed-loading">
+            <div className="gm-feed-loading" role="status" aria-live="polite">
               <RefreshCw size={14} className="spin" />
               <span>{t.sessiongraph.filesLoading}</span>
             </div>
@@ -518,7 +708,7 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
           )
         ) : inspectorTab === "lineage" ? (
           sessionTraceLoading ? (
-            <div className="gm-feed-loading">
+            <div className="gm-feed-loading" role="status" aria-live="polite">
               <RefreshCw size={14} className="spin" />
               <span>{t.sessiongraph.lineageLoading}</span>
             </div>
@@ -534,6 +724,7 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
                       key={anc.sessionId}
                       type="button"
                       className="gm-lineage-card"
+                      disabled={unsafeBudget}
                       onClick={() =>
                         onSelectSessionById(
                           anc.sessionId,
@@ -575,47 +766,23 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
               )}
             </div>
           )
-        ) : inspectorLoading && !inspectorData ? (
-          <div className="gm-feed-loading">
-            <RefreshCw size={14} className="spin" />
-            <span>{t.sessiongraph.loadingWindow}</span>
-          </div>
-        ) : inspectorError && !inspectorData ? (
-          <div className="gm-inspector-error">
-            <span>{inspectorError}</span>
-            <button
-              type="button"
-              className="btn btn-sm"
-              disabled={!online}
-              onClick={() => onRefetch()}
-            >
-              <RefreshCw size={12} />
-              <span>{t.app.retry}</span>
-            </button>
-          </div>
         ) : inspectorData ? (
           <>
-            {inspectorError && (
-              <div className="gm-inspector-error">
-                <span>{inspectorError}</span>
-              </div>
-            )}
-
             {/* Upward L3 Pagination */}
             {inspectorData.prevSeq != null && (
               <div className="gm-inspector-top-pager">
                 <button
                   type="button"
                   className="btn btn-sm"
-                  disabled={!online || inspectorLoading || inspectorLoadingEarlier}
-                  onClick={onLoadEarlier}
+                  disabled={pageDisabled}
+                  onClick={() => void loadPage(onLoadEarlier)}
                 >
                   {inspectorLoadingEarlier ? (
                     <RefreshCw size={12} className="spin" />
                   ) : (
                     <ChevronUp size={12} />
                   )}
-                  <span>
+                  <span role="status" aria-live="polite">
                     {inspectorLoadingEarlier
                       ? t.sessiongraph.loadingEarlierBtn
                       : t.sessiongraph.loadEarlierBtn}
@@ -678,6 +845,8 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
                                 copiedKey === copyMsgKey ? "copied" : ""
                               }`}
                               title={t.sessiongraph.copyMsgTooltip}
+                              aria-label={t.sessiongraph.copyMsgTooltip}
+                              disabled={blocked}
                               onClick={() => onCopyText(copyMsgKey, entry.text)}
                             >
                               {copiedKey === copyMsgKey ? (
@@ -734,7 +903,7 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
                             <button
                               type="button"
                               className="btn btn-sm gm-expand-btn"
-                              disabled={!online || Boolean(evState?.loading)}
+                              disabled={!online || blocked || Boolean(evState?.loading)}
                               onClick={() => onToggleRawEvent(entryKey, eventSeq)}
                             >
                               {evState?.open ? (
@@ -758,57 +927,15 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
 
                           {evState?.open && (
                             <div className="gm-raw-detail">
-                              {evState.loading ? (
-                                <div className="gm-feed-loading">
-                                  <RefreshCw size={12} className="spin" />
-                                  <span>{t.sessiongraph.loadingEvent}</span>
-                                </div>
-                              ) : evState.error ? (
-                                <div className="gm-inspector-error">
-                                  <span>{evState.error}</span>
-                                  <button
-                                    type="button"
-                                    className="btn btn-sm"
-                                    disabled={!online}
-                                    onClick={() => onToggleRawEvent(entryKey, eventSeq, true)}
-                                  >
-                                    <RefreshCw size={12} />
-                                    <span>{t.app.retry}</span>
-                                  </button>
-                                </div>
-                              ) : evState.event ? (
-                                <>
-                                  <div className="gm-raw-head mono">
-                                    <span>{`${evState.event.type} · seq #${evState.event.seq}`}</span>
-                                    <button
-                                      type="button"
-                                      className={`gm-id-btn mono ${
-                                        copiedKey === copyEvKey ? "copied" : ""
-                                      }`}
-                                      onClick={() =>
-                                        onCopyText(
-                                          copyEvKey,
-                                          formatRawEventPayload(evState.event!)
-                                        )
-                                      }
-                                    >
-                                      {copiedKey === copyEvKey ? (
-                                        <Check size={11} />
-                                      ) : (
-                                        <Copy size={11} />
-                                      )}
-                                      <span>
-                                        {copiedKey === copyEvKey
-                                          ? t.sessiongraph.copiedBadge
-                                          : t.sessiongraph.copyRawBtn}
-                                      </span>
-                                    </button>
-                                  </div>
-                                  <pre className="gm-raw-pre mono">
-                                    {formatRawEventPayload(evState.event)}
-                                  </pre>
-                                </>
-                              ) : null}
+                              <RawEventDetail
+                                state={evState}
+                                seq={eventSeq}
+                                online={online}
+                                blocked={blocked}
+                                copied={copiedKey === copyEvKey}
+                                onRetry={() => onToggleRawEvent(entryKey, eventSeq, true)}
+                                onCopy={text => onCopyText(copyEvKey, text)}
+                              />
                             </div>
                           )}
                         </div>
@@ -818,6 +945,7 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
                         <MarkdownLite
                           text={entry.text}
                           highlightTerms={highlightTerms}
+                          copyDisabled={blocked}
                           copyLabel={t.sessiongraph.codeCopyBtn}
                           copiedLabel={t.sessiongraph.codeCopiedBadge}
                         />
@@ -833,15 +961,15 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
                 <button
                   type="button"
                   className="btn btn-sm"
-                  disabled={!online || inspectorLoading || inspectorLoadingMore}
-                  onClick={onLoadMore}
+                  disabled={pageDisabled}
+                  onClick={() => void loadPage(onLoadMore)}
                 >
                   {inspectorLoadingMore ? (
                     <RefreshCw size={12} className="spin" />
                   ) : (
                     <ChevronDown size={12} />
                   )}
-                  <span>
+                  <span role="status" aria-live="polite">
                     {inspectorLoadingMore
                       ? t.sessiongraph.loadingMoreBtn
                       : fmt(t.sessiongraph.loadMoreNextSeq, {
