@@ -37,29 +37,29 @@ use flock_adapter_zcode::{
 };
 use flock_assets::{AssetPaths, HarnessAssetProvider};
 use flock_core::{
-    command_log_db_path, daemon_log_path, now_unix_ms, now_unix_secs, sessiongraph_config_path,
-    sessiongraph_db_path, ApplyResult, CommandLogEntry, DispatchPreference, DoctorReport,
+    ApplyResult, CommandLogEntry, DEFAULT_IDLE_SLEEP_MINUTES, DispatchPreference, DoctorReport,
     FlockError, HarnessDetection, HarnessKind, HarnessRuntimeAdapter, HarnessTarget, InboundMode,
     PeerEndpoint, PeerProfile, PeerStatusSummary, Result, RunState, SessionFilter,
     SessionGraphProgressPayload, SessionGraphSourceProgress, SessionGraphSyncRequest,
     SessionGraphUserConfig, SessionRef, SleepStatusPayload, WsAdapterTransport, WsUiEvent,
-    DEFAULT_IDLE_SLEEP_MINUTES,
+    command_log_db_path, daemon_log_path, now_unix_ms, now_unix_secs, sessiongraph_config_path,
+    sessiongraph_db_path,
 };
 use flock_installer::{InstallerAdapterRegistry, InstallerPaths};
 use flock_sessiongraph::{
-    DiscoveredSession, DiscoveredWorkspace, IndexProgress, IndexReport, IndexRequest, LocalEmbedder,
-    ParseLimits, ParsedSession, SessionGraphConfig, SessionGraphEngine, SessionGraphQuery,
-    SessionSourceScanner,
+    DiscoveredSession, DiscoveredWorkspace, IndexProgress, IndexReport, IndexRequest,
+    LocalEmbedder, ParseLimits, ParsedSession, SessionGraphConfig, SessionGraphEngine,
+    SessionGraphQuery, SessionSourceScanner,
 };
 use flock_store::{CommandLogStore, FlockStore};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
-use tokio::sync::{broadcast, mpsc, Notify, RwLock};
+use tokio::sync::{Notify, RwLock, broadcast, mpsc};
 use uuid::Uuid;
 
 /// Maps a [`HarnessKind`] to its SessionGraph source ID, if indexed locally.
@@ -130,6 +130,9 @@ pub struct ActiveGoalDispatch {
     pub done_rx: tokio::sync::watch::Receiver<bool>,
 }
 
+type SessionGraphStamp = (Option<(SystemTime, u64)>, Option<(SystemTime, u64)>);
+type SessionListSender = broadcast::Sender<std::result::Result<Vec<SessionRef>, String>>;
+
 pub struct HubState {
     pub store: FlockStore,
     pub started_at: Instant,
@@ -147,6 +150,7 @@ pub struct HubState {
     qoder_adapter: Arc<QoderRuntimeAdapter>,
     kimi_adapter: Arc<KimiRuntimeAdapter>,
     pub queue_notify: Arc<Notify>,
+    delivery_updates: Mutex<()>,
     pub goal_notify: Arc<Notify>,
     pub active_goal_dispatches: std::sync::Mutex<HashMap<String, ActiveGoalDispatch>>,
     pub active_room_peer_sessions: std::sync::Mutex<HashMap<(String, String), String>>,
@@ -167,15 +171,11 @@ pub struct HubState {
     pub federation: Arc<FederationManager>,
     pub web_ui_sessions: Arc<crate::web_ui::WebUiSessionStore>,
     /// Cached `sessiongraph.db` timeline rows per source keyed by `(db, wal)` stamp.
-    sg_timeline_cache: std::sync::Mutex<
-        HashMap<String, ((Option<(SystemTime, u64)>, Option<(SystemTime, u64)>), Vec<SessionRef>)>,
-    >,
+    sg_timeline_cache: Mutex<HashMap<String, (SessionGraphStamp, Vec<SessionRef>)>>,
     /// Short-TTL cache for remote federation `list_sessions` responses keyed by canonical `peer_id`.
     remote_sessions_cache: RwLock<HashMap<String, (Instant, Vec<SessionRef>)>>,
     /// Single-flight map coalescing concurrent `list_sessions` calls for the same `peer_id`.
-    sessions_inflight: tokio::sync::Mutex<
-        HashMap<String, tokio::sync::broadcast::Sender<std::result::Result<Vec<SessionRef>, String>>>,
-    >,
+    sessions_inflight: tokio::sync::Mutex<HashMap<String, SessionListSender>>,
     /// Deep-sleep state flags & coordination.
     pub sleeping: Arc<AtomicBool>,
     pub last_activity_ms: AtomicI64,
@@ -187,7 +187,9 @@ pub struct HubState {
     pub ui_sub_notify: Arc<Notify>,
     sleep_transition_lock: tokio::sync::Mutex<()>,
     agy_reply_rx: std::sync::Mutex<
-        Option<tokio::sync::mpsc::UnboundedReceiver<flock_adapter_antigravity::AntigravityTurnReply>>,
+        Option<
+            tokio::sync::mpsc::UnboundedReceiver<flock_adapter_antigravity::AntigravityTurnReply>,
+        >,
     >,
 }
 
@@ -304,7 +306,8 @@ fn isolated_test_sessiongraph() -> Arc<SessionGraphEngine> {
     let sandbox_home = std::env::temp_dir().join(format!("flock-sg-home-{id}"));
     let dsh_layout = DshLayout::from_roots(sandbox_home.clone(), sandbox_home.join(".dsh"));
     let codex_layout = CodexLayout::from_roots(sandbox_home.clone(), sandbox_home.join(".codex"));
-    let claude_layout = ClaudeLayout::from_roots(sandbox_home.clone(), sandbox_home.join(".claude"));
+    let claude_layout =
+        ClaudeLayout::from_roots(sandbox_home.clone(), sandbox_home.join(".claude"));
     let grok_layout = GrokLayout::from_roots(sandbox_home.clone(), sandbox_home.join(".cursor"));
     let codebuddy_layout = CodeBuddyLayout::from_roots(
         sandbox_home.clone(),
@@ -1111,6 +1114,7 @@ impl HubState {
             qoder_adapter,
             kimi_adapter,
             queue_notify,
+            delivery_updates: Mutex::new(()),
             goal_notify,
             active_goal_dispatches: std::sync::Mutex::new(HashMap::new()),
             active_room_peer_sessions: std::sync::Mutex::new(HashMap::new()),
@@ -1219,6 +1223,13 @@ impl HubState {
     /// Returns the registered [`HarnessRuntimeAdapter`] for `kind`, if any.
     pub fn runtime_adapter(&self, kind: HarnessKind) -> Option<Arc<dyn HarnessRuntimeAdapter>> {
         self.runtime_adapters.get(&kind).cloned()
+    }
+
+    /// Serialize short delivery read/modify/write sections. Never hold across adapter I/O.
+    pub(crate) fn lock_delivery_updates(&self) -> MutexGuard<'_, ()> {
+        self.delivery_updates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     /// Direct accessor for mounting `/api/v1/adapters/antigravity` routes and `flock_wait_inbox`.
@@ -1649,10 +1660,11 @@ impl HubState {
             .active_room_peer_sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if map.len() > 512 && !map.contains_key(&(rid.to_string(), pid.to_string())) {
-            if let Some(first_key) = map.keys().next().cloned() {
-                map.remove(&first_key);
-            }
+        if map.len() > 512
+            && !map.contains_key(&(rid.to_string(), pid.to_string()))
+            && let Some(first_key) = map.keys().next().cloned()
+        {
+            map.remove(&first_key);
         }
         map.insert((rid.to_string(), pid.to_string()), sid.to_string());
     }
@@ -1732,7 +1744,11 @@ impl HubState {
         } else if peer.harness_kind == HarnessKind::Antigravity {
             let gui_live = peer.permissions.dispatch_preference == DispatchPreference::AppOnly
                 || self.antigravity_adapter.registry().has_ls_entry().await
-                || self.antigravity_adapter.registry().has_live_sessions().await
+                || self
+                    .antigravity_adapter
+                    .registry()
+                    .has_live_sessions()
+                    .await
                 || self.antigravity_adapter.sidecar().is_connected()
                 || !self
                     .antigravity_adapter
@@ -1757,27 +1773,33 @@ impl HubState {
         let online = self.is_peer_online(&profile).await;
         let (inbound_mode, can_push_inbound, supports_pull_inbox) =
             self.peer_inbound_capabilities(&profile).await;
-        let (active_sessions, busy, busy_sessions, stalled_sessions, unacked_deliveries, last_poll_at) =
-            if is_remote {
-                let active = self.federation.remote_peer_capabilities(&profile).await.3;
-                (active, false, 0, 0, 0, None)
-            } else if is_cloud {
-                let unacked = self.store.count_unacked_deliveries(Some(&profile.id))?;
-                let last_poll = self.federation.cloud_peer_last_poll_at(&profile.id).await;
-                (0, unacked > 0, 0, 0, unacked, last_poll)
-            } else {
-                let sessions = self.store.list_sessions(Some(&profile.id))?;
-                let active = sessions
-                    .iter()
-                    .filter(|s| s.run_state != RunState::Offline)
-                    .count();
-                let busy_count = sessions
-                    .iter()
-                    .filter(|s| s.run_state == RunState::Busy)
-                    .count();
-                let stalled_count = sessions.iter().filter(|s| s.stalled).count();
-                (active, busy_count > 0, busy_count, stalled_count, 0, None)
-            };
+        let (
+            active_sessions,
+            busy,
+            busy_sessions,
+            stalled_sessions,
+            unacked_deliveries,
+            last_poll_at,
+        ) = if is_remote {
+            let active = self.federation.remote_peer_capabilities(&profile).await.3;
+            (active, false, 0, 0, 0, None)
+        } else if is_cloud {
+            let unacked = self.store.count_unacked_deliveries(Some(&profile.id))?;
+            let last_poll = self.federation.cloud_peer_last_poll_at(&profile.id).await;
+            (0, unacked > 0, 0, 0, unacked, last_poll)
+        } else {
+            let sessions = self.store.list_sessions(Some(&profile.id))?;
+            let active = sessions
+                .iter()
+                .filter(|s| s.run_state != RunState::Offline)
+                .count();
+            let busy_count = sessions
+                .iter()
+                .filter(|s| s.run_state == RunState::Busy)
+                .count();
+            let stalled_count = sessions.iter().filter(|s| s.stalled).count();
+            (active, busy_count > 0, busy_count, stalled_count, 0, None)
+        };
         let queued_deliveries = self.store.count_queued_deliveries(Some(&profile.id))?;
         let remote_waiting_deliveries = self
             .store
@@ -1895,7 +1917,8 @@ impl HubState {
 
     /// Updates last-activity timestamp and transparently wakes the daemon if sleeping.
     pub async fn touch_activity(self: &Arc<Self>) {
-        self.last_activity_ms.store(now_unix_ms(), Ordering::Release);
+        self.last_activity_ms
+            .store(now_unix_ms(), Ordering::Release);
         if !self.sleeping.load(Ordering::Acquire) {
             return;
         }
@@ -1943,7 +1966,8 @@ impl HubState {
     /// Wakes the daemon from deep sleep and notifies all suspended workers and sidecars.
     pub async fn wake_from_sleep(self: &Arc<Self>) -> SleepStatusPayload {
         let _guard = self.sleep_transition_lock.lock().await;
-        self.last_activity_ms.store(now_unix_ms(), Ordering::Release);
+        self.last_activity_ms
+            .store(now_unix_ms(), Ordering::Release);
         if self.sleeping.swap(false, Ordering::AcqRel) {
             self.sleeping_since_ms.store(0, Ordering::Release);
             self.sleep_wake_notify.notify_waiters();
@@ -2106,7 +2130,7 @@ impl HubState {
         fetch_res.map(|rows| apply_session_filter(rows, filter))
     }
 
-    fn sessiongraph_db_stamp(&self) -> (Option<(SystemTime, u64)>, Option<(SystemTime, u64)>) {
+    fn sessiongraph_db_stamp(&self) -> SessionGraphStamp {
         let db = self.sessiongraph.index_path();
         let wal = PathBuf::from(format!("{}-wal", db.display()));
         let meta = |p: &std::path::Path| {
@@ -2123,8 +2147,7 @@ impl HubState {
         harness_kind: HarnessKind,
         primary_sessions: Vec<SessionRef>,
     ) -> Vec<SessionRef> {
-        let mut by_id: HashMap<String, SessionRef> =
-            HashMap::with_capacity(primary_sessions.len());
+        let mut by_id: HashMap<String, SessionRef> = HashMap::with_capacity(primary_sessions.len());
         for s in primary_sessions {
             by_id.insert(s.session_id.clone(), s);
         }
@@ -2176,8 +2199,7 @@ impl HubState {
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                             .map(str::to_string);
-                        let raw_last_at =
-                            item.get("lastAt").and_then(Value::as_i64).unwrap_or(0);
+                        let raw_last_at = item.get("lastAt").and_then(Value::as_i64).unwrap_or(0);
                         let updated_at = normalize_timestamp_secs(raw_last_at);
                         parsed_rows.push(SessionRef {
                             peer_id: String::new(),
@@ -2187,7 +2209,7 @@ impl HubState {
                             run_state: RunState::Offline,
                             updated_at,
                             summary: None,
-                        
+
                             stalled: false,
                             busy_since: None,
                         });
@@ -2221,7 +2243,7 @@ impl HubState {
                             run_state: RunState::Offline,
                             updated_at: item.updated_at,
                             summary: None,
-                        
+
                             stalled: false,
                             busy_since: None,
                         },
@@ -2327,15 +2349,14 @@ impl HubState {
         peer_id: &str,
         session_id: &str,
     ) -> Option<String> {
-        if let Ok(Some(stored)) = self.store.get_session(peer_id, session_id) {
-            if let Some(wp) = stored
+        if let Ok(Some(stored)) = self.store.get_session(peer_id, session_id)
+            && let Some(wp) = stored
                 .workspace_path
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-            {
-                return Some(wp.to_string());
-            }
+        {
+            return Some(wp.to_string());
         }
 
         let sg = Arc::clone(&self.sessiongraph);
@@ -2361,11 +2382,7 @@ impl HubState {
 }
 
 fn normalize_timestamp_secs(ts: i64) -> i64 {
-    if ts > 10_000_000_000 {
-        ts / 1000
-    } else {
-        ts
-    }
+    if ts > 10_000_000_000 { ts / 1000 } else { ts }
 }
 
 fn apply_session_filter(sessions: Vec<SessionRef>, filter: &SessionFilter) -> Vec<SessionRef> {
@@ -2374,7 +2391,11 @@ fn apply_session_filter(sessions: Vec<SessionRef>, filter: &SessionFilter) -> Ve
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| s.replace('\\', "/").trim_end_matches('/').to_ascii_lowercase());
+        .map(|s| {
+            s.replace('\\', "/")
+                .trim_end_matches('/')
+                .to_ascii_lowercase()
+        });
     let q_needle = filter
         .query
         .as_deref()
@@ -2387,14 +2408,15 @@ fn apply_session_filter(sessions: Vec<SessionRef>, filter: &SessionFilter) -> Ve
     sessions
         .into_iter()
         .filter(|s| {
-            if let Some(rs) = filter.run_state {
-                if s.run_state != rs {
-                    return false;
-                }
+            if filter.run_state.is_some_and(|rs| s.run_state != rs) {
+                return false;
             }
             if let Some(ref wp) = wp_needle {
                 let matches_wp = s.workspace_path.as_deref().is_some_and(|w| {
-                    let norm = w.replace('\\', "/").trim_end_matches('/').to_ascii_lowercase();
+                    let norm = w
+                        .replace('\\', "/")
+                        .trim_end_matches('/')
+                        .to_ascii_lowercase();
                     norm.contains(wp)
                 });
                 if !matches_wp {
