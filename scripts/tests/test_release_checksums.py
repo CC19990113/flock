@@ -2,8 +2,16 @@ import hashlib
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from scripts.release_checksums import MANIFEST, ROOT, assemble, release_files, release_version
+from scripts.release_checksums import (
+    MANIFEST,
+    ROOT,
+    assemble,
+    main,
+    release_files,
+    release_version,
+)
 
 
 class ReleaseChecksumsTest(unittest.TestCase):
@@ -13,8 +21,8 @@ class ReleaseChecksumsTest(unittest.TestCase):
         self.directory = Path(temp.name)
         self.manifest = self.directory / MANIFEST
 
-    def fixtures(self, version):
-        for source, names in release_files(version).items():
+    def fixtures(self, version, *, skip_macos=False):
+        for source, names in release_files(version, skip_macos=skip_macos).items():
             rows = []
             for name in sorted(names, reverse=True):
                 data = name.encode("ascii")
@@ -44,6 +52,39 @@ class ReleaseChecksumsTest(unittest.TestCase):
         self.assertNotIn(b".msi", self.manifest.read_bytes())
         with self.assertRaisesRegex(ValueError, "missing files"):
             assemble(self.directory, "1.0.0-beta.2")
+
+    def test_skip_macos_excludes_macos_assets_and_darwin_cli(self):
+        version = "1.0.0-beta.1"
+        groups = release_files(version, skip_macos=True)
+        self.assertEqual(set(groups), {"SHA256SUMS-windows.txt", "SHA256SUMS-cli.txt"})
+        self.assertEqual(
+            set().union(*groups.values()),
+            {
+                "flock.exe",
+                "flock-iroh-gateway-x86_64-pc-windows-msvc.exe",
+                f"Flock_{version}_x64-setup.exe",
+                f"flock-v{version}-aarch64-unknown-linux-gnu.tar.gz",
+                f"flock-v{version}-x86_64-unknown-linux-gnu.tar.gz",
+                f"flock-v{version}-x86_64-pc-windows-msvc.zip",
+            },
+        )
+        self.fixtures(version, skip_macos=True)
+        count = assemble(self.directory, version, skip_macos=True)
+        self.assertEqual(count, 6)
+        content = self.manifest.read_bytes()
+        self.assertNotIn(b"darwin", content)
+        self.assertNotIn(b".dmg", content)
+        self.assertEqual(assemble(self.directory, version, check=True, skip_macos=True), count)
+        with self.assertRaisesRegex(ValueError, "missing files"):
+            assemble(self.directory, version)
+
+    def test_skip_macos_cli_flag(self):
+        version = release_version(ROOT)
+        self.fixtures(version, skip_macos=True)
+        expected = sum(len(names) for names in release_files(version, skip_macos=True).values())
+        with mock.patch("sys.argv", ["release_checksums.py", "--skip-macos", str(self.directory)]):
+            self.assertEqual(main(), 0)
+        self.assertEqual(assemble(self.directory, version, check=True, skip_macos=True), expected)
 
     def test_stable_requires_msi_even_if_omitted_from_windows_list(self):
         self.fixtures("1.0.0")

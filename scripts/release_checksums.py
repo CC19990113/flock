@@ -1,4 +1,4 @@
-"""Verify the three Flock build outputs before assembling SHA256SUMS.txt."""
+"""Verify Flock build outputs before assembling SHA256SUMS.txt."""
 
 import argparse
 import hashlib
@@ -25,9 +25,11 @@ def release_version(root: Path) -> str:
     return version
 
 
-def release_files(version: str) -> dict[str, set[str]]:
+def release_files(version: str, *, skip_macos: bool = False) -> dict[str, set[str]]:
     darwin = {"aarch64-apple-darwin", "x86_64-apple-darwin"}
-    unix = darwin | {"x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"}
+    unix = {"x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"}
+    if not skip_macos:
+        unix |= darwin
     windows = {
         "flock.exe",
         "flock-iroh-gateway-x86_64-pc-windows-msvc.exe",
@@ -35,15 +37,17 @@ def release_files(version: str) -> dict[str, set[str]]:
     }
     if "-" not in version.partition("+")[0]:
         windows.add(f"Flock_{version}_x64_en-US.msi")
-    return {
-        "SHA256SUMS-macos.txt": {
-            f"Flock_{version}_arm64.dmg",
-            f"Flock_{version}_x86_64.dmg",
-        } | {f"flock-iroh-gateway-{target}" for target in darwin},
+    groups = {
         "SHA256SUMS-windows.txt": windows,
         "SHA256SUMS-cli.txt": {f"flock-v{version}-{target}.tar.gz" for target in unix}
         | {f"flock-v{version}-x86_64-pc-windows-msvc.zip"},
     }
+    if not skip_macos:
+        groups["SHA256SUMS-macos.txt"] = {
+            f"Flock_{version}_arm64.dmg",
+            f"Flock_{version}_x86_64.dmg",
+        } | {f"flock-iroh-gateway-{target}" for target in darwin}
+    return groups
 
 
 def check_names(source: str, actual: set[str], expected: set[str]) -> None:
@@ -68,8 +72,10 @@ def read_manifest(path: Path, expected: set[str]) -> dict[str, str]:
     return rows
 
 
-def assemble(directory: Path, version: str, *, check: bool = False) -> int:
-    groups = release_files(version)
+def assemble(
+    directory: Path, version: str, *, check: bool = False, skip_macos: bool = False
+) -> int:
+    groups = release_files(version, skip_macos=skip_macos)
     artifacts = set().union(*groups.values())
     expected = artifacts | set(groups)
     output = directory / MANIFEST
@@ -109,12 +115,15 @@ def assemble(directory: Path, version: str, *, check: bool = False) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("directory", type=Path, help="Flat directory with all three build outputs")
+    parser.add_argument("directory", type=Path, help="Flat directory with the release build outputs")
     parser.add_argument("--check", action="store_true", help="Verify the combined file without writing")
+    parser.add_argument("--skip-macos", action="store_true", help="Exclude macOS outputs and manifests")
     args = parser.parse_args()
     try:
         version = release_version(ROOT)
-        count = assemble(args.directory, version, check=args.check)
+        count = assemble(
+            args.directory, version, check=args.check, skip_macos=args.skip_macos
+        )
     except (OSError, ValueError, KeyError) as error:
         print(f"Release validation failed: {error}", file=sys.stderr)
         return 1

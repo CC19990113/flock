@@ -26,6 +26,11 @@ on:
         required: false
         default: false
         type: boolean
+      allow_unsigned:
+        description: "Skip Windows code signing and use ad-hoc signing for macOS beta builds"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -188,12 +193,19 @@ jobs:
         env:
           FLOCK_SKIP_WEB_BUILD: "1"
           FLOCK_BUILD_IROH: "1"
+          ALLOW_UNSIGNED: ${{ inputs.allow_unsigned }}
         run: |
           chmod +x scripts/package-macos-app.sh scripts/build-iroh-gateway.sh
-          ./scripts/package-macos-app.sh --target arm64 --stage-only
-          ./scripts/package-macos-app.sh --target x86_64 --stage-only
+          if [[ "${ALLOW_UNSIGNED}" == "true" ]]; then
+            ./scripts/package-macos-app.sh --target arm64
+            ./scripts/package-macos-app.sh --target x86_64
+          else
+            ./scripts/package-macos-app.sh --target arm64 --stage-only
+            ./scripts/package-macos-app.sh --target x86_64 --stage-only
+          fi
 
       - name: Sign, notarize and verify macOS payloads
+        if: ${{ !inputs.allow_unsigned }}
         env:
           APPLE_DEVELOPER_CERTIFICATE_BASE64: ${{ secrets.APPLE_DEVELOPER_CERTIFICATE_BASE64 }}
           APPLE_DEVELOPER_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_DEVELOPER_CERTIFICATE_PASSWORD }}
@@ -330,6 +342,10 @@ jobs:
           Copy-Item -Recurse "adapters/antigravity-flock/rules" "$resDir/adapters/antigravity-flock/rules"
           Copy-Item -Recurse "adapters/antigravity-flock/scripts" "$resDir/adapters/antigravity-flock/scripts"
           Copy-Item -Recurse "adapters/antigravity-flock/skills" "$resDir/adapters/antigravity-flock/skills"
+          if (Test-Path "adapters/antigravity-flock/sidecars") {
+            Copy-Item -Recurse "adapters/antigravity-flock/sidecars" "$resDir/adapters/antigravity-flock/sidecars"
+            Get-ChildItem -LiteralPath "$resDir/adapters/antigravity-flock/sidecars" -Recurse -File -Filter "*.test.mjs" | Remove-Item -Force
+          }
 
           Copy-Item "adapters/dsh-plugin-flock/package.json" "$resDir/adapters/dsh-plugin-flock/"
           Copy-Item "adapters/dsh-plugin-flock/cordis.patch.yml" "$resDir/adapters/dsh-plugin-flock/"
@@ -350,6 +366,7 @@ jobs:
           Pop-Location
 
       - name: Set up Microsoft Artifact Signing
+        if: ${{ !inputs.allow_unsigned }}
         uses: ./.github/actions/setup-windows-signing
         with:
           client-id: ${{ vars.AZURE_CLIENT_ID }}
@@ -362,7 +379,14 @@ jobs:
 
       - name: Sign, verify and bundle Windows release assets
         shell: pwsh
-        run: ./scripts/bundle-windows.ps1
+        env:
+          ALLOW_UNSIGNED: ${{ inputs.allow_unsigned }}
+        run: |
+          if ($env:ALLOW_UNSIGNED -eq 'true') {
+            ./scripts/bundle-windows.ps1 -AllowUnsigned
+          } else {
+            ./scripts/bundle-windows.ps1
+          }
 
       - name: Stage Windows release assets
         shell: pwsh
@@ -464,18 +488,29 @@ jobs:
         working-directory: release-assets
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
+          SKIP_MACOS: ${{ inputs.skip_macos }}
         run: |
           set -euo pipefail
           CLI_FILES=(
-            "flock-v${VERSION}-aarch64-apple-darwin.tar.gz"
-            "flock-v${VERSION}-x86_64-apple-darwin.tar.gz"
             "flock-v${VERSION}-aarch64-unknown-linux-gnu.tar.gz"
             "flock-v${VERSION}-x86_64-unknown-linux-gnu.tar.gz"
             "flock-v${VERSION}-x86_64-pc-windows-msvc.zip"
           )
+          if [[ "${SKIP_MACOS}" != "true" ]]; then
+            CLI_FILES=(
+              "flock-v${VERSION}-aarch64-apple-darwin.tar.gz"
+              "flock-v${VERSION}-x86_64-apple-darwin.tar.gz"
+              "${CLI_FILES[@]}"
+            )
+          fi
           sha256sum "${CLI_FILES[@]}" > SHA256SUMS-cli.txt
-          python3 ../scripts/release_checksums.py .
-          python3 ../scripts/release_checksums.py --check .
+          if [[ "${SKIP_MACOS}" == "true" ]]; then
+            python3 ../scripts/release_checksums.py --skip-macos .
+            python3 ../scripts/release_checksums.py --check --skip-macos .
+          else
+            python3 ../scripts/release_checksums.py .
+            python3 ../scripts/release_checksums.py --check .
+          fi
           ls -lh
 
       - name: Upload combined backup artifact
@@ -494,6 +529,7 @@ jobs:
           IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
           DRAFT: ${{ inputs.draft }}
           SKIP_MACOS: ${{ inputs.skip_macos }}
+          ALLOW_UNSIGNED: ${{ inputs.allow_unsigned }}
         run: |
           set -euo pipefail
           if gh release view "${TAG}" >/dev/null 2>&1; then
@@ -512,11 +548,15 @@ jobs:
               if [[ "${SKIP_MACOS}" == "true" ]]; then
                 MAC_NOTE=$'\n- macOS assets skipped in CI; upload them locally before publishing.\n'
               fi
+              UNSIGNED_NOTE=""
+              if [[ "${ALLOW_UNSIGNED}" == "true" ]]; then
+                UNSIGNED_NOTE=$'\n- 未签名/ad-hoc 构建：Windows 资产未进行代码签名；macOS 构建（如包含）采用 ad-hoc 签名。 / Unsigned/ad-hoc build: Windows assets are unsigned; macOS builds, when included, use ad-hoc signing.\n'
+              fi
               NOTES_FILE="$(mktemp)"
               cat > "${NOTES_FILE}" <<EOF
           # Flock ${TAG}
 
-          > 草稿说明 / Draft Release — 请在发布前补充完整中英文双语 Release Notes。${MAC_NOTE}
+          > 草稿说明 / Draft Release — 请在发布前补充完整中英文双语 Release Notes。${MAC_NOTE}${UNSIGNED_NOTE}
           EOF
               ARGS+=(--notes-file "${NOTES_FILE}")
             else
