@@ -1101,7 +1101,7 @@ pub struct GoalParams {
     /// Inline DAG tasks (required for "create").
     #[serde(default)]
     pub tasks: Option<Vec<GoalTaskInputParam>>,
-    /// Goal ID (for "get" or "control").
+    /// Goal ID (for "get" or "control", optional ownership check for "report").
     #[serde(default)]
     pub goal_id: Option<String>,
     /// Room ID filter (for "get").
@@ -2139,6 +2139,28 @@ impl FlockMcpServer {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| ErrorData::invalid_params("report requires task_id", None))?;
+                if let Some(expected) = params.goal_id.as_deref().map(str::trim) {
+                    let owner = match self
+                        .state
+                        .store
+                        .get_goal_task(task_id)
+                        .map_err(map_flock_err)?
+                    {
+                        Some(task) => Some(task.goal_id),
+                        None => self
+                            .state
+                            .store
+                            .get_federation_inbound_task(task_id)
+                            .map_err(map_flock_err)?
+                            .map(|t| t.origin_goal_id),
+                    };
+                    if owner.as_deref() != Some(expected) {
+                        return Err(ErrorData::invalid_params(
+                            "task_id does not belong to goal_id",
+                            None,
+                        ));
+                    }
+                }
                 let status = params
                     .status
                     .ok_or_else(|| ErrorData::invalid_params("report requires status", None))?

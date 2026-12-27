@@ -17,6 +17,7 @@ import {
 import { toast } from "sonner";
 import { api, formatDateTime } from "../api";
 import { buildGoalDag, dagStatus, resolveGoalDetail } from "../goalDag";
+import { createGoalActions } from "../goalSync";
 import { resolvePeerHarnessKind } from "../harnesses";
 import { fmt } from "../i18n";
 import { usePreferences } from "../PreferencesContext";
@@ -95,7 +96,13 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
   const { t, resolvedLocale } = usePreferences();
   const [filter, setFilter] = useState<"all" | "active" | "attention">("all");
   const [answerDrafts, setAnswerDrafts] = useState<Record<string, string>>({});
-  const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [busyGoals, setBusyGoals] = useState(() => new Set<string>());
+  const [withGoalAction] = useState(() => createGoalActions(setBusyGoals));
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
   const [confirmApproveKey, setConfirmApproveKey] = useState<string | null>(null);
   const [confirmCancelKey, setConfirmCancelKey] = useState<string | null>(null);
   const [confirmDeleteGoalId, setConfirmDeleteGoalId] = useState<string | null>(null);
@@ -180,7 +187,9 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
   }, [goals, filter]);
 
   const selectedDetail = useMemo(
-    () => resolveGoalDetail(goals, filteredGoals, selectedGoalId),
+    () => !selectedGoalId && !filteredGoals.length
+      ? null
+      : resolveGoalDetail(goals, filteredGoals, selectedGoalId),
     [goals, filteredGoals, selectedGoalId]
   );
 
@@ -286,22 +295,18 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
     req: GoalControlRequest,
     toastMessage?: string,
     toastKind: "success" | "info" = "success"
-  ) => {
-    setBusyKey(key);
+  ) => withGoalAction(goalId, async () => {
     try {
       await onControlGoal(goalId, req);
+      if (!mounted.current) return;
       if (req.action === "answer" && req.task_id) {
         const id = req.task_id;
         setAnswerDrafts((prev) => prev[id]?.trim() === req.text ? { ...prev, [id]: "" } : prev);
       }
-      if (req.action === "approve") {
-        setConfirmApproveKey(null);
-      }
-      if (req.action === "cancel") {
-        setConfirmCancelKey(null);
-        setFilter("all");
-        onSelectGoal(goalId);
-      }
+      // A late result must not redirect the user's current selection or
+      // dismiss a confirmation opened on a different goal.
+      setConfirmApproveKey((prev) => prev === key ? null : prev);
+      setConfirmCancelKey((prev) => prev === key ? null : prev);
       if (toastMessage) {
         if (toastKind === "info") {
           toast.info(toastMessage);
@@ -310,11 +315,13 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
         }
       }
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusyKey(null);
+      if (mounted.current) {
+        toast.error(err instanceof Error ? err.message : String(err), {
+          description: goals.find((row) => row.goal.id === goalId)?.goal.title,
+        });
+      }
     }
-  };
+  });
 
   const renderInlineCancelControl = (itemKey: string, goalId: string, isBusy: boolean) => (
     <div style={{ marginLeft: "auto", display: "flex", gap: 6, alignItems: "center" }}>
@@ -428,7 +435,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
           <div style={{ display: "flex", flexDirection: "column", gap: 8, padding: 12 }}>
             {attentionItems.map((item) => {
               const { detail, task, kind } = item;
-              const isBusy = busyKey === item.key;
+              const isBusy = busyGoals.has(detail.goal.id);
               return (
                 <div
                   key={item.key}
@@ -690,7 +697,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                           <RotateCcw size={12} />
                           {t.goals.retryTaskBtn}
                         </button>
-                        {renderInlineCancelControl(item.key, detail.goal.id, isBusy)}
+                        {detail.goal.status !== "failed" && renderInlineCancelControl(item.key, detail.goal.id, isBusy)}
                       </div>
                     </>
                   )}
@@ -723,7 +730,10 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                 type="button"
                 className={`btn btn-sm ${filter === f ? "btn-primary" : ""}`}
                 style={{ flex: 1, justifyContent: "center" }}
-                onClick={() => setFilter(f)}
+                onClick={() => {
+                  setFilter(f);
+                  if (f !== filter && selectedGoalId) onSelectGoal("");
+                }}
               >
                 {f === "all"
                   ? t.goals.filterAll
@@ -905,7 +915,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                           <button
                             type="button"
                             className="btn btn-primary btn-sm"
-                            disabled={busyKey === `hdr:${selectedDetail.goal.id}`}
+                            disabled={busyGoals.has(selectedDetail.goal.id)}
                             onClick={() =>
                               void runAction(
                                 `hdr:${selectedDetail.goal.id}`,
@@ -921,7 +931,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                           <button
                             type="button"
                             className="btn btn-sm"
-                            disabled={busyKey === `hdr:${selectedDetail.goal.id}`}
+                            disabled={busyGoals.has(selectedDetail.goal.id)}
                             onClick={() => setConfirmApproveKey(null)}
                           >
                             {t.goals.confirmCancelNo}
@@ -931,7 +941,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                         <button
                           type="button"
                           className="btn btn-primary btn-sm"
-                          disabled={busyKey === `hdr:${selectedDetail.goal.id}`}
+                          disabled={busyGoals.has(selectedDetail.goal.id)}
                           onClick={() => setConfirmApproveKey(`hdr:${selectedDetail.goal.id}`)}
                         >
                           <ShieldCheck size={12} />
@@ -941,7 +951,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                       <button
                         type="button"
                         className="btn btn-sm"
-                        disabled={busyKey === `hdr:${selectedDetail.goal.id}`}
+                        disabled={busyGoals.has(selectedDetail.goal.id)}
                         onClick={() =>
                           void runAction(
                             `hdr:${selectedDetail.goal.id}`,
@@ -961,7 +971,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                     <button
                       type="button"
                       className="btn btn-sm"
-                      disabled={busyKey === `hdr:${selectedDetail.goal.id}`}
+                      disabled={busyGoals.has(selectedDetail.goal.id)}
                       onClick={() =>
                         void runAction(
                           `hdr:${selectedDetail.goal.id}`,
@@ -978,7 +988,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                     <button
                       type="button"
                       className="btn btn-primary btn-sm"
-                      disabled={busyKey === `hdr:${selectedDetail.goal.id}`}
+                      disabled={busyGoals.has(selectedDetail.goal.id)}
                       onClick={() =>
                         void runAction(
                           `hdr:${selectedDetail.goal.id}`,
@@ -1002,7 +1012,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                         <button
                           type="button"
                           className="btn btn-danger btn-sm"
-                          disabled={busyKey === `hdr:${selectedDetail.goal.id}`}
+                          disabled={busyGoals.has(selectedDetail.goal.id)}
                           onClick={() =>
                             void runAction(
                               `hdr:${selectedDetail.goal.id}`,
@@ -1018,7 +1028,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                         <button
                           type="button"
                           className="btn btn-sm"
-                          disabled={busyKey === `hdr:${selectedDetail.goal.id}`}
+                          disabled={busyGoals.has(selectedDetail.goal.id)}
                           onClick={() => setConfirmCancelKey(null)}
                         >
                           {t.goals.confirmCancelNo}
@@ -1028,7 +1038,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                       <button
                         type="button"
                         className="btn btn-danger btn-sm"
-                        disabled={busyKey === `hdr:${selectedDetail.goal.id}`}
+                        disabled={busyGoals.has(selectedDetail.goal.id)}
                         onClick={() => setConfirmCancelKey(`hdr:${selectedDetail.goal.id}`)}
                       >
                         <XCircle size={12} />
@@ -1046,19 +1056,23 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                         <button
                           type="button"
                           className="btn btn-danger btn-sm"
-                          disabled={busyKey === `del:${selectedDetail.goal.id}`}
+                          disabled={busyGoals.has(selectedDetail.goal.id)}
                           onClick={async () => {
                             const gid = selectedDetail.goal.id;
-                            setBusyKey(`del:${gid}`);
-                            try {
-                              await onDeleteGoal(gid);
-                              setConfirmDeleteGoalId(null);
-                              toast.info(t.goals.deletedGoalToast);
-                            } catch (err) {
-                              toast.error(err instanceof Error ? err.message : String(err));
-                            } finally {
-                              setBusyKey(null);
-                            }
+                            await withGoalAction(gid, async () => {
+                              try {
+                                await onDeleteGoal(gid);
+                                if (!mounted.current) return;
+                                setConfirmDeleteGoalId((prev) => prev === gid ? null : prev);
+                                toast.info(t.goals.deletedGoalToast);
+                              } catch (err) {
+                                if (mounted.current) {
+                                  toast.error(err instanceof Error ? err.message : String(err), {
+                                    description: selectedDetail.goal.title,
+                                  });
+                                }
+                              }
+                            });
                           }}
                         >
                           {t.goals.confirmDeleteYes}
@@ -1066,7 +1080,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                         <button
                           type="button"
                           className="btn btn-sm"
-                          disabled={busyKey === `del:${selectedDetail.goal.id}`}
+                          disabled={busyGoals.has(selectedDetail.goal.id)}
                           onClick={() => setConfirmDeleteGoalId(null)}
                         >
                           {t.goals.confirmCancelNo}
@@ -1076,7 +1090,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                       <button
                         type="button"
                         className="btn btn-sm"
-                        disabled={busyKey === `del:${selectedDetail.goal.id}`}
+                        disabled={busyGoals.has(selectedDetail.goal.id)}
                         onClick={() => setConfirmDeleteGoalId(selectedDetail.goal.id)}
                       >
                         <Trash2 size={12} />
