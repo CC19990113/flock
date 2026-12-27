@@ -162,17 +162,34 @@ impl SessionRoot {
 }
 
 fn strip_verbatim_path(path: PathBuf) -> PathBuf {
-    let Some(rest) = path.to_str().and_then(|s| s.strip_prefix(r"\\?\")) else {
+    use std::ffi::OsString;
+
+    let Some(rest) = path.as_os_str().as_encoded_bytes().strip_prefix(br"\\?\") else {
         return path;
     };
-    if rest
+    let (prefix, skip) = if rest
         .get(..4)
-        .is_some_and(|s| s.eq_ignore_ascii_case(r"UNC\"))
+        .is_some_and(|s| s.eq_ignore_ascii_case(br"UNC\"))
     {
-        PathBuf::from(format!(r"\\{}", &rest[4..]))
+        (r"\\", 8)
     } else {
-        PathBuf::from(rest)
+        ("", 4)
+    };
+    let mut clean = OsString::from(prefix);
+    if let Some(text) = path.to_str() {
+        clean.push(&text[skip..]);
+    } else {
+        // Only the ASCII prefix is removed. Preserve unpaired Windows UTF-16 units.
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::{OsStrExt, OsStringExt};
+            let tail: Vec<_> = path.as_os_str().encode_wide().skip(skip).collect();
+            clean.push(OsString::from_wide(&tail));
+        }
+        #[cfg(not(windows))]
+        return path;
     }
+    clean.into()
 }
 
 /// Avoid following a state file, log or intermediate directory link outside the session.
@@ -662,15 +679,7 @@ impl LogParser {
             .or_else(|| event.get("call"))
             .filter(|v| v.is_object())
             .unwrap_or(event);
-        let call_id = string_field(tc, "id")
-            .or_else(|| string_field(tc, "call_id"))
-            .or_else(|| string_field(tc, "tool_call_id"))
-            .or_else(|| string_field(event, "call_id"))
-            .or_else(|| string_field(event, "tool_call_id"))
-            .or_else(|| string_field(event, "id"))
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-            .map(str::to_owned);
+        let call_id = tool_call_id(tc, event);
         let func = tc.get("function").filter(|v| v.is_object());
         let name = func
             .and_then(|f| string_field(f, "name"))
@@ -734,15 +743,7 @@ impl LogParser {
         // A wrapped result may keep its call id or status on the outer event.
         let inner = event.get("result").filter(|v| v.is_object());
         let field = |key: &str| inner.and_then(|v| v.get(key)).or_else(|| event.get(key));
-        let call_id = ["tool_call_id", "call_id", "id"]
-            .into_iter()
-            .find_map(|key| {
-                field(key)
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            })
-            .map(str::to_owned);
+        let call_id = tool_call_id(inner.unwrap_or(event), event);
         let call = call_id.as_ref().and_then(|id| self.tool_calls.get(id));
         let tool_name = ["name", "tool_name"]
             .into_iter()
@@ -758,6 +759,7 @@ impl LogParser {
             .into_iter()
             .filter_map(field)
             .chain(inner.unwrap_or(event).get("result"))
+            .chain(["text", "message"].into_iter().filter_map(field))
             .map(extract_content_text)
             .find(|s| !s.trim().is_empty())
             .or_else(|| {
@@ -813,6 +815,20 @@ impl LogParser {
             });
         }
     }
+}
+
+// An envelope can have an event id distinct from the tool's correlation id.
+fn tool_call_id(payload: &Value, event: &Value) -> Option<String> {
+    ["tool_call_id", "call_id", "id"]
+        .into_iter()
+        .find_map(|key| {
+            [payload, event].into_iter().find_map(|obj| {
+                string_field(obj, key)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+        })
+        .map(str::to_owned)
 }
 
 fn tool_result_error(event: &Value) -> Option<bool> {
@@ -1489,6 +1505,18 @@ fn text_similarity_matches(candidate: &str, needle: &str) -> bool {
 #[cfg(test)]
 mod path_tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn strip_verbatim_unc_preserves_non_unicode_components() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+
+        let tail = OsString::from_wide(&[0xd800]);
+        let raw = Path::new(r"\\?\UNC\srv\share").join(&tail);
+        let expected = Path::new(r"\\srv\share").join(tail);
+        assert_eq!(strip_verbatim_path(raw), expected);
+    }
 
     #[test]
     fn strip_canonical_windows_prefixes_without_losing_the_share() {

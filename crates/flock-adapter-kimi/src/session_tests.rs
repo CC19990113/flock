@@ -241,6 +241,34 @@ fn index_rejects_missing_root_traversal_siblings_and_root_itself() {
     assert!(!found[0].source_path.starts_with(r"\\?\"));
 }
 
+#[cfg(windows)]
+#[test]
+fn canonical_paths_strip_verbatim_prefixes_even_with_non_unicode_kimi_home() {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+
+    let (_dir, mut layout) = fixture();
+    layout.kimi_home.push(OsString::from_wide(&[0xd800]));
+    let dir = layout.sessions_dir().join("bucket/extra/one");
+    let wire = dir.join("wire.jsonl");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(&wire, "{}").unwrap();
+    fs::write(
+        layout.session_index_path(),
+        r#"{"sessionId":"one","sessionDir":"sessions/bucket/extra/one"}"#,
+    )
+    .unwrap();
+    let index = read_kimi_session_index(&layout.kimi_home);
+    assert_eq!(index["one"].session_dir, dir);
+    assert_eq!(
+        locate_kimi_session_log(&layout, "one").as_deref(),
+        Some(wire.as_path())
+    );
+    let discovered = scan_kimi_sessions_with_layout(&layout).pop().unwrap();
+    assert_eq!(discovered.session_dir, dir);
+    assert_eq!(discovered.file_path, wire);
+}
+
 #[test]
 fn index_skips_oversized_rows_and_recovers_lossy_utf8() {
     let (_dir, layout) = fixture();
@@ -449,6 +477,47 @@ fn late_results_update_only_the_calling_turn_and_unknown_ids_use_the_active_turn
     let result = parsed.entries.iter().find(|e| e.seq == 6).unwrap();
     assert_eq!(result.turn, Some(1));
     assert_eq!(result.text, "[Run error] late");
+}
+
+#[test]
+fn call_id_takes_priority_over_event_id_for_late_results() {
+    let log = parse_kimi_jsonl(
+        &[
+            r#"{"type":"turn.prompt","input":"first"}"#,
+            r#"{"type":"tool.call","id":"event","call_id":"c","name":"List"}"#,
+            r#"{"type":"turn.prompt","input":"second"}"#,
+            r#"{"type":"tool.result","call_id":"c","is_error":false,"output":"ok"}"#,
+            r#"{"role":"assistant","content":"current"}"#,
+        ]
+        .join("\n"),
+    );
+    let order: Vec<_> = log.entries.iter().map(|e| (e.seq, e.turn)).collect();
+    assert_eq!(order, [(1, 1), (2, 1), (3, 2), (4, 1), (5, 2)]);
+    assert_eq!(log.turns[0].end_seq, 4);
+    assert_eq!(log.turns[1].end_seq, 5);
+    let step = &log.turns[0].steps[1];
+    assert_eq!(step.tool_name.as_deref(), Some("List"));
+    assert_eq!(step.is_error, Some(false));
+}
+
+#[test]
+fn structured_result_text_is_preserved_in_steps_and_entries() {
+    let log = parse_kimi_jsonl(
+        &[
+            r#"{"type":"tool.call","id":"c","name":"List"}"#,
+            r#"{"type":"turn.prompt","input":"second"}"#,
+            r#"{"role":"tool","tool_call_id":"c","result":{"text":"ok","exit_code":0}}"#,
+        ]
+        .join("\n"),
+    );
+    let step = &log.turns[0].steps[1];
+    assert_eq!(step.tool_output.as_deref(), Some("ok"));
+    assert_eq!(step.is_error, Some(false));
+    let last = log.entries.last().unwrap();
+    assert_eq!((last.seq, last.turn), (3, 1));
+    assert!(matches!(&last.kind, KimiLogEntryKind::ToolResult {
+        output, is_error: Some(false), ..
+    } if output == "ok"));
 }
 
 #[test]
