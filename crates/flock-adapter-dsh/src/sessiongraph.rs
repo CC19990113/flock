@@ -17,8 +17,100 @@ use flock_sessiongraph::{
     SessionGraphConfig, SessionSourceScanner, WorkRecordRequest, WorkRecordResult,
 };
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
+
+/// Health classification for a DSH session scan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DshScanHealth {
+    Empty,
+    Ok,
+    RootMissing,
+    PermissionDenied,
+    SharingViolation,
+    Partial,
+    IoError,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DshScanFailureKind {
+    PermissionDenied,
+    SharingViolation,
+    IoError,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DshScanFailure {
+    pub path: PathBuf,
+    pub operation: &'static str,
+    pub kind: DshScanFailureKind,
+    pub message: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct DshScanOutcome {
+    pub sessions: Vec<DiscoveredSession>,
+    pub health: DshScanHealth,
+    pub failures: Vec<DshScanFailure>,
+    /// Total failure count before bounded detail retention.
+    pub failure_count: usize,
+    pub workspaces_seen: usize,
+    pub session_directories_seen: usize,
+}
+
+impl DshScanOutcome {
+    fn empty() -> Self {
+        Self {
+            sessions: Vec::new(),
+            health: DshScanHealth::Empty,
+            failures: Vec::new(),
+            failure_count: 0,
+            workspaces_seen: 0,
+            session_directories_seen: 0,
+        }
+    }
+}
+
+const MAX_SCAN_FAILURES: usize = 32;
+const MAX_SCAN_FAILURE_MESSAGE_CHARS: usize = 256;
+
+fn classify_io_error(error: &io::Error) -> DshScanHealth {
+    match error.raw_os_error() {
+        Some(32 | 33) => DshScanHealth::SharingViolation,
+        _ if error.kind() == ErrorKind::PermissionDenied => DshScanHealth::PermissionDenied,
+        _ => DshScanHealth::IoError,
+    }
+}
+
+fn failure_kind(error: &io::Error) -> DshScanFailureKind {
+    match classify_io_error(error) {
+        DshScanHealth::SharingViolation => DshScanFailureKind::SharingViolation,
+        DshScanHealth::PermissionDenied => DshScanFailureKind::PermissionDenied,
+        _ => DshScanFailureKind::IoError,
+    }
+}
+
+fn record_failure(
+    outcome: &mut DshScanOutcome,
+    path: PathBuf,
+    operation: &'static str,
+    error: &io::Error,
+) {
+    outcome.failure_count = outcome.failure_count.saturating_add(1);
+    if outcome.failures.len() >= MAX_SCAN_FAILURES {
+        return;
+    }
+    outcome.failures.push(DshScanFailure {
+        path,
+        operation,
+        kind: failure_kind(error),
+        message: error
+            .to_string()
+            .chars()
+            .take(MAX_SCAN_FAILURE_MESSAGE_CHARS)
+            .collect(),
+    });
+}
 
 /// First-class DeepSeek Harness Desktop scanner for Flock SessionGraph.
 #[derive(Debug, Default, Clone)]
@@ -45,6 +137,14 @@ impl DshSessionScanner {
             return Some(layout.sessions_dir());
         }
         config.dsh_sessions_root.clone()
+    }
+
+    /// Scans the configured root while retaining bounded diagnostics.
+    pub fn scan_with_health(&self, config: &SessionGraphConfig) -> DshScanOutcome {
+        let Some(root) = self.resolve_sessions_root(config) else {
+            return DshScanOutcome::empty();
+        };
+        scan_dsh_sessions_with_health(&root)
     }
 }
 
@@ -147,47 +247,115 @@ impl SessionSourceScanner for DshSessionScanner {
 /// Scans `<sessions_root>/<workspace-dir>/<session-dir>/session[.v<N>].jsonl.zstd`,
 /// picking the highest version file (including legacy `v0` `session.jsonl.zstd`) per session dir.
 pub fn scan_dsh_sessions(sessions_root: &Path) -> Vec<DiscoveredSession> {
+    scan_dsh_sessions_with_health(sessions_root).sessions
+}
+
+/// Scans DSH sessions while retaining a bounded diagnostic summary for callers that need to
+/// distinguish an unconfigured root, a missing root, access failures, and partial results.
+pub fn scan_dsh_sessions_with_health(sessions_root: &Path) -> DshScanOutcome {
+    let mut outcome = DshScanOutcome {
+        sessions: Vec::new(),
+        health: DshScanHealth::Empty,
+        failures: Vec::new(),
+        failure_count: 0,
+        workspaces_seen: 0,
+        session_directories_seen: 0,
+    };
     let workspaces = match fs::read_dir(sessions_root) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Vec::new(),
-        Err(_) => return Vec::new(),
+        Err(error) => {
+            outcome.health = if error.kind() == ErrorKind::NotFound {
+                DshScanHealth::RootMissing
+            } else {
+                classify_io_error(&error)
+            };
+            if outcome.health != DshScanHealth::RootMissing {
+                record_failure(
+                    &mut outcome,
+                    sessions_root.to_path_buf(),
+                    "read_root",
+                    &error,
+                );
+            }
+            return outcome;
+        }
     };
 
-    let mut found = Vec::new();
-    for workspace in workspaces.flatten() {
-        let is_dir = workspace.file_type().map(|k| k.is_dir()).unwrap_or(false);
+    for workspace_result in workspaces {
+        let workspace = match workspace_result {
+            Ok(entry) => entry,
+            Err(error) => {
+                record_failure(
+                    &mut outcome,
+                    sessions_root.to_path_buf(),
+                    "read_workspace_entry",
+                    &error,
+                );
+                continue;
+            }
+        };
+        let workspace_path = workspace.path();
+        let is_dir = match workspace.file_type() {
+            Ok(file_type) => file_type.is_dir(),
+            Err(error) => {
+                record_failure(&mut outcome, workspace_path, "workspace_type", &error);
+                continue;
+            }
+        };
         if !is_dir {
             continue;
         }
-        let workspace_path = workspace.path();
+        outcome.workspaces_seen += 1;
         let workspace_dir_name = workspace.file_name().to_string_lossy().into_owned();
-        let workspace_fallback =
-            decode_dsh_workspace_dir(&workspace_dir_name).unwrap_or_default();
+        let workspace_fallback = decode_dsh_workspace_dir(&workspace_dir_name).unwrap_or_default();
 
         let sessions = match fs::read_dir(&workspace_path) {
             Ok(entries) => entries,
-            Err(_) => continue,
+            Err(error) => {
+                record_failure(&mut outcome, workspace_path, "read_workspace", &error);
+                continue;
+            }
         };
 
-        for session in sessions.flatten() {
-            let is_dir = session.file_type().map(|k| k.is_dir()).unwrap_or(false);
+        for session_result in sessions {
+            let session = match session_result {
+                Ok(entry) => entry,
+                Err(error) => {
+                    record_failure(&mut outcome, workspace.path(), "read_session_entry", &error);
+                    continue;
+                }
+            };
+            let session_dir = session.path();
+            let is_dir = match session.file_type() {
+                Ok(file_type) => file_type.is_dir(),
+                Err(error) => {
+                    record_failure(&mut outcome, session_dir, "session_type", &error);
+                    continue;
+                }
+            };
             if !is_dir {
                 continue;
             }
-            let session_dir = session.path();
-            let Some((file_path, _version)) = pick_dsh_log_file(&session_dir) else {
+            outcome.session_directories_seen += 1;
+            let Some((file_path, _version)) =
+                pick_dsh_log_file_with_diagnostics(&session_dir, &mut outcome)
+            else {
                 continue;
             };
-            let Ok(metadata) = fs::metadata(&file_path) else {
-                continue;
+            let metadata = match fs::metadata(&file_path) {
+                Ok(metadata) => metadata,
+                Err(error) => {
+                    record_failure(&mut outcome, file_path, "log_metadata", &error);
+                    continue;
+                }
             };
             let raw_dir_name = session_dir
                 .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
+                .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_default();
             let id_fallback = decode_dsh_escapes(&raw_dir_name);
 
-            found.push(DiscoveredSession {
+            outcome.sessions.push(DiscoveredSession {
                 source: DSH_PEER_ID,
                 source_path: file_path.to_string_lossy().into_owned(),
                 session_dir,
@@ -195,18 +363,66 @@ pub fn scan_dsh_sessions(sessions_root: &Path) -> Vec<DiscoveredSession> {
                 workspace_fallback: workspace_fallback.clone(),
                 id_fallback,
                 mtime: mtime_millis(&metadata),
-                size: metadata.len() as i64,
+                size: i64::try_from(metadata.len()).unwrap_or(i64::MAX),
                 payload: DiscoveredPayload::File(file_path),
             });
         }
     }
 
-    found.sort_by(|left, right| {
+    outcome.sessions.sort_by(|left, right| {
         left.workspace_fallback
             .cmp(&right.workspace_fallback)
             .then_with(|| left.session_dir.cmp(&right.session_dir))
     });
-    found
+    outcome.health = if !outcome.failures.is_empty() {
+        DshScanHealth::Partial
+    } else if outcome.sessions.is_empty() {
+        DshScanHealth::Empty
+    } else {
+        DshScanHealth::Ok
+    };
+    outcome
+}
+
+fn pick_dsh_log_file_with_diagnostics(
+    session_dir: &Path,
+    outcome: &mut DshScanOutcome,
+) -> Option<(PathBuf, u32)> {
+    let entries = match fs::read_dir(session_dir) {
+        Ok(entries) => entries,
+        Err(error) => {
+            record_failure(outcome, session_dir.to_path_buf(), "read_session", &error);
+            return None;
+        }
+    };
+    let mut chosen: Option<(PathBuf, u32)> = None;
+    for entry_result in entries {
+        let entry = match entry_result {
+            Ok(entry) => entry,
+            Err(error) => {
+                record_failure(outcome, session_dir.to_path_buf(), "read_log_entry", &error);
+                continue;
+            }
+        };
+        let is_file = match entry.file_type() {
+            Ok(file_type) => file_type.is_file(),
+            Err(error) => {
+                record_failure(outcome, entry.path(), "log_type", &error);
+                continue;
+            }
+        };
+        if !is_file {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(version) = log_version(&name) else {
+            continue;
+        };
+        if chosen.as_ref().is_none_or(|(_, best)| version > *best) {
+            chosen = Some((entry.path(), version));
+        }
+    }
+    chosen
 }
 
 /// Locates the highest-version DSH session log for `session_id` under `sessions_root`.
@@ -295,6 +511,56 @@ fn mtime_millis(metadata: &fs::Metadata) -> i64 {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn scan_health_distinguishes_unconfigured_missing_empty_and_ok_roots() {
+        let tmp = TempDir::new().unwrap();
+        let missing = tmp.path().join("missing-sessions");
+        let missing_outcome = scan_dsh_sessions_with_health(&missing);
+        assert_eq!(missing_outcome.health, DshScanHealth::RootMissing);
+        assert_eq!(missing_outcome.failure_count, 0);
+
+        let empty = tmp.path().join("empty-sessions");
+        fs::create_dir_all(&empty).unwrap();
+        let empty_outcome = scan_dsh_sessions_with_health(&empty);
+        assert_eq!(empty_outcome.health, DshScanHealth::Empty);
+
+        let workspace = empty.join("--tmp-workspace--");
+        let session = workspace.join("session-1");
+        fs::create_dir_all(&session).unwrap();
+        fs::write(
+            session.join("session.jsonl.zstd"),
+            zstd::encode_all(
+                br#"{"type":"session","id":"session-1"}
+"#
+                .as_slice(),
+                1,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let ok_outcome = scan_dsh_sessions_with_health(&empty);
+        assert_eq!(ok_outcome.health, DshScanHealth::Ok);
+        assert_eq!(ok_outcome.sessions.len(), 1);
+        assert_eq!(ok_outcome.workspaces_seen, 1);
+        assert_eq!(ok_outcome.session_directories_seen, 1);
+    }
+
+    #[test]
+    fn scan_health_classifies_windows_lock_errors() {
+        assert_eq!(
+            classify_io_error(&io::Error::from_raw_os_error(32)),
+            DshScanHealth::SharingViolation
+        );
+        assert_eq!(
+            classify_io_error(&io::Error::from_raw_os_error(33)),
+            DshScanHealth::SharingViolation
+        );
+        assert_eq!(
+            classify_io_error(&io::Error::new(ErrorKind::PermissionDenied, "denied")),
+            DshScanHealth::PermissionDenied
+        );
+    }
 
     #[test]
     fn parse_captures_dsh_tool_result_with_name_status_and_cap() {

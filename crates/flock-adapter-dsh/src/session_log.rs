@@ -2,7 +2,6 @@
 //! and on-demand [`WorkRecordResult`] extraction (zero duplication).
 
 use crate::layout::DSH_PEER_ID;
-use flock_sessiongraph::decode::decompress_session_log;
 use flock_sessiongraph::parse::format_tool_result_text;
 use flock_sessiongraph::{
     ParseLimits, ParsedEntry, ParsedSession, WorkRecordRequest, WorkRecordResult, WorkRecordStep,
@@ -11,11 +10,60 @@ use flock_sessiongraph::{
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 
 const MAX_WORK_STEP_CHARS: usize = 8_000;
 const DEFAULT_MAX_WORK_STEPS: usize = 100;
 const TIME_MATCH_WINDOW_MS: i64 = 10 * 60 * 1_000;
+/// Maximum compressed input accepted by the default file/byte parser.
+pub const DEFAULT_MAX_DSH_LOG_INPUT_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum decompressed output accepted by the default file/byte parser.
+pub const DEFAULT_MAX_DSH_LOG_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
+
+/// Normalizes a DSH timestamp expressed in seconds, milliseconds, microseconds, or
+/// nanoseconds to Unix milliseconds. Invalid, non-positive, and implausibly large values
+/// return zero. The magnitude checks are deliberately conservative so a unit mistake cannot
+/// overflow a multiplication or produce an unusable date.
+pub fn normalize_dsh_timestamp_millis(timestamp: i64) -> i64 {
+    if timestamp <= 0 {
+        return 0;
+    }
+    // Values above this are outside the plausible range for a Unix timestamp even when
+    // interpreted as nanoseconds. Reject them before any unit conversion.
+    if timestamp > 5_000_000_000_000_000_000 {
+        return 0;
+    }
+
+    const MAX_MILLIS: i64 = 100_000_000_000_000;
+    let millis = if timestamp < 100_000_000_000 {
+        timestamp.saturating_mul(1_000)
+    } else if timestamp < 100_000_000_000_000 {
+        timestamp
+    } else if timestamp < 100_000_000_000_000_000 {
+        timestamp / 1_000
+    } else {
+        timestamp / 1_000_000
+    };
+
+    if millis <= 0 || millis > MAX_MILLIS {
+        0
+    } else {
+        millis
+    }
+}
+
+/// Normalizes a DSH timestamp to Unix seconds using [`normalize_dsh_timestamp_millis`].
+pub fn normalize_dsh_timestamp_secs(timestamp: i64) -> i64 {
+    normalize_dsh_timestamp_millis(timestamp) / 1_000
+}
+
+const ZSTD_MAGIC_BYTES: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
+const ZSTD_MAGIC: u32 = 0xfd2f_b528;
+const ZSTD_SKIPPABLE_MASK: u32 = 0xffff_fff0;
+const ZSTD_SKIPPABLE_MAGIC: u32 = 0x184d_2a50;
+const CONTENT_SIZE_BYTES: [usize; 3] = [2, 4, 8];
+const DICTIONARY_ID_BYTES: [usize; 4] = [0, 1, 2, 4];
 
 /// Returns the DSH log format version for a filename inside a session directory:
 /// - `session.v<N>.jsonl.zstd` -> `Some(N)` (e.g. `session.v4.jsonl.zstd` -> `Some(4)`)
@@ -141,72 +189,373 @@ pub struct ParsedDshLog {
 
 /// Parses a DSH session log file on disk (multi-frame `.zstd`/`.zst` or plain JSONL fallback).
 pub fn parse_dsh_log_file(path: &Path) -> Result<ParsedDshLog, String> {
-    let buffer = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    parse_dsh_log_file_with_limit(
+        path,
+        DEFAULT_MAX_DSH_LOG_INPUT_BYTES,
+        DEFAULT_MAX_DSH_LOG_OUTPUT_BYTES,
+    )
+}
+
+/// Parses a DSH log with explicit compressed/input and decompressed/output byte limits.
+pub fn parse_dsh_log_file_with_limit(
+    path: &Path,
+    max_input_bytes: usize,
+    max_output_bytes: usize,
+) -> Result<ParsedDshLog, String> {
+    let buffer = read_file_with_limit(path, max_input_bytes)?;
     let name = path.to_string_lossy();
     if name.ends_with(".zstd") || name.ends_with(".zst") {
-        parse_dsh_zstd_bytes(&buffer)
+        parse_dsh_zstd_bytes_with_limit(&buffer, max_input_bytes, max_output_bytes)
     } else {
-        Ok(parse_dsh_jsonl(&String::from_utf8_lossy(&buffer)))
+        Ok(parse_dsh_jsonl_bytes(&buffer))
     }
 }
 
-/// Decompresses multi-frame zstd bytes using `flock_sessiongraph::decode::decompress_session_log`
-/// and parses the JSONL payload in a single pass.
+/// Decompresses and parses a DSH zstd log using the default safety limits.
 pub fn parse_dsh_zstd_bytes(bytes: &[u8]) -> Result<ParsedDshLog, String> {
-    let raw = decompress_session_log(bytes)?;
-    Ok(parse_dsh_jsonl(&String::from_utf8_lossy(&raw)))
+    parse_dsh_zstd_bytes_with_limit(
+        bytes,
+        DEFAULT_MAX_DSH_LOG_INPUT_BYTES,
+        DEFAULT_MAX_DSH_LOG_OUTPUT_BYTES,
+    )
+}
+
+/// Decompresses and parses a multi-frame zstd log with explicit byte limits.
+pub fn parse_dsh_zstd_bytes_with_limit(
+    bytes: &[u8],
+    max_input_bytes: usize,
+    max_output_bytes: usize,
+) -> Result<ParsedDshLog, String> {
+    let raw = decompress_dsh_zstd_bytes_with_limit(bytes, max_input_bytes, max_output_bytes)?;
+    Ok(parse_dsh_jsonl_bytes(&raw))
+}
+
+/// Bounded RFC 8878 multi-frame decompression used by the DSH adapter.
+///
+/// Complete frames are walked from their headers, so a zstd magic sequence inside a compressed
+/// block cannot split the stream. If a stream has a non-frame prefix, a bounded magic scan finds
+/// the first valid frame and then resumes frame walking. A truncated or corrupt later frame is
+/// reported as an error instead of silently returning an incomplete log.
+pub fn decompress_dsh_zstd_bytes_with_limit(
+    bytes: &[u8],
+    max_input_bytes: usize,
+    max_output_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if bytes.len() > max_input_bytes {
+        return Err(format!(
+            "DSH zstd input exceeds limit ({} > {} bytes)",
+            bytes.len(),
+            max_input_bytes
+        ));
+    }
+    if bytes.is_empty() {
+        return Err("DSH zstd input is empty".to_owned());
+    }
+
+    let starts_with_frame = bytes.len() >= 4 && is_zstd_frame_magic(&bytes[..4]);
+    if starts_with_frame {
+        decompress_frames_from(bytes, 0, max_output_bytes)
+    } else {
+        decompress_frames_by_scan(bytes, max_output_bytes)
+    }
+}
+
+fn read_file_with_limit(path: &Path, max_input_bytes: usize) -> Result<Vec<u8>, String> {
+    let metadata = fs::metadata(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    if metadata.len() > max_input_bytes as u64 {
+        return Err(format!(
+            "DSH log input exceeds limit ({} > {} bytes)",
+            metadata.len(),
+            max_input_bytes
+        ));
+    }
+    let mut file = fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let mut buffer = Vec::with_capacity(metadata.len().min(max_input_bytes as u64) as usize);
+    file.read_to_end(&mut buffer)
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    if buffer.len() > max_input_bytes {
+        return Err(format!(
+            "DSH log input exceeds limit ({} > {} bytes)",
+            buffer.len(),
+            max_input_bytes
+        ));
+    }
+    Ok(buffer)
+}
+
+fn is_zstd_frame_magic(bytes: &[u8]) -> bool {
+    bytes.len() >= 4
+        && (bytes[..4] == ZSTD_MAGIC_BYTES
+            || (u32::from_le_bytes(bytes[..4].try_into().unwrap()) & ZSTD_SKIPPABLE_MASK
+                == ZSTD_SKIPPABLE_MAGIC))
+}
+
+fn decompress_frames_from(
+    bytes: &[u8],
+    mut at: usize,
+    max_output_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut frame_count = 0usize;
+    while at < bytes.len() {
+        let magic = read_u32_le(bytes, at)?;
+        let end = frame_end(bytes, at)?;
+        if end <= at {
+            return Err(format!("zstd frame at byte {at} does not advance"));
+        }
+        if magic & ZSTD_SKIPPABLE_MASK != ZSTD_SKIPPABLE_MAGIC {
+            decode_frame_limited(&bytes[at..end], at, &mut out, max_output_bytes)?;
+        }
+        frame_count = frame_count.saturating_add(1);
+        at = end;
+    }
+    if frame_count == 0 {
+        return Err("DSH zstd stream contains no frames".to_owned());
+    }
+    Ok(out)
+}
+
+fn decompress_frames_by_scan(bytes: &[u8], max_output_bytes: usize) -> Result<Vec<u8>, String> {
+    let mut at = 0usize;
+    while at + 4 <= bytes.len() {
+        if !is_zstd_frame_magic(&bytes[at..at + 4]) {
+            at += 1;
+            continue;
+        }
+        let Ok(end) = frame_end(bytes, at) else {
+            at += 1;
+            continue;
+        };
+        let magic = read_u32_le(bytes, at)?;
+        let mut output = Vec::new();
+        if magic & ZSTD_SKIPPABLE_MASK != ZSTD_SKIPPABLE_MAGIC
+            && let Err(error) =
+                decode_frame_limited(&bytes[at..end], at, &mut output, max_output_bytes)
+        {
+            if error.contains("output exceeds limit") {
+                return Err(error);
+            }
+            // A magic sequence in an arbitrary prefix can look frame-shaped. Only accept
+            // it after the bounded decoder validates the complete frame.
+            at += 1;
+            continue;
+        }
+        if end == bytes.len() {
+            return Ok(output);
+        }
+        let tail =
+            decompress_frames_from(bytes, end, max_output_bytes.saturating_sub(output.len()))?;
+        output.extend_from_slice(&tail);
+        return Ok(output);
+    }
+    Err("DSH log is not a zstd stream".to_owned())
+}
+
+fn decode_frame_limited(
+    frame: &[u8],
+    offset: usize,
+    output: &mut Vec<u8>,
+    max_output_bytes: usize,
+) -> Result<(), String> {
+    if let Some(declared) = frame_content_size(frame)?
+        && declared > max_output_bytes.saturating_sub(output.len())
+    {
+        return Err(format!(
+            "zstd output exceeds limit at frame byte {offset} (declared {declared} bytes)"
+        ));
+    }
+    let mut decoder = zstd::stream::read::Decoder::new(frame)
+        .map_err(|error| format!("zstd frame at byte {offset}: {error}"))?;
+    let mut chunk = [0u8; 32 * 1024];
+    loop {
+        let read = decoder
+            .read(&mut chunk)
+            .map_err(|error| format!("zstd frame at byte {offset}: {error}"))?;
+        if read == 0 {
+            break;
+        }
+        if read > max_output_bytes.saturating_sub(output.len()) {
+            return Err(format!(
+                "zstd output exceeds limit at frame byte {offset} (limit {max_output_bytes} bytes)"
+            ));
+        }
+        output.extend_from_slice(&chunk[..read]);
+    }
+    Ok(())
+}
+
+fn frame_content_size(frame: &[u8]) -> Result<Option<usize>, String> {
+    if frame.len() < 5 || frame[..4] != ZSTD_MAGIC_BYTES {
+        return Ok(None);
+    }
+    let descriptor = frame[4];
+    let content_size_flag = descriptor >> 6;
+    let single_segment = descriptor & 0x20 != 0;
+    let mut at = 5usize;
+    if !single_segment {
+        at = at.saturating_add(1);
+    }
+    let dictionary_flag = usize::from(descriptor & 0x03);
+    at = at.saturating_add(DICTIONARY_ID_BYTES[dictionary_flag]);
+    let width = if content_size_flag == 0 {
+        usize::from(single_segment)
+    } else {
+        CONTENT_SIZE_BYTES[(content_size_flag - 1) as usize]
+    };
+    if width == 0 {
+        return Ok(None);
+    }
+    let field = frame
+        .get(at..at.saturating_add(width))
+        .ok_or_else(|| "truncated zstd content-size field".to_owned())?;
+    let mut value = 0u64;
+    for (shift, byte) in field.iter().enumerate() {
+        value |= u64::from(*byte) << (shift * 8);
+    }
+    if width == 2 && content_size_flag == 1 && !single_segment {
+        value = value.saturating_add(256);
+    }
+    usize::try_from(value)
+        .map(Some)
+        .map_err(|_| "zstd content size does not fit this platform".to_owned())
+}
+
+fn frame_end(buffer: &[u8], start: usize) -> Result<usize, String> {
+    let magic = read_u32_le(buffer, start)?;
+    if magic & ZSTD_SKIPPABLE_MASK == ZSTD_SKIPPABLE_MAGIC {
+        let payload = usize::try_from(read_u32_le(buffer, start + 4)?)
+            .map_err(|_| format!("zstd skippable frame at byte {start} overflows"))?;
+        return start
+            .checked_add(8)
+            .and_then(|value| value.checked_add(payload))
+            .filter(|end| *end <= buffer.len())
+            .ok_or_else(|| format!("truncated zstd skippable frame at byte {start}"));
+    }
+    if magic != ZSTD_MAGIC {
+        return Err(format!("unexpected zstd magic at byte {start}"));
+    }
+
+    let mut at = start
+        .checked_add(5)
+        .ok_or_else(|| "zstd frame offset overflow".to_owned())?;
+    let descriptor = *buffer
+        .get(start + 4)
+        .ok_or_else(|| format!("truncated zstd frame header at byte {start}"))?;
+    let content_size_flag = descriptor >> 6;
+    let single_segment = descriptor & 0x20 != 0;
+    let dictionary_flag = usize::from(descriptor & 0x03);
+    if !single_segment {
+        at = at
+            .checked_add(1)
+            .ok_or_else(|| "zstd frame header overflow".to_owned())?;
+    }
+    at = at
+        .checked_add(DICTIONARY_ID_BYTES[dictionary_flag])
+        .and_then(|value| {
+            value.checked_add(if content_size_flag == 0 {
+                usize::from(single_segment)
+            } else {
+                CONTENT_SIZE_BYTES[(content_size_flag - 1) as usize]
+            })
+        })
+        .ok_or_else(|| "zstd frame header overflow".to_owned())?;
+
+    loop {
+        let header = read_u24_le(buffer, at)?;
+        at = at
+            .checked_add(3)
+            .ok_or_else(|| "zstd block offset overflow".to_owned())?;
+        let last_block = header & 1 == 1;
+        let block_type = (header >> 1) & 3;
+        let block_size =
+            usize::try_from(header >> 3).map_err(|_| "zstd block size overflow".to_owned())?;
+        at = match block_type {
+            0 | 2 => at
+                .checked_add(block_size)
+                .ok_or_else(|| "zstd block offset overflow".to_owned())?,
+            1 => at
+                .checked_add(1)
+                .ok_or_else(|| "zstd RLE block overflow".to_owned())?,
+            _ => return Err("reserved zstd block type".to_owned()),
+        };
+        if last_block {
+            break;
+        }
+    }
+    if descriptor & 0x04 != 0 {
+        at = at
+            .checked_add(4)
+            .ok_or_else(|| "zstd checksum offset overflow".to_owned())?;
+    }
+    if at > buffer.len() {
+        return Err(format!("truncated zstd frame at byte {start}"));
+    }
+    Ok(at)
+}
+
+fn read_u32_le(buffer: &[u8], at: usize) -> Result<u32, String> {
+    let slice = buffer
+        .get(at..at.saturating_add(4))
+        .ok_or_else(|| format!("truncated zstd frame header at byte {at}"))?;
+    Ok(u32::from_le_bytes(slice.try_into().unwrap()))
+}
+
+fn read_u24_le(buffer: &[u8], at: usize) -> Result<u32, String> {
+    let slice = buffer
+        .get(at..at.saturating_add(3))
+        .ok_or_else(|| format!("truncated zstd frame body at byte {at}"))?;
+    Ok(u32::from(slice[0]) | (u32::from(slice[1]) << 8) | (u32::from(slice[2]) << 16))
 }
 
 /// Single-pass parser for decompressed DSH JSONL text.
 pub fn parse_dsh_jsonl(text: &str) -> ParsedDshLog {
+    parse_dsh_jsonl_bytes(text.as_bytes())
+}
+
+/// Parses JSONL by splitting the decompressed bytes at newline (`\n`) boundaries.
+///
+/// Each line is decoded independently. Invalid UTF-8 is replaced only in that line, so a
+/// malformed or half-written tail cannot panic or force a lossy conversion of the whole log.
+pub fn parse_dsh_jsonl_bytes(bytes: &[u8]) -> ParsedDshLog {
     let mut parsed = ParsedDshLog::default();
-
-    let first_non_empty = text
-        .split('\n')
-        .enumerate()
-        .find(|(_, line)| !line.trim().is_empty())
-        .map(|(index, _)| index);
-
-    let mut start_line = 0usize;
-    if let Some(idx) = first_non_empty {
-        let record = text.split('\n').nth(idx).and_then(parse_record);
-        if record
-            .as_ref()
-            .and_then(|r| string_field(r, "type"))
-            == Some("session")
-        {
-            if let Some(ref hdr) = record {
-                parsed.header = DshSessionHeader {
-                    id: non_empty_string_field(hdr, "id").map(str::to_owned),
-                    version: number_field(hdr, "version").and_then(|v| u32::try_from(v).ok()),
-                    cwd: non_empty_string_field(hdr, "cwd").map(str::to_owned),
-                    created_at: number_field(hdr, "createdAt"),
-                    parent_session: non_empty_string_field(hdr, "parentSession").map(str::to_owned),
-                    origin: non_empty_string_field(hdr, "origin").map(str::to_owned),
-                    agent_preset: non_empty_string_field(hdr, "agentPreset").map(str::to_owned),
-                    delegation_depth: number_field(hdr, "delegationDepth"),
-                };
-            }
-            start_line = idx + 1;
-        } else {
-            start_line = idx;
-        }
-    }
-
-    let mut last_time = parsed.header.created_at.unwrap_or(0);
+    let mut last_time = 0;
     let mut tool_names: HashMap<String, String> = HashMap::new();
+    let mut first_record_checked = false;
 
-    for (rel_idx, raw_line) in text.split('\n').skip(start_line).enumerate() {
-        let line = raw_line.trim();
+    for (line_no, raw_line) in bytes.split(|byte| *byte == b'\n').enumerate() {
+        let raw_line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        let line = String::from_utf8_lossy(raw_line);
+        let line = line.trim();
         if line.is_empty() {
             continue;
         }
         let Some(record) = parse_record(line) else {
+            // Invalid JSON and an incomplete final line are ignored safely.
             continue;
         };
 
-        let seq = number_field(&record, "seq").unwrap_or((start_line + rel_idx + 1) as i64);
-        let explicit_time = number_field(&record, "time");
+        if !first_record_checked {
+            first_record_checked = true;
+            if string_field(&record, "type") == Some("session") {
+                parsed.header = DshSessionHeader {
+                    id: non_empty_string_field(&record, "id").map(str::to_owned),
+                    version: number_field(&record, "version").and_then(|v| u32::try_from(v).ok()),
+                    cwd: non_empty_string_field(&record, "cwd").map(str::to_owned),
+                    created_at: number_field(&record, "createdAt")
+                        .map(normalize_dsh_timestamp_millis),
+                    parent_session: non_empty_string_field(&record, "parentSession")
+                        .map(str::to_owned),
+                    origin: non_empty_string_field(&record, "origin").map(str::to_owned),
+                    agent_preset: non_empty_string_field(&record, "agentPreset").map(str::to_owned),
+                    delegation_depth: number_field(&record, "delegationDepth"),
+                };
+                last_time = parsed.header.created_at.unwrap_or(0);
+                continue;
+            }
+        }
+
+        let seq = number_field(&record, "seq").unwrap_or((line_no + 1) as i64);
+        let explicit_time = number_field(&record, "time").map(normalize_dsh_timestamp_millis);
         if let Some(t) = explicit_time {
             parsed.first_event_time.get_or_insert(t);
             if t > last_time {
@@ -280,29 +629,29 @@ pub fn parse_dsh_jsonl(text: &str) -> ParsedDshLog {
                 for block in blocks {
                     match string_field(block, "type").unwrap_or("") {
                         "reasoning" => {
-                            if let Some(t) = string_field(block, "text") {
-                                if !t.trim().is_empty() {
-                                    reasoning_blocks.push(t.to_owned());
-                                    turn.steps.push(WorkRecordStep {
-                                        seq,
-                                        time: event_time,
-                                        kind: WorkStepKind::Thinking,
-                                        text: Some(t.to_owned()),
-                                        call_id: None,
-                                        tool_name: None,
-                                        tool_input: None,
-                                        tool_output: None,
-                                        is_error: None,
-                                    });
-                                }
+                            if let Some(t) = string_field(block, "text")
+                                && !t.trim().is_empty()
+                            {
+                                reasoning_blocks.push(t.to_owned());
+                                turn.steps.push(WorkRecordStep {
+                                    seq,
+                                    time: event_time,
+                                    kind: WorkStepKind::Thinking,
+                                    text: Some(t.to_owned()),
+                                    call_id: None,
+                                    tool_name: None,
+                                    tool_input: None,
+                                    tool_output: None,
+                                    is_error: None,
+                                });
                             }
                         }
                         "text" => {
-                            if let Some(t) = string_field(block, "text") {
-                                if !t.trim().is_empty() {
-                                    text_blocks.push(t.to_owned());
-                                    turn.assistant_texts.push(t.to_owned());
-                                }
+                            if let Some(t) = string_field(block, "text")
+                                && !t.trim().is_empty()
+                            {
+                                text_blocks.push(t.to_owned());
+                                turn.assistant_texts.push(t.to_owned());
                             }
                         }
                         _ => {}
@@ -349,7 +698,8 @@ pub fn parse_dsh_jsonl(text: &str) -> ParsedDshLog {
                     text: None,
                     call_id: call_id.clone(),
                     tool_name: Some(name.clone()),
-                    tool_input: (!arguments_text.trim().is_empty()).then_some(arguments_text.clone()),
+                    tool_input: (!arguments_text.trim().is_empty())
+                        .then_some(arguments_text.clone()),
                     tool_output: None,
                     is_error: None,
                 });
@@ -388,7 +738,11 @@ pub fn parse_dsh_jsonl(text: &str) -> ParsedDshLog {
                     .or_else(|| string_field(d, "toolName"))
                     .or_else(|| string_field(d, "name"))
                     .map(str::to_owned)
-                    .or_else(|| call_id.as_ref().and_then(|cid| tool_names.get(cid).cloned()));
+                    .or_else(|| {
+                        call_id
+                            .as_ref()
+                            .and_then(|cid| tool_names.get(cid).cloned())
+                    });
                 let status = msg
                     .and_then(|m| string_field(m, "status"))
                     .or_else(|| string_field(d, "status"))
@@ -631,7 +985,10 @@ pub fn extract_work_record_from_dsh_log(
         }));
     }
 
-    let target_ms = req.target_time_ms.map(normalize_epoch_ms);
+    let target_ms = req
+        .target_time_ms
+        .map(normalize_dsh_timestamp_millis)
+        .filter(|time| *time > 0);
     let max_steps = req.max_steps.unwrap_or(DEFAULT_MAX_WORK_STEPS).max(1);
     let Some(turn) = select_matching_turn(&parsed.turns, target_ms, req.message_content.as_deref())
     else {
@@ -682,7 +1039,7 @@ pub fn fallback_title_from_text(text: &str) -> Option<String> {
     }
 }
 
-fn ensure_turn<'a>(turns: &'a mut Vec<DshParsedTurn>, default_time: i64) -> &'a mut DshParsedTurn {
+fn ensure_turn(turns: &mut Vec<DshParsedTurn>, default_time: i64) -> &mut DshParsedTurn {
     if turns.is_empty() {
         turns.push(DshParsedTurn::new(1, default_time));
     }
@@ -831,14 +1188,6 @@ fn normalize_for_match(raw: &str) -> String {
     collapsed.chars().take(64).collect()
 }
 
-fn normalize_epoch_ms(ts: i64) -> i64 {
-    if ts > 0 && ts < 1_000_000_000_000 {
-        ts.saturating_mul(1_000)
-    } else {
-        ts
-    }
-}
-
 fn select_matching_turn<'a>(
     turns: &'a [DshParsedTurn],
     target_time_ms: Option<i64>,
@@ -905,4 +1254,141 @@ fn clip_step(mut step: WorkRecordStep) -> WorkRecordStep {
         .tool_output
         .map(|s| clip_utf16(&s, MAX_WORK_STEP_CHARS).0);
     step
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(payload: &[u8]) -> Vec<u8> {
+        zstd::encode_all(payload, 3).expect("zstd frame")
+    }
+
+    fn skippable(payload: &[u8]) -> Vec<u8> {
+        let mut frame = Vec::with_capacity(8 + payload.len());
+        frame.extend_from_slice(&0x184d2a50u32.to_le_bytes());
+        frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        frame.extend_from_slice(payload);
+        frame
+    }
+
+    #[test]
+    fn timestamp_normalization_handles_all_units_and_bounds() {
+        let seconds = 1_774_576_703_i64;
+        assert_eq!(normalize_dsh_timestamp_millis(seconds), seconds * 1_000);
+        assert_eq!(
+            normalize_dsh_timestamp_millis(seconds * 1_000),
+            seconds * 1_000
+        );
+        assert_eq!(
+            normalize_dsh_timestamp_millis(seconds * 1_000_000),
+            seconds * 1_000
+        );
+        assert_eq!(
+            normalize_dsh_timestamp_millis(seconds * 1_000_000_000),
+            seconds * 1_000
+        );
+        assert_eq!(normalize_dsh_timestamp_millis(0), 0);
+        assert_eq!(normalize_dsh_timestamp_millis(-1), 0);
+        assert_eq!(normalize_dsh_timestamp_millis(i64::MIN), 0);
+        assert_eq!(normalize_dsh_timestamp_millis(i64::MAX), 0);
+    }
+
+    #[test]
+    fn log_version_accepts_legacy_v0_and_rejects_near_matches() {
+        assert_eq!(log_version("session.jsonl.zstd"), Some(0));
+        assert_eq!(log_version("session.v0.jsonl.zstd"), Some(0));
+        assert_eq!(log_version("session.v12.jsonl.zstd"), Some(12));
+        for name in [
+            "session.v.jsonl.zstd",
+            "session.vabc.jsonl.zstd",
+            "session.jsonl.zstd.tmp",
+            "Session.jsonl.zstd",
+            "session.V2.jsonl.zstd",
+            "session.v2.jsonl.ZSTD",
+        ] {
+            assert_eq!(log_version(name), None, "unexpected match for {name}");
+        }
+    }
+
+    #[test]
+    fn byte_parser_accepts_v0_logs_without_a_header() {
+        let parsed = parse_dsh_jsonl_bytes(
+            br#"{"type":"user/message","seq":1,"time":1774576704,"data":{"source":{"kind":"user"},"content":[{"type":"text","text":"legacy"}]}}
+"#,
+        );
+        assert!(parsed.header.id.is_none());
+        assert_eq!(parsed.first_user_text.as_deref(), Some("legacy"));
+        assert_eq!(parsed.events.len(), 1);
+    }
+
+    #[test]
+    fn byte_parser_handles_crlf_invalid_utf8_and_half_written_tail() {
+        let bytes = [
+            br#"{"type":"session","id":"byte-lines","createdAt":1774576703}"#.as_slice(),
+            b"\r\n".as_slice(),
+            r#"{"type":"user/message","seq":1,"time":1774576704,"data":{"source":{"kind":"user"},"content":[{"type":"text","text":"中文"}]}}"#.as_bytes(),
+            b"\n".as_slice(),
+            &[0xff, 0xfe, b'\n'][..],
+            br#"{"type":"user/message","seq":2,"data":{"source":{"kind":"user"},"content":[{"type":"text","text":"half"}]}"#.as_slice(),
+        ]
+        .concat();
+        let parsed = parse_dsh_jsonl_bytes(&bytes);
+        assert_eq!(parsed.header.id.as_deref(), Some("byte-lines"));
+        assert!(parsed
+            .events
+            .iter()
+            .any(|event| matches!(&event.kind, DshLogEventKind::UserMessage { text, .. } if text == "中文")));
+        assert_eq!(parsed.events.len(), 1);
+    }
+
+    #[test]
+    fn bounded_decoder_walks_skippable_and_multiframe_data_without_magic_splitting() {
+        let mut first = br#"{"type":"session","id":"magic","createdAt":1774576703,"cwd":"/repo"}
+{"type":"user/message","seq":1,"time":1774576704,"data":{"source":{"kind":"user"},"content":[{"type":"text","text":"contains magic bytes"}]}}
+"#.to_vec();
+        // These bytes are inside the compressed payload and must not be treated as a frame split.
+        first.extend_from_slice(&[0x28, 0xb5, 0x2f, 0xfd]);
+        first.push(b'\n');
+        let second = r#"{"type":"assistant/message","seq":2,"time":1774576705,"data":{"message":{"content":[{"type":"text","text":"跨帧中文"}]}}}
+"#.as_bytes();
+        let mut compressed = frame(&first);
+        compressed.extend_from_slice(&skippable(b"metadata"));
+        compressed.extend_from_slice(&frame(second));
+        let parsed = parse_dsh_zstd_bytes_with_limit(&compressed, compressed.len(), 4096).unwrap();
+        assert_eq!(parsed.header.id.as_deref(), Some("magic"));
+        assert!(parsed.events.iter().any(|event| matches!(
+            &event.kind,
+            DshLogEventKind::AssistantMessage { text_blocks, .. } if text_blocks.iter().any(|text| text == "跨帧中文")
+        )));
+    }
+
+    #[test]
+    fn bounded_decoder_uses_magic_scan_only_for_a_non_frame_prefix() {
+        let mut prefixed = b"DSH prefix\0".to_vec();
+        prefixed.extend_from_slice(&frame(b"prefixed\n"));
+        assert_eq!(
+            decompress_dsh_zstd_bytes_with_limit(&prefixed, prefixed.len(), 128).unwrap(),
+            b"prefixed\n"
+        );
+    }
+
+    #[test]
+    fn bounded_decoder_rejects_output_budget_and_truncated_tail() {
+        let payload = vec![b'a'; 32 * 1024];
+        let compressed = frame(&payload);
+        let error = decompress_dsh_zstd_bytes_with_limit(&compressed, compressed.len(), 128)
+            .expect_err("output budget must stop decompression");
+        assert!(error.contains("output exceeds limit"));
+
+        let mut truncated = frame(b"complete\n");
+        truncated.extend_from_slice(&[0x28, 0xb5, 0x2f, 0xfd, 0x20]);
+        let error = decompress_dsh_zstd_bytes_with_limit(
+            &truncated,
+            truncated.len(),
+            DEFAULT_MAX_DSH_LOG_OUTPUT_BYTES,
+        )
+        .expect_err("truncated tail must be reported");
+        assert!(error.contains("truncated") || error.contains("header"));
+    }
 }

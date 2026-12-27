@@ -429,9 +429,7 @@ impl HarnessInstallerAdapter for DshInstallerAdapter {
             });
         }
 
-        let had_trailing_nl = prior_stash
-            .as_ref()
-            .map(|s| s.cordis_had_trailing_newline);
+        let had_trailing_nl = prior_stash.as_ref().map(|s| s.cordis_had_trailing_newline);
         let restored_bytes = if has_block {
             build_unpatched_cordis_bytes(&current_bytes, had_trailing_nl)?
         } else {
@@ -501,9 +499,7 @@ impl HarnessInstallerAdapter for DshInstallerAdapter {
         }
 
         if cordis_changed {
-            let should_delete = prior_stash
-                .as_ref()
-                .is_some_and(|s| !s.cordis_existed)
+            let should_delete = prior_stash.as_ref().is_some_and(|s| !s.cordis_existed)
                 && restored_bytes.is_empty();
             if should_delete {
                 fs::remove_file(&cordis_path)?;
@@ -764,10 +760,10 @@ pub fn classify_dsh_processes(process_args: &[String]) -> bool {
 }
 
 fn read_adapter_stash(stash: &StashState) -> Option<DshAdapterStash> {
-    if let Some(val) = stash.adapters.get(DSH_HARNESS_ID) {
-        if let Ok(parsed) = serde_json::from_value::<DshAdapterStash>(val.clone()) {
-            return Some(parsed);
-        }
+    if let Some(val) = stash.adapters.get(DSH_HARNESS_ID)
+        && let Ok(parsed) = serde_json::from_value::<DshAdapterStash>(val.clone())
+    {
+        return Some(parsed);
     }
     stash.dsh_desktop.as_ref().map(|legacy| DshAdapterStash {
         applied_at: legacy.applied_at,
@@ -790,7 +786,11 @@ fn read_link_target_string(link: &Path) -> Option<String> {
         } else {
             raw
         };
-        return Some(strip_windows_verbatim_prefix(&resolved).display().to_string());
+        return Some(
+            strip_windows_verbatim_prefix(&resolved)
+                .display()
+                .to_string(),
+        );
     }
     fs::canonicalize(link)
         .ok()
@@ -809,7 +809,9 @@ pub fn is_link_to(link: &Path, expected_target: &Path) -> bool {
         return false;
     }
 
-    if let (Ok(link_canon), Ok(target_canon)) = (fs::canonicalize(link), fs::canonicalize(expected_target)) {
+    if let (Ok(link_canon), Ok(target_canon)) =
+        (fs::canonicalize(link), fs::canonicalize(expected_target))
+    {
         return normalize_canonical_for_cmp(&link_canon)
             == normalize_canonical_for_cmp(&target_canon);
     }
@@ -854,10 +856,10 @@ fn normalize_canonical_for_cmp(path: &Path) -> String {
 }
 
 fn cleanup_empty_dir(dir: &Path) {
-    if let Ok(mut it) = fs::read_dir(dir) {
-        if it.next().is_none() {
-            let _ = fs::remove_dir(dir);
-        }
+    if let Ok(mut it) = fs::read_dir(dir)
+        && it.next().is_none()
+    {
+        let _ = fs::remove_dir(dir);
     }
 }
 
