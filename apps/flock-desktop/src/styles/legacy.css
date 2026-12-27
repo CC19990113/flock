@@ -5921,3 +5921,441 @@ tr:last-child td {
     grid-template-columns: 1fr;
   }
 }
+
+/* Memory v2 — vault, recall and sync */
+.gm-vault,
+.gm-inspector-drawer,
+.gm-send-dialog,
+.gm-vault-dream {
+  min-width: 0;
+  padding: var(--space-16);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-card);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.gm-vault {
+  min-height: 0;
+  overflow: auto;
+}
+
+.gm-vault,
+.gm-vault-editor,
+.gm-vault-dream,
+.gm-send-fields {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  gap: var(--space-12);
+}
+
+.gm-vault-filters,
+.gm-vault-scope,
+.gm-vault-type,
+.gm-inspector-tabs,
+.gm-inspector-pager,
+.gm-send-strategy,
+.gm-send-counts,
+.sg-sync-report {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-8);
+}
+
+.gm-vault-filters input[type="search"] {
+  flex: 1 1 12rem;
+  min-width: 0;
+}
+
+.gm-vault-body {
+  display: grid;
+  grid-template-columns: minmax(12rem, 30%) minmax(0, 1fr);
+  gap: var(--space-16);
+  min-height: 0;
+}
+
+.gm-vault-list {
+  max-height: 60vh;
+  overflow-y: auto;
+  padding: var(--space-4);
+  margin: 0;
+  list-style: none;
+  background: var(--bg-elevated);
+  border-radius: var(--radius-card);
+}
+
+.gm-vault-note,
+.gm-vault-scope button,
+.gm-vault-type button,
+.gm-inspector-tabs [role="tab"],
+.gm-send-strategy [role="radio"],
+.gm-dropdown-option {
+  min-height: var(--control-height-compact);
+  padding: var(--space-4) var(--space-8);
+  border: 1px solid transparent;
+  border-radius: var(--radius-btn);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  cursor: pointer;
+  transition: background-color var(--duration-fast), color var(--duration-fast);
+}
+
+.gm-vault-note,
+.gm-dropdown-option {
+  display: block;
+  width: 100%;
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+
+:is(.gm-vault-note, .gm-dropdown-option, .gm-vault-scope button, .gm-vault-type button,
+    .gm-inspector-tabs [role="tab"], .gm-send-strategy [role="radio"]):where(:hover:not(:disabled, [aria-disabled="true"])) {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.gm-vault-note[aria-current="true"],
+.gm-vault-scope [aria-pressed="true"],
+.gm-vault-type [aria-pressed="true"],
+.gm-inspector-tabs [aria-selected="true"],
+.gm-send-strategy [aria-checked="true"],
+.gm-dropdown-option[aria-selected="true"] {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: currentColor;
+  font-weight: 600;
+}
+
+.gm-vault-editor :is(input, textarea),
+.gm-vault-filters input[type="search"],
+.gm-send-fields :is(input, select, textarea),
+.gm-dropdown-trigger {
+  min-height: var(--control-min-height);
+  max-width: 100%;
+  padding: var(--space-8);
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-btn);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+}
+
+.gm-vault-editor textarea {
+  width: 100%;
+  min-height: 12rem;
+  resize: vertical;
+  font-family: var(--font-mono);
+  line-height: var(--line-height-base);
+}
+
+.gm-vault-dream {
+  padding: var(--space-12);
+  background: var(--bg-elevated);
+}
+
+.gm-vault-dream[data-mode="dry_run"] {
+  border-style: dashed;
+  border-color: var(--accent);
+}
+
+/* Apply the threshold to each line or byte meter independently. */
+.gm-vault-capacity,
+.sg-sync-progress,
+.gm-send-counts {
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+}
+
+.gm-vault-capacity progress,
+.sg-sync-progress progress {
+  display: block;
+  width: 100%;
+  height: var(--space-8);
+  margin-block: var(--space-4);
+  accent-color: var(--accent);
+}
+
+.gm-vault-capacity[data-state="warning"] progress,
+.gm-vault-capacity[data-state="exceeded"] progress,
+.sg-sync-progress[data-state] progress {
+  accent-color: currentColor;
+}
+
+.gm-vault-staleness,
+.gm-rag-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 var(--space-8);
+  border-radius: var(--radius-btn);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  line-height: var(--line-height-xs);
+}
+
+.gm-vault-banner,
+.gm-inspector-truncated,
+.gm-send-status,
+.sg-sync-disclosure {
+  padding: var(--space-8) var(--space-12);
+  border-inline-start: 3px solid currentColor;
+  border-radius: var(--radius-btn);
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
+
+.gm-vault-staleness,
+.gm-rag-badge[data-mode="bm25"],
+.gm-send-status,
+.sg-sync-progress[data-state="cancelled"] {
+  background: var(--status-neutral-bg);
+  color: var(--status-neutral-fg);
+}
+
+.gm-vault-banner[data-status="404"],
+.gm-vault-banner[data-status="offline"],
+.gm-send-status[data-state="queued"],
+.sg-sync-progress[data-state="running"] {
+  background: var(--status-info-bg);
+  color: var(--status-info-fg);
+}
+
+.gm-vault-banner[data-status="409"],
+.gm-vault-banner[data-status="412"],
+.gm-vault-capacity[data-state="warning"],
+.gm-vault-staleness[data-state="review"],
+.gm-rag-badge[data-mode="degraded"],
+.gm-inspector-truncated,
+.gm-send-status[data-state="timeout"],
+.sg-sync-progress[data-state="backoff"],
+.sg-sync-disclosure {
+  background: var(--status-warning-bg);
+  color: var(--status-warning-fg);
+}
+
+.gm-vault-banner[data-status="422"],
+.gm-vault-capacity[data-state="exceeded"],
+.gm-vault-staleness[data-state="expired"],
+.gm-send-bytes[data-state="exceeded"],
+.gm-send-status[data-state="error"],
+.sg-sync-progress[data-state="error"] {
+  background: var(--status-danger-bg);
+  color: var(--status-danger-fg);
+}
+
+.gm-rag-badge[data-mode="hybrid"],
+.gm-send-status[data-state="sent"],
+.sg-sync-progress[data-state="complete"] {
+  background: var(--status-success-bg);
+  color: var(--status-success-fg);
+}
+
+/* Session detail, delivery and sync */
+.gm-inspector-drawer {
+  position: fixed;
+  inset-block: 0;
+  inset-inline: auto 0;
+  z-index: var(--z-modal);
+  margin: 0;
+  width: min(40rem, 100%);
+  height: 100%;
+  max-height: 100%;
+  overflow: auto;
+  overscroll-behavior: contain;
+  box-shadow: var(--shadow-md);
+}
+
+.gm-inspector-drawer[data-layout="panel"] {
+  position: static;
+  width: 100%;
+  box-shadow: none;
+}
+
+.gm-inspector-tabs {
+  padding-bottom: var(--space-8);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.gm-inspector-raw {
+  margin-block: var(--space-12);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-btn);
+  background: var(--bg-elevated);
+}
+
+.gm-inspector-raw > summary,
+.sg-sync-disclosure > summary {
+  padding: var(--space-4);
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.gm-inspector-raw[open] pre {
+  max-height: 45vh;
+  overflow: auto;
+  margin: 0;
+  padding: var(--space-12);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: var(--text-sm) / var(--line-height-sm) var(--font-mono);
+}
+
+.gm-inspector-pager,
+.gm-send-counts {
+  justify-content: space-between;
+  margin-block: var(--space-8);
+}
+
+.gm-send-dialog {
+  width: min(34rem, 100%);
+  max-height: calc(100vh - var(--space-24));
+  overflow-y: auto;
+  box-shadow: var(--shadow-md);
+}
+
+.gm-send-strategy [role="radio"] {
+  flex: 1 1 8rem;
+}
+
+.gm-send-strategy [aria-checked="false"] {
+  border-color: var(--border-strong);
+}
+
+.gm-send-fields,
+.sg-sync-report,
+.sg-sync-progress {
+  padding-block: var(--space-8);
+}
+
+.sg-sync-report {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Lightweight dropdown and linear Markdown content */
+.gm-dropdown {
+  position: relative;
+  min-width: 0;
+}
+
+.gm-dropdown-trigger {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-8);
+  width: 100%;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.gm-dropdown-trigger[aria-expanded="true"] {
+  border-color: var(--accent);
+}
+
+.gm-dropdown-menu {
+  position: absolute;
+  inset-inline-start: 0;
+  top: calc(100% + var(--space-4));
+  z-index: var(--z-menu);
+  width: 100%;
+  max-height: min(18rem, 40vh);
+  overflow: auto;
+  padding: var(--space-4);
+  margin: 0;
+  list-style: none;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-btn);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-md);
+}
+
+.gm-markdown-lite {
+  min-width: 0;
+  color: var(--text-primary);
+  line-height: var(--line-height-base);
+  overflow-wrap: anywhere;
+}
+
+.gm-markdown-lite :is(p, pre, ul, ol, table) {
+  margin-block: var(--space-8);
+}
+
+.gm-markdown-lite :is(pre, code) {
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+}
+
+.gm-markdown-lite pre,
+.gm-markdown-lite code:not(pre > code) {
+  padding: 0 var(--space-4);
+  background: var(--bg-elevated);
+  border-radius: var(--radius-btn);
+}
+
+.gm-markdown-lite pre {
+  padding: var(--space-12);
+  white-space: pre;
+  overflow-x: auto;
+}
+
+.gm-markdown-lite :is(ul, ol) {
+  padding-inline-start: var(--space-24);
+}
+
+.gm-markdown-lite table {
+  display: block;
+  overflow-x: auto;
+  border-collapse: collapse;
+}
+
+.gm-markdown-lite :is(th, td) {
+  padding: var(--space-4) var(--space-8);
+  border: 1px solid var(--border-subtle);
+  text-align: start;
+}
+
+.gm-markdown-lite th {
+  background: var(--bg-elevated);
+}
+
+.gm-markdown-lite a {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 0.15em;
+}
+
+:is(.gm-vault, .gm-inspector-drawer, .gm-send-dialog, .sg-sync-disclosure,
+    .gm-dropdown, .gm-markdown-lite) :focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: var(--focus-offset);
+}
+
+@media (max-width: 760px) {
+  .gm-vault,
+  .gm-inspector-drawer,
+  .gm-send-dialog {
+    padding: var(--space-8);
+  }
+
+  .gm-vault-body {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-8);
+  }
+
+  .gm-vault-list { max-height: 30vh; }
+  .gm-inspector-drawer { width: 100%; }
+  .gm-send-strategy [role="radio"] { flex-basis: 100%; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .gm-vault-note,
+  .gm-vault-scope button,
+  .gm-vault-type button,
+  .gm-inspector-tabs [role="tab"],
+  .gm-send-strategy [role="radio"],
+  .gm-dropdown-option {
+    transition: none;
+  }
+}

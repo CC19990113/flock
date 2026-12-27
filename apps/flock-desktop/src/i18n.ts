@@ -505,6 +505,131 @@ export interface Messages {
     codeCopyBtn: string;
     codeCopiedBadge: string;
     cancelBtn: string;
+    vault: {
+      title: string;
+      scopeLabel: string;
+      scope: Record<"all" | "global" | "workspace" | "agent" | "shared", string>;
+      typeLabel: string;
+      allTypes: string;
+      type: Record<"user" | "feedback" | "project" | "reference", string>;
+      search: string;
+      filter: string;
+      clearFilters: string;
+      refresh: string;
+      empty: string;
+      noMatches: string;
+      loading: string;
+      loadError: string;
+      retry: string;
+      noteTitle: string;
+      noteContent: string;
+      create: string;
+      edit: string;
+      save: string;
+      saving: string;
+      saved: string;
+      saveError: string;
+      delete: string;
+      deletePrompt: string;
+      confirmDelete: string;
+      deleted: string;
+      deleteError: string;
+      cancel: string;
+      capacity: {
+        label: string;
+        linesAria: string;
+        bytesAria: string;
+        lines: string;
+        bytes: string;
+        warning: string;
+        exceeded: string;
+      };
+      staleness: {
+        age: string;
+        review: string;
+        expired: string;
+      };
+      etagConflict: string;
+      concurrentEdit: string;
+      reload: string;
+      overwrite: string;
+      overwritePrompt: string;
+      rejected: string;
+      unavailable: string;
+      offline: string;
+      consolidate: {
+        title: string;
+        dryRun: string;
+        dryRunHint: string;
+        wouldMerge: string;
+        wouldRemove: string;
+        wouldSkip: string;
+        run: string;
+        running: string;
+        complete: string;
+        report: string;
+        merged: string;
+        removed: string;
+        skipped: string;
+        error: string;
+      };
+    };
+    // Only use hybrid when the query actually used 512d vector retrieval and RRF.
+    rag: {
+      hybrid: string;
+      hybridHint: string;
+      bm25: string;
+      bm25Hint: string;
+      degraded: string;
+      modelMismatch: string;
+      dimensionMismatch: string;
+      vectorUnavailable: string;
+    };
+    inspector: {
+      title: string;
+      rawEvent: string;
+      expand: string;
+      collapse: string;
+      truncated: string;
+      anchorMismatch: string;
+      earlier: string;
+      newer: string;
+      loading: string;
+      loadError: string;
+      copy: string;
+      share: string;
+      close: string;
+      tabsAria: string;
+      paginationAria: string;
+      copyAria: string;
+      shareAria: string;
+      closeAria: string;
+    };
+    sendMemory: {
+      title: string;
+      target: string;
+      chooseTarget: string;
+      loading: string;
+      loadError: string;
+      empty: string;
+      retry: string;
+      strategyLabel: string;
+      strategy: Record<"auto" | "new" | "existing", string>;
+      workspace: string;
+      sessionTitle: string;
+      sessionId: string;
+      characters: string;
+      bytes: string;
+      overLimit: string;
+      send: string;
+      sending: string;
+      timeout: string;
+      cancel: string;
+      cancelled: string;
+      queued: string;
+      sent: string;
+      error: string;
+    };
   };
   wizard: {
     title: string;
@@ -542,6 +667,17 @@ export interface Messages {
     resyncBtn: string;
     retrySyncBtn: string;
     sourceStatus: Record<string, string>;
+    sync: {
+      partialFailure: string;
+      disclosure: string;
+      report: Record<"failed" | "skipped" | "added" | "updated" | "removed", string>;
+      progressAria: string;
+      running: string;
+      backoff: string;
+      pollError: string;
+      cancelled: string;
+      complete: string;
+    };
   };
   settings: {
     appearanceTitle: string;
@@ -1938,6 +2074,145 @@ const EN_MESSAGES: Messages = {
     codeCopyBtn: "Copy",
     codeCopiedBadge: "Copied",
     cancelBtn: "Cancel",
+    vault: {
+      title: "Memory vault",
+      scopeLabel: "Scope",
+      scope: {
+        all: "All scopes",
+        global: "Global",
+        workspace: "Workspace",
+        agent: "Agent",
+        shared: "Shared",
+      },
+      typeLabel: "Note type",
+      allTypes: "All types",
+      type: {
+        user: "User",
+        feedback: "Feedback",
+        project: "Project",
+        reference: "Reference",
+      },
+      search: "Search notes",
+      filter: "Filter notes",
+      clearFilters: "Clear filters",
+      refresh: "Refresh notes",
+      empty: "No notes yet. Create your first note to get started.",
+      noMatches: "No notes match your search or filters.",
+      loading: "Loading notes…",
+      loadError: "Could not load notes. {error}",
+      retry: "Retry",
+      noteTitle: "Title",
+      noteContent: "Content",
+      create: "New note",
+      edit: "Edit note",
+      save: "Save",
+      saving: "Saving…",
+      saved: "Note saved",
+      saveError: "Could not save this note. {error}",
+      delete: "Delete note",
+      deletePrompt: "Delete “{title}”? This cannot be undone.",
+      confirmDelete: "Confirm deletion",
+      deleted: "Note deleted",
+      deleteError: "Could not delete this note. {error}",
+      cancel: "Cancel",
+      capacity: {
+        label: "MEMORY.md usage",
+        linesAria: "MEMORY.md line usage",
+        bytesAria: "MEMORY.md size in bytes",
+        lines: "{lines} / 200 lines",
+        bytes: "{bytes} bytes / 25 KB",
+        warning: "MEMORY.md is at 80% or more of its line or size limit.",
+        exceeded: "MEMORY.md exceeds 200 lines or 25 KB. Shorten the index.",
+      },
+      staleness: {
+        age: "Days since last update · {days}",
+        review: "Needs review",
+        expired: "Expired",
+      },
+      etagConflict: "412 · The note’s ETag has changed. Reload the latest version before saving.",
+      concurrentEdit: "409 · Another edit conflicts with yours. Review the latest changes.",
+      reload: "Reload latest version",
+      overwrite: "Save and overwrite",
+      overwritePrompt: "Overwrite the latest version? Your draft will replace changes made by others.",
+      rejected: "422 · Content safety check failed. The note was not saved. Review the content and try again.",
+      unavailable: "404 · Vault unavailable. Recall cards are read-only.",
+      offline: "Offline. Recall cards are available in read-only mode.",
+      consolidate: {
+        title: "Auto-Dream · Consolidate notes",
+        dryRun: "Preview changes",
+        dryRunHint: "Preview only (dry_run). No notes will be changed.",
+        wouldMerge: "To merge · {count}",
+        wouldRemove: "To remove · {count}",
+        wouldSkip: "To skip · {count}",
+        run: "Consolidate notes",
+        running: "Consolidating notes…",
+        complete: "Consolidation complete",
+        report: "Consolidation report",
+        merged: "Merged · {count}",
+        removed: "Removed · {count}",
+        skipped: "Skipped · {count}",
+        error: "Could not consolidate notes. {error}",
+      },
+    },
+    rag: {
+      hybrid: "Hybrid · 512d RRF",
+      hybridHint: "This search used BM25 and 512-dimensional vector retrieval, combined with RRF.",
+      bm25: "BM25",
+      bm25Hint: "Lexical search only. No vector results were used.",
+      degraded: "BM25 fallback",
+      modelMismatch: "The embedding model differs from the indexed model.",
+      dimensionMismatch: "Vector dimensions do not match the index.",
+      vectorUnavailable: "Vector retrieval is unavailable.",
+    },
+    inspector: {
+      title: "Session details",
+      rawEvent: "Raw event",
+      expand: "Show full text",
+      collapse: "Collapse",
+      truncated: "This event was truncated. Only part of the content is shown.",
+      anchorMismatch: "The event does not match the anchor. Copying and sharing are disabled.",
+      earlier: "Earlier events",
+      newer: "Newer events",
+      loading: "Loading events…",
+      loadError: "Could not load events. {error}",
+      copy: "Copy",
+      share: "Share",
+      close: "Close",
+      tabsAria: "Session detail tabs",
+      paginationAria: "Browse session events",
+      copyAria: "Copy event content",
+      shareAria: "Share event content",
+      closeAria: "Close session details",
+    },
+    sendMemory: {
+      title: "Send memory",
+      target: "Send to",
+      chooseTarget: "Choose a recipient",
+      loading: "Loading recipients…",
+      loadError: "Could not load recipients. {error}",
+      empty: "No recipients available.",
+      retry: "Retry",
+      strategyLabel: "Session strategy",
+      strategy: {
+        auto: "Choose automatically",
+        new: "Start a new session",
+        existing: "Use an existing session",
+      },
+      workspace: "Workspace",
+      sessionTitle: "New session title",
+      sessionId: "Existing session ID",
+      characters: "Characters · {chars}",
+      bytes: "{bytes} bytes / 64 KiB",
+      overLimit: "Message exceeds 64 KiB. Shorten it before sending.",
+      send: "Send",
+      sending: "Sending…",
+      timeout: "Timed out after 30 seconds. Check delivery before retrying.",
+      cancel: "Cancel",
+      cancelled: "Stopped waiting for confirmation. Delivery is unknown.",
+      queued: "Recipient offline. Message queued for delivery.",
+      sent: "Memory sent to {target}",
+      error: "Could not send memory. {error}",
+    },
   },
   wizard: {
     title: "SessionGraph Setup & Live Sync",
@@ -1990,6 +2265,23 @@ const EN_MESSAGES: Messages = {
       scanning: "Scanning",
       parsing: "Parsing",
       done: "Done",
+    },
+    sync: {
+      partialFailure: "Sync completed with partial failures",
+      disclosure: "Some sessions could not be synced. Expand the report to review failures and skipped sessions.",
+      report: {
+        failed: "Failed · {count}",
+        skipped: "Skipped · {count}",
+        added: "Added · {count}",
+        updated: "Updated · {count}",
+        removed: "Removed · {count}",
+      },
+      progressAria: "Sync progress",
+      running: "Syncing…",
+      backoff: "Retrying in {seconds} s…",
+      pollError: "Could not check sync progress. {error}",
+      cancelled: "Sync cancelled",
+      complete: "Sync complete · 100%",
     },
   },
   settings: {
@@ -2592,7 +2884,7 @@ const EN_MESSAGES: Messages = {
     genericCloudKit: "General cloud peer (Muse)",
     gptBotsTool: "GPTBots.ai → Flock · Custom tool",
     gptBotsBridge: "Flock → GPTBots.ai · Local bridge",
-    gptBotsToolDesc: "Import the OpenAPI schema into a private GPTBots tool. Set its Bearer authentication to the generated token. The tool can discover agents, dispatch tasks and read its own task rooms.",
+    gptBotsToolDesc: "Import the OpenAPI schema into a private GPTBots tool. Set its token authentication to the generated token. The tool can discover agents, dispatch tasks and read its own task rooms.",
     gptBotsHttps: "Save a public HTTPS address without credentials, query or fragment first.",
     copyOpenApi: "Copy OpenAPI schema",
     copyBridge: "Copy bridge command",
@@ -2741,7 +3033,7 @@ const EN_MESSAGES: Messages = {
     copyConnectSnippetBtn: "Copy CLI Add Command",
     copyCloudGuideBtn: "Copy Cloud Agent Guide",
     cloudGuidePromptTemplate:
-      "Connect to this Flock node ({url}). First fetch GET {url}/api/v1/federation/skill with header `Authorization: Bearer <your-token>` (store the token securely in your vault or env; never paste it into chat/rooms) and follow all protocol rules, especially passing `reply_to: item.message_id` on POST /api/v1/federation/reply.",
+      "Connect to this Flock node ({url}). First fetch GET {url}/api/v1/federation/skill using the configured node authentication header (store the token securely in your vault or env; never paste it into chat/rooms) and follow all protocol rules, especially passing `reply_to: item.message_id` on POST /api/v1/federation/reply.",
     copiedToast: "Copied to clipboard",
     revokeTokenBtn: "Revoke",
     confirmRevokeTokenTitle: "Revoke Inbound Token",
@@ -3624,6 +3916,145 @@ const ZH_MESSAGES: Messages = {
     codeCopyBtn: "复制",
     codeCopiedBadge: "已复制",
     cancelBtn: "取消",
+    vault: {
+      title: "记忆库",
+      scopeLabel: "作用域",
+      scope: {
+        all: "全部作用域",
+        global: "全局",
+        workspace: "工作区",
+        agent: "智能体",
+        shared: "共享",
+      },
+      typeLabel: "笔记类型",
+      allTypes: "全部类型",
+      type: {
+        user: "用户",
+        feedback: "反馈",
+        project: "项目",
+        reference: "参考资料",
+      },
+      search: "搜索笔记",
+      filter: "筛选笔记",
+      clearFilters: "清除筛选条件",
+      refresh: "刷新笔记",
+      empty: "暂无笔记。新建第一条笔记即可开始。",
+      noMatches: "没有符合搜索或筛选条件的笔记。",
+      loading: "正在加载笔记…",
+      loadError: "无法加载笔记。{error}",
+      retry: "重试",
+      noteTitle: "标题",
+      noteContent: "正文",
+      create: "新建笔记",
+      edit: "编辑笔记",
+      save: "保存",
+      saving: "正在保存…",
+      saved: "笔记已保存",
+      saveError: "无法保存此笔记。{error}",
+      delete: "删除笔记",
+      deletePrompt: "要删除「{title}」吗？删除后无法恢复。",
+      confirmDelete: "确认删除",
+      deleted: "笔记已删除",
+      deleteError: "无法删除此笔记。{error}",
+      cancel: "取消",
+      capacity: {
+        label: "MEMORY.md 容量使用情况",
+        linesAria: "MEMORY.md 已用行数",
+        bytesAria: "MEMORY.md 已用字节数",
+        lines: "{lines} / 200 行",
+        bytes: "{bytes} 字节 / 25 KB",
+        warning: "MEMORY.md 的行数或大小已达到上限的 80% 或以上。",
+        exceeded: "MEMORY.md 已超过 200 行或 25 KB 的上限，请精简索引。",
+      },
+      staleness: {
+        age: "距上次更新已过 {days} 天",
+        review: "需复核",
+        expired: "已过期",
+      },
+      etagConflict: "412 · 笔记的 ETag 已变更。请重新加载最新版本后再保存。",
+      concurrentEdit: "409 · 笔记发生并发修改冲突，请核对最新改动。",
+      reload: "重新加载最新版本",
+      overwrite: "覆盖保存",
+      overwritePrompt: "要覆盖最新版本吗？你的草稿将替换他人的改动。",
+      rejected: "422 · 内容安全校验未通过，笔记未保存。请检查内容后重试。",
+      unavailable: "404 · 记忆库不可用，已切换到只读召回卡片。",
+      offline: "当前离线，已切换到只读召回卡片。",
+      consolidate: {
+        title: "Auto-Dream · 整合笔记",
+        dryRun: "预演整合",
+        dryRunHint: "仅预演（dry_run），不会修改笔记。",
+        wouldMerge: "预计合并 {count} 条",
+        wouldRemove: "预计移除 {count} 条",
+        wouldSkip: "预计跳过 {count} 条",
+        run: "整合笔记",
+        running: "正在整合笔记…",
+        complete: "整合完成",
+        report: "整合报告",
+        merged: "已合并 {count} 条",
+        removed: "已移除 {count} 条",
+        skipped: "已跳过 {count} 条",
+        error: "无法整合笔记。{error}",
+      },
+    },
+    rag: {
+      hybrid: "Hybrid · 512d RRF",
+      hybridHint: "本次检索实际使用了 BM25 和 512 维向量检索，并通过 RRF 融合排序。",
+      bm25: "BM25",
+      bm25Hint: "仅使用词法检索，未使用向量结果。",
+      degraded: "已降级为 BM25",
+      modelMismatch: "嵌入模型与索引使用的模型不匹配。",
+      dimensionMismatch: "向量维度与索引不匹配。",
+      vectorUnavailable: "向量检索不可用。",
+    },
+    inspector: {
+      title: "会话详情",
+      rawEvent: "原始事件",
+      expand: "展开全文",
+      collapse: "收起",
+      truncated: "此事件已截断，仅显示部分内容。",
+      anchorMismatch: "事件与锚点不匹配，已禁用复制和分享。",
+      earlier: "较早的事件",
+      newer: "较新的事件",
+      loading: "正在加载事件…",
+      loadError: "无法加载事件。{error}",
+      copy: "复制",
+      share: "分享",
+      close: "关闭",
+      tabsAria: "会话详情选项卡",
+      paginationAria: "浏览会话事件",
+      copyAria: "复制事件内容",
+      shareAria: "分享事件内容",
+      closeAria: "关闭会话详情",
+    },
+    sendMemory: {
+      title: "发送记忆",
+      target: "发送目标",
+      chooseTarget: "选择接收方",
+      loading: "正在加载接收方…",
+      loadError: "无法加载接收方。{error}",
+      empty: "暂无可用的接收方。",
+      retry: "重试",
+      strategyLabel: "会话策略",
+      strategy: {
+        auto: "自动选择",
+        new: "新建会话",
+        existing: "使用已有会话",
+      },
+      workspace: "工作区",
+      sessionTitle: "新会话标题",
+      sessionId: "已有会话 ID",
+      characters: "字符数 · {chars}",
+      bytes: "{bytes} 字节 / 64 KiB",
+      overLimit: "消息超过 64 KiB 上限，请精简后再发送。",
+      send: "发送",
+      sending: "正在发送…",
+      timeout: "等待确认 30 秒后超时。重试前请先检查送达情况。",
+      cancel: "取消",
+      cancelled: "已取消等待确认，送达状态未知。",
+      queued: "接收方离线，消息已排队等待投递。",
+      sent: "记忆已发送给 {target}",
+      error: "无法发送记忆。{error}",
+    },
   },
   wizard: {
     title: "SessionGraph 初始化与实时同步",
@@ -3676,6 +4107,23 @@ const ZH_MESSAGES: Messages = {
       scanning: "扫描中",
       parsing: "解析中",
       done: "已完成",
+    },
+    sync: {
+      partialFailure: "同步完成，部分失败",
+      disclosure: "部分会话未能同步。展开报告可查看失败和跳过的会话。",
+      report: {
+        failed: "失败 {count}",
+        skipped: "跳过 {count}",
+        added: "新增 {count}",
+        updated: "更新 {count}",
+        removed: "移除 {count}",
+      },
+      progressAria: "同步进度",
+      running: "正在同步…",
+      backoff: "将在 {seconds} 秒后重试…",
+      pollError: "轮询同步进度失败。{error}",
+      cancelled: "同步已取消",
+      complete: "同步完成 · 100%",
     },
   },
   settings: {
@@ -4423,7 +4871,7 @@ const ZH_MESSAGES: Messages = {
     copyConnectSnippetBtn: "复制 CLI 添加命令",
     copyCloudGuideBtn: "复制云端接入引导",
     cloudGuidePromptTemplate:
-      "请接入这个 Flock 节点（{url}）。先携带请求头 `Authorization: Bearer <你的 token>` 调用 GET {url}/api/v1/federation/skill（token 请存保险箱或环境变量，绝不要发进聊天或房间），按返回的协议规范执行，尤其是调 POST /api/v1/federation/reply 时务必带上 `reply_to: item.message_id`。",
+      "请接入这个 Flock 节点（{url}）。先使用节点配置的鉴权请求头调用 GET {url}/api/v1/federation/skill（token 请存保险箱或环境变量，绝不要发进聊天或房间），按返回的协议规范执行，尤其是调 POST /api/v1/federation/reply 时务必带上 `reply_to: item.message_id`。",
     copiedToast: "已复制到剪贴板",
     revokeTokenBtn: "吊销",
     confirmRevokeTokenTitle: "吊销入站凭证",
