@@ -684,7 +684,7 @@ fn extract_intent(
 
 fn is_trivial_ack(s: &str) -> bool {
     let lower = s.trim().to_ascii_lowercase();
-    if lower.chars().count() < 12
+    lower.chars().count() < 12
         && matches!(
             lower.as_str(),
             "ok" | "okay"
@@ -708,10 +708,6 @@ fn is_trivial_ack(s: &str) -> bool {
                 | "谢谢"
                 | "可以"
         )
-    {
-        return true;
-    }
-    false
 }
 
 // ---------------------------------------------------------------------------------------------
