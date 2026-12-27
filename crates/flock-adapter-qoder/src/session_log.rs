@@ -7,11 +7,13 @@
 
 use crate::layout::QODER_PEER_ID;
 use chrono::DateTime;
+use flock_sessiongraph::parse::format_tool_result_text;
 use flock_sessiongraph::{
     ParseLimits, ParsedEntry, ParsedSession, WorkRecordRequest, WorkRecordResult, WorkRecordStep,
     WorkStepKind,
 };
 use serde_json::Value;
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
@@ -66,9 +68,20 @@ impl QoderParsedTurn {
 /// Raw parsed event emitted during the single-pass Qoder JSONL parse.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QoderLogEntryKind {
-    User { text: String },
-    Assistant { text: String },
-    Tool { text: String },
+    User {
+        text: String,
+    },
+    Assistant {
+        text: String,
+    },
+    Tool {
+        text: String,
+    },
+    ToolResult {
+        tool_name: Option<String>,
+        output: String,
+        is_error: Option<bool>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,6 +126,7 @@ pub fn parse_qoder_jsonl(text: &str) -> ParsedQoderLog {
     let mut last_assistant_text: Option<String> = None;
     let mut entries: Vec<QoderLogEntry> = Vec::new();
     let mut turns: Vec<QoderParsedTurn> = Vec::new();
+    let mut tool_names: HashMap<String, String> = HashMap::new();
 
     for (idx, raw_line) in text.split('\n').enumerate() {
         let line = raw_line.trim();
@@ -220,6 +234,8 @@ pub fn parse_qoder_jsonl(text: &str) -> ParsedQoderLog {
                             push_tool_result_step(
                                 &mut turns,
                                 &mut turn_seq,
+                                &mut entries,
+                                &tool_names,
                                 block,
                                 seq,
                                 event_time,
@@ -311,6 +327,7 @@ pub fn parse_qoder_jsonl(text: &str) -> ParsedQoderLog {
                                 push_tool_use_step(
                                     turn,
                                     &mut entries,
+                                    &mut tool_names,
                                     block,
                                     seq,
                                     event_time,
@@ -355,6 +372,7 @@ pub fn parse_qoder_jsonl(text: &str) -> ParsedQoderLog {
                 push_tool_use_step(
                     turn,
                     &mut entries,
+                    &mut tool_names,
                     &record,
                     seq,
                     event_time,
@@ -362,7 +380,15 @@ pub fn parse_qoder_jsonl(text: &str) -> ParsedQoderLog {
                 );
             }
             "tool_result" => {
-                push_tool_result_step(&mut turns, &mut turn_seq, &record, seq, event_time);
+                push_tool_result_step(
+                    &mut turns,
+                    &mut turn_seq,
+                    &mut entries,
+                    &tool_names,
+                    &record,
+                    seq,
+                    event_time,
+                );
             }
             "result" => {
                 let res_text = string_field(&record, "result")
@@ -422,9 +448,11 @@ pub fn parse_qoder_jsonl(text: &str) -> ParsedQoderLog {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_tool_use_step(
     turn: &mut QoderParsedTurn,
     entries: &mut Vec<QoderLogEntry>,
+    tool_names: &mut HashMap<String, String>,
     block: &Value,
     seq: i64,
     event_time: i64,
@@ -438,6 +466,9 @@ fn push_tool_use_step(
         .or_else(|| string_field(block, "tool_use_id"))
         .or_else(|| string_field(block, "call_id"))
         .map(str::to_owned);
+    if let Some(ref cid) = call_id {
+        tool_names.insert(cid.clone(), name.clone());
+    }
     let input_val = block.get("input").or_else(|| block.get("arguments"));
     let args = argument_text(input_val);
     if name.to_ascii_lowercase().contains("flock_send")
@@ -471,9 +502,12 @@ fn push_tool_use_step(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_tool_result_step(
     turns: &mut Vec<QoderParsedTurn>,
     turn_seq: &mut i64,
+    entries: &mut Vec<QoderLogEntry>,
+    tool_names: &HashMap<String, String>,
     block: &Value,
     seq: i64,
     event_time: i64,
@@ -490,7 +524,12 @@ fn push_tool_result_step(
         .map(str::to_owned);
     let tool_name = string_field(block, "name")
         .or_else(|| string_field(block, "tool_name"))
-        .map(str::to_owned);
+        .map(str::to_owned)
+        .or_else(|| {
+            call_id
+                .as_ref()
+                .and_then(|cid| tool_names.get(cid).cloned())
+        });
     let output = argument_text(
         block
             .get("content")
@@ -505,10 +544,22 @@ fn push_tool_result_step(
             kind: WorkStepKind::ToolResult,
             text: None,
             call_id,
-            tool_name,
+            tool_name: tool_name.clone(),
             tool_input: None,
-            tool_output: Some(output),
+            tool_output: Some(output.clone()),
             is_error: is_err,
+        });
+    }
+    if !output.trim().is_empty() {
+        entries.push(QoderLogEntry {
+            seq,
+            time: event_time,
+            turn: turn.turn_index,
+            kind: QoderLogEntryKind::ToolResult {
+                tool_name,
+                output,
+                is_error: is_err,
+            },
         });
     }
 }
@@ -557,22 +608,64 @@ pub fn to_parsed_session(
 
     let mut entries = Vec::with_capacity(parsed.entries.len() + 1);
     for e in &parsed.entries {
-        let (kind, text, max_units) = match &e.kind {
-            QoderLogEntryKind::User { text } => ("user", text.as_str(), limits.max_entry_chars),
-            QoderLogEntryKind::Assistant { text } => {
-                ("assistant", text.as_str(), limits.max_entry_chars)
+        match &e.kind {
+            QoderLogEntryKind::User { text } => {
+                push_entry(
+                    &mut entries,
+                    "user",
+                    text,
+                    e.seq,
+                    e.time,
+                    Some(e.turn),
+                    limits.max_entry_chars,
+                );
             }
-            QoderLogEntryKind::Tool { text } => ("tool", text.as_str(), limits.tool_call_chars),
-        };
-        push_entry(
-            &mut entries,
-            kind,
-            text,
-            e.seq,
-            e.time,
-            Some(e.turn),
-            max_units,
-        );
+            QoderLogEntryKind::Assistant { text } => {
+                push_entry(
+                    &mut entries,
+                    "assistant",
+                    text,
+                    e.seq,
+                    e.time,
+                    Some(e.turn),
+                    limits.max_entry_chars,
+                );
+            }
+            QoderLogEntryKind::Tool { text } => {
+                push_entry(
+                    &mut entries,
+                    "tool",
+                    text,
+                    e.seq,
+                    e.time,
+                    Some(e.turn),
+                    limits.tool_call_chars,
+                );
+            }
+            QoderLogEntryKind::ToolResult {
+                tool_name,
+                output,
+                is_error,
+            } => {
+                let text = format_tool_result_text(
+                    tool_name.as_deref(),
+                    None,
+                    *is_error,
+                    output,
+                );
+                if !text.is_empty() {
+                    push_entry(
+                        &mut entries,
+                        "tool_result",
+                        &text,
+                        e.seq,
+                        e.time,
+                        Some(e.turn),
+                        limits.tool_call_chars,
+                    );
+                }
+            }
+        }
     }
 
     if let Some(ref t) = title

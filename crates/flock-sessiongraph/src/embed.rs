@@ -5,24 +5,28 @@
 //! strictly byte-deterministic across macOS, Windows, and Linux.
 
 use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
 
-/// Default embedding dimension (`256` floats -> `256` bytes when quantized to `i8`).
-pub const DEFAULT_EMBED_DIM: usize = 256;
+/// Default embedding dimension (`512` floats -> `512` bytes when quantized to `i8`).
+pub const DEFAULT_EMBED_DIM: usize = 512;
 
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 const SEED_BUCKET: u64 = 0x517c_c1b7_2722_0a95;
 const SEED_SIGN: u64 = 0x9e37_79b9_7f4a_7c15;
 
-const WEIGHT_CJK_1GRAM: f32 = 0.5;
+const WEIGHT_CJK_1GRAM: f32 = 0.25;
 const WEIGHT_CJK_2GRAM: f32 = 1.0;
-const WEIGHT_CJK_3GRAM: f32 = 1.1;
+const WEIGHT_CJK_3GRAM: f32 = 1.15;
 const WEIGHT_WORD: f32 = 1.0;
 const WEIGHT_EN_3GRAM: f32 = 0.7;
-const WEIGHT_EN_4GRAM: f32 = 0.8;
-const WEIGHT_PATH_SEGMENT: f32 = 1.1;
+const WEIGHT_EN_4GRAM: f32 = 0.85;
+const WEIGHT_PATH_SEGMENT: f32 = 1.15;
 const WEIGHT_SYNONYM: f32 = 2.2;
 const MAX_EN_NGRAM_WORD_LEN: usize = 48;
+
+const STATIC_WORD_TABLE_MAGIC: &[u8; 8] = b"FSGWT001";
 
 /// Pluggable offline local text embedder.
 ///
@@ -51,7 +55,7 @@ pub struct HashedCharNgramEmbedder {
 }
 
 impl HashedCharNgramEmbedder {
-    /// Create an embedder with the default [`DEFAULT_EMBED_DIM`] (`256`) dimensions.
+    /// Create an embedder with the default [`DEFAULT_EMBED_DIM`] (`512`) dimensions.
     pub fn new() -> Self {
         Self {
             dim: DEFAULT_EMBED_DIM,
@@ -104,7 +108,98 @@ impl LocalEmbedder for HashedCharNgramEmbedder {
     }
 
     fn model_id(&self) -> &'static str {
-        "hashed-char-ngram-v1"
+        "hashed-char-ngram-v2-512d"
+    }
+}
+
+/// Optional offline static quantized word-table embedder implementing [`LocalEmbedder`].
+///
+/// Loads a local binary word table (`FSGWT001` header + `dim: u32 LE` + `count: u32 LE` +
+/// entries `[word_len: u16 LE, utf8 word bytes, i8[dim]]`). Never performs network requests;
+/// the default engine embedder remains [`HashedCharNgramEmbedder`].
+#[derive(Debug, Clone)]
+pub struct StaticWordTableEmbedder {
+    dim: usize,
+    vectors: BTreeMap<String, Vec<i8>>,
+}
+
+impl StaticWordTableEmbedder {
+    /// Load a quantized word table from `path`.
+    pub fn load_from_file(path: &Path) -> Result<Self, String> {
+        let bytes = fs::read(path)
+            .map_err(|err| format!("read word table {}: {err}", path.display()))?;
+        Self::from_bytes(&bytes)
+    }
+
+    /// Decode a quantized word table from raw bytes.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() < 16 || &bytes[0..8] != STATIC_WORD_TABLE_MAGIC {
+            return Err("invalid static word table header".to_owned());
+        }
+        let dim = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+        let count = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+        if dim == 0 || dim > 4096 {
+            return Err(format!("invalid static word table dimension: {dim}"));
+        }
+        let mut cursor = 16usize;
+        let mut vectors = BTreeMap::new();
+        for _ in 0..count {
+            if cursor + 2 > bytes.len() {
+                return Err("truncated static word table entry length".to_owned());
+            }
+            let word_len = u16::from_le_bytes(bytes[cursor..cursor + 2].try_into().unwrap()) as usize;
+            cursor += 2;
+            if cursor + word_len + dim > bytes.len() {
+                return Err("truncated static word table entry payload".to_owned());
+            }
+            let word = std::str::from_utf8(&bytes[cursor..cursor + word_len])
+                .map_err(|err| format!("invalid utf8 in word table: {err}"))?
+                .to_ascii_lowercase();
+            cursor += word_len;
+            let vec_i8: Vec<i8> = bytes[cursor..cursor + dim]
+                .iter()
+                .map(|&b| b as i8)
+                .collect();
+            cursor += dim;
+            vectors.insert(word, vec_i8);
+        }
+        Ok(Self { dim, vectors })
+    }
+
+    /// Number of loaded vocabulary terms.
+    pub fn vocab_size(&self) -> usize {
+        self.vectors.len()
+    }
+}
+
+impl LocalEmbedder for StaticWordTableEmbedder {
+    fn dim(&self) -> usize {
+        self.dim
+    }
+
+    fn embed(&self, text: &str) -> Vec<f32> {
+        let mut acc = vec![0.0_f32; self.dim];
+        if text.trim().is_empty() || self.vectors.is_empty() {
+            return acc;
+        }
+        let tokens = crate::tokenize::tokenize(text);
+        let mut matched = 0usize;
+        for tok in tokens {
+            if let Some(vec_i8) = self.vectors.get(&tok) {
+                for (dst, &val) in acc.iter_mut().zip(vec_i8.iter()) {
+                    *dst += f32::from(val);
+                }
+                matched += 1;
+            }
+        }
+        if matched > 0 {
+            l2_normalize(&mut acc);
+        }
+        acc
+    }
+
+    fn model_id(&self) -> &'static str {
+        "static-word-table-i8-v1"
     }
 }
 
@@ -224,6 +319,31 @@ pub fn cosine_similarity_quantized(query_vec: &[f32], blob: &[u8], vec_norm: f64
     }
 }
 
+/// Fast integer dot product between two equal-length quantized `i8` vectors.
+#[inline]
+pub fn dot_product_i8(a: &[i8], b: &[i8]) -> i32 {
+    a.iter()
+        .zip(b.iter())
+        .map(|(&x, &y)| i32::from(x) * i32::from(y))
+        .sum()
+}
+
+/// Fast cosine similarity between two pre-quantized `i8` vectors using integer dot product.
+#[inline]
+pub fn cosine_similarity_i8(query_q: &[i8], query_norm: f64, doc_q: &[i8], doc_norm: f64) -> f64 {
+    if query_q.is_empty()
+        || query_q.len() != doc_q.len()
+        || !query_norm.is_finite()
+        || !doc_norm.is_finite()
+        || query_norm <= 1e-12
+        || doc_norm <= 1e-12
+    {
+        return 0.0;
+    }
+    let dot = f64::from(dot_product_i8(query_q, doc_q));
+    (dot / (query_norm * doc_norm)).clamp(-1.0, 1.0)
+}
+
 fn l2_normalize(vec: &mut [f32]) {
     let norm = l2_norm(vec);
     if norm <= 1e-12 {
@@ -304,18 +424,91 @@ fn extract_feature_counts(text: &str) -> BTreeMap<String, (u32, f32)> {
     features
 }
 
+fn is_cjk_stopword(c: char) -> bool {
+    matches!(
+        c,
+        '的' | '了' | '在' | '是' | '我' | '有' | '和' | '就' | '不' | '人' | '都' | '一' | '个'
+            | '上' | '也' | '很' | '到' | '说' | '要' | '去' | '你' | '会' | '着' | '没' | '看'
+            | '好' | '这' | '那' | '里' | '把' | '被' | '给' | '让' | '还' | '吗' | '呢' | '啊'
+            | '吧' | '之' | '与' | '及' | '而' | '但' | '又' | '已' | '再'
+    )
+}
+
+fn is_en_stopword(word: &str) -> bool {
+    matches!(
+        word,
+        "a" | "an"
+            | "the"
+            | "and"
+            | "or"
+            | "but"
+            | "if"
+            | "in"
+            | "on"
+            | "at"
+            | "to"
+            | "for"
+            | "of"
+            | "with"
+            | "by"
+            | "from"
+            | "as"
+            | "is"
+            | "are"
+            | "was"
+            | "were"
+            | "be"
+            | "been"
+            | "being"
+            | "it"
+            | "its"
+            | "this"
+            | "that"
+            | "these"
+            | "those"
+            | "do"
+            | "does"
+            | "did"
+            | "have"
+            | "has"
+            | "had"
+            | "will"
+            | "would"
+            | "can"
+            | "could"
+            | "should"
+            | "not"
+            | "no"
+            | "so"
+            | "we"
+            | "you"
+            | "i"
+            | "my"
+            | "our"
+            | "your"
+    )
+}
+
 fn extract_cjk_features(run: &str, features: &mut BTreeMap<String, (u32, f32)>) {
     let chars: Vec<char> = run.chars().collect();
     if chars.is_empty() {
         return;
     }
 
-    for &c in &chars {
-        add_feature(features, format!("c1:{c}"), WEIGHT_CJK_1GRAM);
+    // Drop noisy CJK 1-grams for multi-character runs; only keep standalone non-stopword 1-grams.
+    if chars.len() == 1 {
+        let c = chars[0];
+        if !is_cjk_stopword(c) {
+            add_feature(features, format!("c1:{c}"), WEIGHT_CJK_1GRAM);
+        }
+        return;
     }
 
     let mut buf = String::with_capacity(12);
     for pair in chars.windows(2) {
+        if is_cjk_stopword(pair[0]) && is_cjk_stopword(pair[1]) {
+            continue;
+        }
         buf.clear();
         buf.push(pair[0]);
         buf.push(pair[1]);
@@ -386,7 +579,7 @@ fn extract_identifier_features(token: &str, features: &mut BTreeMap<String, (u32
 }
 
 fn emit_subword_features(sub: &str, features: &mut BTreeMap<String, (u32, f32)>) {
-    if sub.is_empty() {
+    if sub.is_empty() || is_en_stopword(sub) {
         return;
     }
     add_feature(features, format!("w:{sub}"), WEIGHT_WORD);
@@ -513,6 +706,31 @@ pub fn lookup_synonym(term: &str) -> Option<&'static str> {
         "网络" | "联邦" | "同步" | "请求" | "network" | "federation" | "federated" | "sync"
         | "http" | "ws" | "websocket" | "mcp" | "rpc" => Some("network"),
 
+        // Timeout / Deadlock / Hang / Latency
+        "超时" | "卡死" | "死锁" | "阻塞" | "缓慢" | "延迟" | "timeout" | "timedout"
+        | "deadlock" | "hang" | "freeze" | "stall" | "slow" | "latency" => Some("timeout"),
+
+        // Auth / Permission / Security / Redaction
+        "权限" | "鉴权" | "认证" | "脱敏" | "密钥" | "auth" | "permission"
+        | "forbidden" | "unauthorized" | "credential" | "credentials" | "secret"
+        | "secrets" | "redact" | "redaction" | "sanitize" => Some("auth"),
+
+        // Cache / Memory / Leak / OOM
+        "缓存" | "内存" | "泄漏" | "溢出" | "cache" | "cached" | "stale" | "invalidate"
+        | "memory" | "oom" | "leak" | "rss" => Some("cache"),
+
+        // Concurrency / Lock / Race
+        "并发" | "竞态" | "锁" | "线程" | "race" | "mutex" | "rwlock" | "lock" | "thread"
+        | "async" | "tokio" => Some("concurrency"),
+
+        // Pagination / Cursor / Scroll
+        "分页" | "游标" | "翻页" | "滚动" | "pagination" | "paginate" | "cursor" | "offset"
+        | "limit" | "scroll" => Some("pagination"),
+
+        // Serialize / Decode / Format
+        "解码" | "反序" | "序列化" | "格式" | "decode" | "encode" | "serialize"
+        | "deserialize" | "serde" | "json" | "jsonl" => Some("serde"),
+
         _ => None,
     }
 }
@@ -522,27 +740,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_embedder_is_deterministic_256d_and_unit_normalized() {
+    fn default_embedder_is_deterministic_512d_and_unit_normalized() {
         let embedder = HashedCharNgramEmbedder::default();
-        assert_eq!(embedder.dim(), 256);
-        assert_eq!(embedder.model_id(), "hashed-char-ngram-v1");
+        assert_eq!(embedder.dim(), 512);
+        assert_eq!(embedder.model_id(), "hashed-char-ngram-v2-512d");
 
         let sample = "修复 crates/flock-sessiongraph/src/write.rs 的 v4->v5 迁移报错 panic";
         let v1 = embedder.embed(sample);
         let v2 = embedder.embed(sample);
-        assert_eq!(v1.len(), 256);
+        assert_eq!(v1.len(), 512);
         assert_eq!(v1, v2);
 
         let norm = l2_norm(&v1);
         assert!((norm - 1.0).abs() < 1e-5, "expected unit norm, got {norm}");
 
         let empty = embedder.embed("   \n\t ");
-        assert_eq!(empty.len(), 256);
+        assert_eq!(empty.len(), 512);
         assert!(empty.iter().all(|&x| x == 0.0));
     }
 
     #[test]
-    fn quantize_and_dequantize_preserve_cosine_and_256_byte_layout() {
+    fn quantize_and_dequantize_preserve_cosine_and_512_byte_layout() {
         let embedder = HashedCharNgramEmbedder::default();
         let a = embedder.embed("session_digest RRF hybrid search recall");
         let b = embedder.embed("session_digest hybrid search BM25");
@@ -551,7 +769,7 @@ mod tests {
         let (blob_a, norm_a) = quantize_i8(&a);
         let (blob_b, norm_b) = quantize_i8(&b);
         let (blob_c, norm_c) = quantize_i8(&c);
-        assert_eq!(blob_a.len(), 256);
+        assert_eq!(blob_a.len(), 512);
         assert!(norm_a > 0.0);
 
         let dec_a = dequantize_i8(&blob_a, norm_a);
@@ -576,10 +794,31 @@ mod tests {
             "related={cos_quant} should beat unrelated={cos_unrelated}"
         );
 
-        let (zero_blob, zero_norm) = quantize_i8(&vec![0.0_f32; 256]);
-        assert_eq!(zero_blob.len(), 256);
+        let (zero_blob, zero_norm) = quantize_i8(&vec![0.0_f32; 512]);
+        assert_eq!(zero_blob.len(), 512);
         assert_eq!(zero_norm, 0.0);
         assert_eq!(cosine_similarity_quantized(&a, &zero_blob, zero_norm), 0.0);
+    }
+
+    #[test]
+    fn static_word_table_embedder_decodes_and_embeds_offline() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(STATIC_WORD_TABLE_MAGIC);
+        bytes.extend_from_slice(&4u32.to_le_bytes());
+        bytes.extend_from_slice(&2u32.to_le_bytes());
+        for (word, vec) in [("rust", [100i8, 0, 0, 0]), ("cargo", [90i8, 40, 0, 0])] {
+            bytes.extend_from_slice(&(word.len() as u16).to_le_bytes());
+            bytes.extend_from_slice(word.as_bytes());
+            bytes.extend_from_slice(&vec.iter().map(|&x| x as u8).collect::<Vec<_>>());
+        }
+        let table = StaticWordTableEmbedder::from_bytes(&bytes).unwrap();
+        assert_eq!(table.dim(), 4);
+        assert_eq!(table.vocab_size(), 2);
+        assert_eq!(table.model_id(), "static-word-table-i8-v1");
+        let v1 = table.embed("rust");
+        let v2 = table.embed("cargo");
+        assert!(cosine_similarity(&v1, &v2) > 0.8);
+        assert!(table.embed("unknownword").iter().all(|&x| x == 0.0));
     }
 
     #[test]

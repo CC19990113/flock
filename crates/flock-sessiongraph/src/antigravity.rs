@@ -72,6 +72,118 @@ impl SessionSourceScanner for AntigravityScanner {
             limits,
         ))
     }
+
+    fn read_raw_event(
+        &self,
+        source_path: &Path,
+        seq: i64,
+    ) -> crate::Result<Option<Value>> {
+        read_antigravity_raw_event(source_path, seq)
+    }
+}
+
+/// Read a single raw event from an Antigravity `transcript.jsonl` by `seq` (`step_index` or
+/// 1-based line ordinal fallback), hydrating `truncated_fields` from sibling
+/// `transcript_full.jsonl` when present.
+pub fn read_antigravity_raw_event(source_path: &Path, seq: i64) -> crate::Result<Option<Value>> {
+    if !source_path.is_file() {
+        return Ok(None);
+    }
+    let text = fs::read_to_string(source_path)
+        .map_err(|error| crate::SessionGraphError::Io(format!("read {}: {error}", source_path.display())))?;
+    let mut matched: Option<(i64, i64, String, Value)> = None;
+    for (idx, raw_line) in text.split('\n').enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some(record) = parse_record(line) else {
+            continue;
+        };
+        let event_seq = number_field(&record, "step_index")
+            .or_else(|| number_field(&record, "seq"))
+            .unwrap_or((idx + 1) as i64);
+        if event_seq != seq {
+            continue;
+        }
+        let time = string_field(&record, "created_at")
+            .and_then(parse_iso_millis)
+            .or_else(|| number_field(&record, "time"))
+            .unwrap_or(0);
+        let event_type = string_field(&record, "type").unwrap_or("event").to_owned();
+        matched = Some((event_seq, time, event_type, record));
+        break;
+    }
+
+    let Some((event_seq, mut time, mut event_type, mut record)) = matched else {
+        return Ok(None);
+    };
+
+    if has_truncated_fields(&record)
+        && let Some(full_record) = find_antigravity_full_record(source_path, event_seq)
+    {
+        if let Some(full_time) = string_field(&full_record, "created_at")
+            .and_then(parse_iso_millis)
+            .or_else(|| number_field(&full_record, "time"))
+        {
+            time = full_time;
+        }
+        if let Some(full_type) = string_field(&full_record, "type") {
+            event_type = full_type.to_owned();
+        }
+        record = full_record;
+    }
+
+    let mut map = serde_json::Map::new();
+    map.insert("seq".to_owned(), serde_json::json!(event_seq));
+    map.insert("time".to_owned(), serde_json::json!(time));
+    map.insert("type".to_owned(), serde_json::json!(event_type));
+    if let Some(data) = record.get("data") {
+        map.insert("data".to_owned(), data.clone());
+    } else {
+        map.insert("record".to_owned(), record);
+    }
+    Ok(Some(Value::Object(map)))
+}
+
+/// Hydrate a parsed Antigravity record from sibling `transcript_full.jsonl` when `truncated_fields`
+/// is non-empty.
+pub(crate) fn hydrate_antigravity_record(source_path: &Path, seq: i64, record: Value) -> Value {
+    if !has_truncated_fields(&record) {
+        return record;
+    }
+    find_antigravity_full_record(source_path, seq).unwrap_or(record)
+}
+
+fn has_truncated_fields(record: &Value) -> bool {
+    record
+        .get("truncated_fields")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty())
+}
+
+fn find_antigravity_full_record(source_path: &Path, seq: i64) -> Option<Value> {
+    let full_path = source_path.parent()?.join("transcript_full.jsonl");
+    if !full_path.is_file() {
+        return None;
+    }
+    let text = fs::read_to_string(&full_path).ok()?;
+    for (idx, raw_line) in text.split('\n').enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some(record) = parse_record(line) else {
+            continue;
+        };
+        let event_seq = number_field(&record, "step_index")
+            .or_else(|| number_field(&record, "seq"))
+            .unwrap_or((idx + 1) as i64);
+        if event_seq == seq {
+            return Some(record);
+        }
+    }
+    None
 }
 
 /// Discover registered workspaces from `<gemini_home>/config/projects/*.json` strictly read-only.

@@ -8,16 +8,18 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde_json::json;
 
 use crate::digest::{
-    build_fts_source_text, extract_digests_from_entries, extract_session_digests, DigestInputEntry,
-    SessionDigestChunk,
+    build_entry_fts_text, build_fts_source_text, extract_digests_from_entries_with_workspace,
+    extract_session_digests_with_workspace, extract_touched_paths, is_virtual_device_path,
+    DigestInputEntry, SessionDigestChunk,
 };
 use crate::embed::{quantize_i8, HashedCharNgramEmbedder, LocalEmbedder};
-use crate::parse::ParsedSession;
+use crate::parse::{ParsedEntry, ParsedSession};
+use crate::redact;
 use crate::scan::DiscoveredWorkspace;
 use crate::tokenize;
 
 /// Current on-disk schema version.
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 /// Oldest schema version supported for read-only queries and in-place migration.
 pub const MIN_READABLE_SCHEMA_VERSION: i64 = 4;
 
@@ -35,6 +37,8 @@ pub fn is_live_source(source_path: &str) -> bool {
 
 pub(crate) const META_SCHEMA_VERSION: &str = "schema_version";
 pub(crate) const META_INDEXED_AT: &str = "indexed_at";
+pub(crate) const META_EMBEDDER_MODEL_ID: &str = "embedder_model_id";
+pub(crate) const META_EMBEDDER_DIM: &str = "embedder_dim";
 const META_DISCOVERED: &str = "discovered";
 const META_FAILED: &str = "failed";
 
@@ -68,11 +72,25 @@ pub const SCHEMA_STATEMENTS: &[&str] = &[
      turn INTEGER,
      kind TEXT NOT NULL,
      text TEXT NOT NULL,
-     clipped INTEGER NOT NULL DEFAULT 0
+     clipped INTEGER NOT NULL DEFAULT 0,
+     raw_seq INTEGER
    )",
     "CREATE INDEX IF NOT EXISTS idx_entry_session ON entry (session_id, seq)",
     "CREATE INDEX IF NOT EXISTS idx_session_last ON session (last_at DESC)",
     "CREATE INDEX IF NOT EXISTS idx_session_workspace ON session (workspace, last_at DESC)",
+    "CREATE TABLE IF NOT EXISTS session_file (
+     path TEXT NOT NULL,
+     session_id TEXT NOT NULL,
+     source TEXT NOT NULL,
+     workspace TEXT NOT NULL,
+     tool_name TEXT NOT NULL,
+     count INTEGER NOT NULL DEFAULT 1,
+     last_at INTEGER NOT NULL DEFAULT 0,
+     PRIMARY KEY (path, session_id, tool_name)
+   )",
+    "CREATE INDEX IF NOT EXISTS idx_session_file_path ON session_file (path)",
+    "CREATE INDEX IF NOT EXISTS idx_session_file_session ON session_file (session_id)",
+    "CREATE INDEX IF NOT EXISTS idx_session_file_ws_last ON session_file (workspace, last_at DESC)",
     "CREATE TABLE IF NOT EXISTS workspace_registry (
      source TEXT NOT NULL,
      workspace TEXT NOT NULL,
@@ -111,6 +129,7 @@ pub const SCHEMA_STATEMENTS: &[&str] = &[
    )",
     "CREATE INDEX IF NOT EXISTS idx_digest_session ON session_digest (session_id, chunk_idx)",
     "CREATE INDEX IF NOT EXISTS idx_digest_source_ws ON session_digest (source, workspace, end_time DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_digest_end_time ON session_digest (end_time DESC)",
     "CREATE VIRTUAL TABLE IF NOT EXISTS digest_fts USING fts5(
      tokens,
      content = '',
@@ -377,12 +396,76 @@ fn open_writer(path: &Path) -> Result<Connection, String> {
     Ok(connection)
 }
 
+pub(crate) fn read_meta_value(connection: &Connection, key: &str) -> Option<String> {
+    connection
+        .query_row(
+            "SELECT value FROM meta WHERE key = ?1",
+            params![key],
+            |row| row.get(0),
+        )
+        .optional()
+        .ok()?
+}
+
+pub(crate) fn has_table_column(connection: &Connection, table: &str, column: &str) -> bool {
+    let sql = format!("PRAGMA table_info({table})");
+    let Ok(mut stmt) = connection.prepare(&sql) else {
+        return false;
+    };
+    let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(1)) else {
+        return false;
+    };
+    for row in rows.flatten() {
+        if row == column {
+            return true;
+        }
+    }
+    false
+}
+
+fn ensure_entry_raw_seq_column(connection: &Connection) -> Result<(), String> {
+    if !has_table_column(connection, "entry", "raw_seq") {
+        connection
+            .execute_batch("ALTER TABLE entry ADD COLUMN raw_seq INTEGER;")
+            .map_err(|error| format!("alter entry add raw_seq: {error}"))?;
+    }
+    Ok(())
+}
+
+fn existing_has_column(connection: &Connection, table: &str, column: &str) -> bool {
+    let sql = format!("PRAGMA existing.table_info({table})");
+    let Ok(mut stmt) = connection.prepare(&sql) else {
+        return false;
+    };
+    let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(1)) else {
+        return false;
+    };
+    for row in rows.flatten() {
+        if row == column {
+            return true;
+        }
+    }
+    false
+}
+
+fn read_existing_meta_value(connection: &Connection, key: &str) -> Option<String> {
+    connection
+        .query_row(
+            "SELECT value FROM existing.meta WHERE key = ?1",
+            params![key],
+            |row| row.get(0),
+        )
+        .optional()
+        .ok()?
+}
+
 fn create_schema(connection: &Connection) -> Result<(), String> {
     for statement in SCHEMA_STATEMENTS {
         connection
             .execute_batch(statement)
             .map_err(|error| format!("schema: {error}"))?;
     }
+    ensure_entry_raw_seq_column(connection)?;
     Ok(())
 }
 
@@ -436,15 +519,116 @@ where
     outcome
 }
 
-fn migrate_v4_to_v5_in_place(
+fn migrate_to_v6_in_place(
     connection: &Connection,
+    pre_existing_version: Option<i64>,
     backfill_hook: Option<DigestBackfillHook<'_>>,
 ) -> Result<(), String> {
-    let pending_ids = sessions_missing_digests(connection)?;
-    if let Some(callback) = backfill_hook
-        && !pending_ids.is_empty()
-    {
-        callback(connection, &pending_ids)?;
+    ensure_entry_raw_seq_column(connection)?;
+    if pre_existing_version == Some(4) {
+        let pending_ids = sessions_missing_digests(connection)?;
+        if let Some(callback) = backfill_hook
+            && !pending_ids.is_empty()
+        {
+            callback(connection, &pending_ids)?;
+        }
+    }
+    Ok(())
+}
+
+fn backfill_session_files(connection: &Connection) -> Result<(), String> {
+    let has_rows: bool = connection
+        .query_row("SELECT 1 FROM session_file LIMIT 1", [], |_| Ok(true))
+        .optional()
+        .map_err(database_error)?
+        .unwrap_or(false);
+    if has_rows {
+        return Ok(());
+    }
+
+    let mut stmt = connection
+        .prepare(
+            "SELECT e.session_id, s.source, s.workspace, e.time, e.text
+               FROM entry e
+               JOIN session s ON s.id = e.session_id
+              WHERE e.kind = 'tool'",
+        )
+        .map_err(database_error)?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })
+        .map_err(database_error)?;
+
+    struct SessionFileKey {
+        path: String,
+        session_id: String,
+        tool_name: String,
+    }
+    struct SessionFileVal {
+        source: String,
+        workspace: String,
+        count: i64,
+        last_at: i64,
+    }
+    let mut agg: HashMap<(String, String, String), SessionFileVal> = HashMap::new();
+    for row in rows {
+        let (session_id, source, workspace, time, text) = row.map_err(database_error)?;
+        let (tool_name, paths) = extract_touched_paths(&text);
+        let tool_key = tool_name.trim().to_owned();
+        for raw_path in paths {
+            if is_virtual_device_path(&raw_path) {
+                continue;
+            }
+            let key = SessionFileKey {
+                path: raw_path,
+                session_id: session_id.clone(),
+                tool_name: tool_key.clone(),
+            };
+            agg.entry((key.path, key.session_id, key.tool_name))
+                .and_modify(|val| {
+                    val.count += 1;
+                    if time > val.last_at {
+                        val.last_at = time;
+                    }
+                })
+                .or_insert(SessionFileVal {
+                    source: source.clone(),
+                    workspace: workspace.clone(),
+                    count: 1,
+                    last_at: time,
+                });
+        }
+    }
+    drop(stmt);
+
+    let mut insert = connection
+        .prepare(
+            "INSERT INTO session_file (path, session_id, source, workspace, tool_name, count, last_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(path, session_id, tool_name) DO UPDATE SET
+               count = session_file.count + excluded.count,
+               last_at = MAX(session_file.last_at, excluded.last_at)",
+        )
+        .map_err(database_error)?;
+    for ((path, session_id, tool_name), val) in agg {
+        insert
+            .execute(params![
+                path,
+                session_id,
+                val.source,
+                val.workspace,
+                tool_name,
+                val.count,
+                val.last_at
+            ])
+            .map_err(database_error)?;
     }
     Ok(())
 }
@@ -465,14 +649,35 @@ where
         .execute_batch("BEGIN IMMEDIATE;")
         .map_err(|error| format!("begin: {error}"))?;
 
+    let stored_model_id = if preserve {
+        read_existing_meta_value(connection, META_EMBEDDER_MODEL_ID)
+    } else if !plan.force {
+        read_meta_value(connection, META_EMBEDDER_MODEL_ID)
+    } else {
+        None
+    };
+    let stored_dim = if preserve {
+        read_existing_meta_value(connection, META_EMBEDDER_DIM)
+            .and_then(|s| s.parse::<usize>().ok())
+    } else if !plan.force {
+        read_meta_value(connection, META_EMBEDDER_DIM)
+            .and_then(|s| s.parse::<usize>().ok())
+    } else {
+        None
+    };
+
     create_schema(connection)?;
 
-    if !plan.force && pre_existing_version == Some(4) {
-        migrate_v4_to_v5_in_place(connection, backfill_hook)?;
+    if !plan.force && pre_existing_version.is_some_and(|v| v < SCHEMA_VERSION) {
+        migrate_to_v6_in_place(connection, pre_existing_version, backfill_hook)?;
     }
 
     if preserve {
         copy_existing(connection)?;
+    }
+
+    if (!plan.force && pre_existing_version.is_some_and(|v| v < SCHEMA_VERSION)) || preserve {
+        backfill_session_files(connection)?;
     }
 
     let mut remove_digest_fts = connection
@@ -482,6 +687,9 @@ where
         .map_err(database_error)?;
     let mut remove_digests = connection
         .prepare("DELETE FROM session_digest WHERE session_id = ?1")
+        .map_err(database_error)?;
+    let mut remove_session_files = connection
+        .prepare("DELETE FROM session_file WHERE session_id = ?1")
         .map_err(database_error)?;
     let mut remove_fts = connection
         .prepare("DELETE FROM entry_fts WHERE rowid IN (SELECT id FROM entry WHERE session_id = ?1)")
@@ -495,6 +703,7 @@ where
     for id in plan.removed {
         remove_digest_fts.execute(params![id]).map_err(database_error)?;
         remove_digests.execute(params![id]).map_err(database_error)?;
+        remove_session_files.execute(params![id]).map_err(database_error)?;
         remove_fts.execute(params![id]).map_err(database_error)?;
         remove_entries.execute(params![id]).map_err(database_error)?;
         remove_session.execute(params![id]).map_err(database_error)?;
@@ -509,6 +718,12 @@ where
     let mut remove_digests_for_source = connection
         .prepare(
             "DELETE FROM session_digest
+              WHERE session_id IN (SELECT id FROM session WHERE id = ?1 OR source_path = ?2)",
+        )
+        .map_err(database_error)?;
+    let mut remove_session_files_for_source = connection
+        .prepare(
+            "DELETE FROM session_file
               WHERE session_id IN (SELECT id FROM session WHERE id = ?1 OR source_path = ?2)",
         )
         .map_err(database_error)?;
@@ -537,12 +752,21 @@ where
         .map_err(database_error)?;
     let mut insert_entry = connection
         .prepare(
-            "INSERT INTO entry (session_id, seq, time, turn, kind, text, clipped)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO entry (session_id, seq, time, turn, kind, text, clipped, raw_seq)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         )
         .map_err(database_error)?;
     let mut insert_fts = connection
         .prepare("INSERT INTO entry_fts (rowid, tokens) VALUES (?1, ?2)")
+        .map_err(database_error)?;
+    let mut insert_session_file = connection
+        .prepare(
+            "INSERT INTO session_file (path, session_id, source, workspace, tool_name, count, last_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(path, session_id, tool_name) DO UPDATE SET
+               count = session_file.count + excluded.count,
+               last_at = MAX(session_file.last_at, excluded.last_at)",
+        )
         .map_err(database_error)?;
     let mut insert_digest = connection
         .prepare(
@@ -567,6 +791,9 @@ where
         remove_digests_for_source
             .execute(params![item.session.id, source_path])
             .map_err(database_error)?;
+        remove_session_files_for_source
+            .execute(params![item.session.id, source_path])
+            .map_err(database_error)?;
         remove_fts_for_source
             .execute(params![item.session.id, source_path])
             .map_err(database_error)?;
@@ -577,12 +804,13 @@ where
             .execute(params![item.session.id, source_path])
             .map_err(database_error)?;
 
+        let redacted_title = item.session.title.as_deref().map(redact::redact_owned);
         insert_session
             .execute(params![
                 item.session.id,
                 item.source,
                 item.session.cwd,
-                item.session.title,
+                redacted_title,
                 item.session.created_at,
                 item.session.last_at,
                 item.session.parent_session,
@@ -596,27 +824,92 @@ where
             ])
             .map_err(database_error)?;
 
-        for entry in &item.session.entries {
+        let mut prev_db_seq: Option<i64> = None;
+        let mut session_files: HashMap<(String, String), (i64, i64)> = HashMap::new();
+        let mut digest_entries: Vec<ParsedEntry> = Vec::with_capacity(item.session.entries.len());
+
+        // Stable-sort entries by original seq so appended title entries (seq=0) keep seq=0
+        // instead of being bumped to max_seq+1 at the end of the session.
+        let mut ordered_entries: Vec<&ParsedEntry> = item.session.entries.iter().collect();
+        ordered_entries.sort_by_key(|e| e.seq);
+
+        for entry in ordered_entries {
+            let raw_seq = entry.seq;
+            let db_seq = match prev_db_seq {
+                Some(prev) if raw_seq <= prev => prev + 1,
+                _ => raw_seq,
+            };
+            prev_db_seq = Some(db_seq);
+
+            let redacted_text = redact::redact_text(&entry.text);
             insert_entry
                 .execute(params![
                     item.session.id,
-                    entry.seq,
+                    db_seq,
                     entry.time,
                     entry.turn,
                     entry.kind,
-                    entry.text,
+                    redacted_text.as_ref(),
                     if entry.clipped { 1 } else { 0 },
+                    raw_seq,
                 ])
                 .map_err(database_error)?;
+            let fts_text = build_entry_fts_text(entry.kind, redacted_text.as_ref());
             insert_fts
                 .execute(params![
                     connection.last_insert_rowid(),
-                    tokenize::joined(&entry.text),
+                    tokenize::joined(&fts_text),
+                ])
+                .map_err(database_error)?;
+
+            if entry.kind == "tool" {
+                let (tool_name, paths) = extract_touched_paths(&entry.text);
+                let tool_key = tool_name.trim().to_owned();
+                for raw_path in paths {
+                    if is_virtual_device_path(&raw_path) {
+                        continue;
+                    }
+                    session_files
+                        .entry((raw_path, tool_key.clone()))
+                        .and_modify(|(cnt, last_at)| {
+                            *cnt += 1;
+                            if entry.time > *last_at {
+                                *last_at = entry.time;
+                            }
+                        })
+                        .or_insert((1, entry.time));
+                }
+            }
+
+            digest_entries.push(ParsedEntry {
+                seq: db_seq,
+                time: entry.time,
+                turn: entry.turn,
+                kind: entry.kind,
+                text: redacted_text.into_owned(),
+                clipped: entry.clipped,
+            });
+        }
+
+        for ((path, tool_name), (count, last_at)) in session_files {
+            insert_session_file
+                .execute(params![
+                    path,
+                    item.session.id,
+                    item.source,
+                    item.session.cwd,
+                    tool_name,
+                    count,
+                    last_at,
                 ])
                 .map_err(database_error)?;
         }
 
-        let chunks = extract_session_digests(item.session.title.as_deref(), &item.session.entries);
+        let chunks = extract_session_digests_with_workspace(
+            redacted_title.as_deref(),
+            &item.session.cwd,
+            &digest_entries,
+        );
         insert_digest_chunks(
             connection,
             &mut insert_digest,
@@ -626,7 +919,7 @@ where
                 source: item.source,
                 session_id: &item.session.id,
                 workspace: &item.session.cwd,
-                title: item.session.title.as_deref(),
+                title: redacted_title.as_deref(),
             },
             &chunks,
         )?;
@@ -635,6 +928,7 @@ where
         on_progress(idx + 1, total_sessions, entries_written, item);
     }
 
+    drop(insert_session_file);
     drop(insert_digest);
     drop(insert_digest_fts);
 
@@ -642,7 +936,17 @@ where
     if !pending_backfill.is_empty() {
         backfill_missing_digests(connection, embedder, &pending_backfill)?;
     }
-    backfill_missing_digest_vectors(connection, embedder)?;
+
+    // Detect embedder model_id / dim drift and batch re-embed all digests to avoid mixed vectors.
+    let active_model_id = embedder.model_id();
+    let active_dim = embedder.dim();
+    let need_full_reembed = stored_model_id.as_deref() != Some(active_model_id)
+        || stored_dim != Some(active_dim);
+    if need_full_reembed && (!plan.force || preserve) {
+        reembed_all_digest_vectors(connection, embedder)?;
+    } else {
+        backfill_missing_digest_vectors(connection, embedder)?;
+    }
 
     if !plan.workspace_sources.is_empty() {
         let mut del_ws = connection
@@ -684,6 +988,8 @@ where
         (META_INDEXED_AT, plan.indexed_at.to_string()),
         (META_DISCOVERED, plan.discovered.to_string()),
         (META_FAILED, plan.failed.to_string()),
+        (META_EMBEDDER_MODEL_ID, active_model_id.to_owned()),
+        (META_EMBEDDER_DIM, active_dim.to_string()),
     ] {
         upsert_meta
             .execute(params![key, value])
@@ -708,30 +1014,50 @@ fn existing_has_table(connection: &Connection, table_name: &str) -> bool {
 }
 
 fn copy_existing(connection: &Connection) -> Result<(), String> {
+    let has_raw_seq = existing_has_column(connection, "entry", "raw_seq");
+    let copy_sql = if has_raw_seq {
+        "INSERT INTO session SELECT * FROM existing.session;
+         INSERT INTO entry (id, session_id, seq, time, turn, kind, text, clipped, raw_seq)
+         SELECT id, session_id, seq, time, turn, kind, text, clipped, raw_seq FROM existing.entry;"
+    } else {
+        "INSERT INTO session SELECT * FROM existing.session;
+         INSERT INTO entry (id, session_id, seq, time, turn, kind, text, clipped, raw_seq)
+         SELECT id, session_id, seq, time, turn, kind, text, clipped, seq FROM existing.entry;"
+    };
     connection
-        .execute_batch(
-            "INSERT INTO session SELECT * FROM existing.session;
-             INSERT INTO entry SELECT * FROM existing.entry;",
-        )
+        .execute_batch(copy_sql)
         .map_err(|error| format!("copy previous index: {error}"))?;
     {
         // SQLite FTS5 contentless tables (`content = ''`) return NULL for `tokens`,
-        // so rebuild `entry_fts` from `entry.text` rather than selecting from `existing.entry_fts`.
+        // so rebuild `entry_fts` from `entry` rather than selecting from `existing.entry_fts`.
         let mut entry_stmt = connection
-            .prepare("SELECT id, text FROM entry ORDER BY id ASC")
+            .prepare("SELECT id, kind, text FROM entry ORDER BY id ASC")
             .map_err(database_error)?;
         let mut insert_entry_fts = connection
             .prepare("INSERT INTO entry_fts (rowid, tokens) VALUES (?1, ?2)")
             .map_err(database_error)?;
         let entry_rows = entry_stmt
-            .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
             .map_err(database_error)?;
         for row in entry_rows {
-            let (id, text) = row.map_err(database_error)?;
+            let (id, kind, text) = row.map_err(database_error)?;
+            let fts_text = build_entry_fts_text(&kind, &text);
             insert_entry_fts
-                .execute(params![id, tokenize::joined(&text)])
+                .execute(params![id, tokenize::joined(&fts_text)])
                 .map_err(database_error)?;
         }
+    }
+    if existing_has_table(connection, "session_file") {
+        let _ = connection.execute_batch(
+            "INSERT OR REPLACE INTO session_file (path, session_id, source, workspace, tool_name, count, last_at)
+             SELECT path, session_id, source, workspace, tool_name, count, last_at FROM existing.session_file;",
+        );
     }
     if existing_has_table(connection, "workspace_registry") {
         let _ = connection.execute_batch(
@@ -984,6 +1310,75 @@ fn backfill_missing_digests(
     Ok(())
 }
 
+fn reembed_all_digest_vectors(
+    connection: &Connection,
+    embedder: &dyn LocalEmbedder,
+) -> Result<(), String> {
+    if embedder.dim() == 0 {
+        return Ok(());
+    }
+    let mut select_stmt = connection
+        .prepare(
+            "SELECT id, title, intent, conclusion, errors, files_json, digest_text
+               FROM session_digest
+              WHERE id > ?1
+              ORDER BY id ASC
+              LIMIT ?2",
+        )
+        .map_err(database_error)?;
+    let mut update_stmt = connection
+        .prepare("UPDATE session_digest SET vec_blob = ?1, vec_norm = ?2 WHERE id = ?3")
+        .map_err(database_error)?;
+
+    let mut last_id = 0i64;
+    loop {
+        let rows = select_stmt
+            .query_map(params![last_id, BACKFILL_BATCH_SIZE as i64], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                ))
+            })
+            .map_err(database_error)?;
+
+        let mut batch = Vec::new();
+        for row in rows {
+            batch.push(row.map_err(database_error)?);
+        }
+        if batch.is_empty() {
+            break;
+        }
+
+        for (id, title, intent, conclusion, errors, files_json, digest_text) in batch {
+            last_id = id;
+            let files: Vec<String> = serde_json::from_str(&files_json).unwrap_or_default();
+            let mut source = build_fts_source_text(
+                title.as_deref(),
+                &intent,
+                &conclusion,
+                &errors,
+                &files,
+                &digest_text,
+            );
+            if source.trim().is_empty() {
+                source = digest_text;
+            }
+            let embedding = embedder.embed(&source);
+            let (vec_blob, vec_norm) = quantize_i8(&embedding);
+            update_stmt
+                .execute(params![&vec_blob[..], vec_norm, id])
+                .map_err(database_error)?;
+        }
+    }
+
+    Ok(())
+}
+
 fn backfill_missing_digest_vectors(
     connection: &Connection,
     embedder: &dyn LocalEmbedder,
@@ -1063,17 +1458,27 @@ fn flush_backfill_session(
     if rows.is_empty() {
         return Ok(());
     }
+    let redacted_texts: Vec<String> = rows
+        .iter()
+        .map(|r| redact::redact_owned(&r.text))
+        .collect();
+    let redacted_title = meta.title.as_deref().map(redact::redact_owned);
     let inputs: Vec<DigestInputEntry<'_>> = rows
         .iter()
-        .map(|r| DigestInputEntry {
+        .zip(redacted_texts.iter())
+        .map(|(r, text)| DigestInputEntry {
             seq: r.seq,
             time: r.time,
             turn: r.turn,
             kind: &r.kind,
-            text: &r.text,
+            text: text.as_str(),
         })
         .collect();
-    let chunks = extract_digests_from_entries(meta.title.as_deref(), &inputs);
+    let chunks = extract_digests_from_entries_with_workspace(
+        redacted_title.as_deref(),
+        &meta.workspace,
+        &inputs,
+    );
     insert_digest_chunks(
         connection,
         insert_digest,
@@ -1083,7 +1488,7 @@ fn flush_backfill_session(
             source: &meta.source,
             session_id,
             workspace: &meta.workspace,
-            title: meta.title.as_deref(),
+            title: redacted_title.as_deref(),
         },
         &chunks,
     )

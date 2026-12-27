@@ -10,6 +10,7 @@
 
 use crate::layout::CODEBUDDY_SESSIONGRAPH_SOURCE_ID;
 use chrono::DateTime;
+use flock_sessiongraph::parse::format_tool_result_text;
 use flock_sessiongraph::{
     ParseLimits, ParsedEntry, ParsedSession, WorkRecordRequest, WorkRecordResult, WorkRecordStep,
     WorkStepKind,
@@ -180,9 +181,21 @@ impl CodeBuddyParsedTurn {
 /// Raw parsed event emitted during single-pass CodeBuddy JSONL parsing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CodeBuddyLogEntryKind {
-    User { text: String },
-    Assistant { text: String },
-    Tool { text: String },
+    User {
+        text: String,
+    },
+    Assistant {
+        text: String,
+    },
+    Tool {
+        text: String,
+    },
+    ToolResult {
+        tool_name: Option<String>,
+        status: Option<String>,
+        output: String,
+        is_error: Option<bool>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -228,6 +241,7 @@ pub fn parse_codebuddy_jsonl(text: &str) -> ParsedCodeBuddyLog {
     let mut last_assistant_text: Option<String> = None;
     let mut entries: Vec<CodeBuddyLogEntry> = Vec::new();
     let mut turns: Vec<CodeBuddyParsedTurn> = Vec::new();
+    let mut tool_names: HashMap<String, String> = HashMap::new();
 
     for (idx, raw_line) in text.split('\n').enumerate() {
         let line = raw_line.trim();
@@ -345,6 +359,9 @@ pub fn parse_codebuddy_jsonl(text: &str) -> ParsedCodeBuddyLog {
                     .or_else(|| string_field(&record, "callId"))
                     .or_else(|| string_field(&record, "id"))
                     .map(str::to_owned);
+                if let Some(ref cid) = call_id {
+                    tool_names.insert(cid.clone(), name.clone());
+                }
                 let args_val = record
                     .get("arguments")
                     .or_else(|| record.get("input"))
@@ -399,7 +416,13 @@ pub fn parse_codebuddy_jsonl(text: &str) -> ParsedCodeBuddyLog {
                     .map(str::to_owned);
                 let tool_name = string_field(&record, "name")
                     .or_else(|| string_field(&record, "tool_name"))
-                    .map(str::to_owned);
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        call_id
+                            .as_ref()
+                            .and_then(|cid| tool_names.get(cid).cloned())
+                    });
+                let status = string_field(&record, "status").map(str::to_owned);
                 let output_val = record
                     .get("output")
                     .or_else(|| record.get("result"))
@@ -411,7 +434,7 @@ pub fn parse_codebuddy_jsonl(text: &str) -> ParsedCodeBuddyLog {
                     .or_else(|| record.get("isError"))
                     .and_then(Value::as_bool)
                     .or_else(|| {
-                        (string_field(&record, "status") == Some("error")
+                        (status.as_deref() == Some("error")
                             || record.get("error").is_some_and(|v| !v.is_null()))
                         .then_some(true)
                     });
@@ -429,11 +452,24 @@ pub fn parse_codebuddy_jsonl(text: &str) -> ParsedCodeBuddyLog {
                         kind: WorkStepKind::ToolResult,
                         text: None,
                         call_id,
-                        tool_name,
+                        tool_name: tool_name.clone(),
                         tool_input: None,
-                        tool_output: Some(output),
+                        tool_output: Some(output.clone()),
                         is_error: is_err,
                     });
+                    if !output.trim().is_empty() {
+                        entries.push(CodeBuddyLogEntry {
+                            seq,
+                            time: event_time,
+                            turn: turn.turn_index,
+                            kind: CodeBuddyLogEntryKind::ToolResult {
+                                tool_name,
+                                status,
+                                output,
+                                is_error: is_err,
+                            },
+                        });
+                    }
                 }
             }
             "message" => {
@@ -463,6 +499,7 @@ pub fn parse_codebuddy_jsonl(text: &str) -> ParsedCodeBuddyLog {
                             &mut turns,
                             &mut first_user_text,
                             &mut entries,
+                            &tool_names,
                         );
                     }
                     "assistant" => {
@@ -474,6 +511,7 @@ pub fn parse_codebuddy_jsonl(text: &str) -> ParsedCodeBuddyLog {
                             &mut turns,
                             &mut last_assistant_text,
                             &mut entries,
+                            &mut tool_names,
                         );
                     }
                     _ => {}
@@ -496,6 +534,7 @@ pub fn parse_codebuddy_jsonl(text: &str) -> ParsedCodeBuddyLog {
                         &mut turns,
                         &mut first_user_text,
                         &mut entries,
+                        &tool_names,
                     );
                 }
             }
@@ -513,6 +552,7 @@ pub fn parse_codebuddy_jsonl(text: &str) -> ParsedCodeBuddyLog {
                         &mut turns,
                         &mut last_assistant_text,
                         &mut entries,
+                        &mut tool_names,
                     );
                 }
             }
@@ -537,6 +577,7 @@ pub fn parse_codebuddy_jsonl(text: &str) -> ParsedCodeBuddyLog {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_user_content(
     content: &Value,
     seq: i64,
@@ -545,6 +586,7 @@ fn handle_user_content(
     turns: &mut Vec<CodeBuddyParsedTurn>,
     first_user_text: &mut Option<String>,
     entries: &mut Vec<CodeBuddyLogEntry>,
+    tool_names: &HashMap<String, String>,
 ) {
     if let Some(blocks) = content.as_array() {
         for block in blocks {
@@ -558,6 +600,14 @@ fn handle_user_content(
                 let call_id = string_field(block, "tool_use_id")
                     .or_else(|| string_field(block, "call_id"))
                     .map(str::to_owned);
+                let tool_name = string_field(block, "name")
+                    .or_else(|| string_field(block, "tool_name"))
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        call_id
+                            .as_ref()
+                            .and_then(|cid| tool_names.get(cid).cloned())
+                    });
                 let output = argument_text(block.get("content").or_else(|| block.get("output")));
                 let is_err = block.get("is_error").and_then(Value::as_bool);
                 if !output.trim().is_empty() || is_err == Some(true) {
@@ -567,10 +617,23 @@ fn handle_user_content(
                         kind: WorkStepKind::ToolResult,
                         text: None,
                         call_id,
-                        tool_name: None,
+                        tool_name: tool_name.clone(),
                         tool_input: None,
-                        tool_output: Some(output),
+                        tool_output: Some(output.clone()),
                         is_error: is_err,
+                    });
+                }
+                if !output.trim().is_empty() {
+                    entries.push(CodeBuddyLogEntry {
+                        seq,
+                        time: event_time,
+                        turn: turn.turn_index,
+                        kind: CodeBuddyLogEntryKind::ToolResult {
+                            tool_name,
+                            status: None,
+                            output,
+                            is_error: is_err,
+                        },
                     });
                 }
             }
@@ -594,6 +657,7 @@ fn handle_user_content(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_assistant_content(
     content: &Value,
     seq: i64,
@@ -602,6 +666,7 @@ fn handle_assistant_content(
     turns: &mut Vec<CodeBuddyParsedTurn>,
     last_assistant_text: &mut Option<String>,
     entries: &mut Vec<CodeBuddyLogEntry>,
+    tool_names: &mut HashMap<String, String>,
 ) {
     if turns.is_empty() {
         *turn_seq = 1;
@@ -693,6 +758,9 @@ fn handle_assistant_content(
                 let call_id = string_field(block, "id")
                     .or_else(|| string_field(block, "call_id"))
                     .map(str::to_owned);
+                if let Some(ref cid) = call_id {
+                    tool_names.insert(cid.clone(), name.clone());
+                }
                 let input_val = block.get("input").or_else(|| block.get("arguments"));
                 let args = argument_text(input_val);
                 if name.contains("flock_send")
@@ -815,26 +883,65 @@ pub fn to_parsed_session(
 
     let mut entries = Vec::with_capacity(parsed.entries.len() + 1);
     for e in &parsed.entries {
-        let (kind, text, max_units) = match &e.kind {
+        match &e.kind {
             CodeBuddyLogEntryKind::User { text } => {
-                ("user", text.as_str(), limits.max_entry_chars)
+                push_entry(
+                    &mut entries,
+                    "user",
+                    text,
+                    e.seq,
+                    e.time,
+                    Some(e.turn),
+                    limits.max_entry_chars,
+                );
             }
             CodeBuddyLogEntryKind::Assistant { text } => {
-                ("assistant", text.as_str(), limits.max_entry_chars)
+                push_entry(
+                    &mut entries,
+                    "assistant",
+                    text,
+                    e.seq,
+                    e.time,
+                    Some(e.turn),
+                    limits.max_entry_chars,
+                );
             }
             CodeBuddyLogEntryKind::Tool { text } => {
-                ("tool", text.as_str(), limits.tool_call_chars)
+                push_entry(
+                    &mut entries,
+                    "tool",
+                    text,
+                    e.seq,
+                    e.time,
+                    Some(e.turn),
+                    limits.tool_call_chars,
+                );
             }
-        };
-        push_entry(
-            &mut entries,
-            kind,
-            text,
-            e.seq,
-            e.time,
-            Some(e.turn),
-            max_units,
-        );
+            CodeBuddyLogEntryKind::ToolResult {
+                tool_name,
+                status,
+                output,
+                is_error,
+            } => {
+                let text = format_tool_result_text(
+                    tool_name.as_deref(),
+                    status.as_deref(),
+                    *is_error,
+                    output,
+                );
+                if !text.is_empty() {
+                    push_entry(
+                        &mut entries,
+                        "tool_result",
+                        &text,
+                        e.seq,
+                        e.time,
+                        Some(e.turn),
+                        limits.tool_call_chars,
+                    );
+                }
+            }
+        }
     }
 
     if let Some(ref t) = title
@@ -1302,6 +1409,84 @@ pub fn read_codebuddy_db_snapshot(db_path: &Path) -> CodeBuddyDbSnapshot {
     }
 
     snap
+}
+
+/// Reads the raw conversation row for `conv_id` from `codebuddy.db` strictly read-only.
+/// DB-only conversations currently emit metadata at `seq == 0` only.
+pub fn read_codebuddy_db_raw_event(
+    db_path: &Path,
+    conv_id: &str,
+    seq: i64,
+) -> Result<Option<Value>, String> {
+    if seq != 0 {
+        return Ok(None);
+    }
+    let Some(conn) = open_sqlite_read_only(db_path) else {
+        return Ok(None);
+    };
+    if !sqlite_table_exists(&conn, "conversations") {
+        return Ok(None);
+    }
+    let mut cols: Vec<String> = Vec::new();
+    if let Ok(mut stmt) = conn.prepare("PRAGMA table_info(conversations)")
+        && let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(1))
+    {
+        for col in rows.flatten() {
+            if !col.is_empty()
+                && col
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                cols.push(col);
+            }
+        }
+    }
+    if cols.is_empty() {
+        return Ok(None);
+    }
+    let select_list = cols.join(", ");
+    let query = format!("SELECT {select_list} FROM conversations WHERE id = ?1 LIMIT 1");
+    let Ok(mut stmt) = conn.prepare(&query) else {
+        return Ok(None);
+    };
+    let mut rows = match stmt.query([conv_id]) {
+        Ok(r) => r,
+        Err(_) => return Ok(None),
+    };
+    let Some(row) = rows.next().ok().flatten() else {
+        return Ok(None);
+    };
+    let mut map = serde_json::Map::new();
+    for (idx, col) in cols.iter().enumerate() {
+        let val = match row.get_ref(idx) {
+            Ok(ValueRef::Null) => Value::Null,
+            Ok(ValueRef::Integer(i)) => Value::from(i),
+            Ok(ValueRef::Real(f)) => serde_json::Number::from_f64(f)
+                .map(Value::Number)
+                .unwrap_or(Value::Null),
+            Ok(ValueRef::Text(b)) => Value::String(String::from_utf8_lossy(b).into_owned()),
+            Ok(ValueRef::Blob(b)) => std::str::from_utf8(b)
+                .map(|s| Value::String(s.to_owned()))
+                .unwrap_or(Value::Null),
+            Err(_) => Value::Null,
+        };
+        map.insert(col.clone(), val);
+    }
+    let created_at = map
+        .get("created_at")
+        .and_then(parse_any_timestamp_ms)
+        .unwrap_or(0);
+    let last_at = map
+        .get("last_message_at")
+        .and_then(parse_any_timestamp_ms)
+        .unwrap_or(created_at)
+        .max(created_at);
+    Ok(Some(serde_json::json!({
+        "seq": 0,
+        "time": last_at,
+        "type": "conversation",
+        "data": Value::Object(map),
+    })))
 }
 
 /// Returns `true` if `session_id` exists in `codebuddy.db` (`conversations` or `conversation_runtime_sources`).

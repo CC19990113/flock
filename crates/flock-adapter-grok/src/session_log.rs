@@ -9,6 +9,7 @@
 
 use crate::layout::GROK_PEER_ID;
 use chrono::DateTime;
+use flock_sessiongraph::parse::format_tool_result_text;
 use flock_sessiongraph::{
     ParseLimits, ParsedEntry, ParsedSession, WorkRecordRequest, WorkRecordResult, WorkRecordStep,
     WorkStepKind,
@@ -304,9 +305,21 @@ impl GrokParsedTurn {
 /// Raw parsed event emitted during single-pass Grok Build JSONL parsing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GrokLogEntryKind {
-    User { text: String },
-    Assistant { text: String },
-    Tool { text: String },
+    User {
+        text: String,
+    },
+    Assistant {
+        text: String,
+    },
+    Tool {
+        text: String,
+    },
+    ToolResult {
+        tool_name: Option<String>,
+        status: Option<String>,
+        output: String,
+        is_error: Option<bool>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -350,6 +363,7 @@ pub fn parse_grok_jsonl(text: &str) -> ParsedGrokLog {
     let mut last_assistant_text: Option<String> = None;
     let mut entries: Vec<GrokLogEntry> = Vec::new();
     let mut turns: Vec<GrokParsedTurn> = Vec::new();
+    let mut tool_names: HashMap<String, String> = HashMap::new();
 
     for (idx, raw_line) in text.split('\n').enumerate() {
         let line = raw_line.trim();
@@ -436,6 +450,14 @@ pub fn parse_grok_jsonl(text: &str) -> ParsedGrokLog {
                             let call_id = string_field(block, "tool_use_id")
                                 .or_else(|| string_field(block, "call_id"))
                                 .map(str::to_owned);
+                            let tool_name = string_field(block, "name")
+                                .or_else(|| string_field(block, "toolName"))
+                                .map(str::to_owned)
+                                .or_else(|| {
+                                    call_id
+                                        .as_ref()
+                                        .and_then(|cid| tool_names.get(cid).cloned())
+                                });
                             let output = argument_text(block.get("content").or_else(|| block.get("result")));
                             let is_err = block.get("is_error").and_then(Value::as_bool);
                             if !output.trim().is_empty() || is_err == Some(true) {
@@ -445,10 +467,23 @@ pub fn parse_grok_jsonl(text: &str) -> ParsedGrokLog {
                                     kind: WorkStepKind::ToolResult,
                                     text: None,
                                     call_id,
-                                    tool_name: None,
+                                    tool_name: tool_name.clone(),
                                     tool_input: None,
-                                    tool_output: Some(output),
+                                    tool_output: Some(output.clone()),
                                     is_error: is_err,
+                                });
+                            }
+                            if !output.trim().is_empty() {
+                                entries.push(GrokLogEntry {
+                                    seq,
+                                    time: event_time,
+                                    turn: turn.turn_index,
+                                    kind: GrokLogEntryKind::ToolResult {
+                                        tool_name,
+                                        status: None,
+                                        output,
+                                        is_error: is_err,
+                                    },
                                 });
                             }
                         }
@@ -573,6 +608,9 @@ pub fn parse_grok_jsonl(text: &str) -> ParsedGrokLog {
                             let call_id = string_field(block, "id")
                                 .or_else(|| string_field(block, "call_id"))
                                 .map(str::to_owned);
+                            if let Some(ref cid) = call_id {
+                                tool_names.insert(cid.clone(), name.clone());
+                            }
                             let input_val = block.get("input").or_else(|| block.get("args"));
                             let args = argument_text(input_val);
                             if name.contains("flock_send")
@@ -609,6 +647,14 @@ pub fn parse_grok_jsonl(text: &str) -> ParsedGrokLog {
                             let call_id = string_field(block, "tool_use_id")
                                 .or_else(|| string_field(block, "call_id"))
                                 .map(str::to_owned);
+                            let tool_name = string_field(block, "name")
+                                .or_else(|| string_field(block, "toolName"))
+                                .map(str::to_owned)
+                                .or_else(|| {
+                                    call_id
+                                        .as_ref()
+                                        .and_then(|cid| tool_names.get(cid).cloned())
+                                });
                             let output =
                                 argument_text(block.get("content").or_else(|| block.get("result")));
                             let is_err = block.get("is_error").and_then(Value::as_bool);
@@ -619,10 +665,23 @@ pub fn parse_grok_jsonl(text: &str) -> ParsedGrokLog {
                                     kind: WorkStepKind::ToolResult,
                                     text: None,
                                     call_id,
-                                    tool_name: None,
+                                    tool_name: tool_name.clone(),
                                     tool_input: None,
-                                    tool_output: Some(output),
+                                    tool_output: Some(output.clone()),
                                     is_error: is_err,
+                                });
+                            }
+                            if !output.trim().is_empty() {
+                                entries.push(GrokLogEntry {
+                                    seq,
+                                    time: event_time,
+                                    turn: current_turn_idx,
+                                    kind: GrokLogEntryKind::ToolResult {
+                                        tool_name,
+                                        status: None,
+                                        output,
+                                        is_error: is_err,
+                                    },
                                 });
                             }
                         }
@@ -726,22 +785,65 @@ pub fn to_parsed_session(
 
     let mut entries = Vec::with_capacity(parsed.entries.len() + 1);
     for e in &parsed.entries {
-        let (kind, text, max_units) = match &e.kind {
-            GrokLogEntryKind::User { text } => ("user", text.as_str(), limits.max_entry_chars),
-            GrokLogEntryKind::Assistant { text } => {
-                ("assistant", text.as_str(), limits.max_entry_chars)
+        match &e.kind {
+            GrokLogEntryKind::User { text } => {
+                push_entry(
+                    &mut entries,
+                    "user",
+                    text,
+                    e.seq,
+                    e.time,
+                    Some(e.turn),
+                    limits.max_entry_chars,
+                );
             }
-            GrokLogEntryKind::Tool { text } => ("tool", text.as_str(), limits.tool_call_chars),
-        };
-        push_entry(
-            &mut entries,
-            kind,
-            text,
-            e.seq,
-            e.time,
-            Some(e.turn),
-            max_units,
-        );
+            GrokLogEntryKind::Assistant { text } => {
+                push_entry(
+                    &mut entries,
+                    "assistant",
+                    text,
+                    e.seq,
+                    e.time,
+                    Some(e.turn),
+                    limits.max_entry_chars,
+                );
+            }
+            GrokLogEntryKind::Tool { text } => {
+                push_entry(
+                    &mut entries,
+                    "tool",
+                    text,
+                    e.seq,
+                    e.time,
+                    Some(e.turn),
+                    limits.tool_call_chars,
+                );
+            }
+            GrokLogEntryKind::ToolResult {
+                tool_name,
+                status,
+                output,
+                is_error,
+            } => {
+                let text = format_tool_result_text(
+                    tool_name.as_deref(),
+                    status.as_deref(),
+                    *is_error,
+                    output,
+                );
+                if !text.is_empty() {
+                    push_entry(
+                        &mut entries,
+                        "tool_result",
+                        &text,
+                        e.seq,
+                        e.time,
+                        Some(e.turn),
+                        limits.tool_call_chars,
+                    );
+                }
+            }
+        }
     }
 
     if let Some(ref t) = title
@@ -1016,6 +1118,167 @@ pub fn scan_global_vscdb_composers(
     out
 }
 
+/// Reads one raw event from `globalStorage/state.vscdb` (`cursorDiskKV`) strictly read-only.
+/// `seq == 0` returns `composerData:<composer_id>`; `seq >= 1` returns the 1-based ordered bubble.
+pub fn read_global_vscdb_raw_event(
+    db_path: &Path,
+    composer_id: &str,
+    seq: i64,
+) -> Result<Option<Value>, String> {
+    if seq < 0 {
+        return Ok(None);
+    }
+    let Some(conn) = open_sqlite_read_only(db_path) else {
+        return Ok(None);
+    };
+    if !sqlite_table_exists(&conn, "cursorDiskKV") {
+        return Ok(None);
+    }
+    let key = format!("composerData:{composer_id}");
+    let Ok(raw_val) = conn.query_row(
+        "SELECT value FROM cursorDiskKV WHERE key = ?1 LIMIT 1",
+        [&key],
+        |row| value_ref_to_string(row.get_ref(0)?).ok_or(rusqlite::Error::InvalidQuery),
+    ) else {
+        return Ok(None);
+    };
+    let Ok(comp_val) = serde_json::from_str::<Value>(&raw_val) else {
+        return Ok(None);
+    };
+    let last_at = comp_val
+        .get("lastUpdatedAt")
+        .or_else(|| comp_val.get("createdAt"))
+        .and_then(parse_any_timestamp_ms)
+        .unwrap_or(0);
+    if seq == 0 {
+        return Ok(Some(serde_json::json!({
+            "seq": 0,
+            "time": last_at,
+            "type": "composer_data",
+            "data": comp_val,
+        })));
+    }
+
+    let prefix_pattern = format!("bubbleId:{composer_id}:%");
+    let mut bubble_by_id: HashMap<String, Value> = HashMap::new();
+    let bubble_prefix = format!("bubbleId:{composer_id}:");
+    if let Ok(mut bstmt) = conn.prepare("SELECT key, value FROM cursorDiskKV WHERE key LIKE ?1")
+        && let Ok(brows) = bstmt.query_map([&prefix_pattern], |row| {
+            let k: String = row.get(0)?;
+            let v = value_ref_to_string(row.get_ref(1)?).unwrap_or_default();
+            Ok((k, v))
+        })
+    {
+        for (k, raw_b) in brows.flatten() {
+            let Some(bid) = k.strip_prefix(&bubble_prefix) else {
+                continue;
+            };
+            if let Ok(bval) = serde_json::from_str::<Value>(&raw_b) {
+                bubble_by_id.insert(bid.to_owned(), bval);
+            }
+        }
+    }
+
+    let mut ordered_bubbles: Vec<Value> = Vec::new();
+    if let Some(headers) = comp_val
+        .get("fullConversationHeadersOnly")
+        .and_then(Value::as_array)
+    {
+        for h in headers {
+            if let Some(bid) = h.get("bubbleId").and_then(Value::as_str)
+                && let Some(item) = bubble_by_id.remove(bid)
+            {
+                ordered_bubbles.push(item);
+            }
+        }
+    }
+    if !bubble_by_id.is_empty() {
+        let mut rest: Vec<(String, Value)> = bubble_by_id.into_iter().collect();
+        rest.sort_by(|(ka, va), (kb, vb)| {
+            let ta = va
+                .get("createdAt")
+                .and_then(parse_any_timestamp_ms)
+                .unwrap_or(0);
+            let tb = vb
+                .get("createdAt")
+                .and_then(parse_any_timestamp_ms)
+                .unwrap_or(0);
+            ta.cmp(&tb).then_with(|| ka.cmp(kb))
+        });
+        for (_, item) in rest {
+            ordered_bubbles.push(item);
+        }
+    }
+
+    let idx = (seq - 1) as usize;
+    let Some(bval) = ordered_bubbles.into_iter().nth(idx) else {
+        return Ok(None);
+    };
+    let btime = bval
+        .get("createdAt")
+        .and_then(parse_any_timestamp_ms)
+        .unwrap_or(last_at);
+    let btype = match bval.get("type").and_then(Value::as_i64).unwrap_or(0) {
+        1 => "user",
+        2 => "assistant",
+        _ => "bubble",
+    };
+    Ok(Some(serde_json::json!({
+        "seq": seq,
+        "time": btime,
+        "type": btype,
+        "data": bval,
+    })))
+}
+
+/// Reads composer metadata from `workspaceStorage/<ws>/state.vscdb` (`ItemTable`) strictly read-only.
+pub fn read_workspace_vscdb_raw_event(
+    db_path: &Path,
+    composer_id: &str,
+    seq: i64,
+) -> Result<Option<Value>, String> {
+    if seq != 0 {
+        return Ok(None);
+    }
+    let Some(conn) = open_sqlite_read_only(db_path) else {
+        return Ok(None);
+    };
+    if !sqlite_table_exists(&conn, "ItemTable") {
+        return Ok(None);
+    }
+    let Ok(raw_composer_data) = conn.query_row(
+        "SELECT value FROM ItemTable WHERE key = 'composer.composerData' LIMIT 1",
+        [],
+        |row| value_ref_to_string(row.get_ref(0)?).ok_or(rusqlite::Error::InvalidQuery),
+    ) else {
+        return Ok(None);
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw_composer_data) else {
+        return Ok(None);
+    };
+    let Some(composers) = val.get("allComposers").and_then(Value::as_array) else {
+        return Ok(None);
+    };
+    let Some(comp) = composers.iter().find(|c| {
+        c.get("composerId")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.trim() == composer_id)
+    }) else {
+        return Ok(None);
+    };
+    let ts = comp
+        .get("lastUpdatedAt")
+        .or_else(|| comp.get("createdAt"))
+        .and_then(parse_any_timestamp_ms)
+        .unwrap_or(0);
+    Ok(Some(serde_json::json!({
+        "seq": 0,
+        "time": ts,
+        "type": "composer_meta",
+        "data": comp,
+    })))
+}
+
 /// Reads a single composer from `globalStorage/state.vscdb` strictly read-only (for WorkRecord).
 pub fn read_global_vscdb_composer_log(db_path: &Path, session_id: &str) -> Result<ParsedGrokLog, String> {
     let conn = open_sqlite_read_only(db_path)
@@ -1238,16 +1501,19 @@ fn build_global_composer_session(
                     kind: WorkStepKind::ToolCall,
                     text: None,
                     call_id: call_id.clone(),
-                    tool_name: Some(name),
+                    tool_name: Some(name.clone()),
                     tool_input: (!args.trim().is_empty()).then_some(args),
                     tool_output: None,
                     is_error: None,
                 });
                 if let Some(res_val) = tfd.get("result") {
                     let output = argument_text(Some(res_val));
-                    let is_err = tfd
+                    let status = tfd
                         .get("status")
                         .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    let is_err = status
+                        .as_deref()
                         .map(|s| s.eq_ignore_ascii_case("error") || s.eq_ignore_ascii_case("failed"));
                     if !output.trim().is_empty() || is_err == Some(true) {
                         turn.steps.push(WorkRecordStep {
@@ -1256,10 +1522,23 @@ fn build_global_composer_session(
                             kind: WorkStepKind::ToolResult,
                             text: None,
                             call_id,
-                            tool_name: None,
+                            tool_name: Some(name.clone()),
                             tool_input: None,
-                            tool_output: Some(output),
+                            tool_output: Some(output.clone()),
                             is_error: is_err,
+                        });
+                    }
+                    if !output.trim().is_empty() {
+                        entries.push(GrokLogEntry {
+                            seq,
+                            time: btime,
+                            turn: current_turn,
+                            kind: GrokLogEntryKind::ToolResult {
+                                tool_name: Some(name),
+                                status,
+                                output,
+                                is_error: is_err,
+                            },
                         });
                     }
                 }

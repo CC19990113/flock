@@ -7,6 +7,7 @@
 use crate::layout::CHATGPT_PEER_ID;
 use chrono::DateTime;
 use flock_sessiongraph::decode::decompress_session_log;
+use flock_sessiongraph::parse::format_tool_result_text;
 use flock_sessiongraph::{
     ParseLimits, ParsedEntry, ParsedSession, WorkRecordRequest, WorkRecordResult, WorkRecordStep,
     WorkStepKind,
@@ -146,9 +147,20 @@ impl CodexParsedTurn {
 /// Raw parsed event emitted during the single-pass Codex rollout parse.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CodexLogEntryKind {
-    User { text: String },
-    Assistant { text: String },
-    Tool { text: String },
+    User {
+        text: String,
+    },
+    Assistant {
+        text: String,
+    },
+    Tool {
+        text: String,
+    },
+    ToolResult {
+        tool_name: Option<String>,
+        output: String,
+        is_error: Option<bool>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -202,6 +214,7 @@ pub fn parse_codex_jsonl(text: &str) -> ParsedCodexLog {
     let mut first_at: Option<i64> = None;
     let mut entries: Vec<CodexLogEntry> = Vec::new();
     let mut turns: Vec<CodexParsedTurn> = Vec::new();
+    let mut tool_names: HashMap<String, String> = HashMap::new();
     let mut first_user_text: Option<String> = None;
     let mut last_assistant_text: Option<String> = None;
 
@@ -317,6 +330,9 @@ pub fn parse_codex_jsonl(text: &str) -> ParsedCodexLog {
                     "function_call" => {
                         let name = string_field(p, "name").unwrap_or("tool").to_owned();
                         let call_id = string_field(p, "call_id").map(str::to_owned);
+                        if let Some(ref cid) = call_id {
+                            tool_names.insert(cid.clone(), name.clone());
+                        }
                         let args_val = p.get("arguments");
                         let input = argument_text(args_val);
                         if name.contains("flock_send")
@@ -345,16 +361,33 @@ pub fn parse_codex_jsonl(text: &str) -> ParsedCodexLog {
                     }
                     "function_call_output" | "custom_tool_call_output" => {
                         let call_id = string_field(p, "call_id").map(str::to_owned);
+                        let tool_name = string_field(p, "name")
+                            .map(str::to_owned)
+                            .or_else(|| {
+                                call_id
+                                    .as_ref()
+                                    .and_then(|cid| tool_names.get(cid).cloned())
+                            });
                         let output = argument_text(p.get("output"));
                         let is_err = p.get("is_error").and_then(Value::as_bool);
                         if !output.trim().is_empty() {
+                            entries.push(CodexLogEntry {
+                                seq,
+                                time: event_time,
+                                turn: current_turn_idx,
+                                kind: CodexLogEntryKind::ToolResult {
+                                    tool_name: tool_name.clone(),
+                                    output: output.clone(),
+                                    is_error: is_err,
+                                },
+                            });
                             turn.steps.push(WorkRecordStep {
                                 seq,
                                 time: event_time,
                                 kind: WorkStepKind::ToolResult,
                                 text: None,
                                 call_id,
-                                tool_name: None,
+                                tool_name,
                                 tool_input: None,
                                 tool_output: Some(output),
                                 is_error: is_err,
@@ -364,6 +397,9 @@ pub fn parse_codex_jsonl(text: &str) -> ParsedCodexLog {
                     "custom_tool_call" => {
                         let name = string_field(p, "name").unwrap_or("tool").to_owned();
                         let call_id = string_field(p, "call_id").map(str::to_owned);
+                        if let Some(ref cid) = call_id {
+                            tool_names.insert(cid.clone(), name.clone());
+                        }
                         let input = argument_text(p.get("input"));
                         let tool_entry = call_text(&name, (!input.trim().is_empty()).then_some(input.as_str()));
                         entries.push(CodexLogEntry {
@@ -496,22 +532,64 @@ pub fn to_parsed_session(
 
     let mut entries = Vec::with_capacity(parsed.entries.len() + 1);
     for e in &parsed.entries {
-        let (kind, text, max_units) = match &e.kind {
-            CodexLogEntryKind::User { text } => ("user", text.as_str(), limits.max_entry_chars),
-            CodexLogEntryKind::Assistant { text } => {
-                ("assistant", text.as_str(), limits.max_entry_chars)
+        match &e.kind {
+            CodexLogEntryKind::User { text } => {
+                push_entry(
+                    &mut entries,
+                    "user",
+                    text,
+                    e.seq,
+                    e.time,
+                    Some(e.turn),
+                    limits.max_entry_chars,
+                );
             }
-            CodexLogEntryKind::Tool { text } => ("tool", text.as_str(), limits.tool_call_chars),
-        };
-        push_entry(
-            &mut entries,
-            kind,
-            text,
-            e.seq,
-            e.time,
-            Some(e.turn),
-            max_units,
-        );
+            CodexLogEntryKind::Assistant { text } => {
+                push_entry(
+                    &mut entries,
+                    "assistant",
+                    text,
+                    e.seq,
+                    e.time,
+                    Some(e.turn),
+                    limits.max_entry_chars,
+                );
+            }
+            CodexLogEntryKind::Tool { text } => {
+                push_entry(
+                    &mut entries,
+                    "tool",
+                    text,
+                    e.seq,
+                    e.time,
+                    Some(e.turn),
+                    limits.tool_call_chars,
+                );
+            }
+            CodexLogEntryKind::ToolResult {
+                tool_name,
+                output,
+                is_error,
+            } => {
+                let text = format_tool_result_text(
+                    tool_name.as_deref(),
+                    None,
+                    *is_error,
+                    output,
+                );
+                if !text.is_empty() {
+                    push_entry(
+                        &mut entries,
+                        "tool_result",
+                        &text,
+                        e.seq,
+                        e.time,
+                        Some(e.turn),
+                        limits.tool_call_chars,
+                    );
+                }
+            }
+        }
     }
 
     if let Some(ref t) = title

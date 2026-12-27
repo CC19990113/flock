@@ -87,13 +87,32 @@ pub fn extract_session_digests(
     title: Option<&str>,
     entries: &[ParsedEntry],
 ) -> Vec<SessionDigestChunk> {
+    extract_session_digests_with_workspace(title, "", entries)
+}
+
+/// Extract deterministic L1 digest chunks with workspace-relative path normalization.
+pub fn extract_session_digests_with_workspace(
+    title: Option<&str>,
+    workspace: &str,
+    entries: &[ParsedEntry],
+) -> Vec<SessionDigestChunk> {
     let inputs: Vec<DigestInputEntry<'_>> = entries.iter().map(DigestInputEntry::from).collect();
-    extract_digests_from_entries(title, &inputs)
+    extract_digests_from_entries_with_workspace(title, workspace, &inputs)
 }
 
 /// Extract deterministic L1 digest chunks from borrowed [`DigestInputEntry`] rows.
 pub fn extract_digests_from_entries(
     title: Option<&str>,
+    entries: &[DigestInputEntry<'_>],
+) -> Vec<SessionDigestChunk> {
+    extract_digests_from_entries_with_workspace(title, "", entries)
+}
+
+/// Extract deterministic L1 digest chunks from borrowed [`DigestInputEntry`] rows with
+/// workspace-relative path normalization and turn-intent carry-forward.
+pub fn extract_digests_from_entries_with_workspace(
+    title: Option<&str>,
+    workspace: &str,
     entries: &[DigestInputEntry<'_>],
 ) -> Vec<SessionDigestChunk> {
     if entries.is_empty() {
@@ -109,15 +128,34 @@ pub fn extract_digests_from_entries(
     if substantive.is_empty() {
         // Session has only title metadata entries: emit a single compact chunk so
         // incremental/backfill passes treat the session as indexed.
-        return vec![build_chunk(0, title, entries)];
+        return vec![build_chunk(0, title, workspace, None, entries)];
     }
 
     let slices = partition_chunks(&substantive);
-    slices
-        .into_iter()
-        .enumerate()
-        .map(|(idx, slice)| build_chunk(idx as i64, title, slice))
-        .collect()
+    let mut out: Vec<SessionDigestChunk> = Vec::with_capacity(slices.len());
+    let mut last_turn: Option<i64> = None;
+    let mut last_turn_intent = String::new();
+
+    for (idx, slice) in slices.into_iter().enumerate() {
+        let slice_start_turn = slice.iter().filter_map(|e| e.turn).min();
+        let carried_intent = if !last_turn_intent.is_empty()
+            && slice_start_turn.is_some()
+            && slice_start_turn == last_turn
+        {
+            Some(last_turn_intent.as_str())
+        } else {
+            None
+        };
+        let chunk = build_chunk(idx as i64, title, workspace, carried_intent, slice);
+        if !chunk.intent.is_empty() {
+            last_turn_intent = chunk.intent.clone();
+        }
+        if let Some(et) = chunk.end_turn {
+            last_turn = Some(et);
+        }
+        out.push(chunk);
+    }
+    out
 }
 
 fn partition_chunks<'a>(entries: &'a [DigestInputEntry<'a>]) -> Vec<&'a [DigestInputEntry<'a>]> {
@@ -178,6 +216,8 @@ fn partition_chunks<'a>(entries: &'a [DigestInputEntry<'a>]) -> Vec<&'a [DigestI
 fn build_chunk(
     chunk_idx: i64,
     title: Option<&str>,
+    workspace: &str,
+    carried_intent: Option<&str>,
     entries: &[DigestInputEntry<'_>],
 ) -> SessionDigestChunk {
     let start_seq = entries.iter().map(|e| e.seq).min().unwrap_or(0);
@@ -187,10 +227,17 @@ fn build_chunk(
     let start_time = entries.iter().map(|e| e.time).min().unwrap_or(0);
     let end_time = entries.iter().map(|e| e.time).max().unwrap_or(0);
 
-    let intent = extract_intent(chunk_idx, title, entries);
+    let extracted_intent = extract_intent(chunk_idx, title, entries);
+    let intent = if !extracted_intent.is_empty() {
+        extracted_intent
+    } else if let Some(carried) = carried_intent.filter(|s| !s.is_empty()) {
+        carried.to_owned()
+    } else {
+        String::new()
+    };
     let conclusion = extract_conclusion(entries);
     let errors = extract_errors(entries);
-    let files = extract_files(entries);
+    let files = extract_files(entries, workspace);
     let files_json = serde_json::to_string(&files).unwrap_or_else(|_| "[]".to_owned());
 
     let digest_text = assemble_digest_text(
@@ -226,6 +273,69 @@ fn build_chunk(
         digest_text,
         fts_source_text,
     }
+}
+
+/// Build compact FTS5 source text for `entry_fts`.
+///
+/// For `tool` and `tool_result` entries, emits only a compact summary (tool name + extracted
+/// paths + strong error lines + head/tail preview, capped at <= 400 UTF-8 chars) to dramatically
+/// reduce index bloat and search noise.
+pub fn build_entry_fts_text(kind: &str, text: &str) -> String {
+    if kind != "tool" && kind != "tool_result" {
+        return text.to_owned();
+    }
+    const MAX_TOOL_FTS_CHARS: usize = 400;
+    let mut parts: Vec<String> = Vec::new();
+    if kind == "tool" {
+        let (tool_name, paths) = extract_touched_paths(text);
+        if !tool_name.is_empty() {
+            parts.push(truncate_chars_with_ellipsis(&tool_name, 48));
+        }
+        if !paths.is_empty() {
+            parts.push(paths.iter().take(4).cloned().collect::<Vec<_>>().join(" "));
+        }
+    } else if let Some(rest) = text.trim_start().strip_prefix('[')
+        && let Some(end) = rest.find(']')
+        && end <= 64
+    {
+        parts.push(rest[..end].to_owned());
+    }
+
+    let mut err_lines: Vec<String> = Vec::new();
+    for raw in text.lines() {
+        let line = clean_inline_prose(raw);
+        if !line.is_empty() && line_has_error_signal(&line) {
+            err_lines.push(truncate_chars_with_ellipsis(&line, 96));
+            if err_lines.len() >= 2 {
+                break;
+            }
+        }
+    }
+    if !err_lines.is_empty() {
+        parts.push(err_lines.join(" | "));
+    }
+
+    let cleaned = clean_inline_prose(text);
+    if !cleaned.is_empty() {
+        let current_len: usize = parts.iter().map(|s| s.chars().count() + 1).sum();
+        let rem = MAX_TOOL_FTS_CHARS.saturating_sub(current_len);
+        if rem >= 32 {
+            let char_count = cleaned.chars().count();
+            if char_count <= rem {
+                parts.push(cleaned);
+            } else {
+                let half = rem.saturating_sub(3) / 2;
+                let head: String = cleaned.chars().take(half).collect();
+                let tail: String = cleaned
+                    .chars()
+                    .skip(char_count.saturating_sub(half))
+                    .collect();
+                parts.push(format!("{head} … {tail}"));
+            }
+        }
+    }
+
+    truncate_chars_with_ellipsis(&parts.join(" "), MAX_TOOL_FTS_CHARS)
 }
 
 /// Build the FTS5 source string tokenized into `digest_fts`.
@@ -468,8 +578,11 @@ pub(crate) fn line_has_error_signal(line: &str) -> bool {
         "exit code 0",
         "exited with code 0",
         "exit status 0",
+        "exit=0",
         "\"iserror\":false",
         "\"iserror\": false",
+        "\"is_error\":false",
+        "\"is_error\": false",
         "0 个失败",
         "无报错",
         "没有报错",
@@ -481,52 +594,152 @@ pub(crate) fn line_has_error_signal(line: &str) -> bool {
         }
     }
 
-    // Chinese error markers
-    for zh in ["报错", "失败", "异常", "崩溃", "错误"] {
-        if scrubbed.contains(zh) {
-            return true;
+    // Explicit non-zero exit codes (e.g., `exit code 1`, `exited with code 101`, `exit status 2`).
+    for marker in [
+        "exited with code",
+        "exit status",
+        "exit code",
+        "exit_code",
+        "returncode",
+    ] {
+        let mut from = 0usize;
+        while let Some(pos) = scrubbed[from..].find(marker) {
+            let after = from + pos + marker.len();
+            let rest = scrubbed[after..].trim_start_matches(|c: char| {
+                c.is_ascii_whitespace() || matches!(c, ':' | '=' | '"' | '\'')
+            });
+            if let Some(code) = parse_leading_nonzero_int(rest)
+                && code != 0
+            {
+                return true;
+            }
+            from = after;
         }
     }
 
-    // Phrase error markers
+    // Strong structured / runtime / compiler error signatures.
     for phrase in [
-        "exit code",
-        "exited with code",
-        "exit status",
+        "error[e",
+        "panicked at",
+        "panicking at",
+        "rust_backtrace",
+        "traceback (most recent call last)",
+        "stack trace:",
+        "assertion failed",
+        "test result: failed",
         "status=error",
         "status=failed",
+        "level=error",
         "\"iserror\":true",
         "\"iserror\": true",
+        "\"is_error\":true",
+        "\"is_error\": true",
+        "[error]",
         "fatal:",
-        "traceback",
+        "exception:",
+        "typeerror:",
+        "referenceerror:",
+        "syntaxerror:",
+        "valueerror:",
+        "keyerror:",
+        "attributeerror:",
+        "runtimeerror:",
+        "ioerror:",
+        "oserror:",
+        "segmentation fault",
+        "sigsegv",
+        "sigabrt",
     ] {
         if scrubbed.contains(phrase) {
             return true;
         }
     }
 
-    // Word-boundary ASCII error keywords
+    // Case-sensitive `FAILED` / `ERROR:` / `[... error]` markers reduce prose false positives.
+    if contains_ascii_word(line, "FAILED") || line.trim_start().starts_with("FAIL ") {
+        return true;
+    }
+    if line.trim_start().starts_with("error:")
+        || line.trim_start().starts_with("ERROR:")
+        || line.trim_start().starts_with("Error:")
+    {
+        return true;
+    }
+    if let Some(open) = line.trim_start().strip_prefix('[')
+        && let Some(close) = open.find(']')
+        && close <= 64
+        && open[..close].to_ascii_lowercase().split_whitespace().any(|t| t == "error" || t == "failed")
+    {
+        return true;
+    }
+
+    // Strong errno / syscall failures.
     for kw in [
-        "error",
-        "errors",
-        "panic",
-        "panicked",
-        "panicking",
-        "failed",
-        "failure",
-        "exception",
         "errno",
         "enoent",
         "eacces",
         "econnrefused",
         "etimedout",
+        "eaddrinuse",
+        "econnreset",
+        "eperm",
     ] {
         if contains_ascii_word(&scrubbed, kw) {
             return true;
         }
     }
 
+    // Strong Chinese error evidence (require colon or explicit compound phrase rather than prose mention).
+    for zh in [
+        "报错：",
+        "报错:",
+        "错误：",
+        "错误:",
+        "异常：",
+        "异常:",
+        "失败：",
+        "失败:",
+        "崩溃：",
+        "崩溃:",
+        "编译报错",
+        "编译失败",
+        "构建失败",
+        "测试失败",
+        "执行失败",
+        "运行失败",
+        "连接失败",
+        "请求失败",
+        "索引失败",
+    ] {
+        if scrubbed.contains(zh) {
+            return true;
+        }
+    }
+
     false
+}
+
+fn parse_leading_nonzero_int(s: &str) -> Option<i64> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut end = 0usize;
+    if bytes[0] == b'-' {
+        if bytes.len() < 2 || !bytes[1].is_ascii_digit() {
+            return None;
+        }
+        end = 1;
+    } else if !bytes[0].is_ascii_digit() {
+        return None;
+    }
+    while end < bytes.len() && bytes[end].is_ascii_digit() {
+        end += 1;
+    }
+    if end < bytes.len() && (bytes[end].is_ascii_alphabetic() || bytes[end] == b'_') {
+        return None;
+    }
+    s[..end].parse::<i64>().ok()
 }
 
 fn contains_ascii_word(haystack: &str, needle: &str) -> bool {
@@ -590,7 +803,61 @@ const TOUCHED_PATH_ARRAY_KEYS: &[&str] = &["paths", "files", "target_files", "Ta
 ///
 /// Handles structured JSON arguments, truncated JSON prefix arguments, `apply_patch`
 /// markers, and unified diff headers.
-pub(crate) fn extract_touched_paths(tool_text: &str) -> (String, Vec<String>) {
+/// Whether `path` refers to a virtual OS device or placeholder rather than a real file.
+pub fn is_virtual_device_path(path: &str) -> bool {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.replace('\\', "/").to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "/dev/null"
+            | "/dev/zero"
+            | "/dev/stdin"
+            | "/dev/stdout"
+            | "/dev/stderr"
+            | "/dev/tty"
+            | "/dev/urandom"
+            | "/dev/random"
+            | "nul"
+            | "null"
+            | "undefined"
+            | "con"
+            | "prn"
+            | "aux"
+            | "//./nul"
+    )
+}
+
+/// Normalize `path` relative to `workspace` when it resides inside `workspace`.
+pub fn normalize_path_relative_to_workspace(path: &str, workspace: &str) -> String {
+    let cleaned = normalize_candidate_path(path);
+    if cleaned.is_empty() || is_virtual_device_path(&cleaned) {
+        return String::new();
+    }
+    let ws = workspace.trim().replace('\\', "/");
+    let ws = ws.trim_end_matches('/');
+    if ws.is_empty() || ws == "/" {
+        return cleaned;
+    }
+    let norm_path = cleaned.replace('\\', "/");
+    let prefix = format!("{ws}/");
+    if cfg!(windows) {
+        let lp = norm_path.to_ascii_lowercase();
+        let lpre = prefix.to_ascii_lowercase();
+        if lp.starts_with(&lpre) && norm_path.len() > prefix.len() {
+            return norm_path[prefix.len()..].to_owned();
+        }
+    } else if let Some(rel) = norm_path.strip_prefix(&prefix)
+        && !rel.is_empty()
+    {
+        return rel.to_owned();
+    }
+    cleaned
+}
+
+fn extract_touched_paths_inner(tool_text: &str) -> (String, Vec<String>) {
     let trimmed = tool_text.trim();
     let (tool_name, rest) = match trimmed.split_once(char::is_whitespace) {
         Some((name, args)) => (name.to_owned(), args.trim()),
@@ -601,7 +868,10 @@ pub(crate) fn extract_touched_paths(tool_text: &str) -> (String, Vec<String>) {
     let mut seen: HashSet<String> = HashSet::new();
     let mut push_unique = |raw: &str| {
         let cleaned = raw.trim().trim_matches('"').trim();
-        if !cleaned.is_empty() && seen.insert(cleaned.to_owned()) {
+        if !cleaned.is_empty()
+            && !is_virtual_device_path(cleaned)
+            && seen.insert(cleaned.to_owned())
+        {
             paths.push(cleaned.to_owned());
         }
     };
@@ -666,6 +936,11 @@ pub(crate) fn extract_touched_paths(tool_text: &str) -> (String, Vec<String>) {
     (tool_name, paths)
 }
 
+/// Extract the tool name and non-virtual file/directory paths referenced in a `tool` entry.
+pub(crate) fn extract_touched_paths(tool_text: &str) -> (String, Vec<String>) {
+    extract_touched_paths_inner(tool_text)
+}
+
 fn read_json_string_prefix(after_open_quote: &str) -> Option<String> {
     let mut out = String::new();
     let mut chars = after_open_quote.chars();
@@ -686,7 +961,7 @@ fn read_json_string_prefix(after_open_quote: &str) -> Option<String> {
     None
 }
 
-fn extract_files(entries: &[DigestInputEntry<'_>]) -> Vec<String> {
+fn extract_files(entries: &[DigestInputEntry<'_>], workspace: &str) -> Vec<String> {
     struct PathScore {
         score: usize,
         first_seen: usize,
@@ -711,15 +986,18 @@ fn extract_files(entries: &[DigestInputEntry<'_>]) -> Vec<String> {
         if entry.kind == "tool" {
             let (_, touched) = extract_touched_paths(entry.text);
             for path in touched {
-                let cleaned = normalize_candidate_path(&path);
+                let cleaned = normalize_path_relative_to_workspace(&path, workspace);
                 if !cleaned.is_empty() {
                     add_score(cleaned, 10);
                 }
             }
         }
         for scanned in scan_source_paths(entry.text) {
-            let weight = if scanned.contains('/') { 3 } else { 2 };
-            add_score(scanned, weight);
+            let cleaned = normalize_path_relative_to_workspace(&scanned, workspace);
+            if !cleaned.is_empty() {
+                let weight = if cleaned.contains('/') { 3 } else { 2 };
+                add_score(cleaned, weight);
+            }
         }
     }
 
@@ -805,6 +1083,9 @@ fn is_plausible_source_path(path: &str) -> bool {
         return false;
     }
     if path == "." || path == ".." || path.starts_with("//") || path.starts_with("\\\\") {
+        return false;
+    }
+    if is_virtual_device_path(path) {
         return false;
     }
 

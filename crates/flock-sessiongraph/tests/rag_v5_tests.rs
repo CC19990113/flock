@@ -276,7 +276,7 @@ fn v4_fixture_readonly_compatibility_and_incremental_inplace_migration_to_v5() {
             ..Default::default()
         })
         .unwrap();
-    assert_eq!(st_v5["schemaVersion"], 5);
+    assert_eq!(st_v5["schemaVersion"], 6);
     assert_eq!(st_v5["sessions"], 2);
     assert_eq!(st_v5["entries"], 5);
     assert_eq!(st_v5["digests"], 2);
@@ -285,7 +285,7 @@ fn v4_fixture_readonly_compatibility_and_incremental_inplace_migration_to_v5() {
         &fs::read_to_string(root.join("sessiongraph.db.status.json")).unwrap(),
     )
     .unwrap();
-    assert_eq!(status_json["schemaVersion"], 5);
+    assert_eq!(status_json["schemaVersion"], 6);
     assert_eq!(status_json["digests"], 2);
 
     {
@@ -314,7 +314,7 @@ fn v4_fixture_readonly_compatibility_and_incremental_inplace_migration_to_v5() {
             .unwrap();
         assert!(intent.contains("query.rs"));
         assert!(files_json.contains("crates/flock-sessiongraph/src/query.rs"));
-        assert_eq!(blob_len, 256);
+        assert_eq!(blob_len, 512);
         assert!(vec_norm > 0.0);
     }
 
@@ -574,7 +574,15 @@ fn hybrid_rrf_retrieves_pure_chinese_synonym_query_without_exact_substring_match
     assert_eq!(top.vec_rank, Some(1));
     assert!(top.vec_similarity.unwrap_or(0.0) >= 0.12);
     let expected_vec_only_rrf = 0.85 / (60.0 + 1.0);
-    assert!((top.rrf_score - expected_vec_only_rrf).abs() < 1e-12);
+    // v6 applies mild 60-day half-life recency decay in [0.85, 1.0].
+    assert!(
+        top.rrf_score >= expected_vec_only_rrf * 0.85 - 1e-12
+            && top.rrf_score <= expected_vec_only_rrf + 1e-12,
+        "rrf_score={} expected in [{}, {}]",
+        top.rrf_score,
+        expected_vec_only_rrf * 0.85,
+        expected_vec_only_rrf
+    );
 
     // L2 recall also surfaces sess-target via vector path
     let recall_res = engine
@@ -600,7 +608,14 @@ fn hybrid_rrf_retrieves_pure_chinese_synonym_query_without_exact_substring_match
     assert!(dual.hits[0].vec_rank.is_some());
     let expected_dual_rrf = 1.0 / (60.0 + dual.hits[0].bm25_rank.unwrap() as f64)
         + 0.85 / (60.0 + dual.hits[0].vec_rank.unwrap() as f64);
-    assert!((dual.hits[0].rrf_score - expected_dual_rrf).abs() < 1e-12);
+    assert!(
+        dual.hits[0].rrf_score >= expected_dual_rrf * 0.85 - 1e-12
+            && dual.hits[0].rrf_score <= expected_dual_rrf + 1e-12,
+        "dual rrf_score={} expected in [{}, {}]",
+        dual.hits[0].rrf_score,
+        expected_dual_rrf * 0.85,
+        expected_dual_rrf
+    );
 }
 
 #[test]
@@ -1031,10 +1046,15 @@ fn antigravity_tool_result_ingest_fold_expand_and_zero_interference_guards() {
         })
         .unwrap();
     let entries = sess_folded["entries"].as_array().unwrap();
-    let folded_tr = entries.iter().find(|e| e["seq"] == 3).unwrap();
+    // Schema v6 enforces strictly monotonic `seq` while preserving original `eventSeq` from `raw_seq`.
+    let folded_tr = entries
+        .iter()
+        .find(|e| e["eventSeq"] == 3 && e["kind"] == "tool_result")
+        .unwrap();
     assert_eq!(folded_tr["kind"], "tool_result");
     assert_eq!(folded_tr["folded"], true);
     assert_eq!(folded_tr["eventSeq"], 3);
+    assert!(folded_tr["seq"].as_i64().unwrap() >= 3);
     assert_eq!(folded_tr["toolSummary"]["toolName"], "run_command");
     assert_eq!(folded_tr["toolSummary"]["status"], "failed");
     assert_eq!(folded_tr["toolSummary"]["exitCode"], 101);
@@ -1043,7 +1063,10 @@ fn antigravity_tool_result_ingest_fold_expand_and_zero_interference_guards() {
         .unwrap()
         .contains("error[E0425]"));
 
-    let err_entry = entries.iter().find(|e| e["seq"] == 4).unwrap();
+    let err_entry = entries
+        .iter()
+        .find(|e| e["eventSeq"] == 4 && e["kind"] == "tool_result")
+        .unwrap();
     assert_eq!(err_entry["kind"], "tool_result");
     assert_eq!(err_entry["text"], "[error] tool execution aborted due to exit code 101");
 
@@ -1170,12 +1193,13 @@ fn audit_regressions_duplicate_seq_huge_tool_top5_budget_and_copy_existing_fts()
     }
 
     // P1-4: 50KB whitespace-free tool must be truncated inside toolSummary and charged to budgetChars
+    // In v6, duplicate raw_seq=10 entries become strictly monotonic seq=10 & seq=11 (both eventSeq=10).
     let tool_page = engine
         .query(SessionGraphQuery {
             operation: Some("session".to_owned()),
             session_id: Some("sess-dup".to_owned()),
             start_seq: Some(10),
-            end_seq: Some(10),
+            end_seq: Some(11),
             fold_tools: Some(true),
             max_chars: Some(400),
             ..Default::default()
@@ -1228,4 +1252,46 @@ fn audit_regressions_duplicate_seq_huge_tool_top5_budget_and_copy_existing_fts()
         search_kept["total"], 1,
         "copy_existing must rebuild entry_fts so preserved sessions remain searchable"
     );
+}
+
+#[test]
+fn status_includes_by_source_distribution() {
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("index.db");
+    let agy_root = dir.path().join("agy");
+    write_antigravity_transcript(
+        &agy_root,
+        "conv-status-1",
+        &[
+            r#"{"step_index":0,"source":"USER","type":"USER_INPUT","created_at":"2026-12-20T10:00:00Z","content":"check status distribution"}"#,
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-12-20T10:00:05Z","content":"ok done"}"#,
+        ],
+    );
+
+    let mut cfg = SessionGraphConfig::isolated(&db);
+    cfg.antigravity_root = Some(agy_root);
+    let engine = SessionGraphEngine::new(cfg);
+
+    let before = engine
+        .query(SessionGraphQuery {
+            operation: Some("status".to_owned()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(before["bySource"].as_array().unwrap().len(), 0);
+
+    engine.index(IndexRequest::default()).unwrap();
+
+    let after = engine
+        .query(SessionGraphQuery {
+            operation: Some("status".to_owned()),
+            ..Default::default()
+        })
+        .unwrap();
+    let by_source = after["bySource"].as_array().unwrap();
+    assert_eq!(by_source.len(), 1);
+    assert_eq!(by_source[0]["source"], "antigravity");
+    assert_eq!(by_source[0]["sessions"], 1);
+    assert!(by_source[0]["entries"].as_i64().unwrap() >= 2);
+    assert!(by_source[0]["digests"].as_i64().unwrap() >= 1);
 }

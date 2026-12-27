@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rayon::prelude::*;
@@ -24,13 +24,14 @@ pub mod embed;
 pub mod flock_rooms;
 pub mod parse;
 pub mod query;
+pub mod redact;
 pub mod scan;
 pub mod tokenize;
 pub mod work_record;
 pub mod write;
 
 pub use antigravity::AntigravityScanner;
-pub use embed::{HashedCharNgramEmbedder, LocalEmbedder};
+pub use embed::{HashedCharNgramEmbedder, LocalEmbedder, StaticWordTableEmbedder};
 pub use flock_rooms::FlockRoomsScanner;
 pub use parse::{ParseLimits, ParsedEntry, ParsedSession};
 pub use query::{HybridDigestHit, HybridDigestSearchResult};
@@ -267,6 +268,12 @@ pub struct SessionGraphQuery {
     #[serde(alias = "max_snippet_chars")]
     pub max_snippet_chars: Option<usize>,
     pub force: Option<bool>,
+    #[serde(default, alias = "has_errors")]
+    pub has_errors: Option<bool>,
+    #[serde(default)]
+    pub file: Option<String>,
+    #[serde(default, alias = "before_seq")]
+    pub before_seq: Option<i64>,
 }
 
 /// Bounded, multi-source session indexer and query engine.
@@ -277,6 +284,7 @@ pub struct SessionGraphEngine {
     pool: rayon::ThreadPool,
     num_threads: usize,
     index_lock: Mutex<()>,
+    vec_cache: Arc<RwLock<Option<query::CachedDigestVectors>>>,
 }
 
 impl SessionGraphEngine {
@@ -303,6 +311,7 @@ impl SessionGraphEngine {
             pool,
             num_threads,
             index_lock: Mutex::new(()),
+            vec_cache: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -829,6 +838,11 @@ impl SessionGraphEngine {
         })
         .map_err(SessionGraphError::Io)?;
 
+        // Invalidate the in-memory vector cache after any successful index write.
+        if let Ok(mut guard) = self.vec_cache.write() {
+            *guard = None;
+        }
+
         on_progress(IndexProgress {
             phase: "done".to_owned(),
             phase_progress: Some(100),
@@ -893,11 +907,13 @@ impl SessionGraphEngine {
             return Ok(val);
         }
 
-        query::run_query(
+        query::run_query_with_context(
             &self.config.index_path,
             self.config.flock_db_path.as_deref(),
             &req,
             self.embedder.as_ref(),
+            &self.scanners,
+            Some(&self.vec_cache),
         )
     }
 
@@ -908,7 +924,13 @@ impl SessionGraphEngine {
             self.config.dsh_sessions_root.as_deref(),
         )?;
         let conn = query::open_index(&self.config.index_path)?;
-        query::hybrid_search_digests(&conn, req, self.embedder.as_ref())
+        query::hybrid_search_digests_with_cache(
+            &conn,
+            &self.config.index_path,
+            req,
+            self.embedder.as_ref(),
+            Some(&self.vec_cache),
+        )
     }
 }
 
@@ -2322,7 +2344,7 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        assert_eq!(st_v5["schemaVersion"], 5);
+        assert_eq!(st_v5["schemaVersion"], 6);
         assert_eq!(st_v5["digests"], 1);
         assert_eq!(st_v5["sessions"], 1);
 
@@ -2400,11 +2422,11 @@ mod tests {
         assert_eq!(captured_ids, vec!["sess-hook-1".to_owned()]);
         assert_eq!(
             write::read_index_state(&index_path).unwrap().schema_version,
-            5
+            6
         );
 
-        // Non-4/5 versions must be rejected as SESSIONGRAPH_CORRUPT and return None in read_index_state.
-        for bad_ver in ["3", "6", "bad"] {
+        // Non-4/5/6 versions must be rejected as SESSIONGRAPH_CORRUPT and return None in read_index_state.
+        for bad_ver in ["3", "7", "bad"] {
             let bad_path = tmp.path().join(format!("bad-{bad_ver}.db"));
             create_v4_db(&bad_path, "s1", "dsh", "/ws", "/tmp/x", 1, 1);
             let conn = Connection::open(&bad_path).unwrap();
@@ -2461,7 +2483,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(rep_v4.sessions, 2);
-        assert_eq!(write::read_index_state(&v4_path).unwrap().schema_version, 5);
+        assert_eq!(write::read_index_state(&v4_path).unwrap().schema_version, 6);
 
         // Case 2: scoped force on a v5 DB with session_digest & digest_fts rows preserves untouched digests.
         let v5_path = root.join("v5-preserve.db");
@@ -2517,7 +2539,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(st_after["digests"], 2);
-        assert_eq!(st_after["schemaVersion"], 5);
+        assert_eq!(st_after["schemaVersion"], 6);
 
         let conn = Connection::open(&v5_path).unwrap();
         let preserved_text: String = conn
@@ -2694,7 +2716,7 @@ mod tests {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
-        assert_eq!(blob_len, 256);
+        assert_eq!(blob_len, 512);
         assert!(vec_norm > 0.0);
     }
 
@@ -2763,7 +2785,7 @@ mod tests {
             let conn = Connection::open(&index_path).unwrap();
             let empty_count: i64 = conn
                 .query_row(
-                    "SELECT COUNT(*) FROM session_digest WHERE length(vec_blob) != 256 OR vec_norm <= 0.0",
+                    "SELECT COUNT(*) FROM session_digest WHERE length(vec_blob) != 512 OR vec_norm <= 0.0",
                     [],
                     |r| r.get(0),
                 )
@@ -2782,7 +2804,7 @@ mod tests {
             let conn = Connection::open(&index_path).unwrap();
             let empty_after: i64 = conn
                 .query_row(
-                    "SELECT COUNT(*) FROM session_digest WHERE length(vec_blob) != 256 OR vec_norm <= 0.0",
+                    "SELECT COUNT(*) FROM session_digest WHERE length(vec_blob) != 512 OR vec_norm <= 0.0",
                     [],
                     |r| r.get(0),
                 )
@@ -2803,7 +2825,14 @@ mod tests {
         assert_eq!(top.session_id, "sess-alpha");
         let expected_rrf = top.bm25_rank.map_or(0.0, |r| 1.0 / (60.0 + r as f64))
             + top.vec_rank.map_or(0.0, |r| 0.85 / (60.0 + r as f64));
-        assert!((top.rrf_score - expected_rrf).abs() < 1e-12);
+        // v6 applies mild 60-day half-life recency decay in [0.85, 1.0].
+        assert!(
+            top.rrf_score >= expected_rrf * 0.85 - 1e-12 && top.rrf_score <= expected_rrf + 1e-12,
+            "rrf_score={} expected in [{}, {}]",
+            top.rrf_score,
+            expected_rrf * 0.85,
+            expected_rrf
+        );
 
         // 2. Cross-lingual query ("检索召回" -> matches English "search recall" via vector path).
         let cross_lingual = engine

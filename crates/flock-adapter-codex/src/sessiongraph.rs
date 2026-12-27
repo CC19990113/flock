@@ -461,4 +461,47 @@ mod workspace_tests {
         assert_eq!(found[0].name.as_deref(), Some("alpha"));
         assert_eq!(found[0].updated_at, 12345);
     }
+
+    #[test]
+    fn parse_captures_codex_tool_result_with_resolved_name_and_cap() {
+        let dir = TempDir::new().unwrap();
+        let log_path = dir.path().join("rollout-2026-12-26T00-00-00-11111111-1111-1111-1111-111111111111.jsonl");
+        let lines = [
+            r#"{"type":"session_meta","timestamp":"2026-12-26T00:00:01Z","payload":{"session_id":"codex-tr-1","cwd":"/repo"}}"#,
+            r#"{"type":"turn_context","timestamp":"2026-12-26T00:00:02Z","payload":{"turn_id":"t1"}}"#,
+            r#"{"type":"response_item","ordinal":1,"timestamp":"2026-12-26T00:00:03Z","payload":{"type":"function_call","call_id":"fc1","name":"shell","arguments":"cargo test"}}"#,
+            r#"{"type":"response_item","ordinal":2,"timestamp":"2026-12-26T00:00:04Z","payload":{"type":"function_call_output","call_id":"fc1","is_error":true,"output":"exit code 101: build broke badly"}}"#,
+            r#"{"type":"response_item","ordinal":3,"timestamp":"2026-12-26T00:00:05Z","payload":{"type":"custom_tool_call","call_id":"cc1","name":"apply_patch","input":"*** Begin Patch"}}"#,
+            r#"{"type":"response_item","ordinal":4,"timestamp":"2026-12-26T00:00:06Z","payload":{"type":"custom_tool_call_output","call_id":"cc1","output":"Success. Updated 1 file."}}"#,
+        ];
+        fs::write(&log_path, format!("{}\n", lines.join("\n"))).unwrap();
+
+        let scanner = CodexSessionScanner::new();
+        let discovered = DiscoveredSession {
+            source: CHATGPT_PEER_ID,
+            source_path: log_path.to_string_lossy().into_owned(),
+            session_dir: dir.path().to_path_buf(),
+            file_path: log_path,
+            workspace_fallback: "/repo".to_owned(),
+            id_fallback: "codex-tr-1".to_owned(),
+            mtime: 1,
+            size: 1,
+            payload: DiscoveredPayload::File(PathBuf::new()),
+        };
+        let limits = ParseLimits {
+            max_entry_chars: 500,
+            tool_call_chars: 28,
+        };
+        let parsed = scanner.parse(&discovered, &limits).unwrap();
+        let trs: Vec<_> = parsed
+            .entries
+            .iter()
+            .filter(|e| e.kind == "tool_result")
+            .collect();
+        assert_eq!(trs.len(), 2);
+        assert_eq!(trs[0].text, "[shell error] exit code 101:");
+        assert!(trs[0].clipped);
+        assert_eq!(trs[1].text, "[apply_patch] Success. Updat");
+        assert!(trs[1].clipped);
+    }
 }

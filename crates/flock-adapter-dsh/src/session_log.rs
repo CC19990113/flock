@@ -3,11 +3,13 @@
 
 use crate::layout::DSH_PEER_ID;
 use flock_sessiongraph::decode::decompress_session_log;
+use flock_sessiongraph::parse::format_tool_result_text;
 use flock_sessiongraph::{
     ParseLimits, ParsedEntry, ParsedSession, WorkRecordRequest, WorkRecordResult, WorkRecordStep,
     WorkStepKind,
 };
 use serde_json::Value;
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
@@ -69,6 +71,8 @@ pub enum DshLogEventKind {
     },
     ToolResult {
         call_id: Option<String>,
+        tool_name: Option<String>,
+        status: Option<String>,
         output: String,
         is_error: Option<bool>,
     },
@@ -190,6 +194,7 @@ pub fn parse_dsh_jsonl(text: &str) -> ParsedDshLog {
     }
 
     let mut last_time = parsed.header.created_at.unwrap_or(0);
+    let mut tool_names: HashMap<String, String> = HashMap::new();
 
     for (rel_idx, raw_line) in text.split('\n').skip(start_line).enumerate() {
         let line = raw_line.trim();
@@ -349,6 +354,10 @@ pub fn parse_dsh_jsonl(text: &str) -> ParsedDshLog {
                     is_error: None,
                 });
 
+                if let Some(ref cid) = call_id {
+                    tool_names.insert(cid.clone(), name.clone());
+                }
+
                 parsed.events.push(DshLogEvent {
                     seq,
                     time: event_time,
@@ -374,13 +383,27 @@ pub fn parse_dsh_jsonl(text: &str) -> ParsedDshLog {
                     })
                     .or_else(|| string_field(d, "callId"))
                     .map(str::to_owned);
+                let tool_name = msg
+                    .and_then(|m| string_field(m, "toolName").or_else(|| string_field(m, "name")))
+                    .or_else(|| string_field(d, "toolName"))
+                    .or_else(|| string_field(d, "name"))
+                    .map(str::to_owned)
+                    .or_else(|| call_id.as_ref().and_then(|cid| tool_names.get(cid).cloned()));
+                let status = msg
+                    .and_then(|m| string_field(m, "status"))
+                    .or_else(|| string_field(d, "status"))
+                    .map(str::to_owned);
                 let output = msg
-                    .and_then(|m| m.get("content"))
+                    .and_then(|m| m.get("content").or_else(|| m.get("output")))
+                    .or_else(|| data.and_then(|d| d.get("content")))
+                    .or_else(|| data.and_then(|d| d.get("output")))
+                    .or_else(|| data.and_then(|d| d.get("result")))
                     .map(extract_text_from_value)
                     .unwrap_or_default();
                 let is_error = msg
                     .and_then(|m| m.get("isError").and_then(Value::as_bool))
-                    .or_else(|| d.get("isError").and_then(Value::as_bool));
+                    .or_else(|| d.get("isError").and_then(Value::as_bool))
+                    .or_else(|| d.get("is_error").and_then(Value::as_bool));
 
                 let turn = ensure_turn(&mut parsed.turns, event_time);
                 turn.touch_time(event_time);
@@ -390,7 +413,7 @@ pub fn parse_dsh_jsonl(text: &str) -> ParsedDshLog {
                     kind: WorkStepKind::ToolResult,
                     text: None,
                     call_id: call_id.clone(),
-                    tool_name: None,
+                    tool_name: tool_name.clone(),
                     tool_input: None,
                     tool_output: (!output.trim().is_empty()).then_some(output.clone()),
                     is_error,
@@ -402,6 +425,8 @@ pub fn parse_dsh_jsonl(text: &str) -> ParsedDshLog {
                     turn: turn_num,
                     kind: DshLogEventKind::ToolResult {
                         call_id,
+                        tool_name,
+                        status,
                         output,
                         is_error,
                     },
@@ -502,6 +527,31 @@ pub fn to_parsed_session(
                     event.turn,
                     limits.tool_call_chars,
                 );
+            }
+            DshLogEventKind::ToolResult {
+                tool_name,
+                status,
+                output,
+                is_error,
+                ..
+            } => {
+                let text = format_tool_result_text(
+                    tool_name.as_deref(),
+                    status.as_deref(),
+                    *is_error,
+                    output,
+                );
+                if !text.is_empty() {
+                    push_entry(
+                        &mut entries,
+                        "tool_result",
+                        &text,
+                        event.seq,
+                        event.time,
+                        event.turn,
+                        limits.tool_call_chars,
+                    );
+                }
             }
             _ => {}
         }
