@@ -1,8 +1,11 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { appendRows, feedKey, readFeedPage } from "../../../../src/features/sessiongraph/query/model/feed";
+import { mergeWindow } from "../../../../src/features/sessiongraph/query/model/preview";
+import { memoryShortcut, resolveTargetNode } from "../../../../src/components/memory/memoryUtils";
 import { reduceQuery, type QueryState } from "../../../../src/features/sessiongraph/query/model";
 import {
   east, expectedRequest, filters, invalidations, moreEntries, nodeCases,
-  paging, raw, recall, search, session, timeline, untagged, warning, west, windowPage,
+  overlap, paging, raw, recall, search, session, timeline, untagged, warning, west, windowPage,
 } from "./cases";
 
 function start() {
@@ -242,5 +245,215 @@ describe("SessionGraph anchor reads", () => {
     check(open(), { ...windowPage, nodeId: "hub-w" });
     check(open(), { ...windowPage, session: { ...session, sessionId: "other" } });
     check(withEvent(), { ...raw, event: { ...raw.event, seq: 99 } });
+  });
+});
+
+describe("workbench pagination", () => {
+  it("keeps the wire cursor independent of unique cards and isolated across stalled retries", () => {
+    const first = readFeedPage({ ...recall, cards: [east, east, west], total: 12 }, 0);
+    expect(first).toMatchObject({ nextOffset: 3, cards: [east, west], status: "ok" });
+    const second = readFeedPage({ ...overlap, total: 12 }, first.nextOffset!, first);
+    expect(second.cards).toHaveLength(3);
+    expect(second.nextOffset).toBe(5);
+    const stalled = readFeedPage({ ...overlap, total: 12 }, second.nextOffset!, second);
+    expect(stalled).toMatchObject({ status: "cursor-stalled", retryOffset: 5, nextOffset: null });
+    expect(stalled.estimatedTokens).toBe(second.estimatedTokens);
+    const response = { ...recall, cards: [west, { ...west, chunkIdx: 3 }], total: 12 };
+    const retried = readFeedPage(response, stalled.retryOffset!, stalled);
+    expect(retried).toMatchObject({ nextOffset: 7, retryOffset: null, status: "ok" });
+    expect(retried.cards).toHaveLength(4);
+    expect(readFeedPage(response, 5, stalled)).toEqual(retried);
+    expect(first.cards).toHaveLength(2);
+    expect(stalled.cards).toHaveLength(3);
+    const replay = readFeedPage({ ...overlap, total: 12 }, 5, stalled);
+    expect(replay.cards).toHaveLength(3);
+    expect(replay.nextOffset).toBe(7);
+    expect(replay.seen).not.toBe(stalled.seen);
+    const boundary = readFeedPage({ ...recall, cards: [west], total: 12 }, 3, first);
+    expect(boundary.nextOffset).toBe(4);
+    expect(boundary.cards).toHaveLength(2);
+  });
+
+  it("allows retry when a repeated page reaches the reported total", () => {
+    const first = readFeedPage({ ...recall, total: 4 }, 0);
+    const stalled = readFeedPage({ ...recall, total: 4 }, 2, first);
+    expect(stalled.status).toBe("cursor-stalled");
+    expect(stalled.retryOffset).toBe(2);
+    const done = readFeedPage({ ...overlap, total: 4 }, stalled.retryOffset!, stalled);
+    expect(done.status).toBe("clipped");
+    expect(done.cards).toHaveLength(3);
+    expect(done.retryOffset).toBeNull();
+  });
+
+  it("isolates ALL node retries, preserving pagination and unrelated warnings", () => {
+    const other = { ...warning, hubId: "hub-n", displayName: "North" };
+    const first = readFeedPage({ ...recall, remoteErrors: [warning], degraded: true }, 0);
+    const updated = { ...warning, error: "503" };
+    const second = readFeedPage({ ...overlap, remoteErrors: [updated, other] }, 2, first);
+    expect(second.remoteErrors).toEqual([updated, other]);
+    const done = readFeedPage({ ...recall, cards: [untagged] }, 0, second, warning.hubId);
+    expect(done.remoteErrors).toEqual([other]);
+    expect(done.cards.at(-1)?.nodeId).toBe(warning.hubId);
+    expect(done.nextOffset).toBe(second.nextOffset);
+    expect(done.degraded).toBe(true);
+    expect(second.remoteErrors).toEqual([updated, other]);
+  });
+
+  it("distinguishes the same file and the same session on different hubs", () => {
+    const file = { path: "main.ts", count: 1, lastAt: 5, sessionIds: ["shared"], tools: [] };
+    const a = { ...file, nodeId: "hub-e" };
+    const b = { ...file, nodeId: "all", peerPrefix: "west" };
+    const files = readFeedPage({
+      operation: "touched", files: [a, a, b], total: 6, truncated: true,
+      degraded: true, remoteErrors: [warning],
+    }, 0);
+    expect(files).toMatchObject({ files: [a, b], nextOffset: 3, degraded: true, remoteErrors: [warning] });
+    expect(resolveTargetNode(b, "all")).toBe("west");
+    const top = readFeedPage({ ...timeline, truncated: true }, 0);
+    expect(new Set(top.sessions.map(feedKey)).size).toBe(2);
+    const repeated = readFeedPage({ ...timeline, sessions: [], truncated: true }, 2, top);
+    expect(repeated).toMatchObject({ sessions: top.sessions, retryOffset: 2, status: "cursor-stalled" });
+    expect(appendRows(top.sessions, top.sessions)).toEqual(top.sessions);
+    expect(resolveTargetNode({ nodeId: " All ", peerPrefix: " " }, " ALL ")).toBeUndefined();
+    expect(resolveTargetNode({ nodeId: "  " }, " east ")).toBe("east");
+  });
+
+  it("propagates the four cursor states to the reducer and keeps failures retryable", () => {
+    const state = listed();
+    expect(state.list.status).toBe("ok");
+    const more = reduceQuery(state, { type: "nextPage" });
+    const ticket = more.list.pending!;
+    const failed = reduceQuery(more, { type: "reject", ticket, message: "timeout" });
+    const retry = reduceQuery(failed, { type: "nextPage" });
+    const last = reduceQuery(retry, { type: "reject", ticket: retry.list.pending!, message: "503" });
+    expect(last.list.error?.message).toBe("503");
+    expect(last.list.status).toBe("ok");
+    expect(reduceQuery(last, { type: "resolve", ticket, response: overlap })).toBe(last);
+    for (const [response, status] of [
+      [{ ...recall, cards: [] }, "cursor-stalled"],
+      [recall, "cursor-stalled"],
+      [{ ...recall, total: 4 }, "cursor-stalled"],
+      [{ ...overlap, total: 4 }, "clipped"],
+      [{ ...overlap, truncated: false }, "complete"],
+    ] as const) {
+      const result = reduceQuery(more, { type: "resolve", ticket, response });
+      expect(result.list.status).toBe(status);
+      expect(result.list.data?.status).toBe(status);
+      expect(result.list.data?.nextOffset).toBeNull();
+    }
+  });
+
+  it.each([search, timeline])("preserves $operation degradation even on a terminal page", response => {
+    const snapshot = response.operation === "search"
+      ? { ...filters, mode: "search" as const } : { ...filters, query: "" };
+    const first = reduceQuery(undefined, { type: "submit", snapshot });
+    const done = reduceQuery(first, {
+      type: "resolve", ticket: first.list.pending!, response: { ...response, degraded: true },
+    });
+    expect(done.list.data).toMatchObject({ degraded: true, remoteErrors: [warning] });
+  });
+});
+
+describe("bidirectional session windows", () => {
+  function earlier() {
+    const first = open();
+    const next = reduceQuery(first, {
+      type: "resolve", ticket: first.preview!.pending!, response: { ...windowPage, prevSeq: 9 },
+    });
+    return reduceQuery(next, { type: "earlierPreview" });
+  }
+
+  it.each([9, 10, -1, 8, 7.5])("stops an unsafe predecessor %s and preserves the forward cursor", prevSeq => {
+    const state = earlier();
+    const ticket = state.preview!.pending!;
+    expect(ticket.request.before_seq).toBe(10);
+    const done = reduceQuery(state, {
+      type: "resolve", ticket, response: {
+        ...windowPage, prevSeq, entries: [{ ...windowPage.entries[0], seq: 8 }],
+      },
+    });
+    expect(done.preview?.status).toBe("cursor-stalled");
+    expect(done.preview?.data).toMatchObject({ prevSeq: null, nextSeq: 12 });
+    expect(done.preview?.data?.inspectorContinuationError).toBeTruthy();
+    expect(reduceQuery(done, { type: "earlierPreview" })).toBe(done);
+  });
+
+  it("includes the previous sequence itself at the exclusive upper boundary", () => {
+    const state = earlier();
+    const ticket = state.preview!.pending!;
+    const done = reduceQuery(state, {
+      type: "resolve", ticket, response: {
+        ...windowPage, prevSeq: 7, entries: [{ ...windowPage.entries[0], seq: 9 }],
+      },
+    });
+    expect(done.preview?.data?.entries.map(entry => entry.seq)).toEqual([9, 10, 10]);
+    expect(done.preview?.data?.prevSeq).toBe(7);
+    expect(done.preview?.status).toBe("ok");
+  });
+
+  it("accepts a null predecessor, even for an empty last page, and preserves siblings", () => {
+    const state = earlier();
+    const ticket = state.preview!.pending!;
+    const done = reduceQuery(state, {
+      type: "resolve", ticket, response: { ...windowPage, entries: [], prevSeq: null },
+    });
+    expect(done.preview?.data?.inspectorContinuationError).toBeUndefined();
+    expect(done.preview?.data?.prevSeq).toBeNull();
+    expect(done.preview?.data?.entries).toEqual(windowPage.entries);
+    const previous = mergeWindow({
+      ...windowPage, prevSeq: 4, entries: windowPage.entries.map(row => ({ ...row, seq: 6 })),
+    }, { before_seq: 9 }, windowPage);
+    expect(previous.prevSeq).toBe(4);
+    expect(previous.entries.map(row => row.seq)).toEqual([6, 6, 10, 10]);
+    const entries = [windowPage.entries[1], { ...windowPage.entries[1], eventSeq: 14 }];
+    const next = mergeWindow({ ...moreEntries, entries }, { start_seq: 10 }, previous);
+    expect(next.entries.map(entry => entry.eventSeq)).toEqual([undefined, 11, undefined, 11, 14]);
+    expect(next.prevSeq).toBe(4);
+  });
+
+  it("stops empty advancing cursors and reports clipping separately", () => {
+    const bad = mergeWindow({ ...windowPage, entries: [], prevSeq: 2 }, { before_seq: 9 }, windowPage);
+    expect(bad.prevSeq).toBeNull();
+    expect(bad.inspectorContinuationError).toBeTruthy();
+    const state = open();
+    const result = reduceQuery(state, {
+      type: "resolve", ticket: state.preview!.pending!, response: { ...windowPage, nextSeq: null },
+    });
+    expect(result.preview?.status).toBe("clipped");
+  });
+});
+
+describe("workbench keyboard shortcuts", () => {
+  const key = (values: Partial<KeyboardEvent>) => memoryShortcut({
+    key: "ArrowDown", metaKey: false, ctrlKey: false, ...values,
+  } as KeyboardEvent);
+
+  it("leaves consumed keys, auto-repeat, composition and modified navigation alone", () => {
+    for (const flags of [
+      { defaultPrevented: true }, { repeat: true }, { keyCode: 229 }, { isComposing: true },
+      { shiftKey: true }, { ctrlKey: true }, { altKey: true }, { metaKey: true },
+    ]) expect(key(flags)).toBeNull();
+    expect(key({ key: "K", metaKey: true, shiftKey: true })).toBeNull();
+    expect(key({ key: "Escape", altKey: true })).toBeNull();
+  });
+
+  it("keeps Escape and focus available from interactive descendants", () => {
+    class Control {
+      constructor(readonly selector: string) {}
+      closest(selectors: string) { return selectors.split(",").includes(this.selector) ? this : null; }
+    }
+    vi.stubGlobal("Element", Control);
+    for (const selector of [
+      "input", "textarea", "button", "select", "summary", "[role=menu]",
+      "[role=combobox]", "[role=listbox]", "[role=dialog]", "[aria-expanded]",
+    ]) {
+      const target = new Control(selector) as unknown as EventTarget;
+      expect(key({ target })).toBeNull();
+      expect(key({ target, key: "Escape" })).toBe("escape");
+      expect(key({ target, key: "k", ctrlKey: true })).toBe("focus");
+      expect(key({ target, key: "K", metaKey: true })).toBe("focus");
+    }
+    expect(key({})).toBe("next");
+    expect(key({ key: "ArrowUp" })).toBe("previous");
   });
 });

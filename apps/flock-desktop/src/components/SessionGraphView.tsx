@@ -10,14 +10,13 @@ import type {
   Room,
   SessionGraphEventResponse,
   SessionGraphHit,
+  SessionGraphWarnings,
   SessionGraphIndexResponse,
   SessionGraphRecallCard,
   SessionGraphRecallResponse,
   SessionGraphRemoteError,
-  SessionGraphSearchResponse,
   SessionGraphSessionResponse,
   SessionGraphStatusResponse,
-  SessionGraphTimelineResponse,
   SessionGraphTimelineSession,
   SessionGraphTouchedFile,
   SessionGraphTouchedResponse,
@@ -25,16 +24,22 @@ import type {
   SessionGraphWorkspaceStat,
   SessionGraphWorkspacesResponse,
 } from "../types";
+import {
+  appendRows, feedKey, mergeWarnings, readFeedPage,
+  type FeedPage, type FeedRequest, type FeedResponse,
+} from "../features/sessiongraph/query/model/feed";
+import { earlierBoundary, mergeWindow } from "../features/sessiongraph/query/model/preview";
 import { MemoryCommandDeck } from "./memory/MemoryCommandDeck";
 import { MemoryDashboard } from "./memory/MemoryDashboard";
 import { MemoryFeed } from "./memory/MemoryFeed";
+import { UiTooltipProvider } from "./ui/Tooltip";
 import { MemoryInspector } from "./memory/MemoryInspector";
 import { SendMemoryDialog } from "./memory/SendMemoryDialog";
 import {
   buildSessionCacheKey,
   computeLoadMoreEndSeq,
   computeSince,
-  dedupeByKey,
+  memoryShortcut,
   loadRecentSearches,
   MAX_RECENT_SEARCHES,
   RECALL_PAGE_SIZE,
@@ -52,6 +57,12 @@ import {
   type ShareMemoryPayload,
   type TimeRangeKey,
 } from "./memory/memoryUtils";
+
+function errorText(error: unknown) {
+  return (error instanceof Error ? error.message : String(error)) || "Memory request failed";
+}
+
+const errorsQuery = "error failed 报错";
 
 interface SendToastState {
   roomId: string;
@@ -92,26 +103,22 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
 
   const [status, setStatus] = useState<SessionGraphStatusResponse | null>(null);
   const [workspaces, setWorkspaces] = useState<SessionGraphWorkspaceStat[]>([]);
-  const [recentSessions, setRecentSessions] = useState<SessionGraphTimelineSession[]>([]);
-  const [recentTruncated, setRecentTruncated] = useState(false);
-  const [loadingRecent, setLoadingRecent] = useState(false);
-  const [loadingMoreRecent, setLoadingMoreRecent] = useState(false);
-
+  const [metaError, setMetaError] = useState<string | null>(null);
+  const [retryingMeta, setRetryingMeta] = useState(false);
+  const [metaRetryError, setMetaRetryError] = useState<string | null>(null);
+  const [workspaceWarnings, setWorkspaceWarnings] = useState<SessionGraphWarnings>();
+  const [workspaceError, setWorkspaceError] = useState<string | null>(null);
   const [recentErrors, setRecentErrors] = useState<SessionGraphRecallCard[]>([]);
   const [recentErrorsLoading, setRecentErrorsLoading] = useState(false);
+  const [dashboardError, setDashboardError] = useState<string | null>(null);
+  const [dashboardWarnings, setDashboardWarnings] = useState<SessionGraphWarnings>();
 
-  const [recallCards, setRecallCards] = useState<SessionGraphRecallCard[] | null>(null);
-  const [recallTotalChars, setRecallTotalChars] = useState(0);
-  const [recallEstimatedTokens, setRecallEstimatedTokens] = useState(0);
-  const [recallDegraded, setRecallDegraded] = useState(false);
-  const [recallRemoteErrors, setRecallRemoteErrors] = useState<SessionGraphRemoteError[]>([]);
-  const [hits, setHits] = useState<SessionGraphHit[] | null>(null);
-  const [touchedFiles, setTouchedFiles] = useState<SessionGraphTouchedFile[] | null>(null);
-  const [totalHits, setTotalHits] = useState(0);
-  const [truncated, setTruncated] = useState(false);
-
+  const [feed, setFeed] = useState<FeedPage>();
+  const [revision, setRevision] = useState(0);
   const [searching, setSearching] = useState(false);
   const [loadingMoreResults, setLoadingMoreResults] = useState(false);
+  const [feedError, setFeedError] = useState<string | null>(null);
+  const [continuationError, setContinuationError] = useState<string | null>(null);
   const [reindexing, setReindexing] = useState(false);
   const [reindexNotice, setReindexNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -135,6 +142,8 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
   const [sessionFilesLoading, setSessionFilesLoading] = useState(false);
   const [sessionTrace, setSessionTrace] = useState<SessionGraphTraceResponse | null>(null);
   const [sessionTraceLoading, setSessionTraceLoading] = useState(false);
+  const [filesError, setFilesError] = useState<string | null>(null);
+  const [traceError, setTraceError] = useState<string | null>(null);
   const filesCacheRef = useRef<Map<string, SessionGraphTouchedFile[]>>(new Map());
   const traceCacheRef = useRef<Map<string, SessionGraphTraceResponse | null>>(new Map());
 
@@ -147,13 +156,15 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
   const copyTimerRef = useRef<number | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const metaGenRef = useRef(0);
-  const feedGenRef = useRef(0);
-  const timelineGenRef = useRef(0);
+  const indexGenRef = useRef(0);
   const inspectorGenRef = useRef(0);
   const filesGenRef = useRef(0);
   const traceGenRef = useRef(0);
   const errorsGenRef = useRef(0);
+  const feedRequestGenRef = useRef(0);
   const selectedRef = useRef<SelectedTarget | null>(null);
+  const workbenchRef = useRef<HTMLDivElement | null>(null);
+  const focusTargetRef = useRef<string | null>(null);
   selectedRef.current = selected;
 
   useEffect(() => {
@@ -238,33 +249,26 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
   );
 
   const loadRecentErrors = useCallback(
-    async (node: string, schemaVersion?: number) => {
-      if (!online || (schemaVersion != null && schemaVersion < 6)) {
-        setRecentErrors([]);
-        setRecentErrorsLoading(false);
-        return;
-      }
-      if (schemaVersion == null) {
-        // Older v4/v5 daemons lack strict has_errors filtering; keep dashboard honest.
-        setRecentErrors([]);
-        setRecentErrorsLoading(false);
-        return;
-      }
+    async (node: string, schemaVersion?: number, retry?: SessionGraphRemoteError) => {
       const gen = ++errorsGenRef.current;
+      if (!online || schemaVersion == null || schemaVersion < 6) {
+        setRecentErrors([]);
+        setRecentErrorsLoading(false);
+        return;
+      }
       setRecentErrorsLoading(true);
+      setDashboardError(null);
       try {
         const res = await api.querySessionGraph<SessionGraphRecallResponse>({
-          operation: "recall",
-          query: "error failed 报错",
-          has_errors: true,
-          node: node.trim() || undefined,
-          limit: 5,
+          operation: "recall", query: errorsQuery, has_errors: true,
+          node: retry?.hubId ?? node, limit: 5,
         });
         if (errorsGenRef.current !== gen) return;
-        setRecentErrors(Array.isArray(res?.cards) ? res.cards : []);
-      } catch {
-        if (errorsGenRef.current !== gen) return;
-        setRecentErrors([]);
+        if (!Array.isArray(res.cards)) throw new Error("Invalid recent errors response");
+        setRecentErrors(prev => appendRows(retry ? prev : [], res.cards, retry?.hubId));
+        setDashboardWarnings(prev => mergeWarnings(retry ? prev : undefined, res, retry?.hubId));
+      } catch (err) {
+        if (errorsGenRef.current === gen) setDashboardError(errorText(err));
       } finally {
         if (errorsGenRef.current === gen) setRecentErrorsLoading(false);
       }
@@ -272,104 +276,101 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
     [online]
   );
 
-  // Node-aware metadata loader (fixes multi-machine nodeFilter split-brain)
+  const invalidateIndex = useCallback(() => {
+    ++metaGenRef.current;
+    ++errorsGenRef.current;
+    setRecentErrors([]);
+    setRecentErrorsLoading(false);
+    setDashboardError(null);
+    setDashboardWarnings(undefined);
+    setWorkspaces([]);
+    setWorkspaceError(null);
+    setWorkspaceWarnings(undefined);
+    setRetryingMeta(false);
+    setMetaRetryError(null);
+  }, []);
+
   const loadMeta = useCallback(
     async (node: string) => {
+      invalidateIndex();
+      const gen = metaGenRef.current;
+      setStatus(null);
+      setMetaError(null);
       if (!online) return;
-      const gen = ++metaGenRef.current;
-      const trimmedNode = node.trim() || undefined;
       try {
-        const st = await api.sessionGraphStatus(trimmedNode);
+        const st = await api.sessionGraphStatus(node);
         if (metaGenRef.current !== gen) return;
+        if (typeof st?.indexed !== "boolean") throw new Error("Invalid index status");
         setStatus(st);
-        if (st.indexed) {
-          const ws = await api.querySessionGraph<SessionGraphWorkspacesResponse>({
-            operation: "workspaces",
-            limit: 50,
-            node: trimmedNode,
-          });
-          if (metaGenRef.current !== gen) return;
-          setWorkspaces(Array.isArray(ws?.workspaces) ? ws.workspaces : []);
-          void loadRecentErrors(node, st.schemaVersion);
-        } else {
-          setWorkspaces([]);
-          setRecentErrors([]);
+        if (!st.indexed) {
+          invalidateIndex();
+          return;
         }
-      } catch {
-        // Graceful fallback
+        void loadRecentErrors(node, st.schemaVersion);
+      } catch (err) {
+        if (metaGenRef.current === gen) setMetaError(errorText(err));
+        return;
+      }
+      try {
+        const ws = await api.querySessionGraph<SessionGraphWorkspacesResponse>({
+          operation: "workspaces", limit: 50, node,
+        });
+        if (metaGenRef.current !== gen) return;
+        if (!Array.isArray(ws.workspaces)) throw new Error("Invalid workspaces response");
+        setWorkspaces(ws.workspaces);
+        setWorkspaceWarnings(ws);
+      } catch (err) {
+        if (metaGenRef.current === gen) setWorkspaceError(errorText(err));
       }
     },
-    [loadRecentErrors, online]
+    [invalidateIndex, loadRecentErrors, online]
   );
 
   useEffect(() => {
     void loadMeta(nodeFilter);
+    return () => {
+      ++metaGenRef.current;
+      ++errorsGenRef.current;
+      ++indexGenRef.current;
+    };
   }, [loadMeta, nodeFilter, syncing]);
 
-  const loadRecentTimeline = useCallback(
-    async (
-      src: string,
-      ws: string,
-      range: TimeRangeKey,
-      node: string,
-      offset = 0,
-      append = false
-    ) => {
-      if (!online || !status?.indexed) return;
-      const gen = ++timelineGenRef.current;
-      if (append) setLoadingMoreRecent(true);
-      else setLoadingRecent(true);
-      try {
-        const res = await api.querySessionGraph<SessionGraphTimelineResponse>({
-          operation: "timeline",
-          source: src.trim() || undefined,
-          workspace: ws.trim() || undefined,
-          since: computeSince(range),
-          node: node.trim() || undefined,
-          limit: TIMELINE_PAGE_SIZE,
-          offset,
-        });
-        if (timelineGenRef.current !== gen) return;
-        const list = Array.isArray(res?.sessions) ? res.sessions : [];
-        setRecentSessions((prev) =>
-          append
-            ? dedupeByKey([...prev, ...list], (s) => `${s.source}:${s.sessionId}`)
-            : list
-        );
-        setRecentTruncated(Boolean(res?.truncated));
-      } catch {
-        if (timelineGenRef.current !== gen) return;
-        if (!append) {
-          setRecentSessions([]);
-          setRecentTruncated(false);
-        }
-      } finally {
-        if (timelineGenRef.current === gen) {
-          setLoadingRecent(false);
-          setLoadingMoreRecent(false);
-        }
+  const retryMetaNode = async (hubId: string) => {
+    if (!online || retryingMeta) return;
+    const gen = metaGenRef.current;
+    setRetryingMeta(true);
+    setMetaRetryError(null);
+    try {
+      // Aggregate statistics cannot be reconstructed by adding one node's
+      // counters. Refresh only the affected aggregate after the node recovers.
+      if (status?.remoteErrors?.some(error => error.hubId === hubId)) {
+        const peer = await api.sessionGraphStatus(hubId);
+        if (metaGenRef.current !== gen) return;
+        const fresh = nodeFilter === hubId ? peer : await api.sessionGraphStatus(nodeFilter);
+        if (metaGenRef.current !== gen) return;
+        if (typeof fresh?.indexed !== "boolean") throw new Error("Invalid index status");
+        if (!fresh.indexed) invalidateIndex();
+        setStatus(fresh);
+        if (!fresh.indexed) return;
       }
-    },
-    [online, status?.indexed]
-  );
-
-  useEffect(() => {
-    if (!activeQuery && !errorsOnly && searchMode !== "touched" && status?.indexed && online) {
-      void loadRecentTimeline(sourceFilter, workspaceFilter, timeRange, nodeFilter, 0, false);
+      if (workspaceWarnings?.remoteErrors?.some(error => error.hubId === hubId)) {
+        const read = (node: string) => api.querySessionGraph<SessionGraphWorkspacesResponse>({
+          operation: "workspaces", limit: 50, node,
+        });
+        const peer = await read(hubId);
+        if (metaGenRef.current !== gen) return;
+        const fresh = nodeFilter === hubId ? peer : await read(nodeFilter);
+        if (metaGenRef.current !== gen) return;
+        if (!Array.isArray(fresh.workspaces)) throw new Error("Invalid workspaces response");
+        setWorkspaces(fresh.workspaces);
+        setWorkspaceWarnings(fresh);
+      }
+    } catch (err) {
+      if (metaGenRef.current === gen) setMetaRetryError(errorText(err));
+    } finally {
+      if (metaGenRef.current === gen) setRetryingMeta(false);
     }
-  }, [
-    activeQuery,
-    errorsOnly,
-    loadRecentTimeline,
-    nodeFilter,
-    online,
-    searchMode,
-    sourceFilter,
-    status?.indexed,
-    syncing,
-    timeRange,
-    workspaceFilter,
-  ]);
+  };
 
   const scrollToAnchor = useCallback((smooth = true) => {
     const container = inspectorScrollRef.current;
@@ -381,6 +382,8 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
 
   // Lazy-load Files sub-tab only when clicked (cached per node+sessionId)
   const ensureSessionFiles = useCallback(async (target: SelectedTarget) => {
+    if (!online) return;
+    setFilesError(null);
     const key = buildSessionCacheKey(target.sessionId, target.node);
     if (filesCacheRef.current.has(key)) {
       setSessionFiles(filesCacheRef.current.get(key) ?? []);
@@ -397,22 +400,21 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
         limit: 60,
         node: target.node,
       });
-      const files = Array.isArray(res?.files) ? res.files : [];
-      filesCacheRef.current.set(key, files);
-      if (filesGenRef.current === gen && selectedRef.current?.sessionId === target.sessionId) {
-        setSessionFiles(files);
-      }
-    } catch {
-      if (filesGenRef.current === gen && selectedRef.current?.sessionId === target.sessionId) {
-        setSessionFiles([]);
-      }
+      if (filesGenRef.current !== gen) return;
+      if (!Array.isArray(res.files)) throw new Error("Invalid session files response");
+      filesCacheRef.current.set(key, res.files);
+      setSessionFiles(res.files);
+    } catch (err) {
+      if (filesGenRef.current === gen) setFilesError(errorText(err));
     } finally {
       if (filesGenRef.current === gen) setSessionFilesLoading(false);
     }
-  }, []);
+  }, [online]);
 
   // Lazy-load Lineage sub-tab only when clicked (cached per node+sessionId)
   const ensureSessionTrace = useCallback(async (target: SelectedTarget) => {
+    if (!online) return;
+    setTraceError(null);
     const key = buildSessionCacheKey(target.sessionId, target.node);
     if (traceCacheRef.current.has(key)) {
       setSessionTrace(traceCacheRef.current.get(key) ?? null);
@@ -429,18 +431,16 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
         depth: 3,
         node: target.node,
       });
+      if (traceGenRef.current !== gen) return;
+      if (!res || res.operation !== "trace") throw new Error("Invalid lineage response");
       traceCacheRef.current.set(key, res);
-      if (traceGenRef.current === gen && selectedRef.current?.sessionId === target.sessionId) {
-        setSessionTrace(res);
-      }
-    } catch {
-      if (traceGenRef.current === gen && selectedRef.current?.sessionId === target.sessionId) {
-        setSessionTrace(null);
-      }
+      setSessionTrace(res);
+    } catch (err) {
+      if (traceGenRef.current === gen) setTraceError(errorText(err));
     } finally {
       if (traceGenRef.current === gen) setSessionTraceLoading(false);
     }
-  }, []);
+  }, [online]);
 
   const handleInspectorTabChange = useCallback(
     (tab: InspectorTab) => {
@@ -458,6 +458,11 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
       target: SelectedTarget,
       opts?: { foldTools?: boolean; turns?: number; maxChars?: number; resetTab?: boolean }
     ) => {
+      if (!online) return;
+      if (!target.node && nodeFilter.toLowerCase() === "all") {
+        setErrorMsg("Choose a single node to open this untagged session.");
+        return;
+      }
       const nextFold = opts?.foldTools ?? inspectorFoldTools;
       const nextTurns = opts?.turns ?? windowTurns;
       const nextBudget = opts?.maxChars ?? budgetChars;
@@ -478,6 +483,8 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
 
       if (opts?.resetTab || isNewSession) {
         setInspectorTab("context");
+        setFilesError(null);
+        setTraceError(null);
         // Cancel any in-flight sub-tab requests from the previous session
         filesGenRef.current += 1;
         traceGenRef.current += 1;
@@ -498,7 +505,7 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
                 around_seq: target.aroundSeq,
                 window_turns: nextTurns,
                 fold_tools: nextFold,
-                max_chars: nextBudget,
+                ...(nextBudget > 0 ? { max_chars: nextBudget } : {}),
                 node: target.node,
               }
             : {
@@ -506,12 +513,12 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
                 session_id: target.sessionId,
                 start_seq: 0,
                 fold_tools: nextFold,
-                max_chars: nextBudget,
+                ...(nextBudget > 0 ? { max_chars: nextBudget } : {}),
                 node: target.node,
               };
         const res = await api.querySessionGraph<SessionGraphSessionResponse>(payload);
         if (inspectorGenRef.current !== gen) return;
-        setInspectorData(res);
+        setInspectorData(mergeWindow(res, payload, null));
         if (target.anchorStartSeq >= 0) {
           window.requestAnimationFrame(() => {
             window.requestAnimationFrame(() => scrollToAnchor(false));
@@ -526,7 +533,7 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
         }
       }
     },
-    [budgetChars, inspectorFoldTools, scrollToAnchor, windowTurns]
+    [budgetChars, inspectorFoldTools, nodeFilter, online, scrollToAnchor, windowTurns]
   );
 
   const handleCloseInspector = useCallback(() => {
@@ -544,10 +551,20 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
     setSessionTrace(null);
     setSessionFilesLoading(false);
     setSessionTraceLoading(false);
+    const key = focusTargetRef.current;
+    focusTargetRef.current = null;
+    if (key) {
+      window.requestAnimationFrame(() => {
+        if (selectedRef.current) return;
+        const cards = workbenchRef.current?.querySelectorAll<HTMLElement>("[data-memory-row]");
+        Array.from(cards ?? []).find(card => card.dataset.memoryRow === key)?.focus();
+      });
+    }
   }, []);
 
   const handleSelectRecallCard = useCallback(
     (card: SessionGraphRecallCard, rowKey: string) => {
+      focusTargetRef.current = rowKey;
       void fetchInspector({
         rowKey,
         sessionId: card.sessionId,
@@ -565,6 +582,7 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
 
   const handleSelectHit = useCallback(
     (hit: SessionGraphHit, rowKey: string) => {
+      focusTargetRef.current = rowKey;
       void fetchInspector({
         rowKey,
         sessionId: hit.sessionId,
@@ -582,9 +600,9 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
 
   const handleSelectRecent = useCallback(
     (sess: SessionGraphTimelineSession) => {
-      const nodeMeta = sess as unknown as { nodeId?: string; peerPrefix?: string };
+      focusTargetRef.current = feedKey(sess);
       void fetchInspector({
-        rowKey: `recent:${sess.source}:${sess.sessionId}`,
+        rowKey: feedKey(sess),
         sessionId: sess.sessionId,
         source: sess.source,
         title: sess.title || t.sessiongraph.untitledSession,
@@ -592,7 +610,7 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
         aroundSeq: null,
         anchorStartSeq: -1,
         anchorEndSeq: -1,
-        node: resolveTargetNode(nodeMeta, nodeFilter),
+        node: resolveTargetNode(sess, nodeFilter),
       });
     },
     [fetchInspector, nodeFilter, t.sessiongraph.untitledSession]
@@ -609,494 +627,201 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
         aroundSeq: null,
         anchorStartSeq: -1,
         anchorEndSeq: -1,
-        node: node || (nodeFilter !== "local" && nodeFilter !== "all" ? nodeFilter : undefined),
+        node: resolveTargetNode({ nodeId: node }, nodeFilter),
       });
     },
     [fetchInspector, nodeFilter]
   );
 
-  const runSearch = useCallback(
-    async (opts?: {
-      query?: string;
-      mode?: SearchMode;
-      source?: string;
-      workspace?: string;
-      range?: TimeRangeKey;
-      node?: string;
-      role?: string;
-      hasErrors?: boolean;
-      recordHistory?: boolean;
-    }) => {
-      const nextQ = (opts?.query ?? query).trim();
-      const nextMode = opts?.mode ?? searchMode;
-      const nextSource = (opts?.source ?? sourceFilter).trim();
-      const nextWorkspace = (opts?.workspace ?? workspaceFilter).trim();
-      const nextRange = opts?.range ?? timeRange;
-      const nextNode = (opts?.node ?? nodeFilter).trim();
-      const nextRole = (opts?.role ?? roleFilter).trim();
-      const nextErrorsOnly = opts?.hasErrors ?? errorsOnly;
+  const operation = searchMode === "touched" || activeQuery ? searchMode : "timeline";
+  const request = useMemo<FeedRequest>(() => {
+    const limit = {
+      timeline: TIMELINE_PAGE_SIZE, touched: TOUCHED_PAGE_SIZE,
+      recall: RECALL_PAGE_SIZE, search: SEARCH_PAGE_SIZE,
+    }[operation];
+    return {
+      operation, limit, node: nodeFilter,
+      query: activeQuery || undefined,
+      source: sourceFilter.trim() || undefined,
+      workspace: workspaceFilter.trim() || undefined,
+      since: computeSince(timeRange),
+      has_errors: operation === "recall" && errorsOnly ? true : undefined,
+      kinds: operation === "search" && roleFilter ? [roleFilter] : undefined,
+      dedupe_by_session: operation === "search" ? true : undefined,
+    };
+  }, [operation, activeQuery, sourceFilter, workspaceFilter, timeRange, nodeFilter, roleFilter, errorsOnly, revision]);
 
-      if (nextMode === "touched") {
-        const gen = ++feedGenRef.current;
-        setSearching(true);
-        setLoadingMoreResults(false);
-        setErrorMsg(null);
-        setActiveQuery(nextQ);
-        if (opts?.recordHistory && nextQ) pushRecentSearch(nextQ);
-        try {
-          const res = await api.querySessionGraph<SessionGraphTouchedResponse>({
-            operation: "touched",
-            query: nextQ || undefined,
-            source: nextSource || undefined,
-            workspace: nextWorkspace || undefined,
-            since: computeSince(nextRange),
-            node: nextNode || undefined,
-            limit: TOUCHED_PAGE_SIZE,
-            offset: 0,
-          });
-          if (feedGenRef.current !== gen) return;
-          setRecallCards(null);
-          setHits(null);
-          setTouchedFiles(Array.isArray(res?.files) ? res.files : []);
-          setTotalHits(typeof res?.total === "number" ? res.total : 0);
-          setTruncated(Boolean(res?.truncated));
-        } catch (err) {
-          if (feedGenRef.current !== gen) return;
-          setErrorMsg(err instanceof Error ? err.message : String(err));
-          setTouchedFiles([]);
-          setTotalHits(0);
-          setTruncated(false);
-        } finally {
-          if (feedGenRef.current === gen) setSearching(false);
-        }
-        return;
-      }
+  const resetFeed = useCallback(() => {
+    ++feedRequestGenRef.current;
+    setFeed(undefined);
+    setFeedError(null);
+    setContinuationError(null);
+    setSearching(false);
+    setLoadingMoreResults(false);
+  }, []);
 
-      const effectiveRecallErrorsQuery =
-        nextMode === "recall" && nextErrorsOnly && !nextQ ? "error failed 报错" : nextQ;
-
-      if (!effectiveRecallErrorsQuery) {
-        feedGenRef.current += 1;
-        setActiveQuery("");
-        setRecallCards(null);
-        setHits(null);
-        setTouchedFiles(null);
-        setRecallTotalChars(0);
-        setRecallEstimatedTokens(0);
-        setRecallDegraded(false);
-        setRecallRemoteErrors([]);
-        setTotalHits(0);
-        setTruncated(false);
-        setErrorMsg(null);
-        setSearching(false);
-        setLoadingMoreResults(false);
-        void loadRecentTimeline(nextSource, nextWorkspace, nextRange, nextNode, 0, false);
-        return;
-      }
-
-      const gen = ++feedGenRef.current;
-      setSearching(true);
-      setLoadingMoreResults(false);
-      setErrorMsg(null);
-      setActiveQuery(nextQ || effectiveRecallErrorsQuery);
-      if (opts?.recordHistory !== false && nextQ) {
-        pushRecentSearch(nextQ);
-      }
-
-      try {
-        if (nextMode === "recall") {
-          const res = await api.querySessionGraph<SessionGraphRecallResponse>({
-            operation: "recall",
-            query: effectiveRecallErrorsQuery,
-            source: nextSource || undefined,
-            workspace: nextWorkspace || undefined,
-            since: computeSince(nextRange),
-            has_errors: nextErrorsOnly ? true : undefined,
-            node: nextNode || undefined,
-            limit: RECALL_PAGE_SIZE,
-            offset: 0,
-          });
-          if (feedGenRef.current !== gen) return;
-          const cards = Array.isArray(res?.cards) ? res.cards : [];
-          setHits(null);
-          setTouchedFiles(null);
-          setRecallCards(cards);
-          setRecallTotalChars(typeof res?.totalChars === "number" ? res.totalChars : 0);
-          setRecallEstimatedTokens(
-            typeof res?.estimatedTokens === "number" ? res.estimatedTokens : 0
-          );
-          setRecallDegraded(Boolean(res?.degraded));
-          setRecallRemoteErrors(Array.isArray(res?.remoteErrors) ? res.remoteErrors : []);
-          setTotalHits(typeof res?.total === "number" ? res.total : cards.length);
-          setTruncated(Boolean(res?.truncated));
-
-          if (cards.length > 0 && window.innerWidth > 1020) {
-            const first = cards[0];
-            void fetchInspector({
-              rowKey: `recall:${first.source}:${first.sessionId}:${first.chunkIdx}:${first.startSeq}:0`,
-              sessionId: first.sessionId,
-              source: first.source,
-              title: first.title || t.sessiongraph.untitledSession,
-              workspace: first.workspace,
-              aroundSeq: Math.floor((first.startSeq + first.endSeq) / 2),
-              anchorStartSeq: first.startSeq,
-              anchorEndSeq: first.endSeq,
-              node: resolveTargetNode(first, nextNode),
-            });
-          } else if (cards.length === 0) {
-            handleCloseInspector();
-          }
-        } else {
-          const res = await api.querySessionGraph<SessionGraphSearchResponse>({
-            operation: "search",
-            query: nextQ,
-            source: nextSource || undefined,
-            workspace: nextWorkspace || undefined,
-            since: computeSince(nextRange),
-            kinds: nextRole ? [nextRole] : undefined,
-            node: nextNode || undefined,
-            limit: SEARCH_PAGE_SIZE,
-            offset: 0,
-            dedupe_by_session: true,
-          });
-          if (feedGenRef.current !== gen) return;
-          const found = Array.isArray(res?.hits) ? res.hits : [];
-          setRecallCards(null);
-          setTouchedFiles(null);
-          setRecallTotalChars(0);
-          setRecallEstimatedTokens(0);
-          setRecallDegraded(false);
-          setRecallRemoteErrors([]);
-          setHits(found);
-          setTotalHits(typeof res?.total === "number" ? res.total : found.length);
-          setTruncated(Boolean(res?.truncated));
-
-          if (found.length > 0 && window.innerWidth > 1020) {
-            const first = found[0];
-            void fetchInspector({
-              rowKey: `hit:${first.source}:${first.sessionId}:${first.seq}:0`,
-              sessionId: first.sessionId,
-              source: first.source,
-              title: first.title || t.sessiongraph.untitledSession,
-              workspace: first.workspace,
-              aroundSeq: first.seq,
-              anchorStartSeq: first.seq,
-              anchorEndSeq: first.seq,
-              node: resolveTargetNode(first, nextNode),
-            });
-          } else if (found.length === 0) {
-            handleCloseInspector();
-          }
-        }
-      } catch (err) {
-        if (feedGenRef.current !== gen) return;
-        setErrorMsg(err instanceof Error ? err.message : String(err));
-        if (nextMode === "recall") {
-          setHits(null);
-          setTouchedFiles(null);
-          setRecallCards([]);
-        } else {
-          setRecallCards(null);
-          setTouchedFiles(null);
-          setHits([]);
-        }
-        setTotalHits(0);
-        setTruncated(false);
-      } finally {
-        if (feedGenRef.current === gen) setSearching(false);
-      }
-    },
-    [
-      errorsOnly,
-      fetchInspector,
-      handleCloseInspector,
-      loadRecentTimeline,
-      nodeFilter,
-      pushRecentSearch,
-      query,
-      roleFilter,
-      searchMode,
-      sourceFilter,
-      t.sessiongraph.untitledSession,
-      timeRange,
-      workspaceFilter,
-    ]
-  );
-
-  // List pagination (`offset`) for recall, search, and touched
-  const handleLoadMoreResults = useCallback(async () => {
-    if (!online || searching || loadingMoreResults || !truncated) return;
-    const gen = feedGenRef.current;
-    setLoadingMoreResults(true);
+  const runSearch = useCallback((term: string, mode: SearchMode, onlyErrors: boolean, record = false) => {
+    if (!online) return;
+    const clean = term.trim();
     setErrorMsg(null);
-    const trimmedSource = sourceFilter.trim() || undefined;
-    const trimmedWs = workspaceFilter.trim() || undefined;
-    const trimmedNode = nodeFilter.trim() || undefined;
-    const since = computeSince(timeRange);
+    resetFeed();
+    setSearchMode(mode);
+    setErrorsOnly(mode === "recall" && onlyErrors);
+    setActiveQuery(mode === "recall" && onlyErrors && !clean ? errorsQuery : clean);
+    setRevision(value => value + 1);
+    if (record && clean) pushRecentSearch(clean);
+  }, [online, pushRecentSearch, resetFeed]);
 
+  const loadPage = useCallback(async (
+    snapshot: FeedRequest, offset: number, previous?: FeedPage, retry?: SessionGraphRemoteError,
+  ) => {
+    if (!online) return;
+    const gen = ++feedRequestGenRef.current;
+    setSearching(!previous);
+    setLoadingMoreResults(!!previous);
+    setFeedError(null);
+    setContinuationError(null);
     try {
-      if (searchMode === "touched" && touchedFiles) {
-        const res = await api.querySessionGraph<SessionGraphTouchedResponse>({
-          operation: "touched",
-          query: activeQuery || undefined,
-          source: trimmedSource,
-          workspace: trimmedWs,
-          since,
-          node: trimmedNode,
-          limit: TOUCHED_PAGE_SIZE,
-          offset: touchedFiles.length,
-        });
-        if (feedGenRef.current !== gen) return;
-        const more = Array.isArray(res?.files) ? res.files : [];
-        setTouchedFiles((prev) =>
-          dedupeByKey([...(prev ?? []), ...more], (f) => f.path)
-        );
-        if (typeof res?.total === "number") setTotalHits(res.total);
-        setTruncated(more.length > 0 && Boolean(res?.truncated));
-      } else if (searchMode === "recall" && recallCards) {
-        const res = await api.querySessionGraph<SessionGraphRecallResponse>({
-          operation: "recall",
-          query: activeQuery,
-          source: trimmedSource,
-          workspace: trimmedWs,
-          since,
-          has_errors: errorsOnly ? true : undefined,
-          node: trimmedNode,
-          limit: RECALL_PAGE_SIZE,
-          offset: recallCards.length,
-        });
-        if (feedGenRef.current !== gen) return;
-        const more = Array.isArray(res?.cards) ? res.cards : [];
-        setRecallCards((prev) =>
-          dedupeByKey(
-            [...(prev ?? []), ...more],
-            (c) => `${c.source}:${c.sessionId}:${c.chunkIdx}:${c.startSeq}`
-          )
-        );
-        setRecallTotalChars((prev) => prev + (res?.totalChars ?? 0));
-        setRecallEstimatedTokens((prev) => prev + (res?.estimatedTokens ?? 0));
-        if (typeof res?.total === "number") setTotalHits(res.total);
-        setTruncated(more.length > 0 && Boolean(res?.truncated));
-      } else if (searchMode === "search" && hits) {
-        const res = await api.querySessionGraph<SessionGraphSearchResponse>({
-          operation: "search",
-          query: activeQuery,
-          source: trimmedSource,
-          workspace: trimmedWs,
-          since,
-          kinds: roleFilter ? [roleFilter] : undefined,
-          node: trimmedNode,
-          limit: SEARCH_PAGE_SIZE,
-          offset: hits.length,
-          dedupe_by_session: true,
-        });
-        if (feedGenRef.current !== gen) return;
-        const more = Array.isArray(res?.hits) ? res.hits : [];
-        setHits((prev) =>
-          dedupeByKey(
-            [...(prev ?? []), ...more],
-            (h) => `${h.source}:${h.sessionId}:${h.seq}`
-          )
-        );
-        if (typeof res?.total === "number") setTotalHits(res.total);
-        setTruncated(more.length > 0 && Boolean(res?.truncated));
+      const response = await api.querySessionGraph<FeedResponse>({
+        ...snapshot, offset, node: retry?.hubId ?? snapshot.node,
+      });
+      if (gen !== feedRequestGenRef.current) return;
+      if (response.operation !== snapshot.operation) throw new Error("Invalid memory response");
+      const page = readFeedPage(response, offset, previous, retry?.hubId);
+      setFeed(page);
+      if (!previous && window.innerWidth > 1020) {
+        const card = page.cards[0];
+        const hit = page.hits[0];
+        if (card) handleSelectRecallCard(card, feedKey(card));
+        else if (hit) handleSelectHit(hit, feedKey(hit));
       }
     } catch (err) {
-      if (feedGenRef.current !== gen) return;
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      if (gen !== feedRequestGenRef.current) return;
+      if (previous) {
+        setContinuationError(errorText(err));
+      } else {
+        setFeed(undefined);
+        setFeedError(errorText(err));
+      }
     } finally {
-      if (feedGenRef.current === gen) setLoadingMoreResults(false);
+      if (gen === feedRequestGenRef.current) {
+        setSearching(false);
+        setLoadingMoreResults(false);
+      }
     }
-  }, [
-    activeQuery,
-    errorsOnly,
-    hits,
-    loadingMoreResults,
-    nodeFilter,
-    online,
-    recallCards,
-    roleFilter,
-    searchMode,
-    searching,
-    sourceFilter,
-    timeRange,
-    touchedFiles,
-    truncated,
-    workspaceFilter,
-  ]);
+  }, [online, handleSelectHit, handleSelectRecallCard]);
+
+  // Changing the Inspector's fold or budget settings must not resubmit the feed.
+  const loadPageRef = useRef(loadPage);
+  loadPageRef.current = loadPage;
+  useEffect(() => {
+    resetFeed();
+    focusTargetRef.current = null;
+    handleCloseInspector();
+    if (online && status?.indexed) void loadPageRef.current(request, 0);
+    return () => { ++feedRequestGenRef.current; };
+  }, [request, status?.indexed, online, resetFeed, handleCloseInspector]);
+
+  useEffect(() => {
+    if (!online) {
+      setSharePayload(null);
+      setErrorMsg(null);
+      setReindexNotice(null);
+    }
+    setReindexing(false);
+  }, [online, nodeFilter, syncing]);
+
+  const handleLoadMoreResults = () => {
+    if (!feed || searching || loadingMoreResults) return;
+    const offset = feed.retryOffset ?? feed.nextOffset;
+    if (offset != null) void loadPage(request, offset, feed);
+  };
+
+  const retryFeedNode = (error: SessionGraphRemoteError) => {
+    if (feed && !loadingMoreResults) void loadPage(request, 0, feed, error);
+  };
 
   // Keyboard shortcuts: Cmd/Ctrl+K focus, Up/Down navigate cards, Esc close/clear
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (sharePayload) return;
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+      const action = memoryShortcut(e);
+      if (!action) return;
+      if (action === "focus") {
         e.preventDefault();
         searchInputRef.current?.focus();
         searchInputRef.current?.select();
         return;
       }
-
-      const targetTag = (e.target as HTMLElement | null)?.tagName;
-      const inInput = targetTag === "INPUT" || targetTag === "TEXTAREA" || targetTag === "SELECT";
-
-      if (e.key === "Escape") {
+      if (action === "escape") {
         if (selected) {
+          e.preventDefault();
           handleCloseInspector();
-        } else if (inInput && query) {
+        } else if (online && e.target === searchInputRef.current && query) {
+          e.preventDefault();
           setQuery("");
-          void runSearch({ query: "", recordHistory: false });
+          runSearch("", searchMode, errorsOnly);
         }
         return;
       }
-
-      if (inInput) return;
-      if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
-
-      const delta = e.key === "ArrowDown" ? 1 : -1;
-      if (recallCards && recallCards.length > 0) {
-        const keys = recallCards.map(
-          (c, i) => `recall:${c.source}:${c.sessionId}:${c.chunkIdx}:${c.startSeq}:${i}`
-        );
-        const curIdx = selected ? keys.indexOf(selected.rowKey) : -1;
-        const nextIdx =
-          curIdx === -1 ? 0 : (curIdx + delta + recallCards.length) % recallCards.length;
-        e.preventDefault();
-        handleSelectRecallCard(recallCards[nextIdx], keys[nextIdx]);
-      } else if (hits && hits.length > 0) {
-        const keys = hits.map((h, i) => `hit:${h.source}:${h.sessionId}:${h.seq}:${i}`);
-        const curIdx = selected ? keys.indexOf(selected.rowKey) : -1;
-        const nextIdx = curIdx === -1 ? 0 : (curIdx + delta + hits.length) % hits.length;
-        e.preventDefault();
-        handleSelectHit(hits[nextIdx], keys[nextIdx]);
-      } else if (!activeQuery && searchMode !== "touched" && recentSessions.length > 0) {
-        const keys = recentSessions.map((s) => `recent:${s.source}:${s.sessionId}`);
-        const curIdx = selected ? keys.indexOf(selected.rowKey) : -1;
-        const nextIdx =
-          curIdx === -1 ? 0 : (curIdx + delta + recentSessions.length) % recentSessions.length;
-        e.preventDefault();
-        handleSelectRecent(recentSessions[nextIdx]);
-      }
+      if (!online || searching || !feed) return;
+      const items = [...feed.cards, ...feed.hits, ...feed.sessions];
+      if (!items.length) return;
+      const index = items.findIndex(item => feedKey(item) === selected?.rowKey);
+      const delta = action === "next" ? 1 : -1;
+      const item = items[index < 0 ? 0 : (index + delta + items.length) % items.length];
+      e.preventDefault();
+      if ("chunkIdx" in item) handleSelectRecallCard(item, feedKey(item));
+      else if ("seq" in item) handleSelectHit(item, feedKey(item));
+      else handleSelectRecent(item);
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
-    activeQuery,
-    handleCloseInspector,
-    handleSelectHit,
-    handleSelectRecallCard,
-    handleSelectRecent,
-    hits,
-    query,
-    recallCards,
-    recentSessions,
-    runSearch,
-    searchMode,
-    selected,
-    sharePayload,
+    errorsOnly, feed, handleCloseInspector, handleSelectHit, handleSelectRecallCard,
+    handleSelectRecent, online, query, runSearch, searching, searchMode, selected, sharePayload,
   ]);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    void runSearch({ recordHistory: true });
+    runSearch(query, searchMode, errorsOnly, true);
   };
 
-  const handleModeChange = (nextMode: SearchMode) => {
-    if (nextMode === searchMode) return;
-    setSearchMode(nextMode);
-    if (nextMode === "touched") {
-      void runSearch({ mode: "touched", query, recordHistory: false });
-    } else if (query.trim()) {
-      void runSearch({ mode: nextMode, query, recordHistory: false });
-    } else if (nextMode === "recall" && errorsOnly) {
-      void runSearch({ mode: "recall", query: "", hasErrors: true, recordHistory: false });
-    } else {
-      setTouchedFiles(null);
-      setActiveQuery("");
-      setRecallCards(null);
-      setHits(null);
-      setTruncated(false);
-    }
+  const handleModeChange = (mode: SearchMode) => {
+    if (mode !== searchMode) runSearch(query, mode, false);
   };
 
   const handleTraceFile = (filePath: string) => {
     const keyword = shortBaseName(filePath);
     setQuery(keyword);
-    setSearchMode("touched");
-    void runSearch({ query: keyword, mode: "touched", recordHistory: true });
+    runSearch(keyword, "touched", false, true);
   };
 
-  const handleSourceChange = (nextSource: string) => {
-    setSourceFilter(nextSource);
-    if (activeQuery || errorsOnly || searchMode === "touched") {
-      void runSearch({ source: nextSource, recordHistory: false });
-    }
-  };
-
-  const handleWorkspaceChange = (nextWs: string) => {
-    setWorkspaceFilter(nextWs);
-    if (activeQuery || errorsOnly || searchMode === "touched") {
-      void runSearch({ workspace: nextWs, recordHistory: false });
-    }
-  };
-
-  const handleTimeRangeChange = (nextRange: TimeRangeKey) => {
-    if (nextRange === timeRange) return;
-    setTimeRange(nextRange);
-    if (activeQuery || errorsOnly || searchMode === "touched") {
-      void runSearch({ range: nextRange, recordHistory: false });
-    }
-  };
-
-  const handleNodeChange = (nextNode: string) => {
-    setNodeFilter(nextNode);
-    if (activeQuery || errorsOnly || searchMode === "touched") {
-      void runSearch({ node: nextNode, recordHistory: false });
-    }
-  };
-
-  const handleRoleChange = (nextRole: string) => {
-    setRoleFilter(nextRole);
-    if (activeQuery && searchMode === "search") {
-      void runSearch({ role: nextRole, mode: "search", recordHistory: false });
-    }
-  };
-
-  const handleErrorsOnlyChange = (nextErrorsOnly: boolean) => {
-    setErrorsOnly(nextErrorsOnly);
-    void runSearch({ hasErrors: nextErrorsOnly, mode: "recall", recordHistory: false });
+  const handleNodeChange = (node: string) => {
+    if (node === nodeFilter || !online) return;
+    invalidateIndex();
+    setStatus(null);
+    resetFeed();
+    setNodeFilter(node);
   };
 
   const handleResetFilters = () => {
     setSourceFilter("");
     setWorkspaceFilter("");
     setTimeRange("all");
-    setNodeFilter("local");
+    handleNodeChange("local");
     setRoleFilter("");
-    setErrorsOnly(false);
-    if (activeQuery || errorsOnly || searchMode === "touched") {
-      void runSearch({
-        source: "",
-        workspace: "",
-        range: "all",
-        node: "local",
-        role: "",
-        hasErrors: false,
-        recordHistory: false,
-      });
-    }
+    runSearch(query, searchMode, false);
   };
 
   const handleClearQuery = () => {
     setQuery("");
-    if (searchMode === "touched") {
-      void runSearch({ query: "", mode: "touched", recordHistory: false });
-    } else {
-      void runSearch({ query: "", recordHistory: false });
-    }
+    runSearch("", searchMode, errorsOnly);
   };
 
   const handleReindex = async () => {
-    if (reindexing) return;
+    if (!online || reindexing) return;
+    const gen = ++indexGenRef.current;
     setReindexing(true);
     setErrorMsg(null);
     setReindexNotice(null);
@@ -1105,6 +830,7 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
         operation: "index",
         node: nodeFilter.trim() || undefined,
       });
+      if (indexGenRef.current !== gen) return;
       filesCacheRef.current.clear();
       traceCacheRef.current.clear();
       setReindexNotice(
@@ -1117,21 +843,17 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
         })
       );
       await loadMeta(nodeFilter);
-      if (activeQuery || errorsOnly || searchMode === "touched") {
-        await runSearch({ recordHistory: false });
-      } else {
-        await loadRecentTimeline(sourceFilter, workspaceFilter, timeRange, nodeFilter, 0, false);
-      }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      if (indexGenRef.current === gen) setErrorMsg(errorText(err));
     } finally {
-      setReindexing(false);
+      if (indexGenRef.current === gen) setReindexing(false);
     }
   };
 
-  // Upward L3 pagination (`before_seq: prevSeq`) with scroll-position preservation
+  // Preserve scroll position when prepending the previous context window.
   const handleLoadEarlierWindow = useCallback(async () => {
     if (
+      !online ||
       !selected ||
       !inspectorData ||
       inspectorData.prevSeq == null ||
@@ -1141,7 +863,8 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
       return;
     }
     const gen = inspectorGenRef.current;
-    const prevSeq = inspectorData.prevSeq;
+    const before = earlierBoundary(inspectorData);
+    if (before == null) return;
     const container = inspectorScrollRef.current;
     const prevScrollHeight = container?.scrollHeight ?? 0;
     const prevScrollTop = container?.scrollTop ?? 0;
@@ -1152,39 +875,16 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
       const earlier = await api.querySessionGraph<SessionGraphSessionResponse>({
         operation: "session",
         session_id: selected.sessionId,
-        before_seq: prevSeq,
+        before_seq: before,
         fold_tools: inspectorFoldTools,
-        max_chars: budgetChars,
+        ...(budgetChars > 0 ? { max_chars: budgetChars } : {}),
         node: selected.node,
       });
       if (inspectorGenRef.current !== gen) return;
-      setInspectorData((prev) => {
-        if (!prev) return earlier;
-        const earlierEntries = Array.isArray(earlier.entries) ? earlier.entries : [];
-        const stuckSamePrevSeq =
-          earlierEntries.length === 0 && earlier.prevSeq === prevSeq;
-        const mergedEntries = dedupeByKey(
-          [...earlierEntries, ...prev.entries],
-          (e) => String(e.seq)
-        );
-        const firstSeq =
-          mergedEntries.length > 0 ? mergedEntries[0].seq : prev.window.startSeq;
-        return {
-          ...prev,
-          entries: mergedEntries,
-          prevSeq: stuckSamePrevSeq ? null : earlier.prevSeq ?? null,
-          usedChars: prev.usedChars + (earlier.usedChars ?? 0),
-          budgetChars:
-            budgetChars === 0 ? 0 : prev.budgetChars + (earlier.budgetChars ?? 0),
-          window: {
-            ...prev.window,
-            startSeq: earlier.window?.startSeq ?? firstSeq ?? prev.window.startSeq,
-          },
-        };
-      });
+      setInspectorData(prev => prev ? mergeWindow(earlier, { before_seq: before }, prev) : prev);
       window.requestAnimationFrame(() => {
         const el = inspectorScrollRef.current;
-        if (!el) return;
+        if (!el || gen !== inspectorGenRef.current) return;
         const deltaHeight = el.scrollHeight - prevScrollHeight;
         el.scrollTop = prevScrollTop + Math.max(0, deltaHeight);
       });
@@ -1195,6 +895,7 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
       if (inspectorGenRef.current === gen) setInspectorLoadingEarlier(false);
     }
   }, [
+    online,
     budgetChars,
     inspectorData,
     inspectorFoldTools,
@@ -1203,9 +904,10 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
     selected,
   ]);
 
-  // Downward L3 pagination (fixes P0 deadlock + P0 budgetChars===0 overwrite)
+  // Preserve the original upper bound when appending to an anchored window.
   const handleLoadMoreWindow = useCallback(async () => {
     if (
+      !online ||
       !selected ||
       !inspectorData ||
       !inspectorData.truncated ||
@@ -1227,39 +929,11 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
         start_seq: nextSeq,
         end_seq: endSeq,
         fold_tools: inspectorFoldTools,
-        max_chars: budgetChars,
+        ...(budgetChars > 0 ? { max_chars: budgetChars } : {}),
         node: selected.node,
       });
       if (inspectorGenRef.current !== gen) return;
-      setInspectorData((prev) => {
-        if (!prev) return more;
-        const moreEntries = Array.isArray(more.entries) ? more.entries : [];
-        const stuckSameNextSeq = moreEntries.length === 0 && more.nextSeq === nextSeq;
-        const mergedEntries = dedupeByKey(
-          [...prev.entries, ...moreEntries],
-          (e) => String(e.seq)
-        );
-        const lastSeq =
-          mergedEntries.length > 0
-            ? mergedEntries[mergedEntries.length - 1].seq
-            : prev.window.endSeq;
-        return {
-          ...more,
-          entries: mergedEntries,
-          prevSeq: prev.prevSeq ?? more.prevSeq ?? null,
-          truncated: stuckSameNextSeq ? false : Boolean(more.truncated),
-          nextSeq: stuckSameNextSeq ? null : more.nextSeq,
-          usedChars: prev.usedChars + (more.usedChars ?? 0),
-          budgetChars:
-            budgetChars === 0 ? 0 : prev.budgetChars + (more.budgetChars ?? 0),
-          window: {
-            ...prev.window,
-            startSeq: prev.window.startSeq,
-            endSeq: more.window?.endSeq ?? lastSeq ?? prev.window.endSeq,
-            boundedEndSeq: prev.window.boundedEndSeq ?? more.window?.boundedEndSeq ?? null,
-          },
-        };
-      });
+      setInspectorData(prev => prev ? mergeWindow(more, { start_seq: nextSeq, end_seq: endSeq }, prev) : prev);
     } catch (err) {
       if (inspectorGenRef.current !== gen) return;
       setInspectorError(err instanceof Error ? err.message : String(err));
@@ -1267,6 +941,7 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
       if (inspectorGenRef.current === gen) setInspectorLoadingMore(false);
     }
   }, [
+    online,
     budgetChars,
     inspectorData,
     inspectorFoldTools,
@@ -1277,7 +952,7 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
 
   const handleToggleRawEvent = useCallback(
     async (entryKey: string, eventSeq: number, forceRetry = false) => {
-      if (!selected) return;
+      if (!online || !selected) return;
       const existing = expandedEvents[entryKey];
       if (!forceRetry && existing?.open) {
         setExpandedEvents((prev) => ({
@@ -1325,7 +1000,7 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
         }));
       }
     },
-    [expandedEvents, selected]
+    [expandedEvents, online, selected]
   );
 
   const sourceOptions: DropdownOption[] = useMemo(
@@ -1381,11 +1056,19 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
       workspaceFilter ||
       timeRange !== "all" ||
       nodeFilter !== "local" ||
-      roleFilter ||
+      (searchMode === "search" && roleFilter) ||
       errorsOnly
   );
 
-  return (
+  const tabError = inspectorTab === "files" ? filesError : inspectorTab === "lineage" ? traceError : null;
+  const metaWarnings = mergeWarnings(status ?? undefined, workspaceWarnings ?? {});
+  const warnings = mergeWarnings(metaWarnings, dashboardWarnings ?? {});
+  const showTimeline = operation === "timeline" && !!feed;
+  // Present continuation failures via the Inspector's existing error slot.
+  const inspectorView = inspectorData?.inspectorContinuationError
+    ? { ...inspectorData, inspectorContinuationError: undefined } : inspectorData;
+
+  const workbench = (
     <div className={`gm-shell ${selected ? "has-selection" : ""}`}>
       <MemoryCommandDeck
         online={online}
@@ -1413,12 +1096,12 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
         onClearQuery={handleClearQuery}
         onSubmit={handleSubmit}
         onModeChange={handleModeChange}
-        onSourceChange={handleSourceChange}
-        onWorkspaceChange={handleWorkspaceChange}
-        onTimeRangeChange={handleTimeRangeChange}
+        onSourceChange={setSourceFilter}
+        onWorkspaceChange={setWorkspaceFilter}
+        onTimeRangeChange={setTimeRange}
         onNodeChange={handleNodeChange}
-        onRoleChange={handleRoleChange}
-        onErrorsOnlyChange={handleErrorsOnlyChange}
+        onRoleChange={setRoleFilter}
+        onErrorsOnlyChange={value => runSearch(query, "recall", value)}
         onResetFilters={handleResetFilters}
         onOpenWizard={onOpenWizard}
         onReindex={() => void handleReindex()}
@@ -1429,7 +1112,7 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
         entryKindLabel={entryKindLabel}
       />
 
-      <div className="gm-workbench">
+      <div className="gm-workbench" ref={workbenchRef}>
         <MemoryFeed
           online={online}
           status={status}
@@ -1441,19 +1124,11 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
           sourceStats={sourceStats}
           totalSourceSessions={totalSourceSessions}
           topWorkspaces={topWorkspaces}
-          recentSessions={recentSessions}
-          recentTruncated={recentTruncated}
-          loadingRecent={loadingRecent}
-          loadingMoreRecent={loadingMoreRecent}
-          recallCards={recallCards}
-          recallTotalChars={recallTotalChars}
-          recallEstimatedTokens={recallEstimatedTokens}
-          recallDegraded={recallDegraded}
-          recallRemoteErrors={recallRemoteErrors}
-          hits={hits}
-          touchedFiles={touchedFiles}
-          totalHits={totalHits}
-          truncated={truncated}
+          feed={feed}
+          errorMsg={metaError ?? feedError}
+          continuationError={continuationError}
+          onRetry={() => metaError ? void loadMeta(nodeFilter) : void loadPage(request, 0)}
+          onRetryNode={retryFeedNode}
           searching={searching}
           loadingMoreResults={loadingMoreResults}
           selected={selected}
@@ -1461,27 +1136,19 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
           onOpenWizard={onOpenWizard}
           onQuickQuery={(sample, mode) => {
             setQuery(sample);
-            setSearchMode(mode);
-            void runSearch({ query: sample, mode, recordHistory: true });
+            runSearch(sample, mode, false, true);
           }}
           onClearHistory={handleClearHistory}
-          onSourceChange={handleSourceChange}
-          onWorkspaceChange={handleWorkspaceChange}
+          onSourceChange={setSourceFilter}
+          onWorkspaceChange={setWorkspaceFilter}
           onSelectRecent={handleSelectRecent}
-          onLoadMoreRecent={() =>
-            void loadRecentTimeline(
-              sourceFilter,
-              workspaceFilter,
-              timeRange,
-              nodeFilter,
-              recentSessions.length,
-              true
-            )
-          }
           onSelectRecallCard={handleSelectRecallCard}
           onSelectHit={handleSelectHit}
-          onSelectSessionById={(sid) => handleSelectSessionById(sid)}
-          onLoadMoreResults={() => void handleLoadMoreResults()}
+          onSelectSessionById={(sid, node, key) => {
+            focusTargetRef.current = key;
+            handleSelectSessionById(sid, "", "", "", node);
+          }}
+          onLoadMoreResults={handleLoadMoreResults}
           onTraceFile={handleTraceFile}
           onCopyText={(k, v) => void copyText(k, v)}
           onShareMemory={setSharePayload}
@@ -1490,23 +1157,45 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
         />
 
         <aside className="gm-inspector-pane">
-          {!selected ? (
+          {!selected || !online ? (
             <MemoryDashboard
+              online={online}
+              errorMsg={metaError ?? metaRetryError ?? workspaceError ?? dashboardError}
+              warnings={showTimeline ? mergeWarnings(warnings, feed) : warnings}
+              busy={retryingMeta || recentErrorsLoading || loadingMoreResults}
+              onRetry={() => void loadMeta(nodeFilter)}
+              onRetryNode={error => {
+                const matches = (other: SessionGraphRemoteError) => other.hubId === error.hubId;
+                if (metaWarnings.remoteErrors.some(matches)) void retryMetaNode(error.hubId);
+                if (dashboardWarnings?.remoteErrors?.some(matches)) {
+                  void loadRecentErrors(nodeFilter, status?.schemaVersion, error);
+                }
+                if (showTimeline && feed.remoteErrors.some(matches)) retryFeedNode(error);
+              }}
               status={status}
               sourceStats={sourceStats}
               totalSourceSessions={totalSourceSessions}
               sourceFilter={sourceFilter}
               recentErrors={recentErrors}
               recentErrorsLoading={recentErrorsLoading}
-              onSourceChange={handleSourceChange}
-              onSelectErrorCard={(card) =>
-                handleSelectRecallCard(
-                  card,
-                  `dasherr:${card.source}:${card.sessionId}:${card.chunkIdx}:${card.startSeq}`
-                )
-              }
+              onSourceChange={setSourceFilter}
+              onSelectErrorCard={card => handleSelectRecallCard(card, `dashboard:${feedKey(card)}`)}
               sourceLabel={sourceLabel}
             />
+          ) : tabError ? (
+            <div className="gm-inspector-error" role="alert">
+              <strong>{inspectorTab === "files" ? t.sessiongraph.inspectorTabFiles : t.sessiongraph.inspectorTabLineage}</strong>
+              <span>{tabError}</span>
+              <button type="button" className="btn btn-sm" onClick={() => handleInspectorTabChange(inspectorTab)}>
+                Retry
+              </button>
+              <button type="button" className="btn btn-sm" onClick={() => handleInspectorTabChange("context")}>
+                {t.sessiongraph.inspectorTabContext}
+              </button>
+              <button type="button" className="btn btn-sm" onClick={handleCloseInspector}>
+                {t.sessiongraph.inspectorCloseBtn}
+              </button>
+            </div>
           ) : (
             <MemoryInspector
               online={online}
@@ -1519,8 +1208,8 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
               inspectorLoading={inspectorLoading}
               inspectorLoadingMore={inspectorLoadingMore}
               inspectorLoadingEarlier={inspectorLoadingEarlier}
-              inspectorError={inspectorError}
-              inspectorData={inspectorData}
+              inspectorError={inspectorError ?? inspectorData?.inspectorContinuationError ?? null}
+              inspectorData={inspectorView}
               expandedEvents={expandedEvents}
               sessionFiles={sessionFiles}
               sessionFilesLoading={sessionFilesLoading}
@@ -1547,7 +1236,7 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
       </div>
 
       <SendMemoryDialog
-        open={sharePayload !== null}
+        open={online && sharePayload !== null}
         payload={sharePayload}
         rooms={rooms}
         peers={peers}
@@ -1586,5 +1275,11 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
         </div>
       )}
     </div>
+  );
+
+  return (
+    <UiTooltipProvider>
+      <div className="page-scroll">{workbench}</div>
+    </UiTooltipProvider>
   );
 };

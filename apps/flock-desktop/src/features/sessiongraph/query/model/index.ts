@@ -1,12 +1,13 @@
 import type {
   SessionGraphEventResponse, SessionGraphQueryRequest, SessionGraphSessionResponse,
 } from "../../../../types";
-import { readEvent, readWindow, windowRequest } from "./preview";
+import { earlierBoundary, readEvent, readWindow, windowRequest, windowStatus } from "./preview";
 import {
-  capture, listRequest, readPage, type QueryResults, type QuerySnapshot, type ResultRow,
+  capture, listRequest, readPage, type QueryReadStatus, type QueryResults, type QuerySnapshot, type ResultRow,
 } from "./results";
 
 export type { QueryResults, QuerySnapshot, ResultRow } from "./results";
+export type { QueryReadStatus } from "./results";
 
 export interface QueryTicket {
   readonly scopeId: number;
@@ -25,6 +26,7 @@ interface ReadState<T> {
   /** A failed refresh keeps the last success for this resource alongside error. */
   readonly data: T | null;
   readonly error: QueryError | null;
+  readonly status: QueryReadStatus;
 }
 
 interface Preview extends ReadState<SessionGraphSessionResponse> {
@@ -51,11 +53,12 @@ export type QueryAction =
   | { type: "openPreview"; key: string; foldTools?: boolean }
   | { type: "closePreview" }
   | { type: "morePreview" }
+  | { type: "earlierPreview" }
   | { type: "openEvent"; seq: number }
   | { type: "closeEvent" }
   | Completion;
 
-const empty = { pending: null, data: null, error: null };
+const empty = { pending: null, data: null, error: null, status: "complete" as const };
 const initial: QueryState = { generation: 0, snapshot: null, list: empty, preview: null };
 
 function start(
@@ -66,16 +69,17 @@ function start(
 
 function finish<T>(
   read: ReadState<T>, action: Completion, decode: (response: unknown) => T | null,
+  statusOf: (value: T) => QueryReadStatus = () => "complete",
 ): ReadState<T> {
   const request = read.pending?.request;
-  const continuation = Boolean(request?.offset || request?.start_seq != null);
-  if (action.type === "reject") {
-    return { pending: null, data: read.data, error: { code: "failed", message: action.message, continuation } };
-  }
-  const data = decode(action.response);
-  return data === null
-    ? { pending: null, data: read.data, error: { code: "invalidResponse", continuation } }
-    : { pending: null, data, error: null };
+  const continuation = Boolean(request?.offset || request?.start_seq != null || request?.before_seq != null);
+  const data = action.type === "resolve" ? decode(action.response) : null;
+  if (data !== null) return { pending: null, data, error: null, status: statusOf(data) };
+  // A transport failure leaves the last valid cursor available for retry.
+  const error: QueryError = action.type === "reject"
+    ? { code: "failed", message: action.message, continuation }
+    : { code: "invalidResponse", continuation };
+  return { pending: null, data: read.data, error, status: read.data ? statusOf(read.data) : "complete" };
 }
 
 function complete(state: QueryState, action: Completion): QueryState {
@@ -86,14 +90,14 @@ function complete(state: QueryState, action: Completion): QueryState {
   if (page?.generation === generation) {
     return {
       ...state,
-      list: finish(list, action, response => readPage(page.request, response, list.data)),
+      list: finish(list, action, response => readPage(page.request, response, list.data), data => data.status),
     };
   }
   if (!preview) return state;
   const window = preview.pending;
   if (window?.generation === generation) {
     const read = finish(preview, action, response =>
-      readWindow(preview.row, window.request, response, preview.data));
+      readWindow(preview.row, window.request, response, preview.data), windowStatus);
     return { ...state, preview: { ...preview, ...read } };
   }
   const event = preview.event;
@@ -124,14 +128,14 @@ export function reduceQuery(state: QueryState = initial, action: QueryAction): Q
         && snapshot.workspace === next.workspace && snapshot.source === next.source;
       return {
         generation, snapshot: next, preview: null,
-        list: { pending, data: same ? list.data : null, error: null },
+        list: { pending, data: same ? list.data : null, error: null, status: "ok" },
       };
     }
     case "nextPage": {
       const offset = list.data?.nextOffset;
       if (!snapshot || list.pending || offset == null) return state;
       const pending = start(snapshot.scopeId, generation, listRequest(snapshot, offset));
-      return { ...state, generation, list: { ...list, pending, error: null } };
+      return { ...state, generation, list: { ...list, pending, error: null, status: "ok" } };
     }
     case "openPreview": {
       if (!snapshot || list.pending?.request.offset === 0) return state;
@@ -145,27 +149,35 @@ export function reduceQuery(state: QueryState = initial, action: QueryAction): Q
           row, foldTools, event: null, data: same ? preview.data : null,
           pending: row.node ? start(snapshot.scopeId, generation, windowRequest(row, foldTools)) : null,
           error: row.node ? null : { code: "requery" },
+          status: row.node ? "ok" : "complete",
         },
       };
     }
     case "closePreview":
       return preview ? { ...state, preview: null } : state;
+    case "earlierPreview":
     case "morePreview": {
-      if (!snapshot || !preview?.row.node || preview.pending || preview.data?.nextSeq == null) return state;
-      const request = windowRequest(preview.row, preview.foldTools, preview.data);
+      if (!snapshot || !preview?.row.node || preview.pending || !preview.data) return state;
+      const earlier = action.type === "earlierPreview";
+      const cursor = earlier ? earlierBoundary(preview.data) : preview.data.nextSeq;
+      if (cursor == null) return state;
+      const request: SessionGraphQueryRequest = earlier ? {
+        operation: "session", node: preview.row.node, session_id: preview.row.item.sessionId,
+        before_seq: cursor, fold_tools: preview.foldTools, max_chars: 10000,
+      } : windowRequest(preview.row, preview.foldTools, preview.data);
       const pending = start(snapshot.scopeId, generation, request);
-      return { ...state, generation, preview: { ...preview, pending, error: null } };
+      return { ...state, generation, preview: { ...preview, pending, error: null, status: "ok" } };
     }
     case "openEvent": {
       const { seq } = action;
-      if (!snapshot || !preview?.row.node || (preview.pending && preview.pending.request.start_seq == null)
+      if (!snapshot || !preview?.row.node || (preview.pending && preview.pending.request.start_seq == null && preview.pending.request.before_seq == null)
         || !preview.data?.entries.some(entry =>
         entry.folded && (entry.eventSeq ?? entry.seq) === seq)) return state;
       const pending = start(snapshot.scopeId, generation, {
         operation: "event", node: preview.row.node, session_id: preview.row.item.sessionId, seq,
       });
       const data = preview.event?.seq === seq ? preview.event.data : null;
-      return { ...state, generation, preview: { ...preview, event: { seq, pending, data, error: null } } };
+      return { ...state, generation, preview: { ...preview, event: { seq, pending, data, error: null, status: "ok" } } };
     }
     case "closeEvent":
       return preview?.event ? { ...state, preview: { ...preview, event: null } } : state;
