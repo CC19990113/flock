@@ -1,0 +1,423 @@
+/* Each preview starts with the same defaults as the document. */
+:root,
+[data-ui-style][data-theme],
+.sp-preview,
+.theme-preview-light,
+.theme-preview-dark {
+  color-scheme: light;
+  --bg-subtle: var(--bg-elevated);
+  --accent-primary: var(--accent);
+  --border-control: var(--text-muted);
+  --focus-color: var(--accent);
+  --focus-ring: var(--focus-width) solid var(--focus-color);
+
+  --status-neutral-fg: var(--text-secondary);
+  --status-neutral-bg: var(--bg-elevated);
+  --status-success-fg: #065f46;
+  --status-success-bg: #def5e9;
+  --status-warning-fg: #85400b;
+  --status-warning-bg: #fef0cf;
+  --status-danger-fg: #991b1b;
+  --status-danger-bg: #fee6e5;
+  --status-info-fg: #1e40af;
+  --status-info-bg: #e5eeff;
+
+  --bg-canvas: #f4f4f6;
+  --bg-sidebar: rgba(237, 237, 240, 0.94);
+  --bg-surface: #ffffff;
+  --bg-elevated: #fafafa;
+  --bg-hover: rgba(15, 23, 42, 0.045);
+  --bg-selected: rgba(15, 23, 42, 0.08);
+
+  --text-primary: #111827;
+  --text-secondary: #374151;
+  --text-muted: #5b6472;
+
+  --border-subtle: rgba(15, 23, 42, 0.09);
+  --border-strong: rgba(15, 23, 42, 0.17);
+
+  --accent: #18181b;
+  --accent-hover: #27272a;
+  --accent-soft: rgba(24, 24, 27, 0.1);
+
+  --btn-primary-bg: #18181b;
+  --btn-primary-text: #ffffff;
+  --btn-primary-hover: #27272a;
+
+  --brand-mark-bg: #18181b;
+  --brand-mark-fg: #ffffff;
+
+  --radius-card: 12px;
+  --radius-btn: 7px;
+  --radius-nav: 8px;
+
+  --green: #059669;
+  --green-soft: rgba(5, 150, 105, 0.12);
+  --amber: #d97706;
+  --amber-soft: rgba(217, 119, 6, 0.13);
+  --red: #dc2626;
+  --red-soft: rgba(220, 38, 38, 0.12);
+  --blue: #2563eb;
+  --blue-soft: rgba(37, 99, 235, 0.12);
+  --teal: #0d9488;
+  --teal-soft: rgba(13, 148, 136, 0.13);
+  --purple: #7c3aed;
+  --purple-soft: rgba(124, 58, 237, 0.13);
+  --slate-soft: rgba(100, 116, 139, 0.12);
+
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.05);
+  --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.08);
+
+  --sidebar-text: #27272a;
+  --sidebar-text-muted: #52525b;
+  --sidebar-text-active: #111827;
+  --sidebar-active-bg: rgba(15, 23, 42, 0.09);
+  --sidebar-active-border: rgba(15, 23, 42, 0.08);
+  --sidebar-hover-bg: rgba(15, 23, 42, 0.045);
+  --sidebar-indicator: transparent;
+  --sidebar-badge-bg: rgba(15, 23, 42, 0.09);
+  --sidebar-badge-text: #1f2937;
+  --sidebar-active-badge-bg: rgba(15, 23, 42, 0.12);
+  --sidebar-active-badge-text: #111827;
+}
+
+:root[data-theme="dark"],
+[data-ui-style][data-theme="dark"],
+.sp-preview.is-dark,
+.theme-preview-dark {
+  color-scheme: dark;
+  --status-success-fg: #6ee7b7;
+  --status-success-bg: #10382f;
+  --status-warning-fg: #fcd34d;
+  --status-warning-bg: #433216;
+  --status-danger-fg: #fca5a5;
+  --status-danger-bg: #492325;
+  --status-info-fg: #93c5fd;
+  --status-info-bg: #1b3256;
+
+  --bg-canvas: #161618;
+  --bg-sidebar: rgba(28, 28, 31, 0.96);
+  --bg-surface: #1f1f23;
+  --bg-elevated: #27272c;
+  --bg-hover: rgba(255, 255, 255, 0.06);
+  --bg-selected: rgba(255, 255, 255, 0.11);
+
+  --text-primary: #f5f5f7;
+  --text-secondary: #cbd2dc;
+  --text-muted: #9aa2b1;
+
+  --border-subtle: rgba(255, 255, 255, 0.085);
+  --border-strong: rgba(255, 255, 255, 0.16);
+
+  --accent: #f4f4f5;
+  --accent-hover: #e4e4e7;
+  --accent-soft: rgba(255, 255, 255, 0.14);
+
+  --btn-primary-bg: #ffffff;
+  --btn-primary-text: #161618;
+  --btn-primary-hover: #e5e7eb;
+
+  --brand-mark-bg: #ffffff;
+  --brand-mark-fg: #161618;
+
+  --radius-card: 12px;
+  --radius-btn: 7px;
+  --radius-nav: 8px;
+
+  --green: #34d399;
+  --green-soft: rgba(52, 211, 153, 0.14);
+  --amber: #fbbf24;
+  --amber-soft: rgba(251, 191, 36, 0.14);
+  --red: #f87171;
+  --red-soft: rgba(248, 113, 113, 0.15);
+  --blue: #60a5fa;
+  --blue-soft: rgba(96, 165, 250, 0.15);
+  --teal: #2dd4bf;
+  --teal-soft: rgba(45, 212, 191, 0.15);
+  --purple: #a78bfa;
+  --purple-soft: rgba(167, 139, 250, 0.16);
+  --slate-soft: rgba(148, 163, 184, 0.14);
+
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.28);
+  --shadow-md: 0 14px 36px rgba(0, 0, 0, 0.45);
+
+  --sidebar-text: #e4e7ee;
+  --sidebar-text-muted: #a6adb9;
+  --sidebar-text-active: #ffffff;
+  --sidebar-active-bg: rgba(255, 255, 255, 0.12);
+  --sidebar-active-border: rgba(255, 255, 255, 0.1);
+  --sidebar-hover-bg: rgba(255, 255, 255, 0.065);
+  --sidebar-indicator: transparent;
+  --sidebar-badge-bg: rgba(255, 255, 255, 0.11);
+  --sidebar-badge-text: #f4f4f5;
+  --sidebar-active-badge-bg: rgba(255, 255, 255, 0.16);
+  --sidebar-active-badge-text: #ffffff;
+}
+
+/* Style 1: Obsidian / Brushed Aluminum Instrument */
+[data-ui-style="instrument"][data-theme="light"],
+.sp-preview.sp-instrument.is-light,
+:root[data-ui-style="instrument"] .theme-preview-light {
+  color-scheme: light;
+  --bg-canvas: #eef0f3;
+  --bg-sidebar: #e5e8ec;
+  --bg-surface: #f9fafb;
+  --bg-elevated: #eceff3;
+  --bg-hover: rgba(15, 23, 42, 0.05);
+  --bg-selected: rgba(5, 150, 105, 0.11);
+
+  --text-primary: #111827;
+  --text-secondary: #374151;
+  --text-muted: #566070;
+
+  --border-subtle: #d2d7df;
+  --border-strong: #b6bec9;
+
+  --accent: #04684b;
+  --accent-hover: #06533f;
+  --accent-soft: rgba(5, 150, 105, 0.13);
+
+  --btn-primary-bg: #04684b;
+  --btn-primary-text: #ffffff;
+  --btn-primary-hover: #06533f;
+
+  --brand-mark-bg: #1f242c;
+  --brand-mark-fg: #34d399;
+
+  --radius-card: 6px;
+  --radius-btn: 5px;
+  --radius-nav: 5px;
+
+  --sidebar-text: #1f2937;
+  --sidebar-text-muted: #4b5563;
+  --sidebar-text-active: #0f172a;
+  --sidebar-active-bg: rgba(15, 23, 42, 0.08);
+  --sidebar-active-border: #b6bec9;
+  --sidebar-hover-bg: rgba(15, 23, 42, 0.045);
+  --sidebar-indicator: #04684b;
+  --sidebar-badge-bg: #ffffff;
+  --sidebar-badge-text: #111827;
+  --sidebar-active-badge-bg: #ffffff;
+  --sidebar-active-badge-text: #04684b;
+}
+
+[data-ui-style="instrument"][data-theme="dark"],
+.sp-preview.sp-instrument.is-dark,
+:root[data-ui-style="instrument"] .theme-preview-dark {
+  color-scheme: dark;
+  --bg-canvas: #131518;
+  --bg-sidebar: #17191d;
+  --bg-surface: #1b1e23;
+  --bg-elevated: #101215;
+  --bg-hover: rgba(255, 255, 255, 0.055);
+  --bg-selected: rgba(52, 211, 153, 0.14);
+
+  --text-primary: #f4f5f7;
+  --text-secondary: #d4d8e0;
+  --text-muted: #9aa2b1;
+
+  --border-subtle: #272b33;
+  --border-strong: #373c47;
+
+  --accent: #34d399;
+  --accent-hover: #4ade80;
+  --accent-soft: rgba(52, 211, 153, 0.16);
+
+  --btn-primary-bg: #34d399;
+  --btn-primary-text: #052e16;
+  --btn-primary-hover: #4ade80;
+
+  --brand-mark-bg: #23272e;
+  --brand-mark-fg: #34d399;
+
+  --radius-card: 6px;
+  --radius-btn: 5px;
+  --radius-nav: 5px;
+
+  --sidebar-text: #d4d8e0;
+  --sidebar-text-muted: #9aa2b1;
+  --sidebar-text-active: #ffffff;
+  --sidebar-active-bg: rgba(255, 255, 255, 0.1);
+  --sidebar-active-border: #373c47;
+  --sidebar-hover-bg: rgba(255, 255, 255, 0.055);
+  --sidebar-indicator: #34d399;
+  --sidebar-badge-bg: #101215;
+  --sidebar-badge-text: #f4f5f7;
+  --sidebar-active-badge-bg: #101215;
+  --sidebar-active-badge-text: #34d399;
+}
+
+/* Style 3: Architectural Daylight / Charcoal Ledger */
+[data-ui-style="ledger"][data-theme="light"],
+.sp-preview.sp-ledger.is-light,
+:root[data-ui-style="ledger"] .theme-preview-light {
+  color-scheme: light;
+  --bg-canvas: #f6f5f2;
+  --bg-sidebar: #eceae4;
+  --bg-surface: #ffffff;
+  --bg-elevated: #f1efe9;
+  --bg-hover: rgba(24, 24, 27, 0.055);
+  --bg-selected: rgba(24, 24, 27, 0.08);
+
+  --text-primary: #18181b;
+  --text-secondary: #3f3f46;
+  --text-muted: #52525b;
+
+  --border-subtle: rgba(24, 24, 27, 0.13);
+  --border-strong: rgba(24, 24, 27, 0.28);
+
+  --accent: #18181b;
+  --accent-hover: #27272a;
+  --accent-soft: rgba(24, 24, 27, 0.1);
+
+  --btn-primary-bg: #18181b;
+  --btn-primary-text: #ffffff;
+  --btn-primary-hover: #27272a;
+
+  --brand-mark-bg: #18181b;
+  --brand-mark-fg: #ffffff;
+
+  --radius-card: 6px;
+  --radius-btn: 5px;
+  --radius-nav: 6px;
+
+  --green: #047857;
+  --green-soft: rgba(4, 120, 87, 0.11);
+  --red: #b91c1c;
+  --red-soft: rgba(185, 28, 28, 0.09);
+
+  --sidebar-text: #18181b;
+  --sidebar-text-muted: #52525b;
+  --sidebar-text-active: #ffffff;
+  --sidebar-active-bg: #18181b;
+  --sidebar-active-border: #18181b;
+  --sidebar-hover-bg: rgba(24, 24, 27, 0.06);
+  --sidebar-indicator: transparent;
+  --sidebar-badge-bg: rgba(24, 24, 27, 0.1);
+  --sidebar-badge-text: #18181b;
+  --sidebar-active-badge-bg: rgba(255, 255, 255, 0.22);
+  --sidebar-active-badge-text: #ffffff;
+}
+
+[data-ui-style="ledger"][data-theme="dark"],
+.sp-preview.sp-ledger.is-dark,
+:root[data-ui-style="ledger"] .theme-preview-dark {
+  color-scheme: dark;
+  --bg-canvas: #161513;
+  --bg-sidebar: #1c1a17;
+  --bg-surface: #22201c;
+  --bg-elevated: #2a2722;
+  --bg-hover: rgba(243, 241, 235, 0.065);
+  --bg-selected: rgba(243, 241, 235, 0.11);
+
+  --text-primary: #f3f1eb;
+  --text-secondary: #d4d0c7;
+  --text-muted: #a19c92;
+
+  --border-subtle: rgba(243, 241, 235, 0.11);
+  --border-strong: rgba(243, 241, 235, 0.22);
+
+  --accent: #f3f1eb;
+  --accent-hover: #e5e2d9;
+  --accent-soft: rgba(243, 241, 235, 0.14);
+
+  --btn-primary-bg: #f3f1eb;
+  --btn-primary-text: #161513;
+  --btn-primary-hover: #e5e2d9;
+
+  --brand-mark-bg: #f3f1eb;
+  --brand-mark-fg: #161513;
+
+  --radius-card: 6px;
+  --radius-btn: 5px;
+  --radius-nav: 6px;
+
+  --green: #4ade80;
+  --green-soft: rgba(74, 222, 128, 0.14);
+  --red: #f87171;
+  --red-soft: rgba(248, 113, 113, 0.14);
+
+  --sidebar-text: #e6e2d8;
+  --sidebar-text-muted: #a6a095;
+  --sidebar-text-active: #161513;
+  --sidebar-active-bg: #f3f1eb;
+  --sidebar-active-border: #f3f1eb;
+  --sidebar-hover-bg: rgba(243, 241, 235, 0.07);
+  --sidebar-indicator: transparent;
+  --sidebar-badge-bg: rgba(243, 241, 235, 0.12);
+  --sidebar-badge-text: #f3f1eb;
+  --sidebar-active-badge-bg: rgba(22, 21, 19, 0.15);
+  --sidebar-active-badge-text: #161513;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme]) {
+    color-scheme: dark;
+    --status-success-fg: #6ee7b7;
+    --status-success-bg: #10382f;
+    --status-warning-fg: #fcd34d;
+    --status-warning-bg: #433216;
+    --status-danger-fg: #fca5a5;
+    --status-danger-bg: #492325;
+    --status-info-fg: #93c5fd;
+    --status-info-bg: #1b3256;
+
+    --bg-canvas: #161618;
+    --bg-sidebar: rgba(28, 28, 31, 0.96);
+    --bg-surface: #1f1f23;
+    --bg-elevated: #27272c;
+    --bg-hover: rgba(255, 255, 255, 0.06);
+    --bg-selected: rgba(255, 255, 255, 0.11);
+
+    --text-primary: #f5f5f7;
+    --text-secondary: #cbd2dc;
+    --text-muted: #9aa2b1;
+
+    --border-subtle: rgba(255, 255, 255, 0.085);
+    --border-strong: rgba(255, 255, 255, 0.16);
+
+    --accent: #f4f4f5;
+    --accent-hover: #e4e4e7;
+    --accent-soft: rgba(255, 255, 255, 0.14);
+
+    --btn-primary-bg: #ffffff;
+    --btn-primary-text: #161618;
+    --btn-primary-hover: #e5e7eb;
+
+    --brand-mark-bg: #ffffff;
+    --brand-mark-fg: #161618;
+
+    --radius-card: 12px;
+    --radius-btn: 7px;
+    --radius-nav: 8px;
+
+    --green: #34d399;
+    --green-soft: rgba(52, 211, 153, 0.14);
+    --amber: #fbbf24;
+    --amber-soft: rgba(251, 191, 36, 0.14);
+    --red: #f87171;
+    --red-soft: rgba(248, 113, 113, 0.15);
+    --blue: #60a5fa;
+    --blue-soft: rgba(96, 165, 250, 0.15);
+    --teal: #2dd4bf;
+    --teal-soft: rgba(45, 212, 191, 0.15);
+    --purple: #a78bfa;
+    --purple-soft: rgba(167, 139, 250, 0.16);
+    --slate-soft: rgba(148, 163, 184, 0.14);
+
+    --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.28);
+    --shadow-md: 0 14px 36px rgba(0, 0, 0, 0.45);
+
+    --sidebar-text: #e4e7ee;
+    --sidebar-text-muted: #a6adb9;
+    --sidebar-text-active: #ffffff;
+    --sidebar-active-bg: rgba(255, 255, 255, 0.12);
+    --sidebar-active-border: rgba(255, 255, 255, 0.1);
+    --sidebar-hover-bg: rgba(255, 255, 255, 0.065);
+    --sidebar-indicator: transparent;
+    --sidebar-badge-bg: rgba(255, 255, 255, 0.11);
+    --sidebar-badge-text: #f4f4f5;
+    --sidebar-active-badge-bg: rgba(255, 255, 255, 0.16);
+    --sidebar-active-badge-text: #ffffff;
+  }
+}

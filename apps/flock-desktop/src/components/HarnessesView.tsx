@@ -1,40 +1,20 @@
-import React, { useEffect, useState } from "react";
+import React, { useState } from "react";
 import {
-  AlertCircle,
-  AppWindow,
-  CheckCircle2,
-  Database,
-  Eye,
-  Play,
-  RefreshCw,
-  RotateCcw,
-  SlidersHorizontal,
-  Stethoscope,
-  Terminal,
+  AlertCircle, AppWindow, CheckCircle2, Database, Eye, RefreshCw,
+  SlidersHorizontal, Stethoscope, Terminal,
 } from "lucide-react";
-import { toast } from "sonner";
-import { api } from "../api";
-import {
-  getHarnessLabel,
-  getHarnessMeta,
-  getHarnessRestartNotice,
-  toHarnessTarget,
-} from "../harnesses";
+import { selectAssetRows } from "../features/assets/catalog/view";
+import { BatchActions, HarnessActions } from "../features/harnesses/Actions";
+import { localPeer } from "../features/harnesses/changes";
+import { harnessMessages } from "../features/harnesses/messages";
+import { useHarnessOperations } from "../features/harnesses/useHarnessOperations";
+import { getHarnessLabel, getHarnessMeta } from "../harnesses";
 import { usePreferences } from "../PreferencesContext";
 import { fmt } from "../i18n";
-import { SelectDropdown } from "./Dropdown";
 import { PeerAvatar } from "./PeerAvatar";
-import { ModalDialog } from "./ui/Dialog";
-import { UiSwitch } from "./ui/Switch";
-import { UiTooltip } from "./ui/Tooltip";
+import { AsyncState, UiTooltip } from "./ui";
 import type {
-  ApplyResult,
-  DispatchPreference,
-  DoctorReport,
-  HarnessDetection,
-  HarnessTarget,
-  PeerProfile,
-  PeerStatusSummary,
+  DispatchPreference, HarnessDetection, PeerProfile, PeerStatusSummary,
 } from "../types";
 
 interface HarnessesViewProps {
@@ -102,223 +82,26 @@ function parseHarnessDetails(
   return rows;
 }
 
-export const HarnessesView: React.FC<HarnessesViewProps> = ({
-  online,
-  harnesses: externalHarnesses,
-  peers,
-  peerAvatars,
-  onHarnessesUpdated,
-  onSavePeer,
-  onOpenWizard,
-}) => {
-  const { preferences, t } = usePreferences();
+export const HarnessesView: React.FC<HarnessesViewProps> = (props) => {
+  const { online, peers, peerAvatars, onSavePeer, onOpenWizard } = props;
+  const { preferences, resolvedLocale, t } = usePreferences();
   const uiStyle = preferences.uiStyle;
   const resolveAvatarUrl = (hId: string, defaultPeerId: string) =>
     peerAvatars?.[hId] ?? peerAvatars?.[defaultPeerId];
-  const [harnesses, setHarnesses] = useState<HarnessDetection[]>(
-    externalHarnesses ?? []
-  );
-  const [doctor, setDoctor] = useState<DoctorReport | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [busyAction, setBusyAction] = useState<string | null>(null);
-  const [preview, setPreview] = useState<{
-    mode: "apply" | "rollback";
-    result: ApplyResult;
-  } | null>(null);
+  const operations = useHarnessOperations(props);
+  const { list: harnesses, resource, doctor, busy, disabled, review } = operations;
+  const loading = resource.refreshing || resource.status === "loading";
   const [showUndetected, setShowUndetected] = useState(false);
   const [filterMode, setFilterMode] = useState<"all" | "running" | "applied">("all");
-  const detectedHarnesses = harnesses.filter((h) => h.installed || h.applied);
-  const hasUnappliedDetected = detectedHarnesses.some((h) => !h.applied);
-  const hasAppliedDetected = detectedHarnesses.some((h) => h.applied);
+  const snapshot = { kind: "harness", harnesses } as const;
+  const detectedHarnesses = selectAssetRows(snapshot, { detectedOnly: true });
   const hiddenCount = harnesses.length - detectedHarnesses.length;
-  const baseVisible = showUndetected ? harnesses : detectedHarnesses;
-  const isHarnessRunning = (h: HarnessDetection) =>
-    Boolean(h.running || h.running_gui || h.running_cli);
-  const runningCount = baseVisible.filter(isHarnessRunning).length;
-  const appliedCount = baseVisible.filter((h) => h.applied).length;
-  const visibleHarnesses =
-    uiStyle === "graphite" && filterMode === "running"
-      ? baseVisible.filter(isHarnessRunning)
-      : uiStyle === "graphite" && filterMode === "applied"
-        ? baseVisible.filter((h) => h.applied)
-        : baseVisible;
-
-  const loadHarnesses = async () => {
-    setLoading(true);
-    try {
-      const list = await api.listHarnesses();
-      setHarnesses(list);
-      onHarnessesUpdated?.(list);
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  useEffect(() => {
-    if (externalHarnesses && externalHarnesses.length > 0) {
-      setHarnesses(externalHarnesses);
-    }
-  }, [externalHarnesses]);
-
-  useEffect(() => {
-    if (online) {
-      void loadHarnesses();
-    }
-  }, [online]);
-
-  const handleDryRun = async (
-    target: HarnessTarget,
-    mode: "apply" | "rollback"
-  ) => {
-    setBusyAction(`${mode}:dry:${target}`);
-    try {
-      const result =
-        mode === "apply"
-          ? await api.applyHarness(target, true)
-          : await api.rollbackHarness(target, true);
-      setPreview({ mode, result });
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusyAction(null);
-    }
-  };
-
-  const handleExecute = async (
-    target: HarnessTarget,
-    mode: "apply" | "rollback"
-  ) => {
-    setBusyAction(`${mode}:exec:${target}`);
-    try {
-      const result =
-        mode === "apply"
-          ? await api.applyHarness(target, false)
-          : await api.rollbackHarness(target, false);
-      setPreview(null);
-      toast.success(result.message);
-      if (result.needs_restart) {
-        toast.warning(t.harnesses.restartRequired, {
-          description: getHarnessRestartNotice(t, target),
-          duration: 7000,
-        });
-      }
-      await loadHarnesses();
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusyAction(null);
-    }
-  };
-
-  const handleDoctor = async () => {
-    setBusyAction("doctor");
-    try {
-      const report = await api.doctorHarnesses();
-      setDoctor(report);
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusyAction(null);
-    }
-  };
-
-  const resolvePeerForHarness = (h: HarnessDetection): PeerStatusSummary | undefined => {
-    if (!peers || peers.length === 0) return undefined;
-    const meta = getHarnessMeta(h.id);
-    return peers.find(
-      (p) => p.id === meta.defaultPeerId || p.harness_kind === meta.kind
-    );
-  };
-
-  const handleDispatchModeChange = async (
-    h: HarnessDetection,
-    peer: PeerStatusSummary,
-    nextPref: DispatchPreference
-  ) => {
-    if (!onSavePeer || busyAction !== null) return;
-    setBusyAction(`mode:${h.id}`);
-    try {
-      const cleanProfile: PeerProfile = {
-        id: peer.id,
-        display_name: peer.display_name,
-        aliases: peer.aliases,
-        harness_kind: peer.harness_kind,
-        capabilities: peer.capabilities,
-        description: peer.description,
-        endpoint: peer.endpoint,
-        permissions: {
-          ...peer.permissions,
-          dispatch_preference: nextPref,
-        },
-      };
-      await onSavePeer(cleanProfile);
-      const displayName = getHarnessLabel(t, h.id) || h.name;
-      toast.success(
-        fmt(t.harnesses.dispatchModeSaved, {
-          name: displayName,
-          mode: t.harnesses.dispatchModes[nextPref],
-        })
-      );
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusyAction(null);
-    }
-  };
-
-  const handleSkipPermissionsChange = async (
-    h: HarnessDetection,
-    peer: PeerStatusSummary,
-    nextSkip: boolean
-  ) => {
-    if (!onSavePeer || busyAction !== null) return;
-    setBusyAction(`perm:${h.id}`);
-    try {
-      const cleanProfile: PeerProfile = {
-        id: peer.id,
-        display_name: peer.display_name,
-        aliases: peer.aliases,
-        harness_kind: peer.harness_kind,
-        capabilities: peer.capabilities,
-        description: peer.description,
-        endpoint: peer.endpoint,
-        permissions: {
-          ...peer.permissions,
-          skip_permissions: nextSkip,
-        },
-      };
-      await onSavePeer(cleanProfile);
-      const displayName = getHarnessLabel(t, h.id) || h.name;
-      toast.success(
-        fmt(
-          nextSkip
-            ? t.harnesses.skipPermissionsSavedOn
-            : t.harnesses.skipPermissionsSavedOff,
-          { name: displayName }
-        )
-      );
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusyAction(null);
-    }
-  };
-
-  const supportsCliSkipPermissions = (kind: HarnessDetection["id"] | string) => {
-    const k = getHarnessMeta(kind).kind;
-    // Note: kimi is intentionally excluded because --prompt and --yolo/--auto are mutually exclusive
-    return (
-      k === "antigravity" ||
-      k === "chatgpt" ||
-      k === "claude" ||
-      k === "grok" ||
-      k === "codebuddy_cn" ||
-      k === "zcode" ||
-      k === "qoder"
-    );
-  };
+  const detectedOnly = !showUndetected;
+  const baseVisible = selectAssetRows(snapshot, { detectedOnly });
+  const runningCount = selectAssetRows(snapshot, { detectedOnly, status: "running" }).length;
+  const appliedCount = selectAssetRows(snapshot, { detectedOnly, status: "applied" }).length;
+  const visibleHarnesses = selectAssetRows(snapshot, { detectedOnly, status: filterMode })
+    .flatMap(row => row.kind === "harness" ? [row.data] : []);
 
   const renderStatusBadges = (
     h: HarnessDetection,
@@ -391,105 +174,9 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
     );
   };
 
-  const renderHarnessActions = (
-    h: HarnessDetection,
-    target: HarnessTarget,
-    peer?: PeerStatusSummary
-  ) => {
-    if (h.phase2) return null;
-    const supportsDualMode = Boolean(h.supports_gui && h.supports_cli);
-    const supportsSkip = supportsCliSkipPermissions(h.id);
-    const pref: DispatchPreference =
-      peer?.permissions.dispatch_preference ?? "app_first";
-    const skipFlagsHint =
-      t.roster.skipPermissionsFlags[getHarnessMeta(h.id).kind] ?? "";
-    return (
-      <div className="harness-action-row">
-        {supportsSkip && peer && onSavePeer && (
-          <UiTooltip
-            content={fmt(t.roster.skipPermissionsDesc, { flags: skipFlagsHint })}
-            side="top"
-          >
-            <div
-              style={{
-                display: "inline-flex",
-                alignItems: "center",
-                gap: 6,
-                fontSize: "var(--text-xs)",
-                color: "var(--text-muted)",
-                cursor: !online || busyAction !== null ? "not-allowed" : "pointer",
-                padding: "0 4px",
-              }}
-            >
-              <label
-                htmlFor={`harness-skip-${h.id}`}
-                style={{
-                  cursor: !online || busyAction !== null ? "not-allowed" : "pointer",
-                }}
-              >
-                {t.harnesses.skipPermissionsLabel}
-              </label>
-              <UiSwitch
-                id={`harness-skip-${h.id}`}
-                size="sm"
-                checked={Boolean(peer.permissions.skip_permissions)}
-                disabled={!online || busyAction !== null}
-                onCheckedChange={(checked) =>
-                  void handleSkipPermissionsChange(h, peer, checked)
-                }
-                ariaLabel={t.harnesses.skipPermissionsLabel}
-              />
-            </div>
-          </UiTooltip>
-        )}
-        {supportsDualMode && peer && onSavePeer && (
-          <SelectDropdown
-            size="sm"
-            value={pref}
-            ariaLabel={t.harnesses.dispatchModeLabel}
-            minWidth={132}
-            disabled={!online || busyAction !== null}
-            options={[
-              { value: "app_first", label: t.harnesses.dispatchModes.app_first },
-              { value: "app_only", label: t.harnesses.dispatchModes.app_only },
-              { value: "cli_only", label: t.harnesses.dispatchModes.cli_only },
-            ]}
-            onChange={(val) =>
-              void handleDispatchModeChange(h, peer, val as DispatchPreference)
-            }
-          />
-        )}
-        <button
-          type="button"
-          className="btn btn-sm"
-          onClick={() => void handleDryRun(target, "apply")}
-          disabled={!online || busyAction !== null}
-        >
-          <Eye size={12} />
-          {h.applied ? t.harnesses.viewConfig : t.harnesses.dryRunDiff}
-        </button>
-        {h.applied ? (
-          <button
-            type="button"
-            className="btn btn-danger btn-sm"
-            onClick={() => void handleDryRun(target, "rollback")}
-            disabled={!online || busyAction !== null}
-          >
-            {t.harnesses.rollback}
-          </button>
-        ) : (
-          <button
-            type="button"
-            className="btn btn-primary btn-sm"
-            onClick={() => void handleExecute(target, "apply")}
-            disabled={!online || busyAction !== null || !h.installed}
-          >
-            {t.harnesses.apply}
-          </button>
-        )}
-      </div>
-    );
-  };
+  const renderHarnessActions = (h: HarnessDetection, peer?: PeerStatusSummary) => (
+    <HarnessActions h={h} peer={onSavePeer ? peer : undefined} disabled={disabled} review={review} />
+  );
 
   return (
     <div className="page-scroll">
@@ -508,7 +195,7 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
           <button
             type="button"
             className="btn btn-sm"
-            disabled={!online}
+            disabled={!online || busy}
             onClick={onOpenWizard}
           >
             <SlidersHorizontal size={13} />
@@ -560,96 +247,78 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
         </div>
 
         <div className="harness-toolbar-actions">
-          {uiStyle === "graphite" && (
-            <div className="harness-segmented" role="group">
-              <button
-                type="button"
-                className={`harness-seg-btn ${filterMode === "all" ? "active" : ""}`}
-                onClick={() => setFilterMode("all")}
-              >
-                {fmt(t.harnesses.filterAll, { count: baseVisible.length })}
-              </button>
-              <button
-                type="button"
-                className={`harness-seg-btn ${filterMode === "running" ? "active" : ""}`}
-                onClick={() => setFilterMode("running")}
-              >
-                {fmt(t.harnesses.filterRunning, { count: runningCount })}
-              </button>
-              <button
-                type="button"
-                className={`harness-seg-btn ${filterMode === "applied" ? "active" : ""}`}
-                onClick={() => setFilterMode("applied")}
-              >
-                {fmt(t.harnesses.filterApplied, { count: appliedCount })}
-              </button>
-            </div>
-          )}
+          <div className="harness-segmented" role="group" aria-label={t.harnesses.colStatus}>
+            <button
+              type="button"
+              className={`harness-seg-btn ${filterMode === "all" ? "active" : ""}`}
+              aria-pressed={filterMode === "all"}
+              disabled={busy}
+              onClick={() => setFilterMode("all")}
+            >
+              {fmt(t.harnesses.filterAll, { count: baseVisible.length })}
+            </button>
+            <button
+              type="button"
+              className={`harness-seg-btn ${filterMode === "running" ? "active" : ""}`}
+              aria-pressed={filterMode === "running"}
+              disabled={busy}
+              onClick={() => setFilterMode("running")}
+            >
+              {fmt(t.harnesses.filterRunning, { count: runningCount })}
+            </button>
+            <button
+              type="button"
+              className={`harness-seg-btn ${filterMode === "applied" ? "active" : ""}`}
+              aria-pressed={filterMode === "applied"}
+              disabled={busy}
+              onClick={() => setFilterMode("applied")}
+            >
+              {fmt(t.harnesses.filterApplied, { count: appliedCount })}
+            </button>
+          </div>
 
           <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
-          <button
-            type="button"
-            className="btn btn-sm"
-            onClick={() => void loadHarnesses()}
-            disabled={!online || loading}
-          >
-            <RefreshCw size={13} />
-            {t.harnesses.refresh}
-          </button>
-          {hiddenCount > 0 && (
             <button
               type="button"
               className="btn btn-sm"
-              onClick={() => setShowUndetected((prev) => !prev)}
+              onClick={() => void resource.retry()}
+              disabled={!online || loading || busy}
             >
-              <Eye size={13} />
-              {showUndetected
-                ? t.harnesses.hideUndetected
-                : fmt(t.harnesses.showUndetectedCount, { count: hiddenCount })}
+              <RefreshCw size={13} />
+              {t.harnesses.refresh}
             </button>
-          )}
-          <button
-            type="button"
-            className="btn btn-sm"
-            onClick={() => void handleDoctor()}
-            disabled={!online || busyAction !== null}
-          >
-            <Stethoscope size={13} />
-            {t.harnesses.doctor}
-          </button>
-          <button
-            type="button"
-            className="btn btn-sm"
-            onClick={() => void handleDryRun("all", "apply")}
-            disabled={!online || busyAction !== null || detectedHarnesses.length === 0}
-          >
-            <Eye size={13} />
-            {t.harnesses.previewDiffAll}
-          </button>
-          <button
-            type="button"
-            className="btn btn-primary btn-sm"
-            onClick={() => void handleExecute("all", "apply")}
-            disabled={!online || busyAction !== null || !hasUnappliedDetected}
-          >
-            <Play size={13} />
-            {t.harnesses.applyAll}
-          </button>
-          <button
-            type="button"
-            className="btn btn-danger btn-sm"
-            onClick={() => void handleDryRun("all", "rollback")}
-            disabled={!online || busyAction !== null || !hasAppliedDetected}
-          >
-            <RotateCcw size={13} />
-            {t.harnesses.rollbackAll}
-          </button>
+            {hiddenCount > 0 && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={busy}
+                onClick={() => setShowUndetected((prev) => !prev)}
+              >
+                <Eye size={13} />
+                {showUndetected
+                  ? t.harnesses.hideUndetected
+                  : fmt(t.harnesses.showUndetectedCount, { count: hiddenCount })}
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => void operations.check()}
+              disabled={!online || busy}
+            >
+              <Stethoscope size={13} />
+              {t.harnesses.doctor}
+            </button>
+            <BatchActions operations={operations} />
           </div>
+          <small>{harnessMessages[resolvedLocale].scope}</small>
         </div>
       </div>
 
+      {!online && <div role="status">{harnessMessages[resolvedLocale].offline}</div>}
+      {online && resource.status !== "empty" && <AsyncState resource={resource}>{() => null}</AsyncState>}
       {/* Detected Harnesses List / Grid (style-aware) */}
-      {!loading && visibleHarnesses.length === 0 ? (
+      {!loading && resource.status !== "error" && visibleHarnesses.length === 0 ? (
         <div
           className="card"
           style={{
@@ -676,10 +345,9 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
             <span style={{ textAlign: "right" }}>{t.harnesses.colActions}</span>
           </div>
           {visibleHarnesses.map((h) => {
-            const target = toHarnessTarget(h.id);
             const meta = getHarnessMeta(h.id);
             const displayLabel = getHarnessLabel(t, h.id) || h.name;
-            const peer = resolvePeerForHarness(h);
+            const peer = localPeer(h, peers);
             const pref: DispatchPreference =
               peer?.permissions.dispatch_preference ?? "app_first";
             return (
@@ -705,7 +373,7 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
                   {h.details || t.harnesses.noDetails}
                 </div>
                 <div className="ledger-cell-actions">
-                  {renderHarnessActions(h, target, peer)}
+                  {renderHarnessActions(h, peer)}
                 </div>
               </div>
             );
@@ -714,10 +382,9 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
       ) : uiStyle === "instrument" ? (
         <div className="harness-matrix-instrument">
           {visibleHarnesses.map((h) => {
-            const target = toHarnessTarget(h.id);
             const meta = getHarnessMeta(h.id);
             const displayLabel = getHarnessLabel(t, h.id) || h.name;
-            const peer = resolvePeerForHarness(h);
+            const peer = localPeer(h, peers);
             const pref: DispatchPreference =
               peer?.permissions.dispatch_preference ?? "app_first";
             const kvRows = parseHarnessDetails(h.details || "", {
@@ -759,7 +426,7 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
                   )}
                 </div>
                 <div className="inst-foot">
-                  {renderHarnessActions(h, target, peer)}
+                  {renderHarnessActions(h, peer)}
                 </div>
               </article>
             );
@@ -768,10 +435,9 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
       ) : (
         <div className="harness-matrix-graphite">
           {visibleHarnesses.map((h) => {
-            const target = toHarnessTarget(h.id);
             const meta = getHarnessMeta(h.id);
             const displayLabel = getHarnessLabel(t, h.id) || h.name;
-            const peer = resolvePeerForHarness(h);
+            const peer = localPeer(h, peers);
             const pref: DispatchPreference =
               peer?.permissions.dispatch_preference ?? "app_first";
             return (
@@ -803,7 +469,7 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
                 </div>
 
                 <div className="graphite-foot">
-                  {renderHarnessActions(h, target, peer)}
+                  {renderHarnessActions(h, peer)}
                 </div>
               </article>
             );
@@ -819,7 +485,7 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
               <Stethoscope size={15} />
               {t.harnesses.doctorReportTitle}
             </div>
-            <button type="button" className="btn btn-sm" onClick={() => setDoctor(null)}>
+            <button type="button" className="btn btn-sm" onClick={operations.closeDoctor}>
               {t.harnesses.close}
             </button>
           </div>
@@ -853,75 +519,7 @@ export const HarnessesView: React.FC<HarnessesViewProps> = ({
         </div>
       )}
 
-      {/* Dry-Run Diff Preview Modal */}
-      <ModalDialog
-        open={preview !== null}
-        onOpenChange={(open) => {
-          if (!open) setPreview(null);
-        }}
-        closeLabel={t.harnesses.closeDiffAria}
-        title={
-          preview ? (
-            <span>
-              {preview.mode === "apply"
-                ? preview.result.changed
-                  ? t.harnesses.previewTitleApply
-                  : t.harnesses.previewTitleApplied
-                : t.harnesses.previewTitleRollback}{" "}
-              <span>{getHarnessLabel(t, preview.result.target)}</span>{" "}
-              <span className="mono" style={{ color: "var(--text-muted)", fontWeight: 500 }}>
-                ({preview.result.target})
-              </span>
-            </span>
-          ) : null
-        }
-        footer={
-          preview ? (
-            <>
-              <button
-                type="button"
-                className="btn"
-                onClick={() => setPreview(null)}
-              >
-                {preview.result.changed ? t.harnesses.cancel : t.harnesses.close}
-              </button>
-              {preview.result.changed && (
-                <button
-                  type="button"
-                  className={`btn ${preview.mode === "rollback" ? "btn-danger" : "btn-primary"}`}
-                  onClick={() =>
-                    void handleExecute(preview.result.target, preview.mode)
-                  }
-                  disabled={busyAction !== null}
-                >
-                  {preview.mode === "apply"
-                    ? t.harnesses.confirmApply
-                    : t.harnesses.confirmRollback}
-                </button>
-              )}
-            </>
-          ) : null
-        }
-      >
-        {preview && (
-          <>
-            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-              <span className={`pill ${preview.result.changed ? "blue" : "slate"}`}>
-                {preview.result.changed
-                  ? t.harnesses.changesPending
-                  : t.harnesses.upToDate}
-              </span>
-              {preview.result.needs_restart && (
-                <span className="pill amber">{t.harnesses.requiresRestart}</span>
-              )}
-            </div>
-            <div style={{ fontSize: "var(--text-base)" }}>{preview.result.message}</div>
-            <pre className="diff-box">
-              {preview.result.diff_preview || t.harnesses.noByteChanges}
-            </pre>
-          </>
-        )}
-      </ModalDialog>
+      {operations.dialog}
     </div>
   );
 };
