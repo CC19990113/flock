@@ -269,12 +269,18 @@ impl AntigravityLayout {
     /// Returns the expected `transcript.jsonl` path inside a specific `brain_root`,
     /// rejecting unsafe `session_id` values.
     pub fn transcript_path_in(brain_root: &Path, session_id: &str) -> Option<PathBuf> {
-        if !validate_session_id(session_id) {
+        // A drive prefix would replace the base directory on Windows.
+        if !validate_session_id(session_id)
+            || !matches!(
+                Path::new(session_id).components().next(),
+                Some(std::path::Component::Normal(_))
+            )
+        {
             return None;
         }
         Some(
             brain_root
-                .join(session_id.trim())
+                .join(session_id)
                 .join(".system_generated")
                 .join("logs")
                 .join("transcript.jsonl"),
@@ -484,17 +490,15 @@ pub fn is_forbidden_path(path: &Path) -> bool {
     is_forbidden_config_path(path)
 }
 
-/// Validates that `session_id` is safe to embed as a single filesystem path component.
-/// Rejects empty/whitespace strings, `.`, `..`, `/`, `\`, `..` substrings, and NUL bytes.
+/// Check the original ID before routing or using it as a CLI argument or path.
+/// Keep the existing path traversal guard in addition to the ASCII allowlist.
 pub fn validate_session_id(id: &str) -> bool {
-    let trimmed = id.trim();
-    !trimmed.is_empty()
-        && trimmed != "."
-        && trimmed != ".."
-        && !trimmed.contains('/')
-        && !trimmed.contains('\\')
-        && !trimmed.contains('\0')
-        && !trimmed.contains("..")
+    (1..=128).contains(&id.len())
+        && id != "."
+        && !id.contains("..")
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b':' | b'-'))
 }
 
 fn find_executable_in_dirs(bin_name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
@@ -530,16 +534,13 @@ fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
-    if !meta.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
     }
     #[cfg(not(unix))]
     {
-        true
+        meta.is_file()
     }
 }

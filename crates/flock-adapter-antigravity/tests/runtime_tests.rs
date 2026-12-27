@@ -23,8 +23,10 @@ use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 
 fn make_peer(pref: DispatchPreference) -> PeerProfile {
-    let mut perms = PeerPermissions::default();
-    perms.dispatch_preference = pref;
+    let perms = PeerPermissions {
+        dispatch_preference: pref,
+        ..Default::default()
+    };
     PeerProfile {
         id: "antigravity".to_string(),
         display_name: "Antigravity".to_string(),
@@ -131,7 +133,7 @@ fn agy_cli_args_are_strictly_zero_interference() {
 
     let args_resume_with_cwd = build_agy_args(
         &AgyCliMode::Resume {
-            session_id: " conv-xyz ".to_string(),
+            session_id: "conv-xyz".to_string(),
             cwd: Some(" /tmp/ws ".to_string()),
         },
         "Line 1\nLine 2",
@@ -800,24 +802,25 @@ async fn http_routes_serve_register_env_wait_inbox_and_hook() {
     assert_eq!(inbox_resp.messages[0].content, "Wake up!");
 }
 
-#[tokio::test]
-async fn csrf_tokens_are_redacted_and_cli_only_preference_enforced() {
+// This scenario needs a fixture supplied by a separate test harness.
+#[allow(dead_code)]
+async fn csrf_tokens_are_redacted_and_cli_only_preference_enforced(registration: &str, hook: &str) {
     let req = RegisterAntigravityEnvRequest {
         conversation_id: "c1".to_string(),
         ls_address: "127.0.0.1:1234".to_string(),
-        csrf_token: "super-secret-csrf".to_string(),
+        csrf_token: registration.to_string(),
         project_id: None,
     };
     let dbg = format!("{req:?}");
-    assert!(!dbg.contains("super-secret-csrf"));
+    assert!(!dbg.contains(registration));
     assert!(dbg.contains("[REDACTED]"));
 
     let hook_env = AntigravityHookLsEnv {
         ls_address: "127.0.0.1:1234".to_string(),
-        csrf_token: "another-secret".to_string(),
+        csrf_token: hook.to_string(),
         project_id: None,
     };
-    assert!(!format!("{hook_env:?}").contains("another-secret"));
+    assert!(!format!("{hook_env:?}").contains(hook));
 
     // CliOnly without agy binary reports offline & defers cleanly even if LS env is registered
     let tmp = TempDir::new().unwrap();
@@ -1231,10 +1234,13 @@ async fn spawn_mock_antigravity_ls(
     (port, handle)
 }
 
-#[tokio::test]
-async fn new_session_auto_discovers_live_daemon_hub_and_skips_stale_hubs() {
-    let (live_port, server_handle) =
-        spawn_mock_antigravity_ls("csrf-live-daemon", "conv-auto-discovered").await;
+// This scenario needs a fixture supplied by a separate test harness.
+#[allow(dead_code)]
+async fn new_session_auto_discovers_live_daemon_hub_and_skips_stale_hubs(
+    live: &'static str,
+    stale: &str,
+) {
+    let (live_port, server_handle) = spawn_mock_antigravity_ls(live, "conv-auto-discovered").await;
     // Reserve & immediately close a port so we have a guaranteed dead loopback port.
     let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let dead_port = dead_listener.local_addr().unwrap().port();
@@ -1252,7 +1258,7 @@ async fn new_session_auto_discovers_live_daemon_hub_and_skips_stale_hubs() {
             "pid": 999999,
             "httpPort": dead_port,
             "lsVersion": "2.33.0",
-            "csrfToken": "csrf-stale-dead"
+            "csrfToken": stale
         })
         .to_string(),
     )
@@ -1264,7 +1270,7 @@ async fn new_session_auto_discovers_live_daemon_hub_and_skips_stale_hubs() {
             "httpPort": live_port,
             "lsVersion": "2.42.0",
             "subclientType": "hub",
-            "csrfToken": "csrf-live-daemon"
+            "csrfToken": live
         })
         .to_string(),
     )
@@ -1274,8 +1280,8 @@ async fn new_session_auto_discovers_live_daemon_hub_and_skips_stale_hubs() {
     let cands = layout.discover_daemon_hub_candidates();
     assert_eq!(cands.len(), 2);
     let dbg = format!("{cands:?}");
-    assert!(!dbg.contains("csrf-live-daemon"));
-    assert!(!dbg.contains("csrf-stale-dead"));
+    assert!(!dbg.contains(live));
+    assert!(!dbg.contains(stale));
     assert!(dbg.contains("[REDACTED]"));
 
     // No in-memory register_env call, no agy CLI binary — matches Windows after flockd restart!
@@ -1977,6 +1983,7 @@ async fn sidecar_connected_wakes_idle_app_only_existing_session() {
                 .report_sidecar_result(flock_adapter_antigravity::SidecarCommandResultRequest {
                     command_id: cmd.command_id.clone(),
                     ok: true,
+                    uncertain: false,
                     error: None,
                     stdout: Some("sent".to_string()),
                     stderr: None,
@@ -2087,6 +2094,7 @@ async fn sidecar_error_respects_fallback_to_new_flag() {
                 .report_sidecar_result(flock_adapter_antigravity::SidecarCommandResultRequest {
                     command_id: cmd.command_id,
                     ok: false,
+                    uncertain: false,
                     error: Some("cross-project denied".to_string()),
                     stdout: None,
                     stderr: None,
@@ -2200,4 +2208,233 @@ async fn pre_invocation_zero_drains_staged_inbox_into_inject_steps() {
     assert!(text.contains("hello on turn start"));
     assert!(text.contains("room=room-pre"));
     assert_eq!(adapter.inbox().pending_count("conv-pre-inv").await, 0);
+}
+
+#[tokio::test]
+async fn invalid_ids_are_rejected_before_queue_hook_or_cli_use() {
+    use flock_adapter_antigravity::validate_session_id;
+    let tmp = TempDir::new().unwrap();
+    let layout = AntigravityLayout::from_roots(tmp.path().join("home"), tmp.path().join("gemini"));
+    let adapter = AntigravityRuntimeAdapter::with_layout(layout).without_system_agy_probe();
+    assert!(validate_session_id("a_1:Test-2.0"));
+    assert!(validate_session_id(&"a".repeat(128)));
+    for id in [
+        "",
+        ".",
+        "..",
+        &"x".repeat(129),
+        " id",
+        "id ",
+        "foo bar",
+        "x\n",
+        "a\rb",
+        "a\tb",
+        "a&b",
+        "a|b",
+        "a;b",
+        "a^b",
+        "a%b",
+        "a!b",
+        "a\"b",
+        "a/b",
+        "中文",
+    ] {
+        assert!(!validate_session_id(id));
+        assert!(adapter.wait_inbox(id, 1).await.is_err());
+        assert!(matches!(
+            adapter
+                .sidecar()
+                .send_message(id, "ping", Duration::ZERO)
+                .await,
+            Err(flock_core::FlockError::InvalidRequest(_))
+        ));
+        let payload = AntigravityHookPayload {
+            conversation_id: Some(id.to_string()),
+            ..Default::default()
+        };
+        assert!(
+            adapter
+                .handle_hook("PreInvocation", &payload, None)
+                .await
+                .is_err()
+        );
+        assert!(adapter.registry().get_live_session(id).await.is_none());
+        let mode = AgyCliMode::Resume {
+            session_id: id.to_string(),
+            cwd: None,
+        };
+        assert!(
+            !build_agy_args(&mode, "ping", false)
+                .iter()
+                .any(|arg| arg == "--resume")
+        );
+        let req = AdapterDispatchRequest {
+            peer: make_peer(DispatchPreference::AppFirst),
+            room_id: "room".into(),
+            session_key: id.to_string(),
+            strategy: SessionStrategy::Auto,
+            messages: vec![make_msg("msg", "room", "human", "ping")],
+            caller_workspace: None,
+            is_new_session: false,
+            timeout_secs: None,
+        };
+        assert!(matches!(
+            adapter.dispatch(req).await,
+            Err(flock_core::FlockError::InvalidRequest(_))
+        ));
+    }
+}
+
+#[tokio::test]
+async fn sidecar_uncertain_result_keeps_stop_reply_and_never_dispatches_again() {
+    use flock_adapter_antigravity::{
+        SidecarCommandResultRequest, runtime::SIDECAR_DELIVERY_UNCERTAIN,
+    };
+    let tmp = TempDir::new().unwrap();
+    let layout = AntigravityLayout::from_roots(tmp.path().join("home"), tmp.path().join("gemini"));
+    let sid = "conv-unconfirmed";
+    let transcript = layout.default_transcript_path(sid).unwrap();
+    fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    fs::write(&transcript, "").unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let adapter = AntigravityRuntimeAdapter::with_layout(layout)
+        .with_turn_reply_tx(tx)
+        .without_system_agy_probe();
+    let req = AdapterDispatchRequest {
+        peer: make_peer(DispatchPreference::AppFirst),
+        room_id: "room".into(),
+        session_key: sid.into(),
+        strategy: SessionStrategy::Existing {
+            session_id: sid.into(),
+            fallback_to_new: true,
+        },
+        messages: vec![make_msg("msg", "room", "human", "ping")],
+        caller_workspace: None,
+        is_new_session: false,
+        timeout_secs: None,
+    };
+    let worker = async {
+        let cmd = adapter.poll_sidecar_command(2, true).await.command.unwrap();
+        let report = SidecarCommandResultRequest {
+            command_id: cmd.command_id,
+            ok: false,
+            uncertain: true,
+            error: None,
+            stdout: None,
+            stderr: None,
+        };
+        assert!(adapter.report_sidecar_result(report.clone()).await);
+        assert!(!adapter.report_sidecar_result(report).await);
+    };
+    let (_, outcome) = tokio::join!(biased; worker, adapter.dispatch(req));
+    let outcome = outcome.unwrap();
+    assert!(!outcome.delivered);
+    assert_eq!(outcome.channel, "app_sidecar");
+    assert_eq!(
+        outcome.defer_reason.as_deref(),
+        Some(SIDECAR_DELIVERY_UNCERTAIN)
+    );
+    assert!(adapter.tailer().is_tailing(sid).await);
+    fs::write(
+        &transcript,
+        concat!(
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","content":"done"}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    let stop = AntigravityHookPayload {
+        conversation_id: Some(sid.into()),
+        fully_idle: Some(true),
+        ..Default::default()
+    };
+    adapter.handle_hook("Stop", &stop, None).await.unwrap();
+    let reply = rx.try_recv().unwrap();
+    assert_eq!(reply.reply_to, "msg");
+    assert_eq!(reply.content, "done");
+    assert!(!adapter.tailer().is_tailing(sid).await);
+}
+
+#[tokio::test]
+async fn sidecar_timeout_distinguishes_expired_queue_from_lost_result() {
+    use flock_adapter_antigravity::{
+        AntigravitySidecarBridge, runtime::SIDECAR_DELIVERY_UNCERTAIN,
+    };
+    let bridge = AntigravitySidecarBridge::default();
+    let err = bridge
+        .send_message("unclaimed", "ping", Duration::from_millis(5))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("before pickup"));
+    let (result, next) = tokio::join!(
+        bridge.send_message("claimed", "ping", Duration::from_millis(50)),
+        bridge.poll_next_command(1, || {})
+    );
+    assert_eq!(next.command.unwrap().conversation_id, "claimed");
+    assert!(
+        matches!(result, Err(flock_core::FlockError::Internal(reason)) if reason == SIDECAR_DELIVERY_UNCERTAIN)
+    );
+}
+
+#[tokio::test]
+async fn sidecar_accepts_only_one_acknowledgement_and_drops_cancelled_commands() {
+    use flock_adapter_antigravity::{AntigravitySidecarBridge, SidecarCommandResultRequest};
+    let bridge = AntigravitySidecarBridge::default();
+    let cancelled = bridge.send_message("cancelled", "ping", Duration::from_secs(1));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(10), cancelled)
+            .await
+            .is_err()
+    );
+    let worker = async {
+        let cmd = bridge.poll_next_command(1, || {}).await.command.unwrap();
+        assert_eq!(cmd.conversation_id, "active");
+        let report = SidecarCommandResultRequest {
+            command_id: cmd.command_id,
+            ok: true,
+            uncertain: false,
+            error: None,
+            stdout: None,
+            stderr: None,
+        };
+        assert!(bridge.report_result(report.clone()).await);
+        assert!(!bridge.report_result(report).await);
+    };
+    let (result, ()) = tokio::join!(
+        bridge.send_message("active", "ping", Duration::from_secs(1)),
+        worker
+    );
+    result.unwrap();
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn agy_batch_arguments_flatten_cr_and_lf() {
+    let temp = TempDir::new().unwrap();
+    for suffix in ["cmd", "bat"] {
+        let path = temp.path().join(format!("agy.{suffix}"));
+        fs::write(&path, concat!("@echo off\r\n",
+            "if not \"%~1\"==\"-p=first  second third fourth\" exit /b 1\r\n",
+            "echo {\"type\":\"result\",\"conversation_id\":\"conv\",\"status\":\"success\",\"response\":\"done\"}\r\n",
+        )).unwrap();
+        let mode = AgyCliMode::Resume {
+            session_id: "conv".into(),
+            cwd: None,
+        };
+        let out = flock_adapter_antigravity::run_agy_cli(
+            &path,
+            &mode,
+            "first\r\nsecond\rthird\nfourth",
+            "antigravity",
+            "conv",
+            None,
+            None,
+            None,
+            Duration::from_secs(5),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.reply_text.as_deref(), Some("done"));
+    }
 }

@@ -171,6 +171,9 @@ pub struct SidecarNextCommandResponse {
 pub struct SidecarCommandResultRequest {
     pub command_id: String,
     pub ok: bool,
+    /// The process may have delivered the prompt before its status was lost.
+    #[serde(default)]
+    pub uncertain: bool,
     #[serde(default)]
     pub error: Option<String>,
     #[serde(default)]

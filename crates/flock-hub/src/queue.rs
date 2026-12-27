@@ -159,6 +159,14 @@ async fn validate_and_enqueue_inner(
             .store
             .resolve_peer(&target.peer_id)?
             .ok_or_else(|| FlockError::NotFound(format!("unknown target peer '{}'", target.peer_id)))?;
+        if target_peer.harness_kind == flock_core::HarnessKind::Antigravity
+            && let SessionStrategy::Existing { session_id, .. } = &target.session_strategy
+            && !flock_adapter_antigravity::validate_session_id(session_id)
+        {
+            return Err(FlockError::InvalidRequest(
+                "Invalid Antigravity session ID".into(),
+            ));
+        }
         if !target_peer.permissions.can_be_called {
             return Err(FlockError::PermissionDenied(format!(
                 "target peer '{}' has can_be_called=false",
@@ -1580,7 +1588,13 @@ async fn dispatch_batch(
         }
     }
     if messages.is_empty() {
-        handle_batch_failure(&state, &peer, &batch, "messages missing from store").await;
+        handle_batch_failure(
+            &state,
+            &peer,
+            &batch,
+            &FlockError::Internal("messages missing from store".into()),
+        )
+        .await;
         return;
     }
 
@@ -1644,7 +1658,7 @@ async fn dispatch_batch(
                 state.schedule_background_index();
             }
             Err(e) => {
-                handle_batch_failure(&state, &peer, &batch, &e.to_string()).await;
+                handle_batch_failure(&state, &peer, &batch, &e).await;
                 state.broadcast_peer_update(&peer.id).await;
             }
         }
@@ -1708,7 +1722,7 @@ async fn dispatch_batch(
             state.schedule_background_index();
         }
         Err(e) => {
-            handle_batch_failure(&state, &peer, &batch, &e.to_string()).await;
+            handle_batch_failure(&state, &peer, &batch, &e).await;
             state.broadcast_peer_update(&peer.id).await;
         }
     }
@@ -2048,16 +2062,25 @@ fn summarize_cli_reply(text: &str) -> Option<String> {
     Some(summary)
 }
 
+fn can_retry_dispatch(error: &FlockError) -> bool {
+    // A lost acknowledgement after pickup is not a failed send. Reissuing it
+    // with a fresh command ID could submit the same prompt twice.
+    !matches!(error, FlockError::Internal(reason)
+        if reason == flock_adapter_antigravity::runtime::SIDECAR_DELIVERY_UNCERTAIN)
+}
+
 async fn handle_batch_failure(
     state: &Arc<HubState>,
     peer: &PeerProfile,
     batch: &[DeliveryRecord],
-    err: &str,
+    error: &FlockError,
 ) {
+    let retryable = can_retry_dispatch(error);
+    let err = &error.to_string();
     let now_ms = now_unix_ms();
     let mut scheduled_retry = false;
     for d in batch {
-        if d.attempts < peer.permissions.max_retries {
+        if retryable && d.attempts < peer.permissions.max_retries {
             let shift = d.attempts.saturating_sub(1).min(16);
             let backoff_ms = peer
                 .permissions
@@ -2258,6 +2281,15 @@ fn compute_autonomous_hop_count(
 mod tests {
     use super::*;
     use flock_store::FlockStore;
+
+    #[test]
+    fn sidecar_unknown_status_is_terminal_for_automatic_retries() {
+        let reason = flock_adapter_antigravity::runtime::SIDECAR_DELIVERY_UNCERTAIN;
+        assert!(!can_retry_dispatch(&FlockError::Internal(reason.into())));
+        assert!(can_retry_dispatch(&FlockError::Internal(
+            "before pickup".into()
+        )));
+    }
 
     #[test]
     fn should_skip_cli_stdout_reply_only_when_peer_posted_during_turn() {

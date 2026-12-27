@@ -2,7 +2,7 @@
 //! `<app_data_dir>` roots (`antigravity`, `antigravity-cli`, `antigravity-ide`), plus
 //! read-only project lookup from `$GEMINI_HOME/config/projects/*.json`.
 
-use crate::layout::AntigravityLayout;
+use crate::layout::{AntigravityLayout, validate_session_id};
 use chrono::DateTime;
 use flock_core::RunState;
 use rusqlite::{Connection, OpenFlags};
@@ -243,7 +243,7 @@ pub fn read_summaries_from_db(db_path: &Path) -> Vec<ConversationSummary> {
 
     let mut out = Vec::new();
     for row in rows.flatten() {
-        if !row.conversation_id.trim().is_empty() {
+        if validate_session_id(&row.conversation_id) {
             out.push(row);
         }
     }
@@ -285,15 +285,14 @@ pub fn detect_session_origin(
     layout: &AntigravityLayout,
     session_id: &str,
 ) -> AntigravitySessionOrigin {
-    let trimmed = session_id.trim();
-    if trimmed.is_empty() {
+    if !validate_session_id(session_id) {
         return AntigravitySessionOrigin::Unknown;
     }
     let cli_db = layout
         .gemini_home
         .join("antigravity-cli")
         .join("conversation_summaries.db");
-    if db_contains_conversation(&cli_db, trimmed) {
+    if db_contains_conversation(&cli_db, session_id) {
         return AntigravitySessionOrigin::CliResumable;
     }
     for app_dir in ["antigravity", "antigravity-ide"] {
@@ -301,7 +300,7 @@ pub fn detect_session_origin(
             .gemini_home
             .join(app_dir)
             .join("conversation_summaries.db");
-        if db_contains_conversation(&app_db, trimmed) {
+        if db_contains_conversation(&app_db, session_id) {
             return AntigravitySessionOrigin::AppOnly;
         }
     }

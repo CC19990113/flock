@@ -368,12 +368,19 @@ impl HarnessInstallerAdapter for AntigravityInstallerAdapter {
             BTreeMap::new()
         };
 
-        let restore_backup_path = prior_stash
-            .as_ref()
-            .filter(|s| s.restore_on_rollback)
-            .and_then(|s| s.backup_dir.as_deref())
-            .map(PathBuf::from)
-            .filter(|p| p.is_dir());
+        let restore_backup_path = if let Some(stashed) =
+            prior_stash.as_ref().filter(|s| s.restore_on_rollback)
+        {
+            let path = stashed.backup_dir.as_deref().map(PathBuf::from)
+                .filter(|path| path.is_dir())
+                .ok_or_else(|| FlockError::Storage(format!(
+                    "Cannot restore {}: original backup is missing. Keeping installation and stash.",
+                    dest.display()
+                )))?;
+            Some(path)
+        } else {
+            None
+        };
 
         let restore_files = match restore_backup_path.as_deref() {
             Some(backup_dir) => collect_dir_files(backup_dir)?,
@@ -418,16 +425,16 @@ impl HarnessInstallerAdapter for AntigravityInstallerAdapter {
             rollback_backup = Some(agy_backup.display().to_string());
         }
 
-        let restored = if let Some(ref backup_dir) = restore_backup_path {
-            let files = collect_dir_files(backup_dir)?;
-            atomic_swap_directory(&dest, &files)?;
-            true
+        let restored = restore_backup_path.is_some();
+        let cleanup = if restored {
+            atomic_swap_directory(&dest, &restore_files)
         } else {
-            if dest.exists() {
-                fs::remove_dir_all(&dest)?;
-            }
-            false
+            remove_with_retry(&dest, true)
         };
+        cleanup.map_err(|err| FlockError::Storage(format!(
+            "Antigravity rollback incomplete at {}: {err}. Backup directory {} and stash retained.",
+            dest.display(), backup_root.display()
+        )))?;
 
         stash.adapters.remove(ANTIGRAVITY_PEER_ID);
         stash.antigravity = None;
@@ -985,6 +992,34 @@ fn write_dir_files(files: &BTreeMap<PathBuf, FileEntry>, dest: &Path) -> Result<
     Ok(())
 }
 
+/// Windows may keep a plugin handle open briefly after the sidecar exits.
+fn remove_with_retry(path: &Path, directory: bool) -> Result<()> {
+    let mut delays = [50, 100, 200, 400].into_iter();
+    loop {
+        let result = if directory {
+            fs::remove_dir_all(path)
+        } else {
+            fs::remove_file(path)
+        };
+        let Err(err) = result else { return Ok(()) };
+        if err.kind() == std::io::ErrorKind::NotFound && !path.try_exists()? {
+            return Ok(());
+        }
+        if !flock_core::fs_util::is_windows_file_lock_error(&err)
+            && err.kind() != std::io::ErrorKind::DirectoryNotEmpty
+        {
+            return Err(err.into());
+        }
+        let Some(ms) = delays.next() else {
+            return Err(FlockError::Storage(format!(
+                "Cannot remove {} after 5 attempts ({err}). Close Antigravity and the flock-wake sidecar, then retry",
+                path.display()
+            )));
+        };
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
+}
+
 /// Atomically installs `files` into `dest` via a sibling staging directory + rename swap.
 fn atomic_swap_directory(dest: &Path, files: &BTreeMap<PathBuf, FileEntry>) -> Result<()> {
     let parent = dest.parent().ok_or_else(|| {
@@ -1005,7 +1040,7 @@ fn atomic_swap_directory(dest: &Path, files: &BTreeMap<PathBuf, FileEntry>) -> R
         if let Err(err) = fs::rename(dest, &previous) {
             #[cfg(windows)]
             if flock_core::fs_util::is_windows_file_lock_error(&err) {
-                let _ = fs::remove_dir_all(&staging);
+                remove_with_retry(&staging, true)?;
                 return in_place_sync_directory(dest, files);
             }
             let _ = fs::remove_dir_all(&staging);
@@ -1022,7 +1057,7 @@ fn atomic_swap_directory(dest: &Path, files: &BTreeMap<PathBuf, FileEntry>) -> R
         } else {
             true
         };
-        let _ = fs::remove_dir_all(&staging);
+        remove_with_retry(&staging, true)?;
         #[cfg(windows)]
         if flock_core::fs_util::is_windows_file_lock_error(&err) && restored {
             return in_place_sync_directory(dest, files);
@@ -1032,7 +1067,7 @@ fn atomic_swap_directory(dest: &Path, files: &BTreeMap<PathBuf, FileEntry>) -> R
     }
 
     if moved_prev {
-        let _ = fs::remove_dir_all(&previous);
+        remove_with_retry(&previous, true)?;
     }
     Ok(())
 }
@@ -1087,7 +1122,7 @@ fn remove_stale_dir_files(
                 .strip_prefix(base)
                 .map_err(|e| FlockError::Internal(e.to_string()))?;
             if !expected.contains_key(rel) {
-                let _ = fs::remove_file(&path);
+                remove_with_retry(&path, false)?;
             }
         }
     }
@@ -1280,6 +1315,78 @@ pub fn classify_antigravity_processes(processes: &[String]) -> (bool, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rollback_fixture(root: &Path, restore: bool) -> (InstallerPaths, PathBuf) {
+        let paths = InstallerPaths::for_sandbox(
+            root.join("home"),
+            root.join("flock"),
+            root.join("dsh"),
+            root.join("gemini"),
+            root.join("repo"),
+        );
+        let dest = AntigravityLayout::from_installer_paths(&paths).plugin_dest_dir();
+        fs::create_dir_all(&dest).unwrap();
+        fs::write(dest.join("installed.txt"), b"current").unwrap();
+        let mut stash = StashState::default();
+        stash.adapters.insert(
+            ANTIGRAVITY_PEER_ID.into(),
+            serde_json::to_value(AntigravityAdapterStash {
+                applied_at: 0,
+                dest_dir: dest.display().to_string(),
+                backup_dir: restore.then(|| root.join("original").display().to_string()),
+                restore_on_rollback: restore,
+            })
+            .unwrap(),
+        );
+        save_stash(&paths, &stash).unwrap();
+        (paths, dest)
+    }
+
+    #[test]
+    fn rollback_requires_the_recorded_backup_before_touching_the_plugin() {
+        let dir = tempfile::tempdir().unwrap();
+        let (paths, dest) = rollback_fixture(dir.path(), true);
+        let installer = AntigravityInstallerAdapter::new();
+        assert!(installer.rollback(&paths, false, None).is_err());
+        assert_eq!(fs::read(dest.join("installed.txt")).unwrap(), b"current");
+        assert!(read_adapter_stash(&load_stash(&paths).unwrap()).is_some());
+        let backup = dir.path().join("original");
+        fs::create_dir_all(&backup).unwrap();
+        fs::write(backup.join("prior.txt"), b"prior").unwrap();
+        installer.rollback(&paths, false, None).unwrap();
+        assert_eq!(fs::read(dest.join("prior.txt")).unwrap(), b"prior");
+        assert!(!dest.join("installed.txt").exists());
+        assert!(read_adapter_stash(&load_stash(&paths).unwrap()).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rollback_keeps_backup_and_stash_on_sharing_violation() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (paths, dest) = rollback_fixture(dir.path(), false);
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(dest.join("installed.txt"))
+            .unwrap();
+        let backup = dir.path().join("rollback");
+        let installer = AntigravityInstallerAdapter::new();
+        let error = installer
+            .rollback(&paths, false, Some(&backup))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Close Antigravity"), "{error}");
+        assert!(read_adapter_stash(&load_stash(&paths).unwrap()).is_some());
+        assert_eq!(
+            fs::read(backup.join("antigravity-flock-rollback/installed.txt")).unwrap(),
+            b"current"
+        );
+        drop(lock);
+        installer.rollback(&paths, false, None).unwrap();
+        assert!(!dest.exists());
+        assert!(read_adapter_stash(&load_stash(&paths).unwrap()).is_none());
+    }
 
     #[test]
     fn in_place_sync_directory_updates_adds_and_removes_stale_files() {

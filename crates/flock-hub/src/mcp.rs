@@ -1060,12 +1060,7 @@ impl FlockMcpServer {
         }
 
         let adapter = self.state.antigravity_adapter();
-        let session_id = match params
-            .session_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        let session_id = match params.session_id.as_deref() {
             Some(sid) => sid.to_string(),
             None => resolve_latest_antigravity_session(&self.state, &adapter)
                 .await

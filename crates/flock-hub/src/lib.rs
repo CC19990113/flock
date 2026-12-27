@@ -119,8 +119,7 @@ async fn antigravity_adapter_hook_bridge(
             .payload
             .conversation_id
             .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+            .filter(|s| flock_adapter_antigravity::validate_session_id(s));
 
         if ((is_stop && !continuation_active) || is_pre_invocation_first)
             && !state.store.is_paused().unwrap_or(false)
@@ -210,10 +209,13 @@ async fn antigravity_adapter_hook_bridge(
             .payload
             .conversation_id
             .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| flock_adapter_antigravity::validate_session_id(s))
             .map(str::to_string);
-        if is_stop && !continuation_active && staged_deliveries.is_empty() {
+        if is_stop
+            && !continuation_active
+            && staged_deliveries.is_empty()
+            && resp.status().is_success()
+        {
             state.schedule_background_index_with_delay(std::time::Duration::from_secs(5));
             if let Some(cid) = conv_id {
                 let st = Arc::clone(&state);

@@ -9,6 +9,7 @@
 //!   `text_delta`, `tool_info`, `subagent_info`) -> `result` (`conversation_id`, `status`,
 //!   `response`, `usage`).
 
+use crate::layout::validate_session_id;
 use flock_core::{FlockError, Result, StreamDeltaKind, StreamDeltaPayload, WsUiEvent};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -85,12 +86,11 @@ pub fn build_agy_args(mode: &AgyCliMode, prompt: &str, skip_permissions: bool) -
         args.push(dir.to_string());
     }
 
-    if let AgyCliMode::Resume { session_id, .. } = mode {
-        let trimmed = session_id.trim();
-        if !trimmed.is_empty() {
-            args.push("--resume".to_string());
-            args.push(trimmed.to_string());
-        }
+    if let AgyCliMode::Resume { session_id, .. } = mode
+        && validate_session_id(session_id)
+    {
+        args.push("--resume".to_string());
+        args.push(session_id.clone());
     }
 
     args
@@ -531,7 +531,23 @@ pub async fn run_agy_cli(
     timeout: Duration,
     skip_permissions: bool,
 ) -> Result<AgyCliRunOutcome> {
-    let args = build_agy_args(mode, prompt, skip_permissions);
+    if let AgyCliMode::Resume { session_id, .. } = mode
+        && !validate_session_id(session_id)
+    {
+        return Err(FlockError::InvalidRequest(
+            "Invalid Antigravity session ID".into(),
+        ));
+    }
+    let mut args = build_agy_args(mode, prompt, skip_permissions);
+    if cfg!(windows)
+        && agy_bin
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
+    {
+        for arg in &mut args {
+            *arg = arg.replace(['\r', '\n'], " ");
+        }
+    }
     let mut cmd = Command::new(agy_bin);
     cmd.args(&args)
         .stdin(Stdio::null())
@@ -661,8 +677,7 @@ fn extract_conversation_id(val: &Value) -> Option<String> {
         .or_else(|| val.get("session_id"))
         .or_else(|| val.get("sessionId"))
         .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| validate_session_id(s))
         .map(str::to_string)
 }
 
