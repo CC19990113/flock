@@ -160,11 +160,11 @@ impl WsAdapterBus {
         capabilities: Vec<String>,
     ) {
         let mut map = self.adapters.write().await;
-        if let Some(handle) = map.get_mut(peer_id) {
-            if handle.conn_id == conn_id {
-                handle.adapter_version = adapter_version;
-                handle.capabilities = capabilities;
-            }
+        if let Some(handle) = map.get_mut(peer_id)
+            && handle.conn_id == conn_id
+        {
+            handle.adapter_version = adapter_version;
+            handle.capabilities = capabilities;
         }
     }
 
@@ -335,10 +335,10 @@ async fn handle_adapter_socket(socket: WebSocket, peer_id: String, state: Arc<Hu
                 }
                 next_ping = tokio::time::Instant::now() + ping_every;
                 let ping_msg = WsAdapterMessage::Ping { ts: now_unix_secs() };
-                if let Ok(text) = serde_json::to_string(&ping_msg) {
-                    if ws_tx.send(Message::Text(text.into())).await.is_err() {
-                        break;
-                    }
+                if let Ok(text) = serde_json::to_string(&ping_msg)
+                    && ws_tx.send(Message::Text(text.into())).await.is_err()
+                {
+                    break;
                 }
             }
             outgoing = rx.recv() => {
@@ -403,13 +403,13 @@ async fn handle_adapter_socket(socket: WebSocket, peer_id: String, state: Arc<Hu
 
     if removed {
         let _ = state.store.mark_peer_sessions_offline(&peer_id);
-        if let Ok(sessions) = state.store.list_sessions(Some(&peer_id)) {
-            if !sessions.is_empty() {
-                state.broadcast_ui(WsUiEvent::SessionsBatch(SessionsBatchPayload {
-                    peer_id: peer_id.clone(),
-                    sessions,
-                }));
-            }
+        if let Ok(sessions) = state.store.list_sessions(Some(&peer_id))
+            && !sessions.is_empty()
+        {
+            state.broadcast_ui(WsUiEvent::SessionsBatch(SessionsBatchPayload {
+                peer_id: peer_id.clone(),
+                sessions,
+            }));
         }
         state.broadcast_peer_update(&peer_id).await;
     }
@@ -796,7 +796,7 @@ async fn build_ui_snapshot(state: &Arc<HubState>) -> Result<UiSnapshotPayload> {
         )?;
         sessions.append(&mut peer_sessions);
     }
-    sessions.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    sessions.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
     let remote_waiting_deliveries = state.store.count_remote_waiting_deliveries(None)?;
     let stalled_sessions = sessions.iter().filter(|s| s.stalled).cloned().collect();
     let blocked_deliveries = state.store.list_blocked_deliveries(50)?;

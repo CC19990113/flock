@@ -181,6 +181,8 @@ struct ActiveSidecarRuntime {
     inbound_abort: tokio::task::AbortHandle,
 }
 
+type ActiveLink = (Arc<FederationLinkConn>, Option<String>);
+
 /// Manages Flock's optional, on-demand `flock-iroh-gateway` sidecar binary:
 /// discovery, GitHub Release download with SHA-256 verification, process lifecycle,
 /// loopback TCP bridge, and live path telemetry.
@@ -195,7 +197,7 @@ pub struct IrohGateway {
     cached_version: RwLock<Option<CachedBinaryVersion>>,
     cached_latest_release: RwLock<Option<(Instant, Option<String>)>>,
     release_check_in_flight: AtomicBool,
-    active_links: RwLock<HashMap<String, (Arc<FederationLinkConn>, Option<String>)>>,
+    active_links: RwLock<HashMap<String, ActiveLink>>,
     reconcile_notify: Arc<Notify>,
 }
 
@@ -1141,12 +1143,12 @@ impl IrohGateway {
                         direct_addrs,
                     } => {
                         let mut changed = false;
-                        if let Some(ref mut rt) = *st_stdout.federation.iroh.runtime.write().await {
-                            if rt.home_relay != home_relay || rt.direct_addrs != direct_addrs {
-                                rt.home_relay = home_relay;
-                                rt.direct_addrs = direct_addrs;
-                                changed = true;
-                            }
+                        if let Some(ref mut rt) = *st_stdout.federation.iroh.runtime.write().await
+                            && (rt.home_relay != home_relay || rt.direct_addrs != direct_addrs)
+                        {
+                            rt.home_relay = home_relay;
+                            rt.direct_addrs = direct_addrs;
+                            changed = true;
                         }
                         if changed {
                             st_stdout.broadcast_ui(WsUiEvent::FederationUpdated);

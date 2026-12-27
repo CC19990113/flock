@@ -345,7 +345,9 @@ async fn validate_and_enqueue_inner(
             )));
         }
 
-        if !is_human && let Some(ref allowed) = target_peer.permissions.allowed_callers {
+        if !is_human
+            && let Some(ref allowed) = target_peer.permissions.allowed_callers
+        {
             let caller_allowed = allowed.iter().any(|c| {
                 c == &from_peer
                     || state
@@ -2013,7 +2015,6 @@ pub(crate) async fn dispatch_runtime_adapter_with_timeout_or_busy(
                 .as_deref()
                 .and_then(|r| summarize_cli_reply(r.trim()))
                 .or_else(|| existing.and_then(|s| s.summary)),
-
             stalled: false,
             busy_since: None,
         };

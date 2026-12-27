@@ -12,9 +12,11 @@ use flock_adapter_grok::GrokInstallerAdapter;
 use flock_adapter_kimi::KimiInstallerAdapter;
 use flock_adapter_qoder::QoderInstallerAdapter;
 use flock_adapter_zcode::ZCodeInstallerAdapter;
+#[cfg(target_os = "macos")]
+use flock_core::launchd_plist_path;
 use flock_core::{
     command_log_db_path, federation_config_path, flock_addr, flock_base_url, flock_home,
-    launchd_plist_path, load_federation_config, load_or_create_admin_token,
+    load_federation_config, load_or_create_admin_token,
     load_or_create_auth_token, lock_path, logs_dir, now_unix_ms, pid_path, read_admin_token,
     read_auth_token, redact_secrets, sanitize_argv, truncate_utf8_bytes, CommandLogEntry,
     CreateFederationInviteRequest, CreateFederationTokenRequest, CreateRemoteHubRequest,
@@ -80,6 +82,7 @@ macro_rules! println {
 
 const LOG_MAX_BYTES: u64 = 10 * 1024 * 1024;
 const LOG_MAX_BACKUPS: usize = 3;
+#[cfg(any(target_os = "macos", test))]
 const LAUNCHD_LABEL: &str = "ai.flock.daemon";
 
 #[derive(Parser)]
@@ -281,7 +284,7 @@ enum Commands {
     /// Search Flock room messages (FTS5 + CJK fallback)
     Search(SearchArgs),
     /// Query or index cross-harness SessionGraph history
-    Sessiongraph(SessiongraphArgs),
+    Sessiongraph(Box<SessiongraphArgs>),
     /// Send a message to one or more Flock peers
     Send(SendArgs),
     /// Activate global Kill Switch (pauses all outbound deliveries)
@@ -1824,10 +1827,11 @@ async fn main() -> Result<()> {
     // Do not persist vault contents or generated context in command history.
     let private_memory = matches!(
         &cli.command,
-        Commands::Sessiongraph(SessiongraphArgs {
-            action: Some(SessiongraphAction::Vault { .. } | SessiongraphAction::Context { .. }),
-            ..
-        })
+        Commands::Sessiongraph(args)
+            if matches!(
+                &args.action,
+                Some(SessiongraphAction::Vault { .. } | SessiongraphAction::Context { .. })
+            )
     );
     let raw_args = if private_memory {
         cmd_label.split_whitespace().map(str::to_owned).collect()
@@ -4468,6 +4472,7 @@ async fn run_service_macos(
     }
 }
 
+#[cfg(target_os = "macos")]
 fn launchd_gui_domain() -> Result<String> {
     let out = Command::new("id")
         .arg("-u")
@@ -4480,6 +4485,7 @@ fn launchd_gui_domain() -> Result<String> {
     Ok(format!("gui/{uid}"))
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -4488,8 +4494,10 @@ fn xml_escape(s: &str) -> String {
         .replace('\'', "&apos;")
 }
 
+#[cfg(any(target_os = "macos", test))]
 const LAUNCHD_ASSOC_BUNDLE_ID: &str = "ai.flock.desktop";
 
+#[cfg(any(target_os = "macos", test))]
 fn resolve_launchd_executable_for(
     current: &Path,
     app_bundled: &Path,
@@ -4507,6 +4515,7 @@ fn resolve_launchd_executable_for(
     current.to_path_buf()
 }
 
+#[cfg(target_os = "macos")]
 fn resolve_launchd_executable() -> Result<PathBuf> {
     let current = std::env::current_exe()?.canonicalize()?;
     let app_bundled = Path::new("/Applications/Flock.app/Contents/MacOS/flock");
@@ -5339,6 +5348,7 @@ async fn run_self_update(check: bool, as_json: bool) -> Result<()> {
     Ok(())
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn build_launchd_plist(
     exe_path: &Path,
     launchd_log_path: &Path,
@@ -7473,7 +7483,7 @@ mod tests {
         let Commands::Sessiongraph(args) = cli.command else {
             panic!("expected sessiongraph")
         };
-        args
+        *args
     }
 
     fn sg_request(args: &[&str], stdin: &str) -> Result<reqwest::Request> {
