@@ -16,7 +16,7 @@ Flock manages **communication only** and never alters, overrides, or exposes any
 
 ## Lifecycle Automation
 
-Flock's Antigravity plugin ships native lifecycle hooks (`hooks.json`) that automatically sync `conversationId`, `cwd`, `workspacePaths`, `transcriptPath`, and busy/idle state with `flockd` on `SessionStart`, `PreInvocation`, and `Stop`, and deliver mid-turn queued messages on `Stop`. Manual `flock_report_status` calls are only needed as a fallback.
+Flock's Antigravity plugin ships native lifecycle hooks (`hooks.json`) that automatically sync `conversationId`, `cwd`, `workspacePaths`, `transcriptPath`, and busy/idle state with `flockd` on `SessionStart`, `PreInvocation`, and `Stop`, and deliver queued messages on `PreInvocation` (`invocationNum == 0`) or `Stop`. The bundled `flock-wake` sidecar (`sidecars/flock-wake/`) wakes idle Antigravity Desktop conversations via `agentapi send-message` for `existing` deliveries. Manual `flock_report_status` calls are only needed as a fallback.
 
 ## Available Flock MCP Tools
 

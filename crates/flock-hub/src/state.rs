@@ -1404,6 +1404,7 @@ impl HubState {
             let gui_live = peer.permissions.dispatch_preference == DispatchPreference::AppOnly
                 || self.antigravity_adapter.registry().has_ls_entry().await
                 || self.antigravity_adapter.registry().has_live_sessions().await
+                || self.antigravity_adapter.sidecar().is_connected()
                 || !self
                     .antigravity_adapter
                     .inbox()

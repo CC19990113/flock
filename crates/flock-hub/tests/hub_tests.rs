@@ -7496,3 +7496,378 @@ async fn status_and_deliveries_routes_expose_wait_reason_remote_waiting_and_stal
 
     server.abort();
 }
+
+#[tokio::test]
+async fn test_antigravity_existing_idle_app_only_session_woken_by_real_sidecar_e2e() {
+    use rusqlite::Connection;
+    use std::process::Stdio;
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let gemini = tmp.path().join(".gemini");
+    let db_path = gemini.join("antigravity").join("conversation_summaries.db");
+    std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+    let conn = Connection::open(&db_path).unwrap();
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS conversation_summaries (conversation_id TEXT PRIMARY KEY)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO conversation_summaries (conversation_id) VALUES (?1)",
+        ["conv-e2e-app-only"],
+    )
+    .unwrap();
+    drop(conn);
+
+    let layout = flock_adapter_antigravity::AntigravityLayout::from_roots(tmp.path(), &gemini);
+    let agy_adapter = flock_adapter_antigravity::AntigravityRuntimeAdapter::with_layout(layout)
+        .without_system_agy_probe();
+    // Simulate Antigravity Desktop running (live LS registered) while the target
+    // conversation is idle without flock_wait_inbox or an active flock-wake sidecar.
+    agy_adapter
+        .register_env(flock_adapter_antigravity::RegisterAntigravityEnvRequest {
+            conversation_id: "conv-e2e-app-only".to_string(),
+            ls_address: "127.0.0.1:1".to_string(),
+            csrf_token: "tok".to_string(),
+            project_id: None,
+        })
+        .await
+        .unwrap();
+
+    let store_dir = tmp.path().join("store");
+    let store = FlockStore::open(&store_dir).unwrap();
+    let state = HubState::with_antigravity_adapter(store, agy_adapter);
+    let mut agy_peer = state.store.get_peer("antigravity").unwrap().unwrap();
+    agy_peer.permissions.debounce_ms = 20;
+    agy_peer.permissions.dispatch_preference = flock_core::DispatchPreference::AppOnly;
+    state.store.upsert_peer(&agy_peer).unwrap();
+
+    // Start real queue worker + real loopback HTTP router
+    flock_hub::spawn_queue_worker(Arc::clone(&state));
+    let app = flock_hub::build_router(Arc::clone(&state));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let http = reqwest::Client::new();
+
+    // Step A: Enqueue Existing { fallback_to_new: false } BEFORE sidecar connects -> parks WaitingIdle
+    let send1: SendMessageResponse = http
+        .post(format!("{base}/api/v1/messages"))
+        .json(&SendMessageRequest {
+            from_peer: Some("dsh".to_string()),
+            from_session: Some("dsh-e2e".to_string()),
+            room_id: Some("room-sidecar-e2e".to_string()),
+            targets: vec![TargetRoute {
+                peer_id: "antigravity".to_string(),
+                session_strategy: SessionStrategy::Existing {
+                    session_id: "conv-e2e-app-only".to_string(),
+                    fallback_to_new: false,
+                },
+            }],
+            content: "First wake ping".to_string(),
+            reply_to: None,
+            room_title: Some("Sidecar Wake E2E".to_string()),
+            attachments: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let del1_id = send1.deliveries[0].id.clone();
+
+    let wait_parked_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let d = state.store.get_delivery(&del1_id).unwrap().unwrap();
+        if d.status == DeliveryStatus::WaitingIdle {
+            assert!(
+                d.wait_reason
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("app_only_no_waiter"),
+                "unexpected wait_reason: {:?}",
+                d.wait_reason
+            );
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < wait_parked_deadline,
+            "delivery did not park in WaitingIdle: {d:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Step B: Spawn REAL `node flock-sidecar.mjs` with a mock `agentapi` script that records args,
+    // posts the woken conversation's reply back to the room, and fires `Stop`.
+    let args_log = tmp.path().join("agentapi-calls.jsonl");
+    let mock_agentapi = tmp.path().join("mock-agentapi.mjs");
+    let mock_script = format!(
+        r#"import {{ appendFileSync }} from 'node:fs';
+const [cmd, convId, prompt] = process.argv.slice(2);
+appendFileSync({args_log_json}, JSON.stringify({{ cmd, convId, prompt }}) + '\n');
+const base = 'http://' + process.env.FLOCK_ADDR;
+const msgIdMatch = /message_id:\s*(\S+?)\)/.exec(prompt || '');
+const replyTo = msgIdMatch ? msgIdMatch[1] : undefined;
+await fetch(base + '/api/v1/messages', {{
+  method: 'POST',
+  headers: {{ 'Content-Type': 'application/json' }},
+  body: JSON.stringify({{
+    from_peer: 'antigravity',
+    from_session: convId,
+    room_id: 'room-sidecar-e2e',
+    reply_to: replyTo,
+    targets: [{{ peer_id: 'dsh' }}],
+    content: 'WOKEN_REPLY:' + (prompt || '').split('\n').slice(1, 2).join(' ')
+  }})
+}});
+await fetch(base + '/api/v1/adapters/antigravity/hook', {{
+  method: 'POST',
+  headers: {{ 'Content-Type': 'application/json' }},
+  body: JSON.stringify({{
+    event: 'Stop',
+    payload: {{ hookEventName: 'Stop', conversationId: convId, fullyIdle: true }}
+  }})
+}});
+"#,
+        args_log_json = serde_json::to_string(&args_log.to_string_lossy().to_string()).unwrap()
+    );
+    std::fs::write(&mock_agentapi, mock_script).unwrap();
+
+    let sidecar_script = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../adapters/antigravity-flock/sidecars/flock-wake/flock-sidecar.mjs");
+    let isolated_flock_home = tmp.path().join("flock-home-empty");
+    std::fs::create_dir_all(&isolated_flock_home).unwrap();
+    let child = std::process::Command::new("node")
+        .arg(&sidecar_script)
+        .env("FLOCK_ADDR", addr.to_string())
+        .env("FLOCK_HOME", &isolated_flock_home)
+        .env_remove("FLOCK_AUTH_TOKEN")
+        .env("FLOCK_AGENTAPI_BIN", &mock_agentapi)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn real node flock-sidecar.mjs");
+
+    // Ensure child is always cleaned up on panic or completion.
+    struct ChildGuard(Option<std::process::Child>);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut c) = self.0.take() {
+                let _ = c.kill();
+                let out = c.wait_with_output().ok();
+                if let Some(o) = out {
+                    let se = String::from_utf8_lossy(&o.stderr);
+                    if !se.trim().is_empty() {
+                        eprintln!("[flock-sidecar stderr]\n{se}");
+                    }
+                }
+            }
+        }
+    }
+    let _child_guard = ChildGuard(Some(child));
+
+    // Wait for real node sidecar to connect first.
+    let conn_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !state.antigravity_adapter().sidecar().is_connected() {
+        assert!(
+            tokio::time::Instant::now() < conn_deadline,
+            "real node flock-sidecar.mjs never connected to {base}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Wait for parked delivery #1 to wake up automatically, deliver, and receive reply!
+    let wake_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let d = state.store.get_delivery(&del1_id).unwrap().unwrap();
+        let msgs = state
+            .store
+            .list_room_messages("room-sidecar-e2e", 20)
+            .unwrap();
+        let agy_replies = msgs
+            .iter()
+            .filter(|m| {
+                m.from_peer == "antigravity"
+                    && m.from_session.as_deref() == Some("conv-e2e-app-only")
+            })
+            .count();
+        if d.status == DeliveryStatus::Delivered && agy_replies >= 1 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < wake_deadline,
+            "parked delivery #1 did not wake and reply in time: status={:?}, reason={:?}, replies={agy_replies}",
+            d.status,
+            d.wait_reason
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    // Step C: Dispatch a SECOND Existing { fallback_to_new: false } while sidecar is already live.
+    let send2: SendMessageResponse = http
+        .post(format!("{base}/api/v1/messages"))
+        .json(&SendMessageRequest {
+            from_peer: Some("dsh".to_string()),
+            from_session: Some("dsh-e2e".to_string()),
+            room_id: Some("room-sidecar-e2e".to_string()),
+            targets: vec![TargetRoute {
+                peer_id: "antigravity".to_string(),
+                session_strategy: SessionStrategy::Existing {
+                    session_id: "conv-e2e-app-only".to_string(),
+                    fallback_to_new: false,
+                },
+            }],
+            content: "Second wake ping".to_string(),
+            reply_to: None,
+            room_title: None,
+            attachments: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let del2_id = send2.deliveries[0].id.clone();
+
+    let wake2_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let d = state.store.get_delivery(&del2_id).unwrap().unwrap();
+        let msgs = state
+            .store
+            .list_room_messages("room-sidecar-e2e", 20)
+            .unwrap();
+        let agy_replies = msgs
+            .iter()
+            .filter(|m| {
+                m.from_peer == "antigravity"
+                    && m.from_session.as_deref() == Some("conv-e2e-app-only")
+            })
+            .count();
+        if d.status == DeliveryStatus::Delivered && agy_replies >= 2 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < wake2_deadline,
+            "delivery #2 did not wake and reply in time: status={:?}, reason={:?}, replies={agy_replies}",
+            d.status,
+            d.wait_reason
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    let raw_calls = std::fs::read_to_string(&args_log).unwrap();
+    let calls: Vec<serde_json::Value> = raw_calls
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0]["cmd"], "send-message");
+    assert_eq!(calls[0]["convId"], "conv-e2e-app-only");
+    assert!(calls[0]["prompt"].as_str().unwrap().contains("First wake ping"));
+    assert_eq!(calls[1]["cmd"], "send-message");
+    assert_eq!(calls[1]["convId"], "conv-e2e-app-only");
+    assert!(calls[1]["prompt"].as_str().unwrap().contains("Second wake ping"));
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn test_antigravity_pre_invocation_hook_bridge_delivers_waiting_idle_without_sidecar() {
+    let (addr, state, _dir) = start_test_hub().await;
+    let mut agy = state.store.get_peer("antigravity").unwrap().unwrap();
+    agy.permissions.debounce_ms = 20;
+    agy.permissions.dispatch_preference = flock_core::DispatchPreference::AppOnly;
+    state.store.upsert_peer(&agy).unwrap();
+
+    let http = reqwest::Client::new();
+    let send_resp: SendMessageResponse = http
+        .post(format!("http://{addr}/api/v1/messages"))
+        .json(&SendMessageRequest {
+            from_peer: Some("dsh".to_string()),
+            from_session: Some("dsh-pre".to_string()),
+            room_id: Some("room-pre-bridge".to_string()),
+            targets: vec![TargetRoute {
+                peer_id: "antigravity".to_string(),
+                session_strategy: SessionStrategy::Existing {
+                    session_id: "conv-pre-bridge".to_string(),
+                    fallback_to_new: false,
+                },
+            }],
+            content: "Queued for PreInvocation".to_string(),
+            reply_to: None,
+            room_title: None,
+            attachments: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let del_id = send_resp.deliveries[0].id.clone();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let d = state.store.get_delivery(&del_id).unwrap().unwrap();
+        if d.status == DeliveryStatus::WaitingIdle {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "did not wait idle: {d:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // invocationNum=1 must NOT consume queued delivery.
+    let hook1: serde_json::Value = http
+        .post(format!("http://{addr}/api/v1/adapters/antigravity/hook"))
+        .json(&json!({
+            "event": "PreInvocation",
+            "payload": {
+                "hookEventName": "PreInvocation",
+                "conversationId": "conv-pre-bridge",
+                "invocationNum": 1
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(hook1, json!({}));
+    assert_eq!(
+        state.store.get_delivery(&del_id).unwrap().unwrap().status,
+        DeliveryStatus::WaitingIdle
+    );
+
+    // invocationNum=0 drains queued delivery into injectSteps and marks delivery Delivered.
+    let hook0: serde_json::Value = http
+        .post(format!("http://{addr}/api/v1/adapters/antigravity/hook"))
+        .json(&json!({
+            "event": "PreInvocation",
+            "payload": {
+                "hookEventName": "PreInvocation",
+                "conversationId": "conv-pre-bridge",
+                "invocationNum": 0
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let injected = hook0["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .expect("must inject systemMessage");
+    assert!(injected.contains("Queued for PreInvocation"));
+
+    let updated = state.store.get_delivery(&del_id).unwrap().unwrap();
+    assert_eq!(updated.status, DeliveryStatus::Delivered);
+    assert!(updated.wait_reason.is_none());
+}
