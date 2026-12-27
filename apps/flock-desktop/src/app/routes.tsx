@@ -88,7 +88,8 @@ function roomProps(model: Controller): Omit<RoomsPageProps, "store"> {
 }
 
 function WorkspaceRooms({ model }: ShellProps) {
-  const { roomStore, roomRead, selectedRoomId, messageReads } = model;
+  const { roomStore, roomRead, messageReads } = model;
+  const selectedRoomId = model.online && !model.sleeping ? model.selectedRoomId : "";
   const subscribe = useCallback(
     (notify: () => void) => selectedRoomId ? messageReads.subscribe(selectedRoomId, notify) : () => {},
     [messageReads, selectedRoomId],

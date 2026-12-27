@@ -5,18 +5,18 @@ import { useDesktopController, type Controller } from "../../../../src/app/contr
 import { OverlayHost } from "../../../../src/app/OverlayHost";
 import { DesktopProvider, type LegacyOverlayProps } from "../../../../src/runtime";
 import { getScopeId, resetScope } from "../../../../src/runtime/scope";
-import type { useConnection } from "../../../../src/runtime/connection";
+import type { useHubEvents } from "../../../../src/app/useHubEvents";
 import { useSyncWizard, type Wizard } from "../../../../src/features/sessiongraph/sync/view/useSyncWizard";
 import { active } from "./cases";
 import { createHost } from "./mount";
 
-let connection: Parameters<typeof useConnection>[0];
+let connection: Parameters<typeof useHubEvents>[0];
 let model: Controller;
 let wizard: Wizard;
 let overlay: LegacyOverlayProps["sync"];
 
-vi.mock("../../../../src/runtime/connection", () => ({
-  useConnection: (next: typeof connection) => { connection = next; },
+vi.mock("../../../../src/app/useHubEvents", () => ({
+  useHubEvents: (next: typeof connection) => { connection = next; },
 }));
 vi.mock("../../../../src/runtime/notifications", () => ({ useNotifications: () => ({}) }));
 vi.mock("../../../../src/runtime/updates", () => ({ useUpdates: () => ({}) }));

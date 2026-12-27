@@ -121,7 +121,9 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
 
   const [editingRoomTitle, setEditingRoomTitle] = useState(false);
   const [draftRoomTitle, setDraftRoomTitle] = useState("");
-  const [roomActionBusy, setRoomActionBusy] = useState(false);
+  const [roomActions] = useState(createDeliveryLock);
+  const busyRooms = useSyncExternalStore(roomActions.subscribe, roomActions.getSnapshot, roomActions.getSnapshot);
+  const roomActionBusy = busyRooms.has(selectedRoomId);
   const [deleteTargetRoom, setDeleteTargetRoom] = useState<Room | null>(null);
   const [copiedRoomId, setCopiedRoomId] = useState<string | null>(null);
 
@@ -137,10 +139,7 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
     deliveryLock.subscribe, deliveryLock.getSnapshot, deliveryLock.getSnapshot,
   );
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
-  const [cloudOptInOverrides, setCloudOptInOverrides] = useState<
-    Record<string, string[]>
-  >({});
-  const [cloudOptInBusyPeer, setCloudOptInBusyPeer] = useState<string | null>(null);
+  const [cloudOptInOverrides, setCloudOptInOverrides] = useState(new Map<string, string[]>());
 
   const timelineRef = useRef<HTMLDivElement | null>(null);
   const stickyBottomRef = useRef(true);
@@ -149,18 +148,32 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
   const lastRoomIdRef = useRef(selectedRoomId);
   const toastTimerRef = useRef<number | null>(null);
   const copiedRoomTimerRef = useRef<number | null>(null);
-  const searchGeneration = useRef(0);
+  const searchRequest = useRef<AbortController | null>(null);
   const [searchError, setSearchError] = useState("");
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     setSearchHits(null);
     setSearchError("");
     setSearching(false);
-    return () => { searchGeneration.current++; };
+    if (!selectedRoomId) setSearchScope("all");
+    return () => {
+      searchRequest.current?.abort();
+      searchRequest.current = null;
+    };
   }, [searchQuery, searchScope, selectedRoomId]);
 
-  useEffect(() => {
+  // The same ID after A -> B -> A is a different visit. Late callbacks must
+  // not navigate, finish a new edit or install a timer in the new visit.
+  const visit = useMemo(() => ({ active: false }), [selectedRoomId]);
+  const latest = useRef({ rooms, showArchived });
+  useLayoutEffect(() => { latest.current = { rooms, showArchived }; }, [rooms, showArchived]);
+  useLayoutEffect(() => {
+    visit.active = true;
+    setToastMessage(null);
+    setCopiedRoomId(null);
+    setDeleteTargetRoom(null);
     return () => {
+      visit.active = false;
       if (toastTimerRef.current !== null) {
         window.clearTimeout(toastTimerRef.current);
       }
@@ -168,9 +181,10 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
         window.clearTimeout(copiedRoomTimerRef.current);
       }
     };
-  }, []);
+  }, [visit]);
 
   const showToast = (msg: string) => {
+    if (!visit.active) return;
     setToastMessage(msg);
     if (toastTimerRef.current !== null) {
       window.clearTimeout(toastTimerRef.current);
@@ -186,7 +200,7 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
     [rooms, selectedRoomId]
   );
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     setEditingRoomTitle(false);
     setDraftRoomTitle(currentRoom?.title || selectedRoomId);
   }, [selectedRoomId]);
@@ -213,7 +227,7 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
   const currentCloudOptIn = useMemo(() => {
     if (!currentRoom) return [];
     return (
-      cloudOptInOverrides[currentRoom.id] ??
+      cloudOptInOverrides.get(currentRoom.id) ??
       currentRoom.cloud_opt_in_peers ??
       []
     );
@@ -230,19 +244,6 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
       ),
     [currentCloudOptIn, cloudPullPeers]
   );
-
-  useEffect(() => {
-    if (!currentRoom) return;
-    const server = currentRoom.cloud_opt_in_peers ?? [];
-    setCloudOptInOverrides((prev) => {
-      const pending = prev[currentRoom.id];
-      if (!pending) return prev;
-      if (JSON.stringify(pending) !== JSON.stringify(server)) return prev;
-      const next = { ...prev };
-      delete next[currentRoom.id];
-      return next;
-    });
-  }, [currentRoom]);
 
   const sortedRooms = useMemo(() => {
     const visible = showArchived ? rooms : rooms.filter((r) => !r.archived);
@@ -385,7 +386,7 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
 
   const handleCopyRoomId = async (roomId: string) => {
     const ok = await copyToClipboard(roomId);
-    if (ok) {
+    if (ok && visit.active) {
       setCopiedRoomId(roomId);
       if (copiedRoomTimerRef.current !== null) {
         window.clearTimeout(copiedRoomTimerRef.current);
@@ -404,97 +405,105 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
     ));
   };
 
+  const runRoomAction = async (id: string, action: () => Promise<void>) => {
+    try {
+      await roomActions.run(id, action);
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : timelineLabels[resolvedLocale].actionFailed);
+    }
+  };
+
   const handleSaveRename = async () => {
     const trimmed = draftRoomTitle.trim();
     if (!trimmed || !selectedRoomId || roomActionBusy) return;
-    setRoomActionBusy(true);
-    try {
+    await runRoomAction(selectedRoomId, async () => {
       await onUpdateRoom(selectedRoomId, { title: trimmed });
-      setEditingRoomTitle(false);
-    } finally {
-      setRoomActionBusy(false);
-    }
+      if (visit.active) setEditingRoomTitle(false);
+    });
   };
 
   const handleToggleCloudOptIn = async (peerId: string, enabled: boolean) => {
-    if (!currentRoom || roomActionBusy || cloudOptInBusyPeer) return;
+    if (!currentRoom || roomActionBusy) return;
     const roomId = currentRoom.id;
-    const base =
-      cloudOptInOverrides[roomId] ?? currentRoom.cloud_opt_in_peers ?? [];
+    const base = currentCloudOptIn;
     const next = enabled
       ? Array.from(new Set([...base, peerId]))
       : base.filter((id) => id !== peerId);
-    setCloudOptInOverrides((prev) => ({ ...prev, [roomId]: next }));
-    setCloudOptInBusyPeer(peerId);
-    try {
-      await onUpdateRoom(roomId, { cloud_opt_in_peers: next });
-      showToast(t.rooms.cloudOptInSavedToast);
-    } catch (err) {
-      setCloudOptInOverrides((prev) => ({ ...prev, [roomId]: base }));
-      showToast(
-        fmt(t.rooms.cloudOptInFailedToast, {
+    await runRoomAction(roomId, async () => {
+      setCloudOptInOverrides(prev => new Map(prev).set(roomId, next));
+      try {
+        await onUpdateRoom(roomId, { cloud_opt_in_peers: next });
+        showToast(t.rooms.cloudOptInSavedToast);
+      } catch (err) {
+        showToast(fmt(t.rooms.cloudOptInFailedToast, {
           error: err instanceof Error ? err.message : String(err),
-        })
-      );
-    } finally {
-      setCloudOptInBusyPeer(null);
-    }
+        }));
+      } finally {
+        // Reveal the latest server value even if it changed during the write.
+        setCloudOptInOverrides(prev => {
+          const updated = new Map(prev);
+          updated.delete(roomId);
+          return updated;
+        });
+      }
+    });
   };
 
   const handleToggleArchive = async (targetRoom: Room | null = currentRoom) => {
-    if (!targetRoom || roomActionBusy) return;
+    if (!targetRoom) return;
     const nextArchived = !targetRoom.archived;
-    setRoomActionBusy(true);
-    try {
+    await runRoomAction(targetRoom.id, async () => {
       await onUpdateRoom(targetRoom.id, { archived: nextArchived });
-      if (nextArchived && !showArchived && targetRoom.id === selectedRoomId) {
-        const nextActive = rooms.find(
+      if (visit.active && nextArchived && !latest.current.showArchived && targetRoom.id === selectedRoomId) {
+        const nextActive = latest.current.rooms.find(
           (r) => !r.archived && r.id !== targetRoom.id
         );
         onSelectRoom(nextActive?.id ?? "");
       }
-    } finally {
-      setRoomActionBusy(false);
-    }
+    });
   };
 
   const handleConfirmDeleteRoom = async () => {
-    if (!deleteTargetRoom || roomActionBusy) return;
-    setRoomActionBusy(true);
-    try {
+    if (!deleteTargetRoom) return;
+    await runRoomAction(deleteTargetRoom.id, async () => {
       await onDeleteRoom(deleteTargetRoom.id);
-      setDeleteTargetRoom(null);
-    } finally {
-      setRoomActionBusy(false);
-    }
+      if (visit.active) setDeleteTargetRoom(null);
+    });
   };
 
   const handleSearchMessages = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     const q = searchQuery.trim();
-    const request = ++searchGeneration.current;
+    searchRequest.current?.abort();
+    searchRequest.current = null;
     setSearchError("");
     if (!q) {
+      setSearching(false);
       setSearchHits(null);
       setLastSearchedQuery("");
       return;
     }
+    const request = new AbortController();
+    searchRequest.current = request;
     setSearching(true);
     try {
       const hits = await api.searchMessages(
         q,
         searchScope === "current" && selectedRoomId ? selectedRoomId : undefined,
-        50
+        50, { signal: request.signal }
       );
-      if (request !== searchGeneration.current) return;
+      if (request.signal.aborted) return;
       setSearchHits(hits);
       setLastSearchedQuery(q);
     } catch (error) {
-      if (request === searchGeneration.current) {
+      if (!request.signal.aborted) {
         setSearchError(error instanceof Error ? error.message : timelineLabels[resolvedLocale].actionFailed);
       }
     } finally {
-      if (request === searchGeneration.current) setSearching(false);
+      if (request === searchRequest.current) {
+        searchRequest.current = null;
+        setSearching(false);
+      }
     }
   };
 
@@ -589,7 +598,7 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
                       type="button"
                       className="room-row-action-btn"
                       aria-label={room.archived ? t.rooms.unarchiveRoom : t.rooms.archiveRoom}
-                      disabled={roomActionBusy}
+                      disabled={busyRooms.has(room.id)}
                       onClick={(e) => {
                         e.stopPropagation();
                         void handleToggleArchive(room);
@@ -603,7 +612,7 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
                       type="button"
                       className="room-row-action-btn danger"
                       aria-label={t.rooms.deleteRoom}
-                      disabled={roomActionBusy}
+                      disabled={busyRooms.has(room.id)}
                       onClick={(e) => {
                         e.stopPropagation();
                         setDeleteTargetRoom(room);
@@ -630,6 +639,7 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
                   className="input"
                   style={{ height: 28, padding: "3px 8px", fontSize: "var(--text-base)", flex: 1, maxWidth: 280 }}
                   value={draftRoomTitle}
+                  disabled={roomActionBusy}
                   autoFocus
                   onChange={(e) => setDraftRoomTitle(e.target.value)}
                   onKeyDown={(e) => {
@@ -824,9 +834,7 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
                     <UiSwitch
                       id={switchId}
                       checked={checked}
-                      disabled={
-                        roomActionBusy || cloudOptInBusyPeer === peer.id
-                      }
+                      disabled={roomActionBusy}
                       onCheckedChange={(next) =>
                         void handleToggleCloudOptIn(peer.id, next)
                       }
@@ -860,9 +868,7 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
                     <UiSwitch
                       id={switchId}
                       checked
-                      disabled={
-                        roomActionBusy || cloudOptInBusyPeer === peerId
-                      }
+                      disabled={roomActionBusy}
                       onCheckedChange={(next) =>
                         void handleToggleCloudOptIn(peerId, next)
                       }
@@ -1388,7 +1394,7 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
         confirmLabel={t.rooms.deleteRoom}
         cancelLabel={t.rooms.cancel}
         destructive
-        busy={roomActionBusy}
+        busy={!!deleteTargetRoom && busyRooms.has(deleteTargetRoom.id)}
         onConfirm={handleConfirmDeleteRoom}
       />
     </div>

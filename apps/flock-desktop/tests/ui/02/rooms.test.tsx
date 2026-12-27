@@ -6,23 +6,23 @@ import { bindRoomStore } from "../../../src/app/rooms";
 import { AppShell } from "../../../src/app/AppShell";
 import { features } from "../../../src/app/features";
 import { PreferencesProvider } from "../../../src/PreferencesContext";
-import { useConnection } from "../../../src/runtime/connection";
+import { useHubEvents } from "../../../src/app/useHubEvents";
 import { getScopeId, publishWs, resetScope } from "../../../src/runtime/scope";
 import type { DeliveryRecord, WsUiEvent } from "../../../src/types";
 import { federation, message, peer, room, status } from "../shared/data";
 
-vi.mock("../../../src/runtime/connection", () => ({ useConnection: vi.fn() }));
+vi.mock("../../../src/app/useHubEvents", () => ({ useHubEvents: vi.fn() }));
 
 afterEach(() => {
   resetScope();
-  vi.mocked(useConnection).mockReset();
+  vi.mocked(useHubEvents).mockReset();
 });
 
 function controller() {
   let model!: Controller;
   let receive!: (event: WsUiEvent) => void;
   const scope = getScopeId();
-  vi.mocked(useConnection).mockImplementationOnce(options => {
+  vi.mocked(useHubEvents).mockImplementationOnce(options => {
     options.setOnline(true);
     receive = options.receive;
   });

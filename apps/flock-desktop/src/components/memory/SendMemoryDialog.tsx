@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useMemo, useRef, useState } from "react";
+import React, { useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { MessageSquare, RefreshCw, Send, UserPlus } from "lucide-react";
 import { fmt } from "../../i18n";
 import { api } from "../../api";
@@ -124,13 +124,19 @@ export const SendMemoryDialog: React.FC<SendMemoryDialogProps> = ({
     if (resetSending) setSending(false);
   };
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!open || !payload) {
       initialPayload.current = null;
+      abortSubmit(true);
       return;
     }
     // Roster snapshots and reconnects must never reset a draft.
-    if (initialPayload.current === payload) return;
+    const prev = initialPayload.current;
+    if (prev && prev.source === payload.source && prev.sessionId === payload.sessionId &&
+        prev.workspace === payload.workspace && prev.seqRange === payload.seqRange &&
+        prev.title === payload.title && prev.digestText === payload.digestText &&
+        prev.markdownText === payload.markdownText) return;
+    abortSubmit(true);
     initialPayload.current = payload;
     setErrorMsg(null);
     setNote("");
@@ -148,18 +154,7 @@ export const SendMemoryDialog: React.FC<SendMemoryDialogProps> = ({
     setSessionError(null);
   }, [activeRooms, open, payload, sortedPeers]);
 
-  useEffect(() => {
-    if (!open || !online || peersLoading || peersError) return;
-    if (selectedPeerIds.some(id => !sortedPeers.some(peer => peer.id === id))) {
-      // Require a new choice instead of silently sending to a subset of the
-      // recipients, or leaving an invisible, unremovable selection behind.
-      setSelectedPeerIds([]);
-      setExistingSessionId("");
-      setErrorMsg(labels.chooseTarget);
-    }
-  }, [open, online, peersLoading, peersError, selectedPeerIds, sortedPeers, labels.chooseTarget]);
-
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!open || !online) abortSubmit(true);
     return () => {
       controllerRef.current?.abort();
@@ -170,14 +165,18 @@ export const SendMemoryDialog: React.FC<SendMemoryDialogProps> = ({
     };
   }, [open, online]);
 
-  useEffect(() => {
+  // Keep missing recipients visible and block partial sends until the roster
+  // recovers or the user explicitly removes them.
+  const missingPeers = selectedPeerIds.filter(id => !sortedPeers.some(peer => peer.id === id));
+  useLayoutEffect(() => {
     sessionLoadRef.current?.abort();
     sessionLoadRef.current = null;
     setSessionLoading(false);
     setSessionError(null);
     setSessions([]);
 
-    if (!online || !open || peersLoading || peersError || strategyKind !== "existing" || selectedPeerIds.length !== 1) return;
+    if (!online || !open || peersLoading || peersError || missingPeers.length ||
+        strategyKind !== "existing" || selectedPeerIds.length !== 1) return;
 
     const peerId = selectedPeerIds[0];
     const known = existingSessions?.filter(session => session.peer_id === peerId);
@@ -208,7 +207,7 @@ export const SendMemoryDialog: React.FC<SendMemoryDialogProps> = ({
 
     return () => controller.abort();
     // The attempt counter intentionally reruns the same request for Retry.
-  }, [open, online, peersLoading, peersError, existingSessions, selectedPeerIds, sessionLoadAttempt, strategyKind]);
+  }, [open, online, peersLoading, peersError, missingPeers.length, existingSessions, selectedPeerIds, sessionLoadAttempt, strategyKind]);
 
   const roomOptions: DropdownOption[] = useMemo(
     () =>
@@ -234,18 +233,17 @@ export const SendMemoryDialog: React.FC<SendMemoryDialogProps> = ({
 
   const metrics = useMemo(() => getTextMetrics(composedContent), [composedContent]);
   const overLimit = metrics.bytes > MEMORY_MESSAGE_MAX_BYTES;
-  const selectedOffline = selectedPeerIds.some(
-    (peerId) => !sortedPeers.find((peer) => peer.id === peerId)?.online
-  );
+  const selectedOffline = sortedPeers.some(peer => !peer.online && selectedPeerIds.includes(peer.id));
   const hasMarkdown = Boolean(payload?.markdownText);
 
   const loading = peersLoading || (destMode === "room" && roomsLoading);
   const loadError = peersError || (destMode === "room" && roomsError);
+  const missingRoom = destMode === "room" && !activeRooms.some(room => room.id === selectedRoomId);
   const unavailable = !online || !!loading || !!loadError || !selectedPeerIds.length ||
-    (destMode === "room" && !activeRooms.some(room => room.id === selectedRoomId)) ||
-    selectedPeerIds.some(id => !sortedPeers.some(peer => peer.id === id));
+    missingRoom || missingPeers.length > 0;
 
   const togglePeer = (peerId: string) => {
+    cancelSessionLoad();
     setErrorMsg(null);
     setExistingSessionId("");
     setSelectedPeerIds((current) =>
@@ -269,7 +267,7 @@ export const SendMemoryDialog: React.FC<SendMemoryDialogProps> = ({
   };
 
   const handleSubmit = async () => {
-    if (!payload || sending || unavailable) return;
+    if (!payload || sending || controllerRef.current || unavailable) return;
     setErrorMsg(null);
 
     if (overLimit) {
@@ -306,10 +304,10 @@ export const SendMemoryDialog: React.FC<SendMemoryDialogProps> = ({
     }));
     const controller = new AbortController();
     controllerRef.current = controller;
-    let timedOut = false;
     timerRef.current = setTimeout(() => {
-      timedOut = true;
-      controller.abort();
+      if (controllerRef.current !== controller) return;
+      abortSubmit(true);
+      setErrorMsg(labels.timeout);
     }, 30_000);
     // Keep keyboard focus inside the dialog when the submit button becomes disabled.
     cancelButton.current?.focus({ preventScroll: true });
@@ -322,12 +320,10 @@ export const SendMemoryDialog: React.FC<SendMemoryDialogProps> = ({
           targets,
           content: composedContent,
         }, { signal: controller.signal });
-        if (controller.signal.aborted) {
-          if (timedOut) setErrorMsg(labels.timeout);
-          return;
-        }
+        if (controllerRef.current !== controller) return;
+        if (res?.room_id !== selectedRoomId) throw new Error(labels.chooseTarget);
         const room = activeRooms.find((item) => item.id === selectedRoomId);
-        onSent(res.room_id || selectedRoomId, room?.title || selectedRoomId.slice(0, 12));
+        onSent(res.room_id, room?.title || selectedRoomId.slice(0, 12));
       } else {
         const res = await api.sendMessage({
           from_peer: "human",
@@ -335,10 +331,8 @@ export const SendMemoryDialog: React.FC<SendMemoryDialogProps> = ({
           targets,
           content: composedContent,
         }, { signal: controller.signal });
-        if (controller.signal.aborted) {
-          if (timedOut) setErrorMsg(labels.timeout);
-          return;
-        }
+        if (controllerRef.current !== controller) return;
+        if (!res.room_id?.trim()) throw new Error(labels.chooseTarget);
         const peerNames = selectedPeerIds
           .map((peerId) => sortedPeers.find((peer) => peer.id === peerId)?.display_name || peerId)
           .join(", ");
@@ -346,9 +340,7 @@ export const SendMemoryDialog: React.FC<SendMemoryDialogProps> = ({
       }
       onClose();
     } catch (error: unknown) {
-      if (controller.signal.aborted) {
-        if (timedOut) setErrorMsg(labels.timeout);
-      } else {
+      if (controllerRef.current === controller) {
         setErrorMsg(fmt(labels.error, { error: (error instanceof Error ? error.message : typeof error === "string" ? error : "") || "—" }));
       }
     } finally {
@@ -416,7 +408,7 @@ export const SendMemoryDialog: React.FC<SendMemoryDialogProps> = ({
       }
     >
       {payload && (
-        <div className="gm-send-body">
+        <div className="gm-send-body" inert={sending}>
           {!online ? <div className="gm-send-hint" role="status">{labels.offline}</div>
             : loadError ? <div className="gm-notice-bar error" role="alert">{fmt(labels.loadError, { error: loadError })}</div>
             : loading ? <div className="gm-send-hint" role="status">{labels.loading}</div> : null}
@@ -457,7 +449,7 @@ export const SendMemoryDialog: React.FC<SendMemoryDialogProps> = ({
               {activeRooms.length > 0 ? (
                 <SelectDropdown
                   id={roomId}
-                  value={selectedRoomId}
+                  value={missingRoom ? "" : selectedRoomId}
                   options={roomOptions}
                   onChange={setSelectedRoomId}
                   ariaLabel={t.sessiongraph.sendSelectRoomLabel}
@@ -466,6 +458,7 @@ export const SendMemoryDialog: React.FC<SendMemoryDialogProps> = ({
               ) : (
                 <div id={roomId} className="gm-send-hint">{t.sessiongraph.sendNoRoomsHint}</div>
               )}
+              {missingRoom && selectedRoomId && <div role="status">{labels.chooseTarget} · {selectedRoomId}</div>}
             </div>
           )}
 
@@ -507,6 +500,15 @@ export const SendMemoryDialog: React.FC<SendMemoryDialogProps> = ({
                     </button>
                   );
                 })}
+              </div>
+            )}
+            {missingPeers.length > 0 && (
+              <div className="gm-send-hint" role="status">
+                {labels.chooseTarget}
+                {missingPeers.map(peerId => (
+                  <button key={peerId} type="button" className="gm-send-peer-chip active"
+                    aria-pressed="true" onClick={() => togglePeer(peerId)}>{peerId} ×</button>
+                ))}
               </div>
             )}
             {selectedOffline && (
