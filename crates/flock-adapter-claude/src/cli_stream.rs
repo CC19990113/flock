@@ -7,14 +7,17 @@
 //! - Uses `claude -p --allowedTools <9 flock MCP tools + Read,Glob,Grep> [--add-dir <cwd>]
 //!   --output-format stream-json --verbose --include-partial-messages [--name <title> | --resume <id>]`.
 
+use crate::jsonl::{LineBuffer, MAX_LINE_BYTES};
 use crate::layout::{is_windows_batch_file, unwrap_windows_cmd_shim};
+use crate::message::{assistant_blocks, is_noise_event, is_noise_text, nonempty_field};
+use crate::tool_result;
 use flock_core::{FlockError, Result, StreamDeltaKind, StreamDeltaPayload, WsUiEvent};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::broadcast;
 
@@ -186,6 +189,9 @@ impl ClaudeStreamParser {
     /// Parses one NDJSON stdout line from `claude --output-format stream-json` and emits
     /// zero or more [`StreamDeltaPayload`]s.
     pub fn parse_line(&mut self, line: &str) -> Vec<StreamDeltaPayload> {
+        if line.len() > MAX_LINE_BYTES {
+            return Vec::new();
+        }
         let trimmed = line.trim();
         if trimmed.is_empty() {
             return Vec::new();
@@ -194,6 +200,14 @@ impl ClaudeStreamParser {
             return Vec::new();
         };
         self.parsed_any_json = true;
+        if !val.is_object() || is_noise_event(&val)
+            || val.get("event").is_some_and(is_noise_event)
+            // A child event cannot rebind the live parent or supply its final answer.
+            || val.get("isSidechain").and_then(Value::as_bool)
+                .unwrap_or_else(|| nonempty_field(&val, "agentId").is_some())
+        {
+            return Vec::new();
+        }
 
         if let Some(sid) = extract_session_id(&val) {
             self.discovered_session_id = Some(sid.clone());
@@ -202,14 +216,16 @@ impl ClaudeStreamParser {
 
         let mut deltas = Vec::new();
 
-        if val.get("is_error").and_then(Value::as_bool) == Some(true) {
+        let ev_type = val.get("type").and_then(Value::as_str).unwrap_or("");
+        // A failed tool invocation is a delta, not a terminal CLI failure.
+        if !matches!(ev_type, "user" | "tool_result")
+            && val.get("is_error").and_then(Value::as_bool) == Some(true)
+        {
             self.is_error = true;
             if let Some(err) = extract_error_text(&val) {
                 self.error_message = Some(err);
             }
         }
-
-        let ev_type = val.get("type").and_then(Value::as_str).unwrap_or("");
 
         if ev_type == "error" {
             let err = extract_error_text(&val).unwrap_or_else(|| "claude stream error".to_string());
@@ -232,6 +248,7 @@ impl ClaudeStreamParser {
             match inner_type {
                 "content_block_start" => {
                     if let Some(cb) = ev.get("content_block")
+                        && !is_noise_event(cb)
                         && cb.get("type").and_then(Value::as_str) == Some("tool_use")
                     {
                         let call_id = cb.get("id").and_then(Value::as_str).map(str::to_string);
@@ -248,27 +265,27 @@ impl ClaudeStreamParser {
                     }
                 }
                 "content_block_delta" => {
-                    if let Some(delta_obj) = ev.get("delta") {
+                    if let Some(delta_obj) = ev.get("delta").filter(|v| !is_noise_event(v)) {
                         match delta_obj.get("type").and_then(Value::as_str).unwrap_or("") {
                             "text_delta" => {
                                 if let Some(t) = delta_obj.get("text").and_then(Value::as_str)
                                     && !t.is_empty()
+                                    && !is_noise_text(t)
                                 {
                                     self.streamed_text_buf.push_str(t);
-                                    deltas.push(self.make_delta(
-                                        StreamDeltaKind::Text,
-                                        t.to_string(),
-                                    ));
+                                    deltas.push(
+                                        self.make_delta(StreamDeltaKind::Text, t.to_string()),
+                                    );
                                 }
                             }
                             "thinking_delta" => {
                                 if let Some(t) = delta_obj.get("thinking").and_then(Value::as_str)
                                     && !t.is_empty()
+                                    && !is_noise_text(t)
                                 {
-                                    deltas.push(self.make_delta(
-                                        StreamDeltaKind::Thinking,
-                                        t.to_string(),
-                                    ));
+                                    deltas.push(
+                                        self.make_delta(StreamDeltaKind::Thinking, t.to_string()),
+                                    );
                                 }
                             }
                             "input_json_delta" => {
@@ -284,10 +301,8 @@ impl ClaudeStreamParser {
                                     if let Some(ref cid) = call_id {
                                         self.streamed_tool_inputs.insert(cid.clone());
                                     }
-                                    let mut delta = self.make_delta(
-                                        StreamDeltaKind::ToolCall,
-                                        String::new(),
-                                    );
+                                    let mut delta =
+                                        self.make_delta(StreamDeltaKind::ToolCall, String::new());
                                     delta.call_id = call_id;
                                     delta.tool_name = tool_name;
                                     delta.tool_input = Some(partial.to_string());
@@ -320,13 +335,9 @@ impl ClaudeStreamParser {
         }
 
         if ev_type == "assistant" {
-            if let Some(blocks) = val
-                .get("message")
-                .and_then(|m| m.get("content"))
-                .and_then(Value::as_array)
-            {
-                for block in blocks {
-                    match block.get("type").and_then(Value::as_str).unwrap_or("") {
+            if let Some(content) = val.pointer("/message/content") {
+                for (kind, block) in assistant_blocks(content) {
+                    match kind {
                         "thinking" => {
                             if !self.saw_partial_stream
                                 && let Some(t) = block
@@ -334,11 +345,11 @@ impl ClaudeStreamParser {
                                     .or_else(|| block.get("text"))
                                     .and_then(Value::as_str)
                                 && !t.trim().is_empty()
+                                && !is_noise_text(t)
                             {
-                                deltas.push(self.make_delta(
-                                    StreamDeltaKind::Thinking,
-                                    t.to_string(),
-                                ));
+                                deltas.push(
+                                    self.make_delta(StreamDeltaKind::Thinking, t.to_string()),
+                                );
                             }
                         }
                         "tool_use" => {
@@ -372,10 +383,8 @@ impl ClaudeStreamParser {
                                             self.streamed_tool_inputs.insert(cid.clone());
                                         }
                                     }
-                                    let mut delta = self.make_delta(
-                                        StreamDeltaKind::ToolCall,
-                                        String::new(),
-                                    );
+                                    let mut delta =
+                                        self.make_delta(StreamDeltaKind::ToolCall, String::new());
                                     delta.call_id = call_id;
                                     delta.tool_name = Some(name);
                                     delta.tool_input = input_str;
@@ -384,15 +393,17 @@ impl ClaudeStreamParser {
                             }
                         }
                         "text" => {
-                            if let Some(t) = block.get("text").and_then(Value::as_str)
+                            if let Some(t) = block
+                                .as_str()
+                                .or_else(|| block.get("text").and_then(Value::as_str))
                                 && !t.trim().is_empty()
+                                && !is_noise_text(t)
                             {
                                 self.text_chunks.push(t.to_string());
                                 if !self.saw_partial_stream {
-                                    deltas.push(self.make_delta(
-                                        StreamDeltaKind::Text,
-                                        t.to_string(),
-                                    ));
+                                    deltas.push(
+                                        self.make_delta(StreamDeltaKind::Text, t.to_string()),
+                                    );
                                 }
                             }
                         }
@@ -406,31 +417,14 @@ impl ClaudeStreamParser {
             return deltas;
         }
 
-        if ev_type == "user" {
-            if let Some(blocks) = val
-                .get("message")
-                .and_then(|m| m.get("content"))
-                .and_then(Value::as_array)
-            {
-                for block in blocks {
-                    if block.get("type").and_then(Value::as_str) == Some("tool_result") {
-                        let call_id = block
-                            .get("tool_use_id")
-                            .and_then(Value::as_str)
-                            .map(str::to_string);
-                        let output = block
-                            .get("content")
-                            .map(extract_any_text)
-                            .unwrap_or_default();
-                        let is_error = block.get("is_error").and_then(Value::as_bool);
-                        let mut delta =
-                            self.make_delta(StreamDeltaKind::ToolResult, String::new());
-                        delta.call_id = call_id;
-                        delta.tool_output = Some(output);
-                        delta.is_error = is_error;
-                        deltas.push(delta);
-                    }
-                }
+        if matches!(ev_type, "user" | "tool_result") {
+            for result in tool_result::results(&val) {
+                let mut delta = self.make_delta(StreamDeltaKind::ToolResult, String::new());
+                delta.call_id = result.call_id.map(str::to_owned);
+                delta.tool_name = result.name.map(str::to_owned);
+                delta.tool_output = Some(result.output);
+                delta.is_error = result.is_error;
+                deltas.push(delta);
             }
             if !deltas.is_empty() {
                 self.emitted_any_delta = true;
@@ -617,18 +611,27 @@ pub async fn run_claude_cli(
     let overall_cap = flock_core::cli_wall_cap(timeout);
     let overall_deadline = started + overall_cap;
     let mut idle_deadline = started + timeout;
-    let mut lines = BufReader::new(stdout).lines();
+    let mut stdout = BufReader::new(stdout);
+    let mut lines = LineBuffer::default();
 
     loop {
         let step_deadline = idle_deadline.min(overall_deadline);
-        match tokio::time::timeout_at(step_deadline, lines.next_line()).await {
+        match tokio::time::timeout_at(step_deadline, lines.read_async(&mut stdout)).await {
             Ok(Ok(Some(line))) => {
                 idle_deadline = tokio::time::Instant::now() + timeout;
-                if !raw_stdout.is_empty() {
-                    raw_stdout.push('\n');
+                let deltas = parser.parse_line(line);
+                // Plain-text fallback only. Never echo a partial JSON record or
+                // retain a second copy of the entire stream for diagnostics.
+                if !parser.parsed_any_json()
+                    && !line.trim_start().starts_with(['{', '['])
+                    && raw_stdout.len() < MAX_LINE_BYTES
+                {
+                    if !raw_stdout.is_empty() {
+                        raw_stdout.push('\n');
+                    }
+                    let room = MAX_LINE_BYTES - raw_stdout.len();
+                    raw_stdout.push_str(&line[..line.floor_char_boundary(room.min(line.len()))]);
                 }
-                raw_stdout.push_str(&line);
-                let deltas = parser.parse_line(&line);
                 if let Some(sid) = parser.discovered_session_id()
                     && last_notified_sid.as_deref() != Some(sid)
                 {
@@ -698,9 +701,7 @@ pub async fn run_claude_cli(
             .or_else(|| first_non_empty_excerpt(&stderr_text))
             .or_else(|| first_non_empty_excerpt(&raw_stdout))
             .unwrap_or_else(|| format!("exit status {status}"));
-        return Err(FlockError::Internal(format!(
-            "claude CLI failed: {detail}"
-        )));
+        return Err(FlockError::Internal(format!("claude CLI failed: {detail}")));
     }
 
     let parsed_any_json = parser.parsed_any_json();
@@ -713,9 +714,7 @@ pub async fn run_claude_cli(
             .filter(|s| !s.trim().is_empty())
             .or_else(|| first_non_empty_excerpt(&stderr_text))
             .unwrap_or_else(|| "claude CLI reported stream error".to_string());
-        return Err(FlockError::Internal(format!(
-            "claude CLI failed: {detail}"
-        )));
+        return Err(FlockError::Internal(format!("claude CLI failed: {detail}")));
     }
 
     // Fallback when `claude` emits plain text instead of `--output-format stream-json` NDJSON (e.g., stub scripts).
@@ -776,7 +775,7 @@ fn extract_text_from_fields(val: &Value, fields: &[&str]) -> Option<String> {
     for key in fields {
         if let Some(v) = val.get(*key) {
             let s = extract_any_text(v);
-            if !s.trim().is_empty() {
+            if !s.trim().is_empty() && !is_noise_text(&s) {
                 return Some(s);
             }
         }
