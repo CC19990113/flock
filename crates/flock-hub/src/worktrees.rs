@@ -433,7 +433,8 @@ pub async fn gc_worktrees_route(
             .await
             .map_err(|err| {
                 FlockError::Internal(format!("git worktree prune task failed: {err}"))
-            })??;
+            })?
+            .map_err(FlockError::Io)?;
         result.pruned_git_entries = true;
     }
     Ok(Json(result))

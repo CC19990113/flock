@@ -1499,9 +1499,13 @@ fn worktree_required<'a>(value: Option<&'a str>, field: &str) -> Result<&'a str,
 fn worktree_repo(root: Option<&str>) -> Result<Option<String>, ErrorData> {
     // Git records canonical paths. Accept the original spelling for filters and
     // keep missing roots addressable so their stored status can still be read.
-    let Some(root) = root.map(str::trim).filter(|s| !s.is_empty()) else {
+    let Some(raw) = root else {
         return Ok(None);
     };
+    let root = raw.trim();
+    if root.is_empty() {
+        return Err(worktree_invalid("repo_root cannot be empty"));
+    }
     match Path::new(root).canonicalize() {
         Ok(path) => Ok(Some(path.to_string_lossy().into_owned())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Some(root.to_owned())),

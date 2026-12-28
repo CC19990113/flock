@@ -369,7 +369,7 @@ async fn merge_defaults_to_base_ref_and_enforces_ff_only() {
         }),
     )
     .await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(failure["error"].as_str().is_some());
 }
 

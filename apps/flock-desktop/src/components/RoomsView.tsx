@@ -921,18 +921,19 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
                 );
               })}
               {availablePeers.length > 0 && (
-                <select
-                  className="btn btn-sm room-chat-label"
-                  aria-label={chatLocale === "zh" ? "添加成员" : "Add peer"}
+                <SelectDropdown
+                  size="sm"
+                  className="room-chat-label"
+                  ariaLabel={chatLocale === "zh" ? "添加成员" : "Add peer"}
+                  placeholder={`+ ${chat.peers}`}
                   value=""
                   disabled={roomActionBusy}
-                  onChange={event => handleMemberChange(event.currentTarget.value, "add")}
-                >
-                  <option value="" disabled>+ {chat.peers}</option>
-                  {availablePeers.map(peer => (
-                    <option key={peer.id} value={peer.id}>{peer.display_name || peer.id}</option>
-                  ))}
-                </select>
+                  onChange={peerId => handleMemberChange(peerId, "add")}
+                  options={availablePeers.map(peer => ({
+                    value: peer.id,
+                    label: peer.display_name || peer.id,
+                  }))}
+                />
               )}
               {currentRoom.worktree_id && (
                 <span className="pill accent" title={currentRoom.worktree_id}>

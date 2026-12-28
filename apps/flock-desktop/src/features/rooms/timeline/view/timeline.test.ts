@@ -87,7 +87,7 @@ describe("MessageItem", () => {
       text: "Drafting", steps: [], updated_at: 3,
     };
     const live = renderToStaticMarkup(createElement(MessageItem, {
-      ...props, item: { kind: "stream", key: stream.key, stream },
+      ...props, item: { kind: "stream", key: stream.key, stream, steps: [] },
     }));
     expect(live).toContain("Drafting");
     expect(live).not.toContain(`>${getComposerMessages().reply}</button>`);

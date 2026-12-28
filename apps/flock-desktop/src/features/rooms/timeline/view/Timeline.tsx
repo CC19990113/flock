@@ -152,10 +152,12 @@ export function Timeline({
       {onSendRoomMessage && <div className={styles.composerDock} ref={dock}>
         <RoomComposer room={room} peers={peers} sessions={sessions} locale={composerLocale}
           disabled={!canRead} replyTo={replyTo} onCancelReply={onCancelReply}
-          onSend={payload => onSendRoomMessage(roomId, {
-            from_peer: "human", room_id: roomId, content: payload.content, targets: payload.targets,
-            ...(payload.reply_to ? { reply_to: payload.reply_to } : {}),
-          })}
+          onSend={async payload => {
+            await onSendRoomMessage(roomId, {
+              from_peer: "human", room_id: roomId, content: payload.content, targets: payload.targets,
+              ...(payload.reply_to ? { reply_to: payload.reply_to } : {}),
+            });
+          }}
           onCreateWorktree={onCreateWorktree && (async payload => {
             const repo_root = payload.repo_root?.trim() || payload.cwd?.trim() || room.default_cwd?.trim() || "";
             if (!repo_root) throw new Error(extraLabels[resolvedLocale].missingRoot);
