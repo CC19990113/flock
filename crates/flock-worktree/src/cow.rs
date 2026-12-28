@@ -1,0 +1,304 @@
+//! Filesystem operations that never follow symlinks while walking a tree.
+use crate::{WorktreeCowBackend as Backend, WorktreeDiskUsage};
+use std::fs::{self, File, Metadata};
+use std::io::{self, ErrorKind};
+use std::path::Path;
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn clonefile(src: *const std::ffi::c_char, dst: *const std::ffi::c_char, flags: u32) -> i32;
+}
+
+#[cfg(all(target_os = "linux", target_env = "musl"))]
+type IoctlRequest = std::ffi::c_int;
+#[cfg(all(target_os = "linux", not(target_env = "musl")))]
+type IoctlRequest = std::ffi::c_ulong;
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    fn ioctl(fd: std::ffi::c_int, request: IoctlRequest, ...) -> std::ffi::c_int;
+}
+
+#[cfg(target_os = "macos")]
+fn should_fallback_clonefile(raw_errno: Option<i32>) -> bool {
+    // Darwin EXDEV, ENOTSUP, EOPNOTSUPP, EINVAL and ENOSYS.
+    matches!(raw_errno, Some(18 | 45 | 102 | 22 | 78))
+}
+
+#[cfg(target_os = "macos")]
+fn apfs_clone(src: &Path, dst: &Path) -> io::Result<bool> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let src = CString::new(src.as_os_str().as_bytes())?;
+    let dst = CString::new(dst.as_os_str().as_bytes())?;
+    const CLONE_NOFOLLOW: u32 = 0x0001;
+    // SAFETY: both CStrings own NUL-terminated buffers whose pointers remain
+    // valid for the entire synchronous call. clonefile retains neither pointer.
+    if unsafe { clonefile(src.as_ptr(), dst.as_ptr(), CLONE_NOFOLLOW) } == 0 {
+        return Ok(true);
+    }
+    let err = io::Error::last_os_error();
+    if should_fallback_clonefile(err.raw_os_error()) {
+        Ok(false)
+    } else {
+        Err(err)
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn link(target: &Path, dst: &Path, _: bool) -> io::Result<()> {
+    std::os::unix::fs::symlink(target, dst)
+}
+
+#[cfg(windows)]
+pub(crate) fn link(target: &Path, dst: &Path, dir: bool) -> io::Result<()> {
+    use std::os::windows::fs::{symlink_dir, symlink_file};
+    if dir {
+        symlink_dir(target, dst)
+    } else {
+        symlink_file(target, dst)
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn link(_: &Path, _: &Path, _: bool) -> io::Result<()> {
+    Err(ErrorKind::Unsupported.into())
+}
+
+/// Clone one file or directory into an absent destination. A mixed directory
+/// reports fallback if any regular file required a byte copy.
+pub fn clone_path(src: &Path, dst: &Path) -> io::Result<Backend> {
+    let meta = fs::symlink_metadata(src)?;
+    match dst.symlink_metadata() {
+        Ok(_) => return Err(ErrorKind::AlreadyExists.into()),
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    // Resolve even a single-component destination against the current
+    // directory before testing whether it would recurse into the source.
+    let absolute = std::path::absolute(dst)?;
+    if let Some(parent) = absolute.parent() {
+        if meta.is_dir() {
+            let root = src.canonicalize()?;
+            let existing = parent
+                .ancestors()
+                .find(|p| p.exists())
+                .unwrap_or(Path::new("."));
+            if existing.canonicalize()?.starts_with(&root)
+                || parent
+                    .components()
+                    .any(|part| part == std::path::Component::ParentDir)
+            {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "destination inside source",
+                ));
+            }
+        }
+        fs::create_dir_all(parent)?;
+    }
+    #[cfg(target_os = "macos")]
+    if (meta.is_file() || meta.is_dir()) && apfs_clone(src, dst)? {
+        return Ok(Backend::ApfsClonefile);
+    }
+    Ok(clone_entry(src, dst, meta)?.unwrap_or(Backend::FallbackCopy))
+}
+
+pub(crate) fn combine(first: Option<Backend>, next: Option<Backend>) -> Option<Backend> {
+    if first == Some(Backend::FallbackCopy) {
+        first
+    } else {
+        next.or(first)
+    }
+}
+
+fn clone_entry(src: &Path, dst: &Path, meta: Metadata) -> io::Result<Option<Backend>> {
+    if meta.is_symlink() {
+        #[cfg(windows)]
+        let dir = std::os::windows::fs::FileTypeExt::is_symlink_dir(&meta.file_type());
+        #[cfg(not(windows))]
+        let dir = false;
+        link(&fs::read_link(src)?, dst, dir)?;
+        return Ok(None);
+    }
+    if !(meta.is_dir() || meta.is_file()) {
+        return Err(io::Error::new(
+            ErrorKind::Unsupported,
+            "special file in clone source",
+        ));
+    }
+    if meta.is_dir() {
+        return copy_directory(src, dst, &meta);
+    }
+    copy_regular(src, dst, &meta).map(Some)
+}
+
+// Once clonefile reports an unsupported volume, copy descendants without
+// repeating the failing system call. Linux still tries FICLONE per file.
+fn copy_directory(src: &Path, dst: &Path, meta: &Metadata) -> io::Result<Option<Backend>> {
+    fs::create_dir(dst)?;
+    let mut backend = None;
+    for item in fs::read_dir(src)? {
+        let item = item?;
+        let path = item.path();
+        let child = clone_entry(
+            &path,
+            &dst.join(item.file_name()),
+            fs::symlink_metadata(&path)?,
+        )?;
+        backend = combine(backend, child);
+    }
+    // Populate children first, then restore directory times and permissions.
+    #[cfg(unix)]
+    File::open(dst)?.set_modified(meta.modified()?)?;
+    fs::set_permissions(dst, meta.permissions())?;
+    Ok(backend)
+}
+
+fn copy_regular(src: &Path, dst: &Path, meta: &Metadata) -> io::Result<Backend> {
+    let mut input = File::open(src)?;
+    let mut output = File::create_new(dst)?;
+    let result = copy_file(&mut input, &mut output).and_then(|backend| {
+        output.set_modified(meta.modified()?)?;
+        output.set_permissions(meta.permissions())?;
+        Ok(backend)
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(dst);
+    }
+    result
+}
+
+fn copy_file(input: &mut File, output: &mut File) -> io::Result<Backend> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: FICLONE takes an integer source fd. Both files remain open.
+        if unsafe { ioctl(output.as_raw_fd(), 0x40049409, input.as_raw_fd()) } == 0 {
+            return Ok(Backend::LinuxReflink);
+        }
+    }
+    io::copy(input, output)?;
+    Ok(Backend::FallbackCopy)
+}
+
+/// Measure the tree without descending through links or reading their targets.
+pub fn disk_usage(path: &Path) -> io::Result<WorktreeDiskUsage> {
+    let meta = fs::symlink_metadata(path)?;
+    let mut sum = WorktreeDiskUsage::default();
+    if meta.is_dir() {
+        for item in fs::read_dir(path)? {
+            let child = disk_usage(&item?.path())?;
+            sum.logical_bytes = sum.logical_bytes.saturating_add(child.logical_bytes);
+            sum.physical_bytes = sum.physical_bytes.saturating_add(child.physical_bytes);
+        }
+    } else {
+        sum.logical_bytes = meta.len();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            sum.physical_bytes = meta.blocks().saturating_mul(512);
+        }
+        #[cfg(not(unix))]
+        {
+            sum.physical_bytes = meta.len();
+        }
+    }
+    sum.estimated_saved_bytes = sum.logical_bytes.saturating_sub(sum.physical_bytes);
+    Ok(sum)
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    // Exercise the byte-copy path directly even on an APFS test volume.
+    #[test]
+    fn fallback_preserves_data_permissions_and_modified_time() {
+        let temp = tempfile::tempdir().unwrap();
+        let src = temp.path().join("source");
+        let dst = temp.path().join("copy");
+        fs::write(&src, "payload").unwrap();
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o750)).unwrap();
+        File::open(&src)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(1_600_000_000))
+            .unwrap();
+        let meta = src.metadata().unwrap();
+        assert_eq!(
+            copy_regular(&src, &dst, &meta).unwrap(),
+            Backend::FallbackCopy
+        );
+        assert_eq!(fs::read(&dst).unwrap(), b"payload");
+        let copied = dst.metadata().unwrap();
+        assert_eq!(copied.permissions(), meta.permissions());
+        assert_eq!(copied.modified().unwrap(), meta.modified().unwrap());
+        assert!(copy_regular(&src, &dst, &meta).is_err());
+    }
+
+    #[test]
+    fn only_unsupported_clonefile_errors_fall_back() {
+        for errno in [18, 45, 102, 22, 78] {
+            assert!(should_fallback_clonefile(Some(errno)), "{errno}");
+        }
+        for errno in [13, 2, 28, 17] {
+            assert!(!should_fallback_clonefile(Some(errno)), "{errno}");
+        }
+        assert!(!should_fallback_clonefile(None));
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("file");
+        fs::write(&file, "original").unwrap();
+        let existing = temp.path().join("existing");
+        fs::write(&existing, "keep").unwrap();
+        assert_eq!(
+            apfs_clone(&file, &existing).unwrap_err().kind(),
+            ErrorKind::AlreadyExists
+        );
+        assert_eq!(
+            apfs_clone(&temp.path().join("missing"), &temp.path().join("out"))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::NotFound
+        );
+    }
+
+    #[test]
+    fn byte_copy_tree_preserves_links_and_nested_metadata() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let src = temp.path().join("src");
+        let dst = temp.path().join("dst");
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::write(src.join("sub/file"), "value").unwrap();
+        symlink("..", src.join("sub/loop")).unwrap();
+        symlink("../missing", src.join("dangling")).unwrap();
+        for rel in ["sub/file", "sub", ""] {
+            let path = src.join(rel);
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o750)).unwrap();
+            File::open(path)
+                .unwrap()
+                .set_modified(UNIX_EPOCH + Duration::from_secs(1_600_000_000))
+                .unwrap();
+        }
+        assert_eq!(
+            copy_directory(&src, &dst, &src.metadata().unwrap()).unwrap(),
+            Some(Backend::FallbackCopy)
+        );
+        assert_eq!(fs::read(dst.join("sub/file")).unwrap(), b"value");
+        assert_eq!(
+            fs::read_link(dst.join("sub/loop")).unwrap(),
+            Path::new("..")
+        );
+        assert_eq!(
+            fs::read_link(dst.join("dangling")).unwrap(),
+            Path::new("../missing")
+        );
+        for rel in ["sub/file", "sub", ""] {
+            let orig = src.join(rel).metadata().unwrap();
+            let copy = dst.join(rel).metadata().unwrap();
+            assert_eq!(orig.modified().unwrap(), copy.modified().unwrap());
+            assert_eq!(orig.permissions(), copy.permissions());
+        }
+    }
+}
