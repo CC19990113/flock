@@ -13,7 +13,7 @@ use flock_core::{
     RunState, SessionFilter, SessionRef, SessionStrategy,
 };
 use rusqlite::types::Value as SqlValue;
-use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, params_from_iter};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
@@ -124,14 +124,23 @@ impl FlockStore {
     }
 
     fn init_schema(&self) -> Result<()> {
-        let conn = self.lock_conn()?;
+        let mut connection = self.lock_conn()?;
+        connection
+            .busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        connection
+            .execute_batch(
+                "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA foreign_keys = ON;",
+            )
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        // Serialize the schema probes and all dependent DDL across processes.
+        let conn = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
         conn.execute_batch(
             r#"
-            PRAGMA journal_mode = WAL;
-            PRAGMA synchronous = NORMAL;
-            PRAGMA foreign_keys = ON;
-            PRAGMA busy_timeout = 5000;
-
             CREATE TABLE IF NOT EXISTS meta (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -472,7 +481,8 @@ impl FlockStore {
         )
         .map_err(|e| FlockError::Storage(e.to_string()))?;
         Self::migrate_legacy_windows_verbatim_goal_paths(&conn)?;
-        Ok(())
+        conn.commit()
+            .map_err(|e| FlockError::Storage(e.to_string()))
     }
 
     /// Migrates pre-0.2.7 Windows `\\?\` verbatim prefixes in `goals.canonical_workspace`,
@@ -564,13 +574,31 @@ impl FlockStore {
         for (old_lock, goal_id, task_id, acquired_at) in legacy_active_locks {
             let clean = normalize_lock(&old_lock);
             if clean != old_lock {
+                let owner: Option<(String, String)> = conn
+                    .query_row(
+                        "SELECT goal_id, task_id FROM goal_locks WHERE lock_key = ?1",
+                        params![clean],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()
+                    .map_err(|e| FlockError::Storage(e.to_string()))?;
+                if let Some((gid, tid)) = owner {
+                    if gid != goal_id || tid != task_id {
+                        return Err(FlockError::Storage(format!(
+                            "workspace lock migration conflict between tasks {tid} and {task_id}"
+                        )));
+                    }
+                } else {
+                    conn.execute(
+                        "INSERT INTO goal_locks (lock_key, goal_id, task_id, acquired_at) VALUES (?1, ?2, ?3, ?4)",
+                        params![clean, goal_id, task_id, acquired_at],
+                    ).map_err(|e| FlockError::Storage(e.to_string()))?;
+                }
                 conn.execute(
-                    "INSERT OR IGNORE INTO goal_locks (lock_key, goal_id, task_id, acquired_at) VALUES (?1, ?2, ?3, ?4)",
-                    params![clean, goal_id, task_id, acquired_at],
+                    "DELETE FROM goal_locks WHERE lock_key = ?1",
+                    params![old_lock],
                 )
                 .map_err(|e| FlockError::Storage(e.to_string()))?;
-                conn.execute("DELETE FROM goal_locks WHERE lock_key = ?1", params![old_lock])
-                    .map_err(|e| FlockError::Storage(e.to_string()))?;
             }
         }
 
@@ -849,37 +877,34 @@ impl FlockStore {
 
     pub fn checkpoint_wal_truncate(&self) -> Result<()> {
         let conn = self.lock_conn()?;
-        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        let busy: i64 = conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        if busy != 0 {
+            return Err(FlockError::Storage("WAL checkpoint busy".into()));
+        }
         Ok(())
     }
 
     /// Fast read-only check returning `true` if any goal is active or any task is unfinished/awaiting review.
     pub fn has_active_goals_or_tasks(&self) -> Result<bool> {
         let conn = self.lock_conn()?;
-        let has_goal: bool = conn
-            .query_row(
-                "SELECT EXISTS(
-                    SELECT 1 FROM goals
-                    WHERE status IN ('\"running\"', '\"pending_approval\"', '\"blocked\"')
-                )",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(|e| FlockError::Storage(e.to_string()))?;
-        if has_goal {
-            return Ok(true);
-        }
-        let has_task: bool = conn
-            .query_row(
-                "SELECT EXISTS(
-                    SELECT 1 FROM goal_tasks
-                    WHERE status IN ('\"pending\"', '\"queued\"', '\"running\"', '\"needs_input\"', '\"needs_review\"')
-                )",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(|e| FlockError::Storage(e.to_string()))?;
-        Ok(has_task)
+        use flock_core::{GoalStatus, GoalTaskStatus};
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM goals WHERE status IN (?1, ?2, ?3))
+                 OR EXISTS(SELECT 1 FROM goal_tasks WHERE status IN (?4, ?5, ?6, ?7))",
+            params![
+                GoalStatus::Active.as_str(),
+                GoalStatus::PendingApproval.as_str(),
+                GoalStatus::NeedsAttention.as_str(),
+                GoalTaskStatus::Pending.as_str(),
+                GoalTaskStatus::Running.as_str(),
+                GoalTaskStatus::NeedsInput.as_str(),
+                GoalTaskStatus::NeedsReview.as_str(),
+            ],
+            |row| row.get(0),
+        )
+        .map_err(|e| FlockError::Storage(e.to_string()))
     }
 
     // --- Peers ---
@@ -1811,15 +1836,23 @@ impl FlockStore {
         let now = now_unix_ms();
         let local_status_json = serde_json::to_string(&DeliveryStatus::RemoteWaiting)?;
         let remote_status_json = serde_json::to_string(&remote_status)?;
-        let conn = self.lock_conn()?;
+        let mut connection = self.lock_conn()?;
+        let conn = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
         let select_sql = format!("SELECT {DELIVERY_COLUMNS} FROM deliveries WHERE id = ?1");
-        let Some(mut cur) = conn
-            .query_row(&select_sql, params![delivery_id], row_to_delivery)
+        let Some((mut cur, prior)) = conn
+            .query_row(&select_sql, params![delivery_id], |row| {
+                Ok((row_to_delivery(row)?, row.get::<_, String>(7)?))
+            })
             .optional()
             .map_err(|e| FlockError::Storage(e.to_string()))?
         else {
             return Ok(None);
         };
+        if cur.status.is_terminal() {
+            return Ok(None);
+        }
         if let Some(ts) = target_session {
             cur.target_session = Some(ts.to_string());
         }
@@ -1837,7 +1870,7 @@ impl FlockStore {
              SET target_session = ?2, status = ?3, last_error = NULL, debounce_until = NULL,
                  delivered_at = NULL, remote_delivery_id = ?4, remote_status = ?5,
                  remote_wait_reason = ?6, wait_reason = ?6, updated_at = ?7
-             WHERE id = ?1",
+             WHERE id = ?1 AND status = ?8",
             params![
                 delivery_id,
                 cur.target_session,
@@ -1845,11 +1878,17 @@ impl FlockStore {
                 cur.remote_delivery_id,
                 remote_status_json,
                 cur.remote_wait_reason,
-                cur.updated_at
+                cur.updated_at,
+                prior
             ],
         )
         .map_err(|e| FlockError::Storage(e.to_string()))?;
-        Ok(Some(cur))
+        let updated = conn
+            .query_row(&select_sql, params![delivery_id], row_to_delivery)
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        conn.commit()
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        Ok(Some(updated))
     }
 
     pub fn apply_remote_delivery_status(
@@ -1862,10 +1901,15 @@ impl FlockStore {
         last_error: Option<&str>,
     ) -> Result<Option<DeliveryRecord>> {
         let now = now_unix_ms();
-        let conn = self.lock_conn()?;
+        let mut connection = self.lock_conn()?;
+        let conn = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
         let select_sql = format!("SELECT {DELIVERY_COLUMNS} FROM deliveries WHERE id = ?1");
-        let Some(mut cur) = conn
-            .query_row(&select_sql, params![origin_delivery_id], row_to_delivery)
+        let Some((mut cur, prior)) = conn
+            .query_row(&select_sql, params![origin_delivery_id], |row| {
+                Ok((row_to_delivery(row)?, row.get::<_, String>(7)?))
+            })
             .optional()
             .map_err(|e| FlockError::Storage(e.to_string()))?
         else {
@@ -1916,7 +1960,7 @@ impl FlockStore {
              SET target_session = ?2, status = ?3, last_error = ?4, delivered_at = ?5,
                  remote_delivery_id = ?6, remote_status = ?7, remote_wait_reason = ?8,
                  wait_reason = ?9, updated_at = ?10
-             WHERE id = ?1",
+             WHERE id = ?1 AND status = ?11",
             params![
                 origin_delivery_id,
                 cur.target_session,
@@ -1927,11 +1971,17 @@ impl FlockStore {
                 remote_status_json,
                 cur.remote_wait_reason,
                 cur.wait_reason,
-                cur.updated_at
+                cur.updated_at,
+                prior
             ],
         )
         .map_err(|e| FlockError::Storage(e.to_string()))?;
-        Ok(Some(cur))
+        let updated = conn
+            .query_row(&select_sql, params![origin_delivery_id], row_to_delivery)
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        conn.commit()
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        Ok(Some(updated))
     }
 
     pub fn count_remote_waiting_deliveries(&self, peer_id: Option<&str>) -> Result<usize> {
@@ -1963,42 +2013,36 @@ impl FlockStore {
         let now = now_unix_ms();
         let rw = serde_json::to_string(&DeliveryStatus::RemoteWaiting)?;
         let delivered = serde_json::to_string(&DeliveryStatus::Delivered)?;
-        let conn = self.lock_conn()?;
-        let sql = format!(
-            "SELECT {DELIVERY_COLUMNS}
-             FROM deliveries
-             WHERE room_id = ?1 AND target_peer = ?2 AND status = ?3
-             ORDER BY created_at ASC, rowid ASC"
-        );
-        let mut stmt = conn
-            .prepare(&sql)
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| FlockError::Storage(e.to_string()))?;
-        let mut rows: Vec<DeliveryRecord> = stmt
-            .query_map(params![room_id, target_peer, rw], row_to_delivery)
-            .map_err(|e| FlockError::Storage(e.to_string()))?
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|e| FlockError::Storage(e.to_string()))?;
-        if rows.is_empty() {
-            return Ok(rows);
-        }
-        for d in &mut rows {
-            d.status = DeliveryStatus::Delivered;
-            d.remote_status = Some(DeliveryStatus::Delivered);
-            d.wait_reason = None;
-            d.remote_wait_reason = None;
-            d.last_error = None;
-            d.delivered_at = Some(now);
-            d.updated_at = now;
-            conn.execute(
-                "UPDATE deliveries
-                 SET status = ?2, remote_status = ?2, wait_reason = NULL,
-                     remote_wait_reason = NULL, last_error = NULL,
-                     delivered_at = ?3, updated_at = ?3
-                 WHERE id = ?1",
-                params![d.id, delivered, now],
+        let ids = tx
+            .prepare(
+                "SELECT id FROM deliveries WHERE room_id = ?1 AND target_peer = ?2 AND status = ?3
+             ORDER BY created_at ASC, rowid ASC",
             )
+            .and_then(|mut stmt| {
+                stmt.query_map(params![room_id, target_peer, rw], |row| {
+                    row.get::<_, String>(0)
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()
+            })
             .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let mut rows = Vec::with_capacity(ids.len());
+        let sql = format!(
+            "UPDATE deliveries SET status = ?2, remote_status = ?2, wait_reason = NULL,
+             remote_wait_reason = NULL, last_error = NULL, delivered_at = ?3, updated_at = ?3
+             WHERE id = ?1 AND status = ?4 RETURNING {DELIVERY_COLUMNS}"
+        );
+        for id in ids {
+            rows.push(
+                tx.query_row(&sql, params![id, delivered, now, rw], row_to_delivery)
+                    .map_err(|e| FlockError::Storage(e.to_string()))?,
+            );
         }
+        tx.commit()
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
         Ok(rows)
     }
 
@@ -2132,62 +2176,64 @@ impl FlockStore {
     }
 
     pub fn retry_delivery(&self, id: &str) -> Result<Option<DeliveryRecord>> {
-        let now = now_unix_ms();
-        let queued_json = serde_json::to_string(&DeliveryStatus::Queued)?;
-        let conn = self.lock_conn()?;
-        let select_sql = format!("SELECT {DELIVERY_COLUMNS} FROM deliveries WHERE id = ?1");
-        let Some(mut cur) = conn
-            .query_row(&select_sql, params![id], row_to_delivery)
+        self.transition_delivery(id, DeliveryStatus::Queued, |s| {
+            matches!(s, DeliveryStatus::Failed | DeliveryStatus::Cancelled)
+        })
+    }
+
+    pub fn cancel_delivery(&self, delivery_id: &str) -> Result<Option<DeliveryRecord>> {
+        self.transition_delivery(
+            delivery_id,
+            DeliveryStatus::Cancelled,
+            DeliveryStatus::is_pending,
+        )
+    }
+
+    fn transition_delivery(
+        &self,
+        id: &str,
+        next: DeliveryStatus,
+        eligible: impl FnOnce(DeliveryStatus) -> bool,
+    ) -> Result<Option<DeliveryRecord>> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let select = format!("SELECT {DELIVERY_COLUMNS} FROM deliveries WHERE id = ?1");
+        let Some((current, prior)) = tx
+            .query_row(&select, [id], |row| {
+                Ok((row_to_delivery(row)?, row.get::<_, String>(7)?))
+            })
             .optional()
             .map_err(|e| FlockError::Storage(e.to_string()))?
         else {
             return Ok(None);
         };
-
-        if !matches!(
-            cur.status,
-            DeliveryStatus::Failed | DeliveryStatus::Cancelled
-        ) {
-            return Ok(Some(cur));
+        if !eligible(serde_json::from_str(&prior)?) {
+            return Ok(Some(current));
         }
-
-        cur.status = DeliveryStatus::Queued;
-        cur.last_error = None;
-        cur.debounce_until = None;
-        cur.next_retry_at = None;
-        cur.updated_at = now;
-
-        conn.execute(
+        let sql = format!(
             "UPDATE deliveries
-             SET status = ?2, last_error = NULL, debounce_until = NULL, next_retry_at = NULL, updated_at = ?3
-             WHERE id = ?1",
-            params![id, queued_json, cur.updated_at],
-        )
-        .map_err(|e| FlockError::Storage(e.to_string()))?;
-        Ok(Some(cur))
-    }
-
-    pub fn cancel_delivery(&self, delivery_id: &str) -> Result<Option<DeliveryRecord>> {
-        let Some(existing) = self.get_delivery(delivery_id)? else {
-            return Ok(None);
-        };
-        if !existing.status.is_pending() {
-            return Ok(Some(existing));
-        }
-        let now = now_unix_ms();
-        let cancelled_json = serde_json::to_string(&DeliveryStatus::Cancelled)?;
-        let conn = self.lock_conn()?;
-        conn.execute(
-            "UPDATE deliveries
-             SET status = ?2, debounce_until = NULL, next_retry_at = NULL, updated_at = ?3
-             WHERE id = ?1",
-            params![delivery_id, cancelled_json, now],
-        )
-        .map_err(|e| FlockError::Storage(e.to_string()))?;
-        let select_sql = format!("SELECT {DELIVERY_COLUMNS} FROM deliveries WHERE id = ?1");
-        conn.query_row(&select_sql, params![delivery_id], row_to_delivery)
-            .optional()
-            .map_err(|e| FlockError::Storage(e.to_string()))
+            SET status = ?2, debounce_until = NULL, next_retry_at = NULL, updated_at = ?3,
+                last_error = CASE WHEN ?4 THEN NULL ELSE last_error END
+            WHERE id = ?1 AND status = ?5 RETURNING {DELIVERY_COLUMNS}"
+        );
+        let updated = tx
+            .query_row(
+                &sql,
+                params![
+                    id,
+                    serde_json::to_string(&next)?,
+                    now_unix_ms(),
+                    next == DeliveryStatus::Queued,
+                    prior
+                ],
+                row_to_delivery,
+            )
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        Ok(Some(updated))
     }
 
     /// Recovers deliveries after daemon restart: resets in-flight `Debouncing`/`Dispatched` back to `Queued`.
@@ -2834,4 +2880,184 @@ fn find_subslice_case_insensitive(haystack: &[char], needle_lower: &[char]) -> O
             .collect();
         (candidate == needle_str).then_some(idx)
     })
+}
+
+#[cfg(test)]
+mod audit_store {
+    use super::*;
+
+    #[test]
+    fn detects_persisted_goal_and_task_states() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FlockStore::open(dir.path()).unwrap();
+        assert!(!store.has_active_goals_or_tasks().unwrap());
+        store.lock_conn().unwrap().execute_batch(
+            "INSERT INTO goals(id,title,description,acceptance,workspace_path,canonical_workspace,
+                origin_peer,room_id,status,created_at,updated_at)
+             VALUES ('g','','','','','','peer','room','active',1,1);"
+        ).unwrap();
+        for state in [
+            "active",
+            "pending_approval",
+            "needs_attention",
+            "completed",
+            "failed",
+            "cancelled",
+        ] {
+            store
+                .lock_conn()
+                .unwrap()
+                .execute("UPDATE goals SET status=?1", [state])
+                .unwrap();
+            assert_eq!(
+                store.has_active_goals_or_tasks().unwrap(),
+                matches!(state, "active" | "pending_approval" | "needs_attention"),
+                "{state}"
+            );
+        }
+        store.lock_conn().unwrap().execute_batch(
+            "INSERT INTO goal_tasks(id,goal_id,key,title,instruction,assignee_peer,status,created_at,updated_at)
+             VALUES ('t','g','work','','','peer','pending',1,1);"
+        ).unwrap();
+        for state in [
+            "pending",
+            "running",
+            "needs_input",
+            "needs_review",
+            "done",
+            "failed",
+            "cancelled",
+        ] {
+            store
+                .lock_conn()
+                .unwrap()
+                .execute("UPDATE goal_tasks SET status=?1", [state])
+                .unwrap();
+            assert_eq!(
+                store.has_active_goals_or_tasks().unwrap(),
+                !matches!(state, "done" | "failed" | "cancelled"),
+                "{state}"
+            );
+        }
+    }
+
+    #[test]
+    fn checkpoint_reports_busy_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FlockStore::open(dir.path()).unwrap();
+        store
+            .lock_conn()
+            .unwrap()
+            .busy_timeout(std::time::Duration::ZERO)
+            .unwrap();
+        let writer = Connection::open(dir.path().join("flock.db")).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert!(store.checkpoint_wal_truncate().is_err());
+        writer.execute_batch("ROLLBACK").unwrap();
+        store.checkpoint_wal_truncate().unwrap();
+    }
+
+    #[test]
+    fn lock_collision_rolls_back_entire_migration() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FlockStore::open(dir.path()).unwrap();
+        store.lock_conn().unwrap().execute_batch(
+            r"INSERT INTO goals(id,title,description,workspace_path,canonical_workspace,origin_peer,
+                    room_id,status,created_at,updated_at)
+               VALUES ('g','','','x','\\?\C:\repo','peer','r','active',1,1);
+               INSERT INTO goal_tasks(id,goal_id,key,title,instruction,assignee_peer,status,created_at,updated_at)
+               VALUES ('a','g','a','','','peer','running',1,1),('b','g','b','','','peer','running',1,1);
+               INSERT INTO goal_locks VALUES ('workspace:\\?\C:\repo','g','a',1),('workspace:C:\repo','g','b',1);
+               DROP INDEX idx_goals_parent;"
+        ).unwrap();
+        drop(store);
+        assert!(FlockStore::open(dir.path()).is_err());
+        let conn = Connection::open(dir.path().join("flock.db")).unwrap();
+        let state: (String, i64, i64) = conn
+            .query_row(
+                "SELECT canonical_workspace, (SELECT COUNT(*) FROM goal_locks),
+             (SELECT COUNT(*) FROM sqlite_master WHERE name='idx_goals_parent') FROM goals",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(state, (r"\\?\C:\repo".into(), 2, 0));
+        conn.execute("DELETE FROM goal_locks WHERE task_id='b'", [])
+            .unwrap();
+        drop(conn);
+        for _ in 0..2 {
+            let store = FlockStore::open(dir.path()).unwrap();
+            assert_eq!(
+                store.find_held_lock_by_task("a").unwrap().as_deref(),
+                Some(r"workspace:C:\repo")
+            );
+        }
+    }
+
+    #[test]
+    fn delivery_batch_rolls_back_and_preserves_terminal_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FlockStore::open(dir.path()).unwrap();
+        store.ensure_room(Some("r"), None).unwrap();
+        let waiting = serde_json::to_string(&DeliveryStatus::RemoteWaiting).unwrap();
+        {
+            let conn = store.lock_conn().unwrap();
+            conn.execute_batch(
+                "INSERT INTO messages(id,room_id,from_peer,content,created_at)
+                VALUES ('m','r','p','hello',1);
+                CREATE TRIGGER stop_second BEFORE UPDATE ON deliveries WHEN OLD.id='b'
+                BEGIN SELECT RAISE(ABORT, 'simulated write error'); END;",
+            )
+            .unwrap();
+            for id in ["a", "b"] {
+                conn.execute("INSERT INTO deliveries(id,message_id,room_id,from_peer,target_peer,
+                    session_strategy_json,status,created_at,updated_at) VALUES (?1,'m','r','p','q',?2,?3,1,1)",
+                    params![id,serde_json::to_string(&SessionStrategy::Auto).unwrap(),waiting]).unwrap();
+            }
+        }
+        assert!(
+            store
+                .resolve_remote_waiting_for_room_peer("r", "q")
+                .is_err()
+        );
+        assert_eq!(
+            store.get_delivery("a").unwrap().unwrap().status,
+            DeliveryStatus::RemoteWaiting
+        );
+        store
+            .lock_conn()
+            .unwrap()
+            .execute_batch("DROP TRIGGER stop_second")
+            .unwrap();
+        let rows = store
+            .resolve_remote_waiting_for_room_peer("r", "q")
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0], store.get_delivery("a").unwrap().unwrap());
+        assert_eq!(
+            store.cancel_delivery("a").unwrap().unwrap().status,
+            DeliveryStatus::Delivered
+        );
+        assert_eq!(
+            store.retry_delivery("a").unwrap().unwrap().status,
+            DeliveryStatus::Delivered
+        );
+        assert!(
+            store
+                .resolve_remote_waiting_for_room_peer("r", "q")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn invalid_active_manifest_aborts_gc_inventory() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FlockStore::open(dir.path()).unwrap();
+        store.lock_conn().unwrap().execute_batch(
+            "INSERT INTO workspace_projections(id,role,origin_node_id,status,created_at,updated_at,
+                candidate_manifest_json) VALUES ('proj','worker','node','ready',1,1,'{');"
+        ).unwrap();
+        assert!(store.list_active_projection_blob_hashes().is_err());
+    }
 }

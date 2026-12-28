@@ -43,87 +43,65 @@ pub fn atomic_write_bytes(
         crate::paths::now_unix_secs()
     ));
 
-    let write_res = (|| -> Result<()> {
-        #[cfg(unix)]
-        let mut file = {
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut opts = fs::OpenOptions::new();
-            opts.create_new(true).write(true);
-            if secret_0600 {
-                opts.mode(0o600);
-            }
-            opts.open(&tmp_path)?
-        };
-        #[cfg(not(unix))]
-        let mut file = {
-            let _ = secret_0600;
-            fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&tmp_path)?
-        };
-
+    // Only clean up files created by this invocation.
+    let mut opts = fs::OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    if secret_0600 {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&tmp_path)?;
+    let result = (|| -> Result<()> {
         file.write_all(bytes)?;
+        #[cfg(unix)]
+        if secret_0600 {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        if let Some(perms) = existing_perms {
+            file.set_permissions(perms)?;
+        }
         file.sync_all()?;
         Ok(())
     })();
-
-    if let Err(err) = write_res {
+    drop(file);
+    let result = result.and_then(|()| {
+        replace_temp_file(&tmp_path, dest, bytes, secret_0600, |from, to| {
+            fs::rename(from, to)
+        })
+    });
+    if result.is_err() {
         let _ = fs::remove_file(&tmp_path);
-        return Err(err);
     }
+    result
+}
 
-    #[cfg(unix)]
-    if secret_0600 {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
-    }
-
-    if let Some(perms) = existing_perms {
-        let _ = fs::set_permissions(&tmp_path, perms);
-    }
-
-    if let Err(err) = fs::rename(&tmp_path, dest) {
-        #[cfg(windows)]
-        if is_windows_file_lock_error(&err) {
-            let mut last_err = err;
-            let mut renamed = false;
-            for delay_ms in [25u64, 75, 150] {
-                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
-                match fs::rename(&tmp_path, dest) {
-                    Ok(()) => {
-                        renamed = true;
-                        break;
-                    }
-                    Err(retry_err) => {
-                        last_err = retry_err;
-                    }
-                }
+fn replace_temp_file(
+    tmp: &Path,
+    dest: &Path,
+    bytes: &[u8],
+    secret_0600: bool,
+    mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> Result<()> {
+    let Err(original) = rename(tmp, dest) else {
+        return Ok(());
+    };
+    if is_windows_file_lock_error(&original) {
+        for delay_ms in [25u64, 75, 150] {
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            match rename(tmp, dest) {
+                Ok(()) => return Ok(()),
+                Err(e) if !is_windows_file_lock_error(&e) => return Err(e.into()),
+                Err(_) => {}
             }
-            if renamed {
-                return Ok(());
-            }
-            let _ = fs::remove_file(&tmp_path);
-            if is_windows_file_lock_error(&last_err) {
-                if !secret_0600 && dest.is_file() && fs::read(dest).ok().as_deref() == Some(bytes) {
-                    return Ok(());
-                }
-                let mut file = fs::OpenOptions::new()
-                    .create(true)
-                    .write(true)
-                    .truncate(true)
-                    .open(dest)?;
-                file.write_all(bytes)?;
-                file.sync_all()?;
-                return Ok(());
-            }
-            return Err(last_err.into());
         }
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err.into());
+        if !secret_0600 && dest.is_file() && fs::read(dest).ok().as_deref() == Some(bytes) {
+            fs::remove_file(tmp)?;
+            return Ok(());
+        }
     }
-
-    Ok(())
+    Err(original.into())
 }
 
 /// Returns `true` on Windows when `err` represents an access-denied or file-in-use lock
@@ -276,5 +254,41 @@ mod tests {
         remove_dir_link(&link_path).unwrap();
         assert!(!is_link_path(&link_path));
         assert!(target_dir.join("marker.txt").is_file());
+    }
+}
+
+#[cfg(test)]
+mod audit_atomic {
+    use super::*;
+
+    #[test]
+    fn failed_replace_keeps_original_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("settings");
+        fs::write(&dest, "before").unwrap();
+        let err = replace_temp_file(
+            &tmp.path().join("missing"),
+            &dest,
+            b"after",
+            false,
+            |_, _| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "busy",
+                ))
+            },
+        );
+        assert!(err.is_err());
+        assert_eq!(fs::read(dest).unwrap(), b"before");
+    }
+
+    #[test]
+    fn failed_rename_cleans_up_own_temporary_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("directory");
+        fs::create_dir(&dest).unwrap();
+        assert!(atomic_write_bytes(&dest, b"data", None, false).is_err());
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+        assert!(dest.is_dir());
     }
 }

@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub fn load_skill_library(paths: &AssetPaths) -> Result<SkillLibraryFile> {
     let mut lib: SkillLibraryFile = load_json_or_default(&paths.skill_library_path())?;
@@ -183,21 +184,43 @@ fn create_dir_link(target: &Path, link: &Path) -> Result<()> {
     flock_core::fs_util::create_dir_link(target, link)
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
+// Imported copies omit generated files. Recovery copies must round-trip the entire tree.
+fn copy_tree(src: &Path, dst: &Path, recovery: bool) -> Result<()> {
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let name = entry.file_name();
-        if should_skip_skill_walk_entry(&name.to_string_lossy()) {
+        if !recovery && should_skip_skill_walk_entry(&name.to_string_lossy()) {
             continue;
         }
         let src_path = entry.path();
         let dst_path = dst.join(&name);
-        if src_path.is_dir() {
-            copy_dir_recursive(&src_path, &dst_path)?;
-        } else if src_path.is_file() {
-            fs::copy(&src_path, &dst_path)?;
+        if recovery && is_link_entry(&src_path) {
+            let target = fs::read_link(&src_path)?;
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(target, &dst_path)?;
+            #[cfg(windows)]
+            if src_path.is_dir() {
+                std::os::windows::fs::symlink_dir(target, &dst_path)?;
+            } else {
+                std::os::windows::fs::symlink_file(target, &dst_path)?;
+            }
+        } else {
+            let meta = fs::metadata(&src_path)?;
+            if meta.is_dir() {
+                copy_tree(&src_path, &dst_path, recovery)?;
+            } else if meta.is_file() {
+                fs::copy(&src_path, &dst_path)?;
+            } else if recovery {
+                return Err(FlockError::InvalidRequest(format!(
+                    "cannot back up {}",
+                    src_path.display()
+                )));
+            }
         }
+    }
+    if recovery {
+        fs::set_permissions(dst, fs::metadata(src)?.permissions())?;
     }
     Ok(())
 }
@@ -312,19 +335,126 @@ pub fn scan_unmanaged_skills(paths: &AssetPaths) -> Result<Vec<DiscoveredSkillGr
     Ok(groups)
 }
 
-fn reconcile_skill_links(
+// Keep displaced directories and links on their original filesystem until metadata commits.
+enum Undo {
+    Displaced(PathBuf, TempDirCleanup),
+    Added(PathBuf),
+    File(PathBuf, Option<Vec<u8>>, bool),
+}
+
+#[derive(Default)]
+struct SkillChanges(Vec<Undo>);
+
+impl SkillChanges {
+    fn run<T>(apply: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let mut changes = Self::default();
+        let err = match apply(&mut changes) {
+            Ok(value) => return Ok(value),
+            Err(e) => e,
+        };
+        let mut failures = Vec::new();
+        for undo in changes.0.into_iter().rev() {
+            let result = match undo {
+                Undo::Displaced(path, mut dir) => {
+                    if let Err(e) = fs::rename(dir.0.join("original"), &path) {
+                        failures.push(format!(
+                            "restore {} from {}: {e}",
+                            path.display(),
+                            dir.0.display()
+                        ));
+                        // Preserve the only remaining original for manual recovery.
+                        dir.0.clear();
+                    }
+                    Ok(())
+                }
+                Undo::Added(path) => {
+                    if is_link_entry(&path) {
+                        remove_link_only(&path)
+                    } else {
+                        fs::remove_dir_all(path).map_err(Into::into)
+                    }
+                }
+                Undo::File(path, Some(bytes), private) => {
+                    flock_core::fs_util::atomic_write_bytes(&path, &bytes, None, private)
+                }
+                Undo::File(path, None, _) => fs::remove_file(path).map_err(Into::into),
+            };
+            if let Err(e) = result {
+                failures.push(e.to_string());
+            }
+        }
+        if failures.is_empty() {
+            Err(err)
+        } else {
+            Err(FlockError::Storage(format!(
+                "{err}, recovery failed: {}",
+                failures.join(", ")
+            )))
+        }
+    }
+
+    fn displace(&mut self, path: &Path) -> Result<()> {
+        let dir = TempDirCleanup::new(
+            path.parent()
+                .ok_or_else(|| FlockError::InvalidRequest("missing skill parent".into()))?,
+        )?;
+        fs::rename(path, dir.0.join("original"))?;
+        self.0.push(Undo::Displaced(path.to_owned(), dir));
+        Ok(())
+    }
+
+    fn write(
+        &mut self,
+        path: PathBuf,
+        private: bool,
+        write: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let previous = match fs::read(&path) {
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        write()?;
+        self.0.push(Undo::File(path, previous, private));
+        Ok(())
+    }
+
+    fn install_tree(&mut self, src: &Path, dest: &Path, recovery: bool) -> Result<()> {
+        let dir = TempDirCleanup::new(
+            dest.parent()
+                .ok_or_else(|| FlockError::InvalidRequest("missing skill parent".into()))?,
+        )?;
+        let staged = dir.0.join("new");
+        copy_tree(src, &staged, recovery)?;
+        if dest.try_exists()? || is_link_entry(dest) {
+            if recovery {
+                return Err(FlockError::InvalidRequest(format!(
+                    "recovery target exists: {}",
+                    dest.display()
+                )));
+            }
+            self.displace(dest)?;
+        }
+        fs::rename(&staged, dest)?;
+        self.0.push(Undo::Added(dest.to_owned()));
+        Ok(())
+    }
+
+    fn link(&mut self, target: &Path, link: &Path) -> Result<()> {
+        create_dir_link(target, link)?;
+        self.0.push(Undo::Added(link.to_owned()));
+        Ok(())
+    }
+}
+
+fn skill_link_plan(
     paths: &AssetPaths,
     skill_id: &str,
     enabled_peers: &BTreeSet<String>,
-) -> Result<()> {
-    let canonical_dir = paths.skills_dir().join(skill_id);
-    if !canonical_dir.is_dir() {
-        return Err(FlockError::NotFound(format!(
-            "managed skill `{skill_id}` directory missing at {}",
-            canonical_dir.display()
-        )));
-    }
+    taken_over: &BTreeSet<PathBuf>,
+) -> Result<Vec<(PathBuf, bool)>> {
     let flock_skills_root = paths.skills_dir();
+    let mut plan = Vec::new();
 
     // Group by canonical skill directory so co-located peers (e.g. GUI + CLI sharing one
     // directory such as `~/.workbuddy/skills` or `~/.codebuddy/skills`) remain linked whenever
@@ -345,27 +475,46 @@ fn reconcile_skill_links(
 
     for (_, skills_root, harness, should_enable) in dir_groups {
         let link_path = skills_root.join(skill_id);
-        if should_enable {
-            if is_link_entry(&link_path) {
-                if points_into_dir(&link_path, &flock_skills_root) {
-                    continue;
+        if !taken_over.contains(&link_path)
+            && (is_link_entry(&link_path) || link_path.try_exists()?)
+        {
+            if points_into_dir(&link_path, &flock_skills_root) {
+                if !should_enable {
+                    plan.push((link_path, false));
                 }
+                continue;
+            }
+            if should_enable {
                 return Err(FlockError::InvalidRequest(format!(
-                    "{harness} skill `{skill_id}` at {} is an unmanaged external symlink; adopt it first instead of overwriting",
-                    link_path.display()
-                )));
-            } else if link_path.exists() {
-                return Err(FlockError::InvalidRequest(format!(
-                    "{harness} skill `{skill_id}` already exists as an unmanaged directory at {}; adopt it first",
+                    "{harness} skill {skill_id} already exists at {}, adopt it first",
                     link_path.display()
                 )));
             }
-            create_dir_link(&canonical_dir, &link_path)?;
-        } else if is_link_entry(&link_path) && points_into_dir(&link_path, &flock_skills_root) {
-            remove_link_only(&link_path)?;
+        } else if should_enable {
+            plan.push((link_path, true));
         }
     }
+    Ok(plan)
+}
 
+fn apply_links(
+    changes: &mut SkillChanges,
+    canonical: &Path,
+    plan: Vec<(PathBuf, bool)>,
+) -> Result<()> {
+    if !canonical.is_dir() {
+        return Err(FlockError::NotFound(format!(
+            "managed skill missing at {}",
+            canonical.display()
+        )));
+    }
+    for (link, enable) in plan {
+        if enable {
+            changes.link(canonical, &link)?;
+        } else {
+            changes.displace(&link)?;
+        }
+    }
     Ok(())
 }
 
@@ -535,62 +684,56 @@ pub fn adopt_skill(paths: &AssetPaths, req: AdoptSkillRequest) -> Result<AssetMu
         });
     }
 
-    // 1. Copy canonical directory first (before touching any harness directory)
-    if canonical_dest.exists() {
-        fs::remove_dir_all(&canonical_dest)?;
-    }
-    copy_dir_recursive(&source_dir, &canonical_dest)?;
-
     let now = Utc::now().timestamp();
+    let mut lib = load_skill_library(paths)?;
     let mut stash = load_assets_stash(paths)?;
-
-    // 2. Stash and unlink/move each taken-over harness entry
+    let mut takeover = BTreeSet::new();
+    let mut backups = Vec::new();
     for (target, candidate, is_link, link_target) in &found {
-        if !target.takeover_supported || !take_over_set.contains(&target.harness) {
-            continue;
-        }
-        if points_into_dir(candidate, &paths.skills_dir()) {
+        if !target.takeover_supported
+            || !take_over_set.contains(&target.harness)
+            || points_into_dir(candidate, &paths.skills_dir())
+        {
             continue;
         }
         let target_str = candidate.display().to_string();
+        if stash
+            .skills
+            .iter()
+            .any(|e| e.skill_id == skill_id && e.target_path == target_str)
+        {
+            return Err(FlockError::InvalidRequest(format!(
+                "existing backup for {target_str}"
+            )));
+        }
         let original_state = if *is_link {
-            let orig_target = link_target
-                .as_ref()
-                .ok_or_else(|| {
-                    FlockError::Io(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "failed to read external symlink target",
-                    ))
-                })?
-                .display()
-                .to_string();
-            remove_link_only(candidate)?;
+            let original = link_target.as_ref().ok_or_else(|| {
+                FlockError::InvalidRequest(format!("cannot read original link {target_str}"))
+            })?;
             OriginalSkillState::ExternalSymlink {
-                original_target: orig_target,
+                original_target: original.display().to_string(),
             }
         } else {
-            let backup_subdir = safe_backup_subdir(
-                &target.harness,
-                &target.skills_dir,
-                target.source_note.is_some(),
-            );
-            let backup_dir = paths
+            let backup = paths
                 .skill_backups_dir()
                 .join(&skill_id)
-                .join(&backup_subdir);
-            if backup_dir.exists() {
-                fs::remove_dir_all(&backup_dir)?;
+                .join(safe_backup_subdir(
+                    &target.harness,
+                    &target.skills_dir,
+                    target.source_note.is_some(),
+                ));
+            if backup.try_exists()? || is_link_entry(&backup) {
+                return Err(FlockError::InvalidRequest(format!(
+                    "backup already exists: {}",
+                    backup.display()
+                )));
             }
-            copy_dir_recursive(candidate, &backup_dir)?;
-            fs::remove_dir_all(candidate)?;
+            backups.push((candidate, backup.clone()));
             OriginalSkillState::PhysicalDir {
-                backup_path: backup_dir.display().to_string(),
+                backup_path: backup.display().to_string(),
             }
         };
-
-        stash.skills.retain(|e| {
-            !(e.skill_id == skill_id && e.harness == target.harness && e.target_path == target_str)
-        });
+        takeover.insert(candidate.clone());
         stash.skills.push(SkillStashEntry {
             skill_id: skill_id.clone(),
             harness: target.harness.clone(),
@@ -598,20 +741,30 @@ pub fn adopt_skill(paths: &AssetPaths, req: AdoptSkillRequest) -> Result<AssetMu
             original_state,
             stashed_at: now,
         });
-        save_assets_stash(paths, &stash)?;
     }
-
-    // 3. Reconcile symlinks for enabled_peers
-    reconcile_skill_links(paths, &skill_id, &enabled_peers)?;
-
-    // 4. Persist skill-library.json
-    let stashed_harnesses: Vec<String> = stash
+    let links = skill_link_plan(paths, &skill_id, &enabled_peers, &takeover)?;
+    let same_source = canonical_dest.is_dir()
+        && fs::canonicalize(&source_dir)? == fs::canonicalize(&canonical_dest)?;
+    if same_source
+        && takeover.is_empty()
+        && links.is_empty()
+        && lib
+            .skills
+            .get(&skill_id)
+            .is_some_and(|s| s.enabled_peers == enabled_peers)
+    {
+        return Ok(AssetMutationResult {
+            dry_run: false,
+            actions: vec![],
+            message: format!("Skill {skill_id} already adopted"),
+        });
+    }
+    let stashed_harnesses = stash
         .skills
         .iter()
         .filter(|e| e.skill_id == skill_id)
         .map(|e| e.harness.clone())
         .collect();
-    let mut lib = load_skill_library(paths)?;
     lib.skills.insert(
         skill_id.clone(),
         ManagedSkill {
@@ -626,7 +779,24 @@ pub fn adopt_skill(paths: &AssetPaths, req: AdoptSkillRequest) -> Result<AssetMu
             updated_at: now,
         },
     );
-    save_skill_library(paths, &lib)?;
+    SkillChanges::run(|changes| {
+        if !same_source {
+            changes.install_tree(&source_dir, &canonical_dest, false)?;
+        }
+        for (src, dest) in backups {
+            changes.install_tree(src, &dest, true)?;
+        }
+        if !takeover.is_empty() {
+            changes.write(paths.assets_stash_path(), true, || {
+                save_assets_stash(paths, &stash)
+            })?;
+        }
+        for path in takeover {
+            changes.displace(&path)?;
+        }
+        apply_links(changes, &canonical_dest, links)?;
+        save_skill_library(paths, &lib)
+    })?;
 
     Ok(AssetMutationResult {
         dry_run: false,
@@ -643,18 +813,21 @@ pub fn set_skill_peers(
     let id = validate_asset_id(id)?;
     let peers = normalize_peer_set(&peers)?;
     let mut lib = load_skill_library(paths)?;
-    if !lib.skills.contains_key(&id) {
-        return Err(FlockError::NotFound(format!(
-            "managed skill `{id}` not found"
-        )));
+    let skill = lib
+        .skills
+        .get_mut(&id)
+        .ok_or_else(|| FlockError::NotFound(format!("managed skill {id} not found")))?;
+    let links = skill_link_plan(paths, &id, &peers, &BTreeSet::new())?;
+    if skill.enabled_peers == peers && links.is_empty() && paths.skills_dir().join(&id).is_dir() {
+        return Ok(skill.clone());
     }
-    reconcile_skill_links(paths, &id, &peers)?;
-
-    let skill = lib.skills.get_mut(&id).unwrap();
     skill.enabled_peers = peers;
     skill.updated_at = Utc::now().timestamp();
     let updated = skill.clone();
-    save_skill_library(paths, &lib)?;
+    SkillChanges::run(|changes| {
+        apply_links(changes, &paths.skills_dir().join(&id), links)?;
+        save_skill_library(paths, &lib)
+    })?;
     Ok(updated)
 }
 
@@ -670,42 +843,49 @@ pub fn create_or_update_skill(
     }
     let peers = normalize_peer_set(&enabled_peers)?;
     let canonical_dir = paths.skills_dir().join(&id);
-    fs::create_dir_all(&canonical_dir)?;
-    fs::write(canonical_dir.join("SKILL.md"), skill_md_content.as_bytes())?;
-
-    reconcile_skill_links(paths, &id, &peers)?;
-
-    let (file_count, _, _) = dir_stats_and_hash(&canonical_dir);
-    let (name, description) = parse_skill_frontmatter(skill_md_content, &id);
-    let now = Utc::now().timestamp();
-    let stash = load_assets_stash(paths)?;
-    let stashed_harnesses: Vec<String> = stash
-        .skills
-        .iter()
-        .filter(|e| e.skill_id == id)
-        .map(|e| e.harness.clone())
-        .collect();
-
     let mut lib = load_skill_library(paths)?;
-    let source_origin = lib
-        .skills
-        .get(&id)
-        .and_then(|s| s.source_origin.clone())
-        .or_else(|| Some("custom".to_string()));
-    let skill = ManagedSkill {
-        id: id.clone(),
-        scope: AssetScope::Global,
-        name,
-        description,
-        enabled_peers: peers,
-        file_count,
-        source_origin,
-        stashed_harnesses,
-        updated_at: now,
-    };
-    lib.skills.insert(id, skill.clone());
-    save_skill_library(paths, &lib)?;
-    Ok(skill)
+    let stash = load_assets_stash(paths)?;
+    let links = skill_link_plan(paths, &id, &peers, &BTreeSet::new())?;
+    SkillChanges::run(|changes| {
+        if !canonical_dir.try_exists()? {
+            fs::create_dir_all(&canonical_dir)?;
+            changes.0.push(Undo::Added(canonical_dir.clone()));
+        }
+        let md = canonical_dir.join("SKILL.md");
+        changes.write(md.clone(), false, || {
+            flock_core::fs_util::atomic_write_bytes(&md, skill_md_content.as_bytes(), None, false)
+        })?;
+        apply_links(changes, &canonical_dir, links)?;
+        let (file_count, _, _) = dir_stats_and_hash(&canonical_dir);
+        let (name, description) = parse_skill_frontmatter(skill_md_content, &id);
+        let now = Utc::now().timestamp();
+        let stashed_harnesses: Vec<String> = stash
+            .skills
+            .iter()
+            .filter(|e| e.skill_id == id)
+            .map(|e| e.harness.clone())
+            .collect();
+
+        let source_origin = lib
+            .skills
+            .get(&id)
+            .and_then(|s| s.source_origin.clone())
+            .or_else(|| Some("custom".to_string()));
+        let skill = ManagedSkill {
+            id: id.clone(),
+            scope: AssetScope::Global,
+            name,
+            description,
+            enabled_peers: peers,
+            file_count,
+            source_origin,
+            stashed_harnesses,
+            updated_at: now,
+        };
+        lib.skills.insert(id, skill.clone());
+        save_skill_library(paths, &lib)?;
+        Ok(skill)
+    })
 }
 
 pub fn read_skill_content(paths: &AssetPaths, id: &str) -> Result<String> {
@@ -789,19 +969,15 @@ pub fn import_skill_from_path(
         )));
     }
     let peers = normalize_peer_set(&enabled_peers)?;
-    let temp_unpack = paths
-        .flock_home()
-        .join(format!(".import-tmp-{}", std::process::id()));
-    let _cleanup = TempDirCleanup(temp_unpack.clone());
-
+    let temp_unpack;
     let (source_dir, default_id) = if source_path.is_file()
         && source_path
             .extension()
             .and_then(|s| s.to_str())
             .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
     {
-        fs::create_dir_all(&temp_unpack)?;
-        let unpacked = extract_zip_safely(source_path, &temp_unpack)?;
+        temp_unpack = TempDirCleanup::new(paths.flock_home())?;
+        let unpacked = extract_zip_safely(source_path, &temp_unpack.0)?;
         let stem = source_path
             .file_stem()
             .and_then(|s| s.to_str())
@@ -834,35 +1010,60 @@ pub fn import_skill_from_path(
     }
 
     let canonical_dest = paths.skills_dir().join(&skill_id);
-    if canonical_dest.exists() {
-        fs::remove_dir_all(&canonical_dest)?;
-    }
-    copy_dir_recursive(&source_dir, &canonical_dest)?;
-    reconcile_skill_links(paths, &skill_id, &peers)?;
-
-    let (file_count, _, _) = dir_stats_and_hash(&canonical_dest);
-    let raw_md = fs::read_to_string(canonical_dest.join("SKILL.md")).unwrap_or_default();
-    let (name, description) = parse_skill_frontmatter(&raw_md, &skill_id);
-    let now = Utc::now().timestamp();
-
     let mut lib = load_skill_library(paths)?;
-    let skill = ManagedSkill {
-        id: skill_id.clone(),
-        scope: AssetScope::Global,
-        name,
-        description,
-        enabled_peers: peers,
-        file_count,
-        source_origin: Some(format!("import:{}", source_path.display())),
-        stashed_harnesses: Vec::new(),
-        updated_at: now,
-    };
-    lib.skills.insert(skill_id, skill.clone());
-    save_skill_library(paths, &lib)?;
-    Ok(skill)
+    let stash = load_assets_stash(paths)?;
+    let links = skill_link_plan(paths, &skill_id, &peers, &BTreeSet::new())?;
+    SkillChanges::run(|changes| {
+        if !canonical_dest.is_dir()
+            || fs::canonicalize(&source_dir)? != fs::canonicalize(&canonical_dest)?
+        {
+            changes.install_tree(&source_dir, &canonical_dest, false)?;
+        }
+        apply_links(changes, &canonical_dest, links)?;
+        let (file_count, _, _) = dir_stats_and_hash(&canonical_dest);
+        let raw_md = fs::read_to_string(canonical_dest.join("SKILL.md"))?;
+        let (name, description) = parse_skill_frontmatter(&raw_md, &skill_id);
+        let now = Utc::now().timestamp();
+
+        let skill = ManagedSkill {
+            id: skill_id.clone(),
+            scope: AssetScope::Global,
+            name,
+            description,
+            enabled_peers: peers,
+            file_count,
+            source_origin: Some(format!("import:{}", source_path.display())),
+            stashed_harnesses: stash
+                .skills
+                .iter()
+                .filter(|e| e.skill_id == skill_id)
+                .map(|e| e.harness.clone())
+                .collect(),
+            updated_at: now,
+        };
+        lib.skills.insert(skill_id, skill.clone());
+        save_skill_library(paths, &lib)?;
+        Ok(skill)
+    })
 }
 
 struct TempDirCleanup(PathBuf);
+impl TempDirCleanup {
+    fn new(parent: &Path) -> Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        fs::create_dir_all(parent)?;
+        loop {
+            let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = parent.join(format!(".flock-stage-{}-{seq}", std::process::id()));
+            match fs::create_dir(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+}
+
 impl Drop for TempDirCleanup {
     fn drop(&mut self) {
         if self.0.exists() {
@@ -897,6 +1098,20 @@ pub fn delete_skill(paths: &AssetPaths, id: &str) -> Result<bool> {
     Ok(removed)
 }
 
+// Different harness links can point to the same skill. Resolve only the parent.
+fn rollback_entry_path(path: &Path) -> PathBuf {
+    let Some(name) = path.file_name() else {
+        return path.to_owned();
+    };
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::canonicalize(parent)
+        .map(|dir| dir.join(name))
+        .unwrap_or_else(|_| path.to_owned())
+}
+
 pub fn rollback_skill(
     paths: &AssetPaths,
     req: RollbackSkillRequest,
@@ -910,15 +1125,17 @@ pub fn rollback_skill(
         .source_target_path
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .map(|p| rollback_entry_path(Path::new(p)));
     for (idx, entry) in stash.skills.iter().enumerate() {
         let match_skill = req
             .skill_id
             .as_ref()
             .is_none_or(|sid| sid == &entry.skill_id);
         let match_harness = req.harness.as_ref().is_none_or(|h| h == &entry.harness);
-        let match_path =
-            wanted_path.is_none_or(|p| paths_match(Path::new(&entry.target_path), p));
+        let match_path = wanted_path
+            .as_deref()
+            .is_none_or(|p| rollback_entry_path(Path::new(&entry.target_path)) == p);
         if match_skill && match_harness && match_path {
             matching_indices.push(idx);
         }
@@ -969,85 +1186,344 @@ pub fn rollback_skill(
         });
     }
 
-    let flock_skills_root = paths.skills_dir();
-    let mut rolled_back_pairs: Vec<(String, String)> = Vec::new();
-
+    let mut lib = load_skill_library(paths)?;
+    let mut targets = BTreeSet::new();
+    let mut links = BTreeSet::new();
+    let mut backups = BTreeSet::new();
+    let mut rolled_back_pairs = Vec::new();
+    // Validate the whole batch while every link, backup and stash entry is intact.
     for &idx in &matching_indices {
         let entry = &stash.skills[idx];
-        let target_path = PathBuf::from(&entry.target_path);
-        if let Some(canon_dir) = paths.canonical_skill_dir(&entry.harness) {
-            let canon = canon_dir.join(&entry.skill_id);
-            if canon != target_path
-                && is_link_entry(&canon)
-                && points_into_dir(&canon, &flock_skills_root)
-            {
-                remove_link_only(&canon)?;
+        let target = PathBuf::from(&entry.target_path);
+        let managed = paths.skills_dir().join(&entry.skill_id);
+        if !targets.insert(target.clone()) {
+            return Err(FlockError::InvalidRequest(format!(
+                "duplicate rollback target {}",
+                target.display()
+            )));
+        }
+        if let OriginalSkillState::PhysicalDir { backup_path } = &entry.original_state {
+            let backup = PathBuf::from(backup_path);
+            if !backup.is_dir() || !backups.insert(backup) {
+                return Err(FlockError::InvalidRequest(format!(
+                    "missing or duplicate backup {backup_path}"
+                )));
             }
         }
-        let managed_link = is_link_entry(&target_path)
-            && points_into_dir(&target_path, &flock_skills_root);
-        if managed_link || is_link_entry(&target_path) {
-            remove_link_only(&target_path)?;
-        } else if target_path.exists() {
-            fs::remove_dir_all(&target_path)?;
+        if is_link_entry(&target) && points_into_dir(&target, &managed) {
+            links.insert(target.clone());
+        } else if is_link_entry(&target) || target.try_exists()? {
+            return Err(FlockError::InvalidRequest(format!(
+                "rollback target already exists: {}",
+                target.display()
+            )));
         }
-
-        match &entry.original_state {
-            OriginalSkillState::PhysicalDir { backup_path } => {
-                let backup = PathBuf::from(backup_path);
-                if backup.is_dir() {
-                    copy_dir_recursive(&backup, &target_path)?;
-                    let _ = fs::remove_dir_all(&backup);
-                }
+        if let Some(root) = paths.canonical_skill_dir(&entry.harness) {
+            let link = root.join(&entry.skill_id);
+            if points_into_dir(&link, &managed) {
+                links.insert(link);
             }
-            OriginalSkillState::ExternalSymlink { original_target } => {
-                create_dir_link(Path::new(original_target), &target_path)?;
-            }
-            OriginalSkillState::DidNotExist => {}
         }
         rolled_back_pairs.push((entry.skill_id.clone(), entry.harness.clone()));
     }
 
-    let match_set: BTreeSet<usize> = matching_indices.into_iter().collect();
-    let mut idx = 0usize;
-    stash.skills.retain(|_| {
-        let keep = !match_set.contains(&idx);
-        idx += 1;
-        keep
-    });
-    save_assets_stash(paths, &stash)?;
-
-    let mut lib = load_skill_library(paths)?;
-    let mut changed = false;
-    for (skill_id, harness) in rolled_back_pairs {
-        if let Some(sk) = lib.skills.get_mut(&skill_id) {
-            let mut entry_changed = false;
-            if sk.enabled_peers.remove(&harness) {
-                entry_changed = true;
-            }
-            let next_stashed: Vec<String> = stash
-                .skills
-                .iter()
-                .filter(|e| e.skill_id == skill_id)
-                .map(|e| e.harness.clone())
-                .collect();
-            if sk.stashed_harnesses != next_stashed {
-                sk.stashed_harnesses = next_stashed;
-                entry_changed = true;
-            }
-            if entry_changed {
-                sk.updated_at = Utc::now().timestamp();
-                changed = true;
+    SkillChanges::run(|changes| {
+        for link in links {
+            changes.displace(&link)?;
+        }
+        for &idx in &matching_indices {
+            let entry = &stash.skills[idx];
+            let target = Path::new(&entry.target_path);
+            match &entry.original_state {
+                OriginalSkillState::PhysicalDir { backup_path } => {
+                    changes.install_tree(Path::new(backup_path), target, true)?;
+                }
+                OriginalSkillState::ExternalSymlink { original_target } => {
+                    changes.link(Path::new(original_target), target)?;
+                }
+                OriginalSkillState::DidNotExist => {}
             }
         }
-    }
-    if changed {
-        save_skill_library(paths, &lib)?;
+
+        let match_set: BTreeSet<usize> = matching_indices.into_iter().collect();
+        let mut idx = 0usize;
+        stash.skills.retain(|_| {
+            let keep = !match_set.contains(&idx);
+            idx += 1;
+            keep
+        });
+        let mut changed = false;
+        for (skill_id, harness) in rolled_back_pairs {
+            if let Some(sk) = lib.skills.get_mut(&skill_id) {
+                let mut entry_changed = false;
+                if sk.enabled_peers.remove(&harness) {
+                    entry_changed = true;
+                }
+                let next_stashed: Vec<String> = stash
+                    .skills
+                    .iter()
+                    .filter(|e| e.skill_id == skill_id)
+                    .map(|e| e.harness.clone())
+                    .collect();
+                if sk.stashed_harnesses != next_stashed {
+                    sk.stashed_harnesses = next_stashed;
+                    entry_changed = true;
+                }
+                if entry_changed {
+                    sk.updated_at = Utc::now().timestamp();
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            changes.write(paths.skill_library_path(), false, || {
+                save_skill_library(paths, &lib)
+            })?;
+        }
+        save_assets_stash(paths, &stash)
+    })?;
+    // The stash is committed. Cleanup failures must not invite a second rollback.
+    let mut warnings = Vec::new();
+    for backup in backups {
+        if let Err(err) = fs::remove_dir_all(&backup) {
+            warnings.push(format!("{}: {err}", backup.display()));
+        }
     }
 
     Ok(AssetMutationResult {
         dry_run: false,
         actions,
-        message: "Rolled back skill entries cleanly".to_string(),
+        message: if warnings.is_empty() {
+            "Rolled back skill entries cleanly".to_string()
+        } else {
+            format!(
+                "Rolled back skill entries. Could not remove backups: {}",
+                warnings.join(", ")
+            )
+        },
     })
+}
+
+#[cfg(test)]
+mod audit_skills {
+    use super::*;
+
+    fn setup() -> (tempfile::TempDir, AssetPaths) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let paths = AssetPaths::for_sandbox(
+            root.join("home"),
+            root.join("flock"),
+            root.join("dsh"),
+            root.join("gemini"),
+            root.join("repo"),
+        );
+        (tmp, paths)
+    }
+
+    fn adopt(paths: &AssetPaths) -> Result<AssetMutationResult> {
+        adopt_skill(
+            paths,
+            AdoptSkillRequest {
+                skill_id: "demo".into(),
+                source_harness: "dsh".into(),
+                source_target_path: None,
+                enabled_peers: BTreeSet::new(),
+                take_over_harnesses: vec![],
+                dry_run: false,
+            },
+        )
+    }
+
+    fn original(paths: &AssetPaths) -> PathBuf {
+        let dir = paths.canonical_skill_dir("dsh").unwrap().join("demo");
+        fs::create_dir_all(dir.join("dist")).unwrap();
+        fs::write(dir.join("SKILL.md"), "original").unwrap();
+        fs::write(dir.join("dist/output"), "keep").unwrap();
+        dir
+    }
+
+    #[test]
+    fn backup_roundtrip_preserves_filtered_files() {
+        let (_tmp, paths) = setup();
+        let dir = original(&paths);
+        adopt(&paths).unwrap();
+        rollback_skill(&paths, RollbackSkillRequest::default()).unwrap();
+        assert_eq!(fs::read(dir.join("dist/output")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn rollback_path_selects_one_of_two_links_to_the_same_skill() {
+        let (_tmp, paths) = setup();
+        let first = original(&paths);
+        let second = paths
+            .canonical_skill_dir("antigravity")
+            .unwrap()
+            .join("demo");
+        fs::create_dir_all(&second).unwrap();
+        fs::write(second.join("SKILL.md"), "second").unwrap();
+        adopt(&paths).unwrap();
+        assert!(is_link_entry(&first) && is_link_entry(&second));
+
+        let request = RollbackSkillRequest {
+            source_target_path: Some(first.display().to_string()),
+            ..Default::default()
+        };
+        rollback_skill(&paths, request).unwrap();
+        assert!(!is_link_entry(&first));
+        assert!(is_link_entry(&second));
+        let stash = load_assets_stash(&paths).unwrap();
+        assert_eq!(stash.skills.len(), 1);
+        assert_eq!(stash.skills[0].harness, "antigravity");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backup_cleanup_failure_keeps_rollback_committed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_tmp, paths) = setup();
+        let dir = original(&paths);
+        adopt(&paths).unwrap();
+        let stash = load_assets_stash(&paths).unwrap();
+        let OriginalSkillState::PhysicalDir { backup_path } = &stash.skills[0].original_state
+        else {
+            panic!("expected backup");
+        };
+        let backup = Path::new(backup_path);
+        let parent = backup.parent().unwrap();
+        let permissions = fs::metadata(parent).unwrap().permissions();
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o555)).unwrap();
+        let result = rollback_skill(&paths, RollbackSkillRequest::default());
+        fs::set_permissions(parent, permissions).unwrap();
+
+        let result = result.unwrap();
+        // Privileged users may still be able to delete the backup.
+        if backup.exists() {
+            assert!(result.message.contains(backup_path.as_str()));
+        }
+        assert_eq!(fs::read(dir.join("dist/output")).unwrap(), b"keep");
+        assert!(load_assets_stash(&paths).unwrap().skills.is_empty());
+    }
+
+    #[test]
+    fn missing_backup_and_unmanaged_conflict_are_non_destructive() {
+        let (_tmp, paths) = setup();
+        let dir = original(&paths);
+        adopt(&paths).unwrap();
+        let stash = load_assets_stash(&paths).unwrap();
+        let OriginalSkillState::PhysicalDir { backup_path } = &stash.skills[0].original_state
+        else {
+            panic!("expected backup");
+        };
+        let backup = Path::new(backup_path);
+        let moved = backup.with_extension("moved");
+        fs::rename(backup, &moved).unwrap();
+        assert!(rollback_skill(&paths, RollbackSkillRequest::default()).is_err());
+        assert!(is_link_entry(&dir));
+        fs::rename(&moved, backup).unwrap();
+        remove_link_only(&dir).unwrap();
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("user"), "keep").unwrap();
+        assert!(rollback_skill(&paths, RollbackSkillRequest::default()).is_err());
+        assert_eq!(fs::read(dir.join("user")).unwrap(), b"keep");
+        assert!(backup.is_dir());
+        assert_eq!(load_assets_stash(&paths).unwrap().skills.len(), 1);
+    }
+
+    #[test]
+    fn repeated_adoption_and_self_import_keep_content() {
+        let (_tmp, paths) = setup();
+        let dir = original(&paths);
+        adopt(&paths).unwrap();
+        adopt(&paths).unwrap();
+        import_skill_from_path(&paths, &dir, None, BTreeSet::from(["dsh".into()])).unwrap();
+        assert_eq!(read_skill_content(&paths, "demo").unwrap(), "original");
+        assert_eq!(load_assets_stash(&paths).unwrap().skills.len(), 1);
+        rollback_skill(&paths, RollbackSkillRequest::default()).unwrap();
+        assert!(
+            rollback_skill(&paths, RollbackSkillRequest::default())
+                .unwrap()
+                .actions
+                .is_empty()
+        );
+        assert_eq!(fs::read(dir.join("dist/output")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn toggle_conflict_and_invalid_metadata_leave_files_unchanged() {
+        let (_tmp, paths) = setup();
+        let dir = original(&paths);
+        adopt(&paths).unwrap();
+        let other = paths
+            .canonical_skill_dir("antigravity")
+            .unwrap()
+            .join("demo");
+        fs::create_dir_all(&other).unwrap();
+        let peers = BTreeSet::from(["antigravity".into()]);
+        assert!(set_skill_peers(&paths, "demo", peers).is_err());
+        assert!(is_link_entry(&dir));
+        fs::write(paths.skill_library_path(), "{").unwrap();
+        assert!(create_or_update_skill(&paths, "demo", "replace", BTreeSet::new()).is_err());
+        assert_eq!(read_skill_content(&paths, "demo").unwrap(), "original");
+        assert!(is_link_entry(&dir));
+    }
+
+    #[test]
+    fn parallel_import_staging_is_exclusive() {
+        let (_tmp, paths) = setup();
+        let first = TempDirCleanup::new(paths.flock_home()).unwrap();
+        let second = TempDirCleanup::new(paths.flock_home()).unwrap();
+        assert_ne!(first.0, second.0);
+        let path = first.0.clone();
+        drop(first);
+        assert!(!path.exists());
+        assert!(second.0.is_dir());
+    }
+
+    #[test]
+    fn interrupted_restore_can_retry_the_whole_batch() {
+        let (_tmp, paths) = setup();
+        let dir = original(&paths);
+        let second = paths
+            .canonical_skill_dir("antigravity")
+            .unwrap()
+            .join("demo");
+        fs::create_dir_all(&second).unwrap();
+        fs::write(second.join("SKILL.md"), "second").unwrap();
+        adopt(&paths).unwrap();
+        let stash = load_assets_stash(&paths).unwrap();
+        let OriginalSkillState::PhysicalDir { backup_path } = &stash.skills[1].original_state
+        else {
+            panic!("expected backup");
+        };
+        let backup = Path::new(backup_path);
+        let moved = backup.with_extension("moved");
+        fs::rename(backup, &moved).unwrap();
+        assert!(rollback_skill(&paths, RollbackSkillRequest::default()).is_err());
+        assert!(is_link_entry(&dir) && is_link_entry(&second));
+        assert_eq!(load_assets_stash(&paths).unwrap().skills.len(), 2);
+        fs::rename(&moved, backup).unwrap();
+        rollback_skill(&paths, RollbackSkillRequest::default()).unwrap();
+        assert_eq!(fs::read(dir.join("dist/output")).unwrap(), b"keep");
+        assert_eq!(fs::read(second.join("SKILL.md")).unwrap(), b"second");
+    }
+
+    #[test]
+    fn late_failure_reverts_content_and_links() {
+        let (_tmp, paths) = setup();
+        let dir = original(&paths);
+        adopt(&paths).unwrap();
+        let md = paths.skills_dir().join("demo/SKILL.md");
+        let result: Result<()> = SkillChanges::run(|changes| {
+            changes.displace(&dir)?;
+            changes.write(md.clone(), false, || {
+                flock_core::fs_util::atomic_write_bytes(&md, b"new", None, false)
+            })?;
+            Err(FlockError::Storage("simulated save failure".into()))
+        });
+        assert!(result.is_err());
+        assert!(is_link_entry(&dir));
+        assert_eq!(fs::read(dir.join("SKILL.md")).unwrap(), b"original");
+    }
 }
