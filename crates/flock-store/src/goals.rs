@@ -940,12 +940,18 @@ impl FlockStore {
         delivery_id: Option<&str>,
     ) -> Result<Option<GoalTask>> {
         let conn = self.lock_conn()?;
+        // A session-only report must still match at write time. Dispatch
+        // receipts can supply the actual session selected by the adapter.
         let sql = format!(
             "UPDATE goal_tasks
              SET worker_session_id = COALESCE(NULLIF(TRIM(?2), ''), worker_session_id),
                  dispatch_message_id = COALESCE(NULLIF(TRIM(?3), ''), dispatch_message_id),
                  delivery_id = COALESCE(NULLIF(TRIM(?4), ''), delivery_id), updated_at = ?5
              WHERE id = ?1 AND (?6 IS NULL OR attempt = ?6)
+               AND (?6 IS NULL OR ?3 IS NOT NULL OR ?4 IS NOT NULL
+                    OR NULLIF(TRIM(?2), '') IS NULL OR NULLIF(TRIM(worker_session_id), '') IS NULL
+                    OR TRIM(worker_session_id) GLOB '__new__:*'
+                    OR TRIM(worker_session_id) = TRIM(?2))
                AND (status IN ('running', 'needs_input') OR
                     (status = 'needs_review' AND
                      (SELECT kind FROM goal_events WHERE task_id = ?1 ORDER BY rowid DESC LIMIT 1)
@@ -966,6 +972,27 @@ impl FlockStore {
         )
         .optional()
         .map_err(|e| FlockError::Storage(e.to_string()))
+    }
+
+    /// A runtime may confirm submission after pause/cancel/expiry marked
+    /// this attempt. Keep the cancellation target until its lock is released.
+    pub fn record_stopped_attempt_delivery(
+        &self,
+        task_id: &str,
+        attempt: u32,
+        session: Option<&str>,
+        delivery_id: &str,
+    ) -> Result<()> {
+        self.lock_conn()?
+            .execute(
+                "UPDATE goal_tasks SET delivery_id = ?3,
+                     worker_session_id = COALESCE(?4, worker_session_id)
+                 WHERE id = ?1 AND attempt = ?2 AND status != 'running'
+                   AND EXISTS (SELECT 1 FROM goal_locks WHERE task_id = ?1)",
+                params![task_id, attempt, delivery_id, session],
+            )
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1153,6 +1180,13 @@ impl FlockStore {
         task.pending_answer = Some(answer.to_string());
         task.question = None;
         task.updated_at = now_ms;
+        // An answer reuses the session, but a prior local delivery is not
+        // evidence that this turn was submitted. Keep scoped remote handles.
+        task.dispatch_message_id = None;
+        task.delivery_id = task.delivery_id.filter(|id| {
+            id.strip_prefix(task.id.as_str())
+                .is_some_and(|suffix| suffix.starts_with("-attempt-"))
+        });
 
         if can_claim_now {
             task.status = GoalTaskStatus::Running;
@@ -1168,7 +1202,8 @@ impl FlockStore {
         tx.execute(
             "UPDATE goal_tasks
              SET status = ?2, question = NULL, pending_answer = ?3, attempt = ?4,
-                 started_at = ?5, lease_expires_at = ?6, updated_at = ?7
+                 started_at = ?5, lease_expires_at = ?6, updated_at = ?7,
+                 dispatch_message_id = NULL, delivery_id = ?8
              WHERE id = ?1",
             params![
                 task.id,
@@ -1178,6 +1213,7 @@ impl FlockStore {
                 task.started_at,
                 task.lease_expires_at,
                 now_ms,
+                task.delivery_id,
             ],
         )
         .map_err(|e| FlockError::Storage(e.to_string()))?;
@@ -1615,11 +1651,15 @@ impl FlockStore {
                             .into_iter()
                             .filter(|t| t.status == GoalTaskStatus::Running),
                     );
+                    // Mark-only pause needs the old binding for a shutdown
+                    // retry. Clear it atomically with the lock instead.
                     tx.execute(
                         "UPDATE goal_tasks SET status = 'pending', started_at = NULL,
-                         lease_expires_at = NULL, worker_session_id = NULL, dispatch_message_id = NULL,
-                         delivery_id = NULL, updated_at = ?2 WHERE goal_id = ?1 AND status = 'running'",
-                        params![id, now_ms],
+                         lease_expires_at = NULL, dispatch_message_id = NULL,
+                         worker_session_id = CASE WHEN ?3 THEN worker_session_id END,
+                         delivery_id = CASE WHEN ?3 THEN delivery_id END,
+                         updated_at = ?2 WHERE goal_id = ?1 AND status = 'running'",
+                        params![id, now_ms, cascade],
                     ).map_err(|e| FlockError::Storage(e.to_string()))?;
                     if direct {
                         (GoalStatus::Paused, "paused", "Goal paused".to_string())
@@ -1693,19 +1733,67 @@ impl FlockStore {
         Ok((changed, running))
     }
 
+    /// Only marked attempts still holding a lock need shutdown recovery.
+    pub fn stopped_tasks_with_locks(&self, stopped_by: i64) -> Result<Vec<GoalTask>> {
+        let conn = self.lock_conn()?;
+        let sql = format!(
+            "SELECT {GOAL_TASK_COLUMNS} FROM goal_tasks
+             WHERE id IN (SELECT task_id FROM goal_locks)
+               AND status != 'running' AND updated_at <= ?1
+             ORDER BY updated_at"
+        );
+        conn.prepare(&sql)
+            .and_then(|mut stmt| {
+                stmt.query_map(params![stopped_by], row_to_goal_task)?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .map_err(|e| FlockError::Storage(e.to_string()))
+    }
+
     /// Cleanup belongs to the interrupted attempts, never to a newer dispatch.
     pub fn release_stopped_task_locks(&self, tasks: &[GoalTask]) -> Result<()> {
+        self.release_stopped_locks(tasks, None)
+    }
+
+    pub fn release_unconfirmed_task_lock(&self, task: &GoalTask, now_ms: i64) -> Result<()> {
+        self.release_stopped_locks(std::slice::from_ref(task), Some(now_ms))
+    }
+
+    fn release_stopped_locks(&self, tasks: &[GoalTask], cutoff: Option<i64>) -> Result<()> {
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| FlockError::Storage(e.to_string()))?;
         for task in tasks {
-            tx.execute(
-                "DELETE FROM goal_locks WHERE task_id = ?1 AND EXISTS (
+            let released = tx
+                .execute(
+                    "DELETE FROM goal_locks WHERE task_id = ?1 AND EXISTS (
                  SELECT 1 FROM goal_tasks WHERE id = ?1 AND attempt = ?2 AND status != 'running')",
-                params![task.id, task.attempt],
+                    params![task.id, task.attempt],
+                )
+                .map_err(|e| FlockError::Storage(e.to_string()))?;
+            if released == 0 {
+                continue;
+            }
+            tx.execute(
+                "UPDATE goal_tasks SET worker_session_id = NULL, delivery_id = NULL
+                 WHERE id = ?1 AND status = 'pending'",
+                params![task.id],
             )
             .map_err(|e| FlockError::Storage(e.to_string()))?;
+            if let Some(now) = cutoff {
+                insert_goal_event_conn(
+                    &tx,
+                    &task.goal_id,
+                    Some(&task.id),
+                    "shutdown_unconfirmed",
+                    &format!(
+                        "Released lock after shutdown grace period for attempt #{} without confirmation",
+                        task.attempt
+                    ),
+                    now,
+                )?;
+            }
         }
         tx.commit().map_err(|e| FlockError::Storage(e.to_string()))
     }
@@ -1899,10 +1987,10 @@ impl FlockStore {
             }
         }
 
-        // Belt-and-suspenders cleanup of any orphan locks without a running task
-        let conn = self.lock_conn()?;
-        conn.execute(
-            "DELETE FROM goal_locks WHERE task_id NOT IN (SELECT id FROM goal_tasks WHERE status = 'running')",
+        // A pause interrupted by restart can still carry its shutdown binding.
+        self.release_stopped_task_locks(&self.stopped_tasks_with_locks(i64::MAX)?)?;
+        self.lock_conn()?.execute(
+            "DELETE FROM goal_locks WHERE task_id NOT IN (SELECT id FROM goal_tasks)",
             [],
         )
         .map_err(|e| FlockError::Storage(e.to_string()))?;
@@ -1998,6 +2086,99 @@ mod tests {
             created_at: now,
         };
         (room, goal, tasks, ev)
+    }
+
+    #[test]
+    fn stopped_lock_recovery_is_age_and_attempt_scoped() {
+        let store = FlockStore::open_in_memory().unwrap();
+        let (room, goal, tasks, event) = sample_goal_and_tasks(
+            "paused",
+            "room",
+            "/work",
+            vec![("job", "dsh", vec![], None)],
+        );
+        store
+            .create_goal_with_tasks(&room, &goal, &tasks, &event)
+            .unwrap();
+        let id = &tasks[0].id;
+        let now = now_unix_ms();
+        store.claim_next_ready_tasks(now, 1).unwrap();
+        store
+            .record_attempt_binding(id, Some(1), Some("session"), None, Some("submitted"))
+            .unwrap()
+            .unwrap();
+        assert!(store.stopped_tasks_with_locks(i64::MAX).unwrap().is_empty());
+        store
+            .control_goal_tree_mark_only(&goal.id, "pause", None, now)
+            .unwrap();
+        assert!(store.stopped_tasks_with_locks(now - 1).unwrap().is_empty());
+        let stopped = store.stopped_tasks_with_locks(now).unwrap();
+        assert_eq!(stopped.len(), 1);
+        assert_eq!(stopped[0].delivery_id.as_deref(), Some("submitted"));
+        store
+            .control_goal_tree_mark_only(&goal.id, "resume", None, now + 1)
+            .unwrap();
+        assert!(store.claim_next_ready_tasks(now + 2, 1).unwrap().is_empty());
+        store.release_stopped_task_locks(&stopped).unwrap();
+        let (_, next, _) = store
+            .claim_next_ready_tasks(now + 3, 1)
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(next.attempt, 2);
+        assert!(next.worker_session_id.is_none() && next.delivery_id.is_none());
+        // A report can observe an unbound task just before dispatch binds.
+        store
+            .record_attempt_binding(id, Some(2), Some("current"), None, Some("submitted"))
+            .unwrap()
+            .unwrap();
+        assert!(
+            store
+                .record_attempt_binding(id, Some(2), Some("previous"), None, None)
+                .unwrap()
+                .is_none()
+        );
+        store
+            .record_stopped_attempt_delivery(id, 1, Some("previous"), "late")
+            .unwrap();
+        let current = store.get_goal_task(id).unwrap().unwrap();
+        assert_eq!(current.worker_session_id.as_deref(), Some("current"));
+        assert_eq!(current.delivery_id.as_deref(), Some("submitted"));
+        store.release_stopped_task_locks(&stopped).unwrap();
+        assert!(store.find_held_lock_by_task(id).unwrap().is_some());
+    }
+
+    #[test]
+    fn boot_clears_paused_binding_and_unblocks_another_goal() {
+        let store = FlockStore::open_in_memory().unwrap();
+        let now = now_unix_ms();
+        let (room, goal, tasks, event) =
+            sample_goal_and_tasks("first", "one", "/work", vec![("job", "dsh", vec![], None)]);
+        store
+            .create_goal_with_tasks(&room, &goal, &tasks, &event)
+            .unwrap();
+        store.claim_next_ready_tasks(now, 1).unwrap();
+        let id = &tasks[0].id;
+        store
+            .record_attempt_binding(id, Some(1), Some("previous"), None, Some("submitted"))
+            .unwrap()
+            .unwrap();
+        store
+            .control_goal_tree_mark_only(&goal.id, "pause", None, now)
+            .unwrap();
+        let (room, other, tasks, event) =
+            sample_goal_and_tasks("second", "two", "/work", vec![("job", "dsh", vec![], None)]);
+        store
+            .create_goal_with_tasks(&room, &other, &tasks, &event)
+            .unwrap();
+        assert!(store.claim_next_ready_tasks(now, 1).unwrap().is_empty());
+        store.reconcile_running_tasks_on_boot(now).unwrap();
+        let paused = store.get_goal_task(id).unwrap().unwrap();
+        assert!(paused.worker_session_id.is_none() && paused.delivery_id.is_none());
+        assert_eq!(
+            store.claim_next_ready_tasks(now, 1).unwrap()[0].0.id,
+            other.id
+        );
     }
 
     #[test]

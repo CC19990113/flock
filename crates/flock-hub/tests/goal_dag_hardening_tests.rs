@@ -980,7 +980,7 @@ async fn delayed_turn_end_during_pause_and_reclaim_cannot_finish_the_next_attemp
 }
 
 #[tokio::test]
-async fn unbound_replacement_rejects_stale_reports_and_turn_end() {
+async fn unbound_replacement_accepts_cli_report_but_ignores_old_remote_callbacks() {
     let f = Fixture::new();
     let d = f.goal(chain(1)).await;
     let old = f.claim().pop().unwrap();
@@ -990,7 +990,8 @@ async fn unbound_replacement_rejects_stale_reports_and_turn_end() {
         .unwrap();
     let next = f.claim().pop().unwrap();
     let before = f.get(&d.goal.id);
-    assert!(f.report(&old, Task::Done).await.is_err());
+    assert_eq!(next.attempt, 2);
+    assert!(next.worker_session_id.is_none());
     flock_hub::goal::handle_remote_task_turn_finished(
         &f.state,
         &old.id,
@@ -1004,10 +1005,14 @@ async fn unbound_replacement_rejects_stale_reports_and_turn_end() {
         .unwrap();
     assert_eq!(before, f.get(&d.goal.id));
     assert!(f.held(&next));
+    let done = f.report(&next, Task::Done).await.unwrap();
+    assert_eq!(done.goal.status, GoalStatus::Completed);
+    assert_eq!(done.tasks[0].worker_session_id.as_deref(), Some("session-2"));
+    assert!(!f.held(&next));
 }
 
 #[tokio::test]
-async fn replacement_requires_bound_session_but_accepts_current_worker() {
+async fn bound_replacement_rejects_conflicts_but_allows_sessionless_renewal_and_report() {
     let f = Fixture::new();
     let d = f.goal(chain(1)).await;
     let old = f.claim().pop().unwrap();
@@ -1025,21 +1030,7 @@ async fn replacement_requires_bound_session_but_accepts_current_worker() {
         session_id: None,
         from_peer: None,
     };
-    assert!(
-        handle_task_report(&f.state, &caller, &next.id, req)
-            .await
-            .is_err()
-    );
-    assert!(
-        handle_goal_control(
-            &f.state,
-            &caller,
-            &d.goal.id,
-            control("renew_lease", Some(&next.id), Some("600"))
-        )
-        .await
-        .is_err()
-    );
+    assert!(f.report(&old, Task::Done).await.is_err());
     flock_hub::goal::handle_remote_task_report(
         &f.state,
         &next.id,
@@ -1051,12 +1042,23 @@ async fn replacement_requires_bound_session_but_accepts_current_worker() {
     )
     .await
     .unwrap();
-    handle_task_turn_finished(&f.state, &next.id, "old").await;
     assert_eq!(before, f.get(&d.goal.id));
-    assert_eq!(
-        f.report(&next, Task::Done).await.unwrap().goal.status,
-        GoalStatus::Completed
-    );
+    let renewed = handle_goal_control(
+        &f.state,
+        &caller,
+        &d.goal.id,
+        control("renew_lease", Some(&next.id), Some("600")),
+    )
+    .await
+    .unwrap();
+    assert!(renewed.tasks[0].lease_expires_at > next.lease_expires_at);
+    handle_task_turn_finished(&f.state, &next.id, "current output").await;
+    assert!(f.state.store.is_turn_end_review(&next.id).unwrap());
+    let done = handle_task_report(&f.state, &caller, &next.id, req)
+        .await
+        .unwrap();
+    assert_eq!(done.goal.status, GoalStatus::Completed);
+    assert_eq!(done.tasks[0].worker_session_id, next.worker_session_id);
 }
 
 #[cfg(unix)]
@@ -1131,57 +1133,58 @@ async fn cancel_and_pause_stop_verification_before_lock_reuse() {
 }
 
 #[tokio::test]
-async fn remote_replacement_accepts_only_the_current_dispatch_first_binding() {
-    let f = Fixture::new();
-    let d = f.goal(chain(1)).await;
-    let first = f.claim().pop().unwrap();
-    f.report(&first, Task::Failed).await.unwrap();
-    f.act(&d.goal.id, control("retry", Some(&first.id), None))
-        .await
-        .unwrap();
-    let next = f.claim().pop().unwrap();
-    let remote_id = format!("{}-attempt-{}", next.id, next.attempt);
-    f.state
-        .store
-        .record_attempt_binding(&next.id, Some(next.attempt), None, None, Some(&remote_id))
-        .unwrap()
-        .unwrap();
-    let before = f.get(&d.goal.id);
-    for (id, session) in [
-        (&first.id, Some("old")),
-        (&remote_id, None),
-        (&remote_id, Some("__new__:placeholder")),
+async fn remote_replacement_checks_dispatch_id_and_rejects_conflicting_sessions() {
+    for (bound, reported, expected) in [
+        (None, None, None),
+        (None, Some("__new__:placeholder"), None),
+        (None, Some("current"), Some("current")),
+        (Some("current"), None, Some("current")),
     ] {
+        let f = Fixture::new();
+        let d = f.goal(chain(1)).await;
+        let first = f.claim().pop().unwrap();
+        f.report(&first, Task::Failed).await.unwrap();
+        f.act(&d.goal.id, control("retry", Some(&first.id), None))
+            .await
+            .unwrap();
+        let next = f.claim().pop().unwrap();
+        let remote_id = format!("{}-attempt-{}", next.id, next.attempt);
+        f.state
+            .store
+            .record_attempt_binding(&next.id, Some(next.attempt), bound, None, Some(&remote_id))
+            .unwrap()
+            .unwrap();
+        let before = f.get(&d.goal.id);
+        // A stale dispatch ID is always rejected. A bound task also rejects
+        // a different concrete session even with the right dispatch ID.
+        let rejected_id = if bound.is_some() { &remote_id } else { &first.id };
         flock_hub::goal::handle_remote_task_report(
             &f.state,
-            id,
+            rejected_id,
             Task::Done,
             None,
             None,
             None,
-            session.map(str::to_owned),
+            Some("old".into()),
         )
         .await
         .unwrap();
         assert_eq!(f.get(&d.goal.id), before);
+        flock_hub::goal::handle_remote_task_report(
+            &f.state,
+            &remote_id,
+            Task::Done,
+            None,
+            None,
+            None,
+            reported.map(str::to_owned),
+        )
+        .await
+        .unwrap();
+        let completed = f.get(&d.goal.id);
+        assert_eq!(completed.goal.status, GoalStatus::Completed);
+        assert_eq!(completed.tasks[0].worker_session_id.as_deref(), expected);
     }
-    flock_hub::goal::handle_remote_task_report(
-        &f.state,
-        &remote_id,
-        Task::Done,
-        None,
-        None,
-        None,
-        Some("current".into()),
-    )
-    .await
-    .unwrap();
-    let completed = f.get(&d.goal.id);
-    assert_eq!(completed.goal.status, GoalStatus::Completed);
-    assert_eq!(
-        completed.tasks[0].worker_session_id.as_deref(),
-        Some("current")
-    );
 }
 
 #[tokio::test]
