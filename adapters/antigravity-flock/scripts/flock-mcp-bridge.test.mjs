@@ -202,3 +202,106 @@ test('FlockMcpBridge includes underlying cause code when connection fails', asyn
     await bridge.close();
   }
 });
+
+const initialize = { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} };
+const initialized = { jsonrpc: '2.0', method: 'notifications/initialized' };
+const request = { jsonrpc: '2.0', id: 2, method: 'tools/list' };
+const success = id => ({ jsonrpc: '2.0', id, result: {} });
+
+async function exercise(t, handle, options = {}) {
+  const mock = await startMockServer(async (req, res) => {
+    if (req.method === 'DELETE') return res.writeHead(204).end();
+    await handle(await readJsonBody(req), res, req);
+  });
+  const emitted = [];
+  const bridge = new FlockMcpBridge({
+    mcpUrl: mock.url, writeMessage: message => emitted.push(message), ...options,
+  });
+  t.after(async () => { await bridge.close(); await mock.close(); });
+  return { bridge, emitted };
+}
+
+test('empty request replies produce errors while notifications and client responses stay silent', async t => {
+  const { bridge, emitted } = await exercise(t, (msg, res) => res.writeHead(msg.id === 0 ? 204 : 202).end());
+  for (const msg of [request, { ...request, id: 0 }, initialized, success(7)]) await bridge.handleMessage(msg);
+  assert.deepEqual(emitted.map(m => [m.id, m.error.code]), [[2, -32002], [0, -32002]]);
+});
+
+test('SSE delivers one terminal frame even if it is repeated or the stream later fails', async t => {
+  const { bridge, emitted } = await exercise(t, (msg, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    const frame = 'data: ' + JSON.stringify(success(msg.id)) + '\n\n';
+    res.write(frame + frame);
+    setTimeout(() => res.destroy(), 50);
+  });
+  await bridge.handleMessage(request);
+  assert.deepEqual(emitted, [success(2)]);
+});
+
+test('stateless initialization is not replayed before each POST', async t => {
+  const calls = [];
+  const { bridge } = await exercise(t, (msg, res) => {
+    calls.push(msg.method);
+    if (msg.id === undefined) return res.writeHead(202).end();
+    res.end(JSON.stringify(success(msg.id)));
+  });
+  for (const msg of [initialize, initialized, request]) await bridge.handleMessage(msg);
+  assert.deepEqual(calls, ['initialize', 'notifications/initialized', 'tools/list']);
+});
+
+for (const failedStep of ['initialize', 'notifications/initialized']) {
+  test('failed recovery stops before retrying the call at ' + failedStep, async t => {
+    let count = 0, attempts = 0;
+    const { bridge, emitted } = await exercise(t, (msg, res) => {
+      if (msg.method === 'initialize') {
+        count++;
+        res.setHeader('Mcp-Session-Id', 'session-' + count);
+        if (count > 1 && failedStep === msg.method) {
+          return res.end(JSON.stringify({ id: msg.id, jsonrpc: '2.0', error: { code: -32603, message: 'private' } }));
+        }
+        return res.end(JSON.stringify(success(msg.id)));
+      }
+      if (msg.method === 'notifications/initialized') {
+        return count > 1 && failedStep === msg.method
+          ? res.writeHead(503, 'private').end('private') : res.writeHead(202).end();
+      }
+      attempts++;
+      res.writeHead(404).end();
+    });
+    for (const msg of [initialize, initialized, request]) await bridge.handleMessage(msg);
+    assert.equal(attempts, 1);
+    assert.ok(emitted[1].error);
+    assert.doesNotMatch(emitted[1].error.message, /private/);
+  });
+}
+
+test('HTTP errors do not include response text or status descriptions', async t => {
+  const { bridge, emitted } = await exercise(t, (_, res) => res.writeHead(503, 'private').end('private'));
+  await bridge.handleMessage(request);
+  assert.equal(emitted[0].error.message, 'Flock MCP HTTP 503');
+});
+
+test('request deadline covers response reads and allows inbox waits extra time', async t => {
+  const { bridge, emitted } = await exercise(t, (msg, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.flushHeaders();
+    setTimeout(() => res.end(JSON.stringify(success(msg.id))), 300);
+  }, { requestTimeoutMs: 120 });
+  await bridge.handleMessage(request);
+  await bridge.handleMessage({ ...request, id: 3, method: 'tools/call',
+    params: { name: 'flock_wait_inbox', arguments: { timeout_secs: 1 } } });
+  assert.match(emitted[0].error.message, /timed out/);
+  assert.deepEqual(emitted[1], success(3));
+});
+
+test('a rejected initialized notification is recovered before forwarding a tool', async t => {
+  const calls = [];
+  const { bridge, emitted } = await exercise(t, (msg, res) => {
+    calls.push(msg.method);
+    if (msg.method === initialized.method) return res.writeHead(calls.length === 2 ? 503 : 202).end();
+    res.end(JSON.stringify(success(msg.id)));
+  });
+  for (const msg of [initialize, initialized, request]) await bridge.handleMessage(msg);
+  assert.deepEqual(calls, ['initialize', initialized.method, 'initialize', initialized.method, 'tools/list']);
+  assert.deepEqual(emitted, [success(1), success(2)]);
+});

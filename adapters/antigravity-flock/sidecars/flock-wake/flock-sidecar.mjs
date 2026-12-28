@@ -125,6 +125,7 @@ export function runAgentApiSendMessage(
   conversationId,
   prompt,
   timeoutMs = AGENTAPI_TIMEOUT_MS,
+  signal,
 ) {
   return new Promise((resolve) => {
     if (!validSessionId(conversationId)) {
@@ -153,12 +154,27 @@ export function runAgentApiSendMessage(
       verbatim = true;
     }
 
-    // A batch wrapper can exit while a descendant still holds a pipe open.
-    const deadline = setTimeout(() => resolve({
-      ok: false, uncertain: true, error: 'agentapi deadline expired', stdout: '', stderr: '',
-    }), timeoutMs);
-    deadline.unref();
-    execFile(
+    const cancelled = { ok: false, uncertain: true, error: 'agentapi cancelled', stdout: '', stderr: '' };
+    if (signal?.aborted) return resolve(cancelled);
+    let settled = false;
+    function finish(outcome) {
+      if (settled) return;
+      settled = true;
+      clearTimeout(deadline);
+      signal?.removeEventListener('abort', onAbort);
+      resolve(outcome);
+    }
+    function stop(outcome) {
+      if (settled) return;
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+      // Descendants of a batch wrapper may still hold its pipes open.
+      child.stdin?.destroy();
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      finish(outcome);
+    }
+    const onAbort = () => stop(cancelled);
+    const child = execFile(
       command,
       args,
       {
@@ -166,16 +182,15 @@ export function runAgentApiSendMessage(
         windowsVerbatimArguments: verbatim,
         killSignal: 'SIGKILL',
         windowsHide: true,
-        timeout: timeoutMs,
         maxBuffer: 4 * 1024 * 1024,
       },
       (error, stdout, stderr) => {
-        clearTimeout(deadline);
+        if (settled) return;
         const out = truncate(stdout || '');
         const errOut = truncate(stderr || '');
         if (error) {
           const msg = errOut.trim() || error.message || 'agentapi send-message failed';
-          resolve({
+          finish({
             ok: false,
             uncertain: Boolean(error.killed || error.signal || error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'),
             error: truncate(msg),
@@ -184,7 +199,7 @@ export function runAgentApiSendMessage(
           });
           return;
         }
-        resolve({
+        finish({
           ok: true,
           error: null,
           stdout: out,
@@ -192,6 +207,9 @@ export function runAgentApiSendMessage(
         });
       },
     );
+    const deadline = setTimeout(() => stop({ ...cancelled, error: 'agentapi deadline expired' }), timeoutMs);
+    deadline.unref();
+    signal?.addEventListener('abort', onAbort, { once: true });
   });
 }
 
@@ -254,9 +272,10 @@ export class FlockSidecarWorker {
     this.#backoffIdx = 0;
   }
 
-  async #postResult(payload) {
+  async #postResult(payload, signal) {
     const url = `${this.#baseUrl}/api/v1/adapters/antigravity/sidecar/result`;
     for (let attempt = 0; ; attempt++) {
+      signal?.throwIfAborted();
       let retryable = true;
       try {
         const res = await this.#fetchImpl(url, {
@@ -264,20 +283,22 @@ export class FlockSidecarWorker {
           redirect: 'error',
           headers: this.#buildHeaders({ 'Content-Type': 'application/json' }),
           body: JSON.stringify(payload),
-          signal: AbortSignal.timeout(RESULT_TIMEOUT_MS),
+          signal: signal
+            ? AbortSignal.any([signal, AbortSignal.timeout(RESULT_TIMEOUT_MS)])
+            : AbortSignal.timeout(RESULT_TIMEOUT_MS),
         });
         await res.body?.cancel();
         if (res.ok) return;
         retryable = res.status >= 500 || res.status === 429 || res.status === 408;
         throw new Error('HTTP ' + res.status);
       } catch (err) {
-        if (!retryable || attempt >= RESULT_BACKOFF_MS.length) throw err;
-        await sleep(RESULT_BACKOFF_MS[attempt]);
+        if (signal?.aborted || !retryable || attempt >= RESULT_BACKOFF_MS.length) throw err;
+        await sleep(RESULT_BACKOFF_MS[attempt], signal);
       }
     }
   }
 
-  async #executeOnce(cmd, bin) {
+  async #executeOnce(cmd, bin, signal) {
     const id = cmd.command_id;
     if (this.#completed.has(id)) return this.#completed.get(id);
     if (this.#running.has(id)) return this.#running.get(id);
@@ -289,7 +310,7 @@ export class FlockSidecarWorker {
       }
       try {
         return await runAgentApiSendMessage(bin, cmd.conversation_id,
-          String(cmd.prompt ?? ''), this.#agentApiTimeoutMs);
+          String(cmd.prompt ?? ''), this.#agentApiTimeoutMs, signal);
       } catch {
         return { ok: false, error: 'Unable to launch agentapi', stdout: '', stderr: '' };
       }
@@ -308,6 +329,8 @@ export class FlockSidecarWorker {
    * Executes one long-poll cycle. Returns `{ status: 'ok' | 'no_agentapi' | 'error', backoffMs, commandId? }`.
    */
   async pollOnce(signal) {
+    const aborted = { status: 'aborted', backoffMs: 0 };
+    if (signal?.aborted) return aborted;
     const agentApiBin = resolveAgentApiBinary(this.#env);
     if (!agentApiBin) {
       return { status: 'no_agentapi', backoffMs: NO_AGENTAPI_RETRY_MS };
@@ -339,6 +362,8 @@ export class FlockSidecarWorker {
     }
 
     if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
+      if (signal?.aborted) return aborted;
       return {
         status: 'error',
         backoffMs: this.#nextBackoffMs(),
@@ -346,36 +371,36 @@ export class FlockSidecarWorker {
       };
     }
 
-    this.#resetBackoff();
     let data;
     try {
       data = await res.json();
-    } catch (err) {
-      return {
-        status: 'error',
-        backoffMs: this.#nextBackoffMs(),
-        error: `invalid JSON: ${err?.message || String(err)}`,
-      };
+    } catch {
+      if (signal?.aborted) return aborted;
+      return { status: 'error', backoffMs: this.#nextBackoffMs(), error: 'invalid JSON' };
     }
-
+    if (signal?.aborted) return aborted;
     const cmd = data?.command;
-    if (!cmd || typeof cmd !== 'object' || !cmd.command_id) {
-      return { status: 'ok', backoffMs: data?.timed_out ? 500 : 0 };
+    if (cmd == null && data?.timed_out === true) {
+      this.#resetBackoff();
+      return { status: 'ok', backoffMs: 500 };
     }
-
-    if (!validSessionId(cmd.command_id)) {
+    if (!validSessionId(cmd?.command_id)) {
       return { status: 'error', backoffMs: this.#nextBackoffMs(), error: 'Invalid command_id' };
     }
-    const outcome = await this.#executeOnce(cmd, agentApiBin);
+    const outcome = await this.#executeOnce(cmd, agentApiBin, signal);
+    if (signal?.aborted) return aborted;
     try {
-      await this.#postResult({ command_id: cmd.command_id, ...outcome });
+      await this.#postResult({ command_id: cmd.command_id, ...outcome }, signal);
     } catch (err) {
+      if (signal?.aborted) return aborted;
       return {
         status: 'error', backoffMs: this.#nextBackoffMs(), commandId: cmd.command_id,
         error: 'Failed to report command result: ' + err.message,
       };
     }
 
+    if (signal?.aborted) return aborted;
+    this.#resetBackoff();
     return { status: 'ok', backoffMs: 0, commandId: cmd.command_id };
   }
 

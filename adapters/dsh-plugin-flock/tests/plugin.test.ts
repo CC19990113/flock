@@ -2957,3 +2957,162 @@ test('flock_workspace forwards preview, seed, status, diff, storage, and cleanup
     assert.equal(call.peer, 'dsh')
   }
 })
+
+test('bridge regression: a queued room never owns a local approval', async () => {
+  const server = await startMockFlockServer()
+  const host = createMockHost()
+  apply(host.ctx, { wsUrl: server.wsUrl })
+  try {
+    await waitFor(() => server.receivedWs.some(m => m.type === 'hello'), 3000, 'hello')
+    const agent = { session: { id: 'local' } }
+    host.emitStream({ agent, frame: { type: 'start' } })
+    const reply = await server.sendRpc('queue', 'inject_prompt', {
+      session_id: 'local', room_id: 'next', text: 'queued',
+    })
+    assert.equal(reply.ok, true)
+    await host.runWaterfall('approval/request', { agent }, async () => true)
+    await host.runWaterfall('user-questions/request', { agent }, async () => true)
+    await server.sendRpc('barrier', 'list_sessions', {})
+    assert.equal(server.receivedWs.some(m => m.type === 'approval_blocked'), false)
+    host.emitStream({ agent, frame: { type: 'end' } })
+    host.emitStream({ agent, frame: { type: 'start' } })
+    host.emitStream({ agent, frame: { type: 'end' } })
+    await waitFor(() => server.receivedWs.some(m => m.type === 'turn_completed' && m.room_id === 'next'),
+      2000, 'queued room binding')
+  } finally {
+    host.disposeAll()
+    await server.close()
+  }
+})
+
+test('bridge regression: use the selected workspace and finish a late tool result once', async () => {
+  const server = await startMockFlockServer()
+  const host = createMockHost({ initialWorkspaces: [{ id: 'selected', path: '/actual', title: 'selected' }] })
+  apply(host.ctx, { wsUrl: server.wsUrl, toolStepEndFallbackMs: 30 })
+  try {
+    await waitFor(() => server.receivedWs.some(m => m.type === 'hello'), 3000, 'hello')
+    const created = await server.sendRpc('create', 'create_session', { workspace_id: 'selected', cwd: '/ignored' })
+    assert.equal((created.result as Record<string, unknown>).workspace_path, '/actual')
+    const agent = { session: { id: 'late' } }
+    await server.sendRpc('inject', 'inject_prompt', { session_id: 'late', room_id: 'pending', text: 'hello' })
+    host.emitStream({ agent, frame: { type: 'start' } })
+    host.emitStream({ agent, frame: { type: 'chunk', chunk: { type: 'tool-call', callId: 'one' } } })
+    host.emitStream({ agent, frame: { type: 'end' } })
+    host.emitEvent('api-session/status', 'late', false)
+    host.emitStream({ agent, frame: { type: 'chunk', chunk: { type: 'tool-result', callId: 'one' } } })
+    await waitFor(() => server.receivedWs.some(m => m.run_state === 'idle' && m.session_id === 'late'),
+      2000, 'idle after final tool result')
+    assert.equal(server.receivedWs.filter(m => m.type === 'turn_completed' && m.room_id === 'pending').length, 1)
+  } finally {
+    host.disposeAll()
+    await server.close()
+  }
+})
+
+test('bridge regression: stop during upgrade does not leave an unhandled socket error', async () => {
+  const server = await startMockFlockServer()
+  const client = new FlockWsClient({ url: server.wsUrl })
+  try {
+    client.start()
+    client.stop()
+    await new Promise<void>(resolve => setImmediate(resolve))
+    assert.equal(client.connected, false)
+  } finally {
+    await server.close()
+  }
+})
+
+test('bridge regression: malformed frames and late RPC replies stay off the new socket', async () => {
+  const server = await startMockFlockServer()
+  let resolveCall!: () => void
+  let calls = 0
+  const pending = new Promise<void>(resolve => { resolveCall = resolve })
+  const client = new FlockWsClient({
+    url: server.wsUrl, initialBackoffMs: 50,
+    onRpcRequest: async () => { calls++; await pending; return 'ok' },
+  })
+  try {
+    client.start()
+    await waitFor(() => client.connected && server.sockets.size === 1, 3000, 'first connection')
+    const [first] = server.sockets
+    for (const invalid of [null, [], {}, { type: 'rpc_request', id: 'incomplete' }]) {
+      first.send(JSON.stringify(invalid))
+    }
+    first.send(JSON.stringify({ type: 'rpc_request', id: 'old', method: 'list_sessions' }))
+    await waitFor(() => calls > 0, 2000, 'pending RPC')
+    assert.equal(calls, 1)
+    first.terminate()
+    await waitFor(() => client.connected && server.receivedWs.filter(m => m.type === 'hello').length === 2,
+      3000, 'reconnect')
+    resolveCall()
+    const [second] = server.sockets
+    second.send(JSON.stringify({ type: 'ping', ts: 42 }))
+    await waitFor(() => server.receivedWs.some(m => m.type === 'pong' && m.ts === 42), 2000, 'pong')
+    assert.equal(server.receivedWs.some(m => m.type === 'rpc_response' && m.id === 'old'), false)
+  } finally {
+    resolveCall()
+    client.stop()
+    await server.close()
+  }
+})
+
+test('bridge regression: stalled upgrades are retried', async () => {
+  const http = createServer()
+  let attempts = 0
+  http.on('request', () => { attempts++ })
+  await new Promise<void>(resolve => http.listen(0, '127.0.0.1', resolve))
+  const addr = http.address()
+  assert.ok(addr && typeof addr === 'object')
+  const client = new FlockWsClient({
+    url: 'ws://127.0.0.1:' + addr.port, handshakeTimeoutMs: 100, initialBackoffMs: 50,
+  })
+  try {
+    client.start()
+    await waitFor(() => attempts >= 2, 2500, 'upgrade retry')
+  } finally {
+    client.stop()
+    http.closeAllConnections()
+    await new Promise<void>(resolve => http.close(() => resolve()))
+  }
+})
+
+test('bridge regression: configured peer filters its own inbox and HTTP failures stay private', async () => {
+  let url = ''
+  const tools = createFlockToolDefinitions({
+    peerId: 'custom',
+    fetchImpl: async input => {
+      url = String(input)
+      return new Response('private diagnostic', { status: 503, statusText: 'private details' })
+    },
+  })
+  const wait = tools.find(t => t.name === 'flock_wait_inbox')!
+  await assert.rejects(wait.execute({ room_id: 'private-room' }, {}), { message: 'Flock HTTP 503' })
+  assert.equal(new URL(url).searchParams.get('exclude_peer'), 'custom')
+  await assert.rejects(wait.execute({ room_id: 'room', peer_id: 'other' }, {}))
+  assert.equal(new URL(url).searchParams.get('exclude_peer'), 'other')
+  const bad = createFlockToolDefinitions({ fetchImpl: async () => new Response('private diagnostic') })
+  await assert.rejects(bad.find(t => t.name === 'flock_roster')!.execute({}, {}),
+    { message: 'Flock HTTP 200 returned malformed JSON' })
+  const offline = createFlockToolDefinitions({ fetchImpl: async input => { throw new Error(String(input)) } })
+  await assert.rejects(offline.find(t => t.name === 'flock_roster')!.execute({}, {}),
+    { message: 'Flock HTTP transport failed' })
+})
+
+test('bridge regression: built and source SessionGraph schemas and request bodies agree', async () => {
+  const built = await import('../lib/tools.js')
+  const args = { operation: 'recall', mode: 'cards', around_seq: 7, start_seq: 1, end_seq: 9,
+    before_seq: 10, window_turns: 2, fold_tools: false, max_chars: 800, has_errors: true, file: 'main.ts' }
+  const parameters = []
+  for (const make of [createFlockToolDefinitions, built.createFlockToolDefinitions]) {
+    let body: unknown
+    const tools = make({ fetchImpl: async (_input, init) => {
+      body = JSON.parse(String(init?.body))
+      return new Response('{}')
+    } })
+    const tool = tools.find(t => t.name === 'flock_sessiongraph')!
+    parameters.push(tool.parameters)
+    await tool.execute(args, {})
+    assert.deepEqual(body, args)
+  }
+  assert.deepEqual(parameters[0], parameters[1])
+})

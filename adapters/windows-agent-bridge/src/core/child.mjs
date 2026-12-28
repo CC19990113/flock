@@ -45,11 +45,23 @@ export async function runChild({exe, args, box, agent, timeoutMs = 20000, maxByt
     } catch { return reject(new BridgeError('PROCESS_FAILED')); }
     const decoder = new StringDecoder('utf8');
     let bytes = 0, pending = '', stderr = '', settled = false, finished = false, result, fault;
+    let closeTimer;
     const finish = (value, error) => {
       if (finished) return;
       finished = true;
       result = value;
       fault = error;
+      if (settled) return; // A final unterminated line can be parsed in settle().
+      clearTimeout(timer);
+      // 'close' can lag 'exit' indefinitely if a descendant inherited stdio.
+      closeTimer = setTimeout(() => {
+        if (settled) return;
+        if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+        child.stdin.destroy();
+        child.stdout.destroy();
+        child.stderr.destroy();
+        settle(child.exitCode);
+      }, 500);
       child.stdin.end();
       if (child.exitCode === null && child.signalCode === null) child.kill();
     };
@@ -85,9 +97,10 @@ export async function runChild({exe, args, box, agent, timeoutMs = 20000, maxByt
       if ((bytes += chunk.length) > maxBytes) return stop('OUTPUT_LIMIT');
       if (stderr.length < 8192) stderr += chunk.toString('utf8').slice(0, 8192 - stderr.length);
     });
-    child.once('close', code => {
+    function settle(code) {
       if (settled) return;
       settled = true;
+      clearTimeout(closeTimer);
       clearTimeout(timer);
       signal?.removeEventListener('abort', abort);
       pending += decoder.end();
@@ -102,7 +115,8 @@ export async function runChild({exe, args, box, agent, timeoutMs = 20000, maxByt
       }
       try { resolve(onExit ? onExit(onLine ? '' : pending) : undefined); }
       catch (err) { reject(safeError(err)); }
-    });
+    }
+    child.once('close', settle);
     if (onLine && typeof input === 'object') control.write(input);
     else child.stdin.end(input, 'utf8');
   });

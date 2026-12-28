@@ -70,23 +70,30 @@ async function requestJson(fetchImpl, url, init, authTokenOverride, timeoutMs = 
     let text;
     try {
         response = await fetchImpl(url, { ...init, headers, signal });
-        text = await response.text();
+        if (response.ok)
+            text = await response.text();
+        else {
+            await response.body?.cancel().catch(() => { });
+            text = '';
+        }
+    }
+    catch {
+        if (signal.aborted)
+            throw signal.reason;
+        throw new Error('Flock HTTP transport failed');
     }
     finally {
         cleanup();
     }
-    if (!response.ok) {
-        throw new Error(`Flock HTTP ${response.status} ${response.statusText}: ${text || url}`);
-    }
+    if (!response.ok)
+        throw new Error(`Flock HTTP ${response.status}`);
     if (!text)
         return null;
     try {
         return JSON.parse(text);
     }
-    catch (error) {
-        const preview = text.length > 200 ? `${text.slice(0, 200)}…` : text;
-        const reason = error instanceof Error ? error.message : String(error);
-        throw new Error(`Flock HTTP ${response.status} returned malformed JSON from ${url}: ${reason} (body: ${preview})`);
+    catch {
+        throw new Error(`Flock HTTP ${response.status} returned malformed JSON`);
     }
 }
 function readRequiredString(value, field) {
@@ -390,7 +397,7 @@ export function createFlockToolDefinitions(options = {}) {
                 },
                 peer_id: {
                     type: 'string',
-                    description: 'Optional local peer filter to exclude your own messages (defaults to "dsh").',
+                    description: 'Optional local peer filter to exclude your own messages (defaults to the configured peer).',
                 },
                 timeout_secs: {
                     type: 'number',
@@ -413,7 +420,7 @@ export function createFlockToolDefinitions(options = {}) {
                 throw new Error('flock_wait_inbox requires either room_id or goal_id');
             }
             const afterMessageId = readOptionalTrimmedString(args.after_message_id);
-            const excludePeer = readOptionalTrimmedString(args.peer_id) ?? 'dsh';
+            const excludePeer = readOptionalTrimmedString(args.peer_id) ?? peerId;
             const rawTimeout = typeof args.timeout_secs === 'number' && Number.isFinite(args.timeout_secs)
                 ? Math.floor(args.timeout_secs)
                 : 55;
@@ -499,25 +506,75 @@ export function createFlockToolDefinitions(options = {}) {
     };
     const sessionGraphTool = {
         name: 'flock_sessiongraph',
-        description: 'Search and inspect cross-harness session history (dsh, antigravity, chatgpt, claude, grok, codebuddy, zcode, qoder, kimi, flock_rooms) with Chinese bigram + BM25 search. Supports 9 operations: search, session, event, trace, timeline, workspaces, status, touched, index.',
+        description: 'Query or index session history across local and remote Flock nodes (dsh, antigravity, chatgpt, claude, grok, codebuddy, zcode, qoder, kimi, flock_rooms). ' +
+            'The 10 operations are search, recall, session, event, trace, timeline, workspaces, status, touched and index. ' +
+            'Start with recall (BM25 + vector search) for compact cards. For session, pass sessionId as session_id and startSeq/endSeq as start_seq/end_seq, or center on around_seq. ' +
+            'Use fold_tools=true (default) and max_chars to bound context. For full tool logs, use event with seq=eventSeq.',
         parameters: {
             type: 'object',
             properties: {
                 operation: {
                     type: 'string',
-                    description: 'Operation to execute (default "search"): search | session | event | trace | timeline | workspaces | status | touched | index.',
+                    enum: [
+                        'search',
+                        'recall',
+                        'session',
+                        'event',
+                        'trace',
+                        'timeline',
+                        'workspaces',
+                        'status',
+                        'touched',
+                        'index',
+                    ],
+                    description: 'Choose search (default), recall, session, event, trace, timeline, workspaces, status, touched or index. Search with mode="cards" runs recall.',
+                },
+                mode: {
+                    type: 'string',
+                    description: 'Set to "cards" for compact recall cards. Omit for standard search hits.',
                 },
                 query: {
                     type: 'string',
-                    description: 'Search query (Chinese bigrams or English terms) or path filter for touched.',
+                    description: 'Query text for search or recall, or a path filter for touched.',
                 },
                 session_id: {
                     type: 'string',
-                    description: 'Session ID (or unique prefix) for session, event, trace, or search filter.',
+                    description: 'Session ID or unique prefix required for session, event or trace. Also filters search, recall, touched and index.',
+                },
+                around_seq: {
+                    type: 'integer',
+                    description: 'Center a session window on this entry sequence number.',
+                },
+                start_seq: {
+                    type: 'integer',
+                    description: 'Inclusive lower sequence bound for session entries.',
+                },
+                end_seq: {
+                    type: 'integer',
+                    description: 'Inclusive upper sequence bound for session entries.',
+                },
+                before_seq: {
+                    type: 'integer',
+                    description: 'Read session entries strictly before this sequence. Use the first returned seq to page backwards. Overrides around_seq.',
+                },
+                window_turns: {
+                    type: 'integer',
+                    minimum: 0,
+                    description: 'Turns on each side of around_seq for session (default 4, capped at 20).',
+                },
+                fold_tools: {
+                    type: 'boolean',
+                    description: 'Fold large tool calls and results in session entries (default true).',
+                },
+                max_chars: {
+                    type: 'integer',
+                    minimum: 0,
+                    description: 'Character budget for session entries (default 10000, 0 disables the cap).',
                 },
                 workspace: {
                     type: 'string',
-                    description: 'Filter by workspace path (exact, or prefix when ending with "/").',
+                    description: 'A trailing slash selects a path prefix for search, recall, timeline and touched. For index it selects an exact path. ' +
+                        'The workspaces operation matches partial paths and registered names, including workspaces without sessions.',
                 },
                 source: {
                     type: 'string',
@@ -536,57 +593,77 @@ export function createFlockToolDefinitions(options = {}) {
                     description: 'Filter by source harness: dsh, antigravity, chatgpt, claude, grok, codebuddy, zcode, qoder, kimi, or flock_rooms.',
                 },
                 since: {
-                    type: 'number',
-                    description: 'Inclusive lower timestamp bound (epoch ms or seconds).',
+                    type: 'integer',
+                    description: 'Inclusive lower timestamp bound in Unix milliseconds.',
                 },
                 until: {
-                    type: 'number',
-                    description: 'Inclusive upper timestamp bound (epoch ms or seconds).',
+                    type: 'integer',
+                    description: 'Inclusive upper timestamp bound in Unix milliseconds.',
                 },
                 kinds: {
                     type: 'array',
-                    items: { type: 'string' },
-                    description: 'Entry kind filter: user, assistant, tool, title.',
+                    items: {
+                        type: 'string',
+                        enum: ['user', 'assistant', 'tool', 'tool_result', 'title', 'session_link'],
+                    },
+                    description: 'Filter search or recall by user, assistant, tool, tool_result, title or session_link. An empty array matches nothing.',
+                },
+                has_errors: {
+                    type: 'boolean',
+                    description: 'Filter recall digests by presence or absence of errors. For search, true requires error signals in the entry text.',
+                },
+                file: {
+                    type: 'string',
+                    description: 'Match a file path or basename in recall files or search text. Also filters touched when query is omitted.',
                 },
                 limit: {
-                    type: 'number',
-                    description: 'Maximum results to return.',
+                    type: 'integer',
+                    minimum: 0,
+                    description: 'Defaults to 5 for recall, 20 for search/timeline/workspaces (25 across nodes), 50 for touched or session, and 500 for session windows or ranges without before_seq. ' +
+                        'Recall and merged pages are capped at 200.',
                 },
                 offset: {
-                    type: 'number',
-                    description: 'Pagination offset.',
+                    type: 'integer',
+                    minimum: 0,
+                    description: 'Pagination offset (default 0, ignored for session with before_seq).',
                 },
                 dedupe_by_session: {
                     type: 'boolean',
-                    description: 'Keep only best hit per session when searching (default true).',
+                    description: 'Keep only the best hit per session for search or recall (default true).',
                 },
                 seq: {
-                    type: 'number',
-                    description: 'Entry sequence number for operation="event".',
+                    type: 'integer',
+                    description: 'Event sequence number (required for event, optional for trace).',
                 },
                 window_before: {
-                    type: 'number',
-                    description: 'Context entries before seq for operation="event".',
+                    type: 'integer',
+                    minimum: 0,
+                    description: 'Context entries before seq for event (default 0).',
                 },
                 window_after: {
-                    type: 'number',
-                    description: 'Context entries after seq for operation="event".',
+                    type: 'integer',
+                    minimum: 0,
+                    description: 'Context entries after seq for event (default 0).',
                 },
                 depth: {
-                    type: 'number',
-                    description: 'Max descendant depth for operation="trace".',
+                    type: 'integer',
+                    minimum: 0,
+                    description: 'Descendant depth for trace without seq (default and maximum 64).',
                 },
                 max_snippet_chars: {
-                    type: 'number',
-                    description: 'Max characters per rendered snippet.',
+                    type: 'integer',
+                    minimum: 0,
+                    description: 'Search snippet limit (default 240 UTF-16 units) or recall digest limit (default 160 characters).',
                 },
                 force: {
                     type: 'boolean',
-                    description: 'Force full index rebuild when operation="index".',
+                    description: 'Force a full rebuild for index (default false).',
                 },
                 node: {
                     type: 'string',
-                    description: 'Optional federation node filter: "all" (default for search/timeline/workspaces/status; merges local + online remote nodes), "local", or a remote hub ID / peer prefix (e.g. "win").',
+                    description: 'Use "local", "all", or a remote hub ID, node ID, peer prefix or display name. ' +
+                        'By default, search, recall, timeline, workspaces, status and touched without session_id query local and online remote nodes. ' +
+                        'For session, event, trace and touched with session_id, the hub tries remote nodes only on a local NotFound result. Index defaults to local.',
                 },
             },
             additionalProperties: false,
@@ -602,13 +679,23 @@ export function createFlockToolDefinitions(options = {}) {
             const payload = {};
             for (const key of [
                 'operation',
+                'mode',
                 'query',
                 'session_id',
+                'around_seq',
+                'start_seq',
+                'end_seq',
+                'before_seq',
+                'window_turns',
+                'fold_tools',
+                'max_chars',
                 'workspace',
                 'source',
                 'since',
                 'until',
                 'kinds',
+                'has_errors',
+                'file',
                 'limit',
                 'offset',
                 'dedupe_by_session',
