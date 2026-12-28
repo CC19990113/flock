@@ -16,7 +16,8 @@ use tempfile::TempDir;
 
 fn fixture() -> (TempDir, KimiLayout) {
     let dir = TempDir::new().unwrap();
-    let layout = KimiLayout::from_roots(dir.path(), dir.path().join("kimi"));
+    let root = fs::canonicalize(dir.path()).unwrap_or_else(|_| dir.path().to_path_buf());
+    let layout = KimiLayout::from_roots(&root, root.join("kimi"));
     fs::create_dir_all(&layout.kimi_home).unwrap();
     (dir, layout)
 }

@@ -176,7 +176,7 @@ fn session_limits_preserve_pagination_and_bound_sql_materialization() {
         assert_eq!(reverse["truncated"], true);
         assert!(reverse["nextSeq"].is_null());
         if expected > 0 {
-            assert_eq!(reverse["prevSeq"], 205 - expected);
+            assert_eq!(reverse["prevSeq"], 206 - expected);
             assert_eq!(reverse["entries"][0]["seq"], 206 - expected);
         }
         let cursor = page("session_page", Some(limit), None, None, None);

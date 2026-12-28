@@ -2959,31 +2959,51 @@ fn hydrate_room(conn: &Connection, mut room: Room) -> Result<Room> {
     }
 
     let delivered = serde_json::to_string(&DeliveryStatus::Delivered)?;
+    let queued = serde_json::to_string(&DeliveryStatus::Queued)?;
+    let dispatched = serde_json::to_string(&DeliveryStatus::Dispatched)?;
     let mut stmt = conn
         .prepare(
-            "SELECT peer_id, session_id FROM (
+            "SELECT peer_id, session_id, source, status_json, strategy_json FROM (
                 SELECT from_peer AS peer_id, from_session AS session_id,
-                       created_at AS event_ts, 0 AS source, rowid AS sequence
+                       created_at AS event_ts, 0 AS source, rowid AS sequence,
+                       '' AS status_json, '' AS strategy_json
                 FROM messages
                 WHERE room_id = ?1 AND from_session IS NOT NULL AND trim(from_session) <> ''
                 UNION ALL
                 SELECT target_peer AS peer_id, target_session AS session_id,
-                       updated_at AS event_ts, 1 AS source, rowid AS sequence
+                       updated_at AS event_ts, 1 AS source, rowid AS sequence,
+                       status AS status_json, session_strategy_json AS strategy_json
                 FROM deliveries
                 WHERE room_id = ?1 AND target_session IS NOT NULL AND trim(target_session) <> ''
-                  AND status = ?2
+                  AND status IN (?2, ?3, ?4)
             )
             ORDER BY event_ts DESC, source DESC, sequence DESC",
         )
         .map_err(|e| FlockError::Storage(e.to_string()))?;
     let rows = stmt
-        .query_map(params![room.id, delivered], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        .query_map(params![room.id, delivered, queued, dispatched], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+            ))
         })
         .map_err(|e| FlockError::Storage(e.to_string()))?;
     let mut peer_sessions = std::collections::HashMap::new();
     for row in rows {
-        let (peer_id, session_id) = row.map_err(|e| FlockError::Storage(e.to_string()))?;
+        let (peer_id, session_id, source, status_json, strategy_json) =
+            row.map_err(|e| FlockError::Storage(e.to_string()))?;
+        if source == 1 && status_json != delivered {
+            let targets_existing = matches!(
+                serde_json::from_str::<SessionStrategy>(&strategy_json),
+                Ok(SessionStrategy::Existing { .. })
+            );
+            if !targets_existing {
+                continue;
+            }
+        }
         let Some(peer_id) = normalize_peer_alias(&peer_id) else {
             continue;
         };
