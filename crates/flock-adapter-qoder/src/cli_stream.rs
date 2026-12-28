@@ -23,6 +23,9 @@ use tokio::sync::broadcast;
 /// Default headless Qoder CLI execution timeout (5 minutes).
 pub const DEFAULT_QODER_CLI_TIMEOUT: Duration = Duration::from_secs(300);
 
+// Reaping the child needs its own budget after the command deadline expires.
+const KILL_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Comma-separated 11 Flock MCP tools allowed during headless Qoder CLI runs.
 ///
 /// Zero-Interference Invariant: explicitly grants only Flock's 11 `mcp__flock__flock_*` tools
@@ -805,7 +808,7 @@ pub(crate) async fn run_qoder_command_with_delivery(
             }
             Ok(Ok(None)) => break,
             Ok(Err(e)) => {
-                let _ = tokio::time::timeout_at(overall_deadline, child.kill()).await;
+                let _ = tokio::time::timeout(KILL_TIMEOUT, child.kill()).await;
                 let _ = finish_stderr.await;
                 return Err(FlockError::Internal(format!(
                     "qoder process wait error: {e}"
@@ -813,7 +816,7 @@ pub(crate) async fn run_qoder_command_with_delivery(
             }
             Err(_) => {
                 let now = tokio::time::Instant::now();
-                let _ = tokio::time::timeout_at(overall_deadline, child.kill()).await;
+                let _ = tokio::time::timeout(KILL_TIMEOUT, child.kill()).await;
                 let _ = finish_stderr.await;
                 if now >= overall_deadline {
                     return Err(FlockError::Internal(format!(
@@ -836,14 +839,14 @@ pub(crate) async fn run_qoder_command_with_delivery(
     let status = match tokio::time::timeout_at(wait_deadline, child.wait()).await {
         Ok(Ok(status)) => status,
         Ok(Err(e)) => {
-            let _ = tokio::time::timeout_at(overall_deadline, child.kill()).await;
+            let _ = tokio::time::timeout(KILL_TIMEOUT, child.kill()).await;
             let _ = finish_stderr.await;
             return Err(FlockError::Internal(format!(
                 "qoder process wait error: {e}"
             )));
         }
         Err(_) => {
-            let _ = tokio::time::timeout_at(overall_deadline, child.kill()).await;
+            let _ = tokio::time::timeout(KILL_TIMEOUT, child.kill()).await;
             let _ = finish_stderr.await;
             return Err(FlockError::Internal(format!(
                 "qoder CLI timed out after {}s waiting for exit",

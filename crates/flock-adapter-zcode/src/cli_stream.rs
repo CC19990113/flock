@@ -23,6 +23,9 @@ use tokio::sync::broadcast;
 /// Default headless ZCode CLI execution timeout (5 minutes).
 pub const DEFAULT_ZCODE_CLI_TIMEOUT: Duration = Duration::from_secs(300);
 
+// Reaping the child needs its own budget after the command deadline expires.
+const KILL_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Mode for headless ZCode CLI invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ZCodeCliMode {
@@ -599,13 +602,13 @@ pub async fn run_zcode_cli(
             }
             Ok(Ok(None)) => break,
             Ok(Err(e)) => {
-                let _ = tokio::time::timeout_at(overall_deadline, child.kill()).await;
+                let _ = tokio::time::timeout(KILL_TIMEOUT, child.kill()).await;
                 let _ = finish_stderr.await;
                 return Err(FlockError::Internal(format!("zcode wait failed: {e}")));
             }
             Err(_) => {
                 let now = tokio::time::Instant::now();
-                let _ = tokio::time::timeout_at(overall_deadline, child.kill()).await;
+                let _ = tokio::time::timeout(KILL_TIMEOUT, child.kill()).await;
                 let _ = finish_stderr.await;
                 if now >= overall_deadline {
                     return Err(FlockError::Internal(format!(
@@ -628,12 +631,12 @@ pub async fn run_zcode_cli(
     let status = match tokio::time::timeout_at(wait_deadline, child.wait()).await {
         Ok(Ok(status)) => status,
         Ok(Err(e)) => {
-            let _ = tokio::time::timeout_at(overall_deadline, child.kill()).await;
+            let _ = tokio::time::timeout(KILL_TIMEOUT, child.kill()).await;
             let _ = finish_stderr.await;
             return Err(FlockError::Internal(format!("zcode wait failed: {e}")));
         }
         Err(_) => {
-            let _ = tokio::time::timeout_at(overall_deadline, child.kill()).await;
+            let _ = tokio::time::timeout(KILL_TIMEOUT, child.kill()).await;
             let _ = finish_stderr.await;
             return Err(FlockError::Internal(format!(
                 "zcode CLI timed out after {}s waiting for exit",

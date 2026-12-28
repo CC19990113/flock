@@ -19,6 +19,7 @@ use crate::session_log::{
 };
 use crate::tool_result::tool_result_text;
 use crate::workspace::{normalize_workspace, workspace_key};
+use flock_sessiongraph::write::{ExistingIndex, normalize_source_key};
 use flock_sessiongraph::{
     DiscoveredPayload, DiscoveredSession, DiscoveredWorkspace, ParseLimits, ParsedSession,
     ScanIssue, ScanOutcome, SessionGraphConfig, SessionSourceScanner, WorkRecordRequest,
@@ -58,6 +59,58 @@ mod scan_health_tests {
             issue(std::io::Error::from_raw_os_error(32)).health,
             ScanHealth::SharingViolation
         );
+    }
+
+    fn indexed(source: &str, path: &Path) -> ExistingIndex {
+        use flock_sessiongraph::write::ExistingSession;
+
+        let source_path = path.to_string_lossy().into_owned();
+        let key = normalize_source_key(&source_path);
+        let row = ExistingSession {
+            id: "session".into(),
+            source: source.into(),
+            workspace: String::new(),
+            source_key: key.clone(),
+            source_path,
+            mtime: 0,
+            size: 0,
+        };
+        ExistingIndex::from([(key, row)])
+    }
+
+    #[test]
+    fn index_scan_protects_unavailable_wsl_homes() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("claude");
+        fs::create_dir_all(home.join("projects")).unwrap();
+        let scanner = ClaudeSessionScanner::with_layout(ClaudeLayout::from_claude_home(&home));
+        let config = SessionGraphConfig::isolated(tmp.path().join("index.db"));
+        let scan = |source: &str, path: &Path| {
+            scanner.scan_for_index(&config, Some(&indexed(source, path)))
+        };
+        for host in ["WSL.localhost", "wsl$"] {
+            let log = PathBuf::from(format!(
+                "//{host}/Ubuntu/home/dev/.claude/projects/repo/session.jsonl"
+            ));
+            assert_eq!(scan(scanner.source_id(), &log).health, ScanHealth::Partial);
+            assert!(scan("other", &log).is_complete());
+        }
+        let local = home.join("projects/repo/session.jsonl");
+        assert_eq!(scan(scanner.source_id(), &local).health, ScanHealth::Empty);
+    }
+
+    #[test]
+    fn another_running_distro_does_not_cover_a_stopped_one() {
+        let running = PathBuf::from("//wsl.localhost/Ubuntu/home/dev/.claude");
+        let stopped = PathBuf::from("//wsl.localhost/Debian/home/dev/.claude");
+        let log = Path::new(r"\\wsl$\Debian\home\dev\.claude\projects\repo\session.jsonl");
+        let mut previous = indexed(CLAUDE_PEER_ID, &running.join("projects/repo/other.jsonl"));
+        previous.extend(indexed(CLAUDE_PEER_ID, log));
+        assert_eq!(
+            missing_wsl_session(std::slice::from_ref(&running), &previous).as_deref(),
+            Some(log)
+        );
+        assert!(missing_wsl_session(&[running, stopped], &previous).is_none());
     }
 
     #[test]
@@ -146,7 +199,15 @@ impl SessionSourceScanner for ClaudeSessionScanner {
         self.scan_with_health(_config).items
     }
 
-    fn scan_with_health(&self, _config: &SessionGraphConfig) -> ScanOutcome<DiscoveredSession> {
+    fn scan_with_health(&self, config: &SessionGraphConfig) -> ScanOutcome<DiscoveredSession> {
+        self.scan_for_index(config, None)
+    }
+
+    fn scan_for_index(
+        &self,
+        _config: &SessionGraphConfig,
+        previous: Option<&ExistingIndex>,
+    ) -> ScanOutcome<DiscoveredSession> {
         let roots = self.resolve_claude_roots();
         let mut seen = HashSet::new();
         let mut found = Vec::new();
@@ -162,6 +223,15 @@ impl SessionSourceScanner for ClaudeSessionScanner {
             }
         }
 
+        if let Some(rows) = previous
+            && let Some(path) = missing_wsl_session(&roots, rows)
+        {
+            issues.push(ScanIssue {
+                path,
+                health: flock_sessiongraph::ScanHealth::Partial,
+                message: "previously indexed WSL home was not discovered".into(),
+            });
+        }
         found.sort_by(|a, b| a.file_path.cmp(&b.file_path));
         ScanOutcome::from_parts(
             found,
@@ -387,6 +457,30 @@ pub fn scan_claude_sessions_with_health(claude_home: &Path) -> ScanOutcome<Disco
 
     found.sort_by(|a, b| a.file_path.cmp(&b.file_path));
     ScanOutcome::from_parts(found, issues, Some(projects_root))
+}
+
+// Compare the snapshot with this scan's probe without accessing a stopped distro.
+fn missing_wsl_session(roots: &[PathBuf], rows: &ExistingIndex) -> Option<PathBuf> {
+    fn wsl_path(key: &str) -> Option<&Path> {
+        key.strip_prefix("//wsl.localhost/")
+            .or_else(|| key.strip_prefix("//wsl$/"))
+            .map(Path::new)
+    }
+
+    let scanned: Vec<_> = roots
+        .iter()
+        .filter_map(|root| {
+            wsl_path(&normalize_source_key(&root.to_string_lossy())).map(Path::to_owned)
+        })
+        .collect();
+    rows.values().find_map(|row| {
+        if row.source != CLAUDE_PEER_ID {
+            return None;
+        }
+        let path = wsl_path(&row.source_key)?;
+        (!scanned.iter().any(|root| path.starts_with(root)))
+            .then(|| PathBuf::from(&row.source_path))
+    })
 }
 
 fn claude_scan_issue(path: &Path, error: std::io::Error) -> ScanIssue {

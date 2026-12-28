@@ -16,6 +16,7 @@ use crate::session_log::{
     codex_fallback_id, extract_work_record_from_codex_log, is_codex_rollout, parse_codex_log_file,
     read_codex_titles, read_identity, rollout_stem, to_parsed_session,
 };
+use flock_sessiongraph::write::{ExistingIndex, normalize_source_key};
 use flock_sessiongraph::{
     DiscoveredPayload, DiscoveredSession, DiscoveredWorkspace, ParseLimits, ParsedSession,
     ScanHealth, ScanIssue, ScanOutcome, SessionGraphConfig, SessionSourceScanner,
@@ -61,6 +62,78 @@ mod scan_health_tests {
             issue(std::io::Error::from_raw_os_error(32)).health,
             ScanHealth::SharingViolation
         );
+    }
+
+    fn indexed(source: &str, path: &Path) -> ExistingIndex {
+        use flock_sessiongraph::write::ExistingSession;
+
+        let source_path = path.to_string_lossy().into_owned();
+        let key = normalize_source_key(&source_path);
+        let row = ExistingSession {
+            id: "session".into(),
+            source: source.into(),
+            workspace: String::new(),
+            source_key: key.clone(),
+            source_path,
+            mtime: 0,
+            size: 0,
+        };
+        ExistingIndex::from([(key, row)])
+    }
+
+    #[test]
+    fn index_scan_protects_unavailable_wsl_homes() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("codex");
+        fs::create_dir_all(home.join("sessions")).unwrap();
+        let scanner = CodexSessionScanner::with_layout(CodexLayout::from_codex_home(&home));
+        let config = SessionGraphConfig::isolated(tmp.path().join("index.db"));
+        let scan = |source: &str, path: &Path| {
+            scanner.scan_for_index(&config, Some(&indexed(source, path)))
+        };
+        for host in ["WSL.localhost", "wsl$"] {
+            let log = PathBuf::from(format!(
+                "//{host}/Ubuntu/home/dev/.codex/sessions/2026/12/28/rollout-session.jsonl"
+            ));
+            assert_eq!(scan(scanner.source_id(), &log).health, ScanHealth::Partial);
+            assert!(scan("other", &log).is_complete());
+        }
+        let local = home.join("sessions/2026/12/28/rollout-session.jsonl");
+        assert_eq!(scan(scanner.source_id(), &local).health, ScanHealth::Empty);
+    }
+
+    #[test]
+    fn wsl_aliases_cover_the_same_home_and_rollout_directory() {
+        let home = PathBuf::from("//wsl.localhost/Ubuntu/home/dev/.codex");
+        let log = Path::new(r"\\wsl$\Ubuntu\home\dev\.codex\sessions\rollout-session.jsonl");
+        let previous = indexed(CHATGPT_PEER_ID, log);
+        let other = PathBuf::from("//wsl.localhost/Debian/home/dev/.codex");
+        assert_eq!(
+            missing_wsl_session(&[other], &previous).as_deref(),
+            Some(log)
+        );
+        assert!(missing_wsl_session(std::slice::from_ref(&home), &previous).is_none());
+        assert!(indexed_rollout_root(&home.join("sessions"), &previous));
+        assert!(!indexed_rollout_root(
+            &home.join("archived_sessions"),
+            &previous
+        ));
+    }
+
+    #[test]
+    fn index_scan_protects_missing_rollout_roots_until_restored() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        let scanner = CodexSessionScanner::with_layout(CodexLayout::from_codex_home(home));
+        let config = SessionGraphConfig::isolated(home.join("index.db"));
+        for name in ["sessions", "archived_sessions"] {
+            let root = home.join(name);
+            let previous = indexed(scanner.source_id(), &root.join("rollout-session.jsonl"));
+            let scan = || scanner.scan_for_index(&config, Some(&previous));
+            assert_eq!(scan().health, ScanHealth::Partial);
+            fs::create_dir_all(&root).unwrap();
+            assert_eq!(scan().health, ScanHealth::Empty);
+        }
     }
 
     #[test]
@@ -166,7 +239,15 @@ impl SessionSourceScanner for CodexSessionScanner {
         self.scan_with_health(_config).items
     }
 
-    fn scan_with_health(&self, _config: &SessionGraphConfig) -> ScanOutcome<DiscoveredSession> {
+    fn scan_with_health(&self, config: &SessionGraphConfig) -> ScanOutcome<DiscoveredSession> {
+        self.scan_for_index(config, None)
+    }
+
+    fn scan_for_index(
+        &self,
+        _config: &SessionGraphConfig,
+        previous: Option<&ExistingIndex>,
+    ) -> ScanOutcome<DiscoveredSession> {
         let roots = self.resolve_codex_roots();
         let mut all_titles = HashMap::new();
         let mut found = Vec::new();
@@ -174,7 +255,7 @@ impl SessionSourceScanner for CodexSessionScanner {
 
         for root in &roots {
             all_titles.extend(read_codex_titles(root));
-            let outcome = scan_codex_sessions_with_health(root);
+            let outcome = scan_codex_root(root, previous);
             found.extend(outcome.items);
             issues.extend(outcome.issues);
         }
@@ -183,6 +264,15 @@ impl SessionSourceScanner for CodexSessionScanner {
             *cache = all_titles;
         }
 
+        if let Some(rows) = previous
+            && let Some(path) = missing_wsl_session(&roots, rows)
+        {
+            issues.push(ScanIssue {
+                path,
+                health: ScanHealth::Partial,
+                message: "previously indexed WSL home was not discovered".into(),
+            });
+        }
         found.sort_by(|a, b| a.file_path.cmp(&b.file_path));
         ScanOutcome::from_parts(found, issues, roots.first().cloned())
     }
@@ -252,6 +342,13 @@ pub fn scan_codex_sessions(codex_root: &Path) -> Vec<DiscoveredSession> {
 
 /// Scans Codex rollout roots while retaining filesystem failures for migration safety.
 pub fn scan_codex_sessions_with_health(codex_root: &Path) -> ScanOutcome<DiscoveredSession> {
+    scan_codex_root(codex_root, None)
+}
+
+fn scan_codex_root(
+    codex_root: &Path,
+    previous: Option<&ExistingIndex>,
+) -> ScanOutcome<DiscoveredSession> {
     let mut issues = Vec::new();
     match fs::metadata(codex_root) {
         Ok(metadata) if metadata.is_dir() => {}
@@ -270,20 +367,19 @@ pub fn scan_codex_sessions_with_health(codex_root: &Path) -> ScanOutcome<Discove
     }
 
     let mut paths = Vec::new();
-    collect_codex_logs_with_health(
-        &codex_root.join("sessions"),
-        3,
-        true,
-        &mut paths,
-        &mut issues,
-    );
-    collect_codex_logs_with_health(
-        &codex_root.join("archived_sessions"),
-        0,
-        true,
-        &mut paths,
-        &mut issues,
-    );
+    for (name, depth) in [("sessions", 3), ("archived_sessions", 0)] {
+        let dir = codex_root.join(name);
+        if let Err(error) = collect_codex_logs_with_health(&dir, depth, &mut paths, &mut issues) {
+            let mut issue = codex_scan_issue(&dir, error);
+            if issue.health == ScanHealth::RootMissing {
+                if !previous.is_some_and(|rows| indexed_rollout_root(&dir, rows)) {
+                    continue;
+                }
+                issue.health = ScanHealth::Partial;
+            }
+            issues.push(issue);
+        }
+    }
     let mut found = Vec::new();
     for file_path in paths {
         let metadata = match fs::metadata(&file_path) {
@@ -328,6 +424,42 @@ pub fn scan_codex_sessions_with_health(codex_root: &Path) -> ScanOutcome<Discove
     ScanOutcome::from_parts(found, issues, Some(codex_root.to_owned()))
 }
 
+fn wsl_path(key: &str) -> Option<&Path> {
+    key.strip_prefix("//wsl.localhost/")
+        .or_else(|| key.strip_prefix("//wsl$/"))
+        .map(Path::new)
+}
+
+fn indexed_rollout_root(dir: &Path, rows: &ExistingIndex) -> bool {
+    let root = normalize_source_key(&dir.to_string_lossy());
+    let wsl_root = wsl_path(&root);
+    rows.values().any(|row| {
+        row.source == CHATGPT_PEER_ID
+            && match wsl_root {
+                Some(dir) => wsl_path(&row.source_key).is_some_and(|path| path.starts_with(dir)),
+                None => Path::new(&row.source_key).starts_with(&root),
+            }
+    })
+}
+
+// Compare the snapshot with this scan's probe without accessing a stopped distro.
+fn missing_wsl_session(roots: &[PathBuf], rows: &ExistingIndex) -> Option<PathBuf> {
+    let scanned: Vec<_> = roots
+        .iter()
+        .filter_map(|root| {
+            wsl_path(&normalize_source_key(&root.to_string_lossy())).map(Path::to_owned)
+        })
+        .collect();
+    rows.values().find_map(|row| {
+        if row.source != CHATGPT_PEER_ID {
+            return None;
+        }
+        let path = wsl_path(&row.source_key)?;
+        (!scanned.iter().any(|root| path.starts_with(root)))
+            .then(|| PathBuf::from(&row.source_path))
+    })
+}
+
 fn codex_scan_issue(path: &Path, error: std::io::Error) -> ScanIssue {
     ScanIssue {
         path: path.to_owned(),
@@ -339,18 +471,10 @@ fn codex_scan_issue(path: &Path, error: std::io::Error) -> ScanIssue {
 fn collect_codex_logs_with_health(
     directory: &Path,
     depth: u32,
-    optional_root: bool,
     out: &mut Vec<PathBuf>,
     issues: &mut Vec<ScanIssue>,
-) {
-    let entries = match fs::read_dir(directory) {
-        Ok(entries) => entries,
-        Err(error) if optional_root && error.kind() == std::io::ErrorKind::NotFound => return,
-        Err(error) => {
-            issues.push(codex_scan_issue(directory, error));
-            return;
-        }
-    };
+) -> std::io::Result<()> {
+    let entries = fs::read_dir(directory)?;
     for entry in entries {
         let entry = match entry {
             Ok(entry) => entry,
@@ -368,8 +492,10 @@ fn collect_codex_logs_with_health(
             }
         };
         if file_type.is_dir() {
-            if depth > 0 {
-                collect_codex_logs_with_health(&path, depth - 1, false, out, issues);
+            if depth > 0
+                && let Err(error) = collect_codex_logs_with_health(&path, depth - 1, out, issues)
+            {
+                issues.push(codex_scan_issue(&path, error));
             }
         } else if file_type.is_symlink() {
             if let Err(error) = fs::metadata(&path) {
@@ -381,6 +507,7 @@ fn collect_codex_logs_with_health(
             out.push(path);
         }
     }
+    Ok(())
 }
 
 /// Locates a Codex rollout log file for `session_id` under `codex_root` (`sessions/` & `archived_sessions/`).
