@@ -18,7 +18,7 @@ use flock_core::{
 };
 use flock_sync::{
     apply_plan_with_base, attach_tombstones, compute_dir_size, diff_manifests,
-    init_sandbox_git_baseline, materialize_manifest_to_dir, pack_tar_zst, plan_apply,
+    init_sandbox_git_baseline, materialize_manifest_to_dir, plan_apply,
     remove_sandbox_dir, resolve_sandbox_path, rollback_backup_with_meta, scan_workspace,
     unpack_tar_zst_verified, validate_blake3_hex, validate_manifest, validate_revision_id,
     validate_safe_id, BlobStore, ScanLimits,
@@ -1213,11 +1213,15 @@ pub async fn seed_projection_to_remote(
         return Ok(json!({ "requires_confirmation": true, "preview": preview }));
     }
 
-    // Store blobs locally so future diffs and apply plans work cleanly.
+    // Freeze the exact scanned contents before the first network round trip.
     let bs = blob_store()?;
+    let mut seed_hashes = BTreeSet::new();
     for entry in &scan.manifest.entries {
         if entry.kind == ManifestEntryKind::Regular {
-            bs.ingest_file(&ws.join(&entry.path))?;
+            bs.ingest_manifest_entry(&ws, entry)?;
+            if let Some(hash) = entry.blake3.as_deref() {
+                seed_hashes.insert(hash);
+            }
         }
     }
 
@@ -1257,7 +1261,7 @@ pub async fn seed_projection_to_remote(
     let seed_resp: SeedManifestResponse = serde_json::from_value(seed_resp_val)?;
 
     if use_http && seed_resp.needs_full_archive && scan.manifest.total_files > 0 {
-        let archive = pack_tar_zst(&ws, &scan.manifest)?;
+        let archive = bs.pack_tar_zst(&scan.manifest)?;
         state
             .federation
             .http_post_bytes_hub(
@@ -1270,6 +1274,11 @@ pub async fn seed_projection_to_remote(
             .await?;
     } else {
         for hash in &seed_resp.missing_blobs {
+            if !seed_hashes.contains(hash.as_str()) {
+                return Err(FlockError::InvalidRequest(
+                    "requested blob outside seed manifest".into(),
+                ));
+            }
             let zbytes = bs.get_zstd_bytes(hash)?;
             if use_http {
                 state
