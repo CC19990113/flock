@@ -132,6 +132,7 @@ pub struct CodexStreamParser {
     room_id: Option<String>,
     message_id: Option<String>,
     discovered_session_id: Option<String>,
+    turn_started: bool,
     parsed_any_json: bool,
     emitted_any_delta: bool,
     emitted_len_by_key: HashMap<String, usize>,
@@ -156,6 +157,7 @@ impl CodexStreamParser {
             room_id,
             message_id,
             discovered_session_id: None,
+            turn_started: false,
             parsed_any_json: false,
             emitted_any_delta: false,
             emitted_len_by_key: HashMap::new(),
@@ -211,6 +213,11 @@ impl CodexStreamParser {
         }
 
         let ev_type = val.get("type").and_then(Value::as_str).unwrap_or("");
+        self.turn_started |= matches!(
+            ev_type,
+            "turn.started" | "turn.completed" | "turn.failed" | "result"
+        ) || ev_type.starts_with("item.")
+            || val.get("item").is_some();
         if matches!(ev_type, "turn.failed" | "error") {
             let err = extract_error_text(&val).unwrap_or_else(|| "codex stream error".to_string());
             if is_nonfatal_codex_config_warning(&err) {
@@ -430,6 +437,40 @@ pub async fn run_codex_cli(
     timeout: Duration,
     skip_permissions: bool,
 ) -> Result<CodexCliRunOutcome> {
+    run_codex_cli_tracked(
+        codex_bin,
+        search_dirs,
+        mode,
+        prompt,
+        peer_id,
+        initial_session_id,
+        room_id,
+        message_id,
+        ui_tx,
+        on_session_discovered,
+        timeout,
+        skip_permissions,
+        &mut false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_codex_cli_tracked(
+    codex_bin: &Path,
+    search_dirs: &[PathBuf],
+    mode: &CodexCliMode,
+    prompt: &str,
+    peer_id: &str,
+    initial_session_id: &str,
+    room_id: Option<String>,
+    message_id: Option<String>,
+    ui_tx: Option<&broadcast::Sender<WsUiEvent>>,
+    on_session_discovered: Option<&(dyn Fn(&str) + Send + Sync)>,
+    timeout: Duration,
+    skip_permissions: bool,
+    turn_started: &mut bool,
+) -> Result<CodexCliRunOutcome> {
     let is_batch = is_windows_batch_file(codex_bin);
     let unwrapped = if is_batch {
         unwrap_windows_cmd_shim(codex_bin, search_dirs, cfg!(windows))
@@ -528,6 +569,7 @@ pub async fn run_codex_cli(
                 }
                 raw_stdout.push_str(&line);
                 let deltas = parser.parse_line(&line);
+                *turn_started |= parser.turn_started;
                 if let Some(sid) = parser.discovered_session_id()
                     && last_notified_sid.as_deref() != Some(sid)
                 {
@@ -588,10 +630,11 @@ pub async fn run_codex_cli(
         }
     };
 
-    let stderr_text = stderr_task.await.unwrap_or_default();
+    let stderr_text = finish_stderr(stderr_task).await;
 
     if !status.success() {
-        if is_codex_active_writer_conflict(&stderr_text, &raw_stdout)
+        if !*turn_started
+            && is_codex_active_writer_conflict(&stderr_text, &raw_stdout)
             && let CodexCliMode::Resume { session_id, cwd } = mode
         {
             tracing::info!(
@@ -599,6 +642,7 @@ pub async fn run_codex_cli(
                 session_id = %session_id,
                 "codex exec resume hit active writer lock; falling back to `codex queue --resume`"
             );
+            *turn_started = true; // Never retry an ambiguous queue submission.
             return run_codex_queue_fallback(
                 codex_bin,
                 search_dirs,
@@ -874,4 +918,94 @@ pub(crate) fn first_non_empty_excerpt(text: &str) -> Option<String> {
     }
     let excerpt: String = trimmed.chars().take(400).collect();
     Some(excerpt)
+}
+
+// Grandchildren may retain a stderr descriptor after the CLI exits.
+pub(crate) async fn finish_stderr(mut task: tokio::task::JoinHandle<String>) -> String {
+    match tokio::time::timeout(Duration::from_secs(2), &mut task).await {
+        Ok(result) => result.unwrap_or_default(),
+        Err(_) => {
+            task.abort();
+            String::new()
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod pipe_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn inherited_stderr_does_not_block_after_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("cli");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nsleep 5 </dev/null >/dev/null &\necho done\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mode = CodexCliMode::New { cwd: None };
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(4),
+            run_codex_cli(
+                &script,
+                &[],
+                &mode,
+                "hello",
+                "p",
+                "new",
+                None,
+                None,
+                None,
+                None,
+                Duration::from_secs(3),
+                false,
+            ),
+        )
+        .await
+        .expect("stderr held dispatch open")
+        .unwrap();
+        assert_eq!(outcome.reply_text.as_deref(), Some("done"));
+    }
+
+    #[tokio::test]
+    async fn exec_failure_after_start_cannot_queue_or_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("cli");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+if [ "$1" = queue ]; then exit 0; fi
+echo '{"type":"turn.started"}'
+echo 'thread-store conflict: thread not found' >&2
+exit 1
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mode = CodexCliMode::Resume {
+            session_id: "s".into(),
+            cwd: None,
+        };
+        let mut started = false;
+        let result = run_codex_cli_tracked(
+            &script,
+            &[],
+            &mode,
+            "hi",
+            "p",
+            "s",
+            None,
+            None,
+            None,
+            None,
+            Duration::from_secs(3),
+            false,
+            &mut started,
+        )
+        .await;
+        assert!(result.is_err() && started);
+    }
 }

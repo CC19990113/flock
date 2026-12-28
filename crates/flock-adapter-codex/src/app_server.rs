@@ -1078,10 +1078,10 @@ pub async fn run_codex_app_server(
         drop(stdin.take());
         let _ = child.kill().await;
     }
-    let stderr_text = match tokio::time::timeout(Duration::from_secs(2), stderr_task).await {
-        Ok(Ok(s)) => s,
-        _ => String::new(),
-    };
+    if matches!(drive, Err(DriveError::MidTurn(_))) && !stderr_task.is_finished() {
+        stderr_task.abort();
+    }
+    let stderr_text = crate::cli_stream::finish_stderr(stderr_task).await;
 
     let is_resume = matches!(req.mode, CodexCliMode::Resume { .. });
     match drive {
@@ -1090,13 +1090,7 @@ pub async fn run_codex_app_server(
             reply_text: mapper.final_reply(),
             used_queue_fallback: false,
         }),
-        Ok(TurnEnd::Failed(msg)) => {
-            if is_resume && is_codex_active_writer_conflict(&stderr_text, &msg) {
-                Err(CodexAppServerError::ActiveWriterConflict(msg))
-            } else {
-                Err(CodexAppServerError::Failed(msg))
-            }
-        }
+        Ok(TurnEnd::Failed(msg)) => Err(CodexAppServerError::Failed(msg)),
         Err(DriveError::PreTurn(msg)) => {
             if is_resume && is_codex_active_writer_conflict(&stderr_text, &msg) {
                 return Err(CodexAppServerError::ActiveWriterConflict(msg));
@@ -1113,9 +1107,6 @@ pub async fn run_codex_app_server(
             Err(CodexAppServerError::Unsupported(detail))
         }
         Err(DriveError::MidTurn(msg)) => {
-            if is_resume && is_codex_active_writer_conflict(&stderr_text, &msg) {
-                return Err(CodexAppServerError::ActiveWriterConflict(msg));
-            }
             let detail = match first_non_empty_excerpt(&stderr_text) {
                 Some(err) => format!("{msg} (stderr: {err})"),
                 None => msg,
@@ -1146,6 +1137,7 @@ async fn drive_session(
     let handshake_deadline = (started + req.handshake_timeout).min(overall_deadline);
     let mut phase = Phase::Initializing;
     let mut turn_id: Option<String> = None;
+    let mut turn_started = false;
     let mut lines = BufReader::new(stdout).lines();
 
     let fail = |phase: Phase, msg: String| -> DriveError {
@@ -1162,7 +1154,22 @@ async fn drive_session(
         ($msg:expr) => {{
             let msg = $msg;
             let res = match stdin.as_mut() {
-                Some(s) => write_json_line(s, &msg).await,
+                Some(s) => {
+                    let deadline = if phase == Phase::Initializing {
+                        handshake_deadline
+                    } else {
+                        idle_deadline.min(overall_deadline)
+                    };
+                    match tokio::time::timeout_at(deadline, write_json_line(s, &msg)).await {
+                        Ok(result) => result,
+                        Err(_) => {
+                            return Err(fail(
+                                phase,
+                                "timed out writing codex app-server stdin".into(),
+                            ));
+                        }
+                    }
+                }
                 None => Err(std::io::Error::other("stdin closed")),
             };
             if let Err(e) = res {
@@ -1303,10 +1310,18 @@ async fn drive_session(
                     continue;
                 }
 
-                if foreign_thread {
+                if foreign_thread
+                    || matches!((turn_id.as_deref(), str_field(&params, "turnId")),
+                    (Some(current), Some(incoming)) if current != incoming)
+                {
                     continue;
                 }
 
+                if phase >= Phase::StartingTurn
+                    && (method == "turn/started" || method.starts_with("item/"))
+                {
+                    turn_started = true;
+                }
                 if method == "turn/completed" && phase >= Phase::StartingTurn {
                     let turn = params.get("turn").cloned().unwrap_or(Value::Null);
                     let completed_id = str_field(&turn, "id");
@@ -1315,7 +1330,9 @@ async fn drive_session(
                     {
                         continue;
                     }
-                    let status = str_field(&turn, "status").unwrap_or("completed");
+                    let Some(status) = str_field(&turn, "status") else {
+                        continue;
+                    };
                     return Ok(match status {
                         "completed" => TurnEnd::Completed,
                         other => {
@@ -1357,15 +1374,16 @@ async fn drive_session(
                         discover(&tid);
                         *thread_id = Some(tid.clone());
                     }
+                    phase = Phase::StartingTurn;
                     send!(rpc_request(
                         TURN_ID,
                         "turn/start",
                         build_turn_start_params(&tid, req.prompt)
                     ));
-                    phase = Phase::StartingTurn;
                 } else if id_matches(&id, TURN_ID) && phase == Phase::StartingTurn {
                     let turn = result.get("turn").cloned().unwrap_or(Value::Null);
                     turn_id = str_field(&turn, "id").map(str::to_string);
+                    turn_started = true;
                     phase = Phase::Running;
                     match str_field(&turn, "status") {
                         Some("completed") => return Ok(TurnEnd::Completed),
@@ -1384,14 +1402,105 @@ async fn drive_session(
             }
             RpcMessage::Error { id, error } => {
                 let msg = rpc_error_message(&error);
-                if id_matches(&id, TURN_ID) {
+                if id_matches(&id, TURN_ID) && phase == Phase::StartingTurn {
+                    if !turn_started && is_codex_active_writer_conflict("", &msg) {
+                        return Err(DriveError::PreTurn(msg));
+                    }
                     // Turn rejected: thread already exists, so never duplicate via exec fallback.
                     return Err(DriveError::MidTurn(format!("turn/start rejected: {msg}")));
                 }
-                if id_matches(&id, INITIALIZE_ID) || id_matches(&id, THREAD_ID) {
+                if (phase == Phase::Initializing && id_matches(&id, INITIALIZE_ID))
+                    || (phase == Phase::OpeningThread && id_matches(&id, THREAD_ID))
+                {
                     return Err(DriveError::PreTurn(msg));
                 }
             }
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    async fn run_script(
+        body: &str,
+        prompt: &str,
+    ) -> Result<CodexCliRunOutcome, CodexAppServerError> {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("server");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/bin/sh
+read -r init
+echo '{{"id":1,"result":{{}}}}'
+read -r initialized
+read -r thread
+echo '{{"id":2,"result":{{"thread":{{"id":"s"}}}}}}'
+{body}
+"#
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        run_codex_app_server(CodexAppServerRequest {
+            codex_bin: &script,
+            search_dirs: &[],
+            mode: &CodexCliMode::Resume {
+                session_id: "s".into(),
+                cwd: None,
+            },
+            prompt,
+            peer_id: "p",
+            initial_session_id: "s",
+            room_id: None,
+            message_id: None,
+            ui_tx: None,
+            on_session_discovered: None,
+            elicitation_handler: None,
+            timeout: Duration::from_secs(1),
+            handshake_timeout: Duration::from_secs(2),
+            skip_permissions: false,
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn blocked_turn_write_is_bounded_and_fatal() {
+        let result = tokio::time::timeout(
+            Duration::from_secs(4),
+            run_script("exec sleep 6", &"x".repeat(1024 * 1024)),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(result, Err(CodexAppServerError::Failed(msg)) if msg.contains("stdin")));
+    }
+
+    #[tokio::test]
+    async fn failure_after_start_is_never_a_writer_fallback() {
+        let result = run_script(r#"read -r turn
+echo '{"id":3,"result":{"turn":{"id":"t","status":"inProgress"}}}'
+echo '{"method":"turn/completed","params":{"turn":{"id":"t","status":"failed","error":{"message":"thread-store conflict"}}}}'"#, "hi").await;
+        assert!(matches!(result, Err(CodexAppServerError::Failed(_))));
+    }
+
+    #[tokio::test]
+    async fn skips_malformed_and_foreign_turn_events() {
+        let result = run_script(
+            r#"read -r turn
+echo '{"id":3,"result":{"turn":{"id":"t","status":"inProgress"}}}'
+echo '{"method":"turn/completed","params":{}}'
+echo '{"method":"turn/completed","params":{"turn":{"id":"t"}}}'
+echo '{"method":"item/agentMessage/delta","params":{"turnId":"other","delta":"foreign"}}'
+echo '{"method":"turn/completed","params":{"turn":{"id":"other","status":"completed"}}}'
+echo '{"method":"item/agentMessage/delta","params":{"turnId":"t","delta":"mine"}}'
+echo '{"method":"turn/completed","params":{"turn":{"id":"t","status":"completed"}}}'"#,
+            "hi",
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.reply_text.as_deref(), Some("mine"));
     }
 }

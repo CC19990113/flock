@@ -72,6 +72,8 @@ pub struct FileStashRecord {
     #[serde(default)]
     pub leaf_container_existed_before: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added_permissions: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backup_file: Option<String>,
 }
 
@@ -86,6 +88,8 @@ pub struct ClaudeAdapterStash {
     pub bridge_script_path: Option<String>,
     #[serde(default)]
     pub bridge_created: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bridge_backup: Option<String>,
 }
 
 /// Self-contained Claude (Claude.app + Claude Code CLI) installer adapter.
@@ -240,6 +244,7 @@ impl HarnessInstallerAdapter for ClaudeInstallerAdapter {
         // 2. Prepare bridge script & `claude_desktop_config.json` (`mcpServers.flock` -> stdio bridge)
         let bridge_path = bridge_script_path(paths);
         let desired_bridge_bytes = resolve_bridge_script_bytes(paths);
+        check_bridge_path(&bridge_path)?;
         let bridge_existed = bridge_path.is_file();
         let bridge_needs_write = !bridge_existed
             || fs::read(&bridge_path).ok().as_deref() != Some(desired_bridge_bytes.as_slice());
@@ -333,12 +338,16 @@ impl HarnessInstallerAdapter for ClaudeInstallerAdapter {
         };
 
         let mut first_backup: Option<String> = None;
-        let cli_backup = commit_json_plan(
-            &cli_plan,
-            &backup_root,
-            "claude.json",
-            &mut first_backup,
-        )?;
+        let mut bridge_backup = prior_stash.as_ref().and_then(|s| s.bridge_backup.clone());
+        let bridge_created = prior_stash
+            .as_ref()
+            .map_or(!bridge_existed, |s| s.bridge_created);
+        if bridge_needs_write && bridge_existed && !bridge_created && bridge_backup.is_none() {
+            bridge_backup = Some(backup_bridge(&bridge_path, &backup_root)?);
+            first_backup = bridge_backup.clone();
+        }
+        let cli_backup =
+            commit_json_plan(&cli_plan, &backup_root, "claude.json", &mut first_backup)?;
         let desktop_backup = commit_json_plan(
             &desktop_plan,
             &backup_root,
@@ -371,7 +380,8 @@ impl HarnessInstallerAdapter for ClaudeInstallerAdapter {
                     settings_backup,
                 ),
                 bridge_script_path: Some(bridge_path.display().to_string()),
-                bridge_created: prev.bridge_created || !bridge_existed,
+                bridge_created,
+                bridge_backup,
             },
             None => ClaudeAdapterStash {
                 applied_at: now_unix_secs(),
@@ -379,7 +389,8 @@ impl HarnessInstallerAdapter for ClaudeInstallerAdapter {
                 desktop_config: new_stash_record(&desktop_plan, desktop_backup),
                 settings_json: new_stash_record(&settings_plan, settings_backup),
                 bridge_script_path: Some(bridge_path.display().to_string()),
-                bridge_created: !bridge_existed,
+                bridge_created,
+                bridge_backup,
             },
         };
         write_adapter_stash(&mut stash, Some(new_stash))?;
@@ -445,17 +456,37 @@ impl HarnessInstallerAdapter for ClaudeInstallerAdapter {
             prior_stash.as_ref().map(|s| &s.settings_json),
         )?;
 
-        let bridge_to_remove = prior_stash
+        let bridge_path = bridge_script_path(paths);
+        let bridge_change = prior_stash
             .as_ref()
-            .filter(|s| s.bridge_created)
-            .and_then(|s| s.bridge_script_path.as_deref())
-            .map(PathBuf::from)
-            .filter(|p| p.is_file());
+            .filter(|s| s.bridge_created || s.bridge_backup.is_some())
+            .filter(|s| {
+                s.bridge_script_path.as_deref().map(Path::new) == Some(bridge_path.as_path())
+            });
+        let bridge_to_restore = if let Some(record) = bridge_change {
+            check_bridge_path(&bridge_path)?;
+            if bridge_path.is_file()
+                && fs::read(&bridge_path)? != resolve_bridge_script_bytes(paths)
+            {
+                return Err(FlockError::InvalidRequest(
+                    "bridge script differs from installed version".into(),
+                ));
+            }
+            record.bridge_backup.as_deref().map(PathBuf::from)
+        } else {
+            None
+        };
+        let bridge_to_remove =
+            bridge_change.is_some_and(|s| s.bridge_created) && bridge_path.is_file();
+        if let Some(backup) = &bridge_to_restore {
+            fs::metadata(backup)?;
+        }
 
         let any_changed = cli_rb.changed
             || desktop_rb.changed
             || settings_rb.changed
-            || bridge_to_remove.is_some();
+            || bridge_to_remove
+            || bridge_to_restore.is_some();
 
         if !any_changed && prior_stash.is_none() {
             return Ok(ApplyResult {
@@ -514,9 +545,11 @@ impl HarnessInstallerAdapter for ClaudeInstallerAdapter {
             cleanup_empty_dir(&backup_root);
         }
 
-        if let Some(ref bridge) = bridge_to_remove {
-            let _ = fs::remove_file(bridge);
-            if let Some(parent) = bridge.parent() {
+        if let Some(backup) = bridge_to_restore {
+            restore_bridge(&bridge_path, &backup)?;
+        } else if bridge_to_remove {
+            fs::remove_file(&bridge_path)?;
+            if let Some(parent) = bridge_path.parent() {
                 cleanup_empty_dir(parent);
             }
         }
@@ -1048,6 +1081,28 @@ fn build_claude_desktop_mcp_entry(
     JsonValue::Object(map)
 }
 
+fn check_bridge_path(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.is_file() => Err(FlockError::InvalidRequest(
+            "refusing non-regular bridge path".into(),
+        )),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
+fn backup_bridge(path: &Path, root: &Path) -> Result<String> {
+    let backup = root.join("flock-mcp-bridge.mjs.original");
+    atomic_write_bytes(&backup, &fs::read(path)?, Some(path), false)?;
+    Ok(backup.display().to_string())
+}
+
+fn restore_bridge(path: &Path, backup: &Path) -> Result<()> {
+    check_bridge_path(path)?;
+    atomic_write_bytes(path, &fs::read(backup)?, Some(backup), false)?;
+    Ok(())
+}
+
 fn write_executable_script(path: &Path, bytes: &[u8]) -> Result<()> {
     atomic_write_bytes(path, bytes, None, false)?;
     #[cfg(unix)]
@@ -1070,6 +1125,7 @@ struct JsonPatchPlan {
     leaf_container_existed_before: bool,
     original_bytes: Vec<u8>,
     proposed_bytes: Vec<u8>,
+    added_permissions: Option<Vec<String>>,
     changed: bool,
     diff_preview: String,
 }
@@ -1107,9 +1163,20 @@ fn prepare_json_object_patch(
         leaf_container_existed_before,
         original_bytes,
         proposed_bytes,
+        added_permissions: None,
         changed,
         diff_preview,
     })
+}
+
+fn missing_permissions(bytes: &[u8], path: &[&str], managed: &[&str]) -> Result<Vec<String>> {
+    let original = parse_json_object(bytes, "settings")?;
+    let entries = json_get_key_path(&original, path).and_then(JsonValue::as_array);
+    Ok(managed
+        .iter()
+        .filter(|entry| !entries.is_some_and(|a| a.iter().any(|v| v.as_str() == Some(**entry))))
+        .map(|entry| (*entry).to_owned())
+        .collect())
 }
 
 fn prepare_json_allowlist_patch(
@@ -1130,6 +1197,7 @@ fn prepare_json_allowlist_patch(
     let leaf_container_existed_before =
         existed_before && json_has_key_path(&original_bytes, array_path);
 
+    let added_permissions = missing_permissions(&original_bytes, array_path, managed_entries)?;
     let proposed_bytes =
         build_patched_json_allowlist_bytes(&original_bytes, array_path, managed_entries)?;
     let changed = !(existed_before && proposed_bytes == original_bytes);
@@ -1147,6 +1215,7 @@ fn prepare_json_allowlist_patch(
         leaf_container_existed_before,
         original_bytes,
         proposed_bytes,
+        added_permissions: Some(added_permissions),
         changed,
         diff_preview,
     })
@@ -1187,6 +1256,7 @@ fn new_stash_record(plan: &JsonPatchPlan, backup_file: Option<String>) -> FileSt
         parent_existed_before: plan.parent_existed_before,
         container_existed_before: plan.container_existed_before,
         leaf_container_existed_before: plan.leaf_container_existed_before,
+        added_permissions: plan.added_permissions.clone(),
         backup_file,
     }
 }
@@ -1202,6 +1272,14 @@ fn merge_stash_record(
         parent_existed_before: prev.parent_existed_before,
         container_existed_before: prev.container_existed_before,
         leaf_container_existed_before: prev.leaf_container_existed_before,
+        added_permissions: prev.added_permissions.map(|mut owned| {
+            for entry in plan.added_permissions.iter().flatten() {
+                if !owned.contains(entry) {
+                    owned.push(entry.clone());
+                }
+            }
+            owned
+        }),
         backup_file: prev.backup_file.or(new_backup),
     }
 }
@@ -1306,6 +1384,29 @@ fn prepare_json_allowlist_rollback(
     }
 
     let current_bytes = fs::read(path)?;
+    // Legacy records can establish ownership from the pre-install backup.
+    let owned = match stash {
+        Some(FileStashRecord {
+            added_permissions: Some(added),
+            ..
+        }) => added.clone(),
+        Some(record) if !record.existed_before => {
+            missing_permissions(&[], array_path, managed_entries)?
+        }
+        Some(record) => record
+            .backup_file
+            .as_ref()
+            .and_then(|p| fs::read(p).ok())
+            .and_then(|bytes| missing_permissions(&bytes, array_path, managed_entries).ok())
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let entries: Vec<_> = managed_entries
+        .iter()
+        .copied()
+        .filter(|entry| owned.iter().any(|s| s == entry))
+        .collect();
+    let managed_entries = entries.as_slice();
     let has_managed = json_array_contains_any(&current_bytes, array_path, managed_entries);
     if !has_managed && stash.is_none() {
         return Ok(JsonRollbackPlan {
@@ -1824,4 +1925,60 @@ pub fn classify_claude_processes(processes: &[String]) -> (bool, bool) {
     }
 
     (gui, cli)
+}
+
+#[cfg(test)]
+mod ownership_tests {
+    use super::*;
+
+    #[test]
+    fn rollback_preserves_preexisting_permissions_after_user_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let entries = &["existing", "added"];
+        fs::write(&path, br#"{"permissions":{"allow":["existing"]}}"#).unwrap();
+        let plan = prepare_json_allowlist_patch(
+            &path,
+            "settings",
+            &CLAUDE_PERMISSIONS_ARRAY_PATH,
+            entries,
+        )
+        .unwrap();
+        let backup = commit_json_plan(&plan, dir.path(), "before", &mut None).unwrap();
+        let record = new_stash_record(&plan, backup);
+        fs::write(
+            &path,
+            br#"{"permissions":{"allow":["existing","added","custom"]},"theme":"dark"}"#,
+        )
+        .unwrap();
+        let mut legacy = record.clone();
+        legacy.added_permissions = None;
+        for state in [record, legacy] {
+            let rb = prepare_json_allowlist_rollback(
+                &path,
+                "settings",
+                &CLAUDE_PERMISSIONS_ARRAY_PATH,
+                entries,
+                Some(&state),
+            )
+            .unwrap();
+            let restored: JsonValue = serde_json::from_slice(&rb.restored_bytes).unwrap();
+            assert_eq!(
+                restored["permissions"]["allow"],
+                serde_json::json!(["existing", "custom"])
+            );
+            assert_eq!(restored["theme"], "dark");
+        }
+    }
+
+    #[test]
+    fn bridge_backup_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bridge.mjs");
+        fs::write(&path, b"original").unwrap();
+        let backup = backup_bridge(&path, dir.path()).unwrap();
+        write_executable_script(&path, b"installed").unwrap();
+        restore_bridge(&path, Path::new(&backup)).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"original");
+    }
 }
