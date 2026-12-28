@@ -9,10 +9,14 @@ OLD_APP="$SWAP_DIR/previous.app"
 # Finish recovery even if logging fails, then return a failure status.
 result=0
 LOG_FILE=
-if [ -n "${FLOCK_LOG_DIR:-}" ] && [ ! -L "$FLOCK_LOG_DIR" ] &&
-   mkdir -p "$FLOCK_LOG_DIR" && [ ! -L "$FLOCK_LOG_DIR/update-sync.log" ] &&
-   { [ ! -e "$FLOCK_LOG_DIR/update-sync.log" ] || [ -f "$FLOCK_LOG_DIR/update-sync.log" ]; }; then
-  LOG_FILE="$FLOCK_LOG_DIR/update-sync.log"
+if [ -n "${FLOCK_LOG_DIR:-}" ] && [ ! -L "$FLOCK_LOG_DIR" ] && mkdir -p "$FLOCK_LOG_DIR"; then
+  candidate_log="$FLOCK_LOG_DIR/update-sync.log"
+  if [ ! -L "$candidate_log" ] && { [ ! -e "$candidate_log" ] || [ -f "$candidate_log" ]; }; then
+    LOG_FILE="$candidate_log"
+  else
+    printf 'Cannot append to %s\n' "$candidate_log" >&2
+    result=1
+  fi
 else
   printf 'Cannot create update log directory: %s\n' "${FLOCK_LOG_DIR:-<unset>}" >&2
   result=1
