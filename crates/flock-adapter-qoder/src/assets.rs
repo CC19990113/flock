@@ -46,9 +46,13 @@ impl HarnessAssetProvider for QoderAssetProvider {
 
     fn mcp_targets(&self, paths: &AssetPaths) -> Vec<McpScanTarget> {
         let layout = self.resolve_layout(paths);
+        let config_path = layout.settings_path();
+        if layout.is_forbidden_path(&config_path) {
+            return Vec::new();
+        }
         vec![McpScanTarget {
             harness: QODER_PEER_ID.to_string(),
-            config_path: layout.settings_path(),
+            config_path,
             format: McpConfigFormat::JsonMcpServers,
             root_key: "mcpServers".to_string(),
             takeover_supported: true,
@@ -57,17 +61,21 @@ impl HarnessAssetProvider for QoderAssetProvider {
     }
 
     fn skill_targets(&self, paths: &AssetPaths) -> Vec<SkillScanTarget> {
-        let layout = self.resolve_layout(paths);
+        let Some(skills_dir) = self.canonical_skill_dir(paths) else {
+            return Vec::new();
+        };
         vec![SkillScanTarget {
             harness: QODER_PEER_ID.to_string(),
-            skills_dir: layout.skills_dir(),
+            skills_dir,
             takeover_supported: true,
             source_note: None,
         }]
     }
 
     fn canonical_skill_dir(&self, paths: &AssetPaths) -> Option<PathBuf> {
-        Some(self.resolve_layout(paths).skills_dir())
+        let layout = self.resolve_layout(paths);
+        let dir = layout.skills_dir();
+        (!layout.is_forbidden_path(&dir)).then_some(dir)
     }
 
     fn is_host_bound_mcp(
@@ -194,5 +202,33 @@ fn transport_is_qoder_host_bound(transport: &McpTransport) -> bool {
             }
             headers.values().any(|v| contains_qoder_host_marker(v))
         }
+    }
+}
+
+#[cfg(test)]
+mod target_tests {
+    use super::*;
+
+    #[test]
+    fn forbidden_layout_exposes_no_asset_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let paths = AssetPaths::for_sandbox(
+            home.into(),
+            home.join("flock"),
+            home.join("dsh"),
+            home.join("gemini"),
+            home.join("repo"),
+        );
+        let provider =
+            QoderAssetProvider::with_layout(QoderLayout::from_roots(home, home.join("Qoder.app")));
+        assert!(provider.mcp_targets(&paths).is_empty());
+        assert!(provider.skill_targets(&paths).is_empty());
+        assert!(provider.canonical_skill_dir(&paths).is_none());
+
+        let normal = QoderAssetProvider::new();
+        assert_eq!(normal.mcp_targets(&paths).len(), 1);
+        assert_eq!(normal.skill_targets(&paths).len(), 1);
+        assert!(normal.canonical_skill_dir(&paths).is_some());
     }
 }

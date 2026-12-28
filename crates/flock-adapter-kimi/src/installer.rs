@@ -345,7 +345,7 @@ impl HarnessInstallerAdapter for KimiInstallerAdapter {
                 backup_path = Some(b_path.display().to_string());
             }
             if rb.delete_file {
-                let _ = fs::remove_file(&config_path);
+                remove_rollback_file(&config_path)?;
                 if rb.remove_parent_if_empty
                     && let Some(parent) = config_path.parent()
                 {
@@ -554,10 +554,7 @@ fn extract_bearer_header_token(obj: &Map<String, JsonValue>) -> Option<&str> {
         .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
         .and_then(|(_, v)| v.as_str())?
         .trim();
-    if raw.len() < 7 {
-        return None;
-    }
-    let (scheme, rest) = raw.split_at(7);
+    let (scheme, rest) = raw.split_at_checked(7)?;
     if !scheme.eq_ignore_ascii_case("bearer ") {
         return None;
     }
@@ -646,11 +643,39 @@ struct JsonRollbackPlan {
     diff_preview: String,
 }
 
+fn remove_rollback_file(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(std::io::Error::new(
+            e.kind(),
+            format!("failed to remove {} during rollback: {e}", path.display()),
+        )
+        .into()),
+    }
+}
+
 fn prepare_kimi_rollback(
     path: &Path,
     stash: Option<&KimiAdapterStash>,
 ) -> Result<JsonRollbackPlan> {
-    let existed_now = path.is_file();
+    let existed_now = match fs::metadata(path) {
+        Ok(meta) if meta.is_file() => true,
+        Ok(_) => {
+            return Err(FlockError::InvalidRequest(format!(
+                "cannot roll back {}: expected a regular file",
+                path.display()
+            )));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            return Err(std::io::Error::new(
+                e.kind(),
+                format!("failed to inspect {} during rollback: {e}", path.display()),
+            )
+            .into());
+        }
+    };
     if !existed_now {
         return Ok(JsonRollbackPlan {
             current_bytes_present: false,
@@ -819,4 +844,67 @@ pub fn classify_kimi_processes(processes: &[String]) -> (bool, bool) {
     }
 
     (false, cli)
+}
+
+#[cfg(test)]
+mod header_tests {
+    use super::*;
+
+    #[test]
+    fn malformed_multibyte_scheme_is_ignored() {
+        for raw in ["中文测", "🙂🙂"] {
+            let entry = serde_json::json!({"headers": {"Authorization": raw}});
+            assert_eq!(
+                extract_bearer_header_token(entry.as_object().unwrap()),
+                None
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod rollback_tests {
+    use super::*;
+
+    #[test]
+    fn rollback_delete_only_ignores_missing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config");
+        remove_rollback_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        let error = remove_rollback_file(&path).unwrap_err();
+        assert!(error.to_string().contains(&path.display().to_string()));
+    }
+
+    #[test]
+    fn rollback_preserves_stash_when_target_is_a_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let paths = InstallerPaths::for_sandbox(
+            home.into(),
+            home.join("flock"),
+            home.join("dsh"),
+            home.join("gemini"),
+            home.join("repo"),
+        );
+        let path = KimiLayout::from_installer_paths(&paths).mcp_json_path();
+        fs::create_dir_all(&path).unwrap();
+        let mut stash = load_stash(&paths).unwrap();
+        stash.adapters.insert(
+            KIMI_HARNESS_ID.to_string(),
+            serde_json::json!({
+                "applied_at": 0,
+                "config_path": path,
+                "existed_before": false,
+                "parent_existed_before": true
+            }),
+        );
+        save_stash(&paths, &stash).unwrap();
+        let before = fs::read(paths.stash_path()).unwrap();
+        let error = KimiInstallerAdapter::new()
+            .rollback(&paths, false, None)
+            .unwrap_err();
+        assert!(error.to_string().contains(&path.display().to_string()));
+        assert_eq!(fs::read(paths.stash_path()).unwrap(), before);
+    }
 }

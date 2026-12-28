@@ -334,7 +334,7 @@ impl HarnessInstallerAdapter for QoderInstallerAdapter {
         let settings_path = prior_stash
             .as_ref()
             .map(|s| Path::new(&s.config_path).to_path_buf())
-            .filter(|p| p.is_file() || !layout.settings_path().is_file())
+            .filter(|p| !matches!(p.try_exists(), Ok(false)) || !layout.settings_path().is_file())
             .unwrap_or_else(|| layout.settings_path());
 
         if layout.is_forbidden_path(&settings_path) {
@@ -384,7 +384,7 @@ impl HarnessInstallerAdapter for QoderInstallerAdapter {
                 backup_path = Some(b_path.display().to_string());
             }
             if rb.delete_file {
-                let _ = fs::remove_file(&settings_path);
+                remove_rollback_file(&settings_path)?;
                 if rb.remove_parent_if_empty
                     && let Some(parent) = settings_path.parent()
                 {
@@ -694,11 +694,39 @@ struct JsonRollbackPlan {
     diff_preview: String,
 }
 
+fn remove_rollback_file(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(std::io::Error::new(
+            e.kind(),
+            format!("failed to remove {} during rollback: {e}", path.display()),
+        )
+        .into()),
+    }
+}
+
 fn prepare_qoder_rollback(
     path: &Path,
     stash: Option<&QoderAdapterStash>,
 ) -> Result<JsonRollbackPlan> {
-    let existed_now = path.is_file();
+    let existed_now = match fs::metadata(path) {
+        Ok(meta) if meta.is_file() => true,
+        Ok(_) => {
+            return Err(FlockError::InvalidRequest(format!(
+                "cannot roll back {}: expected a regular file",
+                path.display()
+            )));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            return Err(std::io::Error::new(
+                e.kind(),
+                format!("failed to inspect {} during rollback: {e}", path.display()),
+            )
+            .into());
+        }
+    };
     if !existed_now {
         return Ok(JsonRollbackPlan {
             current_bytes_present: false,
@@ -906,4 +934,51 @@ fn basename_lower(token: &str) -> String {
     let trimmed = token.trim_matches(|c| c == '"' || c == '\'');
     let name = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
     name.to_ascii_lowercase()
+}
+
+#[cfg(test)]
+mod rollback_tests {
+    use super::*;
+
+    #[test]
+    fn rollback_delete_only_ignores_missing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config");
+        remove_rollback_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        let error = remove_rollback_file(&path).unwrap_err();
+        assert!(error.to_string().contains(&path.display().to_string()));
+    }
+
+    #[test]
+    fn rollback_preserves_stash_when_target_is_a_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let paths = InstallerPaths::for_sandbox(
+            home.into(),
+            home.join("flock"),
+            home.join("dsh"),
+            home.join("gemini"),
+            home.join("repo"),
+        );
+        let path = QoderLayout::from_installer_paths(&paths).settings_path();
+        fs::create_dir_all(&path).unwrap();
+        let mut stash = load_stash(&paths).unwrap();
+        stash.adapters.insert(
+            QODER_HARNESS_ID.to_string(),
+            serde_json::json!({
+                "applied_at": 0,
+                "config_path": path,
+                "existed_before": false,
+                "parent_existed_before": true
+            }),
+        );
+        save_stash(&paths, &stash).unwrap();
+        let before = fs::read(paths.stash_path()).unwrap();
+        let error = QoderInstallerAdapter::new()
+            .rollback(&paths, false, None)
+            .unwrap_err();
+        assert!(error.to_string().contains(&path.display().to_string()));
+        assert_eq!(fs::read(paths.stash_path()).unwrap(), before);
+    }
 }

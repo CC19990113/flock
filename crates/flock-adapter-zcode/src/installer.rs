@@ -337,7 +337,7 @@ impl HarnessInstallerAdapter for ZCodeInstallerAdapter {
                 backup_path = Some(b_path.display().to_string());
             }
             if rb.delete_file {
-                let _ = fs::remove_file(&config_path);
+                remove_rollback_file(&config_path)?;
                 if rb.remove_parent_if_empty
                     && let Some(parent) = config_path.parent()
                 {
@@ -635,11 +635,39 @@ struct JsonRollbackPlan {
     diff_preview: String,
 }
 
+fn remove_rollback_file(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(std::io::Error::new(
+            e.kind(),
+            format!("failed to remove {} during rollback: {e}", path.display()),
+        )
+        .into()),
+    }
+}
+
 fn prepare_zcode_rollback(
     path: &Path,
     stash: Option<&ZCodeAdapterStash>,
 ) -> Result<JsonRollbackPlan> {
-    let existed_now = path.is_file();
+    let existed_now = match fs::metadata(path) {
+        Ok(meta) if meta.is_file() => true,
+        Ok(_) => {
+            return Err(FlockError::InvalidRequest(format!(
+                "cannot roll back {}: expected a regular file",
+                path.display()
+            )));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            return Err(std::io::Error::new(
+                e.kind(),
+                format!("failed to inspect {} during rollback: {e}", path.display()),
+            )
+            .into());
+        }
+    };
     if !existed_now {
         return Ok(JsonRollbackPlan {
             current_bytes_present: false,
@@ -855,4 +883,51 @@ pub fn classify_zcode_processes(processes: &[String]) -> (bool, bool) {
     }
 
     (gui, cli)
+}
+
+#[cfg(test)]
+mod rollback_tests {
+    use super::*;
+
+    #[test]
+    fn rollback_delete_only_ignores_missing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config");
+        remove_rollback_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        let error = remove_rollback_file(&path).unwrap_err();
+        assert!(error.to_string().contains(&path.display().to_string()));
+    }
+
+    #[test]
+    fn rollback_preserves_stash_when_target_is_a_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let paths = InstallerPaths::for_sandbox(
+            home.into(),
+            home.join("flock"),
+            home.join("dsh"),
+            home.join("gemini"),
+            home.join("repo"),
+        );
+        let path = ZCodeLayout::from_installer_paths(&paths).cli_config_path();
+        fs::create_dir_all(&path).unwrap();
+        let mut stash = load_stash(&paths).unwrap();
+        stash.adapters.insert(
+            ZCODE_HARNESS_ID.to_string(),
+            serde_json::json!({
+                "applied_at": 0,
+                "config_path": path,
+                "existed_before": false,
+                "parent_existed_before": true
+            }),
+        );
+        save_stash(&paths, &stash).unwrap();
+        let before = fs::read(paths.stash_path()).unwrap();
+        let error = ZCodeInstallerAdapter::new()
+            .rollback(&paths, false, None)
+            .unwrap_err();
+        assert!(error.to_string().contains(&path.display().to_string()));
+        assert_eq!(fs::read(paths.stash_path()).unwrap(), before);
+    }
 }

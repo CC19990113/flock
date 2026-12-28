@@ -736,7 +736,9 @@ pub(crate) async fn run_qoder_command_with_delivery(
     let stderr = child.stderr.take();
 
     // Drain stderr concurrently (bounded to 256 KiB) so pipe buffers never deadlock.
-    let stderr_task = tokio::spawn(async move {
+    // Dropping the outer future also aborts the pipe reader.
+    let mut stderr_task = tokio::task::JoinSet::new();
+    stderr_task.spawn(async move {
         let mut buf = Vec::new();
         if let Some(mut err) = stderr {
             let mut chunk = [0u8; 4096];
@@ -760,6 +762,18 @@ pub(crate) async fn run_qoder_command_with_delivery(
     let started = tokio::time::Instant::now();
     let overall_cap = flock_core::cli_wall_cap(timeout);
     let overall_deadline = started + overall_cap;
+    // A descendant can inherit stderr and keep the pipe open past CLI exit.
+    let finish_stderr = async move {
+        let deadline =
+            overall_deadline.min(tokio::time::Instant::now() + Duration::from_millis(250));
+        match tokio::time::timeout_at(deadline, stderr_task.join_next()).await {
+            Ok(Some(Ok(text))) => text,
+            _ => {
+                stderr_task.shutdown().await;
+                String::new()
+            }
+        }
+    };
     let mut idle_deadline = started + timeout;
     let mut lines = BufReader::new(stdout).lines();
 
@@ -791,18 +805,16 @@ pub(crate) async fn run_qoder_command_with_delivery(
             }
             Ok(Ok(None)) => break,
             Ok(Err(e)) => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                stderr_task.abort();
+                let _ = tokio::time::timeout_at(overall_deadline, child.kill()).await;
+                let _ = finish_stderr.await;
                 return Err(FlockError::Internal(format!(
                     "qoder process wait error: {e}"
                 )));
             }
             Err(_) => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                stderr_task.abort();
                 let now = tokio::time::Instant::now();
+                let _ = tokio::time::timeout_at(overall_deadline, child.kill()).await;
+                let _ = finish_stderr.await;
                 if now >= overall_deadline {
                     return Err(FlockError::Internal(format!(
                         "qoder CLI timed out after {}s overall",
@@ -817,29 +829,30 @@ pub(crate) async fn run_qoder_command_with_delivery(
         }
     }
 
-    let wait_budget = timeout.min(Duration::from_secs(30));
-    let status = match tokio::time::timeout(wait_budget, child.wait()).await {
+    let now = tokio::time::Instant::now();
+    let wait_deadline = idle_deadline
+        .min(overall_deadline)
+        .min(now + Duration::from_secs(30));
+    let status = match tokio::time::timeout_at(wait_deadline, child.wait()).await {
         Ok(Ok(status)) => status,
         Ok(Err(e)) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            stderr_task.abort();
+            let _ = tokio::time::timeout_at(overall_deadline, child.kill()).await;
+            let _ = finish_stderr.await;
             return Err(FlockError::Internal(format!(
                 "qoder process wait error: {e}"
             )));
         }
         Err(_) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            stderr_task.abort();
+            let _ = tokio::time::timeout_at(overall_deadline, child.kill()).await;
+            let _ = finish_stderr.await;
             return Err(FlockError::Internal(format!(
                 "qoder CLI timed out after {}s waiting for exit",
-                wait_budget.as_secs()
+                wait_deadline.saturating_duration_since(now).as_secs()
             )));
         }
     };
 
-    let stderr_text = stderr_task.await.unwrap_or_default();
+    let stderr_text = finish_stderr.await;
 
     finish_command(parser, status, &raw_stdout, &stderr_text, ui_tx, was_sent)
 }

@@ -42,11 +42,9 @@ use tokio::sync::{Notify, broadcast};
 /// `RunState::Idle` when dropped (including on cancellation or error).
 pub struct BusySessionGuard {
     active_sessions: Arc<StdMutex<HashSet<(String, String)>>>,
-    key: (String, String),
+    owned_keys: StdMutex<Vec<(String, String)>>,
     peer_id: String,
     workspace_path: Option<String>,
-    discovered_sid: Arc<StdMutex<Option<String>>>,
-    actual_session_id: Option<String>,
     store: Option<FlockStore>,
     ui_tx: Option<broadcast::Sender<WsUiEvent>>,
     queue_notify: Option<Arc<Notify>>,
@@ -54,55 +52,61 @@ pub struct BusySessionGuard {
 }
 
 impl BusySessionGuard {
-    fn set_actual_session_id(&mut self, sid: String) {
-        if !sid.trim().is_empty() {
-            self.actual_session_id = Some(sid);
-        }
-    }
-
-    fn discovered_sid_handle(&self) -> Arc<StdMutex<Option<String>>> {
-        Arc::clone(&self.discovered_sid)
-    }
-}
-
-impl Drop for BusySessionGuard {
-    fn drop(&mut self) {
-        let disc = self
-            .discovered_sid
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-
-        {
-            let mut set = self
+    fn claim_session(&self, sid: &str) -> bool {
+        let key = (self.peer_id.clone(), sid.to_owned());
+        if sid.is_empty()
+            || !self
                 .active_sessions
                 .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            set.remove(&self.key);
-            if let Some(ref sid) = disc {
-                set.remove(&(self.peer_id.clone(), sid.clone()));
-            }
-            if let Some(ref sid) = self.actual_session_id {
-                set.remove(&(self.peer_id.clone(), sid.clone()));
-            }
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key.clone())
+        {
+            return false;
         }
+        self.owned_keys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(key);
+        true
+    }
 
-        let target_sid = self
-            .actual_session_id
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| disc.as_deref().filter(|s| !s.trim().is_empty()))
-            .or_else(|| (!self.is_new_placeholder).then_some(self.key.1.as_str()));
-
-        if let Some(sid) = target_sid {
+    fn on_session_discovered(&self, sid: &str) {
+        let sid = sid.trim();
+        if self.claim_session(sid) {
             emit_session_state_with(
                 self.store.as_ref(),
                 self.ui_tx.as_ref(),
                 &self.peer_id,
                 sid,
                 self.workspace_path.as_deref(),
+                RunState::Busy,
+            );
+        }
+    }
+}
+
+impl Drop for BusySessionGuard {
+    fn drop(&mut self) {
+        let keys = self.owned_keys.get_mut().unwrap_or_else(|e| e.into_inner());
+        // Publish Idle before releasing ownership so a newer Busy cannot be overwritten.
+        for (peer_id, sid) in keys.iter().skip(usize::from(self.is_new_placeholder)) {
+            emit_session_state_with(
+                self.store.as_ref(),
+                self.ui_tx.as_ref(),
+                peer_id,
+                sid,
+                self.workspace_path.as_deref(),
                 RunState::Idle,
             );
+        }
+        {
+            let mut active = self
+                .active_sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for key in keys {
+                active.remove(key);
+            }
         }
 
         if let Some(ref notify) = self.queue_notify {
@@ -254,11 +258,9 @@ impl GrokRuntimeAdapter {
         }
         Some(BusySessionGuard {
             active_sessions: Arc::clone(&self.active_sessions),
-            key,
+            owned_keys: StdMutex::new(vec![key]),
             peer_id: peer_id.to_string(),
             workspace_path,
-            discovered_sid: Arc::new(StdMutex::new(None)),
-            actual_session_id: None,
             store: self.store.clone(),
             ui_tx: self.ui_tx.clone(),
             queue_notify: self.queue_notify.clone(),
@@ -300,11 +302,13 @@ impl GrokRuntimeAdapter {
 
     fn layout_fingerprint(layout: &GrokLayout) -> Vec<(PathBuf, i64, i64)> {
         let global_db = layout.global_state_db_path();
-        let global_wal = PathBuf::from(format!("{}-wal", global_db.display()));
+        let mut global_wal = global_db.as_os_str().to_owned();
+        global_wal.push("-wal");
+        let global_wal = PathBuf::from(global_wal);
         vec![
             Self::stat_stamp(&global_db),
             Self::stat_stamp(&global_wal),
-            Self::stat_stamp(&layout.user_data_dir.join("workspaceStorage")),
+            Self::stat_stamp(&layout.workspace_storage_dir()),
             Self::stat_stamp(&layout.cursor_dir.join("projects")),
             Self::stat_stamp(&layout.cursor_dir.join("acp-sessions")),
         ]
@@ -682,7 +686,7 @@ impl HarnessRuntimeAdapter for GrokRuntimeAdapter {
         };
 
         let cwd = resolve_dispatch_cwd(&req, &self.layout.cursor_dir);
-        let Some(mut guard) = self.try_acquire_busy_guard(
+        let Some(guard) = self.try_acquire_busy_guard(
             &req.peer.id,
             &req.session_key,
             cwd.clone(),
@@ -722,36 +726,7 @@ impl HarnessRuntimeAdapter for GrokRuntimeAdapter {
 
         let first_msg = req.messages.first();
         let search_dirs = self.search_dirs();
-        let discovered_handle = guard.discovered_sid_handle();
-        let active_sessions_ref = Arc::clone(&self.active_sessions);
-        let peer_id_cb = req.peer.id.clone();
-        let cwd_cb = cwd.clone();
-        let store_cb = self.store.clone();
-        let ui_tx_cb = self.ui_tx.clone();
-        let on_session_discovered = move |sid: &str| {
-            let trimmed = sid.trim();
-            if trimmed.is_empty() {
-                return;
-            }
-            {
-                let mut disc = discovered_handle.lock().unwrap_or_else(|e| e.into_inner());
-                *disc = Some(trimmed.to_string());
-            }
-            {
-                let mut set = active_sessions_ref
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                set.insert((peer_id_cb.clone(), trimmed.to_string()));
-            }
-            emit_session_state_with(
-                store_cb.as_ref(),
-                ui_tx_cb.as_ref(),
-                &peer_id_cb,
-                trimmed,
-                cwd_cb.as_deref(),
-                RunState::Busy,
-            );
-        };
+        let on_session_discovered = |sid: &str| guard.on_session_discovered(sid);
 
         let effective_timeout = req
             .timeout_secs
@@ -783,7 +758,7 @@ impl HarnessRuntimeAdapter for GrokRuntimeAdapter {
                     req.session_key.clone()
                 }
             });
-        guard.set_actual_session_id(actual_session_id.clone());
+        guard.claim_session(actual_session_id.trim());
 
         // Anti-echo (`skip_stdout_if_sent_via_flock_send`): if Grok Build already posted into
         // the room via `flock_send` during this turn, suppress duplicate stdout `direct_reply`.
@@ -1010,6 +985,28 @@ fn apply_session_filter(sessions: &mut Vec<SessionRef>, filter: &SessionFilter) 
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn fingerprint_tracks_non_utf8_wal_paths() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut layout = GrokLayout::from_roots(dir.path(), dir.path().join(".cursor"));
+        layout.user_data_dir = dir.path().join(std::ffi::OsStr::from_bytes(b"data-\xff"));
+        let wal = layout.global_storage_dir().join("state.vscdb-wal");
+        let stamps = GrokRuntimeAdapter::layout_fingerprint(&layout);
+        assert!(stamps.iter().any(|(path, _, _)| path == &wal));
+    }
+
+    #[test]
+    fn fingerprint_tracks_user_workspace_storage() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = GrokLayout::from_roots(dir.path(), dir.path().join(".cursor"));
+        let before = GrokRuntimeAdapter::layout_fingerprint(&layout);
+        std::fs::create_dir_all(layout.workspace_storage_dir()).unwrap();
+        assert_ne!(before, GrokRuntimeAdapter::layout_fingerprint(&layout));
+    }
+
     #[test]
     fn matches_verbatim_windows_paths_without_matching_children() {
         assert!(workspace_matches(r"\\?\D:\Work\Repo\", "d:/work/repo"));
@@ -1026,5 +1023,63 @@ mod tests {
             r"\\?\UNC\host\share\app",
             "//host/share/app2"
         ));
+    }
+}
+
+#[cfg(test)]
+mod busy_tests {
+    use super::*;
+
+    #[test]
+    fn final_sid_cannot_release_another_dispatch() {
+        let (tx, mut rx) = broadcast::channel(8);
+        let adapter = GrokRuntimeAdapter::new().with_ui_tx(tx);
+        let owner = adapter
+            .try_acquire_busy_guard("peer", "held", None, false)
+            .unwrap();
+        let guard = adapter
+            .try_acquire_busy_guard("peer", "placeholder", None, true)
+            .unwrap();
+        guard.on_session_discovered("held");
+        assert!(!guard.claim_session("held"));
+        drop(guard);
+        assert!(adapter.is_session_busy("peer", "held"));
+        assert!(!adapter.is_session_busy("peer", "placeholder"));
+        assert!(rx.try_recv().is_err());
+        drop(owner);
+        assert!(!adapter.is_session_busy("peer", "held"));
+    }
+
+    #[test]
+    fn drop_releases_every_owned_sid_once() {
+        let (tx, mut rx) = broadcast::channel(8);
+        let adapter = GrokRuntimeAdapter::new().with_ui_tx(tx);
+        let guard = adapter
+            .try_acquire_busy_guard("peer", "original", None, false)
+            .unwrap();
+        for sid in ["first", "second", "first"] {
+            guard.on_session_discovered(sid);
+            assert!(adapter.is_session_busy("peer", sid));
+        }
+        assert!(guard.claim_session("final"));
+        drop(guard);
+        for sid in ["original", "first", "second", "final"] {
+            assert!(!adapter.is_session_busy("peer", sid));
+        }
+        for (sid, state) in [
+            ("first", RunState::Busy),
+            ("second", RunState::Busy),
+            ("original", RunState::Idle),
+            ("first", RunState::Idle),
+            ("second", RunState::Idle),
+            ("final", RunState::Idle),
+        ] {
+            let WsUiEvent::SessionUpdated(session) = rx.try_recv().unwrap() else {
+                panic!("expected session state");
+            };
+            assert_eq!(session.session_id, sid);
+            assert_eq!(session.run_state, state);
+        }
+        assert!(rx.try_recv().is_err());
     }
 }

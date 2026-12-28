@@ -202,21 +202,44 @@ pub(crate) fn is_session_file(session_dir: &Path, file: &Path) -> bool {
 /// Reads the Kimi session index strictly read-only, returning valid entries.
 /// Duplicate `session_id` rows keep the latest entry (append-only index semantics).
 pub fn read_kimi_session_index(kimi_home: &Path) -> HashMap<String, KimiIndexEntry> {
+    scan_session_index(kimi_home).0
+}
+
+/// A partial scan is useful for display, but cannot establish that a SID is new.
+pub(crate) fn read_kimi_session_index_checked(
+    kimi_home: &Path,
+) -> Option<HashMap<String, KimiIndexEntry>> {
+    let (entries, complete) = scan_session_index(kimi_home);
+    complete.then_some(entries)
+}
+
+fn scan_session_index(kimi_home: &Path) -> (HashMap<String, KimiIndexEntry>, bool) {
     let index_path = kimi_home.join("session_index.jsonl");
     let Some(root) = SessionRoot::new(&kimi_home.join("sessions")) else {
-        return HashMap::new();
+        return (HashMap::new(), false);
     };
     let Ok(file) = fs::File::open(index_path) else {
-        return HashMap::new();
+        return (HashMap::new(), false);
     };
     let mut lines = JsonlReader::new(file);
     let mut map = HashMap::new();
-    while let Ok(Some((_, raw_line))) = lines.next_line() {
+    let mut complete = true;
+    loop {
+        let raw_line = match lines.next_line() {
+            Ok(Some((_, line))) => line,
+            Ok(None) => break,
+            Err(_) => return (map, false),
+        };
+        // The tolerant reader replaces invalid UTF-8, which can change a workspace.
+        if matches!(raw_line, Cow::Owned(_)) {
+            complete = false;
+        }
         let line = raw_line.trim();
         if line.is_empty() {
             continue;
         }
         let Ok(val) = serde_json::from_str::<Value>(line) else {
+            complete = false;
             continue;
         };
         let Some(sid) = string_field(&val, "sessionId")
@@ -225,6 +248,7 @@ pub fn read_kimi_session_index(kimi_home: &Path) -> HashMap<String, KimiIndexEnt
             .map(str::trim)
             .filter(|s| validate_session_id(s))
         else {
+            complete = false;
             continue;
         };
         let Some(session_dir) = string_field(&val, "sessionDir")
@@ -233,6 +257,7 @@ pub fn read_kimi_session_index(kimi_home: &Path) -> HashMap<String, KimiIndexEnt
             .filter(|s| !s.is_empty())
             .and_then(|dir| root.resolve_dir(&kimi_home.join(dir)))
         else {
+            complete = false;
             continue;
         };
         let work_dir = string_field(&val, "workDir")
@@ -250,7 +275,7 @@ pub fn read_kimi_session_index(kimi_home: &Path) -> HashMap<String, KimiIndexEnt
             },
         );
     }
-    map
+    (map, complete && lines.is_complete())
 }
 
 /// Reads `<session_dir>/state.json` strictly read-only, returning `None` if absent or unreadable.
