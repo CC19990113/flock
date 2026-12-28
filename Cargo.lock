@@ -1377,6 +1377,7 @@ dependencies = [
  "flock-sessiongraph",
  "flock-store",
  "flock-sync",
+ "flock-worktree",
  "futures-util",
  "rcgen",
  "reqwest 0.12.28",
@@ -1473,6 +1474,17 @@ dependencies = [
  "unicode-normalization",
  "uuid",
  "zstd",
+]
+
+[[package]]
+name = "flock-worktree"
+version = "0.4.0-beta.6"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "toml",
 ]
 
 [[package]]
