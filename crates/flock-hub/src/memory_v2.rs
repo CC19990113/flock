@@ -46,6 +46,8 @@ use tempfile::NamedTempFile;
 pub const DEFAULT_STALENESS_DAYS: u64 = 30;
 pub const CONTEXT_TOKEN_LIMIT: usize = 1_000;
 const INDEX: &str = "MEMORY.md";
+const SYNC_PENDING: &str =
+    "Markdown published. SQLite memory sync failed, retry with SessionGraph index.";
 const COMPACT: &str = "<!-- compact -->";
 const DAY_MS: u64 = 86_400_000;
 const SCOPES: [&str; 4] = ["global", "workspace", "agent", "shared"];
@@ -94,6 +96,7 @@ pub struct VaultNote {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VaultUpsertRequest {
     #[serde(default = "new_id")]
     pub id: String,
@@ -131,6 +134,14 @@ pub struct VaultListQuery {
     pub limit: Option<usize>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VaultDeleteQuery {
+    scope: Option<String>,
+    workspace: Option<String>,
+    agent: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryVaultSnapshot {
     pub notes: Vec<VaultNote>,
@@ -161,6 +172,7 @@ pub struct MemoryVaultSaveResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct ConsolidateRequest {
     pub scope: Option<String>,
     #[serde(alias = "type")]
@@ -236,6 +248,7 @@ pub struct ContextResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MaintenanceRequest {
     pub action: String,
     pub days: Option<u64>,
@@ -383,8 +396,8 @@ fn scope_dir(scope: &str) -> &str {
 
 fn checked_limit(limit: Option<usize>) -> Result<usize> {
     let limit = limit.unwrap_or(200);
-    if limit > 200 {
-        return Err(MemoryError::bad("limit must be at most 200"));
+    if !(1..=200).contains(&limit) {
+        return Err(MemoryError::bad("limit must be between 1 and 200"));
     }
     Ok(limit)
 }
@@ -531,26 +544,106 @@ fn metadata(path: &FsPath) -> Result<Option<fs::Metadata>> {
     Ok(Some(meta))
 }
 
+fn check_path(root: &FsPath, path: &FsPath) -> Result<()> {
+    vault::check_vault_path(root, path).map_err(|err| match err {
+        vault::VaultError::InvalidPath(_) => MemoryError::conflict("unsafe vault path"),
+        other => other.into(),
+    })
+}
+
+fn directory_exists(path: &FsPath) -> Result<bool> {
+    match metadata(path)? {
+        None => Ok(false),
+        Some(m) if m.is_dir() => Ok(true),
+        Some(_) => Err(MemoryError::conflict("vault directory is blocked")),
+    }
+}
+
+fn read_vault_file(root: &FsPath, path: &FsPath) -> Result<Vec<u8>> {
+    check_path(root, path)?;
+    vault::retry_sharing(|| fs::read(path)).map_err(Into::into)
+}
+
 type Notes = BTreeMap<String, VaultNote>;
 type Indexes = BTreeMap<PathBuf, String>;
 
 #[derive(Default)]
 struct Image {
+    scanned_at: i64,
     notes: Notes,
+    named_dirs: BTreeSet<String>,
     indexes: Indexes,
     // Keep the digest of non-UTF-8 derived files for optimistic replacement.
     damaged_indexes: BTreeMap<PathBuf, String>,
     warnings: Vec<String>,
 }
 
+enum IfMatch<'a> {
+    Any,
+    Tags(Vec<&'a str>),
+}
+
+impl<'a> IfMatch<'a> {
+    fn parse(value: &'a str) -> Result<Self> {
+        let invalid = || MemoryError::bad("invalid If-Match header");
+        let mut rest = value.trim();
+        if rest == "*" {
+            return Ok(Self::Any);
+        }
+        let mut tags = Vec::new();
+        loop {
+            // A comma inside a quoted entity tag is data, never a separator.
+            if let Some(quoted) = rest.strip_prefix('"') {
+                let (tag, tail) = quoted.split_once('"').ok_or_else(invalid)?;
+                if tag.is_empty() || tag.bytes().any(|b| b <= b' ' || b == 0x7f) {
+                    return Err(invalid());
+                }
+                tags.push(tag);
+                rest = tail.trim_start();
+            } else {
+                // Direct callers also supply the unquoted vault digest.
+                let end = rest.find(',').unwrap_or(rest.len());
+                let tag = rest[..end].trim_end();
+                if tag.is_empty()
+                    || !tag
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-._:".contains(&b))
+                {
+                    return Err(invalid());
+                }
+                tags.push(tag);
+                rest = &rest[end..];
+            }
+            if rest.is_empty() {
+                return Ok(Self::Tags(tags));
+            }
+            rest = rest.strip_prefix(',').ok_or_else(invalid)?.trim_start();
+        }
+    }
+}
+
 impl Image {
-    fn read_index(&mut self, dir: &FsPath) -> Result<()> {
+    fn check_aliases(&self, notes: &Notes) -> Result<()> {
+        // Include empty scope directories and IDs across different note types.
+        let mut dirs = self.named_dirs.clone();
+        for n in notes.values() {
+            if let Some(name) = n.workspace.as_ref().or(n.agent.as_ref()) {
+                dirs.insert(format!("{}/{}", scope_dir(&n.scope), name));
+            }
+        }
+        let names: Vec<_> = dirs.into_iter().chain(notes.keys().cloned()).collect();
+        flock_sync::filter::check_path_collisions(&names).map_err(|_| {
+            MemoryError::conflict("vault path differs only in case or Unicode normalization")
+        })
+    }
+
+    fn read_index(&mut self, root: &FsPath, dir: &FsPath) -> Result<()> {
         let path = dir.join(INDEX);
         if let Some(meta) = metadata(&path)? {
             if !meta.is_file() {
                 return Err(MemoryError::conflict("vault index is not a regular file"));
             }
-            let raw = vault::retry_sharing(|| fs::read(&path))?;
+            let raw = read_vault_file(root, &path)?;
             let text = String::from_utf8(raw).unwrap_or_else(|err| {
                 self.damaged_indexes
                     .insert(dir.to_owned(), vault::etag_for_bytes(err.as_bytes()));
@@ -563,12 +656,14 @@ impl Image {
         Ok(())
     }
     fn read_scope(&mut self, root: &FsPath, dir: &FsPath, depth: u8, now: i64) -> Result<()> {
-        if metadata(dir)?.is_none() {
+        check_path(root, dir)?;
+        if !directory_exists(dir)? {
             return Ok(());
         }
         if depth > 0 {
-            self.read_index(dir)?;
+            self.read_index(root, dir)?;
         }
+        check_path(root, dir)?;
         for entry in fs::read_dir(dir)? {
             let path = entry?.path();
             if depth > 0 && path.file_name().is_some_and(|f| f == INDEX) {
@@ -577,13 +672,35 @@ impl Image {
             let Some(meta) = metadata(&path)? else {
                 continue;
             };
+            if depth == 1
+                && !meta.is_dir()
+                && path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|name| KINDS.contains(&name))
+            {
+                return Err(MemoryError::conflict("vault type directory is blocked"));
+            }
             if depth > 0 && meta.is_dir() {
                 let name = path
                     .file_name()
                     .and_then(|s| s.to_str())
                     .ok_or_else(|| MemoryError::bad("invalid directory"))?;
                 component(name, "scope")?;
+                if depth == 2 {
+                    self.named_dirs.insert(
+                        path.strip_prefix(root)
+                            .unwrap()
+                            .to_string_lossy()
+                            .replace('\\', "/"),
+                    );
+                }
                 if depth == 1 && !KINDS.contains(&name) {
+                    if KINDS.iter().any(|kind| name.eq_ignore_ascii_case(kind)) {
+                        return Err(MemoryError::conflict(
+                            "vault type directory differs only in case",
+                        ));
+                    }
                     continue;
                 }
                 self.read_scope(root, &path, depth - 1, now)?;
@@ -595,7 +712,7 @@ impl Image {
                     ));
                     continue;
                 }
-                let raw = vault::retry_sharing(|| fs::read(&path))?;
+                let raw = read_vault_file(root, &path)?;
                 let note = std::str::from_utf8(&raw)
                     .ok()
                     .and_then(|text| VaultNote::parse(text, now).ok());
@@ -628,10 +745,20 @@ impl Image {
         for n in self.notes.values() {
             manifest.push_str(&n.etag);
         }
-        if let Some(digest) = self.damaged_indexes.get(root) {
-            manifest.push_str(digest);
+        // Include every derived index, even an unreadable one. Components
+        // cannot contain newlines, and paths are independent of the host root.
+        for (dir, index) in &self.indexes {
+            let relative = dir.strip_prefix(root).expect("index inside vault");
+            manifest.push('\n');
+            manifest.push_str(&relative.to_string_lossy().replace('\\', "/"));
+            manifest.push('\n');
+            if let Some(digest) = self.damaged_indexes.get(dir) {
+                manifest.push_str(digest);
+            } else {
+                // Include exact index bytes, even when only line endings change.
+                manifest.push_str(blake3::hash(index.as_bytes()).to_hex().as_str());
+            }
         }
-        manifest.push_str(self.root_index(root));
         vault::etag_for_content(&manifest)
     }
 
@@ -639,20 +766,18 @@ impl Image {
         &self,
         root: &FsPath,
         note: Option<&VaultNote>,
-        condition: Option<&str>,
+        condition: Option<IfMatch<'_>>,
     ) -> Result<()> {
-        if let Some(header) = condition {
-            if header.contains(',') && header.split(',').any(|tag| tag.trim() == "*") {
-                return Err(MemoryError::bad("If-Match wildcard must be used alone"));
-            }
-            let snapshot = self.etag(root);
-            if !header.split(',').map(str::trim).any(|v| {
-                let tag = v
-                    .strip_prefix('"')
-                    .and_then(|s| s.strip_suffix('"'))
-                    .unwrap_or(v);
-                tag == snapshot || note.is_some_and(|n| v == "*" || tag == n.etag)
-            }) {
+        if let Some(condition) = condition {
+            let matches = match condition {
+                IfMatch::Any => note.is_some(),
+                IfMatch::Tags(tags) => {
+                    let snapshot = self.etag(root);
+                    tags.iter()
+                        .any(|tag| *tag == snapshot || note.is_some_and(|n| *tag == n.etag))
+                }
+            };
+            if !matches {
                 return Err(MemoryError::new(
                     StatusCode::PRECONDITION_FAILED,
                     "If-Match failed (412). Refresh the ETag and retry. Concurrent changes on disk may return 409.",
@@ -679,6 +804,34 @@ fn warnings(index: &str, dir: &FsPath) -> Option<String> {
         })
 }
 
+fn link_label(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if matches!(
+            ch,
+            '\\' | '[' | ']' | '*' | '_' | '`' | '<' | '>' | '&' | '~'
+        ) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn link_target(path: &FsPath) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    for ch in path.to_string_lossy().chars() {
+        match ch {
+            '\\' => out.push('/'),
+            '/' | '-' | '.' | '_' | '~' => out.push(ch),
+            c if !c.is_ascii() || c.is_ascii_alphanumeric() => out.push(c),
+            c => write!(&mut out, "%{:02X}", c as u8).unwrap(),
+        }
+    }
+    out
+}
+
 fn render_index(
     dir: &FsPath,
     notes: &[&VaultNote],
@@ -692,16 +845,12 @@ fn render_index(
     }
     for (i, n) in notes.iter().enumerate() {
         let file = n.path(root);
-        let link = file
-            .strip_prefix(dir)
-            .unwrap()
-            .to_string_lossy()
-            .replace('\\', "/");
+        let link = link_target(file.strip_prefix(dir).unwrap());
         if compact {
             // Group links on a line and reserve space for an overflow count.
             // Nothing is dropped from the underlying notes.
             let prefix = if i % 8 == 0 { "- " } else { " · " };
-            let entry = format!("{prefix}[{}](<{link}>)", n.id);
+            let entry = format!("{prefix}[{}](<{link}>)", link_label(&n.id));
             if i >= (MEMORY_MAX_LINES - 2) * 8 || text.len() + entry.len() + 64 > MEMORY_MAX_BYTES {
                 if !text.ends_with('\n') {
                     text.push('\n');
@@ -715,7 +864,7 @@ fn render_index(
             }
         } else {
             let title = if n.title.is_empty() { &n.id } else { &n.title };
-            let title = title.replace(['\r', '\n'], " ");
+            let title = link_label(&title.replace(['\r', '\n'], " "));
             text.push_str(&format!("- [{}] [{title}](<{link}>)\n", n.kind));
             if i >= MEMORY_MAX_LINES || text.len() > MEMORY_MAX_BYTES {
                 return Err(MemoryError::new(
@@ -737,9 +886,11 @@ struct Change {
     // Only roll back bytes that are still ours.
     replacement: Option<String>,
 }
-fn stage(path: &FsPath, bytes: &[u8]) -> io::Result<NamedTempFile> {
+fn stage(root: &FsPath, path: &FsPath, bytes: &[u8]) -> vault::Result<NamedTempFile> {
     let dir = path.parent().unwrap();
+    vault::check_vault_path(root, path)?;
     fs::create_dir_all(dir)?;
+    vault::check_vault_path(root, path)?;
     let mut file = NamedTempFile::new_in(dir)?;
     file.write_all(bytes)?;
     file.as_file().sync_all()?;
@@ -778,13 +929,34 @@ fn prior_bytes(path: &FsPath) -> Result<Option<Vec<u8>>> {
     Ok(Some(vault::retry_sharing(|| fs::read(path))?))
 }
 
-fn publish(root: &FsPath, mut changes: Vec<Change>) -> Result<()> {
+fn publish<'a>(
+    root: &FsPath,
+    mut changes: Vec<Change>,
+    survivors: impl IntoIterator<Item = &'a VaultNote>,
+) -> Result<()> {
     changes.sort_by_key(|c| c.staged.is_none());
     // Staging and syncing can be slow. Editors do not participate in our lock.
     for change in &changes {
         vault::check_vault_path(root, &change.path)?;
         if prior_bytes(&change.path)? != change.prior {
             return Err(MemoryError::conflict("vault changed during staging"));
+        }
+    }
+    // An unchanged merge survivor has no staged write of its own.
+    // Check these dependencies after staging, before any path is published.
+    for note in survivors {
+        let path = note.path(root);
+        check_path(root, &path)?;
+        let conflict = || MemoryError::conflict("vault survivor changed during staging");
+        if !metadata(&path)?.is_some_and(|m| m.is_file()) {
+            return Err(conflict());
+        }
+        let raw = vault::retry_sharing(|| fs::read(&path)).map_err(|err| match err {
+            vault::VaultError::Io(e) if e.kind() == io::ErrorKind::NotFound => conflict(),
+            other => other.into(),
+        })?;
+        if vault::etag_for_bytes(&raw) != note.etag {
+            return Err(conflict());
         }
     }
     for i in 0..changes.len() {
@@ -803,7 +975,7 @@ fn publish(root: &FsPath, mut changes: Vec<Change>) -> Result<()> {
                     let file = prev
                         .prior
                         .as_deref()
-                        .map(|raw| stage(&prev.path, raw))
+                        .map(|raw| stage(root, &prev.path, raw))
                         .transpose()?;
                     apply_file(
                         root,
@@ -859,10 +1031,7 @@ impl VaultStore {
             && let Err(error) = flock_sessiongraph::sync_vault(path, &self.root)
         {
             tracing::warn!(%error, "Markdown published, SQLite memory sync pending until next index");
-            warnings.push(
-                "Markdown published. SQLite memory sync failed, retry with SessionGraph index."
-                    .into(),
-            );
+            warnings.push(SYNC_PENDING.into());
         }
     }
     pub fn root(&self) -> &FsPath {
@@ -878,21 +1047,32 @@ impl VaultStore {
             .map_err(|_| MemoryError::internal("vault lock unavailable"))?;
         // Share the OS lock with direct MemoryVault writers. A preview never
         // creates a directory, lock file, temporary file or index.
+        let lock_path = self.root.join(".vault.lock");
+        let lock = if directory_exists(&self.root)? {
+            metadata(&lock_path)?
+        } else {
+            None
+        };
+        if lock.as_ref().is_some_and(|m| !m.is_file()) {
+            return Err(MemoryError::conflict("vault lock is not a regular file"));
+        }
         let _file = if write {
             Some(MemoryVault::new(&self.root)?.lock_writes()?)
-        } else if metadata(&self.root)?.is_some()
-            && metadata(&self.root.join(".vault.lock"))?.is_some()
-        {
-            let file = fs::File::open(self.root.join(".vault.lock"))?;
+        } else if lock.is_some() {
+            check_path(&self.root, &lock_path)?;
+            let file = fs::File::open(lock_path)?;
             file.lock_shared()?;
             Some(file)
         } else {
             None
         };
-        let mut image = Image::default();
-        if metadata(&self.root)?.is_some() {
-            image.read_index(&self.root)?;
-            let now = now_unix_ms();
+        let now = now_unix_ms();
+        let mut image = Image {
+            scanned_at: now,
+            ..Default::default()
+        };
+        if directory_exists(&self.root)? {
+            image.read_index(&self.root, &self.root)?;
             for scope in SCOPES {
                 image.read_scope(
                     &self.root,
@@ -906,6 +1086,7 @@ impl VaultStore {
                 )?;
             }
         }
+        image.check_aliases(&image.notes)?;
         f(image)
     }
 
@@ -965,7 +1146,13 @@ impl VaultStore {
         }
     }
 
-    fn save(&self, old: &Image, next: &Notes, indexes: Indexes) -> Result<()> {
+    fn save<'a>(
+        &self,
+        old: &Image,
+        next: &Notes,
+        indexes: Indexes,
+        survivors: impl IntoIterator<Item = &'a VaultNote>,
+    ) -> Result<()> {
         let mut changes = Vec::new();
         let mut add = |path: PathBuf, expected: Option<&str>, data: Option<String>| -> Result<()> {
             vault::check_vault_path(&self.root, &path)?;
@@ -988,7 +1175,7 @@ impl VaultStore {
             }
             let staged = data
                 .as_ref()
-                .map(|s| stage(&path, s.as_bytes()))
+                .map(|s| stage(&self.root, &path, s.as_bytes()))
                 .transpose()?;
             changes.push(Change {
                 path,
@@ -1029,7 +1216,7 @@ impl VaultStore {
                 add(n.path(&self.root), Some(&n.etag), None)?;
             }
         }
-        publish(&self.root, changes)
+        publish(&self.root, changes, survivors)
     }
 
     pub fn snapshot(&self, q: &VaultListQuery) -> Result<MemoryVaultSnapshot> {
@@ -1039,10 +1226,13 @@ impl VaultStore {
             q.workspace.as_deref(),
             q.agent.as_deref(),
         )?;
+        if let Some(id) = &q.id {
+            component(id, "id")?;
+        }
         let limit = checked_limit(q.limit)?;
         let term = q.query.as_deref().unwrap_or_default().to_lowercase();
         self.with_image(false, |image| {
-            let now = now_unix_ms();
+            let now = image.scanned_at;
             let mut notes = Vec::new();
             let mut total = 0;
             let mut stale = false;
@@ -1116,10 +1306,11 @@ impl VaultStore {
             req.workspace.as_deref().or(req.agent.as_deref()),
             &req.id,
         );
+        let condition = condition.map(IfMatch::parse).transpose()?;
         let mut saved = self.with_image(true, |old| {
             let mut before = old.notes.get(&key);
             // A conditional scope move requires an unambiguous source.
-            if before.is_none() && condition.is_some_and(|tag| tag.trim() != "*") {
+            if before.is_none() && matches!(condition, Some(IfMatch::Tags(_))) {
                 let mut candidates = old.notes.values().filter(|n| n.id == req.id);
                 let first = candidates.next();
                 if candidates.next().is_none() {
@@ -1166,6 +1357,7 @@ impl VaultStore {
                 next.remove(&prior.key());
             }
             next.insert(key, n.clone());
+            old.check_aliases(&next)?;
             self.commit_note(&old, next, n)
         })?;
         self.sync_after_publish(&mut saved.warnings);
@@ -1200,7 +1392,7 @@ impl VaultStore {
                 .collect(),
             memory_md,
         };
-        self.save(old, &image.notes, image.indexes)?;
+        self.save(old, &image.notes, image.indexes, [])?;
         Ok(result)
     }
 
@@ -1216,6 +1408,7 @@ impl VaultStore {
         condition: Option<&str>,
     ) -> Result<MemoryVaultSaveResponse> {
         component(id, "id")?;
+        let condition = condition.map(IfMatch::parse).transpose()?;
         let mut saved = self.with_image(true, |old| {
             let mut next = old.notes.clone();
             let folded = id.to_lowercase();
@@ -1278,104 +1471,130 @@ impl VaultStore {
             req.workspace.as_deref(),
             req.agent.as_deref(),
         )?;
-        let term = req.query.as_deref().unwrap_or_default().to_lowercase();
+        if let Some(id) = &req.id {
+            component(id, "id")?;
+        }
+        let condition = condition.map(IfMatch::parse).transpose()?;
         let mut report = self.with_image(!req.dry_run, |old| {
             old.check_match(&self.root, None, condition)?;
-            let mut report = ConsolidateReport {
-                dry_run: req.dry_run,
-                ..Default::default()
-            };
-            let mut next = Notes::new();
-            let mut groups = BTreeMap::new();
-            for n in sorted(&old.notes) {
-                let stale = req.staleness_days.map_or(n.stale, |days| {
-                    n.age(now_unix_ms()) > days.saturating_mul(DAY_MS)
-                });
-                if req.scope.as_ref().is_some_and(|v| v != &n.scope)
-                    || req.kind.as_ref().is_some_and(|v| v != &n.kind)
-                    || req.id.as_ref().is_some_and(|v| v != &n.id)
-                    || (req.workspace.is_some() && n.workspace != req.workspace)
-                    || (req.agent.is_some() && n.agent != req.agent)
-                    || (req.stale_only && !stale)
-                    || !n.matches(&term)
-                {
-                    next.insert(n.key(), n.clone());
-                    continue;
-                }
-                report.scanned += 1;
-                if req.prune_stale && stale && n.draft {
-                    report.stale_removed += 1;
-                    continue;
-                }
-                // A titled entry is a revision of that topic. Untitled entries
-                // require identical bodies. Never merge across scope or draft state.
-                let title = n.title.trim();
-                let topic = if title.is_empty() {
-                    &n.content[..]
-                } else {
-                    title
-                };
-                let key = (
-                    &n.scope,
-                    &n.workspace,
-                    &n.agent,
-                    &n.kind,
-                    n.draft,
-                    title.is_empty(),
-                    topic,
-                );
-                let winner = groups.entry(key).or_insert_with(|| n.key());
-                if let Some(kept) = next.get_mut(winner) {
-                    report.duplicates += 1;
-                    let tags: BTreeSet<_> = kept.tags.iter().chain(&n.tags).cloned().collect();
-                    let merged: Vec<_> = tags.into_iter().collect();
-                    if merged != kept.tags {
-                        kept.tags = merged;
-                        kept.refresh()?;
-                    }
-                } else {
-                    next.insert(winner.clone(), n.clone());
-                }
-            }
-            report.merged = report.duplicates;
-            report.would_remove = old
-                .notes
-                .iter()
-                .filter(|(key, _)| !next.contains_key(*key))
-                .map(|(_, n)| {
-                    n.path(&self.root)
-                        .strip_prefix(&self.root)
-                        .unwrap()
-                        .to_owned()
-                })
-                .collect();
-            report.removed = report.would_remove.len();
-            let indexes = self.indexes(&old, &next, true)?;
-            let index = &indexes[&self.root];
-            report.index_lines = index.lines().count();
-            report.index_bytes = index.len();
-            report.warnings = warnings(index, FsPath::new("."))
-                .into_iter()
-                .chain(old.warnings.iter().cloned())
-                .collect();
-            report.memory_md = index.clone();
-            report.etag = if req.dry_run {
-                old.etag(&self.root)
-            } else {
-                let image = Image {
-                    notes: next,
-                    indexes,
-                    ..Default::default()
-                };
-                let etag = image.etag(&self.root);
-                self.save(&old, &image.notes, image.indexes)?;
-                etag
-            };
-            Ok(report)
+            self.consolidate_image(old, req)
         })?;
         if !req.dry_run {
             self.sync_after_publish(&mut report.warnings);
         }
+        Ok(report)
+    }
+
+    fn consolidate_image(&self, old: Image, req: &ConsolidateRequest) -> Result<ConsolidateReport> {
+        let term = req.query.as_deref().unwrap_or_default().to_lowercase();
+        let mut report = ConsolidateReport {
+            dry_run: req.dry_run,
+            ..Default::default()
+        };
+        let mut next = Notes::new();
+        let mut groups = BTreeMap::new();
+        let mut survivors = BTreeSet::new();
+        for n in sorted(&old.notes) {
+            let stale = req.staleness_days.map_or(n.stale, |days| {
+                n.age(old.scanned_at) > days.saturating_mul(DAY_MS)
+            });
+            if req.scope.as_ref().is_some_and(|v| v != &n.scope)
+                || req.kind.as_ref().is_some_and(|v| v != &n.kind)
+                || req.id.as_ref().is_some_and(|v| v != &n.id)
+                || (req.workspace.is_some() && n.workspace != req.workspace)
+                || (req.agent.is_some() && n.agent != req.agent)
+                || (req.stale_only && !stale)
+                || !n.matches(&term)
+            {
+                next.insert(n.key(), n.clone());
+                continue;
+            }
+            report.scanned += 1;
+            if req.prune_stale && stale && n.draft {
+                report.stale_removed += 1;
+                continue;
+            }
+            // A titled entry is a revision of that topic. Untitled entries
+            // require identical bodies. Never merge across scope or draft state.
+            let title = n.title.trim();
+            let topic = if title.is_empty() {
+                &n.content[..]
+            } else {
+                title
+            };
+            let key = (
+                &n.scope,
+                &n.workspace,
+                &n.agent,
+                &n.kind,
+                n.draft,
+                title.is_empty(),
+                topic,
+            );
+            let winner = groups.entry(key).or_insert_with(|| n.key());
+            if let Some(kept) = next.get_mut(winner) {
+                survivors.insert(winner.clone());
+                report.duplicates += 1;
+                let tags: BTreeSet<_> = kept.tags.iter().chain(&n.tags).cloned().collect();
+                let merged: Vec<_> = tags.into_iter().collect();
+                // Keep source order and the original revision time. Merging
+                // metadata must not make a stale topic appear newly authored.
+                let mut seen = BTreeSet::new();
+                let sources: Vec<_> = kept
+                    .source_refs
+                    .iter()
+                    .chain(&n.source_refs)
+                    .filter(|s| seen.insert(s.as_str()))
+                    .cloned()
+                    .collect();
+                if merged != kept.tags || sources != kept.source_refs {
+                    kept.tags = merged;
+                    kept.source_refs = sources;
+                    kept.refresh()?;
+                }
+            } else {
+                next.insert(winner.clone(), n.clone());
+            }
+        }
+        report.merged = report.duplicates;
+        report.would_remove = old
+            .notes
+            .iter()
+            .filter(|(key, _)| !next.contains_key(*key))
+            .map(|(_, n)| {
+                n.path(&self.root)
+                    .strip_prefix(&self.root)
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        report.removed = report.would_remove.len();
+        let indexes = self.indexes(&old, &next, true)?;
+        let index = &indexes[&self.root];
+        report.index_lines = index.lines().count();
+        report.index_bytes = index.len();
+        report.warnings = warnings(index, FsPath::new("."))
+            .into_iter()
+            .chain(old.warnings.iter().cloned())
+            .collect();
+        report.memory_md = index.clone();
+        report.etag = if req.dry_run {
+            old.etag(&self.root)
+        } else {
+            let image = Image {
+                notes: next,
+                indexes,
+                ..Default::default()
+            };
+            let etag = image.etag(&self.root);
+            self.save(
+                &old,
+                &image.notes,
+                image.indexes,
+                survivors.iter().map(|key| &old.notes[key]),
+            )?;
+            etag
+        };
         Ok(report)
     }
 
@@ -1447,7 +1666,12 @@ impl VaultStore {
             let mut bytes = 0u64;
             let mut sizes = BTreeMap::new();
             for (id, n) in &old.notes {
-                let size = fs::metadata(n.path(&self.root))?.len();
+                let path = n.path(&self.root);
+                check_path(&self.root, &path)?;
+                let size = metadata(&path)?
+                    .filter(|m| m.is_file())
+                    .ok_or_else(|| MemoryError::conflict("vault note changed during pruning"))?
+                    .len();
                 sizes.insert(id.clone(), size);
                 bytes = bytes.saturating_add(size);
             }
@@ -1463,7 +1687,7 @@ impl VaultStore {
             if count > 0 {
                 let indexes = self.indexes(&old, &next, false)?;
                 if !req.dry_run {
-                    self.save(&old, &next, indexes)?;
+                    self.save(&old, &next, indexes, [])?;
                 }
             }
             Ok((count, bytes, cap.is_some_and(|max| bytes > max)))
@@ -1701,7 +1925,7 @@ pub async fn vault_upsert(
 pub async fn vault_delete(
     State(state): State<Arc<HubState>>,
     id: std::result::Result<Path<String>, PathRejection>,
-    query: Params<VaultListQuery>,
+    query: Params<VaultDeleteQuery>,
     headers: HeaderMap,
 ) -> Result<Response> {
     let Path(id) = id.map_err(|_| MemoryError::bad("invalid id"))?;
@@ -1728,11 +1952,17 @@ pub async fn vault_delete(
         store.delete_with_snapshot(&id, scope, cond.as_deref())
     })
     .await?;
-    let note = saved.note;
-    Ok(tagged(
+    let mut response = tagged(
         &saved.etag,
-        &json!({"deleted":true,"id":note.id,"etag":saved.etag}),
-    ))
+        &json!({"deleted":true,"id":saved.note.id,"etag":saved.etag}),
+    );
+    // DELETE's JSON has no warnings field. The Markdown deletion is final.
+    if saved.warnings.iter().any(|warning| warning == SYNC_PENDING) {
+        response
+            .headers_mut()
+            .insert("x-flock-memory-sync", HeaderValue::from_static("pending"));
+    }
+    Ok(response)
 }
 pub async fn vault_consolidate(
     State(state): State<Arc<HubState>>,
@@ -2178,13 +2408,13 @@ mod tests {
             Change {
                 path: path.clone(),
                 prior: Some(b"old".to_vec()),
-                staged: Some(stage(path, b"new").unwrap()),
+                staged: Some(stage(dir.path(), path, b"new").unwrap()),
                 replacement: Some("new".into()),
             }
         });
         fs::write(&second, "external edit").unwrap();
         assert_eq!(
-            publish(dir.path(), changes.into()).unwrap_err().status,
+            publish(dir.path(), changes.into(), []).unwrap_err().status,
             StatusCode::CONFLICT
         );
         assert_eq!(fs::read_to_string(&first).unwrap(), "old");
@@ -2390,6 +2620,69 @@ mod tests {
         assert!(after.memory_md.contains("more notes"));
         let scoped = fs::read_to_string(dir.path().join("global").join(INDEX)).unwrap();
         assert!(scoped.len() <= 25_000 && scoped.lines().count() <= 200);
+    }
+
+    #[test]
+    fn consolidation_expires_drafts_only_after_the_scan_time_boundary() {
+        let dir = tempdir().unwrap();
+        let store = VaultStore::new(dir.path());
+        let mut draft = request("draft", "global", "user");
+        draft.draft = true;
+        let saved = store.upsert(draft, None).unwrap();
+        let boundary = saved.updated_at + DAY_MS as i64;
+        let req = ConsolidateRequest {
+            dry_run: true,
+            prune_stale: true,
+            staleness_days: Some(1),
+            ..Default::default()
+        };
+        for (scanned_at, expected) in [(boundary, 0), (boundary + 1, 1)] {
+            let plan = store
+                .with_image(false, |mut image| {
+                    image.scanned_at = scanned_at;
+                    store.consolidate_image(image, &req)
+                })
+                .unwrap();
+            assert_eq!(plan.stale_removed, expected);
+            assert_eq!(plan.would_remove.len(), expected);
+        }
+    }
+
+    #[test]
+    fn consolidation_rechecks_an_unchanged_survivor_before_publishing() {
+        for deleted in [true, false] {
+            let dir = tempdir().unwrap();
+            let store = VaultStore::new(dir.path());
+            for id in ["one", "two"] {
+                let mut r = request(id, "global", "user");
+                r.title = "same".into();
+                store.upsert(r, None).unwrap();
+            }
+            // Simulate an editor that does not participate in the file lock.
+            store
+                .with_image(true, |old| {
+                    let winner = sorted(&old.notes)[0].path(store.root());
+                    if deleted {
+                        fs::remove_file(&winner).unwrap();
+                    } else {
+                        fs::write(&winner, "external edit").unwrap();
+                    }
+                    let files = || {
+                        disk(store.root())
+                            .into_iter()
+                            .filter(|(p, _)| p.is_file())
+                            .collect::<BTreeMap<_, _>>()
+                    };
+                    let before = files();
+                    let err = store
+                        .consolidate_image(old, &Default::default())
+                        .unwrap_err();
+                    assert_eq!(err.status, StatusCode::CONFLICT);
+                    assert_eq!(files(), before);
+                    Ok(())
+                })
+                .unwrap();
+        }
     }
 
     #[test]
@@ -2725,6 +3018,21 @@ mod tests {
                 .unwrap(),
             1
         );
+    }
+
+    #[test]
+    fn strict_maintenance_request_round_trips_in_flattened_report() {
+        let report: MaintenanceReport = serde_json::from_value(json!({
+            "action":"prune_drafts", "days":2, "dryRun":true, "maxMb":5,
+            "ok":true, "status":"dry_run", "details":"preview", "warnings":[]
+        }))
+        .unwrap();
+        assert!(report.request.dry_run);
+        assert_eq!(report.request.max_mb, Some(5));
+        let value = serde_json::to_value(report).unwrap();
+        assert_eq!(value["dry_run"], true);
+        assert_eq!(value["max_mb"], 5);
+        assert!(serde_json::from_value::<MaintenanceReport>(value).is_ok());
     }
 
     #[test]
