@@ -1,0 +1,76 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Flock Bridge local configuration",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "security", "modules"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "security": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["loopback_only", "skip_permissions", "workspace_projection", "remote_verify", "bulk_adopt_mcp_skills"],
+      "properties": {
+        "loopback_only": { "const": true },
+        "skip_permissions": { "const": false },
+        "workspace_projection": { "const": false },
+        "remote_verify": { "const": false },
+        "bulk_adopt_mcp_skills": { "const": false }
+      }
+    },
+    "modules": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["flock", "omp", "pi", "hermes", "ngrok"],
+      "properties": {
+        "flock": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled", "url"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "url": { "const": "http://127.0.0.1:47200" }
+          }
+        },
+        "omp": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled", "mode", "timeoutMs"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "mode": { "enum": ["json", "rpc"] },
+            "timeoutMs": { "type": "integer", "minimum": 3000, "maximum": 120000 }
+          }
+        },
+        "pi": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled", "timeoutMs"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "timeoutMs": { "type": "integer", "minimum": 3000, "maximum": 120000 }
+          }
+        },
+        "hermes": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled"],
+          "properties": { "enabled": { "type": "boolean" } }
+        },
+        "ngrok": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled", "url"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "url": {
+              "type": ["null", "string"],
+              "maxLength": 99,
+              "pattern": "^https://(?!xn--)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.ngrok(?:-free)?\\.(?:app|dev)$"
+            }
+          }
+        }
+      }
+    }
+  }
+}
