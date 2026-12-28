@@ -895,7 +895,7 @@ pub struct WaitInboxParams {
     /// Optional caller peer ID (defaults to `?peer=` query or `x-flock-peer` header). Used to exclude self-messages in room/goal waits or listen on a peer's pull-inbox.
     #[serde(default)]
     pub peer_id: Option<String>,
-    /// Maximum seconds to wait for incoming messages (default 300 for Antigravity native mode, 55 for room/goal/pull-inbox mode; max 1800).
+    /// Maximum seconds to wait (1–1800). Native session waits default to 300. Room and goal waits default to 300 for Antigravity and 55 for other callers. Pull-inbox waits default to 55.
     #[serde(default)]
     pub timeout_secs: Option<u64>,
 }
@@ -1923,7 +1923,12 @@ impl FlockMcpServer {
             .call_tool_for_peer(peer_id.as_deref(), &params.server, &params.tool, args)
             .await
             .map_err(map_flock_err)?;
-        json_result(res)
+        let failed = res["isError"] == true;
+        let mut reply = json_result(res)?;
+        if failed {
+            reply.is_error = Some(true);
+        }
+        Ok(reply)
     }
 
     #[tool(description = "Manage multi-peer Goal DAGs (timestamps in Unix ms): operation='create' (submit DAG with blocked_by, optional parent_goal_id/parent_task_id, lock_key, verify_cmd), 'get'/'list' (inspect by goal_id/room_id with optional compact=true, or list summaries), 'report' (assigned worker reports done/needs_input/failed and gets a compact receipt), or 'control' (approve/skip_verify [human only], answer/retry/pause/resume/cancel [origin/parent-origin/human], or renew_lease [worker/origin/human]).")]

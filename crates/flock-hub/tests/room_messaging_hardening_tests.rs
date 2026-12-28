@@ -96,7 +96,7 @@ impl HarnessRuntimeAdapter for Runtime {
         }
         if self
             .failures
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
             .is_ok()
         {
             return Err(FlockError::Internal("temporary dispatch timeout".into()));
@@ -804,6 +804,7 @@ async fn room_consumption_drains_pull_copy_without_replaying_it() {
 async fn mcp_wait(base: &str, args: Value) -> Value {
     let url = format!("{base}/mcp?peer=beta");
     let client = reqwest::Client::builder()
+        .no_proxy()
         .timeout(Duration::from_secs(8))
         .build()
         .unwrap();
@@ -837,12 +838,24 @@ async fn mcp_wait(base: &str, args: Value) -> Value {
         .text()
         .await
         .unwrap();
-    let rpc: Value = serde_json::from_str(&body).unwrap_or_else(|_| {
+    wait_result(&body)
+}
+
+fn wait_result(body: &str) -> Value {
+    let rpc: Value = serde_json::from_str(body).unwrap_or_else(|_| {
         body.lines()
             .filter_map(|line| line.strip_prefix("data:"))
-            .find_map(|s| serde_json::from_str(s.trim()).ok())
-            .expect("MCP SSE response")
+            .filter_map(|s| serde_json::from_str::<Value>(s.trim()).ok())
+            .find(|response| response["id"] == 2)
+            .expect("missing MCP wait response")
     });
+    assert_eq!(rpc["id"], 2);
+    assert!(
+        rpc.get("error").is_none(),
+        "MCP wait failed: {}",
+        rpc["error"]
+    );
+    assert_ne!(rpc["result"]["isError"], true, "{rpc}");
     serde_json::from_str(rpc["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
 }
 
@@ -1246,4 +1259,56 @@ async fn over_limit_history_fails_closed_and_a_recent_cursor_still_advances() {
     assert_eq!(page.last().unwrap().id, "history-201");
     let tail = h.wait("beta", "main", "history-3199").await.unwrap();
     assert_eq!(ids(&tail), ["history-3200"]);
+}
+
+#[tokio::test]
+async fn http_room_wait_blocks_sleep_until_completion_or_cancellation() {
+    use axum::extract::{Path, Query, State};
+    use flock_hub::routes::{RoomWaitQuery, wait_room_messages};
+
+    let h = Hub::new();
+    h.seed("anchor", now_unix_ms() - 100);
+    let wait = |cursor: &str| {
+        wait_room_messages(
+            Path(ROOM.to_owned()),
+            Query(RoomWaitQuery {
+                after_message_id: Some(cursor.to_owned()),
+                exclude_peer: Some("beta".into()),
+                session_id: Some("main".into()),
+                timeout_secs: Some(30),
+            }),
+            State(h.state.clone()),
+        )
+    };
+    let mut pending = Box::pin(wait("anchor"));
+    assert!(futures_util::poll!(&mut pending).is_pending());
+    assert!(h.state.hub_inbox().has_room_waiter(ROOM));
+    assert_eq!(h.state.active_waiters.load(Ordering::Acquire), 1);
+    assert!(
+        h.state
+            .collect_sleep_blockers()
+            .iter()
+            .any(|b| b == "active_waiters")
+    );
+    drop(pending);
+    assert!(!h.state.hub_inbox().has_room_waiter(ROOM));
+    assert_eq!(h.state.active_waiters.load(Ordering::Acquire), 0);
+
+    let d = h.enqueue("main", "ready").await;
+    assert!(wait("unknown").await.is_err());
+    assert_eq!(h.state.active_waiters.load(Ordering::Acquire), 0);
+    assert_eq!(h.row(&d), d);
+    let result = wait("anchor")
+        .await
+        .unwrap_or_else(|_| panic!("room wait should return the message after anchor"))
+        .0;
+    assert_eq!(result["messages"][0]["message_id"], d.message_id);
+    assert_eq!(h.row(&d).status, DeliveryStatus::Delivered);
+    assert_eq!(h.state.active_waiters.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn mcp_wait_ignores_notifications_and_unrelated_responses() {
+    let body = "data: {\"method\":\"notifications/progress\"}\n\ndata: {\"id\":1,\"result\":{}}\n\ndata: {\"id\":2,\"result\":{\"content\":[{\"text\":\"{}\"}]}}\n\n";
+    assert_eq!(wait_result(body), json!({}));
 }

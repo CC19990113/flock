@@ -34,7 +34,7 @@ use flock_store::CommandLogFilter;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 pub type ApiResult<T> = std::result::Result<Json<T>, HubHttpError>;
@@ -350,11 +350,27 @@ fn format_wait_messages_json(messages: &[flock_core::ChatMessage]) -> Vec<Value>
         .collect()
 }
 
+struct ActiveWaiterGuard<'a>(&'a AtomicUsize);
+
+impl<'a> ActiveWaiterGuard<'a> {
+    fn new(state: &'a HubState) -> Self {
+        state.active_waiters.fetch_add(1, Ordering::AcqRel);
+        Self(&state.active_waiters)
+    }
+}
+
+impl Drop for ActiveWaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 pub async fn wait_room_messages(
     Path(id): Path<String>,
     Query(query): Query<RoomWaitQuery>,
     State(state): State<Arc<HubState>>,
 ) -> ApiResult<Value> {
+    let _waiter_guard = ActiveWaiterGuard::new(&state);
     let timeout_secs = query
         .timeout_secs
         .unwrap_or(crate::inbox::DEFAULT_PULL_INBOX_WAIT_SECS)
@@ -418,14 +434,7 @@ pub async fn wait_goal_events(
     Query(query): Query<GoalWaitQuery>,
     State(state): State<Arc<HubState>>,
 ) -> ApiResult<Value> {
-    struct ActiveWaiterGuard(Arc<std::sync::atomic::AtomicUsize>);
-    impl Drop for ActiveWaiterGuard {
-        fn drop(&mut self) {
-            self.0.fetch_sub(1, Ordering::AcqRel);
-        }
-    }
-    state.active_waiters.fetch_add(1, Ordering::AcqRel);
-    let _waiter_guard = ActiveWaiterGuard(Arc::clone(&state.active_waiters));
+    let _waiter_guard = ActiveWaiterGuard::new(&state);
 
     let detail = state
         .store
@@ -1382,8 +1391,9 @@ pub async fn mcp_upsert_server(
 }
 
 async fn best_effort_refresh_mcp_tools(hub: &crate::mcp_hub::McpHubRuntime, server_id: &str) {
-    let _ =
-        tokio::time::timeout(Duration::from_secs(12), hub.refresh_server_tools(server_id)).await;
+    // Let the SSE handshake report its own timeout before cancelling the refresh.
+    let budget = crate::mcp_hub::SSE_HANDSHAKE_TIMEOUT + Duration::from_secs(5);
+    let _ = tokio::time::timeout(budget, hub.refresh_server_tools(server_id)).await;
 }
 
 pub async fn mcp_delete_server(

@@ -229,18 +229,25 @@ impl WsAdapterTransport for WsAdapterBus {
             params,
         };
 
-        if handle.tx.send(msg).await.is_err() {
-            return Err(FlockError::Internal(format!(
-                "RPC {method} on peer '{peer_id}' failed: adapter disconnected"
-            )));
-        }
-
-        match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(Ok(val))) => Ok(val),
-            Ok(Ok(Err(err))) => Err(FlockError::Internal(format!(
+        // Poll the reply even while waiting for capacity. Replacing the handle
+        // drops its pending senders, including requests not yet in the queue.
+        let exchange = async {
+            tokio::select! {
+                biased;
+                result = rx => result.ok(),
+                _ = async {
+                    if handle.tx.send(msg).await.is_ok() {
+                        handle.tx.closed().await;
+                    }
+                } => None,
+            }
+        };
+        match tokio::time::timeout(timeout, exchange).await {
+            Ok(Some(Ok(val))) => Ok(val),
+            Ok(Some(Err(err))) => Err(FlockError::Internal(format!(
                 "RPC {method} on peer '{peer_id}' failed: {err}"
             ))),
-            Ok(Err(_)) => Err(FlockError::Internal(format!(
+            Ok(None) => Err(FlockError::Internal(format!(
                 "RPC {method} on peer '{peer_id}' failed: adapter disconnected"
             ))),
             Err(_) => Err(FlockError::Internal(format!(
@@ -697,15 +704,13 @@ async fn send_ui_snapshot(
 ) -> Result<()> {
     // Subscribe before taking this snapshot. Progress queued while the rest of
     // the UI is being assembled will be coalesced against the same authority.
-    let ui = build_ui_snapshot(state).await;
+    let ui = build_ui_snapshot(state).await?;
     let sync = state.sessiongraph_snapshot();
-    if let Ok(ui) = ui {
-        let mut frame = serde_json::to_value(WsUiEvent::Snapshot(ui))?;
-        frame["payload"]["syncing"] = Value::Bool(sync.syncing);
-        frame["payload"]["progress"] = serde_json::to_value(&sync.progress)?;
-        frame["payload"]["run_seq"] = sync.run_seq.into();
-        send_ui_text(socket, serde_json::to_string(&frame)?).await?;
-    }
+    let mut frame = serde_json::to_value(WsUiEvent::Snapshot(ui))?;
+    frame["payload"]["syncing"] = Value::Bool(sync.syncing);
+    frame["payload"]["progress"] = serde_json::to_value(&sync.progress)?;
+    frame["payload"]["run_seq"] = sync.run_seq.into();
+    send_ui_text(socket, serde_json::to_string(&frame)?).await?;
     // Legacy clients only listen for the existing progress event.
     if let Some(event) = cursor.advance(sync) {
         send_ui_text(socket, serde_json::to_string(&event)?).await?;
@@ -891,5 +896,56 @@ mod sessiongraph_tests {
                 assert_eq!(frame["payload"]["phase"], "done");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod rpc_tests {
+    use super::*;
+
+    fn channel() -> (AdapterHandle, mpsc::Receiver<WsAdapterMessage>) {
+        let (tx, rx) = mpsc::channel(1);
+        let handle = AdapterHandle {
+            conn_id: Uuid::new_v4(),
+            peer_id: "local".into(),
+            tx,
+            pending_rpcs: Default::default(),
+            adapter_version: None,
+            capabilities: vec![],
+            disconnected: Default::default(),
+            close_notify: Default::default(),
+        };
+        (handle, rx)
+    }
+
+    #[tokio::test]
+    async fn rpc_deadline_and_replacement_interrupt_a_full_queue() {
+        let bus = WsAdapterBus::new();
+        let (handle, mut rx) = channel();
+        bus.register("local".into(), handle.clone()).await;
+        handle
+            .tx
+            .try_send(WsAdapterMessage::Ping { ts: 1 })
+            .unwrap();
+        let rpc = |limit| bus.send_rpc("local", "probe", Value::Null, limit);
+        let err = tokio::time::timeout(Duration::from_secs(2), rpc(Duration::ZERO))
+            .await
+            .expect("queue wait exceeded RPC deadline")
+            .unwrap_err();
+        assert!(err.to_string().contains("timed out"));
+        assert!(handle.pending_rpcs.lock().unwrap().is_empty());
+
+        let mut waiting = rpc(Duration::from_secs(30));
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        let (next, _next_rx) = channel();
+        bus.register("local".into(), next).await;
+        let err = tokio::time::timeout(Duration::from_secs(2), waiting)
+            .await
+            .expect("replacement did not release queued RPC")
+            .unwrap_err();
+        assert!(err.to_string().contains("disconnected"));
+        assert!(handle.pending_rpcs.lock().unwrap().is_empty());
+        assert!(matches!(rx.try_recv(), Ok(WsAdapterMessage::Ping { .. })));
+        assert!(rx.try_recv().is_err());
     }
 }
