@@ -4,6 +4,7 @@ use axum::{
     Json, Router,
     body::Bytes,
     http::{HeaderMap, Method, StatusCode, Uri, header},
+    response::{IntoResponse, Response},
 };
 use serde_json::{Value, json};
 use std::{env, fs, path::Path, process::Output, time::Duration};
@@ -75,11 +76,23 @@ impl Drop for Daemon {
 
 impl Daemon {
     async fn new(status: StatusCode, reply: Value) -> Self {
+        Self::routed(move |_| {
+            (
+                Duration::ZERO,
+                (status, Json(reply.clone())).into_response(),
+            )
+        })
+        .await
+    }
+
+    async fn routed(
+        route: impl Fn(&Uri) -> (Duration, Response) + Clone + Send + Sync + 'static,
+    ) -> Self {
         let (tx, calls) = mpsc::unbounded_channel();
         let app = Router::new().fallback(
             move |method: Method, uri: Uri, headers: HeaderMap, bytes: Bytes| {
                 let tx = tx.clone();
-                let reply = reply.clone();
+                let (delay, response) = route(&uri);
                 async move {
                     let body = if bytes.is_empty() {
                         Value::Null
@@ -93,7 +106,10 @@ impl Daemon {
                         body,
                     })
                     .unwrap();
-                    (status, Json(reply))
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    response
                 }
             },
         );
@@ -371,6 +387,23 @@ async fn http_errors_and_offline_daemon_have_actionable_diagnostics() {
     let socket = tokio::net::TcpSocket::new_v4().unwrap();
     socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let base = format!("http://{}", socket.local_addr().unwrap());
+    let report = parse(&run(flock(root.path(), &base).args(["--json", "doctor"]), 0).await);
+    assert_eq!(report["daemon_reachable"], false);
+    let daemon_health = report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "daemon_health")
+        .unwrap();
+    assert_eq!(daemon_health["ok"], false);
+    let message = daemon_health["message"].as_str().unwrap();
+    assert!(message.contains("offline") || message.contains("timed out"), "{daemon_health}");
+    let out = run(
+        flock(root.path(), &base).args(["sessiongraph", "--op", "status", "--json"]),
+        1,
+    )
+    .await;
+    json_error(&out, "daemon offline");
     let out = run(
         flock(root.path(), &base).args(["sessiongraph", "status"]),
         1,
@@ -381,6 +414,76 @@ async fn http_errors_and_offline_daemon_have_actionable_diagnostics() {
         err.contains("daemon offline") && err.contains("--url"),
         "{err}"
     );
+}
+
+fn json_error(out: &Output, hint: &str) {
+    let doc = parse(out);
+    let message = doc["error"].as_str().expect("JSON error object");
+    assert!(message.contains(hint), "{doc}");
+}
+
+#[tokio::test]
+async fn sessiongraph_json_handles_invalid_responses_and_local_errors_once() {
+    for (status, hint) in [
+        (StatusCode::BAD_GATEWAY, "HTTP 502"),
+        (StatusCode::OK, "Invalid JSON"),
+    ] {
+        let daemon =
+            Daemon::routed(move |_| (Duration::ZERO, (status, "not JSON").into_response())).await;
+        json_error(&daemon.cli(&["status"], true, 1).await, hint);
+    }
+
+    let mut daemon = Daemon::new(StatusCode::OK, json!({})).await;
+    for (args, hint) in [
+        (vec!["status", "--source", "  "], "--source"),
+        (vec!["index", "--save-setup", "--source", ", ,"], "--source"),
+        (
+            vec!["index", "--source", "grok,dsh", "--node", "all"],
+            "node",
+        ),
+        (vec!["index", "--save-setup", "--offset", "0"], "offset"),
+        (vec!["search", "--save-setup"], "index"),
+    ] {
+        json_error(&daemon.cli(&args, true, 1).await, hint);
+    }
+    let clap = daemon.cli(&["event", "--seq", "invalid"], true, 2).await;
+    assert!(!clap.stderr.is_empty());
+    assert!(daemon.calls.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn sessiongraph_json_wraps_non_object_http_error_documents() {
+    for (body, expected_body) in [
+        ("null", Value::Null),
+        ("[1,2]", json!([1, 2])),
+        ("\"upstream\"", json!("upstream")),
+        ("7", json!(7)),
+    ] {
+        let body = body.to_owned();
+        let daemon = Daemon::routed(move |_| {
+            (
+                Duration::ZERO,
+                (StatusCode::BAD_GATEWAY, body.clone()).into_response(),
+            )
+        })
+        .await;
+        let out = daemon.cli(&["status"], true, 1).await;
+        let document = parse(&out);
+        assert!(document.is_object());
+        assert_eq!(document["status"], 502);
+        assert_eq!(document["body"], expected_body);
+        assert!(document["error"].as_str().unwrap().contains("HTTP 502"));
+    }
+
+    let daemon = Daemon::routed(|_| {
+        (
+            Duration::ZERO,
+            (StatusCode::BAD_GATEWAY, r#"{"error":"upstream"}"#).into_response(),
+        )
+    })
+    .await;
+    let out = daemon.cli(&["status"], true, 1).await;
+    assert_eq!(parse(&out), json!({"error":"upstream"}));
 }
 
 type FileState = (std::time::SystemTime, u64, Vec<u8>);
@@ -434,10 +537,87 @@ fn check(report: &Value, name: &str, ok: bool, hint: &str) {
 }
 
 #[tokio::test]
+async fn doctor_reports_federation_probe_failures_and_valid_module_states() {
+    let ok = StatusCode::OK;
+    for (status, body, delay, healthy, hint) in [
+        (ok, "null", 0, false, "iroh_module_installed"),
+        (ok, "invalid", 0, false, "Invalid JSON"),
+        (
+            ok,
+            r#"{"iroh_module_installed":true}"#,
+            0,
+            false,
+            "config.enabled",
+        ),
+        (
+            ok,
+            r#"{"iroh_module_installed":"false"}"#,
+            0,
+            false,
+            "iroh_module_installed",
+        ),
+        (StatusCode::FORBIDDEN, "forbidden", 0, false, "HTTP 403"),
+        (ok, "{}", 15, false, "timed out"),
+        (
+            ok,
+            r#"{"iroh_module_installed":false,"config":{"enabled":false,"iroh_enabled":true},"iroh_online":false}"#,
+            0,
+            true,
+            "not installed",
+        ),
+        (
+            ok,
+            r#"{"iroh_module_installed":true,"config":{"enabled":true,"iroh_enabled":true},"iroh_online":true}"#,
+            0,
+            true,
+            "online",
+        ),
+    ] {
+        let mut daemon = Daemon::routed(move |uri| match uri.path() {
+            "/healthz" => (Duration::ZERO, ok.into_response()),
+            "/api/v1/federation/status" => {
+                (Duration::from_secs(delay), (status, body).into_response())
+            }
+            _ => panic!("unexpected probe {uri}"),
+        })
+        .await;
+        let report = timeout(Duration::from_secs(10), doctor(&daemon))
+            .await
+            .expect("probe hung");
+        check(&report, "federation_iroh", healthy, hint);
+        for path in ["/healthz", "/api/v1/federation/status"] {
+            let request = daemon.calls.try_recv().unwrap();
+            assert_eq!(request.method, Method::GET);
+            assert_eq!(request.uri.path(), path);
+        }
+    }
+}
+
+#[tokio::test]
+async fn doctor_reports_health_failure_in_isolated_unicode_home() {
+    let mut daemon = Daemon::new(StatusCode::SERVICE_UNAVAILABLE, json!({})).await;
+    let root = daemon.root.path();
+    let home = root.join("诊断 数据");
+    fs::create_dir_all(home.join("memory")).unwrap();
+    fs::write(home.join("memory/MEMORY.md"), "a\n".repeat(201)).unwrap();
+    let before = snapshot(root);
+    let mut cmd = flock(root, &daemon.base);
+    cmd.env("FLOCK_HOME", &home).env("RUST_LOG", "debug");
+    let report = parse(&run(cmd.args(["doctor", "--json"]), 0).await);
+    assert_eq!(report["daemon_reachable"], false);
+    check(&report, "daemon_health", false, "HTTP 503");
+    check(&report, "memory_index", false, "201 lines");
+    assert!(before == snapshot(root));
+    assert_eq!(daemon.calls.try_recv().unwrap().uri.path(), "/healthz");
+    assert!(daemon.calls.try_recv().is_err());
+}
+
+#[tokio::test]
 async fn doctor_distinguishes_fresh_missing_and_unreadable_storage() {
     let daemon = Daemon::new(StatusCode::OK, json!({})).await;
     let home = daemon.root.path().join("flock");
     let report = doctor(&daemon).await;
+    check(&report, "federation_iroh", false, "iroh_module_installed");
     check(&report, "sessiongraph_db", true, "sessiongraph.db missing");
     check(&report, "memory_index", true, "missing");
     check(&report, "sessiongraph_sync", true, "unknown");
