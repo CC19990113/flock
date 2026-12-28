@@ -232,6 +232,20 @@ async fn open(manager: &FederationManager, origin: &str, secret: &str, role: u8)
     timeout(CONNECT_TIMEOUT, handshake(socket, secret, role)).await?
 }
 
+fn relay_failure(error: anyhow::Error) -> FlockError {
+    use tokio_tungstenite::tungstenite::Error as WsError;
+    if let Some(WsError::Http(response)) = error.downcast_ref::<WsError>()
+        && matches!(response.status().as_u16(), 401 | 403)
+    {
+        return FlockError::PermissionDenied("relay access denied".into());
+    }
+    if error.is::<tokio::time::error::Elapsed>() {
+        return FlockError::Internal("relay operation timed out".into());
+    }
+    // Errors may contain request headers or a response body. Report only the stage.
+    FlockError::Internal("relay transport or protocol failed".into())
+}
+
 pub(crate) async fn dial(
     manager: &FederationManager,
     origin: &str,
@@ -245,9 +259,7 @@ pub(crate) async fn dial(
     let link = timeout(CONNECT_TIMEOUT, open(manager, origin, token, DIAL))
         .await
         .map_err(|_| FlockError::Internal("relay connection timed out".into()))?
-        .map_err(|_| {
-            FlockError::Internal("relay connection or end-to-end authentication failed".into())
-        })?;
+        .map_err(relay_failure)?;
     Ok((origin.to_owned(), FederationFrameTransport::Relay(link)))
 }
 
@@ -256,8 +268,12 @@ pub(crate) async fn redeem(
     origin: &str,
     request: &InviteRedeemWireRequest,
 ) -> flock_core::Result<InviteRedeemWireResponse> {
+    if !valid_secret(&request.secret, true) {
+        return Err(FlockError::InvalidRequest(
+            "invalid relay invite format".into(),
+        ));
+    }
     let attempt = async {
-        ensure!(valid_secret(&request.secret, true), "bad invite");
         let mut link = open(manager, origin, &request.secret, DIAL).await?;
         let data = serde_json::to_vec(request)?;
         ensure!(data.len() <= MAX_PAIR_FRAME_BYTES, "invite too large");
@@ -270,11 +286,7 @@ pub(crate) async fn redeem(
     timeout(CONNECT_TIMEOUT, attempt)
         .await
         .map_err(|_| FlockError::Internal("relay invite timed out".into()))?
-        .map_err(|_| {
-            FlockError::PermissionDenied(
-                "relay invite failed; check relay configuration and invite validity".into(),
-            )
-        })
+        .map_err(relay_failure)
 }
 
 #[derive(Default)]
@@ -433,6 +445,31 @@ async fn serve_link(
         }
     }
     federation::cleanup_inbound_conn(state, &conn).await;
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn iroh_relay_audit_relay_transport_timeout_and_denial() {
+    let closed = std::io::Error::from(std::io::ErrorKind::UnexpectedEof);
+    assert!(matches!(
+        relay_failure(closed.into()),
+        FlockError::Internal(_)
+    ));
+    let elapsed = timeout(Duration::ZERO, std::future::pending::<()>())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(relay_failure(elapsed.into()), FlockError::Internal(msg) if msg.contains("timed out"))
+    );
+    let forbidden = tokio_tungstenite::tungstenite::http::Response::builder()
+        .status(403)
+        .body(None)
+        .unwrap();
+    let denied = tokio_tungstenite::tungstenite::Error::Http(forbidden);
+    assert!(matches!(
+        relay_failure(denied.into()),
+        FlockError::PermissionDenied(_)
+    ));
 }
 
 #[cfg(test)]
