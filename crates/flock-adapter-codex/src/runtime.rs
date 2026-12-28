@@ -1114,11 +1114,22 @@ fn format_dispatch_prompt(req: &AdapterDispatchRequest) -> String {
     if let Some(ref ws) = req.caller_workspace {
         out.push_str(&format!(" [caller_workspace={ws}]"));
     }
-    for m in &req.messages {
-        out.push_str(&format!(
-            "\n\nFrom {} (msg_id={}):\n{}",
-            m.from_peer, m.id, m.content
-        ));
+    for (index, m) in req.messages.iter().enumerate() {
+        let from_session = m
+            .from_session
+            .as_deref()
+            .filter(|sid| !sid.trim().is_empty());
+        if let Some(sid) = from_session {
+            out.push_str(&format!(
+                "\n\nFrom {} (session={}, msg_id={}):\n{}",
+                m.from_peer, sid, m.id, m.content
+            ));
+        } else {
+            out.push_str(&format!(
+                "\n\nFrom {} (msg_id={}):\n{}",
+                m.from_peer, m.id, m.content
+            ));
+        }
         if !m.attachments.is_empty() {
             out.push_str("\nAttachments:");
             for att in &m.attachments {
@@ -1127,6 +1138,30 @@ fn format_dispatch_prompt(req: &AdapterDispatchRequest) -> String {
                     out.push_str(&format!(" ({uri})"));
                 }
             }
+        }
+        if index + 1 == req.messages.len() {
+            let reply_peer = if m.from_peer.eq_ignore_ascii_case("human")
+                || m.from_peer
+                    .trim()
+                    .to_ascii_lowercase()
+                    .starts_with("remote:")
+            {
+                "human"
+            } else {
+                m.from_peer.as_str()
+            };
+            let session_hint = from_session
+                .map(|sid| {
+                    format!(
+                        "omit session_strategy or pass {{\"kind\":\"existing\",\"session_id\":\"{}\"}}",
+                        sid
+                    )
+                })
+                .unwrap_or_else(|| "omit session_strategy to use automatic reply affinity".to_string());
+            out.push_str(&format!(
+                "\n[Flock reply instructions: call flock_send with room_id=\"{}\", reply_to=\"{}\", targets=[{{\"peer_id\": \"{}\"}}]. {}. Never pass {{\"kind\":\"new\"}} for a reply.]",
+                req.room_id, m.id, reply_peer, session_hint
+            ));
         }
     }
     out
@@ -1209,6 +1244,42 @@ fn apply_session_filter(sessions: &mut Vec<SessionRef>, filter: &SessionFilter) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dispatch_prompt_includes_reply_routing_instructions() {
+        let store = FlockStore::open_in_memory().unwrap();
+        let peer = store.get_peer(CHATGPT_PEER_ID).unwrap().unwrap();
+        let prompt = format_dispatch_prompt(&AdapterDispatchRequest {
+            peer,
+            room_id: "room-1".to_string(),
+            session_key: "target".to_string(),
+            strategy: SessionStrategy::Existing {
+                session_id: "target".to_string(),
+                fallback_to_new: false,
+            },
+            messages: vec![ChatMessage {
+                id: "msg-1".to_string(),
+                room_id: "room-1".to_string(),
+                from_peer: "antigravity".to_string(),
+                from_session: Some("sender-sid".to_string()),
+                content: "request".to_string(),
+                reply_to: None,
+                hop_count: 1,
+                attachments: Vec::new(),
+                created_at: 1,
+            }],
+            caller_workspace: None,
+            is_new_session: false,
+            timeout_secs: None,
+        });
+
+        assert!(prompt.contains("From antigravity (session=sender-sid, msg_id=msg-1):"));
+        assert!(prompt.contains("room_id=\"room-1\""));
+        assert!(prompt.contains("reply_to=\"msg-1\""));
+        assert!(prompt.contains("targets=[{\"peer_id\": \"antigravity\"}]"));
+        assert!(prompt.contains("{\"kind\":\"existing\",\"session_id\":\"sender-sid\"}"));
+        assert!(prompt.contains("Never pass {\"kind\":\"new\"} for a reply."));
+    }
 
     #[tokio::test]
     async fn refresh_recovers_only_orphaned_busy_sessions() {

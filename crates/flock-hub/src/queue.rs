@@ -320,6 +320,7 @@ async fn validate_and_enqueue_inner(
     // Validate every target before writing anything
     let mut validated_targets: Vec<(TargetRoute, Option<PeerProfile>, Option<String>)> =
         Vec::with_capacity(targets.len());
+    let mut reply_affinity_hints = Vec::new();
 
     for target in &targets {
         if target.peer_id.trim().eq_ignore_ascii_case("human") {
@@ -409,20 +410,6 @@ async fn validate_and_enqueue_inner(
             }
         }
 
-        match &target.session_strategy {
-            SessionStrategy::New { .. } if !target_peer.permissions.allow_new_session => {
-                return Err(FlockError::PermissionDenied(format!(
-                    "target peer '{canonical_target_id}' disallows creating new sessions"
-                )));
-            }
-            SessionStrategy::Existing { .. } if !target_peer.permissions.allow_reuse_session => {
-                return Err(FlockError::PermissionDenied(format!(
-                    "target peer '{canonical_target_id}' disallows reusing existing sessions"
-                )));
-            }
-            _ => {}
-        }
-
         if !is_human {
             let max_hops = caller_profile
                 .as_ref()
@@ -451,6 +438,44 @@ async fn validate_and_enqueue_inner(
         )
         .await?;
 
+        let reply_affinity_applied =
+            matches!(&target.session_strategy, SessionStrategy::New { .. })
+                && resolved_session.is_some();
+        let effective_strategy = if reply_affinity_applied {
+            SessionStrategy::Existing {
+                session_id: resolved_session
+                    .as_ref()
+                    .expect("reply affinity session must be present")
+                    .clone(),
+                fallback_to_new: false,
+            }
+        } else {
+            target.session_strategy.clone()
+        };
+
+        match &effective_strategy {
+            SessionStrategy::New { .. } if !target_peer.permissions.allow_new_session => {
+                return Err(FlockError::PermissionDenied(format!(
+                    "target peer '{canonical_target_id}' disallows creating new sessions"
+                )));
+            }
+            SessionStrategy::Existing { .. } if !target_peer.permissions.allow_reuse_session => {
+                return Err(FlockError::PermissionDenied(format!(
+                    "target peer '{canonical_target_id}' disallows reusing existing sessions"
+                )));
+            }
+            _ => {}
+        }
+
+        if reply_affinity_applied
+            && let (Some(parent_id), Some(session_id)) =
+                (req.reply_to.as_deref(), resolved_session.as_deref())
+        {
+            reply_affinity_hints.push(format!(
+                "reply_to '{parent_id}' automatically routed to the original sender session '{session_id}' instead of creating a new session"
+            ));
+        }
+
         // Echo guard for autonomous peers
         if !is_human && !normalized_content.is_empty() {
             let is_echo = recent_msgs.iter().any(|m| {
@@ -467,7 +492,7 @@ async fn validate_and_enqueue_inner(
 
         let canonical_target = TargetRoute {
             peer_id: canonical_target_id,
-            session_strategy: target.session_strategy.clone(),
+            session_strategy: effective_strategy,
         };
         if validated_targets.iter().any(|(route, _, sid)| {
             route.peer_id == canonical_target.peer_id
@@ -657,7 +682,8 @@ async fn validate_and_enqueue_inner(
 
     state.schedule_background_index();
 
-    let hints = build_send_workspace_hints(state, &deliveries).await;
+    let mut hints = build_send_workspace_hints(state, &deliveries).await;
+    hints.extend(reply_affinity_hints);
 
     Ok(SendMessageResponse {
         message_id: message.id,
@@ -965,7 +991,9 @@ async fn resolve_initial_session(
 ) -> Result<Option<String>> {
     match strategy {
         SessionStrategy::Existing { session_id, .. } => Ok(Some(session_id.clone())),
-        SessionStrategy::New { .. } => Ok(None),
+        SessionStrategy::New { .. } => {
+            resolve_reply_affinity_session(state, peer, room_id, reply_to).await
+        }
         SessionStrategy::Auto => {
             if !peer.permissions.allow_reuse_session {
                 return Ok(None);
@@ -1166,6 +1194,96 @@ async fn resolve_initial_session(
             }
             Ok(None)
         }
+    }
+}
+
+async fn resolve_reply_affinity_session(
+    state: &Arc<HubState>,
+    peer: &PeerProfile,
+    room_id: &str,
+    reply_to: Option<&str>,
+) -> Result<Option<String>> {
+    if !peer.permissions.allow_reuse_session {
+        return Ok(None);
+    }
+    let Some(parent_id) = reply_to else {
+        return Ok(None);
+    };
+    let Some(parent) = state.store.get_message(parent_id)? else {
+        return Ok(None);
+    };
+    if parent.room_id != room_id || parent.from_peer != peer.id {
+        return Ok(None);
+    }
+
+    let room_msgs = state.store.list_room_messages(room_id, 50)?;
+    let recent_deliveries = state.store.list_deliveries(None, 200)?;
+
+    let usable = |sid: &str| {
+        let trimmed = sid.trim();
+        !trimmed.is_empty()
+            && !is_new_session_key(trimmed)
+            && !is_session_owned_by_other_peer(
+                state,
+                &peer.id,
+                trimmed,
+                room_id,
+                &room_msgs,
+                &recent_deliveries,
+            )
+    };
+
+    if let Some(sid) = parent
+        .from_session
+        .as_deref()
+        .map(str::trim)
+        .filter(|sid| usable(sid))
+        && can_resume_target_session(state, peer, sid).await
+    {
+        return Ok(Some(sid.to_string()));
+    }
+
+    for sid in room_msgs
+        .iter()
+        .rev()
+        .filter(|m| m.from_peer == peer.id)
+        .filter_map(|m| m.from_session.as_deref())
+        .map(str::trim)
+        .filter(|sid| usable(sid))
+    {
+        if can_resume_target_session(state, peer, sid).await {
+            return Ok(Some(sid.to_string()));
+        }
+    }
+
+    for sid in recent_deliveries
+        .iter()
+        .filter(|d| {
+            d.room_id == room_id
+                && d.target_peer == peer.id
+                && d.status == DeliveryStatus::Delivered
+        })
+        .filter_map(|d| d.target_session.as_deref())
+        .map(str::trim)
+        .filter(|sid| usable(sid))
+    {
+        if can_resume_target_session(state, peer, sid).await {
+            return Ok(Some(sid.to_string()));
+        }
+    }
+
+    Ok(None)
+}
+
+async fn can_resume_target_session(
+    state: &Arc<HubState>,
+    peer: &PeerProfile,
+    session_id: &str,
+) -> bool {
+    if let Some(adapter) = state.runtime_adapter(peer.harness_kind) {
+        adapter.can_resume_session(peer, session_id).await
+    } else {
+        true
     }
 }
 
@@ -2786,6 +2904,155 @@ mod tests {
 
         let stored = state.store.get_message(&resp.message_id).unwrap().unwrap();
         assert_eq!(stored.from_session.as_deref(), Some("codex-real-1"));
+    }
+
+    fn insert_reply_parent(store: &FlockStore, room_id: &str, peer_id: &str, session_id: &str) {
+        store
+            .ensure_room(Some(room_id), Some("Reply affinity"))
+            .unwrap();
+        store
+            .insert_message(&ChatMessage {
+                id: "msg-parent".to_string(),
+                room_id: room_id.to_string(),
+                from_peer: peer_id.to_string(),
+                from_session: Some(session_id.to_string()),
+                content: "request".to_string(),
+                reply_to: None,
+                hop_count: 1,
+                attachments: Vec::new(),
+                created_at: 1_000,
+            })
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn reply_to_new_route_reuses_original_sender_session() {
+        let store = FlockStore::open_in_memory().unwrap();
+        let target = test_peer("peer-a", flock_core::HarnessKind::Remote);
+        store.upsert_peer(&target).unwrap();
+        insert_reply_parent(&store, "room-reply", "peer-a", "sender-sid");
+        let state = Arc::new(HubState::new(store));
+
+        let response = validate_and_enqueue(
+            &state,
+            SendMessageRequest {
+                from_peer: Some("human".to_string()),
+                from_session: None,
+                room_id: Some("room-reply".to_string()),
+                room_title: None,
+                targets: vec![TargetRoute {
+                    peer_id: "peer-a".to_string(),
+                    session_strategy: SessionStrategy::New {
+                        title: Some("Reply".to_string()),
+                        cwd: Some("/tmp/reply".to_string()),
+                    },
+                }],
+                content: "answer".to_string(),
+                reply_to: Some("msg-parent".to_string()),
+                attachments: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            response.deliveries[0].target_session.as_deref(),
+            Some("sender-sid")
+        );
+        assert_eq!(
+            response.deliveries[0].session_strategy,
+            SessionStrategy::Existing {
+                session_id: "sender-sid".to_string(),
+                fallback_to_new: false,
+            }
+        );
+        assert!(
+            response
+                .hints
+                .iter()
+                .any(|hint| hint.contains("automatically routed") && hint.contains("sender-sid"))
+        );
+    }
+
+    #[tokio::test]
+    async fn new_route_without_reply_to_still_creates_a_new_session() {
+        let store = FlockStore::open_in_memory().unwrap();
+        let target = test_peer("peer-a", flock_core::HarnessKind::Remote);
+        store.upsert_peer(&target).unwrap();
+        let state = Arc::new(HubState::new(store));
+
+        let response = validate_and_enqueue(
+            &state,
+            SendMessageRequest {
+                from_peer: Some("human".to_string()),
+                from_session: None,
+                room_id: None,
+                room_title: Some("New session".to_string()),
+                targets: vec![TargetRoute {
+                    peer_id: "peer-a".to_string(),
+                    session_strategy: SessionStrategy::New {
+                        title: Some("Fresh".to_string()),
+                        cwd: Some("/tmp/fresh".to_string()),
+                    },
+                }],
+                content: "start".to_string(),
+                reply_to: None,
+                attachments: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(response.deliveries[0].target_session, None);
+        assert!(matches!(
+            response.deliveries[0].session_strategy,
+            SessionStrategy::New { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn reply_to_other_peer_keeps_new_session_strategy() {
+        let store = FlockStore::open_in_memory().unwrap();
+        let parent_peer = test_peer("peer-a", flock_core::HarnessKind::Remote);
+        let target_peer = test_peer("peer-b", flock_core::HarnessKind::Remote);
+        store.upsert_peer(&parent_peer).unwrap();
+        store.upsert_peer(&target_peer).unwrap();
+        insert_reply_parent(&store, "room-cross-target", "peer-a", "sender-sid");
+        let state = Arc::new(HubState::new(store));
+
+        let response = validate_and_enqueue(
+            &state,
+            SendMessageRequest {
+                from_peer: Some("human".to_string()),
+                from_session: None,
+                room_id: Some("room-cross-target".to_string()),
+                room_title: None,
+                targets: vec![TargetRoute {
+                    peer_id: "peer-b".to_string(),
+                    session_strategy: SessionStrategy::New {
+                        title: Some("Separate".to_string()),
+                        cwd: Some("/tmp/separate".to_string()),
+                    },
+                }],
+                content: "separate reply".to_string(),
+                reply_to: Some("msg-parent".to_string()),
+                attachments: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(response.deliveries[0].target_session, None);
+        assert!(matches!(
+            response.deliveries[0].session_strategy,
+            SessionStrategy::New { .. }
+        ));
+        assert!(
+            !response
+                .hints
+                .iter()
+                .any(|hint| hint.contains("automatically routed"))
+        );
     }
 
     #[tokio::test]
