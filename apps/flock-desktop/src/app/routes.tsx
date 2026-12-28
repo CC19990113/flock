@@ -6,6 +6,7 @@ import { waitForCommandLogPage, type CommandLogFrame } from "../runtime/commandL
 import type { Controller } from "./controller";
 import { features, operationsEnabled } from "./features";
 import { RoomsPage, selectRoomItems, useRoomSnapshot, type RoomsPageProps } from "../features/rooms";
+import type { CreateRoomPayload } from "../features/rooms/composer";
 import { RosterPage, type RosterPageProps } from "../features/roster";
 import { FederationPage, type FederationPageProps } from "../features/federation";
 import { SessionGraphPage, type SessionGraphPageProps } from "../features/sessiongraph";
@@ -24,6 +25,7 @@ import { McpHubView } from "../components/McpHubView";
 import { SkillsView } from "../components/SkillsView";
 import { LogsView } from "../components/LogsView";
 import { SettingsView } from "../components/SettingsView";
+import type { CreateRoomRequest, SendMessageRequest } from "../types";
 
 export interface ShellProps { model: Controller }
 export const groups = ["work", "connections", "capabilities", "system"] as const;
@@ -71,17 +73,67 @@ export const routes: Record<NavTab, Destination> = {
 
 export const navigation = NAV_TABS.map((tab) => ({ tab, ...routes[tab] }));
 
-function roomProps(model: Controller): Omit<RoomsPageProps, "store"> {
+type RoomRouteProps = Omit<RoomsPageProps, "store">;
+
+function roomProps(model: Controller): RoomRouteProps {
   const {
     rooms, selectedRoomId, navigate, messages, deliveries,
     peers, sessions, approvalAlerts, paused, deliveryLock,
-    handleUpdateRoom, handleDeleteRoom, handleCancelDelivery, handleRetryDelivery, peerAvatars,
+    handleUpdateRoom, handleDeleteRoom, handleCreateRoom, handleSendRoomMessage, handleCreateWorktree,
+    handleCancelDelivery, handleRetryDelivery, peerAvatars,
     currentRoomGoal,
   } = model;
+  const onCreateRoom = async (payload: CreateRoomPayload): Promise<string> => {
+    const cwd = payload.cwd?.trim() || undefined;
+    const wt = payload.worktree;
+    const wtRepoRoot = wt ? (wt.repo_root?.trim() || wt.cwd?.trim() || cwd || "") : "";
+    if (wt && !wtRepoRoot) {
+      throw new Error("Repository root (or workspace cwd) is required to create a worktree.");
+    }
+    const req: CreateRoomRequest = {
+      ...(payload.title?.trim() ? { title: payload.title.trim() } : {}),
+      members: payload.members,
+      ...(cwd ? { default_cwd: cwd } : {}),
+      ...(wt
+        ? {
+            create_worktree: {
+              repo_root: wtRepoRoot,
+              name: wt.name.trim(),
+              ...(wt.branch?.trim() ? { branch: wt.branch.trim() } : {}),
+              sparse_paths: [],
+              no_artifacts: false,
+            },
+          }
+        : {}),
+    };
+    const room = await handleCreateRoom(req);
+    const firstMessage = payload.first_message?.trim();
+    if (firstMessage) {
+      await handleSendRoomMessage(room.id, {
+        from_peer: "human",
+        room_id: room.id,
+        targets: [],
+        content: firstMessage,
+      });
+    }
+    return room.id;
+  };
+  const onSendRoomMessage: NonNullable<RoomsPageProps["onSendRoomMessage"]> = async (roomId, body) => {
+    await handleSendRoomMessage(roomId, body as SendMessageRequest);
+  };
+  const onCreateWorktree: NonNullable<RoomsPageProps["onCreateWorktree"]> = async (req) => {
+    const view = await handleCreateWorktree({
+      ...req,
+      sparse_paths: [],
+      no_artifacts: false,
+    });
+    return { id: view.record.id, path: view.record.path };
+  };
   return {
     rooms, selectedRoomId, messages, deliveries, peers, sessions, approvalAlerts, paused, peerAvatars,
     onSelectRoom: roomId => navigate({ tab: "rooms", roomId }),
     onUpdateRoom: handleUpdateRoom, onDeleteRoom: handleDeleteRoom,
+    onCreateRoom, onSendRoomMessage, onCreateWorktree,
     deliveryLock, onCancelDelivery: handleCancelDelivery, onRetryDelivery: handleRetryDelivery,
     goalDetail: currentRoomGoal, onOpenGoal: goalId => navigate({ tab: "goals", goalId }),
   };

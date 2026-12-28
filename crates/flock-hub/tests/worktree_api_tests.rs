@@ -1,0 +1,519 @@
+use axum::{
+    Router,
+    routing::{get as route_get, post as route_post},
+};
+use flock_core::{CreateWorktreeRequest, WorktreeMergeRequest, WorktreeStatusView};
+use flock_hub::{HubState, worktrees};
+use flock_store::FlockStore;
+use reqwest::{Client, Method, StatusCode};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    future::IntoFuture,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::Arc,
+};
+use tempfile::TempDir;
+use tokio::{net::TcpListener, task::JoinHandle};
+
+struct TestServer {
+    client: Client,
+    base_url: String,
+    task: JoinHandle<Result<(), std::io::Error>>,
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn server(state: Arc<HubState>) -> TestServer {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = Router::new()
+        .route(
+            "/worktrees",
+            route_get(worktrees::list_worktrees_route).post(worktrees::create_worktree_route),
+        )
+        .route("/worktrees/gc", route_post(worktrees::gc_worktrees_route))
+        .route(
+            "/worktrees/{id_or_name}",
+            route_get(worktrees::get_worktree_route).delete(worktrees::delete_worktree_route),
+        )
+        .route(
+            "/worktrees/{id_or_name}/merge",
+            route_post(worktrees::merge_worktree_route),
+        )
+        .with_state(state);
+    let task = tokio::spawn(axum::serve(listener, app).into_future());
+    TestServer {
+        client: Client::new(),
+        base_url: format!("http://{addr}"),
+        task,
+    }
+}
+
+async fn http(
+    server: &TestServer,
+    method: Method,
+    path: &str,
+    query: Vec<(&str, String)>,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut request = server
+        .client
+        .request(method, format!("{}{}", server.base_url, path))
+        .query(&query);
+    if let Some(body) = body {
+        request = request.json(&body);
+    }
+    let response = request.send().await.unwrap();
+    let status = response.status();
+    let bytes = response.bytes().await.unwrap();
+    let value = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap()
+    };
+    (status, value)
+}
+
+async fn get(server: &TestServer, path: &str, query: Vec<(&str, String)>) -> (StatusCode, Value) {
+    http(server, Method::GET, path, query, None).await
+}
+
+async fn post_json(
+    server: &TestServer,
+    path: &str,
+    query: Vec<(&str, String)>,
+    body: Value,
+) -> (StatusCode, Value) {
+    http(server, Method::POST, path, query, Some(body)).await
+}
+
+async fn delete(
+    server: &TestServer,
+    path: &str,
+    query: Vec<(&str, String)>,
+) -> (StatusCode, Value) {
+    http(server, Method::DELETE, path, query, None).await
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let output = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn git_output(dir: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap().trim().to_string()
+}
+
+fn branch_exists(dir: &Path, branch: &str) -> bool {
+    Command::new("git")
+        .current_dir(dir)
+        .args([
+            "show-ref",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{branch}"),
+        ])
+        .status()
+        .unwrap()
+        .success()
+}
+
+fn commit_file(dir: &Path, name: &str, contents: &str, message: &str) {
+    fs::write(dir.join(name), contents).unwrap();
+    git(dir, &["add", name]);
+    git(dir, &["commit", "-m", message]);
+}
+
+fn repo() -> TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    git(dir.path(), &["init", "-b", "main"]);
+    git(
+        dir.path(),
+        &["config", "user.email", "tests@example.invalid"],
+    );
+    git(dir.path(), &["config", "user.name", "Flock Tests"]);
+    fs::write(dir.path().join("README.md"), "base\n").unwrap();
+    git(dir.path(), &["add", "README.md"]);
+    git(dir.path(), &["commit", "-m", "base"]);
+    dir
+}
+
+fn create_request(root: &Path, name: &str, room_id: Option<&str>) -> Value {
+    json!(CreateWorktreeRequest {
+        repo_root: root.to_string_lossy().into_owned(),
+        name: name.to_string(),
+        branch: None,
+        base_ref: None,
+        path: None,
+        sparse_paths: vec![],
+        artifact_mode: None,
+        no_artifacts: true,
+        ttl_secs: Some(3600),
+        room_id: room_id.map(str::to_owned),
+        goal_id: Some("goal-1".to_string()),
+        session_id: Some("session-1".to_string()),
+    })
+}
+
+async fn create_worktree(server: &TestServer, root: &Path, name: &str) -> Value {
+    let (status, value) = post_json(
+        server,
+        "/worktrees",
+        Vec::new(),
+        create_request(root, name, None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    value
+}
+
+#[tokio::test]
+async fn create_list_get_and_filter_worktrees_over_http() {
+    let repo = repo();
+    let state = HubState::new(FlockStore::open_in_memory().unwrap());
+    let server = server(state.clone()).await;
+
+    let (status, created) = post_json(
+        &server,
+        "/worktrees",
+        Vec::new(),
+        create_request(repo.path(), "alpha", Some("room-1")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let view: WorktreeStatusView = serde_json::from_value(created.clone()).unwrap();
+    assert!(view.exists);
+    assert_eq!(view.record.name, "alpha");
+    assert_eq!(view.record.room_id.as_deref(), Some("room-1"));
+    assert_eq!(
+        state
+            .store
+            .get_worktree(&view.record.id)
+            .unwrap()
+            .unwrap()
+            .name,
+        "alpha"
+    );
+
+    let canonical_repo_root = repo.path().canonicalize().unwrap();
+    let (status, listed) = get(
+        &server,
+        "/worktrees",
+        vec![
+            (
+                "repo_root",
+                canonical_repo_root.to_string_lossy().into_owned(),
+            ),
+            ("room_id", "room-1".to_string()),
+            ("goal_id", "goal-1".to_string()),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(listed["worktrees"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["worktrees"][0]["record"]["id"], view.record.id);
+
+    let (status, fetched) = get(
+        &server,
+        &format!("/worktrees/{}", view.record.id),
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(fetched["record"]["name"], "alpha");
+
+    let (status, by_name) = get(&server, "/worktrees/alpha", Vec::new()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(by_name["record"]["id"], view.record.id);
+}
+
+#[tokio::test]
+async fn create_worktree_maps_fields_and_db_record() {
+    let repo = repo();
+    let state = HubState::new(FlockStore::open_in_memory().unwrap());
+    let req = CreateWorktreeRequest {
+        repo_root: repo.path().to_string_lossy().into_owned(),
+        name: "mapped".into(),
+        branch: Some("feature/mapped".into()),
+        base_ref: Some("main".into()),
+        path: None,
+        sparse_paths: vec!["README.md".into()],
+        artifact_mode: Some(flock_core::WorktreeArtifactMode::Skip),
+        no_artifacts: true,
+        ttl_secs: Some(17),
+        room_id: Some("room-map".into()),
+        goal_id: Some("goal-map".into()),
+        session_id: Some("session-map".into()),
+    };
+    let view = worktrees::create_worktree_for_repo(&state, req)
+        .await
+        .unwrap();
+    let record = state.store.get_worktree(&view.record.id).unwrap().unwrap();
+    assert_eq!(record.name, "mapped");
+    assert_eq!(record.branch, "feature/mapped");
+    assert_eq!(record.base_ref, "main");
+    assert_eq!(record.sparse_paths, vec!["README.md"]);
+    assert_eq!(record.room_id.as_deref(), Some("room-map"));
+    assert_eq!(record.goal_id.as_deref(), Some("goal-map"));
+    assert_eq!(record.session_id.as_deref(), Some("session-map"));
+    assert_eq!(record.ttl_secs, Some(17));
+    assert!(Path::new(&record.path).is_dir());
+}
+
+#[tokio::test]
+async fn get_by_name_reports_ambiguity_missing_and_repo_root_disambiguates() {
+    let repo_a = repo();
+    let repo_b = repo();
+    let state = HubState::new(FlockStore::open_in_memory().unwrap());
+    let server = server(state).await;
+    let first = create_worktree(&server, repo_a.path(), "same").await;
+    let second = create_worktree(&server, repo_b.path(), "same").await;
+
+    let (status, value) = get(&server, "/worktrees/same", Vec::new()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(value["error"].as_str().unwrap().contains("ambiguous"));
+
+    let (status, value) = get(
+        &server,
+        "/worktrees/same",
+        vec![("repo_root", repo_a.path().to_string_lossy().into_owned())],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(value["record"]["id"], first["record"]["id"]);
+
+    let (status, value) = get(
+        &server,
+        "/worktrees/same",
+        vec![("repo_root", repo_b.path().to_string_lossy().into_owned())],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(value["record"]["id"], second["record"]["id"]);
+
+    let (status, value) = get(&server, "/worktrees/missing", Vec::new()).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(
+        value["error"]
+            .as_str()
+            .unwrap()
+            .contains("unknown worktree")
+    );
+}
+
+#[tokio::test]
+async fn merge_defaults_to_base_ref_and_enforces_ff_only() {
+    let repo = repo();
+    let state = HubState::new(FlockStore::open_in_memory().unwrap());
+    let server = server(state).await;
+    let created = create_worktree(&server, repo.path(), "merge").await;
+    let id = created["record"]["id"].as_str().unwrap();
+    let worktree_path = PathBuf::from(created["record"]["path"].as_str().unwrap());
+    commit_file(&worktree_path, "feature.txt", "feature\n", "feature commit");
+
+    let (status, merged) = post_json(
+        &server,
+        &format!("/worktrees/{id}/merge"),
+        Vec::new(),
+        json!(WorktreeMergeRequest {
+            into_branch: None,
+            ff_only: true,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(merged["into_branch"], "main");
+    assert_eq!(merged["merged"], true);
+    let main_head = git_output(repo.path(), &["rev-parse", "main"]);
+    assert_eq!(merged["head_oid"].as_str(), Some(main_head.as_str()));
+
+    let diverged = create_worktree(&server, repo.path(), "diverged").await;
+    let diverged_id = diverged["record"]["id"].as_str().unwrap();
+    let diverged_path = PathBuf::from(diverged["record"]["path"].as_str().unwrap());
+    commit_file(&diverged_path, "branch.txt", "branch\n", "branch commit");
+    commit_file(repo.path(), "primary.txt", "primary\n", "primary commit");
+
+    let (status, failure) = post_json(
+        &server,
+        &format!("/worktrees/{diverged_id}/merge"),
+        Vec::new(),
+        json!(WorktreeMergeRequest {
+            into_branch: None,
+            ff_only: true,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(failure["error"].as_str().is_some());
+}
+
+#[tokio::test]
+async fn delete_clean_unmerged_returns_conflict_status_flags() {
+    let repo = repo();
+    let state = HubState::new(FlockStore::open_in_memory().unwrap());
+    let server = server(state).await;
+    let created = create_worktree(&server, repo.path(), "unmerged").await;
+    let id = created["record"]["id"].as_str().unwrap();
+    let path = PathBuf::from(created["record"]["path"].as_str().unwrap());
+    commit_file(&path, "unmerged.txt", "unmerged\n", "unmerged commit");
+
+    let (status, conflict) = delete(&server, &format!("/worktrees/{id}"), Vec::new()).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(conflict["dirty"], false);
+    assert_eq!(conflict["is_merged"], false);
+}
+
+#[tokio::test]
+async fn delete_keep_branch_controls_git_branch_removal() {
+    let repo = repo();
+    let state = HubState::new(FlockStore::open_in_memory().unwrap());
+    let server = server(state).await;
+
+    let keep = create_worktree(&server, repo.path(), "keep").await;
+    let keep_id = keep["record"]["id"].as_str().unwrap();
+    let (status, removed) = delete(
+        &server,
+        &format!("/worktrees/{keep_id}"),
+        vec![("keep_branch", "true".to_string())],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(removed["branch_deleted"], false);
+    assert!(branch_exists(repo.path(), "flock/keep"));
+
+    let drop = create_worktree(&server, repo.path(), "drop").await;
+    let drop_id = drop["record"]["id"].as_str().unwrap();
+    let (status, removed) = delete(&server, &format!("/worktrees/{drop_id}"), Vec::new()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(removed["branch_deleted"], true);
+    assert!(!branch_exists(repo.path(), "flock/drop"));
+}
+
+#[tokio::test]
+async fn delete_missing_path_requires_force_then_clears_stale_record() {
+    let repo = repo();
+    let state = HubState::new(FlockStore::open_in_memory().unwrap());
+    let server = server(state.clone()).await;
+    let created = create_worktree(&server, repo.path(), "missing").await;
+    let id = created["record"]["id"].as_str().unwrap().to_string();
+    let path = PathBuf::from(created["record"]["path"].as_str().unwrap());
+    fs::remove_dir_all(&path).unwrap();
+
+    let (status, missing) = delete(&server, &format!("/worktrees/{id}"), Vec::new()).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(
+        missing["error"]
+            .as_str()
+            .unwrap()
+            .contains("pass force=true to remove the stale record")
+    );
+    assert!(state.store.get_worktree(&id).unwrap().is_some());
+
+    let (status, removed) = delete(
+        &server,
+        &format!("/worktrees/{id}"),
+        vec![("force", "true".to_string())],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(removed["removed"], true);
+    assert!(state.store.get_worktree(&id).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn gc_skips_dirty_and_unmerged_and_respects_merged_only_and_ttl() {
+    let repo = repo();
+    let state = HubState::new(FlockStore::open_in_memory().unwrap());
+    let server = server(state.clone()).await;
+
+    let dirty = create_worktree(&server, repo.path(), "gc-dirty").await;
+    let dirty_id = dirty["record"]["id"].as_str().unwrap().to_string();
+    let dirty_path = PathBuf::from(dirty["record"]["path"].as_str().unwrap());
+    fs::write(dirty_path.join("dirty.txt"), "changed\n").unwrap();
+
+    let unmerged = create_worktree(&server, repo.path(), "gc-unmerged").await;
+    let unmerged_id = unmerged["record"]["id"].as_str().unwrap().to_string();
+    let unmerged_path = PathBuf::from(unmerged["record"]["path"].as_str().unwrap());
+    commit_file(
+        &unmerged_path,
+        "unmerged.txt",
+        "unmerged\n",
+        "unmerged commit",
+    );
+
+    let clean = create_worktree(&server, repo.path(), "gc-clean").await;
+    let clean_id = clean["record"]["id"].as_str().unwrap().to_string();
+
+    let (status, result) = post_json(
+        &server,
+        "/worktrees/gc",
+        Vec::new(),
+        json!({
+            "repo_root": repo.path().canonicalize().unwrap().to_string_lossy().into_owned(),
+            "merged_only": true,
+            "ttl_secs": 3600,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(result["removed"].as_array().unwrap().is_empty());
+    let skipped = result["skipped"].as_array().unwrap();
+    assert!(
+        skipped
+            .iter()
+            .any(|entry| entry["id"] == dirty_id && entry["reason"] == "dirty")
+    );
+    assert!(
+        skipped
+            .iter()
+            .any(|entry| entry["id"] == unmerged_id && entry["reason"] == "unmerged")
+    );
+    assert!(
+        skipped
+            .iter()
+            .any(|entry| entry["id"] == clean_id && entry["reason"] == "ttl not expired")
+    );
+
+    let (status, result) = post_json(
+        &server,
+        "/worktrees/gc",
+        Vec::new(),
+        json!({
+            "repo_root": repo.path().canonicalize().unwrap().to_string_lossy().into_owned(),
+            "merged_only": true,
+            "ttl_secs": 0,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(result["removed"], json!([clean_id]));
+    assert!(state.store.get_worktree(&clean_id).unwrap().is_none());
+    assert!(state.store.get_worktree(&dirty_id).unwrap().is_some());
+    assert!(state.store.get_worktree(&unmerged_id).unwrap().is_some());
+}

@@ -6,12 +6,15 @@
  * - `flock_roster`
  * - `flock_list_sessions`
  * - `flock_send` (extracts `from_session` from `exec.agent` so replies route back)
+ * - `flock_wait_inbox`
  * - `flock_room_history`
  * - `flock_sessiongraph`
+ * - `flock_memory`
  * - `flock_mcp_list`
  * - `flock_mcp_schema`
  * - `flock_mcp_call`
  * - `flock_goal`
+ * - `flock_worktree`
  * - `flock_workspace`
  *
  * @module dsh-plugin-flock/tools

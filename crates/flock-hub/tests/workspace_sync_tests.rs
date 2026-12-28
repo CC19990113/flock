@@ -450,6 +450,10 @@ async fn workspace_projection_mixed_conflict_halts_batch_and_goal_verify_runs_on
         archived: false,
         goal_id: Some("goal-proj-1".into()),
         cloud_opt_in_peers: Vec::new(),
+        members: Vec::new(),
+        default_cwd: None,
+        worktree_id: None,
+        peer_sessions: std::collections::HashMap::new(),
         created_at: now,
         updated_at: now,
     };
@@ -640,6 +644,10 @@ async fn needs_review_approve_applies_verifies_and_remote_verify_fail_pulls_diff
         archived: false,
         goal_id: Some("goal-nr-1".into()),
         cloud_opt_in_peers: Vec::new(),
+        members: Vec::new(),
+        default_cwd: None,
+        worktree_id: None,
+        peer_sessions: std::collections::HashMap::new(),
         created_at: now,
         updated_at: now,
     };

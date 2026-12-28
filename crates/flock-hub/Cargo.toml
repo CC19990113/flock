@@ -20,6 +20,7 @@ flock-installer = { path = "../flock-installer" }
 flock-sessiongraph = { path = "../flock-sessiongraph" }
 flock-store = { path = "../flock-store" }
 flock-sync = { path = "../flock-sync" }
+flock-worktree = { path = "../flock-worktree" }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 axum = { workspace = true }

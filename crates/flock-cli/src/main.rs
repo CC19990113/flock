@@ -41,6 +41,7 @@ use tracing_subscriber::fmt::writer::MakeWriterExt;
 use uuid::Uuid;
 
 mod cloud_bridge;
+mod worktree;
 
 static CLI_OUT_CAPTURE: OnceLock<Mutex<String>> = OnceLock::new();
 
@@ -350,6 +351,11 @@ enum Commands {
     Workspace {
         #[command(subcommand)]
         action: WorkspaceAction,
+    },
+    /// Manage low-storage copy-on-write git worktrees
+    Worktree {
+        #[command(subcommand)]
+        action: worktree::WorktreeAction,
     },
 }
 
@@ -1706,6 +1712,14 @@ fn command_label(cmd: &Commands) -> String {
             WorkspaceAction::Gc => "workspace gc".to_string(),
             WorkspaceAction::Delete { .. } => "workspace delete".to_string(),
         },
+        Commands::Worktree { action } => match action {
+            worktree::WorktreeAction::Create { .. } => "worktree create".to_string(),
+            worktree::WorktreeAction::List { .. } => "worktree list".to_string(),
+            worktree::WorktreeAction::Status { .. } => "worktree status".to_string(),
+            worktree::WorktreeAction::Merge { .. } => "worktree merge".to_string(),
+            worktree::WorktreeAction::Remove { .. } => "worktree remove".to_string(),
+            worktree::WorktreeAction::Gc { .. } => "worktree gc".to_string(),
+        },
     }
 }
 
@@ -2673,6 +2687,10 @@ async fn execute_command(
         Commands::Goal { action } => run_goal(action, client, base_url, json_out).await,
         Commands::Federation { action } => run_federation(action, client, base_url, json_out).await,
         Commands::Workspace { action } => run_workspace(action, client, base_url, json_out).await,
+        Commands::Worktree { action } => {
+            let token = resolve_cli_auth_token();
+            worktree::handle_worktree_command(action, base_url, token.as_deref(), json_out).await
+        }
     }
 }
 

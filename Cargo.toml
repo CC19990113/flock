@@ -4,6 +4,7 @@ members = [
     "crates/flock-core",
     "crates/flock-store",
     "crates/flock-sync",
+    "crates/flock-worktree",
     "crates/flock-installer",
     "crates/flock-hub",
     "crates/flock-iroh-gateway",

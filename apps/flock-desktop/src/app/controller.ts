@@ -19,9 +19,10 @@ import { initialSyncRun, reduceSyncRun } from "../features/sessiongraph/sync/mod
 import { useSyncPoll } from "../runtime/polling";
 import type {
   ApprovalBlockedPayload, ChatMessage, DeliveryRecord, FederationStatusResponse,
-  GoalControlRequest, GoalDetail, HarnessDetection, HarnessKind, HealthResponse,
-  PeerProfile, PeerStatusSummary, Room, SessionGraphSetupResponse,
-  SessionRef, SleepStatusPayload, UpdateRoomRequest, WsUiEvent,
+  CreateRoomRequest, CreateWorktreeRequest, GoalControlRequest, GoalDetail,
+  HarnessDetection, HarnessKind, HealthResponse, PeerProfile, PeerStatusSummary,
+  Room, SendMessageRequest, SendMessageResponse, SessionGraphSetupResponse,
+  SessionRef, SleepStatusPayload, UpdateRoomRequest, WorktreeStatusView, WsUiEvent,
 } from "../types";
 import type { ReadKey } from "./messages";
 import { bindRoomStore, mergeRoomList, type RoomChanges } from "./rooms";
@@ -1039,6 +1040,40 @@ export function useDesktopController(scopeId: number) {
     await refreshAll();
   };
 
+  const handleCreateRoom = async (req: CreateRoomRequest): Promise<Room> => {
+    const result = await api.createRoom(req);
+    if (scopeId !== getScopeId()) return result;
+    if (!rows.room(result)) throw new Error("Room creation was not confirmed");
+
+    refreshInFlightRef.current?.rooms.set(result.id, "replace");
+    setRooms(prev => {
+      const index = prev.findIndex(room => room.id === result.id);
+      if (index === -1) return [result, ...prev];
+      const next = [...prev];
+      next[index] = result;
+      return next;
+    });
+    setSelectedRoomId(result.id);
+    navigate({ tab: "rooms", roomId: result.id });
+    void refreshAll();
+    return result;
+  };
+
+  const handleSendRoomMessage = async (
+    roomId: string,
+    body: SendMessageRequest,
+  ): Promise<SendMessageResponse> => {
+    const result = await api.sendRoomMessage(roomId, body);
+    if (scopeId !== getScopeId()) return result;
+    if (history.current?.id === roomId) history.current.refresh();
+    void refreshAll();
+    return result;
+  };
+
+  const handleCreateWorktree = async (
+    body: CreateWorktreeRequest,
+  ): Promise<WorktreeStatusView> => api.createWorktree(body);
+
   const handleOpenWizard = () => {
     setWizardOpen(true);
   };
@@ -1111,7 +1146,8 @@ export function useDesktopController(scopeId: number) {
     peers, peersLoading, peersError, visiblePeers, peersOnlineCount, peerAvatars, harnesses, sessions, federationStatus,
     rooms, selectedRoomId, messages, deliveries, currentRoomGoal, roomStore, approvalAlerts,
     roomRead: { ...roomRead, retry: refreshAll }, messageReads,
-    handleUpdateRoom, handleDeleteRoom, handleSavePeer, handleDeletePeer,
+    handleUpdateRoom, handleDeleteRoom, handleCreateRoom, handleSendRoomMessage,
+    handleCreateWorktree, handleSavePeer, handleDeletePeer,
     goals, selectedGoalId, handleControlGoal, handleDeleteGoal,
     commandLogs, activeRoomsCount, goalsAttentionCount, pendingPairCount,
     queueAttentionDeliveries, deliveryLock, pendingDeliveriesCount, handleCancelDelivery, handleRetryDelivery,

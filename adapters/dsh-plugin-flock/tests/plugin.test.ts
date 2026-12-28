@@ -1031,12 +1031,14 @@ test('connects with exponential backoff when flockd starts later, handles RPCs, 
       'flock_mcp_call',
       'flock_mcp_list',
       'flock_mcp_schema',
+      'flock_memory',
       'flock_room_history',
       'flock_roster',
       'flock_send',
       'flock_sessiongraph',
       'flock_wait_inbox',
       'flock_workspace',
+      'flock_worktree',
     ])
 
     const rosterTool = host.registeredTools.get('flock_roster')!.def
@@ -2860,6 +2862,396 @@ test('flock_sessiongraph forwards node filter and flock_goal forwards task works
     ((captured[1].body.tasks as Array<Record<string, unknown>>)[0] ?? {}).workspace_path,
     'C:\\repo',
   )
+})
+
+test('flock_memory index forwards the SessionGraph query route', async () => {
+  let request: { url: string; method: string; body: Record<string, unknown>; headers: Headers } | undefined
+  const memory = createFlockToolDefinitions({
+    httpUrl: 'http://127.0.0.1:47200',
+    peerId: 'dsh',
+    fetchImpl: async (input, init) => {
+      request = {
+        url: String(input),
+        method: init?.method ?? 'GET',
+        body: JSON.parse(String(init?.body)) as Record<string, unknown>,
+        headers: new Headers(init?.headers),
+      }
+      return new Response('{"ok":true}', {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    },
+  }).find((tool) => tool.name === 'flock_memory')!
+
+  await memory.execute(
+    {
+      action: 'index',
+      mode: 'cards',
+      sessionId: 'session-1',
+      around_seq: 7,
+      max_chars: 800,
+    },
+    { agent: {} },
+  )
+
+  assert.equal(request?.url, 'http://127.0.0.1:47200/api/v1/sessiongraph/query')
+  assert.equal(request?.method, 'POST')
+  assert.deepEqual(request?.body, {
+    operation: 'recall',
+    session_id: 'session-1',
+    around_seq: 7,
+    max_chars: 800,
+  })
+  assert.equal(request?.headers.get('x-flock-tool'), 'flock_memory')
+  assert.equal(request?.headers.get('x-flock-peer'), 'dsh')
+})
+
+test('flock_memory forwards all SessionGraph, Vault, maintenance, and alias routes', async () => {
+  const calls: Array<{
+    method: string
+    url: string
+    body: unknown
+    headers: Headers
+  }> = []
+  const defs = createFlockToolDefinitions({
+    httpUrl: 'http://127.0.0.1:47200',
+    peerId: 'dsh',
+    fetchImpl: async (input, init) => {
+      calls.push({
+        method: init?.method ?? 'GET',
+        url: String(input),
+        body: typeof init?.body === 'string' && init.body ? JSON.parse(init.body) : null,
+        headers: new Headers(init?.headers),
+      })
+      return new Response('{"ok":true}', {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    },
+  })
+  const memory = defs.find((tool) => tool.name === 'flock_memory')!
+
+  await memory.execute({ action: 'timeline', sessionId: 's-1', since: 10 }, { agent: {} })
+  await memory.execute({ action: 'details', session_id: 's-1', seq: 8 }, { agent: {} })
+  await memory.execute({ action: 'evidence', session_id: 's-1', seq: 9, windowAfter: 2 }, { agent: {} })
+  await memory.execute(
+    { action: 'context', workspace: '/repo', agent: 'dsh', query: 'vault', limit: 5, maxTokens: 200 },
+    { agent: {} },
+  )
+  await memory.execute(
+    {
+      action: 'vault_list',
+      scope: 'workspace',
+      workspace: '/repo',
+      type: 'project',
+      staleOnly: true,
+      stalenessDays: 14,
+      limit: 10,
+    },
+    { agent: {} },
+  )
+  await memory.execute(
+    {
+      action: 'vault_save',
+      id: 'note-1',
+      scope: 'workspace',
+      workspace: '/repo',
+      type: 'project',
+      title: 'Release note',
+      body: 'content',
+      tags: ['release'],
+      draft: false,
+      ifMatch: 'etag-1',
+    },
+    { agent: {} },
+  )
+  await memory.execute(
+    { action: 'vault_delete', id: 'note/one', scope: 'workspace', workspace: '/repo', if_match: 'etag-2' },
+    { agent: {} },
+  )
+  await memory.execute(
+    {
+      action: 'vault_consolidate',
+      scope: 'global',
+      dryRun: true,
+      pruneStale: true,
+      ifMatch: 'etag-3',
+    },
+    { agent: {} },
+  )
+  await memory.execute(
+    { action: 'vault_maintain', maintenanceAction: 'vacuum', days: 30, maxMb: 64, dry_run: false },
+    { agent: {} },
+  )
+  await memory.execute({ action: 'vault_read', id: 'note-1' }, { agent: {} })
+  await memory.execute({ action: 'vault_get', scope: 'global' }, { agent: {} })
+  await memory.execute(
+    { action: 'vault_write', type: 'reference', content: 'new note' },
+    { agent: {} },
+  )
+  await memory.execute(
+    { action: 'vault_edit', id: 'note-1', type: 'reference', content: 'edited' },
+    { agent: {} },
+  )
+  await memory.execute(
+    { action: 'vault_move', id: 'note-1', scope: 'agent', agent: 'dsh', type: 'reference', content: 'moved' },
+    { agent: {} },
+  )
+
+  assert.equal(calls[0].url, 'http://127.0.0.1:47200/api/v1/sessiongraph/query')
+  assert.deepEqual(calls[0].body, { operation: 'timeline', session_id: 's-1', since: 10 })
+  assert.deepEqual(calls[1].body, {
+    operation: 'session',
+    session_id: 's-1',
+    seq: 8,
+    around_seq: 8,
+    fold_tools: true,
+    max_chars: 10_000,
+  })
+  assert.deepEqual(calls[2].body, {
+    operation: 'event',
+    session_id: 's-1',
+    seq: 9,
+    window_after: 2,
+  })
+  const contextUrl = new URL(calls[3].url)
+  assert.equal(contextUrl.pathname, '/api/v1/sessiongraph/context')
+  assert.equal(contextUrl.searchParams.get('max_tokens'), '200')
+  assert.equal(contextUrl.searchParams.get('workspace'), '/repo')
+  const listUrl = new URL(calls[4].url)
+  assert.equal(listUrl.pathname, '/api/v1/sessiongraph/vault')
+  assert.equal(listUrl.searchParams.get('type'), 'project')
+  assert.equal(listUrl.searchParams.get('stale_only'), 'true')
+  assert.equal(listUrl.searchParams.get('staleness_days'), '14')
+  assert.equal(calls[5].method, 'POST')
+  assert.equal(calls[5].url, 'http://127.0.0.1:47200/api/v1/sessiongraph/vault')
+  assert.deepEqual(calls[5].body, {
+    id: 'note-1',
+    scope: 'workspace',
+    type: 'project',
+    content: 'content',
+    title: 'Release note',
+    workspace: '/repo',
+    tags: ['release'],
+    draft: false,
+  })
+  assert.equal(calls[5].headers.get('if-match'), 'etag-1')
+  assert.equal(calls[6].method, 'DELETE')
+  assert.equal(
+    calls[6].url,
+    'http://127.0.0.1:47200/api/v1/sessiongraph/vault/note%2Fone?scope=workspace&workspace=%2Frepo',
+  )
+  assert.equal(calls[6].headers.get('if-match'), 'etag-2')
+  assert.deepEqual(calls[7].body, {
+    scope: 'global',
+    dry_run: true,
+    prune_stale: true,
+  })
+  assert.equal(calls[7].headers.get('if-match'), 'etag-3')
+  assert.deepEqual(calls[8].body, { action: 'vacuum', days: 30, max_mb: 64, dry_run: false })
+  assert.equal(calls[8].url, 'http://127.0.0.1:47200/api/v1/sessiongraph/maintenance')
+  assert.equal(calls[9].method, 'GET')
+  assert.equal(calls[10].method, 'GET')
+  assert.equal(calls[11].method, 'POST')
+  assert.equal(calls[12].method, 'POST')
+  assert.equal(calls[13].method, 'POST')
+  for (const call of calls) {
+    assert.equal(call.headers.get('x-flock-tool'), 'flock_memory')
+    assert.equal(call.headers.get('x-flock-peer'), 'dsh')
+  }
+
+  const denied = createFlockToolDefinitions({
+    fetchImpl: async () =>
+      new Response('{"error":"admin or Raw gate required"}', {
+        status: 403,
+        headers: { 'content-type': 'application/json' },
+      }),
+  }).find((tool) => tool.name === 'flock_memory')!
+  await assert.rejects(
+    denied.execute({ action: 'vault_save', type: 'project', content: 'blocked' }, { agent: {} }),
+    /Flock HTTP 403: admin or Raw gate required/,
+  )
+})
+
+test('flock_worktree forwards all operations and preserves explicit false flags', async () => {
+  const calls: Array<{
+    method: string
+    url: string
+    body: unknown
+    headers: Headers
+  }> = []
+  const defs = createFlockToolDefinitions({
+    httpUrl: 'http://127.0.0.1:47200',
+    peerId: 'dsh',
+    fetchImpl: async (input, init) => {
+      calls.push({
+        method: init?.method ?? 'GET',
+        url: String(input),
+        body: typeof init?.body === 'string' && init.body ? JSON.parse(init.body) : null,
+        headers: new Headers(init?.headers),
+      })
+      return new Response('{"ok":true}', {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    },
+  })
+  const worktree = defs.find((tool) => tool.name === 'flock_worktree')!
+
+  await worktree.execute(
+    {
+      operation: 'create',
+      repo_root: '/repo',
+      name: 'feature one',
+      branch: 'feature/one',
+      base_ref: 'main',
+      path: '/tmp/feature-one',
+      sparse_paths: ['src', 'tests'],
+      artifact_mode: 'cow',
+      no_artifacts: false,
+      ttl_secs: 3600,
+      room_id: 'room-1',
+      goal_id: 'goal-1',
+      session_id: 'session-1',
+    },
+    { agent: {} },
+  )
+  await worktree.execute(
+    { operation: 'list', repo_root: '/repo', room_id: 'room-1', goal_id: 'goal-1' },
+    { agent: {} },
+  )
+  await worktree.execute({ operation: 'status', id: 'wt/name', repo_root: '/repo' }, { agent: {} })
+  await worktree.execute(
+    { operation: 'merge', id: 'wt/merge', repo_root: '/repo', into_branch: 'main', ff_only: false },
+    { agent: {} },
+  )
+  await worktree.execute(
+    { operation: 'remove', id: 'wt/remove', repo_root: '/repo', force: false, keep_branch: false },
+    { agent: {} },
+  )
+  await worktree.execute(
+    { operation: 'gc', repo_root: '/repo', dry_run: false, ttl_secs: 7200, merged_only: false },
+    { agent: {} },
+  )
+
+  assert.deepEqual(calls[0].body, {
+    repo_root: '/repo',
+    name: 'feature one',
+    branch: 'feature/one',
+    base_ref: 'main',
+    path: '/tmp/feature-one',
+    sparse_paths: ['src', 'tests'],
+    artifact_mode: 'cow',
+    no_artifacts: false,
+    ttl_secs: 3600,
+    room_id: 'room-1',
+    goal_id: 'goal-1',
+    session_id: 'session-1',
+  })
+  assert.equal(calls[0].method, 'POST')
+  assert.equal(calls[0].url, 'http://127.0.0.1:47200/api/v1/worktrees')
+  assert.equal(
+    calls[1].url,
+    'http://127.0.0.1:47200/api/v1/worktrees?repo_root=%2Frepo&room_id=room-1&goal_id=goal-1',
+  )
+  assert.equal(calls[1].method, 'GET')
+  assert.equal(calls[2].url, 'http://127.0.0.1:47200/api/v1/worktrees/wt%2Fname?repo_root=%2Frepo')
+  assert.deepEqual(calls[3].body, { ff_only: false, into_branch: 'main' })
+  assert.equal(
+    calls[3].url,
+    'http://127.0.0.1:47200/api/v1/worktrees/wt%2Fmerge/merge?repo_root=%2Frepo',
+  )
+  assert.equal(
+    calls[4].url,
+    'http://127.0.0.1:47200/api/v1/worktrees/wt%2Fremove?repo_root=%2Frepo&force=false&keep_branch=false',
+  )
+  assert.deepEqual(calls[5].body, {
+    repo_root: '/repo',
+    dry_run: false,
+    ttl_secs: 7200,
+    merged_only: false,
+  })
+  assert.equal(calls[5].url, 'http://127.0.0.1:47200/api/v1/worktrees/gc')
+  for (const call of calls) {
+    assert.equal(call.headers.get('x-flock-tool'), 'flock_worktree')
+    assert.equal(call.headers.get('x-flock-peer'), 'dsh')
+  }
+
+  const conflict = createFlockToolDefinitions({
+    fetchImpl: async () =>
+      new Response('{"error":"worktree is dirty and has unmerged commits"}', {
+        status: 409,
+        headers: { 'content-type': 'application/json' },
+      }),
+  }).find((tool) => tool.name === 'flock_worktree')!
+  await assert.rejects(
+    conflict.execute({ operation: 'remove', id: 'wt-1' }, { agent: {} }),
+    /Flock HTTP 409: worktree is dirty and has unmerged commits.*force: true/,
+  )
+})
+
+test('tool errors retain structured details and memory aliases reach REST payloads', async () => {
+  const memory = createFlockToolDefinitions({
+    fetchImpl: async () =>
+      new Response('{"error":"invalid vault query"}', {
+        status: 400,
+        headers: { 'content-type': 'application/json' },
+      }),
+  }).find((tool) => tool.name === 'flock_memory')!
+  await assert.rejects(
+    memory.execute({ action: 'context' }, { agent: {} }),
+    /Flock HTTP 400: invalid vault query/,
+  )
+
+  const missing = createFlockToolDefinitions({
+    fetchImpl: async () =>
+      new Response('{"message":"worktree missing"}', {
+        status: 404,
+        headers: { 'content-type': 'application/json' },
+      }),
+  }).find((tool) => tool.name === 'flock_worktree')!
+  await assert.rejects(
+    missing.execute({ operation: 'status', id: 'wt-404' }, { agent: {} }),
+    /Flock HTTP 404: worktree missing/,
+  )
+
+  const conflict = createFlockToolDefinitions({
+    fetchImpl: async () =>
+      new Response('worktree is dirty', { status: 409, headers: { 'content-type': 'text/plain' } }),
+  }).find((tool) => tool.name === 'flock_worktree')!
+  await assert.rejects(
+    conflict.execute({ operation: 'remove', id: 'wt-dirty' }, { agent: {} }),
+    /Flock HTTP 409: worktree is dirty.*force: true/,
+  )
+
+  const bodies: unknown[] = []
+  const defs = createFlockToolDefinitions({
+    fetchImpl: async (_input, init) => {
+      bodies.push(typeof init?.body === 'string' ? JSON.parse(init.body) : null)
+      return new Response('{"ok":true}', {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    },
+  })
+  const memoryWithAliases = defs.find((tool) => tool.name === 'flock_memory')!
+  await memoryWithAliases.execute(
+    { action: 'vault_save', type: 'project', content: 'draft note', is_draft: true },
+    { agent: {} },
+  )
+  await memoryWithAliases.execute(
+    { action: 'vault_consolidate', prune_stale_drafts: true },
+    { agent: {} },
+  )
+
+  assert.deepEqual(bodies, [
+    { scope: 'global', type: 'project', content: 'draft note', draft: true },
+    { prune_stale: true },
+  ])
+  const properties = memoryWithAliases.parameters.properties as Record<string, Record<string, unknown>>
+  assert.equal(properties.is_draft.type, 'boolean')
+  assert.equal(properties.prune_stale_drafts.type, 'boolean')
+  assert.match(String(properties.maintenance_action.description), /quick_check.*vacuum.*prune.*prune_drafts/)
 })
 
 test('flock_workspace forwards preview, seed, status, diff, storage, and cleanup with DSH headers', async () => {

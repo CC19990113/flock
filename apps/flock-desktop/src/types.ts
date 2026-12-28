@@ -127,12 +127,120 @@ export interface Room {
   updated_at: number;
   goal_id?: string | null;
   cloud_opt_in_peers?: string[];
+  members?: string[];
+  default_cwd?: string;
+  worktree_id?: string;
+  peer_sessions?: Record<string, string>;
+}
+
+export interface CreateRoomRequest {
+  title?: string;
+  members?: string[];
+  default_cwd?: string;
+  worktree_id?: string;
+  create_worktree?: CreateWorktreeRequest;
 }
 
 export interface UpdateRoomRequest {
   title?: string;
   archived?: boolean;
   cloud_opt_in_peers?: string[];
+  members?: string[];
+  default_cwd?: string;
+  worktree_id?: string;
+}
+
+export type WorktreeCowBackend = "apfs_clonefile" | "linux_reflink" | "fallback_copy";
+export type WorktreeArtifactMode = "cow" | "symlink" | "shared" | "skip";
+
+export interface WorktreeArtifactRecord {
+  rel_path: string;
+  mode: WorktreeArtifactMode;
+  logical_bytes: number;
+  physical_bytes: number;
+}
+
+export interface WorktreeDiskUsage {
+  logical_bytes: number;
+  physical_bytes: number;
+  estimated_saved_bytes: number;
+}
+
+export interface WorktreeRecord {
+  id: string;
+  repo_root: string;
+  name: string;
+  path: string;
+  branch: string;
+  base_ref: string;
+  cow_backend: WorktreeCowBackend;
+  sparse_paths: string[];
+  artifacts: WorktreeArtifactRecord[];
+  room_id?: string;
+  goal_id?: string;
+  session_id?: string;
+  ttl_secs?: number;
+  created_at: number;
+  last_used_at: number;
+}
+
+export interface WorktreeStatusView {
+  record: WorktreeRecord;
+  exists: boolean;
+  dirty: boolean;
+  current_branch?: string;
+  head_oid?: string;
+  is_merged: boolean;
+  disk: WorktreeDiskUsage;
+}
+
+export interface CreateWorktreeRequest {
+  repo_root: string;
+  name: string;
+  branch?: string;
+  base_ref?: string;
+  path?: string;
+  sparse_paths?: string[];
+  artifact_mode?: WorktreeArtifactMode;
+  no_artifacts?: boolean;
+  ttl_secs?: number;
+  room_id?: string;
+  goal_id?: string;
+  session_id?: string;
+}
+
+export interface WorktreeMergeRequest {
+  into_branch?: string;
+  ff_only?: boolean;
+}
+
+export interface WorktreeMergeResult {
+  id: string;
+  merged: boolean;
+  into_branch: string;
+  head_oid: string;
+  message: string;
+}
+
+export interface WorktreeGcRequest {
+  repo_root?: string;
+  dry_run?: boolean;
+  ttl_secs?: number;
+  merged_only?: boolean;
+}
+
+export interface WorktreeGcSkipped {
+  id: string;
+  path: string;
+  reason: string;
+}
+
+export interface WorktreeGcResult {
+  dry_run: boolean;
+  removed: string[];
+  skipped: WorktreeGcSkipped[];
+  pruned_git_entries: boolean;
+  freed_estimated_bytes: number;
 }
 
 export interface SessionFilter {

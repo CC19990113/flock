@@ -165,8 +165,10 @@ fn computer_use_detection_covers_meta_connector_and_server_aliases() {
     assert!(!is_computer_use_elicitation(&json!({})));
     assert!(!is_computer_use_elicitation(&json!("garbage")));
     assert_eq!(
-        elicitation_connector_id(&json!({ "serverName": "srv", "_meta": { "connector_id": "conn" } }))
-            .as_deref(),
+        elicitation_connector_id(
+            &json!({ "serverName": "srv", "_meta": { "connector_id": "conn" } })
+        )
+        .as_deref(),
         Some("conn")
     );
 }
@@ -252,13 +254,41 @@ fn server_requests_are_always_answered_with_echoed_ids() {
             .any(|e| matches!(e, WsUiEvent::ApprovalBlocked(b) if b.reason.contains("rm -rf /")))
     );
 
-    let reply = resolve_server_request(&json!(1), "item/fileChange/requestApproval", &json!({}), &ctx(), None, false);
+    let reply = resolve_server_request(
+        &json!(1),
+        "item/fileChange/requestApproval",
+        &json!({}),
+        &ctx(),
+        None,
+        false,
+    );
     assert_eq!(reply.response["result"]["decision"], "decline");
-    let reply = resolve_server_request(&json!(2), "execCommandApproval", &json!({}), &ctx(), None, false);
+    let reply = resolve_server_request(
+        &json!(2),
+        "execCommandApproval",
+        &json!({}),
+        &ctx(),
+        None,
+        false,
+    );
     assert_eq!(reply.response["result"]["decision"], "denied");
-    let reply = resolve_server_request(&json!(3), "applyPatchApproval", &json!({}), &ctx(), None, false);
+    let reply = resolve_server_request(
+        &json!(3),
+        "applyPatchApproval",
+        &json!({}),
+        &ctx(),
+        None,
+        false,
+    );
     assert_eq!(reply.response["result"]["decision"], "denied");
-    let reply = resolve_server_request(&json!(4), "item/permissions/requestApproval", &json!({}), &ctx(), None, false);
+    let reply = resolve_server_request(
+        &json!(4),
+        "item/permissions/requestApproval",
+        &json!({}),
+        &ctx(),
+        None,
+        false,
+    );
     assert_eq!(reply.response["result"]["permissions"], json!({}));
 
     // When skip_permissions=true, approvals are auto-accepted without emitting ApprovalBlocked.
@@ -271,12 +301,38 @@ fn server_requests_are_always_answered_with_echoed_ids() {
         true,
     );
     assert_eq!(reply.response["result"], json!({ "decision": "accept" }));
-    assert!(!reply.events.iter().any(|e| matches!(e, WsUiEvent::ApprovalBlocked(_))));
-    let reply = resolve_server_request(&json!("auto-2"), "item/fileChange/requestApproval", &json!({}), &ctx(), None, true);
+    assert!(
+        !reply
+            .events
+            .iter()
+            .any(|e| matches!(e, WsUiEvent::ApprovalBlocked(_)))
+    );
+    let reply = resolve_server_request(
+        &json!("auto-2"),
+        "item/fileChange/requestApproval",
+        &json!({}),
+        &ctx(),
+        None,
+        true,
+    );
     assert_eq!(reply.response["result"], json!({ "decision": "accept" }));
-    let reply = resolve_server_request(&json!("auto-3"), "execCommandApproval", &json!({}), &ctx(), None, true);
+    let reply = resolve_server_request(
+        &json!("auto-3"),
+        "execCommandApproval",
+        &json!({}),
+        &ctx(),
+        None,
+        true,
+    );
     assert_eq!(reply.response["result"], json!({ "decision": "approved" }));
-    let reply = resolve_server_request(&json!("auto-4"), "applyPatchApproval", &json!({}), &ctx(), None, true);
+    let reply = resolve_server_request(
+        &json!("auto-4"),
+        "applyPatchApproval",
+        &json!({}),
+        &ctx(),
+        None,
+        true,
+    );
     assert_eq!(reply.response["result"], json!({ "decision": "approved" }));
     let reply = resolve_server_request(
         &json!("auto-5"),
@@ -291,9 +347,17 @@ fn server_requests_are_always_answered_with_echoed_ids() {
         json!({ "permissions": { "network": true }, "scope": "session" })
     );
 
-    let reply = resolve_server_request(&json!(5), "item/tool/requestUserInput", &json!({}), &ctx(), None, false);
+    let reply = resolve_server_request(
+        &json!(5),
+        "item/tool/requestUserInput",
+        &json!({}),
+        &ctx(),
+        None,
+        false,
+    );
     assert_eq!(reply.response["result"], json!({ "answers": {} }));
-    let reply = resolve_server_request(&json!(6), "item/tool/call", &json!({}), &ctx(), None, false);
+    let reply =
+        resolve_server_request(&json!(6), "item/tool/call", &json!({}), &ctx(), None, false);
     assert_eq!(reply.response["result"]["success"], false);
 
     let reply = resolve_server_request(
@@ -331,7 +395,10 @@ fn event_mapper_streams_deduplicated_text_thinking_and_tools() {
     );
     assert!(d.is_empty());
     // Completed item longer than streamed text emits only the suffix.
-    m.handle_notification("item/agentMessage/delta", &json!({ "itemId": "m2", "delta": "Par" }));
+    m.handle_notification(
+        "item/agentMessage/delta",
+        &json!({ "itemId": "m2", "delta": "Par" }),
+    );
     let d = m.handle_notification(
         "item/completed",
         &json!({ "item": { "id": "m2", "type": "agentMessage", "text": "Partial" } }),
@@ -343,7 +410,10 @@ fn event_mapper_streams_deduplicated_text_thinking_and_tools() {
         &json!({ "item": { "id": "m3", "type": "agentMessage", "text": "Fresh" } }),
     );
     assert_eq!(d[0].delta, "Fresh");
-    assert_eq!(m.final_reply().as_deref(), Some("Hello world\nPartial\nFresh"));
+    assert_eq!(
+        m.final_reply().as_deref(),
+        Some("Hello world\nPartial\nFresh")
+    );
 
     // Reasoning: streamed deltas, then completed item does not duplicate.
     let d = m.handle_notification(
@@ -380,12 +450,13 @@ fn event_mapper_streams_deduplicated_text_thinking_and_tools() {
     assert_eq!(d[0].tool_output.as_deref(), Some("boom"));
     assert_eq!(d[0].is_error, Some(true));
     // Duplicate completion is ignored.
-    assert!(m
-        .handle_notification(
+    assert!(
+        m.handle_notification(
             "item/completed",
             &json!({ "item": { "id": "c1", "type": "commandExecution", "exitCode": 2 } }),
         )
-        .is_empty());
+        .is_empty()
+    );
 
     let d = m.handle_notification(
         "item/completed",
@@ -398,15 +469,20 @@ fn event_mapper_streams_deduplicated_text_thinking_and_tools() {
     assert_eq!(d[1].is_error, Some(false));
 
     // Warnings / errors.
-    assert!(m
-        .handle_notification(
+    assert!(
+        m.handle_notification(
             "configWarning",
             &json!({ "summary": "Codex is ignoring 1 unrecognized configuration setting." }),
         )
-        .is_empty());
-    assert!(m
-        .handle_notification("error", &json!({ "error": { "message": "Codex is ignoring foo" }, "willRetry": false }))
-        .is_empty());
+        .is_empty()
+    );
+    assert!(
+        m.handle_notification(
+            "error",
+            &json!({ "error": { "message": "Codex is ignoring foo" }, "willRetry": false })
+        )
+        .is_empty()
+    );
     let d = m.handle_notification(
         "error",
         &json!({ "error": { "message": "transient" }, "willRetry": true }),
@@ -421,7 +497,10 @@ fn event_mapper_streams_deduplicated_text_thinking_and_tools() {
     assert_eq!(d[0].is_error, Some(true));
     assert_eq!(m.error_message(), Some("fatal"));
 
-    assert!(m.handle_notification("thread/tokenUsage/updated", &json!({})).is_empty());
+    assert!(
+        m.handle_notification("thread/tokenUsage/updated", &json!({}))
+            .is_empty()
+    );
 }
 
 // ============================================================================
@@ -459,6 +538,7 @@ async fn run_fake(
         room_id: Some("room-1".to_string()),
         message_id: Some("m-1".to_string()),
         ui_tx: Some(&tx),
+        on_handshake_complete: None,
         on_session_discovered: Some(&on_disc),
         elicitation_handler: handler.as_deref(),
         timeout,
@@ -481,7 +561,10 @@ fn assert_all_dead(fake: &FakeCodex) {
     let pids = fake.pids();
     assert!(!pids.is_empty(), "fake codex never started");
     for pid in pids {
-        assert!(!pid_alive(pid), "codex app-server pid {pid} is still running (orphan)");
+        assert!(
+            !pid_alive(pid),
+            "codex app-server pid {pid} is still running (orphan)"
+        );
     }
 }
 
@@ -517,9 +600,11 @@ async fn app_server_handshake_streams_and_completes_turn() {
         .map(|d| d.delta.clone())
         .collect();
     assert_eq!(text, "Hello from app-server");
-    assert!(deltas_of(&r.events, StreamDeltaKind::Text)
-        .iter()
-        .all(|d| d.session_id == "thr-app-1" && d.room_id.as_deref() == Some("room-1")));
+    assert!(
+        deltas_of(&r.events, StreamDeltaKind::Text)
+            .iter()
+            .all(|d| d.session_id == "thr-app-1" && d.room_id.as_deref() == Some("room-1"))
+    );
     let thinking: String = deltas_of(&r.events, StreamDeltaKind::Thinking)
         .iter()
         .map(|d| d.delta.clone())
@@ -537,10 +622,19 @@ async fn app_server_handshake_streams_and_completes_turn() {
     // Exact lifecycle on the wire.
     let recv = fake.received();
     let methods: Vec<&str> = recv.iter().filter_map(|m| m["method"].as_str()).collect();
-    assert_eq!(methods, vec!["initialize", "initialized", "thread/start", "turn/start"]);
+    assert_eq!(
+        methods,
+        vec!["initialize", "initialized", "thread/start", "turn/start"]
+    );
     assert_eq!(recv[0]["id"], json!(1));
-    assert!(recv[1].get("id").is_none(), "initialized must be a notification");
-    assert_eq!(recv[2]["params"], json!({ "cwd": tmp.path().display().to_string() }));
+    assert!(
+        recv[1].get("id").is_none(),
+        "initialized must be a notification"
+    );
+    assert_eq!(
+        recv[2]["params"],
+        json!({ "cwd": tmp.path().display().to_string() })
+    );
     assert_eq!(recv[3]["params"]["threadId"], "thr-app-1");
     assert_eq!(
         recv[3]["params"]["input"][0]["text"],
@@ -563,7 +657,9 @@ async fn app_server_auto_accepts_computer_use_and_answers_other_requests() {
     let outcome = r.result.expect("turn should succeed");
     assert_eq!(outcome.reply_text.as_deref(), Some("Hello from app-server"));
 
-    let resp = fake.entry("elicitation-response").expect("elicitation answered");
+    let resp = fake
+        .entry("elicitation-response")
+        .expect("elicitation answered");
     assert_eq!(resp["id"], json!(0));
     assert_eq!(
         resp["result"],
@@ -577,9 +673,11 @@ async fn app_server_auto_accepts_computer_use_and_answers_other_requests() {
     assert_eq!(approval["result"]["decision"], "decline");
 
     let statuses = deltas_of(&r.events, StreamDeltaKind::Status);
-    assert!(statuses
-        .iter()
-        .any(|s| s.delta.contains("Auto-approved") && s.delta.contains("computer-use")));
+    assert!(
+        statuses
+            .iter()
+            .any(|s| s.delta.contains("Auto-approved") && s.delta.contains("computer-use"))
+    );
     let blocked: Vec<_> = r
         .events
         .iter()
@@ -627,10 +725,11 @@ async fn app_server_declines_unknown_elicitation_and_honors_custom_policy() {
     let seen_cb = Arc::clone(&seen);
     let approve_all: Arc<dyn ElicitationHandler> =
         Arc::new(move |p: &Value, c: &ElicitationRequestContext| {
-            seen_cb
-                .lock()
-                .unwrap()
-                .push(format!("{}:{}", c.session_id, p["serverName"].as_str().unwrap_or("")));
+            seen_cb.lock().unwrap().push(format!(
+                "{}:{}",
+                c.session_id,
+                p["serverName"].as_str().unwrap_or("")
+            ));
             ElicitationResolution {
                 result: elicitation_accept_session_result(),
                 audit: None,
@@ -648,16 +747,17 @@ async fn app_server_declines_unknown_elicitation_and_honors_custom_policy() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn app_server_fires_session_discovered_before_turn_starts() {
+async fn app_server_reports_handshake_then_session_once_before_turn_starts() {
     let tmp = TempDir::new().unwrap();
     let fake = FakeCodex::new(tmp.path(), "gate");
     let bin = fake.bin.clone();
     let cwd = tmp.path().display().to_string();
-    let discovered = Arc::new(Mutex::new(Vec::<String>::new()));
-    let disc = Arc::clone(&discovered);
+    let callbacks = Arc::new(Mutex::new(Vec::<String>::new()));
+    let calls = Arc::clone(&callbacks);
     let handle = tokio::spawn(async move {
         let mode = CodexCliMode::New { cwd: Some(cwd) };
-        let on_disc = move |sid: &str| disc.lock().unwrap().push(sid.to_string());
+        let on_handshake = || calls.lock().unwrap().push("initialized".into());
+        let on_disc = |sid: &str| calls.lock().unwrap().push(sid.to_string());
         run_codex_app_server(CodexAppServerRequest {
             codex_bin: &bin,
             search_dirs: &[],
@@ -668,6 +768,7 @@ async fn app_server_fires_session_discovered_before_turn_starts() {
             room_id: None,
             message_id: None,
             ui_tx: None,
+            on_handshake_complete: Some(&on_handshake),
             on_session_discovered: Some(&on_disc),
             elicitation_handler: None,
             timeout: T,
@@ -678,19 +779,29 @@ async fn app_server_fires_session_discovered_before_turn_starts() {
     });
 
     tokio::time::timeout(Duration::from_secs(10), async {
-        while discovered.lock().unwrap().is_empty() {
+        while callbacks.lock().unwrap().len() < 2 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
     .expect("on_session_discovered must fire before turn/start resolves");
-    assert_eq!(discovered.lock().unwrap().as_slice(), ["thr-app-1"]);
-    assert!(!handle.is_finished(), "turn must still be blocked on the gate");
+    assert_eq!(
+        callbacks.lock().unwrap().as_slice(),
+        ["initialized", "thr-app-1"]
+    );
+    assert!(
+        !handle.is_finished(),
+        "turn must still be blocked on the gate"
+    );
 
     std::fs::write(&fake.gate, "go").unwrap();
     let out = handle.await.unwrap().expect("turn completes after gate");
     assert_eq!(out.session_id.as_deref(), Some("thr-app-1"));
-    assert_eq!(discovered.lock().unwrap().len(), 1, "discovered exactly once");
+    assert_eq!(
+        callbacks.lock().unwrap().len(),
+        2,
+        "each callback fires once"
+    );
     assert_all_dead(&fake);
 }
 
@@ -755,17 +866,40 @@ async fn app_server_detects_legacy_and_mock_binaries_quickly() {
     let mock = FakeCodex::new(tmp.path(), "exec-json-only");
     let r = run_fake(&mock, new_mode(tmp.path()), None, T, HS).await;
     assert!(matches!(r.result, Err(CodexAppServerError::Unsupported(_))));
-    assert!(r.discovered.is_empty(), "exec-style thread ids are not trusted");
-    assert!(r.elapsed < Duration::from_secs(8), "fail fast, took {:?}", r.elapsed);
+    assert!(
+        r.discovered.is_empty(),
+        "exec-style thread ids are not trusted"
+    );
+    assert!(
+        r.elapsed < Duration::from_secs(8),
+        "fail fast, took {:?}",
+        r.elapsed
+    );
     assert_all_dead(&mock);
+}
 
-    // Silent binary: bounded by the handshake timeout.
+#[cfg(unix)]
+#[tokio::test]
+async fn app_server_silent_initialize_is_a_retryable_handshake_timeout() {
+    let tmp = TempDir::new().unwrap();
     let silent = FakeCodex::new(tmp.path(), "silent");
-    let r = run_fake(&silent, new_mode(tmp.path()), None, T, Duration::from_secs(4)).await;
+    let r = run_fake(
+        &silent,
+        new_mode(tmp.path()),
+        None,
+        T,
+        Duration::from_secs(4),
+    )
+    .await;
     match &r.result {
-        Err(CodexAppServerError::Unsupported(msg)) => assert!(msg.contains("initialize"), "{msg}"),
-        other => panic!("expected Unsupported, got {other:?}"),
+        Err(err @ CodexAppServerError::HandshakeTimeout(_)) => {
+            assert!(err.message().contains("initialize"), "{err}");
+            assert!(err.to_string().contains("retry"), "{err}");
+        }
+        other => panic!("expected HandshakeTimeout, got {other:?}"),
     }
+    assert!(r.discovered.is_empty());
+    assert!(r.events.is_empty());
     assert!(r.elapsed < Duration::from_secs(12), "took {:?}", r.elapsed);
     assert_all_dead(&silent);
 }
@@ -780,9 +914,11 @@ async fn app_server_surfaces_turn_failures_without_fallback() {
         Err(CodexAppServerError::Failed(msg)) => assert!(msg.contains("model exploded")),
         other => panic!("expected Failed, got {other:?}"),
     }
-    assert!(deltas_of(&r.events, StreamDeltaKind::Status)
-        .iter()
-        .any(|d| d.is_error == Some(true) && d.delta == "model exploded"));
+    assert!(
+        deltas_of(&r.events, StreamDeltaKind::Status)
+            .iter()
+            .any(|d| d.is_error == Some(true) && d.delta == "model exploded")
+    );
     assert_all_dead(&failed);
 
     let rejected = FakeCodex::new(tmp.path(), "turn-rejected");
@@ -799,7 +935,14 @@ async fn app_server_surfaces_turn_failures_without_fallback() {
 async fn app_server_never_leaves_orphans_on_timeout_or_lingering_child() {
     let tmp = TempDir::new().unwrap();
     let hang = FakeCodex::new(tmp.path(), "hang");
-    let r = run_fake(&hang, new_mode(tmp.path()), None, Duration::from_secs(6), HS).await;
+    let r = run_fake(
+        &hang,
+        new_mode(tmp.path()),
+        None,
+        Duration::from_secs(6),
+        HS,
+    )
+    .await;
     match &r.result {
         Err(CodexAppServerError::Failed(msg)) => assert!(msg.contains("timed out"), "{msg}"),
         other => panic!("expected timeout, got {other:?}"),
@@ -835,6 +978,7 @@ async fn app_server_cancellation_kills_child() {
             room_id: None,
             message_id: None,
             ui_tx: None,
+            on_handshake_complete: None,
             on_session_discovered: None,
             elicitation_handler: None,
             timeout: T,
