@@ -43,11 +43,6 @@ async fn validate_and_enqueue_inner(
     req: SendMessageRequest,
     skip_mirror_hub_id: Option<&str>,
 ) -> Result<SendMessageResponse> {
-    if req.targets.is_empty() {
-        return Err(FlockError::InvalidRequest(
-            "targets must contain at least one TargetRoute".to_string(),
-        ));
-    }
     let has_attachments = req
         .attachments
         .as_ref()
@@ -82,32 +77,6 @@ async fn validate_and_enqueue_inner(
     } else {
         ("human".to_string(), None)
     };
-
-    let explicit_title = req
-        .room_title
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-
-    let initial_title = explicit_title
-        .clone()
-        .or_else(|| {
-            req.targets.iter().find_map(|t| match &t.session_strategy {
-                SessionStrategy::New {
-                    title: Some(tit), ..
-                } => {
-                    let trimmed = tit.trim();
-                    if trimmed.is_empty() {
-                        None
-                    } else {
-                        Some(trimmed.to_string())
-                    }
-                }
-                _ => None,
-            })
-        })
-        .or_else(|| derive_room_title_from_content(&req.content));
 
     let requested_room_id = req
         .room_id
@@ -151,6 +120,81 @@ async fn validate_and_enqueue_inner(
         .and_then(|id| state.store.get_room(id).ok().flatten());
     let existed = existing_room_before.is_some();
 
+    let mut targets = req.targets;
+    if targets.is_empty() {
+        if let Some(ref room) = existing_room_before {
+            for member in &room.members {
+                if matches!(
+                    flock_core::normalize_peer_alias(member).as_deref(),
+                    None | Some("human")
+                ) {
+                    continue;
+                }
+                let canonical_id = state
+                    .store
+                    .resolve_peer(member)?
+                    .map(|peer| peer.id)
+                    .unwrap_or_else(|| member.clone());
+                if !is_human && canonical_id == from_peer {
+                    continue;
+                }
+                let session_strategy = if let Some(sid) = room
+                    .peer_sessions
+                    .get(&canonical_id)
+                    .or_else(|| room.peer_sessions.get(member))
+                {
+                    SessionStrategy::Existing {
+                        session_id: sid.clone(),
+                        fallback_to_new: true,
+                    }
+                } else if room.default_cwd.is_some() {
+                    SessionStrategy::New {
+                        title: None,
+                        cwd: room.default_cwd.clone(),
+                    }
+                } else {
+                    SessionStrategy::Auto
+                };
+                targets.push(TargetRoute {
+                    peer_id: canonical_id,
+                    session_strategy,
+                });
+            }
+        }
+        if targets.is_empty() {
+            return Err(FlockError::InvalidRequest(
+                "targets must contain at least one TargetRoute or room must have members"
+                    .to_string(),
+            ));
+        }
+    }
+
+    let explicit_title = req
+        .room_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let initial_title = explicit_title
+        .clone()
+        .or_else(|| {
+            targets.iter().find_map(|t| match &t.session_strategy {
+                SessionStrategy::New {
+                    title: Some(tit), ..
+                } => {
+                    let trimmed = tit.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    }
+                }
+                _ => None,
+            })
+        })
+        .or_else(|| derive_room_title_from_content(&req.content));
+
     // Validate the parent before creating a room or inheriting hops or session affinity.
     let parent_msg = match req.reply_to.as_deref() {
         Some(id) => Some(
@@ -169,7 +213,7 @@ async fn validate_and_enqueue_inner(
 
     // Pre-enqueue guard: validate callability and CloudPull room opt-in BEFORE ensure_room(),
     // so a rejected send can never create an orphan room or partial state.
-    for target in &req.targets {
+    for target in &targets {
         if target.peer_id.trim().eq_ignore_ascii_case("human") {
             continue;
         }
@@ -216,7 +260,7 @@ async fn validate_and_enqueue_inner(
     }
 
     // Re-verify CloudPull opt-in against the persisted room before mutating anything.
-    for target in &req.targets {
+    for target in &targets {
         if target.peer_id.trim().eq_ignore_ascii_case("human") {
             continue;
         }
@@ -233,14 +277,15 @@ async fn validate_and_enqueue_inner(
         }
     }
 
-    if !existed {
-        state.broadcast_ui(WsUiEvent::RoomUpdated(room.clone()));
-    } else if let Some(ref new_title) = explicit_title
+    // Announce creation, title and membership changes together after publication.
+    let mut room_changed = !existed;
+    if existed
+        && let Some(ref new_title) = explicit_title
         && (room.title == room.id || room.title.starts_with("Room "))
         && let Some(updated) = state.store.update_room(&room.id, Some(new_title), None)?
     {
         room = updated;
-        state.broadcast_ui(WsUiEvent::RoomUpdated(room.clone()));
+        room_changed = true;
     }
 
     let now_ms = now_unix_ms();
@@ -274,11 +319,11 @@ async fn validate_and_enqueue_inner(
 
     // Validate every target before writing anything
     let mut validated_targets: Vec<(TargetRoute, Option<PeerProfile>, Option<String>)> =
-        Vec::with_capacity(req.targets.len());
+        Vec::with_capacity(targets.len());
 
-    for target in &req.targets {
+    for target in &targets {
         if target.peer_id.trim().eq_ignore_ascii_case("human") {
-            if is_human && req.targets.len() > 1 {
+            if is_human && targets.len() > 1 {
                 continue;
             }
             if is_human {
@@ -541,6 +586,27 @@ async fn validate_and_enqueue_inner(
                 return Err(error);
             }
         }
+    }
+
+    let mut target_peer_ids = Vec::new();
+    let mut seen_target_peer_ids = HashSet::new();
+    for delivery in &deliveries {
+        let peer_id = delivery.target_peer.trim();
+        if !peer_id.is_empty()
+            && !peer_id.eq_ignore_ascii_case("human")
+            && seen_target_peer_ids.insert(peer_id)
+        {
+            target_peer_ids.push(peer_id.to_owned());
+        }
+    }
+    if !target_peer_ids.is_empty()
+        && let Some(updated_room) = state.store.add_room_members(&room.id, &target_peer_ids)?
+    {
+        room_changed |= updated_room.members != room.members;
+        room = updated_room;
+    }
+    if room_changed {
+        state.broadcast_ui(WsUiEvent::RoomUpdated(room.clone()));
     }
 
     for (delivery, (_, is_cloud_pull_target, local, pull_only)) in deliveries.iter().zip(routes) {
