@@ -24,6 +24,10 @@ import { McpHubView } from "../components/McpHubView";
 import { SkillsView } from "../components/SkillsView";
 import { LogsView } from "../components/LogsView";
 import { SettingsView } from "../components/SettingsView";
+import type {
+  CreateRoomRequest, CreateWorktreeRequest, Room, SendMessageRequest,
+  SendMessageResponse, WorktreeStatusView,
+} from "../types";
 
 export interface ShellProps { model: Controller }
 export const groups = ["work", "connections", "capabilities", "system"] as const;
@@ -71,17 +75,25 @@ export const routes: Record<NavTab, Destination> = {
 
 export const navigation = NAV_TABS.map((tab) => ({ tab, ...routes[tab] }));
 
-function roomProps(model: Controller): Omit<RoomsPageProps, "store"> {
+type RoomRouteProps = Omit<RoomsPageProps, "store"> & {
+  onCreateRoom?: (req: CreateRoomRequest) => Promise<Room>;
+  onSendRoomMessage?: (roomId: string, body: SendMessageRequest) => Promise<SendMessageResponse>;
+  onCreateWorktree?: (body: CreateWorktreeRequest) => Promise<WorktreeStatusView>;
+};
+
+function roomProps(model: Controller): RoomRouteProps {
   const {
     rooms, selectedRoomId, navigate, messages, deliveries,
     peers, sessions, approvalAlerts, paused, deliveryLock,
-    handleUpdateRoom, handleDeleteRoom, handleCancelDelivery, handleRetryDelivery, peerAvatars,
+    handleUpdateRoom, handleDeleteRoom, handleCreateRoom, handleSendRoomMessage, handleCreateWorktree,
+    handleCancelDelivery, handleRetryDelivery, peerAvatars,
     currentRoomGoal,
   } = model;
   return {
     rooms, selectedRoomId, messages, deliveries, peers, sessions, approvalAlerts, paused, peerAvatars,
     onSelectRoom: roomId => navigate({ tab: "rooms", roomId }),
     onUpdateRoom: handleUpdateRoom, onDeleteRoom: handleDeleteRoom,
+    onCreateRoom: handleCreateRoom, onSendRoomMessage: handleSendRoomMessage, onCreateWorktree: handleCreateWorktree,
     deliveryLock, onCancelDelivery: handleCancelDelivery, onRetryDelivery: handleRetryDelivery,
     goalDetail: currentRoomGoal, onOpenGoal: goalId => navigate({ tab: "goals", goalId }),
   };

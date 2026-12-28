@@ -14,6 +14,8 @@ import type {
   CreateFederationTokenResponse,
   CreateGoalRequest,
   CreateRemoteHubRequest,
+  CreateRoomRequest,
+  CreateWorktreeRequest,
   DaemonLogsResponse,
   DeliveryRecord,
   DiscoveredLanNode,
@@ -72,6 +74,11 @@ import type {
   UpdateRoomRequest,
   UpsertMcpServerRequest,
   UpsertSkillRequest,
+  WorktreeGcRequest,
+  WorktreeGcResult,
+  WorktreeMergeRequest,
+  WorktreeMergeResult,
+  WorktreeStatusView,
   MemoryVaultScope, MemoryVaultSnapshot, MemoryVaultListQuery, MemoryVaultDeleteResponse,
   MemoryVaultSaveRequest, MemoryVaultSaveResponse,
   MemoryVaultConsolidateRequest, MemoryVaultConsolidateResponse,
@@ -387,6 +394,14 @@ export function createVaultApi(send: <T>(path: string, init: RequestInit) => Pro
   };
 }
 
+function worktreeQuery(params?: Record<string, string | boolean | undefined>) {
+  const query = new URLSearchParams();
+  for (const [key, value] of Object.entries(params ?? {})) {
+    if (value !== undefined) query.set(key, String(value));
+  }
+  return query.size ? `?${query}` : "";
+}
+
 export const api = {
   healthz: async (opts?: { signal?: AbortSignal }) => {
     const health = await request<HealthResponse>("/healthz", opts);
@@ -445,6 +460,12 @@ export const api = {
 
   listRooms: async (opts?: { signal?: AbortSignal }): Promise<Room[]> =>
     decodeList<Room>(await request<unknown>("/api/v1/rooms", opts), "rooms", rows.room),
+  createRoom: (body: CreateRoomRequest, opts?: { signal?: AbortSignal }) =>
+    request<Room>("/api/v1/rooms", {
+      method: "POST",
+      body: JSON.stringify(body),
+      signal: opts?.signal,
+    }),
   updateRoom: (id: string, body: UpdateRoomRequest) =>
     request<Room>(`/api/v1/rooms/${encodeURIComponent(id)}`, {
       method: "PATCH",
@@ -514,6 +535,39 @@ export const api = {
         signal: opts?.signal,
       }
     ),
+
+  listWorktrees: async (
+    params?: { repo_root?: string; room_id?: string; goal_id?: string },
+    opts?: { signal?: AbortSignal }
+  ): Promise<WorktreeStatusView[]> =>
+    decodeList<WorktreeStatusView>(
+      await request<unknown>(`/api/v1/worktrees${worktreeQuery(params)}`, opts),
+      "worktrees", rows.worktree
+    ),
+  createWorktree: (body: CreateWorktreeRequest, opts?: { signal?: AbortSignal }) =>
+    request<WorktreeStatusView>("/api/v1/worktrees", {
+      method: "POST",
+      body: JSON.stringify(body),
+      signal: opts?.signal,
+    }),
+  getWorktree: (id: string, repoRoot?: string, opts?: { signal?: AbortSignal }) =>
+    request<WorktreeStatusView>(
+      `/api/v1/worktrees/${encodeURIComponent(id)}${worktreeQuery({ repo_root: repoRoot })}`, opts
+    ),
+  mergeWorktree: (id: string, body: WorktreeMergeRequest, repoRoot?: string) =>
+    request<WorktreeMergeResult>(
+      `/api/v1/worktrees/${encodeURIComponent(id)}/merge${worktreeQuery({ repo_root: repoRoot })}`,
+      { method: "POST", body: JSON.stringify(body) }
+    ),
+  removeWorktree: (id: string, opts?: { force?: boolean; keep_branch?: boolean; repo_root?: string }) =>
+    request<unknown>(`/api/v1/worktrees/${encodeURIComponent(id)}${worktreeQuery(opts)}`, {
+      method: "DELETE",
+    }),
+  gcWorktrees: (body: WorktreeGcRequest) =>
+    request<WorktreeGcResult>("/api/v1/worktrees/gc", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
 
   listDeliveries: async (opts?: { signal?: AbortSignal }): Promise<DeliveryRecord[]> =>
     decodeList<DeliveryRecord>(
