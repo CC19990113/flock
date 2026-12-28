@@ -12,7 +12,7 @@ use serde_json::json;
 use crate::digest::{
     DigestInputEntry, SessionDigestChunk, build_entry_fts_text, build_fts_source_text,
     extract_digests_from_entries_with_workspace, extract_session_digests_with_workspace,
-    extract_touched_paths, is_virtual_device_path,
+    extract_touched_paths, is_virtual_device_path, observation_from_chunk,
 };
 use crate::embed::{HashedCharNgramEmbedder, LocalEmbedder, quantize_i8};
 use crate::parse::{ParsedEntry, ParsedSession};
@@ -60,6 +60,7 @@ pub(crate) const META_SCHEMA_VERSION: &str = "schema_version";
 pub(crate) const META_INDEXED_AT: &str = "indexed_at";
 pub(crate) const META_EMBEDDER_MODEL_ID: &str = "embedder_model_id";
 pub(crate) const META_EMBEDDER_DIM: &str = "embedder_dim";
+const META_OBSERVATIONS_BACKFILLED: &str = "observations_backfilled_v1";
 const META_DISCOVERED: &str = "discovered";
 const META_FAILED: &str = "failed";
 
@@ -605,6 +606,7 @@ pub(crate) struct VaultSnapshot {
     vault: MemoryVault,
     prefix: String,
     notes: HashMap<String, MemoryNote>,
+    skipped_notes: Vec<MemoryNote>,
 }
 
 impl VaultSnapshot {
@@ -613,12 +615,24 @@ impl VaultSnapshot {
             return Ok(None);
         };
         let guard = vault.lock_for_index().map_err(|e| e.to_string())?;
+        let scanned = vault.scan_for_index().map_err(|e| e.to_string())?;
+        if guard.is_none() && vault.lock_for_index().map_err(|e| e.to_string())?.is_some() {
+            return Err("vault writer appeared during scan".into());
+        }
+        Self::from_notes(vault, scanned).map(Some)
+    }
+
+    fn from_notes(vault: MemoryVault, scanned: Vec<MemoryNote>) -> Result<Self, String> {
+        use std::collections::hash_map::Entry;
+
         // Hash the canonical root without lossy path conversion. Vault path
         // components forbid '/', and Hub identities are case-insensitive.
         let source = sha256_hex(vault.root().as_os_str().as_encoded_bytes());
         let prefix = format!("vault:v1:{source}/");
         let mut notes = HashMap::new();
-        for note in vault.scan_for_index().map_err(|e| e.to_string())? {
+        let mut skipped_notes = Vec::new();
+        // scan_for_index uses a BTreeSet of original paths, so the first spelling is stable.
+        for note in scanned {
             let m = &note.metadata;
             let id = format!(
                 "{prefix}{}/{}/{}",
@@ -627,18 +641,37 @@ impl VaultSnapshot {
                 m.id
             )
             .to_lowercase();
-            if notes.insert(id, note).is_some() {
-                return Err("duplicate scoped vault note id".into());
+            match notes.entry(id) {
+                Entry::Vacant(slot) => {
+                    slot.insert(note);
+                }
+                Entry::Occupied(slot) => {
+                    let first = slot.get();
+                    let kept = &first.metadata;
+                    // Validated paths encode these exact components. Only key/id
+                    // spelling may differ within the same folded identity and type.
+                    if kept.scope != m.scope
+                        || kept.memory_type != m.memory_type
+                        || (kept.scope_key == m.scope_key && kept.id == m.id)
+                    {
+                        return Err("duplicate scoped vault note id".into());
+                    }
+                    tracing::warn!(
+                        kept_path = %first.path.strip_prefix(vault.root()).expect("validated vault path").display(),
+                        skipped_path = %note.path.strip_prefix(vault.root()).expect("validated vault path").display(),
+                        reason = "vault path case collision",
+                        "Skipping duplicate vault note"
+                    );
+                    skipped_notes.push(note);
+                }
             }
         }
-        if guard.is_none() && vault.lock_for_index().map_err(|e| e.to_string())?.is_some() {
-            return Err("vault writer appeared during scan".into());
-        }
-        Ok(Some(Self {
+        Ok(Self {
             vault,
             prefix,
             notes,
-        }))
+            skipped_notes,
+        })
     }
 
     /// Revalidate inside the transaction and keep cooperating writers out
@@ -647,7 +680,7 @@ impl VaultSnapshot {
         let guard = self.vault.lock_for_index().map_err(|e| e.to_string())?;
         if !self
             .vault
-            .matches_index(self.notes.values())
+            .matches_index(self.notes.values().chain(self.skipped_notes.iter()))
             .map_err(|e| e.to_string())?
             || (guard.is_none()
                 && self
@@ -1325,18 +1358,7 @@ where
                last_at = MAX(session_file.last_at, excluded.last_at)",
         )
         .map_err(database_error)?;
-    let mut insert_digest = connection
-        .prepare(
-            "INSERT INTO session_digest (
-                source, session_id, chunk_idx, workspace, title,
-                start_seq, end_seq, start_turn, end_turn, start_time, end_time,
-                intent, conclusion, errors, files_json, digest_text, vec_blob, vec_norm
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
-        )
-        .map_err(database_error)?;
-    let mut insert_digest_fts = connection
-        .prepare("INSERT INTO digest_fts (rowid, tokens) VALUES (?1, ?2)")
-        .map_err(database_error)?;
+    let mut inserts = ChunkInserts::prepare(connection, INSERT_OBSERVATION)?;
 
     let total_sessions = plan.sessions.len();
     let mut entries_written = 0usize;
@@ -1460,8 +1482,7 @@ where
         );
         insert_digest_chunks(
             connection,
-            &mut insert_digest,
-            &mut insert_digest_fts,
+            &mut inserts,
             embedder,
             DigestInsertMeta {
                 source: item.source,
@@ -1469,7 +1490,7 @@ where
                 workspace: &item.session.cwd,
                 title: redacted_title.as_deref(),
             },
-            &chunks,
+            chunks,
         )?;
 
         entries_written += item.session.entries.len();
@@ -1477,8 +1498,22 @@ where
     }
 
     drop(insert_session_file);
-    drop(insert_digest);
-    drop(insert_digest_fts);
+    // Defer upgrading an old v7 until an unscoped write. A full rebuild already
+    // produced all observations. Never repopulate independently pruned rows.
+    if !plan.preserve_existing
+        && read_meta_value(connection, META_OBSERVATIONS_BACKFILLED).is_none()
+    {
+        if !plan.force {
+            backfill_observations(connection, &mut inserts.observation)?;
+        }
+        connection
+            .execute(
+                "INSERT INTO meta (key, value) VALUES (?1, '1')",
+                [META_OBSERVATIONS_BACKFILLED],
+            )
+            .map_err(database_error)?;
+    }
+    drop(inserts);
 
     let pending_backfill = sessions_missing_digests_with_entries(connection)?;
     if !pending_backfill.is_empty() {
@@ -1592,6 +1627,12 @@ fn copy_existing(connection: &Connection) -> Result<(), String> {
     // Only a scoped force rebuild of another v7 database reaches here.
     // The triggers recreate observation FTS rows with their new rowids.
     connection
+        .execute(
+            "INSERT INTO meta SELECT * FROM existing.meta WHERE key=?1",
+            [META_OBSERVATIONS_BACKFILLED],
+        )
+        .map_err(database_error)?;
+    connection
         .execute_batch(
             "INSERT INTO session SELECT * FROM existing.session;
          INSERT INTO meta SELECT * FROM existing.meta WHERE key GLOB 'fileset:*';
@@ -1678,13 +1719,149 @@ struct DigestInsertMeta<'a> {
     title: Option<&'a str>,
 }
 
+struct ChunkInserts<'a> {
+    digest: rusqlite::Statement<'a>,
+    digest_fts: rusqlite::Statement<'a>,
+    observation: rusqlite::Statement<'a>,
+}
+
+impl<'a> ChunkInserts<'a> {
+    fn prepare(connection: &'a Connection, observation_sql: &str) -> Result<Self, String> {
+        let insert_digest = connection
+            .prepare(
+                "INSERT INTO session_digest (
+                    source, session_id, chunk_idx, workspace, title,
+                    start_seq, end_seq, start_turn, end_turn, start_time, end_time,
+                    intent, conclusion, errors, files_json, digest_text, vec_blob, vec_norm
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+            )
+            .map_err(database_error)?;
+        let insert_digest_fts = connection
+            .prepare("INSERT INTO digest_fts (rowid, tokens) VALUES (?1, ?2)")
+            .map_err(database_error)?;
+
+        Ok(Self {
+            digest: insert_digest,
+            digest_fts: insert_digest_fts,
+            observation: connection
+                .prepare(observation_sql)
+                .map_err(database_error)?,
+        })
+    }
+}
+
+const INSERT_OBSERVATION: &str = "INSERT INTO observations (
+    id, session_id, source, workspace, obs_type, title, subtitle, narrative,
+    facts_json, files_read_json, evidence_seq_start, evidence_seq_end, created_at_ms
+) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)";
+
+fn insert_observation(
+    statement: &mut rusqlite::Statement<'_>,
+    meta: &DigestInsertMeta<'_>,
+    mut chunk: SessionDigestChunk,
+) -> Result<(), String> {
+    // Session IDs are globally unique. Keep the final numeric chunk index unambiguous.
+    let id = format!("sg:v1:{}:{}", meta.session_id, chunk.chunk_idx);
+    // The extractor knows referenced paths, but cannot establish which were modified.
+    let files = std::mem::take(&mut chunk.files_json);
+    let obs = observation_from_chunk(chunk);
+    let facts = if obs.errors.is_empty() {
+        None
+    } else {
+        Some(json!([obs.errors]).to_string())
+    };
+    statement
+        .execute(params![
+            id,
+            meta.session_id,
+            meta.source,
+            meta.workspace,
+            obs.obs_type.as_str(),
+            obs.title,
+            obs.summary,
+            obs.detail,
+            facts.as_deref().unwrap_or("[]"),
+            files,
+            obs.start_seq,
+            obs.end_seq,
+            obs.end_time,
+        ])
+        .map_err(database_error)?;
+    Ok(())
+}
+
+// Early v7 stored the redacted digest but had no observation producer. Stream
+// missing chunks, without loading entry bodies or recomputing vector embeddings.
+fn backfill_observations(
+    connection: &Connection,
+    insert: &mut rusqlite::Statement<'_>,
+) -> Result<(), String> {
+    let mut select = connection
+        .prepare(
+            "SELECT source, session_id, workspace, chunk_idx, start_seq, end_seq,
+                start_turn, end_turn, start_time, end_time, intent, conclusion,
+                errors, files_json, digest_text
+           FROM session_digest d
+          WHERE NOT EXISTS (SELECT 1 FROM observations o
+              WHERE o.id = 'sg:v1:' || d.session_id || ':' || d.chunk_idx)",
+        )
+        .map_err(database_error)?;
+    let rows = select
+        .query_map([], |row| {
+            let files_json: String = row.get(13)?;
+            let files = serde_json::from_str(&files_json).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    13,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })?;
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                SessionDigestChunk {
+                    chunk_idx: row.get(3)?,
+                    start_seq: row.get(4)?,
+                    end_seq: row.get(5)?,
+                    start_turn: row.get(6)?,
+                    end_turn: row.get(7)?,
+                    start_time: row.get(8)?,
+                    end_time: row.get(9)?,
+                    intent: row.get(10)?,
+                    conclusion: row.get(11)?,
+                    errors: row.get(12)?,
+                    files,
+                    files_json,
+                    digest_text: row.get(14)?,
+                    // Only used to index and embed digests.
+                    fts_source_text: String::new(),
+                },
+            ))
+        })
+        .map_err(database_error)?;
+    for row in rows {
+        let (source, session_id, workspace, chunk) = row.map_err(database_error)?;
+        insert_observation(
+            insert,
+            &DigestInsertMeta {
+                source: &source,
+                session_id: &session_id,
+                workspace: &workspace,
+                title: None,
+            },
+            chunk,
+        )?;
+    }
+    Ok(())
+}
+
 fn insert_digest_chunks(
     connection: &Connection,
-    insert_digest: &mut rusqlite::Statement<'_>,
-    insert_digest_fts: &mut rusqlite::Statement<'_>,
+    inserts: &mut ChunkInserts<'_>,
     embedder: &dyn LocalEmbedder,
     meta: DigestInsertMeta<'_>,
-    chunks: &[SessionDigestChunk],
+    chunks: Vec<SessionDigestChunk>,
 ) -> Result<(), String> {
     for chunk in chunks {
         let embed_source = if chunk.fts_source_text.trim().is_empty() {
@@ -1694,7 +1871,8 @@ fn insert_digest_chunks(
         };
         let embedding = embedder.embed(embed_source);
         let (vec_blob, vec_norm) = quantize_i8(&embedding);
-        insert_digest
+        inserts
+            .digest
             .execute(params![
                 meta.source,
                 meta.session_id,
@@ -1716,12 +1894,15 @@ fn insert_digest_chunks(
                 vec_norm,
             ])
             .map_err(database_error)?;
-        insert_digest_fts
+        inserts
+            .digest_fts
             .execute(params![
                 connection.last_insert_rowid(),
                 tokenize::joined(&chunk.fts_source_text),
             ])
             .map_err(database_error)?;
+        // The digest FTS insert must consume last_insert_rowid() first.
+        insert_observation(&mut inserts.observation, &meta, chunk)?;
     }
     Ok(())
 }
@@ -1751,18 +1932,11 @@ fn backfill_missing_digests(
         return Ok(());
     }
 
-    let mut insert_digest = connection
-        .prepare(
-            "INSERT INTO session_digest (
-                source, session_id, chunk_idx, workspace, title,
-                start_seq, end_seq, start_turn, end_turn, start_time, end_time,
-                intent, conclusion, errors, files_json, digest_text, vec_blob, vec_norm
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
-        )
-        .map_err(database_error)?;
-    let mut insert_digest_fts = connection
-        .prepare("INSERT INTO digest_fts (rowid, tokens) VALUES (?1, ?2)")
-        .map_err(database_error)?;
+    // Digest-only damage can leave an intact observation for the same chunk.
+    let mut inserts = ChunkInserts::prepare(
+        connection,
+        &format!("{INSERT_OBSERVATION} ON CONFLICT(id) DO NOTHING"),
+    )?;
 
     for batch in session_ids.chunks(BACKFILL_BATCH_SIZE) {
         let placeholders = (1..=batch.len())
@@ -1825,8 +1999,7 @@ fn backfill_missing_digests(
                 {
                     flush_backfill_session(
                         connection,
-                        &mut insert_digest,
-                        &mut insert_digest_fts,
+                        &mut inserts,
                         embedder,
                         &prev_sid,
                         meta,
@@ -1844,8 +2017,7 @@ fn backfill_missing_digests(
         {
             flush_backfill_session(
                 connection,
-                &mut insert_digest,
-                &mut insert_digest_fts,
+                &mut inserts,
                 embedder,
                 &last_sid,
                 meta,
@@ -1995,8 +2167,7 @@ fn backfill_missing_digest_vectors(
 
 fn flush_backfill_session(
     connection: &Connection,
-    insert_digest: &mut rusqlite::Statement<'_>,
-    insert_digest_fts: &mut rusqlite::Statement<'_>,
+    inserts: &mut ChunkInserts<'_>,
     embedder: &dyn LocalEmbedder,
     session_id: &str,
     meta: &StoredSessionMeta,
@@ -2025,8 +2196,7 @@ fn flush_backfill_session(
     );
     insert_digest_chunks(
         connection,
-        insert_digest,
-        insert_digest_fts,
+        inserts,
         embedder,
         DigestInsertMeta {
             source: &meta.source,
@@ -2034,7 +2204,7 @@ fn flush_backfill_session(
             workspace: &meta.workspace,
             title: redacted_title.as_deref(),
         },
-        &chunks,
+        chunks,
     )
 }
 
@@ -2151,6 +2321,108 @@ mod tests {
     use crate::{IndexRequest, SessionGraphConfig, SessionGraphEngine, SessionGraphQuery};
     use rusqlite::config::DbConfig;
     use tempfile::TempDir;
+
+    #[derive(Clone, Default)]
+    struct Warnings(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl tracing::Subscriber for Warnings {
+        fn enabled(&self, meta: &tracing::Metadata<'_>) -> bool {
+            *meta.level() == tracing::Level::WARN
+        }
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut fields = String::new();
+            event.record(
+                &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                    fields.push_str(&format!("{}={value:?} ", field.name()));
+                },
+            );
+            self.0.lock().unwrap().push(fields);
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    #[test]
+    fn vault_case_collision_keeps_first_warns_and_verifies_skipped_files() {
+        use crate::vault::{MemoryMetadata, MemoryScope, MemoryType};
+        let dir = TempDir::new().unwrap();
+        let vault = MemoryVault::new(dir.path()).unwrap();
+        let meta = MemoryMetadata::new(
+            "Foo",
+            "Garden",
+            MemoryScope::Global,
+            None::<String>,
+            MemoryType::Project,
+            1,
+        );
+        let first = vault.save(&meta, "peppermint", None).unwrap();
+        // Two real files for verify() even on a case-insensitive volume.
+        let mut second_meta = meta;
+        second_meta.id = "standby".into();
+        let mut second = vault.save(&second_meta, "cinnamon", None).unwrap();
+        let actual_path = second.path.clone();
+        second.path = first.path.with_file_name("foo.md");
+        second.metadata.id = "foo".into();
+        let warnings = Warnings::default();
+        let mut snapshot = tracing::subscriber::with_default(warnings.clone(), || {
+            VaultSnapshot::from_notes(vault.clone(), vec![first.clone(), second.clone()])
+        })
+        .unwrap();
+        assert_eq!(snapshot.notes.len(), 1);
+        assert_eq!(snapshot.notes.values().next().unwrap(), &first);
+        assert_eq!(snapshot.skipped_notes, [second.clone()]);
+        let logs = warnings.0.lock().unwrap();
+        assert_eq!(logs.len(), 1);
+        for text in ["kept_path", "Foo.md", "skipped_path", "foo.md", "case"] {
+            assert!(logs[0].contains(text), "{}", logs[0]);
+        }
+        assert!(!logs[0].contains("peppermint") && !logs[0].contains("cinnamon"));
+
+        drop(logs);
+
+        // Only the first note is applied, including on repeated sync.
+        let db = Connection::open_in_memory().unwrap();
+        create_schema(&db).unwrap();
+        snapshot.apply(&db).unwrap();
+        snapshot.apply(&db).unwrap();
+        assert_eq!(count(&db, "SELECT count(*) FROM memory_notes").unwrap(), 1);
+        assert_eq!(hits(&db, "memory_notes_fts", "peppermint"), 1);
+        assert_eq!(hits(&db, "memory_notes_fts", "cinnamon"), 0);
+        let promoted = VaultSnapshot::from_notes(vault.clone(), vec![second.clone()]).unwrap();
+        promoted.apply(&db).unwrap();
+        assert_eq!(hits(&db, "memory_notes_fts", "peppermint"), 0);
+        assert_eq!(hits(&db, "memory_notes_fts", "cinnamon"), 1);
+
+        // Restore the real second path for membership and ETag checks.
+        snapshot.skipped_notes[0].path = actual_path.clone();
+        drop(snapshot.verify().unwrap());
+        fs::write(actual_path, "changed").unwrap();
+        assert!(snapshot.verify().unwrap_err().contains("vault changed"));
+
+        let scoped = |key: &str| {
+            let mut note = first.clone();
+            note.metadata.scope = MemoryScope::Workspace;
+            note.metadata.scope_key = Some(key.into());
+            note.path = vault
+                .root()
+                .join("workspaces")
+                .join(key)
+                .join("project/Foo.md");
+            note
+        };
+        let merged =
+            VaultSnapshot::from_notes(vault.clone(), vec![scoped("Repo"), scoped("repo")]).unwrap();
+        assert_eq!(merged.skipped_notes, [scoped("repo")]);
+        let mut different_type = second;
+        different_type.metadata.memory_type = MemoryType::User;
+        different_type.path = vault.root().join("global/user/foo.md");
+        assert!(VaultSnapshot::from_notes(vault, vec![first, different_type]).is_err());
+    }
 
     fn plan(path: &Path) -> WritePlan<'_> {
         WritePlan {
@@ -2679,7 +2951,7 @@ mod tests {
                 entries: expired,
                 digests: expired,
                 session_files: expired,
-                observations: 2,
+                observations: expired + 2,
             }
         );
         assert_eq!(prune_older_than(&path, 10).unwrap(), PruneStats::default());
@@ -2693,7 +2965,6 @@ mod tests {
             "entry",
             "session_digest",
             "session_file",
-            "observations",
             "memory_notes",
         ] {
             assert_eq!(
@@ -2705,6 +2976,9 @@ mod tests {
         for table in ["entry_fts", "digest_fts"] {
             assert_eq!(hits(&db, table, "stored"), 1);
         }
+        // One produced observation and one manually inserted at the cutoff.
+        assert_eq!(count(&db, "SELECT count(*) FROM observations").unwrap(), 2);
+        assert_eq!(hits(&db, "observations_fts", "stored"), 1);
         assert_eq!(hits(&db, "observations_fts", "expired"), 0);
         assert_eq!(hits(&db, "observations_fts", "current"), 1);
         assert_eq!(hits(&db, "memory_notes_fts", "retained"), 1);
