@@ -537,7 +537,9 @@ pub async fn run_zcode_cli(
         .take()
         .ok_or_else(|| FlockError::Internal("zcode stderr unavailable".to_string()))?;
 
-    let stderr_handle = tokio::spawn(async move {
+    // Dropping the outer future also aborts the pipe reader.
+    let mut stderr_task = tokio::task::JoinSet::new();
+    stderr_task.spawn(async move {
         let mut buf = Vec::new();
         let mut reader = BufReader::new(stderr);
         let _ = reader.read_to_end(&mut buf).await;
@@ -545,13 +547,25 @@ pub async fn run_zcode_cli(
     });
 
     let mut parser = ZCodeStreamParser::new(peer_id, initial_session_id, room_id, message_id);
-    let mut notified_session = false;
+    let mut last_notified_sid: Option<String> = None;
     let mut plain_lines = Vec::new();
     let ui_tx_cloned = ui_tx.cloned();
 
     let started = tokio::time::Instant::now();
     let overall_cap = flock_core::cli_wall_cap(timeout);
     let overall_deadline = started + overall_cap;
+    // A descendant can inherit stderr and keep the pipe open past CLI exit.
+    let finish_stderr = async move {
+        let deadline =
+            overall_deadline.min(tokio::time::Instant::now() + Duration::from_millis(250));
+        match tokio::time::timeout_at(deadline, stderr_task.join_next()).await {
+            Ok(Some(Ok(text))) => text,
+            _ => {
+                stderr_task.shutdown().await;
+                String::new()
+            }
+        }
+    };
     let mut idle_deadline = started + timeout;
     let mut lines = BufReader::new(stdout).lines();
 
@@ -569,10 +583,10 @@ pub async fn run_zcode_cli(
                 if !prev_parsed && !parser.parsed_any_json() {
                     plain_lines.push(trimmed.to_string());
                 }
-                if !notified_session
-                    && let Some(sid) = parser.discovered_session_id()
+                if let Some(sid) = parser.discovered_session_id()
+                    && last_notified_sid.as_deref() != Some(sid)
                 {
-                    notified_session = true;
+                    last_notified_sid = Some(sid.to_owned());
                     if let Some(cb) = on_session_discovered {
                         cb(sid);
                     }
@@ -585,16 +599,14 @@ pub async fn run_zcode_cli(
             }
             Ok(Ok(None)) => break,
             Ok(Err(e)) => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                let _ = stderr_handle.await;
+                let _ = tokio::time::timeout_at(overall_deadline, child.kill()).await;
+                let _ = finish_stderr.await;
                 return Err(FlockError::Internal(format!("zcode wait failed: {e}")));
             }
             Err(_) => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                let _ = stderr_handle.await;
                 let now = tokio::time::Instant::now();
+                let _ = tokio::time::timeout_at(overall_deadline, child.kill()).await;
+                let _ = finish_stderr.await;
                 if now >= overall_deadline {
                     return Err(FlockError::Internal(format!(
                         "zcode CLI timed out after {}s overall",
@@ -609,27 +621,28 @@ pub async fn run_zcode_cli(
         }
     }
 
-    let wait_budget = timeout.min(Duration::from_secs(30));
-    let status = match tokio::time::timeout(wait_budget, child.wait()).await {
+    let now = tokio::time::Instant::now();
+    let wait_deadline = idle_deadline
+        .min(overall_deadline)
+        .min(now + Duration::from_secs(30));
+    let status = match tokio::time::timeout_at(wait_deadline, child.wait()).await {
         Ok(Ok(status)) => status,
         Ok(Err(e)) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            let _ = stderr_handle.await;
+            let _ = tokio::time::timeout_at(overall_deadline, child.kill()).await;
+            let _ = finish_stderr.await;
             return Err(FlockError::Internal(format!("zcode wait failed: {e}")));
         }
         Err(_) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            let _ = stderr_handle.await;
+            let _ = tokio::time::timeout_at(overall_deadline, child.kill()).await;
+            let _ = finish_stderr.await;
             return Err(FlockError::Internal(format!(
                 "zcode CLI timed out after {}s waiting for exit",
-                wait_budget.as_secs()
+                wait_deadline.saturating_duration_since(now).as_secs()
             )));
         }
     };
 
-    let stderr_text = stderr_handle.await.unwrap_or_default();
+    let stderr_text = finish_stderr.await;
     let parsed_any_json = parser.parsed_any_json();
     let summary = parser.finish();
 
@@ -722,4 +735,49 @@ fn clip_tail(s: &str, max_chars: usize) -> String {
         return s.to_string();
     }
     s.chars().skip(total - max_chars).collect()
+}
+
+#[cfg(all(test, unix))]
+mod stderr_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn inherited_stderr_does_not_block_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let executable = dir.path().join("agent");
+        let script = r#"#!/bin/sh
+sleep 6 >/dev/null &
+echo '{"type":"session.titleUpdated","sessionId":"first","payload":{"title":"a"}}'
+echo '{"type":"session.titleUpdated","sessionId":"second","payload":{"title":"b"}}'
+wait
+"#;
+        std::fs::write(&executable, script).unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let cmd = ZCodeCliCommand::Standalone { executable };
+        let layout = ZCodeLayout::from_roots(dir.path(), dir.path());
+        let mode = ZCodeCliMode::New { cwd: None };
+        let seen = std::sync::Mutex::new(Vec::new());
+        let on_session = |sid: &str| seen.lock().unwrap().push(sid.to_owned());
+        let run = run_zcode_cli(
+            &cmd,
+            &layout,
+            &mode,
+            "hello",
+            "zcode",
+            "session",
+            None,
+            None,
+            None,
+            Some(&on_session),
+            Duration::from_secs(1),
+            false,
+        );
+        let error = tokio::time::timeout(Duration::from_secs(3), run)
+            .await
+            .expect("stderr inherited by a descendant blocked timeout")
+            .unwrap_err();
+        assert!(error.to_string().contains("without output"));
+        assert_eq!(seen.into_inner().unwrap(), ["first", "second"]);
+    }
 }

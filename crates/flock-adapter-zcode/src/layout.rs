@@ -525,7 +525,9 @@ pub fn expand_tilde_with_home(raw: &str, home_dir: &Path) -> PathBuf {
         .strip_prefix("~/")
         .or_else(|| trimmed.strip_prefix("~\\"))
     {
-        return home_dir.join(rest);
+        let mut path = home_dir.to_path_buf();
+        path.extend(rest.split(['/', '\\']).filter(|part| !part.is_empty()));
+        return path;
     }
     PathBuf::from(trimmed)
 }
@@ -674,4 +676,20 @@ pub fn workspace_path_key(path: &str) -> String {
 /// Standalone forbidden-path check for ZCode relative to `(home_dir, zcode_home)`.
 pub fn is_forbidden_path(path: &Path, home_dir: &Path, zcode_home_dir: &Path) -> bool {
     ZCodeLayout::from_roots(home_dir, zcode_home_dir).is_forbidden_path(path)
+}
+
+#[cfg(test)]
+mod expansion_tests {
+    use super::*;
+
+    #[test]
+    fn repeated_separators_keep_the_home_prefix() {
+        let home = Path::new("home");
+        for raw in ["~///cli//bin", r"~\\cli\\bin", r"~/\cli//bin"] {
+            assert_eq!(
+                expand_tilde_with_home(raw, home),
+                home.join("cli").join("bin")
+            );
+        }
+    }
 }

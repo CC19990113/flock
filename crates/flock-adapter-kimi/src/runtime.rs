@@ -15,9 +15,8 @@
 use crate::cli_stream::{DEFAULT_KIMI_CLI_TIMEOUT, KimiCliMode, run_kimi_cli};
 use crate::layout::{KIMI_PEER_ID, KimiLayout, is_executable_file, is_windows_batch_file};
 use crate::session_log::{
-    display_text,
-    parse_kimi_log_file, read_kimi_session_index, read_kimi_session_state,
-    session_dir_from_log_path,
+    display_text, parse_kimi_log_file, read_kimi_session_index, read_kimi_session_index_checked,
+    read_kimi_session_state, session_dir_from_log_path,
 };
 use crate::sessiongraph::{list_local_kimi_sessions, locate_kimi_session_log};
 use crate::workspace::workspace_matches;
@@ -39,11 +38,9 @@ use tokio::sync::{Notify, broadcast};
 /// `RunState::Idle` when dropped (including on cancellation or error).
 pub struct BusySessionGuard {
     active_sessions: Arc<StdMutex<HashSet<(String, String)>>>,
-    key: (String, String),
+    owned_keys: StdMutex<Vec<(String, String)>>,
     peer_id: String,
     workspace_path: Option<String>,
-    discovered_sid: Arc<StdMutex<Option<String>>>,
-    actual_session_id: Option<String>,
     store: Option<FlockStore>,
     ui_tx: Option<broadcast::Sender<WsUiEvent>>,
     queue_notify: Option<Arc<Notify>>,
@@ -51,55 +48,61 @@ pub struct BusySessionGuard {
 }
 
 impl BusySessionGuard {
-    fn set_actual_session_id(&mut self, sid: String) {
-        if !sid.trim().is_empty() {
-            self.actual_session_id = Some(sid);
-        }
-    }
-
-    fn discovered_sid_handle(&self) -> Arc<StdMutex<Option<String>>> {
-        Arc::clone(&self.discovered_sid)
-    }
-}
-
-impl Drop for BusySessionGuard {
-    fn drop(&mut self) {
-        let disc = self
-            .discovered_sid
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-
-        {
-            let mut set = self
+    fn claim_session(&self, sid: &str) -> bool {
+        let key = (self.peer_id.clone(), sid.to_owned());
+        if sid.is_empty()
+            || !self
                 .active_sessions
                 .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            set.remove(&self.key);
-            if let Some(ref sid) = disc {
-                set.remove(&(self.peer_id.clone(), sid.clone()));
-            }
-            if let Some(ref sid) = self.actual_session_id {
-                set.remove(&(self.peer_id.clone(), sid.clone()));
-            }
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key.clone())
+        {
+            return false;
         }
+        self.owned_keys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(key);
+        true
+    }
 
-        let target_sid = self
-            .actual_session_id
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| disc.as_deref().filter(|s| !s.trim().is_empty()))
-            .or_else(|| (!self.is_new_placeholder).then_some(self.key.1.as_str()));
-
-        if let Some(sid) = target_sid {
+    fn on_session_discovered(&self, sid: &str) {
+        let sid = sid.trim();
+        if self.claim_session(sid) {
             emit_session_state_with(
                 self.store.as_ref(),
                 self.ui_tx.as_ref(),
                 &self.peer_id,
                 sid,
                 self.workspace_path.as_deref(),
+                RunState::Busy,
+            );
+        }
+    }
+}
+
+impl Drop for BusySessionGuard {
+    fn drop(&mut self) {
+        let keys = self.owned_keys.get_mut().unwrap_or_else(|e| e.into_inner());
+        // Publish Idle before releasing ownership so a newer Busy cannot be overwritten.
+        for (peer_id, sid) in keys.iter().skip(usize::from(self.is_new_placeholder)) {
+            emit_session_state_with(
+                self.store.as_ref(),
+                self.ui_tx.as_ref(),
+                peer_id,
+                sid,
+                self.workspace_path.as_deref(),
                 RunState::Idle,
             );
+        }
+        {
+            let mut active = self
+                .active_sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for key in keys {
+                active.remove(key);
+            }
         }
 
         if let Some(ref notify) = self.queue_notify {
@@ -234,11 +237,9 @@ impl KimiRuntimeAdapter {
         }
         Some(BusySessionGuard {
             active_sessions: Arc::clone(&self.active_sessions),
-            key,
+            owned_keys: StdMutex::new(vec![key]),
             peer_id: peer_id.to_string(),
             workspace_path,
-            discovered_sid: Arc::new(StdMutex::new(None)),
-            actual_session_id: None,
             store: self.store.clone(),
             ui_tx: self.ui_tx.clone(),
             queue_notify: self.queue_notify.clone(),
@@ -555,7 +556,7 @@ impl HarnessRuntimeAdapter for KimiRuntimeAdapter {
         };
 
         let cwd = resolve_dispatch_cwd(&req, &self.layout);
-        let Some(mut guard) = self.try_acquire_busy_guard(
+        let Some(guard) = self.try_acquire_busy_guard(
             &req.peer.id,
             &req.session_key,
             cwd.clone(),
@@ -574,12 +575,10 @@ impl HarnessRuntimeAdapter for KimiRuntimeAdapter {
         };
 
         let dispatch_started_at = now_unix_ms();
-        let pre_index_ids: HashSet<String> = if req.is_new_session {
-            read_kimi_session_index(&self.layout.kimi_home)
-                .into_keys()
-                .collect()
+        let pre_index_ids = if req.is_new_session {
+            snapshot_session_ids(&self.layout)
         } else {
-            HashSet::new()
+            None
         };
 
         if !req.is_new_session {
@@ -602,36 +601,7 @@ impl HarnessRuntimeAdapter for KimiRuntimeAdapter {
         };
 
         let first_msg = req.messages.first();
-        let discovered_handle = guard.discovered_sid_handle();
-        let active_sessions_ref = Arc::clone(&self.active_sessions);
-        let peer_id_cb = req.peer.id.clone();
-        let cwd_cb = cwd.clone();
-        let store_cb = self.store.clone();
-        let ui_tx_cb = self.ui_tx.clone();
-        let on_session_discovered = move |sid: &str| {
-            let trimmed = sid.trim();
-            if trimmed.is_empty() {
-                return;
-            }
-            {
-                let mut disc = discovered_handle.lock().unwrap_or_else(|e| e.into_inner());
-                *disc = Some(trimmed.to_string());
-            }
-            {
-                let mut set = active_sessions_ref
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                set.insert((peer_id_cb.clone(), trimmed.to_string()));
-            }
-            emit_session_state_with(
-                store_cb.as_ref(),
-                ui_tx_cb.as_ref(),
-                &peer_id_cb,
-                trimmed,
-                cwd_cb.as_deref(),
-                RunState::Busy,
-            );
-        };
+        let on_session_discovered = |sid: &str| guard.on_session_discovered(sid);
 
         let effective_timeout = req
             .timeout_secs
@@ -658,15 +628,11 @@ impl HarnessRuntimeAdapter for KimiRuntimeAdapter {
             .session_id
             .filter(|s| !s.trim().is_empty())
             .or_else(|| {
-                if req.is_new_session {
-                    discover_new_session_from_index(
-                        &self.layout,
-                        &pre_index_ids,
-                        cwd.as_deref(),
-                    )
-                } else {
-                    None
-                }
+                discover_new_session_from_index(
+                    &self.layout,
+                    pre_index_ids.as_ref(),
+                    cwd.as_deref(),
+                )
             })
             .unwrap_or_else(|| {
                 if req.is_new_session {
@@ -675,7 +641,7 @@ impl HarnessRuntimeAdapter for KimiRuntimeAdapter {
                     req.session_key.clone()
                 }
             });
-        guard.set_actual_session_id(actual_session_id.clone());
+        guard.claim_session(actual_session_id.trim());
 
         let direct_reply = if outcome.sent_via_flock_send
             || self.was_sent_via_flock_send(&req.room_id, &req.peer.id, dispatch_started_at)
@@ -709,28 +675,31 @@ impl HarnessRuntimeAdapter for KimiRuntimeAdapter {
     }
 }
 
+fn snapshot_session_ids(layout: &KimiLayout) -> Option<HashSet<String>> {
+    Some(
+        read_kimi_session_index_checked(&layout.kimi_home)?
+            .into_keys()
+            .collect(),
+    )
+}
+
 fn discover_new_session_from_index(
     layout: &KimiLayout,
-    pre_existing: &HashSet<String>,
+    pre_existing: Option<&HashSet<String>>,
     cwd: Option<&str>,
 ) -> Option<String> {
-    let post_index = read_kimi_session_index(&layout.kimi_home);
-    let mut new_entries: Vec<_> = post_index
-        .into_values()
-        .filter(|e| !pre_existing.contains(&e.session_id))
-        .collect();
-    if new_entries.is_empty() {
+    let pre_existing = pre_existing?;
+    let post_index = read_kimi_session_index_checked(&layout.kimi_home)?;
+    // A truncated or replaced append-only index cannot establish identity.
+    if !pre_existing.iter().all(|id| post_index.contains_key(id)) {
         return None;
     }
-    if let Some(target_ws) = cwd
-        && let Some(matched) = new_entries
-            .iter()
-            .find(|e| workspace_matches(&e.work_dir, target_ws))
-    {
-        return Some(matched.session_id.clone());
-    }
-    new_entries.sort_by(|a, b| a.session_id.cmp(&b.session_id));
-    new_entries.pop().map(|e| e.session_id)
+    let mut candidates = post_index.into_values().filter(|entry| {
+        !pre_existing.contains(&entry.session_id)
+            && cwd.is_none_or(|target| workspace_matches(&entry.work_dir, target))
+    });
+    let first = candidates.next()?;
+    candidates.next().is_none().then_some(first.session_id)
 }
 
 fn emit_session_state_with(
@@ -917,5 +886,121 @@ fn apply_session_filter(sessions: &mut Vec<SessionRef>, filter: &SessionFilter) 
     }
     if let Some(limit) = filter.limit {
         sessions.truncate(limit);
+    }
+}
+
+#[cfg(test)]
+mod busy_tests {
+    use super::*;
+
+    #[test]
+    fn final_sid_cannot_release_another_dispatch() {
+        let (tx, mut rx) = broadcast::channel(8);
+        let adapter = KimiRuntimeAdapter::new().with_ui_tx(tx);
+        let owner = adapter
+            .try_acquire_busy_guard("peer", "held", None, false)
+            .unwrap();
+        let guard = adapter
+            .try_acquire_busy_guard("peer", "placeholder", None, true)
+            .unwrap();
+        guard.on_session_discovered("held");
+        assert!(!guard.claim_session("held"));
+        drop(guard);
+        assert!(adapter.is_session_busy("peer", "held"));
+        assert!(!adapter.is_session_busy("peer", "placeholder"));
+        assert!(rx.try_recv().is_err());
+        drop(owner);
+        assert!(!adapter.is_session_busy("peer", "held"));
+    }
+
+    #[test]
+    fn drop_releases_every_owned_sid_once() {
+        let (tx, mut rx) = broadcast::channel(8);
+        let adapter = KimiRuntimeAdapter::new().with_ui_tx(tx);
+        let guard = adapter
+            .try_acquire_busy_guard("peer", "original", None, false)
+            .unwrap();
+        for sid in ["first", "second", "first"] {
+            guard.on_session_discovered(sid);
+            assert!(adapter.is_session_busy("peer", sid));
+        }
+        assert!(guard.claim_session("final"));
+        drop(guard);
+        for sid in ["original", "first", "second", "final"] {
+            assert!(!adapter.is_session_busy("peer", sid));
+        }
+        for (sid, state) in [
+            ("first", RunState::Busy),
+            ("second", RunState::Busy),
+            ("original", RunState::Idle),
+            ("first", RunState::Idle),
+            ("second", RunState::Idle),
+            ("final", RunState::Idle),
+        ] {
+            let WsUiEvent::SessionUpdated(session) = rx.try_recv().unwrap() else {
+                panic!("expected session state");
+            };
+            assert_eq!(session.session_id, sid);
+            assert_eq!(session.run_state, state);
+        }
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[cfg(test)]
+mod index_tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn incomplete_index_on_either_side_disables_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = KimiLayout::from_kimi_home(dir.path());
+        fs::create_dir_all(dir.path().join("sessions/one")).unwrap();
+        let index = dir.path().join("session_index.jsonl");
+        let missing = snapshot_session_ids(&layout);
+        fs::write(&index, "").unwrap();
+        let empty = snapshot_session_ids(&layout);
+        assert!(empty.as_ref().unwrap().is_empty());
+        let row = r#"{"sessionId":"one","sessionDir":"sessions/one","workDir":"/repo"}"#;
+        fs::write(&index, format!("{row}\n{{")).unwrap();
+        let partial = snapshot_session_ids(&layout);
+        assert!(partial.is_none());
+        assert!(read_kimi_session_index(dir.path()).contains_key("one"));
+        let recover = |ids| discover_new_session_from_index(&layout, ids, Some("/repo"));
+        assert_eq!(recover(empty.as_ref()), None);
+        fs::write(&index, row).unwrap();
+        assert_eq!(recover(missing.as_ref()), None);
+        assert_eq!(recover(partial.as_ref()), None);
+        assert_eq!(recover(empty.as_ref()).as_deref(), Some("one"));
+    }
+
+    #[test]
+    fn recovery_requires_one_new_session_in_the_requested_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = KimiLayout::from_kimi_home(dir.path());
+        let index = dir.path().join("session_index.jsonl");
+        let row = |sid: &str, cwd: &str| {
+            let session = format!("sessions/{sid}");
+            fs::create_dir_all(dir.path().join(&session)).unwrap();
+            format!(
+                "{}\n",
+                serde_json::json!({"sessionId":sid,"sessionDir":session,"workDir":cwd})
+            )
+        };
+        let old = row("old", "/repo");
+        let other = row("other", "/other");
+        let first = row("first", "/repo");
+        let second = row("second", "/repo");
+        fs::write(&index, &old).unwrap();
+        let before = snapshot_session_ids(&layout);
+        let recover = |cwd| discover_new_session_from_index(&layout, before.as_ref(), cwd);
+        fs::write(&index, format!("{old}{other}")).unwrap();
+        assert_eq!(recover(Some("/repo")), None);
+        fs::write(&index, format!("{old}{other}{first}")).unwrap();
+        assert_eq!(recover(Some("/repo")).as_deref(), Some("first"));
+        assert_eq!(recover(None), None);
+        fs::write(&index, format!("{old}{first}{second}")).unwrap();
+        assert_eq!(recover(Some("/repo")), None);
     }
 }
