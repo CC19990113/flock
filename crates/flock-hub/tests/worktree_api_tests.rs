@@ -628,6 +628,54 @@ async fn delete_missing_path_requires_force_then_clears_stale_record() {
 }
 
 #[tokio::test]
+async fn orphaned_checkout_is_listed_as_missing_and_can_be_force_deleted() {
+    let repo_a = repo();
+    let repo_b = repo();
+    let checkouts = tempfile::tempdir().unwrap();
+    let mut state = HubState::new(FlockStore::open_in_memory().unwrap());
+    let token = uuid::Uuid::new_v4().to_string();
+    Arc::get_mut(&mut state).unwrap().auth_token = Some(token.clone());
+    let server = build_router_server(state.clone(), &token).await;
+    let create = async |root: &Path, name: &str| {
+        let mut request = create_request(root, name, None);
+        request["path"] = json!(checkouts.path().join(name));
+        let (status, body) = post_json(&server, "/api/v1/worktrees", Vec::new(), request).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        serde_json::from_value::<WorktreeStatusView>(body)
+            .unwrap()
+            .record
+    };
+    let a = create(repo_a.path(), "healthy").await;
+    let b = create(repo_b.path(), "orphan").await;
+    let checkout_b = Path::new(&b.path);
+    fs::remove_dir_all(repo_b.path()).unwrap();
+    assert!(checkout_b.join(".git").is_file());
+
+    let (status, body) = get(&server, "/api/v1/worktrees", Vec::new()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let views = body["worktrees"].as_array().unwrap();
+    assert_eq!(views.len(), 2);
+    for (id, exists) in [(a.id.as_str(), true), (b.id.as_str(), false)] {
+        let view = views.iter().find(|v| v["record"]["id"] == id).unwrap();
+        assert_eq!(view["exists"], exists);
+    }
+
+    let route = format!("/api/v1/worktrees/{}", b.id);
+    let (status, body) = get(&server, &route, Vec::new()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["record"]["id"], b.id);
+    assert_eq!(body["exists"], false);
+    assert!(checkout_b.join(".git").is_file());
+
+    let (status, body) = delete(&server, &route, vec![("force", "true".to_string())]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["removed"], true);
+    assert!(!checkout_b.exists());
+    assert!(state.store.get_worktree(&b.id).unwrap().is_none());
+    assert!(state.store.get_worktree(&a.id).unwrap().is_some());
+}
+
+#[tokio::test]
 async fn gc_skips_dirty_and_unmerged_and_respects_merged_only_and_ttl() {
     let repo = repo();
     let state = HubState::new(FlockStore::open_in_memory().unwrap());

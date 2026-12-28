@@ -318,7 +318,16 @@ pub async fn delete_worktree_route(
             }
             return Ok(RemoveOutcome::MissingNotForced);
         }
-        remove_worktree(path, force, keep_branch).map(RemoveOutcome::Removed)
+        match remove_worktree(&path, force, keep_branch) {
+            Ok(removal) => Ok(RemoveOutcome::Removed(removal)),
+            Err(_) if force && parent_repo_missing(&repo_root) => {
+                if path.join(".git").is_file() {
+                    let _ = std::fs::remove_dir_all(&path);
+                }
+                Ok(RemoveOutcome::Missing)
+            }
+            Err(err) => Err(err),
+        }
     })
     .await
     .map_err(|err| {
@@ -541,23 +550,49 @@ where
         .map_err(worktree_error_to_flock)
 }
 
+fn parent_repo_missing(repo_root: &FsPath) -> bool {
+    // A missing .git also covers a missing root. Permission errors don't prove either is gone.
+    matches!(repo_root.join(".git").try_exists(), Ok(false))
+}
+
+fn stale_missing_status_view(record: WorktreeRecord) -> WorktreeStatusView {
+    status_view(record, WorktreeInspect::default())
+}
+
 async fn inspect_record_status(record: WorktreeRecord) -> Result<WorktreeStatusView> {
-    let base_ref = record.base_ref.clone();
-    let path = PathBuf::from(&record.path);
-    let inspect = run_engine(move || inspect_worktree(path, Some(base_ref.as_str()))).await?;
-    Ok(status_view(record, inspect))
+    run_engine(move || {
+        let repo_root = FsPath::new(&record.repo_root);
+        if !repo_root.try_exists()? {
+            return Ok(stale_missing_status_view(record));
+        }
+        match inspect_worktree(&record.path, Some(record.base_ref.as_str())) {
+            Ok(inspect) => Ok(status_view(record, inspect)),
+            Err(_) if parent_repo_missing(repo_root) => Ok(stale_missing_status_view(record)),
+            Err(err) => Err(err),
+        }
+    })
+    .await
 }
 
 async fn inspect_records(records: Vec<WorktreeRecord>) -> Result<Vec<WorktreeStatusView>> {
     run_engine(move || {
-        records
-            .into_iter()
-            .map(|record| {
-                let path = PathBuf::from(&record.path);
-                let inspect = inspect_worktree(&path, Some(record.base_ref.as_str()))?;
-                Ok(status_view(record, inspect))
-            })
-            .collect()
+        let mut views = Vec::with_capacity(records.len());
+        for record in records {
+            let view = match inspect_worktree(&record.path, Some(record.base_ref.as_str())) {
+                Ok(inspect) => status_view(record, inspect),
+                Err(err) => {
+                    tracing::warn!(
+                        worktree_id = %record.id,
+                        path = %record.path,
+                        error = %err,
+                        "failed to inspect worktree, treating it as missing"
+                    );
+                    stale_missing_status_view(record)
+                }
+            };
+            views.push(view);
+        }
+        Ok(views)
     })
     .await
 }
