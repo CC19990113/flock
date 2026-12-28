@@ -189,12 +189,22 @@ pub async fn create_worktree_for_repo(
     }
 }
 
+fn normalize_repo_filter(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw.map(str::trim).filter(|s| !s.is_empty())?;
+    Some(
+        std::fs::canonicalize(trimmed)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| trimmed.to_string()),
+    )
+}
+
 pub async fn list_worktrees_route(
     Query(q): Query<ListWorktreesQuery>,
     State(state): State<Arc<HubState>>,
 ) -> ApiResult<Value> {
+    let repo_filter = normalize_repo_filter(q.repo_root.as_deref());
     let records = state.store.list_worktrees(
-        q.repo_root.as_deref(),
+        repo_filter.as_deref(),
         q.room_id.as_deref(),
         q.goal_id.as_deref(),
     )?;
@@ -328,9 +338,10 @@ pub async fn gc_worktrees_route(
     State(state): State<Arc<HubState>>,
     Json(req): Json<WorktreeGcRequest>,
 ) -> ApiResult<WorktreeGcResult> {
+    let repo_filter = normalize_repo_filter(req.repo_root.as_deref());
     let records = state
         .store
-        .list_worktrees(req.repo_root.as_deref(), None, None)?;
+        .list_worktrees(repo_filter.as_deref(), None, None)?;
     let now = now_unix_secs();
     let mut result = WorktreeGcResult {
         dry_run: req.dry_run,
