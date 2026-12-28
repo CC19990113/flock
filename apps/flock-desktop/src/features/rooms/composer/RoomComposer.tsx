@@ -18,6 +18,7 @@ import {
   type ComposerSendPayload,
   type ComposerSession,
   type CreateWorktreePayload,
+  type CreateWorktreeResult,
   type SessionStrategy,
 } from "./model";
 import styles from "./Composer.module.css";
@@ -27,7 +28,7 @@ export interface RoomComposerProps {
   room: ComposerRoom;
   sessions?: readonly ComposerSession[];
   onSend: (payload: ComposerSendPayload) => void | Promise<void>;
-  onCreateWorktree?: (payload: CreateWorktreePayload) => void | Promise<void>;
+  onCreateWorktree?: (payload: CreateWorktreePayload) => void | Promise<CreateWorktreeResult | void>;
   replyTo?: ChatMessage | null;
   onCancelReply?: () => void;
   locale?: ComposerLocale;
@@ -87,8 +88,10 @@ export function RoomComposer({
   const [autocompleteOpen, setAutocompleteOpen] = useState(false);
   const [highlightedIndex, setHighlightedIndex] = useState(0);
   const [sending, setSending] = useState(false);
+  const [creatingWorktree, setCreatingWorktree] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const creatingWorktreeRef = useRef(false);
   const workspaceListId = `${instanceId}-workspaces`;
   const autocompleteId = `${instanceId}-autocomplete`;
   const draft = value ?? internalDraft;
@@ -99,9 +102,9 @@ export function RoomComposer({
     () => resolveTargets(draft, roomMembers, peers),
     [draft, peers, roomMembers],
   );
-  const routes = useMemo(
-    () => buildTargetRoutes(targetPeerIds, room, overrides),
-    [overrides, room, targetPeerIds],
+  const defaultRoutes = useMemo(
+    () => buildTargetRoutes(targetPeerIds, room),
+    [room, targetPeerIds],
   );
   const token = useMemo(
     () => getAtAutocompleteTokenAtCursor(draft, cursorOffset),
@@ -119,7 +122,8 @@ export function RoomComposer({
   const peerMap = useMemo(() => new Map(peers.map(peer => [peer.id, peer])), [peers]);
   const displayError = actionError ?? error;
   const sendingNow = sending || busy;
-  const canSend = draft.trim().length > 0 && routes.length > 0 && !disabled && !sendingNow;
+  const actionBusy = sendingNow || creatingWorktree !== null;
+  const canSend = draft.trim().length > 0 && targetPeerIds.length > 0 && !disabled && !actionBusy;
   const highlightedSuggestion = autocompleteSuggestions[highlightedIndex];
   const highlightedOptionId = highlightedSuggestion
     ? `${autocompleteId}-option-${safeIdPart(highlightedSuggestion.id)}-${highlightedIndex}`
@@ -176,13 +180,13 @@ export function RoomComposer({
   }
 
   async function send() {
-    if (!canSend) return;
+    if (!canSend || creatingWorktreeRef.current) return;
     setSending(true);
     setActionError(null);
     try {
       await onSend({
         content: draft,
-        targets: routes,
+        targets: buildTargetRoutes(targetPeerIds, room, overrides),
         ...(replyTo?.id ? { reply_to: replyTo.id } : {}),
       });
       setDraft("");
@@ -248,23 +252,31 @@ export function RoomComposer({
   }
 
   function currentStrategy(peerId: string) {
-    return routes.find(route => route.peer_id === peerId)?.session_strategy ?? { kind: "auto" as const };
+    // Keep the raw draft while editing. Route construction trims it on send.
+    if (Object.hasOwn(overrides, peerId)) return overrides[peerId];
+    return defaultRoutes.find(route => route.peer_id === peerId)?.session_strategy ?? { kind: "auto" as const };
   }
 
-  async function createWorktree(peerId: string, strategy: SessionStrategy) {
-    if (!onCreateWorktree) return;
+  async function createWorktree(peerId: string, strategy: Extract<SessionStrategy, { kind: "new" }>) {
+    if (!onCreateWorktree || creatingWorktreeRef.current) return;
+    creatingWorktreeRef.current = true;
+    setCreatingWorktree(peerId);
     setActionError(null);
     try {
-      await onCreateWorktree({
-        name: strategy.kind === "new" && strategy.title
-          ? strategy.title
-          : `${room.title}-${peerId}`,
+      const result = await onCreateWorktree({
+        name: strategy.title?.trim() || `${room.title}-${peerId}`,
         room_id: room.id,
         peer_id: peerId,
-        cwd: strategy.kind === "new" ? strategy.cwd : undefined,
+        cwd: strategy.cwd?.trim() || undefined,
       });
+      if (result?.path) {
+        setStrategy(peerId, { ...strategy, cwd: result.path });
+      }
     } catch (worktreeError) {
       setActionError(errorMessage(worktreeError, messages.sendError));
+    } finally {
+      creatingWorktreeRef.current = false;
+      setCreatingWorktree(null);
     }
   }
 
@@ -276,7 +288,7 @@ export function RoomComposer({
   };
 
   return (
-    <section className={styles.composer} aria-busy={sendingNow || undefined}>
+    <section className={styles.composer} aria-busy={actionBusy || undefined}>
       <div className={styles.recipientBar} aria-label={messages.recipients}>
         <span className={styles.recipientLabel}>{messages.recipients}</span>
         {mentionedPeerIds.length && targetPeerIds.length ? (
@@ -287,7 +299,7 @@ export function RoomComposer({
               ))}
             </div>
             <span className={styles.recipientHint}>{messages.mentionNarrows}</span>
-            <button type="button" className={styles.linkButton} onClick={clearMentions} disabled={disabled || sendingNow}>
+            <button type="button" className={styles.linkButton} onClick={clearMentions} disabled={disabled || actionBusy}>
               {messages.useAllMembers}
             </button>
           </>
@@ -309,7 +321,7 @@ export function RoomComposer({
               variant="ghost"
               aria-label={messages.cancelReply}
               onClick={onCancelReply}
-              disabled={disabled || sendingNow}
+              disabled={disabled || actionBusy}
             >
               <X size={15} aria-hidden="true" />
             </IconButton>
@@ -331,7 +343,7 @@ export function RoomComposer({
           aria-expanded={autocompleteOpen}
           aria-controls={autocompleteOpen ? autocompleteId : undefined}
           aria-activedescendant={autocompleteOpen ? highlightedOptionId : undefined}
-          disabled={disabled || sendingNow}
+          disabled={disabled || actionBusy}
           rows={4}
         />
         {autocompleteOpen && token && (
@@ -384,7 +396,7 @@ export function RoomComposer({
                     id={`${instanceId}-strategy-${safeIdPart(peerId)}`}
                     className={styles.control}
                     value={strategy.kind}
-                    disabled={disabled || sendingNow}
+                    disabled={disabled || actionBusy}
                     onChange={event => {
                       const mode = event.currentTarget.value;
                       if (mode === "auto") setStrategy(peerId, { kind: "auto" });
@@ -409,7 +421,7 @@ export function RoomComposer({
                       className={styles.control}
                       value={strategy.session_id}
                       aria-label={`${messages.session}: ${peerLabel(peerMap.get(peerId), peerId)}`}
-                      disabled={disabled || sendingNow || !peerSessions.length}
+                      disabled={disabled || actionBusy || !peerSessions.length}
                       onChange={event => setStrategy(peerId, { kind: "existing", session_id: event.currentTarget.value })}
                     >
                       {peerSessions.length ? peerSessions.map(session => (
@@ -428,11 +440,10 @@ export function RoomComposer({
                         className={styles.control}
                         value={strategy.cwd ?? ""}
                         list={workspaceListId}
-                        disabled={disabled || sendingNow}
+                        disabled={disabled || actionBusy}
                         onChange={event => setStrategy(peerId, {
-                          kind: "new",
-                          ...(event.currentTarget.value.trim() ? { cwd: event.currentTarget.value } : {}),
-                          ...(strategy.title ? { title: strategy.title } : {}),
+                          ...strategy,
+                          cwd: event.currentTarget.value,
                         })}
                       />
                       <label className={styles.fieldLabel} htmlFor={`${instanceId}-title-${safeIdPart(peerId)}`}>{messages.title}</label>
@@ -440,11 +451,10 @@ export function RoomComposer({
                         id={`${instanceId}-title-${safeIdPart(peerId)}`}
                         className={styles.control}
                         value={strategy.title ?? ""}
-                        disabled={disabled || sendingNow}
+                        disabled={disabled || actionBusy}
                         onChange={event => setStrategy(peerId, {
-                          kind: "new",
-                          ...(event.currentTarget.value.trim() ? { title: event.currentTarget.value } : {}),
-                          ...(strategy.cwd ? { cwd: strategy.cwd } : {}),
+                          ...strategy,
+                          title: event.currentTarget.value,
                         })}
                       />
                       {onCreateWorktree && (
@@ -452,7 +462,8 @@ export function RoomComposer({
                           type="button"
                           variant="ghost"
                           onClick={() => void createWorktree(peerId, strategy)}
-                          disabled={disabled || sendingNow}
+                          busy={creatingWorktree === peerId}
+                          disabled={disabled || actionBusy}
                         >
                           {messages.createWorktree}
                         </Button>

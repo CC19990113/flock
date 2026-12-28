@@ -44,6 +44,18 @@ fn apfs_clone(src: &Path, dst: &Path) -> io::Result<bool> {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn clear_partial_directory(dst: &Path) -> io::Result<()> {
+    // clonefile may create a prefix of the tree before rejecting a descendant.
+    // The byte-copy fallback expects an absent destination.
+    match dst.symlink_metadata() {
+        Ok(meta) if meta.is_dir() => fs::remove_dir_all(dst),
+        Ok(_) => Err(ErrorKind::AlreadyExists.into()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 #[cfg(unix)]
 pub(crate) fn link(target: &Path, dst: &Path, _: bool) -> io::Result<()> {
     std::os::unix::fs::symlink(target, dst)
@@ -97,8 +109,13 @@ pub fn clone_path(src: &Path, dst: &Path) -> io::Result<Backend> {
         fs::create_dir_all(parent)?;
     }
     #[cfg(target_os = "macos")]
-    if (meta.is_file() || meta.is_dir()) && apfs_clone(src, dst)? {
-        return Ok(Backend::ApfsClonefile);
+    if meta.is_file() || meta.is_dir() {
+        if apfs_clone(src, dst)? {
+            return Ok(Backend::ApfsClonefile);
+        }
+        if meta.is_dir() {
+            clear_partial_directory(dst)?;
+        }
     }
     Ok(clone_entry(src, dst, meta)?.unwrap_or(Backend::FallbackCopy))
 }
@@ -261,6 +278,21 @@ mod tests {
                 .kind(),
             ErrorKind::NotFound
         );
+    }
+
+    #[test]
+    fn partial_directory_is_cleared_before_fallback_without_following_links() {
+        let temp = tempfile::tempdir().unwrap();
+        let src = temp.path().join("source");
+        let dst = temp.path().join("partial");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("data"), "complete").unwrap();
+        fs::create_dir_all(dst.join("stale")).unwrap();
+        link(&src, &dst.join("stale/source"), true).unwrap();
+        clear_partial_directory(&dst).unwrap();
+        copy_directory(&src, &dst, &src.metadata().unwrap()).unwrap();
+        assert_eq!(fs::read(dst.join("data")).unwrap(), b"complete");
+        assert!(!dst.join("stale").exists());
     }
 
     #[test]

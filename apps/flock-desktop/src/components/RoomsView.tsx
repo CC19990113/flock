@@ -26,6 +26,7 @@ import {
   type ComposerSendPayload,
   type CreateRoomPayload,
   type CreateWorktreePayload,
+  type CreateWorktreeResult,
 } from "../features/rooms/composer";
 import { orderedRoomMessages } from "../features/rooms/stream/view";
 import { groupDeliveries } from "../features/rooms/timeline/view/DeliveryGroup";
@@ -160,7 +161,7 @@ export interface RoomsViewProps {
   paused: boolean;
   onUpdateRoom: (id: string, body: ChatUpdateRoomRequest) => Promise<void>;
   onSendRoomMessage?: (roomId: string, body: ChatSendRoomMessageRequest) => Promise<unknown>;
-  onCreateWorktree?: (req: ChatCreateWorktreeRequest) => Promise<{ id: string; path: string } | void | unknown>;
+  onCreateWorktree?: (req: ChatCreateWorktreeRequest) => Promise<CreateWorktreeResult | void>;
   onDeleteRoom: (id: string) => Promise<void>;
   onCancelDelivery?: (id: string) => Promise<void>;
   onRetryDelivery?: (id: string) => Promise<void>;
@@ -1598,7 +1599,7 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
                 await onSendRoomMessage(currentRoom.id, mapComposerSendPayload(currentRoom.id, payload));
               }}
               onCreateWorktree={onCreateWorktree ? async payload => {
-                await onCreateWorktree(mapCreateWorktreePayload(
+                return onCreateWorktree(mapCreateWorktreePayload(
                   currentRoom.id, currentRoom.default_cwd, payload, chatLocale,
                 ));
               } : undefined}
