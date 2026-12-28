@@ -205,11 +205,11 @@ describe("SessionGraph anchor reads", () => {
     expect(reduceQuery(result, { type: "morePreview" }).preview?.pending?.request.start_seq).toBe(12);
   });
 
-  it("retains same-sequence siblings, clips page overlap and stops a nonadvancing cursor", () => {
+  it("retains same-sequence siblings, clips overlap and retries a nonadvancing cursor", () => {
     const first = loaded();
     const more = reduceQuery(first, { type: "morePreview" });
     const ticket = more.preview!.pending!;
-    expect(ticket.request).toMatchObject({ node: east.nodeId, start_seq: 12, end_seq: 16 });
+    expect(ticket.request).toMatchObject({ node: east.nodeId, start_seq: 12, end_seq: undefined });
     expect(reduceQuery(more, { type: "morePreview" })).toBe(more);
     const done = reduceQuery(more, { type: "resolve", ticket, response: moreEntries });
     expect(done.preview?.data?.entries.map(entry => entry.kind)).toEqual(["assistant", "tool", "user"]);
@@ -219,8 +219,12 @@ describe("SessionGraph anchor reads", () => {
     const stalled = reduceQuery(more, {
       type: "resolve", ticket, response: { ...moreEntries, entries: [], truncated: true, nextSeq: 12 },
     });
-    expect(stalled.preview?.data?.nextSeq).toBeNull();
-    expect(reduceQuery(stalled, { type: "morePreview" })).toBe(stalled);
+    expect(stalled.preview?.status).toBe("cursor-stalled");
+    expect(stalled.preview?.data).toBe(first.preview?.data);
+    expect(stalled.preview?.error).toMatchObject({
+      code: "invalidResponse", direction: "morePreview", continuation: true,
+    });
+    expect(reduceQuery(stalled, { type: "morePreview" }).preview?.pending?.request).toEqual(ticket.request);
   });
 
   it("binds raw events to their preview, ignoring late completions after collapse", () => {
@@ -425,9 +429,12 @@ describe("bidirectional session windows", () => {
       },
     });
     expect(done.preview?.status).toBe("cursor-stalled");
-    expect(done.preview?.data).toMatchObject({ prevSeq: null, nextSeq: 12 });
-    expect(done.preview?.data?.inspectorContinuationError).toBeTruthy();
-    expect(reduceQuery(done, { type: "earlierPreview" })).toBe(done);
+    expect(done.preview?.data).toBe(state.preview?.data);
+    expect(done.preview?.data).toMatchObject({ prevSeq: 9, nextSeq: 12, entries: windowPage.entries });
+    expect(done.preview?.error).toMatchObject({
+      code: "invalidResponse", direction: "earlierPreview", continuation: true,
+    });
+    expect(reduceQuery(done, { type: "earlierPreview" }).preview?.pending?.request).toEqual(ticket.request);
   });
 
   it("includes the previous sequence itself at the exclusive upper boundary", () => {

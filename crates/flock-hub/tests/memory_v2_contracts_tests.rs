@@ -12,13 +12,24 @@ use axum::{
     response::Response,
 };
 use flock_assets::AssetPaths;
-use flock_hub::{HubState, LiveHarnessManager, build_router, mcp::FlockMcpServer};
+use flock_hub::{
+    HubState, LiveHarnessManager,
+    auth::AuthRole,
+    build_router,
+    mcp::{FlockMcpServer, build_mcp_session_manager},
+};
 use flock_sessiongraph::{
     SessionGraphConfig, SessionGraphEngine, SessionGraphError,
     vault::{self, MemoryMetadata, MemoryScope, MemoryType, MemoryVault},
 };
 use flock_store::FlockStore;
-use rmcp::handler::server::wrapper::Parameters;
+use rmcp::{
+    RoleServer,
+    handler::server::wrapper::Parameters,
+    model::RequestId,
+    service::{RequestContext, RunningService},
+    transport::streamable_http_server::session::{SessionManager, local::LocalSessionManager},
+};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -60,6 +71,28 @@ fn request(method: &str, path: &str) -> axum::http::request::Builder {
         .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 41000))))
         .header("host", "localhost")
         .header("content-type", "application/json")
+}
+
+// Keep both ends of the local session alive until the direct tool call returns.
+struct AdminRequest {
+    ctx: RequestContext<RoleServer>,
+    _service: RunningService<RoleServer, FlockMcpServer>,
+    _sessions: LocalSessionManager,
+}
+
+async fn admin_request(server: &FlockMcpServer) -> AdminRequest {
+    let sessions = build_mcp_session_manager();
+    let (_, transport) = sessions.create_session().await.unwrap();
+    let service = rmcp::service::serve_directly(server.clone(), transport, None);
+    let mut ctx = RequestContext::new(RequestId::Number(1), service.peer().clone());
+    let (mut parts, _) = Request::new(()).into_parts();
+    parts.extensions.insert(AuthRole::Admin);
+    ctx.extensions.insert(parts);
+    AdminRequest {
+        ctx,
+        _service: service,
+        _sessions: sessions,
+    }
 }
 
 struct Hub {
@@ -165,8 +198,13 @@ impl Hub {
     }
 
     async fn memory(&self, input: Value) -> Value {
-        let response = FlockMcpServer::new(self.state.clone())
-            .flock_memory(Parameters(serde_json::from_value(input).unwrap()))
+        let server = FlockMcpServer::new(self.state.clone());
+        let request = admin_request(&server).await;
+        let response = server
+            .flock_memory(
+                request.ctx,
+                Parameters(serde_json::from_value(input).unwrap()),
+            )
             .await
             .unwrap();
         serde_json::from_str(&response.content[0].as_text().unwrap().text).unwrap()
@@ -708,8 +746,12 @@ async fn real_query_and_mcp_failures_keep_machine_codes() {
     let hub = Hub::new();
     let mcp = FlockMcpServer::new(hub.state.clone());
     let check = async |input: Value, status: u16, code: &str, rpc: i32| {
+        let request = admin_request(&mcp).await;
         let err = mcp
-            .flock_sessiongraph(Parameters(serde_json::from_value(input.clone()).unwrap()))
+            .flock_sessiongraph(
+                request.ctx,
+                Parameters(serde_json::from_value(input.clone()).unwrap()),
+            )
             .await
             .unwrap_err();
         assert_eq!(err.code.0, rpc);

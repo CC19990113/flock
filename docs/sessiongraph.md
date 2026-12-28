@@ -10,7 +10,7 @@ SessionGraph 从多个接入端检索会话，先展示摘要，再按需展开�
 | 读写长期笔记 | HTTP Vault、CLI `sessiongraph vault` 或 MCP `flock_memory` |
 | 检查存储 | `flock doctor` 与 `flock sessiongraph maintenance quick-check` |
 
-> **升级警告**　基线 `474b3da` 可读 schema 4–7，索引只写 v7。升级前先停止旧 Hub 写入，备份一致的数据库和 Vault。回退程序时隔离新库。旧库中的已选来源可能受 [Hub 扫描限制](#扫描健康状态)影响。
+> **升级警告**　`v0.4.0-beta.6` 可读 schema 4–7，索引只写 v7。升级前先停止旧 Hub 写入，备份一致的数据库和 Vault。回退程序时隔离新库。迁移前核对已选来源的[扫描健康状态](#扫描健康状态)。
 
 ## 先查本机历史
 
@@ -124,9 +124,9 @@ Hub 注册九个适配器并保留内置的 `flock_rooms` 指针源。增量索�
 | `Partial` | 有结果也有问题，或空结果伴随多种问题 |
 | `IoError` | 其他 I/O 错误 |
 
-`from_parts` 在零记录且所有问题同类时返回该问题类型。`/discover` 只给出 `available`、`session_count` 等摘要。`progress.per_source` 是进度计数。两者均不直接暴露完整枚举。检查同步结束时的 `progress.report.failed`、`progress.error` 和 `last_error`，参见[恢复矩阵](operations-runbook.md#安全迁移与扫描诊断)。
+`from_parts` 在零记录且所有问题同类时返回该问题类型。`/discover` 只给出 `available`、`session_count` 等摘要。`progress.per_source[].status` 可显示 `degraded(...)` 和问题摘要。两者均不足以证明扫描完整。检查同步结束时的 `progress.report.failed`、`progress.error` 和 `last_error`，参见[恢复矩阵](operations-runbook.md#安全迁移与扫描诊断)。
 
-**基线 `474b3da` 的限制**　[Hub 的 JobScanner (state.rs L410–441)](../crates/flock-hub/src/state.rs) 转发 `scan`，没有转发 `scan_with_health` 或 `scan_for_index`。普通扫描返回的列表会沿用默认 `Unverified` 状态，可能没有具体问题条目。若 v4–v6 已有活跃来源的会话行，该来源扫描不完整就会阻断迁移。v7 的同类未见行也可能继续保留。发现成功或 `failed` 为空都不足以证明可迁移。
+**Hub 扫描**　[JobScanner](../crates/flock-hub/src/state.rs#L419-L448) 转发 `scan`、`scan_with_health` 和 `scan_for_index`，并向索引扫描传递已有快照。基础扫描器仍可返回 `Unverified`。引擎会记录降级来源及原因。迁移受阻时，检查 `blocked` 阶段和最终错误，修复来源后重试。
 
 ### 隐私与资源限制
 
@@ -164,7 +164,7 @@ Hub 注册九个适配器并保留内置的 `flock_rooms` 指针源。增量索�
 | 高于 v7 | `SESSIONGRAPH_UNSUPPORTED_NEWER`，保留原库，先升级 Flock |
 | 低于 v4、缺少版本或版本无法解析 | 读取或加载快照时返回 `SESSIONGRAPH_CORRUPT`，保留证据并核实兼容版本 |
 | 锁冲突或切换时版本变化 | `SESSIONGRAPH_BUSY`，释放占用后有限退避重试 |
-| 旧库已有所选来源的行且该来源扫描不完整 | `SESSIONGRAPH_IO`，保留旧库。记录 `incomplete source scan, retaining legacy index` 并检查上面的 Hub 限制 |
+| v4–v6 迁移时来源降级 | 仅一个来源降级为 `Partial` 且该来源至少成功解析一个会话时，允许带警告继续。其他降级默认返回 `SESSIONGRAPH_IO` 并保留旧库。记录 `incomplete source scan, retaining legacy index` 及各来源原因 |
 
 ### 升级与复核
 
@@ -188,7 +188,7 @@ flock --json sessiongraph status --node local
 flock sessiongraph maintenance quick-check
 ```
 
-**受控重建**　只有确认备份及来源范围后才考虑 `flock --json sessiongraph index --node local --force`。这会重建当前选择，不能解除版本、锁或旧库扫描保护。源子集重建可能丢失未选来源的索引行，迁移也无法直接复制旧行。v7 遇到相关来源扫描不完整或解析失败时可保留既有记录。仅用工作区或会话过滤的重建与显式限定来源的重建有不同的保留条件。不要用过滤参数代替备份。
+**受控重建**　只有确认备份及来源范围后才考虑 `flock --json sessiongraph index --node local --force`。这会重建当前选择。**强制迁移可在来源降级时继续，可能丢失旧记录。** 版本和锁检查仍生效。若旧记录对应的活跃来源扫描不完整且缺少健康诊断，仍会保留旧库并中止。源子集重建可能丢失未选来源的索引行，迁移也无法直接复制旧行。v7 遇到相关来源扫描不完整或解析失败时可保留既有记录。仅用工作区或会话过滤的重建与显式限定来源的重建有不同的保留条件。不要用过滤参数代替备份。
 
 ### v7 存储与维护
 
@@ -315,7 +315,7 @@ SessionGraph retrieves past decisions across harnesses. Start with a compact car
 | Read and write durable notes | HTTP Vault, CLI `sessiongraph vault` or MCP `flock_memory` |
 | Inspect storage | `flock doctor` and `flock sessiongraph maintenance quick-check` |
 
-> **Upgrade warning**　Baseline `474b3da` reads schemas 4–7 and writes v7 only. Stop older Hub writers and back up a consistent database and the Vault before upgrading. Isolate the new database if rolling back. Existing rows for selected sources can trigger the [Hub scanner limitation](#scan-health).
+> **Upgrade warning**　`v0.4.0-beta.6` reads schemas 4–7 and writes v7 only. Stop older Hub writers and back up a consistent database and the Vault before upgrading. Isolate the new database if rolling back. Review [scan health](#scan-health) for selected sources before migration.
 
 ### Look up local history
 
@@ -429,9 +429,9 @@ The Hub registers nine adapters and the built-in `flock_rooms` scanner. Incremen
 | `Partial` | Items with issues, or no items and mixed issue types |
 | `IoError` | Other I/O failure |
 
-With no items and a single issue type, `from_parts` returns that type. The `/discover` summary includes `available` and `session_count`. `progress.per_source` tracks progress. Neither exposes the complete enum. Check `progress.report.failed`, `progress.error` and `last_error` at completion. See the [recovery matrix](operations-runbook.md#safe-migration-and-scan-diagnostics).
+With no items and a single issue type, `from_parts` returns that type. The `/discover` summary includes `available` and `session_count`. `progress.per_source[].status` can include `degraded(...)` and a short diagnostic. Neither proves scan completeness. Check `progress.report.failed`, `progress.error` and `last_error` at completion. See the [recovery matrix](operations-runbook.md#safe-migration-and-scan-diagnostics).
 
-**Limitation at `474b3da`**　The [Hub JobScanner (state.rs L410–441)](../crates/flock-hub/src/state.rs) forwards `scan` but omits `scan_with_health` and `scan_for_index`. The default implementation marks the ordinary result list `Unverified`, potentially without specific issues. An incomplete active source with existing session rows blocks v4–v6 migration. Corresponding unseen rows may also persist in v7. Neither successful discovery nor an empty `failed` list guarantees migration.
+**Hub scanning**　[JobScanner](../crates/flock-hub/src/state.rs#L419-L448) forwards `scan`, `scan_with_health` and `scan_for_index`, passing the previous snapshot to the index scan when available. An underlying scanner can still report `Unverified`. The engine records degraded sources and their causes. If migration stops, check the `blocked` phase and final error, restore the affected sources and retry.
 
 #### Privacy and resource limits
 
@@ -469,7 +469,7 @@ The `meta` table stores `schema_version`. Snapshots read `source_path` on older 
 | Above v7 | `SESSIONGRAPH_UNSUPPORTED_NEWER`. Preserve the database and upgrade Flock first |
 | Below v4, missing or malformed version | `SESSIONGRAPH_CORRUPT` on read or snapshot load. Preserve evidence and check compatibility |
 | Lock conflict or version change during replacement | `SESSIONGRAPH_BUSY`. Release locks and retry with bounded backoff |
-| Legacy rows from an active source with an incomplete scan | `SESSIONGRAPH_IO`. Keep the old index. Record `incomplete source scan, retaining legacy index` and check the Hub limitation above |
+| Degraded sources during v4–v6 migration | If the only degraded source is `Partial` and at least one of its sessions parsed successfully, proceed with a warning. Other degradation defaults to `SESSIONGRAPH_IO` and retains the old index. Record `incomplete source scan, retaining legacy index` and the reasons for each source |
 
 #### Upgrade and verify
 
@@ -493,7 +493,7 @@ flock --json sessiongraph status --node local
 flock sessiongraph maintenance quick-check
 ```
 
-**Controlled rebuild**　Consider `flock --json sessiongraph index --node local --force` only after checking backups and scope. It rebuilds the current selection while preserving version, lock and legacy scan protections. A source subset can drop unselected index rows. Migration cannot copy legacy rows directly. Version 7 can retain existing records on incomplete scans of relevant sources or parse failures. A workspace or session filter alone has different preservation rules from an explicit source selection. Always back up first.
+**Controlled rebuild**　Consider `flock --json sessiongraph index --node local --force` only after checking backups and scope. It rebuilds the current selection. **Forced migration can proceed despite diagnosed source degradation and lose existing rows.** Version and lock checks still apply. An incomplete scan of an active source with legacy rows and no health diagnostics still blocks migration and preserves the old index. A source subset can drop unselected index rows. Migration cannot copy legacy rows directly. Version 7 can retain existing records on incomplete scans of relevant sources or parse failures. A workspace or session filter alone has different preservation rules from an explicit source selection. Always back up first.
 
 #### v7 storage and maintenance
 

@@ -38,7 +38,7 @@ describe("Run identity and delivery order", () => {
     } })).toBe(next);
   });
 
-  it.each(["done", "error", "cancelled", "idle"])("seals %s before the POST resolves", phase => {
+  it.each(["done", "error", "cancelled"])("seals %s before the POST resolves", phase => {
     const fast = push(initialSyncRun, "first", phase);
     expect(isTerminalSyncPhase(phase)).toBe(true);
     expect(start(fast, "first")).toBe(fast);
@@ -55,6 +55,26 @@ describe("Run identity and delivery order", () => {
     expect(pending.progress).toBe(fast.progress);
     expect(start(pending, "second")).toMatchObject({
       expectedRunId: "second", active: false, progress: frame("second", phase), pending: null,
+    });
+  });
+
+  it.each(["done", "error", "cancelled"])("allows one late %s after idle without reopening the run", phase => {
+    const idle = push(initialSyncRun, "first", "idle");
+    expect(start(idle, "first")).toBe(idle);
+    expect(selectProgress({ syncing: true, progress: idle.progress }, foreground))
+      .toMatchObject({ terminal: true, running: false, animate: false, phase: "idle" });
+    expect(push(idle, "first")).toBe(idle);
+    expect(reduceSyncRun(idle, { type: "poll", syncing: true, progress: frame("first"), revision: idle.revision })).toBe(idle);
+    expect(push(idle, "unrelated", phase)).toBe(idle);
+    const final = push(idle, "first", phase);
+    expect(final).toMatchObject({ active: false, progress: frame("first", phase) });
+    expect(push(final, "first", "error")).toBe(final);
+
+    const pending = reduceSyncRun(idle, { type: "pending", pending: true });
+    const buffered = push(push(pending, "second", "idle"), "second");
+    expect(buffered.progress).toBe(idle.progress);
+    expect(start(buffered, "second")).toMatchObject({
+      expectedRunId: "second", active: false, progress: frame("second", "idle"), pending: null,
     });
   });
 

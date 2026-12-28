@@ -2,7 +2,7 @@
 
 [English](#english) · [会话与 Vault 接口](sessiongraph.md) · [联邦协议](federation-protocol.md) · [发布签名](release-signing.md)
 
-适用于基线 `474b3da`。记录 Desktop、CLI 和 Hub 版本、失败时间、阶段及实际数据目录。诊断材料保留在本机，分享前去除凭证、个人路径和会话正文。
+适用于 `v0.4.0-beta.6`。记录 Desktop、CLI 和 Hub 版本、失败时间、阶段及实际数据目录。诊断材料保留在本机，分享前去除凭证、个人路径和会话正文。
 
 | 现象 | 第一项检查 |
 | --- | --- |
@@ -41,7 +41,7 @@ spctl --assess --type execute --verbose=4 /Applications/Flock.app
 
 核对 `com.apple.quarantine`、签名完整性、`Identifier`、`TeamIdentifier` 和 Gatekeeper 结果。正式签名包应通过评估。来源不明、摘要不符、签名损坏、团队不符或有恶意软件警告时停止安装，重新获取[可验证的发布包](release-signing.md)。
 
-**仅限已独立核实来源和摘要的可信本地或 ad-hoc 构建**。确认阻断源于未公证的可信构建后，优先在「系统设置 → 隐私与安全性」中为该应用选择「仍要打开」（如可用）。若确需处理该副本的隔离标记，最后才考虑 `xattr -cr /Applications/Flock.app`。它会递归删除包内**全部扩展属性**，移除隔离保护，也可能丢失其他元数据。不要扩大路径。重复以上四项检查，确认隔离标记已清除且签名未受损。Gatekeeper 仍可能拒绝该包。清理不会赋予 Developer ID、公证或应用内升级资格。
+**仅限已独立核实来源和摘要的可信本地或 ad-hoc 构建**。确认阻断源于未公证的可信构建后，优先在「系统设置 → 隐私与安全性」中为该应用选择「仍要打开」（如可用）。若确需处理该副本的隔离标记，最后才考虑 `xattr -cr /Applications/Flock.app`。它会递归删除包内**全部扩展属性**，移除隔离保护，也可能丢失其他元数据。不要扩大路径。重复以上四项检查，确认隔离标记已清除且签名未受损。Gatekeeper 仍可能拒绝该包。清理不会赋予 Developer ID 或公证。应用内更新会独立核验摘要和签名状态。
 
 ### Spotlight 与 launchd
 
@@ -60,12 +60,15 @@ flock service status
 
 | 条件 | 结果 |
 | --- | --- |
-| 当前程序有 Apple 团队身份 | 同一标签的摘要通过后，验证同团队 Developer ID 的 DMG、已有目标、挂载与暂存应用及其内嵌 CLI。Gatekeeper 评估镜像和暂存应用 |
+| 收到 Developer ID 签名的 DMG | 核对同标签 SHA-256。运行副本和已有目标中的每个团队签名都必须与新包同团队。允许从 ad-hoc 升级。Gatekeeper 评估镜像、挂载和暂存应用 |
+| 收到明确未签名的 DMG | 核对同标签 SHA-256。仅当运行副本为有效 ad-hoc、目标不存在或同为 ad-hoc，且新应用和内嵌 CLI 均通过 ad-hoc 验证时允许更新 |
 | 目标父目录可写 | 优先替换正在运行的应用。只读挂载或应用转移时可回退到可写的 `/Applications/Flock.app` |
 | 两处均不可写 | 打开已验证的 DMG（`opened_installer`），需手动复制和复核 |
-| 缺少身份、团队不符或验证失败 | 停止自动安装。当前没有 Windows 式未签名兼容分支或跳过校验开关 |
+| 身份不明、团队变更、从 Developer ID 降级或验证失败 | 停止安装。签名损坏或读取失败不能按未签名镜像处理 |
 
-助手备份旧应用，尝试重启服务、运行会修改配置的 `flock apply all` 并打开新应用。替换或启动请求失败时尝试回滚。检查 `update-sync.log` 中的 `Previous installation retained at`、服务和接入失败记录。成功打开后仍须确认版本和服务状态。
+每份应用与其内嵌 CLI 的签名身份必须一致。挂载和暂存副本的两个可执行文件摘要必须分别相同。助手在替换前复核目标、暂存签名和摘要。仅对已验证的 ad-hoc 暂存副本清除 `com.apple.quarantine`，不跟随软链。
+
+助手备份旧应用，复验替换后的副本，尝试重启服务、运行会修改配置的 `flock apply all` 并打开新应用。替换或启动请求失败时尝试回滚。检查 `update-sync.log` 中的 `Previous installation retained at`、服务和接入失败记录。成功打开后仍须确认版本和服务状态。
 
 ## Desktop 更新决策
 
@@ -160,9 +163,9 @@ flock sessiongraph --op status --node local
 
 v4 是最低可读版本，写入使用 v7。先查 `flock --json sessiongraph status --node local` 的 `indexPath`、`schemaVersion` 和 `bySource`。暂停旧写入器，备份一致的数据库快照及 Vault。核对已选来源和挂载点后，先执行 `flock --json sessiongraph index --node local`。v4–v6 会尝试直接重建到 v7。v7 默认增量更新。复查版本、各源计数、`failed` 和快检结果，详见[迁移矩阵](sessiongraph.md#从-v4-到-v7)。
 
-`flock doctor` 对低于 7 的版本可能建议 `--force`。仅在备份完成、来源齐全且确需重建时考虑该选项。限定来源的重建可能丢失未选来源的索引。低于 v4、缺失或损坏的版本字段、锁冲突、过新库或迁移扫描不完整时，停止并保留现场。
+`flock doctor` 对低于 7 的版本可能建议 `--force`。仅在备份完成、来源齐全且确需重建时考虑该选项。限定来源的重建可能丢失未选来源的索引。显式强制迁移可在已诊断的来源降级时继续，可能丢失旧记录。优先恢复来源并重试普通索引。低于 v4、版本字段缺失或损坏、锁冲突或库版本过新时，停止并保留现场。
 
-**基线限制**　`474b3da` 的 Hub `JobScanner` 仅转发普通扫描，未转发 `scan_with_health` 和 `scan_for_index`。任务可能得到 `Unverified`。若旧库中已有所选来源的记录，可能报 `incomplete source scan, retaining legacy index`。保留旧库和错误，等待兼容修复，勿反复强制重建。
+**扫描诊断**　Hub `JobScanner` 已转发 `scan_with_health` 和 `scan_for_index`，并传递已有索引快照。v4–v6 迁移时，仅一个来源降级为 `Partial` 且至少成功解析一个会话，可带警告继续。其他降级默认阻断迁移。若出现 `incomplete source scan, retaining legacy index`，保留旧库，根据报错逐项检查根目录、挂载、权限和解析失败路径。
 
 | `ScanHealth` | 含义与恢复 |
 | --- | --- |
@@ -178,7 +181,7 @@ v4 是最低可读版本，写入使用 v7。先查 `flock --json sessiongraph s
 | `Partial` | 保存可用结果，逐项排查失败路径 |
 | `IoError` | 检查磁盘、文件系统和原始错误 |
 
-仅 `issues` 为空且状态为 `Ok`、`Healthy` 或 `Empty` 时扫描完整。`/discover` 的 `available` 和 `progress.per_source` 的阶段都不能证明完整性。检查 `progress.report.failed`、`progress.error` 和 `last_error`，接口不直接返回完整的健康枚举。
+仅 `issues` 为空且状态为 `Ok`、`Healthy` 或 `Empty` 时扫描完整。`/discover` 的 `available` 和 `progress.per_source` 的阶段都不能证明完整性。查看 `progress.per_source[].status` 中的 `degraded(...)` 原因，并检查 `progress.report.failed`、`progress.error` 和 `last_error`，接口不直接返回完整的健康枚举。
 
 ## 维护和恢复
 
@@ -236,7 +239,7 @@ v4 是最低可读版本，写入使用 v7。先查 `flock --json sessiongraph s
 
 [Session and Vault APIs](sessiongraph.md#english) · [Federation protocol](federation-protocol.md#english) · [Release signing](release-signing.md)
 
-For baseline `474b3da`, record Desktop, CLI and Hub versions, failure time, phase and actual data directory. Keep diagnostics local and remove credentials, personal paths and transcripts before sharing.
+For `v0.4.0-beta.6`, record Desktop, CLI and Hub versions, failure time, phase and actual data directory. Keep diagnostics local and remove credentials, personal paths and transcripts before sharing.
 
 | Symptom | Start here |
 | --- | --- |
@@ -275,7 +278,7 @@ spctl --assess --type execute --verbose=4 /Applications/Flock.app
 
 Inspect `com.apple.quarantine`, signature integrity, `Identifier`, `TeamIdentifier` and the Gatekeeper assessment. A signed release should pass. Stop on an unknown origin, digest mismatch, broken signature, unexpected team or malware warning. Obtain a [verifiable build](release-signing.md).
 
-**Only for a trusted local or ad-hoc build whose origin and digest you have independently verified.** If the block is due to that build lacking notarization, first try System Settings → Privacy & Security → Open Anyway for that app, if available. As a last resort for a quarantine block on this exact copy, `xattr -cr /Applications/Flock.app` recursively removes **all extended attributes** in the bundle. This removes quarantine protection and can discard unrelated metadata. Never broaden the path. Repeat all four checks to confirm the attribute is gone and integrity is intact. Gatekeeper may still reject the build. Clearing attributes cannot confer Developer ID, notarization or in-app update eligibility.
+**Only for a trusted local or ad-hoc build whose origin and digest you have independently verified.** If the block is due to that build lacking notarization, first try System Settings → Privacy & Security → Open Anyway for that app, if available. As a last resort for a quarantine block on this exact copy, `xattr -cr /Applications/Flock.app` recursively removes **all extended attributes** in the bundle. This removes quarantine protection and can discard unrelated metadata. Never broaden the path. Repeat all four checks to confirm the attribute is gone and integrity is intact. Gatekeeper may still reject the build. Clearing attributes cannot confer Developer ID or notarization. In-app updates independently verify digests and signing state.
 
 #### Spotlight and launchd
 
@@ -294,12 +297,15 @@ flock service status
 
 | Condition | Outcome |
 | --- | --- |
-| Running app has an Apple team identity | After same-tag digest verification, check same-team Developer ID signatures on the DMG, any existing target, mounted and staged apps and their embedded CLIs. Gatekeeper assesses the image and staged app |
+| Developer ID signed DMG | Verify the same-tag SHA-256. Every team signature on the running app and existing destination must match the incoming team. Ad-hoc installations can upgrade. Gatekeeper assesses the image and the mounted and staged apps |
+| Explicitly unsigned DMG | Verify the same-tag SHA-256. Require a verified ad-hoc running app, an absent or ad-hoc destination, and valid ad-hoc signatures on the incoming app and embedded CLI |
 | Writable parent directory | Prefer replacing the running bundle. A read-only mount or App Translocation can fall back to writable `/Applications/Flock.app` |
 | Neither directory writable | Open the verified DMG (`opened_installer`). Copy manually and verify |
-| Missing identity, unexpected team or failed verification | Stop installation. There is no Windows-style unsigned compatibility branch or verification bypass |
+| Unknown identity, team change, downgrade from Developer ID or failed verification | Stop installation. A damaged signature or read error cannot qualify as an unsigned image |
 
-The helper backs up the app, attempts service restart, runs `flock apply all` (which can change configuration) and opens the new app. Placement or launch failure triggers an attempted rollback. Check `update-sync.log` for `Previous installation retained at` and service or apply failures. Verify version and service state even after a successful launch.
+Each app and its embedded CLI must have matching signing identities. The updater compares both executable digests between the mounted and staged copies. Before replacement the helper rechecks the destination, staged signatures and digests. For a verified ad-hoc update it removes only `com.apple.quarantine` from the staged copy without following symlinks.
+
+The helper backs up the app, verifies the replacement, attempts service restart, runs `flock apply all` (which can change configuration) and opens the new app. Placement or launch failure triggers an attempted rollback. Check `update-sync.log` for `Previous installation retained at` and service or apply failures. Verify version and service state even after a successful launch.
 
 ### Desktop update decisions
 
@@ -394,9 +400,9 @@ An unreadable database skips both SQL probes. With a readable database but no `s
 
 The minimum readable schema is v4. Writes use v7. Check `indexPath`, `schemaVersion` and `bySource` with `flock --json sessiongraph status --node local`. Quiesce older writers and back up a consistent database snapshot and the Vault. Confirm the selected sources and mounted volumes. Start with `flock --json sessiongraph index --node local`. Versions 4–6 trigger an attempted direct rebuild to v7. Version 7 defaults to incremental indexing. Recheck the version, per-source counts, `failed` and integrity against the [migration matrix](sessiongraph.md#from-v4-to-v7).
 
-`flock doctor` may suggest `--force` for versions below 7. Consider it only with a backup, all intended sources available and a genuine need to rebuild. Selecting a subset can drop unselected index rows. Stop and preserve evidence for versions below 4, missing or invalid versions, lock conflicts, newer databases or an incomplete migration scan.
+`flock doctor` may suggest `--force` for versions below 7. Consider it only with a backup, all intended sources available and a genuine need to rebuild. Selecting a subset can drop unselected index rows. Forcing migration with diagnosed source degradation can lose existing rows. Restore access and retry normal indexing first. Stop and preserve evidence for versions below 4, missing or invalid versions, lock conflicts or newer databases.
 
-**Known limitation at `474b3da`**　The Hub `JobScanner` forwards ordinary scanning but omits `scan_with_health` and `scan_for_index`. A job can report `Unverified` internally. If the old index contains rows from an active source, migration can fail with `incomplete source scan, retaining legacy index`. Keep the database and error for a compatible fix. Avoid repeated forced rebuilds.
+**Scan diagnostics**　The Hub `JobScanner` forwards `scan_with_health` and `scan_for_index`, including the previous index snapshot when available. Migration from v4–v6 can proceed with a warning if the only degraded source is `Partial` and at least one of its sessions parsed successfully. Other degradation blocks migration by default. On `incomplete source scan, retaining legacy index`, preserve the old index and check the reported roots, mounts, permissions and parse failures.
 
 | `ScanHealth` | Meaning and recovery |
 | --- | --- |
@@ -412,7 +418,7 @@ The minimum readable schema is v4. Writes use v7. Check `indexPath`, `schemaVers
 | `Partial` | Keep usable results and investigate each affected path |
 | `IoError` | Check the disk, filesystem and underlying error |
 
-A complete scan requires no `issues` and `Ok`, `Healthy` or `Empty`. Neither `available` from `/discover` nor the phase in `progress.per_source` proves completeness. Inspect `progress.report.failed`, `progress.error` and `last_error`. These endpoints do not expose the full health enum.
+A complete scan requires no `issues` and `Ok`, `Healthy` or `Empty`. Neither `available` from `/discover` nor the phase in `progress.per_source` proves completeness. Check `progress.per_source[].status` for `degraded(...)` details and inspect `progress.report.failed`, `progress.error` and `last_error`. These endpoints do not expose the full health enum.
 
 ### Maintenance and recovery
 

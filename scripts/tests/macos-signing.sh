@@ -7,7 +7,24 @@ trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/scripts" "$tmp/bin" "$tmp/Flock.app/Contents/MacOS"
 cp "$root/scripts/sign-macos.sh" "$tmp/scripts/"
 cd "$tmp"
-touch Flock.app/Contents/MacOS/flock
+cat > Flock.app/Contents/Info.plist <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key><string>ai.flock.desktop</string>
+  <key>CFBundleExecutable</key><string>flock-desktop</string>
+</dict>
+</plist>
+for executable in flock-desktop flock; do
+  echo arm64 > "Flock.app/Contents/MacOS/$executable"
+  chmod +x "Flock.app/Contents/MacOS/$executable"
+done
+cat > "$tmp/bin/lipo" <<'LIPO'
+#!/usr/bin/env bash
+[[ "$1" == -archs ]] || exit 1
+cat "$2"
+LIPO
+chmod +x "$tmp/bin/lipo"
 export LOG="$tmp/actions" PATH="$tmp/bin:$PATH"
 unset APPLE_TEAM_ID MACOS_NOTARY_PROFILE APPLE_DEVELOPER_CERTIFICATE_BASE64 MACOS_SIGNING_IDENTITY
 cat > "$tmp/mock" <<'MOCK'
@@ -17,8 +34,15 @@ case "${0##*/}" in
   plutil)
     case "$2" in
       CFBundleIdentifier) echo ai.flock.desktop ;;
+      CFBundleExecutable) echo flock-desktop ;;
       version) echo 1.2.3 ;;
       status) echo "${RESULT:-Accepted}" ;;
+    esac ;;
+  hdiutil)
+    case "$1" in
+      create) echo dmg > "${!#}" ;;
+      verify) [[ -s "$2" ]] ;;
+      *) exit 1 ;;
     esac ;;
   xcrun) echo '{}';;
   security)

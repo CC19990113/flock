@@ -163,15 +163,6 @@ pub fn read_antigravity_raw_event(source_path: &Path, seq: i64) -> crate::Result
     Ok(Some(Value::Object(map)))
 }
 
-/// Hydrate a parsed Antigravity record from sibling `transcript_full.jsonl` when `truncated_fields`
-/// is non-empty.
-pub(crate) fn hydrate_antigravity_record(source_path: &Path, seq: i64, record: Value) -> Value {
-    if !has_truncated_fields(&record) {
-        return record;
-    }
-    find_antigravity_full_record(source_path, seq).unwrap_or(record)
-}
-
 fn has_truncated_fields(record: &Value) -> bool {
     record
         .get("truncated_fields")
