@@ -29,6 +29,80 @@ pub fn doctor_with_paths(paths: &InstallerPaths) -> Result<DoctorReport> {
     Ok(DoctorReport { checks })
 }
 
+fn source_kind(paths: &InstallerPaths) -> String {
+    if paths.probe_processes
+        && let Some((root, kind)) = crate::paths::environment_source()
+        && paths.repo_root.as_ref() == Some(&root)
+    {
+        return format!("{kind:?}");
+    }
+    "provided paths".into()
+}
+
+// A recorded target is diagnostic evidence, never an alternative truth for drift checks.
+pub(crate) fn explain_source(paths: &InstallerPaths, check: &mut DoctorCheck) {
+    let kind = source_kind(paths);
+    check.message.push_str(&format!(" (source: {kind}"));
+    if check.name == "dsh_symlink" {
+        let slot = paths.dsh_node_modules_link();
+        if let Ok(actual) = fs::canonicalize(&slot) {
+            check
+                .message
+                .push_str(&format!(", actual: {}", actual.display()));
+        }
+        if let Ok(stash) = load_stash(paths)
+            && let Some(record) = stash.dsh_desktop
+            && Path::new(&record.symlink_path) == slot
+        {
+            check
+                .message
+                .push_str(&format!(", recorded: {}", record.symlink_target));
+        }
+    }
+    check
+        .message
+        .push_str("). Verify the intended installation source before applying changes.");
+}
+
+// Compare both independent expectations. A matching checkout cannot prove ownership.
+pub(crate) fn check_dsh_target(paths: &InstallerPaths) -> std::result::Result<String, String> {
+    let slot = paths.dsh_node_modules_link();
+    let stash = load_stash(paths).map_err(|e| e.to_string())?;
+    crate::stash::check_record(&stash, "dsh_desktop", stash.dsh_desktop.as_ref())
+        .map_err(|e| e.to_string())?;
+    let meta = match fs::symlink_metadata(&slot) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound && stash.dsh_desktop.is_none() => {
+            return Ok(format!("DSH symlink not applied at {}", slot.display()));
+        }
+        Err(e) => return Err(format!("cannot inspect DSH link at {}: {e}", slot.display())),
+    };
+    if !crate::detect::is_link_or_junction(&meta) {
+        return Err(format!("{} exists but is not a symlink", slot.display()));
+    }
+    let actual = fs::canonicalize(&slot)
+        .map_err(|e| format!("broken DSH symlink at {}: {e}", slot.display()))?;
+    crate::paths::validate_dsh_source(&slot).map_err(|e| e.to_string())?;
+    let expected = paths.dsh_adapter_src().map_err(|e| e.to_string())?;
+    if let Some(record) = stash.dsh_desktop
+        && (Path::new(&record.symlink_path) != slot
+            || Path::new(&record.cordis_patch_path) != paths.dsh_cordis_patch_path()
+            || !crate::apply::is_symlink_to(&slot, Path::new(&record.symlink_target)))
+    {
+        return Err(format!(
+            "DSH target {} conflicts with the recorded installation at {} -> {}",
+            actual.display(), record.symlink_path, record.symlink_target
+        ));
+    }
+    if !crate::apply::is_symlink_to(&slot, &expected) {
+        return Err(format!(
+            "DSH target {} differs from selected source {}. Verify FLOCK_REPO_ROOT before applying changes.",
+            actual.display(), expected.display()
+        ));
+    }
+    Ok(format!("DSH symlink valid at {} (lib/host.js built=true)", slot.display()))
+}
+
 pub(crate) fn doctor_global_prefix_checks(paths: &InstallerPaths) -> Vec<DoctorCheck> {
     let mut checks = Vec::new();
     let flock_home_ok = paths.flock_home.exists()
@@ -42,14 +116,17 @@ pub(crate) fn doctor_global_prefix_checks(paths: &InstallerPaths) -> Vec<DoctorC
 
     match (paths.antigravity_adapter_src(), paths.dsh_adapter_src()) {
         (Ok(agy_src), Ok(dsh_src)) => {
-            let agy_ok = agy_src.join("plugin.json").is_file();
-            let dsh_ok = dsh_src.join("package.json").is_file();
-            let dsh_built = dsh_src.join("lib").join("host.js").is_file();
+            let agy_ok = agy_src.join("plugin.json").is_file()
+                && fs::read(agy_src.join("plugin.json")).is_ok();
+            let dsh_ok = crate::paths::validate_dsh_source(&dsh_src).is_ok();
+            let dsh_built = dsh_src.join("lib/host.js").is_file()
+                && fs::read(dsh_src.join("lib/host.js")).is_ok();
             checks.push(DoctorCheck {
                 name: "source_adapters".to_string(),
                 ok: agy_ok && dsh_ok,
                 message: format!(
-                    "antigravity_src={} (ok={}), dsh_src={} (ok={}, built={})",
+                    "source={}, antigravity_src={} (ok={}), dsh_src={} (ok={}, built={})",
+                    source_kind(paths),
                     agy_src.display(),
                     agy_ok,
                     dsh_src.display(),
@@ -628,57 +705,13 @@ pub(crate) fn doctor_descriptor(
         }
         HarnessIntegrationKind::DshDesktopCordis => {
             let mut checks = Vec::new();
-            let dsh_profile = paths.dsh_profile_dir();
-            let dsh_link = paths.dsh_node_modules_link();
-            if dsh_profile.is_dir() {
-                let link_meta = fs::symlink_metadata(&dsh_link).ok();
-                let is_symlink = link_meta
-                    .as_ref()
-                    .is_some_and(crate::detect::is_link_or_junction);
-                let link_resolves = dsh_link.exists();
-                let built_exists = dsh_link.join("lib").join("host.js").is_file();
-                let (ok, msg) = if !is_symlink && link_meta.is_none() {
-                    (
-                        true,
-                        format!("DSH symlink not applied at {}", dsh_link.display()),
-                    )
-                } else if !is_symlink {
-                    (
-                        false,
-                        format!("{} exists but is not a symlink", dsh_link.display()),
-                    )
-                } else if !link_resolves {
-                    (
-                        false,
-                        format!("broken DSH symlink at {}", dsh_link.display()),
-                    )
-                } else {
-                    (
-                        built_exists,
-                        format!(
-                            "DSH symlink valid at {} (lib/host.js built={})",
-                            dsh_link.display(),
-                            built_exists
-                        ),
-                    )
-                };
-                checks.push(DoctorCheck {
-                    name: "dsh_symlink".to_string(),
-                    ok,
-                    message: msg,
-                    target: Some("dsh_desktop".to_string()),
-                });
-            } else {
-                checks.push(DoctorCheck {
-                    name: "dsh_symlink".to_string(),
-                    ok: true,
-                    message: format!(
-                        "DSH Desktop profile not present at {}",
-                        dsh_profile.display()
-                    ),
-                    target: Some("dsh_desktop".to_string()),
-                });
-            }
+            let result = check_dsh_target(paths);
+            checks.push(DoctorCheck {
+                name: "dsh_symlink".to_string(),
+                ok: result.is_ok(),
+                message: result.unwrap_or_else(|message| message),
+                target: Some("dsh_desktop".to_string()),
+            });
 
             let cordis_path = paths.dsh_cordis_patch_path();
             if cordis_path.is_file() {

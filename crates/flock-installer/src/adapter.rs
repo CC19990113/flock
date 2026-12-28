@@ -267,11 +267,38 @@ impl InstallerAdapterRegistry {
         let mut any_mcp_applied = false;
 
         for adapter in &self.adapters {
-            let det = adapter.detect(paths)?;
-            if det.applied && adapter.descriptor().target != HarnessTarget::DshDesktop {
-                any_mcp_applied = true;
+            let failed = |operation: &str, err: FlockError| DoctorCheck {
+                name: format!("{}_{}", adapter.id(), operation),
+                target: Some(adapter.id().to_string()),
+                ok: false,
+                message: format!("{} {operation} failed: {err}", adapter.id()),
+            };
+            match adapter.detect(paths) {
+                Ok(det) => {
+                    any_mcp_applied |=
+                        det.applied && adapter.descriptor().target != HarnessTarget::DshDesktop
+                }
+                Err(err) => checks.push(failed("detect", err)),
             }
-            checks.extend(adapter.doctor(paths)?);
+            match adapter.doctor(paths) {
+                Ok(mut results) => {
+                    for check in &mut results {
+                        if check.ok && check.name == "dsh_symlink"
+                            && let Err(message) = crate::doctor::check_dsh_target(paths)
+                        {
+                            check.ok = false;
+                            check.message = message;
+                        }
+                        if !check.ok
+                            && matches!(check.name.as_str(), "antigravity_drift" | "dsh_symlink")
+                        {
+                            crate::doctor::explain_source(paths, check);
+                        }
+                    }
+                    checks.extend(results);
+                }
+                Err(err) => checks.push(failed("doctor", err)),
+            }
         }
 
         checks.extend(doctor_global_suffix_checks(paths, any_mcp_applied));

@@ -492,16 +492,34 @@ pub fn build_unpatched_json_bytes(
         ));
     }
 
+    // The legacy flag only conveys ownership of the immediate parent.
+    let mut existed = vec![true; flock_key_path.len() - 1];
+    if let Some(parent) = existed.last_mut() {
+        *parent = !prune_empty_parent;
+    }
+    build_unpatched_json_bytes_with_ancestors(current_bytes, flock_key_path, &existed)
+}
+
+/// One existence bit per ancestor, outermost first. Only remove empty containers
+/// known to have been created during install.
+pub fn build_unpatched_json_bytes_with_ancestors(
+    current_bytes: &[u8],
+    flock_key_path: &[&str],
+    existed: &[bool],
+) -> Result<(Vec<u8>, bool)> {
+    if flock_key_path.len() != existed.len() + 1 {
+        return Err(FlockError::InvalidRequest(
+            "expected one flag per JSON ancestor".into(),
+        ));
+    }
     let mut val = parse_json_object(current_bytes, "current JSON config")?;
     if json_get_key_path(&val, flock_key_path).is_none() {
         let is_empty = val.as_object().is_some_and(|m| m.is_empty());
         return Ok((current_bytes.to_vec(), is_empty));
     }
 
-    let mut prune_mask = vec![prune_empty_parent; flock_key_path.len()];
-    if let Some(last) = prune_mask.last_mut() {
-        *last = false;
-    }
+    let mut prune_mask: Vec<bool> = existed.iter().map(|flag| !flag).collect();
+    prune_mask.push(false);
     strip_json_key_path_with_prune(&mut val, flock_key_path, &prune_mask);
 
     let is_empty = val.as_object().is_some_and(|m| m.is_empty());
