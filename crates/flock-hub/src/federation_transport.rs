@@ -135,18 +135,27 @@ enum TransportSender {
     IrohBridge(OwnedWriteHalf),
 }
 
+async fn send_ws_frame<M>(
+    tx: &mut (impl futures_util::Sink<M> + Unpin),
+    frame: &impl Serialize,
+    message: impl FnOnce(String) -> M,
+) -> bool {
+    match serde_json::to_string(frame) {
+        Ok(text) => tx.send(message(text)).await.is_ok(),
+        Err(_) => false,
+    }
+}
+
 impl TransportSender {
     async fn send_frame(&mut self, frame: &FederationFrame) -> bool {
         let fut = async {
             match self {
-                Self::InboundWs(tx) => match serde_json::to_string(frame) {
-                    Ok(text) => tx.send(AxumWsMessage::Text(text.into())).await.is_ok(),
-                    Err(_) => true,
-                },
-                Self::OutboundWs(tx) => match serde_json::to_string(frame) {
-                    Ok(text) => tx.send(TungsteniteMessage::Text(text.into())).await.is_ok(),
-                    Err(_) => true,
-                },
+                Self::InboundWs(tx) => {
+                    send_ws_frame(tx, frame, |text| AxumWsMessage::Text(text.into())).await
+                }
+                Self::OutboundWs(tx) => {
+                    send_ws_frame(tx, frame, |text| TungsteniteMessage::Text(text.into())).await
+                }
                 Self::Relay(writer) => match serde_json::to_vec(frame) {
                     Ok(data) => writer.send(&data).await.is_ok(),
                     Err(_) => false,
@@ -198,6 +207,31 @@ impl TransportSender {
     }
 }
 
+// A cancelled link driver never reaches the normal loop epilogue.
+struct ActiveBridge<'a> {
+    gateway: &'a crate::federation_iroh::IrohGateway,
+    id: String,
+    conn: &'a Arc<FederationLinkConn>,
+}
+
+impl<'a> ActiveBridge<'a> {
+    fn register(
+        gateway: &'a crate::federation_iroh::IrohGateway,
+        id: String,
+        conn: &'a Arc<FederationLinkConn>,
+        outbound_hub_id: Option<String>,
+    ) -> Self {
+        gateway.register_active_link(id.clone(), Arc::clone(conn), outbound_hub_id);
+        Self { gateway, id, conn }
+    }
+}
+
+impl Drop for ActiveBridge<'_> {
+    fn drop(&mut self) {
+        self.gateway.unregister_active_link(&self.id, self.conn);
+    }
+}
+
 /// Shared event loop for direct WebSockets, the encrypted WSS relay and Iroh.
 pub(crate) async fn drive_federation_link(
     state: Arc<HubState>,
@@ -218,7 +252,7 @@ pub(crate) async fn drive_federation_link(
         local_peers: build_local_peer_descriptors(&state).await,
     };
 
-    let mut registered_bridge_id: Option<String> = None;
+    let _bridge;
 
     let (mut sender, mut inbound_rx, reader_handle) = match transport {
         FederationFrameTransport::Relay(link) => {
@@ -304,16 +338,12 @@ pub(crate) async fn drive_federation_link(
                     }
                 }
             }
-            state
-                .federation
-                .iroh
-                .register_active_link(
-                    bridge_conn_id.clone(),
-                    Arc::clone(&conn),
-                    outbound_hub_id.clone(),
-                )
-                .await;
-            registered_bridge_id = Some(bridge_conn_id);
+            _bridge = ActiveBridge::register(
+                &state.federation.iroh,
+                bridge_conn_id,
+                &conn,
+                outbound_hub_id.clone(),
+            );
 
             let (mut read_half, write_half) = stream.into_split();
             let (in_tx, in_rx) = mpsc::channel::<TransportInbound>(128);
@@ -425,8 +455,33 @@ pub(crate) async fn drive_federation_link(
         }
     }
 
-    if let Some(cid) = registered_bridge_id {
-        state.federation.iroh.unregister_active_link(&cid).await;
-    }
     conn.fail_all_pending();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn iroh_relay_audit_ws_serialization_error_is_failure() {
+        let mut tx = futures_util::sink::drain::<String>();
+        let invalid = std::collections::BTreeMap::from([((1, 2), ())]);
+        assert!(!send_ws_frame(&mut tx, &invalid, |text| text).await);
+        assert!(send_ws_frame(&mut tx, &(), |text| text).await);
+    }
+
+    #[test]
+    fn iroh_relay_audit_bridge_drop_only_removes_its_own_link() {
+        let gateway = crate::federation_iroh::IrohGateway::new(std::path::Path::new(""));
+        let old = Arc::new(FederationLinkConn::new(None, None, None).0);
+        let new = Arc::new(FederationLinkConn::new(None, None, None).0);
+        let first = ActiveBridge::register(&gateway, "bridge".into(), &old, None);
+        assert_eq!(Arc::strong_count(&old), 2);
+        let second = ActiveBridge::register(&gateway, "bridge".into(), &new, None);
+        drop(first);
+        assert_eq!(Arc::strong_count(&old), 1);
+        assert_eq!(Arc::strong_count(&new), 2);
+        drop(second);
+        assert_eq!(Arc::strong_count(&new), 1);
+    }
 }

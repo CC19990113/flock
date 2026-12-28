@@ -19,7 +19,7 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{Mutex as TokioMutex, Notify, RwLock};
@@ -34,7 +34,9 @@ pub const ALPN_PAIRING: &str = "flock/pair/1";
 const GITHUB_REPO: &str = "CC19990113/flock";
 const MAX_CTRL_FRAME_BYTES: usize = 64 * 1024;
 const SIDECAR_START_TIMEOUT: Duration = Duration::from_secs(10);
-const IROH_CONNECT_TIMEOUT: Duration = Duration::from_secs(14);
+const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+// Cover 12 s to connect, 6 s to open the stream and 2 s for loopback overhead.
+const IROH_DIAL_TIMEOUT: Duration = Duration::from_secs(12 + 6 + 2);
 const IROH_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(6);
 const IROH_PAIR_TIMEOUT: Duration = Duration::from_secs(12);
 /// How long a resolved "latest release" answer is trusted before a background re-check.
@@ -197,8 +199,89 @@ pub struct IrohGateway {
     cached_version: RwLock<Option<CachedBinaryVersion>>,
     cached_latest_release: RwLock<Option<(Instant, Option<String>)>>,
     release_check_in_flight: AtomicBool,
-    active_links: RwLock<HashMap<String, ActiveLink>>,
+    // Synchronous so a cancelled driver can unregister in Drop. Never held across await.
+    active_links: std::sync::Mutex<HashMap<String, ActiveLink>>,
     reconcile_notify: Arc<Notify>,
+}
+
+async fn kill_and_reap(child: &mut Child) {
+    if let Err(e) = child.start_kill() {
+        tracing::warn!("failed to terminate Iroh child: {e}");
+    }
+    match tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => tracing::warn!("failed to reap Iroh child: {e}"),
+        Err(_) => tracing::warn!("timed out reaping Iroh child"),
+    }
+}
+
+async fn probe_version(mut cmd: Command, deadline: Duration) -> Option<String> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+
+    let mut child = cmd.spawn().ok()?;
+    let mut output = Vec::new();
+    let read = async {
+        // Bound output as well as elapsed time for unexpected executables.
+        child
+            .stdout
+            .take()?
+            .take(4097)
+            .read_to_end(&mut output)
+            .await
+            .ok()?;
+        if output.len() > 4096 {
+            return None;
+        }
+        child.wait().await.ok()
+    };
+    let Ok(Some(status)) = tokio::time::timeout(deadline, read).await else {
+        kill_and_reap(&mut child).await;
+        return None;
+    };
+    if !status.success() {
+        return None;
+    }
+    let text = std::str::from_utf8(&output).ok()?.trim();
+    let version = text
+        .strip_prefix("flock-iroh-gateway ")
+        .unwrap_or(text)
+        .trim();
+    (!version.is_empty()).then(|| version.to_owned())
+}
+
+async fn accept_with_retry<T, F: Future<Output = std::io::Result<T>>>(
+    mut accept: impl FnMut() -> F,
+) -> T {
+    loop {
+        match accept().await {
+            Ok(connection) => return connection,
+            Err(e) => {
+                tracing::warn!("Iroh inbound accept failed: {e}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    }
+}
+
+fn child_running(status: std::io::Result<Option<std::process::ExitStatus>>) -> Result<bool> {
+    status
+        .map(|exit| exit.is_none())
+        .map_err(|e| FlockError::Internal(format!("check Iroh gateway process failed: {e}")))
+}
+
+fn require_awake(sleeping: bool) -> Result<()> {
+    if sleeping {
+        Err(FlockError::Internal(
+            "Iroh gateway unavailable during sleep".into(),
+        ))
+    } else {
+        Ok(())
+    }
 }
 
 impl IrohGateway {
@@ -219,7 +302,7 @@ impl IrohGateway {
             cached_version: RwLock::new(None),
             cached_latest_release: RwLock::new(None),
             release_check_in_flight: AtomicBool::new(false),
-            active_links: RwLock::new(HashMap::new()),
+            active_links: std::sync::Mutex::new(HashMap::new()),
             reconcile_notify: Arc::new(Notify::new()),
         }
     }
@@ -285,60 +368,39 @@ impl IrohGateway {
                 return cached_ver.clone();
             }
         }
-        let path_owned = path.to_path_buf();
-        let ver = tokio::task::spawn_blocking(move || {
-            let mut cmd = std::process::Command::new(&path_owned);
-            cmd.arg("--version")
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null());
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                cmd.creation_flags(0x0800_0000);
-            }
-            let out = cmd.output().ok()?;
-            if !out.status.success() {
-                return None;
-            }
-            let txt = String::from_utf8_lossy(&out.stdout);
-            let trimmed = txt.trim();
-            Some(
-                trimmed
-                    .strip_prefix("flock-iroh-gateway ")
-                    .unwrap_or(trimmed)
-                    .trim()
-                    .to_string(),
-            )
-            .filter(|s| !s.is_empty())
-        })
-        .await
-        .ok()
-        .flatten();
+        let mut cmd = Command::new(path);
+        cmd.arg("--version");
+        let ver = probe_version(cmd, VERSION_PROBE_TIMEOUT).await;
         *self.cached_version.write().await = Some((path.to_path_buf(), mtime, len, ver.clone()));
         ver
     }
 
-    pub async fn register_active_link(
+    pub(crate) fn register_active_link(
         &self,
         bridge_conn_id: String,
         conn: Arc<FederationLinkConn>,
         outbound_hub_id: Option<String>,
     ) {
         self.active_links
-            .write()
-            .await
+            .lock()
+            .unwrap()
             .insert(bridge_conn_id, (conn, outbound_hub_id));
     }
 
-    pub async fn unregister_active_link(&self, bridge_conn_id: &str) {
-        self.active_links.write().await.remove(bridge_conn_id);
+    pub(crate) fn unregister_active_link(&self, id: &str, conn: &Arc<FederationLinkConn>) {
+        let mut links = self.active_links.lock().unwrap();
+        if links
+            .get(id)
+            .is_some_and(|(link, _)| Arc::ptr_eq(link, conn))
+        {
+            links.remove(id);
+        }
     }
 
     /// Returns a snapshot of module installation, download progress, and live endpoint state.
     pub async fn status_snapshot(&self, cfg: &FederationConfig) -> IrohStatusSnapshot {
         let dl = self.download_state.read().await.clone();
-        let err = self.last_error.read().await.clone();
+        let mut err = self.last_error.read().await.clone();
         let bin_path = self.resolve_binary_path();
         let module_installed = bin_path.is_some();
         let module_version = match bin_path.as_deref() {
@@ -365,8 +427,15 @@ impl IrohGateway {
             None
         };
 
-        let guard = self.runtime.read().await;
-        if let Some(ref rt) = *guard {
+        let runtime = self.live_runtime().await;
+        let live = match &runtime {
+            Ok(guard) => guard.as_ref(),
+            Err(e) => {
+                err = Some(e.to_string());
+                None
+            }
+        };
+        if let Some(rt) = live {
             let iroh_url = format_iroh_url(&rt.endpoint_id, hint_relay);
             return IrohStatusSnapshot {
                 endpoint_id: Some(rt.endpoint_id.clone()),
@@ -404,7 +473,7 @@ impl IrohGateway {
 
     /// Returns an `iroh://<EndpointId>?addr=<ip:port>` URL bound to local direct socket address(es).
     pub async fn local_direct_iroh_url(&self) -> Option<String> {
-        let guard = self.runtime.read().await;
+        let guard = self.live_runtime().await.ok()?;
         let rt = guard.as_ref()?;
         let mut raw = format!("iroh://{}", rt.endpoint_id);
         let mut first = true;
@@ -576,6 +645,28 @@ impl IrohGateway {
         }
     }
 
+    async fn begin_update(&self) -> Result<Option<String>> {
+        let preferred_tag = self
+            .cached_latest_release
+            .read()
+            .await
+            .as_ref()
+            .and_then(|(_, v)| v.clone());
+        // Do not suspend between setting the flag and spawning the updater.
+        {
+            let mut dl = self.download_state.write().await;
+            if dl.downloading {
+                return Err(FlockError::InvalidRequest(
+                    "Iroh gateway module download is already in progress".to_string(),
+                ));
+            }
+            dl.downloading = true;
+            dl.progress = Some(0);
+            dl.error = None;
+        }
+        Ok(preferred_tag)
+    }
+
     /// Starts an asynchronous in-place upgrade of the managed `flock-iroh-gateway`.
     ///
     /// The running sidecar keeps serving during download and release verification.
@@ -614,26 +705,9 @@ impl IrohGateway {
             return self.start_install_module(state).await;
         }
 
-        {
-            let mut dl = self.download_state.write().await;
-            if dl.downloading {
-                return Err(FlockError::InvalidRequest(
-                    "Iroh gateway module download is already in progress".to_string(),
-                ));
-            }
-            dl.downloading = true;
-            dl.progress = Some(0);
-            dl.error = None;
-        }
-        state.broadcast_ui(WsUiEvent::FederationUpdated);
-
         let current_version = self.probe_binary_version(&managed).await;
-        let preferred_tag = self
-            .cached_latest_release
-            .read()
-            .await
-            .as_ref()
-            .and_then(|(_, v)| v.clone());
+        let preferred_tag = self.begin_update().await?;
+        state.broadcast_ui(WsUiEvent::FederationUpdated);
 
         let st = Arc::clone(state);
         tokio::spawn(async move {
@@ -868,6 +942,47 @@ impl IrohGateway {
         Ok((target_path, tmp_path))
     }
 
+    // Inbound service does not depend on the remote hub list. Otherwise
+    // an unknown store state must not turn a live gateway off.
+    async fn run_decision(
+        &self,
+        incoming: bool,
+        outgoing: std::result::Result<bool, impl std::fmt::Display>,
+    ) -> Option<bool> {
+        match outgoing {
+            Ok(has_hub) => Some(incoming || has_hub),
+            Err(error) => {
+                let msg = format!("list remote hubs for Iroh failed: {error}");
+                tracing::warn!("{msg}");
+                *self.last_error.write().await = Some(msg);
+                incoming.then_some(true)
+            }
+        }
+    }
+
+    async fn live_runtime(
+        &self,
+    ) -> Result<tokio::sync::RwLockWriteGuard<'_, Option<ActiveSidecarRuntime>>> {
+        let mut guard = self.runtime.write().await;
+        if let Some(rt) = guard.as_mut()
+            && !child_running(rt.child.try_wait())?
+        {
+            rt.stdout_abort.abort();
+            rt.inbound_abort.abort();
+            *guard = None;
+            self.notify_reconcile();
+        }
+        Ok(guard)
+    }
+
+    async fn control_endpoint(&self, state: &HubState) -> Result<Option<(u16, String)>> {
+        let runtime = self.live_runtime().await?;
+        require_awake(state.is_sleeping())?;
+        Ok(runtime
+            .as_ref()
+            .map(|rt| (rt.control_port, rt.bridge_token.clone())))
+    }
+
     /// Reconciles the sidecar process with current federation config, remote hubs, and installation.
     pub async fn reconcile(&self, state: &Arc<HubState>) {
         let _guard = self.reconcile_lock.lock().await;
@@ -876,17 +991,19 @@ impl IrohGateway {
             return;
         }
         let cfg = state.federation.config_snapshot().await;
-        let has_enabled_iroh_hub = state
-            .store
-            .list_remote_hubs()
-            .unwrap_or_default()
-            .into_iter()
-            .any(|h| {
-                h.enabled
-                    && (is_iroh_url(&h.url) || h.fallback_urls.iter().any(|u| is_iroh_url(u)))
-            });
-
-        let should_run = (cfg.enabled && cfg.iroh_enabled) || has_enabled_iroh_hub;
+        let has_enabled_iroh_hub = state.store.list_remote_hubs().map(|hubs| {
+            hubs.into_iter().any(|h| {
+                h.enabled && (is_iroh_url(&h.url) || h.fallback_urls.iter().any(|u| is_iroh_url(u)))
+            })
+        });
+        let store_failed = has_enabled_iroh_hub.is_err();
+        let Some(should_run) = self
+            .run_decision(cfg.enabled && cfg.iroh_enabled, has_enabled_iroh_hub)
+            .await
+        else {
+            state.broadcast_ui(WsUiEvent::FederationUpdated);
+            return;
+        };
         if !should_run {
             self.shutdown_locked(state).await;
             *self.last_error.write().await = None;
@@ -894,6 +1011,10 @@ impl IrohGateway {
         }
 
         let Some(binary_path) = self.resolve_binary_path() else {
+            if store_failed {
+                state.broadcast_ui(WsUiEvent::FederationUpdated);
+                return;
+            }
             self.shutdown_locked(state).await;
             *self.last_error.write().await = None;
             return;
@@ -907,31 +1028,29 @@ impl IrohGateway {
             custom_relay_url: cfg.iroh_custom_relay_url.clone(),
         };
 
-        // Check if existing sidecar is still alive with the exact same config fingerprint.
-        let still_alive_matching = {
-            let mut rt_guard = self.runtime.write().await;
-            if let Some(ref mut rt) = *rt_guard {
-                let exited = rt.child.try_wait().ok().flatten().is_some();
-                if exited {
-                    rt.stdout_abort.abort();
-                    rt.inbound_abort.abort();
-                    *rt_guard = None;
-                    false
-                } else {
-                    rt.fingerprint == desired_fp
-                }
-            } else {
-                false
+        let still_alive_matching = match self.live_runtime().await {
+            Ok(runtime) => runtime
+                .as_ref()
+                .is_some_and(|rt| rt.fingerprint == desired_fp),
+            Err(e) => {
+                *self.last_error.write().await = Some(e.to_string());
+                state.broadcast_ui(WsUiEvent::FederationUpdated);
+                return;
             }
         };
         if still_alive_matching {
+            if store_failed || self.last_error.write().await.take().is_some() {
+                state.broadcast_ui(WsUiEvent::FederationUpdated);
+            }
             return;
         }
 
         self.shutdown_locked(state).await;
         match self.start_sidecar_locked(state, &desired_fp).await {
             Ok(()) => {
-                *self.last_error.write().await = None;
+                if !store_failed {
+                    *self.last_error.write().await = None;
+                }
                 state.broadcast_ui(WsUiEvent::FederationUpdated);
             }
             Err(e) => {
@@ -950,25 +1069,13 @@ impl IrohGateway {
     }
 
     async fn ensure_running(&self, state: &Arc<HubState>) -> Result<(u16, String)> {
-        if let Some((port, tok)) = self
-            .runtime
-            .read()
-            .await
-            .as_ref()
-            .map(|rt| (rt.control_port, rt.bridge_token.clone()))
-        {
-            return Ok((port, tok));
+        if let Some(endpoint) = self.control_endpoint(state).await? {
+            return Ok(endpoint);
         }
 
         let _guard = self.reconcile_lock.lock().await;
-        if let Some((port, tok)) = self
-            .runtime
-            .read()
-            .await
-            .as_ref()
-            .map(|rt| (rt.control_port, rt.bridge_token.clone()))
-        {
-            return Ok((port, tok));
+        if let Some(endpoint) = self.control_endpoint(state).await? {
+            return Ok(endpoint);
         }
 
         let Some(binary_path) = self.resolve_binary_path() else {
@@ -987,11 +1094,8 @@ impl IrohGateway {
         self.start_sidecar_locked(state, &fp).await?;
         *self.last_error.write().await = None;
         state.broadcast_ui(WsUiEvent::FederationUpdated);
-        self.runtime
-            .read()
-            .await
-            .as_ref()
-            .map(|rt| (rt.control_port, rt.bridge_token.clone()))
+        self.control_endpoint(state)
+            .await?
             .ok_or_else(|| FlockError::Internal("iroh sidecar unavailable after start".to_string()))
     }
 
@@ -1007,8 +1111,7 @@ impl IrohGateway {
             rt.stdout_abort.abort();
             rt.inbound_abort.abort();
             drop(rt._stdin);
-            let _ = rt.child.start_kill();
-            let _ = tokio::time::timeout(Duration::from_secs(2), rt.child.wait()).await;
+            kill_and_reap(&mut rt.child).await;
             state.broadcast_ui(WsUiEvent::FederationUpdated);
         }
     }
@@ -1061,6 +1164,7 @@ impl IrohGateway {
             cmd.creation_flags(0x0800_0000);
         }
 
+        require_awake(state.is_sleeping())?;
         let mut child = cmd.spawn().map_err(|e| {
             FlockError::Internal(format!(
                 "spawn flock-iroh-gateway ({}) failed: {e}",
@@ -1086,40 +1190,35 @@ impl IrohGateway {
         }
 
         let mut stdout_lines = BufReader::new(stdout).lines();
-        let first_line = tokio::time::timeout(SIDECAR_START_TIMEOUT, stdout_lines.next_line())
-            .await
-            .map_err(|_| {
-                let _ = child.start_kill();
-                FlockError::Internal("timed out waiting for flock-iroh-gateway ready".to_string())
-            })?
-            .map_err(|e| {
-                let _ = child.start_kill();
-                FlockError::Internal(format!("read flock-iroh-gateway stdout failed: {e}"))
-            })?
-            .ok_or_else(|| {
-                let _ = child.start_kill();
-                FlockError::Internal("flock-iroh-gateway exited before signaling ready".to_string())
-            })?;
-
-        let ready_evt: SidecarStdoutEvent = serde_json::from_str(&first_line).map_err(|e| {
-            let _ = child.start_kill();
-            FlockError::Internal(format!(
-                "invalid ready JSON from flock-iroh-gateway: {e} ({first_line})"
-            ))
-        })?;
-
-        let (control_port, endpoint_id, home_relay, direct_addrs) = match ready_evt {
-            SidecarStdoutEvent::Ready {
-                control_port,
-                endpoint_id,
-                home_relay,
-                direct_addrs,
-            } => (control_port, endpoint_id, home_relay, direct_addrs),
-            other => {
-                let _ = child.start_kill();
-                return Err(FlockError::Internal(format!(
-                    "expected Ready event from flock-iroh-gateway, got {other:?}"
-                )));
+        let ready = async {
+            let first_line = tokio::time::timeout(SIDECAR_START_TIMEOUT, stdout_lines.next_line())
+                .await
+                .map_err(|_| {
+                    FlockError::Internal("timed out waiting for Iroh gateway ready".into())
+                })?
+                .map_err(|e| FlockError::Internal(format!("read Iroh gateway stdout failed: {e}")))?
+                .ok_or_else(|| FlockError::Internal("Iroh gateway exited before ready".into()))?;
+            match serde_json::from_str::<SidecarStdoutEvent>(&first_line) {
+                Ok(SidecarStdoutEvent::Ready {
+                    control_port,
+                    endpoint_id,
+                    home_relay,
+                    direct_addrs,
+                }) => Ok((control_port, endpoint_id, home_relay, direct_addrs)),
+                Ok(_) => Err(FlockError::Internal(
+                    "expected Iroh gateway Ready event".into(),
+                )),
+                Err(e) => Err(FlockError::Internal(format!(
+                    "invalid Iroh gateway Ready event at column {}",
+                    e.column()
+                ))),
+            }
+        };
+        let (control_port, endpoint_id, home_relay, direct_addrs) = match ready.await {
+            Ok(ready) => ready,
+            Err(e) => {
+                kill_and_reap(&mut child).await;
+                return Err(e);
             }
         };
 
@@ -1163,8 +1262,8 @@ impl IrohGateway {
                             .federation
                             .iroh
                             .active_links
-                            .read()
-                            .await
+                            .lock()
+                            .unwrap()
                             .get(&conn_id)
                             .cloned();
                         if let Some((link, hub_id_opt)) = target {
@@ -1211,7 +1310,8 @@ impl IrohGateway {
         let st_inbound = Arc::clone(state);
         let expected_tok = bridge_token.clone();
         let inbound_task = tokio::spawn(async move {
-            while let Ok((mut stream, _)) = inbound_listener.accept().await {
+            loop {
+                let (mut stream, _) = accept_with_retry(|| inbound_listener.accept()).await;
                 let _ = stream.set_nodelay(true);
                 let st = Arc::clone(&st_inbound);
                 let tok = expected_tok.clone();
@@ -1258,7 +1358,6 @@ impl IrohGateway {
         target_url: &str,
         alpn: &str,
         conn_id: String,
-        timeout: Duration,
     ) -> Result<(TcpStream, OutboundDialReply)> {
         let (control_port, bridge_token) = self.ensure_running(state).await?;
         let mut stream = tokio::time::timeout(
@@ -1283,20 +1382,18 @@ impl IrohGateway {
         .await?;
 
         let reply: OutboundDialReply = tokio::time::timeout(
-            timeout,
+            IROH_DIAL_TIMEOUT,
             read_length_prefixed_json(&mut stream, MAX_CTRL_FRAME_BYTES),
         )
         .await
-        .map_err(|_| FlockError::Internal(format!("iroh dial timeout to {target_url}")))??
+        .map_err(|_| FlockError::Internal("iroh dial timed out".into()))??
         .ok_or_else(|| {
             FlockError::Internal("iroh sidecar closed control stream unexpectedly".to_string())
         })?;
 
         if !reply.ok {
             return Err(FlockError::Internal(
-                reply
-                    .error
-                    .unwrap_or_else(|| format!("iroh dial to {target_url} failed")),
+                reply.error.unwrap_or_else(|| "iroh dial failed".into()),
             ));
         }
         Ok((stream, reply))
@@ -1313,13 +1410,7 @@ impl IrohGateway {
         let normalized = normalize_federation_url(raw_url);
         let bridge_conn_id = Uuid::new_v4().to_string();
         let (mut stream, reply) = self
-            .open_sidecar_stream(
-                state,
-                &normalized,
-                ALPN_FEDERATION,
-                bridge_conn_id.clone(),
-                IROH_CONNECT_TIMEOUT,
-            )
+            .open_sidecar_stream(state, &normalized, ALPN_FEDERATION, bridge_conn_id.clone())
             .await?;
 
         tokio::time::timeout(
@@ -1335,41 +1426,24 @@ impl IrohGateway {
         .await
         .map_err(|_| FlockError::Internal("iroh auth write timeout".to_string()))??;
 
-        let auth_resp: FederationFrame = tokio::time::timeout(
+        let reply_frame = tokio::time::timeout(
             IROH_HANDSHAKE_TIMEOUT,
             read_length_prefixed_json(&mut stream, MAX_FED_FRAME_BYTES),
         )
         .await
-        .map_err(|_| FlockError::Internal("iroh auth response timeout".to_string()))??
-        .ok_or_else(|| {
-            FlockError::PermissionDenied("remote closed iroh stream before auth reply".to_string())
-        })?;
-
-        match auth_resp {
-            FederationFrame::AuthResult { ok: true, .. } => Ok((
-                normalized,
-                FederationFrameTransport::IrohBridge {
-                    stream,
-                    bridge_conn_id,
-                    initial_kind: reply
-                        .transport_kind
-                        .unwrap_or_else(|| "iroh_relay".to_string()),
-                    initial_rtt: reply.rtt_ms,
-                },
-            )),
-            FederationFrame::AuthResult { ok: false, error } => {
-                let _ = stream.shutdown().await;
-                Err(FlockError::PermissionDenied(error.unwrap_or_else(|| {
-                    "remote iroh node rejected auth token".to_string()
-                })))
-            }
-            _ => {
-                let _ = stream.shutdown().await;
-                Err(FlockError::Internal(
-                    "unexpected first frame from remote iroh node".to_string(),
-                ))
-            }
-        }
+        .map_err(|_| FlockError::Internal("iroh auth response timeout".to_string()))??;
+        check_auth_reply(reply_frame)?;
+        Ok((
+            normalized,
+            FederationFrameTransport::IrohBridge {
+                stream,
+                bridge_conn_id,
+                initial_kind: reply
+                    .transport_kind
+                    .unwrap_or_else(|| "iroh_relay".to_string()),
+                initial_rtt: reply.rtt_ms,
+            },
+        ))
     }
 
     /// Performs a one-shot authenticated `info` + `get_peers` probe against an `iroh://` hub.
@@ -1422,9 +1496,7 @@ impl IrohGateway {
         match resp {
             IrohPairResponse::Ack { ack } => Ok(ack),
             IrohPairResponse::Error { message } => Err(FlockError::PermissionDenied(message)),
-            other => Err(FlockError::Internal(format!(
-                "unexpected iroh pair response: {other:?}"
-            ))),
+            _ => Err(FlockError::Internal("unexpected iroh pair response".into())),
         }
     }
 
@@ -1449,9 +1521,9 @@ impl IrohGateway {
         match resp {
             IrohPairResponse::Status { status } => Ok(status),
             IrohPairResponse::Error { message } => Err(FlockError::NotFound(message)),
-            other => Err(FlockError::Internal(format!(
-                "unexpected iroh pair poll response: {other:?}"
-            ))),
+            _ => Err(FlockError::Internal(
+                "unexpected iroh pair poll response".into(),
+            )),
         }
     }
 
@@ -1468,9 +1540,9 @@ impl IrohGateway {
         match resp {
             IrohPairResponse::InviteRedeemed { response } => Ok(response),
             IrohPairResponse::Error { message } => Err(FlockError::PermissionDenied(message)),
-            other => Err(FlockError::Internal(format!(
-                "unexpected iroh invite redeem response: {other:?}"
-            ))),
+            _ => Err(FlockError::Internal(
+                "unexpected iroh invite redeem response".into(),
+            )),
         }
     }
 
@@ -1481,34 +1553,49 @@ impl IrohGateway {
         envelope: IrohPairEnvelope,
     ) -> Result<IrohPairResponse> {
         let (mut stream, _) = self
-            .open_sidecar_stream(
-                state,
-                target_url,
-                ALPN_PAIRING,
-                Uuid::new_v4().to_string(),
-                IROH_PAIR_TIMEOUT,
-            )
+            .open_sidecar_stream(state, target_url, ALPN_PAIRING, Uuid::new_v4().to_string())
             .await?;
 
-        tokio::time::timeout(
-            IROH_HANDSHAKE_TIMEOUT,
-            write_length_prefixed_json(&mut stream, &envelope, MAX_PAIR_FRAME_BYTES),
-        )
-        .await
-        .map_err(|_| FlockError::Internal("iroh pair write timeout".to_string()))??;
-        let _ = stream.shutdown().await;
-
-        let resp: IrohPairResponse = tokio::time::timeout(
-            IROH_PAIR_TIMEOUT,
-            read_length_prefixed_json(&mut stream, MAX_PAIR_FRAME_BYTES),
-        )
-        .await
-        .map_err(|_| FlockError::Internal("iroh pair read timeout".to_string()))??
-        .ok_or_else(|| {
-            FlockError::Internal("remote closed iroh pair stream without response".to_string())
-        })?;
-        Ok(resp)
+        exchange_pair_frame(&mut stream, &envelope).await
     }
+}
+
+fn check_auth_reply(reply: Option<FederationFrame>) -> Result<()> {
+    match reply {
+        Some(FederationFrame::AuthResult { ok: true, .. }) => Ok(()),
+        Some(FederationFrame::AuthResult { ok: false, .. }) => Err(FlockError::PermissionDenied(
+            "Iroh authentication rejected".into(),
+        )),
+        None => Err(FlockError::Internal(
+            "Iroh stream closed before auth reply".into(),
+        )),
+        Some(_) => Err(FlockError::Internal(
+            "unexpected first frame from remote iroh node".into(),
+        )),
+    }
+}
+
+async fn exchange_pair_frame(
+    stream: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
+    envelope: &impl Serialize,
+) -> Result<IrohPairResponse> {
+    tokio::time::timeout(
+        IROH_HANDSHAKE_TIMEOUT,
+        write_length_prefixed_json(stream, envelope, MAX_PAIR_FRAME_BYTES),
+    )
+    .await
+    .map_err(|_| FlockError::Internal("iroh pair write timeout".to_string()))??;
+    // The length prefix delimits the request. EOF would start both bridges'
+    // half-close timers before the peer has replied.
+    tokio::time::timeout(
+        IROH_PAIR_TIMEOUT,
+        read_length_prefixed_json(stream, MAX_PAIR_FRAME_BYTES),
+    )
+    .await
+    .map_err(|_| FlockError::Internal("iroh pair read timeout".to_string()))??
+    .ok_or_else(|| {
+        FlockError::Internal("remote closed iroh pair stream without response".to_string())
+    })
 }
 
 async fn iroh_oneshot_rpc(stream: &mut TcpStream, method: &str, params: Value) -> Result<Value> {
@@ -2146,6 +2233,209 @@ fn parse_expected_sha256(text: &str, asset_name: &str) -> Result<String> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn iroh_relay_audit_cancel_version_probe_reaps_child() {
+        use std::os::unix::fs::PermissionsExt;
+
+        async fn pid_exists(pid: u32) -> bool {
+            Command::new("/bin/kill")
+                .arg("-0")
+                .arg(pid.to_string())
+                .stderr(Stdio::null())
+                .status()
+                .await
+                .unwrap()
+                .success()
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let gateway = IrohGateway::new(&dir.path().join("config"));
+        let binary = dir.path().join("gateway");
+        let marker = dir.path().join("gateway.pid");
+        // exec keeps the reported PID and leaves no grandchild behind.
+        std::fs::write(
+            &binary,
+            "#!/bin/sh\necho $$ > \"$0.pid\"\nexec /bin/sleep 30\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let mut probe = Box::pin(gateway.probe_binary_version(&binary));
+        let pid = tokio::select! {
+            _ = &mut probe => panic!("probe returned before cancellation"),
+            pid = async {
+                loop {
+                    if let Ok(text) = tokio::fs::read_to_string(&marker).await
+                        && let Ok(pid) = text.trim().parse::<u32>()
+                    {
+                        break pid;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            } => pid,
+        };
+        assert!(pid_exists(pid).await);
+        drop(probe);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while pid_exists(pid).await {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("cancelled probe left a live or unreaped child");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn iroh_relay_audit_version_probe_times_out_and_rejects_failure() {
+        let mut slow = Command::new("/bin/sleep");
+        slow.arg("30");
+        let result = tokio::time::timeout(
+            Duration::from_secs(4),
+            probe_version(slow, Duration::from_millis(20)),
+        )
+        .await
+        .expect("version probe did not stop the child");
+        assert_eq!(result, None);
+
+        let mut failed = Command::new("/bin/sh");
+        failed.args(["-c", "echo 1.2.3; exit 1"]);
+        assert_eq!(probe_version(failed, Duration::from_secs(2)).await, None);
+    }
+
+    #[tokio::test]
+    async fn iroh_relay_audit_pair_write_half_stays_open_until_reply() {
+        let (mut local, mut peer) = tokio::io::duplex(256);
+        let respond = async {
+            let request = read_length_prefixed_json::<_, ()>(&mut peer, MAX_PAIR_FRAME_BYTES)
+                .await
+                .unwrap();
+            assert_eq!(request, Some(()));
+            let mut buf = [0];
+            tokio::select! {
+                biased;
+                _ = peer.read(&mut buf) => panic!("request stream closed before reply"),
+                _ = tokio::task::yield_now() => {}
+            }
+            let reply = IrohPairResponse::Error {
+                message: String::new(),
+            };
+            write_length_prefixed_json(&mut peer, &reply, MAX_PAIR_FRAME_BYTES)
+                .await
+                .unwrap();
+        };
+        let (result, ()) = tokio::join!(exchange_pair_frame(&mut local, &()), respond);
+        assert!(matches!(result, Ok(IrohPairResponse::Error { .. })));
+    }
+
+    #[tokio::test]
+    async fn iroh_relay_audit_accept_backs_off_and_recovers() {
+        let mut attempts = 0;
+        let accept = accept_with_retry(|| {
+            attempts += 1;
+            std::future::ready(if attempts == 1 {
+                Err(std::io::ErrorKind::ConnectionAborted.into())
+            } else {
+                Ok(attempts)
+            })
+        });
+        tokio::pin!(accept);
+        tokio::select! {
+            biased;
+            _ = &mut accept => panic!("retried without waiting"),
+            _ = std::future::ready(()) => {}
+        }
+        assert_eq!(accept.await, 2);
+    }
+
+    #[test]
+    fn iroh_relay_audit_dial_timeout_covers_both_gateway_stages() {
+        let connect = Duration::from_secs(12);
+        let open_bi = Duration::from_secs(6);
+        assert_eq!(IROH_DIAL_TIMEOUT, Duration::from_secs(20));
+        let margin = IROH_DIAL_TIMEOUT - (connect + open_bi);
+        assert_eq!(margin, Duration::from_secs(2));
+    }
+
+    #[test]
+    fn iroh_relay_audit_child_status_and_sleep_gate() {
+        assert!(child_running(Ok(None)).unwrap());
+        assert!(!child_running(Ok(Some(std::process::ExitStatus::default()))).unwrap());
+        assert!(child_running(Err(std::io::ErrorKind::Other.into())).is_err());
+        assert!(require_awake(true).is_err());
+        assert!(require_awake(false).is_ok());
+    }
+
+    #[tokio::test]
+    async fn iroh_relay_audit_inbound_starts_despite_store_failure() {
+        let gateway = IrohGateway::new(Path::new(""));
+        let failure = Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+        assert_eq!(gateway.run_decision(true, failure).await, Some(true));
+        let diagnostic = gateway.last_error.read().await;
+        assert!(
+            diagnostic
+                .as_deref()
+                .is_some_and(|msg| msg.contains("list remote hubs"))
+        );
+    }
+
+    #[tokio::test]
+    async fn iroh_relay_audit_store_failure_preserves_run_decision() {
+        let gateway = IrohGateway::new(Path::new(""));
+        let failure = Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+        assert_eq!(gateway.run_decision(false, failure).await, None);
+        assert!(gateway.last_error.read().await.is_some());
+        assert_eq!(
+            gateway
+                .run_decision(false, Ok::<_, std::io::Error>(false))
+                .await,
+            Some(false)
+        );
+        assert_eq!(
+            gateway
+                .run_decision(false, Ok::<_, std::io::Error>(true))
+                .await,
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn iroh_relay_audit_auth_eof_is_not_a_rejection() {
+        assert!(matches!(
+            check_auth_reply(None),
+            Err(FlockError::Internal(_))
+        ));
+        let denied = FederationFrame::AuthResult {
+            ok: false,
+            error: None,
+        };
+        assert!(matches!(
+            check_auth_reply(Some(denied)),
+            Err(FlockError::PermissionDenied(_))
+        ));
+        let accepted = FederationFrame::AuthResult {
+            ok: true,
+            error: None,
+        };
+        assert!(check_auth_reply(Some(accepted)).is_ok());
+    }
+
+    #[tokio::test]
+    async fn iroh_relay_audit_cancel_update_before_handoff() {
+        let gateway = IrohGateway::new(Path::new(""));
+        let lock = gateway.cached_latest_release.write().await;
+        tokio::select! {
+            biased;
+            _ = gateway.begin_update() => panic!("expected a pending release lookup"),
+            _ = std::future::ready(()) => {}
+        }
+        drop(lock);
+        let dl = gateway.download_state.read().await;
+        assert!(!dl.downloading);
+        assert_eq!(dl.progress, None);
+    }
+
     #[test]
     fn direct_release_urls_target_github_download_without_api_host() {
         let releases = GithubReleases::official();
@@ -2176,7 +2466,6 @@ mod tests {
     use axum::{Router, http::StatusCode, routing::get};
     use flock_core::FederationConfig;
     use flock_store::FlockStore;
-    use tokio::io::AsyncReadExt;
 
     /// Serializes tests that mutate process-wide environment variables.
     static ENV_LOCK: TokioMutex<()> = TokioMutex::const_new(());
