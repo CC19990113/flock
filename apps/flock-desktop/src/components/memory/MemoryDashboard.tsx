@@ -46,7 +46,7 @@ export function MemoryWarnings({ warnings, busy, onRetryNode }: MemoryWarningsPr
           <button
             type="button"
             className="btn btn-sm"
-            aria-label={t.app.retry}
+            aria-label={`${t.app.retry} ${error.displayName || error.hubId}`}
             title={`${t.app.retry} ${error.displayName || error.hubId}`}
             disabled={busy || error.retryable === false || !error.hubId.trim() || /^all$/i.test(error.hubId.trim())}
             onClick={() => onRetryNode(error)}
@@ -240,7 +240,7 @@ export const MemoryDashboard: React.FC<MemoryDashboardProps> = ({
                     );
                     const preview =
                       errSeg?.text ||
-                      card.digest.slice(0, 120) ||
+                      (typeof card.digest === "string" && card.digest.slice(0, 120)) ||
                       card.title ||
                       t.sessiongraph.untitledSession;
                     return (

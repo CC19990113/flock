@@ -27,7 +27,7 @@ import type {
   SessionGraphTimelineSession,
   SessionGraphWorkspaceStat,
 } from "../../types";
-import { feedKey, type FeedPage } from "../../features/sessiongraph/query/model/feed";
+import { feedKey, validFile, type FeedPage } from "../../features/sessiongraph/query/model/feed";
 import { MemoryWarnings } from "./MemoryDashboard";
 import { HighlightedSnippet } from "./MarkdownLite";
 import {
@@ -123,9 +123,9 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
 
   const recentSessions = feed?.sessions ?? [];
   const visibleRecallCards = feed?.cards ?? [];
-  const visibleHits = feed?.hits ?? [];
+  const visibleHits = (feed?.hits ?? []).filter(hit => typeof hit?.snippet === "string");
   const visibleTouchedFiles = React.useMemo(
-    () => (feed?.files ?? []).filter(file => isRealFilePath(file.path)), [feed?.files]
+    () => (feed?.files ?? []).filter(file => validFile(file) && isRealFilePath(file.path)), [feed?.files]
   );
   const { vectorUsed, vectorCount, vectorStatus, degradedReason } = feed ?? {};
   const totalHits = feed?.total ?? 0;

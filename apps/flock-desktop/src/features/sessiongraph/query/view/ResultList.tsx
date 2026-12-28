@@ -133,7 +133,14 @@ export function ResultList({ workspace, onOpen }: {
         <p>{m.empty}</p>
       </div>}
       {data && <>
-        {data.degraded && <div role="status"><Badge tone="warning">{sg.degradedBadge}</Badge></div>}
+        {(data.degraded || data.degradedReason) && (
+          <div role="status"><Badge tone="warning">{data.degradedReason || sg.degradedBadge}</Badge></div>
+        )}
+        {list.status === "cursor-stalled" && !error && (
+          <div role="alert" className={styles.problem}>
+            {m.stalled} <Button disabled={!online || !!pending} onClick={more}>{m.retry}</Button>
+          </div>
+        )}
         {data.unavailableNodes.map(node => (
           <div role="status" key={node.hubId}>{node.displayName || node.hubId} · {node.reason}</div>
         ))}
@@ -141,7 +148,7 @@ export function ResultList({ workspace, onOpen }: {
           <summary><Badge tone="warning">{fmt(m.partial, { count: data.remoteErrors.length })}</Badge></summary>
           {data.remoteErrors.map(err => <p key={err.hubId}>{err.displayName || err.hubId} · {err.error}</p>)}
         </details>}
-        {count === 0 && <div className={styles.empty}>
+        {count === 0 && data.status !== "cursor-stalled" && <div className={styles.empty}>
           {data.remoteErrors.length || data.unavailableNodes.length ? m.partialEmpty :
             snapshot?.query ? fmt(sg.noResults, { query: snapshot.query }) : m.noSessions}
         </div>}
@@ -153,7 +160,7 @@ export function ResultList({ workspace, onOpen }: {
         {data.pageBudget && <div className={styles.meta}>{m.pageBudget} · {fmt(sg.recallMeta, {
           cards: data.pageCount, chars: data.pageBudget.totalChars, tokens: data.pageBudget.estimatedTokens,
         })}</div>}
-        {data.truncated && <span className={styles.meta}>
+        {data.truncated && data.status !== "cursor-stalled" && <span className={styles.meta}>
           {data.nextOffset == null ? m.clipped : sg.truncatedNote}
         </span>}
         {data.nextOffset != null && !error?.continuation &&

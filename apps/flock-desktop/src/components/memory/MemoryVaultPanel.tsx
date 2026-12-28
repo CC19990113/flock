@@ -75,6 +75,11 @@ async function request<T>(client: Client, path: string, init: RequestInit): Prom
   return data;
 }
 
+function versionCondition(value: unknown) {
+  if (typeof value !== "string" || !value.trim()) throw new VaultError(412, "");
+  return value.startsWith('"') || value.startsWith('W/"') ? value : `"${value}"`;
+}
+
 function Warnings({ items }: { items?: string[] }) {
   const warnings = Array.isArray(items) ? items.filter(item => typeof item === "string") : [];
   return warnings.length ? (
@@ -326,6 +331,7 @@ export function MemoryVaultPanel({ client, online = true, lang = "en", fallbackC
     setDryRun(true);
     setPending(undefined);
     if (!online) {
+      setResult(null);
       setError(new VaultError(0, ""));
       return;
     }
@@ -382,6 +388,7 @@ export function MemoryVaultPanel({ client, online = true, lang = "en", fallbackC
   }
 
   function reload() {
+    setResult(null);
     setCompare(!!draft?.original);
     setRevision(n => n + 1);
   }
@@ -416,10 +423,12 @@ export function MemoryVaultPanel({ client, online = true, lang = "en", fallbackC
         const body: MemoryVaultConsolidateRequest = { dry_run: dryRun };
         if (filteredOnly && scope !== "all") body.scope = scope;
         if (filteredOnly && kind !== "all") body.kind = kind;
-        const report = await vault.vaultConsolidate(body, { signal });
+        const report = await vault.vaultConsolidate(body, {
+          signal, ifMatch: dryRun ? undefined : versionCondition(snapshot.etag),
+        });
         if (signal.aborted) return;
-        if (!report) throw new VaultError(502, "");
-        const preview = report.dry_run ?? dryRun;
+        if (report?.dry_run !== dryRun) throw new VaultError(502, "");
+        const preview = report.dry_run;
         if (scoped && dryRun) {
           // Older hubs ignore scope and kind. Only allow a scoped write if the
           // preview actually excluded rows and matches the filtered snapshot.
@@ -443,13 +452,18 @@ export function MemoryVaultPanel({ client, online = true, lang = "en", fallbackC
         let ifMatch: string | undefined;
         const targetId = target && noteId(target);
         if (target) {
-          if (typeof tag !== "string" || !tag.trim() || !targetId) throw new VaultError(412, "");
-          ifMatch = tag.startsWith('"') ? tag : `"${tag}"`;
+          if (!targetId) throw new VaultError(412, "");
+          ifMatch = versionCondition(tag);
         }
         if (action === "delete") {
-          if (!targetId) return;
-          await vault.vaultDelete(targetId, undefined, { ifMatch, signal });
+          if (!targetId || !target) return;
+          const result = await vault.vaultDelete(targetId, {
+            scope: target.scope, workspace: target.workspace ?? undefined, agent: target.agent ?? undefined,
+          }, { ifMatch, signal });
           if (signal.aborted) return;
+          if (result?.deleted !== true || result.id !== targetId) {
+            throw new VaultError(502, zh ? "未能确认笔记已删除，请刷新核对。" : "Deletion unconfirmed. Refresh to verify.");
+          }
           restoreAction.current = "list";
           setSelection(undefined);
           setDeleteTarget(undefined);
@@ -532,10 +546,10 @@ export function MemoryVaultPanel({ client, online = true, lang = "en", fallbackC
         <>
           <FilterTabs choices={["all", ...scopes]} value={scope} label={zh ? "作用域" : "Scope"}
             prefix={id + "scope"} panel={id} lang={lang} disabled={locked}
-            change={value => { setScope(value); setSelection(undefined); setDeleteTarget(undefined); }} />
+            change={value => { setResult(null); setScope(value); setSelection(undefined); setDeleteTarget(undefined); }} />
           <FilterTabs choices={["all", ...kinds]} value={kind} label={zh ? "类型" : "Kind"}
             prefix={id + "kind"} panel={id} lang={lang} disabled={locked}
-            change={value => { setKind(value); setSelection(undefined); setDeleteTarget(undefined); }} />
+            change={value => { setResult(null); setKind(value); setSelection(undefined); setDeleteTarget(undefined); }} />
           {error && (
             <div id={id + "error"} role="alert" className="gm-notice-bar error" style={{ flexWrap: "wrap" }}>
               <span>
@@ -582,6 +596,11 @@ export function MemoryVaultPanel({ client, online = true, lang = "en", fallbackC
                     <RefreshCw size={13} aria-hidden="true" />{zh ? "刷新" : "Refresh"}
                   </button>
                 </div>
+                {notes.length < snapshot.total && (
+                  <div role="status" className="gm-remote-warn">
+                    {zh ? "当前只显示部分笔记，请缩小筛选范围。" : "Showing a partial list. Narrow the filters to see more notes."}
+                  </div>
+                )}
                 <div style={{ display: "flex", gap: 12, flexWrap: "wrap", alignItems: "flex-start" }}>
                   <div className="gm-card-list" style={{ flex: "1 1 210px", maxHeight: 400, overflowY: "auto" }}>
                     {!notes.length && <p role="status" className="gm-dash-sub">

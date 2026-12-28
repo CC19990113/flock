@@ -15,7 +15,8 @@ export function windowRequest(
   row: ResultRow, foldTools: boolean, previous?: SessionGraphSessionResponse,
 ): SessionGraphQueryRequest {
   const bounds = previous?.nextSeq != null
-    ? { start_seq: previous.nextSeq, end_seq: previous.window.endSeq ?? undefined }
+    ? { start_seq: previous.nextSeq, end_seq: previous.window.boundedEndSeq != null &&
+        previous.window.boundedEndSeq >= previous.nextSeq ? previous.window.boundedEndSeq : undefined }
     : { around_seq: Math.floor((row.startSeq + row.endSeq) / 2), window_turns: 4 };
   return {
     operation: "session", node: row.node!, session_id: row.item.sessionId,
@@ -59,16 +60,14 @@ export function readWindow(
   if (!matchesTarget(row, response) || response.operation !== "session"
     || !record(response.window) || response.window.foldTools !== request.fold_tools
     || ![response.window.startSeq, response.window.endSeq, response.window.aroundSeq,
-      response.window.windowTurns, response.nextSeq].every(value => value === null || integer(value))
+      response.window.windowTurns, response.window.boundedEndSeq ?? null, response.nextSeq].every(value => value === null || integer(value))
     || !Array.isArray(response.entries) || !response.entries.every(isEntry)
     || !integer(response.usedChars) || !integer(response.budgetChars)
     || !Array.isArray(response.children) || typeof response.truncated !== "boolean") return null;
 
   const page = response as unknown as SessionGraphSessionResponse;
   const prior = request.start_seq == null && request.before_seq == null ? null : previous;
-  return mergeWindow(page, {
-    ...request, end_seq: request.end_seq ?? page.window.boundedEndSeq ?? page.window.endSeq ?? undefined,
-  }, prior);
+  return mergeWindow(page, request, prior);
 }
 
 export function windowStatus(page: SessionGraphSessionResponse): QueryReadStatus {

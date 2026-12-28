@@ -9,6 +9,11 @@ import type {
   SessionGraphIndexResponse, SessionGraphProgressPayload, SessionGraphStatusResponse,
   SessionGraphWorkspacesResponse,
 } from "../../../../types";
+import { mergeWarnings } from "../model/feed";
+import { validDiagnostics } from "../model/results";
+import { SyncReport } from "../../sync/view/SyncReport";
+import { syncMessages } from "../../sync/view/messages";
+import { validIndexReport } from "../../sync/model";
 import { selectProgress } from "../../sync/view";
 import { useQueryMessages } from "./messages";
 import styles from "./query.module.css";
@@ -19,6 +24,7 @@ export type SessionGraphPageProps = LegacyPageProps["sessiongraph"] & {
 
 export function useIndexInfo(online: boolean, syncing = false) {
   const [status, setStatus] = useState<SessionGraphStatusResponse | null>(null);
+  const [warnings, setWarnings] = useState(() => mergeWarnings(undefined, {}));
   const [workspaces, setWorkspaces] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [revision, setRevision] = useState(0);
@@ -34,25 +40,25 @@ export function useIndexInfo(online: boolean, syncing = false) {
     async function read() {
       const result = await api.sessionGraphStatus();
       if (!active) return;
-      if (result?.operation !== "status" || typeof result.indexed !== "boolean" ||
+      if (result?.operation !== "status" || !validDiagnostics(result) || typeof result.indexed !== "boolean" ||
         (result.digests != null && !Number.isSafeInteger(result.digests)) ||
         (result.indexed && ![result.sessions, result.entries, result.workspaces, result.bytes]
           .every(Number.isSafeInteger))) throw new Error(m.invalidResponse);
-      let paths: string[] = [];
+      setStatus(result);
+      setError(null);
+      setWarnings(mergeWarnings(undefined, result));
+      setWorkspaces([]);
       if (result.indexed) {
         const data = await api.querySessionGraph<SessionGraphWorkspacesResponse>({
           operation: "workspaces", limit: 50,
         });
-        if (data?.operation !== "workspaces" || !Array.isArray(data.workspaces) ||
+        if (data?.operation !== "workspaces" || !validDiagnostics(data) || !Array.isArray(data.workspaces) ||
           !data.workspaces.every(item => typeof item?.workspace === "string")) {
           throw new Error(m.invalidResponse);
         }
-        paths = data.workspaces.map(item => item.workspace);
-      }
-      if (active) {
-        setStatus(result);
-        setWorkspaces(paths);
-        setError(null);
+        if (!active) return;
+        setWorkspaces(data.workspaces.map(item => item.workspace));
+        setWarnings(mergeWarnings(result, data));
       }
     }
     void read().catch(reason => { if (active) setError(String(reason)); });
@@ -67,9 +73,7 @@ export function useIndexInfo(online: boolean, syncing = false) {
     setReport(null);
     try {
       const result = await api.querySessionGraph<SessionGraphIndexResponse>({ operation: "index", node: "local" });
-      if (!Array.isArray(result?.failed) ||
-        ![result.discovered, result.added, result.updated, result.skipped, result.elapsedMs].every(Number.isSafeInteger)
-        || !result.failed.every(item => typeof item?.path === "string" && typeof item.reason === "string")) {
+      if (!validIndexReport(result)) {
         throw new Error(m.invalidResponse);
       }
       setReport(result);
@@ -81,18 +85,18 @@ export function useIndexInfo(online: boolean, syncing = false) {
     }
   }
 
-  return { status, workspaces, error, refresh: () => setRevision(n => n + 1), busy, report, failure, rebuild };
+  return { status, workspaces, warnings, error, refresh: () => setRevision(n => n + 1), busy, report, failure, rebuild };
 }
 
 export function IndexPanel({ info, online, syncing = false, progress, onOpenWizard }:
   SessionGraphPageProps & { info: ReturnType<typeof useIndexInfo> }) {
-  const { sg, m } = useQueryMessages();
+  const { sg, m, resolvedLocale } = useQueryMessages();
   const { t, reducedMotion } = usePreferences();
   const { sleeping } = useDesktop();
   const sync = selectProgress({ syncing, progress }, { foreground: !sleeping, visible: true, reducedMotion });
   const [confirm, setConfirm] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
-  const { status, report, busy, error, failure } = info;
+  const { status, report, busy, error, failure, warnings } = info;
   const blocked = !online || busy || syncing;
   useEffect(() => {
     if ((!online || syncing) && !busy) setConfirm(false);
@@ -108,6 +112,15 @@ export function IndexPanel({ info, online, syncing = false, progress, onOpenWiza
         }) : sg.statsNotIndexed}
         {status.digests != null && <> · {fmt(m.stats, { count: status.digests })}</>}
       </div>}
+      {(warnings.degraded || warnings.degradedReason) && (
+        <div role="status">{warnings.degradedReason || sg.degradedBadge}</div>
+      )}
+      {warnings.unavailableNodes.map(node => (
+        <div key={node.hubId} role="status">{node.displayName || node.hubId} · {node.reason}</div>
+      ))}
+      {warnings.remoteErrors.map(node => (
+        <div key={node.hubId} role="alert">{node.displayName || node.hubId} · {node.error}</div>
+      ))}
       {error && <div role="alert" className={styles.problem}>
         {status && m.stale} {error}
         <Button disabled={!online || busy} onClick={info.refresh}>{m.retry}</Button>
@@ -118,6 +131,8 @@ export function IndexPanel({ info, online, syncing = false, progress, onOpenWiza
         <ProgressBar aria-label={m.syncing} value={sync.value} />
       </>}
       {sync.phase === "error" && <div role="alert" className={styles.problem}>{sync.error || m.syncingError}</div>}
+      {sync.phase === "cancelled" && <div role="status">{syncMessages[resolvedLocale].cancelled}</div>}
+      {sync.terminal && progress?.report && !report && <SyncReport progress={progress} />}
       <div className={styles.line}>
         {onOpenWizard && <Button onClick={onOpenWizard} disabled={!online || busy}>
           <SlidersHorizontal size={15} aria-hidden />{sync.running ? m.syncing : sg.setupSourcesBtn}

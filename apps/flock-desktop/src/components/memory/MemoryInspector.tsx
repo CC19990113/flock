@@ -64,6 +64,7 @@ const tabs: InspectorTab[] = ["context", "files", "lineage"];
 
 interface MemoryInspectorProps {
   reducedMotion?: boolean;
+  settingsMismatch?: boolean;
   online: boolean;
   selected: SelectedTarget;
   activeQuery: string;
@@ -187,6 +188,7 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
   inspectorError,
   tabError,
   inspectorData: response,
+  settingsMismatch,
   reducedMotion,
   expandedEvents,
   sessionFiles,
@@ -214,7 +216,7 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
   const id = useId();
   const decoded = useMemo(() => response === null ? null : decodeInspectorSessionResponse(response), [response]);
   const inspectorData = decoded?.ok ? decoded.data : null;
-  const blocked = isInspectorAnchorMismatch(inspectorData, selected, inspectorLoading);
+  const blocked = !!settingsMismatch || isInspectorAnchorMismatch(inspectorData, selected, inspectorLoading);
   const busy = inspectorLoading || inspectorLoadingEarlier || inspectorLoadingMore;
   const safeBudget = boundedBudget(budgetChars);
   const unsafeBudget = budgetChars !== safeBudget;
@@ -222,6 +224,7 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
     onRefetch({ ...opts, maxChars: boundedBudget(opts?.maxChars ?? budgetChars) });
 
   let error = inspectorError;
+  const occurrences = new Map<number, number>();
   if (decoded && !decoded.ok) {
     error = decoded.error;
   } else if (!inspectorLoading && !error && blocked) {
@@ -652,6 +655,10 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
             {inspectorData && (zh ? "复制和分享已停用。" : "Copy and share disabled.")}
           </div>
         )}
+        {settingsMismatch && !inspectorLoading && <div role="status">
+          {zh ? "仍显示旧设置的内容。刷新成功前已停用复制、分享和翻页。" :
+            "Showing the previous settings. Copy, share and paging are disabled until refresh succeeds."}
+        </div>}
         {error && (
           <div className="gm-inspector-error" role="alert">
             <span>{memoryError(error, resolvedLocale)}</span>
@@ -670,6 +677,7 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
         className="gm-inspector-scroll"
         ref={inspectorScrollRef}
         role="tabpanel"
+        aria-busy={inspectorTab === "files" ? sessionFilesLoading : inspectorTab === "lineage" ? sessionTraceLoading : busy}
         tabIndex={0}
         id={`${id}-panel-${inspectorTab}`}
         aria-labelledby={`${id}-tab-${inspectorTab}`}
@@ -811,7 +819,9 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
               <div className="gm-empty-inline">{t.sessiongraph.windowEmpty}</div>
             ) : (
               <div className="gm-transcript">
-                {inspectorData.entries.map((entry, idx) => {
+                {inspectorData.entries.map(entry => {
+                  const idx = occurrences.get(entry.seq) ?? 0;
+                  occurrences.set(entry.seq, idx + 1);
                   const entryKey = `${selected.rowKey}:${entry.seq}:${idx}`;
                   const isAnchored =
                     selected.anchorStartSeq >= 0 &&

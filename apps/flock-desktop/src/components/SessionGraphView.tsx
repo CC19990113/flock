@@ -25,20 +25,24 @@ import type {
   SessionGraphWorkspacesResponse,
 } from "../types";
 import {
-  appendRows, feedKey, mergeWarnings, readFeedPage,
+  appendRows, feedKey, mergeWarnings, readFeedPage, validFile,
   type FeedPage, type FeedRequest, type FeedResponse,
 } from "../features/sessiongraph/query/model/feed";
-import { validDiagnostics } from "../features/sessiongraph/query/model/results";
+import { validIndexReport } from "../features/sessiongraph/sync/model";
+import { syncMessages } from "../features/sessiongraph/sync/view/messages";
+import { isItem, validDiagnostics } from "../features/sessiongraph/query/model/results";
 import { earlierBoundary, mergeWindow } from "../features/sessiongraph/query/model/preview";
 import { MemoryCommandDeck } from "./memory/MemoryCommandDeck";
-import { MemoryDashboard } from "./memory/MemoryDashboard";
+import { MemoryDashboard, MemoryWarnings } from "./memory/MemoryDashboard";
 import { MemoryFeed } from "./memory/MemoryFeed";
 import { listIndex } from "./ui/keyboard";
 import { UiTooltipProvider } from "./ui/Tooltip";
 import { memoryError } from "./memory/memoryMessages";
 import { MemoryInspector } from "./memory/MemoryInspector";
 import { MemoryVaultPanel } from "./memory/MemoryVaultPanel";
-import { decodeInspectorEventResponse, decodeInspectorSessionResponse } from "./memory/inspectorDecoder";
+import {
+  decodeInspectorEventResponse, decodeInspectorSessionResponse, validSourceStats, validTrace, validWorkspaces,
+} from "./memory/inspectorDecoder";
 import { SendMemoryDialog } from "./memory/SendMemoryDialog";
 import {
   buildSessionCacheKey,
@@ -133,6 +137,8 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
   const [feedError, setFeedError] = useState<string | null>(null);
   const [continuationError, setContinuationError] = useState<string | null>(null);
   const [reindexing, setReindexing] = useState(false);
+  const rebuilding = useRef(false);
+  const [reindexFailures, setReindexFailures] = useState<SessionGraphIndexResponse["failed"]>([]);
   const [reindexNotice, setReindexNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -148,6 +154,7 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
   const [inspectorLoadingEarlier, setInspectorLoadingEarlier] = useState(false);
   const [inspectorError, setInspectorError] = useState<string | null>(null);
   const [inspectorData, setInspectorData] = useState<SessionGraphSessionResponse | null>(null);
+  const [loadedSettings, setLoadedSettings] = useState<{ foldTools: boolean; turns: number; budget: number }>();
   const [expandedEvents, setExpandedEvents] = useState<Record<string, ExpandedEventState>>({});
 
   // Lazy-loaded Inspector sub-tab state + caches
@@ -166,6 +173,12 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const inspectorScrollRef = useRef<HTMLDivElement | null>(null);
+  const mounted = useRef(false);
+  const scrollFrame = useRef<number | null>(null);
+  const cancelScroll = useCallback(() => {
+    if (scrollFrame.current != null) window.cancelAnimationFrame(scrollFrame.current);
+    scrollFrame.current = null;
+  }, []);
   const copyTimerRef = useRef<number | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const metaGenRef = useRef(0);
@@ -181,12 +194,18 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
   const focusTargetRef = useRef<string | null>(null);
   selectedRef.current = selected;
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    mounted.current = true;
     return () => {
+      mounted.current = false;
+      ++inspectorGenRef.current;
+      ++filesGenRef.current;
+      ++traceGenRef.current;
+      cancelScroll();
       if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
       if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
     };
-  }, []);
+  }, [cancelScroll]);
 
   const pushRecentSearch = useCallback((term: string) => {
     const clean = term.trim();
@@ -213,6 +232,7 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
     } catch {
       // Fallback below
     }
+    if (!mounted.current) return;
     if (!copied) {
       try {
         const ta = document.createElement("textarea");
@@ -278,7 +298,7 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
           node: retry?.hubId ?? node, limit: 5,
         });
         if (errorsGenRef.current !== gen) return;
-        if (!Array.isArray(res.cards) || !validDiagnostics(res)) throw new Error("Invalid recent errors response");
+        if (!Array.isArray(res.cards) || !res.cards.every(card => isItem(card, "recall")) || !validDiagnostics(res)) throw new Error("Invalid recent errors response");
         const cards = appendRows([], res.cards, retry?.hubId);
         setRecentErrors(prev => retry ? appendRows(prev, cards) : cards);
         setDashboardWarnings(prev => mergeWarnings(retry ? prev : undefined, res, retry?.hubId));
@@ -315,7 +335,7 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
       try {
         const st = await api.sessionGraphStatus(node);
         if (metaGenRef.current !== gen) return;
-        if (typeof st?.indexed !== "boolean" || !validDiagnostics(st)) throw new Error("Invalid index status");
+        if (typeof st?.indexed !== "boolean" || !validDiagnostics(st) || !validSourceStats(st.bySource)) throw new Error("Invalid index status");
         setStatus(st);
         if (!st.indexed) {
           invalidateIndex();
@@ -331,7 +351,7 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
           operation: "workspaces", limit: 50, node,
         });
         if (metaGenRef.current !== gen) return;
-        if (!Array.isArray(ws.workspaces) || !validDiagnostics(ws)) throw new Error("Invalid workspaces response");
+        if (!validWorkspaces(ws.workspaces) || !validDiagnostics(ws)) throw new Error("Invalid workspaces response");
         setWorkspaces(ws.workspaces);
         setWorkspaceWarnings(ws);
       } catch (err) {
@@ -363,7 +383,7 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
         if (metaGenRef.current !== gen) return;
         const fresh = nodeFilter === hubId ? peer : await api.sessionGraphStatus(nodeFilter);
         if (metaGenRef.current !== gen) return;
-        if (typeof fresh?.indexed !== "boolean" || !validDiagnostics(fresh)) throw new Error("Invalid index status");
+        if (typeof fresh?.indexed !== "boolean" || !validDiagnostics(fresh) || !validSourceStats(fresh.bySource)) throw new Error("Invalid index status");
         if (!fresh.indexed) invalidateIndex();
         setStatus(fresh);
         if (!fresh.indexed) return;
@@ -376,7 +396,7 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
         if (metaGenRef.current !== gen) return;
         const fresh = nodeFilter === hubId ? peer : await read(nodeFilter);
         if (metaGenRef.current !== gen) return;
-        if (!Array.isArray(fresh.workspaces) || !validDiagnostics(fresh)) throw new Error("Invalid workspaces response");
+        if (!validWorkspaces(fresh.workspaces) || !validDiagnostics(fresh)) throw new Error("Invalid workspaces response");
         setWorkspaces(fresh.workspaces);
         setWorkspaceWarnings(fresh);
       }
@@ -416,7 +436,7 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
         node: target.node,
       });
       if (filesGenRef.current !== gen) return;
-      if (!Array.isArray(res.files)) throw new Error("Invalid session files response");
+      if (!Array.isArray(res.files) || !res.files.every(validFile)) throw new Error("Invalid session files response");
       filesCacheRef.current.set(key, res.files);
       setSessionFiles(res.files);
     } catch (err) {
@@ -447,7 +467,7 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
         node: target.node,
       });
       if (traceGenRef.current !== gen) return;
-      if (!res || res.operation !== "trace") throw new Error("Invalid lineage response");
+      if (!validTrace(res)) throw new Error("Invalid lineage response");
       traceCacheRef.current.set(key, res);
       setSessionTrace(res);
     } catch (err) {
@@ -485,6 +505,7 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
       const isNewSession =
         prevTarget?.sessionId !== target.sessionId || prevTarget?.node !== target.node;
 
+      cancelScroll();
       const gen = ++inspectorGenRef.current;
       setSelected(target);
       setInspectorFoldTools(nextFold);
@@ -543,10 +564,15 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
           const { source, title, workspace } = decoded.data.session;
           setSelected({ ...target, source, title: title || target.title, workspace });
         }
+        if (decoded.data.window.foldTools !== nextFold) throw new Error("Invalid session window");
+        setLoadedSettings({ foldTools: nextFold, turns: nextTurns, budget: nextBudget });
         setInspectorData(mergeWindow(decoded.data, payload, null));
         if (target.anchorStartSeq >= 0) {
-          window.requestAnimationFrame(() => {
-            window.requestAnimationFrame(() => scrollToAnchor(false));
+          scrollFrame.current = window.requestAnimationFrame(() => {
+            scrollFrame.current = window.requestAnimationFrame(() => {
+              scrollFrame.current = null;
+              if (gen === inspectorGenRef.current) scrollToAnchor(false);
+            });
           });
         }
       } catch (err) {
@@ -558,10 +584,11 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
         }
       }
     },
-    [budgetChars, inspectorFoldTools, nodeFilter, online, scrollToAnchor, windowTurns]
+    [budgetChars, cancelScroll, inspectorFoldTools, nodeFilter, online, scrollToAnchor, windowTurns]
   );
 
   const handleCloseInspector = useCallback(() => {
+    cancelScroll();
     inspectorGenRef.current += 1;
     filesGenRef.current += 1;
     traceGenRef.current += 1;
@@ -578,7 +605,7 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
     setSessionTraceLoading(false);
     returnRowRef.current = focusTargetRef.current;
     focusTargetRef.current = null;
-  }, []);
+  }, [cancelScroll]);
 
   useLayoutEffect(() => {
     const workbench = workbenchRef.current;
@@ -758,11 +785,11 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
   }, [request, status?.indexed, online, resetFeed, handleCloseInspector]);
 
   useEffect(() => {
-    if (!online) {
-      setErrorMsg(null);
-      setReindexNotice(null);
-    }
-    setReindexing(false);
+    setErrorMsg(null);
+    setReindexNotice(null);
+    setReindexFailures([]);
+    filesCacheRef.current.clear();
+    traceCacheRef.current.clear();
   }, [online, nodeFilter, syncing]);
 
   const handleLoadMoreResults = () => {
@@ -873,7 +900,9 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
   };
 
   const handleReindex = async () => {
-    if (!online || reindexing) return;
+    if (!online || syncing || rebuilding.current) return;
+    rebuilding.current = true;
+    setReindexFailures([]);
     const gen = ++indexGenRef.current;
     setReindexing(true);
     setErrorMsg(null);
@@ -884,6 +913,8 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
         node: nodeFilter.trim() || undefined,
       });
       if (indexGenRef.current !== gen) return;
+      if (!validIndexReport(report)) throw new Error(syncMessages[resolvedLocale].invalidReport);
+      setReindexFailures(report.failed);
       filesCacheRef.current.clear();
       traceCacheRef.current.clear();
       setReindexNotice(
@@ -899,7 +930,8 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
     } catch (err) {
       if (indexGenRef.current === gen) setErrorMsg(errorText(err));
     } finally {
-      if (indexGenRef.current === gen) setReindexing(false);
+      rebuilding.current = false;
+      if (mounted.current) setReindexing(false);
     }
   };
 
@@ -939,8 +971,11 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
       if (inspectorGenRef.current !== gen) return;
       const decoded = decodeInspectorSessionResponse(response, selected);
       if (!decoded.ok) throw new Error(decoded.error);
+      if (decoded.data.window.foldTools !== inspectorFoldTools) throw new Error("Invalid session window");
       setInspectorData(prev => prev ? mergeWindow(decoded.data, { before_seq: before }, prev) : prev);
-      window.requestAnimationFrame(() => {
+      cancelScroll();
+      scrollFrame.current = window.requestAnimationFrame(() => {
+        scrollFrame.current = null;
         const el = inspectorScrollRef.current;
         if (!el || gen !== inspectorGenRef.current) return;
         const deltaHeight = el.scrollHeight - prevScrollHeight;
@@ -959,6 +994,7 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
     inspectorFoldTools,
     inspectorLoading,
     inspectorLoadingEarlier,
+    cancelScroll,
     selected,
   ]);
 
@@ -993,6 +1029,7 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
       if (inspectorGenRef.current !== gen) return;
       const decoded = decodeInspectorSessionResponse(response, selected);
       if (!decoded.ok) throw new Error(decoded.error);
+      if (decoded.data.window.foldTools !== inspectorFoldTools) throw new Error("Invalid session window");
       setInspectorData(prev => prev ? mergeWindow(decoded.data, { start_seq: nextSeq, end_seq: endSeq }, prev) : prev);
     } catch (err) {
       if (inspectorGenRef.current !== gen) return;
@@ -1125,6 +1162,13 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
   const tabError = inspectorTab === "files" ? filesError : inspectorTab === "lineage" ? traceError : null;
   const metaWarnings = mergeWarnings(status ?? undefined, workspaceWarnings ?? {});
   const warnings = mergeWarnings(metaWarnings, dashboardWarnings ?? {});
+  const retryWarning = (error: SessionGraphRemoteError) => {
+    const matches = (other: SessionGraphRemoteError) => other.hubId === error.hubId;
+    if (metaWarnings.remoteErrors.some(matches)) void retryMetaNode(error.hubId);
+    if (dashboardWarnings?.remoteErrors?.some(matches)) {
+      void loadRecentErrors(nodeFilter, status?.schemaVersion, error);
+    }
+  };
   const showTimeline = operation === "timeline" && !!feed;
   // Present continuation failures via the Inspector's existing error slot.
   const inspectorView = inspectorData?.inspectorContinuationError
@@ -1158,6 +1202,8 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
         }}
         searching={searching}
         reindexing={reindexing}
+        syncing={syncing}
+        reindexFailures={reindexFailures}
         reindexNotice={reindexNotice}
         errorMsg={diagnostic(errorMsg)}
         searchInputRef={searchInputRef}
@@ -1172,11 +1218,12 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
         onRoleChange={setRoleFilter}
         onErrorsOnlyChange={value => runSearch(query, "recall", value)}
         onResetFilters={handleResetFilters}
-        onOpenWizard={onOpenWizard}
+        onOpenWizard={reindexing ? undefined : onOpenWizard}
         onReindex={() => void handleReindex()}
         onDismissNotice={() => {
           setErrorMsg(null);
           setReindexNotice(null);
+          setReindexFailures([]);
         }}
         entryKindLabel={entryKindLabel}
       />
@@ -1208,7 +1255,7 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
           loadingMoreResults={loadingMoreResults}
           selected={selected}
           copiedKey={copiedKey}
-          onOpenWizard={onOpenWizard}
+          onOpenWizard={reindexing ? undefined : onOpenWizard}
           onQuickQuery={(sample, mode) => {
             setQuery(sample);
             runSearch(sample, mode, false, true);
@@ -1232,6 +1279,9 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
         />
 
         <aside className="gm-inspector-pane">
+          {selected && online && <MemoryWarnings warnings={warnings}
+            busy={retryingMeta || recentErrorsLoading} onRetryNode={retryWarning} />}
+          {selected && online && metaRetryError && <div role="alert">{diagnostic(metaRetryError)}</div>}
           {!selected || !online ? (
             <MemoryDashboard
               online={online}
@@ -1241,10 +1291,7 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
               onRetry={() => void loadMeta(nodeFilter)}
               onRetryNode={error => {
                 const matches = (other: SessionGraphRemoteError) => other.hubId === error.hubId;
-                if (metaWarnings.remoteErrors.some(matches)) void retryMetaNode(error.hubId);
-                if (dashboardWarnings?.remoteErrors?.some(matches)) {
-                  void loadRecentErrors(nodeFilter, status?.schemaVersion, error);
-                }
+                retryWarning(error);
                 if (showTimeline && feed.remoteErrors.some(matches)) retryFeedNode(error);
               }}
               status={status}
@@ -1271,6 +1318,8 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
               inspectorLoadingMore={inspectorLoadingMore}
               inspectorLoadingEarlier={inspectorLoadingEarlier}
               inspectorError={inspectorError ?? inspectorData?.inspectorContinuationError ?? null}
+              settingsMismatch={!!inspectorData && (loadedSettings?.foldTools !== inspectorFoldTools ||
+                loadedSettings.turns !== windowTurns || loadedSettings.budget !== budgetChars)}
               inspectorData={inspectorView}
               expandedEvents={expandedEvents}
               sessionFiles={sessionFiles}

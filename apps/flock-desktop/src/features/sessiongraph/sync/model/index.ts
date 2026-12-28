@@ -1,4 +1,4 @@
-import type { SessionGraphProgressPayload, SessionGraphSetupResponse, SessionGraphSourceProgress } from "../../../../types";
+import type { SessionGraphIndexResponse, SessionGraphProgressPayload, SessionGraphSetupResponse, SessionGraphSourceProgress } from "../../../../types";
 
 type ProgressPayload = Pick<SessionGraphProgressPayload, "phase" | "phase_progress" | "error"> &
   Partial<Pick<SessionGraphProgressPayload, "processed_sessions" | "total_sessions">>;
@@ -88,7 +88,10 @@ function isLateFrame(previous: SessionGraphProgressPayload | null, next: Session
 function acceptProgress(state: SyncRunState, progress: SessionGraphProgressPayload, syncing = true): SyncRunState {
   const id = progress.run_id;
   if (!validRunId(id) || state.retired.has(id)) return state;
-  if (state.expectedRunId !== null && (id !== state.expectedRunId || !state.active)) return state;
+  if (state.expectedRunId !== null && id !== state.expectedRunId) return state;
+  // A stopped poll can precede the final push. Never reopen the run for live frames.
+  if (state.expectedRunId !== null && !state.active &&
+      !(state.progress?.phase === "idle" && ["done", "error", "cancelled"].includes(syncPhase(progress)))) return state;
   if (isLateFrame(state.progress, progress)) return state;
   const terminal = isTerminalSyncPhase(syncPhase(progress));
   return {
@@ -124,7 +127,9 @@ export function reduceSyncRun(state: SyncRunState, action: SyncAction): SyncRunS
       return acceptProgress(state, progress);
     }
     case "poll":
-      if (!state.active || action.revision !== state.revision) return state;
+      if (action.revision !== state.revision) return state;
+      if (!state.active) return state.progress?.phase === "idle" && action.progress
+        ? acceptProgress(state, action.progress, action.syncing) : state;
       if (!action.syncing && !validRunId(action.progress?.run_id)) {
         return state.pollError === UNCONFIRMED_STOP ? state : { ...state, pollError: UNCONFIRMED_STOP };
       }
@@ -145,7 +150,8 @@ export function reduceSyncRun(state: SyncRunState, action: SyncAction): SyncRunS
 }
 
 export function sourceProgress(source: SessionGraphSourceProgress, completed: boolean) {
-  const done = completed || source.status === "done";
+  const done = source.status === "done" ||
+    (completed && ["pending", "scanning", "parsing", "writing"].includes(source.status));
   const measurable = Number.isSafeInteger(source.discovered) && source.discovered > 0 &&
     Number.isSafeInteger(source.processed) && source.processed >= 0;
   const value = done ? 100 : measurable
@@ -196,4 +202,11 @@ export function selectProgress(
     running,
     animate: running && known && foreground && visible && !reducedMotion,
   };
+}
+
+export function validIndexReport(report: SessionGraphProgressPayload["report"]): report is SessionGraphIndexResponse {
+  return Array.isArray(report?.failed) &&
+    report.failed.every(item => typeof item?.path === "string" && typeof item.reason === "string") &&
+    [report.discovered, report.added, report.updated, report.skipped, report.elapsedMs]
+      .every(value => Number.isSafeInteger(value) && value >= 0);
 }

@@ -19,6 +19,7 @@ export interface QueryError {
   readonly code: "failed" | "invalidResponse" | "requery";
   readonly message?: string;
   readonly continuation?: boolean;
+  readonly direction?: "earlierPreview" | "morePreview";
 }
 
 interface ReadState<T> {
@@ -98,7 +99,15 @@ function complete(state: QueryState, action: Completion): QueryState {
   if (window?.generation === generation) {
     const read = finish(preview, action, response =>
       readWindow(preview.row, window.request, response, preview.data), windowStatus);
-    return { ...state, preview: { ...preview, ...read } };
+    const direction = window.request.before_seq != null ? "earlierPreview"
+      : window.request.start_seq != null ? "morePreview" : undefined;
+    // A bad cursor must leave the last committed window available for replay.
+    if (read.status === "cursor-stalled" && !read.error) {
+      return { ...state, preview: { ...preview, ...read, data: direction ? preview.data : read.data,
+        error: { code: "invalidResponse", direction, continuation: !!direction } } };
+    }
+    return { ...state, preview: { ...preview, ...read,
+      error: read.error && direction ? { ...read.error, direction } : read.error } };
   }
   const event = preview.event;
   const raw = event?.pending;
@@ -132,7 +141,7 @@ export function reduceQuery(state: QueryState = initial, action: QueryAction): Q
       };
     }
     case "nextPage": {
-      const offset = list.data?.nextOffset;
+      const offset = list.data?.status === "cursor-stalled" ? list.data.pageOffset : list.data?.nextOffset;
       if (!snapshot || list.pending || offset == null) return state;
       const pending = start(snapshot.scopeId, generation, listRequest(snapshot, offset));
       return { ...state, generation, list: { ...list, pending, error: null, status: "ok" } };

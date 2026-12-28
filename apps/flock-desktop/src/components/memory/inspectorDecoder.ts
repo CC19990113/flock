@@ -1,4 +1,4 @@
-import { integer, record } from "../../features/sessiongraph/query/model/results";
+import { integer, isItem, record } from "../../features/sessiongraph/query/model/results";
 import type {
   SessionGraphEventResponse, SessionGraphRawEvent, SessionGraphSessionResponse,
   SessionGraphTimelineSession,
@@ -158,4 +158,26 @@ export function previewRawEvent(event: SessionGraphRawEvent, limit = RAW_PREVIEW
   return {
     ok: true, full, preview: full.slice(0, end), totalChars: full.length, truncated: full.length > end,
   } as const;
+}
+
+export function validTrace(value: unknown): boolean {
+  // Bound recursion before either the counter or the tree renderer traverses it.
+  function validNodes(nodes: unknown, depth: number): boolean {
+    return nodes == null || (Array.isArray(nodes) && nodes.every(node =>
+      depth <= 16 && record(node) && isItem(node.session, "timeline") &&
+      validNodes(node.descendants, depth + 1)));
+  }
+  return record(value) && value.operation === "trace" &&
+    (value.ancestors == null || (Array.isArray(value.ancestors) &&
+      value.ancestors.every(item => isItem(item, "timeline")))) && validNodes(value.descendants, 1);
+}
+
+export function validWorkspaces(rows: unknown): boolean {
+  return Array.isArray(rows) && rows.every(row => record(row) &&
+    typeof row.workspace === "string" && count(row.sessions) && integer(row.lastAt));
+}
+
+export function validSourceStats(rows: unknown): boolean {
+  return rows == null || (Array.isArray(rows) && rows.every(row => record(row) &&
+    text(row.source) && count(row.sessions) && (row.digests == null || count(row.digests))));
 }

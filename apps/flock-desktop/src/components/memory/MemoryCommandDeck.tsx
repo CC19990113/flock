@@ -19,7 +19,8 @@ import { usePreferences } from "../../PreferencesContext";
 import { SelectDropdown, type DropdownOption } from "../Dropdown";
 import { composing } from "../ui/keyboard";
 import { UiTooltip } from "../ui/Tooltip";
-import type { SessionGraphStatusResponse } from "../../types";
+import { IndexFailures } from "../../features/sessiongraph/sync/view/SyncReport";
+import type { SessionGraphIndexResponse, SessionGraphStatusResponse } from "../../types";
 import {
   ROLE_KINDS,
   type SearchMode,
@@ -46,6 +47,8 @@ interface MemoryCommandDeckProps {
   searching: boolean;
   reindexing: boolean;
   reindexNotice: string | null;
+  syncing?: boolean;
+  reindexFailures?: SessionGraphIndexResponse["failed"];
   errorMsg: string | null;
   searchInputRef: React.RefObject<HTMLInputElement | null>;
   onQueryChange: (val: string) => void;
@@ -87,7 +90,7 @@ export const MemoryCommandDeck: React.FC<MemoryCommandDeckProps> = ({
   status,
   searching,
   reindexing,
-  reindexNotice,
+  reindexNotice, syncing, reindexFailures = [],
   errorMsg,
   searchInputRef,
   onQueryChange,
@@ -227,7 +230,7 @@ export const MemoryCommandDeck: React.FC<MemoryCommandDeckProps> = ({
           <button
             type="button"
             className="btn btn-sm"
-            disabled={!online || reindexing}
+            disabled={!online || reindexing || syncing}
             onClick={onReindex}
             aria-label={reindexing ? t.sessiongraph.reindexing : t.sessiongraph.reindexBtn}
             title={t.sessiongraph.reindexBtn}
@@ -364,14 +367,16 @@ export const MemoryCommandDeck: React.FC<MemoryCommandDeckProps> = ({
             </>
           ) : (
             <span className="gm-telemetry-text">
-              {!online ? (resolvedLocale === "zh-CN" ? "离线" : "Offline") : status || statusError ? t.sessiongraph.statsNotIndexed : "—"}
+              {!online ? (resolvedLocale === "zh-CN" ? "离线" : "Offline") : statusError ? (resolvedLocale === "zh-CN" ? "索引状态未知" : "Index status unknown")
+                : status ? t.sessiongraph.statsNotIndexed : "—"}
             </span>
           )}
         </div>
       </div>
 
+      {reindexNotice && <IndexFailures failures={reindexFailures} />}
       {(reindexNotice || errorMsg) && (
-        <div className={`gm-notice-bar ${errorMsg ? "error" : "ok"}`}>
+        <div className={`gm-notice-bar ${errorMsg ? "error" : reindexFailures.length ? "gm-remote-warn" : "ok"}`}>
           <span role={errorMsg ? "alert" : "status"}>{errorMsg || reindexNotice}</span>
           <button
             type="button"
