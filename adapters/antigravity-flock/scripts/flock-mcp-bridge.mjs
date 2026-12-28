@@ -33,7 +33,18 @@ function parseArgs(argv) {
 
 function resolveMcpUrl(peerId) {
   const explicit = process.env.FLOCK_MCP_URL?.trim();
-  if (explicit) return explicit;
+  if (explicit) {
+    let url;
+    try {
+      url = new URL(explicit);
+    } catch {
+      // Let fetch report malformed URLs through the normal JSON-RPC error path.
+      return explicit;
+    }
+    if (url.searchParams.get('peer')?.trim()) return explicit;
+    url.searchParams.set('peer', peerId);
+    return url.href;
+  }
   const rawAddr = process.env.FLOCK_ADDR?.trim() || DEFAULT_ADDR;
   const base = /^https?:\/\//i.test(rawAddr) ? rawAddr : `http://${rawAddr}`;
   return `${base.replace(/\/+$/, '')}/mcp?peer=${encodeURIComponent(peerId)}`;
@@ -107,7 +118,9 @@ function terminal(msg, id) {
 function requestBudget(msg, normal) {
   if (msg.method !== 'tools/call' || msg.params?.name !== 'flock_wait_inbox') return normal;
   const seconds = msg.params.arguments?.timeout_secs;
-  const wait = Number.isFinite(seconds) ? Math.min(1800, Math.max(1, seconds)) : 55;
+  // Allow the Hub's default 300-second wait plus time to deliver the reply.
+  if (!Number.isFinite(seconds)) return Math.max(normal, 300_000 + 15_000);
+  const wait = Math.min(1800, Math.max(1, seconds));
   return Math.max(normal, wait * 1000 + 5000);
 }
 
@@ -190,7 +203,7 @@ export class FlockMcpBridge {
   async #rehandshake() {
     if (this.#rehandshakePromise) return this.#rehandshakePromise;
     this.#needsHandshake = true;
-    this.#sessionId = undefined;
+    void this.#discardSession();
     this.#rehandshakePromise = this.#bounded(this.#requestTimeoutMs, async signal => {
       const init = this.#lastInitialize;
       const res = await this.#postRaw(init, signal);
@@ -213,7 +226,7 @@ export class FlockMcpBridge {
     try {
       await this.#rehandshakePromise;
     } catch (err) {
-      this.#sessionId = undefined;
+      void this.#discardSession();
       throw err;
     } finally {
       this.#rehandshakePromise = undefined;
@@ -232,7 +245,7 @@ export class FlockMcpBridge {
         this.#lastInitialize = undefined;
         this.#needsHandshake = false;
         this.#sawInitialized = false;
-        this.#sessionId = undefined;
+        void this.#discardSession();
       } else if (this.#needsHandshake) {
         await this.#rehandshake();
       }
@@ -306,26 +319,31 @@ export class FlockMcpBridge {
     finally { this.#inFlight.delete(track); }
   }
 
+  async #discardSession() {
+    const sessionId = this.#sessionId;
+    if (!sessionId) return;
+    // Detach before the first await so a new handshake can start immediately.
+    this.#sessionId = undefined;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 500);
+    try {
+      const token = resolveAuthToken();
+      const headers = { 'Mcp-Session-Id': sessionId };
+      if (token) headers.Authorization = `Bearer ${token}`;
+      const response = await fetch(this.#mcpUrl, { method: 'DELETE', headers, signal: ctrl.signal });
+      await response.body?.cancel();
+    } catch {
+      // Best-effort cleanup.
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   async close() {
     this.#closed = true;
     this.#shutdownController.abort();
     await Promise.allSettled(Array.from(this.#inFlight));
-
-    if (this.#sessionId) {
-      const token = resolveAuthToken();
-      const headers = { 'Mcp-Session-Id': this.#sessionId };
-      if (token) headers.Authorization = `Bearer ${token}`;
-      const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 500);
-      try {
-        const response = await fetch(this.#mcpUrl, { method: 'DELETE', headers, signal: ctrl.signal });
-        await response.body?.cancel();
-      } catch {
-        // Best-effort cleanup.
-      } finally {
-        clearTimeout(timer);
-      }
-    }
+    await this.#discardSession();
   }
 }
 

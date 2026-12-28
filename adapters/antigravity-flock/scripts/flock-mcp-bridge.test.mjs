@@ -221,6 +221,39 @@ async function exercise(t, handle, options = {}) {
   return { bridge, emitted };
 }
 
+test('FLOCK_MCP_URL fills in missing or blank peers and preserves explicit routing', async t => {
+  const previous = process.env.FLOCK_MCP_URL;
+  const queries = [];
+  const mock = await startMockServer(async (req, res) => {
+    queries.push([...new URL(req.url, mock.url).searchParams]);
+    const msg = await readJsonBody(req);
+    res.end(JSON.stringify(success(msg.id)));
+  });
+  t.after(async () => {
+    if (previous === undefined) delete process.env.FLOCK_MCP_URL;
+    else process.env.FLOCK_MCP_URL = previous;
+    await mock.close();
+  });
+
+  const endpoint = mock.url.split('?')[0];
+  const peerId = 'worker+1&2';
+  for (const url of [
+    endpoint, endpoint + '?route=a#fragment', endpoint + '?peer=', endpoint + '?peer=%20', mock.url,
+  ]) {
+    process.env.FLOCK_MCP_URL = url;
+    const bridge = new FlockMcpBridge({ peerId, writeMessage: () => {} });
+    await bridge.handleMessage(request);
+    await bridge.close();
+  }
+  assert.deepEqual(queries, [
+    [['peer', peerId]],
+    [['route', 'a'], ['peer', peerId]],
+    [['peer', peerId]],
+    [['peer', peerId]],
+    [['peer', 'antigravity']],
+  ]);
+});
+
 test('empty request replies produce errors while notifications and client responses stay silent', async t => {
   const { bridge, emitted } = await exercise(t, (msg, res) => res.writeHead(msg.id === 0 ? 204 : 202).end());
   for (const msg of [request, { ...request, id: 0 }, initialized, success(7)]) await bridge.handleMessage(msg);
@@ -281,6 +314,22 @@ test('HTTP errors do not include response text or status descriptions', async t 
   assert.equal(emitted[0].error.message, 'Flock MCP HTTP 503');
 });
 
+test('flock_wait_inbox without timeout_secs has at least 315 seconds to respond', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  t.mock.method(globalThis, 'fetch', async (_url, { signal }) => {
+    t.mock.timers.tick(314_999);
+    signal.throwIfAborted();
+    return Response.json(success(2));
+  });
+  const emitted = [];
+  const bridge = new FlockMcpBridge({ writeMessage: msg => emitted.push(msg) });
+  t.after(() => bridge.close());
+
+  await bridge.handleMessage({ ...request, method: 'tools/call',
+    params: { name: 'flock_wait_inbox', arguments: { session_id: 's1' } } });
+  assert.deepEqual(emitted, [success(2)]);
+});
+
 test('request deadline covers response reads and allows inbox waits extra time', async t => {
   const { bridge, emitted } = await exercise(t, (msg, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -292,6 +341,52 @@ test('request deadline covers response reads and allows inbox waits extra time',
     params: { name: 'flock_wait_inbox', arguments: { timeout_secs: 1 } } });
   assert.match(emitted[0].error.message, /timed out/);
   assert.deepEqual(emitted[1], success(3));
+});
+
+test('after a timeout, a slow DELETE of the old session does not delay reinitialization', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const calls = [];
+  let sessionSeq = 0;
+  let cleanupSignal;
+  t.mock.method(globalThis, 'fetch', async (_url, { method, headers, body, signal }) => {
+    const sid = headers['Mcp-Session-Id'];
+    if (method === 'DELETE') {
+      calls.push([method, sid]);
+      if (sid === 'sid-1') {
+        cleanupSignal = signal;
+        return new Promise((_, reject) => {
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+        });
+      }
+      return new Response(null, { status: 204 });
+    }
+    const msg = JSON.parse(body);
+    calls.push([msg.method, sid]);
+    if (msg.method === 'initialize') {
+      return Response.json(success(msg.id), { headers: { 'Mcp-Session-Id': 'sid-' + ++sessionSeq } });
+    }
+    if (sid === 'sid-1') {
+      t.mock.timers.tick(120_000);
+      signal.throwIfAborted();
+    }
+    return Response.json(success(msg.id));
+  });
+  const emitted = [];
+  const bridge = new FlockMcpBridge({ writeMessage: msg => emitted.push(msg) });
+  t.after(() => bridge.close());
+
+  await bridge.handleMessage(initialize);
+  await bridge.handleMessage(request);
+  assert.match(emitted[1].error.message, /timed out/);
+  await bridge.handleMessage({ ...request, id: 3 });
+  assert.deepEqual(emitted[2], success(3));
+  assert.deepEqual(calls, [
+    ['initialize', undefined], ['tools/list', 'sid-1'], ['DELETE', 'sid-1'],
+    ['initialize', undefined], ['tools/list', 'sid-2'],
+  ]);
+  assert.equal(cleanupSignal.aborted, false);
+  t.mock.timers.tick(500);
+  assert.equal(cleanupSignal.aborted, true);
 });
 
 test('a rejected initialized notification is recovered before forwarding a tool', async t => {
