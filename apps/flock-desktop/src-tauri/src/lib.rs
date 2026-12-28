@@ -125,8 +125,11 @@ fn regular_or_missing(path: &Path) -> bool {
 
 fn read_bounded(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     let meta = path.symlink_metadata()?;
-    if is_link(&meta) || !meta.is_file() || meta.len() > limit {
+    if is_link(&meta) || !meta.is_file() {
         return Err(io::ErrorKind::InvalidData.into());
+    }
+    if meta.len() > limit {
+        return Err(io::ErrorKind::FileTooLarge.into());
     }
     let mut bytes = Vec::new();
     let mut options = OpenOptions::new();
@@ -143,7 +146,7 @@ fn read_bounded(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     }
     file.take(limit + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > limit {
-        return Err(io::ErrorKind::InvalidData.into());
+        return Err(io::ErrorKind::FileTooLarge.into());
     }
     Ok(bytes)
 }
@@ -203,32 +206,75 @@ fn user_home_dir_fallback() -> Option<PathBuf> {
     )
 }
 
-pub(crate) fn flock_home_dir() -> PathBuf {
-    if let Ok(val) = std::env::var("FLOCK_HOME") {
-        let trimmed = val.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
+fn resolve_flock_home(
+    configured: Option<std::ffi::OsString>,
+    user_home: Option<PathBuf>,
+) -> Result<PathBuf, &'static str> {
+    if let Some(value) = configured {
+        let raw = value
+            .to_str()
+            .ok_or("FLOCK_HOME must be valid UTF-8")?
+            .trim();
+        if !raw.is_empty() {
+            let path = PathBuf::from(raw);
+            return local_absolute(&path)
+                .then_some(path)
+                .ok_or("FLOCK_HOME must be an absolute local directory");
         }
     }
-    if let Some(home) = user_home_dir_fallback() {
-        return home.join(".config").join("flock");
+    user_home
+        .filter(|home| local_absolute(home))
+        .map(|home| home.join(".config").join("flock"))
+        .ok_or("Cannot determine an absolute user home directory for Flock")
+}
+
+pub(crate) fn flock_home_dir() -> PathBuf {
+    // Resolve once, before acquiring the instance lock or starting any workers.
+    static HOME: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    HOME.get_or_init(|| {
+        resolve_flock_home(std::env::var_os("FLOCK_HOME"), user_home_dir_fallback()).unwrap_or_else(
+            |error| {
+                eprintln!("{error}");
+                std::process::exit(1)
+            },
+        )
+    })
+    .clone()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum TokenReadError {
+    Missing,
+    Empty,
+    TooLarge,
+    InvalidUtf8,
+    IoError,
+}
+
+fn read_token_file(path: &Path) -> Result<String, TokenReadError> {
+    let bytes = read_bounded(path, 16 * 1024).map_err(|e| match e.kind() {
+        io::ErrorKind::NotFound => TokenReadError::Missing,
+        io::ErrorKind::FileTooLarge => TokenReadError::TooLarge,
+        _ => TokenReadError::IoError,
+    })?;
+    let raw = String::from_utf8(bytes).map_err(|_| TokenReadError::InvalidUtf8)?;
+    let value = raw.trim();
+    if value.is_empty() {
+        return Err(TokenReadError::Empty);
     }
-    PathBuf::from(".config/flock")
+    Ok(value.to_owned())
+}
+
+fn configured_token(variable: &str, file: &str) -> Option<String> {
+    std::env::var(variable)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .or_else(|| read_token_file(&flock_home_dir().join(file)).ok())
 }
 
 fn read_admin_token_strict() -> Option<String> {
-    if let Ok(val) = std::env::var("FLOCK_ADMIN_TOKEN") {
-        let trimmed = val.trim().to_string();
-        if !trimmed.is_empty() {
-            return Some(trimmed);
-        }
-    }
-    let path = flock_home_dir().join("admin.token");
-    read_bounded(&path, 16 * 1024)
-        .ok()
-        .and_then(|b| String::from_utf8(b).ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    configured_token("FLOCK_ADMIN_TOKEN", "admin.token")
 }
 
 fn read_admin_token() -> Option<String> {
@@ -236,18 +282,7 @@ fn read_admin_token() -> Option<String> {
 }
 
 fn read_auth_token() -> Option<String> {
-    if let Ok(val) = std::env::var("FLOCK_AUTH_TOKEN") {
-        let trimmed = val.trim().to_string();
-        if !trimmed.is_empty() {
-            return Some(trimmed);
-        }
-    }
-    let path = flock_home_dir().join("auth.token");
-    read_bounded(&path, 16 * 1024)
-        .ok()
-        .and_then(|b| String::from_utf8(b).ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    configured_token("FLOCK_AUTH_TOKEN", "auth.token")
 }
 
 pub(crate) fn with_auth(req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
@@ -270,11 +305,62 @@ fn flock_ws_url_with_token(addr: SocketAddr, token: Option<&str>) -> String {
 
 #[derive(Clone, Default)]
 struct TrayStatusSnapshot {
+    generation: u64,
     online: bool,
     paused: bool,
     sleeping: bool,
     peers_online: usize,
     queued_deliveries: usize,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ApplyStatusResult {
+    Stale,
+    Applied(Option<bool>),
+}
+
+enum TrayRefresh {
+    Background(u64),
+    AfterControl { sleep: bool },
+}
+
+impl TrayRefresh {
+    async fn run(
+        &self,
+        state: &DaemonChild,
+        snapshot: &Mutex<TrayStatusSnapshot>,
+        fetch: impl std::future::Future<Output = Option<StatusResponse>>,
+    ) -> Option<ApplyStatusResult> {
+        let _refresh = state.refresh.lock().await;
+        if state.is_exiting() {
+            return Some(ApplyStatusResult::Stale);
+        }
+        // A control confirms the latest online state. Queued WS work stays
+        // bound to the event that scheduled it, even after waiting for the lock.
+        let generation = {
+            let snap = snapshot.lock().ok()?;
+            match self {
+                Self::AfterControl { .. } if snap.online => snap.generation,
+                Self::Background(g) if *g == snap.generation => *g,
+                _ => return Some(ApplyStatusResult::Stale),
+            }
+        };
+        let status = fetch.await?;
+        if state.is_exiting() {
+            return Some(ApplyStatusResult::Stale);
+        }
+        Some(snapshot.lock().ok()?.apply_status(generation, status))
+    }
+
+    fn publish(&self, result: ApplyStatusResult, update: impl FnOnce(), emit: impl FnOnce(bool)) {
+        let ApplyStatusResult::Applied(paused) = result else {
+            return;
+        };
+        update();
+        if let (Self::AfterControl { sleep: false }, Some(confirmed)) = (self, paused) {
+            emit(confirmed);
+        }
+    }
 }
 
 struct TrayHandles {
@@ -288,6 +374,25 @@ struct TrayHandles {
     locale: Mutex<String>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum DaemonStartError {
+    MissingBinary,
+    PortInUse,
+    Busy,
+    Exiting,
+    SpawnFailed,
+    WaitFailed,
+    EarlyExit,
+    Timeout,
+    UnexpectedEndpoint,
+}
+
+impl DaemonStartError {
+    fn retryable(&self, attempt: usize) -> bool {
+        attempt == 0 && *self == Self::EarlyExit
+    }
+}
+
 #[derive(Default)]
 struct DaemonProcess {
     child: Option<Child>,
@@ -296,9 +401,10 @@ struct DaemonProcess {
 
 #[derive(Default)]
 struct DaemonChild {
-    process: Mutex<DaemonProcess>,
+    process: std::sync::Arc<Mutex<DaemonProcess>>,
     startup: tokio::sync::Mutex<()>,
     refresh: tokio::sync::Mutex<()>,
+    control: tokio::sync::Mutex<()>,
 }
 
 impl DaemonChild {
@@ -310,36 +416,63 @@ impl DaemonChild {
         self.process().exiting
     }
 
-    fn running_pid(&self) -> Option<u32> {
-        let mut state = self.process();
-        let child = state.child.as_mut()?;
-        if matches!(child.try_wait(), Ok(Some(_))) {
-            state.child = None;
+    fn begin_control(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        if self.is_exiting() {
             return None;
         }
-        Some(child.id())
+        self.control.try_lock().ok()
+    }
+
+    fn checked_pid(&self) -> Result<Option<u32>, DaemonStartError> {
+        let mut state = self.process();
+        let Some(child) = state.child.as_mut() else {
+            return Ok(None);
+        };
+        if child
+            .try_wait()
+            .map_err(|_| DaemonStartError::WaitFailed)?
+            .is_some()
+        {
+            state.child = None;
+            return Ok(None);
+        }
+        Ok(Some(child.id()))
+    }
+
+    fn running_pid(&self) -> Option<u32> {
+        self.checked_pid().ok().flatten()
     }
 
     fn owns(&self, pid: u32) -> bool {
         self.running_pid() == Some(pid)
     }
 
+    #[cfg(test)]
     fn spawn_if_idle(&self, cmd: &mut Command, addr: SocketAddr) -> Option<u32> {
+        self.try_spawn(cmd, addr).ok()
+    }
+
+    fn try_spawn(&self, cmd: &mut Command, addr: SocketAddr) -> Result<u32, DaemonStartError> {
+        use DaemonStartError::*;
         let mut state = self.process();
         if state.exiting {
-            return None;
+            return Err(Exiting);
         }
         if let Some(child) = &mut state.child {
-            child.try_wait().ok()??;
+            if child.try_wait().map_err(|_| WaitFailed)?.is_none() {
+                return Err(Busy);
+            }
             state.child = None;
         }
-        // A failed health check alone cannot distinguish an unused port
-        // from an unrelated listener or a daemon still starting up.
-        drop(TcpListener::bind(addr).ok()?);
-        let child = cmd.spawn().ok()?;
+        // A failed probe alone does not establish that the port is idle.
+        drop(TcpListener::bind(addr).map_err(|_| PortInUse)?);
+        let child = cmd.spawn().map_err(|err| match err.kind() {
+            io::ErrorKind::NotFound => MissingBinary,
+            _ => SpawnFailed,
+        })?;
         let pid = child.id();
         state.child = Some(child);
-        Some(pid)
+        Ok(pid)
     }
 
     fn shutdown(&self) {
@@ -347,8 +480,20 @@ impl DaemonChild {
         self.stop_owned(None);
     }
 
+    async fn stop_owned_async(&self, pid: u32) {
+        let process = self.process.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            Self::stop_process(&process, Some(pid));
+        })
+        .await;
+    }
+
     fn stop_owned(&self, expected: Option<u32>) {
-        let mut state = self.process();
+        Self::stop_process(&self.process, expected);
+    }
+
+    fn stop_process(process: &Mutex<DaemonProcess>, expected: Option<u32>) {
+        let mut state = process.lock().unwrap_or_else(|err| err.into_inner());
         if expected.is_some_and(|id| state.child.as_ref().map(Child::id) != Some(id)) {
             return;
         }
@@ -407,27 +552,42 @@ async fn ready_pid(state: &DaemonChild, client: &reqwest::Client, addr: SocketAd
     probe_daemon(state, client, addr).await.map(|(_, pid)| pid)
 }
 
+// Keep the usual 10 s probe window. Waiting behind a serialized startup or
+// restart can extend it, within a hard cap covering both startup attempts.
+fn endpoint_budget(startup_wait: Duration) -> Duration {
+    (Duration::from_secs(10) + startup_wait).min(Duration::from_secs(35))
+}
+
 async fn wait_for_endpoint(
     state: &DaemonChild,
     client: &reqwest::Client,
     addr: SocketAddr,
 ) -> Result<(String, u32), &'static str> {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    const TIMEOUT: &str = "Local daemon health check timed out";
+    let start = tokio::time::Instant::now();
+    let mut startup_wait = Duration::ZERO;
+    tokio::time::timeout(Duration::from_secs(35), async {
         loop {
-            // Wait out a pending restart, but never block startup while
-            // waiting for HTTP or the OS to verify the listening process.
+            let waiting = tokio::time::Instant::now();
             drop(state.startup.lock().await);
+            startup_wait += waiting.elapsed();
             if state.is_exiting() {
                 return Err("Desktop is exiting");
             }
-            if let Some(endpoint) = probe_daemon(state, client, addr).await {
+            let deadline = start + endpoint_budget(startup_wait);
+            let endpoint = tokio::time::timeout_at(deadline, probe_daemon(state, client, addr))
+                .await
+                .map_err(|_| TIMEOUT)?;
+            if let Some(endpoint) = endpoint {
                 return Ok(endpoint);
             }
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            tokio::time::timeout_at(deadline, tokio::time::sleep(Duration::from_millis(200)))
+                .await
+                .map_err(|_| TIMEOUT)?;
         }
     })
     .await
-    .map_err(|_| "Local daemon health check timed out")?
+    .map_err(|_| TIMEOUT)?
 }
 
 #[tauri::command]
@@ -1170,13 +1330,17 @@ async fn get_peer_avatars() -> std::collections::HashMap<String, String> {
 }
 
 #[tauri::command]
-fn hide_to_tray(app: AppHandle) {
-    hide_main_window(&app);
+fn hide_to_tray(app: AppHandle) -> Result<(), &'static str> {
+    hide_main_window(&app)
+        .then_some(())
+        .ok_or("Cannot hide main window")
 }
 
 #[tauri::command]
-fn show_console(app: AppHandle) {
-    show_main_window(&app);
+fn show_console(app: AppHandle) -> Result<(), &'static str> {
+    show_main_window(&app)
+        .then_some(())
+        .ok_or("Cannot restore main window")
 }
 
 #[tauri::command]
@@ -2357,6 +2521,9 @@ fn open_harness_platform(
             })
         }
         "dsh_desktop" => {
+            if force_cli {
+                return Err("DeepSeek Harness only supports GUI launch".into());
+            }
             let target = "DeepSeek Harness";
             let candidates =
                 macos_app_bundle_candidates("DeepSeek Harness.app", home.as_deref());
@@ -2815,23 +2982,34 @@ fn is_exiting(app: &AppHandle) -> bool {
     app.state::<DaemonChild>().is_exiting()
 }
 
+fn restore_window(
+    show: impl FnOnce() -> bool,
+    unminimize: impl FnOnce() -> bool,
+    focus: impl FnOnce() -> bool,
+) -> bool {
+    show() && unminimize() && focus()
+}
+
 fn show_main_window(app: &AppHandle) -> bool {
     if is_exiting(app) {
         return false;
     }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = app.set_activation_policy(tauri::ActivationPolicy::Regular);
-        let _ = app.show();
-    }
     let Some(win) = app.get_webview_window("main") else {
         return false;
     };
-    if win.show().is_err() || win.unminimize().is_err() {
+    #[cfg(target_os = "macos")]
+    if app
+        .set_activation_policy(tauri::ActivationPolicy::Regular)
+        .is_err()
+        || app.show().is_err()
+    {
         return false;
     }
-    let _ = win.set_focus();
-    true
+    restore_window(
+        || win.show().is_ok(),
+        || win.unminimize().is_ok(),
+        || win.set_focus().is_ok(),
+    )
 }
 
 fn should_hide_on_close(label: &str, exiting: bool) -> bool {
@@ -2850,6 +3028,13 @@ fn hide_main_window(app: &AppHandle) -> bool {
     hidden
 }
 
+fn is_chinese_locale(locale: &str) -> bool {
+    locale
+        .split(['-', '_'])
+        .next()
+        .is_some_and(|s| s.eq_ignore_ascii_case("zh"))
+}
+
 fn update_tray_ui(app: &AppHandle) {
     let Some(handles) = app.try_state::<TrayHandles>() else {
         return;
@@ -2861,7 +3046,7 @@ fn update_tray_ui(app: &AppHandle) {
     let is_zh = handles
         .locale
         .lock()
-        .map(|l| l.starts_with("zh"))
+        .map(|l| is_chinese_locale(&l))
         .unwrap_or(false);
 
     let (status_text, toggle_text, sleep_text, open_text, quit_text, tooltip) = if is_zh {
@@ -2962,14 +3147,40 @@ fn allowed_binary(path: &Path, names: &[&str]) -> bool {
         && regular_file(path)
 }
 
-pub(crate) fn resolve_flock_binary() -> Option<PathBuf> {
-    const NAME: &str = if cfg!(windows) { "flock.exe" } else { "flock" };
-    if let Ok(env_bin) = std::env::var("FLOCK_BIN") {
-        if !env_bin.trim().is_empty() {
-            let p = PathBuf::from(env_bin.trim());
-            return allowed_binary(&p, &[NAME]).then_some(p);
-        }
+const FLOCK_EXE: &str = if cfg!(windows) { "flock.exe" } else { "flock" };
+
+fn usable_daemon_binary(path: &Path) -> bool {
+    if !allowed_binary(path, &[FLOCK_EXE]) {
+        return false;
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        path.symlink_metadata()
+            .is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    true
+}
+
+fn select_daemon_binary(
+    configured: Option<std::ffi::OsString>,
+    candidates: impl IntoIterator<Item = PathBuf>,
+) -> Result<PathBuf, &'static str> {
+    if let Some(value) = configured {
+        let path = PathBuf::from(value.to_str().unwrap_or_default().trim());
+        return usable_daemon_binary(&path)
+            .then_some(path)
+            .ok_or("Invalid FLOCK_BIN: expected an absolute executable flock binary");
+    }
+    candidates
+        .into_iter()
+        .find(|p| usable_daemon_binary(p))
+        .ok_or("Flock daemon executable not found")
+}
+
+pub(crate) fn resolve_flock_binary() -> Option<PathBuf> {
+    const NAME: &str = FLOCK_EXE;
     let mut candidates = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -2987,7 +3198,9 @@ pub(crate) fn resolve_flock_binary() -> Option<PathBuf> {
                 .map(|p| p.join(NAME)),
         );
     }
-    candidates.into_iter().find(|p| allowed_binary(p, &[NAME]))
+    select_daemon_binary(std::env::var_os("FLOCK_BIN"), candidates)
+        .inspect_err(|message| eprintln!("{message}"))
+        .ok()
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -3065,6 +3278,15 @@ fn daemon_log_stdio() -> (Stdio, Stdio) {
     }
 }
 
+fn daemon_command(bin: &Path, addr: SocketAddr, home: &Path) -> Command {
+    let mut cmd = Command::new(bin);
+    cmd.arg("daemon")
+        .env("FLOCK_ADDR", addr.to_string())
+        .env("FLOCK_HOME", home)
+        .stdin(Stdio::null());
+    cmd
+}
+
 // Called under DaemonChild::startup by both startup and update recovery.
 async fn start_daemon(
     state: &DaemonChild,
@@ -3074,22 +3296,32 @@ async fn start_daemon(
     timeout: Duration,
     expected_version: Option<&str>,
 ) -> Option<String> {
+    try_start_daemon(state, bin, addr, client, timeout, expected_version)
+        .await
+        .ok()
+}
+
+async fn try_start_daemon(
+    state: &DaemonChild,
+    bin: &Path,
+    addr: SocketAddr,
+    client: &reqwest::Client,
+    timeout: Duration,
+    expected_version: Option<&str>,
+) -> Result<String, DaemonStartError> {
     let (stdout, stderr) = daemon_log_stdio();
-    let mut cmd = Command::new(bin);
-    cmd.arg("daemon")
-        .env("FLOCK_ADDR", addr.to_string())
-        .stdin(Stdio::null())
-        .stdout(stdout)
-        .stderr(stderr);
+    let mut cmd = daemon_command(bin, addr, &flock_home_dir());
+    cmd.stdout(stdout).stderr(stderr);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    let pid = state.spawn_if_idle(&mut cmd, addr)?;
-    wait_for_owned_daemon(state, pid, addr, client, timeout, expected_version).await
+    let pid = state.try_spawn(&mut cmd, addr)?;
+    check_owned_daemon(state, pid, addr, client, timeout, expected_version).await
 }
 
+#[cfg(test)]
 async fn wait_for_owned_daemon(
     state: &DaemonChild,
     pid: u32,
@@ -3098,27 +3330,44 @@ async fn wait_for_owned_daemon(
     timeout: Duration,
     expected_version: Option<&str>,
 ) -> Option<String> {
+    check_owned_daemon(state, pid, addr, client, timeout, expected_version)
+        .await
+        .ok()
+}
+
+async fn check_owned_daemon(
+    state: &DaemonChild,
+    pid: u32,
+    addr: SocketAddr,
+    client: &reqwest::Client,
+    timeout: Duration,
+    expected_version: Option<&str>,
+) -> Result<String, DaemonStartError> {
+    use DaemonStartError::*;
     let ready = tokio::time::timeout(timeout, async {
         loop {
-            if !state.owns(pid) {
-                return None;
+            match state.checked_pid()? {
+                None if !state.is_exiting() => return Err(EarlyExit),
+                Some(current) if current == pid => (),
+                _ => return Err(UnexpectedEndpoint),
             }
             if let Some((version, reported)) = probe_daemon(state, client, addr).await {
                 if expected_version
                     .is_some_and(|v| version.trim().trim_start_matches(['v', 'V']) != v)
+                    || reported != pid
+                    || state.checked_pid()? != Some(pid)
                 {
-                    return None;
+                    return Err(UnexpectedEndpoint);
                 }
-                return (reported == pid && state.owns(pid)).then_some(version);
+                return Ok(version);
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
     })
     .await
-    .ok()
-    .flatten();
-    if ready.is_none() {
-        state.stop_owned(Some(pid));
+    .unwrap_or(Err(Timeout));
+    if ready.is_err() {
+        state.stop_owned_async(pid).await;
     }
     ready
 }
@@ -3128,7 +3377,6 @@ async fn ensure_daemon_running(app: AppHandle) {
         return;
     };
     let state = app.state::<DaemonChild>();
-    let _startup = state.startup.lock().await;
     if state.is_exiting() {
         return;
     }
@@ -3140,58 +3388,78 @@ async fn ensure_daemon_running(app: AppHandle) {
         let path = bin.clone();
         tokio::task::spawn_blocking(move || ensure_flock_dir_on_user_path(&path));
     }
-    if let Some((version, _)) = probe_daemon(&state, &client, addr).await {
-        if updater::is_newer_version(&version, env!("CARGO_PKG_VERSION")) {
-            updater::restart_daemon_service_and_wait(&state, &client, addr, Duration::from_secs(8))
-                .await;
+    for attempt in 0..=1 {
+        if attempt != 0 {
+            tokio::time::sleep(Duration::from_millis(300)).await;
         }
-        return;
-    }
-    start_daemon(&state, &bin, addr, &client, Duration::from_secs(8), None).await;
-}
-
-async fn refresh_status_from_rest(app: &AppHandle, client: &reqwest::Client) {
-    let Ok(addr) = daemon_addr() else { return };
-    let state = app.state::<DaemonChild>();
-    // Coalesce bursts of delivery events while checking an external daemon.
-    let Ok(_refresh) = state.refresh.try_lock() else {
-        return;
-    };
-    if ready_pid(&state, client, addr).await.is_none() {
-        return;
-    }
-    let url = format!("http://{addr}/api/v1/status?passive=1");
-    if let Ok(resp) = with_auth(client.get(&url).header("x-flock-passive", "1"))
-        .send()
-        .await
-    {
-        if !resp.status().is_success() {
+        let _startup = state.startup.lock().await;
+        if state.is_exiting() {
             return;
         }
-        if let Ok(status) = resp.json::<StatusResponse>().await {
-            if let Some(handles) = app.try_state::<TrayHandles>() {
-                if let Ok(mut snap) = handles.snapshot.lock() {
-                    snap.online = true;
-                    if let Some(p) = status.paused {
-                        snap.paused = p;
-                    }
-                    if let Some(s) = status.sleeping {
-                        snap.sleeping = s;
-                    }
-                    if let Some(po) = status.peers_online {
-                        snap.peers_online = po;
-                    }
-                    if let Some(qd) = status.queued_deliveries {
-                        snap.queued_deliveries = qd;
-                    }
-                }
+        if let Some((version, _)) = probe_daemon(&state, &client, addr).await {
+            // A service which appeared during backoff is never ours to restart.
+            if attempt == 0 && updater::is_newer_version(&version, env!("CARGO_PKG_VERSION")) {
+                updater::restart_daemon_service_and_wait(
+                    &state,
+                    &client,
+                    addr,
+                    Duration::from_secs(8),
+                )
+                .await;
             }
-            update_tray_ui(app);
+            return;
         }
+        match try_start_daemon(&state, &bin, addr, &client, Duration::from_secs(8), None).await {
+            Ok(_) => return,
+            Err(error) if error.retryable(attempt) => continue,
+            Err(error) => {
+                eprintln!("Flock daemon startup failed ({error:?})");
+                return;
+            }
+        }
+    }
+}
+
+fn tray_generation(app: &AppHandle) -> Option<u64> {
+    let handles = app.try_state::<TrayHandles>()?;
+    let snapshot = handles.snapshot.lock().ok()?;
+    Some(snapshot.generation)
+}
+
+async fn refresh_status_from_rest(app: &AppHandle, client: &reqwest::Client, source: TrayRefresh) {
+    let Some(handles) = app.try_state::<TrayHandles>() else {
+        return;
+    };
+    let state = app.state::<DaemonChild>();
+    let fetch = async {
+        let addr = daemon_addr().ok()?;
+        ready_pid(&state, client, addr).await?;
+        let url = format!("http://{addr}/api/v1/status?passive=1");
+        let resp = with_auth(client.get(&url).header("x-flock-passive", "1"))
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        resp.json::<StatusResponse>().await.ok()
+    };
+    if let Some(result) = source.run(&state, &handles.snapshot, fetch).await {
+        source.publish(
+            result,
+            || update_tray_ui(app),
+            |paused| {
+                let _ = app.emit("flock:pause-toggled", paused);
+            },
+        );
     }
 }
 
 async fn tray_control(app: AppHandle, sleep: bool) {
+    let state = app.state::<DaemonChild>();
+    let Some(_control) = state.begin_control() else {
+        return;
+    };
     let Some(snapshot) = app
         .try_state::<TrayHandles>()
         .and_then(|h| h.snapshot.lock().ok().map(|s| s.clone()))
@@ -3204,9 +3472,9 @@ async fn tray_control(app: AppHandle, sleep: bool) {
     let (Ok(addr), Ok(client)) = (daemon_addr(), daemon_client(Duration::from_secs(3))) else {
         return;
     };
-    if ready_pid(&app.state::<DaemonChild>(), &client, addr)
-        .await
-        .is_none()
+    if ready_pid(&state, &client, addr).await.is_none()
+        || state.is_exiting()
+        || tray_generation(&app) != Some(snapshot.generation)
     {
         return;
     }
@@ -3215,10 +3483,7 @@ async fn tray_control(app: AppHandle, sleep: bool) {
         req = req.json(&serde_json::json!({ "force": false }));
     }
     if control_succeeded(req).await {
-        refresh_status_from_rest(&app, &client).await;
-        if !sleep {
-            let _ = app.emit("flock:pause-toggled", !snapshot.paused);
-        }
+        refresh_status_from_rest(&app, &client, TrayRefresh::AfterControl { sleep }).await;
     }
 }
 
@@ -3229,6 +3494,29 @@ async fn control_succeeded(req: reqwest::RequestBuilder) -> bool {
 }
 
 impl TrayStatusSnapshot {
+    fn advance(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.generation
+    }
+
+    fn disconnect(&mut self) {
+        self.advance();
+        self.online = false;
+    }
+
+    fn apply_status(&mut self, generation: u64, status: StatusResponse) -> ApplyStatusResult {
+        if self.generation != generation {
+            return ApplyStatusResult::Stale;
+        }
+        self.advance();
+        self.online = true;
+        self.paused = status.paused.unwrap_or(self.paused);
+        self.sleeping = status.sleeping.unwrap_or(self.sleeping);
+        self.peers_online = status.peers_online.unwrap_or(self.peers_online);
+        self.queued_deliveries = status.queued_deliveries.unwrap_or(self.queued_deliveries);
+        ApplyStatusResult::Applied(status.paused)
+    }
+
     fn control(&self, sleep: bool) -> Option<&'static str> {
         match (self.online, sleep, self.sleeping, self.paused) {
             (false, ..) | (_, false, true, _) => None,
@@ -3255,6 +3543,7 @@ fn handle_ws_event(app: &AppHandle, raw: &str, client: &reqwest::Client) {
         "snapshot" => {
             if let Some(handles) = app.try_state::<TrayHandles>() {
                 if let Ok(mut snap) = handles.snapshot.lock() {
+                    snap.advance();
                     snap.online = true;
                     if let Some(p) = payload.get("paused").and_then(|v| v.as_bool()) {
                         snap.paused = p;
@@ -3293,6 +3582,7 @@ fn handle_ws_event(app: &AppHandle, raw: &str, client: &reqwest::Client) {
             if let Some(p) = paused {
                 if let Some(handles) = app.try_state::<TrayHandles>() {
                     if let Ok(mut snap) = handles.snapshot.lock() {
+                        snap.advance();
                         snap.paused = p;
                     }
                 }
@@ -3303,6 +3593,7 @@ fn handle_ws_event(app: &AppHandle, raw: &str, client: &reqwest::Client) {
             if let Some(s) = payload.get("sleeping").and_then(|v| v.as_bool()) {
                 if let Some(handles) = app.try_state::<TrayHandles>() {
                     if let Ok(mut snap) = handles.snapshot.lock() {
+                        snap.advance();
                         snap.sleeping = s;
                     }
                 }
@@ -3324,10 +3615,18 @@ fn handle_ws_event(app: &AppHandle, raw: &str, client: &reqwest::Client) {
                     );
                 }
             }
+            // Capture the revision before scheduling, including for queued events.
+            let Some(generation) = app
+                .try_state::<TrayHandles>()
+                .and_then(|h| h.snapshot.lock().ok().map(|mut s| s.advance()))
+            else {
+                return;
+            };
             let app_clone = app.clone();
             let client_clone = client.clone();
             tauri::async_runtime::spawn(async move {
-                refresh_status_from_rest(&app_clone, &client_clone).await;
+                let source = TrayRefresh::Background(generation);
+                refresh_status_from_rest(&app_clone, &client_clone, source).await;
             });
         }
         "approval_blocked" => {
@@ -3402,7 +3701,10 @@ async fn run_ws_listener(app: AppHandle) {
                 tokio::time::timeout(Duration::from_secs(4), connect_async(&ws_url)).await
             {
                 backoff_secs = 1;
-                refresh_status_from_rest(&app, &client).await;
+                if let Some(generation) = tray_generation(&app) {
+                    let source = TrayRefresh::Background(generation);
+                    refresh_status_from_rest(&app, &client, source).await;
+                }
                 let (_write, mut read) = ws_stream.split();
                 while let Some(msg) = read.next().await {
                     match msg {
@@ -3415,7 +3717,7 @@ async fn run_ws_listener(app: AppHandle) {
         }
         if let Some(handles) = app.try_state::<TrayHandles>() {
             if let Ok(mut snap) = handles.snapshot.lock() {
-                snap.online = false;
+                snap.disconnect();
             }
         }
         update_tray_ui(&app);
@@ -3466,9 +3768,16 @@ impl DesktopInstance {
         match lock.try_lock() {
             Ok(()) => Ok(Some(Self { _lock: lock, wake })),
             Err(TryLockError::WouldBlock) => {
-                match std::fs::File::create_new(wake) {
+                match std::fs::File::create_new(&wake) {
                     Ok(_) => (),
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                        if !regular_file(&wake) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "Invalid desktop wake marker",
+                            ));
+                        }
+                    }
                     Err(e) => return Err(e),
                 }
                 Ok(None)
@@ -3580,10 +3889,19 @@ pub fn run() {
                         });
                     }
                     "quit" => {
-                        if let Some(child) = app.try_state::<DaemonChild>() {
-                            child.shutdown();
+                        let child = app.state::<DaemonChild>();
+                        {
+                            let mut state = child.process();
+                            if state.exiting {
+                                return;
+                            }
+                            state.exiting = true;
                         }
-                        app.exit(0);
+                        let app = app.clone();
+                        tauri::async_runtime::spawn_blocking(move || {
+                            app.state::<DaemonChild>().stop_owned(None);
+                            app.exit(0);
+                        });
                     }
                     _ => {}
                 })
@@ -3645,8 +3963,11 @@ pub fn run() {
                 }
             }
         })
-        .build(tauri::generate_context!())
-        .expect("error while building Flock Desktop");
+        .build(tauri::generate_context!());
+    let Ok(app) = app else {
+        eprintln!("Cannot initialize Flock Desktop");
+        return;
+    };
 
     let mut instance = Some(instance);
     app.run(move |app_handle, event| match event {
@@ -3665,6 +3986,316 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn dsh_cli_only_never_opens_a_gui() {
+        let result = open_harness_platform("dsh".into(), None, None, Some("cli_only".into()));
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn cleanup_preserves_unrelated_child_and_keeps_startup_wait_bounded() {
+        assert_eq!(endpoint_budget(Duration::ZERO), Duration::from_secs(10));
+        assert_eq!(
+            endpoint_budget(Duration::from_secs(8)),
+            Duration::from_secs(18)
+        );
+        assert_eq!(
+            endpoint_budget(Duration::from_secs(60)),
+            Duration::from_secs(35)
+        );
+        let state = DaemonChild::default();
+        let addr = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "tests::daemon_ownership_blocks_duplicates_conflicts_and_late_spawn",
+        ])
+        .env("FLOCK_DESKTOP_TEST_CHILD", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+        let pid = state.try_spawn(&mut cmd, addr).unwrap();
+        state.stop_owned_async(pid.wrapping_add(1)).await;
+        assert!(state.owns(pid));
+        state.stop_owned_async(pid).await;
+        assert!(state.running_pid().is_none());
+    }
+
+    #[test]
+    fn only_a_confirmed_early_exit_allows_one_restart() {
+        use DaemonStartError::*;
+        assert!(EarlyExit.retryable(0));
+        assert!(!EarlyExit.retryable(1));
+        for error in [
+            MissingBinary,
+            PortInUse,
+            Busy,
+            Exiting,
+            WaitFailed,
+            Timeout,
+            SpawnFailed,
+            UnexpectedEndpoint,
+        ] {
+            assert!(!error.retryable(0));
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cmd = Command::new(tmp.path().join("absent"));
+        let state = DaemonChild::default();
+        assert_eq!(state.try_spawn(&mut cmd, addr), Err(PortInUse));
+        drop(listener);
+        assert_eq!(state.try_spawn(&mut cmd, addr), Err(MissingBinary));
+        state.shutdown();
+        assert_eq!(state.try_spawn(&mut cmd, addr), Err(Exiting));
+    }
+
+    #[test]
+    fn tray_controls_coalesce_until_result_and_stop_on_exit() {
+        let state = DaemonChild::default();
+        let active = state.begin_control().unwrap();
+        assert!(state.begin_control().is_none());
+        drop(active);
+        assert!(state.begin_control().is_some());
+        state.shutdown();
+        assert!(state.begin_control().is_none());
+    }
+
+    #[tokio::test]
+    async fn tray_control_refresh_uses_the_generation_after_waiting_for_the_lock() {
+        use futures_util::FutureExt;
+        let state = DaemonChild::default();
+        let snapshot = Mutex::new(TrayStatusSnapshot {
+            online: true,
+            ..Default::default()
+        });
+        let control = TrayRefresh::AfterControl { sleep: false };
+        // A WS event arrives during the POST, then another refresh wins the lock.
+        snapshot.lock().unwrap().advance();
+        let busy = state.refresh.lock().await;
+        let mut pending = std::pin::pin!(control.run(&state, &snapshot, async {
+            Some(StatusResponse {
+                paused: Some(true),
+                sleeping: None,
+                peers_online: None,
+                queued_deliveries: None,
+            })
+        }));
+        assert!(pending.as_mut().now_or_never().is_none());
+        snapshot.lock().unwrap().advance();
+        drop(busy);
+        assert_eq!(pending.await, Some(ApplyStatusResult::Applied(Some(true))));
+        assert!(snapshot.lock().unwrap().paused);
+    }
+
+    #[tokio::test]
+    async fn tray_refresh_rejects_obsolete_work_before_fetching() {
+        let state = DaemonChild::default();
+        let snapshot = Mutex::new(TrayStatusSnapshot {
+            online: true,
+            ..Default::default()
+        });
+        let background = TrayRefresh::Background(0);
+        let control = TrayRefresh::AfterControl { sleep: false };
+        async fn unexpected() -> Option<StatusResponse> {
+            panic!("stale refresh fetched status")
+        }
+        snapshot.lock().unwrap().advance();
+        assert_eq!(
+            background.run(&state, &snapshot, unexpected()).await,
+            Some(ApplyStatusResult::Stale)
+        );
+        snapshot.lock().unwrap().disconnect();
+        assert_eq!(
+            control.run(&state, &snapshot, unexpected()).await,
+            Some(ApplyStatusResult::Stale)
+        );
+        snapshot.lock().unwrap().online = true;
+        state.shutdown();
+        assert_eq!(
+            control.run(&state, &snapshot, unexpected()).await,
+            Some(ApplyStatusResult::Stale)
+        );
+    }
+
+    #[test]
+    fn tray_refresh_publishes_only_confirmed_pause_controls() {
+        use ApplyStatusResult::{Applied, Stale};
+        use TrayRefresh::{AfterControl, Background};
+        let pause = || AfterControl { sleep: false };
+        for (source, result, updates, event) in [
+            (pause(), Stale, 0, None),
+            (pause(), Applied(None), 1, None),
+            (pause(), Applied(Some(true)), 1, Some(true)),
+            (pause(), Applied(Some(false)), 1, Some(false)),
+            (AfterControl { sleep: true }, Applied(Some(true)), 1, None),
+            (Background(0), Applied(Some(true)), 1, None),
+        ] {
+            let mut refreshed = 0;
+            let mut emitted = None;
+            source.publish(result, || refreshed += 1, |v| emitted = Some(v));
+            assert_eq!((refreshed, emitted), (updates, event));
+        }
+    }
+
+    #[test]
+    fn tray_refresh_distinguishes_missing_pause_from_stale_status() {
+        let mut snap = TrayStatusSnapshot {
+            paused: true,
+            ..Default::default()
+        };
+        let status = || StatusResponse {
+            paused: None,
+            sleeping: Some(true),
+            peers_online: Some(2),
+            queued_deliveries: None,
+        };
+        let generation = snap.generation;
+        let applied = snap.apply_status(generation, status());
+        let stale = snap.apply_status(generation, status());
+        assert_eq!(applied, ApplyStatusResult::Applied(None));
+        assert_eq!(stale, ApplyStatusResult::Stale);
+        assert!(snap.online && snap.paused && snap.sleeping);
+        assert_eq!(snap.peers_online, 2);
+    }
+
+    #[test]
+    fn tray_refresh_cannot_overwrite_a_newer_event_or_disconnect() {
+        let mut snap = TrayStatusSnapshot::default();
+        let response = || StatusResponse {
+            paused: Some(false),
+            sleeping: Some(false),
+            peers_online: Some(2),
+            queued_deliveries: Some(1),
+        };
+        let initial = snap.generation;
+        assert_eq!(
+            snap.apply_status(initial, response()),
+            ApplyStatusResult::Applied(Some(false))
+        );
+        let pending = snap.generation;
+        snap.advance();
+        snap.paused = true;
+        assert_eq!(
+            snap.apply_status(pending, response()),
+            ApplyStatusResult::Stale
+        );
+        assert!(snap.paused);
+        let pending = snap.generation;
+        snap.disconnect();
+        assert_eq!(
+            snap.apply_status(pending, response()),
+            ApplyStatusResult::Stale
+        );
+        assert!(!snap.online);
+        assert!(snap.paused);
+    }
+
+    #[test]
+    fn tray_locale_matches_only_the_primary_chinese_tag() {
+        for tag in ["zh", "Zh-Hant", "ZH_CN"] {
+            assert!(is_chinese_locale(tag));
+        }
+        for tag in ["en-zh", "zhx", "en"] {
+            assert!(!is_chinese_locale(tag));
+        }
+    }
+
+    #[test]
+    fn wake_is_acknowledged_only_after_restoring_and_focusing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let marker = tmp.path().join("wake");
+        std::fs::File::create_new(&marker).unwrap();
+        for failure in 0..=3 {
+            let restored = DesktopInstance::deliver_wake(&marker, || {
+                restore_window(|| failure != 0, || failure != 1, || failure != 2)
+            });
+            assert_eq!(restored, failure == 3);
+            assert_eq!(marker.exists(), !restored);
+        }
+    }
+
+    #[test]
+    fn token_file_errors_are_distinct_without_returning_contents() {
+        use TokenReadError::*;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("input");
+        assert_eq!(read_token_file(&path).err(), Some(Missing));
+        assert_eq!(read_token_file(tmp.path()).err(), Some(IoError));
+        let file = std::fs::File::create(&path).unwrap();
+        assert_eq!(read_token_file(&path).err(), Some(Empty));
+        file.set_len(16 * 1024 + 1).unwrap();
+        drop(file);
+        assert_eq!(read_token_file(&path).err(), Some(TooLarge));
+        std::fs::write(&path, b" \t\n").unwrap();
+        assert_eq!(read_token_file(&path).err(), Some(Empty));
+        std::fs::write(&path, [0xff]).unwrap();
+        assert_eq!(read_token_file(&path).err(), Some(InvalidUtf8));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_binary_skips_non_executable_candidates_but_respects_explicit_choice() {
+        use std::os::unix::fs::PermissionsExt;
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let bad = first.path().join(FLOCK_EXE);
+        let good = second.path().join(FLOCK_EXE);
+        for (path, mode) in [(&bad, 0o600), (&good, 0o700)] {
+            std::fs::File::create(path).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let choices = [bad.clone(), good.clone()];
+        assert_eq!(select_daemon_binary(None, choices.clone()).unwrap(), good);
+        assert!(select_daemon_binary(Some(bad.into_os_string()), choices)
+            .unwrap_err()
+            .contains("FLOCK_BIN"));
+        assert!(select_daemon_binary(None, []).is_err());
+    }
+
+    #[test]
+    fn desktop_home_is_absolute_and_shared_with_daemon() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().to_path_buf();
+        let home =
+            resolve_flock_home(Some(format!("  {}  ", base.display()).into()), None).unwrap();
+        assert_eq!(home, base);
+        let cmd = daemon_command(Path::new("flock"), parse_daemon_addr("").unwrap(), &home);
+        assert!(cmd
+            .get_envs()
+            .any(|(k, v)| k == "FLOCK_HOME" && v == Some(home.as_os_str())));
+        assert_eq!(
+            resolve_flock_home(Some("  ".into()), Some(base.clone())).unwrap(),
+            base.join(".config").join("flock")
+        );
+        assert!(resolve_flock_home(Some("relative".into()), Some(base)).is_err());
+        assert!(resolve_flock_home(None, None).is_err());
+        assert!(resolve_flock_home(None, Some("relative".into())).is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            assert!(
+                resolve_flock_home(Some(std::ffi::OsString::from_vec(vec![0xff])), None).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn instance_rejects_a_directory_in_place_of_a_wake_marker() {
+        let home = tempfile::tempdir().unwrap();
+        let first = DesktopInstance::acquire(home.path()).unwrap().unwrap();
+        std::fs::create_dir(&first.wake).unwrap();
+        assert!(matches!(
+            DesktopInstance::acquire(home.path()),
+            Err(e) if e.kind() == io::ErrorKind::InvalidData
+        ));
+        assert!(first.wake.is_dir());
+    }
 
     #[test]
     fn daemon_addresses_are_numeric_loopback_and_nonzero() {
