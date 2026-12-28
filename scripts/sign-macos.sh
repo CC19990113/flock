@@ -2,6 +2,173 @@
 # Sign only Flock's final, assembled payloads. No build tools run with CI secrets.
 set -euo pipefail
 
+# Shared by the packaging scripts. A sourced file never opens a keychain.
+cargo_target_dir() {
+  case "${CARGO_TARGET_DIR:-}" in
+    "") printf '%s/target\n' "$1" ;;
+    /*) printf '%s\n' "$CARGO_TARGET_DIR" ;;
+    *) printf '%s/%s\n' "$1" "$CARGO_TARGET_DIR" ;;
+  esac
+}
+
+check_macho() {
+  local file="$1" arch="$2" slices
+  if [[ -L "$file" || ! -f "$file" || ! -s "$file" || ! -x "$file" ]]; then
+    echo "Expected a nonempty executable: $file" >&2
+    return 1
+  fi
+  slices="$(lipo -archs "$file")" || return 1
+  case "$arch:$slices" in
+    any:arm64|any:x86_64|any:"arm64 x86_64"|any:"x86_64 arm64") ;;
+    arm64:arm64|x86_64:x86_64|universal:"arm64 x86_64"|universal:"x86_64 arm64") ;;
+    *) echo "Expected $arch, got '$slices' for $file" >&2; return 1 ;;
+  esac
+}
+
+# Keep the public asset untouched until the staged copy passes every check.
+stage_gateway() (
+  local root="$1" target="$2" triple="$3" mode="$4" arch
+  local name="flock-iroh-gateway-$triple"
+  case "$triple" in
+    aarch64-apple-darwin) arch=arm64 ;;
+    x86_64-apple-darwin) arch=x86_64 ;;
+    *) echo "Invalid gateway target: $triple" >&2; exit 1 ;;
+  esac
+  local src="$target/$triple/release/flock-iroh-gateway"
+  check_macho "$src" "$arch"
+  mkdir -p "$root/dist"
+  publish_gateway "$src" "$root/dist/$name" "$mode"
+)
+
+publish_gateway() (
+  local src="$1" destination="$2" mode="$3" stage file
+  stage="$(mktemp -d "$(dirname "$destination")/.gateway.XXXXXXXX")"
+  trap 'rm -rf "$stage"' EXIT
+  file="$stage/${destination##*/}"
+  cp "$src" "$file"
+  chmod 755 "$file"
+  case "$mode" in
+    stage) ;;
+    adhoc)
+      local identity=- keychain=""
+      sign "$file" ai.flock.gateway
+      ;;
+    developer) bash "$root/scripts/sign-macos.sh" gateway "$file" ;;
+    direct)
+      sign "$file" ai.flock.gateway
+      if [[ -n "$profile" ]]; then notarize "$file" gateway; fi
+      ;;
+    *) exit 1 ;;
+  esac
+  [[ ! -d "$destination" ]] || { echo "Invalid destination: $destination" >&2; exit 1; }
+  mv -f "$file" "$destination"
+  echo "Staged gateway: $destination"
+)
+
+check_bundle() {
+  local app="$1" arch="$2" executable identifier dir
+  local plist="$app/Contents/Info.plist" mac="$app/Contents/MacOS"
+  for dir in "$app" "$app/Contents" "$mac" "$app/Contents/Resources"; do
+    if [[ -L "$dir" ]]; then echo "Linked bundle directory: $dir" >&2; return 1; fi
+  done
+  if [[ ! -f "$plist" || -L "$plist" ]]; then echo "Invalid $plist" >&2; return 1; fi
+  identifier="$(plutil -extract CFBundleIdentifier raw -o - "$plist")"
+  executable="$(plutil -extract CFBundleExecutable raw -o - "$plist")"
+  if [[ "$identifier" != ai.flock.desktop || -z "$executable" || "$executable" == */* ]]; then
+    echo "Invalid Flock bundle metadata: $plist" >&2
+    return 1
+  fi
+  check_macho "$mac/$executable" "$arch"
+  if [[ -L "$mac/flock" || -d "$mac/flock" || "$mac/$executable" -ef "$mac/flock" ]]; then
+    echo "Unsafe or conflicting embedded CLI path: $mac/flock" >&2
+    return 1
+  fi
+  if [[ "${3:-}" != before-embed ]]; then check_macho "$mac/flock" "$arch"; fi
+}
+
+sign() {
+  local file="$1" identifier="$2"
+  local args=(--force --sign "$identity" --identifier "$identifier")
+  if [[ -n "$keychain" ]]; then args+=(--keychain "$keychain"); fi
+  if [[ "$identity" != - ]]; then
+    args+=(--timestamp)
+    if [[ "$identifier" != ai.flock.desktop.dmg ]]; then args+=(--options runtime); fi
+  fi
+  if [[ "$identifier" == ai.flock.desktop ]]; then
+    args+=(--entitlements "$root/apps/flock-desktop/src-tauri/entitlements.plist")
+  fi
+  codesign "${args[@]}" "$file"
+  local verify=(--verify --strict)
+  if [[ "$identifier" != ai.flock.desktop.dmg ]]; then
+    verify+=(--all-architectures)
+  fi
+  if [[ "$identity" != - ]]; then
+    verify+=(-R="anchor apple generic and identifier \"$identifier\" and certificate leaf[subject.OU] = \"$team\" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists")
+  fi
+  codesign "${verify[@]}" "$file"
+}
+
+notarize() {
+  local file="$1" submission="$1" type="$2"
+  local args=(--keychain-profile "$profile")
+  if [[ -n "$keychain" ]]; then args+=(--keychain "$keychain"); fi
+  if [[ "$type" != dmg ]]; then
+    submission="$work/payload.zip"
+    ditto -c -k --keepParent "$file" "$submission"
+  fi
+  # Check the JSON status even when the tool exits successfully on rejection.
+  xcrun notarytool submit "$submission" "${args[@]}" --wait --timeout 45m --output-format json > "$work/result.json"
+  cat "$work/result.json"
+  if [[ "$(plutil -extract status raw -o - "$work/result.json")" != Accepted ]]; then
+    echo "Notarization failed for $file. Inspect the submission ID above with notarytool log." >&2
+    exit 1
+  fi
+  # Bare Mach-O executables have online tickets and cannot be stapled.
+  if [[ "$type" == app || "$type" == dmg ]]; then
+    xcrun stapler staple "$file"
+    xcrun stapler validate "$file"
+  fi
+}
+
+# Sign nested code explicitly. Only the GUI needs Apple Events.
+sign_app() {
+  local app="$1"
+  sign "$app/Contents/MacOS/flock" ai.flock.cli
+  sign "$app" ai.flock.desktop
+  codesign --verify --strict --deep "$app"
+  if [[ -n "$profile" ]]; then
+    notarize "$app" app
+    spctl --assess --type execute --verbose=2 "$app"
+  fi
+}
+
+create_dmg() (
+  local app="$1" arch="$2" version stage dmg destination
+  version="$(plutil -extract version raw -o - "$root/apps/flock-desktop/src-tauri/tauri.conf.json")"
+  [[ "$version" =~ ^[0-9][a-zA-Z0-9.+-]*$ ]] || { echo "Invalid release version" >&2; exit 1; }
+  mkdir -p "$root/dist"
+  stage="$(mktemp -d "$root/dist/.flock-dmg.XXXXXXXX")"
+  trap 'rm -rf "$stage"' EXIT
+  dmg="$stage/Flock_${version}_${arch}.dmg"
+  destination="$root/dist/${dmg##*/}"
+  mkdir "$stage/volume"
+  ditto "$app" "$stage/volume/Flock.app"
+  ln -s /Applications "$stage/volume/Applications"
+  hdiutil create -volname Flock -srcfolder "$stage/volume" -format UDZO "$dmg"
+  [[ -s "$dmg" && -f "$dmg" && ! -L "$dmg" ]] || { echo "Missing DMG" >&2; exit 1; }
+  hdiutil verify "$dmg"
+  if [[ "$identity" != - ]]; then sign "$dmg" ai.flock.desktop.dmg; fi
+  if [[ -n "$profile" ]]; then
+    notarize "$dmg" dmg
+    spctl --assess --type open --context context:primary-signature --verbose=2 "$dmg"
+  fi
+  [[ ! -d "$destination" ]] || { echo "Invalid destination: $destination" >&2; exit 1; }
+  mv -f "$dmg" "$destination"
+  echo "Packaged $destination"
+)
+
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then return 0; fi
+unset CDPATH
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 kind="${1:?expected app, cli or gateway}"
 payload="${2:?missing signing target}"
@@ -10,6 +177,7 @@ team="${APPLE_TEAM_ID:-}"
 profile="${MACOS_NOTARY_PROFILE:-}"
 case "$kind" in
   app)
+    while [[ "$payload" == */ && "$payload" != / ]]; do payload="${payload%/}"; done
     [[ -d "$payload" && -f "$payload/Contents/MacOS/flock" ]] || { echo "Missing app or embedded CLI" >&2; exit 1; }
     case "${3:-}" in arm64|x86_64|universal) arch="$3" ;; *) echo "Invalid architecture" >&2; exit 1 ;; esac
     ;;
@@ -27,6 +195,18 @@ elif [[ ! "$team" =~ ^[A-Z0-9]{10}$ || "$identity" != "Developer ID Application:
   echo "Expected a Developer ID Application identity matching APPLE_TEAM_ID" >&2
   exit 1
 fi
+
+case "$kind" in
+  app) check_bundle "$payload" "$arch" ;;
+  cli|gateway)
+    case "$payload" in
+      */aarch64-apple-darwin/release/flock|*flock-iroh-gateway-aarch64-apple-darwin) arch=arm64 ;;
+      */x86_64-apple-darwin/release/flock|*flock-iroh-gateway-x86_64-apple-darwin) arch=x86_64 ;;
+      *) arch=any ;;
+    esac
+    check_macho "$payload" "$arch"
+    ;;
+esac
 
 umask 077
 work="$(mktemp -d "${TMPDIR:-/tmp}/flock-sign.XXXXXXXX")"
@@ -84,79 +264,14 @@ if [[ "${CI:-}" == true ]]; then
   unset APPLE_DEVELOPER_CERTIFICATE_BASE64 APPLE_DEVELOPER_CERTIFICATE_PASSWORD APPLE_APP_SPECIFIC_PASSWORD password
 fi
 
-sign() {
-  local file="$1" identifier="$2"
-  local args=(--force --sign "$identity" --identifier "$identifier")
-  if [[ -n "$keychain" ]]; then args+=(--keychain "$keychain"); fi
-  if [[ "$identity" != - ]]; then
-    args+=(--timestamp)
-    if [[ "$file" != *.dmg ]]; then args+=(--options runtime); fi
-  fi
-  if [[ "$file" == *.app ]]; then
-    args+=(--entitlements "$root/apps/flock-desktop/src-tauri/entitlements.plist")
-  fi
-  codesign "${args[@]}" "$file"
-  local verify=(--verify --strict)
-  if [[ "$file" != *.dmg ]]; then
-    verify+=(--all-architectures)
-  fi
-  if [[ "$identity" != - ]]; then
-    verify+=(-R="anchor apple generic and identifier \"$identifier\" and certificate leaf[subject.OU] = \"$team\" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists")
-  fi
-  codesign "${verify[@]}" "$file"
-}
-
-notarize() {
-  local file="$1" submission="$1"
-  local args=(--keychain-profile "$profile")
-  if [[ -n "$keychain" ]]; then args+=(--keychain "$keychain"); fi
-  if [[ "$file" != *.dmg ]]; then
-    submission="$work/payload.zip"
-    ditto -c -k --keepParent "$file" "$submission"
-  fi
-  # Check the JSON status even when the tool exits successfully on rejection.
-  xcrun notarytool submit "$submission" "${args[@]}" --wait --timeout 45m --output-format json > "$work/result.json"
-  cat "$work/result.json"
-  if [[ "$(plutil -extract status raw -o - "$work/result.json")" != Accepted ]]; then
-    echo "Notarization failed for $file. Inspect the submission ID above with notarytool log." >&2
-    exit 1
-  fi
-  # Bare Mach-O executables have online tickets and cannot be stapled.
-  if [[ "$file" == *.app || "$file" == *.dmg ]]; then
-    xcrun stapler staple "$file"
-    xcrun stapler validate "$file"
-  fi
-}
-
-if [[ "$kind" != app ]]; then
-  sign "$payload" "ai.flock.$kind"
-  if [[ -n "$profile" ]]; then notarize "$payload"; fi
-  exit 0
-fi
-
-# The only nested executable is the CLI. The outer signature covers the main
-# executable and seals the JS resources. Only the GUI sends Apple Events.
-if [[ "$(plutil -extract CFBundleIdentifier raw -o - "$payload/Contents/Info.plist")" != ai.flock.desktop ]]; then
-  echo "Unexpected Flock bundle identifier" >&2
-  exit 1
-fi
-sign "$payload/Contents/MacOS/flock" ai.flock.cli
-sign "$payload" ai.flock.desktop
-codesign --verify --deep --strict "$payload"
-if [[ -n "$profile" ]]; then
-  notarize "$payload"
-  spctl --assess --type execute --verbose=2 "$payload"
-fi
-
-version="$(plutil -extract version raw -o - "$root/apps/flock-desktop/src-tauri/tauri.conf.json")"
-mkdir -p "$root/dist" "$work/volume"
-dmg="$root/dist/Flock_${version}_${arch}.dmg"
-ditto "$payload" "$work/volume/Flock.app"
-ln -s /Applications "$work/volume/Applications"
-hdiutil create -volname Flock -srcfolder "$work/volume" -ov -format UDZO "$dmg"
-if [[ "$identity" != - ]]; then sign "$dmg" ai.flock.desktop.dmg; fi
-if [[ -n "$profile" ]]; then
-  notarize "$dmg"
-  spctl --assess --type open --context context:primary-signature --verbose=2 "$dmg"
-fi
-echo "Packaged $dmg"
+case "$kind" in
+  gateway) publish_gateway "$payload" "$payload" direct ;;
+  cli)
+    sign "$payload" ai.flock.cli
+    if [[ -n "$profile" ]]; then notarize "$payload" cli; fi
+    ;;
+  app)
+    sign_app "$payload"
+    create_dmg "$payload" "$arch"
+    ;;
+esac

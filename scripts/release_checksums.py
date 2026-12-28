@@ -85,6 +85,8 @@ def release_version(root: Path) -> str:
 
 
 def release_files(version: str, *, skip_macos: bool = False) -> dict[str, set[str]]:
+    if not isinstance(version, str) or not re.fullmatch(r"[0-9][a-zA-Z0-9.+-]*", version):
+        raise ValueError("Invalid release version")
     darwin = {"aarch64-apple-darwin", "x86_64-apple-darwin"}
     unix = {"x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"}
     if not skip_macos:
@@ -119,7 +121,9 @@ def check_names(source: str, actual: set[str], expected: set[str]) -> None:
 
 def read_manifest(path: Path, expected: set[str]) -> dict[str, str]:
     rows = {}
-    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+    # Keep record boundaries identical to the published, LF-only checksum file.
+    records = path.read_bytes().decode("ascii").removesuffix("\n").split("\n")
+    for number, line in enumerate(records, 1):
         match = re.fullmatch(r"([0-9a-fA-F]{64}) [ *]([a-zA-Z0-9_.+-]+)", line)
         if not match:
             raise ValueError(f"{path.name} line {number} is malformed")
@@ -191,7 +195,7 @@ def main() -> int:
         count = assemble(
             args.directory, version, check=args.check, skip_macos=args.skip_macos
         )
-    except (OSError, ValueError, KeyError) as error:
+    except (OSError, ValueError, KeyError, TypeError) as error:
         print(f"Release validation failed: {error}", file=sys.stderr)
         return 1
     action = "Verified" if args.check else "Wrote"
