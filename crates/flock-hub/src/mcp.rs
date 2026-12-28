@@ -1,4 +1,4 @@
-use crate::auth::AuthRole;
+use crate::auth::{AuthRole, SessionGraphCapability};
 use crate::goal::CallerIdentity;
 use crate::inbox::{
     DEFAULT_ANTIGRAVITY_WAIT_SECS, DEFAULT_PULL_INBOX_WAIT_SECS, MAX_WAIT_INBOX_SECS,
@@ -158,6 +158,15 @@ fn auth_role_from_ctx(ctx: &RequestContext<RoleServer>) -> AuthRole {
         .and_then(|parts| parts.extensions.get::<AuthRole>())
         .copied()
         .unwrap_or(AuthRole::Peer)
+}
+
+fn require_admin(role: AuthRole) -> Result<(), ErrorData> {
+    if role == AuthRole::Admin {
+        return Ok(());
+    }
+    Err(map_flock_err(flock_core::FlockError::PermissionDenied(
+        "This vault operation requires admin privileges".into(),
+    )))
 }
 
 fn goal_caller_from_mcp_ctx(
@@ -412,7 +421,7 @@ enum SessionGraphKindSchema {
 }
 
 impl SessionGraphParams {
-    fn normalize_and_validate(&mut self) -> Result<(), ErrorData> {
+    fn normalize_and_validate(&mut self, role: AuthRole) -> Result<(), ErrorData> {
         let operation = self
             .operation
             .as_deref()
@@ -424,6 +433,9 @@ impl SessionGraphParams {
                 "unknown sessiongraph operation '{operation}'"
             )));
         }
+        SessionGraphCapability::for_query(&operation, self.mode.as_deref())
+            .require(role)
+            .map_err(map_flock_err)?;
         if let Some(source) = &self.source {
             let canonical = canonical_source(source)
                 .ok_or_else(|| sg_invalid(format!("unknown sessiongraph source '{source}'")))?;
@@ -1590,9 +1602,10 @@ impl FlockMcpServer {
     #[tool(description = "Query or index SessionGraph. Sources include dsh, antigravity, chatgpt, claude, grok, codebuddy, kimi, qoder, zcode and flock_rooms. L1 recall returns compact BM25 + vector cards (sessionId, startSeq, endSeq). Default search returns entry hits, mode=cards delegates to recall. L2 timeline orders sessions. L3 session uses session_id and around_seq or start_seq/end_seq with fold_tools=true and bounded max_chars. L4 event with seq=eventSeq reveals exact evidence. trace follows lineage, touched lists files, workspaces includes registered projects, status inspects the index, and index refreshes it. node defaults to local, all explicitly fans out, or select a hub ID/prefix.")]
     pub async fn flock_sessiongraph(
         &self,
+        ctx: RequestContext<RoleServer>,
         Parameters(mut params): Parameters<SessionGraphParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        params.normalize_and_validate()?;
+        params.normalize_and_validate(auth_role_from_ctx(&ctx))?;
         let node = params.node.take();
         let operation = params.operation.clone().unwrap_or_default();
         let offset = params.offset.unwrap_or_default();
@@ -1612,10 +1625,17 @@ impl FlockMcpServer {
     )]
     pub async fn flock_memory(
         &self,
+        ctx: RequestContext<RoleServer>,
         Parameters(params): Parameters<FlockMemoryParams>,
     ) -> Result<CallToolResult, ErrorData> {
         if let Some(graph) = params.graph_params()? {
-            return self.flock_sessiongraph(Parameters(graph)).await;
+            return self.flock_sessiongraph(ctx, Parameters(graph)).await;
+        }
+        let role = auth_role_from_ctx(&ctx);
+        match (params.action, role) {
+            (MemoryAction::VaultList | MemoryAction::Context, AuthRole::Admin | AuthRole::Peer) => {}
+            // REST protects all mutations, including consolidation previews.
+            _ => require_admin(role)?,
         }
         let store = VaultStore::from_state(&self.state);
         let value = tokio::task::spawn_blocking(move || run_vault_action(&store, &params))
@@ -2895,7 +2915,7 @@ mod tests {
 
     fn graph(input: Value) -> Result<SessionGraphParams, ErrorData> {
         let mut params: SessionGraphParams = serde_json::from_value(input).unwrap();
-        params.normalize_and_validate()?;
+        params.normalize_and_validate(AuthRole::Admin)?;
         Ok(params)
     }
 
@@ -3095,9 +3115,25 @@ mod tests {
         serde_json::from_value(value).unwrap()
     }
 
+    async fn test_context(server: &FlockMcpServer) -> RequestContext<RoleServer> {
+        use rmcp::transport::streamable_http_server::session::SessionManager;
+
+        let (_, transport) = build_mcp_session_manager().create_session().await.unwrap();
+        let service = rmcp::service::serve_directly(server.clone(), transport, None);
+        RequestContext::new(rmcp::model::RequestId::Number(1), service.peer().clone())
+    }
+
+    async fn admin_context(server: &FlockMcpServer) -> RequestContext<RoleServer> {
+        let mut ctx = test_context(server).await;
+        let (mut parts, _) = http::Request::new(()).into_parts();
+        parts.extensions.insert(AuthRole::Admin);
+        ctx.extensions.insert(parts);
+        ctx
+    }
+
     async fn memory(server: &FlockMcpServer, args: Value) -> Value {
         let result = server
-            .flock_memory(Parameters(memory_params(args)))
+            .flock_memory(admin_context(server).await, Parameters(memory_params(args)))
             .await
             .unwrap();
         serde_json::from_str(&result.content[0].as_text().unwrap().text).unwrap()
@@ -3141,7 +3177,7 @@ mod tests {
             serde_json::from_value(json!({"operation":"index","force":true,"source":"unknown"}))
                 .unwrap();
         let err = server
-            .flock_sessiongraph(Parameters(invalid))
+            .flock_sessiongraph(admin_context(&server).await, Parameters(invalid))
             .await
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
@@ -3189,7 +3225,7 @@ mod tests {
         ] {
             assert!(
                 server
-                    .flock_memory(Parameters(memory_params(args)))
+                    .flock_memory(admin_context(&server).await, Parameters(memory_params(args)))
                     .await
                     .is_err()
             );
@@ -3200,15 +3236,11 @@ mod tests {
         run_vault_action(&VaultStore::new(root), &memory_params(args))
     }
 
-    #[tokio::test]
-    async fn vault_round_trips_all_scopes_and_types_under_flock_home() {
-        let home = tempfile::tempdir().unwrap();
-        let dir = home.path();
-        let index = dir.join("custom-index.db");
-        let state = HubState::with_all_options_and_assets(
+    fn vault_test_state(dir: &Path, index: &Path) -> Arc<HubState> {
+        HubState::with_all_options_and_assets(
             flock_store::FlockStore::open_in_memory().unwrap(),
             None,
-            crate::new_sessiongraph_engine(flock_sessiongraph::SessionGraphConfig::isolated(&index)),
+            crate::new_sessiongraph_engine(flock_sessiongraph::SessionGraphConfig::isolated(index)),
             dir.join("sessiongraph.json"),
             Arc::new(crate::LiveHarnessManager),
             flock_assets::AssetPaths::for_sandbox(
@@ -3218,7 +3250,105 @@ mod tests {
                 dir.join("gemini"),
                 dir.join("repo"),
             ),
+        )
+    }
+
+    #[tokio::test]
+    async fn graph_and_vault_require_the_current_http_role() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path();
+        let server = FlockMcpServer::new(vault_test_state(dir, &dir.join("sg.db")));
+        let base = test_context(&server).await;
+        let request = |role: Option<AuthRole>, hint: Option<&str>| {
+            let mut req = http::Request::builder().uri("/mcp");
+            if let Some(role) = role {
+                req = req.extension(role);
+            }
+            if let Some(hint) = hint {
+                req = req.header("x-flock-peer", hint);
+            }
+            let mut ctx = base.clone();
+            ctx.extensions.insert(req.body(()).unwrap().into_parts().0);
+            ctx
+        };
+        let denied = |err: ErrorData| {
+            assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
+            assert_eq!(err.data.unwrap()["code"], "permission_denied");
+        };
+        for ctx in [
+            base.clone(),
+            request(None, None),
+            request(Some(AuthRole::Peer), None),
+            request(Some(AuthRole::Peer), Some("human")),
+            request(Some(AuthRole::Peer), Some("admin")),
+            request(Some(AuthRole::Federation), None),
+        ] {
+            let params = serde_json::from_value(json!({"operation":"index"})).unwrap();
+            denied(
+                server
+                    .flock_sessiongraph(ctx.clone(), Parameters(params))
+                    .await
+                    .unwrap_err(),
+            );
+            for args in [
+                json!({"action":"evidence","sessionId":"alpha","seq":1}),
+                json!({"action":"vault_save","type":"user","content":"notes"}),
+                json!({"action":"vault_delete","id":"brief"}),
+                json!({"action":"vault_consolidate","dry_run":true}),
+            ] {
+                denied(
+                    server
+                        .flock_memory(ctx.clone(), Parameters(memory_params(args)))
+                        .await
+                        .unwrap_err(),
+                );
+            }
+        }
+        for action in ["context", "vault_list"] {
+            for role in [
+                Some(AuthRole::Admin),
+                Some(AuthRole::Peer),
+                None,
+                Some(AuthRole::Federation),
+            ] {
+                let ctx = request(role, None);
+                let params = Parameters(memory_params(json!({"action":action})));
+                let result = server.flock_memory(ctx, params).await;
+                if role == Some(AuthRole::Federation) {
+                    denied(result.unwrap_err());
+                } else {
+                    result.unwrap();
+                }
+            }
+        }
+        // Keep the same rmcp peer and vary only the current HTTP request.
+        for role in [AuthRole::Admin, AuthRole::Peer, AuthRole::Admin] {
+            let ctx = request(Some(role), Some("dsh"));
+            let preview = memory_params(json!({"action":"vault_consolidate","dryRun":true}));
+            let result = server.flock_memory(ctx, Parameters(preview)).await;
+            if role == AuthRole::Admin {
+                result.unwrap();
+            } else {
+                denied(result.unwrap_err());
+            }
+        }
+        let federation = request(Some(AuthRole::Federation), None);
+        let status = serde_json::from_value(json!({"operation":"status"})).unwrap();
+        denied(
+            server
+                .flock_sessiongraph(federation, Parameters(status))
+                .await
+                .unwrap_err(),
         );
+        assert!(!dir.join("memory").exists());
+    }
+
+    #[tokio::test]
+    async fn vault_round_trips_all_scopes_and_types_under_flock_home() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path();
+        let index = dir.join("custom-index.db");
+        let state = vault_test_state(dir, &index);
         let root = dir.join("memory");
         assert_eq!(VaultStore::from_state(&state).root(), root);
         let indexed = || {
