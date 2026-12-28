@@ -133,6 +133,21 @@ pub struct ActiveGoalDispatch {
 type SessionGraphDbStamp = (Option<(SystemTime, u64)>, Option<(SystemTime, u64)>);
 type SessionListSender = broadcast::Sender<std::result::Result<Vec<SessionRef>, String>>;
 
+/// Dropping the leader at any await must close the channel and allow a new fetch.
+struct SessionListInflightGuard<'a> {
+    inflight: &'a Mutex<HashMap<String, SessionListSender>>,
+    canonical_id: &'a str,
+}
+
+impl Drop for SessionListInflightGuard<'_> {
+    fn drop(&mut self) {
+        self.inflight
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .remove(self.canonical_id);
+    }
+}
+
 pub struct HubState {
     pub store: FlockStore,
     pub started_at: Instant,
@@ -175,7 +190,7 @@ pub struct HubState {
     /// Short-TTL cache for remote federation `list_sessions` responses keyed by canonical `peer_id`.
     remote_sessions_cache: RwLock<HashMap<String, (Instant, Vec<SessionRef>)>>,
     /// Single-flight map coalescing concurrent `list_sessions` calls for the same `peer_id`.
-    sessions_inflight: tokio::sync::Mutex<HashMap<String, SessionListSender>>,
+    sessions_inflight: Mutex<HashMap<String, SessionListSender>>,
     /// Deep-sleep state flags & coordination.
     pub sleeping: Arc<AtomicBool>,
     pub last_activity_ms: AtomicI64,
@@ -1159,7 +1174,7 @@ impl HubState {
             web_ui_sessions: Arc::new(crate::web_ui::WebUiSessionStore::new()),
             sg_timeline_cache: std::sync::Mutex::new(HashMap::new()),
             remote_sessions_cache: RwLock::new(HashMap::new()),
-            sessions_inflight: tokio::sync::Mutex::new(HashMap::new()),
+            sessions_inflight: Mutex::new(HashMap::new()),
             sleeping: Arc::new(AtomicBool::new(false)),
             last_activity_ms: AtomicI64::new(now_unix_ms()),
             sleeping_since_ms: AtomicI64::new(0),
@@ -2091,7 +2106,10 @@ impl HubState {
         }
 
         let (tx, rx, is_leader) = {
-            let mut inflight = self.sessions_inflight.lock().await;
+            let mut inflight = self
+                .sessions_inflight
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
             if let Some(existing_tx) = inflight.get(&canonical_id) {
                 (None, Some(existing_tx.subscribe()), false)
             } else {
@@ -2109,6 +2127,11 @@ impl HubState {
                 Err(_) => return Err(FlockError::Internal("session fetch cancelled".to_string())),
             }
         }
+
+        let inflight_guard = SessionListInflightGuard {
+            inflight: &self.sessions_inflight,
+            canonical_id: &canonical_id,
+        };
 
         let fetch_res: Result<Vec<SessionRef>> = if is_remote {
             let res = self
@@ -2141,10 +2164,8 @@ impl HubState {
                 .list_sessions_filtered(Some(&canonical_id), &SessionFilter::default())
         };
 
-        {
-            let mut inflight = self.sessions_inflight.lock().await;
-            inflight.remove(&canonical_id);
-        }
+        // Unregister before broadcasting so no follower can subscribe after the only send.
+        drop(inflight_guard);
         if let Some(tx) = tx {
             match &fetch_res {
                 Ok(rows) => {
@@ -2472,6 +2493,50 @@ fn apply_session_filter(sessions: Vec<SessionRef>, filter: &SessionFilter) -> Ve
         .skip(offset)
         .take(limit)
         .collect()
+}
+
+#[cfg(test)]
+mod session_list_tests {
+    use super::*;
+    use futures_util::poll;
+    use tokio::time::timeout;
+
+    #[tokio::test]
+    async fn cancelled_session_list_leader_releases_followers_and_allows_retry() {
+        let (_dir, state) = super::sessiongraph_tests::fixture(|| {});
+        let (handle, mut requests) = crate::ws::rpc_tests::channel("dsh");
+        let conn_id = handle.conn_id;
+        state.ws_bus.register("dsh".into(), handle).await;
+        let filter = SessionFilter::default();
+
+        // Leave the live DSH request unanswered, then join it via the canonical ID.
+        let mut leader = Box::pin(state.list_sessions_filtered_for_peer("@DSH", &filter));
+        assert!(poll!(&mut leader).is_pending());
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(flock_core::WsAdapterMessage::RpcRequest { method, .. }) if method == "list_sessions"
+        ));
+        let mut follower = Box::pin(state.list_sessions_filtered_for_peer("dsh", &filter));
+        assert!(poll!(&mut follower).is_pending());
+        assert!(requests.try_recv().is_err(), "duplicate adapter request");
+
+        drop(leader);
+        let err = timeout(Duration::from_secs(2), follower)
+            .await
+            .expect("follower stuck after leader cancellation")
+            .unwrap_err();
+        assert!(err.to_string().contains("session fetch cancelled"));
+
+        // The next request must be able to lead a new fetch from the local store.
+        assert!(state.ws_bus.unregister("dsh", conn_id).await);
+        timeout(
+            Duration::from_secs(2),
+            state.list_sessions_filtered_for_peer("dsh", &filter),
+        )
+        .await
+        .expect("retry joined a cancelled fetch")
+        .unwrap();
+    }
 }
 
 #[cfg(test)]
