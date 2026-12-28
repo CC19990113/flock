@@ -1,45 +1,70 @@
 # Signing Flock releases
 
-Run the unified manual **[Release workflow](../.github/workflows/release.yml)** on a reviewed commit. It builds the web console and adapters once, signs the macOS and Windows payloads in their protected environments, verifies platform manifests, and publishes a draft release after the platform jobs complete. Keep the two signing environments restricted to reviewed release branches or tags, enable required reviewers where available and keep signing credentials out of builds from forks. A missing identity, rejected notarization or failed signature check stops the affected release job.
+Run the manual [Release workflow](../.github/workflows/release.yml) on a reviewed commit. It builds the web console and adapters once, then builds platform artifacts and verifies their manifests in the publish job. Restrict the two signing environments to reviewed branches or tags, require reviewers where available and keep credentials out of fork builds. In signed jobs, missing credentials, rejected notarization or a failed signature check stop the job.
+
+## Release modes
+
+| Workflow input | Effect |
+| --- | --- |
+| Defaults (`allow_unsigned=false`, `skip_macos=false`) | Sign and notarize macOS payloads with Developer ID. Sign Windows payloads with Authenticode. |
+| `allow_unsigned=true` | The macOS app uses ad-hoc signing without notarization. Windows skips signing and signature verification. Check the unsigned warning in the release notes. The digest alone cannot identify the publisher. |
+| `skip_macos=true` | Omit the Mac job and its six payloads from CI verification, even when unsigned builds are enabled. If supplying Mac assets separately, verify them and regenerate the complete manifests before advertising Mac downloads. |
+| `draft=true` (default) | A new release starts as a draft for bilingual notes and review. With `draft=false` a new release can be published immediately. An existing tag follows the update path, which overwrites matching assets. Check the tag and existing release state first. |
+
+`prerelease=auto` derives the release label from the version. The Windows bundle formats depend on the version itself. A prerelease version produces NSIS only, even if the release label is overridden.
 
 ## Apple Developer ID
 
-Use the GitHub environment `release-signing` for both Darwin CLI architectures and the desktop workflow. Add these environment **secrets**.
+For the signed Mac job, configure the GitHub environment `release-signing` for both Darwin CLI architectures and the desktop bundles. Add these environment **secrets**.
 
 | Secret | Required value |
 | --- | --- |
 | `APPLE_DEVELOPER_CERTIFICATE_BASE64` | Base64 of a password-protected Developer ID Application P12 **including its private key** |
 | `APPLE_DEVELOPER_CERTIFICATE_PASSWORD` | P12 export password |
-| `APPLE_SIGNING_IDENTITY` | Exact name from `security find-identity -v -p codesigning`, such as `Developer ID Application: Example Co (ABCDEFGHIJ)` |
+| `APPLE_SIGNING_IDENTITY` | Exact Developer ID Application name from `security find-identity -v -p codesigning` |
 | `APPLE_TEAM_ID` | Ten-character Apple team ID from that identity |
 | `APPLE_ID` | Apple account with access to the team |
 | `APPLE_APP_SPECIFIC_PASSWORD` | App-specific password for notarization |
 
 The release workflow assembles both architectures before importing any key. Each signing invocation uses a temporary keychain, signs the embedded and standalone CLIs, then signs the bundle with hardened runtime, a secure timestamp and the Apple Events entitlement for Terminal and iTerm. The app and its signed DMG get separate notarization tickets. Each must receive an `Accepted` result, pass stapler validation and pass Gatekeeper assessment. Standalone CLI and gateway binaries are submitted in temporary ZIPs. Their tickets are available online because bare executables cannot be stapled. See [Apple’s notarization workflow](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow).
 
-For a local release, install the certificate in your keychain, store a profile using `xcrun notarytool store-credentials flock-notary`, then run the following from the repository root after installing the dependencies and Rust targets.
+For a local release, install the certificate in your keychain, set `MACOS_SIGNING_IDENTITY` and `APPLE_TEAM_ID` to its values, and store a profile with `xcrun notarytool store-credentials flock-notary`. Install the dependencies and Rust targets, then run the following from the repository root.
 
 ```bash
-export MACOS_SIGNING_IDENTITY='Developer ID Application: Example Co (ABCDEFGHIJ)'
-export APPLE_TEAM_ID=ABCDEFGHIJ
+export MACOS_SIGNING_IDENTITY APPLE_TEAM_ID
 export MACOS_NOTARY_PROFILE=flock-notary
 bash scripts/package-macos-app.sh --target arm64
 bash scripts/package-macos-app.sh --target x86_64
 ```
 
-Without an identity, local packaging produces an ad-hoc development build. An identity without a notary profile signs locally and skips notarization. Keep both kinds out of releases. The release jobs require the full configuration.
+Local packaging with no signing configuration defaults to ad-hoc. A signing identity without a notary profile skips notarization. Use the signed CI path for a notarized release.
 
 ### Check privacy grants and Gatekeeper
 
 Keep the team, the identifiers `ai.flock.desktop` and `ai.flock.cli`, and the installation path stable. macOS uses [code signing requirements](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements) to recognize a program across builds. Migration from ad-hoc signing can require a new consent. The OS and the user control privacy grants.
 
-1. Download the DMG with a browser on a clean Mac. Verify the staple with `xcrun stapler validate <image.dmg>`. Drag the app to Applications and launch it normally with quarantine intact.
+1. Download the DMG with a browser on a clean Mac. Check its SHA-256 against the matching release manifest and run `xcrun stapler validate "$DMG"` with `DMG` set to the image path. Drag the app to Applications and launch it normally with quarantine intact.
 2. Open a session in Terminal or iTerm. Approve the requested Automation permission once. Record `codesign -d -r- /Applications/Flock.app` and repeat for `/Applications/Flock.app/Contents/MacOS/flock`.
 3. Upgrade to another signed build from the same team, repeat both checks and reopen the session in the same terminal. Confirm the designated requirements match and the existing grant remains usable. Repeat on Intel and Apple silicon.
 
+#### If macOS blocks launch
+
+Confirm [which copy is running](operations-runbook.md#spotlight-and-launchd). Inspect the app before changing anything.
+
+```sh
+xattr -lr /Applications/Flock.app
+codesign --verify --deep --strict --verbose=2 /Applications/Flock.app
+codesign -dv --verbose=4 /Applications/Flock.app
+spctl --assess --type execute --verbose=4 /Applications/Flock.app
+```
+
+For a signed release, stop on any failed check or unexpected identity. Obtain a verified copy and repeat acceptance with quarantine intact. Never clear attributes to silence a malware warning, integrity failure or publisher mismatch.
+
+Only for a trusted local or ad-hoc build whose origin and digest you have independently verified, consider the [per-app exception in System Settings](operations-runbook.md#gatekeeper-on-macos) first. As a last resort for a quarantine block on that exact build, `xattr -cr /Applications/Flock.app` recursively removes **all** extended attributes from the bundle, including quarantine. This removes a protection and can discard unrelated metadata. Repeat the checks above. Clearing attributes cannot grant Developer ID, notarization or eligibility for in-app updates.
+
 ## Windows Authenticode
 
-The Windows job in the release workflow uses [Microsoft Artifact Signing](https://learn.microsoft.com/en-us/azure/artifact-signing/how-to-signing-integrations) with a **Public Trust** certificate profile. The key stays in the service. Grant the Azure application the certificate profile signer role scoped to that profile. Configure a [GitHub OIDC federated credential](https://learn.microsoft.com/en-us/azure/developer/github/connect-from-azure-openid-connect) with issuer `https://token.actions.githubusercontent.com`, audience `api://AzureADTokenExchange` and subject `repo:CC19990113/flock:environment:windows-signing`. Adjust the owner and repository for a fork.
+The signed Windows job uses [Microsoft Artifact Signing](https://learn.microsoft.com/en-us/azure/artifact-signing/how-to-signing-integrations) with a **Public Trust** certificate profile. The key stays in the service. Grant the Azure application the certificate profile signer role scoped to that profile. Configure a [GitHub OIDC federated credential](https://learn.microsoft.com/en-us/azure/developer/github/connect-from-azure-openid-connect) with issuer `https://token.actions.githubusercontent.com`, audience `api://AzureADTokenExchange` and subject `repo:CC19990113/flock:environment:windows-signing`. Adjust the owner and repository for a fork.
 
 Set the following **variables** in the GitHub environment `windows-signing`. No client secret or PFX is needed.
 
@@ -59,13 +84,15 @@ Check a downloaded file with `Get-AuthenticodeSignature -LiteralPath .\flock.exe
 
 ## Release assembly
 
-Confirm that all three run summaries show the same commit as your checkout. Extract the following artifacts into one flat, empty directory named `release-assets`. Keep the original filenames and the inner CLI archives intact.
+Use artifacts from one workflow run and verify its commit against your checkout. For a local recheck, extract the combined `flock-release-<tag>` artifact into an empty `release-assets` directory and run the `--check` command below. For manual assembly, flatten the following platform artifacts into that directory, keeping filenames and CLI archives intact. The table shows the default signed build.
 
 | Release workflow job | Artifact | Contents |
 | --- | --- | --- |
 | `build-macos` | `release-macos` | Two signed DMGs, two signed gateways, two signed macOS CLI archives and `SHA256SUMS-macos.txt` |
 | `build-windows` | `release-windows` | Signed NSIS, CLI, gateway, Windows CLI zip, stable MSI when applicable and `SHA256SUMS-windows.txt` |
 | `build-linux-cli` | `release-linux-*` | Two Linux CLI archives |
+
+The publish job creates `SHA256SUMS-cli.txt` **after** merging the platform artifacts. When assembling them manually, reproduce the workflow's `CLI_FILES` selection and hash those five archives in the release directory before running the verifier. With `skip_macos=true` use only the two Linux archives and the Windows zip, omit the Mac manifest and add `--skip-macos` to both commands.
 
 From the repository root, use Python 3.11 or newer. On Windows, use `python` in place of `python3`.
 
@@ -74,20 +101,21 @@ python3 scripts/release_checksums.py release-assets
 python3 scripts/release_checksums.py --check release-assets
 ```
 
-The first command checks the workspace, desktop Cargo and Tauri versions, verifies every file against its build manifest and writes `SHA256SUMS.txt` only after all checks succeed. Expect 12 payloads for a prerelease or 13 for a stable release. Missing files, unexpected files, ambiguous entries, empty payloads and digest mismatches stop assembly. The second command verifies the combined file without changing it. Keep all three input manifests for this check. To independently verify the payloads on macOS, run `(cd release-assets && shasum -a 256 -c SHA256SUMS.txt)`.
+The first command checks the workspace, desktop Cargo and Tauri versions and verifies every payload against its input manifest before writing `SHA256SUMS.txt`. Expect 12 payloads for a prerelease version or 13 for a stable version (6 or 7 when skipping macOS). Missing, unexpected, ambiguous, empty or mismatched files stop assembly. The second command verifies the combined manifest without rewriting it. Keep all input manifests for this check. On macOS, also run `(cd release-assets && shasum -a 256 -c SHA256SUMS.txt)`.
 
-Publish the verified payloads with `SHA256SUMS.txt` and `SHA256SUMS-cli.txt`. Keep the two platform-specific manifests with the build records. Checksums alone cannot establish who signed a file or which commit produced an unversioned gateway. Retain the signing logs and the three run IDs.
+The workflow uploads the contents of `release-assets`, including the combined, CLI and applicable platform manifests. Retain the run ID, commit and signing logs. Checksums alone cannot establish who signed a file or which commit produced an unversioned gateway.
 
 ## Trusted desktop updates
 
-The updater accepts a newer release for the current channel, OS and architecture. Both initial download URLs must point to the same Flock release tag. The updater checks the digest before installation. If the identity changes or the current build is unsigned, install a verified release manually.
+Desktop checks the release channel, newer version, OS, architecture and same-tag asset and `SHA256SUMS.txt` URLs. Installation requires a matching digest. Review the [channel and startup sync decisions](operations-runbook.md#desktop-update-decisions) separately from the platform checks below.
 
-- **Windows** checks the installed desktop and NSIS publisher before quitting. The detached helper holds the installer open for reading, rechecks its digest and signatures, then stops processes from the desktop's installation directory. It checks the installed desktop and bundled CLI before running either. A CLI `apply all` error is logged and the verified desktop still relaunches. A signature failure blocks execution.
-- **macOS** checks the signed DMG, the mounted and copied app and both copies of the embedded CLI against the installed team. Gatekeeper assesses the image and the staged application. The helper keeps a backup until `open` accepts the launch request. If replacement or launch fails it attempts to restore the previous installation. If restoring the backup also fails, the log records its location. A successful `open` request does not detect later application crashes.
+- **Windows** uses `Valid`, `NotSigned` and `Invalid`. A valid installed Desktop requires the same valid publisher on the NSIS installer and installed Desktop and CLI. An explicitly unsigned installation accepts valid or explicitly unsigned files. Invalid signatures always block the update. The helper holds the installer open for reading, repeats verification and targets processes in the installation directory. A failed CLI `apply all` can still be followed by relaunch.
+- **macOS at `474b3da`** requires the installed Apple team identity and same-team Developer ID signatures. It verifies the DMG, any existing target app, the mounted and staged apps and their embedded CLIs. Gatekeeper assesses the image and staged app. There is no Windows-style unsigned compatibility state or verification bypass. Install a verified signed release manually if the running build lacks a team identity.
+- **Destination** follows the running app bundle when its parent is writable. A read-only launch from a mounted DMG or App Translocation can fall back to `/Applications/Flock.app`. If neither directory is writable, Desktop opens the verified DMG for manual installation (`opened_installer`). Finish copying and verify the installed version before relaunching.
+- **Replacement** stages on the target volume and renames the previous bundle to `previous.app`. The helper restarts the service, attempts `flock apply all` (which can change adapter configuration) and asks `open` to launch the new app. Placement or launch failure triggers an attempted rollback. A successful launch request cannot detect a later crash. Look for `Previous installation retained at` if recovery fails. Service restart failure is logged and sets a failure exit status. An apply failure is logged and launch still proceeds.
+- **Startup** checks `last-synced-version` and `stash.json` once Desktop is online. When synchronization is needed it may restart the daemon, apply all integrations and run doctor. The version marker advances on successful apply. Check the doctor result separately.
 
-On both platforms, check `$FLOCK_HOME/logs/update-sync.log` first. The restart message also gives the path to a per-update `flock-update-helper-*.log` in the user temporary directory (`%TEMP%` on Windows, `$TMPDIR` on macOS). It captures helper stdout and stderr and survives staging cleanup. If the desktop cannot prepare this file, it reports the error before quitting. If the primary log fails, the helper records the write error and the affected messages in this file and exits with a failure status after cleanup.
-
-On macOS, look for `Previous installation retained at` to locate a backup after a failed rollback. A failed service restart is recorded with its exit code, including after a successful restore. The helper still tries to open the app and reports a nonzero status even if it opens.
+Start with `<flock_home>/logs/update-sync.log`. The [data directory table](operations-runbook.md#data-and-log-locations) explains how to resolve the root. Find `flock-update-helper-*.log` by timestamp and Desktop PID in the system temporary directory (`%TEMP%` or `$TMPDIR`). The restart message omits its path. The file captures helper stdout and stderr and survives staging cleanup. Early failures may precede its creation. Failure to prepare it stops Desktop before exit. If the primary log fails, the helper reports the write failure there and exits unsuccessfully after cleanup.
 
 ## Iroh gateway updates
 
