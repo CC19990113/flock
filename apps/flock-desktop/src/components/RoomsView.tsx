@@ -9,6 +9,7 @@ import {
   Copy,
   ExternalLink,
   Pencil,
+  Plus,
   RotateCcw,
   Search,
   Sparkles,
@@ -17,6 +18,15 @@ import {
   X,
 } from "lucide-react";
 import { api, formatTimestamp } from "../api";
+import {
+  NewRoomDialog,
+  RoomComposer,
+  getComposerMessages,
+  type ComposerLocale,
+  type ComposerSendPayload,
+  type CreateRoomPayload,
+  type CreateWorktreePayload,
+} from "../features/rooms/composer";
 import { orderedRoomMessages } from "../features/rooms/stream/view";
 import { groupDeliveries } from "../features/rooms/timeline/view/DeliveryGroup";
 import { createDeliveryLock } from "../features/rooms/timeline/model";
@@ -51,10 +61,95 @@ import type {
   WorkRecordStep,
 } from "../types";
 
-interface RoomsViewProps {
-  rooms: Room[];
+type ChatRoom = Room & {
+  members?: string[];
+  default_cwd?: string;
+  worktree_id?: string;
+  peer_sessions?: Record<string, string>;
+};
+
+type ChatUpdateRoomRequest = UpdateRoomRequest & {
+  members?: string[];
+  default_cwd?: string;
+  worktree_id?: string;
+};
+
+type ChatSendRoomMessageRequest = {
+  from_peer?: string;
+  room_id?: string;
+  targets: Array<{ peer_id: string; session_strategy: unknown }>;
+  content: string;
+  reply_to?: string;
+};
+
+type ChatCreateWorktreeRequest = {
+  repo_root: string;
+  name: string;
+  branch?: string;
+  room_id?: string;
+};
+
+export function nextRoomMembers(members: readonly string[], peerId: string, action: "add" | "remove") {
+  if (action === "add") {
+    if (!peerId || peerId.toLowerCase() === "human" || members.includes(peerId)) return;
+    return [...members, peerId];
+  }
+  const next = members.filter(id => id !== peerId);
+  if (next.length && next.length < members.length) return next;
+}
+
+export function findReplyQuote(roomMessages: readonly ChatMessage[], msg: ChatMessage) {
+  if (!msg.reply_to || msg.reply_to === msg.id) return;
+  for (const candidate of roomMessages) {
+    if (candidate.room_id !== msg.room_id) continue;
+    if (candidate.id === msg.id) break;
+    if (candidate.id !== msg.reply_to || candidate.created_at > msg.created_at) continue;
+    const text = candidate.content.replace(/\s+/g, " ").trim();
+    return {
+      from_peer: candidate.from_peer,
+      snippet: text.length > 160 ? text.slice(0, 157).trimEnd() + "…" : text,
+    };
+  }
+}
+
+export function mapComposerSendPayload(
+  roomId: string,
+  payload: ComposerSendPayload,
+): ChatSendRoomMessageRequest {
+  return {
+    from_peer: "human",
+    room_id: roomId,
+    targets: payload.targets,
+    content: payload.content,
+    ...(payload.reply_to ? { reply_to: payload.reply_to } : {}),
+  };
+}
+
+export function mapCreateWorktreePayload(
+  roomId: string,
+  defaultCwd: string | null | undefined,
+  payload: CreateWorktreePayload,
+  locale: ComposerLocale = "en",
+): ChatCreateWorktreeRequest {
+  const repoRoot = (payload.repo_root || payload.cwd || defaultCwd || "").trim();
+  if (!repoRoot) {
+    throw new Error(locale === "zh"
+      ? "请先填写仓库根目录或工作区路径。"
+      : "Specify a repository root or workspace path before creating a worktree.");
+  }
+  return {
+    repo_root: repoRoot,
+    name: payload.name,
+    ...(payload.branch ? { branch: payload.branch } : {}),
+    room_id: roomId,
+  };
+}
+
+export interface RoomsViewProps {
+  rooms: ChatRoom[];
   selectedRoomId: string;
   onSelectRoom: (roomId: string) => void;
+  onCreateRoom?: (req: CreateRoomPayload) => Promise<void | string | Pick<Room, "id">>;
   messages: ChatMessage[];
   deliveries: DeliveryRecord[];
   peers: PeerStatusSummary[];
@@ -63,7 +158,9 @@ interface RoomsViewProps {
   recentWorkRecords: Record<string, WorkRecordStep[]>;
   approvalAlerts: ApprovalBlockedPayload[];
   paused: boolean;
-  onUpdateRoom: (id: string, body: UpdateRoomRequest) => Promise<void>;
+  onUpdateRoom: (id: string, body: ChatUpdateRoomRequest) => Promise<void>;
+  onSendRoomMessage?: (roomId: string, body: ChatSendRoomMessageRequest) => Promise<unknown>;
+  onCreateWorktree?: (req: ChatCreateWorktreeRequest) => Promise<{ id: string; path: string } | void | unknown>;
   onDeleteRoom: (id: string) => Promise<void>;
   onCancelDelivery?: (id: string) => Promise<void>;
   onRetryDelivery?: (id: string) => Promise<void>;
@@ -101,6 +198,7 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
   rooms,
   selectedRoomId,
   onSelectRoom,
+  onCreateRoom,
   messages,
   deliveries,
   peers,
@@ -110,6 +208,8 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
   approvalAlerts,
   paused,
   onUpdateRoom,
+  onSendRoomMessage,
+  onCreateWorktree,
   onDeleteRoom,
   onCancelDelivery,
   onRetryDelivery,
@@ -119,6 +219,11 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
   onOpenGoal,
 }) => {
   const { t, resolvedLocale } = usePreferences();
+  const chatLocale = resolvedLocale === "zh-CN" ? "zh" : "en";
+  const chat = getComposerMessages(chatLocale);
+  const [newRoomOpen, setNewRoomOpen] = useState(false);
+  const [replyTo, setReplyTo] = useState<ChatMessage | null>(null);
+  const [roomChatError, setRoomChatError] = useState<string | null>(null);
   const [showArchived, setShowArchived] = useState(false);
 
   const [editingRoomTitle, setEditingRoomTitle] = useState(false);
@@ -201,10 +306,16 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
     () => rooms.find((r) => r.id === selectedRoomId) ?? null,
     [rooms, selectedRoomId]
   );
+  const members = currentRoom?.members ?? [];
+  const availablePeers = peers.filter(peer =>
+    peer.id.trim() && peer.id.trim().toLowerCase() !== "human" && !members.includes(peer.id)
+  );
 
   useLayoutEffect(() => {
     setEditingRoomTitle(false);
     setDraftRoomTitle(currentRoom?.title || selectedRoomId);
+    setReplyTo(null);
+    setRoomChatError(null);
   }, [selectedRoomId]);
 
   useEffect(() => {
@@ -398,10 +509,15 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
     ));
   };
 
-  const runRoomAction = async (id: string, action: () => Promise<void>) => {
+  const runRoomAction = async (
+    id: string,
+    action: () => Promise<void>,
+    onError?: (error: unknown) => void,
+  ) => {
     try {
       await roomActions.run(id, action);
     } catch (error) {
+      if (visit.active) onError?.(error);
       showToast(error instanceof Error ? error.message : timelineLabels[resolvedLocale].actionFailed);
     }
   };
@@ -413,6 +529,18 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
       await onUpdateRoom(selectedRoomId, { title: trimmed });
       if (visit.active) setEditingRoomTitle(false);
     });
+  };
+
+  const handleMemberChange = (peerId: string, action: "add" | "remove") => {
+    if (!currentRoom || roomActionBusy) return;
+    const next = nextRoomMembers(members, peerId, action);
+    if (!next) return;
+    setRoomChatError(null);
+    void runRoomAction(
+      currentRoom.id,
+      () => onUpdateRoom(currentRoom.id, { members: next }),
+      error => setRoomChatError(error instanceof Error ? error.message : String(error)),
+    );
   };
 
   const handleToggleCloudOptIn = async (peerId: string, enabled: boolean) => {
@@ -518,6 +646,17 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
       <aside className="list-pane">
         <div className="pane-header">
           <span>{fmt(t.rooms.roomsHeading, { count: sortedRooms.length })}</span>
+          {onCreateRoom && (
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              title={chat.newRoom}
+              onClick={() => setNewRoomOpen(true)}
+            >
+              <Plus size={13} aria-hidden="true" />
+              {chatLocale === "zh" ? "新建聊天" : "New Chat"}
+            </button>
+          )}
         </div>
         <div
           style={{
@@ -621,7 +760,7 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
         </div>
       </aside>
 
-      {/* Active Room Timeline (Read-Only Observation) */}
+      {/* Active Room Timeline */}
       <section className="chat-pane">
         <div className="chat-header" style={{ gap: 12, flexWrap: "wrap" }}>
           <div style={{ minWidth: 0, flex: "1 1 180px" }}>
@@ -758,6 +897,58 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
               </>
             )}
           </div>
+
+          {currentRoom && (
+            <div className="room-chat-members" role="group" aria-label={chat.peers}>
+              {members.map(peerId => {
+                const peer = peers.find(p => p.id === peerId);
+                const name = peer?.display_name?.trim() || peerId;
+                const kind = resolvePeerHarnessKind(peerId, peers);
+                return (
+                  <span key={peerId} className="pill slate" title={peerId}>
+                    <PeerAvatar peerId={peerId} harnessKind={kind} avatarUrl={resolveAvatarUrl(peerId, kind)} size={16} />
+                    <span className="room-chat-label">{name}</span>
+                    <button
+                      type="button"
+                      className="room-row-action-btn room-chat-remove"
+                      aria-label={chatLocale === "zh" ? `移除 ${name}` : `Remove ${name}`}
+                      disabled={members.length <= 1 || roomActionBusy}
+                      onClick={() => handleMemberChange(peerId, "remove")}
+                    >
+                      <X size={12} aria-hidden="true" />
+                    </button>
+                  </span>
+                );
+              })}
+              {availablePeers.length > 0 && (
+                <select
+                  className="btn btn-sm room-chat-label"
+                  aria-label={chatLocale === "zh" ? "添加成员" : "Add peer"}
+                  value=""
+                  disabled={roomActionBusy}
+                  onChange={event => handleMemberChange(event.currentTarget.value, "add")}
+                >
+                  <option value="" disabled>+ {chat.peers}</option>
+                  {availablePeers.map(peer => (
+                    <option key={peer.id} value={peer.id}>{peer.display_name || peer.id}</option>
+                  ))}
+                </select>
+              )}
+              {currentRoom.worktree_id && (
+                <span className="pill accent" title={currentRoom.worktree_id}>
+                  Worktree <span className="room-chat-label">{currentRoom.worktree_id}</span>
+                </span>
+              )}
+              {currentRoom.default_cwd && (
+                <span className="pill slate mono" title={`${chat.cwd} · ${currentRoom.default_cwd}`}>
+                  <span className="room-chat-label">{currentRoom.default_cwd}</span>
+                </span>
+              )}
+              {roomChatError && (
+                <span className="room-chat-error" role="alert">{roomChatError}</span>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Per-Room CloudPull Opt-In Bar */}
@@ -1109,6 +1300,7 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
             >
               {roomMessages.map((msg) => {
                 const msgDeliveries = deliveriesByMessage.get(msg.id) ?? [];
+                const quote = findReplyQuote(roomMessages, msg);
                 const isHuman = msg.from_peer === "human";
                 const senderPeer = isHuman
                   ? undefined
@@ -1185,6 +1377,16 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
                             >
                               {formatTimestamp(msg.created_at, resolvedLocale)}
                             </span>
+                            {onSendRoomMessage && currentRoom && (
+                              <button
+                                type="button"
+                                className="msg-open-btn"
+                                aria-label={`${chat.reply} ${isHuman ? t.rooms.humanSender : `@${msg.from_peer}`}`}
+                                onClick={() => setReplyTo(msg)}
+                              >
+                                {chat.reply}
+                              </button>
+                            )}
                           </div>
                         </div>
 
@@ -1195,6 +1397,13 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
                             streaming={false}
                             steps={recentWorkRecords[msg.id]}
                           />
+                        )}
+
+                        {quote && (
+                          <blockquote className="room-chat-quote">
+                            <strong>{quote.from_peer === "human" ? t.rooms.humanSender : `@${quote.from_peer}`}</strong>
+                            {" "}{quote.snippet}
+                          </blockquote>
                         )}
 
                         <div className="msg-body">{msg.content}</div>
@@ -1353,23 +1562,65 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
           )}
         </div>
 
-        {showScrollToBottom && (roomMessages.length > 0 || activeStreams.length > 0) && (
-          <button
-            type="button"
-            className="timeline-scroll-bottom-btn"
-            onClick={() => scrollToBottom("smooth")}
-          >
-            <ArrowDown size={13} />
-            <span>{t.rooms.scrollToBottom}</span>
-          </button>
-        )}
+        <div className="room-chat-overlay">
+          {showScrollToBottom && (roomMessages.length > 0 || activeStreams.length > 0) && (
+            <button
+              type="button"
+              className="timeline-scroll-bottom-btn"
+              onClick={() => scrollToBottom("smooth")}
+            >
+              <ArrowDown size={13} />
+              <span>{t.rooms.scrollToBottom}</span>
+            </button>
+          )}
 
-        {toastMessage && (
-          <div className="rooms-toast" role="status">
-            <span>{toastMessage}</span>
+          {toastMessage && (
+            <div className="rooms-toast" role="status">
+              <span>{toastMessage}</span>
+            </div>
+          )}
+        </div>
+
+        {currentRoom && onSendRoomMessage && (
+          <div className="room-chat-composer">
+            <RoomComposer
+              key={currentRoom.id}
+              room={currentRoom}
+              peers={peers}
+              sessions={sessions}
+              locale={chatLocale}
+              replyTo={replyTo}
+              onCancelReply={() => {
+                if (visit.active) setReplyTo(current => current === replyTo ? null : current);
+              }}
+              onSend={async payload => {
+                await onSendRoomMessage(currentRoom.id, mapComposerSendPayload(currentRoom.id, payload));
+              }}
+              onCreateWorktree={onCreateWorktree ? async payload => {
+                await onCreateWorktree(mapCreateWorktreePayload(
+                  currentRoom.id, currentRoom.default_cwd, payload, chatLocale,
+                ));
+              } : undefined}
+            />
           </div>
         )}
       </section>
+
+      {onCreateRoom && newRoomOpen && (
+        <NewRoomDialog
+          open={newRoomOpen}
+          onOpenChange={setNewRoomOpen}
+          peers={peers}
+          sessions={sessions}
+          locale={chatLocale}
+          onCreateRoom={async (payload) => {
+            const created = await onCreateRoom(payload);
+            if (!created || !visit.active) return;
+            const id = typeof created === "string" ? created : created.id;
+            if (id) onSelectRoom(id);
+          }}
+        />
+      )}
 
       <ConfirmDialog
         open={deleteTargetRoom !== null}
