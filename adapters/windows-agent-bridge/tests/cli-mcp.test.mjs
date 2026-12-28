@@ -42,15 +42,22 @@ test('CLI never reflects invalid arguments in terminal errors', t => {
 });
 
 test('CLI health defaults to Flock and persists only non-status checks', async () => {
-  let stored=0,stopped=0;
-  const opts={config:template,save:()=>stored++,makeRegistry:async(cfg,ids)=>({
+  const stored=[];
+  let stopped=0;
+  const opts={config:template,save:(operation,rows)=>stored.push({operation,rows}),makeRegistry:async(cfg,ids)=>({
     check:async()=>ids.map(id=>({id,status:id==='flock'?'healthy':'blocked'})),stop:async()=>stopped++,
   })};
   assert.equal((await runCommand(parseArgs(['health']),opts)).exitCode,0);
   assert.equal((await runCommand(parseArgs(['status']),opts)).exitCode,0);
   assert.equal((await runCommand(parseArgs(['doctor']),opts)).exitCode,2);
-  assert.equal(stored,2);
-  assert.equal(stopped,3);
+  assert.equal((await runCommand(parseArgs(['smoke','flock']),opts)).exitCode,2);
+  const healthy = {id:'flock',status:'healthy'};
+  assert.deepEqual(stored, [
+    {operation:'health',rows:[healthy]},
+    {operation:'doctor',rows:MODULES.map(id=>id==='flock'?healthy:{id,status:'blocked'})},
+    {operation:'smoke',rows:[{id:'flock',status:'blocked',reason:'HEALTH_UNVERIFIED',healthProbe:{result:'blocked'}}]},
+  ]);
+  assert.equal(stopped,4);
 });
 
 test('disabled checks cannot claim a pass or reach an external endpoint', async () => {
@@ -144,6 +151,30 @@ test('MCP requires initialization and caller opt-in, then rechecks the configura
   cfg.modules.flock.enabled=false;
   assert.deepEqual((await session(list)).result.tools,[]);
   assert.throws(()=>createMcpSession({agent:'hermes'}),{code:'INVALID_ARGUMENT'});
+});
+
+test('MCP validates exactly the forwarded text with separate task and reply limits', async () => {
+  const sent = [];
+  let answer = 'abc\r\n'.repeat(8192);
+  const session = createMcpSession({agent:'omp', config:template, makeRegistry:async () => ({
+    get:() => ({start:async () => {}, sendTask:async text => sent.push(text), receiveReply:async () => ({text:answer})}),
+    stop:async () => {},
+  })});
+  await session(init);
+  await session(ready);
+  const submit = async text => (await session(call('flock_bridge_omp', {text}))).result;
+  const prompt = 'abc\r\n'.repeat(1024);
+  const good = await submit(prompt);
+  assert.equal(good.isError, false);
+  assert.equal(good.content[0].text, 'abc\n'.repeat(8192));
+  for (const bad of [prompt + 'x', 'a\rb', 'b\r', 'a\r\r\n', 'b\x1b', 'a\r\n!run']) {
+    assert.equal((await submit(bad)).isError, true);
+  }
+  assert.deepEqual(sent, ['abc\n'.repeat(1024)]);
+  for (const invalid of [answer + 'x', 'a\rb', 'b\r', 'a\r\r\n', 'a\x0b', 'a\r\n@file']) {
+    answer = invalid;
+    assert.equal((await submit('hello')).isError, true);
+  }
 });
 
 test('health-only MCP output drops prompt, paths and other module internals',async()=>{

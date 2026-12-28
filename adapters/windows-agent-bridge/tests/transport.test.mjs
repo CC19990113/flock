@@ -7,7 +7,7 @@ import https from 'node:https';
 import {localHealth, publicHealth, agentApi} from '../src/core/http.mjs';
 import {smoke, PROBE_TEXT, CHECK_ORIGIN} from '../src/core/smoke.mjs';
 import {BridgeError} from '../src/core/errors.mjs';
-import {inspect, binaryVersion} from '../src/core/discovery.mjs';
+import {inspect, binaryVersion, discoveryPath} from '../src/core/discovery.mjs';
 import {AgentAdapter} from '../src/core/adapter.mjs';
 import {runChild} from '../src/core/child.mjs';
 import {scratch} from '../src/core/workspace.mjs';
@@ -16,7 +16,7 @@ import {buildRegistry} from '../src/core/app.mjs';
 import {parseConfig} from '../src/config/index.mjs';
 import {readSmall} from '../src/core/workspace.mjs';
 
-const payload = {ok:true,version:'0.3.6',pid:232,paused:false};
+const payload = {ok:true,version:'0.4.0-beta.5+build.1',pid:232,paused:false};
 function mockGet(t, client, {status=200, type='application/json', body=JSON.stringify(payload), error}={}) {
   const calls=[];
   t.mock.method(client,'get',(url,options,callback)=>{
@@ -124,6 +124,14 @@ test('agent smoke distinguishes an accepted handshake, missing model, skipped ag
   assert.equal(wrong.prompt.reason,'UNEXPECTED_REPLY');
   assert.equal(JSON.stringify(wrong).includes('untrusted-payload'),false);
   assert.equal(stopped,2);
+});
+
+test('discovery preserves Unicode drive paths and filters unsafe entries', () => {
+  const valid = ['C:\\用户\\工具 目录\\bin', 'D:\\开发（64）\\命令行-版本_2', 'e:\\Cafe\u0301\\pi', 'C:\\Program Files\\nodejs'];
+  const invalid = ['', 'relative', '\\\\server\\share', 'C:\\bad@entry', 'C:\\bad\nline', 'C:\\bad|path', 'C:\\a:b',
+    'C:\\hidden\u202eexe', 'C:\\bad\u2028line', 'K:\\invalid'];
+  assert.equal(discoveryPath([...valid, ...invalid].join(';')), valid.join(';'));
+  assert.equal(discoveryPath(), '');
 });
 
 test('metadata scanner does not execute unknown modules or Hermes for a version',async()=>{

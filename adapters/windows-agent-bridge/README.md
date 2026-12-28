@@ -87,6 +87,6 @@ After replacing the example with the assigned origin, `ngrok-wizard --write --ur
 
 ## Verify and roll back
 
-Use `.\scripts\test.ps1` for the local suite. With all five modules enabled, `node.exe scripts/verify.mjs` runs the suite, CLI, local MCP and real smoke probes. Add `--record` only to refresh the project-owned report and checkpoint. It returns the smoke/health outcome, including exit 2 when blocked. See [inventory](docs/inventory.md), [verification report](docs/verification-report.md) and [architecture](docs/architecture.md).
+Use `.\scripts\test.ps1` for the local suite. With all five modules enabled, `node.exe scripts/verify.mjs` runs the suite, CLI, local MCP and real smoke probes. Add `--record` only to refresh the project-owned report and checkpoint. It returns exit 2 if doctor, health or smoke reports a blocked check. See [inventory](docs/inventory.md), [verification report](docs/verification-report.md) and [architecture](docs/architecture.md).
 
 Use `.\scripts\flock-bridge.cmd rollback-plan` first. Disable a module or move the local configuration aside to return to template defaults. To retire the bridge, disconnect only a manually added bridge server and remove only project-owned artifacts after review. Preserve existing ngrok services, Tern processes, Flock configuration and unrelated files. Follow [limitations and rollback](docs/known-limitations-and-rollback.md).

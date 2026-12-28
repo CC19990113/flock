@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {LOOPBACK, publicOrigin, SECURITY} from '../src/config/schema.mjs';
+import {isSemVer, LOOPBACK, publicOrigin, SECURITY} from '../src/config/schema.mjs';
+import {parseBinaryVersion} from '../src/core/discovery.mjs';
+import {smoke} from '../src/core/smoke.mjs';
+import {checkpointRow} from '../src/state/index.mjs';
 import {FlockBridge, federationPlan, onlyFlockLoopback} from '../src/core/flock.mjs';
 import {parseHealth, publicIPv4} from '../src/core/http.mjs';
 import {BLOCK_OTHER_ROUTES, renderEndpoint, validateEndpoint} from '../src/ngrok/config.mjs';
@@ -49,6 +52,47 @@ test('health payload must have expected types and only allowed fields survive', 
     JSON.stringify({...health,ok:1}),JSON.stringify({...health,paused:'false'}),JSON.stringify({...health,pid:-1})]) {
     assert.throws(()=>parseHealth(body),code('HEALTH_UNVERIFIED'));
   }
+});
+
+test('CLI, health, smoke and checkpoints preserve the same bounded SemVer', async () => {
+  for (const value of ['0.3.6', '0.4.0-beta.3', '0.4.0-beta.5', '0.4.0-rc.1', '0.4.0-stable',
+    '0.4.0-msix-stable', '0.4.0+build.1', '0.4.0-rc.1+build.007', '1.2.3-' + 'a'.repeat(58)]) {
+    assert.equal(isSemVer(value), true);
+    for (const prefix of ['', 'v', 'flock ', 'omp/', 'ngrok version ', 'pi v', 'pi/']) {
+      assert.equal(parseBinaryVersion(prefix + value + '\r\n'), value);
+    }
+    const parsed = parseHealth(JSON.stringify({...health, version:value}));
+    const bridge = new FlockBridge(config, meta, async () => ({status:200, health:parsed}), async () => value);
+    const row = await bridge.healthCheck();
+    assert.equal(row.cliVersion, value);
+    assert.equal(row.health.version, value);
+    const expected = {id:'flock', status:'healthy', version:value, http:200, loopbackOnly:true, processCount:1};
+    assert.deepEqual(checkpointRow(row), expected);
+    const [result] = await smoke({check:async () => [row]}, ['flock']);
+    assert.deepEqual(checkpointRow(result), {...expected, healthProbe:{result:'passed'}});
+  }
+});
+
+test('invalid SemVer cannot pass discovery, health, smoke or persistence', async () => {
+  for (const value of [null, 3, '', '1.2', '1.2.3.4', '01.2.3', '0.4.0-01', '0.4.0-', '0.4.0+',
+    '0.4.0-beta..3', '0.4.0+build..1', '0.4.0-x_y', '0.4.0+a+b', ' 0.4.0', '0.4.0 ', '0.4.0-b eta',
+    '0.4.0\n', '0.4.0\r', '0.4.0-\x00', '0.4.0+编译', '1.2.3-' + 'a'.repeat(59)]) {
+    assert.equal(isSemVer(value), false);
+    assert.throws(() => parseBinaryVersion('flock ' + value + '\r\n'), code('PROTOCOL_ERROR'));
+    const bad = {...health, version:value};
+    assert.throws(() => parseHealth(JSON.stringify(bad)), code('HEALTH_UNVERIFIED'));
+    const bridge = new FlockBridge(config, meta, async () => ({status:200, health:bad}), version);
+    assert.equal((await bridge.healthCheck()).reason, 'HEALTH_UNVERIFIED');
+    const row = {id:'flock', status:'healthy', health:bad, version:value};
+    const [result] = await smoke({check:async () => [row]}, ['flock']);
+    assert.equal(result.status, 'blocked');
+    assert.equal(result.healthProbe.result, 'blocked');
+    assert.deepEqual(checkpointRow(row), {id:'flock', status:'healthy'});
+  }
+  const invalidCli = new FlockBridge(config, meta, good, async () => 'invalid');
+  assert.equal((await invalidCli.healthCheck()).reason, 'PROTOCOL_ERROR');
+  const noCli = new FlockBridge(config, meta, good, async () => null);
+  assert.equal((await noCli.healthCheck()).status, 'healthy');
 });
 
 test('public URL guard accepts assigned domains but rejects extra authority, ports and paths', () => {

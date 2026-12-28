@@ -1,9 +1,11 @@
 // Regenerate only bridge-owned evidence. No public request, registration, service
 // operation or real user profile is needed. The final smoke is intentionally last.
 import fs from 'node:fs';
+import {fileURLToPath} from 'node:url';
 import {spawnSync} from 'node:child_process';
 import {isolatedEnv} from '../src/core/child.mjs';
-import {guard, safeError} from '../src/core/errors.mjs';
+import {discoveryPath} from '../src/core/discovery.mjs';
+import {fail, guard, safeError} from '../src/core/errors.mjs';
 import {ADAPTER_PATH, pretty, ROOT, scratch} from '../src/core/workspace.mjs';
 import {CHECK_ORIGIN} from '../src/core/smoke.mjs';
 import {loadConfig} from '../src/config/index.mjs';
@@ -18,7 +20,8 @@ function run(args, {input, expected = [0]} = {}) {
     // Only the metadata scanner uses these public roots. The CLI itself then
     // gives every external program a separate private home and short PATH.
     for (const key of ['USERPROFILE','LOCALAPPDATA','APPDATA']) env[key] = process.env[key];
-    env.PATH += ';' + (process.env.PATH ?? '').split(';').filter(p => /^[a-z]:\\[\w .()\\-]+$/i.test(p)).join(';');
+    const extra = discoveryPath(process.env.PATH);
+    if (extra) env.PATH += ';' + extra;
     const proc = spawnSync(process.execPath, args, {
       env, input, encoding: 'utf8', cwd: ROOT, windowsHide: true, shell: false,
       timeout: 240000, maxBuffer: 2_000_000,
@@ -32,15 +35,25 @@ function cli(args, expected) {
   return {exitCode: r.exitCode, data: JSON.parse(r.text)};
 }
 
+export function collectTests(directory = ROOT + '/tests') {
+  return fs.readdirSync(directory, {withFileTypes: true})
+    .filter(entry => entry.isFile() && /\.test\.mjs$/i.test(entry.name))
+    .map(entry => 'tests/' + entry.name).sort();
+}
+
 function testSummary() {
-  const tests = fs.readdirSync(ROOT + '/tests')
-    .filter(name => /^[a-z-]+\.test\.mjs$/.test(name)).sort().map(f => 'tests/' + f);
+  const tests = collectTests();
   guard(tests.length > 0, 'IO_ERROR');
   const r = run(['--test','--test-reporter=tap', ...tests]);
   const lines = r.text.split(/\r?\n/).filter(s => /^# (tests|suites|pass|fail|cancelled|skipped|todo|duration_ms) [\d.]+$/.test(s));
   const counts = Object.fromEntries(lines.map(s => s.split(' ').slice(1)).map(([key,n]) => [key,Number(n)]));
   guard(counts.tests > 0 && counts.tests === counts.pass && counts.fail === 0, 'PROTOCOL_ERROR');
   return {command: 'node.exe --test --test-reporter=tap ' + tests.join(' '), exitCode: r.exitCode, counts, lines};
+}
+
+function parseMcpJson(text) {
+  try { return JSON.parse(text); }
+  catch { fail('PROTOCOL_ERROR'); }
 }
 
 function liveMcp() {
@@ -51,14 +64,43 @@ function liveMcp() {
     {jsonrpc:'2.0',id:3,method:'tools/call',params:{name:'flock_bridge_health',arguments:{}}},
   ];
   const r = run(['src/cli/mcp-stdio.mjs'], {input:messages.map(m=>JSON.stringify(m)).join('\n')+'\n'});
-  const frames = r.text.split(/\r?\n/).map(s=>JSON.parse(s));
-  guard(frames.length === 3 && frames[0].result.protocolVersion === '2024-11-05'
-    && frames[1].result.tools.length === 1 && frames[1].result.tools[0].name === 'flock_bridge_health'
-    && frames[2].result.isError === false, 'PROTOCOL_ERROR');
-  const rows = JSON.parse(frames[2].result.content[0].text);
-  guard(rows.length === MODULES.length && rows.every(row => MODULES.includes(row.id)), 'PROTOCOL_ERROR');
+  const frames = r.text.split(/\r?\n/).map(parseMcpJson);
+  const rows = verifyMcpFrames(messages, frames);
   return {exitCode:r.exitCode, protocol:'2024-11-05', tools:['flock_bridge_health'],
-    returned:rows.map(checkpointRow).map(({id,status})=>({id,status}))};
+    returned:rows.map(({id,status})=>({id,status}))};
+}
+
+export function verifyMcpFrames(messages, frames) {
+  const pending = new Map(messages.filter(m => Object.hasOwn(m, 'id')).map(m => [m.id, m.method]));
+  const results = new Map();
+  for (const frame of frames) {
+    guard(frame?.jsonrpc === '2.0' && pending.has(frame.id) && !Object.hasOwn(frame, 'error'), 'PROTOCOL_ERROR');
+    results.set(pending.get(frame.id), frame.result);
+    pending.delete(frame.id);
+  }
+  const tools = results.get('tools/list')?.tools;
+  const call = results.get('tools/call');
+  guard(!pending.size && results.get('initialize')?.protocolVersion === '2024-11-05'
+    && Array.isArray(tools) && tools.length === 1 && tools[0]?.name === 'flock_bridge_health'
+    && call?.isError === false && Array.isArray(call.content) && call.content.length === 1
+    && call.content[0]?.type === 'text' && typeof call.content[0].text === 'string', 'PROTOCOL_ERROR');
+  const rows = parseMcpJson(call.content[0].text);
+  const remaining = new Set(MODULES);
+  guard(Array.isArray(rows) && rows.length === MODULES.length && rows.every(row => remaining.delete(row?.id)), 'PROTOCOL_ERROR');
+  return rows.map(checkpointRow);
+}
+
+export function ompSummary(modules) {
+  const row = modules.find(m => m.id === 'omp');
+  if (!row) return 'OMP was absent from the smoke results.';
+  const omp = checkpointRow(row);
+  const outcome = check => check ? check.result + (check.reason ? ' (' + check.reason + ')' : '') : 'not run';
+  return 'OMP smoke ' + omp.status + (omp.reason ? ' (' + omp.reason + ')' : '')
+    + '. ACP ' + outcome(omp.acp) + ', RPC ' + outcome(omp.rpc) + ', prompt ' + outcome(omp.prompt) + '.';
+}
+
+export function verificationExit(commands) {
+  return Math.max(...commands.map(c => c.exitCode));
 }
 
 function report(evidence) {
@@ -79,8 +121,7 @@ function report(evidence) {
     'Raw third-party stderr, API bodies, session data and configuration files are excluded.', '',
     '### Loopback health', '', '```json', pretty(health.data).trimEnd(), '```', '',
     '### Module smoke', '', '```json', pretty(smoke.data).trimEnd(), '```', '',
-    'The OMP test starts the installed executable with separate empty profiles for ACP initialize, RPC get_state and the print task. ' +
-    'The task requests exactly `FLOCK_BRIDGE_OK` with no tools. A handshake alone cannot pass the prompt. ' +
+    ompSummary(smoke.data.modules) + ' A handshake alone cannot pass the prompt. ' +
     'Pi requires a distinct executable and confinement flags. Hermes only performs metadata checks. ' +
     'No response from either agent is invented.', '',
     '### Local MCP integration', '',
@@ -139,7 +180,9 @@ function main() {
     recordVerification(evidence, report(evidence));
     console.log('Recorded docs/verification-report.md and state/dev-checkpoint.json');
   }
-  process.exitCode = smoke.exitCode || health.exitCode;
+  process.exitCode = verificationExit(commands);
 }
-try { main(); }
-catch (err) { console.error(safeError(err).code); process.exitCode = 1; }
+if (import.meta.main ?? process.argv[1] === fileURLToPath(import.meta.url)) {
+  try { main(); }
+  catch (err) { console.error(safeError(err).code); process.exitCode = 1; }
+}

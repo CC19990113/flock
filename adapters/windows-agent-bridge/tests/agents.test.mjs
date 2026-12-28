@@ -117,6 +117,54 @@ test('the text gate blocks file references, oversized values, controls and sensi
   requireTask('One non-sensitive question.');
 });
 
+test('adapter sends and returns normalized text and rejects standalone controls', async t => {
+  let reply = 'first\r\nsecond';
+  const agent = new TestAgent(text => {
+    assert.equal(text, 'one\ntwo');
+    return reply;
+  });
+  t.after(() => agent.stop());
+  await agent.start();
+  const exchange = async () => agent.receiveReply(await agent.sendTask('one\r\ntwo'));
+  assert.equal((await exchange()).text, 'first\nsecond');
+  for (const control of ['\r', '\r\r\n', '\x00', '\t', '\x0b', '\x1b', '\x7f', '\x85']) {
+    reply = 'bad' + control;
+    await assert.rejects(agent.sendTask(reply), code('TASK_REJECTED'));
+    await assert.rejects(exchange(), code('PROTOCOL_ERROR'));
+  }
+  await assert.rejects(agent.sendTask('one\r\n /command'), code('TASK_REJECTED'));
+  reply = 'ok. '.repeat(8192);
+  assert.equal((await exchange()).text.length, 32768);
+  reply += 'x';
+  await assert.rejects(exchange(), code('PROTOCOL_ERROR'));
+});
+
+for (const mode of ['json', 'rpc']) test(mode + ' normalizes the actual prompt and joined reply before validation', () => {
+  const requestId = 'check';
+  const reader = prompt => eventReader({mode, prompt, requestId});
+  const r = reader('a\r\nb');
+  const sent = [], finished = [];
+  const control = {write: v => sent.push(v), finish: v => finished.push(v)};
+  const line = m => r.onLine(JSON.stringify(m), control);
+  const end = (...parts) => line({type:'agent_end', messages:[{role:'assistant',
+    content:parts.map(text => ({type:'text', text}))}]});
+  if (mode === 'rpc') {
+    line({type:'response', id:r.input.id, command:'get_state', success:true, data:{}});
+    assert.deepEqual(sent, [{id:requestId, type:'prompt', message:'a\nb'}]);
+    line({type:'response', id:requestId, command:'prompt', success:true});
+  } else assert.equal(r.input, 'a\nb');
+  for (const bad of ['a\rb', 'a\r', '\x0babc', 'a\x1b', 'a\r\r\n']) {
+    assert.throws(() => reader(bad), code('TASK_REJECTED'));
+    assert.throws(() => end(bad), code('PROTOCOL_ERROR'));
+  }
+  end('\r\nfirst\r', '\nsecond\r\n');
+  if (mode === 'rpc') {
+    line({type:'prompt_result', id:requestId, status:'completed', agentInvoked:true, sessionSettled:true});
+    assert.deepEqual(finished, ['\nfirst\nsecond\n']);
+  }
+  assert.equal(r.onExit(), '\nfirst\nsecond\n');
+});
+
 test('isolated child environment uses a private home with fixed search paths and no inherited profile', t => {
   const box = scratch(); t.after(() => box.cleanup());
   const env = isolatedEnv(box);

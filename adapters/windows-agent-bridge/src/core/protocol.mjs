@@ -1,5 +1,6 @@
 import {fail, guard} from './errors.mjs';
 import {classifyExit} from './child.mjs';
+import {requireReply, requireTask} from './adapter.mjs';
 
 function assistantText(message) {
   if (message?.role !== 'assistant') return null;
@@ -7,13 +8,14 @@ function assistantText(message) {
   if (message.stopReason === 'aborted') fail('CANCELLED');
   if (message.stopReason === 'toolUse' || !Array.isArray(message.content)) return null;
   const text = message.content.filter(p => p?.type === 'text' && typeof p.text === 'string')
-    .map(p => p.text).join('').trim();
-  return text || null;
+    .map(p => p.text).join('');
+  return requireReply(text);
 }
 
 // Consume only assistant text from a completed event. Never treat command
 // acknowledgements, input echoes, tool output or reasoning as an agent reply.
 export function eventReader({mode, prompt, requestId, handshakeOnly = false}) {
+  const input = handshakeOnly ? undefined : requireTask(prompt);
   let last, completed, sent = false, acknowledged = false, yielded = false, settled = false;
   const stateId = requestId + '-state';
   // OMP 19.8.15 separates command acceptance, the turn's yield, and session
@@ -32,7 +34,7 @@ export function eventReader({mode, prompt, requestId, handshakeOnly = false}) {
         guard(msg.data && typeof msg.data === 'object' && !Array.isArray(msg.data), 'PROTOCOL_ERROR');
         if (handshakeOnly) return control.finish({handshake: true});
         sent = true;
-        control.write({id: requestId, type: 'prompt', message: prompt});
+        control.write({id: requestId, type: 'prompt', message: input});
       } else if (sent && msg.id === requestId && msg.command === 'prompt') {
         guard(msg.data?.agentInvoked !== false, 'PROTOCOL_ERROR');
         acknowledged = true;
@@ -68,7 +70,7 @@ export function eventReader({mode, prompt, requestId, handshakeOnly = false}) {
     }
   }
   return {
-    input: mode === 'rpc' ? {id: stateId, type: 'get_state'} : prompt,
+    input: mode === 'rpc' ? {id: stateId, type: 'get_state'} : input,
     onLine,
     onExit() {
       guard(completed && (mode !== 'rpc' || ready()), 'PROTOCOL_ERROR');
