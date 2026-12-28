@@ -334,7 +334,10 @@ pub async fn gc_worktrees_route(
     let now = now_unix_secs();
     let mut result = WorktreeGcResult {
         dry_run: req.dry_run,
-        ..WorktreeGcResult::default()
+        removed: Vec::new(),
+        skipped: Vec::new(),
+        pruned_git_entries: false,
+        freed_estimated_bytes: 0,
     };
     let mut repos_to_prune = BTreeSet::new();
 
