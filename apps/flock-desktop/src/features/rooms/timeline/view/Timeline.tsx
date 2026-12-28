@@ -157,7 +157,7 @@ export function Timeline({
             ...(payload.reply_to ? { reply_to: payload.reply_to } : {}),
           })}
           onCreateWorktree={onCreateWorktree && (async payload => {
-            const repo_root = payload.repo_root?.trim() || room.default_cwd?.trim() || "";
+            const repo_root = payload.repo_root?.trim() || payload.cwd?.trim() || room.default_cwd?.trim() || "";
             if (!repo_root) throw new Error(extraLabels[resolvedLocale].missingRoot);
             await onCreateWorktree({
               repo_root, name: payload.name, ...(payload.branch ? { branch: payload.branch } : {}),

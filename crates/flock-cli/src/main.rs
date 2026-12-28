@@ -2688,7 +2688,7 @@ async fn execute_command(
         Commands::Federation { action } => run_federation(action, client, base_url, json_out).await,
         Commands::Workspace { action } => run_workspace(action, client, base_url, json_out).await,
         Commands::Worktree { action } => {
-            let token = read_auth_token(&flock_home()).ok().flatten();
+            let token = resolve_cli_auth_token();
             worktree::handle_worktree_command(action, base_url, token.as_deref(), json_out).await
         }
     }

@@ -102,11 +102,11 @@ The Hub registers 13 tools. The Claude, CodeBuddy CN and Qoder installers preaut
 
 </details>
 
-### 7. Room Chat & `flock worktree` (Wave 2)
+### 7. Room Chat & `flock worktree`
 
 Use `@peer` to message one room member or omit it to broadcast. Room Chat resumes each peer's session when available. For parallel builds, give each task a worktree with its own copy-on-write clone of `target` so the builds use separate Cargo locks.
 
-Wave 2 plans to add `flock_worktree` as the 14th Hub MCP tool. The [Room Chat and worktree guide](./docs/worktree.md#english) shows how to create a room, configure build artifacts and preview cleanup.
+It also adds the `flock worktree` CLI command and `flock_worktree` as the 14th Hub MCP tool. The [Room Chat and worktree guide](./docs/worktree.md#english) shows how to create a room, configure build artifacts and preview cleanup.
 
 ---
 

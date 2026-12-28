@@ -102,11 +102,11 @@ Hub 注册了 13 个工具。Claude、CodeBuddy CN 和 Qoder 安装器各预授�
 
 </details>
 
-### 7. Room Chat 与 `flock worktree`（Wave 2）
+### 7. Room Chat 与 `flock worktree`
 
 用 `@peer` 向指定成员发送消息，省略时默认广播给全体成员。Room Chat 会复用各节点在房间中的已有会话。并行构建时，为每个任务分配独立工作区，通过写时复制克隆 `target`，避免争用同一把 Cargo 构建锁。
 
-Wave 2 计划新增 `flock worktree` 命令和第 14 个 Hub MCP 工具 `flock_worktree`。创建房间、配置构建产物和预览清理的步骤见 [Room Chat 与工作区指南](./docs/worktree.md)。
+同时新增 `flock worktree` 命令和第 14 个 Hub MCP 工具 `flock_worktree`。创建房间、配置构建产物和预览清理的步骤见 [Room Chat 与工作区指南](./docs/worktree.md)。
 
 ---
 

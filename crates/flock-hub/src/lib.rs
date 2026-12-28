@@ -16,6 +16,7 @@ pub mod state;
 pub mod stdio_cmd;
 pub mod web_ui;
 pub mod workspace_sync;
+pub mod worktrees;
 pub mod ws;
 
 use axum::{
@@ -490,6 +491,19 @@ pub fn build_router(state: Arc<HubState>) -> Router {
             "/api/v1/workspaces/storage/gc",
             post(workspace_sync::admin_gc_route),
         )
+        .route("/api/v1/worktrees", post(worktrees::create_worktree_route))
+        .route(
+            "/api/v1/worktrees/{id}",
+            axum::routing::delete(worktrees::delete_worktree_route),
+        )
+        .route(
+            "/api/v1/worktrees/{id}/merge",
+            post(worktrees::merge_worktree_route),
+        )
+        .route(
+            "/api/v1/worktrees/gc",
+            post(worktrees::gc_worktrees_route),
+        )
         .route("/ws/ui", get(ws::ws_ui_handler))
         .merge(memory_v2::memory_v2_write_router())
         .route_layer(middleware::from_fn(auth::require_admin_middleware))
@@ -505,7 +519,12 @@ pub fn build_router(state: Arc<HubState>) -> Router {
         .route("/api/v1/status", get(routes::status))
         .route("/api/v1/peers", get(routes::list_peers))
         .route("/api/v1/peers/{id}/sessions", get(routes::list_peer_sessions))
-        .route("/api/v1/rooms", get(routes::list_rooms))
+        .route(
+            "/api/v1/rooms",
+            get(routes::list_rooms).post(routes::create_room),
+        )
+        .route("/api/v1/worktrees", get(worktrees::list_worktrees_route))
+        .route("/api/v1/worktrees/{id}", get(worktrees::get_worktree_route))
         .route(
             "/api/v1/rooms/{id}/messages",
             get(routes::get_room_messages).post(routes::post_room_message),

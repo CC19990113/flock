@@ -6,7 +6,7 @@
 
 为每个并行任务创建一个 Git worktree，让 Cargo 使用各自的 `target`。Flock 默认用写时复制（CoW）克隆已有产物。在支持 CoW 的文件系统上，副本起初共享数据块，写入时才为改动分配新块。若所有任务都把 `CARGO_TARGET_DIR` 指向同一目录，仍会争用同一把锁。
 
-下文的 Git、文件系统和清理行为来自 [flock-worktree](../crates/flock-worktree/src)。Room Chat、CLI、MCP 和 HTTP 按 Wave 2 接口约定说明，具体可用性取决于安装的版本。
+下文的 Git、文件系统和清理行为来自 [flock-worktree](../crates/flock-worktree/src)。Room Chat、CLI、MCP 和 HTTP 接口均已接入对应模块，具体可用性取决于安装的版本。
 
 ## 在 Room Chat 中协作
 
@@ -77,7 +77,7 @@ macOS APFS 使用 `clonefile(2)` 和 `CLONE_NOFOLLOW`。遇到 `EXDEV`、`ENOTSU
 - Unix（含 macOS）的 `physical_bytes` 按各项的 `blocks() * 512` 累加，共享 extent 可能被重复计入。
 - `estimated_saved_bytes` 取 `max(logical_bytes - physical_bytes, 0)`，只能估计稀疏分配带来的差额。即使 CoW 生效也可能为零，无法据此推算独占空间或删除后可回收的空间。
 
-## Wave 2 命令与接口
+## 命令与接口
 
 下表对照规划中的 CLI、MCP 工具 `flock_worktree` 的 `operation` 和 Hub HTTP API。对单个工作区操作时，MCP 的 `id` 和 HTTP 的 `{id}` 都取自 `WorktreeRecord.id`。
 
@@ -112,7 +112,7 @@ CLI 规划用 `--json` 输出结构化结果。下表列出常用选项与 MCP �
 }
 ```
 
-[Hub 返回类型](../crates/flock-core/src/types.rs#L792-L966)中的关键字段如下。
+[Hub 返回类型](../crates/flock-core/src/types.rs#L792-L968)中的关键字段如下。
 
 - `WorktreeStatusView` 含 `record`、`exists`、`dirty`、`is_merged`、`disk`，以及可选的 `current_branch` 和 `head_oid`。
 - `WorktreeMergeResult` 含 `id`、`merged`、`into_branch`、`head_oid` 和 `message`。
@@ -146,7 +146,7 @@ If 30 agents build the same Rust project in one `target` directory, they compete
 
 Give each parallel task a Git worktree with its own `target`. Flock clones existing build artifacts using copy-on-write (CoW) by default. On supported filesystems, copies initially share data blocks and allocate new blocks as writes diverge. Setting `CARGO_TARGET_DIR` to the same directory for every task reintroduces lock contention.
 
-The Git, filesystem and cleanup behavior below comes from [flock-worktree](../crates/flock-worktree/src). Room Chat, CLI, MCP and HTTP follow the Wave 2 interface design. Availability depends on your installed version.
+The Git, filesystem and cleanup behavior below comes from [flock-worktree](../crates/flock-worktree/src). Room Chat, CLI, MCP and HTTP interfaces are wired into the corresponding modules; availability depends on your installed version.
 
 ### Collaborate in Room Chat
 
@@ -217,7 +217,7 @@ The `disk` totals count files and links in the worktree, exclude directory metad
 - On Unix, including macOS, `physical_bytes` sums `blocks() * 512` per entry and can count shared extents more than once.
 - `estimated_saved_bytes` uses `max(logical_bytes - physical_bytes, 0)` to estimate the gap due to sparse allocation. It can be zero even with CoW and cannot tell you how many bytes the worktree owns exclusively or how much space removal will reclaim.
 
-### Wave 2 commands and APIs
+### Commands and APIs
 
 The table maps the planned CLI to the `operation` field of the `flock_worktree` MCP tool and the Hub HTTP API. For a single worktree, use `WorktreeRecord.id` as the MCP `id` or the HTTP `{id}`.
 
@@ -252,7 +252,7 @@ For example, `flock worktree gc --dry-run --merged-only --ttl-hours 24` previews
 }
 ```
 
-The [Hub response types](../crates/flock-core/src/types.rs#L792-L966) expose the following fields.
+The [Hub response types](../crates/flock-core/src/types.rs#L792-L968) expose the following fields.
 
 - `WorktreeStatusView` includes `record`, `exists`, `dirty`, `is_merged`, `disk` and optional `current_branch` and `head_oid`.
 - `WorktreeMergeResult` includes `id`, `merged`, `into_branch`, `head_oid` and `message`.
