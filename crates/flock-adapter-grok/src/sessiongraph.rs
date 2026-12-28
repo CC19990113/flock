@@ -13,16 +13,16 @@
 use crate::layout::{GROK_DISPLAY_NAME, GROK_PEER_ID, GrokLayout, validate_session_id};
 use crate::session_log::{
     AcpSessionMeta, BoundedJsonlLines, extract_record_time, extract_work_record_from_grok_log,
-    global_vscdb_has_composer, grok_fallback_id, load_acp_session_metadata, parse_grok_log_file,
-    read_global_vscdb_raw_event, read_workspace_vscdb_raw_event, resolve_project_cwd,
-    scan_global_vscdb_composers, scan_workspace_storage_composers, to_parsed_session,
+    global_vscdb_has_composer, grok_fallback_id, grok_scan_issue, load_acp_session_metadata,
+    parse_grok_log_file, read_global_vscdb_raw_event, read_workspace_vscdb_raw_event,
+    resolve_project_cwd, scan_global_vscdb_composers_with_issues,
+    scan_workspace_storage_composers_with_issues, to_parsed_session,
 };
 use flock_sessiongraph::{
     DiscoveredPayload, DiscoveredSession, DiscoveredWorkspace, ParseLimits, ParsedEntry,
-    ParsedSession, ScanHealth, ScanIssue, ScanOutcome, SessionGraphConfig, SessionGraphError,
+    ParsedSession, ScanIssue, ScanOutcome, SessionGraphConfig, SessionGraphError,
     SessionSourceScanner, WorkRecordRequest, WorkRecordResult,
 };
-use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -60,16 +60,128 @@ mod scan_health_tests {
     }
 
     #[test]
-    fn unreadable_sqlite_schema_is_reported() {
+    fn failed_snapshot_and_unreadable_sqlite_schema_are_reported() {
         let tmp = TempDir::new().unwrap();
         let layout = GrokLayout::from_roots(tmp.path(), tmp.path().join("cursor"));
         fs::create_dir_all(layout.projects_dir()).unwrap();
         let db = layout.global_state_db_path();
         fs::create_dir_all(db.parent().unwrap()).unwrap();
-        fs::write(&db, b"invalid database contents").unwrap();
+        // SQLite accepts an empty file as an empty DB, but snapshotting its header fails.
+        for contents in [b"".as_slice(), b"invalid database contents"] {
+            fs::write(&db, contents).unwrap();
+            let outcome = scan_grok_sessions_with_layout_health(&layout);
+            assert_eq!(outcome.health, ScanHealth::IoError);
+            assert_eq!(outcome.issues[0].path, db);
+        }
+    }
+
+    #[test]
+    fn failed_composer_queries_keep_jsonl_and_block_pruning() {
+        let tmp = TempDir::new().unwrap();
+        let layout = GrokLayout::from_roots(tmp.path(), tmp.path().join("cursor"));
+        let transcripts = layout.projects_dir().join("repo/agent-transcripts");
+        fs::create_dir_all(&transcripts).unwrap();
+        fs::write(transcripts.join("session.jsonl"), b"{}\n").unwrap();
+        let global = layout.global_state_db_path();
+        let workspace = layout.workspace_storage_dir().join("repo/state.vscdb");
+        for (db, table) in [(&global, "cursorDiskKV"), (&workspace, "ItemTable")] {
+            fs::create_dir_all(db.parent().unwrap()).unwrap();
+            // The schema is readable, but both composer queries need a value column.
+            rusqlite::Connection::open(db)
+                .unwrap()
+                .execute_batch(&format!("CREATE TABLE {table}(key TEXT)"))
+                .unwrap();
+        }
         let outcome = scan_grok_sessions_with_layout_health(&layout);
-        assert_eq!(outcome.health, ScanHealth::IoError);
+        assert_eq!(outcome.health, ScanHealth::Partial);
+        assert!(!outcome.is_complete());
+        assert_eq!(outcome.items.len(), 1);
+        for db in [global, workspace] {
+            assert!(outcome.issues.iter().any(|issue| issue.path == db));
+        }
+    }
+
+    #[test]
+    fn unreadable_workspace_preserves_previously_indexed_composer() {
+        let tmp = TempDir::new().unwrap();
+        let layout = GrokLayout::from_roots(tmp.path(), tmp.path().join("cursor"));
+        fs::create_dir_all(layout.projects_dir()).unwrap();
+        let db = layout.workspace_storage_dir().join("repo/state.vscdb");
+        fs::create_dir_all(db.parent().unwrap()).unwrap();
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch(
+                r#"CREATE TABLE ItemTable(key TEXT, value TEXT);
+                   INSERT INTO ItemTable VALUES ('composer.composerData',
+                   '{"allComposers":[{"composerId":"saved","name":"Saved"}]}');"#,
+            )
+            .unwrap();
+        let engine = flock_sessiongraph::SessionGraphEngine::with_scanners(
+            SessionGraphConfig::isolated(tmp.path().join("index.db")),
+            vec![Box::new(GrokSessionScanner::with_layout(layout))],
+        );
+        let index = || engine.index(Default::default()).unwrap();
+        assert_eq!(index().added, 1);
+        // Schema inspection still works, but the composer query fails.
+        let writer = rusqlite::Connection::open(&db).unwrap();
+        writer
+            .execute_batch("ALTER TABLE ItemTable RENAME COLUMN value TO data")
+            .unwrap();
+        let failed = index();
+        assert_eq!((failed.sessions, failed.removed), (1, 0));
+        assert_eq!(failed.failed[0].path, db.to_string_lossy());
+        writer
+            .execute_batch(
+                "ALTER TABLE ItemTable RENAME COLUMN data TO value;
+                 DELETE FROM ItemTable",
+            )
+            .unwrap();
+        assert_eq!(index().removed, 1);
+    }
+
+    #[test]
+    fn bad_composer_row_does_not_hide_later_sessions() {
+        let tmp = TempDir::new().unwrap();
+        let layout = GrokLayout::from_roots(tmp.path(), tmp.path().join("cursor"));
+        fs::create_dir_all(layout.projects_dir()).unwrap();
+        fs::create_dir_all(layout.global_storage_dir()).unwrap();
+        let db = layout.global_state_db_path();
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE cursorDiskKV(key TEXT, value TEXT);
+                 INSERT INTO cursorDiskKV VALUES ('composerData:bad', NULL), ('composerData:ok', '{}');",
+            )
+            .unwrap();
+        let outcome = scan_grok_sessions_with_layout_health(&layout);
+        assert_eq!(outcome.health, ScanHealth::Partial);
         assert_eq!(outcome.issues[0].path, db);
+        assert_eq!(outcome.items[0].id_fallback, "ok");
+    }
+
+    #[test]
+    fn health_scan_leaves_wal_source_without_sidecars() {
+        let tmp = TempDir::new().unwrap();
+        let layout = GrokLayout::from_roots(tmp.path(), tmp.path().join("cursor"));
+        fs::create_dir_all(layout.projects_dir()).unwrap();
+        fs::create_dir_all(layout.global_storage_dir()).unwrap();
+        let db = layout.global_state_db_path();
+        let writer = rusqlite::Connection::open(tmp.path().join("live.db")).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 CREATE TABLE cursorDiskKV(key TEXT, value TEXT);
+                 INSERT INTO cursorDiskKV VALUES ('composerData:alpha', '{}');",
+            )
+            .unwrap();
+        fs::copy(tmp.path().join("live.db"), &db).unwrap();
+        fs::copy(tmp.path().join("live.db-wal"), db.with_extension("vscdb-wal")).unwrap();
+        let outcome = scan_grok_sessions_with_layout_health(&layout);
+        assert!(outcome.is_complete(), "{:?}", outcome.issues);
+        assert_eq!(outcome.items.len(), 1);
+        assert_eq!(outcome.items[0].id_fallback, "alpha");
+        assert!(!db.with_extension("vscdb-shm").exists());
+        assert!(!db.with_extension("vscdb-journal").exists());
     }
 
     #[test]
@@ -310,18 +422,27 @@ fn read_jsonl_line_event(
 /// Scans only `<cursor_dir>/projects/*/agent-transcripts/**/*.jsonl` (primary CLI transcripts).
 pub fn scan_grok_sessions(cursor_dir: &Path) -> Vec<DiscoveredSession> {
     let (acp_by_id, acp_by_slug) = load_acp_session_metadata(cursor_dir);
-    scan_grok_jsonl_projects(cursor_dir, &acp_by_id, &acp_by_slug)
+    scan_grok_jsonl_projects(cursor_dir, &acp_by_id, &acp_by_slug, &mut Vec::new())
 }
 
 /// Scans both primary CLI JSONL transcripts and secondary read-only GUI `state.vscdb` stores.
 pub fn scan_grok_sessions_with_layout(layout: &GrokLayout) -> Vec<DiscoveredSession> {
+    scan_grok_sessions_with_layout_health(layout).items
+}
+
+/// Reports errors from the same directory walks and SQLite snapshots that supply the sessions.
+pub fn scan_grok_sessions_with_layout_health(
+    layout: &GrokLayout,
+) -> ScanOutcome<DiscoveredSession> {
+    let mut issues = Vec::new();
     let (acp_by_id, acp_by_slug) = load_acp_session_metadata(&layout.cursor_dir);
-    let mut found = scan_grok_jsonl_projects(&layout.cursor_dir, &acp_by_id, &acp_by_slug);
+    let mut found =
+        scan_grok_jsonl_projects(&layout.cursor_dir, &acp_by_id, &acp_by_slug, &mut issues);
 
     let mut seen_ids: HashSet<String> = found.iter().map(|d| d.id_fallback.clone()).collect();
 
     // Secondary: strictly read-only GUI `workspaceStorage` + `globalStorage/state.vscdb`.
-    let ws_meta = scan_workspace_storage_composers(&layout.user_data_dir);
+    let ws_meta = scan_workspace_storage_composers_with_issues(&layout.user_data_dir, &mut issues);
     let global_db_path = layout.global_state_db_path();
     let global_db_dir = layout.global_storage_dir();
     let limits = ParseLimits {
@@ -329,8 +450,13 @@ pub fn scan_grok_sessions_with_layout(layout: &GrokLayout) -> Vec<DiscoveredSess
         tool_call_chars: flock_sessiongraph::DEFAULT_TOOL_CALL_CHARS,
     };
 
-    let global_sessions =
-        scan_global_vscdb_composers(&global_db_path, &ws_meta, &seen_ids, &limits);
+    let global_sessions = scan_global_vscdb_composers_with_issues(
+        &global_db_path,
+        &ws_meta,
+        &seen_ids,
+        &limits,
+        &mut issues,
+    );
     for gs in global_sessions {
         let sid = gs.parsed_session.id.clone();
         if !seen_ids.insert(sid.clone()) {
@@ -404,26 +530,22 @@ pub fn scan_grok_sessions_with_layout(layout: &GrokLayout) -> Vec<DiscoveredSess
     }
 
     found.sort_by(|a, b| a.source_path.cmp(&b.source_path));
-    found
+    ScanOutcome::from_parts(found, issues, Some(layout.projects_dir()))
 }
 
-/// Scans Grok JSONL and read-only SQLite stores while retaining failures.
-pub fn scan_grok_sessions_with_layout_health(
-    layout: &GrokLayout,
-) -> ScanOutcome<DiscoveredSession> {
-    let items = scan_grok_sessions_with_layout(layout);
-    let mut issues = Vec::new();
-    audit_grok_projects(&layout.projects_dir(), &mut issues);
-    audit_grok_sqlite_stores(layout, &mut issues);
-    ScanOutcome::from_parts(items, issues, Some(layout.projects_dir()))
-}
-
-fn audit_grok_projects(root: &Path, issues: &mut Vec<ScanIssue>) {
+fn scan_grok_jsonl_projects(
+    cursor_dir: &Path,
+    acp_by_id: &HashMap<String, AcpSessionMeta>,
+    acp_by_slug: &HashMap<String, String>,
+    issues: &mut Vec<ScanIssue>,
+) -> Vec<DiscoveredSession> {
+    let mut found = Vec::new();
+    let root = &cursor_dir.join("projects");
     let projects = match fs::read_dir(root) {
         Ok(projects) => projects,
         Err(error) => {
             issues.push(grok_scan_issue(root, error));
-            return;
+            return found;
         }
     };
     for project in projects {
@@ -456,12 +578,30 @@ fn audit_grok_projects(root: &Path, issues: &mut Vec<ScanIssue>) {
             }
         };
         if metadata.is_dir() {
-            audit_grok_transcript_dir(&transcripts, MAX_TRANSCRIPTS_WALK_DEPTH, issues);
+            let slug = project.file_name().to_string_lossy().into_owned();
+            let cwd = resolve_project_cwd(&project_path, &slug, acp_by_slug);
+            collect_grok_jsonl_files(
+                &transcripts,
+                &cwd,
+                acp_by_id,
+                MAX_TRANSCRIPTS_WALK_DEPTH,
+                &mut found,
+                issues,
+            );
         }
     }
+    found.sort_by(|a, b| a.file_path.cmp(&b.file_path));
+    found
 }
 
-fn audit_grok_transcript_dir(dir: &Path, depth: u32, issues: &mut Vec<ScanIssue>) {
+fn collect_grok_jsonl_files(
+    dir: &Path,
+    project_cwd: &str,
+    acp_by_id: &HashMap<String, AcpSessionMeta>,
+    depth: u32,
+    out: &mut Vec<DiscoveredSession>,
+    issues: &mut Vec<ScanIssue>,
+) {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(error) => {
@@ -490,177 +630,25 @@ fn audit_grok_transcript_dir(dir: &Path, depth: u32, issues: &mut Vec<ScanIssue>
         }
         if file_type.is_dir() {
             if depth > 0 {
-                audit_grok_transcript_dir(&path, depth - 1, issues);
+                collect_grok_jsonl_files(&path, project_cwd, acp_by_id, depth - 1, out, issues);
             }
-        } else if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_symlink() {
             if let Err(error) = fs::metadata(&path) {
                 issues.push(grok_scan_issue(&path, error));
             }
-        } else if file_type.is_file()
-            && path.extension().and_then(|extension| extension.to_str()) == Some("jsonl")
-            && let Err(error) = fs::metadata(&path)
-        {
-            issues.push(grok_scan_issue(&path, error));
+            continue;
         }
-    }
-}
-
-fn audit_grok_sqlite_stores(layout: &GrokLayout, issues: &mut Vec<ScanIssue>) {
-    audit_grok_sqlite_file(&layout.global_state_db_path(), issues);
-    let root = layout.workspace_storage_dir();
-    let entries = match fs::read_dir(&root) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == ErrorKind::NotFound => return,
-        Err(error) => {
-            issues.push(grok_scan_issue(&root, error));
-            return;
+        if !file_type.is_file() || path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+            continue;
         }
-    };
-    for entry in entries {
-        let entry = match entry {
-            Ok(entry) => entry,
+        let metadata = match fs::metadata(&path) {
+            Ok(metadata) => metadata,
             Err(error) => {
-                issues.push(grok_scan_issue(&root, error));
+                issues.push(grok_scan_issue(&path, error));
                 continue;
             }
-        };
-        let path = entry.path();
-        match entry.file_type() {
-            Ok(file_type) if file_type.is_dir() => {
-                audit_grok_sqlite_file(&path.join("state.vscdb"), issues);
-            }
-            Ok(_) => {}
-            Err(error) => issues.push(grok_scan_issue(&path, error)),
-        }
-    }
-}
-
-fn audit_grok_sqlite_file(path: &Path, issues: &mut Vec<ScanIssue>) {
-    let metadata = match fs::metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == ErrorKind::NotFound => return,
-        Err(error) => {
-            issues.push(grok_scan_issue(path, error));
-            return;
-        }
-    };
-    if !metadata.is_file() {
-        issues.push(ScanIssue {
-            path: path.to_owned(),
-            health: ScanHealth::IoError,
-            message: "expected a regular SQLite database file".to_owned(),
-        });
-        return;
-    }
-    // SQLite may defer the first disk read until a statement touches the schema.
-    let probe = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .and_then(|conn| {
-        conn.busy_timeout(std::time::Duration::from_millis(50))?;
-        conn.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))
-    });
-    if let Err(error) = probe {
-        use rusqlite::ErrorCode;
-        let message = error.to_string();
-        let health = match error.sqlite_error_code() {
-            Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => ScanHealth::SharingViolation,
-            Some(ErrorCode::PermissionDenied | ErrorCode::AuthorizationForStatementDenied) => {
-                ScanHealth::PermissionDenied
-            }
-            _ => ScanHealth::IoError,
-        };
-        issues.push(ScanIssue {
-            path: path.to_owned(),
-            health,
-            message,
-        });
-    }
-}
-
-fn grok_scan_issue(path: &Path, error: std::io::Error) -> ScanIssue {
-    ScanIssue {
-        path: path.to_owned(),
-        health: flock_sessiongraph::scan::classify_scan_error(&error),
-        message: error.to_string(),
-    }
-}
-
-fn scan_grok_jsonl_projects(
-    cursor_dir: &Path,
-    acp_by_id: &HashMap<String, AcpSessionMeta>,
-    acp_by_slug: &HashMap<String, String>,
-) -> Vec<DiscoveredSession> {
-    let projects_root = cursor_dir.join("projects");
-    let projects = match fs::read_dir(&projects_root) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Vec::new(),
-        Err(_) => return Vec::new(),
-    };
-
-    let mut found = Vec::new();
-    for project in projects.flatten() {
-        let is_dir = project.file_type().map(|t| t.is_dir()).unwrap_or(false);
-        if !is_dir {
-            continue;
-        }
-        let project_slug = project.file_name().to_string_lossy().into_owned();
-        if project_slug.starts_with('.') {
-            continue;
-        }
-        let project_dir = project.path();
-        let transcripts_dir = project_dir.join("agent-transcripts");
-        if !transcripts_dir.is_dir() {
-            continue;
-        }
-        let resolved_cwd = resolve_project_cwd(&project_dir, &project_slug, acp_by_slug);
-        collect_grok_jsonl_files(
-            &transcripts_dir,
-            &resolved_cwd,
-            acp_by_id,
-            MAX_TRANSCRIPTS_WALK_DEPTH,
-            &mut found,
-        );
-    }
-
-    found.sort_by(|a, b| a.file_path.cmp(&b.file_path));
-    found
-}
-
-fn collect_grok_jsonl_files(
-    dir: &Path,
-    project_cwd: &str,
-    acp_by_id: &HashMap<String, AcpSessionMeta>,
-    depth: u32,
-    out: &mut Vec<DiscoveredSession>,
-) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with('.') {
-            continue;
-        }
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        let path = entry.path();
-        if file_type.is_dir() {
-            if depth > 0 {
-                collect_grok_jsonl_files(&path, project_cwd, acp_by_id, depth - 1, out);
-            }
-            continue;
-        }
-        if !file_type.is_file() {
-            continue;
-        }
-        if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
-            continue;
-        }
-        let Ok(metadata) = fs::metadata(&path) else {
-            continue;
         };
         let id_fallback = grok_fallback_id(&path);
         let workspace_fallback = acp_by_id

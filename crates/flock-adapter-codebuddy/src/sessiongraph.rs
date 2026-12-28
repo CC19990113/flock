@@ -12,10 +12,11 @@ use crate::layout::{
     CODEBUDDY_SESSIONGRAPH_DISPLAY_NAME, CODEBUDDY_SESSIONGRAPH_SOURCE_ID, CodeBuddyLayout,
     normalize_cmp_path, validate_session_id,
 };
+use crate::session_log::scan::{codebuddy_scan_issue, read_codebuddy_db_snapshot};
 use crate::session_log::{
     BoundedJsonlLines, CodeBuddyDbSnapshot, codebuddy_fallback_id, decode_workspace_slug,
     extract_work_record_from_codebuddy_log, header_session_id, parse_codebuddy_log_file,
-    read_codebuddy_db_raw_event, read_codebuddy_db_snapshot, time_field, to_parsed_session,
+    read_codebuddy_db_raw_event, time_field, to_parsed_session,
 };
 use flock_sessiongraph::{
     DiscoveredPayload, DiscoveredSession, DiscoveredWorkspace, ParseLimits, ParsedEntry,
@@ -25,7 +26,7 @@ use flock_sessiongraph::{
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::fs;
-use std::io::{BufRead, BufReader, ErrorKind};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 const MAX_PROJECT_WALK_DEPTH: u32 = 6;
@@ -74,6 +75,99 @@ mod scan_health_tests {
         let outcome = scan_codebuddy_sessions_with_layout_health(&layout);
         assert_eq!(outcome.health, ScanHealth::Partial);
         assert_eq!(outcome.issues[0].path, broken);
+    }
+
+    #[test]
+    fn missing_db_is_optional_but_snapshot_and_row_errors_block_pruning() {
+        let tmp = TempDir::new().unwrap();
+        let layout = CodeBuddyLayout::from_codebuddy_home(tmp.path());
+        fs::create_dir_all(layout.projects_dir()).unwrap();
+        let db = layout.db_path();
+        assert!(scan_codebuddy_sessions_with_layout_health(&layout).is_complete());
+
+        let check_failure = || {
+            let issue = read_codebuddy_db_snapshot(&db).unwrap_err();
+            assert_eq!(issue.path, db);
+            let outcome = scan_codebuddy_sessions_with_layout_health(&layout);
+            assert_eq!(outcome.health, ScanHealth::IoError);
+            assert_eq!(outcome.issues, [issue]);
+            assert!(!outcome.is_complete());
+        };
+        // An empty file cannot supply the header needed by the snapshot reader.
+        fs::write(&db, b"").unwrap();
+        check_failure();
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE conversations(id, workspace, title, created_at, last_message_at);
+                 INSERT INTO conversations VALUES (NULL, '/repo', 'title', 1, 2);",
+            )
+            .unwrap();
+        check_failure();
+    }
+
+    #[test]
+    fn failed_db_queries_keep_jsonl_and_block_pruning() {
+        let tmp = TempDir::new().unwrap();
+        let layout = CodeBuddyLayout::from_codebuddy_home(tmp.path());
+        let project = layout.projects_dir().join("repo");
+        fs::create_dir_all(&project).unwrap();
+        fs::write(project.join("session.jsonl"), b"{}\n").unwrap();
+        let db = layout.db_path();
+        let writer = rusqlite::Connection::open(&db).unwrap();
+        for schema in [
+            "CREATE TABLE conversations(id)",
+            "DROP TABLE conversations;
+             CREATE TABLE conversations(id, workspace, title, created_at, last_message_at);
+             CREATE TABLE conversation_runtime_sources(conversation_id)",
+            // The schema and statement are valid. Stepping the second row fails.
+            "DROP TABLE conversation_runtime_sources;
+             DROP TABLE conversations;
+             CREATE VIEW conversations(id, workspace, title, created_at, last_message_at) AS
+             SELECT 'first', '/repo', 'title', 1, 2 UNION ALL
+             SELECT 'second', '/repo', 'title', 1, abs(-9223372036854775808)",
+        ] {
+            writer.execute_batch(schema).unwrap();
+            let outcome = scan_codebuddy_sessions_with_layout_health(&layout);
+            assert_eq!(outcome.health, ScanHealth::Partial);
+            assert!(!outcome.is_complete());
+            assert_eq!(outcome.items.len(), 1);
+            assert_eq!(outcome.issues[0].path, db);
+        }
+    }
+
+    #[test]
+    fn unreadable_db_preserves_previously_indexed_conversation() {
+        let tmp = TempDir::new().unwrap();
+        let layout = CodeBuddyLayout::from_codebuddy_home(tmp.path());
+        fs::create_dir_all(layout.projects_dir()).unwrap();
+        let db = layout.db_path();
+        let writer = rusqlite::Connection::open(&db).unwrap();
+        writer
+            .execute_batch(
+                "CREATE TABLE conversations(id, workspace, title, created_at, last_message_at);
+                 INSERT INTO conversations VALUES ('saved', '/repo', 'Saved', 1, 2);",
+            )
+            .unwrap();
+        let engine = flock_sessiongraph::SessionGraphEngine::with_scanners(
+            SessionGraphConfig::isolated(tmp.path().join("index.db")),
+            vec![Box::new(CodeBuddySessionScanner::with_layout(layout))],
+        );
+        let index = || engine.index(Default::default()).unwrap();
+        assert_eq!(index().added, 1);
+        writer
+            .execute_batch("ALTER TABLE conversations RENAME COLUMN title TO name")
+            .unwrap();
+        let failed = index();
+        assert_eq!((failed.sessions, failed.removed), (1, 0));
+        assert_eq!(failed.failed[0].path, db.to_string_lossy());
+        writer
+            .execute_batch(
+                "ALTER TABLE conversations RENAME COLUMN name TO title;
+                 DELETE FROM conversations",
+            )
+            .unwrap();
+        assert_eq!(index().removed, 1);
     }
 
     #[test]
@@ -212,7 +306,7 @@ impl SessionSourceScanner for CodeBuddySessionScanner {
             return Ok(session.clone());
         }
         let layout = self.resolve_layout();
-        let db_snap = read_codebuddy_db_snapshot(&layout.db_path());
+        let db_snap = read_codebuddy_db_snapshot(&layout.db_path()).unwrap_or_default();
         let parsed = parse_codebuddy_log_file(&discovered.file_path)?;
 
         let sid = parsed
@@ -324,16 +418,33 @@ pub fn read_raw_event_with_layout(
 /// Scans `<codebuddy_home>/projects/**/*.jsonl` (primary CLI & IDE transcripts).
 pub fn scan_codebuddy_sessions(codebuddy_home: &Path) -> Vec<DiscoveredSession> {
     let layout = CodeBuddyLayout::from_codebuddy_home(codebuddy_home);
-    let db_snap = read_codebuddy_db_snapshot(&layout.db_path());
-    scan_codebuddy_jsonl_projects(codebuddy_home, &db_snap)
+    let db_snap = read_codebuddy_db_snapshot(&layout.db_path()).unwrap_or_default();
+    scan_codebuddy_jsonl_projects(codebuddy_home, &db_snap, &mut Vec::new())
 }
 
 /// Scans both `<codebuddy_home>/projects/**/*.jsonl` and strictly read-only `<codebuddy_home>/codebuddy.db`,
 /// deduplicating any conversation ID / `runtime_session_id` already backed by JSONL.
 pub fn scan_codebuddy_sessions_with_layout(layout: &CodeBuddyLayout) -> Vec<DiscoveredSession> {
+    scan_codebuddy_sessions_with_layout_health(layout).items
+}
+
+/// Reports errors from the same directory walk and SQLite snapshot that supply the sessions.
+pub fn scan_codebuddy_sessions_with_layout_health(
+    layout: &CodeBuddyLayout,
+) -> ScanOutcome<DiscoveredSession> {
+    scan_codebuddy_sessions_and_snapshot(layout).0
+}
+
+pub(crate) fn scan_codebuddy_sessions_and_snapshot(
+    layout: &CodeBuddyLayout,
+) -> (ScanOutcome<DiscoveredSession>, CodeBuddyDbSnapshot) {
+    let mut issues = Vec::new();
     let db_path = layout.db_path();
-    let db_snap = read_codebuddy_db_snapshot(&db_path);
-    let mut found = scan_codebuddy_jsonl_projects(&layout.codebuddy_home, &db_snap);
+    let db_snap = read_codebuddy_db_snapshot(&db_path).unwrap_or_else(|issue| {
+        issues.push(issue);
+        CodeBuddyDbSnapshot::default()
+    });
+    let mut found = scan_codebuddy_jsonl_projects(&layout.codebuddy_home, &db_snap, &mut issues);
 
     let mut seen_ids: HashSet<String> = HashSet::new();
     for d in &found {
@@ -398,134 +509,25 @@ pub fn scan_codebuddy_sessions_with_layout(layout: &CodeBuddyLayout) -> Vec<Disc
     }
 
     found.sort_by(|a, b| a.source_path.cmp(&b.source_path));
-    found
-}
-
-/// Scans CodeBuddy JSONL and its optional SQLite store while preserving scan failures.
-pub fn scan_codebuddy_sessions_with_layout_health(
-    layout: &CodeBuddyLayout,
-) -> ScanOutcome<DiscoveredSession> {
-    let items = scan_codebuddy_sessions_with_layout(layout);
-    let projects_root = layout.projects_dir();
-    let mut issues = Vec::new();
-    audit_codebuddy_jsonl_root(&projects_root, &mut issues);
-
-    // The database is optional. If present, verify that a private read-only
-    // snapshot can be opened; the normal scanner below performs the actual read.
-    let db_path = layout.db_path();
-    match fs::metadata(&db_path) {
-        Ok(metadata) if metadata.is_file() => {
-            if crate::session_log::open_sqlite_read_only(&db_path).is_none() {
-                issues.push(ScanIssue {
-                    path: db_path,
-                    health: flock_sessiongraph::ScanHealth::IoError,
-                    message: "unable to open CodeBuddy database read-only".to_owned(),
-                });
-            }
-        }
-        Ok(_) => issues.push(ScanIssue {
-            path: db_path,
-            health: flock_sessiongraph::ScanHealth::IoError,
-            message: "expected a regular SQLite database file".to_owned(),
-        }),
-        Err(error) if error.kind() == ErrorKind::NotFound => {}
-        Err(error) => issues.push(codebuddy_scan_issue(&db_path, error)),
-    }
-
-    ScanOutcome::from_parts(items, issues, Some(projects_root))
-}
-
-fn audit_codebuddy_jsonl_root(root: &Path, issues: &mut Vec<ScanIssue>) {
-    let entries = match fs::read_dir(root) {
-        Ok(entries) => entries,
-        Err(error) => {
-            issues.push(codebuddy_scan_issue(root, error));
-            return;
-        }
-    };
-    // The transcript walker starts inside each project, one level below this root.
-    audit_codebuddy_entries(root, entries, MAX_PROJECT_WALK_DEPTH + 1, issues);
-}
-
-fn audit_codebuddy_entries(
-    dir: &Path,
-    entries: fs::ReadDir,
-    depth: u32,
-    issues: &mut Vec<ScanIssue>,
-) {
-    for entry in entries {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(error) => {
-                issues.push(codebuddy_scan_issue(dir, error));
-                continue;
-            }
-        };
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with('.') {
-            continue;
-        }
-        let path = entry.path();
-        let file_type = match entry.file_type() {
-            Ok(file_type) => file_type,
-            Err(error) => {
-                issues.push(codebuddy_scan_issue(&path, error));
-                continue;
-            }
-        };
-        if file_type.is_dir() {
-            if depth > 0 {
-                match fs::read_dir(&path) {
-                    Ok(children) => audit_codebuddy_entries(&path, children, depth - 1, issues),
-                    Err(error) => issues.push(codebuddy_scan_issue(&path, error)),
-                }
-            }
-        } else if file_type.is_symlink() {
-            if let Err(error) = fs::metadata(&path) {
-                issues.push(codebuddy_scan_issue(&path, error));
-            }
-        } else if file_type.is_file()
-            && path.extension().and_then(|extension| extension.to_str()) == Some("jsonl")
-            && let Err(error) = fs::metadata(&path)
-        {
-            issues.push(codebuddy_scan_issue(&path, error));
-        }
-    }
-}
-
-fn codebuddy_scan_issue(path: &Path, error: std::io::Error) -> ScanIssue {
-    ScanIssue {
-        path: path.to_owned(),
-        health: flock_sessiongraph::scan::classify_scan_error(&error),
-        message: error.to_string(),
-    }
+    (
+        ScanOutcome::from_parts(found, issues, Some(layout.projects_dir())),
+        db_snap,
+    )
 }
 
 fn scan_codebuddy_jsonl_projects(
     codebuddy_home: &Path,
     db_snap: &CodeBuddyDbSnapshot,
+    issues: &mut Vec<ScanIssue>,
 ) -> Vec<DiscoveredSession> {
-    let projects_root = codebuddy_home.join("projects");
-    let projects = match fs::read_dir(&projects_root) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Vec::new(),
-        Err(_) => return Vec::new(),
-    };
-
     let mut found = Vec::new();
-    for project in projects.flatten() {
-        let is_dir = project.file_type().map(|t| t.is_dir()).unwrap_or(false);
-        if !is_dir {
-            continue;
-        }
-        let project_slug = project.file_name().to_string_lossy().into_owned();
-        if project_slug.starts_with('.') {
-            continue;
-        }
-        let project_dir = project.path();
-        let slug_cwd = decode_workspace_slug(&project_slug);
-        collect_codebuddy_jsonl_files(&project_dir, &slug_cwd, MAX_PROJECT_WALK_DEPTH, &mut found);
-    }
+    collect_codebuddy_jsonl_files(
+        &codebuddy_home.join("projects"),
+        None,
+        MAX_PROJECT_WALK_DEPTH + 1,
+        &mut found,
+        issues,
+    );
 
     for item in &mut found {
         item.id_fallback = transcript_id(item);
@@ -618,35 +620,66 @@ fn dedupe_transcripts(
 
 fn collect_codebuddy_jsonl_files(
     dir: &Path,
-    slug_cwd: &str,
+    slug_cwd: Option<&str>,
     depth: u32,
     out: &mut Vec<DiscoveredSession>,
+    issues: &mut Vec<ScanIssue>,
 ) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) => {
+            issues.push(codebuddy_scan_issue(dir, error));
+            return;
+        }
     };
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                issues.push(codebuddy_scan_issue(dir, error));
+                continue;
+            }
+        };
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.starts_with('.') {
             continue;
         }
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
         let path = entry.path();
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(error) => {
+                issues.push(codebuddy_scan_issue(&path, error));
+                continue;
+            }
+        };
         if file_type.is_dir() {
             if depth > 0 {
-                collect_codebuddy_jsonl_files(&path, slug_cwd, depth - 1, out);
+                // Only the first directory below projects encodes a workspace.
+                let cwd = match slug_cwd {
+                    Some(cwd) => cwd,
+                    None => &decode_workspace_slug(&name),
+                };
+                collect_codebuddy_jsonl_files(&path, Some(cwd), depth - 1, out, issues);
             }
             continue;
         }
-        if !file_type.is_file() {
+        if file_type.is_symlink() {
+            if let Err(error) = fs::metadata(&path) {
+                issues.push(codebuddy_scan_issue(&path, error));
+            }
             continue;
         }
-        if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+        if !file_type.is_file() || path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
             continue;
         }
-        let Ok(metadata) = fs::metadata(&path) else {
+        let metadata = match fs::metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                issues.push(codebuddy_scan_issue(&path, error));
+                continue;
+            }
+        };
+        let Some(slug_cwd) = slug_cwd else {
             continue;
         };
         out.push(DiscoveredSession {
@@ -678,9 +711,10 @@ fn locate_transcript(codebuddy_home: &Path, matches: impl Fn(&str) -> bool) -> O
     // Include the projects directory itself, then the same depth as discovery.
     collect_codebuddy_jsonl_files(
         &codebuddy_home.join("projects"),
-        "",
+        Some(""),
         MAX_PROJECT_WALK_DEPTH + 1,
         &mut candidates,
+        &mut Vec::new(),
     );
     candidates.sort_by(preferred_transcript);
     candidates
@@ -691,7 +725,7 @@ fn locate_transcript(codebuddy_home: &Path, matches: impl Fn(&str) -> bool) -> O
 
 fn locate_codebuddy_session_or_db(layout: &CodeBuddyLayout, session_id: &str) -> Option<PathBuf> {
     let db_path = layout.db_path();
-    let db_snap = read_codebuddy_db_snapshot(&db_path);
+    let db_snap = read_codebuddy_db_snapshot(&db_path).unwrap_or_default();
     let target = conversation_identity(&db_snap, session_id);
     locate_transcript(&layout.codebuddy_home, |id| {
         conversation_identity(&db_snap, id) == target
@@ -973,7 +1007,7 @@ mod tests {
              INSERT INTO conversations VALUES ('conversation', '/repo', 'title', 1700000000.125, '2023-11-14T22:13:21Z', 'current');"
         ).unwrap();
         drop(db);
-        let snap = read_codebuddy_db_snapshot(&layout.db_path());
+        let snap = read_codebuddy_db_snapshot(&layout.db_path()).unwrap();
         assert_eq!(snap.conversations[0].created_at, 1_700_000_000_125);
         assert_eq!(snap.conversations[0].last_message_at, 1_700_000_001_000);
         for found in [

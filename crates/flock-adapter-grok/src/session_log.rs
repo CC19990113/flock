@@ -11,10 +11,10 @@ use crate::layout::GROK_PEER_ID;
 use chrono::DateTime;
 use flock_sessiongraph::parse::format_tool_result_text;
 use flock_sessiongraph::{
-    ParseLimits, ParsedEntry, ParsedSession, WorkRecordRequest, WorkRecordResult, WorkRecordStep,
-    WorkStepKind,
+    ParseLimits, ParsedEntry, ParsedSession, ScanHealth, ScanIssue, WorkRecordRequest,
+    WorkRecordResult, WorkRecordStep, WorkStepKind,
 };
-use rusqlite::{Connection, types::ValueRef};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, types::ValueRef};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
@@ -980,17 +980,57 @@ pub struct WorkspaceComposerMeta {
 /// Opens a SQLite DB strictly read-only (`SQLITE_OPEN_READ_ONLY`), returning `None` if
 /// missing, locked, encrypted, or corrupt.
 pub fn open_sqlite_read_only(db_path: &Path) -> Option<Connection> {
-    let conn = sqlite_snapshot::open(db_path)?;
-    let _ = conn.busy_timeout(Duration::from_millis(50));
-    // Probe schema readability so encrypted/corrupt DBs fail fast and get skipped.
-    let ok = conn
-        .query_row(
-            "SELECT count(*) FROM sqlite_master WHERE type='table'",
-            [],
-            |row| row.get::<_, i64>(0),
+    read_grok_snapshot(db_path, |conn| {
+        conn.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))?;
+        Ok(Some(conn))
+    })
+    .ok()
+    .flatten()
+}
+
+pub(crate) fn grok_scan_issue(path: &Path, error: io::Error) -> ScanIssue {
+    ScanIssue {
+        path: path.to_owned(),
+        health: flock_sessiongraph::scan::classify_scan_error(&error),
+        message: error.to_string(),
+    }
+}
+
+fn grok_sqlite_issue(path: &Path, error: rusqlite::Error) -> ScanIssue {
+    let health = match error.sqlite_error_code() {
+        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => ScanHealth::SharingViolation,
+        Some(ErrorCode::PermissionDenied | ErrorCode::AuthorizationForStatementDenied) => {
+            ScanHealth::PermissionDenied
+        }
+        _ => ScanHealth::IoError,
+    };
+    ScanIssue {
+        path: path.to_owned(),
+        health,
+        message: error.to_string(),
+    }
+}
+
+// Only an absent optional store counts as empty. Once observed, a failed
+// snapshot (including a racing deletion) must prevent pruning.
+fn read_grok_snapshot<T: Default>(
+    path: &Path,
+    read: impl FnOnce(Connection) -> rusqlite::Result<T>,
+) -> Result<T, ScanIssue> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(T::default()),
+        Err(error) => return Err(grok_scan_issue(path, error)),
+        Ok(_) => {}
+    }
+    let conn = sqlite_snapshot::open(path).ok_or_else(|| {
+        grok_scan_issue(
+            path,
+            io::Error::other("unable to open Grok SQLite snapshot"),
         )
-        .is_ok();
-    ok.then_some(conn)
+    })?;
+    conn.busy_timeout(Duration::from_millis(50))
+        .and_then(|()| read(conn))
+        .map_err(|error| grok_sqlite_issue(path, error))
 }
 
 fn sqlite_table_exists(conn: &Connection, table_name: &str) -> bool {
@@ -1010,22 +1050,53 @@ fn value_ref_to_string(v: ValueRef<'_>) -> Option<String> {
     }
 }
 
+fn composer_value(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<String> {
+    let value = row.get_ref(index)?;
+    value_ref_to_string(value).ok_or_else(|| {
+        rusqlite::Error::InvalidColumnType(index, "value".to_owned(), value.data_type())
+    })
+}
+
 /// Scans `Cursor/User/workspaceStorage/*/workspace.json` + `state.vscdb` (`ItemTable` key
 /// `composer.composerData`) strictly read-only, skipping any missing/locked/encrypted DBs.
 pub fn scan_workspace_storage_composers(
     user_data_dir: &Path,
 ) -> HashMap<String, WorkspaceComposerMeta> {
+    scan_workspace_storage_composers_with_issues(user_data_dir, &mut Vec::new())
+}
+
+pub(crate) fn scan_workspace_storage_composers_with_issues(
+    user_data_dir: &Path,
+    issues: &mut Vec<ScanIssue>,
+) -> HashMap<String, WorkspaceComposerMeta> {
     let mut map = HashMap::new();
     let ws_root = user_data_dir.join("User").join("workspaceStorage");
-    let Ok(entries) = fs::read_dir(&ws_root) else {
-        return map;
+    let entries = match fs::read_dir(&ws_root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return map,
+        Err(error) => {
+            issues.push(grok_scan_issue(&ws_root, error));
+            return map;
+        }
     };
 
-    for entry in entries.flatten() {
-        if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-            continue;
-        }
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                issues.push(grok_scan_issue(&ws_root, error));
+                continue;
+            }
+        };
         let ws_dir = entry.path();
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => {}
+            Ok(_) => continue,
+            Err(error) => {
+                issues.push(grok_scan_issue(&ws_dir, error));
+                continue;
+            }
+        }
         let ws_name = entry.file_name().to_string_lossy().into_owned();
         let ws_json_path = ws_dir.join("workspace.json");
         let cwd = read_small_json(&ws_json_path)
@@ -1038,21 +1109,27 @@ pub fn scan_workspace_storage_composers(
             .unwrap_or_default();
 
         let db_path = ws_dir.join("state.vscdb");
-        let Some(conn) = open_sqlite_read_only(&db_path) else {
-            continue;
+        let raw_composer_data = match read_grok_snapshot(&db_path, |conn| {
+            conn.query_row(
+                "SELECT value FROM ItemTable WHERE key = 'composer.composerData' LIMIT 1",
+                [],
+                |row| composer_value(row, 0),
+            )
+            .optional()
+        }) {
+            Ok(Some(data)) => data,
+            Ok(None) => continue,
+            Err(issue) => {
+                issues.push(issue);
+                continue;
+            }
         };
-        if !sqlite_table_exists(&conn, "ItemTable") {
-            continue;
-        }
-        let Ok(raw_composer_data) = conn.query_row(
-            "SELECT value FROM ItemTable WHERE key = 'composer.composerData' LIMIT 1",
-            [],
-            |row| value_ref_to_string(row.get_ref(0)?).ok_or(rusqlite::Error::InvalidQuery),
-        ) else {
-            continue;
-        };
-        let Ok(val) = serde_json::from_str::<Value>(&raw_composer_data) else {
-            continue;
+        let val = match serde_json::from_str::<Value>(&raw_composer_data) {
+            Ok(value) => value,
+            Err(error) => {
+                issues.push(grok_scan_issue(&db_path, io::Error::other(error)));
+                continue;
+            }
         };
         let Some(composers) = val.get("allComposers").and_then(Value::as_array) else {
             continue;
@@ -1141,58 +1218,70 @@ pub fn scan_global_vscdb_composers(
     skip_ids: &HashSet<String>,
     limits: &ParseLimits,
 ) -> Vec<GlobalComposerSession> {
-    let Some(conn) = open_sqlite_read_only(db_path) else {
-        return Vec::new();
-    };
-    if !sqlite_table_exists(&conn, "cursorDiskKV") {
-        return Vec::new();
-    }
+    scan_global_vscdb_composers_with_issues(db_path, ws_meta, skip_ids, limits, &mut Vec::new())
+}
 
-    let Ok(mut stmt) =
-        conn.prepare("SELECT key, value FROM cursorDiskKV WHERE key LIKE 'composerData:%'")
-    else {
-        return Vec::new();
-    };
-    let Ok(rows) = stmt.query_map([], |row| {
-        let key: String = row.get(0)?;
-        let val = value_ref_to_string(row.get_ref(1)?).unwrap_or_default();
-        Ok((key, val))
-    }) else {
-        return Vec::new();
-    };
-
+pub(crate) fn scan_global_vscdb_composers_with_issues(
+    db_path: &Path,
+    ws_meta: &HashMap<String, WorkspaceComposerMeta>,
+    skip_ids: &HashSet<String>,
+    limits: &ParseLimits,
+    issues: &mut Vec<ScanIssue>,
+) -> Vec<GlobalComposerSession> {
     let mut out = Vec::new();
-    for (key, raw_val) in rows.flatten() {
-        let Some(cid_from_key) = key.strip_prefix("composerData:") else {
-            continue;
-        };
-        let Ok(comp_val) = serde_json::from_str::<Value>(&raw_val) else {
-            continue;
-        };
-        let cid = comp_val
-            .get("composerId")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(cid_from_key)
-            .to_owned();
+    let result = read_grok_snapshot(db_path, |conn| {
+        let mut stmt =
+            conn.prepare("SELECT key, value FROM cursorDiskKV WHERE key LIKE 'composerData:%'")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, composer_value(row, 1)?))
+        })?;
+        for row in rows {
+            let (key, raw_val) = match row {
+                Ok(pair) => pair,
+                Err(error) => {
+                    issues.push(grok_sqlite_issue(db_path, error));
+                    continue;
+                }
+            };
+            let Some(cid_from_key) = key.strip_prefix("composerData:") else {
+                continue;
+            };
+            let comp_val = match serde_json::from_str::<Value>(&raw_val) {
+                Ok(value) => value,
+                Err(error) => {
+                    issues.push(grok_scan_issue(db_path, io::Error::other(error)));
+                    continue;
+                }
+            };
+            let cid = comp_val
+                .get("composerId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(cid_from_key)
+                .to_owned();
 
-        if skip_ids.contains(&cid) {
-            continue;
-        }
+            if skip_ids.contains(&cid) {
+                continue;
+            }
 
-        if let Some(session) = build_global_composer_session(
-            &conn,
-            &cid,
-            &comp_val,
-            raw_val.len(),
-            ws_meta.get(&cid),
-            limits,
-        ) {
-            out.push(session);
+            match build_global_composer_session(
+                &conn,
+                &cid,
+                &comp_val,
+                raw_val.len(),
+                ws_meta.get(&cid),
+                limits,
+            ) {
+                Ok(session) => out.push(session),
+                Err(error) => issues.push(grok_sqlite_issue(db_path, error)),
+            }
         }
+        Ok(())
+    });
+    if let Err(issue) = result {
+        issues.push(issue);
     }
-
     out
 }
 
@@ -1479,15 +1568,9 @@ pub fn read_global_vscdb_composer_log(db_path: &Path, session_id: &str) -> Resul
         max_entry_chars: flock_sessiongraph::DEFAULT_MAX_ENTRY_CHARS,
         tool_call_chars: flock_sessiongraph::DEFAULT_TOOL_CALL_CHARS,
     };
-    let session = build_global_composer_session(
-        &conn,
-        session_id,
-        &comp_val,
-        raw_val.len(),
-        None,
-        &limits,
-    )
-    .ok_or_else(|| format!("failed to parse composerData:{session_id}"))?;
+    let session =
+        build_global_composer_session(&conn, session_id, &comp_val, raw_val.len(), None, &limits)
+            .map_err(|error| format!("failed to read composerData:{session_id}: {error}"))?;
     Ok(session.parsed_log)
 }
 
@@ -1498,7 +1581,7 @@ fn build_global_composer_session(
     composer_bytes: usize,
     ws_meta: Option<&WorkspaceComposerMeta>,
     limits: &ParseLimits,
-) -> Option<GlobalComposerSession> {
+) -> rusqlite::Result<GlobalComposerSession> {
     let title = comp_val
         .get("name")
         .and_then(Value::as_str)
@@ -1523,7 +1606,7 @@ fn build_global_composer_session(
         .filter(|c| !c.trim().is_empty())
         .unwrap_or_default();
 
-    let ordered_bubbles = ordered_bubbles(conn, composer_id, comp_val).ok()?;
+    let ordered_bubbles = ordered_bubbles(conn, composer_id, comp_val)?;
 
     let mut payload_bytes = composer_bytes;
     let mut entries: Vec<GrokLogEntry> = Vec::new();
@@ -1730,7 +1813,7 @@ fn build_global_composer_session(
         limits,
     );
 
-    Some(GlobalComposerSession {
+    Ok(GlobalComposerSession {
         parsed_log,
         parsed_session,
         payload_bytes,
