@@ -5,7 +5,8 @@ use axum::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         Path, State,
     },
-    response::IntoResponse,
+    http::StatusCode,
+    response::{IntoResponse, Response},
 };
 use flock_core::{
     now_unix_secs, FlockError, Result, RunState, SessionFilter, SessionRef, SessionsBatchPayload,
@@ -275,8 +276,21 @@ pub async fn ws_adapter_handler(
     Path(peer_id): Path<String>,
     ws: WebSocketUpgrade,
     State(state): State<Arc<HubState>>,
-) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_adapter_socket(socket, peer_id, state))
+) -> Response {
+    if peer_id.is_empty() || peer_id.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+
+    let canonical_peer_id = match state.store.resolve_peer(&peer_id) {
+        Ok(Some(peer)) => peer.id,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(err) => {
+            tracing::warn!(requested_peer = %peer_id, error = %err, "failed to resolve adapter peer");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+
+    ws.on_upgrade(move |socket| handle_adapter_socket(socket, canonical_peer_id, state))
 }
 
 async fn handle_adapter_socket(socket: WebSocket, peer_id: String, state: Arc<HubState>) {
@@ -306,22 +320,22 @@ async fn handle_adapter_socket(socket: WebSocket, peer_id: String, state: Arc<Hu
     let ping_every = state.ws_bus.ping_interval();
     let pong_timeout = state.ws_bus.pong_timeout();
     let mut last_inbound = tokio::time::Instant::now();
-    let mut next_ping = tokio::time::Instant::now() + ping_every;
+    let mut next_ping = last_inbound + ping_every;
+    let mut resume_pending = false;
 
     loop {
+        // Subscribe before reading the flag so a concurrent wake cannot be missed.
+        let sleep_changed = state.sleep_wake_notify.notified();
+        let was_sleeping = state.is_sleeping();
+        // A ready socket or queued message can win select over the wake notification.
+        // Keep the watchdog disarmed until the wake ping gets its turn.
+        resume_pending |= was_sleeping;
         let watchdog_deadline = last_inbound + pong_timeout;
         let ping_select = async {
-            if state.is_sleeping() {
-                state.sleep_wake_notify.notified().await;
-            } else {
+            if was_sleeping {
+                sleep_changed.await;
+            } else if !resume_pending {
                 tokio::time::sleep_until(next_ping).await;
-            }
-        };
-        let watchdog_select = async {
-            if state.is_sleeping() {
-                std::future::pending::<()>().await;
-            } else {
-                tokio::time::sleep_until(watchdog_deadline).await;
             }
         };
         tokio::select! {
@@ -329,18 +343,25 @@ async fn handle_adapter_socket(socket: WebSocket, peer_id: String, state: Arc<Hu
                 let _ = ws_tx.send(Message::Close(None)).await;
                 break;
             }
-            _ = watchdog_select => {
+            _ = tokio::time::sleep_until(watchdog_deadline), if !resume_pending => {
+                // Sleep may have started while this timer was already armed.
+                if state.is_sleeping() {
+                    continue;
+                }
                 tracing::warn!(peer = %peer_id, "adapter WS keepalive timeout; closing dead socket");
                 let _ = ws_tx.send(Message::Close(None)).await;
                 break;
             }
             _ = ping_select => {
                 if state.is_sleeping() {
-                    last_inbound = tokio::time::Instant::now();
-                    next_ping = tokio::time::Instant::now() + ping_every;
                     continue;
                 }
-                next_ping = tokio::time::Instant::now() + ping_every;
+                let now = tokio::time::Instant::now();
+                if resume_pending {
+                    last_inbound = now;
+                    resume_pending = false;
+                }
+                next_ping = now + ping_every;
                 let ping_msg = WsAdapterMessage::Ping { ts: now_unix_secs() };
                 if let Ok(text) = serde_json::to_string(&ping_msg)
                     && ws_tx.send(Message::Text(text.into())).await.is_err()
@@ -900,14 +921,107 @@ mod sessiongraph_tests {
 }
 
 #[cfg(test)]
-mod rpc_tests {
+mod adapter_tests {
+    use super::*;
+    use crate::state::sessiongraph_tests::{fixture, serve};
+    use tokio::time::timeout;
+    use tokio_tungstenite::connect_async;
+
+    async fn adapter_url(state: &Arc<HubState>) -> String {
+        let router = axum::Router::new()
+            .route(
+                "/ws/adapter/{peer_id}",
+                axum::routing::get(ws_adapter_handler),
+            )
+            .with_state(Arc::clone(state));
+        format!("ws://{}/ws/adapter", serve(router).await)
+    }
+
+    #[tokio::test]
+    async fn adapter_upgrade_resolves_aliases_and_rejects_invalid_peers() {
+        let (_dir, state) = fixture(|| {});
+        let mut peer = state.store.get_peer("dsh").unwrap().unwrap();
+        peer.aliases.push("desktop".into());
+        state.store.upsert_peer(&peer).unwrap();
+        let url = adapter_url(&state).await;
+        let (_socket, _) = connect_async(format!("{url}/@DESKTOP")).await.unwrap();
+        timeout(Duration::from_secs(2), state.queue_notify.notified())
+            .await
+            .unwrap();
+        let active = state.ws_bus.get_handle("dsh").await.unwrap();
+        assert_eq!(active.peer_id, "dsh");
+        assert!(!state.ws_bus.is_connected("@DESKTOP").await);
+
+        for (invalid, status) in [
+            ("unregistered", StatusCode::NOT_FOUND),
+            ("%20", StatusCode::BAD_REQUEST),
+            ("dsh%0A", StatusCode::BAD_REQUEST),
+        ] {
+            assert!(matches!(
+                connect_async(format!("{url}/{invalid}")).await,
+                Err(tokio_tungstenite::tungstenite::Error::Http(res)) if res.status() == status
+            ));
+        }
+        assert!(state.ws_bus.is_active_connection("dsh", active.conn_id).await);
+    }
+
+    #[tokio::test]
+    async fn adapter_gets_a_fresh_watchdog_window_after_sleep() {
+        let (_dir, mut state) = fixture(|| {});
+        let ping = Duration::from_millis(200);
+        let watchdog = Duration::from_millis(350);
+        Arc::get_mut(&mut state).unwrap().ws_bus =
+            Arc::new(WsAdapterBus::with_keepalive(ping, watchdog));
+        let url = adapter_url(&state).await;
+        let (mut socket, _) = connect_async(format!("{url}/dsh")).await.unwrap();
+
+        // Sleep after the first ping, when the old watchdog is due before the next ping.
+        let first = timeout(Duration::from_secs(2), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(first.is_text());
+        state.sleeping.store(true, Ordering::Release);
+        state.sleep_wake_notify.notify_waiters();
+        assert!(
+            timeout(watchdog + ping, socket.next()).await.is_err(),
+            "frame during sleep"
+        );
+        state.wake_from_sleep().await;
+        // Queue a frame in the same turn as the wake notification. Either branch
+        // may win select, but both the wake ping and the next periodic ping are due.
+        state
+            .ws_bus
+            .send_message("dsh", WsAdapterMessage::Ping { ts: now_unix_secs() })
+            .await
+            .unwrap();
+
+        // Withhold the pong so a stale deadline would close the connection.
+        for _ in 0..3 {
+            let frame = timeout(Duration::from_secs(2), socket.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert!(frame.is_text(), "expected a ping, got {frame:?}");
+            assert!(matches!(
+                serde_json::from_str(frame.to_text().unwrap()).unwrap(),
+                WsAdapterMessage::Ping { .. }
+            ));
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod rpc_tests {
     use super::*;
 
-    fn channel() -> (AdapterHandle, mpsc::Receiver<WsAdapterMessage>) {
+    pub(crate) fn channel(peer_id: &str) -> (AdapterHandle, mpsc::Receiver<WsAdapterMessage>) {
         let (tx, rx) = mpsc::channel(1);
         let handle = AdapterHandle {
             conn_id: Uuid::new_v4(),
-            peer_id: "local".into(),
+            peer_id: peer_id.into(),
             tx,
             pending_rpcs: Default::default(),
             adapter_version: None,
@@ -921,7 +1035,7 @@ mod rpc_tests {
     #[tokio::test]
     async fn rpc_deadline_and_replacement_interrupt_a_full_queue() {
         let bus = WsAdapterBus::new();
-        let (handle, mut rx) = channel();
+        let (handle, mut rx) = channel("local");
         bus.register("local".into(), handle.clone()).await;
         handle
             .tx
@@ -937,7 +1051,7 @@ mod rpc_tests {
 
         let mut waiting = rpc(Duration::from_secs(30));
         assert!(futures_util::poll!(&mut waiting).is_pending());
-        let (next, _next_rx) = channel();
+        let (next, _next_rx) = channel("local");
         bus.register("local".into(), next).await;
         let err = tokio::time::timeout(Duration::from_secs(2), waiting)
             .await
