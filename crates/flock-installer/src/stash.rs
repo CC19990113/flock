@@ -52,12 +52,37 @@ impl Default for StashState {
 
 pub fn load_stash(paths: &InstallerPaths) -> Result<StashState> {
     let path = paths.stash_path();
-    if !path.exists() {
+    if !path.try_exists()? {
         return Ok(StashState::default());
     }
     let raw = fs::read_to_string(&path)?;
-    serde_json::from_str(&raw)
-        .map_err(|e| FlockError::Storage(format!("failed to parse {}: {e}", path.display())))
+    let stash: StashState = serde_json::from_str(&raw)
+        .map_err(|e| FlockError::Storage(format!("failed to parse {}: {e}", path.display())))?;
+    if !matches!(stash.version, 1 | 2) {
+        return Err(FlockError::Storage(format!(
+            "unsupported stash version {}",
+            stash.version
+        )));
+    }
+    Ok(stash)
+}
+
+// The registered adapters mirror ownership metadata into the legacy fields.
+pub(crate) fn check_record<T: serde::de::DeserializeOwned + PartialEq>(
+    stash: &StashState,
+    id: &str,
+    legacy: Option<&T>,
+) -> Result<()> {
+    if let Some(value) = stash.adapters.get(id) {
+        let record: T = serde_json::from_value(value.clone())
+            .map_err(|_| FlockError::Storage(format!("invalid {id} stash record")))?;
+        if legacy != Some(&record) {
+            return Err(FlockError::Storage(format!(
+                "inconsistent {id} stash records"
+            )));
+        }
+    }
+    Ok(())
 }
 
 pub fn save_stash(paths: &InstallerPaths, stash: &StashState) -> Result<()> {
@@ -76,12 +101,16 @@ pub fn allocate_backup_dir(paths: &InstallerPaths) -> Result<PathBuf> {
     let ts = Utc::now().format("%Y%m%dT%H%M%S%3fZ").to_string();
     let mut candidate = base.join(&ts);
     let mut counter = 1u32;
-    while candidate.exists() {
-        candidate = base.join(format!("{ts}-{counter}"));
-        counter += 1;
+    loop {
+        match fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                candidate = base.join(format!("{ts}-{counter}"));
+                counter += 1;
+            }
+            Err(e) => return Err(e.into()),
+        }
     }
-    fs::create_dir_all(&candidate)?;
-    Ok(candidate)
 }
 
 /// Atomically writes `bytes` to `dest` via a sibling temp file + rename.
