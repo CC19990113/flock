@@ -44,11 +44,11 @@ export function useConnection(options: ConnectionOptions) {
 
     async function connect() {
       if (inactive() || socket) return;
-      if (isTauriEnv() && (!getAuthToken() || !hasAdminToken())) {
-        await initDaemonUrls();
-        if (inactive()) return;
-      }
       try {
+        if (isTauriEnv() && (!getAuthToken() || !hasAdminToken())) {
+          await initDaemonUrls();
+          if (inactive()) return;
+        }
         socket = new WebSocket(getWsUrl());
       } catch {
         reconnect();
@@ -95,7 +95,9 @@ export function useConnection(options: ConnectionOptions) {
     }
 
     let stopPolling: (() => void) | undefined;
-    void initDaemonUrls().then(() => {
+    void initDaemonUrls().catch(() => {
+      if (!inactive()) setReconnecting(true);
+    }).then(() => {
       if (inactive()) return;
       if (!isTauriEnv()) {
         setWebUnlockReady(true);

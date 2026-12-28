@@ -1,6 +1,6 @@
 use crate::{WorktreeCowBackend as Backend, WorktreeError as Error, *};
 use std::{
-    borrow::Borrow,
+    borrow::{Borrow, Cow},
     collections::{BTreeMap, HashMap, HashSet},
     fs,
     io::{ErrorKind, Write},
@@ -113,6 +113,13 @@ fn commit_id(dir: &Path, reference: &str) -> Result<String> {
     if reference.is_empty() || reference.starts_with('-') || reference.contains('\0') {
         return Err(Error::InvalidRef(reference.into()));
     }
+    // :/pattern already searches commits. A peel suffix would become part of the regex.
+    if reference.starts_with(":/") {
+        return git(
+            dir,
+            &["rev-parse", "--verify", "--end-of-options", reference],
+        );
+    }
     git(
         dir,
         &[
@@ -122,6 +129,10 @@ fn commit_id(dir: &Path, reference: &str) -> Result<String> {
             &format!("{reference}^{{commit}}"),
         ],
     )
+}
+
+fn relative_base(reference: &str) -> bool {
+    reference.contains(['~', '^', '@', ':'])
 }
 
 fn branch_name(dir: &Path, name: &str) -> Result<()> {
@@ -275,6 +286,14 @@ fn checkout(root: &Path, dir: &Path) -> Result<Option<Backend>> {
     Ok(backend)
 }
 
+fn artifact_key(name: &str, fold_case: bool) -> Cow<'_, str> {
+    if fold_case {
+        Cow::Owned(name.to_lowercase())
+    } else {
+        Cow::Borrowed(name)
+    }
+}
+
 // A tracked directory is part of the checkout, never a source of build
 // artifacts. Include staged deletions and paths omitted by sparse checkout.
 fn apply_artifacts(
@@ -287,14 +306,18 @@ fn apply_artifacts(
     if modes.is_empty() {
         return Ok(Vec::new());
     }
-    let mut tracked = HashSet::new();
+    // Both checkouts have a .git entry. Probe the volumes, not the OS or
+    // core.ignorecase, since the destination may be on another filesystem.
+    let fold_case = root.join(".GIT").try_exists()? || dir.join(".GIT").try_exists()?;
+    let mut untracked: HashSet<_> = modes
+        .keys()
+        .map(|rel| artifact_key(rel, fold_case))
+        .collect();
     for repo in [root, dir] {
         for raw in records(&bytes(repo, &["ls-files", "-z", "--with-tree=HEAD"])?) {
             for ancestor in path_from_bytes(raw)?.ancestors() {
-                if let Some(name) = ancestor.to_str()
-                    && let Some((key, _)) = modes.get_key_value(name)
-                {
-                    tracked.insert(key.as_str());
+                if let Some(name) = ancestor.to_str() {
+                    untracked.remove(artifact_key(name, fold_case).as_ref());
                 }
             }
         }
@@ -303,10 +326,10 @@ fn apply_artifacts(
     for (rel, &requested) in &modes {
         let src = root.join(rel);
         let dest = dir.join(rel);
-        let mode = if tracked.contains(rel.as_str()) {
-            Skip
-        } else {
+        let mode = if untracked.contains(&artifact_key(rel, fold_case)) {
             requested
+        } else {
+            Skip
         };
         if matches!(mode, Cow | Symlink) {
             // Never traverse a symlink installed by Git on a different base.
@@ -390,9 +413,9 @@ pub fn create_worktree(
     let oid = commit_id(&root, &base)?;
     if base == "HEAD" {
         base = git(&root, &["branch", "--show-current"])?;
-        if base.is_empty() {
-            base = oid.clone();
-        }
+    }
+    if base.is_empty() || relative_base(&base) {
+        base = oid.clone();
     }
     let path = destination(&root, req)?;
     git(
@@ -511,15 +534,29 @@ fn is_ancestor(dir: &Path, oid: &str, base: &str) -> Result<bool> {
 }
 
 fn merged(dir: &Path, oid: &str, base: Option<&str>) -> Result<bool> {
-    let target = match base {
+    let recorded;
+    let name = match base {
         None | Some("HEAD") => {
-            if let Some(info) = metadata(dir)? {
-                commit_id(dir, &info.base_ref)?
-            } else {
-                commit_id(&worktrees(dir)?[0].path, "HEAD")?
-            }
+            recorded = metadata(dir)?;
+            recorded
+                .as_ref()
+                .map_or("HEAD", |info| info.base_ref.as_str())
         }
-        Some(name) => commit_id(dir, name)?,
+        Some(name) => name,
+    };
+    // Legacy metadata and explicit overrides can still contain e.g. @ or HEAD~0.
+    // Never resolve those against the linked checkout being considered for removal.
+    let target = if name == "HEAD" || relative_base(name) {
+        let primary = &worktrees(dir)?[0].path;
+        let target = commit_id(primary, name)?;
+        // :/ searches every ref, including the branch being removed. Without a
+        // pinned OID, only trust matches reachable from the primary checkout.
+        if name.starts_with(":/") && !is_ancestor(dir, &target, &commit_id(primary, "HEAD")?)? {
+            return Ok(false);
+        }
+        target
+    } else {
+        commit_id(dir, name)?
     };
     is_ancestor(dir, oid, &target)
 }
@@ -557,20 +594,25 @@ fn merge_at(target: &Path, source: &str, into: &str, ff_only: bool) -> Result<Wo
         return Err(Error::InvalidRef(into.into()));
     }
     let strategy = if ff_only { "--ff-only" } else { "--ff" };
-    let message = match git(target, &["merge", strategy, "--no-edit", "--", source]) {
-        Ok(message) => message,
-        Err(cause) => {
-            if pending.try_exists()?
-                && let Err(cleanup) = git(target, &["merge", "--abort"])
-            {
-                return Err(Error::Cleanup {
-                    cause: Box::new(cause),
-                    cleanup: Box::new(cleanup),
-                });
-            }
-            return Err(cause);
-        }
-    };
+    let message = git(
+        target,
+        &["merge", strategy, "--commit", "--no-edit", "--", source],
+    );
+    if pending.try_exists()? {
+        let cause = message.err().unwrap_or_else(|| Error::Git {
+            command: "merge".into(),
+            path: target.into(),
+            message: "merge left an uncommitted MERGE_HEAD".into(),
+        });
+        return match git(target, &["merge", "--abort"]) {
+            Ok(_) => Err(cause),
+            Err(cleanup) => Err(Error::Cleanup {
+                cause: Box::new(cause),
+                cleanup: Box::new(cleanup),
+            }),
+        };
+    }
+    let message = message?;
     Ok(WorktreeMergeResult {
         merged: true,
         into_branch: into.into(),
@@ -811,6 +853,136 @@ pub fn gc_worktrees(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn repo() -> (tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap().join("repo");
+        fs::create_dir(&root).unwrap();
+        git(&root, &["init", "-b", "main"]).unwrap();
+        for (key, value) in [
+            ("user.name", "Worktree Test"),
+            ("user.email", "test@example.org"),
+            ("commit.gpgSign", "false"),
+            ("core.hooksPath", ".git/no-hooks"),
+        ] {
+            git(&root, &["config", key, value]).unwrap();
+        }
+        git(&root, &["commit", "--allow-empty", "-m", "initial"]).unwrap();
+        (tmp, root)
+    }
+
+    #[test]
+    fn relative_bases_are_persisted_as_the_starting_commit() {
+        let (_tmp, root) = repo();
+        let oid = commit_id(&root, "HEAD").unwrap();
+        for (i, base) in ["HEAD~0", "HEAD^0", "@{0}", ":/initial"].iter().enumerate() {
+            let info = create_worktree(CreateWorktreeRequest {
+                repo_root: root.clone(),
+                name: format!("pinned-{i}"),
+                base_ref: Some((*base).into()),
+                ..Default::default()
+            })
+            .unwrap();
+            assert_eq!(info.base_ref, oid, "{base}");
+            assert_eq!(
+                metadata(&info.path).unwrap().unwrap().base_ref,
+                oid,
+                "{base}"
+            );
+        }
+    }
+
+    #[test]
+    fn relative_bases_never_follow_the_linked_head() {
+        let (_tmp, root) = repo();
+        let oid = commit_id(&root, "HEAD").unwrap();
+        let mut info = create_worktree(CreateWorktreeRequest {
+            repo_root: root.clone(),
+            name: "relative".into(),
+            base_ref: Some("@".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(info.base_ref, oid);
+        let dir = info.path.clone();
+        git(&dir, &["commit", "--allow-empty", "-m", "unmerged"]).unwrap();
+        assert!(!inspect_worktree(&dir, None).unwrap().is_merged);
+        // A global message search can find this worktree even from the primary.
+        assert!(!inspect_worktree(&dir, ":/unmerged").unwrap().is_merged);
+        // Older metadata and Hub records may still contain a relative revision.
+        info.base_ref = "HEAD~0".into();
+        fs::write(
+            metadata_path(&dir).unwrap(),
+            serde_json::to_vec(&info).unwrap(),
+        )
+        .unwrap();
+        assert!(!inspect_worktree(&dir, "@").unwrap().is_merged);
+        assert!(matches!(
+            remove_worktree(&dir, false, false),
+            Err(Error::Unmerged(_))
+        ));
+        assert!(
+            gc_worktrees(Some(&root), true, None, true)
+                .unwrap()
+                .would_remove
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn tracked_artifact_case_aliases_respect_the_filesystem() {
+        let (_tmp, root) = repo();
+        fs::create_dir(root.join("Dist")).unwrap();
+        let aliases = root.join("dist").is_dir();
+        fs::write(root.join("Dist/tracked"), "tracked").unwrap();
+        git(&root, &["add", "-f", "Dist/tracked"]).unwrap();
+        git(&root, &["commit", "-m", "output"]).unwrap();
+        git(&root, &["rm", "-r", "Dist"]).unwrap();
+        fs::create_dir(root.join("dist")).unwrap();
+        fs::write(root.join("dist/local"), "local").unwrap();
+
+        let info = create_worktree(CreateWorktreeRequest {
+            repo_root: root,
+            name: "case".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            info.artifacts[0].mode == WorktreeArtifactMode::Skip,
+            aliases
+        );
+        assert_eq!(info.path.join("dist/local").exists(), !aliases);
+        assert_eq!(
+            fs::read(info.path.join("Dist/tracked")).unwrap(),
+            b"tracked"
+        );
+    }
+
+    #[test]
+    fn non_fast_forward_merge_commits_despite_local_options() {
+        let (_tmp, root) = repo();
+        let info = create_worktree(CreateWorktreeRequest {
+            repo_root: root.clone(),
+            name: "topic".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        git(&info.path, &["commit", "--allow-empty", "-m", "topic"]).unwrap();
+        git(&root, &["commit", "--allow-empty", "-m", "main"]).unwrap();
+        git(&root, &["config", "merge.commit", "false"]).unwrap();
+        git(
+            &root,
+            &["config", "branch.main.mergeOptions", "--no-commit"],
+        )
+        .unwrap();
+        let result = merge_worktree(&info.path, "main", false).unwrap();
+        assert!(result.merged);
+        assert!(!root.join(".git/MERGE_HEAD").exists());
+        assert_eq!(
+            commit_id(&root, "HEAD^2").unwrap(),
+            commit_id(&info.path, "HEAD").unwrap()
+        );
+    }
 
     #[test]
     fn porcelain_z_preserves_both_names_and_following_records() {

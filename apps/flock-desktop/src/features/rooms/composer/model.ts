@@ -60,6 +60,11 @@ export interface CreateWorktreePayload {
   cwd?: string;
 }
 
+export interface CreateWorktreeResult {
+  id: string;
+  path: string;
+}
+
 export interface CreateRoomPayload {
   title?: string;
   members: string[];

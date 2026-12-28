@@ -129,22 +129,36 @@ impl WorktreeConfig {
                 }
             }
         }
-        candidates.extend(self.artifacts.clone());
+        // Different spellings can name one directory. Process explicit entries
+        // last so their modes take precedence over automatic discovery.
         let mut found = BTreeMap::new();
-        for (rel, mode) in candidates {
+        for (rel, mode) in candidates.into_iter().chain(self.artifacts.clone()) {
             validate_relative(&rel)?;
             let path = Path::new(&rel);
             if real_dir(root, path)? {
-                if path
-                    .ancestors()
-                    .skip(1)
-                    .any(|p| found.contains_key(p.to_str().unwrap_or_default()))
-                {
-                    return Err(WorktreeError::InvalidPath(path.into()));
-                }
-                found.insert(rel, mode);
+                found.insert(root.join(path).canonicalize()?, (rel, mode));
             }
         }
-        Ok(found)
+        for path in found.keys() {
+            if path.ancestors().skip(1).any(|p| found.contains_key(p)) {
+                return Err(WorktreeError::InvalidPath(path.clone()));
+            }
+        }
+        Ok(found.into_values().collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_artifact_overrides_case_alias_of_default() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir(root.join("Dist")).unwrap();
+        let mut config = WorktreeConfig::default();
+        config.artifacts.insert("Dist".into(), Mode::Skip);
+        assert_eq!(config.discover(root).unwrap(), config.artifacts);
     }
 }

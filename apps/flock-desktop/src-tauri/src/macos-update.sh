@@ -39,10 +39,18 @@ run_cli() {
   if [ -n "$cli_output" ]; then log "$cli_output"; fi
   return "$cli_status"
 }
+same_bundle() {
+  [ -d "$1" ] && [ ! -L "$1" ] && [ "$(/usr/bin/stat -f '%d:%i' "$1")" = "$2" ]
+}
+retained_app=
 cleanup() {
   rm -rf "$TEMP_DIR"
-  if [ -e "$OLD_APP" ] || [ -L "$OLD_APP" ]; then
+  if [ -n "$retained_app" ]; then
+    log "Could not return application to its original path. Retained at $retained_app."
+  elif [ -e "$OLD_APP" ] || [ -L "$OLD_APP" ]; then
     log "Previous installation retained at $OLD_APP"
+  elif [ -n "${staged_id:-}" ] && { [ -e "$NEW_APP" ] || [ -L "$NEW_APP" ]; } && ! same_bundle "$NEW_APP" "$staged_id"; then
+    log "Unexpected replacement retained at $NEW_APP."
   else
     rm -rf "$SWAP_DIR"
   fi
@@ -152,13 +160,38 @@ verify_swap() {
     done
   ' sh {} +
 }
+staged_id=$(/usr/bin/stat -f '%d:%i' "$NEW_APP") || exit 1
 if ! verify_swap; then
   log "Update verification failed. Installation unchanged."
   exit 1
 fi
 
+# mv can nest the source inside a directory that appeared after preflight.
+# RENAME_EXCL (sys/stdio.h) checks for any existing entry in the rename itself.
+rename_exclusive() {
+  /usr/bin/osascript -l JavaScript -e '
+    ObjC.bindFunction("renamex_np", ["int", ["char *", "char *", "int"]]);
+    function run(paths) {
+      if ($.renamex_np(paths[0], paths[1], 0x00000004) !== 0) {
+        throw new Error("Exclusive application rename failed");
+      }
+    }' "$1" "$2"
+}
+move_exclusive() {
+  [ ! -e "$2" ] && [ ! -L "$2" ] || return 1
+  # Take the bundle out of its mutable source path and check its identity
+  # before publishing it. Only mv into a fresh private directory.
+  slot=$(mktemp -d "$SWAP_DIR/move.XXXXXXXX") || return 1
+  held="$slot/bundle.app"
+  mv "$1" "$held" || return 1
+  if same_bundle "$held" "$3" && rename_exclusive "$held" "$2"; then
+    return 0
+  fi
+  rename_exclusive "$held" "$1" || retained_app="$held"
+  return 1
+}
 restore_files() {
-  if [ ! -e "$TARGET_APP" ] && [ ! -L "$TARGET_APP" ] && mv "$OLD_APP" "$TARGET_APP"; then
+  if move_exclusive "$OLD_APP" "$TARGET_APP" "$backup_id"; then
     log "Restored previous application."
     return 0
   fi
@@ -173,11 +206,19 @@ restore() {
   fi
   exit 1
 }
+rollback_install() {
+  if same_bundle "$TARGET_APP" "$staged_id" && move_exclusive "$TARGET_APP" "$NEW_APP" "$staged_id"; then
+    restore
+  fi
+  log "Could not safely restore the previous installation."
+  exit 1
+}
 
 # The destination may have changed during verification or quarantine cleanup.
 # Verify the bundle actually moved aside before installing or running anything.
 if [ "$FLOCK_TARGET_SIGNING" != absent ]; then
-  if [ ! -d "$TARGET_APP" ] || [ -L "$TARGET_APP" ] || ! mv "$TARGET_APP" "$OLD_APP"; then
+  backup_id=$(/usr/bin/stat -f '%d:%i' "$TARGET_APP") || exit 1
+  if [ ! -d "$TARGET_APP" ] || [ -L "$TARGET_APP" ] || ! move_exclusive "$TARGET_APP" "$OLD_APP" "$backup_id"; then
     log "Unable to back up the current application."
     exit 1
   fi
@@ -187,17 +228,16 @@ if [ "$FLOCK_TARGET_SIGNING" != absent ]; then
     exit 1
   fi
 fi
-if [ -e "$TARGET_APP" ] || [ -L "$TARGET_APP" ] || ! mv "$NEW_APP" "$TARGET_APP"; then
+if ! move_exclusive "$NEW_APP" "$TARGET_APP" "$staged_id"; then
   log "Failed to put the verified application in place."
   restore
 fi
 
 # The recursive quarantine pass and the renames can take time. Never run
 # executables that changed since preflight, including after the rename.
-if ! verify_new "$TARGET_APP"; then
+if ! same_bundle "$TARGET_APP" "$staged_id" || ! verify_new "$TARGET_APP"; then
   log "Installed application verification failed. Attempting rollback."
-  if mv "$TARGET_APP" "$NEW_APP"; then restore; fi
-  exit 1
+  rollback_install
 fi
 cli="$TARGET_APP/Contents/MacOS/flock"
 log "Restarting the Flock service."
@@ -208,10 +248,12 @@ run_cli "$cli" service restart || {
 sleep 1
 run_cli "$cli" apply all || log "Post-update apply failed (exit $?)."
 if ! open "$TARGET_APP"; then
+  if [ "$FLOCK_TARGET_SIGNING" = absent ]; then
+    log "Launch failed. No previous installation to restore."
+    exit 1
+  fi
   log "Launch failed. Attempting rollback."
-  if [ -d "$OLD_APP" ] && mv "$TARGET_APP" "$NEW_APP"; then restore; fi
-  log "Rollback failed. Could not replace $TARGET_APP with $OLD_APP."
-  exit 1
+  rollback_install
 fi
 rm -rf "$OLD_APP"
 if [ ! -L "$HOME/.cargo" ] && [ ! -L "$HOME/.cargo/bin" ] && [ -w "$HOME/.cargo/bin" ] &&

@@ -1419,9 +1419,12 @@ impl FlockStore {
     ) -> Result<Option<Room>> {
         let default_cwd = normalize_optional_room_text(default_cwd);
         let worktree_id = normalize_optional_room_text(worktree_id);
-        let conn = self.lock_conn()?;
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
         let select_sql = format!("SELECT {ROOM_COLUMNS} FROM rooms WHERE id = ?1");
-        let Some(mut cur) = conn
+        let Some(mut cur) = tx
             .query_row(&select_sql, params![id], row_to_room)
             .optional()
             .map_err(|e| FlockError::Storage(e.to_string()))?
@@ -1429,16 +1432,19 @@ impl FlockStore {
             return Ok(None);
         };
         if cur.default_cwd != default_cwd || cur.worktree_id != worktree_id {
-            cur.default_cwd = default_cwd.clone();
-            cur.worktree_id = worktree_id.clone();
+            cur.default_cwd = default_cwd;
+            cur.worktree_id = worktree_id;
             cur.updated_at = now_unix_ms();
-            conn.execute(
+            tx.execute(
                 "UPDATE rooms SET default_cwd = ?2, worktree_id = ?3, updated_at = ?4 WHERE id = ?1",
-                params![cur.id, default_cwd, worktree_id, cur.updated_at],
+                params![cur.id, cur.default_cwd, cur.worktree_id, cur.updated_at],
             )
             .map_err(|e| FlockError::Storage(e.to_string()))?;
         }
-        Ok(Some(hydrate_room(&conn, cur)?))
+        let room = hydrate_room(&tx, cur)?;
+        tx.commit()
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        Ok(Some(room))
     }
 
     pub fn update_room(
@@ -2952,6 +2958,7 @@ fn hydrate_room(conn: &Connection, mut room: Room) -> Result<Room> {
         room.members = normalize_room_members(&backfilled);
     }
 
+    let delivered = serde_json::to_string(&DeliveryStatus::Delivered)?;
     let mut stmt = conn
         .prepare(
             "SELECT peer_id, session_id FROM (
@@ -2964,12 +2971,13 @@ fn hydrate_room(conn: &Connection, mut room: Room) -> Result<Room> {
                        updated_at AS event_ts, 1 AS source, rowid AS sequence
                 FROM deliveries
                 WHERE room_id = ?1 AND target_session IS NOT NULL AND trim(target_session) <> ''
+                  AND status = ?2
             )
             ORDER BY event_ts DESC, source DESC, sequence DESC",
         )
         .map_err(|e| FlockError::Storage(e.to_string()))?;
     let rows = stmt
-        .query_map(params![room.id], |row| {
+        .query_map(params![room.id, delivered], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })
         .map_err(|e| FlockError::Storage(e.to_string()))?;
@@ -2980,7 +2988,7 @@ fn hydrate_room(conn: &Connection, mut room: Room) -> Result<Room> {
             continue;
         };
         let session_id = session_id.trim();
-        if peer_id == "human" || session_id.is_empty() {
+        if peer_id == "human" || session_id.is_empty() || session_id.starts_with("__new__:") {
             continue;
         }
         peer_sessions
@@ -3120,6 +3128,60 @@ fn find_subslice_case_insensitive(haystack: &[char], needle_lower: &[char]) -> O
 #[cfg(test)]
 mod audit_store {
     use super::*;
+
+    #[test]
+    fn room_sessions_ignore_placeholders_and_undelivered_attempts() {
+        let store = FlockStore::open_in_memory().unwrap();
+        store.ensure_room(Some("r"), None).unwrap();
+        {
+            let conn = store.lock_conn().unwrap();
+            conn.execute_batch(
+                "INSERT INTO messages(id,room_id,from_peer,from_session,content,created_at)
+                 VALUES ('m','r','sender','  __new__:pending','hello',5);",
+            )
+            .unwrap();
+            for (ts, status, session) in [
+                (1, DeliveryStatus::Delivered, "actual"),
+                (2, DeliveryStatus::Queued, "queued"),
+                (3, DeliveryStatus::Dispatched, "dispatched"),
+                (4, DeliveryStatus::Delivered, "__new__:pending"),
+            ] {
+                conn.execute(
+                    "INSERT INTO deliveries(id,message_id,room_id,from_peer,target_peer,
+                     target_session,session_strategy_json,status,created_at,updated_at)
+                     VALUES (?1,'m','r','sender','peer',?2,?3,?4,?1,?1)",
+                    params![
+                        ts,
+                        session,
+                        serde_json::to_string(&SessionStrategy::Auto).unwrap(),
+                        serde_json::to_string(&status).unwrap()
+                    ],
+                )
+                .unwrap();
+            }
+        }
+        let room = store.get_room("r").unwrap().unwrap();
+        assert_eq!(room.peer_sessions.len(), 1);
+        assert_eq!(room.peer_sessions["peer"], "actual");
+    }
+
+    #[test]
+    fn workspace_update_rolls_back_if_room_hydration_fails() {
+        let store = FlockStore::open_in_memory().unwrap();
+        let room = store.ensure_room(Some("r"), None).unwrap();
+        // Simulate a read failure after the workspace UPDATE succeeds.
+        let rename = |sql| store.lock_conn().unwrap().execute_batch(sql).unwrap();
+        rename("ALTER TABLE deliveries RENAME TO unavailable");
+        assert!(
+            store
+                .set_room_workspace("r", Some("/repo"), Some("wt"))
+                .is_err()
+        );
+        rename("ALTER TABLE unavailable RENAME TO deliveries");
+        let loaded = store.get_room("r").unwrap().unwrap();
+        assert_eq!(loaded.default_cwd, room.default_cwd);
+        assert_eq!(loaded.worktree_id, room.worktree_id);
+    }
 
     #[test]
     fn detects_persisted_goal_and_task_states() {

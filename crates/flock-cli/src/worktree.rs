@@ -1,6 +1,6 @@
 //! Worktree commands for the Hub API.
 
-use std::time::Duration;
+use std::{path::Path, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use clap::{Subcommand, ValueEnum};
@@ -140,6 +140,23 @@ fn ttl_secs(hours: Option<u64>) -> Result<Option<u64>> {
         .transpose()
 }
 
+fn absolute_repo(repo: &str) -> Result<String> {
+    ensure!(!repo.is_empty(), "--repo cannot be empty");
+    if Path::new(repo).is_absolute() {
+        return Ok(repo.to_owned());
+    }
+    // Resolve in the CLI process. The Hub may have a different working directory.
+    let cwd = std::env::current_dir().context("cannot resolve --repo from current directory")?;
+    let path = std::path::absolute(cwd.join(repo))?;
+    path.to_str()
+        .map(str::to_owned)
+        .context("non-UTF-8 repository path")
+}
+
+fn absolute_optional_repo(repo: Option<String>) -> Result<Option<String>> {
+    repo.as_deref().map(absolute_repo).transpose()
+}
+
 enum View {
     List,
     Status,
@@ -195,7 +212,7 @@ fn prepare(
             session,
         } => {
             let body = CreateWorktreeRequest {
-                repo_root: repo,
+                repo_root: absolute_repo(&repo)?,
                 name,
                 branch,
                 base_ref: base,
@@ -216,7 +233,7 @@ fn prepare(
         }
         WorktreeAction::List { repo, room, goal } => (
             client.get(url(&[])?).query(&[
-                ("repo_root", repo),
+                ("repo_root", absolute_optional_repo(repo)?),
                 ("room_id", room),
                 ("goal_id", goal),
             ]),
@@ -225,7 +242,7 @@ fn prepare(
         WorktreeAction::Status { id_or_name, repo } => (
             client
                 .get(url(&[&id_or_name])?)
-                .query(&[("repo_root", repo)]),
+                .query(&[("repo_root", absolute_optional_repo(repo)?)]),
             View::Status,
         ),
         WorktreeAction::Merge {
@@ -241,7 +258,7 @@ fn prepare(
             (
                 client
                     .post(url(&[&id_or_name, "merge"])?)
-                    .query(&[("repo_root", repo)])
+                    .query(&[("repo_root", absolute_optional_repo(repo)?)])
                     .json(&body),
                 View::Merge { ff_only },
             )
@@ -255,7 +272,7 @@ fn prepare(
             client
                 .delete(url(&[&id_or_name])?)
                 .query(&[("force", force), ("keep_branch", keep_branch)])
-                .query(&[("repo_root", repo)]),
+                .query(&[("repo_root", absolute_optional_repo(repo)?)]),
             View::Remove { force },
         ),
         WorktreeAction::Gc {
@@ -265,7 +282,7 @@ fn prepare(
             merged_only,
         } => {
             let body = WorktreeGcRequest {
-                repo_root: repo,
+                repo_root: absolute_optional_repo(repo)?,
                 dry_run,
                 ttl_secs: ttl_secs(ttl_hours)?,
                 merged_only,
@@ -957,11 +974,41 @@ mod tests {
         assert_eq!(
             body(&request),
             json!({
-                "repo_root": ".", "name": "topic", "branch": "feature/topic", "base_ref": "main",
+                "repo_root": std::env::current_dir().unwrap(), "name": "topic", "branch": "feature/topic", "base_ref": "main",
                 "path": "../topic", "sparse_paths": ["src", "docs"], "artifact_mode": "skip",
                 "no_artifacts": true, "ttl_secs": 7200, "room_id": "room", "goal_id": "goal",
                 "session_id": "session"
             })
+        );
+    }
+
+    #[test]
+    fn relative_repo_is_resolved_by_the_cli_for_queries_and_bodies() {
+        let cwd = std::env::current_dir().unwrap();
+        let expected = cwd.join("repo name");
+        for args in [
+            &["list"][..],
+            &["status", "w"],
+            &["merge", "w"],
+            &["remove", "w"],
+        ] {
+            let mut args = args.to_vec();
+            args.extend(["--repo", "./repo name"]);
+            let req = request(&args);
+            let (_, repo) = req
+                .url()
+                .query_pairs()
+                .find(|(key, _)| key == "repo_root")
+                .unwrap();
+            assert_eq!(Path::new(repo.as_ref()), expected);
+        }
+        assert_eq!(
+            body(&request(&["gc", "--repo", "repo name"]))["repo_root"],
+            json!(expected)
+        );
+        assert_eq!(
+            body(&request(&["create", "--name", "w", "--repo", "."]))["repo_root"],
+            json!(cwd)
         );
     }
 
