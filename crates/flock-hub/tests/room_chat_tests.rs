@@ -1,6 +1,8 @@
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Extension, Path, State},
+    http::{HeaderMap, HeaderValue, StatusCode},
+    response::IntoResponse,
 };
 use flock_core::{
     CreateRoomRequest, CreateWorktreeRequest, DispatchPreference, FlockError, HarnessKind,
@@ -9,8 +11,12 @@ use flock_core::{
 };
 use flock_hub::{
     HubState,
+    auth::AuthRole,
     queue::validate_and_enqueue,
-    routes::{create_room, post_room_message, update_room},
+    routes::{
+        create_room, mcp_tools_call, mcp_tools_list, mcp_tools_schema, post_message,
+        post_room_message, update_room,
+    },
 };
 use flock_store::FlockStore;
 use std::{fs, process::Command, sync::Arc};
@@ -402,6 +408,157 @@ async fn explicit_new_target_auto_joins_room_and_broadcasts_update() {
     assert_room_update(&mut events, &updated);
 }
 
+fn peer_headers(value: &str) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert("x-flock-peer", value.parse().unwrap());
+    headers
+}
+
+fn invalid_peer_headers() -> [HeaderMap; 7] {
+    let mut malformed = HeaderMap::new();
+    malformed.insert("x-flock-peer", HeaderValue::from_bytes(b"\xff").unwrap());
+    let mut duplicate = peer_headers("alpha");
+    duplicate.append("x-flock-peer", HeaderValue::from_static("beta"));
+    [
+        HeaderMap::new(),
+        peer_headers("  "),
+        malformed,
+        duplicate,
+        peer_headers("alpha,beta"),
+        peer_headers("@"),
+        peer_headers("@ alpha"),
+    ]
+}
+
+#[tokio::test]
+async fn peer_message_rejects_invalid_or_conflicting_senders_before_enqueue() {
+    let state = hub();
+    let room = state
+        .store
+        .create_room(None, &["beta".into()], None, None)
+        .unwrap();
+    let cases = invalid_peer_headers().map(|h| (h, Some("alpha")));
+    for (headers, sender) in cases.into_iter().chain([
+        (HeaderMap::new(), None),
+        (peer_headers("Human"), None),
+        (peer_headers("unregistered"), None),
+        (peer_headers("alpha"), Some("human")),
+        (peer_headers("alpha"), Some(" HuMaN ")),
+        (peer_headers("alpha"), Some("beta")),
+        (peer_headers("alpha"), Some("unknown")),
+        (peer_headers("alpha"), Some(" ")),
+    ]) {
+        let mut req = message(&room.id);
+        req.from_peer = sender.map(str::to_owned);
+        let role = Extension(AuthRole::Peer);
+        let global = post_message(
+            State(state.clone()),
+            role,
+            headers.clone(),
+            Json(req.clone()),
+        )
+        .await;
+        let scoped = post_room_message(
+            Path(room.id.clone()),
+            State(state.clone()),
+            role,
+            headers,
+            Json(req),
+        )
+        .await;
+        for result in [global, scoped] {
+            let err = result.unwrap_err();
+            assert!(
+                matches!(err.0, FlockError::PermissionDenied(_)),
+                "{sender:?}: {}",
+                err.0
+            );
+            assert_eq!(err.into_response().status(), StatusCode::FORBIDDEN);
+        }
+    }
+    assert!(
+        state
+            .store
+            .list_room_messages(&room.id, 1)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn peer_message_uses_registered_sender_for_omissions_and_matching_aliases() {
+    let state = hub();
+    for (scoped, caller, sender) in [
+        (false, " @ALPHA-alias ", None),
+        (true, "alpha", None),
+        (false, "alpha", Some("@alpha-alias")),
+        (true, " @ALPHA-alias ", Some("alpha")),
+    ] {
+        let room = state
+            .store
+            .create_room(None, &["alpha".into(), "beta".into()], None, None)
+            .unwrap();
+        let mut req = message(&room.id);
+        req.from_peer = sender.map(str::to_owned);
+        let role = Extension(AuthRole::Peer);
+        let headers = peer_headers(caller);
+        let Json(sent) = if scoped {
+            post_room_message(
+                Path(room.id),
+                State(state.clone()),
+                role,
+                headers,
+                Json(req),
+            )
+            .await
+        } else {
+            post_message(State(state.clone()), role, headers, Json(req)).await
+        }
+        .map_err(|e| e.0)
+        .unwrap();
+        let stored = state.store.get_message(&sent.message_id).unwrap().unwrap();
+        assert_eq!(stored.from_peer, "alpha");
+        assert_eq!(sent.deliveries.len(), 1);
+        assert_eq!(sent.deliveries[0].target_peer, "beta");
+    }
+}
+
+#[tokio::test]
+async fn mcp_tool_routes_require_a_peer_header_except_for_admin() {
+    use axum::{body::Body, handler::Handler, http::Request};
+
+    let state = hub();
+    let invalid = invalid_peer_headers().map(|headers| (AuthRole::Peer, headers, true));
+    for (role, headers, denied) in invalid.into_iter().chain([
+        (AuthRole::Federation, HeaderMap::new(), true),
+        (AuthRole::Admin, HeaderMap::new(), false),
+        (AuthRole::Peer, peer_headers("alpha"), false),
+    ]) {
+        let request = || {
+            let mut req = Request::post("/")
+                .extension(role)
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"server":"missing","tool":"missing"}"#))
+                .unwrap();
+            req.headers_mut().extend(headers.clone());
+            req
+        };
+        let list = Handler::call(mcp_tools_list, request(), state.clone()).await;
+        let schema = Handler::call(mcp_tools_schema, request(), state.clone()).await;
+        let call = Handler::call(mcp_tools_call, request(), state.clone()).await;
+        let expected = if denied {
+            [StatusCode::FORBIDDEN; 3]
+        } else {
+            [StatusCode::OK, StatusCode::NOT_FOUND, StatusCode::NOT_FOUND]
+        };
+        assert_eq!(
+            [list.status(), schema.status(), call.status()],
+            expected,
+            "{role:?} {headers:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn post_room_message_routes_into_path_room_id() {
     let state = hub();
@@ -409,15 +566,23 @@ async fn post_room_message_routes_into_path_room_id() {
         .store
         .create_room(None, &["alpha".into()], None, None)
         .unwrap();
-    let req = message("ignored-body-room");
+    let mut req = message("ignored-body-room");
+    req.from_peer = Some("human".into());
 
-    let Json(sent) = post_room_message(Path(room.id.clone()), State(state.clone()), Json(req))
-        .await
-        .map_err(|e| e.0)
-        .unwrap();
+    let Json(sent) = post_room_message(
+        Path(room.id.clone()),
+        State(state.clone()),
+        Extension(AuthRole::Admin),
+        HeaderMap::new(),
+        Json(req),
+    )
+    .await
+    .map_err(|e| e.0)
+    .unwrap();
     assert_eq!(sent.room_id, room.id);
     let stored = state.store.get_message(&sent.message_id).unwrap().unwrap();
     assert_eq!(stored.room_id, room.id);
+    assert_eq!(stored.from_peer, "human");
     assert_eq!(sent.deliveries.len(), 1);
     let delivery = state
         .store

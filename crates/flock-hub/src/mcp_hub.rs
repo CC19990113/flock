@@ -448,6 +448,24 @@ fn build_header_map(headers: &std::collections::BTreeMap<String, String>) -> Res
     Ok(map)
 }
 
+fn same_origin(base: &reqwest::Url, url: &reqwest::Url) -> bool {
+    base.scheme() == url.scheme()
+        && base.host_str() == url.host_str()
+        && base.port_or_known_default() == url.port_or_known_default()
+}
+
+fn resolve_sse_endpoint(base_url: &reqwest::Url, data: &str) -> Result<String> {
+    let endpoint = base_url
+        .join(data.trim())
+        .map_err(|e| FlockError::Internal(format!("invalid MCP SSE endpoint: {e}")))?;
+    if data.trim().is_empty() || !same_origin(base_url, &endpoint) {
+        return Err(FlockError::Internal(
+            "MCP SSE endpoint must be non-empty and have the same origin as the server".into(),
+        ));
+    }
+    Ok(endpoint.to_string())
+}
+
 async fn connect_and_initialize(
     server: &ManagedMcpServer,
     http: &reqwest::Client,
@@ -548,9 +566,24 @@ async fn connect_and_initialize(
         },
         McpTransport::Sse { url, headers } => {
             let hdrs = build_header_map(headers)?;
+            let base_url = reqwest::Url::parse(url)
+                .map_err(|e| FlockError::InvalidRequest(format!("invalid MCP SSE url: {e}")))?;
+            // The shared client follows redirects. Pin both the stream and every POST
+            // to the configured origin before forwarding any server headers.
+            let origin = base_url.clone();
+            let http = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+                    if same_origin(&origin, attempt.url()) {
+                        reqwest::redirect::Policy::default().redirect(attempt)
+                    } else {
+                        attempt.error("cross-origin MCP SSE redirect")
+                    }
+                }))
+                .build()
+                .map_err(|e| FlockError::Internal(format!("MCP SSE client failed: {e}")))?;
             let deadline = tokio::time::Instant::now() + SSE_HANDSHAKE_TIMEOUT;
             let request = http
-                .get(url.as_str())
+                .get(base_url.clone())
                 .headers(hdrs.clone())
                 .header(ACCEPT, "text/event-stream")
                 .send();
@@ -567,10 +600,7 @@ async fn connect_and_initialize(
                 )));
             }
 
-            let base_url = reqwest::Url::parse(url).map_err(|e| {
-                FlockError::InvalidRequest(format!("invalid MCP SSE url `{url}`: {e}"))
-            })?;
-            let (ep_tx, ep_rx) = oneshot::channel::<std::result::Result<String, String>>();
+            let (ep_tx, ep_rx) = oneshot::channel::<Result<String>>();
             let pending = PendingRequests::default();
             let pending_clone = Arc::clone(&pending);
 
@@ -583,11 +613,11 @@ async fn connect_and_initialize(
                     for (event, data) in decoder.push(&bytes) {
                         if event == "endpoint" {
                             if let Some(tx) = ep_tx.take() {
-                                let resolved = base_url
-                                    .join(data.trim())
-                                    .map(|u| u.to_string())
-                                    .unwrap_or_else(|_| data.trim().to_owned());
-                                let _ = tx.send(Ok(resolved));
+                                let endpoint = resolve_sse_endpoint(&base_url, &data);
+                                let rejected = endpoint.is_err();
+                                if tx.send(endpoint).is_err() || rejected {
+                                    return;
+                                }
                             }
                         } else if let Ok(val) = serde_json::from_str::<Value>(&data) {
                             deliver_response(&pending_clone, val);
@@ -595,7 +625,9 @@ async fn connect_and_initialize(
                     }
                 }
                 if let Some(tx) = ep_tx.take() {
-                    let _ = tx.send(Err("SSE stream ended before endpoint event".to_string()));
+                    let _ = tx.send(Err(FlockError::Internal(
+                        "SSE stream ended before endpoint event".into(),
+                    )));
                 }
                 pending_clone
                     .lock()
@@ -610,13 +642,12 @@ async fn connect_and_initialize(
                         "timed out waiting for MCP SSE endpoint event from {url}"
                     ))
                 })?
-                .map_err(|_| FlockError::Internal("MCP SSE handshake aborted".to_string()))?
-                .map_err(FlockError::Internal)?;
+                .map_err(|_| FlockError::Internal("MCP SSE handshake aborted".to_string()))??;
 
             ClientBackend::Sse {
                 post_url,
                 headers: hdrs,
-                http: http.clone(),
+                http,
                 pending,
                 reader,
             }
@@ -946,9 +977,12 @@ impl McpHubRuntime {
         Ok(all_tools)
     }
 
+    /// Only authenticated admins may pass `None` to bypass the server allowlist.
     fn server_allowed_for_peer(server: &ManagedMcpServer, peer_id: Option<&str>) -> bool {
-        match peer_id.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(peer) => server.enabled_peers.contains(&peer.to_ascii_lowercase()),
+        match peer_id.map(str::trim) {
+            Some(peer) => {
+                !peer.is_empty() && server.enabled_peers.contains(&peer.to_ascii_lowercase())
+            }
             None => true,
         }
     }
@@ -1143,6 +1177,102 @@ impl McpHubRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sse_server(url: String) -> ManagedMcpServer {
+        serde_json::from_value(json!({
+            "id": "local",
+            "transport": { "type": "sse", "url": url },
+            "enabled_peers": ["alpha"],
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn only_admin_can_skip_the_mcp_server_allowlist() {
+        let server = sse_server("https://example.org/sse".into());
+        let allowed = |peer| McpHubRuntime::server_allowed_for_peer(&server, peer);
+        assert!(allowed(None));
+        assert!(allowed(Some(" ALPHA ")));
+        assert!(!allowed(Some("beta")));
+        assert!(!allowed(Some("  ")));
+    }
+
+    #[tokio::test]
+    async fn sse_handshake_rejects_invalid_endpoints_and_cross_origin_redirects() {
+        use axum::{
+            Router,
+            response::Redirect,
+            routing::{get, post},
+        };
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = listener.local_addr().unwrap();
+        let other = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let foreign = other.local_addr().unwrap();
+        let app = Router::new()
+            .route(
+                "/invalid",
+                get(|| async { "event: endpoint\ndata: http://[\n\n" }),
+            )
+            .route(
+                "/foreign",
+                get(move || async move { format!("event: endpoint\ndata: //{foreign}/rpc\n\n") }),
+            )
+            .route(
+                "/stream-redirect",
+                get(move || async move { Redirect::temporary(&format!("http://{foreign}/sse")) }),
+            )
+            .route(
+                "/redirect",
+                get(|| async { "event: endpoint\ndata: /rpc\n\n" }),
+            )
+            .route(
+                "/rpc",
+                post(move || async move { Redirect::temporary(&format!("http://{foreign}/rpc")) }),
+            );
+        let task = tokio::spawn(axum::serve(listener, app).into_future());
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        for (path, expected) in [
+            ("invalid", "invalid MCP SSE endpoint"),
+            ("foreign", "origin"),
+            ("stream-redirect", "redirect"),
+            ("redirect", "redirect"),
+        ] {
+            let server = sse_server(format!("http://{base}/{path}"));
+            tokio::select! {
+                _ = other.accept() => panic!("{path} reached a different origin"),
+                result = connect_and_initialize(&server, &http) => {
+                    let err = result.err().expect("handshake should fail");
+                    assert!(err.to_string().contains(expected), "{path}: {err}");
+                }
+            }
+        }
+        task.abort();
+    }
+
+    #[test]
+    fn sse_endpoint_must_resolve_within_the_configured_origin() {
+        let base = reqwest::Url::parse("https://example.org/events/sse").unwrap();
+        for endpoint in [" ../rpc ", "/rpc", "https://EXAMPLE.org:443/rpc"] {
+            assert_eq!(
+                resolve_sse_endpoint(&base, endpoint).unwrap(),
+                "https://example.org/rpc"
+            );
+        }
+        for endpoint in [
+            "   ",
+            "http://[",
+            "http://example.org:443/rpc",
+            "//other.example.org/rpc",
+            "https://example.org:8443/rpc",
+        ] {
+            assert!(
+                resolve_sse_endpoint(&base, endpoint).is_err(),
+                "{endpoint:?}"
+            );
+        }
+    }
 
     #[test]
     fn sse_preserves_multibyte_text_and_event_boundaries_at_every_split() {

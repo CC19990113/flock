@@ -739,11 +739,12 @@ pub async fn wait_goal_events(
 pub async fn post_room_message(
     Path(id): Path<String>,
     State(state): State<Arc<HubState>>,
+    Extension(role): Extension<AuthRole>,
+    headers: HeaderMap,
     Json(mut req): Json<SendMessageRequest>,
 ) -> ApiResult<SendMessageResponse> {
     req.room_id = Some(id);
-    let resp = validate_and_enqueue(&state, req).await?;
-    Ok(Json(resp))
+    post_message(State(state), Extension(role), headers, Json(req)).await
 }
 
 pub async fn compute_message_work_record(
@@ -903,10 +904,43 @@ pub async fn get_message_work_record(
     Ok(Json(wr))
 }
 
+fn registered_message_peer(state: &HubState, raw: &str) -> flock_core::Result<String> {
+    if flock_core::normalize_peer_alias(raw).is_none_or(|name| name == "human") {
+        return Err(FlockError::PermissionDenied(
+            "peer credentials require a non-human sender".into(),
+        ));
+    }
+    state
+        .store
+        .resolve_peer(raw)?
+        .map(|peer| peer.id)
+        .filter(|id| !id.eq_ignore_ascii_case("human"))
+        .ok_or_else(|| {
+            FlockError::PermissionDenied("message sender must be a registered peer".into())
+        })
+}
+
 pub async fn post_message(
     State(state): State<Arc<HubState>>,
-    Json(req): Json<SendMessageRequest>,
+    Extension(role): Extension<AuthRole>,
+    headers: HeaderMap,
+    Json(mut req): Json<SendMessageRequest>,
 ) -> ApiResult<SendMessageResponse> {
+    if role == AuthRole::Peer {
+        let raw = peer_from_headers(&headers).ok_or_else(|| {
+            FlockError::PermissionDenied("a valid x-flock-peer header is required".into())
+        })?;
+        let caller = registered_message_peer(&state, raw)?;
+        if let Some(sender) = req.from_peer.as_deref()
+            && sender != caller
+            && registered_message_peer(&state, sender)? != caller
+        {
+            return Err(
+                FlockError::PermissionDenied("from_peer must match x-flock-peer".into()).into(),
+            );
+        }
+        req.from_peer = Some(caller);
+    }
     let resp = validate_and_enqueue(&state, req).await?;
     Ok(Json(resp))
 }
@@ -1480,13 +1514,27 @@ pub async fn harnesses_doctor(State(state): State<Arc<HubState>>) -> ApiResult<D
 // Unified MCP Gateway & Skill Library Routes
 // ============================================================================
 
-fn peer_from_headers(headers: &HeaderMap) -> Option<String> {
-    headers
-        .get("x-flock-peer")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
+fn peer_from_headers(headers: &HeaderMap) -> Option<&str> {
+    let mut values = headers.get_all("x-flock-peer").iter();
+    let peer = values.next()?.to_str().ok()?.trim();
+    // A proxy may combine duplicate fields into a comma-separated list.
+    if values.next().is_some()
+        || peer.trim_start_matches('@').is_empty()
+        || peer.bytes().any(|b| b == b',' || b.is_ascii_whitespace())
+    {
+        return None;
+    }
+    Some(peer)
+}
+
+fn mcp_caller_peer(role: AuthRole, headers: &HeaderMap) -> flock_core::Result<Option<&str>> {
+    let peer = peer_from_headers(headers);
+    if role != AuthRole::Admin && peer.is_none() {
+        return Err(FlockError::PermissionDenied(
+            "a valid x-flock-peer header is required".into(),
+        ));
+    }
+    Ok(peer)
 }
 
 pub async fn mcp_overview(State(state): State<Arc<HubState>>) -> ApiResult<Value> {
@@ -1701,18 +1749,15 @@ pub struct McpToolsListBody {
 }
 
 pub async fn mcp_tools_list(
-    headers: HeaderMap,
     State(state): State<Arc<HubState>>,
+    Extension(role): Extension<AuthRole>,
+    headers: HeaderMap,
     Json(body): Json<McpToolsListBody>,
 ) -> ApiResult<Value> {
-    let peer = peer_from_headers(&headers);
+    let peer = mcp_caller_peer(role, &headers)?;
     let val = state
         .mcp_hub
-        .list_tools_for_peer(
-            peer.as_deref(),
-            body.server.as_deref(),
-            body.query.as_deref(),
-        )
+        .list_tools_for_peer(peer, body.server.as_deref(), body.query.as_deref())
         .await?;
     Ok(Json(val))
 }
@@ -1724,14 +1769,15 @@ pub struct McpToolsSchemaBody {
 }
 
 pub async fn mcp_tools_schema(
-    headers: HeaderMap,
     State(state): State<Arc<HubState>>,
+    Extension(role): Extension<AuthRole>,
+    headers: HeaderMap,
     Json(body): Json<McpToolsSchemaBody>,
 ) -> ApiResult<Value> {
-    let peer = peer_from_headers(&headers);
+    let peer = mcp_caller_peer(role, &headers)?;
     let val = state
         .mcp_hub
-        .get_tool_schema_for_peer(peer.as_deref(), &body.server, &body.tool)
+        .get_tool_schema_for_peer(peer, &body.server, &body.tool)
         .await?;
     Ok(Json(val))
 }
@@ -1745,14 +1791,15 @@ pub struct McpToolsCallBody {
 }
 
 pub async fn mcp_tools_call(
-    headers: HeaderMap,
     State(state): State<Arc<HubState>>,
+    Extension(role): Extension<AuthRole>,
+    headers: HeaderMap,
     Json(body): Json<McpToolsCallBody>,
 ) -> ApiResult<Value> {
-    let peer = peer_from_headers(&headers);
+    let peer = mcp_caller_peer(role, &headers)?;
     let val = state
         .mcp_hub
-        .call_tool_for_peer(peer.as_deref(), &body.server, &body.tool, body.arguments)
+        .call_tool_for_peer(peer, &body.server, &body.tool, body.arguments)
         .await?;
     Ok(Json(val))
 }
