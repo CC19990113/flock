@@ -1,8 +1,9 @@
 //! BM25 full-text and structural query engine over the sessiongraph SQLite index.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
-use std::fs;
+use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
+use std::fs::File;
+use std::io::{BufRead, BufReader, Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -12,8 +13,7 @@ use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::antigravity::hydrate_antigravity_record;
-use crate::decode::decompress_session_log;
+use crate::decode::{DEFAULT_MAX_DECOMPRESSED_BYTES, decompress_session_log_bounded};
 use crate::digest::{
     DigestInputEntry, MAX_DIGEST_TEXT_CHARS, extract_digests_from_entries, extract_touched_paths,
     is_virtual_device_path, line_has_error_signal, scan_source_paths, truncate_chars_with_ellipsis,
@@ -35,7 +35,7 @@ const DEFAULT_RECALL_LIMIT: usize = 5;
 const DEFAULT_DETAIL_LIMIT: usize = 50;
 const DEFAULT_WINDOW_TURNS: usize = 4;
 const MAX_WINDOW_TURNS: usize = 20;
-const MAX_WINDOW_DEFAULT_LIMIT: usize = 500;
+const MAX_SESSION_LIMIT: usize = 200;
 const ENTRY_WINDOW_PER_TURN: usize = 3;
 const HEAVY_TOOL_CHARS_THRESHOLD: usize = 240;
 const HEAVY_TOOL_LINES_THRESHOLD: usize = 4;
@@ -1008,17 +1008,62 @@ fn vector_model_mismatch(
     Ok(mismatch.then_some("stored vector length differs from embedder_dim"))
 }
 
+#[cfg(test)]
+thread_local! {
+    static VECTOR_LOAD_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+struct VectorCacheKey {
+    index_path: PathBuf,
+    indexed_at: Option<i64>,
+    model_id: Option<String>,
+    dim: usize,
+}
+
+impl VectorCacheKey {
+    fn matches(&self, cached: &CachedDigestVectors) -> bool {
+        self.index_path == cached.index_path
+            && self.indexed_at == cached.indexed_at
+            && self.model_id == cached.model_id
+            && self.dim == cached.dim
+    }
+}
+
+// Read all metadata from one SQLite snapshot and propagate database errors.
+fn vector_cache_key(connection: &Connection, index_path: &Path) -> QResult<VectorCacheKey> {
+    connection
+        .query_row(
+            "SELECT (SELECT value FROM meta WHERE key = ?1),
+                (SELECT value FROM meta WHERE key = ?2),
+                (SELECT value FROM meta WHERE key = ?3)",
+            params![
+                write::META_INDEXED_AT,
+                write::META_EMBEDDER_MODEL_ID,
+                write::META_EMBEDDER_DIM
+            ],
+            |row| {
+                Ok(VectorCacheKey {
+                    index_path: index_path.to_owned(),
+                    indexed_at: row
+                        .get::<_, Option<String>>(0)?
+                        .and_then(|v| v.parse().ok()),
+                    model_id: row.get(1)?,
+                    dim: row
+                        .get::<_, Option<String>>(2)?
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0),
+                })
+            },
+        )
+        .map_err(|error| corrupt(format!("read digest vector generation: {error}")))
+}
+
 fn load_all_digest_vectors(
     connection: &Connection,
-    index_path: &Path,
+    key: VectorCacheKey,
 ) -> QResult<CachedDigestVectors> {
-    let indexed_at = write::read_meta_value(connection, write::META_INDEXED_AT)
-        .and_then(|v| v.parse::<i64>().ok());
-    let model_id = write::read_meta_value(connection, write::META_EMBEDDER_MODEL_ID);
-    let dim = write::read_meta_value(connection, write::META_EMBEDDER_DIM)
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(0);
-
+    #[cfg(test)]
+    VECTOR_LOAD_COUNT.with(|count| count.set(count.get() + 1));
     let mut stmt = connection
         .prepare(
             "SELECT d.id, d.session_id, d.source, d.workspace, d.chunk_idx,
@@ -1055,41 +1100,53 @@ fn load_all_digest_vectors(
     }
 
     Ok(CachedDigestVectors {
-        index_path: index_path.to_path_buf(),
-        indexed_at,
-        model_id,
-        dim,
+        index_path: key.index_path,
+        indexed_at: key.indexed_at,
+        model_id: key.model_id,
+        dim: key.dim,
         entries,
     })
 }
 
-fn ensure_vector_cache(
+fn with_vector_cache(
     connection: &Connection,
     index_path: &Path,
     cache: &DigestVectorCache,
-) -> QResult<()> {
-    let indexed_at = write::read_meta_value(connection, write::META_INDEXED_AT)
-        .and_then(|v| v.parse::<i64>().ok());
-    let model_id = write::read_meta_value(connection, write::META_EMBEDDER_MODEL_ID);
-    let dim = write::read_meta_value(connection, write::META_EMBEDDER_DIM)
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(0);
+    score: impl FnOnce(&CachedDigestVectors) -> VectorMatches,
+) -> QResult<VectorMatches> {
+    const MAX_LOAD_ATTEMPTS: usize = 3;
+    for attempt in 0..=MAX_LOAD_ATTEMPTS {
+        // Score under the same read guard that verified the generation.
+        if let Ok(guard) = cache.read()
+            && let Some(cached) = guard.as_ref()
+            && vector_cache_key(connection, index_path)?.matches(cached)
+        {
+            return Ok(score(cached));
+        }
+        if attempt == MAX_LOAD_ATTEMPTS {
+            break;
+        }
 
-    if let Ok(guard) = cache.read()
-        && let Some(cached) = guard.as_ref()
-        && cached.index_path == index_path
-        && cached.indexed_at == indexed_at
-        && cached.model_id == model_id
-        && cached.dim == dim
-    {
-        return Ok(());
+        // The read guard is gone. Only one loader per cache can pass this check.
+        let mut guard = cache.write().unwrap_or_else(|poisoned| {
+            let mut guard = poisoned.into_inner();
+            *guard = None;
+            cache.clear_poison();
+            guard
+        });
+        let key = vector_cache_key(connection, index_path)?;
+        if guard.as_ref().is_some_and(|cached| key.matches(cached)) {
+            continue;
+        }
+        let fresh = load_all_digest_vectors(connection, key)?;
+        if vector_cache_key(connection, index_path)?.matches(&fresh) {
+            *guard = Some(fresh);
+        }
+        // Drop the write guard and recheck, including concurrent invalidations.
     }
-
-    let fresh = load_all_digest_vectors(connection, index_path)?;
-    if let Ok(mut guard) = cache.write() {
-        *guard = Some(fresh);
-    }
-    Ok(())
+    Err(io_error(
+        "digest vector index changed repeatedly during cache load",
+    ))
 }
 
 fn matches_workspace_filter(filter: Option<&str>, workspace: &str) -> bool {
@@ -1287,8 +1344,10 @@ fn scan_digest_vectors(
     };
     let kinds_allowlist = resolve_kinds_digest_allowlist(connection, request)?;
 
+    let model_id = embedder.model_id();
+    let dim = embedder.dim();
     let score = |cached: &CachedDigestVectors| {
-        if cached.model_id.as_deref() != Some(embedder.model_id()) || cached.dim != embedder.dim() {
+        if cached.model_id.as_deref() != Some(model_id) || cached.dim != dim {
             return VectorMatches::mismatch(
                 "cached model or dimension differs from query embedder",
             );
@@ -1304,15 +1363,10 @@ fn scan_digest_vectors(
         )
     };
     if let Some(cache) = vec_cache {
-        ensure_vector_cache(connection, index_path, cache)?;
-        if let Ok(guard) = cache.read()
-            && let Some(cached) = guard.as_ref()
-            && cached.index_path == index_path
-        {
-            return Ok(score(cached));
-        }
+        return with_vector_cache(connection, index_path, cache, score);
     }
-    Ok(score(&load_all_digest_vectors(connection, index_path)?))
+    let key = vector_cache_key(connection, index_path)?;
+    Ok(score(&load_all_digest_vectors(connection, key)?))
 }
 
 fn current_epoch_millis() -> i64 {
@@ -2389,6 +2443,10 @@ impl RenderedSessionEntry {
     }
 }
 
+fn bounded_session_limit(requested: Option<usize>, default_limit: usize) -> usize {
+    requested.unwrap_or(default_limit).min(MAX_SESSION_LIMIT)
+}
+
 fn session(connection: &Connection, request: &SessionGraphQuery) -> QResult<Value> {
     let id = resolve_session_id(
         connection,
@@ -2444,10 +2502,16 @@ fn session(connection: &Connection, request: &SessionGraphQuery) -> QResult<Valu
     let empty_bounds = request.before_seq == Some(i64::MIN)
         || matches!((range_start_seq, range_end_seq), (Some(s), Some(e)) if s > e);
 
+    let before_direction = request.before_seq.is_some();
+    let default_limit = if is_window_mode && !before_direction {
+        MAX_SESSION_LIMIT
+    } else {
+        DEFAULT_DETAIL_LIMIT
+    };
+    let limit = bounded_session_limit(request.limit, default_limit);
     let (mut candidate_rows, trailing_next_seq) = if empty_bounds {
         (Vec::new(), None)
-    } else if request.before_seq.is_some() {
-        let limit = request.limit.unwrap_or(DEFAULT_DETAIL_LIMIT);
+    } else if before_direction {
         fetch_session_entries_before(
             connection,
             &id,
@@ -2456,32 +2520,17 @@ fn session(connection: &Connection, request: &SessionGraphQuery) -> QResult<Valu
             range_end_seq,
             limit,
         )?
-    } else if is_window_mode {
-        let offset = request.offset.unwrap_or(0);
-        let window_limit = request.limit.unwrap_or(MAX_WINDOW_DEFAULT_LIMIT);
+    } else {
         fetch_session_entries_range(
             connection,
             &id,
             has_raw_seq,
             range_start_seq,
             range_end_seq,
-            Some(window_limit),
-            offset,
-        )?
-    } else {
-        let limit = request.limit.unwrap_or(DEFAULT_DETAIL_LIMIT);
-        let offset = request.offset.unwrap_or(0);
-        fetch_session_entries_range(
-            connection,
-            &id,
-            has_raw_seq,
-            None,
-            None,
-            Some(limit),
-            offset,
+            limit,
+            request.offset.unwrap_or(0),
         )?
     };
-    let before_direction = request.before_seq.is_some();
     // The before query already returns newest first. Charge in that order
     // and reverse only the selected entries for presentation.
 
@@ -2804,7 +2853,10 @@ pub fn session_page(
             predicate = format!(" AND seq {comparison} ?");
         }
     }
-    let limit = request.limit.unwrap_or(DEFAULT_DETAIL_LIMIT).max(1);
+    let limit = request
+        .limit
+        .unwrap_or(DEFAULT_DETAIL_LIMIT)
+        .clamp(1, MAX_SESSION_LIMIT);
     let budget = request.max_chars.unwrap_or(DEFAULT_SESSION_MAX_CHARS);
     let event_seq = event_seq_column(connection);
     let sql = format!(
@@ -3542,7 +3594,7 @@ fn fetch_session_entries_range(
     has_raw_seq: bool,
     start_seq: Option<i64>,
     end_seq: Option<i64>,
-    limit: Option<usize>,
+    limit: usize,
     offset: usize,
 ) -> QResult<(Vec<SessionEntryRow>, Option<i64>)> {
     let mut clauses = vec!["session_id = ?".to_owned()];
@@ -3562,19 +3614,12 @@ fn fetch_session_entries_range(
     };
 
     let where_sql = clauses.join(" AND ");
-    let mut sql = format!(
+    let sql = format!(
         "SELECT seq, {event_seq_expr}, time, kind, turn, text, clipped FROM entry
-          WHERE {where_sql} ORDER BY seq ASC, id ASC"
+          WHERE {where_sql} ORDER BY seq ASC, id ASC LIMIT ? OFFSET ?"
     );
-    if let Some(lim) = limit {
-        let fetch_limit = lim.saturating_add(1);
-        sql.push_str(" LIMIT ? OFFSET ?");
-        values.push(SqlValue::Integer(as_sql_int(fetch_limit)));
-        values.push(SqlValue::Integer(as_sql_int(offset)));
-    } else if offset > 0 {
-        sql.push_str(" LIMIT -1 OFFSET ?");
-        values.push(SqlValue::Integer(as_sql_int(offset)));
-    }
+    values.push(SqlValue::Integer(as_sql_int(limit.saturating_add(1))));
+    values.push(SqlValue::Integer(as_sql_int(offset)));
 
     let mut statement = connection
         .prepare(&sql)
@@ -3598,14 +3643,8 @@ fn fetch_session_entries_range(
         rows.push(item.map_err(|error| corrupt(format!("session entries: {error}")))?);
     }
 
-    let trailing_next_seq = if let Some(lim) = limit {
-        if rows.len() > lim {
-            let extra = rows.remove(lim);
-            rows.truncate(lim);
-            Some(extra.seq)
-        } else {
-            None
-        }
+    let trailing_next_seq = if rows.len() > limit {
+        rows.pop().map(|row| row.seq)
     } else {
         None
     };
@@ -3875,6 +3914,12 @@ fn summarize_head_tail_lines(body: &str) -> Option<String> {
 // event
 // ---------------------------------------------------------------------------------------------
 
+fn event_output(map: Map<String, Value>) -> Value {
+    let mut value = Value::Object(map);
+    redact::redact_json_value(&mut value);
+    value
+}
+
 fn event(
     connection: &Connection,
     flock_db_path: Option<&Path>,
@@ -3911,38 +3956,80 @@ fn event(
         map.insert("event".to_owned(), raw_val);
         map.insert("before".to_owned(), Value::Array(Vec::new()));
         map.insert("after".to_owned(), Value::Array(Vec::new()));
-        return Ok(Value::Object(map));
+        return Ok(event_output(map));
     }
 
-    let log = read_raw_log(connection, flock_db_path, &id)?;
-    let Some(index) = log.events.iter().position(|candidate| candidate.seq == seq) else {
+    let before_count = request.window_before.unwrap_or(0);
+    let after_count = request.window_after.unwrap_or(0);
+    let mut before = VecDeque::new();
+    let mut after = VecDeque::new();
+    let mut target = None;
+    // Keep only the requested window, but check the byte limits to EOF.
+    read_raw_log_bounded(
+        connection,
+        flock_db_path,
+        &id,
+        crate::DEFAULT_MAX_FILE_BYTES,
+        |event| {
+            if target.is_some() {
+                if after.len() < after_count {
+                    after.push_back(raw_event_summary_json(&event));
+                }
+            } else if event.seq == seq {
+                target = Some(event);
+            } else if before_count > 0 {
+                if before.len() == before_count {
+                    before.pop_front();
+                }
+                before.push_back(raw_event_summary_json(&event));
+            }
+        },
+    )?;
+    let Some(mut event) = target else {
         return Err(not_found(format!(
             "session \"{id}\" has no event at seq {seq}"
         )));
     };
-    let before_count = request.window_before.unwrap_or(0);
-    let after_count = request.window_after.unwrap_or(0);
-    let before_start = index.saturating_sub(before_count);
-    let after_end = index
-        .saturating_add(1)
-        .saturating_add(after_count)
-        .min(log.events.len());
-    let before: Vec<Value> = log.events[before_start..index]
-        .iter()
-        .map(raw_event_summary_json)
-        .collect();
-    let after: Vec<Value> = log.events[index + 1..after_end]
-        .iter()
-        .map(raw_event_summary_json)
-        .collect();
+    if summary.source == "antigravity"
+        && let Some(path) = source_path_opt
+        && event
+            .record
+            .get("truncated_fields")
+            .and_then(Value::as_array)
+            .is_some_and(|fields| !fields.is_empty())
+    {
+        let full_path = Path::new(&path).with_file_name("transcript_full.jsonl");
+        if crate::antigravity::transcript_metadata(&full_path).is_ok() {
+            let mut full = None;
+            read_jsonl_bounded(
+                &full_path,
+                "antigravity",
+                crate::DEFAULT_MAX_FILE_BYTES,
+                |line, record| {
+                    // Full transcripts use step_index ahead of seq.
+                    if full.is_none()
+                        && number_field(&record, "step_index")
+                            .or_else(|| number_field(&record, "seq"))
+                            .unwrap_or(line)
+                            == seq
+                    {
+                        full = Some(record);
+                    }
+                },
+            )?;
+            if let Some(record) = full {
+                event.record = record;
+            }
+        }
+    }
 
     let mut map = Map::new();
     map.insert("operation".to_owned(), json!("event"));
     map.insert("session".to_owned(), session_summary_json(&summary));
-    map.insert("event".to_owned(), raw_event_json(&log.events[index]));
-    map.insert("before".to_owned(), Value::Array(before));
-    map.insert("after".to_owned(), Value::Array(after));
-    Ok(Value::Object(map))
+    map.insert("event".to_owned(), raw_event_json(event));
+    map.insert("before".to_owned(), Value::Array(before.into()));
+    map.insert("after".to_owned(), Value::Array(after.into()));
+    Ok(event_output(map))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3972,22 +4059,33 @@ fn trace_event(
     seq: i64,
 ) -> QResult<Value> {
     let summary = read_session_row(connection, id)?;
-    let log = read_raw_log(connection, flock_db_path, id)?;
-    let Some(event) = log.events.iter().find(|candidate| candidate.seq == seq) else {
+    let mut fold = SurfaceFold::default();
+    let mut target = None;
+    read_raw_log_bounded(
+        connection,
+        flock_db_path,
+        id,
+        crate::DEFAULT_MAX_FILE_BYTES,
+        |event| {
+            fold.observe(event.seq, event.record.get("surfaceOp"));
+            if target.is_none() && event.seq == seq {
+                target = Some(event);
+            }
+        },
+    )?;
+    let Some(event) = target else {
         return Err(not_found(format!(
             "session \"{id}\" has no event at seq {seq}"
         )));
     };
-    let fold = fold_raw_surface(&log.events);
     let mut replaced_by: Vec<Value> = Vec::new();
     let mut seen: HashSet<i64> = HashSet::from([seq]);
     let mut next = fold.replaced_by.get(&seq).copied();
     while let Some(value) = next {
-        if seen.contains(&value) || replaced_by.len() >= log.events.len() {
+        if !seen.insert(value) {
             break;
         }
         replaced_by.push(json!(value));
-        seen.insert(value);
         next = fold.replaced_by.get(&value).copied();
     }
     let shadowed: Vec<Value> = fold
@@ -3995,17 +4093,25 @@ fn trace_event(
         .get(&seq)
         .map(|seqs| seqs.iter().map(|value| json!(value)).collect())
         .unwrap_or_default();
-    let sources: Vec<Value> = event.source_seqs.iter().map(|value| json!(value)).collect();
+    let sources = event
+        .record
+        .get("sourceEventSeqs")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|v| number_field_val(Some(v)))
+        .map(Value::from)
+        .collect();
 
     let mut map = Map::new();
     map.insert("operation".to_owned(), json!("trace"));
     map.insert("kind".to_owned(), json!("event"));
     map.insert("session".to_owned(), session_summary_json(&summary));
-    map.insert("event".to_owned(), raw_event_summary_json(event));
+    map.insert("event".to_owned(), raw_event_summary_json(&event));
     map.insert("replacedBy".to_owned(), Value::Array(replaced_by));
     map.insert("shadowedSeqs".to_owned(), Value::Array(shadowed));
     map.insert("sourceEventSeqs".to_owned(), Value::Array(sources));
-    Ok(Value::Object(map))
+    Ok(event_output(map))
 }
 
 fn trace_session_chain(
@@ -5030,24 +5136,24 @@ struct RawEvent {
     time: i64,
     event_type: String,
     record: Value,
-    source_seqs: Vec<i64>,
-    surface_op: Option<Value>,
 }
 
-struct RawLog {
-    events: Vec<RawEvent>,
-}
-
+#[derive(Default)]
 struct SurfaceFold {
+    nodes: Vec<i64>,
     replaced_by: HashMap<i64, i64>,
     shadowed: HashMap<i64, Vec<i64>>,
 }
 
-fn read_raw_log(
+const MAX_RAW_EVENT_LINE_BYTES: usize = 4 * 1024 * 1024;
+
+fn read_raw_log_bounded(
     connection: &Connection,
     flock_db_path: Option<&Path>,
     id: &str,
-) -> QResult<RawLog> {
+    max_file_bytes: u64,
+    mut visit: impl FnMut(RawEvent),
+) -> QResult<()> {
     let row: Option<(String, String)> = connection
         .query_row(
             "SELECT source, source_path FROM session WHERE id = ?1",
@@ -5071,18 +5177,15 @@ fn read_raw_log(
             ))
         })?;
         let raw_events = read_flock_room_raw_events(db_path, room_id).map_err(io_error)?;
-        let events = raw_events
-            .into_iter()
-            .map(|(seq, time, event_type, record)| RawEvent {
+        for (seq, time, event_type, record) in raw_events {
+            visit(RawEvent {
                 seq,
                 time,
                 event_type,
                 record,
-                source_seqs: Vec::new(),
-                surface_op: None,
-            })
-            .collect();
-        return Ok(RawLog { events });
+            });
+        }
+        return Ok(());
     }
 
     if matches!(source_kind.as_str(), "antigravity" | "dsh")
@@ -5090,104 +5193,127 @@ fn read_raw_log(
     {
         return Err(not_found("source log unavailable"));
     }
-    let buffer = fs::read(&source_path).map_err(|error| {
-        io_error(format!(
-            "cannot read the source log of session \"{id}\" ({error})"
-        ))
-    })?;
-    let text = if source_path.ends_with(".zst") || source_path.ends_with(".zstd") {
-        let raw = decompress_session_log(&buffer).map_err(|error| {
-            io_error(format!(
-                "cannot decompress the source log of session \"{id}\" ({error})"
-            ))
-        })?;
-        String::from_utf8_lossy(&raw).into_owned()
-    } else {
-        String::from_utf8_lossy(&buffer).into_owned()
-    };
-
-    let mut log = parse_raw_events(&text, &source_kind);
-    if source_kind == "antigravity" {
-        let sp = Path::new(&source_path);
-        for ev in &mut log.events {
-            let hydrated = hydrate_antigravity_record(sp, ev.seq, ev.record.clone());
-            ev.record = hydrated;
-        }
-    }
-    Ok(log)
+    read_jsonl_bounded(
+        Path::new(&source_path),
+        &source_kind,
+        max_file_bytes,
+        |line, record| {
+            let seq = number_field(&record, "seq")
+                .or_else(|| number_field(&record, "step_index"))
+                .or_else(|| number_field(&record, "ordinal"))
+                .unwrap_or(line);
+            let event_type = string_field(&record, "type").unwrap_or("event").to_owned();
+            let time = number_field(&record, "time")
+                .or_else(|| string_field(&record, "created_at").and_then(parse_iso_millis))
+                .or_else(|| string_field(&record, "timestamp").and_then(parse_iso_millis))
+                .unwrap_or(0);
+            visit(RawEvent {
+                seq,
+                time,
+                event_type,
+                record,
+            });
+        },
+    )
 }
 
-fn parse_raw_events(text: &str, source_kind: &str) -> RawLog {
-    let lines: Vec<&str> = text.split('\n').collect();
-    let first = lines.iter().position(|line| !line.trim().is_empty());
-    let mut start = 0usize;
-    if source_kind == "dsh"
-        && let Some(first_idx) = first
-    {
-        let record = parse_record(lines[first_idx].trim());
-        if record.as_ref().and_then(|r| string_field(r, "type")) == Some("session") {
-            start = first_idx + 1;
-        } else {
-            start = first_idx;
-        }
-    }
-
-    let mut events: Vec<RawEvent> = Vec::new();
-    for (idx, line) in lines.iter().enumerate().skip(start) {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let Some(record) = parse_record(line) else {
-            continue;
-        };
-
-        let seq = number_field(&record, "seq")
-            .or_else(|| number_field(&record, "step_index"))
-            .or_else(|| number_field(&record, "ordinal"))
-            .unwrap_or_else(|| (idx + 1) as i64);
-
-        let event_type = string_field(&record, "type").unwrap_or("event").to_owned();
-
-        let time = number_field(&record, "time")
-            .or_else(|| string_field(&record, "created_at").and_then(parse_iso_millis))
-            .or_else(|| string_field(&record, "timestamp").and_then(parse_iso_millis))
-            .unwrap_or(0);
-
-        let source_seqs = match record.get("sourceEventSeqs") {
-            Some(Value::Array(values)) => values
-                .iter()
-                .filter_map(|v| {
-                    v.as_i64()
-                        .or_else(|| v.as_f64().filter(|f| f.is_finite()).map(|f| f as i64))
-                })
-                .collect(),
-            _ => Vec::new(),
-        };
-
-        events.push(RawEvent {
-            seq,
-            time,
-            event_type,
-            surface_op: record.get("surfaceOp").cloned(),
-            record,
-            source_seqs,
-        });
-    }
-    RawLog { events }
+fn raw_log_io(error: std::io::Error) -> SessionGraphError {
+    io_error(format!("cannot read source log: {error}"))
 }
 
-fn raw_event_json(event: &RawEvent) -> Value {
-    let mut map = Map::new();
-    map.insert("seq".to_owned(), json!(event.seq));
-    map.insert("time".to_owned(), json!(event.time));
-    map.insert("type".to_owned(), json!(event.event_type));
-    if let Some(data) = event.record.get("data") {
-        map.insert("data".to_owned(), data.clone());
-    } else {
-        map.insert("record".to_owned(), event.record.clone());
+fn raw_log_too_large(cap: u64) -> SessionGraphError {
+    io_error(format!("source log exceeds maxFileBytes ({cap})"))
+}
+
+fn read_jsonl_bounded(
+    path: &Path,
+    source_kind: &str,
+    max_file_bytes: u64,
+    visit: impl FnMut(i64, Value),
+) -> QResult<()> {
+    let file = File::open(path).map_err(raw_log_io)?;
+    if file.metadata().map_err(raw_log_io)?.len() > max_file_bytes {
+        return Err(raw_log_too_large(max_file_bytes));
     }
-    Value::Object(map)
+    // Probe one byte past the limit in case the file grew after metadata().
+    let mut input = file.take(max_file_bytes.saturating_add(1));
+    if matches!(
+        path.extension().and_then(|ext| ext.to_str()),
+        Some("zst" | "zstd")
+    ) {
+        let mut compressed = Vec::new();
+        input.read_to_end(&mut compressed).map_err(raw_log_io)?;
+        if compressed.len() as u64 > max_file_bytes {
+            return Err(raw_log_too_large(max_file_bytes));
+        }
+        let limit = max_file_bytes.min(DEFAULT_MAX_DECOMPRESSED_BYTES as u64) as usize;
+        let raw = decompress_session_log_bounded(&compressed, limit)
+            .map_err(|error| io_error(format!("cannot decompress source log: {error}")))?;
+        drop(compressed);
+        parse_raw_events_reader(Cursor::new(raw), source_kind, max_file_bytes, visit)
+    } else {
+        parse_raw_events_reader(BufReader::new(input), source_kind, max_file_bytes, visit)
+    }
+}
+
+fn parse_raw_events_reader(
+    mut reader: impl BufRead,
+    source_kind: &str,
+    max_file_bytes: u64,
+    mut visit: impl FnMut(i64, Value),
+) -> QResult<()> {
+    let mut line = Vec::new();
+    let mut line_number = 0;
+    let mut remaining = max_file_bytes;
+    let mut check_header = source_kind == "dsh";
+    loop {
+        line.clear();
+        let probe = remaining
+            .saturating_add(1)
+            .min(MAX_RAW_EVENT_LINE_BYTES as u64 + 1);
+        let n = reader
+            .by_ref()
+            .take(probe)
+            .read_until(b'\n', &mut line)
+            .map_err(raw_log_io)?;
+        if n == 0 {
+            return Ok(());
+        }
+        remaining = remaining
+            .checked_sub(n as u64)
+            .ok_or_else(|| raw_log_too_large(max_file_bytes))?;
+        // Charge the delimiter to the file, but not to the record.
+        let bytes = line.strip_suffix(b"\n").unwrap_or(&line);
+        if bytes.len() > MAX_RAW_EVENT_LINE_BYTES {
+            return Err(io_error(format!(
+                "source log line exceeds {MAX_RAW_EVENT_LINE_BYTES} bytes"
+            )));
+        }
+        line_number += 1;
+        let text = String::from_utf8_lossy(bytes);
+        let text = text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let first = std::mem::take(&mut check_header);
+        let Some(record) = parse_record(text) else {
+            continue;
+        };
+        if first && string_field(&record, "type") == Some("session") {
+            continue;
+        }
+        visit(line_number, record);
+    }
+}
+
+fn raw_event_json(mut event: RawEvent) -> Value {
+    let mut result = raw_event_summary_json(&event);
+    if let Some(data) = event.record.get_mut("data") {
+        result["data"] = data.take();
+    } else {
+        result["record"] = event.record;
+    }
+    result
 }
 
 fn raw_event_summary_json(event: &RawEvent) -> Value {
@@ -5198,47 +5324,36 @@ fn raw_event_summary_json(event: &RawEvent) -> Value {
     Value::Object(map)
 }
 
-fn fold_raw_surface(events: &[RawEvent]) -> SurfaceFold {
-    let mut nodes: Vec<i64> = Vec::new();
-    let mut replaced_by: HashMap<i64, i64> = HashMap::new();
-    let mut shadowed: HashMap<i64, Vec<i64>> = HashMap::new();
-    for event in events {
-        match &event.surface_op {
-            Some(Value::String(op)) if op == "append" => {
-                nodes.push(event.seq);
-            }
-            Some(Value::Object(marker)) => {
-                if marker.get("op").and_then(Value::as_str) != Some("replace") {
-                    continue;
-                }
+impl SurfaceFold {
+    fn observe(&mut self, seq: i64, op: Option<&Value>) {
+        match op {
+            Some(Value::String(op)) if op == "append" => self.nodes.push(seq),
+            Some(Value::Object(marker))
+                if marker.get("op").and_then(Value::as_str) == Some("replace") =>
+            {
                 let (Some(start_seq), Some(end_seq)) = (
                     number_field_val(marker.get("startSeq")),
                     number_field_val(marker.get("endSeq")),
                 ) else {
-                    continue;
+                    return;
                 };
-                let (Some(start_index), Some(end_index)) = (
-                    nodes.iter().position(|value| *value == start_seq),
-                    nodes.iter().position(|value| *value == end_seq),
+                let (Some(start), Some(end)) = (
+                    self.nodes.iter().position(|value| *value == start_seq),
+                    self.nodes.iter().position(|value| *value == end_seq),
                 ) else {
-                    continue;
+                    return;
                 };
-                if start_index > end_index {
-                    continue;
+                if start > end {
+                    return;
                 }
-                let removed: Vec<i64> = nodes[start_index..=end_index].to_vec();
-                shadowed.insert(event.seq, removed.clone());
-                for seq in &removed {
-                    replaced_by.insert(*seq, event.seq);
+                let removed: Vec<_> = self.nodes.splice(start..=end, [seq]).collect();
+                for &old in &removed {
+                    self.replaced_by.insert(old, seq);
                 }
-                nodes.splice(start_index..=end_index, std::iter::once(event.seq));
+                self.shadowed.insert(seq, removed);
             }
             _ => {}
         }
-    }
-    SurfaceFold {
-        replaced_by,
-        shadowed,
     }
 }
 
@@ -5415,6 +5530,41 @@ fn envelope(entries: Vec<(&str, Value)>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_log_caps_include_delimiters_and_decompressed_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("events.jsonl");
+        let bytes = b"{\"seq\":7}\n";
+        let cap = bytes.len() as u64;
+        std::fs::write(&log, bytes).unwrap();
+        let mut seen = Vec::new();
+        read_jsonl_bounded(&log, "fixture", cap, |line, record| {
+            seen.push((line, record["seq"].as_i64().unwrap()));
+        })
+        .unwrap();
+        assert_eq!(seen, [(1, 7)]);
+        assert!(
+            matches!(read_jsonl_bounded(&log, "fixture", cap - 1, |_, _| {}),
+            Err(SessionGraphError::Io(message)) if message.contains("maxFileBytes"))
+        );
+        // Simulate growth after the file metadata check.
+        assert!(
+            matches!(parse_raw_events_reader(Cursor::new(bytes), "fixture", cap - 1, |_, _| {}),
+            Err(SessionGraphError::Io(message)) if message.contains("maxFileBytes"))
+        );
+
+        let log = dir.path().join("events.zst");
+        let mut raw = vec![b' '; 1024];
+        raw.extend(bytes);
+        let compressed = zstd::stream::encode_all(&raw[..], 1).unwrap();
+        std::fs::write(&log, compressed).unwrap();
+        read_jsonl_bounded(&log, "fixture", raw.len() as u64, |_, _| {}).unwrap();
+        assert!(
+            matches!(read_jsonl_bounded(&log, "fixture", raw.len() as u64 - 1, |_, _| {}),
+            Err(SessionGraphError::Io(message)) if message.contains("decompressed output exceeds"))
+        );
+    }
 
     #[test]
     fn workspace_clause_supports_windows_trailing_backslash() {
@@ -5924,6 +6074,54 @@ mod tests {
             assert_eq!(ids(score(&entries, 3)), [13, 14, 15]);
             entries.reverse();
         }
+    }
+
+    #[test]
+    fn concurrent_vector_cache_loads_once_per_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vectors.db");
+        let db = Connection::open(&path).unwrap();
+        for statement in write::SCHEMA_STATEMENTS {
+            db.execute_batch(statement).unwrap();
+        }
+        db.execute_batch(
+            "INSERT INTO meta VALUES ('indexed_at','1'),('embedder_model_id','example-2'),('embedder_dim','2');
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<512)
+             INSERT INTO session_digest(id,session_id,source,workspace,chunk_idx,start_seq,end_seq,
+                                        start_time,end_time,digest_text,vec_blob,vec_norm)
+             SELECT i,'s','fixture','/ws',i,i,i,1,1,'text',x'0100',1.0 FROM n;"
+        ).unwrap();
+        let cache: DigestVectorCache = Arc::default();
+        let load_count = || {
+            let ready = std::sync::Barrier::new(8);
+            let worker = || {
+                let connection = Connection::open(&path).unwrap();
+                ready.wait();
+                scan_digest_vectors(
+                    &connection,
+                    &path,
+                    "semantic",
+                    &lookup("semantic"),
+                    &TestEmbedder,
+                    Some(&cache),
+                    1,
+                )
+                .unwrap();
+                VECTOR_LOAD_COUNT.with(|count| count.get())
+            };
+            std::thread::scope(|scope| {
+                let workers: Vec<_> = (0..8).map(|_| scope.spawn(worker)).collect();
+                workers
+                    .into_iter()
+                    .map(|worker| worker.join().unwrap())
+                    .sum::<usize>()
+            })
+        };
+        assert_eq!(load_count(), 1);
+        assert_eq!(load_count(), 0);
+        db.execute("UPDATE meta SET value='2' WHERE key='indexed_at'", [])
+            .unwrap();
+        assert_eq!(load_count(), 1);
     }
 
     #[test]
