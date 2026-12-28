@@ -96,8 +96,9 @@ pub enum WorktreeAction {
     },
 }
 
-// Wave 1 mirrors of the planned flock-core worktree API. Replace these wire
-// types with the shared imports in Wave 2, keeping clap in the CLI.
+// Wave 1 mirror structs. Wave 2 alignment with flock-core::types adds nested
+// record+disk, removed/skipped/pruned_git_entries/freed_estimated_bytes, and
+// no_artifacts: bool.
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum WorktreeArtifactMode {
@@ -704,10 +705,23 @@ fn error_detail(body: &str) -> String {
     };
     let mut parts = Vec::new();
     for key in ["error", "message", "detail", "reason"] {
-        if let Some(text) = fields.get(key).and_then(Value::as_str).map(str::trim)
-            && !text.is_empty()
-        {
-            parts.push(text.to_owned());
+        match fields.get(key) {
+            Some(Value::String(text)) => {
+                let text = text.trim();
+                if !text.is_empty() {
+                    parts.push(text.to_owned());
+                }
+            }
+            Some(value @ Value::Object(map)) if !map.is_empty() => {
+                parts.push(format!("{key}={value}"));
+            }
+            Some(value @ Value::Array(items)) if !items.is_empty() => {
+                parts.push(format!("{key}={value}"));
+            }
+            Some(value @ (Value::Bool(_) | Value::Number(_))) => {
+                parts.push(format!("{key}={value}"));
+            }
+            _ => {}
         }
     }
     if let Some(conflicts @ Value::Array(paths)) = fields.get("conflicts")
