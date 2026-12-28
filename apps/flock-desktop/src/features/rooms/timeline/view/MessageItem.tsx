@@ -1,12 +1,13 @@
 import { memo, useState } from "react";
-import { Copy, ExternalLink, Paperclip } from "lucide-react";
+import { Copy, ExternalLink, Paperclip, Reply } from "lucide-react";
 import { formatTimestamp, isTauriEnv } from "../../../../api";
 import { Badge, Button, PeerIdentity } from "../../../../components/ui";
 import { getHarnessMeta, getHarnessShortLabel, resolvePeerHarnessKind } from "../../../../harnesses";
 import { fmt } from "../../../../i18n";
 import { usePreferences } from "../../../../PreferencesContext";
 import type { LegacyPageProps } from "../../../../runtime";
-import type { DeliveryRecord } from "../../../../types";
+import type { ChatMessage, DeliveryRecord } from "../../../../types";
+import { getComposerMessages } from "../../composer";
 import { WorkRecord, type WorkRecordHeightChange } from "../../record/view";
 import type { RoomItem } from "../../stream/view";
 import { DeliveryGroup, type DeliveryActions } from "./DeliveryGroup";
@@ -16,20 +17,29 @@ import styles from "./Timeline.module.css";
 
 export type MessageItemProps = Pick<LegacyPageProps["rooms"], "peers" | "sessions" | "peerAvatars"> & {
   item: RoomItem;
+  replyTarget?: ChatMessage;
+  onReply?: (message: ChatMessage) => void;
   highlighted?: boolean;
   deliveries?: readonly DeliveryRecord[];
   actions: DeliveryActions;
   onHeightChange?: (change: WorkRecordHeightChange) => void;
 };
 
+function quoteSnippet(content: string) {
+  const line = content.replace(/\s+/g, " ").trim();
+  return line.length > 160 ? line.slice(0, 159) + "…" : line;
+}
+
 export const MessageItem = memo(function MessageItem({
-  item, peers, sessions, peerAvatars, deliveries, actions, highlighted, onHeightChange,
+  item, peers, sessions, peerAvatars, deliveries, actions, highlighted, onHeightChange, replyTarget, onReply,
 }: MessageItemProps) {
   const { t, resolvedLocale } = usePreferences();
   const labels = roomMessages[resolvedLocale];
+  const composerLocale = resolvedLocale.startsWith("zh") ? "zh" : "en";
   const [notice, setNotice] = useState("");
   const [opening, setOpening] = useState(false);
   const message = item.kind === "message" ? item.message : undefined;
+  const replyToId = message?.reply_to?.trim();
   const stream = item.kind === "stream" ? item.stream : undefined;
   const peerId = item.kind === "message" ? item.message.from_peer : item.stream.peer_id;
   const roomId = item.kind === "message" ? item.message.room_id : item.stream.room_id;
@@ -77,12 +87,21 @@ export const MessageItem = memo(function MessageItem({
           title={peer?.permissions.dispatch_preference === "cli_only"
             ? t.rooms.openInTerminalTitle : t.rooms.openGuiAppTitle}
         ><ExternalLink size={14} aria-hidden />{t.rooms.openInApp}</Button>}
+        {message && onReply && <Button variant="ghost" className={styles.reply}
+          onClick={() => onReply(message)}>
+          <Reply size={14} aria-hidden />{getComposerMessages(composerLocale).reply}
+        </Button>}
       </header>
       {notice && <div role="status" className={styles.note}>{notice}</div>}
       {canRead ? <WorkRecord
         roomId={roomId} recordKey={item.key} streaming={!!stream} messageId={message?.id}
         steps={item.steps} onHeightChange={onHeightChange}
       /> : null}
+      {replyToId && <blockquote className={styles.quote} title={replyTarget ? undefined : replyToId}>
+        {replyTarget
+          ? <><strong>@{replyTarget.from_peer}</strong>{" "}{quoteSnippet(replyTarget.content)}</>
+          : `↩ ${replyToId.slice(0, 12)}${replyToId.length > 12 ? "…" : ""}`}
+      </blockquote>}
       <div className={styles.body}>{stream?.text ?? message?.content}</div>
       {!!attachments.length && <details>
         <summary><Paperclip size={14} aria-hidden /> {labels.attachments} ({attachments.length})</summary>

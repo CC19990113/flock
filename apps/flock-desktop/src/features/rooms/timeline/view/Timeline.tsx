@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ArrowDown, X } from "lucide-react";
 import { api } from "../../../../api";
 import { Button, Dialog, IconButton } from "../../../../components/ui";
@@ -6,29 +6,46 @@ import { fmt } from "../../../../i18n";
 import { usePreferences } from "../../../../PreferencesContext";
 import { useDesktop, type RouteTarget } from "../../../../runtime";
 import type { ChatMessage, MessageSearchHit } from "../../../../types";
+import { RoomComposer } from "../../composer";
 import { useRoomItems } from "../../stream/view";
 import { resolveHit } from "../model";
 import { groupDeliveries, type DeliveryActions } from "./DeliveryGroup";
 import { MessageItem } from "./MessageItem";
-import type { RoomsPageProps } from "./RoomsPage";
+import type { RoomsPageProps, RoomWithWorkspace } from "./RoomsPage";
 import { useReadingPosition } from "./reading";
 import { roomMessages } from "./messages";
 import styles from "./Timeline.module.css";
 
-type TimelineProps = Pick<RoomsPageProps, "store" | "selectedRoomId" | "messages" | "messageRead" |
-  "peers" | "peerAvatars" | "sessions" | "deliveries"> & {
+const extraLabels = {
+  en: { missingRoot: "A repository root is required to create a worktree." },
+  "zh-CN": { missingRoot: "创建工作树需要仓库根目录。" },
+};
+
+type TimelineProps = Pick<RoomsPageProps, "store" | "messages" | "messageRead" |
+  "peers" | "peerAvatars" | "sessions" | "deliveries" | "onSendRoomMessage" | "onCreateWorktree"> & {
+  room: RoomWithWorkspace;
+  replyTo?: ChatMessage;
+  onReply: (message: ChatMessage) => void;
+  onCancelReply: () => void;
   hit: MessageSearchHit | null;
   actions: DeliveryActions;
   clear: () => void;
 };
 
 export function Timeline({
-  store, selectedRoomId: roomId, messages, messageRead, peers, sessions, peerAvatars, deliveries,
-  hit, actions, clear,
+  store, room, messages, messageRead, peers, sessions, peerAvatars, deliveries,
+  hit, actions, clear, onSendRoomMessage, onCreateWorktree, replyTo, onReply, onCancelReply,
 }: TimelineProps) {
+  const roomId = room.id;
   const { route, online, sleeping } = useDesktop();
   const { t, resolvedLocale } = usePreferences();
   const labels = roomMessages[resolvedLocale];
+  const composerLocale = resolvedLocale.startsWith("zh") ? "zh" : "en";
+  const dock = useRef<HTMLDivElement>(null);
+  const reply = useCallback((message: ChatMessage) => {
+    onReply(message);
+    dock.current?.querySelector("textarea")?.focus();
+  }, [onReply]);
   const [expanded, setExpanded] = useState<ChatMessage[] | null>(null);
   const [failedRead, setFailedRead] = useState<{ target?: string; error: Error } | null>(null);
   const scroll = useReadingPosition(roomId, expanded !== null);
@@ -40,6 +57,15 @@ export function Timeline({
   // R1 keeps one row per ID. The shell's live/current DTO wins over older history.
   const history = useMemo(() => expanded ? [...expanded, ...messages] : messages, [expanded, messages]);
   const items = useRoomItems(store, roomId, history);
+  const messagesById = useMemo(() => {
+    const byId = new Map<string, ChatMessage>();
+    for (const item of items) {
+      if (item.kind === "message" && item.message.room_id === roomId) {
+        byId.set(item.message.id, item.message);
+      }
+    }
+    return byId;
+  }, [items, roomId]);
   const groups = useMemo(() => groupDeliveries(roomId, deliveries), [roomId, deliveries]);
   const selected = target && items.find(item => item.kind === "message" && item.message.id === target);
   const selectedKey = selected ? selected.key : undefined;
@@ -78,6 +104,7 @@ export function Timeline({
   }, [route, selectedKey, expanded, jump, restore, items]);
 
   const shared = { peers, sessions, peerAvatars, actions };
+  const canReply = canRead && !!onSendRoomMessage;
   const standalone = !selected && resolution?.kind === "standalone" ? resolution.hit : null;
   const readError = messageRead?.status === "error" ? messageRead.error : null;
   const error = (needHistory && failure) || readError;
@@ -108,6 +135,9 @@ export function Timeline({
           <div ref={scroll.list} className={styles.rows}>
             {items.map(item => <MessageItem
               {...shared} key={item.key} item={item} highlighted={item.key === selectedKey}
+              replyTarget={item.kind === "message" && item.message.reply_to?.trim()
+                ? messagesById.get(item.message.reply_to.trim()) : undefined}
+              onReply={canReply ? reply : undefined}
               onHeightChange={restore}
               deliveries={item.kind === "message" ? groups.get(item.message.id) : undefined}
             />)}
@@ -119,6 +149,23 @@ export function Timeline({
           <ArrowDown size={15} aria-hidden />{t.rooms.scrollToBottom}
         </Button>}
       </div>
+      {onSendRoomMessage && <div className={styles.composerDock} ref={dock}>
+        <RoomComposer room={room} peers={peers} sessions={sessions} locale={composerLocale}
+          disabled={!canRead} replyTo={replyTo} onCancelReply={onCancelReply}
+          onSend={payload => onSendRoomMessage(roomId, {
+            from_peer: "human", room_id: roomId, content: payload.content, targets: payload.targets,
+            ...(payload.reply_to ? { reply_to: payload.reply_to } : {}),
+          })}
+          onCreateWorktree={onCreateWorktree && (async payload => {
+            const repo_root = payload.repo_root?.trim() || room.default_cwd?.trim() || "";
+            if (!repo_root) throw new Error(extraLabels[resolvedLocale].missingRoot);
+            await onCreateWorktree({
+              repo_root, name: payload.name, ...(payload.branch ? { branch: payload.branch } : {}),
+              room_id: payload.room_id ?? roomId,
+            });
+          })}
+        />
+      </div>}
       {standalone && <Dialog open title={fmt(t.rooms.searchResultsHeading, { count: 1 })}
         returnFocusRef={scroll.panel}
         onOpenChange={open => { if (!open) clear(); }}
@@ -126,6 +173,9 @@ export function Timeline({
         <p className={styles.note}>{labels.limited}</p>
         <MessageItem {...shared}
           item={{ kind: "message", key: standalone.message.id, message: standalone.message }}
+          replyTarget={standalone.message.reply_to?.trim()
+            ? messagesById.get(standalone.message.reply_to.trim()) : undefined}
+          onReply={canReply ? message => { clear(); reply(message); } : undefined}
           deliveries={groups.get(standalone.message.id)} />
       </Dialog>}
     </div>
