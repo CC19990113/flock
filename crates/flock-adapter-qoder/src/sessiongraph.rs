@@ -14,6 +14,7 @@ use crate::layout::{
 use crate::session_log::{
     extract_work_record_from_qoder_log, parse_qoder_log_file, qoder_fallback_id, to_parsed_session,
 };
+use flock_sessiongraph::write::{ExistingIndex, normalize_source_key};
 use flock_sessiongraph::{
     DiscoveredPayload, DiscoveredSession, ParseLimits, ParsedSession, ScanIssue, ScanOutcome,
     SessionGraphConfig, SessionSourceScanner, WorkRecordRequest, WorkRecordResult,
@@ -65,6 +66,74 @@ mod scan_health_tests {
         let outcome = scan_qoder_sessions_with_layout_health(&layout);
         assert!(!outcome.is_complete());
         assert_eq!(outcome.issues[0].path, broken);
+    }
+
+    #[test]
+    fn index_scan_protects_only_previously_indexed_missing_roots() {
+        use flock_sessiongraph::write::ExistingSession;
+
+        let tmp = TempDir::new().unwrap();
+        let mut layout = QoderLayout::from_roots(tmp.path(), tmp.path().join("primary"));
+        layout.qoder_cn_home = tmp.path().join("alternate");
+        let sibling = layout.qoder_cn_home.join("projects");
+        fs::create_dir_all(layout.projects_dir()).unwrap();
+        let scanner = QoderSessionScanner::with_layout(layout);
+        let config = SessionGraphConfig::isolated(tmp.path().join("index.db"));
+        let indexed = |source: &str, root: &Path| {
+            let path = root
+                .join("repo/session.jsonl")
+                .to_string_lossy()
+                .into_owned();
+            let key = normalize_source_key(&path);
+            let row = ExistingSession {
+                id: "session".into(),
+                source: source.into(),
+                workspace: String::new(),
+                source_key: key.clone(),
+                source_path: path,
+                mtime: 0,
+                size: 0,
+            };
+            ExistingIndex::from([(key, row)])
+        };
+        let scan = |rows: &ExistingIndex| scanner.scan_for_index(&config, Some(rows));
+        assert!(scan(&indexed("other", &sibling)).is_complete());
+        assert!(
+            scan(&indexed(
+                scanner.source_id(),
+                &sibling.with_extension("old")
+            ))
+            .is_complete()
+        );
+        let previous = indexed(scanner.source_id(), &sibling);
+        let partial = scan(&previous);
+        assert_eq!(partial.health, ScanHealth::Partial);
+        assert_eq!(partial.issues[0].path, sibling);
+        fs::create_dir_all(&sibling).unwrap();
+        assert_eq!(scan(&previous).health, ScanHealth::Empty);
+
+        // Resolving the layout again after losing ~/.qoder can collapse both homes to CN.
+        let primary = tmp.path().join(".qoder");
+        fs::create_dir_all(tmp.path().join(".qoder-cn/projects")).unwrap();
+        let fallback =
+            QoderSessionScanner::with_layout(QoderLayout::from_roots(tmp.path(), &primary));
+        let previous = indexed(fallback.source_id(), &primary.join("projects"));
+        assert_eq!(
+            fallback.scan_for_index(&config, Some(&previous)).health,
+            ScanHealth::Partial
+        );
+        // Recreating the home alone does not restore its projects directory.
+        fs::create_dir(&primary).unwrap();
+        assert_eq!(
+            fallback.scan_for_index(&config, Some(&previous)).health,
+            ScanHealth::Partial
+        );
+        let repo = primary.join("projects/repo");
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(repo.join("session.jsonl"), b"{}\n").unwrap();
+        let restored = fallback.scan_for_index(&config, Some(&previous));
+        assert_eq!(restored.health, ScanHealth::Ok);
+        assert_eq!(restored.items.len(), 1);
     }
 
     #[test]
@@ -140,6 +209,14 @@ impl SessionSourceScanner for QoderSessionScanner {
         scan_qoder_sessions_with_layout_health(&self.resolved_layout())
     }
 
+    fn scan_for_index(
+        &self,
+        _config: &SessionGraphConfig,
+        previous: Option<&ExistingIndex>,
+    ) -> ScanOutcome<DiscoveredSession> {
+        scan_qoder_roots(&self.resolved_layout(), previous)
+    }
+
     fn parse(
         &self,
         discovered: &DiscoveredSession,
@@ -182,12 +259,31 @@ pub fn scan_qoder_sessions_with_layout(layout: &QoderLayout) -> Vec<DiscoveredSe
 pub fn scan_qoder_sessions_with_layout_health(
     layout: &QoderLayout,
 ) -> ScanOutcome<DiscoveredSession> {
+    scan_qoder_roots(layout, None)
+}
+
+fn scan_qoder_roots(
+    layout: &QoderLayout,
+    previous: Option<&ExistingIndex>,
+) -> ScanOutcome<DiscoveredSession> {
+    let mut homes = layout.all_qoder_homes();
+    // Resolving the layout while ~/.qoder is absent can collapse both homes to CN.
+    // Keep the previously indexed default in the scan even if it returns mid-scan.
+    if layout.qoder_home == layout.qoder_cn_home {
+        let default_home = layout.home_dir.join(".qoder");
+        if default_home != layout.qoder_home
+            && previous
+                .is_some_and(|rows| indexed_projects_root(&default_home.join("projects"), rows))
+        {
+            homes.push(default_home);
+        }
+    }
     let mut seen = HashSet::new();
     let mut found = Vec::new();
     let mut issues = Vec::new();
     let mut any_root_available = false;
     let mut missing_roots = Vec::new();
-    for home in layout.all_qoder_homes() {
+    for home in homes {
         let outcome = scan_qoder_sessions_with_health(&home);
         if outcome.health == flock_sessiongraph::ScanHealth::RootMissing
             && outcome.issues.iter().all(|issue| Some(&issue.path) == outcome.root.as_ref())
@@ -207,8 +303,23 @@ pub fn scan_qoder_sessions_with_layout_health(
     found.sort_by(|a, b| a.file_path.cmp(&b.file_path));
     if !any_root_available {
         issues.extend(missing_roots.into_iter().take(1));
+    } else if let Some(rows) = previous {
+        // A missing sibling is optional only if it owns no indexed sessions.
+        for mut issue in missing_roots {
+            if indexed_projects_root(&issue.path, rows) {
+                issue.health = flock_sessiongraph::ScanHealth::Partial;
+                issues.push(issue);
+            }
+        }
     }
     ScanOutcome::from_parts(found, issues, Some(layout.projects_dir()))
+}
+
+fn indexed_projects_root(dir: &Path, rows: &ExistingIndex) -> bool {
+    let root = normalize_source_key(&dir.to_string_lossy());
+    rows.values().any(|row| {
+        row.source == QODER_SESSIONGRAPH_SOURCE_ID && Path::new(&row.source_key).starts_with(&root)
+    })
 }
 
 /// Scans `<qoder_home>/projects/*/*.jsonl` (recursively up to bounded depth) for Qoder logs.

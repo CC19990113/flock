@@ -14,7 +14,9 @@
 //! - Parses ONLY `stdout` JSONL (`stderr` carries thinking/debug logs and is drained solely for
 //!   failure diagnostics, never fed to [`KimiStreamParser`]).
 
-use crate::layout::{KimiLayout, is_windows_batch_file, unwrap_windows_cmd_shim};
+use crate::layout::{
+    KimiLayout, is_windows_batch_file, unwrap_windows_cmd_shim, validate_session_id,
+};
 use flock_core::{FlockError, Result, StreamDeltaKind, StreamDeltaPayload, WsUiEvent};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -89,7 +91,7 @@ pub struct KimiStreamSummary {
 #[derive(Debug)]
 pub struct KimiStreamParser {
     peer_id: String,
-    session_id: String,
+    initial_session_id: String,
     room_id: Option<String>,
     message_id: Option<String>,
     discovered_session_id: Option<String>,
@@ -113,7 +115,7 @@ impl KimiStreamParser {
     ) -> Self {
         Self {
             peer_id: peer_id.into(),
-            session_id: session_id.into(),
+            initial_session_id: session_id.into(),
             room_id,
             message_id,
             discovered_session_id: None,
@@ -159,14 +161,13 @@ impl KimiStreamParser {
         }
         self.parsed_any_json = true;
 
-        if let Some(sid) = extract_session_id(&val) {
-            self.discovered_session_id = Some(sid.clone());
-            self.session_id = sid;
+        let role = val.get("role").and_then(Value::as_str).unwrap_or("");
+        let ev_type = val.get("type").and_then(Value::as_str).unwrap_or("");
+        if self.discovered_session_id.is_none() {
+            self.discovered_session_id = extract_session_id(&val, role, ev_type).map(str::to_owned);
         }
 
         let mut deltas = Vec::new();
-        let role = val.get("role").and_then(Value::as_str).unwrap_or("");
-        let ev_type = val.get("type").and_then(Value::as_str).unwrap_or("");
 
         // 1. Meta & session lifecycle lines (`session.started`, `session.resume_hint`, `error`)
         if role == "meta"
@@ -175,10 +176,13 @@ impl KimiStreamParser {
                 "session.started" | "session.resume_hint" | "resume_hint"
             )
         {
-            if ev_type == "error" || val.get("error").is_some() {
+            if matches!(ev_type, "error" | "session.failed" | "turn.failed")
+                || val.get("error").is_some()
+            {
                 let err = val
                     .get("error")
                     .and_then(extract_error_message)
+                    .or_else(|| val.get("payload").and_then(extract_error_message))
                     .or_else(|| extract_error_message(&val))
                     .unwrap_or_else(|| "Kimi stream error".to_string());
                 self.is_error = true;
@@ -461,7 +465,10 @@ impl KimiStreamParser {
     fn make_delta(&self, kind: StreamDeltaKind, delta: String) -> StreamDeltaPayload {
         StreamDeltaPayload {
             peer_id: self.peer_id.clone(),
-            session_id: self.session_id.clone(),
+            session_id: self
+                .discovered_session_id()
+                .unwrap_or(&self.initial_session_id)
+                .to_owned(),
             room_id: self.room_id.clone(),
             message_id: self.message_id.clone(),
             kind,
@@ -592,7 +599,12 @@ pub async fn run_kimi_cli(
     });
 
     let mut parser = KimiStreamParser::new(peer_id, initial_session_id, room_id, message_id);
-    let mut last_notified_sid: Option<String> = None;
+    // A resume already owns its session before any stream event arrives.
+    if let KimiCliMode::Resume { session_id, .. } = mode
+        && validate_session_id(session_id)
+    {
+        parser.discovered_session_id = Some(session_id.trim().to_owned());
+    }
     let mut plain_lines = Vec::new();
     let ui_tx_cloned = ui_tx.cloned();
 
@@ -624,17 +636,16 @@ pub async fn run_kimi_cli(
                 }
                 idle_deadline = tokio::time::Instant::now() + timeout;
                 let prev_parsed = parser.parsed_any_json();
+                let was_unbound = parser.discovered_session_id().is_none();
                 let deltas = parser.parse_line(trimmed);
                 if !prev_parsed && !parser.parsed_any_json() {
                     plain_lines.push(trimmed.to_string());
                 }
-                if let Some(sid) = parser.discovered_session_id()
-                    && last_notified_sid.as_deref() != Some(sid)
+                if was_unbound
+                    && let Some(sid) = parser.discovered_session_id()
+                    && let Some(cb) = on_session_discovered
                 {
-                    last_notified_sid = Some(sid.to_owned());
-                    if let Some(cb) = on_session_discovered {
-                        cb(sid);
-                    }
+                    cb(sid);
                 }
                 if let Some(ref tx) = ui_tx_cloned {
                     for delta in deltas {
@@ -730,32 +741,23 @@ pub fn is_flock_send_tool_name(name: &str) -> bool {
         || lower.ends_with("_flock_send")
 }
 
-fn extract_session_id(val: &Value) -> Option<String> {
-    for key in ["session_id", "sessionId"] {
-        if let Some(s) = val
-            .get(key)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return Some(s.to_string());
-        }
+fn extract_session_id<'a>(val: &'a Value, role: &str, ev_type: &str) -> Option<&'a str> {
+    fn valid_id(value: &Value) -> Option<&str> {
+        let id = value.as_str()?.trim();
+        validate_session_id(id).then_some(id)
     }
-    for container in ["data", "payload", "meta", "resume_hint", "session"] {
-        if let Some(sub) = val.get(container)
-            && sub.is_object()
-        {
-            for key in ["session_id", "sessionId", "id"] {
-                if let Some(s) = sub
-                    .get(key)
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    return Some(s.to_string());
-                }
+
+    let containers = ["data", "payload", "meta", "resume_hint", "session"];
+    for object in std::iter::once(val).chain(containers.iter().filter_map(|key| val.get(*key))) {
+        for key in ["session_id", "sessionId"] {
+            if let Some(id) = object.get(key).and_then(valid_id) {
+                return Some(id);
             }
         }
+    }
+    // Other event IDs belong to messages, tools or requests.
+    if role == "meta" || ev_type == "meta" || ev_type.starts_with("session.") {
+        return val.get("session")?.get("id").and_then(valid_id);
     }
     None
 }
@@ -823,6 +825,110 @@ fn clip_tail(s: &str, max_chars: usize) -> String {
         return s.to_string();
     }
     s.chars().skip(total - max_chars).collect()
+}
+
+#[cfg(test)]
+mod session_id_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    async fn resume(script: &str) -> (Result<KimiCliRunOutcome>, broadcast::Receiver<WsUiEvent>) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("agent");
+        std::fs::write(&bin, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mode = KimiCliMode::Resume {
+            session_id: "existing".into(),
+            cwd: None,
+        };
+        let (tx, rx) = broadcast::channel(4);
+        let outcome = run_kimi_cli(
+            &bin,
+            &KimiLayout::from_roots(dir.path(), dir.path()),
+            &mode,
+            "hello",
+            "kimi",
+            "existing",
+            None,
+            None,
+            Some(&tx),
+            Some(&|sid| assert_eq!(sid, "existing")),
+            Duration::from_secs(2),
+            false,
+        )
+        .await;
+        (outcome, rx)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn resumed_session_cannot_be_redirected_by_the_first_event() {
+        let (outcome, mut rx) = resume(
+            r#"echo '{"type":"session.started","session":{"id":"other"}}'
+echo '{"type":"text_delta","sessionId":"later","delta":"ok"}'"#,
+        )
+        .await;
+        let outcome = outcome.unwrap();
+        assert_eq!(outcome.session_id.as_deref(), Some("existing"));
+        let WsUiEvent::StreamDelta(delta) = rx.try_recv().unwrap() else {
+            panic!("expected a text delta");
+        };
+        assert_eq!(delta.session_id, "existing");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn resume_preserves_the_reply_without_an_id_and_propagates_failures() {
+        let (outcome, _) = resume(r#"echo '{"role":"assistant","content":"ok"}'"#).await;
+        let outcome = outcome.unwrap();
+        assert_eq!(outcome.session_id.as_deref(), Some("existing"));
+        assert_eq!(outcome.reply_text.as_deref(), Some("ok"));
+        for script in [
+            "exit 1",
+            r#"echo '{"type":"error","message":"cannot resume"}'"#,
+            r#"echo '{"role":"meta","type":"session.failed","message":"cannot resume"}'"#,
+        ] {
+            assert!(resume(script).await.0.is_err(), "{script}");
+        }
+    }
+
+    #[test]
+    fn stream_binds_only_the_first_valid_session_id() {
+        let mut parser = KimiStreamParser::new("kimi", "placeholder", None, None);
+        for line in [
+            r#"{"type":"tool.result","payload":{"id":"tool"}}"#,
+            r#"{"role":"meta","data":{"id":"event"},"meta":{"id":"event"}}"#,
+            r#"{"type":"session.started","resume_hint":{"id":"hint"}}"#,
+            r#"{"role":"assistant","session":{"id":"message"}}"#,
+            r#"{"session_id":"../invalid","type":"session.started","session":{"id":"a/b"}}"#,
+        ] {
+            parser.parse_line(line);
+            assert_eq!(parser.discovered_session_id(), None, "{line}");
+        }
+        parser.parse_line(r#"{"type":"session.started","session":{"id":"first"}}"#);
+        assert_eq!(parser.discovered_session_id(), Some("first"));
+        parser.parse_line(r#"{"sessionId":"second"}"#);
+        let deltas =
+            parser.parse_line(r#"{"type":"text_delta","delta":"ok","data":{"id":"event"}}"#);
+        assert_eq!(deltas[0].session_id, "first");
+        assert_eq!(parser.finish().session_id.as_deref(), Some("first"));
+    }
+
+    #[test]
+    fn explicit_fields_take_precedence_over_lifecycle_session_objects() {
+        for line in [
+            r#"{"role":"meta","session":{"id":"valid"}}"#,
+            r#"{"type":"meta","session":{"id":"valid"}}"#,
+            r#"{"role":"assistant","data":{"sessionId":" valid "}}"#,
+            r#"{"type":"session.started","session":{"id":"fallback"},"payload":{"session_id":"valid"}}"#,
+        ] {
+            let mut parser = KimiStreamParser::new("kimi", "placeholder", None, None);
+            parser.parse_line(line);
+            assert_eq!(parser.discovered_session_id(), Some("valid"), "{line}");
+        }
+    }
 }
 
 #[cfg(all(test, unix))]

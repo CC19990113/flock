@@ -459,8 +459,13 @@ impl HarnessRuntimeAdapter for KimiRuntimeAdapter {
             if let Some(ref store) = self.store
                 && let Ok(Some(mut stored)) = store.get_session(&peer.id, sid)
             {
-                if busy {
+                if busy && stored.run_state != RunState::WaitingApproval {
                     stored.run_state = RunState::Busy;
+                } else if stored.run_state == RunState::Busy {
+                    // A restarted Hub has no live dispatch for this persisted Busy state.
+                    stored.run_state = RunState::Idle;
+                    stored.stalled = false;
+                    stored.busy_since = None;
                 }
                 refreshed.push(stored);
                 continue;
@@ -892,6 +897,37 @@ fn apply_session_filter(sessions: &mut Vec<SessionRef>, filter: &SessionFilter) 
 #[cfg(test)]
 mod busy_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn refresh_recovers_only_orphaned_busy_sessions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = FlockStore::open_in_memory().unwrap();
+        let peer = store.get_peer(KIMI_PEER_ID).unwrap().unwrap();
+        let adapter = KimiRuntimeAdapter::new()
+            .with_layout(KimiLayout::from_roots(tmp.path(), tmp.path()))
+            .with_store(store.clone());
+        adapter.emit_session_state(&peer.id, "orphan", None, RunState::Busy);
+        adapter.emit_session_state(&peer.id, "active", None, RunState::Busy);
+        adapter.emit_session_state(&peer.id, "pending", None, RunState::WaitingApproval);
+        let _guard = adapter
+            .try_acquire_busy_guard(&peer.id, "active", None, false)
+            .unwrap();
+        let ids = ["orphan", "active", "pending"].map(String::from);
+        let sessions = adapter.refresh_session_states(&peer, &ids).await.unwrap();
+        assert_eq!(sessions[0].run_state, RunState::Idle);
+        assert_eq!(sessions[1].run_state, RunState::Busy);
+        assert_eq!(sessions[2].run_state, RunState::WaitingApproval);
+        let _pending = adapter
+            .try_acquire_busy_guard(&peer.id, "pending", None, false)
+            .unwrap();
+        let pending = adapter
+            .refresh_session_states(&peer, &ids[2..])
+            .await
+            .unwrap();
+        assert_eq!(pending[0].run_state, RunState::WaitingApproval);
+        store.upsert_session(&sessions[0]).unwrap();
+        assert!(adapter.is_session_idle(&peer, "orphan").await.unwrap());
+    }
 
     #[test]
     fn final_sid_cannot_release_another_dispatch() {

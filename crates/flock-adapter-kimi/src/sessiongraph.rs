@@ -21,6 +21,7 @@ use crate::session_log::{
     to_parsed_session,
 };
 use crate::workspace::workspace_key;
+use flock_sessiongraph::write::{ExistingIndex, normalize_source_key};
 use flock_sessiongraph::{
     DiscoveredPayload, DiscoveredSession, DiscoveredWorkspace, ParseLimits, ParsedSession,
     ScanIssue, ScanOutcome, SessionGraphConfig, SessionGraphError, SessionSourceScanner,
@@ -78,6 +79,55 @@ mod scan_health_tests {
         let outcome = scan_kimi_sessions_with_layout_health(&layout);
         assert_eq!(outcome.health, ScanHealth::Empty);
         assert!(outcome.issues.is_empty());
+    }
+
+    #[test]
+    fn index_scan_protects_only_previously_indexed_missing_roots() {
+        use flock_sessiongraph::write::ExistingSession;
+
+        let tmp = TempDir::new().unwrap();
+        let layout = KimiLayout::from_kimi_home(tmp.path().join("primary"));
+        let sibling = layout.legacy_sessions_dir();
+        fs::create_dir_all(layout.sessions_dir()).unwrap();
+        let scanner = KimiSessionScanner::with_layout(layout);
+        let config = SessionGraphConfig::isolated(tmp.path().join("index.db"));
+        let indexed = |source: &str, root: &Path| {
+            let path = root
+                .join("repo/session/wire.jsonl")
+                .to_string_lossy()
+                .into_owned();
+            let key = normalize_source_key(&path);
+            let row = ExistingSession {
+                id: "session".into(),
+                source: source.into(),
+                workspace: String::new(),
+                source_key: key.clone(),
+                source_path: path,
+                mtime: 0,
+                size: 0,
+            };
+            ExistingIndex::from([(key, row)])
+        };
+        let scan = |rows: &ExistingIndex| scanner.scan_for_index(&config, Some(rows));
+        assert!(scan(&indexed("other", &sibling)).is_complete());
+        assert!(
+            scan(&indexed(
+                scanner.source_id(),
+                &sibling.with_extension("old")
+            ))
+            .is_complete()
+        );
+        let previous = indexed(scanner.source_id(), &sibling);
+        let partial = scan(&previous);
+        assert_eq!(partial.health, ScanHealth::Partial);
+        assert_eq!(partial.issues[0].path, sibling);
+        fs::create_dir_all(&sibling).unwrap();
+        assert_eq!(scan(&previous).health, ScanHealth::Empty);
+
+        // Discovery canonicalizes session directories, including symlinked home prefixes.
+        let previous = indexed(scanner.source_id(), &sibling.canonicalize().unwrap());
+        fs::remove_dir(&sibling).unwrap();
+        assert_eq!(scan(&previous).health, ScanHealth::Partial);
     }
 
     #[test]
@@ -168,6 +218,14 @@ impl SessionSourceScanner for KimiSessionScanner {
 
     fn scan_with_health(&self, _config: &SessionGraphConfig) -> ScanOutcome<DiscoveredSession> {
         scan_kimi_sessions_with_layout_health(&self.resolve_layout())
+    }
+
+    fn scan_for_index(
+        &self,
+        _config: &SessionGraphConfig,
+        previous: Option<&ExistingIndex>,
+    ) -> ScanOutcome<DiscoveredSession> {
+        scan_kimi_roots(&self.resolve_layout(), previous)
     }
 
     fn scan_workspaces(&self, _config: &SessionGraphConfig) -> Vec<DiscoveredWorkspace> {
@@ -449,6 +507,13 @@ pub fn scan_kimi_sessions_with_layout(layout: &KimiLayout) -> Vec<DiscoveredSess
 pub fn scan_kimi_sessions_with_layout_health(
     layout: &KimiLayout,
 ) -> ScanOutcome<DiscoveredSession> {
+    scan_kimi_roots(layout, None)
+}
+
+fn scan_kimi_roots(
+    layout: &KimiLayout,
+    previous: Option<&ExistingIndex>,
+) -> ScanOutcome<DiscoveredSession> {
     let items = scan_kimi_sessions_with_layout(layout);
     let roots = [layout.sessions_dir(), layout.legacy_sessions_dir()];
     let mut issues = Vec::new();
@@ -468,6 +533,27 @@ pub fn scan_kimi_sessions_with_layout_health(
     }
     if !any_root_available {
         issues.extend(missing_roots.into_iter().take(1));
+    } else if let Some(rows) = previous {
+        // A missing sibling is optional only if it owns no indexed sessions.
+        for mut issue in missing_roots {
+            let root = normalize_source_key(&issue.path.to_string_lossy());
+            // Kimi discovery resolves real paths. The missing directory itself
+            // cannot be canonicalized, but its surviving ancestors can.
+            let resolved = issue.path.ancestors().skip(1).find_map(|ancestor| {
+                let parent = ancestor.canonicalize().ok()?;
+                let path = parent.join(issue.path.strip_prefix(ancestor).ok()?);
+                Some(normalize_source_key(&path.to_string_lossy()))
+            });
+            if rows.values().any(|row| {
+                let path = Path::new(&row.source_key);
+                row.source == KIMI_SESSIONGRAPH_SOURCE_ID
+                    && (path.starts_with(&root)
+                        || resolved.as_ref().is_some_and(|dir| path.starts_with(dir)))
+            }) {
+                issue.health = flock_sessiongraph::ScanHealth::Partial;
+                issues.push(issue);
+            }
+        }
     }
     ScanOutcome::from_parts(items, issues, Some(layout.sessions_dir()))
 }
