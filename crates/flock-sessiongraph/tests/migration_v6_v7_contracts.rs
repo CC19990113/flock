@@ -425,8 +425,11 @@ fn contentless_fts_tracks_rowids_and_retrieval_excludes_archived_notes() {
     let db = Fixture::new();
     db.engine.index(Default::default()).unwrap();
     let conn = db.connect();
+    // The fixture transcript also generates a "migration" observation. Isolate
+    // the explicit rowids below and exercise deletion of its FTS posting.
     conn.execute_batch(
-        "INSERT INTO observations(rowid,id,session_id,source,workspace,obs_type,title,created_at_ms)
+        "DELETE FROM observations WHERE session_id='current';
+         INSERT INTO observations(rowid,id,session_id,source,workspace,obs_type,title,created_at_ms)
            VALUES(33,'decision','current','dsh','/work','decision','migration',10);
          INSERT INTO memory_notes(rowid,id,scope,scope_key,note_type,name,updated_at_ms)
            VALUES(47,'policy','shared','','project','migration',11);"

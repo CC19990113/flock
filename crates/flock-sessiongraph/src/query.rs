@@ -88,6 +88,7 @@ pub struct CachedDigestVectors {
     pub indexed_at: Option<i64>,
     pub model_id: Option<String>,
     pub dim: usize,
+    pub mismatch_reason: Option<&'static str>,
     pub entries: Vec<CachedDigestVector>,
 }
 
@@ -975,44 +976,12 @@ impl VectorMatches {
     }
 }
 
-// The writer stores one model and dimension per index, with one signed
-// byte per component. Empty blobs are explicitly pending backfill.
-fn vector_model_mismatch(
-    connection: &Connection,
-    embedder: &dyn LocalEmbedder,
-) -> QResult<Option<&'static str>> {
-    if embedder.model_id().trim().is_empty()
-        || write::read_meta_value(connection, write::META_EMBEDDER_MODEL_ID).as_deref()
-            != Some(embedder.model_id())
-    {
-        return Ok(Some("missing or incompatible embedder_model_id"));
-    }
-    let dim = write::read_meta_value(connection, write::META_EMBEDDER_DIM)
-        .and_then(|value| value.parse::<usize>().ok());
-    if embedder.dim() == 0 || dim != Some(embedder.dim()) {
-        return Ok(Some("missing or incompatible embedder_dim"));
-    }
-    if !write::has_table_column(connection, "session_digest", "vec_blob")
-        || !write::has_table_column(connection, "session_digest", "vec_norm")
-    {
-        return Ok(Some("index has no quantized embedding columns"));
-    }
-    let mismatch: bool = connection
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM session_digest
-           WHERE length(vec_blob) > 0 AND (typeof(vec_blob) != 'blob' OR length(vec_blob) != ?1))",
-            params![as_sql_int(embedder.dim())],
-            |row| row.get(0),
-        )
-        .map_err(|e| corrupt(format!("check embedding dimensions: {e}")))?;
-    Ok(mismatch.then_some("stored vector length differs from embedder_dim"))
-}
-
 #[cfg(test)]
 thread_local! {
-    static VECTOR_LOAD_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static VECTOR_LOAD_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+#[derive(PartialEq)]
 struct VectorCacheKey {
     index_path: PathBuf,
     indexed_at: Option<i64>,
@@ -1021,6 +990,18 @@ struct VectorCacheKey {
 }
 
 impl VectorCacheKey {
+    fn mismatch(&self, embedder: &dyn LocalEmbedder) -> Option<&'static str> {
+        if embedder.model_id().trim().is_empty()
+            || self.model_id.as_deref() != Some(embedder.model_id())
+        {
+            return Some("missing or incompatible embedder_model_id");
+        }
+        if self.dim == 0 || self.dim != embedder.dim() {
+            return Some("missing or incompatible embedder_dim");
+        }
+        None
+    }
+
     fn matches(&self, cached: &CachedDigestVectors) -> bool {
         self.index_path == cached.index_path
             && self.indexed_at == cached.indexed_at
@@ -1058,71 +1039,101 @@ fn vector_cache_key(connection: &Connection, index_path: &Path) -> QResult<Vecto
         .map_err(|error| corrupt(format!("read digest vector generation: {error}")))
 }
 
+// idx_vec_cache excludes zero-norm rows, whose nonempty blobs still need validation.
+const LOAD_DIGEST_VECTORS: &str = "SELECT id, session_id, source, workspace, chunk_idx,
+            start_time, end_time, errors, files_json, vec_blob, vec_norm
+       FROM session_digest NOT INDEXED";
+
 fn load_all_digest_vectors(
     connection: &Connection,
     key: VectorCacheKey,
 ) -> QResult<CachedDigestVectors> {
-    #[cfg(test)]
-    VECTOR_LOAD_COUNT.with(|count| count.set(count.get() + 1));
-    let mut stmt = connection
-        .prepare(
-            "SELECT d.id, d.session_id, d.source, d.workspace, d.chunk_idx,
-                    d.start_time, d.end_time, d.errors, d.files_json, d.vec_blob, d.vec_norm
-               FROM session_digest d
-              WHERE length(d.vec_blob) > 0 AND d.vec_norm > 0.0",
-        )
-        .map_err(|error| corrupt(format!("load digest vector cache: {error}")))?;
-    let rows = stmt
-        .query_map([], |row| {
-            let errors: String = row.get(7)?;
-            let files_json: String = row.get(8)?;
-            let raw_blob: Vec<u8> = row.get(9)?;
-            let blob: Vec<i8> = raw_blob.into_iter().map(|b| b as i8).collect();
-            Ok(CachedDigestVector {
-                digest_id: row.get(0)?,
-                session_id: row.get(1)?,
-                source: row.get(2)?,
-                workspace: row.get(3)?,
-                chunk_idx: row.get(4)?,
-                start_time: row.get(5)?,
-                end_time: row.get(6)?,
-                has_errors: !errors.trim().is_empty(),
-                files_lower: files_json.replace('\\', "/").to_ascii_lowercase(),
-                blob,
-                vec_norm: row.get(10)?,
-            })
-        })
-        .map_err(|error| corrupt(format!("load digest vector cache: {error}")))?;
-
-    let mut entries = Vec::new();
-    for row in rows {
-        entries.push(row.map_err(|error| corrupt(format!("load digest vector cache: {error}")))?);
-    }
-
-    Ok(CachedDigestVectors {
+    let mut cached = CachedDigestVectors {
         index_path: key.index_path,
         indexed_at: key.indexed_at,
         model_id: key.model_id,
         dim: key.dim,
-        entries,
-    })
+        mismatch_reason: None,
+        entries: Vec::new(),
+    };
+    if !write::has_table_column(connection, "session_digest", "vec_blob")
+        || !write::has_table_column(connection, "session_digest", "vec_norm")
+    {
+        cached.mismatch_reason = Some("index has no quantized embedding columns");
+        return Ok(cached);
+    }
+    read_digest_vectors(connection, &mut cached)
+        .map_err(|error| corrupt(format!("load digest vector cache: {error}")))?;
+    Ok(cached)
+}
+
+fn read_digest_vectors(
+    connection: &Connection,
+    cached: &mut CachedDigestVectors,
+) -> rusqlite::Result<()> {
+    use rusqlite::types::ValueRef;
+
+    #[cfg(test)]
+    VECTOR_LOAD_COUNT.with(|count| count.set(count.get() + 1));
+    let mut stmt = connection.prepare(LOAD_DIGEST_VECTORS)?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let raw = match row.get_ref(9)? {
+            ValueRef::Null | ValueRef::Blob([]) | ValueRef::Text([]) => continue, // Pending backfill.
+            ValueRef::Blob(bytes) if bytes.len() == cached.dim => bytes,
+            _ => {
+                cached.entries = Vec::new();
+                cached.mismatch_reason = Some("stored vector length differs from embedder_dim");
+                break;
+            }
+        };
+        let vec_norm: f64 = row.get(10)?;
+        if !vec_norm.is_finite() || vec_norm <= 0.0 {
+            continue;
+        }
+        let errors: String = row.get(7)?;
+        let files_json: String = row.get(8)?;
+        cached.entries.push(CachedDigestVector {
+            digest_id: row.get(0)?,
+            session_id: row.get(1)?,
+            source: row.get(2)?,
+            workspace: row.get(3)?,
+            chunk_idx: row.get(4)?,
+            start_time: row.get(5)?,
+            end_time: row.get(6)?,
+            has_errors: !errors.trim().is_empty(),
+            files_lower: files_json.replace('\\', "/").to_ascii_lowercase(),
+            blob: raw.iter().map(|&b| b as i8).collect(),
+            vec_norm,
+        });
+    }
+    Ok(())
 }
 
 fn with_vector_cache(
     connection: &Connection,
     index_path: &Path,
-    cache: &DigestVectorCache,
-    score: impl FnOnce(&CachedDigestVectors) -> VectorMatches,
+    embedder: &dyn LocalEmbedder,
+    cache: Option<&DigestVectorCache>,
+    score: impl FnOnce(&CachedDigestVectors) -> QResult<VectorMatches>,
 ) -> QResult<VectorMatches> {
     const MAX_LOAD_ATTEMPTS: usize = 3;
     for attempt in 0..=MAX_LOAD_ATTEMPTS {
         // Score under the same read guard that verified the generation.
-        if let Ok(guard) = cache.read()
-            && let Some(cached) = guard.as_ref()
-            && vector_cache_key(connection, index_path)?.matches(cached)
-        {
-            return Ok(score(cached));
+        let guard = cache.and_then(|cache| cache.read().ok());
+        let key = vector_cache_key(connection, index_path)?;
+        if let Some(reason) = key.mismatch(embedder) {
+            return Ok(VectorMatches::mismatch(reason));
         }
+        let Some(cache) = cache else {
+            return score(&load_all_digest_vectors(connection, key)?);
+        };
+        if let Some(Some(cached)) = guard.as_deref()
+            && key.matches(cached)
+        {
+            return score(cached);
+        }
+        drop(guard);
         if attempt == MAX_LOAD_ATTEMPTS {
             break;
         }
@@ -1134,8 +1145,9 @@ fn with_vector_cache(
             cache.clear_poison();
             guard
         });
-        let key = vector_cache_key(connection, index_path)?;
-        if guard.as_ref().is_some_and(|cached| key.matches(cached)) {
+        if guard.as_ref().is_some_and(|cached| key.matches(cached))
+            || vector_cache_key(connection, index_path)? != key
+        {
             continue;
         }
         let fresh = load_all_digest_vectors(connection, key)?;
@@ -1220,15 +1232,12 @@ fn score_cached_vectors(
     {
         return VectorMatches::default();
     }
-    if entries
-        .iter()
-        .any(|e| !e.blob.is_empty() && e.blob.len() != query_q.len())
-    {
-        return VectorMatches::mismatch("cached vector length differs from embedder_dim");
-    }
     let mut scored = BinaryHeap::with_capacity(top_k.min(entries.len()));
     let mut capped = false;
     for entry in entries {
+        if !entry.blob.is_empty() && entry.blob.len() != query_q.len() {
+            return VectorMatches::mismatch("cached vector length differs from embedder_dim");
+        }
         if entry.blob.is_empty() || !entry.vec_norm.is_finite() || entry.vec_norm <= 0.0 {
             continue;
         }
@@ -1316,7 +1325,20 @@ fn scan_digest_vectors(
     vec_cache: Option<&DigestVectorCache>,
     top_k: usize,
 ) -> QResult<VectorMatches> {
-    if let Some(reason) = vector_model_mismatch(connection, embedder)? {
+    with_vector_cache(connection, index_path, embedder, vec_cache, |cached| {
+        score_digest_query(connection, cached, query, request, embedder, top_k)
+    })
+}
+
+fn score_digest_query(
+    connection: &Connection,
+    cached: &CachedDigestVectors,
+    query: &str,
+    request: &SessionGraphQuery,
+    embedder: &dyn LocalEmbedder,
+    top_k: usize,
+) -> QResult<VectorMatches> {
+    if let Some(reason) = cached.mismatch_reason {
         return Ok(VectorMatches::mismatch(reason));
     }
     let query_vec = embedder.embed(query);
@@ -1344,29 +1366,15 @@ fn scan_digest_vectors(
     };
     let kinds_allowlist = resolve_kinds_digest_allowlist(connection, request)?;
 
-    let model_id = embedder.model_id();
-    let dim = embedder.dim();
-    let score = |cached: &CachedDigestVectors| {
-        if cached.model_id.as_deref() != Some(model_id) || cached.dim != dim {
-            return VectorMatches::mismatch(
-                "cached model or dimension differs from query embedder",
-            );
-        }
-        score_cached_vectors(
-            &cached.entries,
-            &query_q,
-            query_norm,
-            request,
-            resolved_session_id.as_deref(),
-            kinds_allowlist.as_ref(),
-            top_k,
-        )
-    };
-    if let Some(cache) = vec_cache {
-        return with_vector_cache(connection, index_path, cache, score);
-    }
-    let key = vector_cache_key(connection, index_path)?;
-    Ok(score(&load_all_digest_vectors(connection, key)?))
+    Ok(score_cached_vectors(
+        &cached.entries,
+        &query_q,
+        query_norm,
+        request,
+        resolved_session_id.as_deref(),
+        kinds_allowlist.as_ref(),
+        top_k,
+    ))
 }
 
 fn current_epoch_millis() -> i64 {
@@ -6074,6 +6082,149 @@ mod tests {
             assert_eq!(ids(score(&entries, 3)), [13, 14, 15]);
             entries.reverse();
         }
+    }
+
+    fn scan_cached(db: &Connection, cache: &DigestVectorCache, word: &str) -> VectorMatches {
+        scan_digest_vectors(
+            db,
+            Path::new(""),
+            word,
+            &lookup(word),
+            &TestEmbedder,
+            Some(cache),
+            5,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn vector_cache_validates_blobs_only_once_per_generation() {
+        for vec_blob in ["NULL", "''"] {
+            let pending_db = Connection::open_in_memory().unwrap();
+            pending_db
+                .execute_batch(
+                    "CREATE TABLE session_digest(
+                        id INTEGER, session_id TEXT, source TEXT, workspace TEXT,
+                        chunk_idx INTEGER, start_time INTEGER, end_time INTEGER,
+                        errors TEXT, files_json TEXT, vec_blob, vec_norm REAL
+                    );",
+                )
+                .unwrap();
+            pending_db
+                .execute(
+                    &format!(
+                        "INSERT INTO session_digest VALUES
+                         (1,'s','dsh','/ws/a',1,10,20,'','[]',x'0100',1.0),
+                         (2,'s','dsh','/ws/a',2,10,20,'','[]',{vec_blob},1.0)"
+                    ),
+                    [],
+                )
+                .unwrap();
+            let mut cached = CachedDigestVectors {
+                index_path: PathBuf::new(),
+                indexed_at: None,
+                model_id: Some("example-2".to_owned()),
+                dim: 2,
+                mismatch_reason: None,
+                entries: Vec::new(),
+            };
+            read_digest_vectors(&pending_db, &mut cached).unwrap();
+            assert_eq!(cached.mismatch_reason, None, "{vec_blob}");
+            assert_eq!(cached.entries.len(), 1, "{vec_blob}");
+        }
+
+        let db = fixture(true);
+        add_digest(&db, 1, "first");
+        add_digest(&db, 2, "second");
+        let cache: DigestVectorCache = Arc::default();
+        let scan = |word| scan_cached(&db, &cache, word);
+        let loads = || VECTOR_LOAD_COUNT.with(|count| count.get());
+        assert_eq!(scan("semantic").rows.len(), 2);
+        let initial = loads();
+        // An unannounced edit must not trigger a second validation scan.
+        db.execute(
+            "UPDATE session_digest SET vec_blob=zeroblob(3), vec_norm=0 WHERE id=2",
+            [],
+        )
+        .unwrap();
+        assert_eq!(scan("semantic").rows.len(), 2);
+        assert_eq!(loads(), initial);
+
+        for (generation, vec_blob, mismatch) in [
+            (1, "''", false),
+            (2, "zeroblob(3)", true),
+            // Same length, wrong SQLite storage class.
+            (3, "'ab'", true),
+        ] {
+            db.execute(
+                &format!("UPDATE session_digest SET vec_blob={vec_blob}, vec_norm=1 WHERE id=2"),
+                [],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT OR REPLACE INTO meta VALUES ('indexed_at',?1)",
+                [generation.to_string()],
+            )
+            .unwrap();
+            for _ in 0..2 {
+                let matches = scan(if mismatch { "noquery" } else { "semantic" });
+                if mismatch {
+                    assert_eq!(
+                        matches.mismatch,
+                        Some("stored vector length differs from embedder_dim")
+                    );
+                    assert!(cache.read().unwrap().as_ref().unwrap().entries.is_empty());
+                } else {
+                    assert_eq!(matches.mismatch, None);
+                    assert_eq!(cache.read().unwrap().as_ref().unwrap().entries.len(), 1);
+                }
+                assert_eq!(loads(), initial + generation);
+            }
+        }
+        db.execute_batch(
+            "UPDATE session_digest SET vec_blob=x'0100' WHERE id=2;
+             UPDATE meta SET value='4' WHERE key='indexed_at';",
+        )
+        .unwrap();
+        assert_eq!(scan("semantic").rows.len(), 2);
+        assert_eq!(loads(), initial + 4);
+    }
+
+    #[test]
+    fn incompatible_embedder_metadata_leaves_warm_vectors_untouched() {
+        let db = fixture(true);
+        add_digest(&db, 1, "first");
+        let cache: DigestVectorCache = Arc::default();
+        let scan = |word| scan_cached(&db, &cache, word);
+        assert_eq!(scan("semantic").rows.len(), 1);
+        let initial = VECTOR_LOAD_COUNT.with(|count| count.get());
+        for change in [
+            "UPDATE meta SET value='5' WHERE key='embedder_dim'",
+            "UPDATE meta SET value='2' WHERE key='embedder_dim';
+             UPDATE meta SET value='other' WHERE key='embedder_model_id'",
+        ] {
+            db.execute_batch(change).unwrap();
+            assert!(scan("noquery").mismatch.is_some());
+            let guard = cache.read().unwrap();
+            let cached = guard.as_ref().unwrap();
+            assert_eq!(cached.model_id.as_deref(), Some("example-2"));
+            assert_eq!(cached.dim, 2);
+            assert_eq!(cached.entries.len(), 1);
+            assert_eq!(VECTOR_LOAD_COUNT.with(|count| count.get()), initial);
+        }
+    }
+
+    #[test]
+    fn vector_cache_load_uses_one_sequential_table_scan() {
+        let db = fixture(true);
+        let plan = db
+            .prepare(&format!("EXPLAIN QUERY PLAN {LOAD_DIGEST_VECTORS}"))
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(plan, ["SCAN session_digest"]);
     }
 
     #[test]
