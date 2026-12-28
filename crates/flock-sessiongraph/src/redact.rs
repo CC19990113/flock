@@ -70,7 +70,7 @@ pub fn redact_json_value(value: &mut Value) {
             for (key, val) in map.iter_mut() {
                 if is_sensitive_json_key(key) {
                     if let Value::String(s) = val {
-                        if is_redactable_env_value(s, true) {
+                        if is_redactable_json_secret_value(s) {
                             *s = "[REDACTED:json_secret]".to_string();
                             continue;
                         }
@@ -746,6 +746,28 @@ fn is_secret_env_key(key: &str) -> bool {
     matches!(upper.as_str(), "TOKEN" | "GH_TOKEN" | "GITHUB_TOKEN" | "OPENAI_KEY" | "ANTHROPIC_KEY")
 }
 
+fn is_redactable_json_secret_value(val: &str) -> bool {
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with("[REDACTED:")
+        || trimmed.starts_with('$')
+        || trimmed.starts_with('<')
+        || trimmed.starts_with('{')
+    {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "placeholder" | "changeme" | "your_api_key" | "your-api-key" | "example" | "redacted"
+    ) {
+        return false;
+    }
+    true
+}
+
 fn is_redactable_env_value(val: &str, quoted: bool) -> bool {
     let trimmed = val.trim();
     if trimmed.len() < 8 {
@@ -943,5 +965,32 @@ mod tests {
         let dbg = format!("{findings:?}");
         assert!(!dbg.contains("hidden_note"));
         assert!(!dbg.contains("demo_placeholder_val"));
+    }
+
+    #[test]
+    fn redact_json_value_masks_short_values_under_sensitive_keys() {
+        let mut payload = json!({
+            "password": "1234",
+            "api_key": "abcd",
+            "secret": "x",
+            "empty": "",
+            "env_ref": { "password": "$DB_PASS" },
+            "placeholder": { "api_key": "placeholder" },
+            "already": { "secret": "[REDACTED:json_secret]" },
+            "private_wrapped": { "password": "<private>1234</private>" },
+            "label": "1234"
+        });
+        redact_json_value(&mut payload);
+        assert_eq!(payload["password"], "[REDACTED:json_secret]");
+        assert_eq!(payload["api_key"], "[REDACTED:json_secret]");
+        assert_eq!(payload["secret"], "[REDACTED:json_secret]");
+        assert_eq!(payload["empty"], "");
+        assert_eq!(payload["env_ref"]["password"], "$DB_PASS");
+        assert_eq!(payload["placeholder"]["api_key"], "placeholder");
+        assert_eq!(payload["already"]["secret"], "[REDACTED:json_secret]");
+        let wrapped = payload["private_wrapped"]["password"].as_str().unwrap();
+        assert_eq!(wrapped, "[REDACTED:private]");
+        assert!(!wrapped.contains("1234"));
+        assert_eq!(payload["label"], "1234");
     }
 }

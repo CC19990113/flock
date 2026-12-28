@@ -168,3 +168,13 @@ describe("R1 scoped subscriptions", () => {
     expect(listener).toHaveBeenCalledTimes(5);
   });
 });
+
+it("keeps the same order across partial commits with tied or invalid timestamps", () => {
+  const store = createRoomStore(() => 100);
+  store.dispatch({ type: "stream_delta", payload: first });
+  store.dispatch({ type: "message_created", payload: answer });
+  const later = { ...answer, id: "b" };
+  const invalid = { ...answer, id: "c", created_at: NaN };
+  const keys = (list: ChatMessage[]) => rows(store, list).map(row => row.key);
+  expect(keys([later, invalid])).toEqual(keys([answer, later, invalid]));
+});

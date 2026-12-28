@@ -2,6 +2,16 @@ import type { ResolvedLocale } from "../../preferences";
 
 export const harnessMessages = {
   "zh-CN": {
+    cleanup: "预览清理残留配置",
+    noMatch: "当前筛选条件下没有匹配的接入端。请切换筛选或显示未检测项。",
+    awaiting: "尚未体检",
+    checking: "正在体检…",
+    retry: "重新体检",
+    stale: "以下为上次体检结果，可能已过期。",
+    noChecks: "未返回体检项，无法判断状态。",
+    unknown: "未知",
+    summary: "共 {total} 项，失败 {failed} 项，未知 {unknown} 项。",
+    awaitPeer: "已提交成员设置，等待最新状态同步。请先核对，再进行下一次修改。",
     scope: "全部应用仅接入已安装且未配置的接入端。批量操作不受筛选影响，确认前请逐项核对。",
     readOnly: "此接入端仅支持查看。",
     offline: "连接已断开。恢复连接并刷新后才能变更配置。",
@@ -13,6 +23,16 @@ export const harnessMessages = {
     changed: "接入端或成员信息已变化。请重新核对变更。",
   },
   en: {
+    cleanup: "Preview residual configuration cleanup",
+    noMatch: "No matching harnesses. Change the filter or show undetected tools.",
+    awaiting: "Not checked yet",
+    checking: "Running checks…",
+    retry: "Run checks again",
+    stale: "These previous results may be out of date.",
+    noChecks: "No checks returned. The status is unknown.",
+    unknown: "Unknown",
+    summary: "{total} checks, {failed} failed, {unknown} unknown.",
+    awaitPeer: "Peer settings submitted. Wait for the updated status before making another change.",
     scope: "Apply All covers installed harnesses without an integration. Batch actions ignore filters. Review each change before confirming.",
     readOnly: "This harness is read-only.",
     offline: "Disconnected. Reconnect and refresh before changing configuration.",

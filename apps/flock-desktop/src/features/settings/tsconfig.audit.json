@@ -1,0 +1,13 @@
+{
+  "extends": "../../../tsconfig.json",
+  "include": [
+    "model/update.test.ts",
+    "useUpdateActions.ts",
+    "../onboarding/useGuideExit.ts",
+    "../harnesses/doctor.test.ts",
+    "../harnesses/changes.test.ts",
+    "../harnesses/operations.test.ts",
+    "../onboarding/model.test.ts",
+    "vitest.audit.config.ts"
+  ]
+}

@@ -23,8 +23,8 @@ use crate::session_log::{
 use crate::workspace::workspace_key;
 use flock_sessiongraph::{
     DiscoveredPayload, DiscoveredSession, DiscoveredWorkspace, ParseLimits, ParsedSession,
-    SessionGraphConfig, SessionGraphError, SessionSourceScanner, WorkRecordRequest,
-    WorkRecordResult,
+    ScanIssue, ScanOutcome, SessionGraphConfig, SessionGraphError, SessionSourceScanner,
+    WorkRecordRequest, WorkRecordResult,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -41,6 +41,79 @@ pub struct LocalKimiSessionInfo {
     pub updated_at_ms: i64,
     pub summary: Option<String>,
     pub log_path: PathBuf,
+}
+
+#[cfg(test)]
+mod scan_health_tests {
+    use super::*;
+    use flock_sessiongraph::ScanHealth;
+    use tempfile::TempDir;
+
+    #[test]
+    fn scan_issue_preserves_io_classification() {
+        let issue = |error| kimi_scan_issue(Path::new("source"), error);
+        assert_eq!(
+            issue(std::io::ErrorKind::PermissionDenied.into()).health,
+            ScanHealth::PermissionDenied
+        );
+        assert_eq!(issue(std::io::Error::other("read failed")).health, ScanHealth::IoError);
+        #[cfg(windows)]
+        assert_eq!(
+            issue(std::io::Error::from_raw_os_error(32)).health,
+            ScanHealth::SharingViolation
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn health_scan_stays_within_the_session_root() {
+        use std::os::unix::fs::symlink;
+        let tmp = TempDir::new().unwrap();
+        let layout = KimiLayout::from_kimi_home(tmp.path().join("kimi"));
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(layout.sessions_dir()).unwrap();
+        symlink(tmp.path().join("missing"), outside.join("lost")).unwrap();
+        symlink(outside, layout.sessions_dir().join("linked")).unwrap();
+        let outcome = scan_kimi_sessions_with_layout_health(&layout);
+        assert_eq!(outcome.health, ScanHealth::Empty);
+        assert!(outcome.issues.is_empty());
+    }
+
+    #[test]
+    fn scan_health_distinguishes_missing_empty_complete_and_partial() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("kimi");
+        let scanner = KimiSessionScanner::with_layout(KimiLayout::from_kimi_home(&home));
+        let config = SessionGraphConfig::isolated(tmp.path().join("index.db"));
+        assert_eq!(
+            scanner.scan_with_health(&config).health,
+            ScanHealth::RootMissing
+        );
+
+        let session_root = home.join("sessions");
+        fs::create_dir_all(&session_root).unwrap();
+        assert_eq!(scanner.scan_with_health(&config).health, ScanHealth::Empty);
+        let session_dir = session_root
+            .join("workspace")
+            .join("00000000-0000-4000-8000-000000000001");
+        fs::create_dir_all(&session_dir).unwrap();
+        fs::write(session_dir.join("wire.jsonl"), b"{}\n").unwrap();
+        let complete = scanner.scan_with_health(&config);
+        assert_eq!(complete.health, ScanHealth::Ok);
+        assert_eq!(complete.items.len(), 1);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let broken = session_root.join("broken-bucket");
+            symlink(tmp.path().join("missing-target"), &broken).unwrap();
+            let partial = scanner.scan_with_health(&config);
+            assert_eq!(partial.health, ScanHealth::Partial);
+            assert_eq!(partial.items.len(), 1);
+            assert!(partial.issues.iter().any(|issue| issue.path == broken));
+        }
+    }
 }
 
 /// SessionGraph scanner for Kimi Code (`source_id = "kimi"`).
@@ -90,8 +163,11 @@ impl SessionSourceScanner for KimiSessionScanner {
     }
 
     fn scan(&self, _config: &SessionGraphConfig) -> Vec<DiscoveredSession> {
-        let layout = self.resolve_layout();
-        scan_kimi_sessions_with_layout(&layout)
+        self.scan_with_health(_config).items
+    }
+
+    fn scan_with_health(&self, _config: &SessionGraphConfig) -> ScanOutcome<DiscoveredSession> {
+        scan_kimi_sessions_with_layout_health(&self.resolve_layout())
     }
 
     fn scan_workspaces(&self, _config: &SessionGraphConfig) -> Vec<DiscoveredWorkspace> {
@@ -367,6 +443,162 @@ pub fn scan_kimi_sessions_with_layout(layout: &KimiLayout) -> Vec<DiscoveredSess
 
     found.sort_by(|a, b| a.source_path.cmp(&b.source_path));
     found
+}
+
+/// Scans Kimi sessions and retains failures from the primary and legacy directory trees.
+pub fn scan_kimi_sessions_with_layout_health(
+    layout: &KimiLayout,
+) -> ScanOutcome<DiscoveredSession> {
+    let items = scan_kimi_sessions_with_layout(layout);
+    let roots = [layout.sessions_dir(), layout.legacy_sessions_dir()];
+    let mut issues = Vec::new();
+    let mut any_root_available = false;
+    let mut missing_roots = Vec::new();
+    let mut unique_roots = HashSet::new();
+
+    for root in roots {
+        if !unique_roots.insert(root.clone()) {
+            continue;
+        }
+        match audit_kimi_sessions_root(&root, &mut issues) {
+            KimiRootAudit::Available => any_root_available = true,
+            KimiRootAudit::Missing(issue) => missing_roots.push(issue),
+            KimiRootAudit::Failed => any_root_available = true,
+        }
+    }
+    if !any_root_available {
+        issues.extend(missing_roots.into_iter().take(1));
+    }
+    ScanOutcome::from_parts(items, issues, Some(layout.sessions_dir()))
+}
+
+enum KimiRootAudit {
+    Available,
+    Missing(ScanIssue),
+    Failed,
+}
+
+fn audit_kimi_sessions_root(root: &Path, issues: &mut Vec<ScanIssue>) -> KimiRootAudit {
+    let metadata = match fs::metadata(root) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            return KimiRootAudit::Missing(kimi_scan_issue(root, error));
+        }
+        Err(error) => {
+            issues.push(kimi_scan_issue(root, error));
+            return KimiRootAudit::Failed;
+        }
+    };
+    if !metadata.is_dir() {
+        issues.push(ScanIssue {
+            path: root.to_owned(),
+            health: flock_sessiongraph::ScanHealth::IoError,
+            message: "expected a directory".to_owned(),
+        });
+        return KimiRootAudit::Failed;
+    }
+    let Some(boundary) = SessionRoot::new(root) else {
+        issues.push(ScanIssue {
+            path: root.to_owned(),
+            health: flock_sessiongraph::ScanHealth::IoError,
+            message: "cannot resolve session root".to_owned(),
+        });
+        return KimiRootAudit::Failed;
+    };
+    let buckets = match fs::read_dir(root) {
+        Ok(buckets) => buckets,
+        Err(error) => {
+            issues.push(kimi_scan_issue(root, error));
+            return KimiRootAudit::Available;
+        }
+    };
+    for bucket in buckets {
+        let bucket = match bucket {
+            Ok(bucket) => bucket,
+            Err(error) => {
+                issues.push(kimi_scan_issue(root, error));
+                continue;
+            }
+        };
+        if bucket.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let bucket_path = bucket.path();
+        let bucket_meta = match fs::metadata(&bucket_path) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                issues.push(kimi_scan_issue(&bucket_path, error));
+                continue;
+            }
+        };
+        if !bucket_meta.is_dir() {
+            continue;
+        }
+        let Some(bucket_path) = boundary.resolve_dir(&bucket_path) else {
+            continue;
+        };
+        if is_kimi_session_dir(&bucket_path) {
+            audit_kimi_session_files(&bucket_path, issues);
+            continue;
+        }
+        let children = match fs::read_dir(&bucket_path) {
+            Ok(children) => children,
+            Err(error) => {
+                issues.push(kimi_scan_issue(&bucket_path, error));
+                continue;
+            }
+        };
+        for child in children {
+            let child = match child {
+                Ok(child) => child,
+                Err(error) => {
+                    issues.push(kimi_scan_issue(&bucket_path, error));
+                    continue;
+                }
+            };
+            if child.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
+            let child_path = child.path();
+            let child_meta = match fs::metadata(&child_path) {
+                Ok(metadata) => metadata,
+                Err(error) => {
+                    issues.push(kimi_scan_issue(&child_path, error));
+                    continue;
+                }
+            };
+            if child_meta.is_dir()
+                && let Some(child_path) = boundary.resolve_dir(&child_path)
+                && is_kimi_session_dir(&child_path)
+            {
+                audit_kimi_session_files(&child_path, issues);
+            }
+        }
+    }
+    KimiRootAudit::Available
+}
+
+fn audit_kimi_session_files(session_dir: &Path, issues: &mut Vec<ScanIssue>) {
+    for path in [
+        session_dir.join("agents").join("main").join("wire.jsonl"),
+        session_dir.join("wire.jsonl"),
+        session_dir.join("context.jsonl"),
+        session_dir.join("state.json"),
+    ] {
+        match fs::metadata(&path) {
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => issues.push(kimi_scan_issue(&path, error)),
+        }
+    }
+}
+
+fn kimi_scan_issue(path: &Path, error: std::io::Error) -> ScanIssue {
+    ScanIssue {
+        path: path.to_owned(),
+        health: flock_sessiongraph::scan::classify_scan_error(&error),
+        message: error.to_string(),
+    }
 }
 
 /// Lists local Kimi sessions (primary + legacy fallback) with titles, workspaces, and summaries

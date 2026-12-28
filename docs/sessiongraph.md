@@ -10,7 +10,7 @@ SessionGraph 从多个接入端检索会话，先展示摘要，再按需展开�
 | 读写长期笔记 | HTTP Vault、CLI `sessiongraph vault` 或 MCP `flock_memory` |
 | 检查存储 | `flock doctor` 与 `flock sessiongraph maintenance quick-check` |
 
-> **升级警告**　`3c8950c` 使用 schema 6。先停止旧版 Hub 写入，并备份一致的数据库和 Vault。`bf6bb4a` 可读 schema 4–7，索引写入只用 `SCHEMA_VERSION=7`。回退程序时请隔离新库，切勿让旧写入器接管它。
+> **升级警告**　`v0.4.0-beta.6` 可读 schema 4–7，索引只写 v7。升级前先停止旧 Hub 写入，备份一致的数据库和 Vault。回退程序时隔离新库。迁移前核对已选来源的[扫描健康状态](#扫描健康状态)。
 
 ## 先查本机历史
 
@@ -28,7 +28,7 @@ flock --json sessiongraph "数据库迁移" --mode cards --has-errors --node loc
 
 ### CLI、HTTP 与 MCP
 
-`flock sessiongraph [query] --op <operation>` 向 `POST /api/v1/sessiongraph/query` 发请求。Hub MCP 工具 `flock_sessiongraph` 和 HTTP 查询都使用 `operation`，支持 `node`、`source` 和 `workspace`。例如，MCP 参数 `{"operation":"recall","query":"数据库迁移","node":"local"}` 对应上面的第二条命令。
+普通查询和单来源或未指定来源的 `index` 默认走 `POST /api/v1/sessiongraph/query`。`flock sessiongraph [query] --op <operation>` 也支持操作子命令。`index` 指定多个来源或带 `--save-setup` 时改走 `POST /api/v1/sessiongraph/sync`。Hub MCP 工具 `flock_sessiongraph` 和 HTTP 查询都使用 `operation`，支持 `node`、`source` 和 `workspace`。例如，MCP 参数 `{"operation":"recall","query":"数据库迁移","node":"local"}` 对应上面的第二条命令。
 
 | `flock_sessiongraph` 的 10 个操作 | 用途 |
 | --- | --- |
@@ -67,11 +67,13 @@ HTTP `query` 限制查询串为 4,096 字节、48 个分词，`kinds` 最多 32 
 
 `sync` 要求 1–32 个已注册来源，返回 `{run_id, run_seq, started}`。并发请求复用当前任务，此时 `started=false`。`save_setup=false` 只控制配置保存。强制同步部分来源可能移除未选来源的索引记录。
 
+CLI 可重复使用 `--source` 或以逗号分隔。多来源默认发送 `save_setup=false`。`--save-setup` 会先读取 `/setup`，未指定来源时沿用 `enabled_sources`，无可用来源时报错。任务成功才保存选择。`/sync` 只携带 `sources`、`save_setup` 和 `force`，不会传递工作区、会话或节点过滤条件。`/query` 的 `index` 仅面向本机，获得任务的请求等待报告，竞争请求只返回现有任务信息。
+
 取消是协作式的。过期 ID 返回当前任务 ID 和 `cancelled=false`，不会取消新任务。空白 ID、显式 `null` 或请求体与查询参数冲突返回 400。`cancelled=true` 表示首次接受请求。继续查看 `sync-status` 的 `run_seq, syncing, progress, last_error, consecutive_failures`，用 `run_seq` 识别快照顺序，用 `progress.run_id` 对齐 WebSocket 进度事件，等 `syncing=false` 再判断结果。
 
 ## 数据目录与来源
 
-非空 `FLOCK_HOME` 优先。下文的 `$FLOCK_HOME` 和 `<flock_home>` 都表示解析后的数据根目录。
+非空 `FLOCK_HOME` 优先。Core 使用原值，Desktop 先去除首尾空白，结果为空则回退。使用无首尾空白的绝对路径。下文的 `$FLOCK_HOME` 和 `<flock_home>` 都表示解析后的数据根目录。
 
 - Linux 和 macOS 默认使用 `~/.config/flock`。用户目录依次取 `HOME`、`USERPROFILE`、`HOMEDRIVE` 加 `HOMEPATH`。
 - Windows 默认使用 `%USERPROFILE%\.config\flock`。用户目录依次取 `USERPROFILE`、`HOMEDRIVE` 加 `HOMEPATH`、`HOME`。
@@ -81,12 +83,13 @@ HTTP `query` 限制查询串为 4,096 字节、48 个分词，`kinds` 最多 32 
 | --- | --- |
 | `$FLOCK_HOME/sessiongraph.db` | SQLite 检索索引。同目录的 `sessiongraph.json` 保存来源选择，`sessiongraph.db.status.json` 保存索引统计。 |
 | `$FLOCK_HOME/flock.db` | Hub 的房间和消息。SessionGraph 只读访问。 |
-| `$FLOCK_HOME/logs/logs.db` | CLI 和 MCP 命令日志。 |
+| `$FLOCK_HOME/federation.json` | 联邦配置。 |
+| `$FLOCK_HOME/logs/logs.db`、`logs/update-sync.log` | 数据根目录下的命令日志库与 Desktop 更新记录。独立助手日志见[数据与日志位置](operations-runbook.md#数据与日志位置)。 |
 | `$FLOCK_HOME/memory/` | Markdown Vault，含根索引 `MEMORY.md` 和笔记。 |
 
 ### 九个适配器与房间指针
 
-Hub 注册九个适配器并保留内置的 `flock_rooms` 指针源。增量索引通过 `source_key` 比较等价路径，保留原始 `source_path`。DSH 和 Antigravity 还比较文件集指纹，包括可选的完整转录文件。只有完整扫描才能根据文件消失删除旧行。读取失败、锁冲突和未确认完整性的适配器会保留未见记录。Flock 不写 DSH 的 `~/.dsh/sessiongraph/index.db`。
+Hub 注册九个适配器并保留内置的 `flock_rooms` 指针源。增量索引通过 `source_key` 比较等价路径，保留原始 `source_path`。DSH 和 Antigravity 还比较文件集指纹，包括可选的完整转录文件。Flock 不写 DSH 的 `~/.dsh/sessiongraph/index.db`。
 
 | 节点 `peer_id` | 检索参数 `source` | 只读输入 |
 | --- | --- | --- |
@@ -102,6 +105,28 @@ Hub 注册九个适配器并保留内置的 `flock_rooms` 指针源。增量索�
 | Hub | `flock_rooms` | 房间标题及参与者的 `(peer_id, session_id)` 关联 |
 
 `flock_rooms` 不复制消息正文。`event` 或 `trace` 可按需从 `flock.db` 回读原文。
+
+### 扫描健康状态
+
+`scan_with_health` 返回 `items`、`health`、`issues` 和 `root`。索引通过 `scan_for_index` 取得扫描结果。只有 `issues` 为空且 `health` 为 `Ok`、`Healthy` 或 `Empty` 才满足 `is_complete()`。仅凭已注册来源的记录未被扫描到，须在同一范围完整扫描后才能判断该记录消失。
+
+| `ScanHealth` | 判读 |
+| --- | --- |
+| `Ok` | 无问题且发现记录 |
+| `Healthy` | 兼容的正常状态 |
+| `Empty` | 无问题且零记录，可构成完整空扫描 |
+| `Unverified` | 旧接口无法确认完整性，即使返回记录也不能推断删除 |
+| `RootMissing` | 未配置根路径或路径不存在 |
+| `PermissionDenied` | 读取或遍历权限不足 |
+| `SharingViolation` | 文件共享冲突或房间库被锁 |
+| `Disconnected` | 网络或存储连接中断、超时等 |
+| `MetadataFailed` | 无法取得可靠的文件元数据 |
+| `Partial` | 有结果也有问题，或空结果伴随多种问题 |
+| `IoError` | 其他 I/O 错误 |
+
+`from_parts` 在零记录且所有问题同类时返回该问题类型。`/discover` 只给出 `available`、`session_count` 等摘要。`progress.per_source[].status` 可显示 `degraded(...)` 和问题摘要。两者均不足以证明扫描完整。检查同步结束时的 `progress.report.failed`、`progress.error` 和 `last_error`，参见[恢复矩阵](operations-runbook.md#安全迁移与扫描诊断)。
+
+**Hub 扫描**　[JobScanner](../crates/flock-hub/src/state.rs#L419-L448) 转发 `scan`、`scan_with_health` 和 `scan_for_index`，并向索引扫描传递已有快照。基础扫描器仍可返回 `Unverified`。引擎会记录降级来源及原因。迁移受阻时，检查 `blocked` 阶段和最终错误，修复来源后重试。
 
 ### 隐私与资源限制
 
@@ -127,13 +152,45 @@ Hub 注册九个适配器并保留内置的 `flock_rooms` 指针源。增量索�
 
 **联邦边界**　远端检索只返回对端授权的结果。`node` 选择、`shared` 作用域和既有查询权限都不授予远端文件浏览、启动上下文读取、Vault 管理或索引维护权限。
 
-## 从 schema 6 到 schema 7
+## 从 v4 到 v7
 
-| 历史对照 | `3c8950c` | `bf6bb4a` |
-| --- | --- | --- |
-| `SCHEMA_VERSION` | 6 | 7，版本保存在 `meta` 表的 `schema_version` 键中 |
-| 检索 | 条目、摘要、混合召回、会话窗口 | 保留原功能，增加 L1–L4、观察记录和笔记全文表 |
-| 持久化 | 会话索引 | 按 `source_key` 比较路径，Markdown Vault 独立保存笔记 |
+版本保存在 `meta` 表的 `schema_version` 键。旧索引以 `source_path` 读取快照，v7 以 `source_key` 比较路径。缺少摘要表时 `recall` 可回退到条目。Markdown Vault 独立于索引。
+
+| 初始状态 | 普通索引及处置 |
+| --- | --- |
+| 无索引 | 首次创建 v7。先核实实际路径和访问权限 |
+| v4、v5、v6 | 支持兼容读取。索引时从来源直接重建 v7，无须逐级升级或先加 `--force` |
+| v7 | 默认增量。显式 `--force` 要求重建并重新解析 |
+| 高于 v7 | `SESSIONGRAPH_UNSUPPORTED_NEWER`，保留原库，先升级 Flock |
+| 低于 v4、缺少版本或版本无法解析 | 读取或加载快照时返回 `SESSIONGRAPH_CORRUPT`，保留证据并核实兼容版本 |
+| 锁冲突或切换时版本变化 | `SESSIONGRAPH_BUSY`，释放占用后有限退避重试 |
+| v4–v6 迁移时来源降级 | 仅一个来源降级为 `Partial` 且该来源至少成功解析一个会话时，允许带警告继续。其他降级默认返回 `SESSIONGRAPH_IO` 并保留旧库。记录 `incomplete source scan, retaining legacy index` 及各来源原因 |
+
+### 升级与复核
+
+1. 在旧 Hub 停写后，备份一致的 SQLite 快照和 Vault。保留原库和活动伴随文件。新 Hub 可能启动后台索引，先确认使用的数据根目录和来源可用性。
+2. 运行 `flock doctor` 和以下状态命令，核实 `indexPath`、`schemaVersion`、`bySource` 与 `/setup` 的 `enabled_sources`。`indexed=false` 也可能表示路径不可读。普通索引未指定来源时，优先使用已初始化且非空的保存选择，否则扫描全部已注册来源。
+
+```sh
+flock --json sessiongraph status --node local
+```
+
+3. 确认已备份、旧写入器已退出且所有目标来源可读后，执行一次普通索引。
+
+```sh
+flock --json sessiongraph index --node local
+```
+
+4. 若 `started=false`，核对已有任务的 `run_id` 和范围。等待 `syncing=false`，检查报告的 `failed`、`removed` 和各源计数。遇到阻断先排障。成功后确认版本为 7、历史会话可查且快检通过。
+
+```sh
+flock --json sessiongraph status --node local
+flock sessiongraph maintenance quick-check
+```
+
+**受控重建**　只有确认备份及来源范围后才考虑 `flock --json sessiongraph index --node local --force`。这会重建当前选择。**强制迁移可在来源降级时继续，可能丢失旧记录。** 版本和锁检查仍生效。若旧记录对应的活跃来源扫描不完整且缺少健康诊断，仍会保留旧库并中止。源子集重建可能丢失未选来源的索引行，迁移也无法直接复制旧行。v7 遇到相关来源扫描不完整或解析失败时可保留既有记录。仅用工作区或会话过滤的重建与显式限定来源的重建有不同的保留条件。不要用过滤参数代替备份。
+
+### v7 存储与维护
 
 `observations` 以文本 `id` 为主键，保存 `session_id, source, workspace, obs_type, title, subtitle, narrative, facts_json, concepts_json, files_read_json, files_modified_json, evidence_seq_start, evidence_seq_end, embedder_model_id, embedding_dim, embedding_i8, created_at_ms`。`obs_type` 限 `decision, bugfix, feature, refactor, discovery, change`。
 
@@ -224,7 +281,7 @@ Vault 的 `MemoryError` 返回 `{status, error}`。400 表示参数、路径、�
 
 ### CLI 与 MCP 动作
 
-下列 CLI 选项沿用既有命令示例，具体拼写可用所安装版本的 `--help` 核对。在 `flock sessiongraph` 后使用 `vault list --type project`、`vault consolidate --scope global --dry-run` 或 `context --workspace repo --budget-tokens 500`。`vault save --type project --title "迁移" --content "先升级 Hub"` 支持改用 `--file` 或标准输入。删除前先核对 `vault delete <id> --scope global` 所指笔记。查询和同步选项包括 `--has-errors=false` 和 `--save-setup`。
+在 `flock sessiongraph` 后使用 `vault list --type project`、`vault consolidate --scope global --dry-run` 或 `context --workspace repo --budget-tokens 500`。`vault save --type project --title "迁移" --content "先升级 Hub"` 支持改用 `--file` 或标准输入。删除前先核对 `vault delete <id> --scope global` 所指笔记。查询和同步选项包括 `--has-errors=false` 和 `--save-setup`。
 
 `flock_memory` 必填 `action`，共 9 个动作。前四项转给 `flock_sessiongraph`，支持 `query, session_id, workspace, source, node, since, until, limit, offset, max_snippet_chars` 和相应窗口参数。后五项操作本机 Vault。
 
@@ -258,7 +315,7 @@ SessionGraph retrieves past decisions across harnesses. Start with a compact car
 | Read and write durable notes | HTTP Vault, CLI `sessiongraph vault` or MCP `flock_memory` |
 | Inspect storage | `flock doctor` and `flock sessiongraph maintenance quick-check` |
 
-> **Upgrade warning**　`3c8950c` used schema 6. Stop older Hub writers and back up a consistent database and the Vault first. `bf6bb4a` reads schemas 4–7 and writes only `SCHEMA_VERSION=7`. Isolate the new database from older writers if rolling back.
+> **Upgrade warning**　`v0.4.0-beta.6` reads schemas 4–7 and writes v7 only. Stop older Hub writers and back up a consistent database and the Vault before upgrading. Isolate the new database if rolling back. Review [scan health](#scan-health) for selected sources before migration.
 
 ### Look up local history
 
@@ -276,7 +333,7 @@ flock --json sessiongraph "database migration" --mode cards --has-errors --node 
 
 #### CLI, HTTP and MCP
 
-`flock sessiongraph [query] --op <operation>` posts to `POST /api/v1/sessiongraph/query`. Both the HTTP query and the Hub MCP tool `flock_sessiongraph` accept `operation`, `node`, `source` and `workspace`. The MCP arguments for the second example are `{"operation":"recall","query":"database migration","node":"local"}`.
+Ordinary queries and an `index` with zero or one specified source default to `POST /api/v1/sessiongraph/query`. The CLI supports `flock sessiongraph [query] --op <operation>` and operation subcommands. An `index` with multiple sources or `--save-setup` uses `POST /api/v1/sessiongraph/sync`. The Hub MCP tool `flock_sessiongraph` and HTTP queries accept `operation`, `node`, `source` and `workspace`. The MCP arguments for the second example are `{"operation":"recall","query":"database migration","node":"local"}`.
 
 | 10 `flock_sessiongraph` operations | Purpose |
 | --- | --- |
@@ -315,11 +372,13 @@ HTTP limits `query` text to 4,096 bytes and 48 tokens, `kinds` to 32 items and `
 
 Pass 1–32 registered sources to `sync`. The response contains `{run_id, run_seq, started}`. A concurrent request returns the active run with `started=false`. For a one-off sync, `save_setup=false` leaves the saved selection unchanged. A forced sync of selected sources can remove index rows for unselected sources.
 
+Repeat `--source` or separate names with commas. For multiple sources the CLI sends `save_setup=false` by default. With `--save-setup` it first reads `/setup`, reusing `enabled_sources` if no sources were specified and failing if none are available. The selection is saved on success. The `/sync` body carries only `sources`, `save_setup` and `force`. Workspace, session and node filters are omitted. An `index` via `/query` targets the local Hub. The initiating request waits for a report. Contenders receive the active run's metadata only.
+
 Cancellation is cooperative. A stale ID returns the active run ID and `cancelled=false` without affecting that run. Blank IDs, explicit JSON `null` IDs and conflicting query and body IDs return 400. `cancelled=true` acknowledges the first cancellation request. Inspect `run_seq, syncing, progress, last_error, consecutive_failures` on `sync-status`. Order snapshots by `run_seq`, match WebSocket progress events by `progress.run_id` and wait for `syncing=false` before evaluating the outcome.
 
 ### Paths and sources
 
-A non-empty `FLOCK_HOME` overrides the defaults. Both `$FLOCK_HOME` and `<flock_home>` below refer to the resolved root.
+A nonempty `FLOCK_HOME` takes precedence. Core uses the value verbatim. Desktop trims surrounding whitespace and falls back to the default for a blank value. Use an absolute path without surrounding whitespace. Both `$FLOCK_HOME` and `<flock_home>` below denote the resolved root.
 
 - Linux and macOS default to `~/.config/flock`. Home lookup tries `HOME`, `USERPROFILE`, then `HOMEDRIVE` plus `HOMEPATH`.
 - Windows defaults to `%USERPROFILE%\.config\flock`. Home lookup tries `USERPROFILE`, `HOMEDRIVE` plus `HOMEPATH`, then `HOME`.
@@ -329,12 +388,13 @@ A non-empty `FLOCK_HOME` overrides the defaults. Both `$FLOCK_HOME` and `<flock_
 | --- | --- |
 | `$FLOCK_HOME/sessiongraph.db` | SQLite search index. Its siblings `sessiongraph.json` and `sessiongraph.db.status.json` hold source selection and index statistics respectively. |
 | `$FLOCK_HOME/flock.db` | Hub rooms and messages. SessionGraph opens it read-only. |
-| `$FLOCK_HOME/logs/logs.db` | CLI and MCP command logs. |
+| `$FLOCK_HOME/federation.json` | Federation configuration. |
+| `$FLOCK_HOME/logs/logs.db`, `logs/update-sync.log` | Command log database and Desktop update log under the data root. For the independent helper log see [data and log locations](operations-runbook.md#data-and-log-locations). |
 | `$FLOCK_HOME/memory/` | The v2 Markdown Vault, including its root index `MEMORY.md`. |
 
 #### Nine adapters and one pointer source
 
-The Hub registers nine adapters and the built-in `flock_rooms` scanner. Incremental indexing compares normalized `source_key` values and retains the original `source_path`. DSH and Antigravity also compare file-set fingerprints, including the optional full transcript. Only complete scans establish deletion. Failed or unverified scans retain unseen rows. Flock leaves DSH's `~/.dsh/sessiongraph/index.db` untouched.
+The Hub registers nine adapters and the built-in `flock_rooms` scanner. Incremental indexing compares normalized `source_key` values and retains the original `source_path`. DSH and Antigravity also compare file-set fingerprints, including the optional full transcript. Flock leaves DSH's `~/.dsh/sessiongraph/index.db` untouched.
 
 | Peer `peer_id` | Query `source` | Read-only input |
 | --- | --- | --- |
@@ -350,6 +410,28 @@ The Hub registers nine adapters and the built-in `flock_rooms` scanner. Incremen
 | Hub | `flock_rooms` | Room titles and participating `(peer_id, session_id)` links |
 
 `flock_rooms` indexes pointers without duplicating message bodies. `event` and `trace` can read the original messages from `flock.db` on demand.
+
+#### Scan health
+
+`scan_with_health` returns `items`, `health`, `issues` and `root`. Indexing calls `scan_for_index`. A scan satisfies `is_complete()` only with no `issues` and a health value of `Ok`, `Healthy` or `Empty`. For registered sources, treating an unseen record as deleted requires a complete scan in the same scope.
+
+| `ScanHealth` | Interpretation |
+| --- | --- |
+| `Ok` | Items found without issues |
+| `Healthy` | Compatible healthy state |
+| `Empty` | No issues or items. Can establish a complete empty scan |
+| `Unverified` | Legacy scanner cannot confirm completeness, even with items |
+| `RootMissing` | Unconfigured root or missing path |
+| `PermissionDenied` | Insufficient read or traversal permissions |
+| `SharingViolation` | Conflicting file access or locked room database |
+| `Disconnected` | Network or storage connection lost or timed out |
+| `MetadataFailed` | Reliable file metadata unavailable |
+| `Partial` | Items with issues, or no items and mixed issue types |
+| `IoError` | Other I/O failure |
+
+With no items and a single issue type, `from_parts` returns that type. The `/discover` summary includes `available` and `session_count`. `progress.per_source[].status` can include `degraded(...)` and a short diagnostic. Neither proves scan completeness. Check `progress.report.failed`, `progress.error` and `last_error` at completion. See the [recovery matrix](operations-runbook.md#safe-migration-and-scan-diagnostics).
+
+**Hub scanning**　[JobScanner](../crates/flock-hub/src/state.rs#L419-L448) forwards `scan`, `scan_with_health` and `scan_for_index`, passing the previous snapshot to the index scan when available. An underlying scanner can still report `Unverified`. The engine records degraded sources and their causes. If migration stops, check the `blocked` phase and final error, restore the affected sources and retry.
 
 #### Privacy and resource limits
 
@@ -375,13 +457,45 @@ SessionGraph strips `<private>` blocks and their contents before indexing, summa
 
 Federation limits remote retrieval to authorized results. Selecting `node` or `shared`, or holding search permission, grants no access to browse remote files, read remote startup context, manage a remote Vault or run remote maintenance.
 
-### From schema 6 to schema 7
+### From v4 to v7
 
-| History | `3c8950c` | `bf6bb4a` |
-| --- | --- | --- |
-| `SCHEMA_VERSION` | 6 | 7, stored as the `schema_version` key in `meta` |
-| Retrieval | Entries, digests, hybrid recall and session windows | Adds L1–L4 and full-text tables for observations and notes |
-| Persistence | Session index | Path comparison via `source_key` and a separate Markdown Vault |
+The `meta` table stores `schema_version`. Snapshots read `source_path` on older schemas. Version 7 compares paths by `source_key`. Without digest tables, `recall` can fall back to entries. The Markdown Vault is independent of the index.
+
+| Initial state | Ordinary indexing and response |
+| --- | --- |
+| No index | Create v7. Confirm the path and access first |
+| v4, v5, v6 | Compatible reads. Indexing attempts a direct rebuild from sources into v7. No intermediate upgrades or initial `--force` required |
+| v7 | Incremental by default. Explicit `--force` requests a rebuild and reparsing |
+| Above v7 | `SESSIONGRAPH_UNSUPPORTED_NEWER`. Preserve the database and upgrade Flock first |
+| Below v4, missing or malformed version | `SESSIONGRAPH_CORRUPT` on read or snapshot load. Preserve evidence and check compatibility |
+| Lock conflict or version change during replacement | `SESSIONGRAPH_BUSY`. Release locks and retry with bounded backoff |
+| Degraded sources during v4–v6 migration | If the only degraded source is `Partial` and at least one of its sessions parsed successfully, proceed with a warning. Other degradation defaults to `SESSIONGRAPH_IO` and retains the old index. Record `incomplete source scan, retaining legacy index` and the reasons for each source |
+
+#### Upgrade and verify
+
+1. Quiesce older Hub writers. Back up a consistent SQLite snapshot and the Vault. Preserve the original database and live sidecars. A new Hub can schedule background indexing, so check the root and source availability first.
+2. Run `flock doctor` and the status command below. Check `indexPath`, `schemaVersion`, `bySource` and `enabled_sources` from `/setup`. An unreadable path can also yield `indexed=false`. With no explicit sources, ordinary indexing uses an initialized nonempty saved selection, otherwise all registered sources.
+
+```sh
+flock --json sessiongraph status --node local
+```
+
+3. Once backups are complete, older writers have stopped and all intended sources are readable, run a single ordinary index.
+
+```sh
+flock --json sessiongraph index --node local
+```
+
+4. For `started=false` check the active run's `run_id` and scope. Wait for `syncing=false`. Inspect `failed`, `removed` and per-source counts. Resolve blockers before proceeding. On success verify schema 7, known sessions and integrity.
+
+```sh
+flock --json sessiongraph status --node local
+flock sessiongraph maintenance quick-check
+```
+
+**Controlled rebuild**　Consider `flock --json sessiongraph index --node local --force` only after checking backups and scope. It rebuilds the current selection. **Forced migration can proceed despite diagnosed source degradation and lose existing rows.** Version and lock checks still apply. An incomplete scan of an active source with legacy rows and no health diagnostics still blocks migration and preserves the old index. A source subset can drop unselected index rows. Migration cannot copy legacy rows directly. Version 7 can retain existing records on incomplete scans of relevant sources or parse failures. A workspace or session filter alone has different preservation rules from an explicit source selection. Always back up first.
+
+#### v7 storage and maintenance
 
 `observations` has a text primary key `id` plus `session_id, source, workspace, obs_type, title, subtitle, narrative, facts_json, concepts_json, files_read_json, files_modified_json, evidence_seq_start, evidence_seq_end, embedder_model_id, embedding_dim, embedding_i8, created_at_ms`. Allowed `obs_type` values are `decision, bugfix, feature, refactor, discovery, change`.
 
@@ -472,7 +586,7 @@ Vault `MemoryError` returns `{status, error}`. Expect 400 for parameters, paths,
 
 #### CLI and MCP actions
 
-The CLI options below follow the existing examples. Check `--help` for your installed version. After `flock sessiongraph`, use `vault list --type project`, `vault consolidate --scope global --dry-run` or `context --workspace repo --budget-tokens 500`. The command `vault save --type project --title "Migration" --content "Upgrade the Hub first"` also accepts `--file` or stdin. Check the target before `vault delete <id> --scope global`. Query and sync options include `--has-errors=false` and `--save-setup`.
+After `flock sessiongraph`, use `vault list --type project`, `vault consolidate --scope global --dry-run` or `context --workspace repo --budget-tokens 500`. The command `vault save --type project --title "Migration" --content "Upgrade the Hub first"` also accepts `--file` or stdin. Check the target before `vault delete <id> --scope global`. Query and sync options include `--has-errors=false` and `--save-setup`.
 
 `flock_memory` requires one of 9 values for `action`. The first four actions call `flock_sessiongraph` with applicable `query, session_id, workspace, source, node, since, until, limit, offset, max_snippet_chars` and window fields. The last five use the local Vault.
 

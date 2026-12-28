@@ -582,7 +582,9 @@ pub async fn run_kimi_cli(
         .ok_or_else(|| FlockError::Internal("kimi stderr unavailable".to_string()))?;
 
     // Drain stderr independently (debug/thinking logs are ignored unless CLI fails).
-    let stderr_handle = tokio::spawn(async move {
+    // Dropping the outer future also aborts the pipe reader.
+    let mut stderr_task = tokio::task::JoinSet::new();
+    stderr_task.spawn(async move {
         let mut buf = Vec::new();
         let mut reader = BufReader::new(stderr);
         let _ = reader.read_to_end(&mut buf).await;
@@ -590,13 +592,25 @@ pub async fn run_kimi_cli(
     });
 
     let mut parser = KimiStreamParser::new(peer_id, initial_session_id, room_id, message_id);
-    let mut notified_session = false;
+    let mut last_notified_sid: Option<String> = None;
     let mut plain_lines = Vec::new();
     let ui_tx_cloned = ui_tx.cloned();
 
     let started = tokio::time::Instant::now();
     let overall_cap = flock_core::cli_wall_cap(timeout);
     let overall_deadline = started + overall_cap;
+    // A descendant can inherit stderr and keep the pipe open past CLI exit.
+    let finish_stderr = async move {
+        let deadline =
+            overall_deadline.min(tokio::time::Instant::now() + Duration::from_millis(250));
+        match tokio::time::timeout_at(deadline, stderr_task.join_next()).await {
+            Ok(Some(Ok(text))) => text,
+            _ => {
+                stderr_task.shutdown().await;
+                String::new()
+            }
+        }
+    };
     let mut idle_deadline = started + timeout;
     let mut lines = BufReader::new(stdout).lines();
 
@@ -614,10 +628,10 @@ pub async fn run_kimi_cli(
                 if !prev_parsed && !parser.parsed_any_json() {
                     plain_lines.push(trimmed.to_string());
                 }
-                if !notified_session
-                    && let Some(sid) = parser.discovered_session_id()
+                if let Some(sid) = parser.discovered_session_id()
+                    && last_notified_sid.as_deref() != Some(sid)
                 {
-                    notified_session = true;
+                    last_notified_sid = Some(sid.to_owned());
                     if let Some(cb) = on_session_discovered {
                         cb(sid);
                     }
@@ -630,16 +644,14 @@ pub async fn run_kimi_cli(
             }
             Ok(Ok(None)) => break,
             Ok(Err(e)) => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                let _ = stderr_handle.await;
+                let _ = tokio::time::timeout_at(overall_deadline, child.kill()).await;
+                let _ = finish_stderr.await;
                 return Err(FlockError::Internal(format!("kimi wait failed: {e}")));
             }
             Err(_) => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                let _ = stderr_handle.await;
                 let now = tokio::time::Instant::now();
+                let _ = tokio::time::timeout_at(overall_deadline, child.kill()).await;
+                let _ = finish_stderr.await;
                 if now >= overall_deadline {
                     return Err(FlockError::Internal(format!(
                         "kimi CLI timed out after {}s overall",
@@ -654,27 +666,28 @@ pub async fn run_kimi_cli(
         }
     }
 
-    let wait_budget = timeout.min(Duration::from_secs(30));
-    let status = match tokio::time::timeout(wait_budget, child.wait()).await {
+    let now = tokio::time::Instant::now();
+    let wait_deadline = idle_deadline
+        .min(overall_deadline)
+        .min(now + Duration::from_secs(30));
+    let status = match tokio::time::timeout_at(wait_deadline, child.wait()).await {
         Ok(Ok(status)) => status,
         Ok(Err(e)) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            let _ = stderr_handle.await;
+            let _ = tokio::time::timeout_at(overall_deadline, child.kill()).await;
+            let _ = finish_stderr.await;
             return Err(FlockError::Internal(format!("kimi wait failed: {e}")));
         }
         Err(_) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            let _ = stderr_handle.await;
+            let _ = tokio::time::timeout_at(overall_deadline, child.kill()).await;
+            let _ = finish_stderr.await;
             return Err(FlockError::Internal(format!(
                 "kimi CLI timed out after {}s waiting for exit",
-                wait_budget.as_secs()
+                wait_deadline.saturating_duration_since(now).as_secs()
             )));
         }
     };
 
-    let stderr_text = stderr_handle.await.unwrap_or_default();
+    let stderr_text = finish_stderr.await;
     let parsed_any_json = parser.parsed_any_json();
     let summary = parser.finish();
 
@@ -810,4 +823,68 @@ fn clip_tail(s: &str, max_chars: usize) -> String {
         return s.to_string();
     }
     s.chars().skip(total - max_chars).collect()
+}
+
+#[cfg(all(test, unix))]
+mod stderr_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn inherited_stderr_does_not_block_stdout_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("agent");
+        std::fs::write(&bin, "#!/bin/sh\nsleep 4 >/dev/null &\nprintf '\\377\\n'\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let layout = KimiLayout::from_roots(dir.path(), dir.path());
+        let mode = KimiCliMode::New { cwd: None };
+        let run = run_kimi_cli(
+            &bin,
+            &layout,
+            &mode,
+            "hello",
+            "kimi",
+            "session",
+            None,
+            None,
+            None,
+            None,
+            Duration::from_secs(1),
+            false,
+        );
+        let error = tokio::time::timeout(Duration::from_secs(2), run)
+            .await
+            .expect("stderr inherited by a descendant blocked stdout error")
+            .unwrap_err();
+        assert!(error.to_string().contains("wait failed"));
+    }
+
+    #[tokio::test]
+    async fn inherited_stderr_does_not_block_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("agent");
+        std::fs::write(&bin, "#!/bin/sh\nsleep 4 >/dev/null &\necho done\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let layout = KimiLayout::from_roots(dir.path(), dir.path());
+        let mode = KimiCliMode::New { cwd: None };
+        let run = run_kimi_cli(
+            &bin,
+            &layout,
+            &mode,
+            "hello",
+            "kimi",
+            "session",
+            None,
+            None,
+            None,
+            None,
+            Duration::from_secs(1),
+            false,
+        );
+        let outcome = tokio::time::timeout(Duration::from_secs(2), run)
+            .await
+            .expect("stderr inherited by a descendant blocked exit")
+            .unwrap();
+        assert_eq!(outcome.reply_text.as_deref(), Some("done"));
+    }
 }

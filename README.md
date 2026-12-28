@@ -16,7 +16,7 @@ Many developers juggle Antigravity, Claude, ChatGPT / Codex, Grok Build, DSH, Qo
 
 Flock is **not another chat aggregator shell**. You stay inside your native coding apps while agents autonomously inspect peer workspaces and past sessions, **resume an existing session (`Existing`) or spin up a fresh workspace session (`New { cwd }`)**, and collaborate safely through a busy-aware idle-debounce queue.
 
-> **At a Glance**: **9** bidirectional on-demand peers · **10**-source SessionGraph · **13** Hub MCP tools · **17** Rust crates (8 core incl. `flock-iroh-gateway` + 9 standalone adapters) · **10**-view Desktop & Embedded Loopback Web Console
+> **At a Glance** · **9** bidirectional peers · **10** SessionGraph sources · **13** Hub MCP tools · **18** Rust modules under `crates/` (9 core and 9 adapters) · **10** Desktop and web console views
 
 ---
 
@@ -57,7 +57,7 @@ flowchart LR
 - **One-Click Invite Codes + Built-In Iroh P2P NAT Traversal**: Optional on-demand `flock-iroh-gateway` (zero-TUN QUIC sidecar) and 10-minute single-use `flock-invite://v1/...` codes let two machines bind bidirectionally and sync peers in one paste (`ALPN_PAIRING` and HTTP/HTTPS). Desktop Federation is split into 3 focused tabs (**Computers** / **Cloud AI** / **Advanced**) and exposes `GET /api/v1/federation/skill` for CloudPull onboarding.
 - **Cloud AI (Muse / ChatGPT Dot / GPTBots.ai)**: Connects via the [Cloud Peer protocol](./adapters/cloud-peer-flock/SKILL.md) and [cloud integration guide](./docs/cloud-bridge.md). GPTBots.ai supports `flock cloud-bridge` and the [OpenAPI tool](./adapters/gptbots-flock/openapi.json) to delegate tasks. **ChatGPT Dot** automated tasks run at most twice per hour—non-Dot-initiated tasks wait in `cloud:inbox` until its next ~30-minute check, while Dot-initiated tasks can actively long-poll the corresponding room for replies.
 - **[Windows agent bridge](./adapters/windows-agent-bridge/README.md)** offers optional local MCP tools for OMP and Pi, read-only Hermes detection, and an [ngrok setup guide](./adapters/windows-agent-bridge/docs/ngrok-guide.md) for reviewing a restricted CloudPull endpoint.
-- **LAN & Tunnel Support**: Keeps UDP `:47201` LAN auto-discovery with 6-digit verification code pairing, plus NAT-traversal / Tailscale tunnels (`https://` / `wss://` + `flk_fed_*` tokens + primary/fallback URL failover), automatically filtering Clash / Surge proxy TUN Fake-IPs (`198.18.0.0/15`).
+- **LAN & Tunnel Support**: UDP `:47201` LAN discovery, six-digit consent pairing and authenticated tunnels (`https://` / `wss://`) with primary and fallback URLs. Filters proxy TUN fake IPs (`198.18.0.0/15`). See [macOS federation diagnostics](./docs/federation-protocol.md#macos-deployment-and-troubleshooting).
 - **[Self-hosted blind WSS relay](./docs/relay.md#english)** supports outbound TCP 443 on networks that block UDP. Run `flock relay` and opt in on both hubs with `flock federation config --relay-url wss://relay.example.com`. One-time invites and existing links can use the end-to-end encrypted fallback.
 - **Transparent Remote Peers**: Paired machines mount as `<prefix>:<peer>` (e.g., `win:claude`) in the local roster with cross-machine room mirroring, federated `flock_sessiongraph(node="all")` search, and cross-machine Goal DAGs with per-task `workspace_path`.
 
@@ -66,8 +66,8 @@ flowchart LR
 ### 4. 10-Source Cross-Harness SessionGraph & Memory v2
 - Pure-Rust read-only incremental indexing across all 9 harnesses plus pointer-only `flock_rooms` (never duplicating message bodies; full room transcripts live in `flock.db` FTS5).
 - Built-in Chinese bigram tokenization + BM25 ranking and on-demand raw `/work-record` extraction let agents align on past decisions before delegating tasks.
-- [SessionGraph & Flock Memory v2](./docs/sessiongraph.md#english) covers the schema 7 upgrade from schema 6, L1–L4 retrieval, Markdown Vault edits, Auto-Dream previews and the `flock_memory` MCP tool.
-- See the [federation protocol](./docs/federation-protocol.md#english) for permissions and ranking, and the [operations runbook](./docs/operations-runbook.md#english) for Windows updates, the six Session Memory checks in `flock doctor` and index maintenance.
+- [SessionGraph & Flock Memory v2](./docs/sessiongraph.md#english) covers L1–L4 retrieval, Markdown Vault edits, Auto-Dream previews and `flock_memory`. Before [v4→v7 migration](./docs/sessiongraph.md#from-v4-to-v7), review [`scan_with_health` and the Hub scanner limitation](./docs/sessiongraph.md#scan-health).
+- See the [federation protocol](./docs/federation-protocol.md#english) for permissions and ranking, and the [operations runbook](./docs/operations-runbook.md#english) for macOS and Windows updates, the six Session Memory checks in `flock doctor` and index maintenance.
 
 ### 5. Unified MCP Gateway & Skills Hub
 - Three flat proxy tools (`flock_mcp_list` / `flock_mcp_schema` / `flock_mcp_call`) front downstream `stdio`, Streamable HTTP, and SSE MCP servers so you never maintain duplicate configs across 9 clients.
@@ -76,7 +76,7 @@ flowchart LR
 ### 6. Desktop App, Embedded Web Console & Isolated Runtime Logs
 - **Flock Desktop (Tauri v2 + React)**: 10 views (`Live Rooms`, `Goal DAGs`, `Session History`, `Roster & Profiles`, `Federation`, `Harnesses`, `MCP`, `Skills`, `Logs`, `Settings`); read-only live streaming, collapsible thinking steps, sticky-to-bottom scrolling, inline cancel/retry, `open_in_harness` deep links, 3 UI styles (`Instrument` / `Graphite` / `Ledger`) × Light/Dark (6 themes), `48px` collapsible navigation (`⌘B` / `Ctrl+B`), and EN / 简体中文 i18n.
 - **Embedded Loopback-Only Web Console (`flock web` / `flock ui`)**: The standalone `flock` CLI embeds the full web UI (zero external files), allows loopback `Host` requests only (non-loopback returns `403`), and bootstraps sessions via 30-second single-use `?code=` links (never exposing permanent `admin.token` in URLs). Pass `--no-open` on headless/SSH hosts with `-L` port forwarding.
-- **Silent In-App Updates & Auto-Diagnostics**: Desktop updates support full SemVer 2.0.0 prerelease ordering, unauthenticated `releases/latest` fallback, and mandatory `SHA256SUMS.txt` verification (Windows NSIS `/S` silent upgrade, macOS atomic `.app` swap & service restart). Standalone CLI supports `flock self-update [--check]` in-place upgrades with rollback.
+- **Software updates**: Desktop checks automatically and installs on request after same-tag `SHA256SUMS.txt` and platform checks. Windows uses silent NSIS `/S`. macOS verifies the Apple team, replaces the bundle when writable and restarts the service. See [update channels and post-update sync](./docs/operations-runbook.md#desktop-update-decisions). For a standalone CLI, `flock self-update --check` only checks for a newer release. `flock self-update` verifies the archive, replaces the executable and attempts to restore the backup if replacement fails.
 - **Isolated Runtime Logs (`logs.db`)**: Dedicated `$FLOCK_HOME/logs/logs.db` capturing CLI / MCP / Hook / Worker invocations and daemon logs (3-day default retention, 24h for hooks; capped at `2000` non-hook / `300` hook entries) with end-to-end secret redaction, level filters, and cursor pagination.
 
 <details>
@@ -144,6 +144,8 @@ The Hub registers 13 tools. The Claude, CodeBuddy CN and Qoder installers preaut
 
 ## Downloads & Installation (Desktop, Standalone CLI & npm)
 
+The data root defaults to `~/.config/flock` on macOS and Linux or `%USERPROFILE%\.config\flock` on Windows. A nonempty `FLOCK_HOME` overrides it. Use the same absolute path without surrounding whitespace for Desktop, CLI and service. See [data, logs and standalone install paths](./docs/operations-runbook.md#data-and-log-locations).
+
 ### Standalone CLI & Local Web Console (macOS, Linux & Windows)
 Run Flock headlessly without installing the desktop app — includes all 9 adapters, MCP gateway, SessionGraph, Goal DAG, and an embedded **loopback-only Web Console** (`flock web`):
 
@@ -168,18 +170,18 @@ flock self-update                            # Upgrade standalone CLI in place
 
 ### Desktop App Installers (macOS & Windows)
 
-Prebuilt installers bundle **Flock Desktop**, **`flock` CLI (including `flockd`)**, and self-contained adapter assets—no Rust or Node toolchain required. Download from **[GitHub Releases](https://github.com/CC19990113/flock/releases/latest)** (verified with `SHA256SUMS.txt`):
+Desktop installers include Flock Desktop, the `flock` CLI and daemon, and adapter assets. Get [stable downloads](https://github.com/CC19990113/flock/releases/latest) or select a specific tag under [all releases](https://github.com/CC19990113/flock/releases). Check the release notes for signing mode and verify the package against `SHA256SUMS.txt` from that tag.
 
 | Platform | Package | Notes |
 | --- | --- | --- |
-| **macOS Apple Silicon** (`arm64`) | `Flock_<version>_arm64.dmg` | Drag `Flock.app` to `/Applications`; ad-hoc signed—run `xattr -cr /Applications/Flock.app` before first launch |
-| **macOS Intel** (`x86_64`) | `Flock_<version>_x86_64.dmg` | Same as above; run `xattr -cr /Applications/Flock.app` before first launch |
-| **Windows x64** (NSIS Installer) | `Flock_<version>_x64-setup.exe` | Recommended installer; supports in-app `/S` silent upgrades, config under `%USERPROFILE%\.config\flock` |
-| **Windows x64** (MSI / Standalone CLI) | `Flock_<version>_x64_en-US.msi` / `flock.exe` | Enterprise MSI package, or single-file CLI + `flockd` daemon binary |
+| **macOS Apple Silicon** (`arm64`) | `Flock_<version>_arm64.dmg` | Drag `Flock.app` to `/Applications` and eject the image |
+| **macOS Intel** (`x86_64`) | `Flock_<version>_x86_64.dmg` | Use the Intel image and the same installation path |
+| **Windows x64** (NSIS) | `Flock_<version>_x64-setup.exe` | Recommended for in-app silent upgrades |
+| **Windows x64** (MSI / standalone CLI) | `Flock_<version>_x64_en-US.msi` / `flock.exe` | MSI only for stable versions. The standalone CLI also runs the daemon |
 
-Use a [signed release](docs/release-signing.md). If the publisher is missing or unexpected, stop and check the release. A new Windows download may still trigger SmartScreen.
+Prefer a [signed and notarized Mac release](docs/release-signing.md#apple-developer-id). Keep quarantine intact for first launch. Stop if the digest or publisher is unexpected. For independently verified local or ad-hoc builds, follow the [Gatekeeper checks](docs/operations-runbook.md#gatekeeper-on-macos). They cannot gain Developer ID through attribute removal. If an old version opens, [check for duplicate bundles and the active service](docs/operations-runbook.md#spotlight-and-launchd). New Windows builds may trigger SmartScreen.
 
-Launch **Flock Desktop** and open **Harnesses** to detect and wire installed local clients in one click; future releases can be upgraded in-app under **Settings → Software Update** with mandatory `SHA256SUMS.txt` verification.
+Open **Harnesses** to connect local clients. Use **Settings → Software Update** for eligible releases. The macOS updater requires the same Developer ID team. For a build without a team identity, install a verified signed release manually.
 
 ---
 
@@ -218,8 +220,7 @@ flock federation enable
 flock federation config --listen lan         # Bind 0.0.0.0:47200 for LAN discovery & pairing
 flock federation discover                    # LAN auto-discovery (UDP :47201)
 flock federation pair <url-or-node-id>       # Consent pairing with 6-digit verification code
-# Or add a remote node directly over a NAT-traversal / Tailscale tunnel:
-flock federation add --name "Win PC" --hub-url https://example.ts.net --token flk_fed_xxx
+# For manual tunnel setup, review the receiving Hub's grants and endpoint first.
 
 # 6. Emergency global Kill Switch
 flock pause
@@ -256,7 +257,7 @@ flowchart LR
     DB[("flock.db (WAL + FTS5)\nsessiongraph.db (10-Source BM25)\nlogs.db (Redacted Runtime Logs)")]
   end
 
-  FED["Remote Federation\nUDP :47201 / WSS + flk_fed_*"]
+  FED["Remote Federation\nUDP :47201 / authenticated WSS"]
   UI["Flock Desktop (Tauri v2)\n10 Views · 3 Styles × 6 Themes"]
 
   H <--> A
@@ -269,10 +270,11 @@ flowchart LR
 ```
 
 ### Workspace Overview
-- **8 Core Crates**:
+- **9 Core Crates**:
   - [`crates/flock-core`](./crates/flock-core) — Domain models, trait boundaries, atomic writes, zero-interference guards, federation & `flock-invite://` DTOs, and secret redaction.
   - [`crates/flock-store`](./crates/flock-store) — `flock.db` (SQLite WAL + FTS5), Goal DAG locks, federation mapping tables, runtime command-log store, and `peers.toml` sync.
-  - [`crates/flock-sessiongraph`](./crates/flock-sessiongraph) — Pluggable `SessionSourceScanner`, Chinese bigram + BM25 search, hybrid recall, and work-record extraction.
+  - [`crates/flock-sessiongraph`](./crates/flock-sessiongraph) — Pluggable `SessionSourceScanner`, Chinese bigram + BM25 search, hybrid recall and work-record extraction.
+  - [`crates/flock-sync`](./crates/flock-sync) — Workspace projection manifests, filtering, blob storage, sandboxing and change application.
   - [`crates/flock-installer`](./crates/flock-installer) — Pluggable `HarnessInstallerAdapter`, `detect` / `apply` / `rollback` / `doctor`, and `stash.json`.
   - [`crates/flock-assets`](./crates/flock-assets) — Pluggable `HarnessAssetProvider`, unified MCP / Skills library, and `assets-stash.json`.
   - [`crates/flock-hub`](./crates/flock-hub) — Axum HTTP/WS server, `WsAdapterBus`, `/mcp` (13 tools), embedded loopback Web Console (`web_ui.rs`), Goal DAG scheduler, federation gateway, `McpHubRuntime`, and idle-debounce queue.
@@ -286,8 +288,8 @@ flowchart LR
 ## Zero-Interference Invariant & Security Design
 
 - **Strict Zero-Interference Invariant**: Flock manages only communication routing, read-only session indexing, and opt-in MCP / Skill syncing. It **never reads, writes, or exposes parameters or APIs to alter any harness's model, provider, proxy, API key, or preset**; every config change is protected by byte-for-byte safety guards and atomic rollback via `stash.json` / `assets-stash.json`.
-- **Dual-Token, Process Isolation & Loopback Web Console**: `auth.token` (`0600`) is scoped strictly to AI Peer `/mcp` calls; `admin.token` (`0600`) is held exclusively by Flock Desktop and `flock` CLI, never written into AI configs, and `FLOCK_ADMIN_TOKEN` is stripped before spawning any CLI child process. The embedded Web Console (`/`, `/assets/*`, `/api/v1/ui/exchange`) strictly requires a loopback `Host` (`403` otherwise) and uses 30-second single-use `?code=` session bootstrap scrubbed via `history.replaceState` so `admin.token` never appears in URLs.
-- **Local Hardening & Federation Allowlist**: Binds `127.0.0.1:47200` by default (hot-rebindable to `0.0.0.0:47200` in LAN mode) with strict `Host` / `Origin` checks; non-loopback `Host` requests **allow only `/healthz` and federation protocol routes** (rejecting admin routes, `/mcp`, `/ws/ui`, and `/api/v1/logs/*`); inbound `flk_fed_*` tokens are restricted to federation endpoints with `allow_remote_verify_cmd` disabled by default; `$FLOCK_HOME/logs/` enforces `0700`, `logs.db` and sensitive asset files enforce `0600`, Desktop runs under a strict CSP, and secrets are redacted end-to-end.
+- **Local credentials and web console**: `auth.token` grants local Peer access to `/mcp` and permitted HTTP reads such as SessionGraph queries. Raw HTTP evidence, indexing and administration require Admin. Keep `admin.token` out of AI client configurations. The embedded console requires a loopback connection and Host and exchanges a single-use 30-second `?code=`, then clears it with `history.replaceState`.
+- **Network boundary**: The Hub defaults to `127.0.0.1:47200`. LAN mode can bind `0.0.0.0:47200`. Host and Origin checks apply. Non-loopback access is limited to `GET /healthz`, federation protocol endpoints and designated pairing and invite-redemption routes. Local Peer credentials cannot access federation endpoints. Inbound federation grants are scoped, with `allow_remote_verify_cmd` disabled by default.
 
 ![Local-first security and Zero-Interference design: a protective shield dome enclosing local AI agents while keeping cloud dependencies outside](./docs/assets/04-local-first.webp)
 
@@ -295,8 +297,8 @@ flowchart LR
 <summary>Expand Zero-Interference audit redlines (files & directories never touched)</summary>
 
 - Never modifies signed third-party `.app` bundles or `~/.gemini/config/config.json`.
-- Never writes to `~/.dsh/sessiongraph/index.db` (Flock maintains its own `~/.config/flock/sessiongraph.db`) or `cordis.yml`; `cordis.patch.yml` touches only the fenced `# >>> flock-managed >>>` block.
-- Never touches Grok Build / Cursor `auth.json`, `acp-sessions/`, `chats/`, `state.vscdb`, or model settings (`~/.cursor/cli-config.json` incrementally manages only `"Mcp(flock:*)"` under `permissions.allow`).
+- Never writes to `~/.dsh/sessiongraph/index.db` (Flock uses `<flock_home>/sessiongraph.db`) or `cordis.yml`. Only the fenced `# >>> flock-managed >>>` block is managed in `cordis.patch.yml`.
+- Grok Build / Cursor history discovery reads `state.vscdb` and session metadata read-only. Flock leaves those stores, `auth.json`, chats and model settings unchanged. In `~/.cursor/cli-config.json` it manages only `"Mcp(flock:*)"` under `permissions.allow`.
 - SessionGraph reads ZCode `cli/db/db.sqlite` through a private snapshot. Flock leaves the original database, `~/.zcode/v2/{credentials.json,provider_config.json,setting.json}` and `tasks-index.sqlite` unchanged.
 - Never touches Qoder `~/.qoder[-cn]/{credentials/,shared_client/bin/,shared_client/cache/machine_token.json,shared_client/cache/db/local.db,.auth.json.lock,.shared-login.json.lock}` or `model` / `general` / `permissions` / `hooks` inside `settings.json`.
 - Never touches Kimi Code `~/.kimi-code/{config.toml,tui.toml,credentials/}` or legacy `~/.kimi/{config.toml,mcp-oauth/}`.
@@ -325,16 +327,18 @@ node --test adapters/windows-agent-bridge/tests/*.test.mjs
 ```
 
 ### Package macOS `.dmg`
+
+With no local signing configuration the packaging script uses ad-hoc signing. See [release modes](./docs/release-signing.md#release-modes) for signed builds.
 ```bash
 ./scripts/package-macos-app.sh --target arm64     # or x86_64 / universal
 # Output: dist/Flock_<version>_<arch>.dmg
 ```
 
 ### Package 5-Platform Standalone CLI
-Built via the unified [`.github/workflows/release.yml`](./.github/workflows/release.yml) workflow across macOS (`arm64` / `x86_64`), Linux (`x86_64` / `arm64`), and Windows (`x86_64`) with `SHA256SUMS-cli.txt` and `SHA256SUMS.txt` (builds `apps/flock-desktop/dist` first and embeds it via `FLOCK_WEB_DIST_DIR`, and uploads all assets directly to a GitHub Release draft).
+The unified [release workflow](./.github/workflows/release.yml) embeds the web console through `FLOCK_WEB_DIST_DIR`. The publish job generates `SHA256SUMS-cli.txt` from the merged CLI archives, then verifies `SHA256SUMS.txt`. By default, it signs the macOS and Windows payloads and creates new releases as drafts. `allow_unsigned` selects ad-hoc macOS builds without notarization and unsigned Windows builds. `skip_macos` omits both Mac architectures, leaving Linux (`x86_64` / `arm64`) and Windows (`x86_64`) CLI archives.
 
 ### Package Windows `.exe` / `.msi`
-Built natively on `windows-latest` via the unified [`.github/workflows/release.yml`](./.github/workflows/release.yml) workflow (single runner producing the installer, `flock.exe`, `flock-iroh-gateway.exe`, and CLI zip), or locally on Windows after staging `flock.exe` and `adapters/` (including `dsh-plugin-flock/node_modules/ws`) into `apps/flock-desktop/src-tauri/win-resources/`:
+The [release workflow](./.github/workflows/release.yml) builds NSIS, `flock.exe`, the gateway and CLI zip on `windows-latest`. Stable versions also build MSI. For a local stable build, stage `flock.exe` and `adapters/` (including `dsh-plugin-flock/node_modules/ws`) in `apps/flock-desktop/src-tauri/win-resources/` first. For a prerelease version use `--bundles nsis` in the last command.
 ```powershell
 cd adapters/dsh-plugin-flock; pnpm install; pnpm build; cd ../..
 cd apps/flock-desktop; pnpm install; pnpm build; cd ../..

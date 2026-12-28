@@ -39,6 +39,8 @@ pub struct DshAdapterStash {
     pub symlink_target: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prior_symlink_target: Option<String>,
+    #[serde(default)]
+    pub symlink_managed: Option<bool>,
     pub cordis_patch_path: String,
     pub cordis_existed: bool,
     pub cordis_had_trailing_newline: bool,
@@ -287,7 +289,9 @@ impl HarnessInstallerAdapter for DshInstallerAdapter {
 
         // Record any pre-existing symlink target BEFORE replacing the link.
         let captured_prior_symlink = if symlink_changed && existing_link_meta.is_some() {
-            read_link_target_string(&link_path)
+            Some(read_link_target_string(&link_path).ok_or_else(|| {
+                FlockError::InvalidRequest("cannot preserve prior DSH link target".into())
+            })?)
         } else {
             None
         };
@@ -307,10 +311,11 @@ impl HarnessInstallerAdapter for DshInstallerAdapter {
             if let Some(parent) = link_path.parent() {
                 fs::create_dir_all(parent)?;
             }
-            if existing_link_meta.is_some() {
-                remove_dir_link(&link_path)?;
-            }
-            create_dir_link(&src, &link_path)?;
+            install_link(
+                &src,
+                &link_path,
+                captured_prior_symlink.as_deref().map(Path::new),
+            )?;
         }
 
         if cordis_changed {
@@ -324,13 +329,21 @@ impl HarnessInstallerAdapter for DshInstallerAdapter {
 
         // Preserve original pre-Flock metadata (`cordis_existed`, `cordis_had_trailing_newline`,
         // `backup_dir`, and `prior_symlink_target`) across subsequent re-applies.
+        let symlink_managed = symlink_changed
+            || prior_stash
+                .as_ref()
+                .is_some_and(|prev| prev.symlink_managed.unwrap_or(true));
         let (orig_existed, orig_trailing_nl, recorded_backup, recorded_prior_symlink) =
             match prior_stash {
                 Some(prev) => (
                     prev.cordis_existed,
                     prev.cordis_had_trailing_newline,
                     prev.backup_dir.or_else(|| this_apply_backup.clone()),
-                    prev.prior_symlink_target,
+                    if prev.symlink_managed == Some(false) {
+                        captured_prior_symlink
+                    } else {
+                        prev.prior_symlink_target
+                    },
                 ),
                 None => (
                     cordis_existed,
@@ -346,6 +359,7 @@ impl HarnessInstallerAdapter for DshInstallerAdapter {
             symlink_path: link_path.display().to_string(),
             symlink_target: src.display().to_string(),
             prior_symlink_target: recorded_prior_symlink,
+            symlink_managed: Some(symlink_managed),
             cordis_patch_path: cordis_path.display().to_string(),
             cordis_existed: orig_existed,
             cordis_had_trailing_newline: orig_trailing_nl,
@@ -396,18 +410,12 @@ impl HarnessInstallerAdapter for DshInstallerAdapter {
         let mut stash = load_stash(paths)?;
         let prior_stash = read_adapter_stash(&stash);
 
-        let symlink_exists = fs::symlink_metadata(&link_path)
-            .ok()
-            .is_some_and(|m| is_link_or_junction(&m));
         let prior_symlink_target = prior_stash
             .as_ref()
             .and_then(|s| s.prior_symlink_target.as_deref())
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from);
-        let symlink_changed = match &prior_symlink_target {
-            Some(prior_target) => !is_link_to(&link_path, prior_target),
-            None => symlink_exists,
-        };
+        let symlink_changed = owns_link(&link_path, prior_stash.as_ref());
 
         let current_bytes = if cordis_path.exists() {
             fs::read(&cordis_path)?
@@ -490,11 +498,16 @@ impl HarnessInstallerAdapter for DshInstallerAdapter {
         }
 
         if symlink_changed {
-            if symlink_exists {
-                remove_dir_link(&link_path)?;
+            if !owns_link(&link_path, prior_stash.as_ref()) {
+                return Err(FlockError::InvalidRequest(
+                    "DSH link changed during rollback".into(),
+                ));
             }
             if let Some(ref prior_target) = prior_symlink_target {
-                create_dir_link(prior_target, &link_path)?;
+                let current = prior_stash.as_ref().map(|s| Path::new(&s.symlink_target));
+                install_link(prior_target, &link_path, current)?;
+            } else {
+                remove_dir_link(&link_path)?;
             }
         }
 
@@ -770,6 +783,7 @@ fn read_adapter_stash(stash: &StashState) -> Option<DshAdapterStash> {
         symlink_path: legacy.symlink_path.clone(),
         symlink_target: legacy.symlink_target.clone(),
         prior_symlink_target: None,
+        symlink_managed: None,
         cordis_patch_path: legacy.cordis_patch_path.clone(),
         cordis_existed: legacy.cordis_existed,
         cordis_had_trailing_newline: legacy.cordis_had_trailing_newline,
@@ -778,23 +792,49 @@ fn read_adapter_stash(stash: &StashState) -> Option<DshAdapterStash> {
 }
 
 fn read_link_target_string(link: &Path) -> Option<String> {
-    if let Ok(raw) = fs::read_link(link) {
-        let resolved = if raw.is_absolute() {
-            raw
-        } else if let Some(parent) = link.parent() {
-            parent.join(raw)
-        } else {
-            raw
-        };
-        return Some(
-            strip_windows_verbatim_prefix(&resolved)
-                .display()
-                .to_string(),
-        );
+    let raw = fs::read_link(link).ok()?;
+    #[cfg(windows)]
+    let raw = strip_windows_verbatim_prefix(&raw);
+    raw.to_str().map(str::to_owned)
+}
+
+fn owns_link(path: &Path, stash: Option<&DshAdapterStash>) -> bool {
+    stash.is_some_and(|s| {
+        s.symlink_managed.unwrap_or(true)
+            && path == Path::new(&s.symlink_path)
+            && read_link_target_string(path).is_some_and(|target| target == s.symlink_target)
+    })
+}
+
+fn install_link(target: &Path, path: &Path, previous: Option<&Path>) -> Result<()> {
+    let Some(previous) = previous else {
+        create_dir_link(target, path)?;
+        return Ok(());
+    };
+    if read_link_target_string(path).as_deref().map(Path::new) != Some(previous) {
+        return Err(FlockError::InvalidRequest(
+            "DSH link changed during replacement".into(),
+        ));
     }
-    fs::canonicalize(link)
-        .ok()
-        .map(|p| strip_windows_verbatim_prefix(&p).display().to_string())
+    #[cfg(unix)]
+    {
+        // Keep the old entry intact until the new (possibly dangling) link is ready.
+        let temp = path.with_file_name(format!(".flock-link-{}", uuid::Uuid::new_v4()));
+        std::os::unix::fs::symlink(target, &temp)?;
+        if let Err(err) = fs::rename(&temp, path) {
+            let _ = fs::remove_file(temp);
+            return Err(err.into());
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        remove_dir_link(path)?;
+        if let Err(err) = create_dir_link(target, path) {
+            create_dir_link(previous, path)?;
+            return Err(err.into());
+        }
+    }
+    Ok(())
 }
 
 /// Checks whether `link` is a symlink or Windows directory junction resolving to `expected_target`.
@@ -906,5 +946,47 @@ fn snapshot_processes() -> Vec<String> {
     #[cfg(not(any(unix, windows)))]
     {
         Vec::new()
+    }
+}
+
+#[cfg(all(test, unix))]
+mod link_tests {
+    use super::*;
+
+    #[test]
+    fn prior_dangling_link_keeps_literal_relative_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("plugin");
+        std::os::unix::fs::symlink("../missing", &link).unwrap();
+        assert_eq!(
+            read_link_target_string(&link).as_deref(),
+            Some("../missing")
+        );
+    }
+
+    #[test]
+    fn rollback_only_owns_unchanged_installed_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("plugin");
+        let mut record = DshAdapterStash {
+            applied_at: 0,
+            symlink_path: link.display().to_string(),
+            symlink_target: "installed".into(),
+            symlink_managed: Some(false),
+            prior_symlink_target: None,
+            cordis_patch_path: String::new(),
+            cordis_existed: false,
+            cordis_had_trailing_newline: false,
+            backup_dir: None,
+        };
+        std::os::unix::fs::symlink("installed", &link).unwrap();
+        assert!(!owns_link(&link, None));
+        assert!(!owns_link(&link, Some(&record)));
+        record.symlink_managed = Some(true);
+        assert!(owns_link(&link, Some(&record)));
+        install_link(Path::new("../user"), &link, Some(Path::new("installed"))).unwrap();
+        assert!(!owns_link(&link, Some(&record)));
+        assert!(install_link(Path::new("bad\0target"), &link, Some(Path::new("../user"))).is_err());
+        assert_eq!(fs::read_link(&link).unwrap(), Path::new("../user"));
     }
 }

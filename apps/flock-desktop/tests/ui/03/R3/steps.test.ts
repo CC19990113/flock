@@ -67,3 +67,13 @@ describe("toggleStep", () => {
     expect(toggleStep(opened, normalizeSteps([thought], true)[0])[first.key]).toBe(false);
   });
 });
+
+it("preserves explicit failure through replayed default call fields and skips malformed live steps", () => {
+  const failed = { ...resultA, tool_output: "failed", is_error: true };
+  const replay = { ...callA, is_error: false, tool_output: "" };
+  for (const steps of [[callA, failed, replay], [failed, replay]]) {
+    expect(normalizeSteps(steps, true)).toMatchObject([{ tool_output: "failed", is_error: true }]);
+  }
+  const broken = [null, { ...callA, time: NaN }, { ...thought, text: {} }, text];
+  expect(normalizeSteps(broken as unknown as typeof updates.initial, true)).toMatchObject([text]);
+});

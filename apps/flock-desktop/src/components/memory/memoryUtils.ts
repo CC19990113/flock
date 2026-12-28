@@ -194,6 +194,7 @@ export function isRealFilePath(fp: string | null | undefined): boolean {
 }
 
 export function shortBaseName(path: string): string {
+  if (typeof path !== "string") return "";
   const cleaned = path.trim().replace(/\\/g, "/").replace(/\/+$/, "");
   if (!cleaned) return path;
   const parts = cleaned.split("/");
@@ -269,7 +270,7 @@ export function formatRawEventPayload(ev: SessionGraphRawEvent): string {
 }
 
 export function parseDigestSegments(digest: string): DigestSegment[] {
-  const raw = (digest || "").trim();
+  const raw = typeof digest === "string" ? digest.trim() : "";
   if (!raw) return [];
   const parts = raw
     .split(/\s+\|\s+/)
@@ -378,7 +379,7 @@ export function buildCardDigestMarkdown(card: SessionGraphRecallCard): string {
         lines.push(seg.text);
       }
     }
-  } else if (card.digest.trim()) {
+  } else if (typeof card.digest === "string" && card.digest.trim()) {
     lines.push("", card.digest.trim());
   }
   return lines.join("\n").trim();

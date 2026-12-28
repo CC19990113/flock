@@ -140,10 +140,12 @@ describe("Vault filters and index", () => {
 
   it("supports tab key navigation, empty results, and a Chinese panel", async () => {
     const ui = await mount(mockClient(), { lang: "zh" });
+    ui.client.mockResolvedValueOnce(Response.json(snapshot({ notes: [], total: 0 })));
     await ui.fire(ui.tab(0, "全部"), "keydown", "ArrowLeft");
+    expect(ui.client.mock.calls[1][0]).toBe(url + "?scope=shared");
     expect(document.activeElement === ui.tab(0, "共享")).toBe(true);
     expect(ui.tab(0, "共享").attrs.get("tabindex")).toBe("0");
-    expect(ui.role("status")[0].textContent).toContain("没有符合筛选条件");
+    expect(ui.role("status").some(node => node.textContent.includes("没有符合筛选条件"))).toBe(true);
     expect(ui.text()).not.toContain("sample note content");
     await ui.fire(ui.tab(0, "共享"), "keydown", "Home");
     expect(ui.text()).toContain("sample note content");
@@ -224,12 +226,13 @@ describe("Vault writes", () => {
     await ui.click("Cancel");
     expect(ui.client).toHaveBeenCalledTimes(1);
     await ui.click("Delete");
-    ui.client.mockResolvedValueOnce(new Response(null, { status: 204 }))
-      .mockResolvedValueOnce(Response.json(snapshot({ notes: [] })));
+    const deleted = { deleted: true, id: sample.id, etag: "after-delete" };
+    ui.client.mockResolvedValueOnce(Response.json(deleted))
+      .mockResolvedValueOnce(Response.json(snapshot({ notes: [], etag: deleted.etag })));
     await ui.click("Confirm delete");
     const [path, init] = ui.client.mock.calls[1];
     expect([path, init.method, new Headers(init.headers).get("If-Match")])
-      .toEqual([url + "/reading%20list", "DELETE", '"initial"']);
+      .toEqual([url + "/reading%20list?scope=global", "DELETE", '"initial"']);
     expect(ui.text()).toContain("Note deleted");
     expect(document.activeElement === ui.button("New note")).toBe(true);
     expect(ui.text()).toContain("No notes match");

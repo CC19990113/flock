@@ -392,20 +392,43 @@ pub fn apply_plan_with_base(
         projection_id: safe_proj_id.clone(),
         revision: safe_rev.clone(),
         pre_apply_revision: base_manifest.map(|m| m.revision.clone()),
-        pre_apply_manifest_json: base_manifest.and_then(|m| serde_json::to_string(m).ok()),
+        pre_apply_manifest_json: base_manifest.map(serde_json::to_string).transpose()?,
         entries: backup_entries,
     };
     fs::write(
         canon_backup_dir.join("manifest.json"),
-        serde_json::to_vec_pretty(&bmanifest).unwrap_or_default(),
+        serde_json::to_vec_pretty(&bmanifest)?,
     )
     .map_err(|e| FlockError::Internal(format!("failed to write backup manifest: {e}")))?;
 
+    let (written, deleted) =
+        apply_operations(&plan, local_root, blob_store, &canon_backup_dir, &bmanifest)?;
+
+    Ok(ProjectionApplyResult {
+        projection_id: safe_proj_id,
+        revision: safe_rev,
+        applied: true,
+        written_files: written,
+        deleted_files: deleted,
+        backup_dir: Some(canon_backup_dir.to_string_lossy().to_string()),
+        conflicts: Vec::new(),
+        diffs: plan.diffs,
+    })
+}
+
+fn apply_operations(
+    plan: &ApplyPlan,
+    local_root: &Path,
+    blob_store: &BlobStore,
+    canon_backup_dir: &Path,
+    bmanifest: &BackupManifest,
+) -> Result<(usize, usize)> {
     // Phase 2: Atomic writes & verified deletes with TOCTOU preimage checks + auto-rollback on error.
     let mut written = 0usize;
     let mut deleted = 0usize;
+    let mut completed = Vec::new();
     let phase2: Result<()> = (|| {
-        for op in &plan.ops {
+        for (op, entry) in plan.ops.iter().zip(&bmanifest.entries) {
             match op {
                 PlannedOp::Write {
                     path,
@@ -450,6 +473,7 @@ pub fn apply_plan_with_base(
                             target.display()
                         ))
                     })?;
+                    completed.push(entry);
                     written += 1;
                 }
                 PlannedOp::Delete { path, base_hash } => {
@@ -467,6 +491,7 @@ pub fn apply_plan_with_base(
                                 target.display()
                             ))
                         })?;
+                        completed.push(entry);
                         deleted += 1;
                     }
                 }
@@ -476,20 +501,28 @@ pub fn apply_plan_with_base(
     })();
 
     if let Err(err) = phase2 {
-        let _ = rollback_backup(&canon_backup_dir, local_root);
-        return Err(err);
+        let mut failures = Vec::new();
+        for entry in completed.into_iter().rev() {
+            if let Err(restore_err) = restore_entry(canon_backup_dir, local_root, entry) {
+                failures.push(format!("{}: {restore_err}", entry.path));
+            }
+        }
+        let cause = format!("{err} (backup: {})", canon_backup_dir.display());
+        if !failures.is_empty() {
+            return Err(FlockError::Internal(format!(
+                "{cause}, rollback failed: {}",
+                failures.join(", ")
+            )));
+        }
+        return Err(match err {
+            FlockError::InvalidRequest(_) => FlockError::InvalidRequest(cause),
+            FlockError::NotFound(_) => FlockError::NotFound(cause),
+            FlockError::PermissionDenied(_) => FlockError::PermissionDenied(cause),
+            _ => FlockError::Internal(cause),
+        });
     }
 
-    Ok(ProjectionApplyResult {
-        projection_id: safe_proj_id,
-        revision: safe_rev,
-        applied: true,
-        written_files: written,
-        deleted_files: deleted,
-        backup_dir: Some(canon_backup_dir.to_string_lossy().to_string()),
-        conflicts: Vec::new(),
-        diffs: plan.diffs,
-    })
+    Ok((written, deleted))
 }
 
 /// Restores a previously written backup snapshot produced by [`apply_plan`].
@@ -533,47 +566,57 @@ pub fn rollback_backup_with_meta(
     let manifest: BackupManifest = serde_json::from_slice(&manifest_bytes)
         .map_err(|e| FlockError::Internal(format!("corrupt backup manifest: {e}")))?;
     let mut restored = 0usize;
-    for entry in manifest.entries {
-        let clean = is_safe_apply_target(&entry.path)?;
-        ensure_no_symlink_ancestors(local_root, &clean)?;
-        let target = local_root.join(&clean);
-        if entry.existed {
-            if let Some(backup_rel) = entry.backup_rel {
-                let safe_b = crate::filter::validate_rel_path(&backup_rel)?;
-                let src = canon_backup.join(safe_b);
-                if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent).map_err(|e| {
-                        FlockError::Internal(format!(
-                            "failed to create dir '{}': {e}",
-                            parent.display()
-                        ))
-                    })?;
-                }
-                fs::copy(&src, &target).map_err(|e| {
-                    FlockError::Internal(format!(
-                        "failed to restore '{}' -> '{}': {e}",
-                        src.display(),
-                        target.display()
-                    ))
-                })?;
-                set_executable(&target, entry.executable)?;
-                restored += 1;
-            }
-        } else if target.is_file() {
-            fs::remove_file(&target).map_err(|e| {
-                FlockError::Internal(format!(
-                    "failed to remove newly added file '{}': {e}",
-                    target.display()
-                ))
-            })?;
-            restored += 1;
-        }
+    for entry in &manifest.entries {
+        restored += restore_entry(&canon_backup, local_root, entry)?;
     }
     Ok(RollbackOutcome {
         restored_files: restored,
         pre_apply_revision: manifest.pre_apply_revision,
         pre_apply_manifest_json: manifest.pre_apply_manifest_json,
     })
+}
+
+fn restore_entry(canon_backup: &Path, local_root: &Path, entry: &BackupRecord) -> Result<usize> {
+    let clean = is_safe_apply_target(&entry.path)?;
+    ensure_no_symlink_ancestors(local_root, &clean)?;
+    let target = local_root.join(&clean);
+    if entry.existed {
+        if let Some(backup_rel) = &entry.backup_rel {
+            let safe_b = crate::filter::validate_rel_path(backup_rel)?;
+            let src = canon_backup.join(safe_b);
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    FlockError::Internal(format!(
+                        "failed to restore '{}' -> '{}': {e}",
+                        src.display(),
+                        target.display()
+                    ))
+                })?;
+            }
+            // fs::copy restores the backup's full mode, including restricted access.
+            fs::copy(&src, &target).map_err(|e| {
+                FlockError::Internal(format!(
+                    "failed to restore '{}' -> '{}': {e}",
+                    src.display(),
+                    target.display()
+                ))
+            })?;
+            return Ok(1);
+        }
+        return Err(FlockError::Internal(format!(
+            "missing backup for {}",
+            entry.path
+        )));
+    } else if target.is_file() {
+        fs::remove_file(&target).map_err(|e| {
+            FlockError::Internal(format!(
+                "failed to remove newly added file '{}': {e}",
+                target.display()
+            ))
+        })?;
+        return Ok(1);
+    }
+    Ok(0)
 }
 
 fn build_compact_diff(
@@ -641,5 +684,120 @@ fn mask_secret_line(rel_path: &str, line: &str) -> String {
         "[REDACTED SECRET LINE]".to_string()
     } else {
         line.to_string()
+    }
+}
+
+#[cfg(test)]
+mod audit_apply {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_preserves_private_file_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let local = tmp.path().join("local");
+        fs::create_dir(&local).unwrap();
+        let file = local.join("notes");
+        fs::write(&file, b"before").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        let store = BlobStore::new(tmp.path().join("blobs"));
+        let plan = ApplyPlan {
+            ops: vec![PlannedOp::Delete {
+                path: "notes".into(),
+                base_hash: store.put_raw_bytes(None, b"before").unwrap(),
+            }],
+            conflicts: vec![],
+            diffs: vec![],
+        };
+        let result = apply_plan(
+            "proj",
+            "rev-0000000000000001",
+            plan,
+            &local,
+            &store,
+            &tmp.path().join("backups"),
+        )
+        .unwrap();
+        assert!(!file.exists());
+        rollback_backup(Path::new(&result.backup_dir.unwrap()), &local).unwrap();
+        assert_eq!(
+            fs::metadata(file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
+    fn rollback_only_reverts_completed_operations() {
+        let tmp = tempfile::tempdir().unwrap();
+        let local = tmp.path().join("local");
+        fs::create_dir(&local).unwrap();
+        let store = BlobStore::new(tmp.path().join("blobs"));
+        let before = store.put_raw_bytes(None, b"before").unwrap();
+        let after = store.put_raw_bytes(None, b"after").unwrap();
+        fs::write(local.join("a"), "before").unwrap();
+        fs::write(local.join("b"), "before").unwrap();
+        fs::write(local.join("c"), "conflict").unwrap();
+        let plan = ApplyPlan {
+            ops: vec![
+                PlannedOp::Write {
+                    path: "a".into(),
+                    blake3: after,
+                    executable: false,
+                    base_hash: Some(before.clone()),
+                    change: "modified",
+                },
+                PlannedOp::Delete {
+                    path: "b".into(),
+                    base_hash: before.clone(),
+                },
+                PlannedOp::Delete {
+                    path: "c".into(),
+                    base_hash: before,
+                },
+            ],
+            conflicts: vec![],
+            diffs: vec![],
+        };
+        let backup = tmp.path().join("backups");
+        fs::create_dir_all(backup.join("files")).unwrap();
+        let mut entries = Vec::new();
+        for path in ["a", "b", "c"] {
+            fs::copy(local.join(path), backup.join("files").join(path)).unwrap();
+            entries.push(BackupRecord {
+                path: path.into(),
+                existed: true,
+                executable: false,
+                backup_rel: Some(format!("files/{path}")),
+            });
+        }
+        let manifest = BackupManifest {
+            projection_id: "proj".into(),
+            revision: String::new(),
+            pre_apply_revision: None,
+            pre_apply_manifest_json: None,
+            entries,
+        };
+        fs::write(local.join("c"), "external").unwrap();
+        let error = apply_operations(&plan, &local, &store, &backup, &manifest)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("conflict") && error.contains("backups"));
+        assert_eq!(fs::read(local.join("a")).unwrap(), b"before");
+        assert_eq!(fs::read(local.join("b")).unwrap(), b"before");
+        assert_eq!(fs::read(local.join("c")).unwrap(), b"external");
+
+        fs::remove_file(backup.join("files/b")).unwrap();
+        let error = apply_operations(&plan, &local, &store, &backup, &manifest)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("rollback failed")
+                && error.contains("failed to restore")
+                && error.contains("conflict")
+                && error.contains("backups")
+        );
+        assert_eq!(fs::read(local.join("a")).unwrap(), b"before");
     }
 }

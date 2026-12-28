@@ -136,6 +136,7 @@ pub struct ClaudeStreamParser {
     parsed_any_json: bool,
     emitted_any_delta: bool,
     saw_partial_stream: bool,
+    streamed_body: bool,
     claude_blocks: HashMap<usize, (Option<String>, Option<String>)>,
     streamed_tool_starts: HashSet<String>,
     streamed_tool_inputs: HashSet<String>,
@@ -162,6 +163,7 @@ impl ClaudeStreamParser {
             parsed_any_json: false,
             emitted_any_delta: false,
             saw_partial_stream: false,
+            streamed_body: false,
             claude_blocks: HashMap::new(),
             streamed_tool_starts: HashSet::new(),
             streamed_tool_inputs: HashSet::new(),
@@ -246,6 +248,7 @@ impl ClaudeStreamParser {
             let inner_type = ev.get("type").and_then(Value::as_str).unwrap_or("");
             let index = ev.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
             match inner_type {
+                "message_start" => self.streamed_body = false,
                 "content_block_start" => {
                     if let Some(cb) = ev.get("content_block")
                         && !is_noise_event(cb)
@@ -272,6 +275,7 @@ impl ClaudeStreamParser {
                                     && !t.is_empty()
                                     && !is_noise_text(t)
                                 {
+                                    self.streamed_body = true;
                                     self.streamed_text_buf.push_str(t);
                                     deltas.push(
                                         self.make_delta(StreamDeltaKind::Text, t.to_string()),
@@ -325,7 +329,7 @@ impl ClaudeStreamParser {
             if !self.is_error
                 && let Some(res) = extract_text_from_fields(&val, &["result", "response", "text"])
             {
-                if !self.saw_partial_stream && self.text_chunks.is_empty() {
+                if self.streamed_text_buf.is_empty() && self.text_chunks.is_empty() {
                     deltas.push(self.make_delta(StreamDeltaKind::Text, res.clone()));
                     self.emitted_any_delta = true;
                 }
@@ -400,7 +404,7 @@ impl ClaudeStreamParser {
                                 && !is_noise_text(t)
                             {
                                 self.text_chunks.push(t.to_string());
-                                if !self.saw_partial_stream {
+                                if !self.streamed_body {
                                     deltas.push(
                                         self.make_delta(StreamDeltaKind::Text, t.to_string()),
                                     );
@@ -692,7 +696,7 @@ pub async fn run_claude_cli(
         }
     };
 
-    let stderr_text = stderr_task.await.unwrap_or_default();
+    let stderr_text = finish_stderr(stderr_task).await;
 
     if !status.success() {
         let parsed_err = parser.error_message.clone();
@@ -820,4 +824,69 @@ fn first_non_empty_excerpt(text: &str) -> Option<String> {
         return None;
     }
     Some(trimmed.chars().take(400).collect())
+}
+
+// Grandchildren may retain a stderr descriptor after the CLI exits.
+async fn finish_stderr(mut task: tokio::task::JoinHandle<String>) -> String {
+    match tokio::time::timeout(Duration::from_secs(2), &mut task).await {
+        Ok(result) => result.unwrap_or_default(),
+        Err(_) => {
+            task.abort();
+            String::new()
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod pipe_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn inherited_stderr_does_not_block_after_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("cli");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nsleep 5 </dev/null >/dev/null &\necho done\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mode = ClaudeCliMode::New {
+            cwd: None,
+            title: None,
+        };
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(4),
+            run_claude_cli(
+                &script,
+                &[],
+                &mode,
+                "hello",
+                "p",
+                "new",
+                None,
+                None,
+                None,
+                None,
+                Duration::from_secs(3),
+                false,
+            ),
+        )
+        .await
+        .expect("stderr held dispatch open")
+        .unwrap();
+        assert_eq!(outcome.reply_text.as_deref(), Some("done"));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn message_start_alone_does_not_hide_text() {
+    let mut parser = ClaudeStreamParser::new("p", "s", None, None);
+    parser.parse_line(r#"{"type":"stream_event","event":{"type":"message_start"}}"#);
+    let text = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"answer"}]}}"#;
+    assert_eq!(parser.parse_line(text)[0].delta, "answer");
+    parser.parse_line(r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"answer"}}}"#);
+    assert!(parser.parse_line(text).is_empty());
 }

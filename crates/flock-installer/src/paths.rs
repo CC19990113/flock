@@ -154,56 +154,75 @@ fn has_adapters_dir(dir: &Path) -> bool {
         || dir.join("adapters").join("dsh-plugin-flock").is_dir()
 }
 
-/// Resolves a directory containing `adapters/{antigravity-flock,dsh-plugin-flock}`
-/// from an executable path (either a repo checkout or a macOS `Flock.app/Contents/Resources` bundle).
-pub fn resolve_adapters_root_from_exe(exe: &Path) -> Option<PathBuf> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdapterSource {
+    Explicit,
+    WorkingDirectory,
+    Bundle,
+    ExecutableTree,
+    BuildTree,
+}
+
+fn executable_source(exe: &Path) -> Option<(PathBuf, AdapterSource)> {
     for ancestor in exe.ancestors() {
         if has_adapters_dir(ancestor) {
-            return Some(ancestor.to_path_buf());
+            return Some((ancestor.to_owned(), AdapterSource::ExecutableTree));
         }
-        let resources = ancestor.join("Resources");
-        if has_adapters_dir(&resources) {
-            return Some(resources);
-        }
-        let resources_lower = ancestor.join("resources");
-        if has_adapters_dir(&resources_lower) {
-            return Some(resources_lower);
+        for name in ["Resources", "resources"] {
+            let resources = ancestor.join(name);
+            if has_adapters_dir(&resources) {
+                return Some((resources, AdapterSource::Bundle));
+            }
         }
     }
     None
 }
 
-/// Resolves the Flock source repository or bundled resources root from `FLOCK_REPO_ROOT`,
-/// current working directory ancestors, current executable bundle/ancestors, or `CARGO_MANIFEST_DIR`.
+pub fn resolve_adapters_root_from_exe(exe: &Path) -> Option<PathBuf> {
+    executable_source(exe).map(|(root, _)| root)
+}
+
+/// Select the same root for install and diagnostics. An explicit but incomplete root
+/// must remain visible so doctor can report missing files instead of switching sources.
+pub fn resolve_adapter_root(
+    explicit: Option<&Path>,
+    cwd: Option<&Path>,
+    exe: Option<&Path>,
+    manifest: Option<&Path>,
+) -> Option<(PathBuf, AdapterSource)> {
+    if let Some(path) = explicit.filter(|p| !p.as_os_str().is_empty()) {
+        let root = if path.is_absolute() {
+            path.to_owned()
+        } else {
+            cwd?.join(path)
+        };
+        return root
+            .is_absolute()
+            .then_some((root, AdapterSource::Explicit));
+    }
+    if let Some(root) = cwd.and_then(|path| path.ancestors().find(|p| has_adapters_dir(p))) {
+        return Some((root.to_owned(), AdapterSource::WorkingDirectory));
+    }
+    if let Some(source) = exe.and_then(executable_source) {
+        return Some(source);
+    }
+    let root = manifest?.parent()?.parent()?;
+    has_adapters_dir(root).then(|| (root.to_owned(), AdapterSource::BuildTree))
+}
+
+pub(crate) fn environment_source() -> Option<(PathBuf, AdapterSource)> {
+    resolve_adapter_root(
+        std::env::var_os("FLOCK_REPO_ROOT")
+            .as_deref()
+            .map(Path::new),
+        std::env::current_dir().ok().as_deref(),
+        std::env::current_exe().ok().as_deref(),
+        Some(Path::new(env!("CARGO_MANIFEST_DIR"))),
+    )
+}
+
 pub fn resolve_repo_root() -> Option<PathBuf> {
-    if let Some(val) = std::env::var_os("FLOCK_REPO_ROOT").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(val));
-    }
-
-    if let Ok(cwd) = std::env::current_dir() {
-        for ancestor in cwd.ancestors() {
-            if has_adapters_dir(ancestor) {
-                return Some(ancestor.to_path_buf());
-            }
-        }
-    }
-
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(root) = resolve_adapters_root_from_exe(&exe)
-    {
-        return Some(root);
-    }
-
-    let manifest_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|p| p.parent());
-    if let Some(root) = manifest_root
-        && has_adapters_dir(root)
-    {
-        return Some(root.to_path_buf());
-    }
-
-    None
+    environment_source().map(|(root, _)| root)
 }
 
 #[cfg(target_os = "windows")]
@@ -220,4 +239,17 @@ fn resolve_windows_app_exe(rel_candidates: &[&[&str]]) -> Option<PathBuf> {
         }
     }
     None
+}
+
+pub(crate) fn validate_dsh_source(src: &Path) -> Result<()> {
+    for relative in ["package.json", "lib/host.js"] {
+        let file = src.join(relative);
+        if !file.is_file() || std::fs::read(&file).is_err() {
+            return Err(FlockError::NotFound(format!(
+                "missing or unreadable DSH source file {}",
+                file.display()
+            )));
+        }
+    }
+    Ok(())
 }

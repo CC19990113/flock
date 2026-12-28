@@ -12,13 +12,24 @@ use axum::{
     response::Response,
 };
 use flock_assets::AssetPaths;
-use flock_hub::{HubState, LiveHarnessManager, build_router, mcp::FlockMcpServer};
+use flock_hub::{
+    HubState, LiveHarnessManager,
+    auth::AuthRole,
+    build_router,
+    mcp::{FlockMcpServer, build_mcp_session_manager},
+};
 use flock_sessiongraph::{
     SessionGraphConfig, SessionGraphEngine, SessionGraphError,
     vault::{self, MemoryMetadata, MemoryScope, MemoryType, MemoryVault},
 };
 use flock_store::FlockStore;
-use rmcp::handler::server::wrapper::Parameters;
+use rmcp::{
+    RoleServer,
+    handler::server::wrapper::Parameters,
+    model::RequestId,
+    service::{RequestContext, RunningService},
+    transport::streamable_http_server::session::{SessionManager, local::LocalSessionManager},
+};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -60,6 +71,28 @@ fn request(method: &str, path: &str) -> axum::http::request::Builder {
         .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 41000))))
         .header("host", "localhost")
         .header("content-type", "application/json")
+}
+
+// Keep both ends of the local session alive until the direct tool call returns.
+struct AdminRequest {
+    ctx: RequestContext<RoleServer>,
+    _service: RunningService<RoleServer, FlockMcpServer>,
+    _sessions: LocalSessionManager,
+}
+
+async fn admin_request(server: &FlockMcpServer) -> AdminRequest {
+    let sessions = build_mcp_session_manager();
+    let (_, transport) = sessions.create_session().await.unwrap();
+    let service = rmcp::service::serve_directly(server.clone(), transport, None);
+    let mut ctx = RequestContext::new(RequestId::Number(1), service.peer().clone());
+    let (mut parts, _) = Request::new(()).into_parts();
+    parts.extensions.insert(AuthRole::Admin);
+    ctx.extensions.insert(parts);
+    AdminRequest {
+        ctx,
+        _service: service,
+        _sessions: sessions,
+    }
 }
 
 struct Hub {
@@ -165,8 +198,13 @@ impl Hub {
     }
 
     async fn memory(&self, input: Value) -> Value {
-        let response = FlockMcpServer::new(self.state.clone())
-            .flock_memory(Parameters(serde_json::from_value(input).unwrap()))
+        let server = FlockMcpServer::new(self.state.clone());
+        let request = admin_request(&server).await;
+        let response = server
+            .flock_memory(
+                request.ctx,
+                Parameters(serde_json::from_value(input).unwrap()),
+            )
             .await
             .unwrap();
         serde_json::from_str(&response.content[0].as_text().unwrap().text).unwrap()
@@ -708,8 +746,12 @@ async fn real_query_and_mcp_failures_keep_machine_codes() {
     let hub = Hub::new();
     let mcp = FlockMcpServer::new(hub.state.clone());
     let check = async |input: Value, status: u16, code: &str, rpc: i32| {
+        let request = admin_request(&mcp).await;
         let err = mcp
-            .flock_sessiongraph(Parameters(serde_json::from_value(input.clone()).unwrap()))
+            .flock_sessiongraph(
+                request.ctx,
+                Parameters(serde_json::from_value(input.clone()).unwrap()),
+            )
             .await
             .unwrap_err();
         assert_eq!(err.code.0, rpc);
@@ -1365,4 +1407,558 @@ async fn malformed_diagnostics_do_not_promote_untrusted_text_to_retryable_failur
         assert_eq!(body["code"], code, "{message}");
         assert_eq!(body["retryable"], retryable, "{message}");
     }
+}
+
+#[tokio::test]
+async fn misspelled_dry_run_never_executes_destructive_operations() {
+    let hub = Hub::new();
+    for id in ["first", "second"] {
+        let mut draft = note(id);
+        draft["title"] = json!("same");
+        draft["draft"] = json!(true);
+        hub.post("vault", draft).await;
+    }
+    let before = hub.get("vault").await;
+    for (path, body) in [
+        (
+            "vault",
+            json!({"id":"first","scope":"global","type":"user","content":"replace","dryrun":true}),
+        ),
+        ("vault/consolidate", json!({"dryrun":true})),
+        (
+            "maintenance",
+            json!({"action":"prune_drafts","days":0,"dryrun":true}),
+        ),
+    ] {
+        let error = hub.http("POST", path, body, None, 400).await;
+        memory_error(&error, 400, "invalid JSON");
+        assert_eq!(hub.get("vault").await, before);
+    }
+    let preview = hub
+        .post(
+            "maintenance",
+            json!({"action":"prune_drafts","days":0,"dryRun":true,"maxMB":1}),
+        )
+        .await;
+    assert_eq!(preview["status"], "dry_run");
+    let plan = hub
+        .post(
+            "vault/consolidate",
+            json!({"dryRun":true,"pruneStaleDrafts":true}),
+        )
+        .await;
+    assert_eq!(plan["removed"], 0);
+    assert_eq!(hub.get("vault").await, before);
+}
+
+#[tokio::test]
+async fn vault_delete_rejects_unknown_and_inconsistent_selectors() {
+    let hub = Hub::new();
+    let saved = hub.post("vault", note("one")).await;
+    for params in [
+        "workspce=repo",
+        "type=reference",
+        "id=other",
+        "scope=global&agent=a",
+        "scope=global&scope=shared",
+        "agent=a&workspace=w",
+        "scope=unknown",
+    ] {
+        let err = hub
+            .http(
+                "DELETE",
+                &format!("vault/one?{params}"),
+                Value::Null,
+                None,
+                400,
+            )
+            .await;
+        memory_error(&err, 400, "");
+        assert_eq!(hub.get("vault").await["notes"], json!([saved["note"]]));
+    }
+    let tag = saved["note"]["etag"].as_str();
+    let deleted = hub
+        .http("DELETE", "vault/one?scope=global", Value::Null, tag, 200)
+        .await;
+    keys(&deleted, "deleted id etag");
+    hub.http("DELETE", "vault/one", Value::Null, tag, 412).await;
+    hub.http("DELETE", "vault/one", Value::Null, None, 404)
+        .await;
+}
+
+#[tokio::test]
+async fn vault_list_and_consolidate_validate_id_before_io() {
+    let hub = Hub::new();
+    for (encoded, id) in [
+        ("", ""),
+        ("%2E%2E", ".."),
+        ("%00", "\0"),
+        ("NUL", "NUL"),
+        ("a%2Fb", "a/b"),
+    ] {
+        let path = format!("vault?id={encoded}");
+        memory_error(
+            &hub.http("GET", &path, Value::Null, None, 400).await,
+            400,
+            "id",
+        );
+        let err = hub
+            .http("POST", "vault/consolidate", json!({"id":id}), None, 400)
+            .await;
+        memory_error(&err, 400, "id");
+    }
+    assert!(!hub.dir.path().join("memory").exists());
+}
+
+#[tokio::test]
+async fn vault_json_missing_null_and_alias_fields_keep_contracts() {
+    let hub = Hub::new();
+    for input in [
+        json!({"scope":"global","type":"user"}),
+        json!({"scope":"global","type":"user","content":null}),
+        json!({"id":null,"scope":"global","type":"user","content":"x"}),
+        json!({"scope":"global","kind":"user","type":"user","body":"x"}),
+        json!({"scope":"global","type":"user","content":"x","body":"y"}),
+    ] {
+        memory_error(
+            &hub.http("POST", "vault", input, None, 400).await,
+            400,
+            "invalid JSON",
+        );
+    }
+    let saved = hub
+        .post(
+            "vault",
+            json!({"scope":"global","kind":"user","body":"x","isDraft":true,"stalenessDays":null}),
+        )
+        .await;
+    assert!(!saved["note"]["id"].as_str().unwrap().is_empty());
+    assert_eq!(saved["note"]["draft"], true);
+    assert_eq!(saved["note"]["staleness_days"], 30);
+}
+
+#[tokio::test]
+async fn vault_pagination_rejects_zero_negative_and_overflow_limits() {
+    let hub = Hub::new();
+    let overflow = format!("{}0", usize::MAX);
+    for resource in ["vault", "context"] {
+        for limit in ["0", "-1", "201", &overflow] {
+            let path = format!("{resource}?limit={limit}");
+            memory_error(
+                &hub.http("GET", &path, Value::Null, None, 400).await,
+                400,
+                "",
+            );
+        }
+        for limit in [1, 200] {
+            hub.get(&format!("{resource}?limit={limit}")).await;
+        }
+    }
+    for offset in ["-1", &overflow] {
+        hub.http(
+            "GET",
+            &format!("vault?offset={offset}"),
+            Value::Null,
+            None,
+            400,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn vault_offsets_and_equal_timestamps_keep_stable_pages() {
+    let hub = Hub::new();
+    let dir = hub.dir.path().join("memory/global/user");
+    fs::create_dir_all(&dir).unwrap();
+    for id in ["c", "a", "b"] {
+        fs::write(
+            dir.join(format!("{id}.md")),
+            vault::encode_note(&metadata(id, id), "same time").unwrap(),
+        )
+        .unwrap();
+    }
+    for (offset, id) in ["a", "b", "c"].into_iter().enumerate() {
+        let page = hub.get(&format!("vault?limit=1&offset={offset}")).await;
+        assert_eq!(page["total"], 3);
+        assert_eq!(page["notes"][0]["id"], id);
+    }
+    let end = hub.get(&format!("vault?offset={}", usize::MAX)).await;
+    assert_eq!(end["notes"], json!([]));
+    assert_eq!(end["total"], 3);
+}
+
+#[tokio::test]
+async fn vault_delete_reports_pending_sqlite_sync_and_recovers() {
+    let hub = Hub::new();
+    let saved = hub.post("vault", note("one")).await;
+    let db = hub.state.sessiongraph.index_path();
+    let count = || {
+        Connection::open(db)
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM memory_notes WHERE rel_path='global/user/one.md'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(count(), 1);
+    let lock = fs::File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(db.with_extension("db.lock"))
+        .unwrap();
+    lock.try_lock().unwrap();
+    let req = request("DELETE", "/api/v1/sessiongraph/vault/one")
+        .header(IF_MATCH, saved["etag"].as_str().unwrap())
+        .body(Body::empty())
+        .unwrap();
+    let reply = oneshot(hub.router.clone(), req).await;
+    assert_eq!(reply.status(), 200);
+    assert_eq!(reply.headers()["x-flock-memory-sync"], "pending");
+    let data: Value =
+        serde_json::from_slice(&to_bytes(reply.into_body(), 4096).await.unwrap()).unwrap();
+    keys(&data, "deleted id etag");
+    assert_eq!(data["deleted"], true);
+    assert_eq!(hub.get("vault").await["total"], 0);
+    assert_eq!(count(), 1);
+    drop(lock);
+    hub.state.sessiongraph.index(Default::default()).unwrap();
+    assert_eq!(count(), 0);
+
+    hub.post("vault", note("one")).await;
+    assert_eq!(count(), 1);
+    let req = request("DELETE", "/api/v1/sessiongraph/vault/one")
+        .body(Body::empty())
+        .unwrap();
+    let reply = oneshot(hub.router.clone(), req).await;
+    assert_eq!(reply.status(), 200);
+    assert!(!reply.headers().contains_key("x-flock-memory-sync"));
+    assert_eq!(count(), 0);
+}
+
+#[tokio::test]
+async fn scoped_index_edits_invalidate_snapshot_preconditions() {
+    let hub = Hub::new();
+    let saved = hub.post("vault", note("one")).await;
+    let path = hub.dir.path().join("memory/global/MEMORY.md");
+    let mut prior = saved["etag"].clone();
+    for bytes in [
+        b"manual edit\n".as_slice(),
+        b"manual edit\r\n",
+        &[0xff],
+        &[0xfe],
+    ] {
+        fs::write(&path, bytes).unwrap();
+        let current = hub.get("vault").await;
+        assert_ne!(prior, current["etag"]);
+        assert_eq!(saved["note"]["etag"], current["notes"][0]["etag"]);
+        let err = hub
+            .http("POST", "vault/consolidate", json!({}), prior.as_str(), 412)
+            .await;
+        memory_error(&err, 412, "If-Match failed");
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        prior = current["etag"].clone();
+    }
+}
+
+#[tokio::test]
+async fn consolidation_preserves_source_references_and_creation_time() {
+    let hub = Hub::new();
+    let root = hub.dir.path().join("memory");
+    let core = MemoryVault::new(&root).unwrap();
+    let dir = root.join("global/user");
+    fs::create_dir_all(&dir).unwrap();
+    for (id, time, extra) in [("older", 100, "early"), ("newer", 200, "late")] {
+        let mut meta = metadata(id, "topic");
+        meta.created_at_ms = time - 1;
+        meta.updated_at_ms = time;
+        meta.source_refs = vec![extra.into(), "common".into()];
+        fs::write(
+            dir.join(format!("{id}.md")),
+            vault::encode_note(&meta, id).unwrap(),
+        )
+        .unwrap();
+    }
+    let preview = hub.post("vault/consolidate", json!({"dryRun":true})).await;
+    let done = hub
+        .http(
+            "POST",
+            "vault/consolidate",
+            json!({}),
+            preview["etag"].as_str(),
+            200,
+        )
+        .await;
+    assert_eq!(done["removed"], 1);
+    let keep = core
+        .load(MemoryScope::Global, None, MemoryType::User, "newer")
+        .unwrap();
+    assert_eq!(keep.body, "newer");
+    assert_eq!(keep.metadata.created_at_ms, 199);
+    assert_eq!(keep.metadata.updated_at_ms, 200);
+    assert_eq!(keep.metadata.source_refs, ["late", "common", "early"]);
+    let again = hub.post("vault/consolidate", json!({})).await;
+    assert_eq!(again["etag"], done["etag"]);
+}
+
+#[tokio::test]
+async fn vault_external_edits_preserve_metadata_and_reject_stale_writes() {
+    let hub = Hub::new();
+    let saved = hub.post("vault", note("one")).await;
+    let core = MemoryVault::new(hub.dir.path().join("memory")).unwrap();
+    let load = || {
+        core.load(MemoryScope::Global, None, MemoryType::User, "one")
+            .unwrap()
+    };
+    let original = load();
+    let mut meta = original.metadata;
+    meta.source_refs.push("manual".into());
+    meta.staleness_days = Some(3);
+    let external = core.save(&meta, "edited", Some(&original.etag)).unwrap();
+    hub.http(
+        "POST",
+        "vault",
+        note("one"),
+        saved["note"]["etag"].as_str(),
+        412,
+    )
+    .await;
+    assert_eq!(load().body, "edited");
+    hub.http("POST", "vault", note("one"), Some(&external.etag), 200)
+        .await;
+    let revised = load();
+    assert_eq!(revised.metadata.created_at_ms, meta.created_at_ms);
+    assert_eq!(revised.metadata.source_refs, ["manual"]);
+    assert_eq!(revised.metadata.staleness_days, Some(3));
+}
+
+#[tokio::test]
+async fn vault_if_match_lists_and_wildcards_preserve_preconditions() {
+    let hub = Hub::new();
+    let saved = hub.post("vault", note("one")).await;
+    let tag = saved["note"]["etag"].as_str().unwrap();
+    let send = async |values: &[&str]| {
+        let mut req = request("POST", "/api/v1/sessiongraph/vault");
+        for value in values {
+            req = req.header(IF_MATCH, *value);
+        }
+        oneshot(
+            hub.router.clone(),
+            req.body(Body::from(note("one").to_string())).unwrap(),
+        )
+        .await
+        .status()
+        .as_u16()
+    };
+    for bad in [
+        "",
+        " ",
+        ",",
+        "\"unterminated",
+        "extra words",
+        &format!("{tag},"),
+        &format!(",{tag}"),
+        &format!("{tag},,other"),
+        &format!("*,{tag}"),
+        &format!("\"{tag}\"junk"),
+    ] {
+        assert_eq!(send(&[bad]).await, 400);
+    }
+    assert_eq!(send(&["*", tag]).await, 400);
+    assert_eq!(send(&["\"other\""]).await, 412);
+    assert_eq!(send(&["\"*\""]).await, 412);
+    assert_eq!(send(&[&format!("\"other,{tag},item\"")]).await, 412);
+    assert_eq!(hub.get("vault").await["etag"], saved["etag"]);
+    assert_eq!(send(&["\"other\"", tag]).await, 200);
+    assert_eq!(send(&[tag]).await, 412);
+    assert_eq!(send(&["*"]).await, 200);
+}
+
+#[tokio::test]
+async fn vault_component_limits_count_utf8_bytes() {
+    let hub = Hub::new();
+    let id = "界".repeat(vault::MAX_COMPONENT_BYTES / 3);
+    assert_eq!(id.len(), vault::MAX_COMPONENT_BYTES);
+    hub.post("vault", note(&id)).await;
+    let too_long = format!("{id}a");
+    let err = hub.http("POST", "vault", note(&too_long), None, 400).await;
+    memory_error(&err, 400, "UTF-8 bytes");
+    hub.http(
+        "POST",
+        "vault/consolidate",
+        json!({"id":too_long}),
+        None,
+        400,
+    )
+    .await;
+    assert_eq!(hub.get("vault").await["total"], 1);
+}
+
+#[tokio::test]
+async fn vault_rejects_case_and_unicode_aliases_across_types_and_scopes() {
+    let hub = Hub::new();
+    let mut first = note("café");
+    first["scope"] = json!("workspace");
+    first["workspace"] = json!("Résumé");
+    hub.post("vault", first.clone()).await;
+    let before = hub.get("vault").await;
+    for (name, id) in [
+        ("résumé", "different"),
+        ("Re\u{301}sume\u{301}", "another"),
+        ("Résumé", "cafe\u{301}"),
+    ] {
+        let mut input = first.clone();
+        input["workspace"] = json!(name);
+        input["id"] = json!(id);
+        input["type"] = json!("reference");
+        hub.http("POST", "vault", input, None, 409).await;
+        assert_eq!(hub.get("vault").await, before);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn vault_rejects_symlinked_roots_directories_and_notes() {
+    use std::os::unix::fs::symlink;
+    for relative in [
+        "",
+        "global",
+        "global/user",
+        "global/user/one.md",
+        "global/MEMORY.md",
+        ".vault.lock",
+    ] {
+        let hub = Hub::new();
+        let root = hub.dir.path().join("memory");
+        let target = hub.dir.path().join("outside");
+        let link = if relative.is_empty() {
+            root
+        } else {
+            root.join(relative)
+        };
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        let is_file = relative.ends_with(".md") || relative.ends_with(".lock");
+        if is_file {
+            fs::write(&target, "unchanged").unwrap();
+        } else {
+            fs::create_dir(&target).unwrap();
+        }
+        symlink(&target, &link).unwrap();
+        hub.http("GET", "vault", Value::Null, None, 409).await;
+        hub.http("POST", "vault", note("one"), None, 409).await;
+        if is_file {
+            assert_eq!(fs::read(&target).unwrap(), b"unchanged");
+        } else {
+            assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn vault_rejects_files_blocking_expected_directories() {
+    for relative in ["memory", "memory/global", "memory/global/user"] {
+        let hub = Hub::new();
+        let file = hub.dir.path().join(relative);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "unchanged").unwrap();
+        hub.http("GET", "vault", Value::Null, None, 409).await;
+        hub.http("POST", "vault", note("one"), None, 409).await;
+        assert_eq!(fs::read(&file).unwrap(), b"unchanged");
+    }
+}
+
+#[tokio::test]
+async fn vault_index_escapes_markdown_labels_and_link_paths() {
+    let hub = Hub::new();
+    let mut input = note("a]#% b");
+    input["title"] = json!(r"[demo](other) *title* \");
+    let saved = hub.post("vault", input.clone()).await;
+    let text = saved["memory_md"].as_str().unwrap();
+    assert!(text.contains(r"\[demo\](other) \*title\* \\"));
+    assert!(text.contains("(<global/user/a%5D%23%25%20b.md>)"));
+    assert_eq!(saved["indexBytes"], text.len());
+    input["title"] = json!("[".repeat(12_500));
+    hub.http("POST", "vault", input, None, 413).await;
+    let compact = hub.post("vault/consolidate", json!({})).await;
+    assert!(
+        compact["memory_md"]
+            .as_str()
+            .unwrap()
+            .contains(r"[a\]#% b](<global/user/a%5D%23%25%20b.md>)")
+    );
+}
+
+#[tokio::test]
+async fn mcp_vault_actions_match_http_notes_and_revisions() {
+    let hub = Hub::new();
+    let mut input = note("one");
+    input["action"] = json!("vault_save");
+    let saved = hub.memory(input).await;
+    let http = hub.get("vault").await;
+    assert_eq!(saved["note"], http["notes"][0]);
+    assert_eq!(saved["etag"], http["etag"]);
+    let listed = hub
+        .memory(json!({"action":"vault_list","scope":"global"}))
+        .await;
+    assert_eq!(listed["notes"], http["notes"]);
+    let preview = hub
+        .memory(json!({
+            "action":"vault_consolidate", "scope":"global", "dry_run":true, "if_match":saved["etag"]
+        }))
+        .await;
+    assert_eq!(preview["removed"], 0);
+    assert_eq!(preview["etag"], http["etag"]);
+    let deleted = hub
+        .memory(json!({
+            "action":"vault_delete", "scope":"global", "id":"one", "if_match":saved["note"]["etag"]
+        }))
+        .await;
+    assert_eq!(deleted["deleted"], true);
+    assert_eq!(deleted["etag"], hub.get("vault").await["etag"]);
+    assert!(deleted["warnings"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn mcp_vault_pagination_stops_at_the_final_page() {
+    let hub = Hub::new();
+    for id in ["a", "b", "c"] {
+        hub.post("vault", note(id)).await;
+    }
+    let all = hub.get("vault").await;
+    for offset in 0..=3 {
+        let page = hub
+            .memory(json!({"action":"vault_list","scope":"global","offset":offset,"limit":1}))
+            .await;
+        assert_eq!(page["total"], 3);
+        assert_eq!(page["hasMore"], offset < 2);
+        if offset < 2 {
+            assert_eq!(page["nextOffset"], offset + 1);
+        } else {
+            assert!(page["nextOffset"].is_null());
+        }
+        assert_eq!(
+            page["notes"].as_array().unwrap().len(),
+            usize::from(offset < 3)
+        );
+        if offset < 3 {
+            assert_eq!(page["notes"][0], all["notes"][offset]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn memory_context_excludes_drafts_across_transports() {
+    let hub = Hub::new();
+    hub.post("vault", note("published")).await;
+    let mut draft = note("unpublished");
+    draft["draft"] = json!(true);
+    hub.post("vault", draft).await;
+    let http = hub.get("context").await;
+    assert_eq!(http["note_ids"], json!(["published"]));
+    let mcp = hub.memory(json!({"action":"context"})).await;
+    assert!(mcp.to_string().contains("published"));
+    assert!(!mcp.to_string().contains("unpublished"));
 }

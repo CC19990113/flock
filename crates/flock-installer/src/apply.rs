@@ -1,13 +1,14 @@
 use crate::detect::detect_with_paths;
 use crate::guard::{
     build_patched_cordis_bytes, build_unpatched_cordis_bytes, canonical_flock_block,
-    format_diff_preview, format_dir_preview_lines, has_flock_block, verify_zero_interference,
+    format_diff_preview, format_dir_preview_lines, strip_flock_block_bytes,
+    verify_zero_interference,
 };
 use crate::paths::InstallerPaths;
 use crate::registry::{HARNESS_REGISTRY, HarnessDescriptor, HarnessIntegrationKind};
 use crate::stash::{
-    AntigravityStash, DshDesktopStash, allocate_backup_dir, atomic_write_bytes, load_stash,
-    save_stash,
+    AntigravityStash, DshDesktopStash, StashState, allocate_backup_dir, atomic_write_bytes,
+    check_record, load_stash, save_stash,
 };
 use flock_core::paths::{load_or_create_auth_token, now_unix_secs, read_auth_token};
 use flock_core::{ApplyResult, FlockError, HarnessTarget, Result};
@@ -39,6 +40,9 @@ pub fn rollback_with_paths(
 ) -> Result<ApplyResult> {
     if target == HarnessTarget::All {
         return rollback_all(paths, dry_run);
+    }
+    if target == HarnessTarget::Antigravity {
+        return rollback_antigravity(paths, dry_run, None, true);
     }
     let desc = HarnessDescriptor::find_by_target(target).ok_or_else(|| {
         FlockError::InvalidRequest(format!("unsupported harness target: {target}"))
@@ -74,7 +78,7 @@ pub(crate) fn rollback_descriptor(
 ) -> Result<ApplyResult> {
     match desc.integration {
         HarnessIntegrationKind::AntigravityPlugin => {
-            rollback_antigravity(paths, dry_run, shared_backup)
+            rollback_antigravity(paths, dry_run, shared_backup, false)
         }
         HarnessIntegrationKind::DshDesktopCordis => {
             rollback_dsh_desktop(paths, dry_run, shared_backup)
@@ -193,6 +197,57 @@ pub(crate) fn combine_results(
     }
 }
 
+fn optional_metadata(path: &Path) -> Result<Option<fs::Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn checked_antigravity_backup(
+    paths: &InstallerPaths,
+    stash: &StashState,
+) -> Result<Option<PathBuf>> {
+    check_record(stash, "antigravity", stash.antigravity.as_ref())?;
+    let Some(record) = &stash.antigravity else {
+        return Ok(None);
+    };
+    if Path::new(&record.dest_dir) != paths.antigravity_plugin_dest() {
+        return Err(FlockError::Storage(
+            "Antigravity stash belongs to another destination".into(),
+        ));
+    }
+    if let Some(restore) = stash
+        .adapters
+        .get("antigravity")
+        .and_then(|v| v.get("restore_on_rollback"))
+        && restore.as_bool() != Some(record.backup_dir.is_some())
+    {
+        return Err(FlockError::Storage(
+            "inconsistent Antigravity restore metadata".into(),
+        ));
+    }
+    let Some(backup) = record.backup_dir.as_ref().map(PathBuf::from) else {
+        return Ok(None);
+    };
+    let base = paths.backups_dir();
+    if !backup.is_dir()
+        || backup.file_name() != Some("antigravity-flock".as_ref())
+        || backup.parent().and_then(Path::parent) != Some(base.as_path())
+        || fs::canonicalize(&backup)?.parent().and_then(Path::parent)
+            != Some(fs::canonicalize(&base)?.as_path())
+        || crate::detect::is_link_or_junction(&fs::symlink_metadata(&backup)?)
+        || crate::detect::is_link_or_junction(&fs::symlink_metadata(backup.parent().unwrap())?)
+    {
+        return Err(FlockError::Storage(format!(
+            "invalid or missing Antigravity backup at {}",
+            backup.display()
+        )));
+    }
+    Ok(Some(backup))
+}
+
 fn apply_antigravity(
     paths: &InstallerPaths,
     dry_run: bool,
@@ -207,7 +262,7 @@ fn apply_antigravity(
     }
 
     let dest = paths.antigravity_plugin_dest();
-    if let Ok(meta) = fs::symlink_metadata(&dest) {
+    if let Some(meta) = optional_metadata(&dest)? {
         if crate::detect::is_link_or_junction(&meta) {
             return Err(FlockError::InvalidRequest(format!(
                 "refusing to replace symlink or junction at {}",
@@ -221,6 +276,8 @@ fn apply_antigravity(
             )));
         }
     }
+    let mut stash = load_stash(paths)?;
+    let original = checked_antigravity_backup(paths, &stash)?;
     let mut src_files = collect_dir_files(&src)?;
     validate_sidecar_manifests(&src_files)?;
     let mcp_rel = PathBuf::from("mcp_config.json");
@@ -303,7 +360,6 @@ fn apply_antigravity(
         });
     }
 
-    let mut stash = load_stash(paths)?;
     let mut prior_backup_dir: Option<String> = None;
     let backup_root = match shared_backup {
         Some(dir) => dir.to_path_buf(),
@@ -312,23 +368,28 @@ fn apply_antigravity(
 
     if dest.exists() {
         let agy_backup = backup_root.join("antigravity-flock");
-        copy_dir_files(&dest_files, &agy_backup)?;
+        copy_plugin_tree(&dest, &agy_backup)?;
         prior_backup_dir = Some(agy_backup.display().to_string());
     }
-    swap_plugin_dir_atomically(&dest, &src_files)?;
-
-    let recorded_backup = stash
-        .antigravity
-        .as_ref()
-        .and_then(|s| s.backup_dir.clone())
-        .or(prior_backup_dir.clone());
-
+    let recorded_backup = if stash.antigravity.is_some() {
+        original.map(|p| p.display().to_string())
+    } else {
+        prior_backup_dir.clone()
+    };
+    let restore = recorded_backup.is_some();
     stash.antigravity = Some(AntigravityStash {
         applied_at: now_unix_secs(),
         dest_dir: dest.display().to_string(),
         backup_dir: recorded_backup,
     });
-    save_stash(paths, &stash)?;
+    let mut mirror = serde_json::to_value(&stash.antigravity)?;
+    mirror["restore_on_rollback"] = restore.into();
+    stash.adapters.insert("antigravity".into(), mirror);
+    swap_plugin_dir_atomically(
+        &dest,
+        Some(|stage: &Path| copy_dir_files(&src_files, stage)),
+        || save_stash(paths, &stash),
+    )?;
     cleanup_empty_dir(&backup_root);
 
     Ok(ApplyResult {
@@ -349,15 +410,24 @@ fn rollback_antigravity(
     paths: &InstallerPaths,
     dry_run: bool,
     shared_backup: Option<&Path>,
+    allow_legacy_unlink: bool,
 ) -> Result<ApplyResult> {
     let dest = paths.antigravity_plugin_dest();
     let mut stash = load_stash(paths)?;
 
-    let dest_meta = fs::symlink_metadata(&dest).ok();
+    let original = checked_antigravity_backup(paths, &stash)?;
+    let dest_meta = optional_metadata(&dest)?;
     let dest_is_link = dest_meta
         .as_ref()
         .is_some_and(crate::detect::is_link_or_junction);
-    if dest_meta.is_none() && stash.antigravity.is_none() {
+    // Legacy cleanup may unlink the slot itself, never an unowned directory.
+    if dest_is_link && stash.antigravity.is_some() {
+        return Err(FlockError::InvalidRequest(format!(
+            "managed plugin replaced by a link: {}",
+            dest.display()
+        )));
+    }
+    if stash.antigravity.is_none() && !(allow_legacy_unlink && dest_is_link) {
         return Ok(ApplyResult {
             target: HarnessTarget::Antigravity,
             dry_run,
@@ -365,7 +435,7 @@ fn rollback_antigravity(
             diff_preview: String::new(),
             backup_path: None,
             needs_restart: false,
-            message: "Antigravity Flock plugin is not installed; nothing to roll back.".to_string(),
+            message: "No managed Antigravity installation to roll back.".to_string(),
         });
     }
 
@@ -376,10 +446,15 @@ fn rollback_antigravity(
     } else {
         BTreeMap::new()
     };
+    let restore_files = original
+        .as_deref()
+        .map(collect_dir_files)
+        .transpose()?
+        .unwrap_or_default();
     let diff_preview = if dest_is_link {
         format!("--- {}\n+++ /dev/null\n-symlink", dest.display())
     } else {
-        build_dir_diff_preview(&dest, &dest_files, &BTreeMap::new())
+        build_dir_diff_preview(&dest, &dest_files, &restore_files)
     };
 
     if dry_run {
@@ -391,7 +466,12 @@ fn rollback_antigravity(
             backup_path: None,
             needs_restart: false,
             message: format!(
-                "Dry-run: would remove Antigravity Flock plugin at {}",
+                "Dry-run: would {} at {}",
+                if original.is_some() {
+                    "restore the original Antigravity directory"
+                } else {
+                    "remove the Antigravity plugin"
+                },
                 dest.display()
             ),
         });
@@ -407,13 +487,17 @@ fn rollback_antigravity(
         remove_symlink(&dest)?;
     } else if dest.exists() {
         let agy_backup = backup_root.join("antigravity-flock-rollback");
-        copy_dir_files(&dest_files, &agy_backup)?;
+        copy_plugin_tree(&dest, &agy_backup)?;
         rollback_backup = Some(agy_backup.display().to_string());
-        fs::remove_dir_all(&dest)?;
     }
-
-    stash.antigravity = None;
-    save_stash(paths, &stash)?;
+    if !dest_is_link {
+        stash.antigravity = None;
+        stash.adapters.remove("antigravity");
+        let stage = original
+            .as_deref()
+            .map(|src| move |dst: &Path| copy_plugin_tree(src, dst));
+        swap_plugin_dir_atomically(&dest, stage, || save_stash(paths, &stash))?;
+    }
     cleanup_empty_dir(&backup_root);
 
     Ok(ApplyResult {
@@ -424,10 +508,129 @@ fn rollback_antigravity(
         backup_path: rollback_backup,
         needs_restart: false,
         message: format!(
-            "Removed Antigravity Flock plugin from {}.",
+            "Rolled back Antigravity Flock plugin at {}.",
             dest.display()
         ),
     })
+}
+
+fn read_cordis(path: &Path) -> Result<Option<Vec<u8>>> {
+    let Some(meta) = optional_metadata(path)? else {
+        return Ok(None);
+    };
+    if crate::detect::is_link_or_junction(&meta) || !meta.is_file() {
+        return Err(FlockError::InvalidRequest(format!(
+            "refusing to patch link or non-file at {}",
+            path.display()
+        )));
+    }
+    let bytes = fs::read(path)?;
+    strip_flock_block_bytes(&bytes)?;
+    Ok(Some(bytes))
+}
+
+fn checked_dsh_prior(paths: &InstallerPaths, stash: &StashState) -> Result<Option<PathBuf>> {
+    check_record(stash, "dsh_desktop", stash.dsh_desktop.as_ref())?;
+    if let Some(record) = &stash.dsh_desktop
+        && (Path::new(&record.symlink_path) != paths.dsh_node_modules_link()
+            || Path::new(&record.cordis_patch_path) != paths.dsh_cordis_patch_path()
+            || record.symlink_target.is_empty())
+    {
+        return Err(FlockError::Storage(
+            "invalid DSH stash or profile mismatch".into(),
+        ));
+    }
+    match stash
+        .adapters
+        .get("dsh_desktop")
+        .and_then(|v| v.get("prior_symlink_target"))
+    {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(s)) if !s.is_empty() => Ok(Some(PathBuf::from(s))),
+        _ => Err(FlockError::Storage(
+            "invalid previous DSH link in stash".into(),
+        )),
+    }
+}
+
+fn current_dsh_link(slot: &Path) -> Result<Option<PathBuf>> {
+    let Some(meta) = optional_metadata(slot)? else {
+        return Ok(None);
+    };
+    if !crate::detect::is_link_or_junction(&meta) {
+        return Err(FlockError::InvalidRequest(format!(
+            "refusing to replace non-symlink path at {}",
+            slot.display()
+        )));
+    }
+    Ok(Some(fs::read_link(slot)?))
+}
+
+fn write_cordis(path: &Path, bytes: Option<&[u8]>) -> Result<()> {
+    if let Some(data) = bytes {
+        atomic_write_bytes(path, data, None)
+    } else {
+        fs::remove_file(path)?;
+        Ok(())
+    }
+}
+
+// Recheck the two slots before committing and compensate for a failed later write.
+fn commit_dsh(
+    paths: &InstallerPaths,
+    stash: &StashState,
+    old_link: Option<&Path>,
+    new_link: Option<&Path>,
+    old_patch: Option<&[u8]>,
+    new_patch: Option<&[u8]>,
+) -> Result<()> {
+    let slot = paths.dsh_node_modules_link();
+    let patch = paths.dsh_cordis_patch_path();
+    if current_dsh_link(&slot)?.as_deref() != old_link
+        || read_cordis(&patch)?.as_deref() != old_patch
+    {
+        return Err(FlockError::Storage(
+            "DSH configuration changed during operation".into(),
+        ));
+    }
+    let change_link = old_link != new_link;
+    if change_link && old_link.is_some() {
+        remove_symlink(&slot)?;
+    }
+    let mut linked = false;
+    let mut patched = false;
+    let result = (|| {
+        if change_link && let Some(target) = new_link {
+            create_symlink(target, &slot)?;
+            linked = true;
+        }
+        if old_patch != new_patch {
+            write_cordis(&patch, new_patch)?;
+            patched = true;
+        }
+        save_stash(paths, stash)
+    })();
+    if let Err(err) = result {
+        let recover_patch = if patched {
+            write_cordis(&patch, old_patch)
+        } else {
+            Ok(())
+        };
+        let recover_link = (|| -> Result<()> {
+            if linked {
+                remove_symlink(&slot)?;
+            }
+            if change_link && let Some(target) = old_link {
+                create_symlink(target, &slot)?;
+            }
+            Ok(())
+        })();
+        recover_patch.and(recover_link).map_err(|e| {
+            FlockError::Storage(format!("{err}. Failed to restore DSH configuration: {e}"))
+        })?;
+        return Err(err);
+    }
+    Ok(())
 }
 
 fn apply_dsh_desktop(
@@ -435,13 +638,10 @@ fn apply_dsh_desktop(
     dry_run: bool,
     shared_backup: Option<&Path>,
 ) -> Result<ApplyResult> {
-    let src = paths.dsh_adapter_src()?;
-    if !src.is_dir() {
-        return Err(FlockError::NotFound(format!(
-            "DSH adapter directory not found at {}",
-            src.display()
-        )));
-    }
+    let mut stash = load_stash(paths)?;
+    let prior = checked_dsh_prior(paths, &stash)?;
+    let src = std::path::absolute(paths.dsh_adapter_src()?)?;
+    crate::paths::validate_dsh_source(&src)?;
 
     let profile_dir = paths.dsh_profile_dir();
     if !profile_dir.is_dir() {
@@ -452,39 +652,27 @@ fn apply_dsh_desktop(
     }
 
     let link_path = paths.dsh_node_modules_link();
-    if let Ok(meta) = fs::symlink_metadata(&link_path)
-        && !crate::detect::is_link_or_junction(&meta)
-    {
-        return Err(FlockError::InvalidRequest(format!(
-            "refusing to replace non-symlink path at {}",
-            link_path.display()
-        )));
-    }
-
+    let current = current_dsh_link(&link_path)?;
     let symlink_matches = is_symlink_to(&link_path, &src);
     let cordis_path = paths.dsh_cordis_patch_path();
-    if let Ok(meta) = fs::symlink_metadata(&cordis_path) {
-        if crate::detect::is_link_or_junction(&meta) {
-            return Err(FlockError::InvalidRequest(format!(
-                "refusing to patch symlink or junction at {}",
-                cordis_path.display()
-            )));
-        }
-        if !meta.is_file() {
-            return Err(FlockError::InvalidRequest(format!(
-                "refusing to patch non-file path at {}",
-                cordis_path.display()
-            )));
-        }
-    }
-    let cordis_existed = cordis_path.exists();
-    let original_bytes = if cordis_existed {
-        fs::read(&cordis_path)?
+    let original = read_cordis(&cordis_path)?;
+    let cordis_existed = original.is_some();
+    let original_bytes = original.as_deref().unwrap_or_default();
+    let prior = if stash.dsh_desktop.is_some() {
+        prior
     } else {
-        Vec::new()
+        current.clone()
     };
+    let prior = prior
+        .as_deref()
+        .map(|target| {
+            target.to_str().ok_or_else(|| {
+                FlockError::Storage("cannot losslessly record non-UTF-8 DSH symlink".into())
+            })
+        })
+        .transpose()?;
 
-    let proposed_bytes = build_patched_cordis_bytes(&original_bytes)?;
+    let proposed_bytes = build_patched_cordis_bytes(original_bytes)?;
     let cordis_changed = proposed_bytes != original_bytes;
     let symlink_changed = !symlink_matches;
 
@@ -522,7 +710,7 @@ fn apply_dsh_desktop(
     if cordis_changed {
         diff_parts.push(format_diff_preview(
             "cordis.patch.yml",
-            &original_bytes,
+            original_bytes,
             &proposed_bytes,
         ));
     }
@@ -545,7 +733,7 @@ fn apply_dsh_desktop(
     }
 
     // Re-verify zero interference immediately before any write.
-    verify_zero_interference(&original_bytes, &proposed_bytes)?;
+    verify_zero_interference(original_bytes, &proposed_bytes)?;
 
     let backup_root = match shared_backup {
         Some(dir) => dir.to_path_buf(),
@@ -554,29 +742,14 @@ fn apply_dsh_desktop(
     let mut backup_record = None;
     if cordis_existed {
         let cordis_backup = backup_root.join("cordis.patch.yml");
-        atomic_write_bytes(&cordis_backup, &original_bytes, Some(&cordis_path))?;
+        atomic_write_bytes(&cordis_backup, original_bytes, Some(&cordis_path))?;
         backup_record = Some(backup_root.display().to_string());
     }
 
-    if symlink_changed {
-        if let Some(parent) = link_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        if fs::symlink_metadata(&link_path).is_ok() {
-            remove_symlink(&link_path)?;
-        }
-        create_symlink(&src, &link_path)?;
-    }
-
-    if cordis_changed {
-        atomic_write_bytes(
-            &cordis_path,
-            &proposed_bytes,
-            cordis_existed.then_some(cordis_path.as_path()),
-        )?;
-    }
-
-    let mut stash = load_stash(paths)?;
+    let first_backup = match &stash.dsh_desktop {
+        Some(prev) => prev.backup_dir.clone(),
+        None => backup_record.clone(),
+    };
     let (orig_existed, orig_trailing_nl) = match &stash.dsh_desktop {
         Some(prev) => (prev.cordis_existed, prev.cordis_had_trailing_newline),
         None => (
@@ -591,9 +764,26 @@ fn apply_dsh_desktop(
         cordis_patch_path: cordis_path.display().to_string(),
         cordis_existed: orig_existed,
         cordis_had_trailing_newline: orig_trailing_nl,
-        backup_dir: backup_record.clone(),
+        backup_dir: first_backup,
     });
-    save_stash(paths, &stash)?;
+    let mut mirror = serde_json::to_value(&stash.dsh_desktop)?;
+    if let Some(target) = prior {
+        mirror["prior_symlink_target"] = target.into();
+    }
+    stash.adapters.insert("dsh_desktop".into(), mirror);
+    let next = if symlink_changed {
+        Some(src.as_path())
+    } else {
+        current.as_deref()
+    };
+    commit_dsh(
+        paths,
+        &stash,
+        current.as_deref(),
+        next,
+        original.as_deref(),
+        Some(&proposed_bytes),
+    )?;
     cleanup_empty_dir(&backup_root);
 
     Ok(ApplyResult {
@@ -619,18 +809,9 @@ fn rollback_dsh_desktop(
     let cordis_path = paths.dsh_cordis_patch_path();
     let mut stash = load_stash(paths)?;
 
-    let symlink_exists = fs::symlink_metadata(&link_path)
-        .ok()
-        .is_some_and(|m| crate::detect::is_link_or_junction(&m));
-
-    let current_bytes = if cordis_path.exists() {
-        fs::read(&cordis_path)?
-    } else {
-        Vec::new()
-    };
-    let has_block = has_flock_block(&current_bytes);
-
-    if !symlink_exists && !has_block && stash.dsh_desktop.is_none() {
+    let prior = checked_dsh_prior(paths, &stash)?;
+    let current_patch = read_cordis(&cordis_path)?;
+    let Some(record) = &stash.dsh_desktop else {
         return Ok(ApplyResult {
             target: HarnessTarget::DshDesktop,
             dry_run,
@@ -641,30 +822,37 @@ fn rollback_dsh_desktop(
             message: "DSH Desktop Flock integration is not applied; nothing to roll back."
                 .to_string(),
         });
-    }
-
-    let had_trailing_nl = stash
-        .dsh_desktop
-        .as_ref()
-        .map(|s| s.cordis_had_trailing_newline);
-    let restored_bytes = if has_block {
-        build_unpatched_cordis_bytes(&current_bytes, had_trailing_nl)?
-    } else {
-        current_bytes.clone()
     };
+
+    let current = current_dsh_link(&link_path)?;
+    if let Some(raw) = &current
+        && raw != Path::new(&record.symlink_target)
+        && !is_symlink_to(&link_path, Path::new(&record.symlink_target))
+        && Some(raw) != prior.as_ref()
+    {
+        return Err(FlockError::InvalidRequest(format!(
+            "DSH link at {} no longer matches the installation record; refusing rollback",
+            link_path.display()
+        )));
+    }
+    let symlink_changed = current != prior;
+    let current_bytes = current_patch.as_deref().unwrap_or_default();
+    let restored_bytes =
+        build_unpatched_cordis_bytes(current_bytes, Some(record.cordis_had_trailing_newline))?;
     let cordis_changed = restored_bytes != current_bytes;
 
     let mut diff_parts = Vec::new();
-    if symlink_exists {
-        diff_parts.push(format!(
-            "--- {}\n+++ /dev/null\n-symlink",
-            link_path.display()
-        ));
+    if symlink_changed {
+        let action = match &prior {
+            Some(original) => format!("restore symlink -> {}", original.display()),
+            None => "remove installed symlink".to_string(),
+        };
+        diff_parts.push(format!("{}: {action}", link_path.display()));
     }
     if cordis_changed {
         diff_parts.push(format_diff_preview(
             "cordis.patch.yml",
-            &current_bytes,
+            current_bytes,
             &restored_bytes,
         ));
     }
@@ -674,12 +862,12 @@ fn rollback_dsh_desktop(
         return Ok(ApplyResult {
             target: HarnessTarget::DshDesktop,
             dry_run: true,
-            changed: symlink_exists || cordis_changed,
+            changed: symlink_changed || cordis_changed,
             diff_preview,
             backup_path: None,
-            needs_restart: symlink_exists || cordis_changed,
+            needs_restart: symlink_changed || cordis_changed,
             message: format!(
-                "Dry-run: would remove DSH Desktop symlink and flock-managed block from {}",
+                "Dry-run: would restore DSH Desktop link and remove the managed block from {}",
                 cordis_path.display()
             ),
         });
@@ -692,38 +880,37 @@ fn rollback_dsh_desktop(
     let mut backup_record = None;
     if cordis_changed && cordis_path.exists() {
         let cordis_backup = backup_root.join("cordis.patch.yml.pre-rollback");
-        atomic_write_bytes(&cordis_backup, &current_bytes, Some(&cordis_path))?;
+        atomic_write_bytes(&cordis_backup, current_bytes, Some(&cordis_path))?;
         backup_record = Some(backup_root.display().to_string());
     }
 
-    if symlink_exists {
-        remove_symlink(&link_path)?;
-    }
-
-    if cordis_changed {
-        let should_delete = stash
-            .dsh_desktop
-            .as_ref()
-            .is_some_and(|s| !s.cordis_existed)
-            && restored_bytes.is_empty();
-        if should_delete {
-            fs::remove_file(&cordis_path)?;
-        } else {
-            atomic_write_bytes(&cordis_path, &restored_bytes, Some(&cordis_path))?;
-        }
-    }
-
+    let remove_patch = cordis_changed && !record.cordis_existed && restored_bytes.is_empty();
+    let next = if !cordis_changed {
+        current_patch.as_deref()
+    } else if remove_patch {
+        None
+    } else {
+        Some(restored_bytes.as_slice())
+    };
     stash.dsh_desktop = None;
-    save_stash(paths, &stash)?;
+    stash.adapters.remove("dsh_desktop");
+    commit_dsh(
+        paths,
+        &stash,
+        current.as_deref(),
+        prior.as_deref(),
+        current_patch.as_deref(),
+        next,
+    )?;
     cleanup_empty_dir(&backup_root);
 
     Ok(ApplyResult {
         target: HarnessTarget::DshDesktop,
         dry_run: false,
-        changed: symlink_exists || cordis_changed,
+        changed: symlink_changed || cordis_changed,
         diff_preview,
         backup_path: backup_record,
-        needs_restart: symlink_exists || cordis_changed,
+        needs_restart: symlink_changed || cordis_changed,
         message: format!(
             "Rolled back DSH Desktop Flock integration at {}.",
             cordis_path.display()
@@ -928,41 +1115,93 @@ fn validate_one_sidecar_manifest(
     Ok(())
 }
 
-fn swap_plugin_dir_atomically(dest: &Path, src_files: &BTreeMap<PathBuf, Vec<u8>>) -> Result<()> {
+// Comparison excludes some files. Backups must keep those files, empty directories and modes.
+fn copy_plugin_tree(src: &Path, dst: &Path) -> Result<()> {
+    fs::create_dir(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        let meta = fs::symlink_metadata(&from)?;
+        if crate::detect::is_link_or_junction(&meta) {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(fs::read_link(&from)?, &to)?;
+            #[cfg(not(unix))]
+            return Err(FlockError::InvalidRequest(format!(
+                "cannot safely back up link {}",
+                from.display()
+            )));
+        } else if meta.is_dir() {
+            copy_plugin_tree(&from, &to)?;
+        } else if meta.is_file() {
+            fs::copy(&from, &to)?;
+        } else {
+            return Err(FlockError::InvalidRequest(format!(
+                "unsupported plugin file {}",
+                from.display()
+            )));
+        }
+    }
+    fs::set_permissions(dst, fs::metadata(src)?.permissions())?;
+    Ok(())
+}
+
+// Keep the original directory until the replacement and the stash have both committed.
+fn swap_plugin_dir_atomically(
+    dest: &Path,
+    stage: Option<impl FnOnce(&Path) -> Result<()>>,
+    commit: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     let parent = dest.parent().ok_or_else(|| {
         FlockError::InvalidRequest(format!("destination has no parent: {}", dest.display()))
     })?;
     fs::create_dir_all(parent)?;
-    let name = dest
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("flock");
     let pid = std::process::id();
     let ts = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
-    let stage_dir = parent.join(format!(".{name}.flock-stage-{pid}-{ts}"));
-    let old_dir = parent.join(format!(".{name}.flock-old-{pid}-{ts}"));
-
-    if let Err(err) = copy_dir_files(src_files, &stage_dir) {
+    let stage_dir = parent.join(format!(".flock-stage-{pid}-{ts}"));
+    let old_dir = parent.join(format!(".flock-old-{pid}-{ts}"));
+    let replace = stage.is_some();
+    let had_old = dest.try_exists()?;
+    if let Some(prepare) = stage
+        && let Err(err) = prepare(&stage_dir)
+    {
         let _ = fs::remove_dir_all(&stage_dir);
         return Err(err);
     }
-
-    let had_old = dest.exists();
     if had_old && let Err(err) = fs::rename(dest, &old_dir) {
         let _ = fs::remove_dir_all(&stage_dir);
         return Err(err.into());
     }
-
-    if let Err(err) = fs::rename(&stage_dir, dest) {
-        if had_old {
-            let _ = fs::rename(&old_dir, dest);
+    let mut moved = false;
+    let result = (|| {
+        if replace {
+            fs::rename(&stage_dir, dest)?;
+            moved = true;
         }
+        commit()
+    })();
+    if let Err(err) = result {
+        let recover = || -> std::io::Result<()> {
+            if moved {
+                fs::rename(dest, &stage_dir)?;
+            }
+            if had_old {
+                fs::rename(&old_dir, dest)?;
+            }
+            Ok(())
+        };
+        recover().map_err(|e| {
+            FlockError::Storage(format!(
+                "{err}. Failed to restore {} from {}: {e}",
+                dest.display(),
+                old_dir.display()
+            ))
+        })?;
         let _ = fs::remove_dir_all(&stage_dir);
-        return Err(err.into());
+        return Err(err);
     }
-
     if had_old {
-        let _ = fs::remove_dir_all(&old_dir);
+        fs::remove_dir_all(&old_dir)?;
     }
     Ok(())
 }
@@ -1116,20 +1355,17 @@ fn build_dir_diff_preview(
     format_dir_preview_lines(None, prioritized, others)
 }
 
-fn is_symlink_to(link_path: &Path, expected_target: &Path) -> bool {
+pub(crate) fn is_symlink_to(link_path: &Path, expected_target: &Path) -> bool {
     let Ok(meta) = fs::symlink_metadata(link_path) else {
         return false;
     };
     if !crate::detect::is_link_or_junction(&meta) {
         return false;
     }
-    if fs::read_link(link_path)
-        .ok()
-        .is_some_and(|raw| raw == expected_target)
-    {
-        return true;
-    }
-    match (fs::canonicalize(link_path), fs::canonicalize(expected_target)) {
+    match (
+        fs::canonicalize(link_path),
+        fs::canonicalize(expected_target),
+    ) {
         (Ok(a), Ok(b)) => a == b,
         _ => false,
     }

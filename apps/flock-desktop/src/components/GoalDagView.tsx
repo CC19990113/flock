@@ -34,7 +34,7 @@ import {
 } from "lucide-react";
 import { formatDateTime } from "../api";
 import {
-  dagBlocker,
+  dagBlockers,
   dagCenter,
   findDagMatches,
   nextDagNode,
@@ -96,7 +96,7 @@ function GoalDagPanel({ ref, goalTitle, goalStatus, graph, selectedId, onSelect,
   const labels = t.goals.dag;
   const { nodes, order, edges, width, height } = graph;
   const { statuses, groups, visible } = useMemo(() => summarizeDag(graph, goalStatus), [graph, goalStatus]);
-  const blockers = useMemo(() => nodes.map((_, i) => dagBlocker(i, nodes)), [nodes]);
+  const blockers = useMemo(() => dagBlockers(graph), [graph]);
   const heading = useId();
   const arrow = useId();
   const dialog = useRef<HTMLDialogElement>(null);
@@ -115,6 +115,7 @@ function GoalDagPanel({ ref, goalTitle, goalStatus, graph, selectedId, onSelect,
   const [zoom, setZoom] = useState<number | "fit" | "auto">("auto");
   const [fit, setFit] = useState(1);
   const center = useRef({ x: 0, y: height / 2 });
+  const positioned = useRef(false);
   const pendingCenter = useRef<{ id: string; keepInput: boolean } | null>(null);
   const scale = zoom === "auto" ? Math.max(0.82, fit) : zoom === "fit" ? fit : zoom;
 
@@ -169,6 +170,11 @@ function GoalDagPanel({ ref, goalTitle, goalStatus, graph, selectedId, onSelect,
     if (!el) return;
     const measure = () => {
       if (el.offsetWidth > 2 && el.offsetHeight > 2) {
+        if (!positioned.current) {
+          // Start wide graphs at their first column, but zoom a fully visible graph around its center.
+          center.current.x = width * scale <= el.clientWidth ? width / 2 : 0;
+          positioned.current = true;
+        }
         setFit(Math.min(1, (el.offsetWidth - 2) / width, (el.offsetHeight - 2) / height));
         el.scrollLeft = center.current.x * scale - el.clientWidth / 2;
         el.scrollTop = center.current.y * scale - el.clientHeight / 2;
@@ -334,7 +340,9 @@ function GoalDagPanel({ ref, goalTitle, goalStatus, graph, selectedId, onSelect,
           }
           onSelect(null);
           setHover(null);
-          setFocus(null);
+          // The focused button is still the tab stop until blur.
+          const focused = nodes.find(node => buttons.current.get(node.id) === document.activeElement);
+          setFocus(focused?.id ?? null);
         }
         if (expanded && event.key === "Tab") {
           const items = event.currentTarget.querySelectorAll<HTMLElement>(
@@ -375,7 +383,7 @@ function GoalDagPanel({ ref, goalTitle, goalStatus, graph, selectedId, onSelect,
             <Minus size={14} />
           </button>
           <button type="button" title={labels.reset} aria-label={labels.reset} onClick={() => setZoom(1)}>
-            {Math.round(scale * 100)}%
+            {scale < 0.005 ? "<1" : Math.round(scale * 100)}%
           </button>
           <button type="button" title={labels.zoomIn} aria-label={labels.zoomIn}
             disabled={scale >= 2} onClick={() => setZoom(Math.min(2, scale + 0.2))}>

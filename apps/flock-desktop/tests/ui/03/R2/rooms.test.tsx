@@ -175,3 +175,10 @@ describe("delivery group", () => {
     expect([...busy]).toEqual(["d1"]);
   });
 });
+
+it("keeps a usable delivery over an undated duplicate and tolerates incomplete message fields", () => {
+  const broken = { ...delivery, status: "queued" as const, updated_at: NaN };
+  expect(groupDeliveries(room.id, [broken, delivery]).get(message.id)).toEqual([delivery]);
+  const entry = { ...message, from_session: 7, attachments: null } as unknown as typeof message;
+  expect(render({ messages: [entry] })).toContain(message.content);
+});

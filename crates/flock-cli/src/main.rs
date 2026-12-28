@@ -863,7 +863,36 @@ fn sessiongraph_kind(value: &str) -> Result<String, String> {
     Ok(kind.to_owned())
 }
 
+impl SessiongraphFilters {
+    fn source_names(&self) -> impl Iterator<Item = &str> {
+        self.sources.iter().map(|s| s.trim()).filter(|s| !s.is_empty())
+    }
+}
+
 impl SessiongraphArgs {
+    fn uses_sync(&self) -> Result<bool> {
+        let (op, filters) = self.operation();
+        let count = filters.source_names().count();
+        anyhow::ensure!(
+            filters.sources.is_empty() || count > 0,
+            "--source requires a non-empty source"
+        );
+        if filters.save_setup {
+            anyhow::ensure!(op == "index", "--save-setup requires index");
+        } else if count <= 1 {
+            return Ok(false);
+        }
+        anyhow::ensure!(op == "index", "Multiple sources require index");
+        // Check the query representation so explicit false and zero are not lost.
+        let payload = build_sessiongraph_payload(self);
+        if let Some((key, _)) = payload.as_object().unwrap().iter().find(|(key, value)| {
+            !matches!(key.as_str(), "operation" | "source" | "force") && !value.is_null()
+        }) {
+            anyhow::bail!("index /sync does not support the {key} filter");
+        }
+        Ok(true)
+    }
+
     fn operation(&self) -> (&str, &SessiongraphFilters) {
         use SessiongraphAction::*;
         match &self.action {
@@ -1308,6 +1337,7 @@ fn init_logging(is_daemon: bool) {
         .with_env_filter(filter)
         .with_target(false)
         .with_timer(LocalChronoTimer)
+        .with_writer(std::io::stderr)
         .try_init();
 }
 
@@ -1713,6 +1743,23 @@ fn record_command_log_best_effort(
     let _ = store.append_with_options(&entry, busy_timeout_ms, allow_prune);
 }
 
+async fn run_cli_command(cli: Cli, base_url: &str) -> Result<()> {
+    let json_errors = cli.json && matches!(&cli.command, Commands::Doctor | Commands::Sessiongraph(_));
+    let result = match build_http_client() {
+        Ok(client) => execute_command(cli.command, cli.json, &client, base_url).await,
+        Err(err) => Err(err),
+    };
+    // Emit one document outside command history, including failures before the first request.
+    if json_errors && let Err(err) = &result {
+        if let Some(http) = err.downcast_ref::<SessiongraphHttpError>() {
+            ::std::println!("{}", http.document);
+        } else {
+            ::std::println!("{}", json!({"error": redact_secrets(&err.to_string())}));
+        }
+    }
+    result
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
@@ -1820,7 +1867,7 @@ async fn main() -> Result<()> {
 
     // Diagnostics must not initialize or modify the command log.
     if matches!(cli.command, Commands::Doctor) {
-        return execute_command(cli.command, cli.json, &build_http_client()?, &base_url).await;
+        return run_cli_command(cli, &base_url).await;
     }
 
     let cmd_label = command_label(&cli.command);
@@ -1839,10 +1886,7 @@ async fn main() -> Result<()> {
         raw_args
     };
     let source = detect_cli_source(false, false);
-    let result = match build_http_client() {
-        Ok(client) => execute_command(cli.command, cli.json, &client, &base_url).await,
-        Err(err) => Err(err),
-    };
+    let result = run_cli_command(cli, &base_url).await;
 
     let output = if private_memory {
         String::new()
@@ -1879,6 +1923,68 @@ async fn main() -> Result<()> {
     record_command_log_best_effort(None, entry, 500, true);
 
     result
+}
+
+fn doctor_probe_error(err: reqwest::Error) -> anyhow::Error {
+    if err.is_timeout() {
+        anyhow::anyhow!("probe timed out after 2 seconds")
+    } else if err.is_connect() {
+        anyhow::anyhow!("daemon offline or unreachable, check --url or start 'flock daemon'")
+    } else if err.is_decode() {
+        anyhow::anyhow!("Invalid JSON from federation status")
+    } else {
+        err.without_url().into()
+    }
+}
+
+async fn doctor_get(
+    client: &reqwest::Client,
+    base_url: &str,
+    path: &str,
+) -> Result<reqwest::Response> {
+    let response = client
+        .get(format!("{base_url}{path}"))
+        .timeout(Duration::from_secs(2))
+        .send()
+        .await
+        .map_err(doctor_probe_error)?;
+    let status = response.status();
+    anyhow::ensure!(status.is_success(), "HTTP {status} at {path}");
+    Ok(response)
+}
+
+async fn doctor_iroh(client: &reqwest::Client, base_url: &str) -> Result<String> {
+    let fed: Value = doctor_get(client, base_url, "/api/v1/federation/status")
+        .await?
+        .json()
+        .await
+        .map_err(doctor_probe_error)?;
+    let flag = |path: &str| {
+        fed.pointer(path).and_then(Value::as_bool).with_context(|| {
+            let key = path.trim_start_matches('/').replace('/', ".");
+            format!("Invalid federation status: missing or non-boolean {key}")
+        })
+    };
+    let installed = flag("/iroh_module_installed")?;
+    let enabled = flag("/config/enabled")?;
+    let iroh_enabled = flag("/config/iroh_enabled")?;
+    let online = flag("/iroh_online")?;
+    if !installed {
+        return Ok("optional iroh gateway module not installed (download in Federation UI or run `flock federation iroh install`)".to_owned());
+    }
+    if !enabled || !iroh_enabled {
+        return Ok("optional iroh gateway module installed but inactive (federation or iroh disabled)".to_owned());
+    }
+    if let Some(err) = fed["iroh_error"].as_str().filter(|s| !s.is_empty()) {
+        anyhow::bail!("iroh gateway module error: {err}");
+    }
+    anyhow::ensure!(
+        online,
+        "iroh gateway module installed and enabled but endpoint is not yet bound"
+    );
+    let url = fed["iroh_url"].as_str().unwrap_or("");
+    let relay = fed["iroh_home_relay"].as_str().unwrap_or("none");
+    Ok(format!("iroh gateway module online ({url}, relay={relay})"))
 }
 
 async fn execute_command(
@@ -2115,54 +2221,18 @@ async fn execute_command(
         }
         Commands::Doctor => {
             let mut report = build_installer_registry().doctor(&InstallerPaths::from_env())?;
-            let daemon_ok = client
-                .get(format!("{base_url}/healthz"))
-                .timeout(Duration::from_secs(2))
-                .send()
-                .await
-                .is_ok_and(|r| r.status().is_success());
-            if daemon_ok
-                && let Ok(fed) =
-                    get_json(client, &format!("{base_url}/api/v1/federation/status")).await
-            {
-                let fed_enabled = fed["config"]["enabled"].as_bool().unwrap_or(false);
-                let iroh_enabled = fed["config"]["iroh_enabled"].as_bool().unwrap_or(true);
-                let module_installed = fed["iroh_module_installed"].as_bool().unwrap_or(false);
-                let iroh_online = fed["iroh_online"].as_bool().unwrap_or(false);
-                let iroh_err = fed["iroh_error"].as_str();
-                let iroh_url = fed["iroh_url"].as_str().unwrap_or("");
-                let home_relay = fed["iroh_home_relay"].as_str().unwrap_or("none");
-                let (ok, message) = if !module_installed {
-                    (
-                        true,
-                        "optional iroh gateway module not installed (download in Federation UI or run `flock federation iroh install`)"
-                            .to_string(),
-                    )
-                } else if !fed_enabled || !iroh_enabled {
-                    (
-                        true,
-                        "optional iroh gateway module installed but inactive (federation or iroh disabled)".to_string(),
-                    )
-                } else if let Some(err) = iroh_err {
-                    (false, format!("iroh gateway module error: {err}"))
-                } else if iroh_online {
-                    (
-                        true,
-                        format!("iroh gateway module online ({iroh_url}, relay={home_relay})"),
-                    )
-                } else {
-                    (
-                        false,
-                        "iroh gateway module installed and enabled but endpoint is not yet bound".to_string(),
-                    )
-                };
-                report.checks.push(flock_installer::DoctorCheck {
-                    name: "federation_iroh".to_string(),
-                    ok,
-                    message,
-                    target: None,
-                });
-            }
+            let health = doctor_get(client, base_url, "/healthz").await;
+            let daemon_ok = health.is_ok();
+            let (name, outcome) = match health {
+                Err(err) => ("daemon_health", Err(err)),
+                Ok(_) => ("federation_iroh", doctor_iroh(client, base_url).await),
+            };
+            report.checks.push(flock_installer::DoctorCheck {
+                name: name.to_owned(),
+                ok: outcome.is_ok(),
+                message: outcome.unwrap_or_else(|err| err.to_string()),
+                target: None,
+            });
             let v = json!({
                 "daemon_reachable": daemon_ok,
                 "checks": report.checks,
@@ -2324,7 +2394,7 @@ async fn execute_command(
         }
         Commands::Sessiongraph(args) => {
             let value = run_sessiongraph(client, base_url, &args, |request| {
-                send_sessiongraph(client, request, json_out)
+                send_sessiongraph(client, request)
             })
             .await?;
             println!("{}", render_sessiongraph(&args, &value, json_out));
@@ -4503,9 +4573,9 @@ fn resolve_launchd_executable_for(
     app_bundled: &Path,
     prefer_app_bundle: bool,
 ) -> PathBuf {
-    let current_str = current.to_string_lossy();
-    let in_app_bundle = current_str.contains("Flock.app/Contents/MacOS")
-        || current_str.starts_with("/Applications/Flock.app/");
+    let in_app_bundle = current
+        .ancestors()
+        .any(|dir| dir.ends_with("Flock.app/Contents/MacOS"));
     if (in_app_bundle || prefer_app_bundle) && app_bundled.is_file() {
         if let Ok(canon) = app_bundled.canonicalize() {
             return canon;
@@ -5981,9 +6051,9 @@ async fn run_sessiongraph(
     mut send: impl AsyncFnMut(reqwest::Request) -> Result<Value>,
 ) -> Result<Value> {
     let root = format!("{base_url}/api/v1/sessiongraph");
-    let (op, filters) = args.operation();
-    let setup = if filters.save_setup {
-        anyhow::ensure!(op == "index", "--save-setup requires index");
+    let setup = if args.operation().1.save_setup {
+        // Validate before contacting the daemon, even for the setup read.
+        args.uses_sync()?;
         let get = client.get(format!("{root}/setup")).build()?;
         Some(send(get).await?)
     } else {
@@ -5996,7 +6066,6 @@ async fn run_sessiongraph(
 async fn send_sessiongraph(
     client: &reqwest::Client,
     request: reqwest::Request,
-    json_out: bool,
 ) -> Result<Value> {
     let path = request.url().path().to_owned();
     let response = client.execute(request).await.map_err(|err| {
@@ -6007,42 +6076,62 @@ async fn send_sessiongraph(
         }
     })?;
     let status = response.status();
-    let bytes = response.bytes().await?;
-    sessiongraph_response(&path, status, &bytes, json_out)
+    let bytes = response.bytes().await.map_err(reqwest::Error::without_url)?;
+    sessiongraph_response(&path, status, &bytes)
 }
+
+#[derive(Debug)]
+struct SessiongraphHttpError {
+    message: String,
+    document: Value,
+}
+
+impl std::fmt::Display for SessiongraphHttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for SessiongraphHttpError {}
 
 fn sessiongraph_response(
     path: &str,
     status: reqwest::StatusCode,
     bytes: &[u8],
-    json_out: bool,
 ) -> Result<Value> {
     let parsed = serde_json::from_slice::<Value>(bytes);
     if status.is_success() {
         return parsed.with_context(|| format!("Invalid JSON from {path}"));
-    }
-    if json_out && let Ok(value) = &parsed {
-        ::std::println!("{value}");
     }
     let detail = parsed
         .as_ref()
         .ok()
         .and_then(|v| v["error"].as_str())
         .unwrap_or("request failed");
-    if status == reqwest::StatusCode::NOT_FOUND
+    let message = if status == reqwest::StatusCode::NOT_FOUND
         && !(path.contains("/vault/") && detail.contains("vault note"))
         && !path.ends_with("/query")
     {
-        anyhow::bail!(
-            "HTTP 404: SessionGraph endpoint {path} unavailable; check the daemon version and --url ({detail})"
-        );
+        format!("HTTP 404: SessionGraph endpoint {path} unavailable; check the daemon version and --url ({detail})")
+    } else if status == reqwest::StatusCode::BAD_REQUEST && detail.contains("workspace path component") {
+        format!("HTTP {status} at {path}: {detail}. This hub requires a single workspace name for --workspace")
+    } else {
+        format!("HTTP {status} at {path}: {detail}")
+    };
+    let document = match parsed {
+        Ok(value) if value.is_object() => value,
+        Ok(value) => json!({
+            "status": status.as_u16(),
+            "error": message,
+            "body": value,
+        }),
+        Err(_) => json!({"status": status.as_u16(), "error": message}),
+    };
+    Err(SessiongraphHttpError {
+        document,
+        message,
     }
-    if status == reqwest::StatusCode::BAD_REQUEST && detail.contains("workspace path component") {
-        anyhow::bail!(
-            "HTTP {status} at {path}: {detail}. This hub requires a single workspace name for --workspace"
-        );
-    }
-    anyhow::bail!("HTTP {status} at {path}: {detail}")
+    .into())
 }
 
 fn sessiongraph_request(
@@ -6079,12 +6168,10 @@ fn sessiongraph_request(
             req
         }
         _ => {
-            let (op, filters) = args.operation();
-            if op == "index" && (filters.save_setup || filters.sources.len() > 1) {
-                let body = sessiongraph_sync_payload(filters, setup)?;
+            if args.uses_sync()? {
+                let body = sessiongraph_sync_payload(args.operation().1, setup)?;
                 client.post(format!("{root}/sync")).json(&body)
             } else {
-                anyhow::ensure!(filters.sources.len() <= 1, "Multiple sources require index");
                 client
                     .post(format!("{root}/query"))
                     .json(&build_sessiongraph_payload(args))
@@ -6112,7 +6199,7 @@ fn sessiongraph_sync_payload(
             }
         }
     } else {
-        for source in &filters.sources {
+        for source in filters.source_names() {
             add(source);
         }
     }
@@ -6223,7 +6310,7 @@ fn build_sessiongraph_payload(args: &SessiongraphArgs) -> Value {
         "query": args.query,
         "session_id": args.session,
         "workspace": args.workspace,
-        "source": args.sources.first().map(|s| s.trim()),
+        "source": args.source_names().next(),
         "since": args.after,
         "until": args.before,
         "kinds": (!args.kinds.is_empty()).then_some(&args.kinds),
@@ -6405,7 +6492,18 @@ fn format_sessiongraph_output(val: &Value) -> String {
         return format_memory_output(val);
     }
     let mut lines = vec![format_sessiongraph_results(val)];
-    let flags = sessiongraph_fields(val, &["truncated", "degraded", "vectorStatus", "hasMore"]);
+    let flags = sessiongraph_fields(
+        val,
+        &[
+            "truncated",
+            "degraded",
+            "degradedReason",
+            "vectorStatus",
+            "queryTruncated",
+            "candidateCapped",
+            "hasMore",
+        ],
+    );
     if !flags.is_empty() {
         lines.push(flags);
     }
@@ -7591,6 +7689,22 @@ mod tests {
         assert!(Cli::try_parse_from(["flock", "sessiongraph", "--has-errors=maybe"]).is_err());
     }
 
+    #[test]
+    fn sessiongraph_normalizes_sources_and_rejects_ignored_sync_filters() {
+        for raw in ["  dsh ", " ,dsh,, "] {
+            let req = sg_request(&["search", "--source", raw, "needle"], "").unwrap();
+            assert_eq!(sg_body(&req)["source"], "dsh");
+        }
+        for raw in [" ", " , , "] {
+            assert!(sg_request(&["index", "--source", raw], "").is_err());
+        }
+        let req = sg_request(&["index", "--source", " dsh, ,grok,dsh "], "").unwrap();
+        assert_eq!(sg_body(&req)["sources"], json!(["dsh", "grok"]));
+        for flag in ["--has-errors=false", "--offset=0", "--node=all", "--no-fold-tools"] {
+            assert!(sg_request(&["index", "--source", "dsh,grok", flag], "").is_err());
+        }
+    }
+
     #[tokio::test]
     async fn sessiongraph_index_save_setup_get_then_sync_for_both_forms() {
         let client = reqwest::Client::new();
@@ -7892,6 +8006,7 @@ mod tests {
             let value = json!({
                 (key): [{"seq":9, "kind":"session_link", "workspace":"demo", "time":42, "matchSignals":{"exactAnd":true}}],
                 "total":5, "truncated":true, "degraded":true, "vectorStatus":{"state":"offline"},
+                "degradedReason":"model mismatch", "queryTruncated":false, "candidateCapped":true,
                 "remoteErrors":[{"hubId":"north","error":"timeout"}], "nextSeq":10, "nextOffset":4, "hasMore":true
             });
             let text = format_sessiongraph_output(&value);
@@ -7903,6 +8018,9 @@ mod tests {
                 "exactAnd",
                 "truncated=true",
                 "degraded=true",
+                "degradedReason=model mismatch",
+                "queryTruncated=false",
+                "candidateCapped=true",
                 "vectorStatus",
                 "offline",
                 "remoteErrors: 1",
@@ -7960,7 +8078,7 @@ mod tests {
         assert!(format_sessiongraph_output(&snapshot["notes"][0]).contains("title=Guide"));
 
         let path = "/api/v1/sessiongraph/vault";
-        let err = sessiongraph_response(path, reqwest::StatusCode::NOT_FOUND, b"", false)
+        let err = sessiongraph_response(path, reqwest::StatusCode::NOT_FOUND, b"")
             .unwrap_err()
             .to_string();
         assert!(err.contains("404") && err.contains(path) && err.contains("daemon version"));
@@ -7968,7 +8086,6 @@ mod tests {
             "/api/v1/sessiongraph/vault/n1",
             reqwest::StatusCode::NOT_FOUND,
             br#"{"error":"vault note was not found"}"#,
-            false,
         )
         .unwrap_err()
         .to_string();
@@ -7977,7 +8094,6 @@ mod tests {
             path,
             reqwest::StatusCode::PRECONDITION_FAILED,
             br#"{"error":"ETag mismatch"}"#,
-            false,
         )
         .unwrap_err()
         .to_string();
@@ -7986,12 +8102,11 @@ mod tests {
             path,
             reqwest::StatusCode::BAD_REQUEST,
             br#"{"error":"invalid workspace path component"}"#,
-            false,
         )
         .unwrap_err()
         .to_string();
         assert!(err.contains("single workspace name"));
-        assert!(sessiongraph_response(path, reqwest::StatusCode::OK, b"", false).is_err());
+        assert!(sessiongraph_response(path, reqwest::StatusCode::OK, b"").is_err());
     }
 
     #[test]
@@ -8471,6 +8586,16 @@ mod tests {
 
         let chosen_pref = resolve_launchd_executable_for(&standalone, &app_bin, true);
         assert_eq!(chosen_pref, app_bin.canonicalize().unwrap());
+
+        for dir in ["MyFlock.app/Contents/MacOS", "Flock.app/Contents/MacOS-old"] {
+            let other = tmp.join("应用 空间").join(dir).join("flock");
+            assert_eq!(resolve_launchd_executable_for(&other, &app_bin, false), other);
+        }
+        let bundled = tmp.join("应用 空间/Flock.app/Contents/MacOS/flock");
+        assert_eq!(
+            resolve_launchd_executable_for(&bundled, &app_bin, false),
+            app_bin.canonicalize().unwrap()
+        );
 
         let chosen_in_app = resolve_launchd_executable_for(&app_bin, &app_bin, false);
         assert_eq!(chosen_in_app, app_bin.canonicalize().unwrap());

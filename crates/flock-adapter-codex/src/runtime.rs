@@ -16,7 +16,7 @@ use crate::app_server::{
 };
 use crate::cli_stream::{
     CodexCliMode, CodexCliRunOutcome, DEFAULT_CODEX_CLI_TIMEOUT, is_codex_missing_thread_error,
-    run_codex_cli, run_codex_queue_fallback,
+    run_codex_cli_tracked, run_codex_queue_fallback,
 };
 use crate::layout::{CHATGPT_PEER_ID, CodexLayout, normalize_workspace_key};
 use crate::session_log::{codex_fallback_id, parse_codex_log_file, read_codex_titles};
@@ -43,23 +43,42 @@ pub struct BusySessionGuard {
     key: (String, String),
     peer_id: String,
     workspace_path: Option<String>,
-    discovered_sid: Arc<StdMutex<Option<String>>>,
-    actual_session_id: Option<String>,
+    // Only slots successfully reserved by this guard are released on drop.
+    owned: StdMutex<Vec<String>>,
     store: Option<FlockStore>,
     ui_tx: Option<broadcast::Sender<WsUiEvent>>,
     queue_notify: Option<Arc<Notify>>,
-    is_new_placeholder: bool,
 }
 
 impl BusySessionGuard {
-    fn set_actual_session_id(&mut self, sid: String) {
-        if !sid.trim().is_empty() {
-            self.actual_session_id = Some(sid);
+    fn set_actual_session_id(&self, sid: &str) -> bool {
+        let sid = sid.trim();
+        if sid.is_empty() {
+            return false;
         }
-    }
-
-    fn discovered_sid_handle(&self) -> Arc<StdMutex<Option<String>>> {
-        Arc::clone(&self.discovered_sid)
+        let mut owned = self.owned.lock().unwrap_or_else(|e| e.into_inner());
+        if owned.iter().any(|id| id == sid) {
+            return true;
+        }
+        if sid != self.key.1
+            && !self
+                .active_sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert((self.peer_id.clone(), sid.to_owned()))
+        {
+            return false;
+        }
+        owned.push(sid.to_owned());
+        emit_session_state_with(
+            self.store.as_ref(),
+            self.ui_tx.as_ref(),
+            &self.peer_id,
+            sid,
+            self.workspace_path.as_deref(),
+            RunState::Busy,
+        );
+        true
     }
 }
 
@@ -86,46 +105,23 @@ impl CodexRuntimeAdapter {
             key,
             peer_id: peer_id.to_string(),
             workspace_path,
-            discovered_sid: Arc::new(StdMutex::new(None)),
-            actual_session_id: None,
+            owned: StdMutex::new(if is_new_placeholder {
+                Vec::new()
+            } else {
+                vec![session_key.to_owned()]
+            }),
             store: self.store.clone(),
             ui_tx: self.ui_tx.clone(),
             queue_notify: self.queue_notify.clone(),
-            is_new_placeholder,
         })
     }
 }
 
 impl Drop for BusySessionGuard {
     fn drop(&mut self) {
-        let disc = self
-            .discovered_sid
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-
-        {
-            let mut set = self
-                .active_sessions
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            set.remove(&self.key);
-            if let Some(ref sid) = disc {
-                set.remove(&(self.peer_id.clone(), sid.clone()));
-            }
-            if let Some(ref sid) = self.actual_session_id {
-                set.remove(&(self.peer_id.clone(), sid.clone()));
-            }
-        }
-
-        let target_sid = self
-            .actual_session_id
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| disc.as_deref().filter(|s| !s.trim().is_empty()))
-            .or_else(|| (!self.is_new_placeholder).then_some(self.key.1.as_str()));
-
-        if let Some(sid) = target_sid {
+        let owned = self.owned.get_mut().unwrap_or_else(|e| e.into_inner());
+        // Keep slots reserved until the final Idle has been published.
+        for sid in owned.iter() {
             emit_session_state_with(
                 self.store.as_ref(),
                 self.ui_tx.as_ref(),
@@ -134,6 +130,16 @@ impl Drop for BusySessionGuard {
                 self.workspace_path.as_deref(),
                 RunState::Idle,
             );
+        }
+        {
+            let mut set = self
+                .active_sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            set.remove(&self.key);
+            for sid in owned.drain(..) {
+                set.remove(&(self.peer_id.clone(), sid));
+            }
         }
 
         if let Some(ref notify) = self.queue_notify {
@@ -494,8 +500,12 @@ struct TurnInputs<'a> {
 }
 
 impl CodexRuntimeAdapter {
-    async fn run_exec(&self, t: &TurnInputs<'_>) -> Result<CodexCliRunOutcome> {
-        run_codex_cli(
+    async fn run_exec(
+        &self,
+        t: &TurnInputs<'_>,
+        turn_started: &mut bool,
+    ) -> Result<CodexCliRunOutcome> {
+        run_codex_cli_tracked(
             t.codex_bin,
             t.search_dirs,
             t.mode,
@@ -508,15 +518,20 @@ impl CodexRuntimeAdapter {
             Some(t.on_session_discovered),
             t.timeout,
             t.skip_permissions,
+            turn_started,
         )
         .await
     }
 
     /// Runs one turn over the configured transport, applying `codex exec` (legacy binary) and
     /// `codex queue --resume` (active-writer lock) fallbacks.
-    async fn run_turn(&self, t: TurnInputs<'_>) -> Result<CodexCliRunOutcome> {
+    async fn run_turn(
+        &self,
+        t: TurnInputs<'_>,
+        turn_started: &mut bool,
+    ) -> Result<CodexCliRunOutcome> {
         if self.transport_mode == CodexTransportMode::ExecOnly {
-            return self.run_exec(&t).await;
+            return self.run_exec(&t, turn_started).await;
         }
 
         let result = run_codex_app_server(CodexAppServerRequest {
@@ -547,6 +562,7 @@ impl CodexRuntimeAdapter {
                         detail = %detail,
                         "codex app-server resume hit active writer lock; falling back to `codex queue --resume`"
                     );
+                    *turn_started = true;
                     run_codex_queue_fallback(
                         t.codex_bin,
                         t.search_dirs,
@@ -568,9 +584,12 @@ impl CodexRuntimeAdapter {
                     detail = %detail,
                     "codex app-server unavailable before turn start; falling back to `codex exec --json`"
                 );
-                self.run_exec(&t).await
+                self.run_exec(&t, turn_started).await
             }
-            Err(e) => Err(e.into()),
+            Err(e) => {
+                *turn_started = matches!(e, CodexAppServerError::Failed(_));
+                Err(e.into())
+            }
         }
     }
 }
@@ -786,7 +805,7 @@ impl HarnessRuntimeAdapter for CodexRuntimeAdapter {
         };
 
         let cwd = resolve_dispatch_cwd(&req, &self.layout.codex_home);
-        let Some(mut guard) = self.try_acquire_busy_guard(
+        let Some(guard) = self.try_acquire_busy_guard(
             &req.peer.id,
             &req.session_key,
             cwd.clone(),
@@ -826,35 +845,8 @@ impl HarnessRuntimeAdapter for CodexRuntimeAdapter {
 
         let first_msg = req.messages.first();
         let search_dirs = self.search_dirs();
-        let discovered_handle = guard.discovered_sid_handle();
-        let active_sessions_ref = Arc::clone(&self.active_sessions);
-        let peer_id_cb = req.peer.id.clone();
-        let cwd_cb = cwd.clone();
-        let store_cb = self.store.clone();
-        let ui_tx_cb = self.ui_tx.clone();
-        let on_session_discovered = move |sid: &str| {
-            let trimmed = sid.trim();
-            if trimmed.is_empty() {
-                return;
-            }
-            {
-                let mut disc = discovered_handle.lock().unwrap_or_else(|e| e.into_inner());
-                *disc = Some(trimmed.to_string());
-            }
-            {
-                let mut set = active_sessions_ref
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                set.insert((peer_id_cb.clone(), trimmed.to_string()));
-            }
-            emit_session_state_with(
-                store_cb.as_ref(),
-                ui_tx_cb.as_ref(),
-                &peer_id_cb,
-                trimmed,
-                cwd_cb.as_deref(),
-                RunState::Busy,
-            );
+        let on_session_discovered = |sid: &str| {
+            guard.set_actual_session_id(sid);
         };
 
         let elicitation_handler: Arc<dyn ElicitationHandler> = match self.elicitation_factory {
@@ -868,42 +860,13 @@ impl HarnessRuntimeAdapter for CodexRuntimeAdapter {
             .timeout_secs
             .map(Duration::from_secs)
             .unwrap_or(self.cli_timeout);
+        let mut turn_started = false;
         let turn_result = self
-            .run_turn(TurnInputs {
-                codex_bin: &codex_bin,
-                search_dirs: &search_dirs,
-                mode: &mode,
-                prompt: &prompt,
-                peer_id: &req.peer.id,
-                initial_session_id: &req.session_key,
-                room_id: Some(req.room_id.clone()),
-                message_id: first_msg.map(|m| m.id.clone()),
-                on_session_discovered: &on_session_discovered,
-                elicitation_handler: elicitation_handler.as_ref(),
-                timeout: effective_timeout,
-                skip_permissions: req.peer.permissions.skip_permissions,
-            })
-            .await;
-
-        let outcome = match turn_result {
-            Ok(outcome) => outcome,
-            Err(err)
-                if !req.is_new_session
-                    && matches!(req.strategy, SessionStrategy::Auto)
-                    && req.peer.permissions.allow_new_session
-                    && is_codex_missing_thread_error(&err.to_string()) =>
-            {
-                tracing::warn!(
-                    peer = %req.peer.id,
-                    stale_session = %req.session_key,
-                    error = %err,
-                    "codex thread missing on Auto dispatch; falling back to new session"
-                );
-                let fresh_mode = CodexCliMode::New { cwd: cwd.clone() };
-                self.run_turn(TurnInputs {
+            .run_turn(
+                TurnInputs {
                     codex_bin: &codex_bin,
                     search_dirs: &search_dirs,
-                    mode: &fresh_mode,
+                    mode: &mode,
                     prompt: &prompt,
                     peer_id: &req.peer.id,
                     initial_session_id: &req.session_key,
@@ -913,7 +876,44 @@ impl HarnessRuntimeAdapter for CodexRuntimeAdapter {
                     elicitation_handler: elicitation_handler.as_ref(),
                     timeout: effective_timeout,
                     skip_permissions: req.peer.permissions.skip_permissions,
-                })
+                },
+                &mut turn_started,
+            )
+            .await;
+
+        let outcome = match turn_result {
+            Ok(outcome) => outcome,
+            Err(err)
+                if !req.is_new_session
+                    && matches!(req.strategy, SessionStrategy::Auto)
+                    && req.peer.permissions.allow_new_session
+                    && !turn_started
+                    && is_codex_missing_thread_error(&err.to_string()) =>
+            {
+                tracing::warn!(
+                    peer = %req.peer.id,
+                    stale_session = %req.session_key,
+                    error = %err,
+                    "codex thread missing on Auto dispatch; falling back to new session"
+                );
+                let fresh_mode = CodexCliMode::New { cwd: cwd.clone() };
+                self.run_turn(
+                    TurnInputs {
+                        codex_bin: &codex_bin,
+                        search_dirs: &search_dirs,
+                        mode: &fresh_mode,
+                        prompt: &prompt,
+                        peer_id: &req.peer.id,
+                        initial_session_id: &req.session_key,
+                        room_id: Some(req.room_id.clone()),
+                        message_id: first_msg.map(|m| m.id.clone()),
+                        on_session_discovered: &on_session_discovered,
+                        elicitation_handler: elicitation_handler.as_ref(),
+                        timeout: effective_timeout,
+                        skip_permissions: req.peer.permissions.skip_permissions,
+                    },
+                    &mut turn_started,
+                )
                 .await?
             }
             Err(err) => return Err(err),
@@ -929,7 +929,11 @@ impl HarnessRuntimeAdapter for CodexRuntimeAdapter {
                     req.session_key.clone()
                 }
             });
-        guard.set_actual_session_id(actual_session_id.clone());
+        if !guard.set_actual_session_id(&actual_session_id) {
+            return Err(flock_core::FlockError::Internal(
+                "returned session is already active".into(),
+            ));
+        }
 
         // Anti-echo: if Codex already posted into the room via `flock_send` during this turn,
         // suppress duplicate stdout `direct_reply`.
@@ -1149,5 +1153,55 @@ mod tests {
             .with_binary_override(None, false);
         assert!(isolated.effective_extra_bin_dirs().is_empty());
         assert!(isolated.resolve_codex_binary().is_none());
+    }
+
+    #[test]
+    fn switching_sessions_restores_original_and_discovered_ids() {
+        let (tx, mut rx) = broadcast::channel(16);
+        let adapter = CodexRuntimeAdapter::new().with_ui_tx(tx);
+        let guard = adapter
+            .try_acquire_busy_guard("p", "old", None, false)
+            .unwrap();
+        assert!(guard.set_actual_session_id("fresh"));
+        drop(guard);
+        let mut idle = Vec::new();
+        while let Ok(WsUiEvent::SessionUpdated(s)) = rx.try_recv() {
+            if s.run_state == RunState::Idle {
+                idle.push(s.session_id);
+            }
+        }
+        idle.sort();
+        assert_eq!(idle, ["fresh", "old"]);
+    }
+
+    #[test]
+    fn discovery_collision_and_cancellation_release_only_owned_slots() {
+        let (tx, mut rx) = broadcast::channel(16);
+        let adapter = CodexRuntimeAdapter::new().with_ui_tx(tx);
+        let _other = adapter
+            .try_acquire_busy_guard("p", "taken", None, false)
+            .unwrap();
+        let guard = adapter
+            .try_acquire_busy_guard("p", "placeholder", None, true)
+            .unwrap();
+        assert!(guard.set_actual_session_id("first"));
+        assert!(guard.set_actual_session_id("second"));
+        assert!(guard.set_actual_session_id("first"));
+        assert!(!guard.set_actual_session_id("taken"));
+        drop(guard);
+        assert!(adapter.is_session_busy("p", "taken"));
+        for id in ["first", "second", "placeholder"] {
+            assert!(!adapter.is_session_busy("p", id));
+        }
+        for state in [RunState::Busy, RunState::Idle] {
+            for id in ["first", "second"] {
+                let WsUiEvent::SessionUpdated(s) = rx.try_recv().unwrap() else {
+                    panic!()
+                };
+                assert_eq!(s.session_id, id);
+                assert_eq!(s.run_state, state);
+            }
+        }
+        assert!(rx.try_recv().is_err());
     }
 }

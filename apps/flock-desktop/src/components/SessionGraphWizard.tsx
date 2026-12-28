@@ -1,5 +1,5 @@
 import type React from "react";
-import { sourceProgress, type SyncRunState } from "../features/sessiongraph/sync/model";
+import { sourceProgress, validIndexReport, type SyncRunState } from "../features/sessiongraph/sync/model";
 import { computeOrbitLayout } from "../features/sessiongraph/sync/model/orbit";
 import { SyncAlerts } from "../features/sessiongraph/sync/view/SyncAlerts";
 import { syncMetrics } from "../features/sessiongraph/sync/view/metrics";
@@ -106,7 +106,7 @@ function LegacyWizard(props: SessionGraphWizardProps) {
   const {
     stage, status, progress, selectedSources, discovered, setSelectedSources,
     toggleSource, selectedSummary, starting, canStart, handleStartSync,
-    discoverError, startError, runDiscovery, messages, online,
+    discoverError, startError, runDiscovery, messages, online, scanning,
   } = useSyncWizard(props);
   const { body: feedBodyRef, entries: feedEntries, onScroll: handleFeedScroll } =
     useFeed(stage === "syncing" || stage === "done" ? progress : null);
@@ -116,7 +116,8 @@ function LegacyWizard(props: SessionGraphWizardProps) {
   const hasSyncError = status.phase === "error";
   const stopped = !status.running && !isDone;
   const failures = isDone ? syncFailures(progress?.report).length : 0;
-  const doneColor = failures ? "var(--amber)" : "var(--green)";
+  const invalidReport = isDone && !!progress?.report && !validIndexReport(progress.report);
+  const doneColor = failures || invalidReport ? "var(--amber)" : "var(--green)";
   const ringColor = isDone ? doneColor : hasSyncError ? "var(--red)" : "var(--accent)";
   const pctLabel = pct === null ? "—" : pct + "%";
   const activePerSource: SessionGraphSourceProgress[] =
@@ -326,6 +327,14 @@ function LegacyWizard(props: SessionGraphWizardProps) {
                 </div>
               )}
 
+              {online && !discoverError && !discovered.some(row => row.available) && (
+                <div role="status">
+                  {messages.empty}{" "}
+                  <button type="button" className="btn" disabled={scanning || starting} onClick={runDiscovery}>
+                    {messages.rescan}
+                  </button>
+                </div>
+              )}
               <div className="sg-source-grid" role="group" aria-label={t.wizard.selectTitle}>
                 {discovered.map((src) => {
                   const disabled = !src.available || starting;
@@ -426,7 +435,7 @@ function LegacyWizard(props: SessionGraphWizardProps) {
                 }}
               >
                 <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                  {failures || hasSyncError ? (
+                  {failures || invalidReport || hasSyncError ? (
                     <TriangleAlert aria-hidden size={18} style={{ color: ringColor }} />
                   ) : isDone ? (
                     <CheckCircle2 size={18} style={{ color: "var(--green)" }} />
@@ -435,8 +444,8 @@ function LegacyWizard(props: SessionGraphWizardProps) {
                   )}
                   <div role="status" aria-live="polite" style={{ overflowWrap: "anywhere" }}>
                     <div style={{ fontWeight: 650, color: failures ? doneColor : undefined }}>
-                      {failures === 1 ? messages.partialOne : failures ? fmt(messages.partial, { count: failures }) : isDone ? t.wizard.doneTitle :
-                        hasSyncError ? messages.failed : stopped ? messages.stopped : t.wizard.syncingTitle}
+                      {invalidReport ? messages.invalidReport : failures === 1 ? messages.partialOne : failures ? fmt(messages.partial, { count: failures }) : isDone ? t.wizard.doneTitle :
+                        hasSyncError ? messages.failed : status.phase === "cancelled" ? messages.cancelled : stopped ? messages.stopped : t.wizard.syncingTitle}
                     </div>
                     <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
                       {fmt(t.wizard.syncingSubtitle, { phase: phaseLabel })}
@@ -444,7 +453,7 @@ function LegacyWizard(props: SessionGraphWizardProps) {
                     </div>
                   </div>
                 </div>
-                <span className={`pill ${failures ? "amber" : isDone ? "green" : hasSyncError ? "red" : stopped ? "slate" : "accent"}`}
+                <span className={`pill ${failures || invalidReport ? "amber" : isDone ? "green" : hasSyncError ? "red" : stopped ? "slate" : "accent"}`}
                   role="progressbar" aria-label={t.wizard.syncingTitle}
                   aria-valuemin={0} aria-valuemax={100} aria-valuenow={pct ?? undefined}>
                   {pctLabel}
@@ -500,7 +509,7 @@ function LegacyWizard(props: SessionGraphWizardProps) {
                       const midY = pos.y / 2 - (pos.y < 0 ? 16 : -16);
                       const pathD = `M ${pos.x} ${pos.y} Q ${pos.x / 2} ${midY} 0 0`;
                       const pathId = `sg-conduit-${sp.source}`;
-                      const isSourceDone = sp.status === "done" || isDone;
+                      const isSourceDone = sourceProgress(sp, isDone).done;
                       const isSourceActive = status.running && !isSourceDone &&
                         (sp.status === "parsing" || sp.status === "scanning");
                       const color = isSourceDone
@@ -587,7 +596,7 @@ function LegacyWizard(props: SessionGraphWizardProps) {
                     {/* Radial Source Nodes */}
                     {activePerSource.map((sp, idx) => {
                       const pos = orbit.nodes[idx];
-                      const isSourceDone = sp.status === "done" || isDone;
+                      const isSourceDone = sourceProgress(sp, isDone).done;
                       const isSourceActive = status.running && !isSourceDone &&
                         (sp.status === "parsing" || sp.status === "scanning");
                       const nodeColor = isSourceDone
@@ -776,7 +785,7 @@ function LegacyWizard(props: SessionGraphWizardProps) {
                 </div>
               </div>
 
-              {isDone && progress && <SyncReport progress={progress} classic />}
+              {status.terminal && progress && <SyncReport progress={progress} classic />}
             </>
           )}
     </ModalDialog>

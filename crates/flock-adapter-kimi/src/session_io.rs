@@ -26,6 +26,7 @@ pub(crate) struct JsonlReader<R> {
     line: Vec<u8>,
     line_limit: usize,
     seq: i64,
+    skipped_oversized: bool,
 }
 
 impl<R: Read> JsonlReader<R> {
@@ -41,7 +42,13 @@ impl<R: Read> JsonlReader<R> {
             line: Vec::new(),
             line_limit,
             seq: 0,
+            skipped_oversized: false,
         }
+    }
+
+    /// After EOF, distinguish a complete scan from a file or line budget cutoff.
+    pub(crate) fn is_complete(&self) -> bool {
+        !self.skipped_oversized && self.reader.get_ref().limit() > 0
     }
 
     pub(crate) fn next_line(&mut self) -> io::Result<Option<(i64, Cow<'_, str>)>> {
@@ -60,6 +67,7 @@ impl<R: Read> JsonlReader<R> {
             if self.line.last() == Some(&b'\n') {
                 self.line.pop();
             } else if n == self.line_limit + 2 {
+                self.skipped_oversized = true;
                 self.reader.skip_until(b'\n')?;
                 continue;
             }
@@ -76,6 +84,7 @@ impl<R: Read> JsonlReader<R> {
                 };
                 return Ok(Some((self.seq, String::from_utf8_lossy(bytes))));
             }
+            self.skipped_oversized = true;
         }
     }
 }
@@ -90,13 +99,16 @@ mod tests {
         assert_eq!(exact.next_line().unwrap().unwrap().1, "ab");
         assert_eq!(exact.next_line().unwrap().unwrap().1, "cd");
         assert!(exact.next_line().unwrap().is_none());
+        assert!(exact.is_complete());
         let mut truncated = JsonlReader::with_limits(&b"ab\ncdX\nmore"[..], 5, 8);
         assert_eq!(truncated.next_line().unwrap().unwrap().1, "ab");
         assert!(truncated.next_line().unwrap().is_none());
+        assert!(!truncated.is_complete());
         let mut full = JsonlReader::with_limits(&b"ab\ncd\nmore"[..], 6, 2);
         assert_eq!(full.next_line().unwrap().unwrap().1, "ab");
         assert_eq!(full.next_line().unwrap().unwrap().1, "cd");
         assert!(full.next_line().unwrap().is_none());
+        assert!(!full.is_complete());
     }
 
     #[test]
@@ -108,7 +120,9 @@ mod tests {
             assert_eq!((seq, line.as_ref()), (expected, text));
         }
         assert!(lines.next_line().unwrap().is_none());
+        assert!(!lines.is_complete());
         let mut cut = JsonlReader::with_limits(&b"very long\nok\n"[..], 8, 2);
         assert!(cut.next_line().unwrap().is_none());
+        assert!(!cut.is_complete());
     }
 }

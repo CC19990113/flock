@@ -47,7 +47,7 @@ test("a simulated update keeps its version, asset, notes and progress visible", 
       currentVersion: "0.3.7",
       latestVersion: "0.3.8",
       hasUpdate: true,
-      releaseUrl: "https://example.invalid/release",
+      releaseUrl: "https://github.com/CC19990113/flock/releases/tag/v0.3.8",
       notes: "Synthetic release notes",
       assetName: "Flock-Desktop-synthetic.msi",
       assetSize: 2 * 1024 * 1024,
@@ -66,7 +66,8 @@ test("a simulated update keeps its version, asset, notes and progress visible", 
   });
   expect(html).toContain("0.3.8");
   expect(html).toContain("Flock-Desktop-synthetic.msi");
-  expect(html).toContain("Synthetic download");
+  expect(html).toMatch(/Downloading update|正在下载更新/);
+  expect(html).not.toContain("Synthetic download");
   expect(html).toContain("35%");
   expect(html).toMatch(/Show Release Notes|查看更新说明/);
 });

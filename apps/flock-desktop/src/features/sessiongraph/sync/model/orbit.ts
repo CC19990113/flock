@@ -6,12 +6,16 @@ const GAP = 8;
 const STROKE = 2;
 const PADDING = 10;
 const CORE_RADIUS = 82;
-const segmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+const segmenter = typeof Intl.Segmenter === "function"
+  ? new Intl.Segmenter(undefined, { granularity: "grapheme" }) : null;
 
 function fitText(text: string, size: number, max: number) {
   let width = 0;
   let label = "";
-  for (const { segment, index } of segmenter.segment(text)) {
+  // Older webviews still iterate complete Unicode code points.
+  for (const part of segmenter?.segment(text) ?? text) {
+    const segment = typeof part === "string" ? part : part.segment;
+    const index = label.length;
     // Count a whole emoji cluster as one glyph. Leave room for the ellipsis
     // before adding a non-final glyph so a truncation can never spill out.
     const units = /^[\x20-\x7e]$/.test(segment)

@@ -47,8 +47,8 @@ pub use scan::{
     source_key,
 };
 pub use work_record::{
-    read_work_record_with_config, read_work_record_with_scanners, WorkRecordRequest,
-    WorkRecordResult, WorkRecordStep, WorkStepKind,
+    WorkRecordRequest, WorkRecordResult, WorkRecordStep, WorkStepKind,
+    read_work_record_with_config, read_work_record_with_scanners,
 };
 
 pub use write::{
@@ -263,6 +263,65 @@ pub struct IndexProgress {
     pub recent_item: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+struct SourceScanDiagnostics {
+    health: ScanHealth,
+    issues: Vec<ScanIssue>,
+    discovered: usize,
+    successful_sessions: usize,
+}
+
+impl SourceScanDiagnostics {
+    fn is_degraded(&self) -> bool {
+        !self.issues.is_empty() || !self.health.is_healthy() && self.health != ScanHealth::Empty
+    }
+
+    fn record_processing_issue(&mut self, path: &str, message: String) {
+        let health = if self.discovered > 0 {
+            ScanHealth::Partial
+        } else {
+            ScanHealth::IoError
+        };
+        if self.health.is_healthy() || self.health == ScanHealth::Empty {
+            self.health = health;
+        }
+        self.issues.push(ScanIssue {
+            path: PathBuf::from(path),
+            health: ScanHealth::IoError,
+            message,
+        });
+    }
+
+    fn display(&self, source: &str) -> String {
+        let details = self
+            .issues
+            .iter()
+            .map(|issue| {
+                let path = if issue.path.as_os_str().is_empty() {
+                    "<source>".to_owned()
+                } else {
+                    issue.path.display().to_string()
+                };
+                format!("{path} [{:?}]: {}", issue.health, issue.message)
+            })
+            .collect::<Vec<_>>();
+        let detail = if details.is_empty() {
+            "scanner did not verify scan completeness".to_owned()
+        } else {
+            details.join("; ")
+        };
+        format!("{source} ({:?}): {detail}", self.health)
+    }
+
+    fn progress_status(&self, source: &str, normal: &str) -> String {
+        if !self.is_degraded() {
+            return normal.to_owned();
+        }
+        let status = format!("degraded({:?}): {}", self.health, self.display(source));
+        status.chars().take(240).collect()
+    }
+}
+
 /// Unified query request supporting all sessiongraph operations:
 /// `search` (default), `recall`, `session`, `event`, `trace`, `timeline`, `workspaces`, `status`, `touched`, `index`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -380,7 +439,11 @@ impl SessionGraphEngine {
     /// Replaces any registered scanner with the same `source_id`, or appends `scanner`.
     pub fn replace_scanner(&mut self, scanner: Box<dyn SessionSourceScanner>) {
         let target_id = scanner.source_id();
-        if let Some(slot) = self.scanners.iter_mut().find(|s| s.source_id() == target_id) {
+        if let Some(slot) = self
+            .scanners
+            .iter_mut()
+            .find(|s| s.source_id() == target_id)
+        {
             *slot = scanner;
         } else {
             self.scanners.push(scanner);
@@ -561,6 +624,8 @@ impl SessionGraphEngine {
         let mut workspace_sources: Vec<&'static str> = Vec::new();
         let mut failed: Vec<FailedSession> = Vec::new();
         let mut complete = HashSet::new();
+        let mut source_diagnostics: HashMap<String, SourceScanDiagnostics> = HashMap::new();
+        let previous_sessions = previous_state.as_ref().map(|state| &state.sessions);
         for (idx, scanner) in active_list.iter().enumerate() {
             let sid = scanner.source_id();
             if !ws_scoped {
@@ -581,29 +646,64 @@ impl SessionGraphEngine {
                 recent_item: None,
             });
 
-            let outcome = scanner.scan_for_index(
-                &self.config,
-                previous_state.as_ref().map(|state| &state.sessions),
-            );
-            if outcome.is_complete() {
+            let outcome = scanner.scan_for_index(&self.config, previous_sessions);
+            // A disabled built-in with no indexed rows has nothing to reconcile.
+            // Never suppress a missing configured root or a source with old data.
+            let disabled = match sid {
+                "dsh" => self.config.dsh_sessions_root.is_none(),
+                "antigravity" => self.config.antigravity_root.is_none(),
+                "flock_rooms" => self.config.flock_db_path.is_none(),
+                _ => false,
+            };
+            if disabled
+                && outcome.health == ScanHealth::RootMissing
+                && outcome.root.is_none()
+                && outcome.items.is_empty()
+                && scanner.root_path(&self.config).is_none()
+                && !previous_sessions.is_some_and(|rows| rows.values().any(|row| row.source == sid))
+            {
+                per_source_meta[idx].status = "done".to_owned();
+                continue;
+            }
+            let outcome_complete = outcome.is_complete();
+            let mut diagnostics = SourceScanDiagnostics {
+                health: outcome.health,
+                issues: outcome.issues.clone(),
+                discovered: outcome.items.len(),
+                successful_sessions: 0,
+            };
+            if outcome_complete {
                 complete.insert(sid);
             } else {
-                for issue in outcome.issues {
-                    if !issue.path.as_os_str().is_empty() {
-                        failed.push(FailedSession {
-                            path: issue.path.display().to_string(),
-                            reason: truncate_reason(&issue.message),
-                        });
-                    }
+                if diagnostics.issues.is_empty() {
+                    diagnostics.issues.push(ScanIssue {
+                        path: scanner.root_path(&self.config).unwrap_or_default(),
+                        health: outcome.health,
+                        message: "scanner reported an incomplete scan without an issue detail"
+                            .to_owned(),
+                    });
+                }
+                for issue in &diagnostics.issues {
+                    let path = if issue.path.as_os_str().is_empty() {
+                        sid.to_owned()
+                    } else {
+                        issue.path.display().to_string()
+                    };
+                    failed.push(FailedSession {
+                        path,
+                        reason: truncate_reason(&format!("{sid} ({:?}): {}", issue.health, issue.message)),
+                    });
                 }
             }
             let items = outcome.items;
             let scanned_len = items.len();
+            diagnostics.discovered = scanned_len;
+            source_diagnostics.insert(sid.to_owned(), diagnostics.clone());
             per_source_meta[idx].discovered = scanned_len;
             per_source_meta[idx].status = if items.is_empty() {
-                "done".to_owned()
+                diagnostics.progress_status(sid, "done")
             } else {
-                "parsing".to_owned()
+                diagnostics.progress_status(sid, "parsing")
             };
             discovered_items.extend(items);
 
@@ -641,12 +741,17 @@ impl SessionGraphEngine {
                 && (item.size as u64) > max_file_bytes
                 && matches!(item.payload, DiscoveredPayload::File(_))
             {
+                let reason = format!(
+                    "session log is {} bytes, over maxFileBytes ({})",
+                    item.size, max_file_bytes
+                );
+                if let Some(diagnostics) = source_diagnostics.get_mut(item.source) {
+                    diagnostics.record_processing_issue(&item.source_path, reason.clone());
+                }
+                complete.remove(item.source);
                 failed.push(FailedSession {
                     path: item.source_path.clone(),
-                    reason: truncate_reason(&format!(
-                        "session log is {} bytes, over maxFileBytes ({})",
-                        item.size, max_file_bytes
-                    )),
+                    reason: truncate_reason(&format!("{}: {reason}", item.source)),
                 });
                 continue;
             }
@@ -662,9 +767,12 @@ impl SessionGraphEngine {
                 Ok(None) => true,
                 Err(error) => {
                     complete.remove(item.source);
+                    if let Some(diagnostics) = source_diagnostics.get_mut(item.source) {
+                        diagnostics.record_processing_issue(&item.source_path, error.to_string());
+                    }
                     failed.push(FailedSession {
                         path: item.source_path.clone(),
-                        reason: truncate_reason(&error.to_string()),
+                        reason: truncate_reason(&format!("{}: {error}", item.source)),
                     });
                     continue;
                 }
@@ -689,10 +797,12 @@ impl SessionGraphEngine {
         let total_pending = pending.len();
         let processed_total = AtomicUsize::new(0);
         let entries_total = AtomicUsize::new(0);
-        let per_source_processed: Vec<AtomicUsize> =
-            (0..active_list.len()).map(|_| AtomicUsize::new(0)).collect();
-        let per_source_entries: Vec<AtomicUsize> =
-            (0..active_list.len()).map(|_| AtomicUsize::new(0)).collect();
+        let per_source_processed: Vec<AtomicUsize> = (0..active_list.len())
+            .map(|_| AtomicUsize::new(0))
+            .collect();
+        let per_source_entries: Vec<AtomicUsize> = (0..active_list.len())
+            .map(|_| AtomicUsize::new(0))
+            .collect();
         let emit_throttle = Mutex::new((Instant::now(), 0usize));
 
         let outcomes: Vec<std::result::Result<ParsedSession, String>> = self.pool.install(|| {
@@ -744,10 +854,7 @@ impl SessionGraphEngine {
                                 },
                                 s.id.as_str(),
                             ),
-                            Err(_) => (
-                                item.workspace_fallback.as_str(),
-                                item.id_fallback.as_str(),
-                            ),
+                            Err(_) => (item.workspace_fallback.as_str(), item.id_fallback.as_str()),
                         };
                         let ws_short = workspace_short_label(ws_full);
                         let recent = format!("[{}] {} · {}", item.source, ws_short, sid);
@@ -792,9 +899,13 @@ impl SessionGraphEngine {
             let mut session = match outcome {
                 Ok(session) => session,
                 Err(reason) => {
+                    complete.remove(item.source);
+                    if let Some(diagnostics) = source_diagnostics.get_mut(item.source) {
+                        diagnostics.record_processing_issue(&item.source_path, reason.clone());
+                    }
                     failed.push(FailedSession {
                         path: item.source_path.clone(),
-                        reason: truncate_reason(&reason),
+                        reason: truncate_reason(&format!("{}: {reason}", item.source)),
                     });
                     continue;
                 }
@@ -804,6 +915,11 @@ impl SessionGraphEngine {
             }
             if scoped && !in_scope(&opts, &session.cwd, &session.id) {
                 continue;
+            }
+            if !session.id.trim().is_empty()
+                && let Some(diagnostics) = source_diagnostics.get_mut(item.source)
+            {
+                diagnostics.successful_sessions += 1;
             }
             match by_id.get(&session.id).copied() {
                 Some(index) => {
@@ -881,10 +997,75 @@ impl SessionGraphEngine {
                 discovered: base.discovered,
                 processed: per_source_processed[i].load(Ordering::Relaxed),
                 entries: per_source_entries[i].load(Ordering::Relaxed),
-                status: "done".to_owned(),
+                status: source_diagnostics.get(&base.source).map_or_else(
+                    || "done".to_owned(),
+                    |d| d.progress_status(&base.source, "done"),
+                ),
             })
             .collect();
         let final_entries_parsed = entries_total.load(Ordering::Relaxed);
+        if !ws_scoped {
+            workspace_sources.extend(complete.iter().copied());
+        }
+        let incomplete = previous_state.as_ref().is_some_and(|snapshot| {
+            snapshot.sessions.values().any(|row| {
+                active_scanners.contains_key(row.source.as_str())
+                    && !complete.contains(row.source.as_str())
+            })
+        });
+        let legacy_upgrade = previous.is_none()
+            && previous_state
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.schema_version < SCHEMA_VERSION);
+        if legacy_upgrade {
+            let degraded: Vec<_> = source_diagnostics
+                .iter()
+                .filter(|(_, diagnostics)| diagnostics.is_degraded())
+                .collect();
+            if !degraded.is_empty() {
+                let summary = degraded
+                    .iter()
+                    .map(|(source, diagnostics)| diagnostics.display(source))
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                let mild_single_source = degraded.len() == 1
+                    && degraded[0].1.health == ScanHealth::Partial
+                    && degraded[0].1.successful_sessions > 0;
+                if opts.force {
+                    tracing::warn!(
+                        sources = %summary,
+                        "Explicit force=true permits destructive legacy SessionGraph migration"
+                    );
+                } else if mild_single_source {
+                    tracing::warn!(
+                        sources = %summary,
+                        "Proceeding with legacy SessionGraph migration after a single partial source scan"
+                    );
+                } else {
+                    let reason =
+                        format!("incomplete source scan, retaining legacy index: {summary}");
+                    on_progress(IndexProgress {
+                        phase: "blocked".to_owned(),
+                        phase_progress: None,
+                        current_source: None,
+                        current_workspace: None,
+                        current_session_id: None,
+                        total_sessions: total_pending,
+                        processed_sessions: total_pending,
+                        entries_indexed: final_entries_parsed,
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        per_source: final_per_source,
+                        recent_item: Some(truncate_reason(&reason)),
+                    });
+                    return Err(SessionGraphError::Io(reason));
+                }
+            } else if incomplete {
+                return Err(SessionGraphError::Io(
+                    "incomplete source scan, retaining legacy index: source health details unavailable"
+                        .to_owned(),
+                ));
+            }
+        }
 
         on_progress(IndexProgress {
             phase: "writing".to_owned(),
@@ -904,22 +1085,6 @@ impl SessionGraphEngine {
             )),
         });
 
-        if !ws_scoped {
-            workspace_sources.extend(complete.iter().copied());
-        }
-        // A partial scan is never evidence of deletion, even on a forced rebuild.
-        // Legacy rows cannot be copied into v7, so keep the old database intact.
-        let incomplete = previous_state.as_ref().is_some_and(|snapshot| {
-            snapshot.sessions.values().any(|row| {
-                active_scanners.contains_key(row.source.as_str())
-                    && !complete.contains(row.source.as_str())
-            })
-        });
-        if incomplete && previous.is_none() {
-            return Err(SessionGraphError::Io(
-                "incomplete source scan, retaining legacy index".into(),
-            ));
-        }
         let preserve_existing = previous.is_some()
             && (incomplete
                 || !failed.is_empty()
@@ -1363,10 +1528,7 @@ pub fn is_forbidden_dsh_index_path(path: &Path) -> bool {
     )
 }
 
-pub(crate) fn ensure_safe_index_path(
-    path: &Path,
-    dsh_sessions_root: Option<&Path>,
-) -> Result<()> {
+pub(crate) fn ensure_safe_index_path(path: &Path, dsh_sessions_root: Option<&Path>) -> Result<()> {
     if path.as_os_str().is_empty() {
         return Err(SessionGraphError::InvalidRequest(
             "index_path is required".to_owned(),
@@ -1408,11 +1570,114 @@ mod tests {
     use std::fs;
     use std::path::Path;
 
-    use rusqlite::{params, Connection, OptionalExtension};
-    use serde_json::{json, Value};
+    use rusqlite::{Connection, OptionalExtension, params};
+    use serde_json::{Value, json};
     use tempfile::TempDir;
 
     use super::*;
+
+    #[derive(Clone, Default)]
+    struct MigrationWarnings(Arc<Mutex<Vec<String>>>);
+
+    impl tracing::Subscriber for MigrationWarnings {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() == tracing::Level::WARN
+        }
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut fields = String::new();
+            event.record(&mut |_: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                fields.push_str(&format!("{value:?} "));
+            });
+            self.0.lock().unwrap().push(fields);
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    struct OutcomeScanner {
+        source: &'static str,
+        outcome: ScanOutcome<DiscoveredSession>,
+    }
+
+    impl SessionSourceScanner for OutcomeScanner {
+        fn source_id(&self) -> &'static str {
+            self.source
+        }
+
+        fn scan(&self, _config: &SessionGraphConfig) -> Vec<DiscoveredSession> {
+            self.outcome.items.clone()
+        }
+
+        fn scan_with_health(&self, _config: &SessionGraphConfig) -> ScanOutcome<DiscoveredSession> {
+            self.outcome.clone()
+        }
+
+        fn parse(
+            &self,
+            _discovered: &DiscoveredSession,
+            _limits: &ParseLimits,
+        ) -> std::result::Result<ParsedSession, String> {
+            Err("unreadable session transcript".to_owned())
+        }
+    }
+
+    fn outcome_session(source: &'static str) -> DiscoveredSession {
+        DiscoveredSession {
+            source,
+            source_path: format!("new/{source}/session"),
+            session_dir: PathBuf::from("new"),
+            file_path: PathBuf::from("new/session"),
+            workspace_fallback: "/workspace".to_owned(),
+            id_fallback: format!("session-{source}"),
+            mtime: 10,
+            size: 1,
+            payload: DiscoveredPayload::Preparsed(ParsedSession {
+                id: format!("session-{source}"),
+                cwd: "/workspace".to_owned(),
+                created_at: 10,
+                last_at: 20,
+                title: Some("health test".to_owned()),
+                parent_session: None,
+                origin: Some(source.to_owned()),
+                agent_preset: None,
+                turns: 1,
+                entries: vec![ParsedEntry {
+                    seq: 1,
+                    time: 10,
+                    turn: Some(1),
+                    kind: "user",
+                    text: "session graph health test".to_owned(),
+                    clipped: false,
+                }],
+            }),
+        }
+    }
+
+    fn issue(path: &str, health: ScanHealth, message: &str) -> ScanIssue {
+        ScanIssue {
+            path: PathBuf::from(path),
+            health,
+            message: message.to_owned(),
+        }
+    }
+
+    fn add_v4_source_row(index_path: &Path, source: &str) {
+        let conn = Connection::open(index_path).unwrap();
+        conn.execute(
+            "INSERT INTO session (id, source, workspace, title, created_at, last_at, turns, entries, source_path, source_mtime, source_size)
+             VALUES (?1, ?2, '/workspace', 'legacy', 1, 2, 1, 1, ?3, 1, 1)",
+            params![format!("legacy-{source}"), source, format!("old/{source}")],
+        )
+        .unwrap();
+    }
 
     fn write_zstd_jsonl(path: &Path, records: &[Value]) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1455,7 +1720,12 @@ mod tests {
 
         // 1. Direct helper checks against explicit roots (index.db + -wal / -shm / traversal / symlink)
         for root in [fake_home.join(".dsh"), fake_dsh.clone()] {
-            for name in ["index.db", "index.db-wal", "index.db-shm", "index.db-journal"] {
+            for name in [
+                "index.db",
+                "index.db-wal",
+                "index.db-shm",
+                "index.db-journal",
+            ] {
                 assert!(
                     is_forbidden_dsh_index_path_with_roots(
                         &root.join("sessiongraph").join(name),
@@ -2127,16 +2397,18 @@ mod tests {
         assert!(phases.contains(&"parsing"));
         assert!(phases.contains(&"writing"));
         assert_eq!(phases.last().copied(), Some("done"));
-        assert!(recorded
-            .iter()
-            .any(|e| e.recent_item.as_deref() == Some("[dsh] flock · sess-abc123")));
-        assert!(recorded
-            .iter()
-            .any(|e| e.phase == "writing"
+        assert!(
+            recorded
+                .iter()
+                .any(|e| e.recent_item.as_deref() == Some("[dsh] flock · sess-abc123"))
+        );
+        assert!(recorded.iter().any(|e| {
+            e.phase == "writing"
                 && e.phase_progress.is_some()
                 && e.recent_item
                     .as_deref()
-                    .is_some_and(|line| line.starts_with("[sqlite] "))));
+                    .is_some_and(|line| line.starts_with("[sqlite] "))
+        }));
 
         // A companion transcript can appear or disappear while the primary remains unchanged.
         let full = ag_logs.join("transcript_full.jsonl");
@@ -2170,10 +2442,22 @@ mod tests {
 
     #[test]
     fn matches_workspace_handles_unix_and_windows_trailing_separators() {
-        assert!(matches_workspace(Some(r"C:\Users\dev\proj\"), r"C:\Users\dev\proj"));
-        assert!(!matches_workspace(Some(r"C:\Users\dev\proj\"), r"C:\Users\dev\proj\sub"));
-        assert!(matches_workspace(Some(r"C:\Users\dev\proj"), r"C:\Users\dev\proj\sub"));
-        assert!(matches_workspace(Some("/Users/dev/proj/"), "/Users/dev/proj"));
+        assert!(matches_workspace(
+            Some(r"C:\Users\dev\proj\"),
+            r"C:\Users\dev\proj"
+        ));
+        assert!(!matches_workspace(
+            Some(r"C:\Users\dev\proj\"),
+            r"C:\Users\dev\proj\sub"
+        ));
+        assert!(matches_workspace(
+            Some(r"C:\Users\dev\proj"),
+            r"C:\Users\dev\proj\sub"
+        ));
+        assert!(matches_workspace(
+            Some("/Users/dev/proj/"),
+            "/Users/dev/proj"
+        ));
     }
 
     #[test]
@@ -2339,7 +2623,8 @@ mod tests {
         fs::create_dir_all(scratch_log.parent().unwrap()).unwrap();
         fs::write(
             &scratch_log,
-            serde_json::json!({"type":"user","timestamp":"2026-01-01T00:00:00Z","content":"hi"}).to_string(),
+            serde_json::json!({"type":"user","timestamp":"2026-01-01T00:00:00Z","content":"hi"})
+                .to_string(),
         )
         .unwrap();
 
@@ -2357,7 +2642,12 @@ mod tests {
         cfg.antigravity_root = Some(brain);
         cfg.dsh_sessions_root = Some(dsh_root);
         let engine = SessionGraphEngine::new(cfg);
-        engine.index(IndexRequest { force: true, ..Default::default() }).unwrap();
+        engine
+            .index(IndexRequest {
+                force: true,
+                ..Default::default()
+            })
+            .unwrap();
 
         // 1. All workspaces exclude Antigravity scratch & sentinel "antigravity".
         let all = engine
@@ -2367,10 +2657,17 @@ mod tests {
             })
             .unwrap();
         let ws_list = all["workspaces"].as_array().unwrap();
-        let paths: Vec<&str> = ws_list.iter().filter_map(|w| w["workspace"].as_str()).collect();
+        let paths: Vec<&str> = ws_list
+            .iter()
+            .filter_map(|w| w["workspace"].as_str())
+            .collect();
         assert!(paths.contains(&"/Users/dev/flock-app"));
         assert!(paths.contains(&"/Users/dev/other-proj"));
-        assert!(!paths.iter().any(|p| p.contains("scratch") || *p == "antigravity"));
+        assert!(
+            !paths
+                .iter()
+                .any(|p| p.contains("scratch") || *p == "antigravity")
+        );
 
         // 2. Source filter returns only antigravity registered workspace with metadata.
         let agy_only = engine
@@ -2397,7 +2694,10 @@ mod tests {
             })
             .unwrap();
         assert_eq!(filtered["total"], 1);
-        assert_eq!(filtered["workspaces"][0]["workspace"], "/Users/dev/other-proj");
+        assert_eq!(
+            filtered["workspaces"][0]["workspace"],
+            "/Users/dev/other-proj"
+        );
     }
 
     #[test]
@@ -2568,6 +2868,316 @@ mod tests {
             params![tokenize::joined("v4 历史内容检索测试")],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn v4_migration_explicit_force_allows_multiple_degraded_sources_and_warns() {
+        let tmp = TempDir::new().unwrap();
+        let index_path = tmp.path().join("sessiongraph.db");
+        create_v4_db(
+            &index_path,
+            "legacy-mock",
+            "mock",
+            "/workspace",
+            "old/mock",
+            1,
+            1,
+        );
+        add_v4_source_row(&index_path, "locked");
+        let locked = OutcomeScanner {
+            source: "locked",
+            outcome: ScanOutcome::from_parts(
+                Vec::new(),
+                vec![issue("/locked", ScanHealth::PermissionDenied, "directory denied")],
+                Some(PathBuf::from("/locked")),
+            ),
+        };
+        let item = outcome_session("mock");
+        let scanner = OutcomeScanner {
+            source: "mock",
+            outcome: ScanOutcome::from_parts(
+                vec![item],
+                vec![issue(
+                    "/scan/mock/locked",
+                    ScanHealth::SharingViolation,
+                    "scan lock",
+                )],
+                Some(PathBuf::from("/scan/mock")),
+            ),
+        };
+        let engine = SessionGraphEngine::with_scanners(
+            SessionGraphConfig::isolated(&index_path),
+            vec![Box::new(scanner), Box::new(locked)],
+        );
+        let blocked = engine.index(IndexRequest::default()).unwrap_err().to_string();
+        assert!(blocked.contains("mock (Partial)"), "{blocked}");
+        assert!(blocked.contains("locked (PermissionDenied)"), "{blocked}");
+        let warnings = MigrationWarnings::default();
+        let _guard = tracing::subscriber::set_default(warnings.clone());
+        let progress = Mutex::new(Vec::new());
+        let report = engine
+            .index_with_progress(
+                IndexRequest {
+                    force: true,
+                    ..Default::default()
+                },
+                |update| progress.lock().unwrap().push(update),
+            )
+            .unwrap();
+
+        assert_eq!(report.sessions, 1);
+        assert_eq!(
+            write::read_schema_version(&Connection::open(index_path).unwrap()),
+            Some(7)
+        );
+        let progress = progress.into_inner().unwrap();
+        let final_progress = progress.last().unwrap();
+        assert_eq!(final_progress.phase, "done");
+        assert!(
+            final_progress.per_source[0]
+                .status
+                .contains("degraded(Partial)")
+        );
+        assert!(final_progress.per_source[0].status.contains("scan lock"));
+        assert!(final_progress.per_source[1].status.contains("degraded(PermissionDenied)"));
+        assert!(warnings.0.lock().unwrap().iter().any(|msg| {
+            msg.contains("force=true") && msg.contains("scan lock") && msg.contains("directory denied")
+        }));
+    }
+
+    #[test]
+    fn v4_migration_allows_single_partial_source_with_successful_parse() {
+        let tmp = TempDir::new().unwrap();
+        let index_path = tmp.path().join("sessiongraph.db");
+        create_v4_db(
+            &index_path,
+            "legacy-mock",
+            "mock",
+            "/workspace",
+            "old/mock",
+            1,
+            1,
+        );
+        let scanner = OutcomeScanner {
+            source: "mock",
+            outcome: ScanOutcome::from_parts(
+                vec![outcome_session("mock")],
+                vec![issue(
+                    "/scan/mock/one",
+                    ScanHealth::IoError,
+                    "one unreadable entry",
+                )],
+                Some(PathBuf::from("/scan/mock")),
+            ),
+        };
+        let engine = SessionGraphEngine::with_scanners(
+            SessionGraphConfig::isolated(&index_path),
+            vec![Box::new(scanner)],
+        );
+        let warnings = MigrationWarnings::default();
+        let _guard = tracing::subscriber::set_default(warnings.clone());
+        let progress = Mutex::new(Vec::new());
+        let report = engine
+            .index_with_progress(IndexRequest::default(), |update| progress.lock().unwrap().push(update))
+            .unwrap();
+
+        assert_eq!(report.sessions, 1);
+        assert_eq!(
+            write::read_schema_version(&Connection::open(index_path).unwrap()),
+            Some(7)
+        );
+        assert!(warnings.0.lock().unwrap().iter().any(|msg| {
+            msg.contains("single partial source") && msg.contains("one unreadable entry")
+        }));
+        let progress = progress.into_inner().unwrap();
+        assert!(
+            progress.last().unwrap().per_source[0]
+                .status
+                .contains("degraded(Partial)")
+        );
+    }
+
+    #[test]
+    fn v4_migration_blocks_multiple_degraded_sources_and_lists_each_reason() {
+        let tmp = TempDir::new().unwrap();
+        let index_path = tmp.path().join("sessiongraph.db");
+        create_v4_db(
+            &index_path,
+            "legacy-alpha",
+            "alpha",
+            "/workspace",
+            "old/alpha",
+            1,
+            1,
+        );
+        add_v4_source_row(&index_path, "beta");
+        let scanners: Vec<Box<dyn SessionSourceScanner>> = vec![
+            Box::new(OutcomeScanner {
+                source: "alpha",
+                outcome: ScanOutcome::from_parts(
+                    vec![outcome_session("alpha")],
+                    vec![issue(
+                        "/scan/alpha/item",
+                        ScanHealth::IoError,
+                        "alpha read failed",
+                    )],
+                    Some(PathBuf::from("/scan/alpha")),
+                ),
+            }),
+            Box::new(OutcomeScanner {
+                source: "beta",
+                outcome: ScanOutcome::from_parts(
+                    Vec::new(),
+                    vec![issue(
+                        "/scan/beta",
+                        ScanHealth::PermissionDenied,
+                        "beta denied",
+                    )],
+                    Some(PathBuf::from("/scan/beta")),
+                ),
+            }),
+        ];
+        let engine =
+            SessionGraphEngine::with_scanners(SessionGraphConfig::isolated(&index_path), scanners);
+        let progress = Mutex::new(Vec::new());
+        let error = engine
+            .index_with_progress(IndexRequest::default(), |update| progress.lock().unwrap().push(update))
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("alpha (Partial)"), "{error}");
+        assert!(error.contains("alpha read failed"), "{error}");
+        assert!(error.contains("beta (PermissionDenied)"), "{error}");
+        assert!(error.contains("beta denied"), "{error}");
+        assert_eq!(
+            write::read_schema_version(&Connection::open(&index_path).unwrap()),
+            Some(4)
+        );
+        let progress = progress.into_inner().unwrap();
+        assert_eq!(progress.last().unwrap().phase, "blocked");
+        assert!(progress.last().unwrap().per_source.iter().any(|source| {
+            source.source == "beta" && source.status.contains("degraded(PermissionDenied)")
+        }));
+    }
+
+    #[test]
+    fn v4_migration_blocks_unverified_and_partial_source_without_successful_parse() {
+        for (source, health, issue_message) in [
+            (
+                "unverified",
+                ScanHealth::Unverified,
+                "scanner health unavailable",
+            ),
+            (
+                "empty_partial",
+                ScanHealth::Partial,
+                "no valid sessions parsed",
+            ),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let index_path = tmp.path().join("sessiongraph.db");
+            create_v4_db(
+                &index_path,
+                &format!("legacy-{source}"),
+                source,
+                "/workspace",
+                &format!("old/{source}"),
+                1,
+                1,
+            );
+            let issues = if health == ScanHealth::Unverified {
+                vec![issue(
+                    "/scan/unverified",
+                    ScanHealth::Unverified,
+                    issue_message,
+                )]
+            } else {
+                vec![issue("/scan/empty", ScanHealth::IoError, issue_message)]
+            };
+            let outcome = ScanOutcome {
+                items: Vec::new(),
+                health,
+                issues,
+                root: Some(PathBuf::from(format!("/scan/{source}"))),
+            };
+            let engine = SessionGraphEngine::with_scanners(
+                SessionGraphConfig::isolated(&index_path),
+                vec![Box::new(OutcomeScanner { source, outcome })],
+            );
+            let error = engine
+                .index(IndexRequest::default())
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(source), "{error}");
+            assert!(error.contains(&format!("{health:?}")), "{error}");
+            assert!(error.contains(issue_message), "{error}");
+            assert_eq!(
+                write::read_schema_version(&Connection::open(&index_path).unwrap()),
+                Some(4)
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_migration_protects_missing_roots_with_old_rows_or_configuration() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("index.db");
+        create_v4_db(&path, "legacy", "dsh", "/ws", "old/session", 1, 1);
+        let mut cfg = SessionGraphConfig::isolated(&path);
+        cfg.antigravity_root = Some(tmp.path().join("missing"));
+        let engine = SessionGraphEngine::new(cfg);
+        let error = engine.index(IndexRequest::default()).unwrap_err().to_string();
+        assert!(error.contains("dsh (RootMissing)"), "{error}");
+        assert!(error.contains("antigravity (RootMissing)"), "{error}");
+        assert!(!error.contains("flock_rooms"), "{error}");
+        assert_eq!(write::read_index_state(&path).unwrap().schema_version, 4);
+    }
+
+    #[test]
+    fn legacy_migration_v5_v6_blocks_failed_parse_then_rebuilds_after_recovery() {
+        for version in [5, 6] {
+            let tmp = TempDir::new().unwrap();
+            let path = tmp.path().join("index.db");
+            // The legacy snapshot reader uses the same session columns in v4 through v6.
+            create_v4_db(&path, "legacy", "mock", "/ws", "old/session", 1, 1);
+            Connection::open(&path)
+                .unwrap()
+                .execute(
+                    "UPDATE meta SET value = ?1 WHERE key = 'schema_version'",
+                    [version.to_string()],
+                )
+                .unwrap();
+            let mut item = outcome_session("mock");
+            item.payload = DiscoveredPayload::File(item.file_path.clone());
+            let mut engine = SessionGraphEngine::with_scanners(
+                SessionGraphConfig::isolated(&path),
+                vec![Box::new(OutcomeScanner {
+                    source: "mock",
+                    outcome: ScanOutcome::from_parts(vec![item], Vec::new(), None),
+                })],
+            );
+            let progress = Mutex::new(Vec::new());
+            let error = engine
+                .index_with_progress(IndexRequest::default(), |p| progress.lock().unwrap().push(p))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("mock (Partial)"), "{error}");
+            assert!(error.contains("unreadable session transcript"), "{error}");
+            let events = progress.into_inner().unwrap();
+            let last = events.last().unwrap();
+            assert_eq!(last.phase, "blocked");
+            assert!(last.per_source[0].status.contains("degraded(Partial)"));
+            let old = write::read_index_state(&path).unwrap();
+            assert_eq!(old.schema_version, version);
+            assert!(old.sessions.values().any(|row| row.id == "legacy"));
+
+            engine.replace_scanner(Box::new(OutcomeScanner {
+                source: "mock",
+                outcome: ScanOutcome::from_parts(vec![outcome_session("mock")], Vec::new(), None),
+            }));
+            assert_eq!(engine.index(IndexRequest::default()).unwrap().sessions, 1);
+            assert_eq!(write::read_index_state(&path).unwrap().schema_version, 7);
+        }
     }
 
     #[test]
@@ -3193,7 +3803,10 @@ mod tests {
             })
             .unwrap();
         assert!(
-            cross_lingual.hits.iter().any(|h| h.session_id == "sess-beta"),
+            cross_lingual
+                .hits
+                .iter()
+                .any(|h| h.session_id == "sess-beta"),
             "expected cross-lingual vector recall to surface sess-beta: {:?}",
             cross_lingual.hits
         );
@@ -3225,10 +3838,12 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        assert!(ws_prefix
-            .hits
-            .iter()
-            .any(|h| h.session_id == "ag-gamma" && h.workspace == "/ws/alpha/sub"));
+        assert!(
+            ws_prefix
+                .hits
+                .iter()
+                .any(|h| h.session_id == "ag-gamma" && h.workspace == "/ws/alpha/sub")
+        );
 
         let by_time = engine
             .hybrid_search(&SessionGraphQuery {
@@ -3492,7 +4107,15 @@ mod tests {
     fn recall_degrades_gracefully_on_readonly_v4_database() {
         let tmp = TempDir::new().unwrap();
         let v4_path = tmp.path().join("legacy_v4.db");
-        create_v4_db(&v4_path, "sess-v4-legacy", "dsh", "/ws/legacy", "/tmp/v4", 1, 1);
+        create_v4_db(
+            &v4_path,
+            "sess-v4-legacy",
+            "dsh",
+            "/ws/legacy",
+            "/tmp/v4",
+            1,
+            1,
+        );
 
         // Add a second session and multiple entries to verify OR fallback + entry window digesting.
         {
@@ -3555,11 +4178,13 @@ mod tests {
         assert_eq!(res2["cards"][0]["sessionId"], "sess-v4-two");
         assert_eq!(res2["cards"][0]["startSeq"], 1);
         assert_eq!(res2["cards"][0]["endSeq"], 2);
-        assert!(res2["cards"][0]["files"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|f| f == "crates/flock-sessiongraph/src/query.rs"));
+        assert!(
+            res2["cards"][0]["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f == "crates/flock-sessiongraph/src/query.rs")
+        );
 
         // Verify the v4 database remained untouched (still schema_version 4, no session_digest table).
         let conn = Connection::open(&v4_path).unwrap();

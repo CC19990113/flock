@@ -1152,3 +1152,286 @@ async fn scanning(
         }
     }
 }
+
+mod queue_inbox {
+    use flock_core::{
+        ChatMessage, DeliveryStatus, DispatchPreference, SendMessageRequest, SessionStrategy,
+        TargetRoute,
+    };
+    use flock_hub::{
+        HubState,
+        inbox::ack_consumed_room_deliveries,
+        queue::{run_queue_tick, validate_and_enqueue},
+    };
+    use flock_store::FlockStore;
+    use std::sync::Arc;
+    use tokio::time::timeout;
+
+    const PEER: &str = "queue-reader";
+    const ROOM: &str = "room-one";
+
+    fn fixture() -> Arc<HubState> {
+        let store = FlockStore::open_in_memory().unwrap();
+        let state = HubState::new(store);
+        let peer = flock_core::PeerProfile {
+            id: PEER.into(),
+            display_name: PEER.into(),
+            aliases: Vec::new(),
+            harness_kind: flock_core::HarnessKind::ChatGpt,
+            capabilities: Vec::new(),
+            description: String::new(),
+            endpoint: flock_core::PeerEndpoint::Local,
+            permissions: flock_core::PeerPermissions {
+                dispatch_preference: DispatchPreference::CliOnly,
+                debounce_ms: 0,
+                ..Default::default()
+            },
+        };
+        state.store.upsert_peer(&peer).unwrap();
+        state.store.ensure_room(Some(ROOM), Some("Inbox")).unwrap();
+        state
+    }
+
+    fn request(session: &str) -> SendMessageRequest {
+        SendMessageRequest {
+            from_peer: None,
+            from_session: None,
+            room_id: Some(ROOM.into()),
+            room_title: None,
+            targets: vec![TargetRoute {
+                peer_id: PEER.into(),
+                session_strategy: SessionStrategy::Existing {
+                    session_id: session.into(),
+                    fallback_to_new: false,
+                },
+            }],
+            content: "hello".into(),
+            reply_to: None,
+            attachments: None,
+        }
+    }
+
+    fn message(i: usize) -> ChatMessage {
+        ChatMessage {
+            id: format!("m-{i:05}"),
+            from_peer: "human".into(),
+            room_id: ROOM.into(),
+            from_session: None,
+            content: format!("message {i}"),
+            reply_to: None,
+            hop_count: 0,
+            attachments: Vec::new(),
+            created_at: 1000,
+        }
+    }
+
+    #[tokio::test]
+    async fn room_wait_is_not_an_ack_and_cancelled_waits_are_recoverable() {
+        let state = fixture();
+        state.store.insert_message(&message(0)).unwrap();
+        let inbox = &state.hub_inbox;
+        let mut wait = Box::pin(inbox.wait_room_messages(
+            &state.store,
+            ROOM,
+            Some(PEER),
+            Some("receiver"),
+            Some("m-00000"),
+            20,
+        ));
+        assert!(futures_util::poll!(&mut wait).is_pending());
+        assert!(inbox.has_room_peer_waiter(ROOM, PEER, Some("receiver")));
+        let sent = validate_and_enqueue(&state, request("receiver"))
+            .await
+            .unwrap();
+        let delivery = &sent.deliveries[0];
+        assert_eq!(delivery.status, DeliveryStatus::Queued);
+        run_queue_tick(&state).await.unwrap();
+        assert_eq!(
+            state
+                .store
+                .get_delivery(&delivery.id)
+                .unwrap()
+                .unwrap()
+                .status,
+            DeliveryStatus::Queued
+        );
+        drop(wait);
+        assert!(!inbox.has_room_peer_waiter(ROOM, PEER, Some("receiver")));
+        let result = inbox
+            .wait_room_messages(
+                &state.store,
+                ROOM,
+                Some(PEER),
+                Some("receiver"),
+                Some("m-00000"),
+                1,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.messages.len(), 1);
+        assert_eq!(result.messages[0].id, sent.message_id);
+        // The waiter guard is gone but the caller has not yet sent its ACK.
+        assert!(!inbox.has_room_waiter(ROOM));
+        assert!(run_queue_tick(&state).await.unwrap().is_some());
+        assert_eq!(
+            state
+                .store
+                .get_delivery(&delivery.id)
+                .unwrap()
+                .unwrap()
+                .status,
+            DeliveryStatus::Queued
+        );
+        for _ in 0..2 {
+            ack_consumed_room_deliveries(
+                &state,
+                PEER,
+                Some("receiver"),
+                ROOM,
+                std::slice::from_ref(&sent.message_id),
+            )
+            .await;
+        }
+        assert_eq!(
+            state
+                .store
+                .get_delivery(&delivery.id)
+                .unwrap()
+                .unwrap()
+                .status,
+            DeliveryStatus::Delivered
+        );
+    }
+
+    #[tokio::test]
+    async fn room_pages_same_timestamp_and_out_of_order_ids_without_gaps() {
+        let state = fixture();
+        for i in (0..402).rev() {
+            state.store.insert_message(&message(i)).unwrap();
+        }
+        let rows = state.store.list_room_messages(ROOM, 500).unwrap();
+        let mut anchor = rows[0].id.clone();
+        let mut seen = Vec::new();
+        for count in [200, 200, 1] {
+            let page = state
+                .hub_inbox
+                .wait_room_messages(
+                    &state.store,
+                    ROOM,
+                    Some(PEER),
+                    Some("reader"),
+                    Some(&anchor),
+                    1,
+                )
+                .await
+                .unwrap();
+            assert!(!page.timed_out);
+            assert_eq!(page.messages.len(), count);
+            anchor = page.messages.last().unwrap().id.clone();
+            seen.extend(page.messages.into_iter().map(|m| m.id));
+        }
+        assert_eq!(
+            seen,
+            rows[1..].iter().map(|m| m.id.clone()).collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn cursor_rejects_other_room_unknown_and_oversized_windows() {
+        let state = fixture();
+        state.store.ensure_room(Some("other"), None).unwrap();
+        let mut other = message(8000);
+        other.room_id = "other".into();
+        state.store.insert_message(&other).unwrap();
+        for cursor in [other.id.as_str(), "unknown"] {
+            assert!(
+                state
+                    .hub_inbox
+                    .wait_room_messages(&state.store, ROOM, None, None, Some(cursor), 1,)
+                    .await
+                    .is_err()
+            );
+        }
+        for i in 0..3200 {
+            let mut row = message(i);
+            row.created_at += i as i64;
+            state.store.insert_message(&row).unwrap();
+        }
+        let read = || {
+            state
+                .hub_inbox
+                .wait_room_messages(&state.store, ROOM, None, None, Some("m-00000"), 1)
+        };
+        assert_eq!(read().await.unwrap().messages.len(), 200);
+        let mut last = message(3200);
+        last.created_at += 3200;
+        state.store.insert_message(&last).unwrap();
+        assert!(read().await.unwrap_err().to_string().contains("scan limit"));
+        assert!(!state.hub_inbox.has_room_waiter(ROOM));
+    }
+
+    #[tokio::test]
+    async fn room_broadcast_wakes_matching_sessions_and_cleans_cancelled_waiters() {
+        let state = fixture();
+        let inbox = &state.hub_inbox;
+        let poll = |sid| {
+            Box::pin(inbox.wait_room_messages(
+                &state.store,
+                ROOM,
+                Some(PEER),
+                Some(sid),
+                None,
+                u64::MAX,
+            ))
+        };
+        let mut readers: Vec<_> = (0..64).map(|_| poll("receiver")).collect();
+        let mut other = poll("other");
+        for wait in readers.iter_mut().chain(std::iter::once(&mut other)) {
+            assert!(futures_util::poll!(wait).is_pending());
+        }
+        let sent = validate_and_enqueue(&state, request("receiver"))
+            .await
+            .unwrap();
+        for reader in readers {
+            let result = timeout(super::WAIT, reader).await.unwrap().unwrap();
+            assert_eq!(result.messages.len(), 1);
+            assert_eq!(result.messages[0].id, sent.message_id);
+        }
+        assert!(futures_util::poll!(&mut other).is_pending());
+        assert!(!inbox.has_room_peer_waiter(ROOM, PEER, Some("receiver")));
+        drop(other);
+        assert!(!inbox.has_room_waiter(ROOM));
+    }
+
+    #[tokio::test]
+    async fn peer_wait_deduplicates_pending_ids_and_cleans_up_on_drop_and_timeout() {
+        let state = fixture();
+        let inbox = &state.hub_inbox;
+        let mut wait = Box::pin(inbox.wait_peer_inbox(PEER, u64::MAX));
+        assert!(futures_util::poll!(&mut wait).is_pending());
+        assert!(inbox.has_peer_waiter(PEER));
+        drop(wait);
+        assert!(!inbox.has_peer_waiter(PEER));
+        inbox
+            .push_peer_messages(PEER, vec![message(1), message(1), message(2)])
+            .await;
+        let result = inbox.wait_peer_inbox(PEER, 1).await;
+        assert_eq!(result.messages.len(), 2);
+        let expired = inbox.wait_peer_inbox(PEER, 0).await;
+        assert!(expired.timed_out && expired.messages.is_empty());
+        assert!(!inbox.has_peer_waiter(PEER));
+    }
+
+    #[test]
+    fn retry_limit_includes_first_attempt_and_backoff_saturates() {
+        use flock_hub::queue::retry_delay_ms;
+        for limit in [0, 1] {
+            assert_eq!(retry_delay_ms(1, limit, 500), None);
+        }
+        assert_eq!(retry_delay_ms(1, 3, 500), Some(500));
+        assert_eq!(retry_delay_ms(2, 3, 500), Some(1000));
+        assert_eq!(retry_delay_ms(3, 3, 500), None);
+        assert_eq!(retry_delay_ms(2, 3, 40000), Some(60000));
+        assert_eq!(retry_delay_ms(99, 100, u64::MAX), Some(60000));
+    }
+}

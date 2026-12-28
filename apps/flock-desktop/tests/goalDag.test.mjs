@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createGoalActions, createGoalSync } from "../src/goalSync.ts";
 import {
-  buildGoalDag, dagBlocker, dagCenter, dagStatus, dagViewport, findDagMatches, nextDagNode,
+  buildGoalDag, dagBlocker, dagBlockers, dagCenter, dagStatus, dagViewport, findDagMatches, nextDagNode,
   NODE_HEIGHT, NODE_WIDTH, resolveGoalDetail, summarizeDag, traceDag,
 } from "../src/goalDag.ts";
 
@@ -386,4 +386,75 @@ test("bounded deletion history isolates new goals and protects the current attem
   // Forgotten IDs can be loaded again, but recent deletions still block late traffic.
   assert.ok(sync.upsert(detail("old-0", "active", "running", 7)));
   assert.equal(sync.acceptAttention({ goal_id: removed.goal.id, kind: "completed" }), false);
+});
+
+test("reordered retries resist stale polls and pushes even when another task was updated", () => {
+  const sync = createGoalSync();
+  const live = detail("a", "active", "running", 10);
+  live.tasks[0].attempt = 2;
+  live.tasks[0].retry_count = 1;
+  live.tasks.push({ ...live.tasks[0], id: "b", key: "b" });
+  sync.snapshot([live]);
+  const older = structuredClone(live);
+  Object.assign(older.tasks[0], { attempt: 1, retry_count: 0, status: "failed" });
+  older.tasks[1].updated_at++;
+  older.tasks.reverse();
+  assert.equal(sync.upsert(older), undefined);
+  assert.deepEqual(sync.snapshot([older]), [live]);
+});
+
+test("one task's timestamp cannot mask older goal or task state, ties preserve new questions", () => {
+  const sync = createGoalSync();
+  const live = detail("g", "needs_attention", "needs_input", 10);
+  live.tasks[0].question = "first";
+  live.tasks.push({ ...live.tasks[0], id: "other", updated_at: 20 });
+  sync.snapshot([live]);
+  const stale = structuredClone(live);
+  Object.assign(stale.goal, { status: "active", updated_at: 9 });
+  assert.equal(sync.upsert(stale), undefined);
+  const oldTask = structuredClone(live);
+  Object.assign(oldTask.tasks[0], { status: "running", updated_at: 8 });
+  oldTask.tasks[1].updated_at++;
+  assert.deepEqual(sync.snapshot([oldTask]), [live]);
+  const changed = structuredClone(live);
+  changed.tasks[0].question = "second";
+  assert.deepEqual(sync.upsert(changed), [changed]);
+  const retry = structuredClone(changed);
+  retry.tasks[0].retry_count++;
+  assert.deepEqual(sync.upsert(retry), [retry]);
+});
+
+test("damaged detail cannot replace the last usable goal", () => {
+  const sync = createGoalSync();
+  const live = detail("a", "active", "running", 10);
+  sync.snapshot([live]);
+  for (const change of [{ tasks: null }, { tasks: [null] }, { recent_events: null },
+    { recent_events: [null] }, { tasks: [{ status: "needs_review" }] }]) {
+    const broken = { ...live, ...change };
+    assert.equal(sync.upsert(broken), undefined);
+    assert.deepEqual(sync.snapshot([broken]), [live]);
+  }
+});
+
+test("blocker explanations skip completed branches and agree across a dense join", () => {
+  const graph = buildGoalDag([
+    task("failed", [], "failed"), task("done", ["failed"], "done"),
+    task("waiting", [], "running"), task("join", ["done", "waiting"]),
+  ]);
+  assert.deepEqual(dagBlocker(3, graph.nodes), { reason: "dependency", nodes: [2] });
+  const keys = Array.from({ length: 96 }, (_, i) => "k" + i);
+  const dense = buildGoalDag(keys.map((key, i) => task(key, keys.slice(0, i), i ? "pending" : "failed")));
+  assertLayout(dense);
+  assert.equal(dense.edges.length, 4560);
+  assert.deepEqual(dagBlockers(graph)[3], dagBlocker(3, graph.nodes));
+  assert.deepEqual(dagBlockers(dense)[95], { reason: "failed", nodes: [0] });
+});
+
+test("an invalid viewport never produces a non-finite frame or center", () => {
+  const box = { clientWidth: 320, clientHeight: 200, scrollWidth: 640, scrollHeight: 800,
+    scrollLeft: 0, scrollTop: 0 };
+  for (const changes of [{ scrollWidth: 0 }, { clientHeight: -1 }, { scrollLeft: NaN }, { scrollHeight: Infinity }]) {
+    assert.equal(dagViewport({ ...box, ...changes }), null);
+  }
+  assert.equal(dagCenter(50, 300, 900, 0, 42), 42);
 });

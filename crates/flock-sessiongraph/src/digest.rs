@@ -230,41 +230,41 @@ pub fn extract_observations_from_entries_with_workspace(
     entries: &[DigestInputEntry<'_>],
 ) -> Vec<Observation> {
     let chunks = extract_digests_from_entries_with_workspace(title, workspace, entries);
-    chunks
-        .into_iter()
-        .map(|chunk| {
-            let obs_type = classify_observation(&chunk);
-            let title = if !chunk.intent.is_empty() {
-                &chunk.intent
-            } else if !chunk.conclusion.is_empty() {
-                &chunk.conclusion
-            } else {
-                &chunk.digest_text
-            };
-            let title = truncate_chars_with_ellipsis(title, MAX_INTENT_CHARS);
-            let detail = if !chunk.conclusion.is_empty() {
-                chunk.conclusion
-            } else if !chunk.errors.is_empty() {
-                chunk.errors.clone()
-            } else {
-                chunk.digest_text.clone()
-            };
-            Observation {
-                obs_type,
-                title,
-                summary: chunk.digest_text,
-                detail,
-                errors: chunk.errors,
-                files: chunk.files,
-                start_seq: chunk.start_seq,
-                end_seq: chunk.end_seq,
-                start_time: chunk.start_time,
-                end_time: chunk.end_time,
-                start_turn: chunk.start_turn,
-                end_turn: chunk.end_turn,
-            }
-        })
-        .collect()
+    chunks.into_iter().map(observation_from_chunk).collect()
+}
+
+/// Consume one already extracted digest so the writer needs only one pass over entries.
+pub(crate) fn observation_from_chunk(chunk: SessionDigestChunk) -> Observation {
+    let obs_type = classify_observation(&chunk);
+    let title = if !chunk.intent.is_empty() {
+        &chunk.intent
+    } else if !chunk.conclusion.is_empty() {
+        &chunk.conclusion
+    } else {
+        &chunk.digest_text
+    };
+    let title = truncate_chars_with_ellipsis(title, MAX_INTENT_CHARS);
+    let detail = if !chunk.conclusion.is_empty() {
+        chunk.conclusion
+    } else if !chunk.errors.is_empty() {
+        chunk.errors.clone()
+    } else {
+        chunk.digest_text.clone()
+    };
+    Observation {
+        obs_type,
+        title,
+        summary: chunk.digest_text,
+        detail,
+        errors: chunk.errors,
+        files: chunk.files,
+        start_seq: chunk.start_seq,
+        end_seq: chunk.end_seq,
+        start_time: chunk.start_time,
+        end_time: chunk.end_time,
+        start_turn: chunk.start_turn,
+        end_turn: chunk.end_turn,
+    }
 }
 
 fn classify_observation(chunk: &SessionDigestChunk) -> ObservationType {

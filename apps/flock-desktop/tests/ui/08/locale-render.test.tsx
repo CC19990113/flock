@@ -16,6 +16,7 @@ import { SendMemoryDialog } from "../../../src/components/memory/SendMemoryDialo
 import { readFeedPage } from "../../../src/features/sessiongraph/query/model/feed";
 import { SessionGraphWizard } from "../../../src/components/SessionGraphWizard";
 import { SyncWizard } from "../../../src/features/sessiongraph/sync/view";
+import { syncMessages } from "../../../src/features/sessiongraph/sync/view/messages";
 import * as hooks from "../../../src/features/sessiongraph/sync/view/useSyncWizard";
 import type { SessionGraphProgressPayload } from "../../../src/types";
 import { session, windowPage, raw, recall, search } from "../06/S1/cases";
@@ -307,8 +308,12 @@ describe.each(["en", "zh-CN"] as const)("%s rendered surfaces", lang => {
 
   it("renders a missing time, stale window and invalid numeric match scores without placeholders", () => {
     const card = { ...recall.cards[0], score: NaN, matchSignals: { bm25Rank: Infinity, vecScore: NaN } };
-    const page = readFeedPage({ ...recall, cards: [card] }, 0);
-    show(<MemoryFeed {...feed} feed={page} activeQuery="build" />);
+    expect(() => readFeedPage({ ...recall, cards: [card] }, 0)).toThrow("Invalid memory response");
+    // Exercise the view's fallback independently of the wire decoder.
+    const page = readFeedPage({ ...recall, cards: [recall.cards[0]] }, 0);
+    const rendered = show(<MemoryFeed {...feed} feed={{ ...page, cards: [card] }} activeQuery="build" />);
+    expect(rendered.html).toContain('class="gm-score-pill mono">—</span>');
+    expect(rendered.html).not.toMatch(/gm-sig-chip (?:bm25|vec) mono/);
     show(<MemoryDashboard {...dashboard} status={{ ...status, indexedAt: undefined }} />);
     expect(show(<MemoryInspector {...inspector} selected={{ ...inspector.selected, sessionId: "other" }} />).html)
       .toContain('role="alert"');
@@ -350,9 +355,8 @@ describe.each(["en", "zh-CN"] as const)("%s rendered surfaces", lang => {
       }
       expect(wizard(progress, false).html.match(/role="alert"/g)).toHaveLength(3);
       expect(wizard({ ...progress, phase: "error", error: "sample-error" }).html).toContain('role="alert"');
-      for (const phase of ["idle", "cancelled"]) {
-        expect(wizard({ ...progress, phase }).text).toContain(zh ? "已停止" : "Sync stopped");
-      }
+      expect(wizard({ ...progress, phase: "idle" }).text).toContain(syncMessages[lang].stopped);
+      expect(wizard({ ...progress, phase: "cancelled" }).text).toContain(syncMessages[lang].cancelled);
     });
 
     it("keeps missing and non-finite telemetry indeterminate", () => {

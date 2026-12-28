@@ -32,6 +32,8 @@ type Frame = NonNullable<ReturnType<typeof dagViewport>>;
 
 function position(event: MapPointer) {
   const rect = event.currentTarget.getBoundingClientRect();
+  if (![rect.width, rect.height].every(n => Number.isFinite(n) && n > 0) ||
+      ![rect.left, rect.top, event.clientX, event.clientY].every(Number.isFinite)) return null;
   return { x: (event.clientX - rect.left) / rect.width, y: (event.clientY - rect.top) / rect.height };
 }
 
@@ -39,7 +41,7 @@ export function GoalDagMinimap({ graph, statuses, selectedId, viewport, scale }:
   const { t } = usePreferences();
   const { width, height, nodes, edges } = graph;
   const [frame, setFrame] = useState<Frame | null>(null);
-  const drag = useRef<{ id: number; x: number; y: number; tap: boolean } | null>(null);
+  const drag = useRef<{ id: number; x: number; y: number; tap: { x: number; y: number } | null } | null>(null);
 
   // Scroll updates stay local to the map. Read the actual scrollport to
   // include platform scrollbar widths and CSS constraints at every zoom.
@@ -64,6 +66,7 @@ export function GoalDagMinimap({ graph, statuses, selectedId, viewport, scale }:
     const grab = drag.current;
     if (!el || grab?.id !== event.pointerId) return;
     const point = position(event);
+    if (!point) return;
     el.scrollLeft = (point.x - grab.x) * el.scrollWidth;
     el.scrollTop = (point.y - grab.y) * el.scrollHeight;
     setFrame(dagViewport(el));
@@ -74,10 +77,12 @@ export function GoalDagMinimap({ graph, statuses, selectedId, viewport, scale }:
     if (!el || event.button !== 0 || !event.isPrimary) return;
     const box = dagViewport(el);
     if (!box) return;
-    const { x, y } = position(event);
+    const point = position(event);
+    if (!point) return;
+    const { x, y } = point;
     const inside = x >= box.x && x <= box.x + box.width && y >= box.y && y <= box.y + box.height;
     // Let a swipe outside the frame scroll the page. Only a tap jumps.
-    const tap = event.pointerType === "touch" && !inside;
+    const tap = event.pointerType === "touch" && !inside ? { x: event.clientX, y: event.clientY } : null;
     if (!tap) event.preventDefault();
     event.currentTarget.setPointerCapture(event.pointerId);
     drag.current = {
@@ -86,6 +91,16 @@ export function GoalDagMinimap({ graph, statuses, selectedId, viewport, scale }:
       y: inside ? y - box.y : box.height / 2,
     };
     if (!inside && !tap) pan(event);
+  }
+
+  function move(event: MapPointer, end = false) {
+    const grab = drag.current;
+    if (!grab || grab.id !== event.pointerId) return;
+    if (grab.tap) {
+      if (Math.hypot(event.clientX - grab.tap.x, event.clientY - grab.tap.y) > 8) {
+        drag.current = null;
+      } else if (end) pan(event);
+    } else if (!end) pan(event);
   }
 
   function release(event: MapPointer) {
@@ -100,8 +115,8 @@ export function GoalDagMinimap({ graph, statuses, selectedId, viewport, scale }:
       <svg role="img" aria-label={label} focusable="false"
         viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="none"
         onPointerDown={start}
-        onPointerMove={(event) => { if (!drag.current?.tap) pan(event); }}
-        onPointerUp={(event) => { if (drag.current?.tap) pan(event); release(event); }}
+        onPointerMove={event => move(event)}
+        onPointerUp={event => { move(event, true); release(event); }}
         onPointerCancel={release}
         onLostPointerCapture={release}
       >

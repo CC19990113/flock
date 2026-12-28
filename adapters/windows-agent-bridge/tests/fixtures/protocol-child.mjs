@@ -11,14 +11,23 @@ if (mode === 'json') {
   send({type: 'message_end', message: answer});
   send({type: 'agent_end', messages: [answer]});
 }
-if (mode === 'rpc') {
+if (mode === 'held-pipe') {
+  const {spawn} = await import('node:child_process');
+  // A short-lived helper inherits the pipe even after its parent exits.
+  const helper = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 3000)'], {
+    stdio: ['ignore', 'inherit', 'inherit'], shell: false, windowsHide: true,
+  });
+  helper.once('spawn', () => send({type:'ready'}));
+}
+if (mode === 'rpc' || mode === 'rpc-result-first') {
   for await (const line of createInterface({input: process.stdin})) {
     const req = JSON.parse(line);
     if (req.type === 'get_state') send({id: req.id, type: 'response', command: 'get_state', success: true, data: {}});
     if (req.type === 'prompt') {
       send({type: 'response', id: req.id, command: 'prompt', success: true});
-      send({type: 'agent_end', messages: [answer]});
-      send({type: 'prompt_result', id: req.id, status: 'completed', agentInvoked: true, sessionSettled: true});
+      const end = {type: 'agent_end', messages: [answer]};
+      const result = {type: 'prompt_result', id: req.id, status: 'completed', agentInvoked: true, sessionSettled: true};
+      for (const frame of mode === 'rpc' ? [end, result] : [result, end]) send(frame);
     }
   }
 }

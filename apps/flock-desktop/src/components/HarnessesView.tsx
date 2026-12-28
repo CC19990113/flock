@@ -1,10 +1,12 @@
 import React, { useState } from "react";
 import {
-  AlertCircle, AppWindow, CheckCircle2, Database, Eye, RefreshCw,
+  AppWindow, Database, Eye, RefreshCw,
   SlidersHorizontal, Stethoscope, Terminal,
 } from "lucide-react";
 import { selectAssetRows } from "../features/assets/catalog/view";
+import { DoctorReport } from "../features/harnesses/DoctorReport";
 import { BatchActions, HarnessActions } from "../features/harnesses/Actions";
+import { parseHarnessDetails } from "../features/harnesses/integration";
 import { localPeer } from "../features/harnesses/changes";
 import { harnessMessages } from "../features/harnesses/messages";
 import { useHarnessOperations } from "../features/harnesses/useHarnessOperations";
@@ -27,64 +29,10 @@ interface HarnessesViewProps {
   onOpenWizard?: () => void;
 }
 
-function parseHarnessDetails(
-  details: string,
-  labels: { path: string; binary: string; status: string }
-): Array<{ key: string; value: string }> {
-  const trimmed = details.trim();
-  if (!trimmed) return [];
-  const parts = trimmed.split(",").map((p) => p.trim()).filter(Boolean);
-  const pathEntries: string[] = [];
-  let binEntry = "";
-  const flagEntries: string[] = [];
-
-  for (const part of parts) {
-    const eqIdx = part.indexOf("=");
-    if (eqIdx === -1) {
-      flagEntries.push(part);
-      continue;
-    }
-    const k = part.slice(0, eqIdx).trim();
-    const v = part.slice(eqIdx + 1).trim();
-    if (k === "bin" || k === "binary") {
-      binEntry = v;
-    } else if (
-      k === "config" ||
-      k === "plugin_dir" ||
-      k === "profile_dir" ||
-      k === "gemini_home" ||
-      k.endsWith("_dir") ||
-      k.endsWith("_path")
-    ) {
-      pathEntries.push(
-        k === "config" || k === "plugin_dir" || k === "profile_dir"
-          ? v
-          : `${k}=${v}`
-      );
-    } else {
-      flagEntries.push(part);
-    }
-  }
-
-  const rows: Array<{ key: string; value: string }> = [];
-  if (pathEntries.length > 0) {
-    rows.push({ key: labels.path, value: pathEntries.join(" · ") });
-  }
-  if (binEntry) {
-    rows.push({ key: labels.binary, value: binEntry });
-  }
-  if (flagEntries.length > 0) {
-    rows.push({ key: labels.status, value: flagEntries.join(" · ") });
-  }
-  if (rows.length === 0) {
-    rows.push({ key: labels.status, value: trimmed });
-  }
-  return rows;
-}
-
 export const HarnessesView: React.FC<HarnessesViewProps> = (props) => {
   const { online, peers, peerAvatars, onSavePeer, onOpenWizard } = props;
   const { preferences, resolvedLocale, t } = usePreferences();
+  const m = harnessMessages[resolvedLocale];
   const uiStyle = preferences.uiStyle;
   const resolveAvatarUrl = (hId: string, defaultPeerId: string) =>
     peerAvatars?.[hId] ?? peerAvatars?.[defaultPeerId];
@@ -303,11 +251,12 @@ export const HarnessesView: React.FC<HarnessesViewProps> = (props) => {
             <button
               type="button"
               className="btn btn-sm"
+              title={!doctor ? m.awaiting : undefined}
               onClick={() => void operations.check()}
               disabled={!online || busy}
             >
               <Stethoscope size={13} />
-              {t.harnesses.doctor}
+              {operations.checking ? m.checking : t.harnesses.doctor}
             </button>
             <BatchActions operations={operations} />
           </div>
@@ -318,7 +267,9 @@ export const HarnessesView: React.FC<HarnessesViewProps> = (props) => {
       {!online && <div role="status">{harnessMessages[resolvedLocale].offline}</div>}
       {online && resource.status !== "empty" && <AsyncState resource={resource}>{() => null}</AsyncState>}
       {/* Detected Harnesses List / Grid (style-aware) */}
-      {!loading && resource.status !== "error" && visibleHarnesses.length === 0 ? (
+      {!loading && resource.status === "ready" && visibleHarnesses.length === 0 ? (
+        <div className="card" role="status">{m.noMatch}</div>
+      ) : !loading && resource.status === "empty" && online ? (
         <div
           className="card"
           style={{
@@ -477,48 +428,7 @@ export const HarnessesView: React.FC<HarnessesViewProps> = (props) => {
         </div>
       )}
 
-      {/* Doctor Report */}
-      {doctor && (
-        <div className="card">
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 10 }}>
-            <div style={{ fontWeight: 650, display: "flex", alignItems: "center", gap: 7 }}>
-              <Stethoscope size={15} />
-              {t.harnesses.doctorReportTitle}
-            </div>
-            <button type="button" className="btn btn-sm" onClick={operations.closeDoctor}>
-              {t.harnesses.close}
-            </button>
-          </div>
-          <div className="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>{t.harnesses.colStatus}</th>
-                  <th>{t.harnesses.colCheck}</th>
-                  <th>{t.harnesses.colTarget}</th>
-                  <th>{t.harnesses.colDetails}</th>
-                </tr>
-              </thead>
-              <tbody>
-                {doctor.checks.map((c, idx) => (
-                  <tr key={`${c.name}-${idx}`}>
-                    <td>
-                      <span className={`pill ${c.ok ? "green" : "red"}`}>
-                        {c.ok ? <CheckCircle2 size={11} /> : <AlertCircle size={11} />}
-                        {c.ok ? t.harnesses.pass : t.harnesses.fail}
-                      </span>
-                    </td>
-                    <td style={{ fontWeight: 600 }}>{c.name}</td>
-                    <td className="mono">{c.target ?? "—"}</td>
-                    <td>{c.message}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      )}
-
+      {doctor && <DoctorReport state={doctor} retry={operations.check} close={operations.closeDoctor} />}
       {operations.dialog}
     </div>
   );

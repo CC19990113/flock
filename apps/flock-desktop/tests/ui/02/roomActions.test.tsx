@@ -295,3 +295,15 @@ it("cancels collapsed work records and isolates identical message IDs across roo
   expect(ui.text()).toContain("current work");
   expect(ui.text()).not.toContain("old work");
 });
+
+it("shows work text and closes the default-open live tail on the first click", async () => {
+  const ui = await host();
+  await ui.render(<WorkRecordPanel roomId={room.id} streaming steps={[
+    { kind: "text", text: "visible work", seq: 1, time: 1 },
+    { kind: "tool_call", call_id: "a", tool_name: "read", tool_input: "sample.txt", seq: 2, time: 2 },
+  ]} />);
+  expect(ui.text()).toContain("visible work");
+  expect(ui.text()).toContain("sample.txt");
+  await ui.fire(ui.button("read"));
+  expect(ui.text()).not.toContain("sample.txt");
+});

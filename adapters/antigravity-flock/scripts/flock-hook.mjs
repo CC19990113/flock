@@ -13,7 +13,7 @@
  */
 
 import { spawnSync } from 'node:child_process';
-import { accessSync, constants as fsConstants } from 'node:fs';
+import { accessSync, statSync, constants as fsConstants } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, join } from 'node:path';
 
@@ -24,6 +24,7 @@ const HOOK_TIMEOUT_MS = 4000;
 function isExecutableFile(filePath) {
   if (!filePath) return false;
   try {
+    if (!statSync(filePath).isFile()) return false;
     accessSync(filePath, IS_WIN ? fsConstants.F_OK : fsConstants.X_OK);
     return true;
   } catch {
@@ -88,9 +89,21 @@ function resolveFlockBinary() {
   return null;
 }
 
+const deadline = Date.now() + HOOK_TIMEOUT_MS;
+let finished = false;
+const inputTimer = setTimeout(failOpen, HOOK_TIMEOUT_MS);
+
+function finish(value) {
+  if (finished) return;
+  finished = true;
+  clearTimeout(inputTimer);
+  process.stdin.destroy();
+  process.exitCode = 0;
+  process.stdout.write(JSON.stringify(value) + '\n');
+}
+
 function failOpen() {
-  process.stdout.write('{}\n');
-  process.exit(0);
+  finish({});
 }
 
 let rawInput = '';
@@ -100,6 +113,7 @@ process.stdin.on('data', (chunk) => {
 });
 process.stdin.on('error', failOpen);
 process.stdin.on('end', () => {
+  if (finished) return;
   try {
     let eventName = process.argv[2] || '';
     if (!eventName && rawInput.trim()) {
@@ -110,34 +124,35 @@ process.stdin.on('end', () => {
     }
 
     const flockBin = resolveFlockBinary();
-    if (!flockBin || !eventName) {
-      failOpen();
+    const remaining = deadline - Date.now();
+    if (!flockBin || !eventName || remaining <= 0) {
+      return failOpen();
     }
 
     const result = spawnSync(flockBin, ['agy', 'hook', '--event', eventName], {
       input: rawInput.trim() ? rawInput : '{}',
       encoding: 'utf8',
-      timeout: HOOK_TIMEOUT_MS,
+      timeout: remaining,
+      killSignal: 'SIGKILL',
       windowsHide: true,
       env: process.env,
     });
 
     if (result.error || result.status !== 0) {
-      failOpen();
+      return failOpen();
     }
 
     const out = (result.stdout || '').trim();
     if (!out) {
-      failOpen();
+      return failOpen();
     }
 
     const parsedOut = JSON.parse(out);
     if (!parsedOut || typeof parsedOut !== 'object' || Array.isArray(parsedOut)) {
-      failOpen();
+      return failOpen();
     }
 
-    process.stdout.write(`${JSON.stringify(parsedOut)}\n`);
-    process.exit(0);
+    finish(parsedOut);
   } catch {
     failOpen();
   }

@@ -101,6 +101,20 @@ impl Fixture {
         self.act(goal, control(action, None, None)).await.unwrap()
     }
 
+    fn bind_replacement(&self, t: &GoalTask) -> GoalTask {
+        self.state
+            .store
+            .record_attempt_binding(
+                &t.id,
+                Some(t.attempt),
+                Some(&format!("session-{}", t.attempt)),
+                None,
+                None,
+            )
+            .unwrap()
+            .unwrap()
+    }
+
     async fn report(&self, t: &GoalTask, status: Task) -> Result<GoalDetail> {
         handle_task_report(
             &self.state,
@@ -316,7 +330,9 @@ async fn pause_interrupts_and_requeues_only_running_work_without_duplicate_event
     assert_eq!(retried.len(), 1);
     assert_eq!(retried[0].id, running.id);
     assert_eq!(retried[0].attempt, 2);
-    f.report(&retried[0], Task::Done).await.unwrap();
+    f.report(&f.bind_replacement(&retried[0]), Task::Done)
+        .await
+        .unwrap();
     assert_eq!(f.claim()[0].key, "last");
 }
 
@@ -504,7 +520,9 @@ async fn failed_retry_preserves_audit_and_only_success_opens_downstream() {
     assert_eq!(next.len(), 1);
     assert_eq!(next[0].attempt, 2);
     assert_eq!(next[0].id, t.id);
-    f.report(&next[0], Task::Done).await.unwrap();
+    f.report(&f.bind_replacement(&next[0]), Task::Done)
+        .await
+        .unwrap();
     let downstream = f.claim();
     assert_eq!(downstream.len(), 1);
     assert_eq!(downstream[0].key, "1");
@@ -959,4 +977,343 @@ async fn delayed_turn_end_during_pause_and_reclaim_cannot_finish_the_next_attemp
         f.get(&d.goal.id).tasks[0].worker_session_id.as_deref(),
         Some("current-session")
     );
+}
+
+#[tokio::test]
+async fn unbound_replacement_rejects_stale_reports_and_turn_end() {
+    let f = Fixture::new();
+    let d = f.goal(chain(1)).await;
+    let old = f.claim().pop().unwrap();
+    f.report(&old, Task::Failed).await.unwrap();
+    f.act(&d.goal.id, control("retry", Some(&old.id), None))
+        .await
+        .unwrap();
+    let next = f.claim().pop().unwrap();
+    let before = f.get(&d.goal.id);
+    assert!(f.report(&old, Task::Done).await.is_err());
+    flock_hub::goal::handle_remote_task_turn_finished(
+        &f.state,
+        &old.id,
+        None,
+        None,
+        Some("old failure"),
+    )
+    .await;
+    flock_hub::goal::handle_remote_task_lease_renew(&f.state, &old.id, Some(600))
+        .await
+        .unwrap();
+    assert_eq!(before, f.get(&d.goal.id));
+    assert!(f.held(&next));
+}
+
+#[tokio::test]
+async fn replacement_requires_bound_session_but_accepts_current_worker() {
+    let f = Fixture::new();
+    let d = f.goal(chain(1)).await;
+    let old = f.claim().pop().unwrap();
+    f.report(&old, Task::Failed).await.unwrap();
+    f.act(&d.goal.id, control("retry", Some(&old.id), None))
+        .await
+        .unwrap();
+    let next = f.bind_replacement(&f.claim()[0]);
+    let before = f.get(&d.goal.id);
+    let caller = CallerIdentity::Peer(next.assignee_peer.clone());
+    let req = GoalTaskReportRequest {
+        status: Task::Done,
+        summary: None,
+        question: None,
+        session_id: None,
+        from_peer: None,
+    };
+    assert!(
+        handle_task_report(&f.state, &caller, &next.id, req)
+            .await
+            .is_err()
+    );
+    assert!(
+        handle_goal_control(
+            &f.state,
+            &caller,
+            &d.goal.id,
+            control("renew_lease", Some(&next.id), Some("600"))
+        )
+        .await
+        .is_err()
+    );
+    flock_hub::goal::handle_remote_task_report(
+        &f.state,
+        &next.id,
+        Task::Done,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    handle_task_turn_finished(&f.state, &next.id, "old").await;
+    assert_eq!(before, f.get(&d.goal.id));
+    assert_eq!(
+        f.report(&next, Task::Done).await.unwrap().goal.status,
+        GoalStatus::Completed
+    );
+}
+
+#[cfg(unix)]
+async fn verifying_task(f: &Fixture) -> GoalTask {
+    let mut step = task("verify", &[], None);
+    step.verify_cmd = Some(
+        "echo run >> runs; while [ ! -e release ]; do sleep 0.1; done; echo finished > finished"
+            .into(),
+    );
+    let d = f.goal(vec![step]).await;
+    f.change(&d.goal.id, "approve").await;
+    f.claim().pop().unwrap()
+}
+
+#[cfg(unix)]
+async fn wait_for_verifier(f: &Fixture) {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !f.dir.path().join("runs").exists() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn concurrent_done_and_fallback_run_one_verifier() {
+    let f = Fixture::new();
+    let t = verifying_task(&f).await;
+    let release = async {
+        wait_for_verifier(&f).await;
+        std::fs::write(f.dir.path().join("release"), []).unwrap();
+    };
+    let (a, b, (), ()) = tokio::join!(
+        f.report(&t, Task::Done),
+        f.report(&t, Task::Done),
+        handle_task_turn_finished(&f.state, &t.id, "fallback"),
+        release,
+    );
+    assert_eq!(a.unwrap().goal.status, GoalStatus::Completed);
+    assert_eq!(b.unwrap().goal.status, GoalStatus::Completed);
+    assert_eq!(
+        std::fs::read_to_string(f.dir.path().join("runs")).unwrap(),
+        "run\n"
+    );
+    assert!(!f.held(&t));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cancel_and_pause_stop_verification_before_lock_reuse() {
+    for action in ["cancel", "pause"] {
+        let f = Fixture::new();
+        let t = verifying_task(&f).await;
+        let contender = f.goal(chain(1)).await;
+        let stop = async {
+            wait_for_verifier(&f).await;
+            assert!(f.held(&t));
+            f.change(&t.goal_id, action).await;
+            assert_eq!(f.claim()[0].goal_id, contender.goal.id);
+            std::fs::write(f.dir.path().join("release"), []).unwrap();
+        };
+        let (reported, ()) = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            tokio::join!(f.report(&t, Task::Done), stop)
+        })
+        .await
+        .unwrap();
+        assert!(reported.is_err());
+        assert!(!f.dir.path().join("finished").exists());
+    }
+}
+
+#[tokio::test]
+async fn remote_replacement_accepts_only_the_current_dispatch_first_binding() {
+    let f = Fixture::new();
+    let d = f.goal(chain(1)).await;
+    let first = f.claim().pop().unwrap();
+    f.report(&first, Task::Failed).await.unwrap();
+    f.act(&d.goal.id, control("retry", Some(&first.id), None))
+        .await
+        .unwrap();
+    let next = f.claim().pop().unwrap();
+    let remote_id = format!("{}-attempt-{}", next.id, next.attempt);
+    f.state
+        .store
+        .record_attempt_binding(&next.id, Some(next.attempt), None, None, Some(&remote_id))
+        .unwrap()
+        .unwrap();
+    let before = f.get(&d.goal.id);
+    for (id, session) in [
+        (&first.id, Some("old")),
+        (&remote_id, None),
+        (&remote_id, Some("__new__:placeholder")),
+    ] {
+        flock_hub::goal::handle_remote_task_report(
+            &f.state,
+            id,
+            Task::Done,
+            None,
+            None,
+            None,
+            session.map(str::to_owned),
+        )
+        .await
+        .unwrap();
+        assert_eq!(f.get(&d.goal.id), before);
+    }
+    flock_hub::goal::handle_remote_task_report(
+        &f.state,
+        &remote_id,
+        Task::Done,
+        None,
+        None,
+        None,
+        Some("current".into()),
+    )
+    .await
+    .unwrap();
+    let completed = f.get(&d.goal.id);
+    assert_eq!(completed.goal.status, GoalStatus::Completed);
+    assert_eq!(
+        completed.tasks[0].worker_session_id.as_deref(),
+        Some("current")
+    );
+}
+
+#[tokio::test]
+async fn submitted_task_without_session_retains_lock_when_stop_is_unconfirmed() {
+    let f = Fixture::new();
+    let d = f.goal(chain(1)).await;
+    let t = f.claim().pop().unwrap();
+    f.state
+        .store
+        .record_attempt_binding(&t.id, Some(t.attempt), None, None, Some("submitted"))
+        .unwrap()
+        .unwrap();
+    let error = f
+        .act(&d.goal.id, control("pause", None, None))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("shutdown not confirmed"));
+    assert!(f.held(&t));
+    f.goal(chain(1)).await;
+    assert!(f.claim().is_empty());
+}
+
+#[tokio::test]
+async fn simultaneous_retries_requeue_once_and_only_one_claim_wins() {
+    let f = Fixture::new();
+    let d = f.goal(chain(2)).await;
+    let old = f.claim().pop().unwrap();
+    f.report(&old, Task::Failed).await.unwrap();
+    let req = control("retry", Some(&old.id), None);
+    let (left, right) = tokio::join!(f.act(&d.goal.id, req.clone()), f.act(&d.goal.id, req));
+    assert_ne!(left.is_ok(), right.is_ok());
+    let next = f.claim();
+    assert_eq!(next.len(), 1);
+    assert_eq!((next[0].attempt, next[0].retry_count), (2, 1));
+    assert!(f.claim().is_empty());
+    assert!(f.held(&next[0]));
+}
+
+#[tokio::test]
+async fn contending_goals_drain_without_duplicate_or_starved_owners() {
+    let f = Fixture::new();
+    for _ in 0..32 {
+        f.goal(vec![task("shared", &[], Some("global:build"))])
+            .await;
+    }
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..32 {
+        let barrier = Barrier::new(4);
+        let mut jobs = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        f.claim()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(jobs.len(), 1);
+        let owner = jobs.pop().unwrap();
+        assert!(seen.insert(owner.id.clone()));
+        assert!(f.held(&owner));
+        f.report(&owner, Task::Done).await.unwrap();
+        assert!(!f.held(&owner));
+    }
+    assert!(f.claim().is_empty());
+}
+
+#[tokio::test]
+async fn reopening_store_preserves_completed_parent_and_expires_child_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (id, running) = {
+        let mut f = Fixture::new();
+        f.state = HubState::new(FlockStore::open(dir.path()).unwrap());
+        let d = f.goal(chain(2)).await;
+        f.report(&f.claim()[0], Task::Done).await.unwrap();
+        (d.goal.id, f.claim().pop().unwrap())
+    };
+    let store = FlockStore::open(dir.path()).unwrap();
+    let until = running.lease_expires_at.unwrap();
+    assert!(
+        store
+            .claim_next_ready_tasks(until - 1, 2)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(store.expire_stale_leases(until).unwrap().len(), 1);
+    assert!(store.expire_stale_leases(until).unwrap().is_empty());
+    let detail = store.get_goal_detail(&id).unwrap().unwrap();
+    assert_eq!(detail.tasks[0].status, Task::Done);
+    assert_eq!(detail.tasks[1].status, Task::NeedsReview);
+    assert!(store.find_held_lock_by_task(&running.id).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn approval_retry_and_cancel_do_not_reopen_terminal_tasks() {
+    let f = Fixture::new();
+    let d = f.goal(chain(1)).await;
+    let t = f.claim().pop().unwrap();
+    handle_task_turn_finished(&f.state, &t.id, "review").await;
+    let (approve, retry, cancel) = tokio::join!(
+        f.act(&d.goal.id, control("approve", Some(&t.id), None)),
+        f.act(&d.goal.id, control("retry", Some(&t.id), None)),
+        f.act(&d.goal.id, control("cancel", None, None)),
+    );
+    assert!(approve.is_err() || retry.is_err());
+    assert!(cancel.is_ok() || approve.is_ok());
+    let final_state = f.get(&d.goal.id);
+    assert!(matches!(
+        final_state.goal.status,
+        GoalStatus::Completed | GoalStatus::Cancelled
+    ));
+    check_terminal(&f, &final_state).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_verification_never_opens_downstream_until_review() {
+    let f = Fixture::new();
+    let mut tasks = chain(2);
+    tasks[0].verify_cmd = Some("exit 1".into());
+    let d = f.goal(tasks).await;
+    f.change(&d.goal.id, "approve").await;
+    let t = f.claim().pop().unwrap();
+    let review = f.report(&t, Task::Done).await.unwrap();
+    assert_eq!(review.tasks[0].status, Task::NeedsReview);
+    assert!(review.tasks[0].verify_output.is_some());
+    assert!(f.report(&t, Task::Done).await.is_err());
+    assert!(f.claim().is_empty());
+    assert!(!f.held(&t));
 }

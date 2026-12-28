@@ -1,13 +1,15 @@
-import { useId, useLayoutEffect, useRef } from "react";
+import { useId, useRef } from "react";
 import { ArrowLeft, ArrowRight, ArrowUpRight, Check, Compass, Globe, History, MessageSquare, Plug } from "lucide-react";
 import { Badge, Button, ModalDialog, Tabs, type DialogProps } from "../../components/ui";
 import { fmt } from "../../i18n";
 import { usePreferences } from "../../PreferencesContext";
 import { useDesktop, useViewState, type LegacyOverlayProps, type RouteTarget } from "../../runtime";
+import { displayCount, guideStep, moveStep, type ExitReason } from "./model";
+import { useGuideExit } from "./useGuideExit";
 import { onboardingMessages } from "./messages";
 import styles from "./Onboarding.module.css";
 
-export type OnboardingProps = Omit<LegacyOverlayProps["onboarding"], "onFinish"> & {
+export type OnboardingProps = Omit<LegacyOverlayProps["onboarding"], "onFinish" | "onDismiss" | "resumeStep"> & {
   /** Zero-based step supplied by the host when there is no in-memory progress. */
   resumeStep?: number;
   onDismiss: (step: number) => void;
@@ -18,46 +20,42 @@ export type OnboardingProps = Omit<LegacyOverlayProps["onboarding"], "onFinish">
 const icons = [Compass, Plug, MessageSquare, History, Globe];
 
 export function Onboarding({
-  open, onlinePeersCount, totalPeersCount, integratedHarnessesCount,
+  open, countsReady, onlinePeersCount, totalPeersCount, integratedHarnessesCount,
   resumeStep = 0, onDismiss, onSkip, onComplete, returnFocusRef,
 }: OnboardingProps) {
   const { t, resolvedLocale } = usePreferences();
-  const { navigate } = useDesktop();
+  const { navigate, online } = useDesktop();
   const ob = t.onboarding;
   const copy = onboardingMessages[resolvedLocale];
-  const total = ob.steps.length;
+  const total = copy.steps.length;
   // The guide can be reopened from any route. Keep one cursor per desktop scope.
   const [saved, setStep] = useViewState<number | null>("settings", "onboarding.step", null);
-  const step = saved ?? (Number.isInteger(resumeStep) && resumeStep >= 0 && resumeStep < total ? resumeStep : 0);
+  const step = guideStep(saved, resumeStep, total);
   const last = step === total - 1;
-  const exiting = useRef(false);
+  const { leave: beginExit, exiting } = useGuideExit(open, step);
   const exitHintId = useId();
   const start = useRef<HTMLDivElement>(null);
   const forward = useRef<HTMLButtonElement>(null);
 
-  useLayoutEffect(() => {
-    if (open) exiting.current = false;
-  }, [open]);
+  const ready = online ? countsReady : false;
+  const peersReady = ready ?? (totalPeersCount > 0);
 
   function select(index: number) {
-    if (!open || exiting.current || index < 0 || index >= total) return;
-    start.current?.scrollIntoView({ block: "start" });
+    if (!open || exiting.current || !Number.isInteger(index) || index < 0 || index >= total) return;
+    start.current?.scrollIntoView?.({ block: "start" });
     setStep(index);
   }
 
   // Only an explicit finish completes the tour. Visiting a page is a resumable exit.
-  function leave(reason: "dismiss" | "skip" | "complete", target?: RouteTarget) {
-    if (!open || exiting.current) return;
-    exiting.current = true;
-    if (reason === "dismiss") {
-      setStep(step);
-      onDismiss(step);
+  function leave(reason: ExitReason, target?: RouteTarget) {
+    const exit = beginExit(reason);
+    if (!exit) return;
+    setStep(exit.saved);
+    if (exit.reason === "dismiss") {
+      onDismiss(exit.saved);
       if (target) navigate(target);
-    } else {
-      setStep(0);
-      if (reason === "skip") onSkip();
-      else onComplete();
-    }
+    } else if (exit.reason === "skip") onSkip();
+    else onComplete();
   }
 
   function jump(label: string, target: RouteTarget) {
@@ -71,8 +69,9 @@ export function Onboarding({
   const actions = [
     <span className={styles.hint}>{copy.replay}</span>,
     <>
-      <Badge>{fmt(ob.liveHarnessesHint, { installed: integratedHarnessesCount })}</Badge>
-      <Badge>{fmt(ob.livePeersHint, { online: onlinePeersCount, total: totalPeersCount })}</Badge>
+      <Badge>{fmt(ob.liveHarnessesHint, { installed: displayCount(integratedHarnessesCount, ready) ?? copy.unknown })}</Badge>
+      <Badge>{fmt(ob.livePeersHint, { online: displayCount(onlinePeersCount, peersReady) ?? copy.unknown,
+        total: displayCount(totalPeersCount, peersReady) ?? copy.unknown })}</Badge>
       {jump(ob.steps[1].actionLabel, { tab: "harnesses" })}
     </>,
     jump(ob.steps[2].actionLabel, { tab: "rooms" }),
@@ -109,14 +108,14 @@ export function Onboarding({
               <Button onClick={() => {
                 // Previous disappears on the welcome page.
                 if (step === 1) forward.current?.focus();
-                select(step - 1);
+                select(moveStep(step, -1, total));
               }}>
                 <ArrowLeft size={15} aria-hidden />{ob.prevBtn}
               </Button>
             )}
             <Button
               variant="primary" ref={forward}
-              onClick={() => last ? leave("complete") : select(step + 1)}
+              onClick={() => last ? leave("complete") : select(moveStep(step, 1, total))}
             >
               {last ? ob.finishBtn : ob.nextBtn}
               {last ? <Check size={15} aria-hidden /> : <ArrowRight size={15} aria-hidden />}

@@ -96,6 +96,7 @@ export interface FlockWsClientOptions {
     readonly adapterVersion?: string;
     readonly capabilities?: readonly string[];
     readonly authToken?: string;
+    readonly handshakeTimeoutMs?: number;
     readonly initialBackoffMs?: number;
     readonly maxBackoffMs?: number;
     readonly pingIntervalMs?: number;

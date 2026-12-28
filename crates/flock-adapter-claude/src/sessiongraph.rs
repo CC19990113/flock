@@ -21,12 +21,13 @@ use crate::tool_result::tool_result_text;
 use crate::workspace::{normalize_workspace, workspace_key};
 use flock_sessiongraph::{
     DiscoveredPayload, DiscoveredSession, DiscoveredWorkspace, ParseLimits, ParsedSession,
-    SessionGraphConfig, SessionSourceScanner, WorkRecordRequest, WorkRecordResult,
+    ScanIssue, ScanOutcome, SessionGraphConfig, SessionSourceScanner, WorkRecordRequest,
+    WorkRecordResult,
 };
 use serde_json::Value;
 use std::collections::HashSet;
 use std::fs;
-use std::io::{BufReader, ErrorKind};
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 
 const MAX_PROJECT_WALK_DEPTH: u32 = 6;
@@ -36,6 +37,60 @@ const MAX_PROJECT_WALK_DEPTH: u32 = 6;
 pub struct ClaudeSessionScanner {
     /// Optional explicit layout (used in hermetic tests or custom `$CLAUDE_CONFIG_DIR`).
     layout: Option<ClaudeLayout>,
+}
+
+#[cfg(test)]
+mod scan_health_tests {
+    use super::*;
+    use flock_sessiongraph::ScanHealth;
+    use tempfile::TempDir;
+
+    #[test]
+    fn scan_issue_preserves_io_classification() {
+        let issue = |error| claude_scan_issue(Path::new("source"), error);
+        assert_eq!(
+            issue(std::io::ErrorKind::PermissionDenied.into()).health,
+            ScanHealth::PermissionDenied
+        );
+        assert_eq!(issue(std::io::Error::other("read failed")).health, ScanHealth::IoError);
+        #[cfg(windows)]
+        assert_eq!(
+            issue(std::io::Error::from_raw_os_error(32)).health,
+            ScanHealth::SharingViolation
+        );
+    }
+
+    #[test]
+    fn scan_health_distinguishes_missing_empty_complete_and_partial() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("claude");
+        let scanner = ClaudeSessionScanner::with_layout(ClaudeLayout::from_claude_home(&home));
+        let config = SessionGraphConfig::isolated(tmp.path().join("index.db"));
+        assert_eq!(
+            scanner.scan_with_health(&config).health,
+            ScanHealth::RootMissing
+        );
+
+        let project = home.join("projects/repo");
+        fs::create_dir_all(&project).unwrap();
+        assert_eq!(scanner.scan_with_health(&config).health, ScanHealth::Empty);
+        let log = project.join("session.jsonl");
+        fs::write(&log, b"{}\n").unwrap();
+        let complete = scanner.scan_with_health(&config);
+        assert_eq!(complete.health, ScanHealth::Ok);
+        assert_eq!(complete.items.len(), 1);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let broken = project.join("broken.jsonl");
+            symlink(tmp.path().join("missing-target"), &broken).unwrap();
+            let partial = scanner.scan_with_health(&config);
+            assert_eq!(partial.health, ScanHealth::Partial);
+            assert_eq!(partial.items.len(), 1);
+            assert!(partial.issues.iter().any(|issue| issue.path == broken));
+        }
+    }
 }
 
 impl ClaudeSessionScanner {
@@ -88,12 +143,19 @@ impl SessionSourceScanner for ClaudeSessionScanner {
     }
 
     fn scan(&self, _config: &SessionGraphConfig) -> Vec<DiscoveredSession> {
+        self.scan_with_health(_config).items
+    }
+
+    fn scan_with_health(&self, _config: &SessionGraphConfig) -> ScanOutcome<DiscoveredSession> {
         let roots = self.resolve_claude_roots();
         let mut seen = HashSet::new();
         let mut found = Vec::new();
+        let mut issues = Vec::new();
 
         for claude_home in &roots {
-            for item in scan_claude_sessions(claude_home) {
+            let outcome = scan_claude_sessions_with_health(claude_home);
+            issues.extend(outcome.issues);
+            for item in outcome.items {
                 if seen.insert(item.source_path.clone()) {
                     found.push(item);
                 }
@@ -101,7 +163,11 @@ impl SessionSourceScanner for ClaudeSessionScanner {
         }
 
         found.sort_by(|a, b| a.file_path.cmp(&b.file_path));
-        found
+        ScanOutcome::from_parts(
+            found,
+            issues,
+            roots.first().map(|home| home.join("projects")),
+        )
     }
 
     fn scan_workspaces(&self, _config: &SessionGraphConfig) -> Vec<DiscoveredWorkspace> {
@@ -271,69 +337,139 @@ fn summarize_result_fields(block: &mut Value) {
 
 /// Scans `<claude_home>/projects/**/*.jsonl` for Claude Code transcript logs.
 pub fn scan_claude_sessions(claude_home: &Path) -> Vec<DiscoveredSession> {
+    scan_claude_sessions_with_health(claude_home).items
+}
+
+/// Scans Claude transcripts while retaining directory and metadata failures.
+pub fn scan_claude_sessions_with_health(claude_home: &Path) -> ScanOutcome<DiscoveredSession> {
     let projects_root = claude_home.join("projects");
     let projects = match fs::read_dir(&projects_root) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Vec::new(),
-        Err(_) => return Vec::new(),
+        Err(error) => {
+            return ScanOutcome::from_parts(
+                Vec::new(),
+                vec![claude_scan_issue(&projects_root, error)],
+                Some(projects_root),
+            );
+        }
     };
 
     let mut found = Vec::new();
-    for project in projects.flatten() {
-        let is_dir = project.file_type().map(|t| t.is_dir()).unwrap_or(false);
-        if !is_dir {
-            continue;
+    let mut issues = Vec::new();
+    for project in projects {
+        let project = match project {
+            Ok(project) => project,
+            Err(error) => {
+                issues.push(claude_scan_issue(&projects_root, error));
+                continue;
+            }
+        };
+        let project_path = project.path();
+        let file_type = match project.file_type() {
+            Ok(file_type) => file_type,
+            Err(error) => {
+                issues.push(claude_scan_issue(&project_path, error));
+                continue;
+            }
+        };
+        if file_type.is_dir() {
+            let project_name = project.file_name().to_string_lossy().into_owned();
+            if !project_name.starts_with('.') {
+                collect_claude_jsonl_files_with_health(
+                    &project_path,
+                    MAX_PROJECT_WALK_DEPTH,
+                    &mut found,
+                    &mut issues,
+                );
+            }
         }
-        let project_name = project.file_name().to_string_lossy().into_owned();
-        if project_name.starts_with('.') {
-            continue;
-        }
-        collect_claude_jsonl_files(&project.path(), MAX_PROJECT_WALK_DEPTH, &mut found);
     }
 
     found.sort_by(|a, b| a.file_path.cmp(&b.file_path));
-    found
+    ScanOutcome::from_parts(found, issues, Some(projects_root))
 }
 
-fn collect_claude_jsonl_files(dir: &Path, depth: u32, out: &mut Vec<DiscoveredSession>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
+fn claude_scan_issue(path: &Path, error: std::io::Error) -> ScanIssue {
+    ScanIssue {
+        path: path.to_owned(),
+        health: flock_sessiongraph::scan::classify_scan_error(&error),
+        message: error.to_string(),
+    }
+}
+
+fn collect_claude_jsonl_files_with_health(
+    dir: &Path,
+    depth: u32,
+    out: &mut Vec<DiscoveredSession>,
+    issues: &mut Vec<ScanIssue>,
+) {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) => {
+            issues.push(claude_scan_issue(dir, error));
+            return;
+        }
     };
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                issues.push(claude_scan_issue(dir, error));
+                continue;
+            }
+        };
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.starts_with('.') {
             continue;
         }
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
         let path = entry.path();
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(error) => {
+                issues.push(claude_scan_issue(&path, error));
+                continue;
+            }
+        };
         if file_type.is_dir() {
             if depth > 0 {
-                collect_claude_jsonl_files(&path, depth - 1, out);
+                collect_claude_jsonl_files_with_health(&path, depth - 1, out, issues);
             }
             continue;
         }
-        if !file_type.is_file() {
+        if file_type.is_symlink() {
+            if let Err(error) = fs::metadata(&path) {
+                issues.push(claude_scan_issue(&path, error));
+            }
             continue;
         }
-        if !is_transcript(&path) {
+        if !file_type.is_file() || !is_transcript(&path) {
             continue;
         }
-        let Ok(metadata) = fs::metadata(&path) else {
-            continue;
+        let metadata = match fs::metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                issues.push(claude_scan_issue(&path, error));
+                continue;
+            }
         };
-        let id_fallback = claude_fallback_id(&path);
+        let mtime = match metadata.modified() {
+            Ok(time) => time
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_millis() as i64)
+                .unwrap_or(0),
+            Err(error) => {
+                issues.push(claude_scan_issue(&path, error));
+                0
+            }
+        };
         out.push(DiscoveredSession {
             source: CLAUDE_PEER_ID,
             source_path: path.to_string_lossy().into_owned(),
             session_dir: dir.to_path_buf(),
             file_path: path.clone(),
-            // Claude's lossy project slug is not a path. The engine will
-            // unconditionally copy any nonempty fallback into a missing cwd.
             workspace_fallback: String::new(),
-            id_fallback,
-            mtime: mtime_millis(&metadata),
+            id_fallback: claude_fallback_id(&path),
+            mtime,
             size: metadata.len() as i64,
             payload: DiscoveredPayload::File(path),
         });
@@ -389,15 +525,6 @@ fn walk_claude_for_session(dir: &Path, depth: u32, session_id: &str) -> Option<P
         }
     }
     None
-}
-
-fn mtime_millis(metadata: &fs::Metadata) -> i64 {
-    metadata
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|duration| duration.as_millis() as i64)
-        .unwrap_or(0)
 }
 
 #[cfg(test)]

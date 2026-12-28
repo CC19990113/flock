@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useLayoutEffect, useRef, useState } from "react";
 import {
   ArrowLeft,
   ArrowRight,
@@ -16,6 +16,9 @@ import {
 } from "lucide-react";
 import { fmt } from "../i18n";
 import { usePreferences } from "../PreferencesContext";
+import { displayCount, guideStep, moveStep, type ExitReason } from "../features/onboarding/model";
+import { useGuideExit } from "../features/onboarding/useGuideExit";
+import { onboardingMessages } from "../features/onboarding/messages";
 import { ModalDialog } from "./ui/Dialog";
 
 export type OnboardingJumpTab =
@@ -33,9 +36,10 @@ interface OnboardingWizardProps {
   integratedHarnessesCount: number;
   onFinish: (jumpTo?: OnboardingJumpTab) => void;
   onSkip: () => void;
+  onDismiss?: (step: number, jumpTo?: OnboardingJumpTab) => void;
+  resumeStep?: number;
+  countsReady?: boolean;
 }
-
-const TOTAL_STEPS = 5;
 
 export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
   open,
@@ -43,20 +47,51 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
   totalPeersCount,
   integratedHarnessesCount,
   onFinish,
-  onSkip,
+  onSkip, onDismiss, resumeStep, countsReady,
 }) => {
-  const { t } = usePreferences();
-  const [step, setStep] = useState(0);
-
-  useEffect(() => {
-    if (open) {
-      setStep(0);
-    }
-  }, [open]);
-
+  const { t, resolvedLocale } = usePreferences();
   const ob = t.onboarding;
+  const copy = onboardingMessages[resolvedLocale];
+  const total = ob.steps.length;
+  const initial = guideStep(null, resumeStep, total);
+  const [step, setStep] = useState(initial);
+  const { leave: beginExit, exiting } = useGuideExit(open, step);
+  const forward = useRef<HTMLButtonElement>(null);
+  const tabs = useRef<(HTMLButtonElement | null)[]>([]);
   const isFirst = step === 0;
-  const isLast = step === TOTAL_STEPS - 1;
+  const isLast = step === total - 1;
+  const peersReady = countsReady ?? (totalPeersCount > 0);
+
+  useLayoutEffect(() => {
+    if (open) setStep(initial);
+  }, [open, initial]);
+
+  function leave(reason: ExitReason, target?: OnboardingJumpTab) {
+    const exit = beginExit(reason);
+    if (!exit) return;
+    if (exit.reason === "dismiss" && onDismiss) onDismiss(exit.saved, target);
+    else if (exit.reason === "skip" || (exit.reason === "dismiss" && !target)) onSkip();
+    else onFinish(target);
+  }
+
+  function select(index: number) {
+    if (!open || exiting.current) return;
+    setStep(guideStep(null, index, total));
+  }
+
+  function moveTab(event: React.KeyboardEvent, index: number) {
+    let next: number;
+    switch (event.key) {
+      case "ArrowLeft": next = (index + total - 1) % total; break;
+      case "ArrowRight": next = (index + 1) % total; break;
+      case "Home": next = 0; break;
+      case "End": next = total - 1; break;
+      default: return;
+    }
+    event.preventDefault();
+    select(next);
+    tabs.current[next]?.focus();
+  }
 
   const stepIcons = [
     <Compass key="0" size={20} />,
@@ -138,20 +173,20 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
 
           <div className="onboarding-live-bar">
             <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-              <span className="pill green">
-                {fmt(ob.liveHarnessesHint, { installed: integratedHarnessesCount })}
+              <span className="pill slate">
+                {fmt(ob.liveHarnessesHint, { installed: displayCount(integratedHarnessesCount, countsReady) ?? copy.unknown })}
               </span>
               <span className="pill slate">
                 {fmt(ob.livePeersHint, {
-                  online: onlinePeersCount,
-                  total: totalPeersCount,
+                  online: displayCount(onlinePeersCount, peersReady) ?? copy.unknown,
+                  total: displayCount(totalPeersCount, peersReady) ?? copy.unknown,
                 })}
               </span>
             </div>
             <button
               type="button"
               className="btn btn-sm"
-              onClick={() => onFinish("harnesses")}
+              onClick={() => leave("dismiss", "harnesses")}
             >
               <Plug size={13} />
               {s.actionLabel}
@@ -195,7 +230,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
             <button
               type="button"
               className="btn btn-sm"
-              onClick={() => onFinish("rooms")}
+              onClick={() => leave("dismiss", "rooms")}
             >
               <MessageSquare size={13} />
               {s.actionLabel}
@@ -239,7 +274,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
             <button
               type="button"
               className="btn btn-sm"
-              onClick={() => onFinish("sessiongraph")}
+              onClick={() => leave("dismiss", "sessiongraph")}
             >
               <History size={13} />
               {s.actionLabel}
@@ -290,7 +325,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
             <button
               type="button"
               className="btn btn-sm"
-              onClick={() => onFinish("harnesses")}
+              onClick={() => leave("dismiss", "harnesses")}
             >
               <Plug size={13} />
               {s.quickJumpHarnesses}
@@ -298,7 +333,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
             <button
               type="button"
               className="btn btn-sm"
-              onClick={() => onFinish("federation")}
+              onClick={() => leave("dismiss", "federation")}
             >
               <Globe size={13} />
               {s.quickJumpFederation}
@@ -313,7 +348,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
     <ModalDialog
       open={open}
       onOpenChange={(next) => {
-        if (!next) onSkip();
+        if (!next) leave("dismiss");
       }}
       ariaLabel={ob.dialogAria}
       panelClassName="onboarding-panel"
@@ -321,13 +356,13 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
         <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
           <span className="pill green">{ob.badge}</span>
           <span style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-            {fmt(ob.stepCounter, { current: step + 1, total: TOTAL_STEPS })}
+            {fmt(ob.stepCounter, { current: step + 1, total })}
           </span>
         </div>
       }
       footer={
         <div className="onboarding-footer">
-          <button type="button" className="btn btn-sm" onClick={onSkip}>
+          <button type="button" className="btn btn-sm" onClick={() => leave("skip")}>
             {ob.skipBtn}
           </button>
           <div className="onboarding-footer-actions">
@@ -335,7 +370,10 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
               <button
                 type="button"
                 className="btn btn-sm"
-                onClick={() => setStep((s) => Math.max(0, s - 1))}
+                onClick={() => {
+                  if (step === 1) forward.current?.focus();
+                  select(moveStep(step, -1, total));
+                }}
               >
                 <ArrowLeft size={13} />
                 {ob.prevBtn}
@@ -345,7 +383,8 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
               <button
                 type="button"
                 className="btn btn-primary btn-sm"
-                onClick={() => setStep((s) => Math.min(TOTAL_STEPS - 1, s + 1))}
+                ref={forward}
+                onClick={() => select(moveStep(step, 1, total))}
               >
                 {ob.nextBtn}
                 <ArrowRight size={13} />
@@ -354,7 +393,8 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
               <button
                 type="button"
                 className="btn btn-primary btn-sm"
-                onClick={() => onFinish()}
+                ref={forward}
+                onClick={() => leave("complete")}
               >
                 <Check size={13} />
                 {ob.finishBtn}
@@ -373,9 +413,14 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
               key={s.navLabel}
               type="button"
               role="tab"
+              ref={node => { tabs.current[idx] = node; }}
+              id={"guide-step-" + idx}
+              aria-controls="guide-content"
+              tabIndex={active ? 0 : -1}
+              onKeyDown={event => moveTab(event, idx)}
               aria-selected={active}
               className={`onboarding-step-pill ${active ? "active" : ""} ${done ? "done" : ""}`}
-              onClick={() => setStep(idx)}
+              onClick={() => select(idx)}
             >
               <span className="onboarding-step-num">
                 {done ? <Check size={11} /> : idx + 1}
@@ -386,7 +431,9 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
         })}
       </div>
 
-      {renderStepContent()}
+      <div id="guide-content" role="tabpanel" aria-labelledby={"guide-step-" + step} tabIndex={0}>
+        {renderStepContent()}
+      </div>
     </ModalDialog>
   );
 };

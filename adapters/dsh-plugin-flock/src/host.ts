@@ -387,6 +387,8 @@ export class FlockRuntime {
     const turn = this.#turns.get(sessionId)
     if (turn !== undefined) {
       if (turn.pendingToolCalls.size > 0) {
+        // An idle event can precede the last tool result, with no later end.
+        turn.sawEndFrame = true
         return
       }
       if (turn.stepHadToolCall && this.#toolStepEndFallbackMs > 0) {
@@ -593,7 +595,9 @@ export class FlockRuntime {
     const title = optionalString(params.title)
 
     let resolvedWorkspaceId = explicitWorkspaceId
-    let resolvedWorkspacePath = cwd
+    let resolvedWorkspacePath = explicitWorkspaceId === undefined
+      ? cwd
+      : this.#ctx.workspaceRegistry?.get(explicitWorkspaceId)?.path
 
     if (resolvedWorkspaceId === undefined && cwd !== undefined && this.#ctx.workspaceRegistry !== undefined) {
       const existing = await this.#ctx.workspaceRegistry.resolveByPath(cwd)
@@ -787,7 +791,8 @@ export class FlockRuntime {
   }
 
   #activeFlockRoomId(sessionId: string): string | undefined {
-    return this.#turns.get(sessionId)?.roomId ?? this.#pendingFlockTurns.get(sessionId)?.[0]?.roomId
+    const active = this.#turns.get(sessionId)
+    return active ? active.roomId : this.#pendingFlockTurns.get(sessionId)?.[0]?.roomId
   }
 
   #isSubagentSession(sessionId: string): boolean {
@@ -947,6 +952,10 @@ export class FlockRuntime {
         tool_output: parsed.toolResult.output,
         ...(parsed.toolResult.isError !== undefined ? { is_error: parsed.toolResult.isError } : {}),
       })
+      if (active.sawEndFrame && active.pendingToolCalls.size === 0 && !this.#sessionRunning.has(sessionId)) {
+        if (this.#toolStepEndFallbackMs > 0) this.#scheduleDeferredFinalize(sessionId)
+        else this.#finalizeTurn(sessionId)
+      }
       return
     }
 

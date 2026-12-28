@@ -171,6 +171,23 @@ pub(crate) fn open(path: &Path) -> Option<Connection> {
     open_with_copy(path, copy)
 }
 
+fn transient_io(error: &io::Error) -> bool {
+    // Windows reports sharing and lock violations separately from access denied.
+    #[cfg(windows)]
+    if matches!(error.raw_os_error(), Some(32 | 33)) {
+        return true;
+    }
+    matches!(
+        error.kind(),
+        io::ErrorKind::WouldBlock
+            | io::ErrorKind::Interrupted
+            | io::ErrorKind::TimedOut
+            | io::ErrorKind::ResourceBusy
+            | io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::NotFound
+    )
+}
+
 fn open_with_copy(
     path: &Path,
     mut copy_file: impl FnMut(&Path, &Path, u64) -> io::Result<()>,
@@ -179,50 +196,60 @@ fn open_with_copy(
     let mut name = path.as_os_str().to_owned();
     name.push("-wal");
     let wal = PathBuf::from(name);
-    for _ in 0..3 {
-        let db_stamp = stamp(path).ok()??;
-        let wal_stamp = stamp(&wal).ok()?;
+    let open_db = |file: &Path| {
+        Connection::open_with_flags(file, flags).map_err(|error| match error.sqlite_error_code() {
+            Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => {
+                io::ErrorKind::WouldBlock.into()
+            }
+            _ => io::Error::other(error),
+        })
+    };
+    let mut attempt = || -> io::Result<Option<Connection>> {
+        let Some(db_stamp) = stamp(path)? else {
+            return Ok(None);
+        };
+        let wal_stamp = stamp(&wal)?;
         // Leave rollback-journal locking to SQLite. A checkpointed WAL database
         // retains WAL mode in the header even after both sidecars disappear.
         if wal_stamp.is_none() {
             let mut header = [0; 20];
-            File::open(path).ok()?.read_exact(&mut header).ok()?;
+            File::open(path)?.read_exact(&mut header)?;
             if header[18] != 2 && header[19] != 2 {
-                return Connection::open_with_flags(path, flags).ok();
+                return open_db(path).map(Some);
             }
         }
 
-        let dir = Arc::new(SnapshotDir::new().ok()?);
+        let dir = Arc::new(SnapshotDir::new()?);
         let db = dir.0.join("db");
         let copied_wal = dir.0.join("db-wal");
-        let verified = (|| -> io::Result<bool> {
-            copy_file(path, &db, db_stamp.0)?;
-            if let Some((len, _)) = wal_stamp {
-                copy_file(&wal, &copied_wal, len)?;
-                if !matches_copy(&wal, &copied_wal, len)? {
-                    return Ok(false);
-                }
+        copy_file(path, &db, db_stamp.0)?;
+        if let Some((len, _)) = wal_stamp {
+            copy_file(&wal, &copied_wal, len)?;
+            if !matches_copy(&wal, &copied_wal, len)? {
+                return Err(io::ErrorKind::WouldBlock.into());
             }
-            matches_copy(path, &db, db_stamp.0)
-        })();
-        // Check both files after the copy, including WAL creation/removal.
-        // On churn discard the entire pair before starting another attempt.
-        if stamp(path).ok()? != Some(db_stamp)
-            || stamp(&wal).ok()? != wal_stamp
-            || matches!(verified, Ok(false))
-        {
-            continue;
         }
-        verified.ok()?;
-        let conn = Connection::open_with_flags(db, flags).ok()?;
+        // Check both files after the copy, including WAL creation/removal.
+        if !matches_copy(path, &db, db_stamp.0)?
+            || stamp(path)? != Some(db_stamp)
+            || stamp(&wal)? != wal_stamp
+        {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        let conn = open_db(&db)?;
         // Keep the outer Arc until registration succeeds: on failure SQLite
         // invokes xDestroy before the caller has dropped the connection.
-        if !dir.retain(&conn) {
-            return None;
+        Ok(dir.retain(&conn).then_some(conn))
+    };
+    // Each failed attempt drops its entire directory before we retry the pair.
+    for _ in 0..3 {
+        match attempt() {
+            Ok(conn) => return conn,
+            Err(e) if transient_io(&e) => continue,
+            Err(_) => return None,
         }
-        return Some(conn);
     }
-    tracing::warn!("SQLite source changed during all snapshot attempts");
+    tracing::warn!("SQLite snapshot retry budget exhausted");
     None
 }
 
@@ -285,6 +312,64 @@ mod tests {
         );
         drop(reader);
         assert!(attempts.iter().all(|p| !p.exists()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_sharing_violations_are_transient_but_access_denied_is_not() {
+        assert!(transient_io(&io::Error::from_raw_os_error(32)));
+        assert!(transient_io(&io::Error::from_raw_os_error(33)));
+        assert!(!transient_io(&io::Error::from_raw_os_error(5)));
+    }
+
+    #[test]
+    fn transient_copy_failure_retries_with_a_fresh_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.db");
+        let writer = Connection::open(&path).unwrap();
+        writer
+            .execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE sample(id);")
+            .unwrap();
+        drop(writer);
+        let mut attempts = Vec::new();
+        let reader = open_with_copy(&path, |src, dst, len| {
+            attempts.push(dst.parent().unwrap().to_owned());
+            if attempts.len() == 1 {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            assert!(!attempts[0].exists());
+            copy(src, dst, len)
+        })
+        .unwrap();
+        assert_eq!(attempts.len(), 2);
+        drop(reader);
+        assert!(attempts.iter().all(|p| !p.exists()));
+    }
+
+    #[test]
+    fn persistent_copy_failures_clean_up_and_respect_the_retry_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.db");
+        fs::write(&path, b"db").unwrap();
+        fs::write(dir.path().join("source.db-wal"), b"wal").unwrap();
+        for (kind, limit) in [
+            (io::ErrorKind::PermissionDenied, 1),
+            (io::ErrorKind::Interrupted, 3),
+            (io::ErrorKind::TimedOut, 3),
+            (io::ErrorKind::ResourceBusy, 3),
+            (io::ErrorKind::NotFound, 3),
+            (io::ErrorKind::UnexpectedEof, 3),
+        ] {
+            let mut attempts = Vec::new();
+            let result = open_with_copy(&path, |src, dst, len| {
+                copy(src, dst, len)?;
+                attempts.push(dst.parent().unwrap().to_owned());
+                Err(kind.into())
+            });
+            assert!(result.is_none());
+            assert_eq!(attempts.len(), limit);
+            assert!(attempts.iter().all(|p| !p.exists()));
+        }
     }
 
     #[test]

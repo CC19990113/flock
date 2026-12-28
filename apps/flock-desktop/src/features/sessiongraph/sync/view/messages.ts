@@ -2,6 +2,8 @@ import type { ResolvedLocale } from "../../../../preferences";
 
 export const syncMessages = {
   en: {
+    cancelled: "Sync cancelled",
+    invalidReport: "Invalid index report. Check the index before retrying.",
     rescan: "Scan again",
     retrySetup: "Retry setup",
     setupFailed: "Could not load sync settings.",
@@ -25,6 +27,8 @@ export const syncMessages = {
     sourceStats: "Sessions {processed} / {total} · Entries {entries}",
   },
   "zh-CN": {
+    cancelled: "同步已取消",
+    invalidReport: "索引报告无效，请先核对索引状态再重试。",
     rescan: "重新扫描",
     retrySetup: "重试同步设置",
     setupFailed: "同步设置加载失败。",

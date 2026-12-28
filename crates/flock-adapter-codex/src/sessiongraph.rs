@@ -18,7 +18,8 @@ use crate::session_log::{
 };
 use flock_sessiongraph::{
     DiscoveredPayload, DiscoveredSession, DiscoveredWorkspace, ParseLimits, ParsedSession,
-    SessionGraphConfig, SessionSourceScanner, WorkRecordRequest, WorkRecordResult,
+    ScanHealth, ScanIssue, ScanOutcome, SessionGraphConfig, SessionSourceScanner,
+    WorkRecordRequest, WorkRecordResult,
 };
 #[cfg(test)]
 use rusqlite::Connection;
@@ -39,6 +40,61 @@ pub struct CodexSessionScanner {
     /// Cached `session_index.jsonl` title entries populated during `scan()` so parallel `parse()`
     /// calls do not re-read `session_index.jsonl` for every rollout file.
     titles_cache: RwLock<HashMap<String, String>>,
+}
+
+#[cfg(test)]
+mod scan_health_tests {
+    use super::*;
+    use flock_sessiongraph::ScanHealth;
+    use tempfile::TempDir;
+
+    #[test]
+    fn scan_issue_preserves_io_classification() {
+        let issue = |error| codex_scan_issue(Path::new("source"), error);
+        assert_eq!(
+            issue(std::io::ErrorKind::PermissionDenied.into()).health,
+            ScanHealth::PermissionDenied
+        );
+        assert_eq!(issue(std::io::Error::other("read failed")).health, ScanHealth::IoError);
+        #[cfg(windows)]
+        assert_eq!(
+            issue(std::io::Error::from_raw_os_error(32)).health,
+            ScanHealth::SharingViolation
+        );
+    }
+
+    #[test]
+    fn scan_health_distinguishes_missing_empty_complete_and_partial() {
+        let tmp = TempDir::new().unwrap();
+        let codex_home = tmp.path().join("codex");
+        let scanner = CodexSessionScanner::with_layout(CodexLayout::from_codex_home(&codex_home));
+        let config = SessionGraphConfig::isolated(tmp.path().join("index.db"));
+        assert_eq!(
+            scanner.scan_with_health(&config).health,
+            ScanHealth::RootMissing
+        );
+
+        fs::create_dir_all(&codex_home).unwrap();
+        assert_eq!(scanner.scan_with_health(&config).health, ScanHealth::Empty);
+        let log = codex_home
+            .join("sessions/2025/01/01/rollout-00000000-0000-4000-8000-000000000001.jsonl");
+        fs::create_dir_all(log.parent().unwrap()).unwrap();
+        fs::write(&log, b"{}\n").unwrap();
+        let complete = scanner.scan_with_health(&config);
+        assert_eq!(complete.health, ScanHealth::Ok);
+        assert_eq!(complete.items.len(), 1);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let broken = log.parent().unwrap().join("rollout-broken.jsonl");
+            symlink(tmp.path().join("missing-target"), &broken).unwrap();
+            let partial = scanner.scan_with_health(&config);
+            assert_eq!(partial.health, ScanHealth::Partial);
+            assert_eq!(partial.items.len(), 1);
+            assert!(partial.issues.iter().any(|issue| issue.path == broken));
+        }
+    }
 }
 
 impl CodexSessionScanner {
@@ -107,13 +163,20 @@ impl SessionSourceScanner for CodexSessionScanner {
     }
 
     fn scan(&self, _config: &SessionGraphConfig) -> Vec<DiscoveredSession> {
+        self.scan_with_health(_config).items
+    }
+
+    fn scan_with_health(&self, _config: &SessionGraphConfig) -> ScanOutcome<DiscoveredSession> {
         let roots = self.resolve_codex_roots();
         let mut all_titles = HashMap::new();
         let mut found = Vec::new();
+        let mut issues = Vec::new();
 
         for root in &roots {
             all_titles.extend(read_codex_titles(root));
-            found.extend(scan_codex_sessions(root));
+            let outcome = scan_codex_sessions_with_health(root);
+            found.extend(outcome.items);
+            issues.extend(outcome.issues);
         }
 
         if let Ok(mut cache) = self.titles_cache.write() {
@@ -121,7 +184,7 @@ impl SessionSourceScanner for CodexSessionScanner {
         }
 
         found.sort_by(|a, b| a.file_path.cmp(&b.file_path));
-        found
+        ScanOutcome::from_parts(found, issues, roots.first().cloned())
     }
 
     fn scan_workspaces(&self, _config: &SessionGraphConfig) -> Vec<DiscoveredWorkspace> {
@@ -156,7 +219,11 @@ impl SessionSourceScanner for CodexSessionScanner {
         ))
     }
 
-    fn locate_session_log(&self, _config: &SessionGraphConfig, session_id: &str) -> Option<PathBuf> {
+    fn locate_session_log(
+        &self,
+        _config: &SessionGraphConfig,
+        session_id: &str,
+    ) -> Option<PathBuf> {
         if !validate_session_id(session_id) {
             return None;
         }
@@ -180,28 +247,140 @@ impl SessionSourceScanner for CodexSessionScanner {
 /// Scans `<codex_root>/archived_sessions/` (depth 0) and `<codex_root>/sessions/` (depth 3)
 /// for Codex rollout logs (`rollout-*.jsonl` and `rollout-*.jsonl.zst`).
 pub fn scan_codex_sessions(codex_root: &Path) -> Vec<DiscoveredSession> {
-    let mut found: Vec<DiscoveredSession> = rollout_paths(codex_root)
-        .into_iter()
-        .filter_map(|file_path| {
-            let metadata = fs::metadata(&file_path).ok()?;
-            let session_dir = file_path.parent()?.to_owned();
-            let id_fallback = codex_fallback_id(&file_path);
-            Some(DiscoveredSession {
-                source: CHATGPT_PEER_ID,
-                source_path: file_path.to_string_lossy().into_owned(),
-                session_dir,
-                file_path: file_path.clone(),
-                workspace_fallback: String::new(),
-                id_fallback,
-                mtime: mtime_millis(&metadata),
-                size: metadata.len() as i64,
-                payload: DiscoveredPayload::File(file_path),
-            })
-        })
-        .collect();
+    scan_codex_sessions_with_health(codex_root).items
+}
+
+/// Scans Codex rollout roots while retaining filesystem failures for migration safety.
+pub fn scan_codex_sessions_with_health(codex_root: &Path) -> ScanOutcome<DiscoveredSession> {
+    let mut issues = Vec::new();
+    match fs::metadata(codex_root) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => {
+            issues.push(ScanIssue {
+                path: codex_root.to_owned(),
+                health: ScanHealth::IoError,
+                message: "expected a directory".to_owned(),
+            });
+            return ScanOutcome::from_parts(Vec::new(), issues, Some(codex_root.to_owned()));
+        }
+        Err(error) => {
+            issues.push(codex_scan_issue(codex_root, error));
+            return ScanOutcome::from_parts(Vec::new(), issues, Some(codex_root.to_owned()));
+        }
+    }
+
+    let mut paths = Vec::new();
+    collect_codex_logs_with_health(
+        &codex_root.join("sessions"),
+        3,
+        true,
+        &mut paths,
+        &mut issues,
+    );
+    collect_codex_logs_with_health(
+        &codex_root.join("archived_sessions"),
+        0,
+        true,
+        &mut paths,
+        &mut issues,
+    );
+    let mut found = Vec::new();
+    for file_path in paths {
+        let metadata = match fs::metadata(&file_path) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                issues.push(codex_scan_issue(&file_path, error));
+                continue;
+            }
+        };
+        let mtime = match metadata.modified() {
+            Ok(time) => time
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_millis() as i64)
+                .unwrap_or(0),
+            Err(error) => {
+                issues.push(codex_scan_issue(&file_path, error));
+                0
+            }
+        };
+        let Some(session_dir) = file_path.parent().map(Path::to_owned) else {
+            issues.push(ScanIssue {
+                path: file_path.clone(),
+                health: ScanHealth::IoError,
+                message: "rollout path has no parent directory".to_owned(),
+            });
+            continue;
+        };
+        found.push(DiscoveredSession {
+            source: CHATGPT_PEER_ID,
+            source_path: file_path.to_string_lossy().into_owned(),
+            session_dir,
+            id_fallback: codex_fallback_id(&file_path),
+            mtime,
+            size: metadata.len() as i64,
+            payload: DiscoveredPayload::File(file_path.clone()),
+            file_path,
+            workspace_fallback: String::new(),
+        });
+    }
 
     found.sort_by(|left, right| left.file_path.cmp(&right.file_path));
-    found
+    ScanOutcome::from_parts(found, issues, Some(codex_root.to_owned()))
+}
+
+fn codex_scan_issue(path: &Path, error: std::io::Error) -> ScanIssue {
+    ScanIssue {
+        path: path.to_owned(),
+        health: flock_sessiongraph::scan::classify_scan_error(&error),
+        message: error.to_string(),
+    }
+}
+
+fn collect_codex_logs_with_health(
+    directory: &Path,
+    depth: u32,
+    optional_root: bool,
+    out: &mut Vec<PathBuf>,
+    issues: &mut Vec<ScanIssue>,
+) {
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if optional_root && error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(error) => {
+            issues.push(codex_scan_issue(directory, error));
+            return;
+        }
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                issues.push(codex_scan_issue(directory, error));
+                continue;
+            }
+        };
+        let path = entry.path();
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(error) => {
+                issues.push(codex_scan_issue(&path, error));
+                continue;
+            }
+        };
+        if file_type.is_dir() {
+            if depth > 0 {
+                collect_codex_logs_with_health(&path, depth - 1, false, out, issues);
+            }
+        } else if file_type.is_symlink() {
+            if let Err(error) = fs::metadata(&path) {
+                issues.push(codex_scan_issue(&path, error));
+            }
+        } else if file_type.is_file()
+            && is_codex_rollout(&entry.file_name().to_string_lossy()).is_some()
+        {
+            out.push(path);
+        }
+    }
 }
 
 /// Locates a Codex rollout log file for `session_id` under `codex_root` (`sessions/` & `archived_sessions/`).
@@ -222,7 +401,7 @@ pub fn locate_codex_session_log(codex_root: &Path, session_id: &str) -> Option<P
         });
     for path in named {
         // A delegated rollout may repeat the parent's filename suffix.
-        if !read_identity(&path).is_some_and(|meta| meta.parent_session.as_deref() == Some(id)) {
+        if read_identity(&path).is_none_or(|meta| meta.parent_session.as_deref() != Some(id)) {
             return Some(path);
         }
     }
@@ -314,10 +493,7 @@ fn ingest_codex_state_kv(
         && let Some(obj) = val.as_object()
     {
         for proj in obj.values() {
-            let name = proj
-                .get("name")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
+            let name = proj.get("name").and_then(Value::as_str).map(str::to_owned);
             let updated_at = proj
                 .get("updatedAt")
                 .and_then(Value::as_i64)
@@ -345,7 +521,9 @@ pub fn scan_codex_registered_workspaces(codex_home: &Path) -> Vec<DiscoveredWork
 
     let db_path = codex_home.join(".codex-global-state.sqlite");
     if db_path.is_file() {
-        let fallback_mtime = fs::metadata(&db_path).map(|m| mtime_millis(&m)).unwrap_or(0);
+        let fallback_mtime = fs::metadata(&db_path)
+            .map(|m| mtime_millis(&m))
+            .unwrap_or(0);
         if let Some(conn) = sqlite_snapshot::open(&db_path) {
             let _ = conn.busy_timeout(std::time::Duration::from_millis(250));
             if let Ok(mut stmt) = conn.prepare(
@@ -368,7 +546,9 @@ pub fn scan_codex_registered_workspaces(codex_home: &Path) -> Vec<DiscoveredWork
 
     let json_path = codex_home.join(".codex-global-state.json");
     if json_path.is_file() {
-        let fallback_mtime = fs::metadata(&json_path).map(|m| mtime_millis(&m)).unwrap_or(0);
+        let fallback_mtime = fs::metadata(&json_path)
+            .map(|m| mtime_millis(&m))
+            .unwrap_or(0);
         if let Ok(raw) = fs::read_to_string(&json_path)
             && let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw)
         {
@@ -424,7 +604,10 @@ mod workspace_tests {
 
         let found = scan_codex_registered_workspaces(dir.path());
         let paths: Vec<&str> = found.iter().map(|w| w.workspace.as_str()).collect();
-        assert_eq!(paths, vec!["/Users/dev/alpha", "/Users/dev/beta", "/Users/dev/gamma"]);
+        assert_eq!(
+            paths,
+            vec!["/Users/dev/alpha", "/Users/dev/beta", "/Users/dev/gamma"]
+        );
         assert_eq!(found[0].name.as_deref(), Some("alpha"));
         assert_eq!(found[0].updated_at, 12345);
     }
@@ -432,7 +615,9 @@ mod workspace_tests {
     #[test]
     fn parse_captures_codex_tool_result_with_resolved_name_and_cap() {
         let dir = TempDir::new().unwrap();
-        let log_path = dir.path().join("rollout-2026-12-26T00-00-00-11111111-1111-1111-1111-111111111111.jsonl");
+        let log_path = dir
+            .path()
+            .join("rollout-2026-12-26T00-00-00-11111111-1111-1111-1111-111111111111.jsonl");
         let lines = [
             r#"{"type":"session_meta","timestamp":"2026-12-26T00:00:01Z","payload":{"session_id":"codex-tr-1","cwd":"/repo"}}"#,
             r#"{"type":"turn_context","timestamp":"2026-12-26T00:00:02Z","payload":{"turn_id":"t1"}}"#,

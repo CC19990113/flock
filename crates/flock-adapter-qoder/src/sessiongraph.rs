@@ -15,12 +15,11 @@ use crate::session_log::{
     extract_work_record_from_qoder_log, parse_qoder_log_file, qoder_fallback_id, to_parsed_session,
 };
 use flock_sessiongraph::{
-    DiscoveredPayload, DiscoveredSession, ParseLimits, ParsedSession, SessionGraphConfig,
-    SessionSourceScanner, WorkRecordRequest, WorkRecordResult,
+    DiscoveredPayload, DiscoveredSession, ParseLimits, ParsedSession, ScanIssue, ScanOutcome,
+    SessionGraphConfig, SessionSourceScanner, WorkRecordRequest, WorkRecordResult,
 };
 use std::collections::HashSet;
 use std::fs;
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 const MAX_PROJECT_WALK_DEPTH: u32 = 6;
@@ -29,6 +28,76 @@ const MAX_PROJECT_WALK_DEPTH: u32 = 6;
 #[derive(Debug, Default)]
 pub struct QoderSessionScanner {
     layout: Option<QoderLayout>,
+}
+
+#[cfg(test)]
+mod scan_health_tests {
+    use super::*;
+    use flock_sessiongraph::ScanHealth;
+    use tempfile::TempDir;
+
+    #[test]
+    fn scan_issue_preserves_io_classification() {
+        let issue = |error| qoder_scan_issue(Path::new("source"), error);
+        assert_eq!(
+            issue(std::io::ErrorKind::PermissionDenied.into()).health,
+            ScanHealth::PermissionDenied
+        );
+        assert_eq!(issue(std::io::Error::other("read failed")).health, ScanHealth::IoError);
+        #[cfg(windows)]
+        assert_eq!(
+            issue(std::io::Error::from_raw_os_error(32)).health,
+            ScanHealth::SharingViolation
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_child_is_not_an_absent_optional_home() {
+        let tmp = TempDir::new().unwrap();
+        let mut layout = QoderLayout::from_roots(tmp.path(), tmp.path().join("primary"));
+        layout.qoder_cn_home = tmp.path().join("alternate");
+        let project = layout.projects_dir().join("repo");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(layout.qoder_cn_home.join("projects")).unwrap();
+        let broken = project.join("lost.jsonl");
+        std::os::unix::fs::symlink(tmp.path().join("missing"), &broken).unwrap();
+        let outcome = scan_qoder_sessions_with_layout_health(&layout);
+        assert!(!outcome.is_complete());
+        assert_eq!(outcome.issues[0].path, broken);
+    }
+
+    #[test]
+    fn scan_health_distinguishes_missing_empty_complete_and_partial() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("qoder");
+        let scanner = QoderSessionScanner::with_layout(QoderLayout::from_roots(tmp.path(), &home));
+        let config = SessionGraphConfig::isolated(tmp.path().join("index.db"));
+        assert_eq!(
+            scanner.scan_with_health(&config).health,
+            ScanHealth::RootMissing
+        );
+
+        let project = home.join("projects/repo");
+        fs::create_dir_all(&project).unwrap();
+        assert_eq!(scanner.scan_with_health(&config).health, ScanHealth::Empty);
+        let log = project.join("session.jsonl");
+        fs::write(&log, b"{}\n").unwrap();
+        let complete = scanner.scan_with_health(&config);
+        assert_eq!(complete.health, ScanHealth::Ok);
+        assert_eq!(complete.items.len(), 1);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let broken = project.join("broken.jsonl");
+            symlink(tmp.path().join("missing-target"), &broken).unwrap();
+            let partial = scanner.scan_with_health(&config);
+            assert_eq!(partial.health, ScanHealth::Partial);
+            assert_eq!(partial.items.len(), 1);
+            assert!(partial.issues.iter().any(|issue| issue.path == broken));
+        }
+    }
 }
 
 impl QoderSessionScanner {
@@ -64,7 +133,11 @@ impl SessionSourceScanner for QoderSessionScanner {
     }
 
     fn scan(&self, _config: &SessionGraphConfig) -> Vec<DiscoveredSession> {
-        scan_qoder_sessions_with_layout(&self.resolved_layout())
+        self.scan_with_health(_config).items
+    }
+
+    fn scan_with_health(&self, _config: &SessionGraphConfig) -> ScanOutcome<DiscoveredSession> {
+        scan_qoder_sessions_with_layout_health(&self.resolved_layout())
     }
 
     fn parse(
@@ -82,7 +155,11 @@ impl SessionSourceScanner for QoderSessionScanner {
         ))
     }
 
-    fn locate_session_log(&self, _config: &SessionGraphConfig, session_id: &str) -> Option<PathBuf> {
+    fn locate_session_log(
+        &self,
+        _config: &SessionGraphConfig,
+        session_id: &str,
+    ) -> Option<PathBuf> {
         locate_qoder_session_log_with_layout(&self.resolved_layout(), session_id)
     }
 
@@ -98,10 +175,29 @@ impl SessionSourceScanner for QoderSessionScanner {
 /// Scans all distinct project roots in `layout` (`<qoder_home>/projects` and
 /// `<qoder_cn_home>/projects` when distinct), deduplicating by canonical path.
 pub fn scan_qoder_sessions_with_layout(layout: &QoderLayout) -> Vec<DiscoveredSession> {
+    scan_qoder_sessions_with_layout_health(layout).items
+}
+
+/// Scans every configured Qoder projects root while preserving filesystem failures.
+pub fn scan_qoder_sessions_with_layout_health(
+    layout: &QoderLayout,
+) -> ScanOutcome<DiscoveredSession> {
     let mut seen = HashSet::new();
     let mut found = Vec::new();
+    let mut issues = Vec::new();
+    let mut any_root_available = false;
+    let mut missing_roots = Vec::new();
     for home in layout.all_qoder_homes() {
-        for item in scan_qoder_sessions(&home) {
+        let outcome = scan_qoder_sessions_with_health(&home);
+        if outcome.health == flock_sessiongraph::ScanHealth::RootMissing
+            && outcome.issues.iter().all(|issue| Some(&issue.path) == outcome.root.as_ref())
+        {
+            missing_roots.extend(outcome.issues);
+            continue;
+        }
+        any_root_available = true;
+        issues.extend(outcome.issues);
+        for item in outcome.items {
             let key = fs::canonicalize(&item.file_path).unwrap_or_else(|_| item.file_path.clone());
             if seen.insert(key) {
                 found.push(item);
@@ -109,62 +205,123 @@ pub fn scan_qoder_sessions_with_layout(layout: &QoderLayout) -> Vec<DiscoveredSe
         }
     }
     found.sort_by(|a, b| a.file_path.cmp(&b.file_path));
-    found
+    if !any_root_available {
+        issues.extend(missing_roots.into_iter().take(1));
+    }
+    ScanOutcome::from_parts(found, issues, Some(layout.projects_dir()))
 }
 
 /// Scans `<qoder_home>/projects/*/*.jsonl` (recursively up to bounded depth) for Qoder logs.
 pub fn scan_qoder_sessions(qoder_home: &Path) -> Vec<DiscoveredSession> {
+    scan_qoder_sessions_with_health(qoder_home).items
+}
+
+fn scan_qoder_sessions_with_health(qoder_home: &Path) -> ScanOutcome<DiscoveredSession> {
     let projects_root = qoder_home.join("projects");
     let projects = match fs::read_dir(&projects_root) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Vec::new(),
-        Err(_) => return Vec::new(),
+        Err(error) => {
+            return ScanOutcome::from_parts(
+                Vec::new(),
+                vec![qoder_scan_issue(&projects_root, error)],
+                Some(projects_root),
+            );
+        }
     };
 
     let mut found = Vec::new();
-    for project in projects.flatten() {
-        let is_dir = project.file_type().map(|t| t.is_dir()).unwrap_or(false);
-        if !is_dir {
-            continue;
+    let mut issues = Vec::new();
+    for project in projects {
+        let project = match project {
+            Ok(project) => project,
+            Err(error) => {
+                issues.push(qoder_scan_issue(&projects_root, error));
+                continue;
+            }
+        };
+        let project_path = project.path();
+        let file_type = match project.file_type() {
+            Ok(file_type) => file_type,
+            Err(error) => {
+                issues.push(qoder_scan_issue(&project_path, error));
+                continue;
+            }
+        };
+        if file_type.is_dir() {
+            let project_name = project.file_name().to_string_lossy().into_owned();
+            if !project_name.starts_with('.') {
+                collect_qoder_jsonl_files_with_health(
+                    &project_path,
+                    &project_name,
+                    MAX_PROJECT_WALK_DEPTH,
+                    &mut found,
+                    &mut issues,
+                );
+            }
         }
-        let project_name = project.file_name().to_string_lossy().into_owned();
-        if project_name.starts_with('.') {
-            continue;
-        }
-        let project_dir = project.path();
-        collect_qoder_jsonl_files(
-            &project_dir,
-            &project_name,
-            MAX_PROJECT_WALK_DEPTH,
-            &mut found,
-        );
     }
 
     found.sort_by(|a, b| a.file_path.cmp(&b.file_path));
-    found
+    ScanOutcome::from_parts(found, issues, Some(projects_root))
 }
 
-fn collect_qoder_jsonl_files(
+fn qoder_scan_issue(path: &Path, error: std::io::Error) -> ScanIssue {
+    ScanIssue {
+        path: path.to_owned(),
+        health: flock_sessiongraph::scan::classify_scan_error(&error),
+        message: error.to_string(),
+    }
+}
+
+fn collect_qoder_jsonl_files_with_health(
     dir: &Path,
     workspace_fallback: &str,
     depth: u32,
     out: &mut Vec<DiscoveredSession>,
+    issues: &mut Vec<ScanIssue>,
 ) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) => {
+            issues.push(qoder_scan_issue(dir, error));
+            return;
+        }
     };
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                issues.push(qoder_scan_issue(dir, error));
+                continue;
+            }
+        };
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.starts_with('.') {
             continue;
         }
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
         let path = entry.path();
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(error) => {
+                issues.push(qoder_scan_issue(&path, error));
+                continue;
+            }
+        };
         if file_type.is_dir() {
             if depth > 0 {
-                collect_qoder_jsonl_files(&path, workspace_fallback, depth - 1, out);
+                collect_qoder_jsonl_files_with_health(
+                    &path,
+                    workspace_fallback,
+                    depth - 1,
+                    out,
+                    issues,
+                );
+            }
+            continue;
+        }
+        if file_type.is_symlink() {
+            if let Err(error) = fs::metadata(&path) {
+                issues.push(qoder_scan_issue(&path, error));
             }
             continue;
         }
@@ -174,8 +331,22 @@ fn collect_qoder_jsonl_files(
         if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
             continue;
         }
-        let Ok(metadata) = fs::metadata(&path) else {
-            continue;
+        let metadata = match fs::metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                issues.push(qoder_scan_issue(&path, error));
+                continue;
+            }
+        };
+        let mtime = match metadata.modified() {
+            Ok(time) => time
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_millis() as i64)
+                .unwrap_or(0),
+            Err(error) => {
+                issues.push(qoder_scan_issue(&path, error));
+                0
+            }
         };
         let id_fallback = qoder_fallback_id(&path);
         out.push(DiscoveredSession {
@@ -185,7 +356,7 @@ fn collect_qoder_jsonl_files(
             file_path: path.clone(),
             workspace_fallback: workspace_fallback.to_owned(),
             id_fallback,
-            mtime: mtime_millis(&metadata),
+            mtime,
             size: metadata.len() as i64,
             payload: DiscoveredPayload::File(path),
         });
@@ -248,15 +419,6 @@ fn walk_qoder_for_session(dir: &Path, depth: u32, session_id: &str) -> Option<Pa
         }
     }
     None
-}
-
-fn mtime_millis(metadata: &fs::Metadata) -> i64 {
-    metadata
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|duration| duration.as_millis() as i64)
-        .unwrap_or(0)
 }
 
 #[cfg(test)]

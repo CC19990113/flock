@@ -79,8 +79,16 @@ describe.each([
     expect(html).not.toContain("aria-valuenow");
   });
 
-  it("tolerates older reports with missing fields", () => {
-    const html = show({ phase: "done", report: { ...report, failed: undefined, removed: undefined } as unknown as typeof report });
+  it("flags a report without the required failure list", () => {
+    const html = show({ phase: "done", report: { ...report, failed: undefined } as unknown as typeof report });
+    expect(html).toContain('role="alert"');
+    expect(html).toContain(m.invalidReport);
+    expect(html).not.toContain(t.doneTitle);
+    expect(html).not.toContain("<details");
+  });
+
+  it("tolerates older reports without a removed count", () => {
+    const html = show({ phase: "done", report: { ...report, failed: [], removed: undefined } as unknown as typeof report });
     expect(html).toContain(t.doneTitle);
     expect(html).toContain("Removed —");
     expect(html).not.toContain("<details");
@@ -126,9 +134,10 @@ describe.each([
     expect(html).toMatch(/role="alert"[^>]*>cannot continue/);
   });
 
-  it.each(["cancelled", "idle"])("describes %s as stopped", phase => {
+  it.each(["cancelled", "idle"])("distinguishes %s from failure and other stops", phase => {
     const html = show({ phase, error: "cancelled by user" });
-    expect(html).toContain(m.stopped);
+    expect(html).toContain(phase === "cancelled" ? m.cancelled : m.stopped);
+    expect(html).not.toContain(phase === "cancelled" ? m.stopped : m.cancelled);
     expect(html).not.toContain(m.failed);
     expect(html).not.toMatch(/role="alert"|animateMotion|<canvas/);
   });

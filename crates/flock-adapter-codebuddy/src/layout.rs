@@ -915,7 +915,7 @@ pub fn find_binary_in_dirs(
 ) -> Option<PathBuf> {
     let mut seen = HashSet::new();
     for dir in dirs {
-        if !seen.insert(dir.clone()) {
+        if dir.as_os_str().is_empty() || !seen.insert(dir.clone()) {
             continue;
         }
         if windows_mode {
@@ -1055,4 +1055,20 @@ pub fn unwrap_windows_cmd_shim(
         &["node.exe", "node.com"],
     )?;
     Some((exe, Vec::new()))
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+
+    #[test]
+    fn empty_path_component_does_not_search_current_directory() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let relative = PathBuf::from(dir.path().file_name().unwrap()).join("agent");
+        std::fs::write(relative.with_extension("exe"), []).unwrap();
+        assert_eq!(
+            find_binary_in_dirs(relative.to_str().unwrap(), &[PathBuf::new()], true),
+            None
+        );
+    }
 }

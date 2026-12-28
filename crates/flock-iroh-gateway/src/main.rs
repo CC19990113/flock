@@ -215,11 +215,19 @@ fn encode_hex_32(bytes: &[u8; 32]) -> String {
     out
 }
 
+fn existing_identity(raw: std::io::Result<String>) -> Result<Option<SecretKey>, String> {
+    match raw {
+        Ok(raw) => decode_hex_32(&raw)
+            .map(|bytes| Some(SecretKey::from_bytes(&bytes)))
+            .ok_or_else(|| "invalid Iroh identity file".to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("read Iroh identity failed: {e}")),
+    }
+}
+
 fn load_or_create_secret_key(key_path: &Path) -> Result<SecretKey, String> {
-    if let Ok(raw) = std::fs::read_to_string(key_path)
-        && let Some(bytes) = decode_hex_32(&raw)
-    {
-        return Ok(SecretKey::from_bytes(&bytes));
+    if let Some(key) = existing_identity(std::fs::read_to_string(key_path))? {
+        return Ok(key);
     }
     let key = SecretKey::generate();
     let hex = format!("{}\n", encode_hex_32(&key.to_bytes()));
@@ -238,7 +246,7 @@ fn build_endpoint_addr(raw_url: &str) -> Result<EndpointAddr, String> {
     for relay in parsed.relay_urls {
         let relay_url: RelayUrl = relay
             .parse()
-            .map_err(|e| format!("invalid relay URL '{relay}': {e}"))?;
+            .map_err(|e| format!("invalid relay URL: {e}"))?;
         addr = addr.with_relay_url(relay_url);
     }
     for sock in parsed.direct_addrs {
@@ -313,12 +321,19 @@ fn spawn_path_watcher(
     jh.abort_handle()
 }
 
+fn drain_timeout(pairing: bool, default_secs: u64) -> Duration {
+    // Older clients half-close after the request. Preserve the Hub's 12 s
+    // response window plus a small margin on either side of the bridge.
+    Duration::from_secs(if pairing { 14 } else { default_secs })
+}
+
 /// Full-duplex relay between a local loopback TCP stream and an Iroh QUIC bi-directional stream,
 /// preserving half-close semantics on both ends while bounding drain time on stalled links.
 async fn pump_tcp_and_quic(
     tcp: TcpStream,
     mut quic_send: iroh::endpoint::SendStream,
     mut quic_recv: iroh::endpoint::RecvStream,
+    pairing: bool,
 ) {
     let (mut tcp_read, mut tcp_write) = tcp.into_split();
     let c2q = async {
@@ -334,11 +349,11 @@ async fn pump_tcp_and_quic(
     tokio::select! {
         _ = &mut c2q => {
             // Local TCP closed first: allow brief half-close drain for pairing/auth replies.
-            let _ = tokio::time::timeout(Duration::from_secs(5), &mut q2c).await;
+            let _ = tokio::time::timeout(drain_timeout(pairing, 5), &mut q2c).await;
         }
         _ = &mut q2c => {
             // Remote QUIC closed first: allow brief flush for any final outbound bytes.
-            let _ = tokio::time::timeout(Duration::from_secs(2), &mut c2q).await;
+            let _ = tokio::time::timeout(drain_timeout(pairing, 2), &mut c2q).await;
         }
     }
 }
@@ -351,6 +366,20 @@ fn snapshot_endpoint_addrs(ep: &Endpoint) -> (Option<String>, Vec<String>) {
         .map(|u| u.to_string().trim_end_matches('/').to_string());
     let direct_addrs = addr.ip_addrs().map(|a| a.to_string()).collect();
     (home_relay, direct_addrs)
+}
+
+async fn accept_with_retry<T, F: Future<Output = std::io::Result<T>>>(
+    mut accept: impl FnMut() -> F,
+) -> T {
+    loop {
+        match accept().await {
+            Ok(connection) => return connection,
+            Err(e) => {
+                eprintln!("flock-iroh-gateway: control accept failed: {e}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    }
 }
 
 #[tokio::main]
@@ -396,7 +425,7 @@ async fn main() {
             let relay_url: RelayUrl = match raw.parse() {
                 Ok(u) => u,
                 Err(e) => {
-                    eprintln!("flock-iroh-gateway: invalid custom relay URL '{raw}': {e}");
+                    eprintln!("flock-iroh-gateway: invalid custom relay URL: {e}");
                     std::process::exit(1);
                 }
             };
@@ -486,7 +515,8 @@ async fn main() {
     let tok_out = bridge_token.clone();
     let stdout_out = Arc::clone(&stdout_lock);
     tokio::spawn(async move {
-        while let Ok((mut tcp, _)) = ctrl_listener.accept().await {
+        loop {
+            let (mut tcp, _) = accept_with_retry(|| ctrl_listener.accept()).await;
             let _ = tcp.set_nodelay(true);
             let ep = ep_out.clone();
             let expected_tok = tok_out.clone();
@@ -630,7 +660,7 @@ async fn main() {
                     None
                 };
 
-                pump_tcp_and_quic(tcp, quic_send, quic_recv).await;
+                pump_tcp_and_quic(tcp, quic_send, quic_recv, alpn_bytes == ALPN_PAIRING).await;
 
                 if let Some(h) = pw {
                     h.abort();
@@ -700,7 +730,7 @@ async fn main() {
                 None
             };
 
-            pump_tcp_and_quic(tcp, quic_send, quic_recv).await;
+            pump_tcp_and_quic(tcp, quic_send, quic_recv, alpn.as_slice() == ALPN_PAIRING).await;
 
             if let Some(h) = pw {
                 h.abort();
@@ -708,5 +738,66 @@ async fn main() {
             let _ = tokio::time::timeout(Duration::from_millis(500), conn.closed()).await;
             conn.close(0u32.into(), b"done");
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::ErrorKind;
+
+    #[tokio::test]
+    async fn accept_backs_off_and_recovers() {
+        let mut attempts = 0;
+        let accept = accept_with_retry(|| {
+            attempts += 1;
+            std::future::ready(if attempts == 1 {
+                Err(std::io::ErrorKind::ConnectionAborted.into())
+            } else {
+                Ok(attempts)
+            })
+        });
+        tokio::pin!(accept);
+        tokio::select! {
+            biased;
+            _ = &mut accept => panic!("retried without waiting"),
+            _ = std::future::ready(()) => {}
+        }
+        assert_eq!(accept.await, 2);
+    }
+
+    #[test]
+    fn dial_stages_leave_two_seconds_for_the_hub() {
+        // Keep this budget in sync with the Hub's IROH_DIAL_TIMEOUT.
+        let hub_timeout = Duration::from_secs(20);
+        let stages = IROH_CONNECT_TIMEOUT + IROH_HANDSHAKE_TIMEOUT;
+        assert!(stages + Duration::from_secs(2) <= hub_timeout);
+    }
+
+    #[test]
+    fn pairing_half_close_allows_the_full_response_window() {
+        for previous in [2, 5] {
+            assert!(drain_timeout(true, previous) > Duration::from_secs(12));
+            assert_eq!(
+                drain_timeout(false, previous),
+                Duration::from_secs(previous)
+            );
+        }
+    }
+
+    #[test]
+    fn only_missing_identity_allows_creation() {
+        assert!(matches!(
+            existing_identity(Err(ErrorKind::NotFound.into())),
+            Ok(None)
+        ));
+        for kind in [
+            ErrorKind::PermissionDenied,
+            ErrorKind::Other,
+            ErrorKind::InvalidData,
+        ] {
+            assert!(existing_identity(Err(kind.into())).is_err());
+        }
+        assert!(existing_identity(Ok(String::new())).is_err());
     }
 }
