@@ -6,8 +6,18 @@ set -euo pipefail
 # into the newly built `Flock.app` before signing and creating the `.dmg`.
 # It NEVER touches or modifies any signed third-party `.app` bundles.
 
+unset CDPATH
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+source "$SCRIPT_DIR/sign-macos.sh"
+TARGET_DIR="$(cargo_target_dir "$REPO_ROOT")"
+if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
+  TAURI_TARGET_DIR="$TARGET_DIR"
+else
+  TAURI_TARGET_DIR="$REPO_ROOT/apps/flock-desktop/src-tauri/target"
+fi
+export CARGO_TARGET_DIR="$TARGET_DIR"
 
 TARGET_ARCH="${FLOCK_BUILD_TARGET:-universal}"
 STAGE_ONLY=false
@@ -18,7 +28,8 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --target)
-      TARGET_ARCH="${2:-}"
+      [[ $# -ge 2 ]] || { echo "error: --target requires an architecture" >&2; exit 1; }
+      TARGET_ARCH="$2"
       shift 2
       ;;
     --target=*)
@@ -68,17 +79,6 @@ else
 fi
 echo "[package-macos-app] Signing mode: ${SIGN_MODE}"
 
-sign_binary() {
-  local kind="$1" path="$2"
-  case "${SIGN_MODE}" in
-    adhoc)
-      codesign --force --sign - "${path}"
-      codesign --verify --strict --all-architectures "${path}"
-      ;;
-    developer) bash "${SCRIPT_DIR}/sign-macos.sh" "${kind}" "${path}" ;;
-  esac
-}
-
 SKIP_WEB_BUILD="${FLOCK_SKIP_WEB_BUILD:-0}"
 BUILD_IROH="${FLOCK_BUILD_IROH:-0}"
 
@@ -105,66 +105,61 @@ case "${TARGET_ARCH}" in
   universal)
     (cd "${REPO_ROOT}" && cargo build --release --locked --target aarch64-apple-darwin "${CARGO_PKGS[@]}")
     (cd "${REPO_ROOT}" && cargo build --release --locked --target x86_64-apple-darwin "${CARGO_PKGS[@]}")
-    mkdir -p "${REPO_ROOT}/target/universal"
-    CLI_BIN="${REPO_ROOT}/target/universal/flock"
+    mkdir -p "${TARGET_DIR}/universal"
+    CLI_BIN="${TARGET_DIR}/universal/flock"
     lipo -create \
-      "${REPO_ROOT}/target/aarch64-apple-darwin/release/flock" \
-      "${REPO_ROOT}/target/x86_64-apple-darwin/release/flock" \
+      "${TARGET_DIR}/aarch64-apple-darwin/release/flock" \
+      "${TARGET_DIR}/x86_64-apple-darwin/release/flock" \
       -output "${CLI_BIN}"
     IROH_TARGETS=(aarch64-apple-darwin x86_64-apple-darwin)
     TAURI_TARGET="universal-apple-darwin"
     ;;
   arm64)
     (cd "${REPO_ROOT}" && cargo build --release --locked --target aarch64-apple-darwin "${CARGO_PKGS[@]}")
-    CLI_BIN="${REPO_ROOT}/target/aarch64-apple-darwin/release/flock"
+    CLI_BIN="${TARGET_DIR}/aarch64-apple-darwin/release/flock"
     IROH_TARGETS=(aarch64-apple-darwin)
     TAURI_TARGET="aarch64-apple-darwin"
     ;;
   x86_64)
     (cd "${REPO_ROOT}" && cargo build --release --locked --target x86_64-apple-darwin "${CARGO_PKGS[@]}")
-    CLI_BIN="${REPO_ROOT}/target/x86_64-apple-darwin/release/flock"
+    CLI_BIN="${TARGET_DIR}/x86_64-apple-darwin/release/flock"
     IROH_TARGETS=(x86_64-apple-darwin)
     TAURI_TARGET="x86_64-apple-darwin"
     ;;
 esac
 
 if [[ "${BUILD_IROH}" == "1" ]]; then
-  mkdir -p "${REPO_ROOT}/dist"
   for rust_target in "${IROH_TARGETS[@]}"; do
-    src="${REPO_ROOT}/target/${rust_target}/release/flock-iroh-gateway"
-    dst="${REPO_ROOT}/dist/flock-iroh-gateway-${rust_target}"
-    cp "${src}" "${dst}"
-    chmod +x "${dst}"
-    sign_binary gateway "${dst}"
-    echo "[package-macos-app] Staged iroh gateway: ${dst}"
+    stage_gateway "$REPO_ROOT" "$TARGET_DIR" "$rust_target" "$SIGN_MODE"
   done
 fi
 
-if [[ ! -f "${CLI_BIN}" || ! -s "${CLI_BIN}" || ! -x "${CLI_BIN}" ]]; then
-  echo "error: expected release binary not found at ${CLI_BIN}" >&2
-  exit 1
-fi
-
-sign_binary cli "${CLI_BIN}"
+check_macho "$CLI_BIN" "$TARGET_ARCH"
+case "$SIGN_MODE" in
+  adhoc)
+    root="$REPO_ROOT"
+    identity=-
+    keychain=""
+    profile=""
+    sign "$CLI_BIN" ai.flock.cli
+    ;;
+  developer) bash "$SCRIPT_DIR/sign-macos.sh" cli "$CLI_BIN" ;;
+esac
 
 echo "[package-macos-app] Step 3/6: Building apps/flock-desktop (.app bundle, target=${TAURI_TARGET})..."
 TAURI_ARGS=(--target "${TAURI_TARGET}" --bundles app)
 if [[ "${SKIP_WEB_BUILD}" == "1" ]]; then
   TAURI_ARGS+=(--config '{"build":{"beforeBuildCommand":""}}')
 fi
-(cd "${REPO_ROOT}/apps/flock-desktop" && pnpm tauri build "${TAURI_ARGS[@]}")
+(cd "${REPO_ROOT}/apps/flock-desktop" && CARGO_TARGET_DIR="$TAURI_TARGET_DIR" pnpm tauri build "${TAURI_ARGS[@]}")
 
-APP_BUNDLE="${REPO_ROOT}/apps/flock-desktop/src-tauri/target/${TAURI_TARGET}/release/bundle/macos/Flock.app"
-if [[ ! -d "${APP_BUNDLE}" ]]; then
-  echo "error: expected Flock.app bundle not found at ${APP_BUNDLE}" >&2
-  exit 1
-fi
+APP_BUNDLE="${TAURI_TARGET_DIR}/${TAURI_TARGET}/release/bundle/macos/Flock.app"
+check_bundle "$APP_BUNDLE" "$TARGET_ARCH" before-embed
 
 echo "[package-macos-app] Step 4/6: Embedding flock binary and self-contained adapters..."
 MACOS_DIR="${APP_BUNDLE}/Contents/MacOS"
-mkdir -p "${MACOS_DIR}"
-cp "${CLI_BIN}" "${MACOS_DIR}/flock"
-chmod +x "${MACOS_DIR}/flock"
+install -m 755 "$CLI_BIN" "$MACOS_DIR/flock"
+check_macho "$MACOS_DIR/flock" "$TARGET_ARCH"
 
 RESOURCES_ADAPTERS="${APP_BUNDLE}/Contents/Resources/adapters"
 rm -rf "${RESOURCES_ADAPTERS}"
@@ -207,23 +202,7 @@ if [[ "${SIGN_MODE}" == developer ]]; then
 fi
 
 echo "[package-macos-app] Step 5/6: Ad-hoc signing complete Flock.app..."
-codesign --force --deep --sign - "${APP_BUNDLE}"
-codesign --verify --deep --strict "${APP_BUNDLE}"
+sign_app "$APP_BUNDLE"
 
 echo "[package-macos-app] Step 6/6: Creating distributable DMG..."
-VERSION="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "${REPO_ROOT}/apps/flock-desktop/src-tauri/tauri.conf.json")"
-mkdir -p "${REPO_ROOT}/dist"
-DMG_PATH="${REPO_ROOT}/dist/Flock_${VERSION}_${TARGET_ARCH}.dmg"
-
-STAGING_DIR="$(mktemp -d /tmp/flock-dmg-staging.XXXXXX)"
-trap 'rm -rf "${STAGING_DIR}"' EXIT
-cp -R "${APP_BUNDLE}" "${STAGING_DIR}/Flock.app"
-ln -s /Applications "${STAGING_DIR}/Applications"
-
-rm -f "${DMG_PATH}"
-hdiutil create -volname "Flock" -srcfolder "${STAGING_DIR}" -ov -format UDZO "${DMG_PATH}"
-
-echo "[package-macos-app] Packaged Flock.app:"
-echo "  ${APP_BUNDLE}"
-echo "[package-macos-app] Packaged distributable DMG:"
-echo "  ${DMG_PATH} ($(du -h "${DMG_PATH}" | awk '{print $1}'))"
+create_dmg "$APP_BUNDLE" "$TARGET_ARCH"

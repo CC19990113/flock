@@ -110,6 +110,66 @@ class ReleaseChecksumsTest(unittest.TestCase):
             assemble(self.directory, version, check=True)
         self.assertEqual(self.manifest.read_bytes(), b"stale\n")
 
+    def test_exact_release_names_and_binary_rows(self):
+        version = "1.0.0"
+        darwin = {"aarch64-apple-darwin", "x86_64-apple-darwin"}
+        unix = darwin | {"aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"}
+        self.assertEqual(release_files(version), {
+            "SHA256SUMS-cli.txt": {f"flock-v1.0.0-{t}.tar.gz" for t in unix}
+            | {"flock-v1.0.0-x86_64-pc-windows-msvc.zip"},
+            "SHA256SUMS-macos.txt": {"Flock_1.0.0_arm64.dmg", "Flock_1.0.0_x86_64.dmg"}
+            | {f"flock-iroh-gateway-{t}" for t in darwin},
+            "SHA256SUMS-windows.txt": {
+                "flock.exe", "flock-iroh-gateway-x86_64-pc-windows-msvc.exe",
+                "Flock_1.0.0_x64-setup.exe", "Flock_1.0.0_x64_en-US.msi",
+            },
+        })
+        self.fixtures(version)
+        assemble(self.directory, version)
+        original = self.manifest.read_bytes()
+        source = self.directory / "SHA256SUMS-cli.txt"
+        rows = [line.split(b"  ") for line in source.read_bytes().splitlines()]
+        source.write_bytes(b"\n".join(d.upper() + b" *" + n for d, n in rows))
+        assemble(self.directory, version)
+        self.assertEqual(self.manifest.read_bytes(), original)
+
+    def test_rejects_invalid_version(self):
+        for version in (None, 1, [], "", "1.0/2", "1.0.0\n", "1.0 *"):
+            with self.subTest(version=version), self.assertRaisesRegex(ValueError, "version"):
+                release_files(version)
+
+    def test_rejects_linked_or_missing_files(self):
+        self.fixtures("1.0.0")
+        assemble(self.directory, "1.0.0")
+        for name in ("flock.exe", "SHA256SUMS-cli.txt", MANIFEST):
+            with self.subTest(name=name):
+                path = self.directory / name
+                original = path.read_bytes()
+                path.unlink()
+                with self.assertRaisesRegex(ValueError, "missing"):
+                    assemble(self.directory, "1.0.0", check=True)
+                if os.name != "nt":
+                    path.symlink_to("SHA256SUMS-windows.txt")
+                    with self.assertRaisesRegex(ValueError, "regular file"):
+                        assemble(self.directory, "1.0.0", check=True)
+                    path.unlink()
+                path.write_bytes(original)
+
+    def test_failed_replace_preserves_previous_manifest(self):
+        self.fixtures("1.0.0")
+        self.manifest.write_bytes(b"previous\n")
+        with mock.patch.object(Path, "replace", side_effect=OSError("replace failed")):
+            with self.assertRaises(OSError):
+                assemble(self.directory, "1.0.0")
+        self.assertEqual(self.manifest.read_bytes(), b"previous\n")
+
+    def test_invalid_metadata_returns_failure(self):
+        with mock.patch("sys.argv", ["release_checksums.py", "--check", str(self.directory)]), \
+                mock.patch("scripts.release_checksums.release_version", return_value=42), \
+                mock.patch("sys.stderr") as stderr:
+            self.assertEqual(main(), 1)
+            self.assertTrue(stderr.write.called)
+
     def test_prerelease_has_no_msi(self):
         self.fixtures("1.0.0-beta.1")
         self.assertEqual(assemble(self.directory, "1.0.0-beta.1"), 12)
@@ -178,6 +238,16 @@ class ReleaseChecksumsTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     assemble(self.directory, "1.0.0")
                 self.assertFalse(self.manifest.exists())
+
+    def test_rejects_non_lf_separators_and_invalid_encoding(self):
+        self.fixtures("1.0.0")
+        source = self.directory / "SHA256SUMS-macos.txt"
+        original = source.read_bytes()
+        for sep in (b"\r\n", b"\r", b"\v", b"\f", b"\xc2\x85", b"\xe2\x80\xa8", b"\xff"):
+            with self.subTest(sep=sep):
+                source.write_bytes(original.replace(b"\n", sep))
+                with self.assertRaises(ValueError):
+                    assemble(self.directory, "1.0.0")
 
     def test_skip_macos_still_checks_installer_and_rejects_extra_assets(self):
         version = "1.0.0+build-1"
