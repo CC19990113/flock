@@ -25,15 +25,39 @@ use async_trait::async_trait;
 use flock_core::paths::user_home_dir;
 use flock_core::{
     AdapterCapabilities, AdapterDispatchOutcome, AdapterDispatchRequest, AdapterRoutingContext,
-    ChatMessage, DispatchPreference, HarnessKind, HarnessRuntimeAdapter, PeerProfile, Result,
-    RunState, SessionFilter, SessionRef, SessionStrategy, WsUiEvent, now_unix_ms, now_unix_secs,
+    ChatMessage, DispatchPreference, FlockError, HarnessKind, HarnessRuntimeAdapter, PeerProfile,
+    Result, RunState, SessionFilter, SessionRef, SessionStrategy, WsUiEvent, now_unix_ms,
+    now_unix_secs,
 };
 use flock_store::FlockStore;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
-use tokio::sync::{Notify, broadcast};
+use tokio::sync::{Notify, Semaphore, broadcast};
+
+/// Maximum simultaneous app-server handshakes unless overridden by the environment.
+pub const DEFAULT_CODEX_MAX_CONCURRENT_STARTS: usize = 4;
+/// Maximum simultaneous Codex turns across all transports by default.
+pub const DEFAULT_CODEX_MAX_CONCURRENT: usize = 30;
+const MAX_CONCURRENT_STARTS: usize = 32;
+const MAX_CONCURRENT_TURNS: usize = 64;
+
+fn parse_clamped_u64(raw: Option<&str>, default: u64, min: u64, max: u64) -> u64 {
+    raw.and_then(|s| s.trim().parse::<u64>().ok())
+        .map_or(default, |n| n.clamp(min, max))
+}
+
+fn resolve_handshake_timeout(default: Duration) -> Duration {
+    let raw = std::env::var("FLOCK_CODEX_HANDSHAKE_TIMEOUT_SECS").ok();
+    Duration::from_secs(parse_clamped_u64(raw.as_deref(), default.as_secs(), 5, 300))
+}
+
+fn semaphore_from_env(name: &str, default: usize, max: usize) -> Arc<Semaphore> {
+    let raw = std::env::var(name).ok();
+    let permits = parse_clamped_u64(raw.as_deref(), default as u64, 1, max as u64);
+    Arc::new(Semaphore::new(permits as usize))
+}
 
 /// Cancel-safe RAII guard holding active `(peer_id, session_key)` busy slot(s) (both the
 /// initial dispatch key and any mid-flight discovered `thread_id`) and restoring `RunState::Idle`
@@ -181,6 +205,8 @@ pub struct CodexRuntimeAdapter {
     cli_timeout: Duration,
     transport_mode: CodexTransportMode,
     app_server_handshake_timeout: Duration,
+    startup_semaphore: Arc<Semaphore>,
+    turn_semaphore: Arc<Semaphore>,
     elicitation_factory: Option<ElicitationHandlerFactory>,
     active_sessions: Arc<StdMutex<HashSet<(String, String)>>>,
     /// `(room_id, peer_id) -> latest outbound message timestamp_ms` recorded via `on_outbound_message`.
@@ -205,7 +231,19 @@ impl CodexRuntimeAdapter {
             path_env: std::env::var("PATH").ok(),
             cli_timeout: flock_core::resolve_cli_idle_timeout(DEFAULT_CODEX_CLI_TIMEOUT),
             transport_mode: CodexTransportMode::default(),
-            app_server_handshake_timeout: DEFAULT_APP_SERVER_HANDSHAKE_TIMEOUT,
+            app_server_handshake_timeout: resolve_handshake_timeout(
+                DEFAULT_APP_SERVER_HANDSHAKE_TIMEOUT,
+            ),
+            startup_semaphore: semaphore_from_env(
+                "FLOCK_CODEX_MAX_CONCURRENT_STARTS",
+                DEFAULT_CODEX_MAX_CONCURRENT_STARTS,
+                MAX_CONCURRENT_STARTS,
+            ),
+            turn_semaphore: semaphore_from_env(
+                "FLOCK_CODEX_MAX_CONCURRENT",
+                DEFAULT_CODEX_MAX_CONCURRENT,
+                MAX_CONCURRENT_TURNS,
+            ),
             elicitation_factory: None,
             active_sessions: Arc::new(StdMutex::new(HashSet::new())),
             sent_via_flock_send: StdMutex::new(HashMap::new()),
@@ -259,10 +297,17 @@ impl CodexRuntimeAdapter {
         self
     }
 
-    /// Overrides how long to wait for the `codex app-server` `initialize` response before
-    /// treating the binary as legacy (and, in `AppServerFirst`, falling back to `codex exec`).
+    /// Overrides how long to wait for `initialize` before returning a retryable error.
     pub fn with_app_server_handshake_timeout(mut self, timeout: Duration) -> Self {
         self.app_server_handshake_timeout = timeout;
+        self
+    }
+
+    /// Overrides simultaneous app-server handshakes and total turns across all transports.
+    pub fn with_concurrency_limits(mut self, max_starts: usize, max_turns: usize) -> Self {
+        self.startup_semaphore =
+            Arc::new(Semaphore::new(max_starts.clamp(1, MAX_CONCURRENT_STARTS)));
+        self.turn_semaphore = Arc::new(Semaphore::new(max_turns.clamp(1, MAX_CONCURRENT_TURNS)));
         self
     }
 
@@ -298,11 +343,8 @@ impl CodexRuntimeAdapter {
             return None;
         }
         let extra_bin_dirs = self.effective_extra_bin_dirs();
-        self.layout.find_codex_binary(
-            self.path_env.as_deref(),
-            &extra_bin_dirs,
-            true,
-        )
+        self.layout
+            .find_codex_binary(self.path_env.as_deref(), &extra_bin_dirs, true)
     }
 
     fn search_dirs(&self) -> Vec<PathBuf> {
@@ -445,7 +487,7 @@ impl CodexRuntimeAdapter {
                 run_state: RunState::Idle,
                 updated_at,
                 summary,
-            
+
                 stalled: false,
                 busy_since: None,
             };
@@ -530,10 +572,28 @@ impl CodexRuntimeAdapter {
         t: TurnInputs<'_>,
         turn_started: &mut bool,
     ) -> Result<CodexCliRunOutcome> {
+        // Always queue for a turn first. Keep this permit through any exec or queue fallback.
+        let _turn_permit = self
+            .turn_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| FlockError::Internal("Codex turn semaphore closed".into()))?;
         if self.transport_mode == CodexTransportMode::ExecOnly {
             return self.run_exec(&t, turn_started).await;
         }
 
+        let startup_permit = self
+            .startup_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| FlockError::Internal("Codex startup semaphore closed".into()))?;
+        let startup_slot = Arc::new(StdMutex::new(Some(startup_permit)));
+        let on_handshake_complete = || {
+            let mut slot = startup_slot.lock().unwrap_or_else(|e| e.into_inner());
+            drop(slot.take());
+        };
         let result = run_codex_app_server(CodexAppServerRequest {
             codex_bin: t.codex_bin,
             search_dirs: t.search_dirs,
@@ -544,6 +604,7 @@ impl CodexRuntimeAdapter {
             room_id: t.room_id.clone(),
             message_id: t.message_id.clone(),
             ui_tx: self.ui_tx.as_ref(),
+            on_handshake_complete: Some(&on_handshake_complete),
             on_session_discovered: Some(t.on_session_discovered),
             elicitation_handler: Some(t.elicitation_handler),
             timeout: t.timeout,
@@ -551,9 +612,15 @@ impl CodexRuntimeAdapter {
             skip_permissions: t.skip_permissions,
         })
         .await;
+        // If initialize failed, release the startup permit before running a fallback.
+        drop(startup_slot);
 
         match result {
             Ok(outcome) => Ok(outcome),
+            Err(e @ CodexAppServerError::HandshakeTimeout(_)) => {
+                *turn_started = false;
+                Err(e.into())
+            }
             Err(CodexAppServerError::ActiveWriterConflict(detail)) => match t.mode {
                 CodexCliMode::Resume { session_id, cwd } => {
                     tracing::info!(
@@ -715,8 +782,7 @@ impl HarnessRuntimeAdapter for CodexRuntimeAdapter {
         if let Some(idle) = sessions.iter().find(|s| s.run_state == RunState::Idle) {
             return Ok(Some(idle.session_id.clone()));
         }
-        if let Some(active) = sessions.iter().find(|s| s.run_state != RunState::Offline)
-        {
+        if let Some(active) = sessions.iter().find(|s| s.run_state != RunState::Offline) {
             return Ok(Some(active.session_id.clone()));
         }
         Ok(None)
@@ -759,7 +825,7 @@ impl HarnessRuntimeAdapter for CodexRuntimeAdapter {
                     run_state: if busy { RunState::Busy } else { RunState::Idle },
                     updated_at,
                     summary: parsed.last_assistant_text,
-                
+
                     stalled: false,
                     busy_since: None,
                 });
@@ -888,7 +954,9 @@ impl HarnessRuntimeAdapter for CodexRuntimeAdapter {
                     && matches!(req.strategy, SessionStrategy::Auto)
                     && req.peer.permissions.allow_new_session
                     && !turn_started
-                    && is_codex_missing_thread_error(&err.to_string()) =>
+                    // A handshake timeout may include unrelated thread errors in stderr.
+                    && matches!(&err, FlockError::Internal(msg)
+                        if is_codex_missing_thread_error(msg)) =>
             {
                 tracing::warn!(
                     peer = %req.peer.id,
@@ -985,7 +1053,7 @@ fn emit_session_state_with(
         run_state,
         updated_at: now_unix_secs(),
         summary: None,
-    
+
         stalled: false,
         busy_since: None,
     };
@@ -1136,6 +1204,226 @@ fn apply_session_filter(sessions: &mut Vec<SessionRef>, filter: &SessionFilter) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_env_limits_clamp_valid_integers_and_default_invalid_values() {
+        assert_eq!(
+            DEFAULT_APP_SERVER_HANDSHAKE_TIMEOUT,
+            Duration::from_secs(60)
+        );
+        assert_eq!(DEFAULT_CODEX_MAX_CONCURRENT_STARTS, 4);
+        assert_eq!(DEFAULT_CODEX_MAX_CONCURRENT, 30);
+        for (default, min, max) in [(60, 5, 300), (4, 1, 32), (30, 1, 64)] {
+            let parse = |raw| parse_clamped_u64(raw, default, min, max);
+            for raw in [
+                None,
+                Some(""),
+                Some("  "),
+                Some("bad"),
+                Some("-1"),
+                Some("1.5"),
+            ] {
+                assert_eq!(parse(raw), default);
+            }
+            assert_eq!(parse(Some("0")), min);
+            assert_eq!(parse(Some(" 12 ")), 12);
+            assert_eq!(parse(Some("18446744073709551615")), max);
+            assert_eq!(parse(Some("18446744073709551616")), default);
+        }
+    }
+
+    #[test]
+    fn concurrency_builder_clamps_both_limits() {
+        let adapter = CodexRuntimeAdapter::new().with_concurrency_limits(0, 0);
+        assert_eq!(adapter.startup_semaphore.available_permits(), 1);
+        assert_eq!(adapter.turn_semaphore.available_permits(), 1);
+        let adapter = adapter.with_concurrency_limits(usize::MAX, usize::MAX);
+        assert_eq!(adapter.startup_semaphore.available_permits(), 32);
+        assert_eq!(adapter.turn_semaphore.available_permits(), 64);
+    }
+
+    #[cfg(unix)]
+    fn test_turn<'a>(bin: &'a Path, mode: &'a CodexCliMode) -> TurnInputs<'a> {
+        TurnInputs {
+            codex_bin: bin,
+            search_dirs: &[],
+            mode,
+            prompt: "hi",
+            peer_id: "chatgpt",
+            initial_session_id: "s",
+            room_id: None,
+            message_id: None,
+            on_session_discovered: &|_| {},
+            elicitation_handler: &crate::app_server::DefaultElicitationHandler,
+            timeout: Duration::from_secs(10),
+            skip_permissions: false,
+        }
+    }
+
+    #[cfg(unix)]
+    fn test_codex(dir: &Path, script: &str) -> (PathBuf, CodexCliMode) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let bin = dir.join("codex");
+        std::fs::write(&bin, format!("#!/bin/sh\nset -eu\n{script}\n")).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mode = CodexCliMode::New {
+            cwd: Some(dir.display().to_string()),
+        };
+        (bin, mode)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn handshake_timeout_is_retryable_without_starting_exec_or_a_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bin, mode) = test_codex(
+            dir.path(),
+            r#"if [ "$1" = "exec" ]; then
+    : > exec-called
+    exit 1
+fi
+read -r init
+: > init-received
+echo "still loading" >&2
+exec 2>&-
+exec sleep 30"#,
+        );
+        let adapter = CodexRuntimeAdapter::new()
+            .with_concurrency_limits(1, 1)
+            .with_app_server_handshake_timeout(Duration::from_secs(4));
+        let mut turn_started = false;
+        let err = adapter
+            .run_turn(test_turn(&bin, &mode), &mut turn_started)
+            .await
+            .unwrap_err();
+        assert!(!dir.path().join("exec-called").exists(), "{err}");
+        assert!(
+            dir.path().join("init-received").exists(),
+            "script did not read initialize: {err}"
+        );
+        assert!(!turn_started);
+        assert_eq!(adapter.startup_semaphore.available_permits(), 1);
+        assert_eq!(adapter.turn_semaphore.available_permits(), 1);
+        assert!(matches!(&err, FlockError::Io(e) if e.kind() == std::io::ErrorKind::TimedOut));
+        let msg = err.to_string();
+        for hint in [
+            "initialize",
+            "still loading",
+            "retry",
+            "high load",
+            "FLOCK_CODEX_HANDSHAKE_TIMEOUT_SECS",
+        ] {
+            assert!(msg.contains(hint), "missing {hint:?} in {msg}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn legacy_fallback_and_exec_only_hold_only_the_turn_permit() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bin, mode) = test_codex(
+            dir.path(),
+            r#"if [ "$1" = "app-server" ]; then
+    echo "unknown subcommand"
+    exit 2
+fi
+echo '{"type":"thread.started","thread_id":"exec-session"}'"#,
+        );
+        for transport in [
+            CodexTransportMode::AppServerFirst,
+            CodexTransportMode::ExecOnly,
+        ] {
+            let adapter = CodexRuntimeAdapter::new()
+                .with_concurrency_limits(1, 1)
+                .with_transport_mode(transport);
+            if transport == CodexTransportMode::ExecOnly {
+                // Even an unavailable startup queue must not block exec-only turns.
+                adapter.startup_semaphore.close();
+            }
+            let observed = std::sync::OnceLock::new();
+            let on_session = |_: &str| {
+                observed
+                    .set((
+                        adapter.startup_semaphore.available_permits(),
+                        adapter.turn_semaphore.available_permits(),
+                    ))
+                    .unwrap();
+            };
+            let mut input = test_turn(&bin, &mode);
+            input.on_session_discovered = &on_session;
+            let outcome = adapter.run_turn(input, &mut false).await.unwrap();
+            assert_eq!(outcome.session_id.as_deref(), Some("exec-session"));
+            assert_eq!(observed.get(), Some(&(1, 0)));
+            assert_eq!(adapter.turn_semaphore.available_permits(), 1);
+        }
+    }
+
+    #[cfg(unix)]
+    async fn check_queued_turns(max_turns: usize) {
+        let dir = tempfile::tempdir().unwrap();
+        let (bin, mode) = test_codex(
+            dir.path(),
+            r#"read -r init
+echo init >> events
+while [ ! -f allow-init ]; do sleep 0.02; done
+echo '{"id":1,"result":{}}'
+read -r initialized
+read -r thread
+echo '{"id":2,"result":{"thread":{"id":"s"}}}'
+read -r turn
+echo running >> events
+while [ ! -f finish ]; do sleep 0.02; done
+echo done >> events
+echo '{"id":3,"result":{"turn":{"status":"completed"}}}'"#,
+        );
+        let adapter = CodexRuntimeAdapter::new().with_concurrency_limits(1, max_turns);
+        let events = || std::fs::read_to_string(dir.path().join("events")).unwrap_or_default();
+        let observe = async {
+            // The first child can log init before the second turn acquires its permit.
+            while adapter.turn_semaphore.available_permits() != 0
+                || adapter.startup_semaphore.available_permits() != 0
+                || events().is_empty()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(events(), "init\n");
+            std::fs::write(dir.path().join("allow-init"), "").unwrap();
+            while events().lines().filter(|s| *s == "running").count() < max_turns {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(adapter.startup_semaphore.available_permits(), 1);
+            assert_eq!(adapter.turn_semaphore.available_permits(), 0);
+            std::fs::write(dir.path().join("finish"), "").unwrap();
+        };
+        let run = || async { adapter.run_turn(test_turn(&bin, &mode), &mut false).await };
+        let (one, two, ()) = tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::join!(run(), run(), observe)
+        })
+        .await
+        .unwrap_or_else(|_| panic!("turns stalled: {}", events()));
+        one.unwrap();
+        two.unwrap();
+        assert_eq!(adapter.turn_semaphore.available_permits(), max_turns);
+        assert_eq!(adapter.startup_semaphore.available_permits(), 1);
+        if max_turns == 1 {
+            assert_eq!(events(), "init\nrunning\ndone\ninit\nrunning\ndone\n");
+        } else {
+            assert!(events().ends_with("done\ndone\n"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn startup_limit_releases_after_initialize_while_first_turn_runs() {
+        check_queued_turns(2).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn turn_limit_queues_second_turn_until_first_finishes() {
+        check_queued_turns(1).await;
+    }
 
     #[test]
     fn effective_extra_bin_dirs_reflects_layout_dynamically_and_respects_override_isolation() {

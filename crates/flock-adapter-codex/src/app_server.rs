@@ -38,9 +38,8 @@ use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::broadcast;
 use tokio::time::Instant;
 
-/// Maximum time to wait for the `initialize` response before concluding the binary does not
-/// speak the `app-server` protocol (legacy CLI / mock script) and falling back to `codex exec`.
-pub const DEFAULT_APP_SERVER_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
+/// Default budget for the `initialize` response. A slow startup can be retried safely.
+pub const DEFAULT_APP_SERVER_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Grace period between closing the child's stdin and force-killing `codex app-server`.
 pub const APP_SERVER_SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
@@ -677,7 +676,11 @@ impl AppServerEventMapper {
                         .copied()
                         .unwrap_or(0);
                 if streamed == 0 {
-                    let text = if summary.trim().is_empty() { content } else { summary };
+                    let text = if summary.trim().is_empty() {
+                        content
+                    } else {
+                        summary
+                    };
                     if !text.trim().is_empty() {
                         self.push_unseen_suffix(
                             format!("reason-summary-{item_id}"),
@@ -688,8 +691,13 @@ impl AppServerEventMapper {
                     }
                 }
             }
-            "commandExecution" | "mcpToolCall" | "dynamicToolCall" | "webSearch"
-            | "fileChange" | "collabAgentToolCall" | "imageGeneration" => {
+            "commandExecution"
+            | "mcpToolCall"
+            | "dynamicToolCall"
+            | "webSearch"
+            | "fileChange"
+            | "collabAgentToolCall"
+            | "imageGeneration" => {
                 let tool_name = tool_name_for_item(item_type, item);
                 let tool_input = match item_type {
                     "commandExecution" => item.get("command"),
@@ -795,10 +803,7 @@ fn tool_output_for_item(item_type: &str, item: &Value) -> Option<String> {
             .filter(|v| !v.is_null())
             .map(extract_any_text)
             .and_then(non_empty),
-        "fileChange" => item
-            .get("status")
-            .map(extract_any_text)
-            .and_then(non_empty),
+        "fileChange" => item.get("status").map(extract_any_text).and_then(non_empty),
         "imageGeneration" => item
             .get("savedPath")
             .filter(|v| !v.is_null())
@@ -835,6 +840,8 @@ pub enum CodexAppServerError {
     /// `app-server` subcommand, mock script, unsupported protocol). Safe to fall back to
     /// `codex exec --json`.
     Unsupported(String),
+    /// No `initialize` response in time. Retry through the delivery queue, without exec fallback.
+    HandshakeTimeout(String),
     /// `thread/resume` / `turn/start` hit an active-writer / thread-store lock conflict. The
     /// caller should fall back to `codex queue --resume`.
     ActiveWriterConflict(String),
@@ -846,7 +853,10 @@ pub enum CodexAppServerError {
 impl CodexAppServerError {
     pub fn message(&self) -> &str {
         match self {
-            Self::Unsupported(m) | Self::ActiveWriterConflict(m) | Self::Failed(m) => m,
+            Self::Unsupported(m)
+            | Self::HandshakeTimeout(m)
+            | Self::ActiveWriterConflict(m)
+            | Self::Failed(m) => m,
         }
     }
 }
@@ -855,6 +865,9 @@ impl fmt::Display for CodexAppServerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unsupported(m) => write!(f, "codex app-server unavailable: {m}"),
+            Self::HandshakeTimeout(m) => {
+                write!(f, "codex app-server handshake timed out (retryable). {m}")
+            }
             Self::ActiveWriterConflict(m) => {
                 write!(f, "codex app-server thread has an active writer: {m}")
             }
@@ -867,7 +880,12 @@ impl std::error::Error for CodexAppServerError {}
 
 impl From<CodexAppServerError> for FlockError {
     fn from(e: CodexAppServerError) -> Self {
-        FlockError::Internal(e.to_string())
+        match e {
+            CodexAppServerError::HandshakeTimeout(_) => {
+                FlockError::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, e))
+            }
+            _ => FlockError::Internal(e.to_string()),
+        }
     }
 }
 
@@ -882,13 +900,15 @@ pub struct CodexAppServerRequest<'a> {
     pub room_id: Option<String>,
     pub message_id: Option<String>,
     pub ui_tx: Option<&'a broadcast::Sender<WsUiEvent>>,
+    /// Fired once upon a successful `initialize` response, before opening the thread.
+    pub on_handshake_complete: Option<&'a (dyn Fn() + Send + Sync)>,
     /// Fired as soon as the real Codex `thread.id` is known (before the turn runs).
     pub on_session_discovered: Option<&'a (dyn Fn(&str) + Send + Sync)>,
     /// Elicitation policy; `None` uses [`DefaultElicitationHandler`].
     pub elicitation_handler: Option<&'a dyn ElicitationHandler>,
     /// Overall wall-clock budget for the whole turn.
     pub timeout: Duration,
-    /// Budget for the `initialize` response (legacy/mock detection).
+    /// Budget for the `initialize` response.
     pub handshake_timeout: Duration,
     /// When `true`, launches threads with `approvalPolicy="never"`, `sandbox="danger-full-access"`,
     /// and auto-approves command/file/patch/permission server requests.
@@ -950,10 +970,7 @@ fn classify(val: Value) -> Option<RpcMessage> {
 
 fn id_matches(id: &Value, expected: i64) -> bool {
     id.as_i64() == Some(expected)
-        || id
-            .as_str()
-            .and_then(|s| s.trim().parse::<i64>().ok())
-            == Some(expected)
+        || id.as_str().and_then(|s| s.trim().parse::<i64>().ok()) == Some(expected)
 }
 
 fn id_to_string(id: &Value) -> String {
@@ -1060,14 +1077,7 @@ pub async fn run_codex_app_server(
     );
     let mut thread_id: Option<String> = None;
 
-    let drive = drive_session(
-        &req,
-        &mut stdin,
-        stdout,
-        &mut mapper,
-        &mut thread_id,
-    )
-    .await;
+    let drive = drive_session(&req, &mut stdin, stdout, &mut mapper, &mut thread_id).await;
 
     // Always reap the child so it never lingers as an orphan: after a finished turn close stdin
     // and allow a short grace period (lets Codex flush its rollout); on handshake failure,
@@ -1078,11 +1088,13 @@ pub async fn run_codex_app_server(
         drop(stdin.take());
         let _ = child.kill().await;
     }
-    if matches!(drive, Err(DriveError::MidTurn(_))) && !stderr_task.is_finished() {
-        stderr_task.abort();
-    }
+    // stdout EOF can race the final stderr read. finish_stderr already bounds the wait.
     let stderr_text = crate::cli_stream::finish_stderr(stderr_task).await;
 
+    let with_stderr = |msg: String| match first_non_empty_excerpt(&stderr_text) {
+        Some(err) => format!("{msg} (stderr: {err})"),
+        None => msg,
+    };
     let is_resume = matches!(req.mode, CodexCliMode::Resume { .. });
     match drive {
         Ok(TurnEnd::Completed) => Ok(CodexCliRunOutcome {
@@ -1091,6 +1103,11 @@ pub async fn run_codex_app_server(
             used_queue_fallback: false,
         }),
         Ok(TurnEnd::Failed(msg)) => Err(CodexAppServerError::Failed(msg)),
+        Err(DriveError::HandshakeTimeout(msg)) => {
+            Err(CodexAppServerError::HandshakeTimeout(with_stderr(format!(
+                "{msg}. Under high load, retry or increase FLOCK_CODEX_HANDSHAKE_TIMEOUT_SECS."
+            ))))
+        }
         Err(DriveError::PreTurn(msg)) => {
             if is_resume && is_codex_active_writer_conflict(&stderr_text, &msg) {
                 return Err(CodexAppServerError::ActiveWriterConflict(msg));
@@ -1099,24 +1116,17 @@ pub async fn run_codex_app_server(
                 first_non_empty_excerpt(&stderr_text)
                     .unwrap_or_else(|| "app-server handshake failed".to_string())
             } else {
-                match first_non_empty_excerpt(&stderr_text) {
-                    Some(err) => format!("{msg} (stderr: {err})"),
-                    None => msg,
-                }
+                with_stderr(msg)
             };
             Err(CodexAppServerError::Unsupported(detail))
         }
-        Err(DriveError::MidTurn(msg)) => {
-            let detail = match first_non_empty_excerpt(&stderr_text) {
-                Some(err) => format!("{msg} (stderr: {err})"),
-                None => msg,
-            };
-            Err(CodexAppServerError::Failed(detail))
-        }
+        Err(DriveError::MidTurn(msg)) => Err(CodexAppServerError::Failed(with_stderr(msg))),
     }
 }
 
 enum DriveError {
+    /// Startup exceeded its budget before the server answered `initialize`.
+    HandshakeTimeout(String),
     /// Before `turn/start` was accepted -> eligible for exec fallback.
     PreTurn(String),
     /// After the turn was accepted.
@@ -1134,7 +1144,8 @@ async fn drive_session(
     let overall_cap = flock_core::cli_wall_cap(req.timeout);
     let overall_deadline = started + overall_cap;
     let mut idle_deadline = started + req.timeout;
-    let handshake_deadline = (started + req.handshake_timeout).min(overall_deadline);
+    let handshake_budget = req.handshake_timeout.min(overall_cap);
+    let handshake_deadline = started + handshake_budget;
     let mut phase = Phase::Initializing;
     let mut turn_id: Option<String> = None;
     let mut turn_started = false;
@@ -1162,6 +1173,11 @@ async fn drive_session(
                     };
                     match tokio::time::timeout_at(deadline, write_json_line(s, &msg)).await {
                         Ok(result) => result,
+                        Err(_) if phase == Phase::Initializing => {
+                            return Err(DriveError::HandshakeTimeout(
+                                "Timed out writing to codex app-server during `initialize`".into(),
+                            ));
+                        }
                         Err(_) => {
                             return Err(fail(
                                 phase,
@@ -1223,13 +1239,15 @@ async fn drive_session(
                 ));
             }
             Ok(Err(e)) => {
-                return Err(fail(phase, format!("codex app-server stdout read error: {e}")));
+                return Err(fail(
+                    phase,
+                    format!("codex app-server stdout read error: {e}"),
+                ));
             }
             Err(_) => {
-                return Err(if phase == Phase::Initializing && deadline < overall_deadline {
-                    DriveError::PreTurn(format!(
-                        "no `initialize` response within {}s",
-                        req.handshake_timeout.as_secs()
+                return Err(if phase == Phase::Initializing {
+                    DriveError::HandshakeTimeout(format!(
+                        "No `initialize` response within {handshake_budget:?}"
                     ))
                 } else if Instant::now() >= overall_deadline {
                     // Overall timeout is fatal regardless of phase (no duplicate exec turn).
@@ -1250,7 +1268,9 @@ async fn drive_session(
         if trimmed.is_empty() {
             continue;
         }
-        let parsed = serde_json::from_str::<Value>(trimmed).ok().and_then(classify);
+        let parsed = serde_json::from_str::<Value>(trimmed)
+            .ok()
+            .and_then(classify);
         let Some(msg) = parsed else {
             if phase == Phase::Initializing {
                 let excerpt: String = trimmed.chars().take(200).collect();
@@ -1296,7 +1316,9 @@ async fn drive_session(
                     (Some(n), Some(t)) if n != t
                 );
 
-                if method == "thread/started" && phase == Phase::OpeningThread && thread_id.is_none()
+                if method == "thread/started"
+                    && phase == Phase::OpeningThread
+                    && thread_id.is_none()
                 {
                     if let Some(tid) = params
                         .get("thread")
@@ -1353,10 +1375,13 @@ async fn drive_session(
             }
             RpcMessage::Response { id, result } => {
                 if id_matches(&id, INITIALIZE_ID) && phase == Phase::Initializing {
+                    phase = Phase::OpeningThread;
+                    if let Some(cb) = req.on_handshake_complete {
+                        cb();
+                    }
                     send!(rpc_notification("initialized"));
                     let (method, params) = build_thread_request(req.mode, req.skip_permissions);
                     send!(rpc_request(THREAD_ID, method, params));
-                    phase = Phase::OpeningThread;
                 } else if id_matches(&id, THREAD_ID) && phase == Phase::OpeningThread {
                     let tid = result
                         .get("thread")
@@ -1458,6 +1483,7 @@ echo '{{"id":2,"result":{{"thread":{{"id":"s"}}}}}}'
             room_id: None,
             message_id: None,
             ui_tx: None,
+            on_handshake_complete: None,
             on_session_discovered: None,
             elicitation_handler: None,
             timeout: Duration::from_secs(1),
