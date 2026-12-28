@@ -49,7 +49,7 @@ use flock_installer::{InstallerAdapterRegistry, InstallerPaths};
 use flock_sessiongraph::{
     DiscoveredSession, DiscoveredWorkspace, IndexProgress, IndexReport, IndexRequest,
     LocalEmbedder, ParseLimits, ParsedSession, SessionGraphConfig, SessionGraphEngine,
-    SessionGraphQuery, SessionSourceScanner,
+    ScanOutcome, SessionGraphQuery, SessionSourceScanner,
 };
 use flock_store::{CommandLogStore, FlockStore};
 use serde_json::Value;
@@ -423,8 +423,24 @@ impl SessionSourceScanner for JobScanner {
         self.0.scanners()[self.1].source_id()
     }
 
+    fn root_path(&self, cfg: &SessionGraphConfig) -> Option<PathBuf> {
+        self.0.scanners()[self.1].root_path(cfg)
+    }
+
     fn scan(&self, cfg: &SessionGraphConfig) -> Vec<DiscoveredSession> {
         self.0.scanners()[self.1].scan(cfg)
+    }
+
+    fn scan_with_health(&self, cfg: &SessionGraphConfig) -> ScanOutcome<DiscoveredSession> {
+        self.0.scanners()[self.1].scan_with_health(cfg)
+    }
+
+    fn scan_for_index(
+        &self,
+        cfg: &SessionGraphConfig,
+        previous: Option<&flock_sessiongraph::write::ExistingIndex>,
+    ) -> ScanOutcome<DiscoveredSession> {
+        self.0.scanners()[self.1].scan_for_index(cfg, previous)
     }
 
     fn scan_workspaces(&self, cfg: &SessionGraphConfig) -> Vec<DiscoveredWorkspace> {
@@ -2462,6 +2478,99 @@ fn apply_session_filter(sessions: Vec<SessionRef>, filter: &SessionFilter) -> Ve
 pub(crate) mod sessiongraph_tests {
     use super::*;
     use std::net::SocketAddr;
+
+    #[test]
+    fn job_scanner_preserves_health_and_index_snapshot() {
+        use flock_sessiongraph::{ScanHealth, ScanIssue, write::ExistingIndex};
+
+        struct Probe(PathBuf);
+        impl SessionSourceScanner for Probe {
+            fn source_id(&self) -> &'static str {
+                "probe"
+            }
+
+            fn root_path(&self, _: &SessionGraphConfig) -> Option<PathBuf> {
+                Some(self.0.clone())
+            }
+
+            fn scan(&self, _: &SessionGraphConfig) -> Vec<DiscoveredSession> {
+                panic!("job must use the health-aware scanner")
+            }
+
+            fn scan_with_health(&self, cfg: &SessionGraphConfig) -> ScanOutcome<DiscoveredSession> {
+                ScanOutcome::from_parts(
+                    Vec::new(),
+                    vec![ScanIssue {
+                        path: self.0.join("private"),
+                        health: ScanHealth::PermissionDenied,
+                        message: "cannot list directory".into(),
+                    }],
+                    self.root_path(cfg),
+                )
+            }
+
+            fn scan_for_index(
+                &self,
+                cfg: &SessionGraphConfig,
+                previous: Option<&ExistingIndex>,
+            ) -> ScanOutcome<DiscoveredSession> {
+                let issues = previous
+                    .map(|_| ScanIssue {
+                        path: self.0.join("locked"),
+                        health: ScanHealth::SharingViolation,
+                        message: "previous snapshot present".into(),
+                    })
+                    .into_iter()
+                    .collect();
+                ScanOutcome::from_parts(Vec::new(), issues, self.root_path(cfg))
+            }
+
+            fn parse(
+                &self,
+                _: &DiscoveredSession,
+                _: &ParseLimits,
+            ) -> std::result::Result<ParsedSession, String> {
+                unreachable!()
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_owned();
+        let hub = HubSessionGraph {
+            engine: Arc::new(SessionGraphEngine::with_scanners(
+                SessionGraphConfig::isolated(root.join("index.db")),
+                vec![Box::new(Probe(root.clone()))],
+            )),
+            vault_root: root.join("vault"),
+            writer: Mutex::new(()),
+        };
+        let engine = hub.job_engine();
+        let scanner = &engine.scanners()[0];
+        let cfg = engine.config();
+        assert_eq!(scanner.root_path(cfg).as_ref(), Some(&root));
+        let scan = scanner.scan_with_health(cfg);
+        assert_eq!(scan.health, ScanHealth::PermissionDenied);
+        assert_eq!(scan.root.as_ref(), Some(&root));
+        assert_eq!(scan.issues[0].path, root.join("private"));
+        let indexed = scanner.scan_for_index(cfg, Some(&ExistingIndex::new()));
+        assert_eq!(indexed.health, ScanHealth::SharingViolation);
+        assert_eq!(indexed.root.as_ref(), Some(&root));
+        assert_eq!(indexed.issues[0].path, root.join("locked"));
+
+        // Only the second real run has a prior snapshot.
+        assert!(engine.index(IndexRequest::default()).unwrap().failed.is_empty());
+        let progress = Mutex::new(Vec::new());
+        engine
+            .index_with_progress(IndexRequest::default(), |p| progress.lock().unwrap().push(p))
+            .unwrap();
+        let events = progress.into_inner().unwrap();
+        let last = events.last().unwrap();
+        assert_eq!(last.phase, "done");
+        let source = &last.per_source[0];
+        assert_eq!(source.source, "probe");
+        assert!(source.status.contains("degraded(SharingViolation)"));
+        assert!(source.status.contains("previous snapshot present"));
+    }
 
     pub(crate) fn fixture(
         on_scan: impl Fn() + Send + Sync + 'static,
