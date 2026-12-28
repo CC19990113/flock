@@ -2,6 +2,7 @@ pub mod command_log;
 mod federation;
 mod goals;
 mod projection;
+mod worktrees;
 
 pub use command_log::*;
 pub use projection::ProjectionLockLease;
@@ -18,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
-const ROOM_COLUMNS: &str = "id, title, archived, created_at, updated_at, goal_id, cloud_opt_in_peers_json";
+const ROOM_COLUMNS: &str = "id, title, archived, created_at, updated_at, goal_id, cloud_opt_in_peers_json, members_json, default_cwd, worktree_id";
 const SESSION_COLUMNS: &str = "peer_id, session_id, title, workspace_path, run_state, updated_at, summary, stalled, busy_since";
 const DELIVERY_COLUMNS: &str = "id, message_id, room_id, from_peer, target_peer, target_session, session_strategy_json, status, attempts, last_error, debounce_until, created_at, updated_at, delivered_at, next_retry_at, lease_until, wait_reason, remote_delivery_id, remote_status, remote_wait_reason";
 const DEPRECATED_PEER_IDS: [&str; 15] = [
@@ -81,6 +82,27 @@ fn is_deprecated_harness_kind_raw(kind: &str) -> bool {
 
 fn is_valid_harness_kind_toml(val: &toml::Value) -> bool {
     val.clone().try_into::<HarnessKind>().is_ok()
+}
+
+fn normalize_room_members(raw: &[String]) -> Vec<String> {
+    let mut normalized = Vec::new();
+    for member in raw {
+        let Some(member) = normalize_peer_alias(member) else {
+            continue;
+        };
+        if member == "human" || normalized.iter().any(|existing| existing == &member) {
+            continue;
+        }
+        normalized.push(member);
+    }
+    normalized
+}
+
+fn normalize_optional_room_text(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
 }
 
 #[derive(Clone)]
@@ -175,7 +197,10 @@ impl FlockStore {
                 archived INTEGER NOT NULL DEFAULT 0,
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL,
-                cloud_opt_in_peers_json TEXT NOT NULL DEFAULT '[]'
+                cloud_opt_in_peers_json TEXT NOT NULL DEFAULT '[]',
+                members_json TEXT NOT NULL DEFAULT '[]',
+                default_cwd TEXT,
+                worktree_id TEXT
             );
 
             CREATE TABLE IF NOT EXISTS messages (
@@ -446,6 +471,9 @@ impl FlockStore {
             "cloud_opt_in_peers_json",
             "TEXT NOT NULL DEFAULT '[]'",
         )?;
+        Self::ensure_column_exists(&conn, "rooms", "members_json", "TEXT NOT NULL DEFAULT '[]'")?;
+        Self::ensure_column_exists(&conn, "rooms", "default_cwd", "TEXT")?;
+        Self::ensure_column_exists(&conn, "rooms", "worktree_id", "TEXT")?;
         Self::ensure_column_exists(&conn, "deliveries", "next_retry_at", "INTEGER")?;
         Self::ensure_column_exists(&conn, "deliveries", "lease_until", "INTEGER")?;
         Self::ensure_column_exists(&conn, "deliveries", "wait_reason", "TEXT")?;
@@ -475,6 +503,7 @@ impl FlockStore {
             "awaiting_input",
             "INTEGER NOT NULL DEFAULT 0",
         )?;
+        worktrees::init_worktrees_schema(&conn)?;
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_goals_parent ON goals (parent_goal_id);
              CREATE INDEX IF NOT EXISTS idx_goals_root ON goals (root_goal_id);",
@@ -1236,7 +1265,7 @@ impl FlockStore {
             .map(str::to_string)
             .unwrap_or_else(|| format!("Room {}", id.chars().take(12).collect::<String>()));
         conn.execute(
-            "INSERT INTO rooms (id, title, archived, created_at, updated_at, cloud_opt_in_peers_json) VALUES (?1, ?2, 0, ?3, ?4, '[]')",
+            "INSERT INTO rooms (id, title, archived, created_at, updated_at, cloud_opt_in_peers_json, members_json, default_cwd, worktree_id) VALUES (?1, ?2, 0, ?3, ?4, '[]', '[]', NULL, NULL)",
             params![id, room_title, now, now],
         )
         .map_err(|e| FlockError::Storage(e.to_string()))?;
@@ -1248,15 +1277,66 @@ impl FlockStore {
             updated_at: now,
             goal_id: None,
             cloud_opt_in_peers: Vec::new(),
+            members: Vec::new(),
+            default_cwd: None,
+            worktree_id: None,
+            peer_sessions: std::collections::HashMap::new(),
+        })
+    }
+
+    pub fn create_room(
+        &self,
+        title: Option<&str>,
+        members: &[String],
+        default_cwd: Option<&str>,
+        worktree_id: Option<&str>,
+    ) -> Result<Room> {
+        let members = normalize_room_members(members);
+        if members.is_empty() {
+            return Err(FlockError::InvalidRequest(
+                "room requires at least one non-human member".to_string(),
+            ));
+        }
+        let id = format!("room-{}", Uuid::new_v4());
+        let now = now_unix_ms();
+        let room_title = title
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("Room {}", id.chars().take(12).collect::<String>()));
+        let default_cwd = normalize_optional_room_text(default_cwd);
+        let worktree_id = normalize_optional_room_text(worktree_id);
+        let members_json = serde_json::to_string(&members)?;
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO rooms (id, title, archived, created_at, updated_at, cloud_opt_in_peers_json, members_json, default_cwd, worktree_id)
+             VALUES (?1, ?2, 0, ?3, ?4, '[]', ?5, ?6, ?7)",
+            params![id, room_title, now, now, members_json, default_cwd, worktree_id],
+        )
+        .map_err(|e| FlockError::Storage(e.to_string()))?;
+        Ok(Room {
+            id,
+            title: room_title,
+            archived: false,
+            created_at: now,
+            updated_at: now,
+            goal_id: None,
+            cloud_opt_in_peers: Vec::new(),
+            members,
+            default_cwd,
+            worktree_id,
+            peer_sessions: std::collections::HashMap::new(),
         })
     }
 
     pub fn get_room(&self, room_id: &str) -> Result<Option<Room>> {
         let conn = self.lock_conn()?;
         let sql = format!("SELECT {ROOM_COLUMNS} FROM rooms WHERE id = ?1");
-        conn.query_row(&sql, params![room_id], row_to_room)
+        let room = conn
+            .query_row(&sql, params![room_id], row_to_room)
             .optional()
-            .map_err(|e| FlockError::Storage(e.to_string()))
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        room.map(|room| hydrate_room(&conn, room)).transpose()
     }
 
     pub fn list_rooms(&self) -> Result<Vec<Room>> {
@@ -1268,11 +1348,97 @@ impl FlockStore {
         let rows = stmt
             .query_map([], row_to_room)
             .map_err(|e| FlockError::Storage(e.to_string()))?;
-        let mut out = Vec::new();
+        let mut rooms = Vec::new();
         for r in rows {
-            out.push(r.map_err(|e| FlockError::Storage(e.to_string()))?);
+            rooms.push(r.map_err(|e| FlockError::Storage(e.to_string()))?);
+        }
+        drop(stmt);
+        let mut out = Vec::with_capacity(rooms.len());
+        for room in rooms {
+            out.push(hydrate_room(&conn, room)?);
         }
         Ok(out)
+    }
+
+    pub fn set_room_members(&self, id: &str, members: &[String]) -> Result<Option<Room>> {
+        let normalized = normalize_room_members(members);
+        let conn = self.lock_conn()?;
+        let select_sql = format!("SELECT {ROOM_COLUMNS} FROM rooms WHERE id = ?1");
+        let Some(mut cur) = conn
+            .query_row(&select_sql, params![id], row_to_room)
+            .optional()
+            .map_err(|e| FlockError::Storage(e.to_string()))?
+        else {
+            return Ok(None);
+        };
+        if cur.members != normalized {
+            cur.members = normalized;
+            cur.updated_at = now_unix_ms();
+            let members_json = serde_json::to_string(&cur.members)?;
+            conn.execute(
+                "UPDATE rooms SET members_json = ?2, updated_at = ?3 WHERE id = ?1",
+                params![cur.id, members_json, cur.updated_at],
+            )
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        }
+        Ok(Some(hydrate_room(&conn, cur)?))
+    }
+
+    pub fn add_room_members(&self, id: &str, peer_ids: &[String]) -> Result<Option<Room>> {
+        let conn = self.lock_conn()?;
+        let select_sql = format!("SELECT {ROOM_COLUMNS} FROM rooms WHERE id = ?1");
+        let Some(cur) = conn
+            .query_row(&select_sql, params![id], row_to_room)
+            .optional()
+            .map_err(|e| FlockError::Storage(e.to_string()))?
+        else {
+            return Ok(None);
+        };
+        let mut cur = hydrate_room(&conn, cur)?;
+        let mut all_members = cur.members.clone();
+        all_members.extend_from_slice(peer_ids);
+        let normalized = normalize_room_members(&all_members);
+        if cur.members != normalized {
+            cur.members = normalized;
+            cur.updated_at = now_unix_ms();
+            let members_json = serde_json::to_string(&cur.members)?;
+            conn.execute(
+                "UPDATE rooms SET members_json = ?2, updated_at = ?3 WHERE id = ?1",
+                params![cur.id, members_json, cur.updated_at],
+            )
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        }
+        Ok(Some(cur))
+    }
+
+    pub fn set_room_workspace(
+        &self,
+        id: &str,
+        default_cwd: Option<&str>,
+        worktree_id: Option<&str>,
+    ) -> Result<Option<Room>> {
+        let default_cwd = normalize_optional_room_text(default_cwd);
+        let worktree_id = normalize_optional_room_text(worktree_id);
+        let conn = self.lock_conn()?;
+        let select_sql = format!("SELECT {ROOM_COLUMNS} FROM rooms WHERE id = ?1");
+        let Some(mut cur) = conn
+            .query_row(&select_sql, params![id], row_to_room)
+            .optional()
+            .map_err(|e| FlockError::Storage(e.to_string()))?
+        else {
+            return Ok(None);
+        };
+        if cur.default_cwd != default_cwd || cur.worktree_id != worktree_id {
+            cur.default_cwd = default_cwd.clone();
+            cur.worktree_id = worktree_id.clone();
+            cur.updated_at = now_unix_ms();
+            conn.execute(
+                "UPDATE rooms SET default_cwd = ?2, worktree_id = ?3, updated_at = ?4 WHERE id = ?1",
+                params![cur.id, default_cwd, worktree_id, cur.updated_at],
+            )
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        }
+        Ok(Some(hydrate_room(&conn, cur)?))
     }
 
     pub fn update_room(
@@ -2745,6 +2911,8 @@ fn row_to_room(row: &rusqlite::Row<'_>) -> rusqlite::Result<Room> {
     let archived_int: i64 = row.get(2)?;
     let opt_in_raw: String = row.get::<_, Option<String>>(6)?.unwrap_or_else(|| "[]".to_string());
     let cloud_opt_in_peers: Vec<String> = serde_json::from_str(&opt_in_raw).unwrap_or_default();
+    let members_raw: String = row.get::<_, Option<String>>(7)?.unwrap_or_else(|| "[]".to_string());
+    let members: Vec<String> = serde_json::from_str(&members_raw).unwrap_or_default();
     Ok(Room {
         id: row.get(0)?,
         title: row.get(1)?,
@@ -2753,7 +2921,74 @@ fn row_to_room(row: &rusqlite::Row<'_>) -> rusqlite::Result<Room> {
         updated_at: row.get(4)?,
         goal_id: row.get(5)?,
         cloud_opt_in_peers,
+        members,
+        default_cwd: row.get(8)?,
+        worktree_id: row.get(9)?,
+        peer_sessions: std::collections::HashMap::new(),
     })
+}
+
+fn hydrate_room(conn: &Connection, mut room: Room) -> Result<Room> {
+    room.members = normalize_room_members(&room.members);
+    if room.members.is_empty() {
+        let mut stmt = conn
+            .prepare(
+                "SELECT peer_id FROM (
+                    SELECT from_peer AS peer_id FROM messages WHERE room_id = ?1
+                    UNION ALL
+                    SELECT target_peer AS peer_id FROM deliveries WHERE room_id = ?1
+                )
+                WHERE trim(peer_id) <> '' AND lower(trim(peer_id)) <> 'human'
+                ORDER BY peer_id",
+            )
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![room.id], |row| row.get::<_, String>(0))
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let mut backfilled = Vec::new();
+        for row in rows {
+            backfilled.push(row.map_err(|e| FlockError::Storage(e.to_string()))?);
+        }
+        room.members = normalize_room_members(&backfilled);
+    }
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT peer_id, session_id FROM (
+                SELECT from_peer AS peer_id, from_session AS session_id,
+                       created_at AS event_ts, 0 AS source, rowid AS sequence
+                FROM messages
+                WHERE room_id = ?1 AND from_session IS NOT NULL AND trim(from_session) <> ''
+                UNION ALL
+                SELECT target_peer AS peer_id, target_session AS session_id,
+                       updated_at AS event_ts, 1 AS source, rowid AS sequence
+                FROM deliveries
+                WHERE room_id = ?1 AND target_session IS NOT NULL AND trim(target_session) <> ''
+            )
+            ORDER BY event_ts DESC, source DESC, sequence DESC",
+        )
+        .map_err(|e| FlockError::Storage(e.to_string()))?;
+    let rows = stmt
+        .query_map(params![room.id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(|e| FlockError::Storage(e.to_string()))?;
+    let mut peer_sessions = std::collections::HashMap::new();
+    for row in rows {
+        let (peer_id, session_id) = row.map_err(|e| FlockError::Storage(e.to_string()))?;
+        let Some(peer_id) = normalize_peer_alias(&peer_id) else {
+            continue;
+        };
+        let session_id = session_id.trim();
+        if peer_id == "human" || session_id.is_empty() {
+            continue;
+        }
+        peer_sessions
+            .entry(peer_id)
+            .or_insert_with(|| session_id.to_string());
+    }
+    room.peer_sessions = peer_sessions;
+    Ok(room)
 }
 
 fn row_to_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatMessage> {

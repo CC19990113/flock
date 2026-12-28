@@ -328,6 +328,12 @@ pub struct UpdateRoomRequest {
     pub archived: Option<bool>,
     #[serde(default)]
     pub cloud_opt_in_peers: Option<Vec<String>>,
+    #[serde(default)]
+    pub members: Option<Vec<String>>,
+    #[serde(default)]
+    pub default_cwd: Option<String>,
+    #[serde(default)]
+    pub worktree_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

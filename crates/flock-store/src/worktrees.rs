@@ -1,0 +1,266 @@
+use crate::FlockStore;
+use flock_core::{FlockError, Result, WorktreeRecord};
+use rusqlite::types::Value as SqlValue;
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, params_from_iter};
+
+const WORKTREE_COLUMNS: &str = "id, repo_root, name, path, branch, base_ref, cow_backend, sparse_paths_json, artifacts_json, room_id, goal_id, session_id, ttl_secs, created_at, last_used_at";
+
+pub(crate) fn init_worktrees_schema(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS worktrees (
+            id TEXT PRIMARY KEY,
+            repo_root TEXT NOT NULL,
+            name TEXT NOT NULL,
+            path TEXT NOT NULL,
+            branch TEXT NOT NULL,
+            base_ref TEXT NOT NULL,
+            cow_backend TEXT NOT NULL,
+            sparse_paths_json TEXT NOT NULL DEFAULT '[]',
+            artifacts_json TEXT NOT NULL DEFAULT '[]',
+            room_id TEXT,
+            goal_id TEXT,
+            session_id TEXT,
+            ttl_secs INTEGER,
+            created_at INTEGER NOT NULL,
+            last_used_at INTEGER NOT NULL
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_worktrees_path ON worktrees (path);
+        CREATE INDEX IF NOT EXISTS idx_worktrees_repo_root ON worktrees (repo_root);
+        CREATE INDEX IF NOT EXISTS idx_worktrees_room_id ON worktrees (room_id);
+        CREATE INDEX IF NOT EXISTS idx_worktrees_goal_id ON worktrees (goal_id);",
+    )
+    .map_err(|e| FlockError::Storage(e.to_string()))
+}
+
+impl FlockStore {
+    pub fn upsert_worktree(&self, record: &WorktreeRecord) -> Result<()> {
+        for (field, value) in [
+            ("id", record.id.as_str()),
+            ("repo_root", record.repo_root.as_str()),
+            ("name", record.name.as_str()),
+            ("path", record.path.as_str()),
+        ] {
+            if value.trim().is_empty() {
+                return Err(FlockError::InvalidRequest(format!(
+                    "worktree {field} cannot be empty"
+                )));
+            }
+        }
+        let ttl_secs = record
+            .ttl_secs
+            .map(|value| {
+                i64::try_from(value).map_err(|_| {
+                    FlockError::InvalidRequest(
+                        "worktree ttl_secs exceeds SQLite INTEGER".to_string(),
+                    )
+                })
+            })
+            .transpose()?;
+        let sparse_paths_json = serde_json::to_string(&record.sparse_paths)?;
+        let artifacts_json = serde_json::to_string(&record.artifacts)?;
+        let cow_backend = serde_json::to_string(&record.cow_backend)?;
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+
+        let path_owner: Option<String> = tx
+            .query_row(
+                "SELECT id FROM worktrees WHERE path = ?1",
+                params![record.path],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        if let Some(owner) = path_owner
+            && owner != record.id
+        {
+            return Err(FlockError::InvalidRequest(format!(
+                "worktree path '{}' is already owned by '{owner}'",
+                record.path
+            )));
+        }
+
+        tx.execute(
+            "INSERT INTO worktrees (
+                id, repo_root, name, path, branch, base_ref, cow_backend,
+                sparse_paths_json, artifacts_json, room_id, goal_id, session_id,
+                ttl_secs, created_at, last_used_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+            ON CONFLICT(id) DO UPDATE SET
+                repo_root = excluded.repo_root,
+                name = excluded.name,
+                path = excluded.path,
+                branch = excluded.branch,
+                base_ref = excluded.base_ref,
+                cow_backend = excluded.cow_backend,
+                sparse_paths_json = excluded.sparse_paths_json,
+                artifacts_json = excluded.artifacts_json,
+                room_id = excluded.room_id,
+                goal_id = excluded.goal_id,
+                session_id = excluded.session_id,
+                ttl_secs = excluded.ttl_secs,
+                created_at = excluded.created_at,
+                last_used_at = excluded.last_used_at",
+            params![
+                record.id,
+                record.repo_root,
+                record.name,
+                record.path,
+                record.branch,
+                record.base_ref,
+                cow_backend,
+                sparse_paths_json,
+                artifacts_json,
+                record.room_id,
+                record.goal_id,
+                record.session_id,
+                ttl_secs,
+                record.created_at,
+                record.last_used_at,
+            ],
+        )
+        .map_err(|e| {
+            if e.to_string()
+                .contains("UNIQUE constraint failed: worktrees.path")
+            {
+                FlockError::InvalidRequest(format!(
+                    "worktree path '{}' is already owned by another worktree",
+                    record.path
+                ))
+            } else {
+                FlockError::Storage(e.to_string())
+            }
+        })?;
+        tx.commit()
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn get_worktree(&self, id: &str) -> Result<Option<WorktreeRecord>> {
+        let conn = self.lock_conn()?;
+        let sql = format!("SELECT {WORKTREE_COLUMNS} FROM worktrees WHERE id = ?1");
+        conn.query_row(&sql, params![id], row_to_worktree)
+            .optional()
+            .map_err(|e| FlockError::Storage(e.to_string()))
+    }
+
+    pub fn get_worktree_by_repo_and_name(
+        &self,
+        repo_root: &str,
+        name: &str,
+    ) -> Result<Option<WorktreeRecord>> {
+        let conn = self.lock_conn()?;
+        let sql =
+            format!("SELECT {WORKTREE_COLUMNS} FROM worktrees WHERE repo_root = ?1 AND name = ?2");
+        conn.query_row(&sql, params![repo_root, name], row_to_worktree)
+            .optional()
+            .map_err(|e| FlockError::Storage(e.to_string()))
+    }
+
+    pub fn list_worktrees(
+        &self,
+        repo_root: Option<&str>,
+        room_id: Option<&str>,
+        goal_id: Option<&str>,
+    ) -> Result<Vec<WorktreeRecord>> {
+        let conn = self.lock_conn()?;
+        let mut conditions = Vec::new();
+        let mut values = Vec::new();
+        if let Some(repo_root) = repo_root {
+            conditions.push("repo_root = ?".to_string());
+            values.push(SqlValue::Text(repo_root.to_string()));
+        }
+        if let Some(room_id) = room_id {
+            conditions.push("room_id = ?".to_string());
+            values.push(SqlValue::Text(room_id.to_string()));
+        }
+        if let Some(goal_id) = goal_id {
+            conditions.push("goal_id = ?".to_string());
+            values.push(SqlValue::Text(goal_id.to_string()));
+        }
+        let mut sql = format!("SELECT {WORKTREE_COLUMNS} FROM worktrees");
+        if !conditions.is_empty() {
+            sql.push_str(" WHERE ");
+            sql.push_str(&conditions.join(" AND "));
+        }
+        sql.push_str(" ORDER BY last_used_at DESC, id ASC");
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params_from_iter(values), row_to_worktree)
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| FlockError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    pub fn touch_worktree(&self, id: &str, ts: i64) -> Result<bool> {
+        let conn = self.lock_conn()?;
+        let changed = conn
+            .execute(
+                "UPDATE worktrees SET last_used_at = ?2 WHERE id = ?1",
+                params![id, ts],
+            )
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        Ok(changed > 0)
+    }
+
+    pub fn delete_worktree(&self, id: &str) -> Result<bool> {
+        let conn = self.lock_conn()?;
+        let deleted = conn
+            .execute("DELETE FROM worktrees WHERE id = ?1", params![id])
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        Ok(deleted > 0)
+    }
+}
+
+fn row_to_worktree(row: &rusqlite::Row<'_>) -> rusqlite::Result<WorktreeRecord> {
+    let cow_backend_raw: String = row.get(6)?;
+    let sparse_paths_raw: String = row.get(7)?;
+    let artifacts_raw: String = row.get(8)?;
+    let ttl_secs: Option<i64> = row.get(12)?;
+    let ttl_secs = ttl_secs
+        .map(|value| {
+            u64::try_from(value).map_err(|_| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    12,
+                    rusqlite::types::Type::Integer,
+                    Box::new(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "negative worktree ttl_secs",
+                    )),
+                )
+            })
+        })
+        .transpose()?;
+    let cow_backend = serde_json::from_str(&cow_backend_raw).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(6, rusqlite::types::Type::Text, Box::new(error))
+    })?;
+    let sparse_paths = serde_json::from_str(&sparse_paths_raw).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(7, rusqlite::types::Type::Text, Box::new(error))
+    })?;
+    let artifacts = serde_json::from_str(&artifacts_raw).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(8, rusqlite::types::Type::Text, Box::new(error))
+    })?;
+    Ok(WorktreeRecord {
+        id: row.get(0)?,
+        repo_root: row.get(1)?,
+        name: row.get(2)?,
+        path: row.get(3)?,
+        branch: row.get(4)?,
+        base_ref: row.get(5)?,
+        cow_backend,
+        sparse_paths,
+        artifacts,
+        room_id: row.get(9)?,
+        goal_id: row.get(10)?,
+        session_id: row.get(11)?,
+        ttl_secs,
+        created_at: row.get(13)?,
+        last_used_at: row.get(14)?,
+    })
+}
