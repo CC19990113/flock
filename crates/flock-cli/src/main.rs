@@ -2580,7 +2580,12 @@ async fn execute_command(
                     url.push_str("&after_message_id=");
                     url.push_str(&urlencoding_simple(aid));
                 }
-                let v: Value = get_json(client, &url).await?;
+                let v: Value = get_json_with_timeout(
+                    client,
+                    &url,
+                    Duration::from_secs(clamped_timeout.saturating_add(30)),
+                )
+                .await?;
                 print_output(&v, json_out, |_| {
                     let msgs = v["messages"].as_array().cloned().unwrap_or_default();
                     let goal_status = v["goal"]["goal"]["status"].as_str().unwrap_or("unknown");
@@ -2625,7 +2630,12 @@ async fn execute_command(
                     url.push_str("&after_message_id=");
                     url.push_str(&urlencoding_simple(aid));
                 }
-                let v: Value = get_json(client, &url).await?;
+                let v: Value = get_json_with_timeout(
+                    client,
+                    &url,
+                    Duration::from_secs(clamped_timeout.saturating_add(30)),
+                )
+                .await?;
                 print_output(&v, json_out, |_| {
                     let msgs = v["messages"].as_array().cloned().unwrap_or_default();
                     if msgs.is_empty() {
@@ -2665,7 +2675,12 @@ async fn execute_command(
                 "{base_url}/api/v1/adapters/antigravity/wait-inbox?session={}&timeout_secs={clamped_timeout}",
                 urlencoding_simple(session)
             );
-            let v: Value = get_json(client, &url).await?;
+            let v: Value = get_json_with_timeout(
+                client,
+                &url,
+                Duration::from_secs(clamped_timeout.saturating_add(30)),
+            )
+            .await?;
             let parsed: WaitInboxResponse =
                 serde_json::from_value(v.clone()).context("invalid wait-inbox response payload")?;
             print_output(&v, json_out, |_| {
@@ -3832,7 +3847,10 @@ async fn run_federation(
             Ok(())
         }
         FederationAction::Pair { target, prefix } => {
-            let target_url = if target.starts_with("http://") || target.starts_with("https://") {
+            let target_url = if target.starts_with("http://")
+                || target.starts_with("https://")
+                || target.starts_with("iroh://")
+            {
                 target
             } else {
                 let nodes: Value =
@@ -6025,6 +6043,27 @@ async fn send_json<T: serde::Serialize + ?Sized>(
 
 async fn get_json(client: &reqwest::Client, url: &str) -> Result<Value> {
     send_json::<Value>(client, reqwest::Method::GET, url, None).await
+}
+
+async fn get_json_with_timeout(
+    client: &reqwest::Client,
+    url: &str,
+    timeout: Duration,
+) -> Result<Value> {
+    let label = format!("GET {url}");
+    let resp = client
+        .get(url)
+        .timeout(timeout)
+        .send()
+        .await
+        .with_context(|| format!("request failed: {label}"))?;
+    let status = resp.status();
+    let body: Value = resp.json().await.unwrap_or(Value::Null);
+    if !status.is_success() {
+        let err_msg = body["error"].as_str().unwrap_or("request failed");
+        anyhow::bail!("HTTP {status}: {err_msg}");
+    }
+    Ok(body)
 }
 
 async fn post_json<T: serde::Serialize>(

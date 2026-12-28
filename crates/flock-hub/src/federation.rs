@@ -5762,8 +5762,17 @@ struct GraphAcl {
 
 impl GraphAcl {
     fn resolve(cfg: &FederationConfig, caller: FederationCallerContext<'_>) -> Option<Self> {
-        let id = caller.token_id.filter(|id| !id.trim().is_empty())?;
-        let entry = cfg.inbound_tokens.iter().find(|t| t.id == id)?;
+        let entry = if let Some(id) = caller.token_id.filter(|id| !id.trim().is_empty()) {
+            cfg.inbound_tokens.iter().find(|t| t.id == id)?
+        } else if let Some(nid) = caller.verified_node_id.filter(|v| !v.trim().is_empty()) {
+            // Outbound trusted WS/Iroh links have verified_node_id without token_id;
+            // resolve the paired node's inbound token so ACL/revocation remain enforced.
+            cfg.inbound_tokens
+                .iter()
+                .find(|t| t.remote_node_id.as_deref() == Some(nid))?
+        } else {
+            return None;
+        };
         let allows = |scope| {
             flock_core::federation_scopes_allow(&entry.scopes, scope)
                 && check_caller_scope(caller.scopes, scope).is_ok()
@@ -5777,7 +5786,7 @@ impl GraphAcl {
             return None;
         }
         Some(Self {
-            token_id: id.to_owned(),
+            token_id: entry.id.clone(),
             node_id: caller.verified_node_id.map(str::to_owned),
             workspaces: entry.allowed_workspaces.clone(),
             sources: entry.allowed_sources.clone(),
@@ -7029,12 +7038,10 @@ async fn handle_inbound_goal_answer(
             req.task_id
         )));
     };
-    if let Some(verified) = caller.verified_node_id
-        && inbound_task.origin_node_id != verified
-    {
+    if caller.verified_node_id != Some(inbound_task.origin_node_id.as_str()) {
         return Err(FlockError::PermissionDenied(format!(
-            "caller '{verified}' does not own inbound task '{}'",
-            req.task_id
+            "caller '{:?}' does not own inbound task '{}'",
+            caller.verified_node_id, req.task_id
         )));
     }
     let answer_lease_secs = state
@@ -7103,12 +7110,11 @@ async fn handle_inbound_goal_cancel(
     req: FederationGoalCancelRequest,
 ) -> Result<Value> {
     if let Ok(Some(inbound)) = state.store.get_federation_inbound_task(&req.task_id)
-        && let Some(verified) = caller.verified_node_id
-        && inbound.origin_node_id != verified
+        && caller.verified_node_id != Some(inbound.origin_node_id.as_str())
     {
         return Err(FlockError::PermissionDenied(format!(
-            "caller '{verified}' does not own inbound task '{}'",
-            req.task_id
+            "caller '{:?}' does not own inbound task '{}'",
+            caller.verified_node_id, req.task_id
         )));
     }
     state
@@ -7924,12 +7930,37 @@ pub async fn handle_federation_push_event(
     check_caller_scope(caller_scopes, PUSH)?;
     match event {
         FederationPushEvent::PeersSnapshot { node_id, peers } => {
+            if let Some(sn) = source_node_id.map(str::trim).filter(|s| !s.is_empty())
+                && sn != node_id
+            {
+                tracing::warn!(
+                    source_node_id = %sn,
+                    payload_node_id = %node_id,
+                    "dropping PeersSnapshot with mismatched source_node_id"
+                );
+                return Ok(());
+            }
             let hub_opt = if let Some(hid) = source_hub_id {
                 state.store.get_remote_hub(hid).ok().flatten()
-            } else {
+            } else if source_node_id.map(str::trim).is_some_and(|s| !s.is_empty()) {
                 state.store.get_remote_hub_by_node_id(&node_id).ok().flatten()
+            } else {
+                // Reject unattributed PeersSnapshot so unbound tokens cannot overwrite another hub's peers.
+                tracing::warn!(payload_node_id = %node_id, "dropping unattributed PeersSnapshot");
+                return Ok(());
             };
             if let Some(hub) = hub_opt {
+                if let Some(expected) = hub.remote_node_id.as_deref()
+                    && expected != node_id
+                {
+                    tracing::warn!(
+                        hub_id = %hub.id,
+                        expected_node = %expected,
+                        payload_node_id = %node_id,
+                        "dropping PeersSnapshot for mismatched remote_node_id"
+                    );
+                    return Ok(());
+                }
                 {
                     let mut rt = state.federation.hub_runtime.write().await;
                     let entry = rt.entry(hub.id.clone()).or_default();
@@ -7998,11 +8029,12 @@ pub async fn handle_federation_push_event(
                             && link.verified_node_id == h.remote_node_id
                     });
                 // Legacy token-only callers (no node binding, no outbound hub id) cannot be
-                // attributed to a hub; they may only answer rooms created by *our own*
-                // outbound dispatch to a registered hub (never inbound-token-owned rooms).
+                // attributed to a hub; they may only answer unverified rooms created by *our own*
+                // outbound dispatch to a registered hub (never verified or inbound-token-owned rooms).
                 let legacy_ok = source_node_id.map(str::trim).is_none_or(str::is_empty)
                     && source_hub_id.map(str::trim).is_none_or(str::is_empty)
                     && link.origin_token_id.is_none()
+                    && link.verified_node_id.is_none()
                     && state
                         .store
                         .get_remote_hub(&link.remote_hub_id)
@@ -8168,6 +8200,7 @@ pub async fn handle_federation_push_event(
                 let legacy_ok = source_node_id.map(str::trim).is_none_or(str::is_empty)
                     && source_hub_id.map(str::trim).is_none_or(str::is_empty)
                     && link.origin_token_id.is_none()
+                    && link.verified_node_id.is_none()
                     && state
                         .store
                         .get_remote_hub(&link.remote_hub_id)
@@ -8225,14 +8258,13 @@ pub async fn handle_federation_push_event(
             session_id,
             from_peer: _,
         } => {
-            if let Some(vnode) = source_node_id
-                && let Ok(Some(link)) = state.store.get_federation_goal_link(&task_id)
+            if let Ok(Some(link)) = state.store.get_federation_goal_link(&task_id)
                 && let Ok(Some(hub)) = state.store.get_remote_hub(&link.remote_hub_id)
                 && let Some(expected_node) = hub.remote_node_id.as_deref()
-                && expected_node != vnode
+                && source_node_id != Some(expected_node)
             {
                 return Err(FlockError::PermissionDenied(format!(
-                    "GoalTaskReport for '{task_id}' rejected: sender '{vnode}' != expected '{expected_node}'"
+                    "GoalTaskReport for '{task_id}' rejected: sender '{source_node_id:?}' != expected '{expected_node}'"
                 )));
             }
             goal::handle_remote_task_report(
@@ -8250,6 +8282,15 @@ pub async fn handle_federation_push_event(
             task_id,
             extend_secs,
         } => {
+            if let Ok(Some(link)) = state.store.get_federation_goal_link(&task_id)
+                && let Ok(Some(hub)) = state.store.get_remote_hub(&link.remote_hub_id)
+                && let Some(expected_node) = hub.remote_node_id.as_deref()
+                && source_node_id != Some(expected_node)
+            {
+                return Err(FlockError::PermissionDenied(format!(
+                    "GoalTaskLeaseRenew for '{task_id}' rejected: sender '{source_node_id:?}' != expected '{expected_node}'"
+                )));
+            }
             goal::handle_remote_task_lease_renew(state, &task_id, extend_secs).await?;
         }
         FederationPushEvent::GoalTaskTurnFinished {
@@ -8258,6 +8299,15 @@ pub async fn handle_federation_push_event(
             output_text,
             error_text,
         } => {
+            if let Ok(Some(link)) = state.store.get_federation_goal_link(&task_id)
+                && let Ok(Some(hub)) = state.store.get_remote_hub(&link.remote_hub_id)
+                && let Some(expected_node) = hub.remote_node_id.as_deref()
+                && source_node_id != Some(expected_node)
+            {
+                return Err(FlockError::PermissionDenied(format!(
+                    "GoalTaskTurnFinished for '{task_id}' rejected: sender '{source_node_id:?}' != expected '{expected_node}'"
+                )));
+            }
             goal::handle_remote_task_turn_finished(
                 state,
                 &task_id,
