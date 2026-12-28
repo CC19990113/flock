@@ -17,7 +17,7 @@ import {
 import { toast } from "sonner";
 import { api, formatDateTime } from "../api";
 import { buildGoalDag, dagStatus, resolveGoalDetail } from "../goalDag";
-import { createGoalActions } from "../goalSync";
+import { createGoalActions, validGoalDetail } from "../goalSync";
 import { resolvePeerHarnessKind } from "../harnesses";
 import { fmt } from "../i18n";
 import { usePreferences } from "../PreferencesContext";
@@ -140,7 +140,7 @@ function GoalConfirmation({ action, open, busy, onOpenChange, onConfirm }: {
 }
 
 export const GoalsView: React.FC<GoalsViewProps> = ({
-  goals,
+  goals: suppliedGoals,
   selectedGoalId,
   onSelectGoal,
   onControlGoal,
@@ -150,6 +150,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
   peerAvatars,
 }) => {
   const { t, resolvedLocale } = usePreferences();
+  const goals = useMemo(() => suppliedGoals.filter(validGoalDetail), [suppliedGoals]);
   const id = useId();
   const lastFocus = useRef<HTMLElement | null>(null);
   const list = useRef<HTMLElement>(null);
@@ -166,9 +167,10 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
     mounted.current = true;
     return () => { mounted.current = false; };
   }, []);
-  const [confirmApproveKey, setConfirmApproveKey] = useState<string | null>(null);
-  const [confirmCancelKey, setConfirmCancelKey] = useState<string | null>(null);
-  const [confirmDeleteGoalId, setConfirmDeleteGoalId] = useState<string | null>(null);
+  const [prompt, setPrompt] = useState<{
+    action: "approve" | "cancel" | "delete";
+    key: string;
+  } | null>(null);
   const [attentionCollapsed, setAttentionCollapsed] = useState<boolean>(false);
   const [expandedOutputs, setExpandedOutputs] = useState<Record<string, boolean>>({});
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
@@ -213,7 +215,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
           task.status === "failed"
         ) {
           items.push({
-            key: `task:${task.id}:${task.status}`,
+            key: JSON.stringify([detail.goal.id, task.id, task.status, task.attempt, task.retry_count, task.question]),
             kind: task.status,
             detail,
             task,
@@ -261,9 +263,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
 
   useEffect(() => {
     setSelectedTaskId(null);
-    setConfirmApproveKey(null);
-    setConfirmCancelKey(null);
-    setConfirmDeleteGoalId(null);
+    setPrompt(null);
   }, [selectedDetail?.goal.id]);
 
   useEffect(() => {
@@ -279,7 +279,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
 
   // The attention panel accepts answers for every goal, including unselected ones.
   useEffect(() => {
-    const waiting = new Set(attentionItems.filter((item) => item.kind === "needs_input").map((item) => item.task?.id));
+    const waiting = new Set(attentionItems.filter((item) => item.kind === "needs_input").map((item) => item.key));
     setAnswerDrafts((current) => {
       const next = Object.fromEntries(Object.entries(current).filter(([id]) => waiting.has(id)));
       return Object.keys(next).length === Object.keys(current).length ? current : next;
@@ -364,13 +364,11 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
       await onControlGoal(goalId, req);
       if (!mounted.current) return;
       if (req.action === "answer" && req.task_id) {
-        const id = req.task_id;
-        setAnswerDrafts((prev) => prev[id]?.trim() === req.text ? { ...prev, [id]: "" } : prev);
+        setAnswerDrafts(prev => prev[key]?.trim() === req.text ? { ...prev, [key]: "" } : prev);
       }
       // A late result must not redirect the user's current selection or
       // dismiss a confirmation opened on a different goal.
-      setConfirmApproveKey((prev) => prev === key ? null : prev);
-      setConfirmCancelKey((prev) => prev === key ? null : prev);
+      setPrompt(prev => prev?.key === key ? null : prev);
       if (toastMessage) {
         if (toastKind === "info") {
           toast.info(toastMessage);
@@ -385,11 +383,10 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
 
   function confirmation(action: "approve" | "cancel", key: string, goalId: string) {
     const approve = action === "approve";
-    const setOpen = approve ? setConfirmApproveKey : setConfirmCancelKey;
     return (
       <GoalConfirmation key={key} action={action} busy={busyGoals.has(goalId)}
-        open={(approve ? confirmApproveKey : confirmCancelKey) === key}
-        onOpenChange={open => setOpen(open ? key : null)}
+        open={prompt?.action === action && prompt.key === key}
+        onOpenChange={open => setPrompt(open ? { action, key } : null)}
         onConfirm={() => void runAction(key, goalId, { action },
           approve ? t.goals.approvedGoalToast : t.goals.cancelledGoalToast, approve ? "success" : "info")} />
     );
@@ -602,11 +599,11 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                           aria-label={task.question || task.title || t.goals.answerPlaceholder}
                           aria-keyshortcuts="Control+Enter Meta+Enter"
                           placeholder={t.goals.answerPlaceholder}
-                          value={answerDrafts[task.id] ?? ""}
+                          value={answerDrafts[item.key] ?? ""}
                           onChange={(e) =>
                             setAnswerDrafts((prev) => ({
                               ...prev,
-                              [task.id]: e.target.value,
+                              [item.key]: e.target.value,
                             }))
                           }
                           onKeyDown={(e) => {
@@ -616,7 +613,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                               !ignoreKey(e) && !e.repeat && !e.shiftKey && !e.altKey &&
                               !isBusy
                             ) {
-                              const text = (answerDrafts[task.id] ?? "").trim();
+                              const text = (answerDrafts[item.key] ?? "").trim();
                               if (!text) return;
                               e.preventDefault();
                               void runAction(item.key, detail.goal.id, {
@@ -630,9 +627,9 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                         <button
                           type="button"
                           className="btn btn-primary btn-sm"
-                          disabled={isBusy || !(answerDrafts[task.id] ?? "").trim()}
+                          disabled={isBusy || !(answerDrafts[item.key] ?? "").trim()}
                           onClick={() => {
-                            const text = (answerDrafts[task.id] ?? "").trim();
+                            const text = (answerDrafts[item.key] ?? "").trim();
                             if (!text) return;
                             void runAction(item.key, detail.goal.id, {
                               action: "answer",
@@ -984,15 +981,15 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                     selectedDetail.goal.status === "cancelled" ||
                     selectedDetail.goal.status === "failed") &&
                     <GoalConfirmation key={selectedDetail.goal.id} action="delete" busy={busyGoals.has(selectedDetail.goal.id)}
-                      open={confirmDeleteGoalId === selectedDetail.goal.id}
-                      onOpenChange={open => setConfirmDeleteGoalId(open ? selectedDetail.goal.id : null)}
+                      open={prompt?.action === "delete" && prompt.key === selectedDetail.goal.id}
+                      onOpenChange={open => setPrompt(open ? { action: "delete", key: selectedDetail.goal.id } : null)}
                       onConfirm={async () => {
                         const gid = selectedDetail.goal.id;
                         await withGoalAction(gid, async () => {
                           try {
                             await onDeleteGoal(gid);
                             if (!mounted.current) return;
-                            setConfirmDeleteGoalId((prev) => prev === gid ? null : prev);
+                            setPrompt(prev => prev?.action === "delete" && prev.key === gid ? null : prev);
                             toast.info(t.goals.deletedGoalToast);
                           } catch (err) {
                             if (mounted.current) {

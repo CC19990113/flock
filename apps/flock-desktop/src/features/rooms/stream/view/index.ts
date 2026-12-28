@@ -17,6 +17,24 @@ export function useRoomSnapshot(store: RoomStore, roomId: string): RoomSnapshot 
   return useSyncExternalStore(subscribe, read, read);
 }
 
+export function orderedRoomMessages(roomId: string, messages: readonly ChatMessage[], pending: readonly ChatMessage[] = []) {
+  const byId = new Map<string, ChatMessage>();
+  for (const message of messages) {
+    if (message?.room_id === roomId && typeof message.id === "string" && message.id.trim()) {
+      byId.set(message.id, message);
+    }
+  }
+  // A committed DTO wins over a pending handoff regardless of arrival order.
+  for (const message of pending) {
+    if (message.room_id === roomId && !byId.has(message.id)) byId.set(message.id, message);
+  }
+  return [...byId.values()].sort((a, b) => {
+    const left = Number.isFinite(a.created_at) ? a.created_at : Infinity;
+    const right = Number.isFinite(b.created_at) ? b.created_at : Infinity;
+    return left === right ? (a.id < b.id ? -1 : a.id > b.id ? 1 : 0) : left - right;
+  });
+}
+
 function messageRows(
   roomId: string,
   messages: readonly ChatMessage[],
@@ -24,18 +42,8 @@ function messageRows(
   keys: RoomSnapshot["messageKeys"],
   records: RoomSnapshot["recentWorkRecords"],
 ): RoomItem[] {
-  const byId = new Map<string, ChatMessage>();
-  for (const message of messages) {
-    if (message.room_id === roomId) byId.set(message.id, message);
-  }
-  // The stream can complete before the controller's message list has rendered.
-  // Prefer the committed DTO, and show exactly one row during that interval.
-  for (const message of pending) {
-    if (!byId.has(message.id)) byId.set(message.id, message);
-  }
   const rows: RoomItem[] = [];
-  const history = [...byId.values()].sort((a, b) => a.created_at - b.created_at);
-  for (const message of history) {
+  for (const message of orderedRoomMessages(roomId, messages, pending)) {
     const key = Object.hasOwn(keys, message.id)
       ? keys[message.id]
       : JSON.stringify(["message", roomId, message.id]);

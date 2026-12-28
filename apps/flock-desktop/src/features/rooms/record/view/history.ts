@@ -1,17 +1,10 @@
 import { useEffect, useState } from "react";
 import { api } from "../../../../api";
 import { createResourceStore, type Resource } from "../../../../runtime";
-import type { MessageWorkRecordResponse, WorkRecordStep } from "../../../../types";
+import { validStep } from "../model";
+import type { MessageWorkRecordResponse } from "../../../../types";
 
 export class InvalidRecord extends Error {}
-
-function validStep(step: WorkRecordStep) {
-  return step != null && Number.isFinite(step.seq) && Number.isFinite(step.time) &&
-    ["thinking", "text", "tool_call", "tool_result"].includes(step.kind) &&
-    [step.text, step.call_id, step.tool_name, step.tool_input, step.tool_output]
-      .every(value => value == null || typeof value === "string") &&
-    (step.is_error == null || typeof step.is_error === "boolean");
-}
 
 export function createHistoryStore(roomId: string) {
   return createResourceStore(async messageId => {

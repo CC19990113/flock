@@ -51,6 +51,7 @@ export function useReadingPosition(roomId: string, expanded: boolean) {
   function remember() {
     const viewport = panel.current;
     if (!viewport || !list.current) return;
+    if (!anchor.current && viewport.scrollHeight <= viewport.clientHeight + 1) return;
     const top = viewport.getBoundingClientRect().top;
     const row = rowAtTop(list.current, top);
     visibleRow.current = row;

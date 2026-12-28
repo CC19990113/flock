@@ -173,18 +173,18 @@ function orderedColumns(nodes: DagNode[]) {
 
 // Spread fan-in and fan-out across the side of a task. The last segment
 // always points right, so arrowheads stay clear of the destination.
-function port(node: DagNode, neighbors: number[], other: number) {
-  const offset = neighbors.indexOf(other) - (neighbors.length - 1) / 2;
+function port(node: DagNode, neighbors: number[], index: number) {
+  const offset = index - (neighbors.length - 1) / 2;
   return node.y + NODE_HEIGHT / 2 + offset * Math.min(18, 48 / Math.max(1, neighbors.length - 1));
 }
 
-function edgePath(nodes: DagNode[], from: number, to: number, top: number) {
+function edgePath(nodes: DagNode[], from: number, to: number, top: number, outPort: number, inPort: number) {
   const a = nodes[from];
   const b = nodes[to];
   const x = a.x + NODE_WIDTH;
-  const y = port(a, a.children, to);
+  const y = port(a, a.children, outPort);
   const endX = b.x - 4;
-  const endY = port(b, b.parents, from);
+  const endY = port(b, b.parents, inPort);
   const start = `M${x} ${y}`;
   if (b.rank === a.rank + 1) {
     return `${start} C${x + 28} ${y} ${endX - 28} ${endY} ${endX - 7} ${endY} H${endX}`;
@@ -210,7 +210,7 @@ export function buildGoalDag(tasks: readonly GoalTask[]): GoalDag {
   rankNodes(nodes);
   const columns = orderedColumns(nodes);
   const order = columns.flat();
-  const rows = Math.max(...columns.map((column) => column.length));
+  const rows = columns.reduce((max, column) => Math.max(max, column.length), 0);
   for (const column of columns) {
     column.forEach((i, row) => {
       nodes[i].x = PAD + nodes[i].rank * (NODE_WIDTH + COLUMN_GAP);
@@ -224,23 +224,32 @@ export function buildGoalDag(tasks: readonly GoalTask[]): GoalDag {
     node.parents.sort((a, b) => nodes[a].rank - nodes[b].rank || nodes[a].y - nodes[b].y);
     node.children.sort((a, b) => nodes[b].rank - nodes[a].rank || nodes[a].y - nodes[b].y);
   }
-  const laneEnds: number[] = [];
-  const links = order.flatMap((from) => nodes[from].children.map((to) => {
-    const start = nodes[from].rank;
-    const end = nodes[to].rank;
-    let lane = 0;
-    if (end > start + 1) {
-      while (laneEnds[lane] > start) lane++;
-      laneEnds[lane] = end;
+  const inputs = nodes.map(node => new Map(node.parents.map((parent, i) => [parent, i])));
+  const released: number[][] = [];
+  const free: number[] = [];
+  let laneCount = 0;
+  const links: { from: number; to: number; lane: number; outPort: number }[] = [];
+  // Each long edge takes a free lane and returns it at its destination.
+  columns.forEach((column, start) => {
+    for (const lane of released[start] ?? []) free.push(lane);
+    for (const from of column) {
+      nodes[from].children.forEach((to, outPort) => {
+        const end = nodes[to].rank;
+        let lane = 0;
+        if (end > start + 1) {
+          lane = free.pop() ?? laneCount++;
+          (released[end] ??= []).push(lane);
+        }
+        links.push({ from, to, lane, outPort });
+      });
     }
-    return { from, to, lane };
-  }));
+  });
   // Keep tasks visible on opening even for an almost fully connected DAG.
-  const spacing = Math.min(10, 120 / Math.max(1, laneEnds.length));
-  const top = PAD + (laneEnds.length ? laneEnds.length * spacing + 8 : 0);
+  const spacing = Math.min(10, 120 / Math.max(1, laneCount));
+  const top = PAD + (laneCount ? laneCount * spacing + 8 : 0);
   for (const node of nodes) node.y += top;
-  const edges = links.map(({ from, to, lane }) => ({
-    from, to, path: edgePath(nodes, from, to, PAD + lane * spacing),
+  const edges = links.map(({ from, to, lane, outPort }) => ({
+    from, to, path: edgePath(nodes, from, to, PAD + lane * spacing, outPort, inputs[to].get(from)!),
   }));
   return {
     nodes, order, edges,
@@ -271,7 +280,27 @@ function invalidDependencies(node: DagNode) {
     node.issues.has("duplicateKey") || node.unresolved.length > 0;
 }
 
-export function dagBlocker(index: number, nodes: DagNode[]): DagBlocker | null {
+// Reuse upstream failures in topological order. Completed branches no longer
+// constrain their descendants. Keep traceDag independent for full path highlighting.
+export function dagBlockers({ nodes, order }: GoalDag) {
+  const causes: Set<number>[] = [];
+  const result: (DagBlocker | null)[] = [];
+  for (const i of order) {
+    const node = nodes[i];
+    const upstream = new Set<number>();
+    causes[i] = upstream;
+    if (node.task.status !== "done") {
+      for (const parent of node.parents) {
+        for (const cause of causes[parent]) upstream.add(cause);
+      }
+    }
+    result[i] = dagBlocker(i, nodes, upstream);
+    if (node.task.status === "failed" || node.task.status === "cancelled") upstream.add(i);
+  }
+  return result;
+}
+
+export function dagBlocker(index: number, nodes: DagNode[], causes?: Set<number>): DagBlocker | null {
   const node = nodes[index];
   if (!node || node.task.status !== "pending") return null;
   if (invalidDependencies(node)) {
@@ -280,7 +309,15 @@ export function dagBlocker(index: number, nodes: DagNode[]): DagBlocker | null {
 
   const blockers = node.parents.filter((parent) => nodes[parent].task.status !== "done");
   if (blockers.length) {
-    const upstream = [...reachable(nodes, index, "parents")];
+    const pending = causes ?? new Set(blockers);
+    if (!causes) {
+      for (const i of pending) {
+        for (const parent of nodes[i].parents) {
+          if (nodes[parent].task.status !== "done") pending.add(parent);
+        }
+      }
+    }
+    const upstream = [...pending];
     const failed = upstream.filter((i) => nodes[i].task.status === "failed");
     if (failed.length) return { reason: "failed", nodes: failed };
     const cancelled = upstream.filter((i) => nodes[i].task.status === "cancelled");
@@ -333,7 +370,9 @@ type ScrollMetrics = Pick<HTMLElement,
 // spans the map, even when the canvas is smaller than the scroll container.
 export function dagViewport(el: ScrollMetrics) {
   const { scrollWidth, scrollHeight, clientWidth, clientHeight } = el;
-  if (!clientWidth || !clientHeight || (scrollWidth <= clientWidth && scrollHeight <= clientHeight)) {
+  if (![clientWidth, clientHeight, scrollWidth, scrollHeight].every(n => Number.isFinite(n) && n > 0) ||
+      !Number.isFinite(el.scrollLeft) || !Number.isFinite(el.scrollTop) ||
+      (scrollWidth <= clientWidth && scrollHeight <= clientHeight)) {
     return null;
   }
   const width = Math.min(1, clientWidth / scrollWidth);
@@ -348,6 +387,7 @@ export function dagViewport(el: ScrollMetrics) {
 // Keep the same graph coordinate under the center when resizing or zooming.
 // A larger viewport can temporarily clamp that coordinate to an edge.
 export function dagCenter(offset: number, size: number, extent: number, scale: number, previous: number) {
+  if (!Number.isFinite(scale) || scale <= 0) return previous;
   const projected = Math.max(0, Math.min(extent * scale - size, previous * scale - size / 2));
   return Math.abs(projected - offset) <= 1 ? previous : (offset + size / 2) / scale;
 }

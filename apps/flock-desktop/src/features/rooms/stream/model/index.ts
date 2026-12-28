@@ -18,8 +18,52 @@ export interface RoomSnapshot {
 interface RoomState {
   snapshot: RoomSnapshot;
   started: Map<string, number>;
-  seenMessages: Set<string>;
-  closedRequests: Set<string>;
+  // A null entry is final. Other entries can only gain an explicit reply.
+  seenMessages: Map<string, { peer: string; session?: string } | null>;
+  closedRequests: Map<string, string>;
+  settled: Set<string>;
+}
+
+// One expanded history window plus room for live arrivals. Pending rows
+// own their keys and steps until the view commits or the handoff expires.
+const RECORD_LIMIT = 512;
+const REPLAY_LIMIT = 1024;
+
+function trimReplays(room: RoomState) {
+  const { pendingMessages } = room.snapshot;
+  if (Math.max(room.seenMessages.size, room.closedRequests.size) <= REPLAY_LIMIT) return;
+  const pinned = new Set(pendingMessages.map(message => message.id));
+  for (const id of room.seenMessages.keys()) {
+    if (room.seenMessages.size <= REPLAY_LIMIT) break;
+    if (!pinned.has(id)) room.seenMessages.delete(id);
+  }
+  for (const [key, id] of room.closedRequests) {
+    if (room.closedRequests.size <= REPLAY_LIMIT) break;
+    if (!pinned.has(id)) room.closedRequests.delete(key);
+  }
+}
+
+function release(room: RoomState, done: (message: ChatMessage) => boolean) {
+  const pendingMessages = room.snapshot.pendingMessages.filter(message => {
+    if (!done(message)) return true;
+    room.settled.add(message.id);
+    return false;
+  });
+  if (pendingMessages.length === room.snapshot.pendingMessages.length) return false;
+  room.snapshot = { ...room.snapshot, pendingMessages };
+  if (room.settled.size > RECORD_LIMIT) {
+    const messageKeys = { ...room.snapshot.messageKeys };
+    const recentWorkRecords = { ...room.snapshot.recentWorkRecords };
+    for (const id of room.settled) {
+      if (room.settled.size <= RECORD_LIMIT) break;
+      room.settled.delete(id);
+      delete messageKeys[id];
+      delete recentWorkRecords[id];
+    }
+    room.snapshot = { ...room.snapshot, messageKeys, recentWorkRecords };
+  }
+  trimReplays(room);
+  return true;
 }
 
 const empty: RoomSnapshot = Object.freeze({
@@ -29,6 +73,10 @@ const empty: RoomSnapshot = Object.freeze({
   messageKeys: Object.freeze({}),
   pendingMessages: Object.freeze([]),
 });
+
+function clean(value: unknown) {
+  return typeof value === "string" ? value.trim() : "";
+}
 
 function streamKey(room: string, peer: string, session: string, request: string | null) {
   return JSON.stringify([room, peer, session, request]);
@@ -101,18 +149,24 @@ export function createRoomStore(now: () => number = Date.now) {
   function getRoom(id: string): RoomState {
     let room = rooms.get(id);
     if (!room) {
-      room = { snapshot: empty, started: new Map(), seenMessages: new Set(), closedRequests: new Set() };
+      room = {
+        snapshot: empty, started: new Map(), seenMessages: new Map(),
+        closedRequests: new Map(), settled: new Set(),
+      };
       rooms.set(id, room);
     }
     return room;
   }
 
   function applyDelta(delta: StreamDeltaPayload) {
-    const roomId = delta.room_id?.trim();
-    const { peer_id, session_id, kind } = delta;
-    if (!roomId || !peer_id.trim() || !session_id.trim() || kind === "status") return;
-    if ((!kind || kind === "text" || kind === "thinking") && !delta.delta) return;
-    const request = delta.message_id?.trim() || null;
+    const roomId = clean(delta?.room_id);
+    const peer_id = clean(delta?.peer_id);
+    const session_id = clean(delta?.session_id);
+    if (!roomId || !peer_id || !session_id || delta.kind === "status") return;
+    if (delta.message_id != null && typeof delta.message_id !== "string") return;
+    if ((!delta.kind || delta.kind === "text" || delta.kind === "thinking") &&
+        (typeof delta.delta !== "string" || !delta.delta)) return;
+    const request = clean(delta.message_id) || null;
     const key = streamKey(roomId, peer_id, session_id, request);
     const room = getRoom(roomId);
     if (request && room.closedRequests.has(key)) return;
@@ -135,25 +189,37 @@ export function createRoomStore(now: () => number = Date.now) {
   }
 
   function complete(message: ChatMessage, history: boolean) {
-    const roomId = message.room_id?.trim();
-    if (!roomId || !message.id.trim() || !message.from_peer.trim()) return;
+    const roomId = clean(message?.room_id);
+    const id = clean(message?.id);
+    const peer = clean(message?.from_peer);
+    if (!roomId || !id || !peer ||
+        (message.from_session != null && typeof message.from_session !== "string") ||
+        (message.reply_to != null && typeof message.reply_to !== "string")) return;
+    const session = clean(message.from_session) || undefined;
+    const reply = clean(message.reply_to) || undefined;
     const room = getRoom(roomId);
-    // Remember even unresolved IDs before matching. A replay after one of two
-    // candidates finishes must not become a newly "unique" session completion.
-    if (room.seenMessages.has(message.id)) return;
-    room.seenMessages.add(message.id);
-
-    const session = message.from_session?.trim() || undefined;
-    const reply = message.reply_to?.trim() || undefined;
-    const stream = match(room, message, session, reply, history);
+    const previous = room.seenMessages.get(id);
+    // Never resolve a repeated, ambiguous session-only event just because
+    // another request finished. Only stronger evidence can upgrade it.
+    if (previous === null || (previous && (!reply || previous.peer !== peer ||
+        (previous.session && session && previous.session !== session)))) return;
+    if (roomId !== message.room_id || id !== message.id || peer !== message.from_peer) {
+      message = { ...message, room_id: roomId, id, from_peer: peer };
+    }
+    const stream = match(room, message, session ?? previous?.session, reply, history || !!previous);
+    if (previous && !stream) return;
     const requestId = reply ?? stream?.message_id;
     const sessionId = session ?? stream?.session_id;
     if (requestId && sessionId) {
       const key = streamKey(roomId, message.from_peer, sessionId, requestId);
       if (room.closedRequests.has(key)) return;
-      room.closedRequests.add(key);
+      room.closedRequests.set(key, id);
     }
-    if (!stream) return;
+    room.seenMessages.set(id, stream || reply ? null : { peer, session });
+    if (!stream) {
+      trimReplays(room);
+      return;
+    }
 
     const liveStreams = { ...room.snapshot.liveStreams };
     delete liveStreams[stream.key];
@@ -166,6 +232,7 @@ export function createRoomStore(now: () => number = Date.now) {
       messageKeys: { ...room.snapshot.messageKeys, [message.id]: stream.rowKey },
       pendingMessages: [...room.snapshot.pendingMessages, message],
     };
+    trimReplays(room);
     if (!history) notify(roomId);
   }
 
@@ -193,7 +260,7 @@ export function createRoomStore(now: () => number = Date.now) {
     if (disposed) return;
     const previous = getSnapshot(roomId);
     for (const message of messages) {
-      if (message.room_id === roomId) complete(message, true);
+      if (clean(message?.room_id) === roomId) complete(message, true);
     }
     if (previous !== getSnapshot(roomId)) notify(roomId);
   }
@@ -202,24 +269,21 @@ export function createRoomStore(now: () => number = Date.now) {
   function acknowledge(roomId: string, messages: readonly ChatMessage[]): void {
     const room = rooms.get(roomId);
     if (!room?.snapshot.pendingMessages.length) return;
-    const ids = new Set(messages.filter(m => m.room_id === roomId).map(m => m.id));
-    const pendingMessages = room.snapshot.pendingMessages.filter(m => !ids.has(m.id));
-    if (pendingMessages.length === room.snapshot.pendingMessages.length) return;
-    room.snapshot = { ...room.snapshot, pendingMessages };
-    notify(roomId);
+    const ids = new Set(messages.filter(m => clean(m?.room_id) === roomId).map(m => clean(m.id)));
+    if (release(room, m => ids.has(m.id))) notify(roomId);
   }
 
   function expireBefore(cutoffMs: number): void {
     for (const [roomId, room] of rooms) {
       const expired = Object.values(room.snapshot.liveStreams).filter(s => s.updated_at < cutoffMs);
-      const pendingMessages = room.snapshot.pendingMessages.filter(m => m.created_at >= cutoffMs);
-      if (!expired.length && pendingMessages.length === room.snapshot.pendingMessages.length) continue;
+      const released = release(room, m => !(m.created_at >= cutoffMs));
+      if (!expired.length && !released) continue;
       const liveStreams = { ...room.snapshot.liveStreams };
       for (const stream of expired) {
         delete liveStreams[stream.key];
         room.started.delete(stream.key);
       }
-      room.snapshot = { ...room.snapshot, liveStreams, pendingMessages };
+      room.snapshot = { ...room.snapshot, liveStreams };
       notify(roomId);
     }
   }
