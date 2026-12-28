@@ -313,6 +313,56 @@ struct TrayStatusSnapshot {
     queued_deliveries: usize,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ApplyStatusResult {
+    Stale,
+    Applied(Option<bool>),
+}
+
+enum TrayRefresh {
+    Background(u64),
+    AfterControl { sleep: bool },
+}
+
+impl TrayRefresh {
+    async fn run(
+        &self,
+        state: &DaemonChild,
+        snapshot: &Mutex<TrayStatusSnapshot>,
+        fetch: impl std::future::Future<Output = Option<StatusResponse>>,
+    ) -> Option<ApplyStatusResult> {
+        let _refresh = state.refresh.lock().await;
+        if state.is_exiting() {
+            return Some(ApplyStatusResult::Stale);
+        }
+        // A control confirms the latest online state. Queued WS work stays
+        // bound to the event that scheduled it, even after waiting for the lock.
+        let generation = {
+            let snap = snapshot.lock().ok()?;
+            match self {
+                Self::AfterControl { .. } if snap.online => snap.generation,
+                Self::Background(g) if *g == snap.generation => *g,
+                _ => return Some(ApplyStatusResult::Stale),
+            }
+        };
+        let status = fetch.await?;
+        if state.is_exiting() {
+            return Some(ApplyStatusResult::Stale);
+        }
+        Some(snapshot.lock().ok()?.apply_status(generation, status))
+    }
+
+    fn publish(&self, result: ApplyStatusResult, update: impl FnOnce(), emit: impl FnOnce(bool)) {
+        let ApplyStatusResult::Applied(paused) = result else {
+            return;
+        };
+        update();
+        if let (Self::AfterControl { sleep: false }, Some(confirmed)) = (self, paused) {
+            emit(confirmed);
+        }
+    }
+}
+
 struct TrayHandles {
     tray: TrayIcon<Wry>,
     status_item: MenuItem<Wry>,
@@ -3376,35 +3426,33 @@ fn tray_generation(app: &AppHandle) -> Option<u64> {
     Some(snapshot.generation)
 }
 
-async fn refresh_status_from_rest(
-    app: &AppHandle,
-    client: &reqwest::Client,
-    generation: u64,
-) -> Option<bool> {
-    let addr = daemon_addr().ok()?;
+async fn refresh_status_from_rest(app: &AppHandle, client: &reqwest::Client, source: TrayRefresh) {
+    let Some(handles) = app.try_state::<TrayHandles>() else {
+        return;
+    };
     let state = app.state::<DaemonChild>();
-    let _refresh = state.refresh.lock().await;
-    if state.is_exiting() || tray_generation(app)? != generation {
-        return None;
+    let fetch = async {
+        let addr = daemon_addr().ok()?;
+        ready_pid(&state, client, addr).await?;
+        let url = format!("http://{addr}/api/v1/status?passive=1");
+        let resp = with_auth(client.get(&url).header("x-flock-passive", "1"))
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        resp.json::<StatusResponse>().await.ok()
+    };
+    if let Some(result) = source.run(&state, &handles.snapshot, fetch).await {
+        source.publish(
+            result,
+            || update_tray_ui(app),
+            |paused| {
+                let _ = app.emit("flock:pause-toggled", paused);
+            },
+        );
     }
-    ready_pid(&state, client, addr).await?;
-    let url = format!("http://{addr}/api/v1/status?passive=1");
-    let resp = with_auth(client.get(&url).header("x-flock-passive", "1"))
-        .send()
-        .await
-        .ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    let status = resp.json::<StatusResponse>().await.ok()?;
-    let handles = app.try_state::<TrayHandles>()?;
-    let confirmed = handles
-        .snapshot
-        .lock()
-        .ok()?
-        .apply_status(generation, status);
-    update_tray_ui(app);
-    confirmed
 }
 
 async fn tray_control(app: AppHandle, sleep: bool) {
@@ -3435,10 +3483,7 @@ async fn tray_control(app: AppHandle, sleep: bool) {
         req = req.json(&serde_json::json!({ "force": false }));
     }
     if control_succeeded(req).await {
-        let paused = refresh_status_from_rest(&app, &client, snapshot.generation).await;
-        if let (false, Some(confirmed)) = (sleep, paused) {
-            let _ = app.emit("flock:pause-toggled", confirmed);
-        }
+        refresh_status_from_rest(&app, &client, TrayRefresh::AfterControl { sleep }).await;
     }
 }
 
@@ -3459,9 +3504,9 @@ impl TrayStatusSnapshot {
         self.online = false;
     }
 
-    fn apply_status(&mut self, generation: u64, status: StatusResponse) -> Option<bool> {
+    fn apply_status(&mut self, generation: u64, status: StatusResponse) -> ApplyStatusResult {
         if self.generation != generation {
-            return None;
+            return ApplyStatusResult::Stale;
         }
         self.advance();
         self.online = true;
@@ -3469,7 +3514,7 @@ impl TrayStatusSnapshot {
         self.sleeping = status.sleeping.unwrap_or(self.sleeping);
         self.peers_online = status.peers_online.unwrap_or(self.peers_online);
         self.queued_deliveries = status.queued_deliveries.unwrap_or(self.queued_deliveries);
-        status.paused
+        ApplyStatusResult::Applied(status.paused)
     }
 
     fn control(&self, sleep: bool) -> Option<&'static str> {
@@ -3580,7 +3625,8 @@ fn handle_ws_event(app: &AppHandle, raw: &str, client: &reqwest::Client) {
             let app_clone = app.clone();
             let client_clone = client.clone();
             tauri::async_runtime::spawn(async move {
-                refresh_status_from_rest(&app_clone, &client_clone, generation).await;
+                let source = TrayRefresh::Background(generation);
+                refresh_status_from_rest(&app_clone, &client_clone, source).await;
             });
         }
         "approval_blocked" => {
@@ -3656,7 +3702,8 @@ async fn run_ws_listener(app: AppHandle) {
             {
                 backoff_secs = 1;
                 if let Some(generation) = tray_generation(&app) {
-                    refresh_status_from_rest(&app, &client, generation).await;
+                    let source = TrayRefresh::Background(generation);
+                    refresh_status_from_rest(&app, &client, source).await;
                 }
                 let (_write, mut read) = ws_stream.split();
                 while let Some(msg) = read.next().await {
@@ -4019,6 +4066,104 @@ mod tests {
         assert!(state.begin_control().is_none());
     }
 
+    #[tokio::test]
+    async fn tray_control_refresh_uses_the_generation_after_waiting_for_the_lock() {
+        use futures_util::FutureExt;
+        let state = DaemonChild::default();
+        let snapshot = Mutex::new(TrayStatusSnapshot {
+            online: true,
+            ..Default::default()
+        });
+        let control = TrayRefresh::AfterControl { sleep: false };
+        // A WS event arrives during the POST, then another refresh wins the lock.
+        snapshot.lock().unwrap().advance();
+        let busy = state.refresh.lock().await;
+        let mut pending = std::pin::pin!(control.run(&state, &snapshot, async {
+            Some(StatusResponse {
+                paused: Some(true),
+                sleeping: None,
+                peers_online: None,
+                queued_deliveries: None,
+            })
+        }));
+        assert!(pending.as_mut().now_or_never().is_none());
+        snapshot.lock().unwrap().advance();
+        drop(busy);
+        assert_eq!(pending.await, Some(ApplyStatusResult::Applied(Some(true))));
+        assert!(snapshot.lock().unwrap().paused);
+    }
+
+    #[tokio::test]
+    async fn tray_refresh_rejects_obsolete_work_before_fetching() {
+        let state = DaemonChild::default();
+        let snapshot = Mutex::new(TrayStatusSnapshot {
+            online: true,
+            ..Default::default()
+        });
+        let background = TrayRefresh::Background(0);
+        let control = TrayRefresh::AfterControl { sleep: false };
+        async fn unexpected() -> Option<StatusResponse> {
+            panic!("stale refresh fetched status")
+        }
+        snapshot.lock().unwrap().advance();
+        assert_eq!(
+            background.run(&state, &snapshot, unexpected()).await,
+            Some(ApplyStatusResult::Stale)
+        );
+        snapshot.lock().unwrap().disconnect();
+        assert_eq!(
+            control.run(&state, &snapshot, unexpected()).await,
+            Some(ApplyStatusResult::Stale)
+        );
+        snapshot.lock().unwrap().online = true;
+        state.shutdown();
+        assert_eq!(
+            control.run(&state, &snapshot, unexpected()).await,
+            Some(ApplyStatusResult::Stale)
+        );
+    }
+
+    #[test]
+    fn tray_refresh_publishes_only_confirmed_pause_controls() {
+        use ApplyStatusResult::{Applied, Stale};
+        use TrayRefresh::{AfterControl, Background};
+        let pause = || AfterControl { sleep: false };
+        for (source, result, updates, event) in [
+            (pause(), Stale, 0, None),
+            (pause(), Applied(None), 1, None),
+            (pause(), Applied(Some(true)), 1, Some(true)),
+            (pause(), Applied(Some(false)), 1, Some(false)),
+            (AfterControl { sleep: true }, Applied(Some(true)), 1, None),
+            (Background(0), Applied(Some(true)), 1, None),
+        ] {
+            let mut refreshed = 0;
+            let mut emitted = None;
+            source.publish(result, || refreshed += 1, |v| emitted = Some(v));
+            assert_eq!((refreshed, emitted), (updates, event));
+        }
+    }
+
+    #[test]
+    fn tray_refresh_distinguishes_missing_pause_from_stale_status() {
+        let mut snap = TrayStatusSnapshot {
+            paused: true,
+            ..Default::default()
+        };
+        let status = || StatusResponse {
+            paused: None,
+            sleeping: Some(true),
+            peers_online: Some(2),
+            queued_deliveries: None,
+        };
+        let generation = snap.generation;
+        let applied = snap.apply_status(generation, status());
+        let stale = snap.apply_status(generation, status());
+        assert_eq!(applied, ApplyStatusResult::Applied(None));
+        assert_eq!(stale, ApplyStatusResult::Stale);
+        assert!(snap.online && snap.paused && snap.sleeping);
+        assert_eq!(snap.peers_online, 2);
+    }
+
     #[test]
     fn tray_refresh_cannot_overwrite_a_newer_event_or_disconnect() {
         let mut snap = TrayStatusSnapshot::default();
@@ -4029,15 +4174,24 @@ mod tests {
             queued_deliveries: Some(1),
         };
         let initial = snap.generation;
-        assert_eq!(snap.apply_status(initial, response()), Some(false));
+        assert_eq!(
+            snap.apply_status(initial, response()),
+            ApplyStatusResult::Applied(Some(false))
+        );
         let pending = snap.generation;
         snap.advance();
         snap.paused = true;
-        assert_eq!(snap.apply_status(pending, response()), None);
+        assert_eq!(
+            snap.apply_status(pending, response()),
+            ApplyStatusResult::Stale
+        );
         assert!(snap.paused);
         let pending = snap.generation;
         snap.disconnect();
-        assert_eq!(snap.apply_status(pending, response()), None);
+        assert_eq!(
+            snap.apply_status(pending, response()),
+            ApplyStatusResult::Stale
+        );
         assert!(!snap.online);
         assert!(snap.paused);
     }
