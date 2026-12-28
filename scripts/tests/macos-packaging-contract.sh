@@ -97,9 +97,31 @@ SH
 cat > "$tmp/bin/hdiutil" <<'SH'
 #!/bin/bash
 set -eu
+echo "$1" >> "$HDIUTIL_COUNT_FILE"
+n="$(grep -cx "$1" "$HDIUTIL_COUNT_FILE")"
 case "$1" in
-  create) echo new > "${!#}"; [[ $FAIL != dmg ]] ;;
-  verify) [[ -s $2 ]] ;;
+  create)
+    if [[ $FAIL == create_transient && $n -eq 1 ]]; then
+      echo partial > "${!#}"
+      echo "hdiutil: create failed - Resource temporarily unavailable" >&2
+      exit 1
+    fi
+    if [[ $FAIL == create_transient && $n -eq 2 && -e "${!#}" ]]; then
+      echo "stale partial dmg not cleaned before retry" >&2
+      exit 9
+    fi
+    echo new > "${!#}"
+    [[ $FAIL != dmg ]] ;;
+  verify)
+    if [[ $FAIL == verify_transient && $n -lt 3 ]]; then
+      echo "hdiutil: verify failed - Resource temporarily unavailable" >&2
+      exit 1
+    fi
+    if [[ $FAIL == verify_corrupt ]]; then
+      echo "hdiutil: verify failed - image corrupt" >&2
+      exit 1
+    fi
+    [[ -s $2 ]] ;;
   *) exit 6 ;;
 esac
 SH
@@ -114,12 +136,13 @@ run() {
   rm -rf "$root/dist" "$root/target" "$tauri/target" "$root/relative build" "$tmp/absolute build"
   mkdir "$root/dist"
   echo old > "$dmg"
-  : > "$tmp/output"; : > "$tmp/log"
+  : > "$tmp/output"; : > "$tmp/log"; : > "$tmp/hdiutil.count"
   env -i PATH="$tmp/bin:/usr/bin:/bin" HOME="$tmp" CI=true ALLOW_UNSIGNED=true \
     CDPATH=. LOG="$tmp/log" FAIL="$fail" FLOCK_SKIP_WEB_BUILD=1 FLOCK_BUILD_IROH="$gateway" \
+    FLOCK_HDIUTIL_RETRY_DELAY=0 HDIUTIL_COUNT_FILE="$tmp/hdiutil.count" \
     GITHUB_OUTPUT="$tmp/output" CARGO_TARGET_DIR="$target" \
     /bin/bash scripts/package-macos-app.sh "${args[@]}" > "$tmp/out" 2>&1 || status=$?
-  if [[ -n "$fail" ]]; then
+  if [[ -n "$fail" && "$fail" != *_transient ]]; then
     if [[ $status == 0 ]]; then echo "Unexpected success: $fail"; exit 1; fi
     [[ $(cat "$dmg") == old && ! -s "$tmp/output" ]]
   else
@@ -151,4 +174,10 @@ run universal "$tmp/absolute build" adhoc '' 1
 run arm64 'relative build' adhoc '' 0
 for fail in cli gui plist id conflict; do run arm64 '' stage "$fail" 0; done
 run arm64 '' adhoc dmg 0
+run arm64 '' adhoc verify_transient 0
+[[ "$(grep -cx verify "$tmp/hdiutil.count")" -eq 3 ]]
+run arm64 '' adhoc create_transient 0
+[[ "$(grep -cx create "$tmp/hdiutil.count")" -eq 2 ]]
+run arm64 '' adhoc verify_corrupt 0
+[[ "$(grep -cx verify "$tmp/hdiutil.count")" -eq 1 ]]
 echo "macos-packaging-contract: $count passed"

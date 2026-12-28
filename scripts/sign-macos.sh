@@ -142,6 +142,38 @@ sign_app() {
   fi
 }
 
+run_hdiutil_with_retry() {
+  local cleanup_path="" max_attempts base_delay attempt=1 err_file status
+  if [[ "${1:-}" == --cleanup ]]; then
+    cleanup_path="${2:?missing cleanup path}"
+    shift 2
+  fi
+  max_attempts="${FLOCK_HDIUTIL_RETRIES:-5}"
+  base_delay="${FLOCK_HDIUTIL_RETRY_DELAY:-2}"
+  [[ "$max_attempts" =~ ^[1-9][0-9]*$ ]] || { echo "Invalid FLOCK_HDIUTIL_RETRIES: $max_attempts" >&2; return 1; }
+  [[ "$base_delay" =~ ^[0-9]+$ ]] || { echo "Invalid FLOCK_HDIUTIL_RETRY_DELAY: $base_delay" >&2; return 1; }
+  err_file="$(mktemp)"
+  while true; do
+    status=0
+    : > "$err_file"
+    hdiutil "$@" 2>"$err_file" || status=$?
+    cat "$err_file" >&2
+    if [[ "$status" -eq 0 ]]; then
+      rm -f "$err_file"
+      return 0
+    fi
+    if (( attempt < max_attempts )) && grep -qiE 'Resource temporarily unavailable|temporarily unavailable|Device busy' "$err_file"; then
+      if [[ -n "$cleanup_path" ]]; then rm -f "$cleanup_path"; fi
+      echo "[sign-macos] Transient hdiutil failure on attempt ${attempt}/${max_attempts}; retrying in $((base_delay * attempt))s..." >&2
+      sleep $((base_delay * attempt))
+      attempt=$((attempt + 1))
+      continue
+    fi
+    rm -f "$err_file"
+    return "$status"
+  done
+}
+
 create_dmg() (
   local app="$1" arch="$2" version stage dmg destination
   version="$(plutil -extract version raw -o - "$root/apps/flock-desktop/src-tauri/tauri.conf.json")"
@@ -154,9 +186,9 @@ create_dmg() (
   mkdir "$stage/volume"
   ditto "$app" "$stage/volume/Flock.app"
   ln -s /Applications "$stage/volume/Applications"
-  hdiutil create -volname Flock -srcfolder "$stage/volume" -format UDZO "$dmg"
+  run_hdiutil_with_retry --cleanup "$dmg" create -volname Flock -srcfolder "$stage/volume" -format UDZO "$dmg"
   [[ -s "$dmg" && -f "$dmg" && ! -L "$dmg" ]] || { echo "Missing DMG" >&2; exit 1; }
-  hdiutil verify "$dmg"
+  run_hdiutil_with_retry verify "$dmg"
   if [[ "$identity" != - ]]; then sign "$dmg" ai.flock.desktop.dmg; fi
   if [[ -n "$profile" ]]; then
     notarize "$dmg" dmg
