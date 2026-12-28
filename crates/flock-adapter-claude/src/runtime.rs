@@ -41,23 +41,42 @@ pub struct BusySessionGuard {
     key: (String, String),
     peer_id: String,
     workspace_path: Option<String>,
-    discovered_sid: Arc<StdMutex<Option<String>>>,
-    actual_session_id: Option<String>,
+    // Only slots successfully reserved by this guard are released on drop.
+    owned: StdMutex<Vec<String>>,
     store: Option<FlockStore>,
     ui_tx: Option<broadcast::Sender<WsUiEvent>>,
     queue_notify: Option<Arc<Notify>>,
-    is_new_placeholder: bool,
 }
 
 impl BusySessionGuard {
-    fn set_actual_session_id(&mut self, sid: String) {
-        if !sid.trim().is_empty() {
-            self.actual_session_id = Some(sid);
+    fn set_actual_session_id(&self, sid: &str) -> bool {
+        let sid = sid.trim();
+        if sid.is_empty() {
+            return false;
         }
-    }
-
-    fn discovered_sid_handle(&self) -> Arc<StdMutex<Option<String>>> {
-        Arc::clone(&self.discovered_sid)
+        let mut owned = self.owned.lock().unwrap_or_else(|e| e.into_inner());
+        if owned.iter().any(|id| id == sid) {
+            return true;
+        }
+        if sid != self.key.1
+            && !self
+                .active_sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert((self.peer_id.clone(), sid.to_owned()))
+        {
+            return false;
+        }
+        owned.push(sid.to_owned());
+        emit_session_state_with(
+            self.store.as_ref(),
+            self.ui_tx.as_ref(),
+            &self.peer_id,
+            sid,
+            self.workspace_path.as_deref(),
+            RunState::Busy,
+        );
+        true
     }
 }
 
@@ -84,46 +103,23 @@ impl ClaudeRuntimeAdapter {
             key,
             peer_id: peer_id.to_string(),
             workspace_path,
-            discovered_sid: Arc::new(StdMutex::new(None)),
-            actual_session_id: None,
+            owned: StdMutex::new(if is_new_placeholder {
+                Vec::new()
+            } else {
+                vec![session_key.to_owned()]
+            }),
             store: self.store.clone(),
             ui_tx: self.ui_tx.clone(),
             queue_notify: self.queue_notify.clone(),
-            is_new_placeholder,
         })
     }
 }
 
 impl Drop for BusySessionGuard {
     fn drop(&mut self) {
-        let disc = self
-            .discovered_sid
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-
-        {
-            let mut set = self
-                .active_sessions
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            set.remove(&self.key);
-            if let Some(ref sid) = disc {
-                set.remove(&(self.peer_id.clone(), sid.clone()));
-            }
-            if let Some(ref sid) = self.actual_session_id {
-                set.remove(&(self.peer_id.clone(), sid.clone()));
-            }
-        }
-
-        let target_sid = self
-            .actual_session_id
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| disc.as_deref().filter(|s| !s.trim().is_empty()))
-            .or_else(|| (!self.is_new_placeholder).then_some(self.key.1.as_str()));
-
-        if let Some(sid) = target_sid {
+        let owned = self.owned.get_mut().unwrap_or_else(|e| e.into_inner());
+        // Keep slots reserved until the final Idle has been published.
+        for sid in owned.iter() {
             emit_session_state_with(
                 self.store.as_ref(),
                 self.ui_tx.as_ref(),
@@ -132,6 +128,16 @@ impl Drop for BusySessionGuard {
                 self.workspace_path.as_deref(),
                 RunState::Idle,
             );
+        }
+        {
+            let mut set = self
+                .active_sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            set.remove(&self.key);
+            for sid in owned.drain(..) {
+                set.remove(&(self.peer_id.clone(), sid));
+            }
         }
 
         if let Some(ref notify) = self.queue_notify {
@@ -604,7 +610,7 @@ impl HarnessRuntimeAdapter for ClaudeRuntimeAdapter {
         };
 
         let cwd = resolve_dispatch_cwd(&req, &self.layout.claude_home);
-        let Some(mut guard) = self.try_acquire_busy_guard(
+        let Some(guard) = self.try_acquire_busy_guard(
             &req.peer.id,
             &req.session_key,
             cwd.clone(),
@@ -651,35 +657,8 @@ impl HarnessRuntimeAdapter for ClaudeRuntimeAdapter {
 
         let first_msg = req.messages.first();
         let search_dirs = self.search_dirs();
-        let discovered_handle = guard.discovered_sid_handle();
-        let active_sessions_ref = Arc::clone(&self.active_sessions);
-        let peer_id_cb = req.peer.id.clone();
-        let cwd_cb = cwd.clone();
-        let store_cb = self.store.clone();
-        let ui_tx_cb = self.ui_tx.clone();
-        let on_session_discovered = move |sid: &str| {
-            let trimmed = sid.trim();
-            if trimmed.is_empty() {
-                return;
-            }
-            {
-                let mut disc = discovered_handle.lock().unwrap_or_else(|e| e.into_inner());
-                *disc = Some(trimmed.to_string());
-            }
-            {
-                let mut set = active_sessions_ref
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                set.insert((peer_id_cb.clone(), trimmed.to_string()));
-            }
-            emit_session_state_with(
-                store_cb.as_ref(),
-                ui_tx_cb.as_ref(),
-                &peer_id_cb,
-                trimmed,
-                cwd_cb.as_deref(),
-                RunState::Busy,
-            );
+        let on_session_discovered = |sid: &str| {
+            guard.set_actual_session_id(sid);
         };
 
         let effective_timeout = req
@@ -712,7 +691,11 @@ impl HarnessRuntimeAdapter for ClaudeRuntimeAdapter {
                     req.session_key.clone()
                 }
             });
-        guard.set_actual_session_id(actual_session_id.clone());
+        if !guard.set_actual_session_id(&actual_session_id) {
+            return Err(flock_core::FlockError::Internal(
+                "returned session is already active".into(),
+            ));
+        }
 
         // Anti-echo (`skip_stdout_if_sent_via_flock_send`): if Claude already posted into the
         // room via `flock_send` during this turn, suppress duplicate stdout `direct_reply`.
@@ -927,5 +910,55 @@ mod tests {
             .with_binary_override(None, false);
         assert!(isolated.effective_extra_bin_dirs().is_empty());
         assert!(isolated.resolve_claude_binary().is_none());
+    }
+
+    #[test]
+    fn switching_sessions_restores_original_and_discovered_ids() {
+        let (tx, mut rx) = broadcast::channel(16);
+        let adapter = ClaudeRuntimeAdapter::new().with_ui_tx(tx);
+        let guard = adapter
+            .try_acquire_busy_guard("p", "old", None, false)
+            .unwrap();
+        assert!(guard.set_actual_session_id("fresh"));
+        drop(guard);
+        let mut idle = Vec::new();
+        while let Ok(WsUiEvent::SessionUpdated(s)) = rx.try_recv() {
+            if s.run_state == RunState::Idle {
+                idle.push(s.session_id);
+            }
+        }
+        idle.sort();
+        assert_eq!(idle, ["fresh", "old"]);
+    }
+
+    #[test]
+    fn discovery_collision_and_cancellation_release_only_owned_slots() {
+        let (tx, mut rx) = broadcast::channel(16);
+        let adapter = ClaudeRuntimeAdapter::new().with_ui_tx(tx);
+        let _other = adapter
+            .try_acquire_busy_guard("p", "taken", None, false)
+            .unwrap();
+        let guard = adapter
+            .try_acquire_busy_guard("p", "placeholder", None, true)
+            .unwrap();
+        assert!(guard.set_actual_session_id("first"));
+        assert!(guard.set_actual_session_id("second"));
+        assert!(guard.set_actual_session_id("first"));
+        assert!(!guard.set_actual_session_id("taken"));
+        drop(guard);
+        assert!(adapter.is_session_busy("p", "taken"));
+        for id in ["first", "second", "placeholder"] {
+            assert!(!adapter.is_session_busy("p", id));
+        }
+        for state in [RunState::Busy, RunState::Idle] {
+            for id in ["first", "second"] {
+                let WsUiEvent::SessionUpdated(s) = rx.try_recv().unwrap() else {
+                    panic!()
+                };
+                assert_eq!(s.session_id, id);
+                assert_eq!(s.run_state, state);
+            }
+        }
+        assert!(rx.try_recv().is_err());
     }
 }

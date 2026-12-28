@@ -95,6 +95,7 @@ struct ActiveDispatch {
     hop_count: u32,
     started_at_ms: i64,
     reply_already_posted: bool,
+    idle_received: bool,
 }
 
 /// RAII rollback guard that removes a newly-registered `ActiveDispatch` entry if
@@ -251,6 +252,66 @@ impl DshRuntimeAdapter {
             .as_ref()
             .and_then(|s| s.list_sessions(Some(peer_id)).ok())
             .unwrap_or_default()
+    }
+
+    fn reserve_target(
+        &self,
+        peer: &str,
+        sid: &str,
+    ) -> std::result::Result<InflightGuard, AdapterDispatchOutcome> {
+        InflightGuard::try_acquire(&self.inflight, peer, sid)
+            .ok_or_else(|| dispatch_busy(sid.to_owned()))
+    }
+
+    fn publish_busy(&self, guard: &ActiveDispatchRollbackGuard<'_>, session: SessionRef) {
+        // Keep the check and publication serialized with completion.
+        let active = self
+            .active_dispatches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if active
+            .get(&guard.key)
+            .is_some_and(|d| d.dispatch_id == guard.dispatch_id && !d.idle_received)
+        {
+            if let Some(ref store) = self.store {
+                let _ = store.upsert_session(&session);
+            }
+            self.broadcast_ui(WsUiEvent::SessionUpdated(session));
+        }
+    }
+
+    async fn cancel_remote(&self, peer_id: &str, sid: &str) -> Result<()> {
+        let key = inflight_key(peer_id, sid);
+        let id = self
+            .active_dispatches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .map(|d| d.dispatch_id);
+        if !self.ws.is_connected(peer_id).await {
+            return Err(FlockError::Internal(
+                "DSH is disconnected, cancellation not confirmed".into(),
+            ));
+        }
+        self.ws
+            .send_rpc(
+                peer_id,
+                "cancel_session",
+                json!({ "session_id": sid }),
+                Duration::from_secs(5),
+            )
+            .await?;
+        {
+            let mut active = self
+                .active_dispatches
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if active.get(&key).is_some_and(|d| Some(d.dispatch_id) == id) {
+                active.remove(&key);
+            }
+        }
+        self.invalidate_list_cache(peer_id).await;
+        Ok(())
     }
 
     fn broadcast_ui(&self, event: WsUiEvent) {
@@ -477,13 +538,7 @@ impl HarnessRuntimeAdapter for DshRuntimeAdapter {
         let Some(_inflight_guard) =
             InflightGuard::try_acquire(&self.inflight, &req.peer.id, &req.session_key)
         else {
-            return Ok(AdapterDispatchOutcome {
-                actual_session_id: req.session_key,
-                channel: "dsh_ws".to_string(),
-                delivered: false,
-                defer_reason: Some("dispatch already in flight".to_string()),
-                direct_reply: None,
-            });
+            return Ok(dispatch_busy(req.session_key));
         };
 
         let is_new = req.is_new_session || is_new_session_key(&req.session_key);
@@ -533,7 +588,10 @@ impl HarnessRuntimeAdapter for DshRuntimeAdapter {
         // Also guard the resolved `target_session` while injecting if it differs from `req.session_key`
         // (e.g. `__new__:{room_id}` -> concrete `session-...`).
         let _resolved_guard = if target_session != req.session_key {
-            InflightGuard::try_acquire(&self.inflight, &req.peer.id, &target_session)
+            match self.reserve_target(&req.peer.id, &target_session) {
+                Ok(guard) => Some(guard),
+                Err(deferred) => return Ok(deferred),
+            }
         } else {
             None
         };
@@ -554,6 +612,9 @@ impl HarnessRuntimeAdapter for DshRuntimeAdapter {
                 .active_dispatches
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            if active.get(&dispatch_key).is_some_and(|d| !d.idle_received) {
+                return Ok(dispatch_busy(target_session));
+            }
             active.insert(
                 dispatch_key.clone(),
                 ActiveDispatch {
@@ -564,6 +625,7 @@ impl HarnessRuntimeAdapter for DshRuntimeAdapter {
                     hop_count: first_msg.map(|m| m.hop_count).unwrap_or(0),
                     started_at_ms: dispatch_started_at,
                     reply_already_posted: false,
+                    idle_received: false,
                 },
             );
         }
@@ -607,10 +669,7 @@ impl HarnessRuntimeAdapter for DshRuntimeAdapter {
             stalled: false,
             busy_since: None,
         };
-        if let Some(ref store) = self.store {
-            let _ = store.upsert_session(&busy_session);
-        }
-        self.broadcast_ui(WsUiEvent::SessionUpdated(busy_session));
+        self.publish_busy(&active_rollback_guard, busy_session);
         self.invalidate_list_cache(&req.peer.id).await;
 
         Ok(AdapterDispatchOutcome {
@@ -627,25 +686,7 @@ impl HarnessRuntimeAdapter for DshRuntimeAdapter {
         if sid.is_empty() {
             return Ok(());
         }
-        let dispatch_key = inflight_key(&peer.id, sid);
-        self.active_dispatches
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&dispatch_key);
-
-        if self.ws.is_connected(&peer.id).await {
-            let _ = self
-                .ws
-                .send_rpc(
-                    &peer.id,
-                    "cancel_session",
-                    json!({ "session_id": sid }),
-                    Duration::from_secs(5),
-                )
-                .await;
-            self.invalidate_list_cache(&peer.id).await;
-        }
-        Ok(())
+        self.cancel_remote(&peer.id, sid).await
     }
 
     async fn on_outbound_message(&self, peer_id: &str, message: &ChatMessage) {
@@ -682,12 +723,24 @@ impl HarnessRuntimeAdapter for DshRuntimeAdapter {
                 run_state,
                 ..
             } => {
-                if matches!(run_state, RunState::Idle | RunState::Offline) {
-                    let dispatch_key = inflight_key(peer_id, session_id);
-                    self.active_dispatches
+                {
+                    let key = inflight_key(peer_id, session_id);
+                    let mut active = self
+                        .active_dispatches
                         .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&dispatch_key);
+                        .unwrap_or_else(|e| e.into_inner());
+                    match run_state {
+                        // Idle may precede both the acknowledgement and the final reply.
+                        RunState::Idle => {
+                            if let Some(dispatch) = active.get_mut(&key) {
+                                dispatch.idle_received = true;
+                            }
+                        }
+                        RunState::Offline => {
+                            active.remove(&key);
+                        }
+                        _ => {}
+                    }
                 }
                 self.invalidate_list_cache(peer_id).await;
                 Ok(())
@@ -698,51 +751,49 @@ impl HarnessRuntimeAdapter for DshRuntimeAdapter {
                 content,
                 ..
             } => {
-                // 1. Mark session Idle in store + broadcast `SessionUpdated`.
-                let existing = self
-                    .store
-                    .as_ref()
-                    .and_then(|s| s.get_session(peer_id, session_id).ok().flatten());
-                let idle_session = SessionRef {
-                    peer_id: peer_id.to_string(),
-                    session_id: session_id.clone(),
-                    title: existing.as_ref().and_then(|s| s.title.clone()),
-                    workspace_path: existing.as_ref().and_then(|s| s.workspace_path.clone()),
-                    run_state: RunState::Idle,
-                    updated_at: now_unix_secs(),
-                    summary: existing.and_then(|s| s.summary),
-
-                    stalled: false,
-                    busy_since: None,
-                };
-                if let Some(ref store) = self.store {
-                    let _ = store.upsert_session(&idle_session);
-                }
-                self.broadcast_ui(WsUiEvent::SessionUpdated(idle_session));
-                self.invalidate_list_cache(peer_id).await;
-
-                // 2. Pop any active dispatch tracker for this `(peer_id, session_id)`.
-                let dispatch_key = inflight_key(peer_id, session_id);
-                let active = self
-                    .active_dispatches
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&dispatch_key);
-
-                // 3. Echo-safe fallback room reply persistence ONLY when an active Flock dispatch
-                //    exists for this exact room and DSH did not already reply via `flock_send`.
                 let reported_room = room_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
-                let trimmed_content = content.trim();
+                let active = {
+                    let key = inflight_key(peer_id, session_id);
+                    let mut active = self
+                        .active_dispatches
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if let Some(current) = active.get(&key)
+                        && reported_room.is_some_and(|room| current.room_id != room)
+                    {
+                        return Ok(());
+                    }
+                    let dispatch = active.remove(&key);
+                    let existing = self
+                        .store
+                        .as_ref()
+                        .and_then(|s| s.get_session(peer_id, session_id).ok().flatten());
+                    let idle_session = SessionRef {
+                        peer_id: peer_id.to_string(),
+                        session_id: session_id.clone(),
+                        title: existing.as_ref().and_then(|s| s.title.clone()),
+                        workspace_path: existing.as_ref().and_then(|s| s.workspace_path.clone()),
+                        run_state: RunState::Idle,
+                        updated_at: now_unix_secs(),
+                        summary: existing.and_then(|s| s.summary),
 
-                if let Some(active) = active {
-                    let room_matches = match reported_room {
-                        Some(rid) => active.room_id == rid,
-                        None => true,
+                        stalled: false,
+                        busy_since: None,
                     };
-                    if room_matches && !trimmed_content.is_empty() {
-                        let rid = active.room_id.as_str();
-                        let already_in_store =
-                            self.has_peer_replied_in_store(rid, peer_id, active.started_at_ms);
+                    if let Some(ref store) = self.store {
+                        let _ = store.upsert_session(&idle_session);
+                    }
+                    self.broadcast_ui(WsUiEvent::SessionUpdated(idle_session));
+                    dispatch
+                };
+                self.invalidate_list_cache(peer_id).await;
+                let trimmed_content = content.trim();
+                if let Some(active) = active
+                    && !trimmed_content.is_empty()
+                {
+                    let rid = active.room_id.as_str();
+                    let already_in_store =
+                        self.has_peer_replied_in_store(rid, peer_id, active.started_at_ms);
 
                         if !active.reply_already_posted
                             && !already_in_store
@@ -765,7 +816,6 @@ impl HarnessRuntimeAdapter for DshRuntimeAdapter {
                             store.insert_message(&reply_msg)?;
                             self.broadcast_ui(WsUiEvent::MessageCreated(reply_msg));
                         }
-                    }
                 }
 
                 self.notify_queue();
@@ -773,6 +823,16 @@ impl HarnessRuntimeAdapter for DshRuntimeAdapter {
             }
             _ => Ok(()),
         }
+    }
+}
+
+fn dispatch_busy(session_id: String) -> AdapterDispatchOutcome {
+    AdapterDispatchOutcome {
+        actual_session_id: session_id,
+        channel: "dsh_ws".to_string(),
+        delivered: false,
+        defer_reason: Some("dispatch already in flight".to_string()),
+        direct_reply: None,
     }
 }
 
@@ -936,4 +996,114 @@ fn format_dispatch_prompt(req: &AdapterDispatchRequest) -> String {
         lines.push(format!("From {}: {}", msg.from_peer, msg.content));
     }
     lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MockWs;
+    #[async_trait]
+    impl WsAdapterTransport for MockWs {
+        async fn send_message(&self, _: &str, _: WsAdapterMessage) -> Result<()> {
+            panic!("unexpected outbound message")
+        }
+        async fn is_connected(&self, _: &str) -> bool {
+            true
+        }
+        async fn send_rpc(&self, _: &str, method: &str, _: Value, _: Duration) -> Result<Value> {
+            assert_eq!(method, "cancel_session");
+            Err(FlockError::Internal("cancel rejected".into()))
+        }
+    }
+
+    fn fixture() -> DshRuntimeAdapter {
+        let adapter = DshRuntimeAdapter::new(DshLayout::from_dsh_home("unused"), Arc::new(MockWs));
+        adapter.active_dispatches.lock().unwrap().insert(
+            inflight_key("p", "s"),
+            ActiveDispatch {
+                dispatch_id: Uuid::new_v4(),
+                peer_id: "p".into(),
+                room_id: "current".into(),
+                reply_to: None,
+                hop_count: 0,
+                started_at_ms: 0,
+                reply_already_posted: false,
+                idle_received: false,
+            },
+        );
+        adapter
+    }
+
+    fn complete(room: &str) -> WsAdapterMessage {
+        WsAdapterMessage::TurnCompleted {
+            peer_id: "p".into(),
+            session_id: "s".into(),
+            room_id: Some(room.into()),
+            content: "reply".into(),
+        }
+    }
+
+    #[test]
+    fn occupied_resolved_target_defers() {
+        let adapter = fixture();
+        let _guard = adapter.reserve_target("p", "s").unwrap();
+        let deferred = adapter.reserve_target("p", "s").err().unwrap();
+        assert!(!deferred.delivered);
+        assert!(adapter.is_inflight("p", "s"));
+    }
+
+    #[tokio::test]
+    async fn rejected_cancel_keeps_tracking() {
+        let adapter = fixture();
+        assert!(adapter.cancel_remote("p", "s").await.is_err());
+        assert_eq!(adapter.active_dispatches.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn foreign_completion_and_idle_keep_reply_tracking() {
+        let (tx, mut rx) = broadcast::channel(4);
+        let adapter = fixture().with_ui_tx(tx);
+        adapter
+            .on_ws_message("p", &complete("other"))
+            .await
+            .unwrap();
+        assert!(rx.try_recv().is_err());
+        adapter
+            .on_ws_message(
+                "p",
+                &WsAdapterMessage::SessionStateChanged {
+                    peer_id: "p".into(),
+                    session_id: "s".into(),
+                    run_state: RunState::Idle,
+                    title: None,
+                    summary: None,
+                    workspace_path: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(adapter.active_dispatches.lock().unwrap()[&inflight_key("p", "s")].idle_received);
+    }
+
+    #[tokio::test]
+    async fn completion_before_ack_never_republishes_busy() {
+        let (tx, mut rx) = broadcast::channel(4);
+        let adapter = fixture().with_ui_tx(tx);
+        let key = inflight_key("p", "s");
+        let id = adapter.active_dispatches.lock().unwrap()[&key].dispatch_id;
+        let mut guard = ActiveDispatchRollbackGuard::new(&adapter.active_dispatches, key, id);
+        adapter
+            .on_ws_message("p", &complete("current"))
+            .await
+            .unwrap();
+        let WsUiEvent::SessionUpdated(mut session) = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(session.run_state, RunState::Idle);
+        session.run_state = RunState::Busy;
+        guard.disarm();
+        adapter.publish_busy(&guard, session);
+        assert!(rx.try_recv().is_err());
+    }
 }
