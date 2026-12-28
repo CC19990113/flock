@@ -59,11 +59,24 @@ grep -q 'codesign --force .*--identifier ai.flock.desktop.dmg --timestamp .*Floc
 [[ "$(grep -c 'codesign --verify --strict --all-architectures' "$LOG")" == 2 ]]
 if grep -E 'codesign --verify .*--all-architectures.*\.dmg' "$LOG"; then exit 1; fi
 grep -Eq 'codesign --verify --strict -R=.*\.dmg' "$LOG"
+# A signed release must satisfy the updater's Developer ID requirements.
+for identifier in ai.flock.desktop ai.flock.cli ai.flock.desktop.dmg; do
+  grep -F 'codesign --verify --strict' "$LOG" |
+    grep -F "identifier \"$identifier\"" |
+    grep -Fq 'certificate leaf[field.1.2.840.113635.100.6.1.13] exists'
+done
+grep -Fq 'spctl --assess --type open' "$LOG"
+grep -Fq 'spctl --assess --type execute' "$LOG"
 : > "$LOG"
 bash scripts/sign-macos.sh cli Flock.app/Contents/MacOS/flock
 grep -q 'codesign --verify --strict --all-architectures' "$LOG"
 grep -q 'notarytool submit' "$LOG"
 if grep -q 'stapler' "$LOG"; then exit 1; fi
+# A credential-free run can stop here. By default also run the CI cases below.
+if [[ "${FLOCK_TEST_SKIP_CREDENTIAL_CASES:-}" == 1 ]]; then
+  echo 'macOS signing checks passed (skipped CI credential cases)'
+  exit 0
+fi
 : > "$LOG"
 export CI=true APPLE_DEVELOPER_CERTIFICATE_BASE64=dGVzdA== \
   APPLE_DEVELOPER_CERTIFICATE_PASSWORD=mock-pass APPLE_ID=dev@example.com \
