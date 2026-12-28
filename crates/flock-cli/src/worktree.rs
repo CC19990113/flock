@@ -4,6 +4,10 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use clap::{Subcommand, ValueEnum};
+use flock_core::{
+    CreateWorktreeRequest, WorktreeArtifactMode, WorktreeCowBackend, WorktreeGcRequest,
+    WorktreeGcResult, WorktreeMergeRequest, WorktreeMergeResult, WorktreeStatusView,
+};
 use reqwest::{Client, Request, Response, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -96,18 +100,6 @@ pub enum WorktreeAction {
     },
 }
 
-// Wave 1 mirror structs. Wave 2 alignment with flock-core::types adds nested
-// record+disk, removed/skipped/pruned_git_entries/freed_estimated_bytes, and
-// no_artifacts: bool.
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum WorktreeArtifactMode {
-    Cow,
-    Symlink,
-    Shared,
-    Skip,
-}
-
 impl From<ArtifactModeArg> for WorktreeArtifactMode {
     fn from(mode: ArtifactModeArg) -> Self {
         match mode {
@@ -119,130 +111,11 @@ impl From<ArtifactModeArg> for WorktreeArtifactMode {
     }
 }
 
-#[derive(Serialize)]
-struct CreateWorktreeRequest {
-    repo_root: String,
-    name: String,
-    branch: Option<String>,
-    base_ref: Option<String>,
-    path: Option<String>,
-    sparse_paths: Vec<String>,
-    artifact_mode: Option<WorktreeArtifactMode>,
-    ttl_secs: Option<u64>,
-    room_id: Option<String>,
-    goal_id: Option<String>,
-    session_id: Option<String>,
-}
-
-#[derive(Serialize)]
-struct WorktreeMergeRequest {
-    into_branch: Option<String>,
-    ff_only: bool,
-    repo_root: Option<String>,
-}
-
-#[derive(Serialize)]
-struct WorktreeGcRequest {
-    repo_root: Option<String>,
-    dry_run: bool,
-    ttl_secs: Option<u64>,
-    merged_only: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum WorktreeCowBackend {
-    ApfsClonefile,
-    LinuxReflink,
-    FallbackCopy,
-    #[serde(other)]
-    Unknown,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct WorktreeArtifactRecord {
-    rel_path: Option<String>,
-    mode: Option<WorktreeArtifactMode>,
-    logical_bytes: Option<u64>,
-    physical_bytes: Option<u64>,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct WorktreeDiskUsage {
-    logical_bytes: Option<u64>,
-    physical_bytes: Option<u64>,
-    estimated_saved_bytes: Option<u64>,
-}
-
-// A partial status must not report a clean checkout or zero usage by default.
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct WorktreeStatusView {
-    id: Option<String>,
-    name: Option<String>,
-    repo_root: Option<String>,
-    path: Option<String>,
-    branch: Option<String>,
-    base_ref: Option<String>,
-    head_oid: Option<String>,
-    exists: Option<bool>,
-    dirty: Option<bool>,
-    is_merged: Option<bool>,
-    cow_backend: Option<WorktreeCowBackend>,
-    artifact_mode: Option<WorktreeArtifactMode>,
-    artifacts: Option<Vec<WorktreeArtifactRecord>>,
-    disk_usage: Option<WorktreeDiskUsage>,
-    room_id: Option<String>,
-    goal_id: Option<String>,
-    session_id: Option<String>,
-    ttl_secs: Option<u64>,
-    created_at_ms: Option<i64>,
-    expires_at_ms: Option<i64>,
-}
-
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum WorktreeListResponse {
     Wrapped { worktrees: Vec<WorktreeStatusView> },
     Bare(Vec<WorktreeStatusView>),
-}
-
-// The Hub may add outcome fields during Wave 1. Keep e.g. skip reasons
-// and per-item errors visible in summaries as well as in raw JSON.
-#[derive(Deserialize)]
-struct WorktreeGcEntry {
-    #[serde(alias = "id")]
-    worktree_id: Option<String>,
-    path: Option<String>,
-    reason: Option<String>,
-    reclaimed_bytes: Option<u64>,
-    #[serde(flatten)]
-    extra: serde_json::Map<String, Value>,
-}
-
-#[derive(Deserialize)]
-struct WorktreeGcResult {
-    dry_run: Option<bool>,
-    #[serde(alias = "total_reclaimed_bytes")]
-    reclaimed_bytes: Option<u64>,
-    entries: Option<Vec<WorktreeGcEntry>>,
-    #[serde(flatten)]
-    extra: serde_json::Map<String, Value>,
-}
-
-#[derive(Deserialize)]
-struct WorktreeMergeResult {
-    #[serde(alias = "id")]
-    worktree_id: Option<String>,
-    branch: Option<String>,
-    into_branch: Option<String>,
-    merged: Option<bool>,
-    #[serde(alias = "new_head_oid")]
-    head_oid: Option<String>,
-    #[serde(flatten)]
-    extra: serde_json::Map<String, Value>,
 }
 
 #[derive(Deserialize)]
@@ -333,6 +206,7 @@ fn prepare(
                 } else {
                     artifact_mode.map(Into::into)
                 },
+                no_artifacts,
                 ttl_secs: ttl_secs(ttl_hours)?,
                 room_id: room,
                 goal_id: goal,
@@ -363,10 +237,12 @@ fn prepare(
             let body = WorktreeMergeRequest {
                 into_branch: into,
                 ff_only,
-                repo_root: repo,
             };
             (
-                client.post(url(&[&id_or_name, "merge"])?).json(&body),
+                client
+                    .post(url(&[&id_or_name, "merge"])?)
+                    .query(&[("repo_root", repo)])
+                    .json(&body),
                 View::Merge { ff_only },
             )
         }
@@ -484,25 +360,20 @@ fn fmt_bytes(bytes: u64) -> String {
     }
 }
 
-impl std::fmt::Display for WorktreeCowBackend {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::ApfsClonefile => "apfs_clonefile",
-            Self::LinuxReflink => "linux_reflink",
-            Self::FallbackCopy => "fallback_copy",
-            Self::Unknown => "unknown",
-        })
+fn format_cow_backend(backend: WorktreeCowBackend) -> &'static str {
+    match backend {
+        WorktreeCowBackend::ApfsClonefile => "apfs_clonefile",
+        WorktreeCowBackend::LinuxReflink => "linux_reflink",
+        WorktreeCowBackend::FallbackCopy => "fallback_copy",
     }
 }
 
-impl std::fmt::Display for WorktreeArtifactMode {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Cow => "cow",
-            Self::Symlink => "symlink",
-            Self::Shared => "shared",
-            Self::Skip => "skip",
-        })
+fn format_artifact_mode(mode: WorktreeArtifactMode) -> &'static str {
+    match mode {
+        WorktreeArtifactMode::Cow => "cow",
+        WorktreeArtifactMode::Symlink => "symlink",
+        WorktreeArtifactMode::Shared => "shared",
+        WorktreeArtifactMode::Skip => "skip",
     }
 }
 
@@ -514,124 +385,118 @@ fn bytes(value: Option<u64>) -> String {
     value.map(fmt_bytes).unwrap_or_else(|| "-".into())
 }
 
-impl WorktreeStatusView {
-    fn summary(self) -> String {
-        let disk = self.disk_usage.unwrap_or_default();
-        let mut lines = vec![
-            format!(
-                "worktree={} name={} exists={} dirty={} merged={}",
-                show(self.id),
-                show(self.name),
-                show(self.exists),
-                show(self.dirty),
-                show(self.is_merged)
-            ),
-            format!("  repo={} path={}", show(self.repo_root), show(self.path)),
-            format!(
-                "  branch={} base={} head={}",
-                show(self.branch),
-                show(self.base_ref),
-                show(self.head_oid)
-            ),
-            format!(
-                "  logical={} physical={} estimated_saved={}",
-                bytes(disk.logical_bytes),
-                bytes(disk.physical_bytes),
-                bytes(disk.estimated_saved_bytes)
-            ),
-            format!(
-                "  cow_backend={} artifact_mode={} artifacts={}",
-                show(self.cow_backend),
-                show(self.artifact_mode),
-                show(self.artifacts.as_ref().map(Vec::len))
-            ),
-        ];
-        for artifact in self.artifacts.unwrap_or_default() {
-            lines.push(format!(
-                "    {} mode={} logical={} physical={}",
-                show(artifact.rel_path),
-                show(artifact.mode),
-                bytes(artifact.logical_bytes),
-                bytes(artifact.physical_bytes)
-            ));
-        }
-        if self.room_id.is_some() || self.goal_id.is_some() || self.session_id.is_some() {
-            lines.push(format!(
-                "  room={} goal={} session={}",
-                show(self.room_id),
-                show(self.goal_id),
-                show(self.session_id)
-            ));
-        }
-        if self.ttl_secs.is_some() || self.created_at_ms.is_some() || self.expires_at_ms.is_some() {
-            lines.push(format!(
-                "  ttl_secs={} created_at_ms={} expires_at_ms={}",
-                show(self.ttl_secs),
-                show(self.created_at_ms),
-                show(self.expires_at_ms)
-            ));
-        }
-        lines.join("\n")
+fn format_status_summary(status: WorktreeStatusView) -> String {
+    let record = status.record;
+    let disk = status.disk;
+    let mut lines = vec![
+        format!(
+            "worktree={} name={} exists={} dirty={} merged={}",
+            record.id, record.name, status.exists, status.dirty, status.is_merged
+        ),
+        format!("  repo={} path={}", record.repo_root, record.path),
+        format!(
+            "  branch={} current_branch={} base={} head={}",
+            record.branch,
+            show(status.current_branch),
+            record.base_ref,
+            show(status.head_oid)
+        ),
+        format!(
+            "  logical={} physical={} estimated_saved={}",
+            fmt_bytes(disk.logical_bytes),
+            fmt_bytes(disk.physical_bytes),
+            fmt_bytes(disk.estimated_saved_bytes)
+        ),
+        format!(
+            "  cow_backend={} artifacts={}",
+            format_cow_backend(record.cow_backend),
+            record.artifacts.len()
+        ),
+    ];
+    for artifact in record.artifacts {
+        lines.push(format!(
+            "    {} mode={} logical={} physical={}",
+            artifact.rel_path,
+            format_artifact_mode(artifact.mode),
+            fmt_bytes(artifact.logical_bytes),
+            fmt_bytes(artifact.physical_bytes)
+        ));
     }
+    if record.room_id.is_some() || record.goal_id.is_some() || record.session_id.is_some() {
+        lines.push(format!(
+            "  room={} goal={} session={}",
+            show(record.room_id),
+            show(record.goal_id),
+            show(record.session_id)
+        ));
+    }
+    lines.push(format!(
+        "  ttl_secs={} created_at={} last_used_at={}",
+        show(record.ttl_secs),
+        record.created_at,
+        record.last_used_at
+    ));
+    lines.join("\n")
 }
 
-impl WorktreeListResponse {
-    fn table(self) -> String {
-        let worktrees = match self {
-            Self::Wrapped { worktrees } | Self::Bare(worktrees) => worktrees,
-        };
-        if worktrees.is_empty() {
-            return "No worktrees.".into();
+fn format_list_table(response: WorktreeListResponse) -> String {
+    let worktrees = match response {
+        WorktreeListResponse::Wrapped { worktrees } | WorktreeListResponse::Bare(worktrees) => {
+            worktrees
         }
-
-        let header = [
-            "ID",
-            "NAME",
-            "BRANCH",
-            "DIRTY",
-            "MERGED",
-            "LOGICAL",
-            "PHYSICAL",
-            "SAVED",
-            "COW BACKEND",
-            "ARTIFACTS",
-            "PATH",
-        ];
-        let mut widths = header.map(str::len);
-        let mut rows = vec![header.map(String::from)];
-        for w in worktrees {
-            let disk = w.disk_usage.unwrap_or_default();
-            let row = [
-                show(w.id),
-                show(w.name),
-                show(w.branch),
-                show(w.dirty),
-                show(w.is_merged),
-                bytes(disk.logical_bytes),
-                bytes(disk.physical_bytes),
-                bytes(disk.estimated_saved_bytes),
-                show(w.cow_backend),
-                show(w.artifacts.as_ref().map(Vec::len)),
-                show(w.path),
-            ];
-            for (width, cell) in widths.iter_mut().zip(&row) {
-                *width = (*width).max(cell.chars().count());
-            }
-            rows.push(row);
-        }
-        rows.into_iter()
-            .map(|row| {
-                row.into_iter()
-                    .zip(widths)
-                    .map(|(cell, width)| format!("{cell:<width$}"))
-                    .collect::<Vec<_>>()
-                    .join("  ")
-                    .trim_end()
-                    .to_owned()
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
+    };
+    if worktrees.is_empty() {
+        return "No worktrees.".into();
     }
+
+    let header = [
+        "ID",
+        "NAME",
+        "BRANCH",
+        "DIRTY",
+        "MERGED",
+        "LOGICAL",
+        "PHYSICAL",
+        "SAVED",
+        "COW BACKEND",
+        "ARTIFACTS",
+        "PATH",
+    ];
+    let mut widths = header.map(str::len);
+    let mut rows = vec![header.map(String::from)];
+    for status in worktrees {
+        let record = status.record;
+        let disk = status.disk;
+        let row = [
+            record.id,
+            record.name,
+            status.current_branch.unwrap_or(record.branch),
+            status.dirty.to_string(),
+            status.is_merged.to_string(),
+            fmt_bytes(disk.logical_bytes),
+            fmt_bytes(disk.physical_bytes),
+            fmt_bytes(disk.estimated_saved_bytes),
+            format_cow_backend(record.cow_backend).to_owned(),
+            record.artifacts.len().to_string(),
+            record.path,
+        ];
+        for (width, cell) in widths.iter_mut().zip(&row) {
+            *width = (*width).max(cell.chars().count());
+        }
+        rows.push(row);
+    }
+    rows.into_iter()
+        .map(|row| {
+            row.into_iter()
+                .zip(widths)
+                .map(|(cell, width)| format!("{cell:<width$}"))
+                .collect::<Vec<_>>()
+                .join("  ")
+                .trim_end()
+                .to_owned()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn details(fields: serde_json::Map<String, Value>) -> String {
@@ -642,60 +507,49 @@ fn details(fields: serde_json::Map<String, Value>) -> String {
     suffix
 }
 
-impl WorktreeGcResult {
-    fn summary(self, dry_run: bool) -> String {
-        let (title, label) = if dry_run || self.dry_run == Some(true) {
-            ("GC dry run", "would_reclaim")
-        } else {
-            ("GC", "reclaimed")
-        };
-        let mut lines = vec![format!(
-            "{title} entries={} {label}={}{}",
-            show(self.entries.as_ref().map(Vec::len)),
-            bytes(self.reclaimed_bytes),
-            details(self.extra)
-        )];
-        for entry in self.entries.unwrap_or_default() {
-            lines.push(format!(
-                "  worktree={} path={} reason={} {label}={}{}",
-                show(entry.worktree_id),
-                show(entry.path),
-                show(entry.reason),
-                bytes(entry.reclaimed_bytes),
-                details(entry.extra)
-            ));
-        }
-        lines.join("\n")
+fn format_gc_summary(gc: WorktreeGcResult, dry_run: bool) -> String {
+    let (title, action, label) = if dry_run || gc.dry_run {
+        ("GC dry run", "would_remove", "would_reclaim")
+    } else {
+        ("GC", "removed", "reclaimed")
+    };
+    let mut lines = vec![format!(
+        "{title} {action}={} skipped={} pruned_git_entries={} {label}={} (estimated)",
+        gc.removed.len(),
+        gc.skipped.len(),
+        gc.pruned_git_entries,
+        fmt_bytes(gc.freed_estimated_bytes)
+    )];
+    for id in gc.removed {
+        lines.push(format!("  {action} worktree={id}"));
     }
+    for skipped in gc.skipped {
+        lines.push(format!(
+            "  skipped worktree={} path={} reason={}",
+            skipped.id, skipped.path, skipped.reason
+        ));
+    }
+    lines.join("\n")
 }
 
-impl WorktreeMergeResult {
-    fn summary(self) -> String {
-        format!(
-            "Merge worktree={} branch={} into={} merged={} head={}{}",
-            show(self.worktree_id),
-            show(self.branch),
-            show(self.into_branch),
-            show(self.merged),
-            show(self.head_oid),
-            details(self.extra)
-        )
-    }
+fn format_merge_summary(result: WorktreeMergeResult) -> String {
+    format!(
+        "Merge worktree={} into={} merged={} head={} message={}",
+        result.id, result.into_branch, result.merged, result.head_oid, result.message
+    )
 }
 
-impl WorktreeRemoveResult {
-    fn summary(self) -> String {
-        format!(
-            "Remove worktree={} path={} branch={} removed={} branch_deleted={} reclaimed={}{}",
-            show(self.worktree_id),
-            show(self.path),
-            show(self.branch),
-            show(self.removed),
-            show(self.branch_deleted),
-            bytes(self.reclaimed_bytes),
-            details(self.extra)
-        )
-    }
+fn format_remove_summary(result: WorktreeRemoveResult) -> String {
+    format!(
+        "Remove worktree={} path={} branch={} removed={} branch_deleted={} reclaimed={}{}",
+        show(result.worktree_id),
+        show(result.path),
+        show(result.branch),
+        show(result.removed),
+        show(result.branch_deleted),
+        bytes(result.reclaimed_bytes),
+        details(result.extra)
+    )
 }
 
 fn error_detail(body: &str) -> String {
@@ -773,26 +627,21 @@ impl View {
     }
 
     fn render(self, payload: Value, json_out: bool) -> Result<String> {
-        // Render the original payload so unknown fields, absent keys, and bare
-        // lists survive without a round trip through the Wave 1 mirrors.
+        // Preserve unknown fields, absent keys, and bare lists in JSON output.
         if json_out {
             return Ok(serde_json::to_string_pretty(&payload)?);
         }
         let summary = match self {
-            Self::Status => {
-                WorktreeStatusView::deserialize(&payload).map(WorktreeStatusView::summary)
-            }
-            Self::List => {
-                WorktreeListResponse::deserialize(&payload).map(WorktreeListResponse::table)
-            }
+            Self::Status => WorktreeStatusView::deserialize(&payload).map(format_status_summary),
+            Self::List => WorktreeListResponse::deserialize(&payload).map(format_list_table),
             Self::Merge { .. } => {
-                WorktreeMergeResult::deserialize(&payload).map(WorktreeMergeResult::summary)
+                WorktreeMergeResult::deserialize(&payload).map(format_merge_summary)
             }
             Self::Remove { .. } => {
-                WorktreeRemoveResult::deserialize(&payload).map(WorktreeRemoveResult::summary)
+                WorktreeRemoveResult::deserialize(&payload).map(format_remove_summary)
             }
             Self::Gc { dry_run } => {
-                WorktreeGcResult::deserialize(&payload).map(|gc| gc.summary(dry_run))
+                WorktreeGcResult::deserialize(&payload).map(|gc| format_gc_summary(gc, dry_run))
             }
         };
         // Some Hub versions can return an unstructured result (e.g. a boolean).
@@ -1110,7 +959,8 @@ mod tests {
             json!({
                 "repo_root": ".", "name": "topic", "branch": "feature/topic", "base_ref": "main",
                 "path": "../topic", "sparse_paths": ["src", "docs"], "artifact_mode": "skip",
-                "ttl_secs": 7200, "room_id": "room", "goal_id": "goal", "session_id": "session"
+                "no_artifacts": true, "ttl_secs": 7200, "room_id": "room", "goal_id": "goal",
+                "session_id": "session"
             })
         );
     }
@@ -1164,7 +1014,7 @@ mod tests {
     }
 
     #[test]
-    fn merge_posts_target_and_fast_forward_policy() {
+    fn merge_queries_repo_and_posts_target_and_fast_forward_policy() {
         let r = request(&[
             "merge",
             "feat/one",
@@ -1176,10 +1026,9 @@ mod tests {
         ]);
         assert_eq!(r.method(), reqwest::Method::POST);
         assert_eq!(r.url().path(), "/hub/api/v1/worktrees/feat%2Fone/merge");
-        assert_eq!(
-            body(&r),
-            json!({"into_branch":"main", "ff_only":true, "repo_root":"/r"})
-        );
+        assert_eq!(r.url().query(), Some("repo_root=%2Fr"));
+        assert_eq!(body(&r), json!({"into_branch":"main", "ff_only":true}));
+        assert_eq!(request(&["merge", "topic"]).url().query(), None);
     }
 
     #[test]
@@ -1241,8 +1090,25 @@ mod tests {
         }
     }
 
+    fn status_payload() -> Value {
+        json!({
+            "record": {
+                "id": "w1", "name": "test", "repo_root": "/repo", "path": "/tree",
+                "branch": "topic", "base_ref": "main", "cow_backend": "apfs_clonefile",
+                "sparse_paths": ["src"],
+                "artifacts": [{"rel_path": "target", "mode": "cow", "logical_bytes": 2048,
+                    "physical_bytes": 512}],
+                "room_id": "r1", "goal_id": null, "session_id": null,
+                "ttl_secs": 3600, "created_at": 100, "last_used_at": 200
+            },
+            "exists": true, "dirty": false, "current_branch": "dev", "head_oid": "abc",
+            "is_merged": true,
+            "disk": {"logical_bytes": 2048, "physical_bytes": 512, "estimated_saved_bytes": 1536}
+        })
+    }
+
     #[test]
-    fn artifact_modes_round_trip_and_null_artifacts_keep_a_readable_status() {
+    fn artifact_modes_round_trip_through_create_and_status() {
         for mode in ["cow", "symlink", "shared", "skip"] {
             let payload = body(&request(&[
                 "create",
@@ -1252,18 +1118,11 @@ mod tests {
                 mode,
             ]));
             assert_eq!(payload["artifact_mode"], mode);
-            let status = View::Status
-                .render(
-                    json!({
-                        "id": "w1", "artifact_mode": payload["artifact_mode"], "artifacts": null
-                    }),
-                    false,
-                )
-                .unwrap();
-            assert!(
-                status.contains(&format!("artifact_mode={mode} artifacts=-")),
-                "{status}"
-            );
+            assert_eq!(payload["no_artifacts"], false);
+            let mut response = status_payload();
+            response["record"]["artifacts"][0]["mode"] = payload["artifact_mode"].clone();
+            let status = View::Status.render(response, false).unwrap();
+            assert!(status.contains(&format!("target mode={mode} ")), "{status}");
         }
         assert!(body(&request(&["create", "--name", "topic"]))["artifact_mode"].is_null());
     }
@@ -1285,20 +1144,13 @@ mod tests {
 
     #[test]
     fn status_reports_checkout_and_artifact_savings() {
-        let view: WorktreeStatusView = serde_json::from_value(json!({
-            "id": "w1", "name": "test", "repo_root": "/repo", "path": "/tree",
-            "branch": "topic", "base_ref": "main", "head_oid": "abc",
-            "dirty": false, "is_merged": true, "exists": true,
-            "cow_backend": "apfs_clonefile", "artifact_mode": "cow",
-            "artifacts": [{"rel_path": "target", "mode": "cow", "logical_bytes": 2048,
-                "physical_bytes": 512}],
-            "disk_usage": {"logical_bytes": 2048, "physical_bytes": 512,
-                "estimated_saved_bytes": 1536}, "room_id": "r1", "ttl_secs": 3600
-        }))
-        .unwrap();
-        let summary = view.summary();
+        let summary = View::Status.render(status_payload(), false).unwrap();
         for field in [
+            "worktree=w1",
+            "exists=true",
             "branch=topic",
+            "current_branch=dev",
+            "head=abc",
             "path=/tree",
             "dirty=false",
             "merged=true",
@@ -1311,27 +1163,56 @@ mod tests {
             "mode=cow",
             "room=r1",
             "ttl_secs=3600",
+            "created_at=100",
+            "last_used_at=200",
         ] {
             assert!(summary.contains(field), "missing {field} in {summary}");
         }
     }
 
     #[test]
-    fn wrapped_and_bare_lists_render_identically_with_partial_rows() {
-        let rows = json!([{"name":"topic","cow_backend":"future_backend"},
-            {"id":"worktree-2","dirty":true,"disk_usage":{"logical_bytes":1024}}]);
+    fn missing_checkout_shows_recorded_branch_without_inventing_a_head() {
+        let mut payload = status_payload();
+        payload["record"]["cow_backend"] = json!("fallback_copy");
+        payload["record"]["artifacts"] = json!([]);
+        payload["exists"] = json!(false);
+        payload["current_branch"] = Value::Null;
+        payload["head_oid"] = Value::Null;
+        let summary = View::Status.render(payload, false).unwrap();
+        assert!(summary.contains("exists=false"));
+        assert!(summary.contains("branch=topic current_branch=-"));
+        assert!(summary.contains("head=-"));
+        assert!(summary.contains("cow_backend=fallback_copy artifacts=0"));
+    }
+
+    #[test]
+    fn wrapped_and_bare_lists_show_current_or_recorded_branch() {
+        let mut second = status_payload();
+        second["record"]["id"] = json!("w2");
+        second["record"]["cow_backend"] = json!("linux_reflink");
+        second["record"]["artifacts"] = json!([]);
+        second["current_branch"] = Value::Null;
+        second["dirty"] = json!(true);
+        let rows = json!([status_payload(), second]);
         let wrapped = json!({"worktrees":rows, "extra":42});
-        let table = |value| {
-            serde_json::from_value::<WorktreeListResponse>(value)
-                .unwrap()
-                .table()
-        };
+        let table = |value| View::List.render(value, false).unwrap();
         let output = table(rows);
         assert_eq!(output, table(wrapped));
         assert_eq!(output.lines().count(), 3);
-        assert!(output.contains("topic") && output.contains("unknown"));
-        assert!(output.contains("1.0 KB") && !output.contains("false"));
+        assert!(output.contains("dev") && output.contains("topic"));
+        assert!(output.contains("apfs_clonefile") && output.contains("linux_reflink"));
+        assert!(output.contains("2.0 KB") && output.contains("1.5 KB"));
         assert_eq!(table(json!([])), "No worktrees.");
+    }
+
+    #[test]
+    fn unrecognized_status_preserves_the_payload_instead_of_guessing_state() {
+        let mut payload = status_payload();
+        payload["record"]["cow_backend"] = json!("future_backend");
+        for value in [payload, json!({"record": {"id": "w1", "artifacts": null}})] {
+            let expected = serde_json::to_string_pretty(&value).unwrap();
+            assert_eq!(View::Status.render(value, false).unwrap(), expected);
+        }
     }
 
     #[test]
@@ -1339,26 +1220,28 @@ mod tests {
         let merge = View::Merge { ff_only: false }
             .render(
                 json!({
-                    "worktree_id":"w1", "branch":"dev", "into_branch":"main",
-                    "merged":false, "conflicts":["src/lib.rs"]
+                    "id":"w1", "merged":false, "into_branch":"main",
+                    "head_oid":"abc", "message":"conflict in src/lib.rs"
                 }),
                 false,
             )
             .unwrap();
-        assert!(merge.contains("branch=dev") && merge.contains("into=main"));
-        assert!(merge.contains("merged=false") && merge.contains("src/lib.rs"));
+        assert!(merge.contains("worktree=w1") && merge.contains("into=main"));
+        assert!(merge.contains("merged=false") && merge.contains("head=abc"));
+        assert!(merge.contains("message=conflict in src/lib.rs"));
 
         let remove = View::Remove { force: false }
             .render(
                 json!({
                     "id":"w1", "removed":true, "branch_deleted":false,
-                    "path":"/tree", "reclaimed_bytes":1024
+                    "path":"/tree", "reclaimed_bytes":1024, "kept_branch":"topic"
                 }),
                 false,
             )
             .unwrap();
         assert!(remove.contains("path=/tree") && remove.contains("branch_deleted=false"));
         assert!(remove.contains("removed=true") && remove.contains("reclaimed=1.0 KB"));
+        assert!(remove.contains(r#"kept_branch="topic""#));
         assert_eq!(
             View::Remove { force: false }
                 .render(json!(true), false)
@@ -1368,25 +1251,47 @@ mod tests {
     }
 
     #[test]
-    fn gc_distinguishes_estimates_from_reclaimed_bytes() {
-        let value = json!({"reclaimed_bytes":2048, "entries":[{
-            "worktree_id":"w1","path":"/tree","reason":"expired","reclaimed_bytes":2048
-        }]});
-        let gc: WorktreeGcResult = serde_json::from_value(value.clone()).unwrap();
-        let preview = gc.summary(true);
+    fn gc_distinguishes_previews_and_reports_skipped_worktrees() {
+        let mut value = json!({
+            "dry_run": false, "removed": ["w1"],
+            "skipped": [{"id": "w2", "path": "/tree", "reason": "dirty"}],
+            "pruned_git_entries": false, "freed_estimated_bytes": 2048
+        });
+        let preview = View::Gc { dry_run: true }
+            .render(value.clone(), false)
+            .unwrap();
         assert!(preview.contains("dry run") && preview.contains("would_reclaim=2.0 KB"));
-        assert!(!preview.contains("reclaimed="));
-        let gc: WorktreeGcResult = serde_json::from_value(value).unwrap();
-        let report = gc.summary(false);
-        assert!(report.contains("reclaimed=2.0 KB") && report.contains("expired"));
-        assert!(report.contains("w1") && report.contains("/tree"));
+        assert!(preview.contains("would_remove=1") && !preview.contains("reclaimed="));
+        value["dry_run"] = json!(true);
+        assert_eq!(
+            View::Gc { dry_run: false }
+                .render(value.clone(), false)
+                .unwrap(),
+            preview
+        );
+
+        value["dry_run"] = json!(false);
+        value["pruned_git_entries"] = json!(true);
+        let report = View::Gc { dry_run: false }.render(value, false).unwrap();
+        for field in [
+            "removed=1",
+            "skipped=1",
+            "pruned_git_entries=true",
+            "reclaimed=2.0 KB (estimated)",
+            "worktree=w1",
+            "skipped worktree=w2 path=/tree reason=dirty",
+        ] {
+            assert!(report.contains(field), "missing {field} in {report}");
+        }
     }
 
     #[test]
     fn json_output_preserves_unknown_fields_and_list_shape() {
+        let mut status = status_payload();
+        status["record"]["new_field"] = Value::Null;
         for value in [
-            json!([{"id":"w1","new_field":null}]),
-            json!({"worktrees":[{"name":"topic"}],"page":2}),
+            json!([status]),
+            json!({"worktrees":[status],"page":2}),
             json!({"worktrees":[],"unknown":true}),
         ] {
             let expected = serde_json::to_string_pretty(&value).unwrap();
