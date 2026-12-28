@@ -2,6 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {EventEmitter} from 'node:events';
 import {PassThrough} from 'node:stream';
+import {mkdtempSync, rmSync, symlinkSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {fileURLToPath} from 'node:url';
 import http from 'node:http';
 import https from 'node:https';
 import {localHealth, publicHealth, agentApi} from '../src/core/http.mjs';
@@ -171,4 +175,23 @@ test('overlapping start cannot race the discovery probe',async()=>{
   finish({status:'not_installed',reason:'NOT_INSTALLED'});
   assert.equal((await discovery).status,'not_installed');
   await agent.stop();
+});
+
+test('owned child cancellation settles even when another process holds the output pipe', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'bridge-child-'));
+  t.after(() => rmSync(dir, {recursive:true, force:true}));
+  const exe = process.platform === 'win32' ? process.execPath : join(dir, 'node.exe');
+  if (exe !== process.execPath) symlinkSync(process.execPath, exe);
+  const controller = new AbortController();
+  const fixture = fileURLToPath(new URL('./fixtures/protocol-child.mjs', import.meta.url));
+  let cancelledAt;
+  const pending = runChild({exe, args:[fixture,'held-pipe'], box:{dir, home:dir, temp:dir},
+    signal:controller.signal, timeoutMs:10000, onLine(line) {
+      if (JSON.parse(line).type === 'ready') {
+        cancelledAt = Date.now();
+        controller.abort();
+      }
+    }});
+  await assert.rejects(pending, {code:'CANCELLED'});
+  assert.ok(Date.now() - cancelledAt < 2000);
 });

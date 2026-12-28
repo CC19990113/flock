@@ -245,10 +245,23 @@ test('nonterminal retries, aborts and provider errors do not become successful R
   assert.throws(()=>line({type:'prompt_result',id:'id',status:'error',error:'No default model'}),code('NO_MODEL'));
 });
 
-for (const mode of ['json','rpc']) test('synthetic subprocess transport ' + mode, async t => {
+test('RPC accepts a matching result before the terminal assistant event', () => {
+  const reader = eventReader({mode:'rpc', prompt:'hello', requestId:'turn'});
+  const replies = [];
+  const control = {write() {}, finish: value => replies.push(value)};
+  const emit = value => reader.onLine(JSON.stringify(value), control);
+  emit({type:'response', id:reader.input.id, command:'get_state', success:true, data:{}});
+  emit({type:'response', id:'turn', command:'prompt', success:true});
+  emit({type:'prompt_result', id:'turn', status:'completed', agentInvoked:true, sessionSettled:true});
+  assert.deepEqual(replies, []);
+  emit({type:'agent_end', messages:[{role:'assistant', content:[{type:'text',text:'answer'}]}]});
+  assert.deepEqual(replies, ['answer']);
+});
+
+for (const mode of ['json','rpc','rpc-result-first']) test('synthetic subprocess transport ' + mode, async t => {
   const box = scratch(); t.after(() => box.cleanup());
   const result = await runChild({exe: process.execPath, box, args: [fixture, mode],
-    ...eventReader({mode, prompt: 'input', requestId: 'req'}), timeoutMs: 5000});
+    ...eventReader({mode: mode === 'json' ? 'json' : 'rpc', prompt: 'input', requestId: 'req'}), timeoutMs: 5000});
   assert.equal(result, 'fixture answer');
 });
 

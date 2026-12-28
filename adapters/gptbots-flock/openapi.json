@@ -73,8 +73,13 @@
                   "kind": { "type": "string", "enum": ["auto", "new", "existing"] },
                   "cwd": { "type": "string", "description": "For new project tasks use the user-specified absolute path on the host." },
                   "title": { "type": "string" },
-                  "session_id": { "type": "string", "description": "Required for existing." }
-                }
+                  "session_id": { "type": "string", "minLength": 1, "pattern": "\\S", "description": "Required for existing." },
+                  "fallback_to_new": { "type": "boolean", "description": "For existing sessions, allow a new session if the selected session cannot resume." }
+                },
+                "oneOf": [
+                  { "properties": { "kind": { "enum": ["auto", "new"] } } },
+                  { "properties": { "kind": { "enum": ["existing"] } }, "required": ["session_id"] }
+                ]
               }
             }
           } } }

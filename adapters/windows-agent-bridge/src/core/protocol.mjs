@@ -48,10 +48,10 @@ export function eventReader({mode, prompt, requestId, handshakeOnly = false}) {
       if (msg.status !== 'completed') fail(classifyExit(msg.error ?? ''));
       guard(msg.agentInvoked === true, 'PROTOCOL_ERROR');
       yielded = true;
-      settled = msg.sessionSettled === true;
+      settled ||= msg.sessionSettled === true;
       maybeFinish(control);
     }
-    if (mode === 'rpc' && msg.type === 'session_settled' && yielded) {
+    if (mode === 'rpc' && msg.type === 'session_settled' && sent) {
       settled = true;
       maybeFinish(control);
     }
@@ -62,7 +62,8 @@ export function eventReader({mode, prompt, requestId, handshakeOnly = false}) {
         return;
       }
       const final = Array.isArray(msg.messages) ? msg.messages.findLast(m => m?.role === 'assistant') : null;
-      if (!yielded) {
+      // prompt_result acknowledges the yield, but may precede the text.
+      if (!yielded || completed === undefined) {
         completed = assistantText(final ?? last);
         guard(completed, 'PROTOCOL_ERROR');
       }

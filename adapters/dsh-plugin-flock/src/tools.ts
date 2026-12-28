@@ -103,22 +103,23 @@ async function requestJson(
   let text: string
   try {
     response = await fetchImpl(url, { ...init, headers, signal })
-    text = await response.text()
+    if (response.ok) text = await response.text()
+    else {
+      await response.body?.cancel().catch(() => {})
+      text = ''
+    }
+  } catch {
+    if (signal.aborted) throw signal.reason
+    throw new Error('Flock HTTP transport failed')
   } finally {
     cleanup()
   }
-  if (!response.ok) {
-    throw new Error(`Flock HTTP ${response.status} ${response.statusText}: ${text || url}`)
-  }
+  if (!response.ok) throw new Error(`Flock HTTP ${response.status}`)
   if (!text) return null
   try {
     return JSON.parse(text) as unknown
-  } catch (error) {
-    const preview = text.length > 200 ? `${text.slice(0, 200)}…` : text
-    const reason = error instanceof Error ? error.message : String(error)
-    throw new Error(
-      `Flock HTTP ${response.status} returned malformed JSON from ${url}: ${reason} (body: ${preview})`,
-    )
+  } catch {
+    throw new Error(`Flock HTTP ${response.status} returned malformed JSON`)
   }
 }
 
@@ -464,7 +465,7 @@ export function createFlockToolDefinitions(options: FlockToolsOptions = {}): Too
         },
         peer_id: {
           type: 'string',
-          description: 'Optional local peer filter to exclude your own messages (defaults to "dsh").',
+          description: 'Optional local peer filter to exclude your own messages (defaults to the configured peer).',
         },
         timeout_secs: {
           type: 'number',
@@ -487,7 +488,7 @@ export function createFlockToolDefinitions(options: FlockToolsOptions = {}): Too
         throw new Error('flock_wait_inbox requires either room_id or goal_id')
       }
       const afterMessageId = readOptionalTrimmedString(args.after_message_id)
-      const excludePeer = readOptionalTrimmedString(args.peer_id) ?? 'dsh'
+      const excludePeer = readOptionalTrimmedString(args.peer_id) ?? peerId
       const rawTimeout =
         typeof args.timeout_secs === 'number' && Number.isFinite(args.timeout_secs)
           ? Math.floor(args.timeout_secs)

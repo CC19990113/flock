@@ -87,6 +87,7 @@ export class FlockWsClient {
     #adapterVersion;
     #capabilities;
     #authTokenOverride;
+    #handshakeTimeoutMs;
     #initialBackoffMs;
     #maxBackoffMs;
     #pingIntervalMs;
@@ -108,6 +109,7 @@ export class FlockWsClient {
         this.#adapterVersion = options.adapterVersion ?? '0.3.1';
         this.#capabilities = options.capabilities ?? ['coding', 'workspace', 'sessions', 'tools'];
         this.#authTokenOverride = options.authToken;
+        this.#handshakeTimeoutMs = Math.max(50, options.handshakeTimeoutMs ?? 10_000);
         this.#initialBackoffMs = Math.max(50, options.initialBackoffMs ?? 500);
         this.#maxBackoffMs = Math.max(this.#initialBackoffMs, options.maxBackoffMs ?? 30_000);
         this.#pingIntervalMs =
@@ -149,7 +151,8 @@ export class FlockWsClient {
         this.#ws = undefined;
         if (ws !== undefined) {
             try {
-                ws.removeAllListeners();
+                // terminate() may emit an async error while the upgrade is pending.
+                // Identity checks make all late callbacks inert, including that error.
                 if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
                     ws.terminate();
                 }
@@ -218,10 +221,11 @@ export class FlockWsClient {
         let ws;
         try {
             const token = resolveFlockAuthToken(this.#authTokenOverride);
+            const handshakeTimeout = this.#handshakeTimeoutMs;
             ws =
                 token !== undefined
-                    ? new WebSocket(this.#url, { headers: { Authorization: `Bearer ${token}` } })
-                    : new WebSocket(this.#url);
+                    ? new WebSocket(this.#url, { handshakeTimeout, headers: { Authorization: `Bearer ${token}` } })
+                    : new WebSocket(this.#url, { handshakeTimeout });
         }
         catch (error) {
             this.#log(`ws connect threw: ${describeError(error)}`);
@@ -250,7 +254,6 @@ export class FlockWsClient {
         ws.on('message', (data) => {
             if (this.#stopped || this.#ws !== ws)
                 return;
-            this.#clearPongTimer();
             const text = rawDataToString(data);
             if (text === undefined)
                 return;
@@ -262,7 +265,15 @@ export class FlockWsClient {
                 this.#log('ignored non-JSON ws frame');
                 return;
             }
-            void this.#handleInbound(parsed);
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || typeof parsed.type !== 'string')
+                return;
+            if (parsed.type === 'rpc_request' && (typeof parsed.id !== 'string' || !parsed.id.trim() ||
+                typeof parsed.method !== 'string' || !parsed.method.trim()))
+                return;
+            if ((parsed.type === 'ping' || parsed.type === 'pong') && typeof parsed.ts !== 'number')
+                return;
+            this.#clearPongTimer();
+            void this.#handleInbound(ws, parsed).catch(() => this.#log('ws inbound dispatch failed'));
         });
         ws.on('pong', () => {
             if (this.#stopped || this.#ws !== ws)
@@ -270,7 +281,8 @@ export class FlockWsClient {
             this.#clearPongTimer();
         });
         ws.on('error', (error) => {
-            // Must attach an error listener so Node EventEmitter does not crash the host.
+            if (this.#stopped || this.#ws !== ws)
+                return;
             this.#log(`ws error (${this.#url}): ${describeError(error)}`);
         });
         ws.on('close', () => {
@@ -291,7 +303,7 @@ export class FlockWsClient {
             }
         });
     }
-    async #handleInbound(msg) {
+    async #handleInbound(ws, msg) {
         if (msg.type === 'ping') {
             const ts = typeof msg.ts === 'number' ? msg.ts : Date.now();
             this.send({ type: 'pong', ts });
@@ -316,6 +328,8 @@ export class FlockWsClient {
             }
             try {
                 const result = await this.#onRpcRequest(req);
+                if (this.#stopped || this.#ws !== ws)
+                    return;
                 this.send({
                     type: 'rpc_response',
                     id,
@@ -324,6 +338,8 @@ export class FlockWsClient {
                 });
             }
             catch (error) {
+                if (this.#stopped || this.#ws !== ws)
+                    return;
                 this.send({
                     type: 'rpc_response',
                     id,
