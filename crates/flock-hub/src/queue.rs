@@ -450,14 +450,6 @@ async fn validate_and_enqueue_inner(
         attachments: req.attachments.unwrap_or_default(),
         created_at: now_ms,
     };
-    state.store.insert_message(&message)?;
-    if let Some(ref caller) = caller_profile
-        && let Some(adapter) = state.runtime_adapter(caller.harness_kind)
-    {
-        adapter.on_outbound_message(&from_peer, &message).await;
-    }
-    state.broadcast_ui(WsUiEvent::MessageCreated(message.clone()));
-
     let mut direct_remote_hubs: HashSet<String> = HashSet::new();
     if let Some(skip_hid) = skip_mirror_hub_id {
         direct_remote_hubs.insert(skip_hid.to_string());
@@ -472,6 +464,120 @@ async fn validate_and_enqueue_inner(
             direct_remote_hubs.insert(hid.clone());
         }
     }
+    let mut deliveries = Vec::with_capacity(validated_targets.len());
+    let mut has_queued = false;
+    let mut routes = Vec::with_capacity(validated_targets.len());
+    for (target, peer_opt, resolved_session) in validated_targets {
+        let is_human_target = peer_opt.is_none();
+        let is_cloud_pull_target = peer_opt
+            .as_ref()
+            .is_some_and(|tp| matches!(tp.endpoint, PeerEndpoint::CloudPull { .. }));
+        let is_local = peer_opt
+            .as_ref()
+            .is_some_and(|p| matches!(p.endpoint, PeerEndpoint::Local));
+        let pull_only = if let Some(tp) = peer_opt.as_ref().filter(|_| is_local) {
+            tp.permissions.dispatch_preference != DispatchPreference::CliOnly
+                && !state.can_peer_push_inbound(tp).await
+        } else {
+            false
+        };
+        let delivery = DeliveryRecord {
+            id: format!("del-{}", Uuid::new_v4()),
+            message_id: message.id.clone(),
+            room_id: room.id.clone(),
+            from_peer: from_peer.clone(),
+            target_peer: target.peer_id,
+            target_session: resolved_session,
+            session_strategy: target.session_strategy,
+            status: DeliveryStatus::Queued,
+            attempts: 0,
+            last_error: None,
+            debounce_until: None,
+            next_retry_at: None,
+            created_at: now_ms,
+            updated_at: now_ms,
+            delivered_at: None,
+            lease_until: None,
+            wait_reason: None,
+            remote_delivery_id: None,
+            remote_status: None,
+            remote_wait_reason: None,
+        };
+        routes.push((is_human_target, is_cloud_pull_target, is_local, pull_only));
+        deliveries.push(delivery);
+    }
+
+    // A reader must never infer a private message is an untargeted room event.
+    {
+        let publication = state.hub_inbox.publication(&room.id);
+        let _guard = publication.lock().unwrap_or_else(|e| e.into_inner());
+        state.store.insert_message(&message)?;
+        for (inserted, (delivery, &(human, _, local, pull_only))) in
+            deliveries.iter_mut().zip(&routes).enumerate()
+        {
+            let room_wait = local && state.hub_inbox.absorbs(delivery, &message);
+            if human || (pull_only && !room_wait) {
+                delivery.status = DeliveryStatus::Delivered;
+                delivery.attempts = 1;
+                delivery.delivered_at = Some(now_ms);
+            } else {
+                has_queued = true;
+            }
+            if let Err(error) = state.store.insert_delivery(delivery) {
+                // The message and earlier routes are already durable. Do not
+                // announce or mirror this as a successful publication.
+                tracing::error!(
+                    room_id = %room.id,
+                    message_id = %message.id,
+                    delivery_id = %delivery.id,
+                    inserted,
+                    targets = routes.len(),
+                    %error,
+                    "incomplete room publication"
+                );
+                if inserted > 0 {
+                    state.queue_notify.notify_one();
+                }
+                return Err(error);
+            }
+        }
+    }
+
+    for (delivery, (_, is_cloud_pull_target, local, pull_only)) in deliveries.iter().zip(routes) {
+        state.broadcast_ui(WsUiEvent::DeliveryUpdated(delivery.clone()));
+        if is_cloud_pull_target {
+            // Wakeup only: durable CloudPull deliveries stay Queued until claimed via inbox poll.
+            state
+                .hub_inbox
+                .notify_cloud_peer(&delivery.target_peer)
+                .await;
+        } else if pull_only && delivery.status == DeliveryStatus::Delivered {
+            state
+                .hub_inbox
+                .push_peer_messages(&delivery.target_peer, vec![message.clone()])
+                .await;
+        } else if local
+            && matches!(delivery.session_strategy, SessionStrategy::Auto)
+            && state.hub_inbox.has_peer_waiter(&delivery.target_peer)
+            && !state.hub_inbox.absorbs(delivery, &message)
+        {
+            state
+                .hub_inbox
+                .offer_delivery(state, delivery, message.clone())
+                .await;
+        }
+    }
+    state.hub_inbox.notify_room(&room.id).await;
+    if has_queued {
+        state.queue_notify.notify_one();
+    }
+    if let Some(ref caller) = caller_profile
+        && let Some(adapter) = state.runtime_adapter(caller.harness_kind)
+    {
+        adapter.on_outbound_message(&from_peer, &message).await;
+    }
+    state.broadcast_ui(WsUiEvent::MessageCreated(message.clone()));
+
     {
         let fed_state = Arc::clone(state);
         let fed_msg = message.clone();
@@ -483,105 +589,6 @@ async fn validate_and_enqueue_inner(
         });
     }
 
-    let mut deliveries = Vec::with_capacity(validated_targets.len());
-    let mut has_queued = false;
-    for (target, peer_opt, resolved_session) in validated_targets {
-        let is_human_target = peer_opt.is_none();
-        let is_cloud_pull_target = peer_opt
-            .as_ref()
-            .is_some_and(|tp| matches!(tp.endpoint, PeerEndpoint::CloudPull { .. }));
-        let is_pull_inbox_target = if let Some(ref target_peer) = peer_opt {
-            if is_cloud_pull_target {
-                false
-            } else {
-                let can_push = state.can_peer_push_inbound(target_peer).await;
-                let force_cli =
-                    target_peer.permissions.dispatch_preference == DispatchPreference::CliOnly;
-                let waiting_pull = state.hub_inbox.has_peer_waiter(&target_peer.id)
-                    && matches!(target.session_strategy, SessionStrategy::Auto);
-                (!can_push && !force_cli) || waiting_pull
-            }
-        } else {
-            false
-        };
-        // A peer actively blocked in `flock_wait_inbox(room_id=...)` absorbs replies for this
-        // room directly (any dispatch preference, incl. CliOnly TUI peers): no queue / CLI spawn.
-        // Kept independent of `is_pull_inbox_target`, and NOT pushed into `peer_queues`; the
-        // waiter is woken by `notify_room` below. CloudPull peers are strictly pull-based.
-        let waiting_room_peer = if is_cloud_pull_target {
-            false
-        } else {
-            peer_opt.as_ref().is_some_and(|tp| {
-                if matches!(tp.endpoint, PeerEndpoint::Remote { .. }) {
-                    return false;
-                }
-                match &target.session_strategy {
-                    SessionStrategy::New { .. } => false,
-                    SessionStrategy::Existing { session_id, .. } => state
-                        .hub_inbox
-                        .has_room_peer_waiter(&room.id, &tp.id, Some(session_id)),
-                    SessionStrategy::Auto => state.hub_inbox.has_room_peer_waiter(
-                        &room.id,
-                        &tp.id,
-                        resolved_session.as_deref(),
-                    ),
-                }
-            })
-        };
-        let immediate_delivered = is_human_target || is_pull_inbox_target || waiting_room_peer;
-        let delivery = DeliveryRecord {
-            id: format!("del-{}", Uuid::new_v4()),
-            message_id: message.id.clone(),
-            room_id: room.id.clone(),
-            from_peer: from_peer.clone(),
-            target_peer: target.peer_id,
-            target_session: resolved_session,
-            session_strategy: target.session_strategy,
-            status: if immediate_delivered {
-                DeliveryStatus::Delivered
-            } else {
-                has_queued = true;
-                DeliveryStatus::Queued
-            },
-            attempts: if immediate_delivered { 1 } else { 0 },
-            last_error: None,
-            debounce_until: None,
-            next_retry_at: None,
-            created_at: now_ms,
-            updated_at: now_ms,
-            delivered_at: if immediate_delivered {
-                Some(now_ms)
-            } else {
-                None
-            },
-            lease_until: None,
-            wait_reason: None,
-            remote_delivery_id: None,
-            remote_status: None,
-            remote_wait_reason: None,
-        };
-        state.store.insert_delivery(&delivery)?;
-        state.broadcast_ui(WsUiEvent::DeliveryUpdated(delivery.clone()));
-        if is_cloud_pull_target {
-            // Wakeup only: durable CloudPull deliveries stay Queued until claimed via inbox poll.
-            state
-                .hub_inbox
-                .notify_cloud_peer(&delivery.target_peer)
-                .await;
-        } else if is_pull_inbox_target {
-            state
-                .hub_inbox
-                .push_peer_messages(&delivery.target_peer, vec![message.clone()])
-                .await;
-        }
-        deliveries.push(delivery);
-    }
-
-    state.hub_inbox.notify_room(&room.id).await;
-
-    if has_queued {
-        state.queue_notify.notify_one();
-    }
     state.schedule_background_index();
 
     let hints = build_send_workspace_hints(state, &deliveries).await;
@@ -1257,6 +1264,45 @@ pub fn spawn_queue_worker(state: Arc<HubState>) {
     });
 }
 
+struct SessionDispatch {
+    state: Arc<HubState>,
+    key: (String, String),
+}
+
+impl Drop for SessionDispatch {
+    fn drop(&mut self) {
+        self.state
+            .hub_inbox
+            .dispatching
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
+        self.state.queue_notify.notify_one();
+    }
+}
+
+fn waiting_for_reader(state: &HubState, d: &DeliveryRecord) -> Result<bool> {
+    if !state.hub_inbox.has_room_waiter(&d.room_id)
+        && !state.hub_inbox.has_peer_waiter(&d.target_peer)
+        && !state.hub_inbox.awaiting_room_ack(&d.id)
+    {
+        return Ok(false);
+    }
+    if !state
+        .store
+        .get_peer(&d.target_peer)?
+        .is_some_and(|p| matches!(p.endpoint, PeerEndpoint::Local))
+    {
+        return Ok(false);
+    }
+    Ok((matches!(d.session_strategy, SessionStrategy::Auto)
+        && state.hub_inbox.has_peer_waiter(&d.target_peer))
+        || state
+            .store
+            .get_message(&d.message_id)?
+            .is_some_and(|m| state.hub_inbox.absorbs(d, &m)))
+}
+
 /// Evaluates all pending deliveries and returns the earliest `Instant` at which a `Debouncing`
 /// batch should be re-evaluated for dispatch.
 pub async fn run_queue_tick(state: &Arc<HubState>) -> Result<Option<Instant>> {
@@ -1331,6 +1377,18 @@ pub async fn run_queue_tick(state: &Arc<HubState>) -> Result<Option<Instant>> {
             earliest_deadline_ms = Some(earliest_deadline_ms.map_or(retry_at, |m| m.min(retry_at)));
             continue;
         }
+        if waiting_for_reader(state, &d)? {
+            if matches!(d.session_strategy, SessionStrategy::Auto)
+                && state.hub_inbox.has_peer_waiter(&d.target_peer)
+                && let Some(message) = state.store.get_message(&d.message_id)?
+                && !state.hub_inbox.absorbs(&d, &message)
+            {
+                state.hub_inbox.offer_delivery(state, &d, message).await;
+            }
+            let check = now_ms + 250;
+            earliest_deadline_ms = Some(earliest_deadline_ms.map_or(check, |m| m.min(check)));
+            continue;
+        }
         if d.target_session.is_none()
             && matches!(d.session_strategy, SessionStrategy::Auto)
             && let Ok(Some(peer)) = state.store.get_peer(&d.target_peer)
@@ -1375,7 +1433,10 @@ pub async fn run_queue_tick(state: &Arc<HubState>) -> Result<Option<Instant>> {
         let session_key = d
             .target_session
             .clone()
-            .unwrap_or_else(|| format!("__new__:{}", d.room_id));
+            .unwrap_or_else(|| match d.session_strategy {
+                SessionStrategy::New { .. } => format!("__new__:{}:{}", d.room_id, d.id),
+                _ => format!("__new__:{}", d.room_id),
+            });
         groups
             .entry((d.target_peer.clone(), session_key))
             .or_default()
@@ -1440,9 +1501,26 @@ pub async fn run_queue_tick(state: &Arc<HubState>) -> Result<Option<Instant>> {
             state.queue_notify.notify_one();
             return Ok(None);
         }
+        let key = (peer_id.clone(), session_key.clone());
+        if state
+            .hub_inbox
+            .dispatching
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&key)
+        {
+            // The owning dispatch schedules another tick on exit.
+            continue;
+        }
         let mut current = Vec::with_capacity(deliveries.len());
         for d in deliveries {
             if state.store.get_delivery(&d.id)?.as_ref() == Some(&d) {
+                if waiting_for_reader(state, &d)? {
+                    let check = now_ms + 250;
+                    earliest_deadline_ms =
+                        Some(earliest_deadline_ms.map_or(check, |m| m.min(check)));
+                    continue;
+                }
                 current.push(d);
             }
         }
@@ -1536,11 +1614,24 @@ pub async fn run_queue_tick(state: &Arc<HubState>) -> Result<Option<Instant>> {
         }
 
         if !dispatched.is_empty() {
+            state
+                .hub_inbox
+                .dispatching
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key.clone());
+            let owner = SessionDispatch {
+                state: Arc::clone(state),
+                key,
+            };
             let state_clone = Arc::clone(state);
             tokio::spawn(async move {
+                let _owner = owner;
                 // Each adapter request carries one room ID. Preserve session order when
                 // consecutive messages belong to different rooms.
-                for batch in dispatched.chunk_by(|a, b| a.room_id == b.room_id) {
+                for batch in dispatched.chunk_by(|a, b| {
+                    a.room_id == b.room_id && a.session_strategy == b.session_strategy
+                }) {
                     let active: Vec<_> = batch
                         .iter()
                         .filter(|d| still_dispatched(&state_clone, d))
@@ -1690,6 +1781,10 @@ async fn dispatch_batch(
                 ) && !remote_status.is_terminal()
                 {
                     for d in batch {
+                        let _guard = state.lock_delivery_updates();
+                        if !still_dispatched(&state, d) {
+                            continue;
+                        }
                         if let Ok(Some(updated)) = state.store.set_delivery_remote_waiting(
                             &d.id,
                             remote_out.delivered_session.as_deref(),
@@ -1703,6 +1798,10 @@ async fn dispatch_batch(
                 } else {
                     let now = now_unix_ms();
                     for d in batch {
+                        let _guard = state.lock_delivery_updates();
+                        if !still_dispatched(&state, d) {
+                            continue;
+                        }
                         if let Ok(Some(updated)) = state.store.update_delivery(
                             &d.id,
                             DeliveryStatus::Delivered,
@@ -1984,8 +2083,8 @@ pub(crate) async fn dispatch_runtime_adapter_with_timeout_or_busy(
     let actual_sid = outcome.actual_session_id.trim();
     let delivered_session = (!actual_sid.is_empty()).then(|| actual_sid.to_string());
 
-    if let Some(ref reply) = outcome.direct_reply {
-        post_direct_reply_if_missing(
+    if let Some(ref reply) = outcome.direct_reply
+        && let Err(error) = post_direct_reply_if_missing(
             state,
             &peer.id,
             delivered_session.clone(),
@@ -1996,7 +2095,11 @@ pub(crate) async fn dispatch_runtime_adapter_with_timeout_or_busy(
             dispatch_started_at,
             reply,
         )
-        .await?;
+        .await
+    {
+        // Dispatch succeeded. Retrying the prompt to repair a local reply
+        // would duplicate the worker's side effects.
+        tracing::warn!(message_id = %first_msg.id, %error, "failed to persist delivered reply");
     }
 
     if outcome.channel == "cli"
@@ -2050,7 +2153,14 @@ pub(crate) async fn post_direct_reply_if_missing(
     if reply_trimmed.is_empty() {
         return Ok(false);
     }
-    if should_skip_cli_stdout_reply(&state.store, room_id, peer_id, dispatch_started_at) {
+    if reply_already_posted(
+        &state.store,
+        room_id,
+        peer_id,
+        session_id.as_deref(),
+        reply_to,
+        dispatch_started_at,
+    ) {
         return Ok(false);
     }
     let reply_msg = ChatMessage {
@@ -2141,6 +2251,14 @@ fn can_retry_dispatch(error: &FlockError) -> bool {
         if reason == flock_adapter_antigravity::runtime::SIDECAR_DELIVERY_UNCERTAIN)
 }
 
+/// Delay after a failed dispatch. The configured limit includes the first attempt.
+pub fn retry_delay_ms(attempts: u64, max_retries: u64, base_ms: u64) -> Option<u64> {
+    (attempts < max_retries).then(|| {
+        let shift = attempts.saturating_sub(1).min(16);
+        base_ms.saturating_mul(1u64 << shift).min(60_000)
+    })
+}
+
 async fn handle_batch_failure(
     state: &Arc<HubState>,
     peer: &PeerProfile,
@@ -2156,14 +2274,14 @@ async fn handle_batch_failure(
         if !still_dispatched(state, d) {
             continue;
         }
-        if retryable && d.attempts < peer.permissions.max_retries {
-            let shift = d.attempts.saturating_sub(1).min(16);
-            let backoff_ms = peer
-                .permissions
-                .retry_backoff_ms
-                .saturating_mul(1u64 << shift)
-                .min(60_000) as i64;
-            let next_retry_at = now_ms + backoff_ms;
+        if retryable
+            && let Some(backoff_ms) = retry_delay_ms(
+                u64::from(d.attempts),
+                u64::from(peer.permissions.max_retries),
+                peer.permissions.retry_backoff_ms,
+            )
+        {
+            let next_retry_at = now_ms.saturating_add(backoff_ms as i64);
             if let Ok(Some(updated)) =
                 state
                     .store
@@ -2310,17 +2428,34 @@ pub fn format_batched_prompt(messages: &[ChatMessage]) -> String {
     out
 }
 
-pub(crate) fn should_skip_cli_stdout_reply(
+#[cfg(test)]
+fn should_skip_cli_stdout_reply(
     store: &flock_store::FlockStore,
     room_id: &str,
     peer_id: &str,
     dispatch_started_at: i64,
 ) -> bool {
+    reply_already_posted(store, room_id, peer_id, None, "", dispatch_started_at)
+}
+
+fn reply_already_posted(
+    store: &flock_store::FlockStore,
+    room_id: &str,
+    peer_id: &str,
+    session: Option<&str>,
+    reply_to: &str,
+    dispatch_started_at: i64,
+) -> bool {
     store
         .list_room_messages(room_id, 50)
         .map(|msgs| {
-            msgs.iter()
-                .any(|m| m.from_peer == peer_id && m.created_at >= dispatch_started_at)
+            msgs.iter().any(|m| {
+                m.from_peer == peer_id
+                    && m.created_at >= dispatch_started_at
+                    && !matches!((session, m.from_session.as_deref()), (Some(a), Some(b)) if a != b)
+                    && (reply_to.is_empty()
+                        || m.reply_to.as_deref().is_none_or(|id| id == reply_to))
+            })
         })
         .unwrap_or(false)
 }

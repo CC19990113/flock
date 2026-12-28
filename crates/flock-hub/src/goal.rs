@@ -710,8 +710,7 @@ pub fn spawn_goal_worker(state: Arc<HubState>) {
                 if !expired.is_empty() {
                     let expired_tasks: Vec<GoalTask> =
                         expired.iter().map(|(_, t)| t.clone()).collect();
-                    abort_and_cancel_running_tasks(&state, &expired_tasks).await;
-                    if let Err(error) = state.store.release_stopped_task_locks(&expired_tasks) {
+                    if let Err(error) = stop_and_release(&state, &expired_tasks).await {
                         tracing::error!("failed to release expired task locks: {error}");
                     }
                 }
@@ -761,7 +760,12 @@ pub fn spawn_goal_worker(state: Arc<HubState>) {
     });
 }
 
-fn format_task_dispatch_prompt(goal: &Goal, task: &GoalTask, upstream: &[GoalTask]) -> String {
+fn format_task_dispatch_prompt(
+    goal: &Goal,
+    task: &GoalTask,
+    dispatch_id: &str,
+    upstream: &[GoalTask],
+) -> String {
     let effective_ws = task
         .workspace_path
         .as_deref()
@@ -770,7 +774,7 @@ fn format_task_dispatch_prompt(goal: &Goal, task: &GoalTask, upstream: &[GoalTas
         .unwrap_or(&goal.workspace_path);
     let mut header = format!(
         "[Flock Goal Task]\ngoal_id: {}\ntask_id: {}\ntask_key: {}\ntitle: {}\nworkspace: `{}`",
-        goal.id, task.id, task.key, task.title, effective_ws
+        goal.id, dispatch_id, task.key, task.title, effective_ws
     );
     if let Some(ref pgid) = goal.parent_goal_id {
         header.push_str(&format!("\nparent_goal_id: {pgid}"));
@@ -808,7 +812,7 @@ fn format_task_dispatch_prompt(goal: &Goal, task: &GoalTask, upstream: &[GoalTas
 - Failed:\n  `flock_goal(operation=\"report\", task_id=\"{tid}\", status=\"failed\", summary=\"Failure reason\")`\n\
 - Long-running task (> {}s)? Extend lease anytime with:\n  `flock_goal(operation=\"control\", goal_id=\"{gid}\", action=\"renew_lease\", task_id=\"{tid}\")`",
         goal.lease_timeout_secs,
-        tid = task.id,
+        tid = dispatch_id,
         gid = goal.id,
     ));
     out
@@ -910,7 +914,26 @@ async fn dispatch_claimed_task(
         return;
     };
 
-    let prompt_text = format_task_dispatch_prompt(&goal, &task, &upstream);
+    // A remote New submission returns no session ID. Give its existing
+    // opaque task ID an attempt scope so its first callback can bind safely.
+    // Answers continue the same inbound task and federation link.
+    let remote = matches!(peer.endpoint, PeerEndpoint::Remote { .. });
+    let is_answer_resume = remote
+        && task.pending_answer.is_some()
+        && state
+            .store
+            .get_federation_goal_link(remote_task_id(&task))
+            .ok()
+            .flatten()
+            .is_some();
+    let dispatch_id = if is_answer_resume {
+        remote_task_id(&task).to_owned()
+    } else if remote && task.attempt > 1 {
+        format!("{}-attempt-{}", task.id, task.attempt)
+    } else {
+        task.id.clone()
+    };
+    let prompt_text = format_task_dispatch_prompt(&goal, &task, &dispatch_id, &upstream);
     let msg = match insert_goal_room_message(
         &state,
         &goal.room_id,
@@ -980,7 +1003,12 @@ async fn dispatch_claimed_task(
 
     let now = now_unix_ms();
     let ephemeral_delivery = DeliveryRecord {
-        id: format!("gdel-{}", Uuid::new_v4()),
+        id: if dispatch_id != task.id {
+            // Persist the remote handle across restarts and answer resumes.
+            dispatch_id.clone()
+        } else {
+            format!("gdel-{}", Uuid::new_v4())
+        },
         message_id: msg.id.clone(),
         room_id: goal.room_id.clone(),
         from_peer: GOAL_SYSTEM_PEER.to_string(),
@@ -1005,16 +1033,20 @@ async fn dispatch_claimed_task(
         remote_wait_reason: None,
     };
 
-    let binding = state.store.record_attempt_binding(
-        &task.id,
-        Some(task.attempt),
-        ephemeral_delivery.target_session.as_deref(),
-        Some(&msg.id),
-        Some(&ephemeral_delivery.id),
-    );
-    if !matches!(binding, Ok(Some(t)) if t.status == GoalTaskStatus::Running) {
-        return;
-    }
+    // A delivery ID is the shutdown path's evidence that submission may
+    // have happened. Do not set it while waiting for an idle adapter.
+    let bind_for_submission = || {
+        matches!(
+            state.store.record_attempt_binding(
+                &task.id,
+                Some(task.attempt),
+                ephemeral_delivery.target_session.as_deref(),
+                Some(&msg.id),
+                Some(&ephemeral_delivery.id),
+            ),
+            Ok(Some(t)) if t.status == GoalTaskStatus::Running
+        )
+    };
 
     let dispatch_res: Result<(Option<String>, String)> = match &peer.endpoint {
         PeerEndpoint::Remote { .. } => {
@@ -1024,13 +1056,9 @@ async fn dispatch_claimed_task(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&goal.workspace_path);
-            let is_answer_resume = task.pending_answer.is_some()
-                && state
-                    .store
-                    .get_federation_goal_link(&task.id)
-                    .ok()
-                    .flatten()
-                    .is_some();
+            if !bind_for_submission() {
+                return;
+            }
             if is_answer_resume {
                 let ans = task.pending_answer.as_deref().unwrap_or("");
                 state
@@ -1038,7 +1066,7 @@ async fn dispatch_claimed_task(
                     .answer_remote_goal_task(
                         &state,
                         &peer,
-                        &task.id,
+                        &dispatch_id,
                         ans,
                         task.worker_session_id.as_deref(),
                     )
@@ -1052,7 +1080,7 @@ async fn dispatch_claimed_task(
                         &peer,
                         &goal.id,
                         &goal.room_id,
-                        &task.id,
+                        &dispatch_id,
                         &task.key,
                         &task.title,
                         effective_ws,
@@ -1122,6 +1150,9 @@ async fn dispatch_claimed_task(
                         drop(inflight_guard);
                         return;
                     }
+                    if attempt == 0 && !bind_for_submission() {
+                        return;
+                    }
                     match dispatch_runtime_adapter_with_timeout_or_busy(
                         &state,
                         &adapter,
@@ -1158,6 +1189,9 @@ async fn dispatch_claimed_task(
                 }
                 res
             } else if state.ws_bus.is_connected(&peer.id).await {
+                if !bind_for_submission() {
+                    return;
+                }
                 dispatch_ws_adapter(
                     &state,
                     &peer.id,
@@ -1223,6 +1257,7 @@ async fn dispatch_claimed_task(
 }
 
 async fn fail_dispatched_task(state: &Arc<HubState>, task: &GoalTask, err_msg: &str) -> Result<()> {
+    let _permit = state.hub_inbox.goal_operations.enter(&task.id).await;
     let summary = truncate_utf8_head(err_msg, MAX_TEXT_FIELD_BYTES);
     if let Some((detail, task, _)) = state.store.transition_attempt_and_release_lock(
         &task.id,
@@ -1251,15 +1286,46 @@ async fn fail_dispatched_task(state: &Arc<HubState>, task: &GoalTask, err_msg: &
 
 // A task ID survives pause/resume and retries. A concrete session from an
 // earlier attempt must not overwrite an already bound replacement.
+fn concrete(id: Option<&str>) -> Option<&str> {
+    id.map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with("__new__:"))
+}
+
 fn conflicting_worker_session(task: &GoalTask, incoming: Option<&str>) -> bool {
-    fn concrete(id: Option<&str>) -> Option<&str> {
-        id.map(str::trim)
-            .filter(|s| !s.is_empty() && !s.starts_with("__new__:"))
+    match (
+        concrete(task.worker_session_id.as_deref()),
+        concrete(incoming),
+    ) {
+        (Some(bound), Some(reported)) => bound != reported,
+        // Replacements must be bound by the tracked dispatch, not a late report.
+        _ => task.attempt > 1,
     }
-    matches!(
-        (concrete(task.worker_session_id.as_deref()), concrete(incoming)),
-        (Some(bound), Some(reported)) if task.attempt > 1 && bound != reported
-    )
+}
+
+fn local_task_id(remote_id: &str) -> &str {
+    remote_id
+        .split_once("-attempt-")
+        .map_or(remote_id, |(id, _)| id)
+}
+
+fn remote_task_id(task: &GoalTask) -> &str {
+    task.delivery_id
+        .as_deref()
+        .filter(|id| local_task_id(id) == task.id)
+        .unwrap_or(&task.id)
+}
+
+fn current_remote_attempt(task: &GoalTask, remote_id: &str) -> bool {
+    task.delivery_id.as_deref() == Some(remote_id)
+        && remote_id == format!("{}-attempt-{}", task.id, task.attempt)
+}
+
+fn accepts_remote_session(task: &GoalTask, remote_id: &str, session: Option<&str>) -> bool {
+    remote_id == remote_task_id(task)
+        && (!conflicting_worker_session(task, session)
+            || (concrete(task.worker_session_id.as_deref()).is_none()
+                && concrete(session).is_some()
+                && current_remote_attempt(task, remote_id)))
 }
 
 pub async fn handle_task_report(
@@ -1335,6 +1401,12 @@ pub async fn handle_task_report(
         }
         return Err(FlockError::NotFound(format!("unknown goal task '{task_id}'")));
     };
+    let _permit = state.hub_inbox.goal_operations.enter(task_id).await;
+    let task = state
+        .store
+        .get_goal_task(task_id)?
+        .filter(|fresh| fresh.attempt == task.attempt)
+        .ok_or_else(|| FlockError::InvalidRequest("task attempt changed during report".into()))?;
     let Some(goal_detail) = state.store.get_goal_detail(&task.goal_id)? else {
         return Err(FlockError::NotFound(format!("unknown goal '{}'", task.goal_id)));
     };
@@ -1505,14 +1577,19 @@ pub async fn handle_task_report(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .unwrap_or(&goal_detail.goal.canonical_workspace);
-                let verify = run_verify_cmd_with_lease_renewal(
+                let Some(verify) = run_verify_cmd_with_lease_renewal(
                     state,
                     &task,
                     verify_ws,
                     cmd,
                     DEFAULT_VERIFY_TIMEOUT_SECS,
                 )
-                .await;
+                .await
+                else {
+                    return Err(FlockError::InvalidRequest(
+                        "verification interrupted".into(),
+                    ));
+                };
                 let verify_note = format!(
                     "verify_cmd `{}` => passed={} exit={:?} timed_out={}\n{}",
                     cmd, verify.passed, verify.exit_code, verify.timed_out, verify.output_tail
@@ -1632,10 +1709,13 @@ pub async fn handle_task_turn_finished(
     let Ok(Some(task)) = state.store.get_goal_task(task_id) else {
         return;
     };
-    finish_task_attempt(state, &task, trailing_output).await;
+    if !conflicting_worker_session(&task, None) {
+        finish_task_attempt(state, &task, trailing_output).await;
+    }
 }
 
 async fn finish_task_attempt(state: &Arc<HubState>, observed: &GoalTask, trailing_output: &str) {
+    let _permit = state.hub_inbox.goal_operations.enter(&observed.id).await;
     let Ok(Some(goal_detail)) = state.store.get_goal_detail(&observed.goal_id) else {
         return;
     };
@@ -1702,14 +1782,17 @@ async fn finish_task_attempt(state: &Arc<HubState>, observed: &GoalTask, trailin
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(&goal_detail.goal.canonical_workspace);
-        let verify = run_verify_cmd_with_lease_renewal(
+        let Some(verify) = run_verify_cmd_with_lease_renewal(
             state,
             task,
             verify_ws,
             cmd,
             DEFAULT_VERIFY_TIMEOUT_SECS,
         )
-        .await;
+        .await
+        else {
+            return;
+        };
         let verify_note = format!(
             "Auto-verified after turn end (worker omitted flock_goal report):\nverify_cmd `{}` => passed={} exit={:?} timed_out={}\n{}",
             cmd, verify.passed, verify.exit_code, verify.timed_out, verify.output_tail
@@ -2034,6 +2117,27 @@ pub async fn handle_goal_control(
         )));
     }
 
+    let _permit = if matches!(action.as_str(), "retry" | "approve" | "answer")
+        && let Some(id) = req
+            .task_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        && let Some(observed) = existing.tasks.iter().find(|t| t.id == id)
+    {
+        let permit = state.hub_inbox.goal_operations.enter(id).await;
+        if !matches!(state.store.get_goal_task(id)?, Some(ref t)
+            if t.attempt == observed.attempt && t.status == observed.status)
+        {
+            return Err(FlockError::InvalidRequest(
+                "task changed during control".into(),
+            ));
+        }
+        Some(permit)
+    } else {
+        None
+    };
+
     match action.as_str() {
         "approve" => {
             if !is_human {
@@ -2092,16 +2196,21 @@ pub async fn handle_goal_control(
                             .and_then(|r| r.origin_workspace)
                             .or_else(|| task.workspace_path.clone())
                             .unwrap_or_else(|| existing.goal.workspace_path.clone());
-                        let outcome = run_verify_cmd_with_lease_renewal(
+                        let Some(outcome) = run_verify_cmd_with_lease_renewal(
                             state,
                             task,
                             &ws_for_verify,
                             cmd,
                             existing.goal.lease_timeout_secs,
                         )
-                        .await;
-                        let truncated =
-                            Some(truncate_utf8_tail(&outcome.output_tail, MAX_VERIFY_OUTPUT_BYTES));
+                        .await
+                        else {
+                            return Err(FlockError::InvalidRequest("approval interrupted".into()));
+                        };
+                        let truncated = Some(truncate_utf8_tail(
+                            &outcome.output_tail,
+                            MAX_VERIFY_OUTPUT_BYTES,
+                        ));
                         if outcome.passed {
                             if let Some((detail, updated_task, _)) =
                                 state.store.transition_attempt_and_release_lock(
@@ -2121,6 +2230,9 @@ pub async fn handle_goal_control(
                                 after_task_done(state, &detail, &updated_task).await;
                                 return Ok(detail);
                             }
+                            return Err(FlockError::InvalidRequest(
+                                "task changed during approval".into(),
+                            ));
                         } else {
                             if let Some((detail, _, _)) =
                                 state.store.transition_attempt_and_release_lock(
@@ -2286,18 +2398,45 @@ pub async fn handle_goal_control(
                     target_task.key, target_task.status
                 )));
             }
-            let prev_dispatch = state
-                .active_goal_dispatches
-                .lock()
-                .ok()
-                .and_then(|mut map| map.remove(task_id));
-            if let Some(mut prev) = prev_dispatch {
-                prev.abort_handle.abort();
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(5),
-                    prev.done_rx.wait_for(|done| *done),
-                )
-                .await;
+            // Snapshot the handle while holding the same lock as registration.
+            let previous = {
+                let map = state
+                    .active_goal_dispatches
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if !matches!(state.store.get_goal_task(task_id)?, Some(ref t)
+                    if t.attempt == target_task.attempt && t.status == target_task.status)
+                {
+                    return Err(FlockError::InvalidRequest("retry attempt changed".into()));
+                }
+                map.get(task_id)
+                    .map(|d| (d.abort_handle.clone(), d.done_rx.clone()))
+            };
+            if let Some((abort, mut done)) = previous {
+                abort.abort();
+                if tokio::time::timeout(Duration::from_secs(5), done.wait_for(|done| *done))
+                    .await
+                    .is_err()
+                {
+                    return Err(FlockError::InvalidRequest(
+                        "previous dispatch is still stopping".into(),
+                    ));
+                }
+                let mut map = state
+                    .active_goal_dispatches
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if map
+                    .get(task_id)
+                    .is_some_and(|d| d.done_rx.same_channel(&done))
+                {
+                    map.remove(task_id);
+                }
+            }
+            if !matches!(state.store.get_goal_task(task_id)?, Some(ref t)
+                if t.attempt == target_task.attempt && t.status == target_task.status)
+            {
+                return Err(FlockError::InvalidRequest("retry attempt changed".into()));
             }
             let detail = state.store.retry_task(goal_id, task_id, now_unix_ms())?;
             state.broadcast_ui(WsUiEvent::GoalUpdated(detail.clone()));
@@ -2317,12 +2456,16 @@ pub async fn handle_goal_control(
                     .get_goal_detail(goal_id)?
                     .ok_or_else(|| FlockError::NotFound(format!("unknown goal '{goal_id}'")));
             }
-            if !running.is_empty() {
+            if action != "resume" {
+                let affected: Vec<_> = changed.iter().flat_map(|d| d.tasks.clone()).collect();
                 // A disconnected HTTP client must not strand locks during worker shutdown.
                 let cleanup = Arc::clone(state);
                 tokio::spawn(async move {
-                    abort_and_cancel_running_tasks(&cleanup, &running).await;
-                    cleanup.store.release_stopped_task_locks(&running)
+                    // Manual review verifiers have no running lease.
+                    for task in &affected {
+                        cleanup.hub_inbox.goal_operations.stop(task).await;
+                    }
+                    stop_and_release(&cleanup, &running).await
                 })
                 .await
                 .map_err(|e| FlockError::Storage(e.to_string()))??;
@@ -2394,6 +2537,11 @@ pub async fn handle_goal_control(
                 .ok_or_else(|| {
                     FlockError::NotFound(format!("unknown task '{task_id}' in goal '{goal_id}'"))
                 })?;
+            if is_assigned_worker_renew && task.attempt > 1 {
+                return Err(FlockError::InvalidRequest(
+                    "cannot attribute worker lease renewal to a replacement attempt".into(),
+                ));
+            }
             let detail = state.store.renew_attempt_lease(
                 goal_id,
                 task_id,
@@ -2411,60 +2559,97 @@ pub async fn handle_goal_control(
     }
 }
 
-async fn abort_and_cancel_running_tasks(state: &Arc<HubState>, running_tasks: &[GoalTask]) {
-    let mut wait_receivers = Vec::new();
-    for running_task in running_tasks {
-        let active = state
-            .active_goal_dispatches
-            .lock()
-            .ok()
-            .and_then(|mut map| map.remove(&running_task.id));
-        if let Some(dispatch) = active {
-            dispatch.abort_handle.abort();
-            wait_receivers.push(dispatch.done_rx);
-        }
-
-        if let Ok(Some(peer)) = state.store.resolve_peer(&running_task.assignee_peer) {
-            if matches!(peer.endpoint, PeerEndpoint::Remote { .. }) {
-                let _ = state
-                    .federation
-                    .cancel_remote_goal_task(
-                        state,
-                        &peer,
-                        &running_task.id,
-                        running_task.worker_session_id.as_deref(),
-                        Some("cancelled"),
-                    )
-                    .await;
-            } else if let Some(sid) = running_task
-                .worker_session_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                if let Some(adapter) = state.runtime_adapter(peer.harness_kind) {
-                    let _ = tokio::time::timeout(
-                        Duration::from_secs(5),
-                        adapter.cancel_session(&peer, sid),
-                    )
-                    .await;
-                } else if state.ws_bus.is_connected(&peer.id).await {
-                    let _ = state
-                        .ws_bus
-                        .send_rpc(
-                            &peer.id,
-                            "cancel_session",
-                            serde_json::json!({ "session_id": sid }),
-                            Duration::from_secs(5),
-                        )
-                        .await;
-                }
-            }
+async fn stop_and_release(state: &Arc<HubState>, tasks: &[GoalTask]) -> Result<()> {
+    let mut stopped = Vec::new();
+    let mut uncertain = Vec::new();
+    for task in tasks {
+        state.hub_inbox.goal_operations.stop(task).await;
+        if stop_dispatch(state, task).await {
+            stopped.push(task.clone());
+        } else {
+            uncertain.push(task.id.as_str());
         }
     }
+    if !stopped.is_empty() {
+        state.store.release_stopped_task_locks(&stopped)?;
+    }
+    if !uncertain.is_empty() {
+        return Err(FlockError::Internal(format!(
+            "worker shutdown not confirmed, retaining locks for {}",
+            uncertain.join(", ")
+        )));
+    }
+    Ok(())
+}
 
-    for mut rx in wait_receivers {
-        let _ = tokio::time::timeout(Duration::from_secs(5), rx.wait_for(|done| *done)).await;
+async fn stop_dispatch(state: &Arc<HubState>, task: &GoalTask) -> bool {
+    let active = {
+        let mut map = state
+            .active_goal_dispatches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match state.store.get_goal_task(&task.id) {
+            Ok(Some(t)) if t.attempt == task.attempt => map.remove(&task.id),
+            Ok(_) => return true,
+            Err(_) => return false,
+        }
+    };
+    let timeout = Duration::from_secs(5);
+    if let Some(mut dispatch) = active {
+        dispatch.abort_handle.abort();
+        if tokio::time::timeout(timeout, dispatch.done_rx.wait_for(|done| *done))
+            .await
+            .is_err()
+        {
+            return false;
+        }
+    }
+    // Before dispatch binding the worker has not been submitted to an adapter.
+    if task.delivery_id.is_none() {
+        return true;
+    }
+    let Ok(Some(peer)) = state.store.resolve_peer(&task.assignee_peer) else {
+        return false;
+    };
+    if matches!(peer.endpoint, PeerEndpoint::Remote { .. }) {
+        return tokio::time::timeout(
+            timeout,
+            state.federation.cancel_remote_goal_task(
+                state,
+                &peer,
+                remote_task_id(task),
+                task.worker_session_id.as_deref(),
+                Some("cancelled"),
+            ),
+        )
+        .await
+        .is_ok_and(|r| r.is_ok());
+    }
+    let Some(sid) = task
+        .worker_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with("__new__:"))
+    else {
+        // Dropping the local future cannot confirm that a submitted
+        // adapter or WebSocket turn stopped on the peer.
+        return false;
+    };
+    if let Some(adapter) = state.runtime_adapter(peer.harness_kind) {
+        tokio::time::timeout(timeout, adapter.cancel_session(&peer, sid))
+            .await
+            .is_ok_and(|r| r.is_ok())
+    } else {
+        state
+            .ws_bus
+            .send_rpc(
+                &peer.id,
+                "cancel_session",
+                serde_json::json!({ "session_id": sid }),
+                timeout,
+            )
+            .await
+            .is_ok()
     }
 }
 
@@ -2599,13 +2784,72 @@ impl Drop for ProcessTreeKillGuard {
     }
 }
 
-struct LeaseRenewalGuard {
-    abort_handle: tokio::task::AbortHandle,
+// Per-Hub task permits serialize completion and control across generations.
+// After acquiring a permit, callers re-read the attempt before any side effect.
+#[derive(Default)]
+pub(crate) struct GoalOperations {
+    tasks: std::sync::Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+    verifying: std::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>,
 }
 
-impl Drop for LeaseRenewalGuard {
+impl GoalOperations {
+    async fn enter(&self, id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let permit = {
+            let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+            tasks.retain(|_, gate| gate.strong_count() > 0);
+            let slot = tasks.entry(id.to_owned()).or_default();
+            slot.upgrade().unwrap_or_else(|| {
+                let gate = Arc::new(tokio::sync::Mutex::new(()));
+                *slot = Arc::downgrade(&gate);
+                gate
+            })
+        };
+        permit.lock_owned().await
+    }
+
+    fn register(&self, task: &GoalTask) -> Verification<'_> {
+        let key = format!("{}:{}", task.id, task.attempt);
+        let (tx, cancel) = tokio::sync::watch::channel(false);
+        self.verifying
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.clone(), tx);
+        Verification {
+            operations: self,
+            key,
+            cancel,
+        }
+    }
+
+    async fn stop(&self, task: &GoalTask) {
+        let key = format!("{}:{}", task.id, task.attempt);
+        let tx = self
+            .verifying
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned();
+        if let Some(tx) = tx {
+            tx.send_replace(true);
+            // The receiver outlives the command future and its process tree guard.
+            tx.closed().await;
+        }
+    }
+}
+
+struct Verification<'a> {
+    operations: &'a GoalOperations,
+    key: String,
+    cancel: tokio::sync::watch::Receiver<bool>,
+}
+
+impl Drop for Verification<'_> {
     fn drop(&mut self) {
-        self.abort_handle.abort();
+        self.operations
+            .verifying
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
     }
 }
 
@@ -2615,55 +2859,53 @@ async fn run_verify_cmd_with_lease_renewal(
     canonical_workspace: &str,
     cmd: &str,
     timeout_secs: u64,
-) -> VerifyOutcome {
-    let clamped_secs = timeout_secs.clamp(5, MAX_VERIFY_TIMEOUT_SECS);
-    let now = now_unix_ms();
-    let initial_extend_ms = (clamped_secs.saturating_add(60) as i64).saturating_mul(1000);
-    // Manual review has no running lease. A verifier for a running task,
-    // however, must never start or renew against a replacement attempt.
-    if task.status != GoalTaskStatus::Running {
-        return run_verify_cmd(canonical_workspace, cmd, clamped_secs).await;
+) -> Option<VerifyOutcome> {
+    // A concurrent stop either sees this registration or changes the
+    // snapshot before the command starts.
+    let mut verification = state.hub_inbox.goal_operations.register(task);
+    let detail = state.store.get_goal_detail(&task.goal_id).ok()??;
+    if matches!(
+        detail.goal.status,
+        GoalStatus::Paused | GoalStatus::Cancelled | GoalStatus::Completed
+    ) || !detail
+        .tasks
+        .iter()
+        .any(|t| t.id == task.id && t.attempt == task.attempt && t.status == task.status)
+    {
+        return None;
     }
-    let attempt = Some(task.attempt);
-    if !matches!(
-        state.store.extend_attempt_lease(
-            &task.id,
-            attempt,
-            now.saturating_add(initial_extend_ms),
-            now
-        ),
-        Ok(true)
-    ) {
-        return VerifyOutcome {
-            passed: false,
-            exit_code: None,
-            timed_out: false,
-            output_tail: "Could not renew the current task attempt before verification".into(),
-        };
+    let running = task.status == GoalTaskStatus::Running;
+    let clamped_secs = timeout_secs.clamp(5, MAX_VERIFY_TIMEOUT_SECS);
+    let renew = |seconds: u64| {
+        let now = now_unix_ms();
+        matches!(
+            state.store.extend_attempt_lease(
+                &task.id,
+                Some(task.attempt),
+                now.saturating_add(seconds as i64 * 1000),
+                now,
+            ),
+            Ok(true)
+        )
+    };
+    if running && !renew(clamped_secs + 60) {
+        return None;
     }
 
-    let st = Arc::clone(state);
-    let tid = task.id.clone();
-    let renew_handle = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(30));
-        interval.tick().await; // skip immediate tick
-        loop {
-            interval.tick().await;
-            let t = now_unix_ms();
-            if !matches!(
-                st.store
-                    .extend_attempt_lease(&tid, attempt, t.saturating_add(90_000), t),
-                Ok(true)
-            ) {
-                break;
+    let command = run_verify_cmd(canonical_workspace, cmd, clamped_secs);
+    tokio::pin!(command);
+    loop {
+        tokio::select! {
+            biased;
+            _ = verification.cancel.changed() => return None,
+            outcome = &mut command => return Some(outcome),
+            _ = tokio::time::sleep(Duration::from_secs(30)), if running => {
+                if !renew(90) {
+                    return None;
+                }
             }
         }
-    });
-    let _lease_guard = LeaseRenewalGuard {
-        abort_handle: renew_handle.abort_handle(),
-    };
-
-    run_verify_cmd(canonical_workspace, cmd, clamped_secs).await
+    }
 }
 
 pub async fn run_verify_cmd(
@@ -2887,17 +3129,26 @@ pub async fn emit_goal_attention(
 
 pub async fn handle_remote_task_report(
     state: &Arc<HubState>,
-    task_id: &str,
+    remote_id: &str,
     status: GoalTaskStatus,
     summary: Option<String>,
     question: Option<String>,
     verify_output: Option<String>,
     session_id: Option<String>,
 ) -> Result<()> {
+    let task_id = local_task_id(remote_id);
     let Some(task) = state.store.get_goal_task(task_id)? else {
         return Err(FlockError::NotFound(format!("unknown goal task '{task_id}'")));
     };
-    if conflicting_worker_session(&task, session_id.as_deref())
+    let _permit = state.hub_inbox.goal_operations.enter(task_id).await;
+    let Some(task) = state
+        .store
+        .get_goal_task(task_id)?
+        .filter(|t| t.attempt == task.attempt)
+    else {
+        return Ok(());
+    };
+    if !accepts_remote_session(&task, remote_id, session_id.as_deref())
         || !matches!(
             task.status,
             GoalTaskStatus::Running | GoalTaskStatus::NeedsReview
@@ -2907,14 +3158,13 @@ pub async fn handle_remote_task_report(
     {
         return Ok(());
     }
-    if let Some(sid) = session_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        state
+    if let Some(sid) = concrete(session_id.as_deref())
+        && state
             .store
-            .record_attempt_binding(&task.id, Some(task.attempt), Some(sid), None, None)?;
+            .record_attempt_binding(&task.id, Some(task.attempt), Some(sid), None, None)?
+            .is_none()
+    {
+        return Ok(());
     }
     let summary_opt = summary
         .as_deref()
@@ -3057,15 +3307,21 @@ pub async fn handle_remote_task_report(
                             .get_goal_detail(&task.goal_id)?
                             .map(|d| d.goal.lease_timeout_secs)
                             .unwrap_or(900);
-                        let outcome = run_verify_cmd_with_lease_renewal(
+                        let Some(outcome) = run_verify_cmd_with_lease_renewal(
                             state,
                             &task,
                             &ws_for_verify,
                             cmd,
                             timeout_secs,
                         )
-                        .await;
-                        let truncated = Some(truncate_utf8_tail(&outcome.output_tail, MAX_VERIFY_OUTPUT_BYTES));
+                        .await
+                        else {
+                            return Ok(());
+                        };
+                        let truncated = Some(truncate_utf8_tail(
+                            &outcome.output_tail,
+                            MAX_VERIFY_OUTPUT_BYTES,
+                        ));
                         if outcome.passed {
                             if let Some((detail, updated_task, _)) =
                                 state.store.transition_attempt_and_release_lock(
@@ -3114,6 +3370,26 @@ pub async fn handle_remote_task_report(
                         }
                         return Ok(());
                     }
+                    let reason = "Projection applied without a local verification workspace";
+                    if let Some((detail, task, _)) =
+                        state.store.transition_attempt_and_release_lock(
+                            &task.id,
+                            Some(task.attempt),
+                            allowed_from,
+                            GoalTaskStatus::NeedsReview,
+                            summary_opt,
+                            Some(reason.into()),
+                            None,
+                            false,
+                            "missing_verification_workspace",
+                            reason,
+                            now_unix_ms(),
+                        )?
+                    {
+                        emit_goal_attention(state, &detail, Some(&task), "needs_review", reason)
+                            .await;
+                    }
+                    return Ok(());
                 }
             }
             if let Some((detail, updated_task, _)) = state.store.transition_attempt_and_release_lock(
@@ -3276,15 +3552,22 @@ pub async fn handle_remote_task_report(
 
 pub async fn handle_remote_task_lease_renew(
     state: &Arc<HubState>,
-    task_id: &str,
+    remote_id: &str,
     extend_secs: Option<u64>,
 ) -> Result<()> {
+    let task_id = local_task_id(remote_id);
     let Some(task) = state.store.get_goal_task(task_id)? else {
         return Ok(());
     };
     let Some(detail) = state.store.get_goal_detail(&task.goal_id)? else {
         return Ok(());
     };
+    if task.status != GoalTaskStatus::Running
+        || remote_task_id(&task) != remote_id
+        || (task.attempt > 1 && !current_remote_attempt(&task, remote_id))
+    {
+        return Ok(());
+    }
     let secs = extend_secs
         .unwrap_or(detail.goal.lease_timeout_secs)
         .clamp(60, 7200);
@@ -3302,22 +3585,30 @@ pub async fn handle_remote_task_lease_renew(
 
 pub async fn handle_remote_task_turn_finished(
     state: &Arc<HubState>,
-    task_id: &str,
+    remote_id: &str,
     session_id: Option<&str>,
     output_text: Option<&str>,
     error_text: Option<&str>,
 ) {
+    let task_id = local_task_id(remote_id);
+    let permit = state.hub_inbox.goal_operations.enter(task_id).await;
     let Ok(Some(task)) = state.store.get_goal_task(task_id) else {
         return;
     };
-    if task.status != GoalTaskStatus::Running || conflicting_worker_session(&task, session_id) {
+    if task.status != GoalTaskStatus::Running
+        || !accepts_remote_session(&task, remote_id, session_id)
+    {
         return;
     }
-    if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
-        let _ = state
-            .store
-            .record_attempt_binding(task_id, Some(task.attempt), Some(sid), None, None);
+    if let Some(sid) = concrete(session_id)
+        && !matches!(
+            state.store.record_attempt_binding(task_id, Some(task.attempt), Some(sid), None, None),
+            Ok(Some(_))
+        )
+    {
+        return;
     }
+    drop(permit);
     if let Some(err) = error_text.map(str::trim).filter(|s| !s.is_empty()) {
         let _ = fail_dispatched_task(state, &task, err).await;
         return;
