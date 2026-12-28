@@ -1028,7 +1028,10 @@ fn sessiongraph_scans_cli_jsonl_and_readonly_vscdb_dedupes_and_extracts_work_rec
     // 3 CLI JSONL + 1 GUI-only (sid_cli in vscdb was deduplicated!)
     assert_eq!(rep1.discovered, 4, "rep1={rep1:?}");
     assert_eq!(rep1.added, 4);
-    assert!(rep1.failed.is_empty());
+    // Report only the corrupt workspace DB while keeping all JSONL and GUI sessions.
+    assert_eq!(rep1.sessions, 4);
+    assert_eq!(rep1.failed.len(), 1, "rep1={rep1:?}");
+    assert_eq!(rep1.failed[0].path, ws_corrupt.join("state.vscdb").to_string_lossy());
 
     // Second run skips unchanged
     let rep2 = engine.index(Default::default()).unwrap();

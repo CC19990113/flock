@@ -586,12 +586,19 @@ impl HarnessRuntimeAdapter for GrokRuntimeAdapter {
     ) -> Result<Vec<SessionRef>> {
         let mut refreshed = Vec::new();
         for sid in session_ids {
+            let stored = self
+                .store
+                .as_ref()
+                .and_then(|store| store.get_session(&peer.id, sid).ok().flatten());
             let busy = self.is_session_busy(&peer.id, sid);
-            if let Some(ref store) = self.store
-                && let Ok(Some(mut stored)) = store.get_session(&peer.id, sid)
-            {
+            if let Some(mut stored) = stored {
                 if busy {
                     stored.run_state = RunState::Busy;
+                } else if stored.run_state == RunState::Busy {
+                    // A Hub crash can leave Busy persisted after the dispatch guard is gone.
+                    stored.run_state = RunState::Idle;
+                    stored.stalled = false;
+                    stored.busy_since = None;
                 }
                 refreshed.push(stored);
                 continue;
@@ -1029,6 +1036,49 @@ mod tests {
 #[cfg(test)]
 mod busy_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn refresh_recovers_only_unowned_busy_sessions() {
+        let store = FlockStore::open_in_memory().unwrap();
+        let peer = store.get_peer(GROK_PEER_ID).unwrap().unwrap();
+        let adapter = GrokRuntimeAdapter::new().with_store(store.clone());
+        let mut ids = Vec::new();
+        for (sid, state) in [
+            ("stale", RunState::Busy),
+            ("active", RunState::Busy),
+            ("approval", RunState::WaitingApproval),
+            ("offline", RunState::Offline),
+        ] {
+            ids.push(sid.to_owned());
+            store
+                .upsert_session(&SessionRef {
+                    peer_id: peer.id.clone(),
+                    session_id: sid.to_owned(),
+                    title: None,
+                    workspace_path: None,
+                    run_state: state,
+                    updated_at: 42,
+                    summary: None,
+                    stalled: state == RunState::Busy,
+                    busy_since: (state == RunState::Busy).then_some(40),
+                })
+                .unwrap();
+        }
+        let _guard = adapter
+            .try_acquire_busy_guard(&peer.id, "active", None, false)
+            .unwrap();
+        let sessions = adapter.refresh_session_states(&peer, &ids).await.unwrap();
+        assert_eq!(sessions[0].run_state, RunState::Idle);
+        assert_eq!(sessions[0].busy_since, None);
+        assert!(!sessions[0].stalled);
+        assert_eq!(sessions[1].run_state, RunState::Busy);
+        assert_eq!(sessions[2].run_state, RunState::WaitingApproval);
+        assert_eq!(sessions[3].run_state, RunState::Offline);
+        // The Hub writes the refreshed state back before checking the queue.
+        store.upsert_session(&sessions[0]).unwrap();
+        assert!(adapter.is_session_idle(&peer, "stale").await.unwrap());
+        assert!(!adapter.is_session_idle(&peer, "active").await.unwrap());
+    }
 
     #[test]
     fn final_sid_cannot_release_another_dispatch() {

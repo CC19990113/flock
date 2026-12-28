@@ -1330,28 +1330,12 @@ pub fn open_sqlite_read_only(db_path: &Path) -> Option<Connection> {
     ok.then_some(conn)
 }
 
-fn sqlite_table_exists(conn: &Connection, table_name: &str) -> bool {
+fn sqlite_table_exists(conn: &Connection, table_name: &str) -> rusqlite::Result<bool> {
     conn.query_row(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1 LIMIT 1",
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
         [table_name],
-        |_| Ok(()),
+        |row| row.get(0),
     )
-    .is_ok()
-}
-
-fn sqlite_table_columns(conn: &Connection, table_name: &str) -> HashSet<String> {
-    let mut cols = HashSet::new();
-    let sql = format!("PRAGMA table_info({table_name})");
-    let Ok(mut stmt) = conn.prepare(&sql) else {
-        return cols;
-    };
-    let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(1)) else {
-        return cols;
-    };
-    for col in rows.flatten() {
-        cols.insert(col);
-    }
-    cols
 }
 
 fn value_ref_to_opt_string(v: ValueRef<'_>) -> Option<String> {
@@ -1364,6 +1348,24 @@ fn value_ref_to_opt_string(v: ValueRef<'_>) -> Option<String> {
     }
 }
 
+// Dropping an unreadable identity would make a damaged row look like a deletion.
+fn required_db_id(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<String> {
+    let value = row.get_ref(index)?;
+    let id = match value {
+        ValueRef::Text(bytes) | ValueRef::Blob(bytes) => {
+            std::str::from_utf8(bytes).ok().map(str::trim).map(str::to_owned)
+        }
+        _ => value_ref_to_opt_string(value),
+    };
+    id.filter(|id| !id.is_empty()).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(
+            index,
+            value.data_type(),
+            "missing or invalid CodeBuddy session ID".into(),
+        )
+    })
+}
+
 fn sqlite_timestamp_ms(v: ValueRef<'_>) -> Option<i64> {
     match v {
         ValueRef::Integer(i) => Some(normalize_epoch_ms(i)),
@@ -1373,192 +1375,189 @@ fn sqlite_timestamp_ms(v: ValueRef<'_>) -> Option<i64> {
     }
 }
 
-/// Reads `conversations` and `conversation_runtime_sources` from `codebuddy.db` strictly read-only.
+/// Best-effort entry point for callers that only use optional DB metadata.
+/// SessionGraph discovery uses [`scan::read_codebuddy_db_snapshot`] to retain failures.
 pub fn read_codebuddy_db_snapshot(db_path: &Path) -> CodeBuddyDbSnapshot {
-    let mut snap = CodeBuddyDbSnapshot::default();
-    let Some(conn) = open_sqlite_read_only(db_path) else {
-        return snap;
-    };
+    scan::read_codebuddy_db_snapshot(db_path).unwrap_or_default()
+}
 
-    if sqlite_table_exists(&conn, "conversations") {
-        let cols = sqlite_table_columns(&conn, "conversations");
-        let sel_display_cwd = if cols.contains("display_cwd") {
-            "display_cwd"
-        } else {
-            "NULL"
-        };
-        let sel_workspace_uri = if cols.contains("workspace_uri") {
-            "workspace_uri"
-        } else {
-            "NULL"
-        };
-        let sel_custom_title = if cols.contains("custom_title") {
-            "custom_title"
-        } else {
-            "NULL"
-        };
-        let sel_runtime_provider = if cols.contains("runtime_provider") {
-            "runtime_provider"
-        } else {
-            "NULL"
-        };
-        let sel_runtime_sid = if cols.contains("runtime_session_id") {
-            "runtime_session_id"
-        } else {
-            "NULL"
-        };
-        let where_clause = if cols.contains("deleted_at") {
-            "WHERE deleted_at IS NULL"
-        } else {
-            ""
-        };
-        let query = format!(
-            "SELECT id, workspace, {sel_display_cwd}, {sel_workspace_uri}, title, {sel_custom_title}, created_at, last_message_at, {sel_runtime_provider}, {sel_runtime_sid} FROM conversations {where_clause}"
-        );
-        if let Ok(mut stmt) = conn.prepare(&query)
-            && let Ok(rows) = stmt.query_map([], |row| {
-                let id = row.get_ref(0).ok().and_then(value_ref_to_opt_string);
-                let workspace = row.get_ref(1).ok().and_then(value_ref_to_opt_string);
-                let display_cwd = row.get_ref(2).ok().and_then(value_ref_to_opt_string);
-                let workspace_uri = row.get_ref(3).ok().and_then(value_ref_to_opt_string);
-                let title = row.get_ref(4).ok().and_then(value_ref_to_opt_string);
-                let custom_title = row.get_ref(5).ok().and_then(value_ref_to_opt_string);
-                let created_at = row
-                    .get_ref(6)
-                    .ok()
-                    .and_then(sqlite_timestamp_ms)
-                    .unwrap_or(0);
-                let last_message_at = row
-                    .get_ref(7)
-                    .ok()
-                    .and_then(sqlite_timestamp_ms)
-                    .unwrap_or(0);
-                let runtime_provider = row.get_ref(8).ok().and_then(value_ref_to_opt_string);
-                let runtime_session_id = row.get_ref(9).ok().and_then(value_ref_to_opt_string);
-                Ok((
-                    id,
-                    workspace,
-                    display_cwd,
-                    workspace_uri,
-                    title,
-                    custom_title,
-                    created_at,
-                    last_message_at,
-                    runtime_provider,
-                    runtime_session_id,
-                ))
-            })
-        {
-            for row in rows.flatten() {
-                let (
-                    Some(raw_id),
-                    workspace,
-                    display_cwd,
-                    workspace_uri,
-                    raw_title,
-                    raw_custom_title,
-                    created_at,
-                    last_message_at,
-                    runtime_provider,
-                    runtime_session_id,
-                ) = row
-                else {
-                    continue;
-                };
-                let id = raw_id.trim().to_owned();
-                if id.is_empty() {
-                    continue;
-                }
-                let cwd = display_cwd
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .or_else(|| {
-                        workspace
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned)
-                    })
-                    .or_else(|| workspace_uri.as_deref().and_then(parse_file_uri))
-                    .unwrap_or_default();
+/// Fallible reads for session discovery.
+pub mod scan {
+    use super::{CodeBuddyDbSnapshot, query_codebuddy_db_snapshot, sqlite_snapshot};
+    use flock_sessiongraph::{ScanHealth, ScanIssue};
+    use rusqlite::ErrorCode;
+    use std::{fs, io, path::Path, time::Duration};
 
-                let title = raw_custom_title
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .or_else(|| {
-                        raw_title
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned)
-                    });
+    pub(crate) fn codebuddy_scan_issue(path: &Path, error: io::Error) -> ScanIssue {
+        ScanIssue {
+            path: path.to_owned(),
+            health: flock_sessiongraph::scan::classify_scan_error(&error),
+            message: error.to_string(),
+        }
+    }
 
-                let runtime_provider = runtime_provider
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
-                let runtime_session_id = runtime_session_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
-
-                if let Some(ref rsid) = runtime_session_id {
-                    snap.runtime_to_conv_id
-                        .entry(rsid.clone())
-                        .or_insert_with(|| id.clone());
-                    snap.conv_to_runtime_id
-                        .entry(id.clone())
-                        .or_insert_with(|| rsid.clone());
-                }
-
-                let conv = CodeBuddyDbConversation {
-                    id: id.clone(),
-                    cwd,
-                    title,
-                    created_at,
-                    last_message_at: last_message_at.max(created_at),
-                    runtime_provider,
-                    runtime_session_id,
-                };
-                snap.by_id.insert(id, conv.clone());
-                snap.conversations.push(conv);
+    /// An absent optional DB is empty. A failed snapshot or query is incomplete.
+    pub fn read_codebuddy_db_snapshot(db_path: &Path) -> Result<CodeBuddyDbSnapshot, ScanIssue> {
+        match fs::symlink_metadata(db_path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(CodeBuddyDbSnapshot::default());
             }
+            Err(error) => return Err(codebuddy_scan_issue(db_path, error)),
+            Ok(_) => {}
         }
+        let conn = sqlite_snapshot::open(db_path).ok_or_else(|| {
+            codebuddy_scan_issue(
+                db_path,
+                io::Error::other("unable to open CodeBuddy SQLite snapshot"),
+            )
+        })?;
+        conn.busy_timeout(Duration::from_millis(50))
+            .and_then(|()| query_codebuddy_db_snapshot(&conn))
+            .map_err(|error| ScanIssue {
+                path: db_path.to_owned(),
+                health: match error.sqlite_error_code() {
+                    Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => {
+                        ScanHealth::SharingViolation
+                    }
+                    Some(
+                        ErrorCode::PermissionDenied | ErrorCode::AuthorizationForStatementDenied,
+                    ) => ScanHealth::PermissionDenied,
+                    _ => ScanHealth::IoError,
+                },
+                message: error.to_string(),
+            })
     }
+}
 
-    if sqlite_table_exists(&conn, "conversation_runtime_sources")
-        && let Ok(mut stmt) = conn.prepare(
-            "SELECT conversation_id, runtime_session_id FROM conversation_runtime_sources",
-        )
-        && let Ok(rows) = stmt.query_map([], |row| {
-            let cid = row.get_ref(0).ok().and_then(value_ref_to_opt_string);
-            let rsid = row.get_ref(1).ok().and_then(value_ref_to_opt_string);
-            Ok((cid, rsid))
-        })
-    {
-        for (cid, rsid) in rows.flatten() {
-            let Some(cid) = cid.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
-                continue;
-            };
-            let Some(rsid) = rsid.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
-                continue;
-            };
+fn query_codebuddy_db_snapshot(conn: &Connection) -> rusqlite::Result<CodeBuddyDbSnapshot> {
+    let mut snap = CodeBuddyDbSnapshot::default();
+    let mut columns = conn.prepare("PRAGMA table_info(conversations)")?;
+    let cols = columns
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<HashSet<_>>>()?;
+    let sel_display_cwd = if cols.contains("display_cwd") {
+        "display_cwd"
+    } else {
+        "NULL"
+    };
+    let sel_workspace_uri = if cols.contains("workspace_uri") {
+        "workspace_uri"
+    } else {
+        "NULL"
+    };
+    let sel_custom_title = if cols.contains("custom_title") {
+        "custom_title"
+    } else {
+        "NULL"
+    };
+    let sel_runtime_provider = if cols.contains("runtime_provider") {
+        "runtime_provider"
+    } else {
+        "NULL"
+    };
+    let sel_runtime_sid = if cols.contains("runtime_session_id") {
+        "runtime_session_id"
+    } else {
+        "NULL"
+    };
+    let where_clause = if cols.contains("deleted_at") {
+        "WHERE deleted_at IS NULL"
+    } else {
+        ""
+    };
+    let query = format!(
+        "SELECT id, workspace, {sel_display_cwd}, {sel_workspace_uri}, title, {sel_custom_title}, created_at, last_message_at, {sel_runtime_provider}, {sel_runtime_sid} FROM conversations {where_clause}"
+    );
+    let mut stmt = conn.prepare(&query)?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let id = required_db_id(row, 0)?;
+        let workspace = value_ref_to_opt_string(row.get_ref(1)?);
+        let display_cwd = value_ref_to_opt_string(row.get_ref(2)?);
+        let workspace_uri = value_ref_to_opt_string(row.get_ref(3)?);
+        let raw_title = value_ref_to_opt_string(row.get_ref(4)?);
+        let raw_custom_title = value_ref_to_opt_string(row.get_ref(5)?);
+        let created_at = sqlite_timestamp_ms(row.get_ref(6)?).unwrap_or(0);
+        let last_message_at = sqlite_timestamp_ms(row.get_ref(7)?).unwrap_or(0);
+        let runtime_provider = value_ref_to_opt_string(row.get_ref(8)?);
+        let runtime_session_id = value_ref_to_opt_string(row.get_ref(9)?);
+        let cwd = display_cwd
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                workspace
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+            .or_else(|| workspace_uri.as_deref().and_then(parse_file_uri))
+            .unwrap_or_default();
+
+        let title = raw_custom_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                raw_title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            });
+
+        let runtime_provider = runtime_provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let runtime_session_id = runtime_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        if let Some(ref rsid) = runtime_session_id {
             snap.runtime_to_conv_id
-                .entry(rsid.to_owned())
-                .or_insert_with(|| cid.to_owned());
+                .entry(rsid.clone())
+                .or_insert_with(|| id.clone());
             snap.conv_to_runtime_id
-                .entry(cid.to_owned())
-                .or_insert_with(|| rsid.to_owned());
+                .entry(id.clone())
+                .or_insert_with(|| rsid.clone());
+        }
+
+        let conv = CodeBuddyDbConversation {
+            id: id.clone(),
+            cwd,
+            title,
+            created_at,
+            last_message_at: last_message_at.max(created_at),
+            runtime_provider,
+            runtime_session_id,
+        };
+        snap.by_id.insert(id, conv.clone());
+        snap.conversations.push(conv);
+    }
+
+    if sqlite_table_exists(conn, "conversation_runtime_sources")? {
+        let mut stmt = conn.prepare(
+            "SELECT conversation_id, runtime_session_id FROM conversation_runtime_sources",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let cid = required_db_id(row, 0)?;
+            let rsid = required_db_id(row, 1)?;
+            snap.runtime_to_conv_id
+                .entry(rsid.clone())
+                .or_insert_with(|| cid.clone());
+            snap.conv_to_runtime_id.entry(cid).or_insert(rsid);
         }
     }
 
-    snap
+    Ok(snap)
 }
 
 /// Reads the raw conversation row for `conv_id` from `codebuddy.db` strictly read-only.
@@ -1574,7 +1573,7 @@ pub fn read_codebuddy_db_raw_event(
     let Some(conn) = open_sqlite_read_only(db_path) else {
         return Ok(None);
     };
-    if !sqlite_table_exists(&conn, "conversations") {
+    if !sqlite_table_exists(&conn, "conversations").map_err(|error| error.to_string())? {
         return Ok(None);
     }
     let mut cols: Vec<String> = Vec::new();
