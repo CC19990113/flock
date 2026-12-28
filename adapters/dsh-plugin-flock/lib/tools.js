@@ -6,12 +6,15 @@
  * - `flock_roster`
  * - `flock_list_sessions`
  * - `flock_send` (extracts `from_session` from `exec.agent` so replies route back)
+ * - `flock_wait_inbox`
  * - `flock_room_history`
  * - `flock_sessiongraph`
+ * - `flock_memory`
  * - `flock_mcp_list`
  * - `flock_mcp_schema`
  * - `flock_mcp_call`
  * - `flock_goal`
+ * - `flock_worktree`
  * - `flock_workspace`
  *
  * @module dsh-plugin-flock/tools
@@ -68,12 +71,38 @@ async function requestJson(fetchImpl, url, init, authTokenOverride, timeoutMs = 
     const { signal, cleanup } = combineAbortSignals(init.signal ?? undefined, effectiveTimeoutMs);
     let response;
     let text;
+    let errorDetail;
     try {
         response = await fetchImpl(url, { ...init, headers, signal });
         if (response.ok)
             text = await response.text();
         else {
-            await response.body?.cancel().catch(() => { });
+            if ([400, 403, 404, 409, 422].includes(response.status)) {
+                const errorText = await response.text().catch(() => '');
+                if (errorText) {
+                    try {
+                        const body = JSON.parse(errorText);
+                        for (const key of ['error', 'message', 'detail']) {
+                            if (typeof body[key] === 'string' && body[key].trim()) {
+                                errorDetail = body[key].trim();
+                                break;
+                            }
+                        }
+                    }
+                    catch {
+                        // Keep the generic status error for non-JSON responses.
+                    }
+                    if (errorDetail === undefined &&
+                        (response.status === 403 || response.status === 409) &&
+                        errorText.trim().length <= 300 &&
+                        !/<\s*\/?\s*html\b|<!doctype\b/i.test(errorText)) {
+                        errorDetail = errorText.trim();
+                    }
+                }
+            }
+            else {
+                await response.body?.cancel().catch(() => { });
+            }
             text = '';
         }
     }
@@ -85,8 +114,17 @@ async function requestJson(fetchImpl, url, init, authTokenOverride, timeoutMs = 
     finally {
         cleanup();
     }
-    if (!response.ok)
+    if (!response.ok) {
+        if (errorDetail !== undefined) {
+            const forceHint = response.status === 409 &&
+                /dirty|unmerged|uncommitted|untracked/i.test(errorDetail) &&
+                !/force\s*[:=]/i.test(errorDetail)
+                ? ' Pass force: true to discard the worktree changes.'
+                : '';
+            throw new Error(`Flock HTTP ${response.status}: ${errorDetail}${forceHint}`);
+        }
         throw new Error(`Flock HTTP ${response.status}`);
+    }
     if (!text)
         return null;
     try {
@@ -107,6 +145,34 @@ function readOptionalTrimmedString(value) {
         return undefined;
     const trimmed = value.trim();
     return trimmed.length > 0 ? trimmed : undefined;
+}
+function firstDefined(args, ...keys) {
+    for (const key of keys) {
+        if (args[key] !== undefined && args[key] !== null)
+            return args[key];
+    }
+    return undefined;
+}
+function readAliasedOptionalString(args, ...keys) {
+    return readOptionalTrimmedString(firstDefined(args, ...keys));
+}
+function appendQueryValue(params, key, value, options = {}) {
+    if (typeof value === 'string') {
+        const next = options.trimString === false ? value : value.trim();
+        if (next)
+            params.set(key, next);
+        return;
+    }
+    if (typeof value === 'number' && Number.isFinite(value)) {
+        params.set(key, options.integer === false ? String(value) : String(Math.floor(value)));
+        return;
+    }
+    if (typeof value === 'boolean')
+        params.set(key, String(value));
+}
+function withQuery(path, params) {
+    const query = params.toString();
+    return query ? `${path}?${query}` : path;
 }
 function normalizeTargets(raw) {
     if (!Array.isArray(raw) || raw.length === 0) {
@@ -719,6 +785,414 @@ export function createFlockToolDefinitions(options = {}) {
             }, 'flock_sessiongraph');
         },
     };
+    const memoryTool = {
+        name: 'flock_memory',
+        description: 'Progressive SessionGraph retrieval and local Markdown Vault access. Actions index, timeline, details, evidence, context, vault_list, vault_save, vault_delete, vault_consolidate, and vault_maintain use the Hub REST routes directly. Convenience aliases vault_read/get, vault_write, vault_edit, and vault_move map to the corresponding Vault GET or POST route.',
+        parameters: {
+            type: 'object',
+            properties: {
+                action: {
+                    type: 'string',
+                    enum: [
+                        'index',
+                        'timeline',
+                        'details',
+                        'evidence',
+                        'context',
+                        'vault_list',
+                        'vault_save',
+                        'vault_delete',
+                        'vault_consolidate',
+                        'vault_maintain',
+                        'vault_read',
+                        'vault_get',
+                        'vault_write',
+                        'vault_edit',
+                        'vault_move',
+                    ],
+                    description: 'SessionGraph action or Vault action. index defaults to compact recall cards. vault_read/get read the Vault, and vault_write/edit/move save through the Vault upsert route.',
+                },
+                query: { type: 'string' },
+                mode: { type: 'string', enum: ['cards', 'search'] },
+                session_id: { type: 'string' },
+                sessionId: { type: 'string' },
+                seq: { type: 'integer' },
+                around_seq: { type: 'integer' },
+                aroundSeq: { type: 'integer' },
+                start_seq: { type: 'integer' },
+                startSeq: { type: 'integer' },
+                end_seq: { type: 'integer' },
+                endSeq: { type: 'integer' },
+                before_seq: { type: 'integer' },
+                beforeSeq: { type: 'integer' },
+                since: { type: 'integer' },
+                after: { type: 'integer' },
+                until: { type: 'integer' },
+                before: { type: 'integer' },
+                window_before: { type: 'integer' },
+                windowBefore: { type: 'integer' },
+                window_after: { type: 'integer' },
+                windowAfter: { type: 'integer' },
+                window_turns: { type: 'integer' },
+                windowTurns: { type: 'integer' },
+                max_chars: { type: 'integer' },
+                maxChars: { type: 'integer' },
+                max_snippet_chars: { type: 'integer' },
+                maxSnippetChars: { type: 'integer' },
+                fold_tools: { type: 'boolean' },
+                foldTools: { type: 'boolean' },
+                limit: { type: 'integer' },
+                offset: { type: 'integer' },
+                depth: { type: 'integer' },
+                workspace: { type: 'string' },
+                source: { type: 'string' },
+                sources: { type: 'array', items: { type: 'string' } },
+                node: { type: 'string' },
+                kinds: { type: 'array', items: { type: 'string' } },
+                dedupe_by_session: { type: 'boolean' },
+                dedupeBySession: { type: 'boolean' },
+                has_errors: { type: 'boolean' },
+                hasErrors: { type: 'boolean' },
+                file: { type: 'string' },
+                force: { type: 'boolean' },
+                scope: { type: 'string', enum: ['global', 'workspace', 'agent', 'shared'] },
+                type: { type: 'string', enum: ['user', 'feedback', 'project', 'reference'] },
+                kind: { type: 'string', enum: ['user', 'feedback', 'project', 'reference'] },
+                agent: { type: 'string' },
+                id: { type: 'string' },
+                title: { type: 'string' },
+                content: { type: 'string' },
+                body: { type: 'string' },
+                tags: { type: 'array', items: { type: 'string' } },
+                draft: { type: 'boolean' },
+                isDraft: { type: 'boolean' },
+                is_draft: { type: 'boolean' },
+                if_match: { type: 'string' },
+                ifMatch: { type: 'string' },
+                'If-Match': { type: 'string' },
+                stale_only: { type: 'boolean' },
+                staleOnly: { type: 'boolean' },
+                staleness_days: { type: 'integer' },
+                stalenessDays: { type: 'integer' },
+                dry_run: { type: 'boolean' },
+                dryRun: { type: 'boolean' },
+                prune_stale: { type: 'boolean' },
+                pruneStale: { type: 'boolean' },
+                prune_stale_drafts: { type: 'boolean' },
+                pruneStaleDrafts: { type: 'boolean' },
+                maintenance_action: {
+                    type: 'string',
+                    description: 'Maintenance action: quick_check | vacuum | prune | prune_drafts.',
+                },
+                maintenanceAction: {
+                    type: 'string',
+                    description: 'Maintenance action: quick_check | vacuum | prune | prune_drafts.',
+                },
+                days: { type: 'integer' },
+                max_mb: { type: 'integer' },
+                maxMb: { type: 'integer' },
+                maxMB: { type: 'integer' },
+                max_tokens: { type: 'integer' },
+                maxTokens: { type: 'integer' },
+            },
+            required: ['action'],
+            additionalProperties: false,
+        },
+        output: {
+            schema: { type: 'object', additionalProperties: true },
+            render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
+        },
+        execute: async (args, exec) => {
+            const action = readRequiredString(args.action, 'action').toLowerCase();
+            const pick = (...keys) => firstDefined(args, ...keys);
+            const copy = (payload, key, ...keys) => {
+                const value = pick(...keys);
+                if (value !== undefined && value !== null)
+                    payload[key] = value;
+            };
+            const graphAction = action === 'index' || action === 'timeline' || action === 'details' || action === 'evidence';
+            if (graphAction) {
+                let operation;
+                if (action === 'index') {
+                    const mode = readAliasedOptionalString(args, 'mode') ?? 'cards';
+                    if (mode !== 'cards' && mode !== 'search') {
+                        throw new Error('index mode must be cards or search');
+                    }
+                    operation = mode === 'cards' ? 'recall' : 'search';
+                }
+                else {
+                    operation = action === 'timeline' ? 'timeline' : action === 'details' ? 'session' : 'event';
+                }
+                const payload = { operation };
+                copy(payload, 'query', 'query');
+                copy(payload, 'session_id', 'session_id', 'sessionId');
+                copy(payload, 'seq', 'seq');
+                copy(payload, 'around_seq', 'around_seq', 'aroundSeq');
+                copy(payload, 'start_seq', 'start_seq', 'startSeq');
+                copy(payload, 'end_seq', 'end_seq', 'endSeq');
+                copy(payload, 'before_seq', 'before_seq', 'beforeSeq');
+                copy(payload, 'since', 'since', 'after');
+                copy(payload, 'until', 'until', 'before');
+                copy(payload, 'window_before', 'window_before', 'windowBefore');
+                copy(payload, 'window_after', 'window_after', 'windowAfter');
+                copy(payload, 'window_turns', 'window_turns', 'windowTurns');
+                copy(payload, 'max_chars', 'max_chars', 'maxChars');
+                copy(payload, 'max_snippet_chars', 'max_snippet_chars', 'maxSnippetChars');
+                copy(payload, 'fold_tools', 'fold_tools', 'foldTools');
+                copy(payload, 'limit', 'limit');
+                copy(payload, 'offset', 'offset');
+                copy(payload, 'depth', 'depth');
+                copy(payload, 'workspace', 'workspace');
+                copy(payload, 'source', 'source');
+                copy(payload, 'sources', 'sources');
+                copy(payload, 'node', 'node');
+                copy(payload, 'kinds', 'kinds');
+                copy(payload, 'dedupe_by_session', 'dedupe_by_session', 'dedupeBySession');
+                copy(payload, 'has_errors', 'has_errors', 'hasErrors');
+                copy(payload, 'file', 'file');
+                copy(payload, 'force', 'force');
+                if (action === 'details') {
+                    if (payload.around_seq === undefined && payload.seq !== undefined) {
+                        payload.around_seq = payload.seq;
+                    }
+                    if (payload.fold_tools === undefined)
+                        payload.fold_tools = true;
+                    if (payload.max_chars === undefined)
+                        payload.max_chars = 10_000;
+                }
+                return await fetchJson(`${httpUrl}/api/v1/sessiongraph/query`, {
+                    method: 'POST',
+                    headers: { 'content-type': 'application/json' },
+                    body: JSON.stringify(payload),
+                    signal: exec.signal,
+                }, 'flock_memory');
+            }
+            const vaultRead = action === 'context' || action === 'vault_list' || action === 'vault_read' || action === 'vault_get';
+            if (vaultRead) {
+                if (action === 'context') {
+                    const params = new URLSearchParams();
+                    appendQueryValue(params, 'workspace', pick('workspace'));
+                    appendQueryValue(params, 'agent', pick('agent'));
+                    appendQueryValue(params, 'query', pick('query'));
+                    appendQueryValue(params, 'limit', pick('limit'));
+                    appendQueryValue(params, 'max_tokens', pick('max_tokens', 'maxTokens'));
+                    return await fetchJson(withQuery(`${httpUrl}/api/v1/sessiongraph/context`, params), { method: 'GET', signal: exec.signal }, 'flock_memory');
+                }
+                const params = new URLSearchParams();
+                appendQueryValue(params, 'id', pick('id'));
+                appendQueryValue(params, 'offset', pick('offset'));
+                appendQueryValue(params, 'scope', pick('scope'));
+                appendQueryValue(params, 'type', pick('type', 'kind'));
+                appendQueryValue(params, 'workspace', pick('workspace'));
+                appendQueryValue(params, 'agent', pick('agent'));
+                appendQueryValue(params, 'query', pick('query'));
+                appendQueryValue(params, 'stale_only', pick('stale_only', 'staleOnly'));
+                appendQueryValue(params, 'staleness_days', pick('staleness_days', 'stalenessDays'));
+                appendQueryValue(params, 'limit', pick('limit'));
+                return await fetchJson(withQuery(`${httpUrl}/api/v1/sessiongraph/vault`, params), { method: 'GET', signal: exec.signal }, 'flock_memory');
+            }
+            const ifMatch = readAliasedOptionalString(args, 'if_match', 'ifMatch', 'If-Match');
+            const conditionalHeaders = () => ({
+                ...(ifMatch !== undefined ? { 'If-Match': ifMatch } : {}),
+            });
+            if (action === 'vault_save' || action === 'vault_write' || action === 'vault_edit' || action === 'vault_move') {
+                const id = readAliasedOptionalString(args, 'id');
+                if ((action === 'vault_edit' || action === 'vault_move') && id === undefined) {
+                    throw new Error(`${action} requires id`);
+                }
+                const kind = readAliasedOptionalString(args, 'type', 'kind');
+                if (kind === undefined)
+                    throw new Error(`${action} requires type`);
+                const content = pick('content', 'body');
+                if (typeof content !== 'string' || !content.trim()) {
+                    throw new Error(`${action} requires non-empty content`);
+                }
+                const payload = {
+                    scope: readAliasedOptionalString(args, 'scope') ?? 'global',
+                    type: kind,
+                    content,
+                };
+                copy(payload, 'id', 'id');
+                copy(payload, 'title', 'title');
+                copy(payload, 'workspace', 'workspace');
+                copy(payload, 'agent', 'agent');
+                copy(payload, 'tags', 'tags');
+                copy(payload, 'draft', 'draft', 'isDraft', 'is_draft');
+                copy(payload, 'staleness_days', 'staleness_days', 'stalenessDays');
+                return await fetchJson(`${httpUrl}/api/v1/sessiongraph/vault`, {
+                    method: 'POST',
+                    headers: { 'content-type': 'application/json', ...conditionalHeaders() },
+                    body: JSON.stringify(payload),
+                    signal: exec.signal,
+                }, 'flock_memory');
+            }
+            if (action === 'vault_delete') {
+                const id = readRequiredString(args.id, 'id');
+                const params = new URLSearchParams();
+                appendQueryValue(params, 'scope', pick('scope'));
+                appendQueryValue(params, 'workspace', pick('workspace'));
+                appendQueryValue(params, 'agent', pick('agent'));
+                return await fetchJson(withQuery(`${httpUrl}/api/v1/sessiongraph/vault/${encodeURIComponent(id)}`, params), {
+                    method: 'DELETE',
+                    headers: conditionalHeaders(),
+                    signal: exec.signal,
+                }, 'flock_memory');
+            }
+            if (action === 'vault_consolidate') {
+                const payload = {};
+                copy(payload, 'scope', 'scope');
+                copy(payload, 'type', 'type', 'kind');
+                copy(payload, 'workspace', 'workspace');
+                copy(payload, 'agent', 'agent');
+                copy(payload, 'query', 'query');
+                copy(payload, 'id', 'id');
+                copy(payload, 'stale_only', 'stale_only', 'staleOnly');
+                copy(payload, 'staleness_days', 'staleness_days', 'stalenessDays');
+                copy(payload, 'dry_run', 'dry_run', 'dryRun');
+                copy(payload, 'prune_stale', 'prune_stale', 'pruneStale', 'prune_stale_drafts', 'pruneStaleDrafts');
+                return await fetchJson(`${httpUrl}/api/v1/sessiongraph/vault/consolidate`, {
+                    method: 'POST',
+                    headers: { 'content-type': 'application/json', ...conditionalHeaders() },
+                    body: JSON.stringify(payload),
+                    signal: exec.signal,
+                }, 'flock_memory');
+            }
+            if (action === 'vault_maintain') {
+                const maintenanceAction = readAliasedOptionalString(args, 'maintenance_action', 'maintenanceAction');
+                if (maintenanceAction === undefined) {
+                    throw new Error('vault_maintain requires maintenance_action');
+                }
+                const payload = { action: maintenanceAction };
+                copy(payload, 'days', 'days');
+                copy(payload, 'max_mb', 'max_mb', 'maxMb', 'maxMB');
+                copy(payload, 'dry_run', 'dry_run', 'dryRun');
+                return await fetchJson(`${httpUrl}/api/v1/sessiongraph/maintenance`, {
+                    method: 'POST',
+                    headers: { 'content-type': 'application/json' },
+                    body: JSON.stringify(payload),
+                    signal: exec.signal,
+                }, 'flock_memory');
+            }
+            throw new Error(`unsupported flock_memory action '${action}'`);
+        },
+    };
+    const worktreeTool = {
+        name: 'flock_worktree',
+        description: 'Manage local Git worktrees with operation create, list, status, merge, remove, or gc. Remove preserves backend dirty and unmerged conflict messages and accepts force=true to discard changes.',
+        parameters: {
+            type: 'object',
+            properties: {
+                operation: {
+                    type: 'string',
+                    enum: ['create', 'list', 'status', 'merge', 'remove', 'gc'],
+                },
+                id: { type: 'string' },
+                repo_root: { type: 'string' },
+                name: { type: 'string' },
+                branch: { type: 'string' },
+                base_ref: { type: 'string' },
+                into_branch: { type: 'string' },
+                path: { type: 'string' },
+                sparse_paths: { type: 'array', items: { type: 'string' } },
+                artifact_mode: { type: 'string', enum: ['cow', 'symlink', 'shared', 'skip'] },
+                no_artifacts: { type: 'boolean' },
+                ttl_secs: { type: 'integer' },
+                room_id: { type: 'string' },
+                goal_id: { type: 'string' },
+                session_id: { type: 'string' },
+                ff_only: { type: 'boolean' },
+                force: { type: 'boolean' },
+                keep_branch: { type: 'boolean' },
+                dry_run: { type: 'boolean' },
+                merged_only: { type: 'boolean' },
+            },
+            required: ['operation'],
+            additionalProperties: false,
+        },
+        output: {
+            schema: { type: 'object', additionalProperties: true },
+            render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
+        },
+        execute: async (args, exec) => {
+            const operation = readRequiredString(args.operation, 'operation').toLowerCase();
+            const pick = (...keys) => firstDefined(args, ...keys);
+            const copy = (payload, key, ...keys) => {
+                const value = pick(...keys);
+                if (value !== undefined && value !== null)
+                    payload[key] = value;
+            };
+            const query = (...entries) => {
+                const params = new URLSearchParams();
+                for (const [key, value] of entries)
+                    appendQueryValue(params, key, value);
+                return params;
+            };
+            if (operation === 'create') {
+                const repoRoot = readRequiredString(args.repo_root, 'repo_root');
+                const name = readRequiredString(args.name, 'name');
+                const payload = { repo_root: repoRoot, name };
+                copy(payload, 'branch', 'branch');
+                copy(payload, 'base_ref', 'base_ref');
+                copy(payload, 'path', 'path');
+                copy(payload, 'sparse_paths', 'sparse_paths');
+                const artifactMode = readAliasedOptionalString(args, 'artifact_mode');
+                if (artifactMode !== undefined) {
+                    if (!['cow', 'symlink', 'shared', 'skip'].includes(artifactMode)) {
+                        throw new Error('artifact_mode must be cow, symlink, shared, or skip');
+                    }
+                    payload.artifact_mode = artifactMode;
+                }
+                copy(payload, 'no_artifacts', 'no_artifacts');
+                copy(payload, 'ttl_secs', 'ttl_secs');
+                copy(payload, 'room_id', 'room_id');
+                copy(payload, 'goal_id', 'goal_id');
+                copy(payload, 'session_id', 'session_id');
+                return await fetchJson(`${httpUrl}/api/v1/worktrees`, {
+                    method: 'POST',
+                    headers: { 'content-type': 'application/json' },
+                    body: JSON.stringify(payload),
+                    signal: exec.signal,
+                }, 'flock_worktree');
+            }
+            if (operation === 'list') {
+                return await fetchJson(withQuery(`${httpUrl}/api/v1/worktrees`, query(['repo_root', pick('repo_root')], ['room_id', pick('room_id')], ['goal_id', pick('goal_id')])), { method: 'GET', signal: exec.signal }, 'flock_worktree');
+            }
+            if (operation === 'status') {
+                const id = readRequiredString(args.id, 'id');
+                return await fetchJson(withQuery(`${httpUrl}/api/v1/worktrees/${encodeURIComponent(id)}`, query(['repo_root', pick('repo_root')])), { method: 'GET', signal: exec.signal }, 'flock_worktree');
+            }
+            if (operation === 'merge') {
+                const id = readRequiredString(args.id, 'id');
+                const payload = { ff_only: pick('ff_only') ?? false };
+                copy(payload, 'into_branch', 'into_branch');
+                return await fetchJson(withQuery(`${httpUrl}/api/v1/worktrees/${encodeURIComponent(id)}/merge`, query(['repo_root', pick('repo_root')])), {
+                    method: 'POST',
+                    headers: { 'content-type': 'application/json' },
+                    body: JSON.stringify(payload),
+                    signal: exec.signal,
+                }, 'flock_worktree');
+            }
+            if (operation === 'remove') {
+                const id = readRequiredString(args.id, 'id');
+                return await fetchJson(withQuery(`${httpUrl}/api/v1/worktrees/${encodeURIComponent(id)}`, query(['repo_root', pick('repo_root')], ['force', pick('force')], ['keep_branch', pick('keep_branch')])), { method: 'DELETE', signal: exec.signal }, 'flock_worktree');
+            }
+            if (operation === 'gc') {
+                const payload = {
+                    dry_run: pick('dry_run') ?? false,
+                    merged_only: pick('merged_only') ?? false,
+                };
+                copy(payload, 'repo_root', 'repo_root');
+                copy(payload, 'ttl_secs', 'ttl_secs');
+                return await fetchJson(`${httpUrl}/api/v1/worktrees/gc`, {
+                    method: 'POST',
+                    headers: { 'content-type': 'application/json' },
+                    body: JSON.stringify(payload),
+                    signal: exec.signal,
+                }, 'flock_worktree');
+            }
+            throw new Error(`unsupported flock_worktree operation '${operation}'`);
+        },
+    };
     const postMcpGateway = (path, payload, toolName, signal) => fetchJson(`${httpUrl}${path}`, {
         method: 'POST',
         headers: {
@@ -1183,6 +1657,8 @@ export function createFlockToolDefinitions(options = {}) {
         mcpSchemaTool,
         mcpCallTool,
         goalTool,
+        memoryTool,
+        worktreeTool,
         workspaceTool,
     ];
 }
