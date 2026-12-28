@@ -8,6 +8,8 @@ import {
   Loader2,
   Terminal,
 } from "lucide-react";
+import { normalizeSteps, toggleStep, type StepExpansion, validStep } from "../features/rooms/record/model";
+import { recordMessages } from "../features/rooms/record/view/messages";
 import { api } from "../api";
 import { fmt } from "../i18n";
 import { usePreferences } from "../PreferencesContext";
@@ -21,61 +23,6 @@ interface WorkRecordPanelProps {
   steps?: WorkRecordStep[];
 }
 
-function mergeToolResults(rawSteps: WorkRecordStep[]): WorkRecordStep[] {
-  const merged: WorkRecordStep[] = [];
-  const callIndexById = new Map<string, number>();
-
-  for (const step of rawSteps) {
-    if (step.kind === "tool_call") {
-      const idx = merged.length;
-      merged.push({ ...step });
-      if (step.call_id) {
-        callIndexById.set(step.call_id, idx);
-      }
-      continue;
-    }
-
-    if (step.kind === "tool_result") {
-      if (step.call_id && callIndexById.has(step.call_id)) {
-        const idx = callIndexById.get(step.call_id)!;
-        const target = merged[idx];
-        merged[idx] = {
-          ...target,
-          tool_output: step.tool_output ?? target.tool_output,
-          is_error: step.is_error ?? target.is_error,
-        };
-        continue;
-      }
-      // Also attach to the most recent unmatched tool_call with same tool_name if call_id absent
-      if (!step.call_id && step.tool_name) {
-        let matchedIdx = -1;
-        for (let i = merged.length - 1; i >= 0; i--) {
-          if (
-            merged[i].kind === "tool_call" &&
-            merged[i].tool_name === step.tool_name &&
-            merged[i].tool_output == null
-          ) {
-            matchedIdx = i;
-            break;
-          }
-        }
-        if (matchedIdx !== -1) {
-          merged[matchedIdx] = {
-            ...merged[matchedIdx],
-            tool_output: step.tool_output ?? merged[matchedIdx].tool_output,
-            is_error: step.is_error ?? merged[matchedIdx].is_error,
-          };
-          continue;
-        }
-      }
-    }
-
-    merged.push({ ...step });
-  }
-
-  return merged;
-}
-
 export const WorkRecordPanel: React.FC<WorkRecordPanelProps> = (props) => (
   <RecordDetails key={JSON.stringify([props.roomId, props.messageId])} {...props} />
 );
@@ -86,18 +33,19 @@ const RecordDetails: React.FC<WorkRecordPanelProps> = ({
   streaming,
   steps: propSteps,
 }) => {
-  const { t } = usePreferences();
+  const { t, resolvedLocale } = usePreferences();
+  const labels = recordMessages[resolvedLocale];
   const [expanded, setExpanded] = useState<boolean>(streaming);
   const [loading, setLoading] = useState(false);
   const [fetched, setFetched] = useState<MessageWorkRecordResponse | null>(null);
   const [fetchError, setFetchError] = useState<string | null>(null);
-  const [openDetails, setOpenDetails] = useState<Record<number, boolean>>({});
+  const [openDetails, setOpenDetails] = useState<StepExpansion>({});
 
   const effectiveSteps = useMemo(() => {
     const raw =
       propSteps && propSteps.length > 0 ? propSteps : fetched?.steps ?? [];
-    return mergeToolResults(raw);
-  }, [propSteps, fetched]);
+    return normalizeSteps(raw, streaming);
+  }, [propSteps, fetched, streaming]);
 
   const needsHistory = expanded && !streaming && !propSteps?.length && !fetched;
   useEffect(() => {
@@ -111,15 +59,19 @@ const RecordDetails: React.FC<WorkRecordPanelProps> = ({
     setLoading(true);
     setFetchError(null);
     void api.getMessageWorkRecord(roomId, messageId, { signal })
-      .then(res => { if (!signal.aborted) setFetched(res); })
+      .then(res => {
+        if (signal.aborted) return;
+        if (!res || typeof res.available !== "boolean" || !Array.isArray(res.steps) ||
+            !res.steps.every(validStep) || (res.note != null && typeof res.note !== "string")) {
+          setFetchError(labels.invalid);
+          return;
+        }
+        setFetched(res);
+      })
       .catch(err => { if (!signal.aborted) setFetchError(String(err)); })
       .finally(() => { if (!signal.aborted) setLoading(false); });
     return () => controller.abort();
-  }, [roomId, messageId, needsHistory]);
-
-  const toggleDetail = (idx: number) => {
-    setOpenDetails((prev) => ({ ...prev, [idx]: !prev[idx] }));
-  };
+  }, [roomId, messageId, needsHistory, labels.invalid]);
 
   if (streaming && effectiveSteps.length === 0) {
     return null;
@@ -171,27 +123,31 @@ const RecordDetails: React.FC<WorkRecordPanelProps> = ({
             </div>
           )}
 
-          {effectiveSteps.map((step, idx) => {
+          {effectiveSteps.map(step => {
+            const detailOpen = openDetails[step.key] ?? step.defaultOpen;
+            const toggle = () => setOpenDetails(prev => toggleStep(prev, step));
+            if (step.kind === "text") {
+              return <div key={step.key} className="work-step"
+                style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{step.text}</div>;
+            }
             if (step.kind === "thinking") {
-              const isLast = streaming && idx === effectiveSteps.length - 1;
+              const isLast = step.defaultOpen;
               const trimmedText = step.text?.trim() ?? "";
               const hasDetails = trimmedText.length > 0;
-              const detailOpen =
-                openDetails[idx] ?? (streaming && isLast);
               const previewLine =
                 !detailOpen && hasDetails
-                  ? trimmedText.replace(/\s+/g, " ")
+                  ? trimmedText.slice(0, 160).replace(/\s+/g, " ")
                   : "";
 
               return (
                 <div
-                  key={`think-${step.seq}-${idx}`}
+                  key={step.key}
                   className="work-step work-step-thinking"
                 >
                   <button
                     type="button"
                     className="work-step-tool-head"
-                    onClick={() => hasDetails && toggleDetail(idx)}
+                    onClick={toggle}
                     disabled={!hasDetails}
                     aria-expanded={hasDetails ? detailOpen : undefined}
                   >
@@ -225,18 +181,17 @@ const RecordDetails: React.FC<WorkRecordPanelProps> = ({
               const hasOutput = step.tool_output !== undefined && step.tool_output !== null;
               const isErr = step.is_error === true;
               const hasDetails = Boolean(step.tool_input || hasOutput);
-              const detailOpen =
-                openDetails[idx] ?? (streaming && idx === effectiveSteps.length - 1);
 
               return (
                 <div
-                  key={`tool-${step.call_id ?? step.seq}-${idx}`}
+                  key={step.key}
                   className={`work-step work-step-tool ${isErr ? "is-error" : ""}`}
                 >
                   <button
                     type="button"
                     className="work-step-tool-head"
-                    onClick={() => hasDetails && toggleDetail(idx)}
+                    onClick={toggle}
+                    aria-expanded={hasDetails ? detailOpen : undefined}
                     disabled={!hasDetails}
                   >
                     <Terminal size={12} />
@@ -244,7 +199,7 @@ const RecordDetails: React.FC<WorkRecordPanelProps> = ({
                       {step.tool_name || t.rooms.workRecord.toolCall}
                     </span>
                     <span className="work-step-tool-status">
-                      {!hasOutput && streaming ? (
+                      {!hasOutput && streaming && !isErr ? (
                         <Loader2 size={12} className="spin" />
                       ) : isErr ? (
                         <AlertCircle size={12} className="status-err" />
@@ -279,7 +234,7 @@ const RecordDetails: React.FC<WorkRecordPanelProps> = ({
                             {t.rooms.workRecord.output}
                           </div>
                           <pre className="work-step-code">
-                            {step.tool_output || "(empty)"}
+                            {step.tool_output || labels.emptyValue}
                           </pre>
                         </div>
                       )}
@@ -293,7 +248,7 @@ const RecordDetails: React.FC<WorkRecordPanelProps> = ({
               const isErr = step.is_error === true;
               return (
                 <div
-                  key={`res-${step.seq}-${idx}`}
+                  key={step.key}
                   className={`work-step work-step-tool ${isErr ? "is-error" : ""}`}
                 >
                   <div className="work-step-head">

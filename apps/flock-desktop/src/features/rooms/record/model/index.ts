@@ -1,5 +1,13 @@
 import type { WorkRecordStep } from "../../../../types";
 
+export function validStep(step: WorkRecordStep) {
+  return step != null && Number.isFinite(step.seq) && Number.isFinite(step.time) &&
+    ["thinking", "text", "tool_call", "tool_result"].includes(step.kind) &&
+    [step.text, step.call_id, step.tool_name, step.tool_input, step.tool_output]
+      .every(value => value == null || typeof value === "string") &&
+    (step.is_error == null || typeof step.is_error === "boolean");
+}
+
 export type NormalizedStep = Readonly<WorkRecordStep & {
   key: string;
   defaultOpen: boolean;
@@ -24,10 +32,6 @@ function withResult(call: WorkRecordStep, result: WorkRecordStep): WorkRecordSte
 }
 
 function mergeTool(previous: WorkRecordStep, step: WorkRecordStep): WorkRecordStep {
-  if (previous.kind !== step.kind) {
-    return step.kind === "tool_result" ? withResult(previous, step) : withResult(step, previous);
-  }
-
   // These are snapshots, not input deltas. A replay must not append input or erase a result.
   return {
     ...previous,
@@ -48,13 +52,24 @@ function sameBlock(a: WorkRecordStep, b: WorkRecordStep) {
 function collectSteps(steps: readonly WorkRecordStep[]) {
   const rows = new Map<string, WorkRecordStep>();
   const blocks = new Map<string, WorkRecordStep[]>();
+  // Merge calls and results independently so a replayed call's defaults
+  // cannot overwrite the explicit outcome, regardless of arrival order.
+  const results = new Map<string, WorkRecordStep>();
+  if (!Array.isArray(steps)) return rows;
   for (const step of steps) {
+    if (!validStep(step)) continue;
     const isTool = step.kind === "tool_call" || step.kind === "tool_result";
     const id = isTool && step.call_id?.trim();
     if (id) {
       const key = `tool:${id}`;
       const previous = rows.get(key);
-      rows.set(key, previous ? mergeTool(previous, step) : step);
+      if (step.kind === "tool_result") {
+        const result = results.get(key);
+        results.set(key, result ? mergeTool(result, step) : step);
+        if (!previous) rows.set(key, step);
+      } else {
+        rows.set(key, previous?.kind === "tool_call" ? mergeTool(previous, step) : step);
+      }
       continue;
     }
 
@@ -66,6 +81,10 @@ function collectSteps(steps: readonly WorkRecordStep[]) {
     rows.set(`${base}:${siblings.length}`, step);
     siblings.push(step);
     blocks.set(base, siblings);
+  }
+  for (const [key, result] of results) {
+    const row = rows.get(key)!;
+    rows.set(key, row.kind === "tool_call" ? withResult(row, result) : result);
   }
   return rows;
 }

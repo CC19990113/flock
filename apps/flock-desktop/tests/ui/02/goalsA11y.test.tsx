@@ -143,3 +143,30 @@ it("falls back to a visible goal when live data removes the expanded graph", asy
   expect(ui.nodes("dialog")).toHaveLength(0);
   expect(document.activeElement === ui.container.querySelector("[aria-current=true]")).toBe(true);
 });
+
+it("does not offer a task approval without an unambiguous task id", async () => {
+  const ui = await setup();
+  const invalid = { ...task, id: "", status: "needs_review" as const };
+  await ui.show([{ ...active, tasks: [invalid] }]);
+  expect(ui.nodes("button").some(node => node.textContent.includes("Approve"))).toBe(false);
+  expect(ui.control).not.toHaveBeenCalled();
+});
+
+it("keeps the roving tab stop on the focused node after clearing selection", async () => {
+  const ui = await setup();
+  const nodes = ui.container.querySelectorAll(".goal-dag-node");
+  await ui.press(nodes[0], "End");
+  await ui.press(nodes[1], "Escape");
+  expect(document.activeElement === nodes[1]).toBe(true);
+  expect(nodes[1].attrs.get("aria-pressed")).toBe("false");
+  expect(nodes.map(n => n.attrs.get("tabindex"))).toEqual(["-1", "0"]);
+});
+
+it("discards a draft when the same task asks a different question", async () => {
+  const ui = await setup();
+  const answer = ui.nodes("input").find(node => node.attrs.get("aria-label") === task.question)!;
+  answer.value = "first answer";
+  await ui.fire(answer, "input");
+  await ui.show([{ ...active, tasks: [{ ...task, question: "New question?" }] }]);
+  expect(ui.nodes("input").find(node => node.attrs.get("aria-label") === "New question?")!.value).toBe("");
+});

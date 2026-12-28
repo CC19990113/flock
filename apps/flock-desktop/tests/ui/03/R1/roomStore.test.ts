@@ -122,3 +122,57 @@ describe("R1 room stream matching", () => {
     expect(firstScope.getSnapshot("A").recentWorkRecords).toEqual({});
   });
 });
+
+it("ignores broken identities before deduplication and normalizes the stream tuple", () => {
+  const store = createRoomStore(() => 100);
+  for (const field of ["session_id", "peer_id"]) {
+    store.dispatch({ type: "stream_delta", payload: { ...first, [field]: null } });
+  }
+  store.dispatch({ type: "stream_delta", payload: { ...first, session_id: " session " } });
+  for (const field of ["id", "from_peer", "from_session", "reply_to"]) {
+    store.dispatch({ type: "message_created", payload: { ...answer, [field]: 42 } });
+  }
+  expect(store.getSnapshot("A").pendingMessages).toHaveLength(0);
+  store.dispatch({ type: "message_created", payload: answer });
+  expect(store.getSnapshot("A").recentWorkRecords.a1[0].text).toBe("first");
+});
+
+it("upgrades an unresolved history row only on a new explicit reply for the same sender", () => {
+  const store = createRoomStore(() => 100);
+  store.dispatch({ type: "stream_delta", payload: first });
+  store.dispatch({ type: "stream_delta", payload: second });
+  store.reconcile("A", [{ ...answer, reply_to: null }]);
+  store.dispatch({ type: "message_created", payload: { ...answer, from_peer: "other" } });
+  store.dispatch({ type: "message_created", payload: answer });
+  store.dispatch({ type: "message_created", payload: { ...answer, reply_to: "q2" } });
+  const state = store.getSnapshot("A");
+  expect(state.recentWorkRecords.a1[0].text).toBe("first");
+  expect(Object.values(state.liveStreams).map(s => s.message_id)).toEqual(["q2"]);
+});
+
+it("bounds settled history while retaining pending handoffs, active streams and recent replay guards", () => {
+  const store = createRoomStore(() => 100);
+  store.dispatch({ type: "stream_delta", payload: first });
+  store.dispatch({ type: "message_created", payload: answer });
+  store.dispatch({ type: "stream_delta", payload: second });
+  store.reconcile("A", Array.from({ length: 1100 }, (_, i) => ({
+    ...answer, id: "past-" + i, reply_to: "past-request-" + i,
+  })));
+  for (let i = 0; i < 520; i++) {
+    const message_id = "request-" + i;
+    const final = { ...answer, id: "final-" + i, reply_to: message_id };
+    store.dispatch({ type: "stream_delta", payload: { ...first, message_id } });
+    store.dispatch({ type: "message_created", payload: final });
+    store.acknowledge("A", [final]);
+  }
+  store.dispatch({ type: "stream_delta", payload: first });
+  store.dispatch({ type: "stream_delta", payload: { ...first, message_id: "request-519" } });
+  const state = store.getSnapshot("A");
+  expect(state.pendingMessages).toEqual([answer]);
+  expect(state.recentWorkRecords.a1[0].text).toBe("first");
+  expect(Object.values(state.liveStreams).map(s => s.message_id)).toEqual(["q2"]);
+  expect(Object.keys(state.messageKeys).length).toBeLessThanOrEqual(513);
+  expect(Object.keys(state.recentWorkRecords).length).toBeLessThanOrEqual(513);
+  expect(state.messageKeys["final-519"]).toBeTruthy();
+  expect(state.recentWorkRecords["final-0"]).toBeUndefined();
+});

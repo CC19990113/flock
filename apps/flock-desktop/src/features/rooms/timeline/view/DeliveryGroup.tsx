@@ -23,7 +23,10 @@ export function groupDeliveries(roomId: string, rows: readonly DeliveryRecord[])
   for (const row of rows) {
     if (row.room_id !== roomId) continue;
     const previous = unique.get(row.id);
-    if (!previous || row.updated_at >= previous.updated_at) unique.set(row.id, row);
+    if (!previous || (Number.isFinite(row.updated_at) &&
+        (!Number.isFinite(previous.updated_at) || row.updated_at >= previous.updated_at))) {
+      unique.set(row.id, row);
+    }
   }
   const groups = new Map<string, DeliveryRecord[]>();
   for (const row of unique.values()) {
@@ -51,7 +54,7 @@ function Delivery({ record, actions }: { record: DeliveryRecord; actions: Delive
   const reason = record.remote_wait_reason || record.wait_reason;
   const { lock } = actions;
   const pending = useSyncExternalStore(lock.subscribe, lock.getSnapshot, lock.getSnapshot);
-  const [failure, setFailure] = useState("");
+  const [failure, setFailure] = useState<{ status: DeliveryStatus; time: number; message: string } | null>(null);
   const retry = status === "failed" || status === "cancelled";
   const cancel = status === "queued" || status === "waiting_idle" ||
     status === "debouncing" || status === "dispatched";
@@ -59,11 +62,12 @@ function Delivery({ record, actions }: { record: DeliveryRecord; actions: Delive
   const disabled = !online || sleeping;
   async function run() {
     if (!action || disabled || lock.isBusy(id)) return;
-    setFailure("");
+    setFailure(null);
     try {
       await lock.run(id, action);
     } catch (error) {
-      setFailure(error instanceof Error && error.message ? error.message : labels.actionFailed);
+      setFailure({ status, time: record.updated_at,
+        message: error instanceof Error && error.message ? error.message : labels.actionFailed });
     }
   }
   return (
@@ -82,7 +86,8 @@ function Delivery({ record, actions }: { record: DeliveryRecord; actions: Delive
           {retry ? t.rooms.retryDeliveryTitle : t.rooms.cancelDeliveryTitle}
         </Button>}
       </div>
-      {failure && <div role="alert" className={styles.error}>{failure}</div>}
+      {failure?.status === status && failure.time === record.updated_at &&
+        <div role="alert" className={styles.error}>{failure.message}</div>}
       {last_error && <div className={styles.error}>{fmt(t.rooms.deliveryTooltipError, { error: last_error })}</div>}
       {reason && <div>{fmt(t.rooms.deliveryTooltipWaitReason, { reason })}</div>}
       <details>

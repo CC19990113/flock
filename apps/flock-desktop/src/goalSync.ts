@@ -1,9 +1,20 @@
 import type { GoalAttentionPayload, GoalDetail } from "./types";
 
-// Claims, bindings and lease changes can update a task without touching its goal.
-function updated(detail: GoalDetail) {
-  return detail.tasks.reduce((latest, task) => Math.max(latest, task.updated_at ?? 0),
-    detail.goal.updated_at ?? 0);
+function validId(id: unknown): id is string {
+  return typeof id === "string" && id.trim().length > 0;
+}
+
+export function validGoalDetail(detail: GoalDetail) {
+  if (!validId(detail?.goal?.id) || !Array.isArray(detail.tasks) ||
+      !Array.isArray(detail.recent_events) || !detail.recent_events.every(event => validId(event?.id))) {
+    return false;
+  }
+  const ids = new Set<string>();
+  for (const task of detail.tasks) {
+    if (!validId(task?.id) || ids.has(task.id)) return false;
+    ids.add(task.id);
+  }
+  return true;
 }
 
 function preferCurrent(current: GoalDetail, incoming: GoalDetail, snapshot: boolean) {
@@ -12,9 +23,12 @@ function preferCurrent(current: GoalDetail, incoming: GoalDetail, snapshot: bool
   }
   // Attempts and retry counts never decrease, even when timestamps tie
   // and a compact or heavily updated snapshot has no shared event.
-  if (incoming.tasks.some((task, i) => {
-    const old = current.tasks[i];
-    return old?.id === task.id && (task.attempt < old.attempt || task.retry_count < old.retry_count);
+  const byId = new Map(current.tasks.map(task => [task.id, task]));
+  if ((incoming.goal.updated_at ?? 0) < (current.goal.updated_at ?? 0)) return true;
+  if (incoming.tasks.some(task => {
+    const old = byId.get(task.id);
+    return old && (task.attempt < old.attempt || task.retry_count < old.retry_count ||
+      (task.updated_at ?? 0) < (old.updated_at ?? 0));
   })) return true;
   // Both list and detail are newest-first (created_at, then SQLite rowid).
   // A shared event orders transitions even within a single millisecond.
@@ -24,15 +38,9 @@ function preferCurrent(current: GoalDetail, incoming: GoalDetail, snapshot: bool
     if (next && current.recent_events.some(e => e.id === next)) return true;
     if (head && incoming.recent_events.some(e => e.id === head)) return false;
   }
-  const delta = updated(incoming) - updated(current);
-  if (delta !== 0) return delta < 0;
-  // Polls also carry lock-holder changes caused solely by other goals.
-  return !snapshot && head === next && incoming.goal.status === current.goal.status &&
-    incoming.tasks.length === current.tasks.length && incoming.tasks.every((task, i) => {
-      const old = current.tasks[i];
-      return old?.id === task.id && old.status === task.status && old.attempt === task.attempt &&
-        old.worker_session_id === task.worker_session_id && old.lease_expires_at === task.lease_expires_at;
-    });
+  // A poll also refreshes annotations from other goals. Suppress only identical
+  // pushes, including the prompt, retry count, output and lock information.
+  return !snapshot && head === next && JSON.stringify(incoming) === JSON.stringify(current);
 }
 
 // Keep recent duplicate protection across snapshots without retaining every
@@ -53,6 +61,7 @@ export function createGoalSync() {
   const notices = new Map<string, string>();
 
   function upsert(detail: GoalDetail) {
+    if (!validGoalDetail(detail)) return;
     const id = detail.goal.id;
     if (deleted.has(id)) return;
     const index = rows.findIndex(row => row.goal.id === id);
@@ -62,11 +71,20 @@ export function createGoalSync() {
   }
 
   function snapshot(incoming: GoalDetail[]) {
+    if (!Array.isArray(incoming)) return rows;
     const previous = new Map(rows.map(row => [row.goal.id, row]));
-    rows = incoming.filter(row => !deleted.has(row.goal.id)).map(row => {
-      const old = previous.get(row.goal.id);
-      return old && preferCurrent(old, row, true) ? old : row;
-    });
+    const next = new Map<string, GoalDetail>();
+    for (const row of incoming) {
+      const id = row?.goal?.id;
+      if (!validId(id) || deleted.has(id)) continue;
+      const old = next.get(id) ?? previous.get(id);
+      if (!validGoalDetail(row)) {
+        if (old) next.set(id, old);
+        continue;
+      }
+      next.set(id, old && preferCurrent(old, row, true) ? old : row);
+    }
+    rows = [...next.values()];
     return rows;
   }
 

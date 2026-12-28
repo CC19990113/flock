@@ -17,6 +17,8 @@ import {
   X,
 } from "lucide-react";
 import { api, formatTimestamp } from "../api";
+import { orderedRoomMessages } from "../features/rooms/stream/view";
+import { groupDeliveries } from "../features/rooms/timeline/view/DeliveryGroup";
 import { createDeliveryLock } from "../features/rooms/timeline/model";
 import { roomMessages as timelineLabels } from "../features/rooms/timeline/view/messages";
 import { copyToClipboard, openSession } from "../features/rooms/timeline/view/session";
@@ -251,23 +253,14 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
   }, [rooms, showArchived]);
 
   const roomMessages = useMemo(
-    () =>
-      messages
-        .filter((m) => m.room_id === selectedRoomId)
-        .sort((a, b) => a.created_at - b.created_at),
+    () => orderedRoomMessages(selectedRoomId, messages),
     [messages, selectedRoomId]
   );
 
-  const deliveriesByMessage = useMemo(() => {
-    const map = new Map<string, DeliveryRecord[]>();
-    for (const d of deliveries) {
-      if (d.room_id !== selectedRoomId) continue;
-      const arr = map.get(d.message_id) ?? [];
-      arr.push(d);
-      map.set(d.message_id, arr);
-    }
-    return map;
-  }, [deliveries, selectedRoomId]);
+  const deliveriesByMessage = useMemo(
+    () => groupDeliveries(selectedRoomId, deliveries),
+    [deliveries, selectedRoomId]
+  );
 
   const activeStreams = useMemo(
     () =>
@@ -365,7 +358,7 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
     el.scrollTop = el.scrollHeight;
     lastScrollTopRef.current = el.scrollTop;
     setShowScrollToBottom((prev) => (prev ? false : prev));
-  }, [roomMessages.length, streamScrollSignature, selectedRoomId]);
+  }, [roomMessages, deliveriesByMessage, streamScrollSignature, selectedRoomId]);
 
   const resolveAvatarUrl = (peerId: string, kind?: ReturnType<typeof resolvePeerHarnessKind> | null) => {
     if (!peerAvatars) return undefined;
@@ -956,7 +949,7 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
           )}
         </form>
 
-        {goalDetail && (
+        {goalDetail && currentRoom?.goal_id === goalDetail.goal.id && (
           <div
             style={{
               display: "flex",

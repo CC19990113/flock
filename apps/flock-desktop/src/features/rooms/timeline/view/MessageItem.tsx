@@ -33,7 +33,10 @@ export const MessageItem = memo(function MessageItem({
   const stream = item.kind === "stream" ? item.stream : undefined;
   const peerId = item.kind === "message" ? item.message.from_peer : item.stream.peer_id;
   const roomId = item.kind === "message" ? item.message.room_id : item.stream.room_id;
-  const sessionId = stream?.session_id ?? message?.from_session;
+  const session = stream?.session_id ?? message?.from_session;
+  const sessionId = typeof session === "string" ? session : undefined;
+  const attachments = Array.isArray(message?.attachments)
+    ? message.attachments.filter(file => file && typeof file.name === "string") : [];
   const peer = peers.find(p => p.id === peerId);
   const human = peerId === "human";
   const kind = human ? null : resolvePeerHarnessKind(peerId, peers);
@@ -62,7 +65,7 @@ export const MessageItem = memo(function MessageItem({
         {peer?.endpoint.kind === "remote" && <Badge>{t.roster.remoteBadge}</Badge>}
         {stream && <Badge tone="info">{t.rooms.streaming}</Badge>}
         {!!message?.hop_count && <Badge>{fmt(t.rooms.hopBadge, { count: message.hop_count })}</Badge>}
-        <span className={styles.time}>{formatTimestamp(time ?? 0, resolvedLocale)}</span>
+        <span className={styles.time}>{formatTimestamp(typeof time === "number" && Number.isFinite(time) ? time : 0, resolvedLocale)}</span>
         {sessionId && <Button
           variant="ghost" aria-label={t.sessiongraph.copySessionTooltip + " " + sessionId}
           title={t.sessiongraph.copySessionTooltip + " · " + sessionId}
@@ -81,9 +84,9 @@ export const MessageItem = memo(function MessageItem({
         steps={item.steps} onHeightChange={onHeightChange}
       /> : null}
       <div className={styles.body}>{stream?.text ?? message?.content}</div>
-      {!!message?.attachments.length && <details>
-        <summary><Paperclip size={14} aria-hidden /> {labels.attachments} ({message.attachments.length})</summary>
-        {message.attachments.map((file, index) => (
+      {!!attachments.length && <details>
+        <summary><Paperclip size={14} aria-hidden /> {labels.attachments} ({attachments.length})</summary>
+        {attachments.map((file, index) => (
           <div key={index}><strong>{file.name}</strong> {file.mime_type}
             {file.text && <div className={styles.body}>{file.text}</div>}
           </div>
