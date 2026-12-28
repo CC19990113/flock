@@ -1251,6 +1251,7 @@ where
     );
     if outcome.is_err() {
         let _ = connection.execute_batch("ROLLBACK;");
+        let _ = connection.execute_batch("DETACH DATABASE existing;");
     } else if notes.copy_v7 {
         connection
             .execute_batch("DETACH DATABASE existing;")
@@ -1635,6 +1636,9 @@ where
     if notes.copy_v7 {
         if !preserve {
             attach_existing(connection, plan.index_path)?;
+            if plan.force {
+                copy_live_sessions(connection)?;
+            }
         }
         // A NULL pattern matches no vault. With a complete snapshot, let
         // Markdown populate its own rows directly, rebuilding FTS only once.
@@ -1714,6 +1718,211 @@ where
         indexed_at,
         changed,
     })
+}
+
+fn copy_live_sessions(connection: &Connection) -> Result<(), String> {
+    let like_pattern = format!("{LIVE_SOURCE_PREFIX}%");
+    let live_ids: Vec<String> = {
+        let mut stmt = connection
+            .prepare(
+                "SELECT s.id FROM existing.session s
+                 WHERE s.source_path LIKE ?1
+                   AND s.id NOT IN (SELECT id FROM session)
+                   AND s.source_key NOT IN (SELECT source_key FROM session)",
+            )
+            .map_err(database_error)?;
+        let rows = stmt
+            .query_map([&like_pattern], |row| row.get::<_, String>(0))
+            .map_err(database_error)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(database_error)?
+    };
+    if live_ids.is_empty() {
+        return Ok(());
+    }
+
+    let mut insert_session = connection
+        .prepare(
+            "INSERT INTO session
+               (id, source, source_key, workspace, title, created_at, last_at,
+                parent_session, origin, agent_preset, turns, entries,
+                source_path, source_mtime, source_size)
+             SELECT id, source, source_key, workspace, title, created_at, last_at,
+                    parent_session, origin, agent_preset, turns, entries,
+                    source_path, source_mtime, source_size
+             FROM existing.session WHERE id = ?1",
+        )
+        .map_err(database_error)?;
+    let mut select_entries = connection
+        .prepare(
+            "SELECT seq, time, turn, kind, text, clipped, raw_seq
+             FROM existing.entry WHERE session_id = ?1 ORDER BY id ASC",
+        )
+        .map_err(database_error)?;
+    let mut insert_entry = connection
+        .prepare(
+            "INSERT INTO entry (session_id, seq, time, turn, kind, text, clipped, raw_seq)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        )
+        .map_err(database_error)?;
+    let mut insert_entry_fts = connection
+        .prepare("INSERT INTO entry_fts (rowid, tokens) VALUES (?1, ?2)")
+        .map_err(database_error)?;
+    let mut insert_session_file = connection
+        .prepare(
+            "INSERT OR IGNORE INTO session_file
+               (path, session_id, source, workspace, tool_name, count, last_at)
+             SELECT path, session_id, source, workspace, tool_name, count, last_at
+             FROM existing.session_file WHERE session_id = ?1",
+        )
+        .map_err(database_error)?;
+    let mut select_digests = connection
+        .prepare(
+            "SELECT source, session_id, chunk_idx, workspace, title,
+                    start_seq, end_seq, start_turn, end_turn, start_time, end_time,
+                    intent, conclusion, errors, files_json, digest_text, vec_blob
+             FROM existing.session_digest WHERE session_id = ?1 ORDER BY id ASC",
+        )
+        .map_err(database_error)?;
+    let mut insert_digest = connection
+        .prepare(
+            "INSERT INTO session_digest
+               (source, session_id, chunk_idx, workspace, title,
+                start_seq, end_seq, start_turn, end_turn, start_time, end_time,
+                intent, conclusion, errors, files_json, digest_text, vec_blob)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+        )
+        .map_err(database_error)?;
+    let mut insert_digest_fts = connection
+        .prepare("INSERT INTO digest_fts (rowid, tokens) VALUES (?1, ?2)")
+        .map_err(database_error)?;
+    let mut insert_observations = connection
+        .prepare(
+            "INSERT OR IGNORE INTO observations
+               (id, session_id, source, workspace, obs_type, title, subtitle, narrative,
+                facts_json, concepts_json, files_read_json, files_modified_json,
+                evidence_seq_start, evidence_seq_end, embedder_model_id,
+                embedding_dim, embedding_i8, created_at_ms)
+             SELECT id, session_id, source, workspace, obs_type, title, subtitle, narrative,
+                    facts_json, concepts_json, files_read_json, files_modified_json,
+                    evidence_seq_start, evidence_seq_end, embedder_model_id,
+                    embedding_dim, embedding_i8, created_at_ms
+             FROM existing.observations WHERE session_id = ?1",
+        )
+        .map_err(database_error)?;
+
+    for sid in &live_ids {
+        insert_session.execute([sid]).map_err(database_error)?;
+        let entries = select_entries
+            .query_map([sid], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, Option<i64>>(6)?,
+                ))
+            })
+            .map_err(database_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(database_error)?;
+        for (seq, time, turn, kind, text, clipped, raw_seq) in entries {
+            insert_entry
+                .execute(params![sid, seq, time, turn, kind, text, clipped, raw_seq])
+                .map_err(database_error)?;
+            let rowid = connection.last_insert_rowid();
+            let fts_text = build_entry_fts_text(&kind, &text);
+            insert_entry_fts
+                .execute(params![rowid, tokenize::joined(&fts_text)])
+                .map_err(database_error)?;
+        }
+        insert_session_file.execute([sid]).map_err(database_error)?;
+
+        let digests = select_digests
+            .query_map([sid], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, i64>(6)?,
+                    row.get::<_, Option<i64>>(7)?,
+                    row.get::<_, Option<i64>>(8)?,
+                    row.get::<_, i64>(9)?,
+                    row.get::<_, i64>(10)?,
+                    row.get::<_, String>(11)?,
+                    row.get::<_, String>(12)?,
+                    row.get::<_, String>(13)?,
+                    row.get::<_, String>(14)?,
+                    row.get::<_, String>(15)?,
+                    row.get::<_, Vec<u8>>(16)?,
+                ))
+            })
+            .map_err(database_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(database_error)?;
+        for (
+            source,
+            session_id,
+            chunk_idx,
+            workspace,
+            title,
+            start_seq,
+            end_seq,
+            start_turn,
+            end_turn,
+            start_time,
+            end_time,
+            intent,
+            conclusion,
+            errors,
+            files_json,
+            digest_text,
+            vec_blob,
+        ) in digests
+        {
+            insert_digest
+                .execute(params![
+                    source,
+                    session_id,
+                    chunk_idx,
+                    workspace,
+                    title,
+                    start_seq,
+                    end_seq,
+                    start_turn,
+                    end_turn,
+                    start_time,
+                    end_time,
+                    intent,
+                    conclusion,
+                    errors,
+                    files_json,
+                    digest_text,
+                    vec_blob
+                ])
+                .map_err(database_error)?;
+            let rowid = connection.last_insert_rowid();
+            let files: Vec<String> = serde_json::from_str(&files_json).unwrap_or_default();
+            let fts_source = build_fts_source_text(
+                title.as_deref(),
+                &intent,
+                &conclusion,
+                &errors,
+                &files,
+                &digest_text,
+            );
+            insert_digest_fts
+                .execute(params![rowid, tokenize::joined(&fts_source)])
+                .map_err(database_error)?;
+        }
+        insert_observations.execute([sid]).map_err(database_error)?;
+    }
+    Ok(())
 }
 
 fn copy_existing(connection: &Connection) -> Result<(), String> {

@@ -2687,18 +2687,20 @@ fn session(connection: &Connection, request: &SessionGraphQuery) -> QResult<Valu
         false
     };
 
-    // Compute prevSeq strictly < first_returned_seq when earlier entries exist (for upward pagination).
+    // before_seq is exclusive, so return the included first sequence as the
+    // cursor for the next upward page. Returning the older neighbour would
+    // skip that row on the next request.
     let prev_seq: Option<i64> = if let Some(first_seq) = first_returned_seq {
-        connection
+        let has_previous: bool = connection
             .query_row(
-                "SELECT MAX(seq) FROM entry WHERE session_id = ?1 AND seq < ?2",
+                "SELECT EXISTS(
+                    SELECT 1 FROM entry WHERE session_id = ?1 AND seq < ?2
+                )",
                 params![id, first_seq],
-                |row| row.get::<_, Option<i64>>(0),
+                |row| row.get(0),
             )
-            .optional()
-            .map_err(|error| corrupt(format!("session prevSeq: {error}")))?
-            .flatten()
-            .filter(|&s| s < first_seq)
+            .map_err(|error| corrupt(format!("session prevSeq: {error}")))?;
+        has_previous.then_some(first_seq)
     } else {
         None
     };
@@ -3578,7 +3580,7 @@ fn fetch_session_entries_before(
                 time: row.get(2)?,
                 kind: row.get(3)?,
                 turn: row.get(4)?,
-                text: row.get(5)?,
+                text: redact::redact_text(&row.get::<_, String>(5)?).into_owned(),
                 clipped: row.get::<_, i64>(6)? != 0,
             })
         })
@@ -3640,7 +3642,7 @@ fn fetch_session_entries_range(
                 time: row.get(2)?,
                 kind: row.get(3)?,
                 turn: row.get(4)?,
-                text: row.get(5)?,
+                text: redact::redact_text(&row.get::<_, String>(5)?).into_owned(),
                 clipped: row.get::<_, i64>(6)? != 0,
             })
         })
@@ -3770,9 +3772,9 @@ fn build_folded_tool_entry(row: SessionEntryRow) -> RenderedSessionEntry {
         clipped: row.clipped,
         folded: Some(FoldedToolMeta {
             original_chars,
-            tool_name,
-            path,
-            status,
+            tool_name: tool_name.map(|value| redact::redact_text(&value).into_owned()),
+            path: path.map(|value| redact::redact_text(&value).into_owned()),
+            status: status.map(|value| redact::redact_text(&value).into_owned()),
             exit_code,
             error_hint: error_hint.map(|h| redact::redact_owned(&h)),
         }),
@@ -5097,24 +5099,45 @@ where
 
 fn session_summary_json(row: &SessionRow) -> Value {
     let mut map = Map::new();
-    map.insert("sessionId".to_owned(), json!(row.id));
-    map.insert("source".to_owned(), json!(row.source));
+    map.insert(
+        "sessionId".to_owned(),
+        json!(redact::redact_text(&row.id).into_owned()),
+    );
+    map.insert(
+        "source".to_owned(),
+        json!(redact::redact_text(&row.source).into_owned()),
+    );
     if let Some(title) = optional_text(&row.title) {
-        map.insert("title".to_owned(), json!(title));
+        map.insert(
+            "title".to_owned(),
+            json!(redact::redact_text(title).into_owned()),
+        );
     }
-    map.insert("workspace".to_owned(), json!(row.workspace));
+    map.insert(
+        "workspace".to_owned(),
+        json!(redact::redact_text(&row.workspace).into_owned()),
+    );
     map.insert("createdAt".to_owned(), json!(row.created_at));
     map.insert("lastAt".to_owned(), json!(row.last_at));
     map.insert("turns".to_owned(), json!(row.turns));
     map.insert("entries".to_owned(), json!(row.entries));
     if let Some(parent) = optional_text(&row.parent_session) {
-        map.insert("parentSession".to_owned(), json!(parent));
+        map.insert(
+            "parentSession".to_owned(),
+            json!(redact::redact_text(parent).into_owned()),
+        );
     }
     if let Some(origin) = optional_text(&row.origin) {
-        map.insert("origin".to_owned(), json!(origin));
+        map.insert(
+            "origin".to_owned(),
+            json!(redact::redact_text(origin).into_owned()),
+        );
     }
     if let Some(preset) = optional_text(&row.agent_preset) {
-        map.insert("agentPreset".to_owned(), json!(preset));
+        map.insert(
+            "agentPreset".to_owned(),
+            json!(redact::redact_text(preset).into_owned()),
+        );
     }
     Value::Object(map)
 }
@@ -6019,6 +6042,77 @@ mod tests {
         assert_eq!(old["entries"][0]["seq"], 3);
         assert_eq!(old["entries"][1]["seq"], 3);
         assert_eq!(old["truncated"], true);
+        assert_eq!(old["prevSeq"], 3);
+    }
+
+    #[test]
+    fn session_reads_redact_entries_folded_metadata_and_summary() {
+        let db = fixture(false);
+        let marker = "Authorization: Bearer redaction-marker";
+        let expected_marker = redact::redact_text(marker).into_owned();
+        assert_ne!(marker, expected_marker);
+
+        db.execute(
+            "UPDATE session
+             SET source = ?1, title = ?1, workspace = ?1,
+                 parent_session = ?1, origin = ?1, agent_preset = ?1
+             WHERE id = 's'",
+            params![marker],
+        )
+        .unwrap();
+        add_entry(&db, 1, 1, &marker);
+        let tool_text = format!(
+            "[run status=ok]\n/tmp/{marker}\n{}",
+            "detail\n".repeat(5)
+        );
+        db.execute(
+            "INSERT INTO entry(id, session_id, seq, time, turn, kind, text, raw_seq)
+             VALUES (2, 's', 2, 20, 1, 'tool_result', ?1, 2)",
+            params![tool_text],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO entry_fts(rowid, tokens) VALUES (2, ?1)",
+            params![tokenize::joined(&tool_text)],
+        )
+        .unwrap();
+
+        let range = session(
+            &db,
+            &SessionGraphQuery {
+                session_id: Some("s".to_owned()),
+                start_seq: Some(1),
+                end_seq: Some(2),
+                fold_tools: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for field in ["source", "title", "workspace", "parentSession", "origin", "agentPreset"] {
+            assert_eq!(range["session"][field], expected_marker, "{field}");
+        }
+        assert_eq!(range["entries"][0]["text"], expected_marker);
+        assert_eq!(range["entries"][1]["toolSummary"]["toolName"], "run");
+        assert!(!range["entries"][1]["toolSummary"]["path"]
+            .as_str()
+            .unwrap_or("")
+            .contains("redaction-marker"));
+        assert_eq!(range["entries"][1]["toolSummary"]["status"], "ok");
+        assert!(!range.to_string().contains(marker));
+
+        let before = session(
+            &db,
+            &SessionGraphQuery {
+                session_id: Some("s".to_owned()),
+                before_seq: Some(3),
+                limit: Some(2),
+                fold_tools: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(before["entries"][0]["text"], expected_marker);
+        assert!(!before.to_string().contains(marker));
     }
 
     #[test]

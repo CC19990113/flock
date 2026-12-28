@@ -618,7 +618,9 @@ impl SessionGraphEngine {
             .map(|(i, s)| (s.source_id(), i))
             .collect();
 
-        let ws_scoped = opts.workspace_filter.is_some() || opts.session_filter.is_some();
+        let ws_scoped = opts.workspace_filter.is_some()
+            || opts.session_filter.is_some()
+            || opts.sources.is_some();
         let mut discovered_items: Vec<DiscoveredSession> = Vec::new();
         let mut discovered_workspaces: Vec<DiscoveredWorkspace> = Vec::new();
         let mut workspace_sources: Vec<&'static str> = Vec::new();
@@ -1085,10 +1087,7 @@ impl SessionGraphEngine {
             )),
         });
 
-        let preserve_existing = previous.is_some()
-            && (incomplete
-                || !failed.is_empty()
-                || (scoped && !(opts.force && opts.sources.is_some())));
+        let preserve_existing = previous.is_some() && (incomplete || !failed.is_empty() || ws_scoped);
 
         let vault = if let Some(root) = vault_root {
             match write::VaultSnapshot::read(root) {
@@ -2376,7 +2375,7 @@ mod tests {
             index_path: index_path.clone(),
             dsh_sessions_root: Some(dsh_root),
             antigravity_root: Some(ag_root),
-            ..SessionGraphConfig::isolated(index_path)
+            ..SessionGraphConfig::isolated(&index_path)
         };
         let engine = SessionGraphEngine::new(cfg);
 
@@ -2417,8 +2416,27 @@ mod tests {
         fs::remove_file(full).unwrap();
         assert_eq!(engine.index(IndexRequest::default()).unwrap().updated, 1);
 
-        // Force rebuild with only ["dsh"] must cleanly prune unchecked "antigravity" rows.
-        let pruned = engine
+        // A source-scoped force rebuild must preserve unchecked sources and live rows.
+        {
+            let conn = Connection::open(&index_path).unwrap();
+            conn.execute(
+                "INSERT INTO session
+                   (id, source, workspace, title, created_at, last_at, turns, entries,
+                    source_path, source_mtime, source_size)
+                 VALUES ('live-session', 'dsh', '/live', 'live session', 1, 2, 1, 1,
+                         'live://live-session', 1, 1)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO entry (session_id, seq, time, turn, kind, text)
+                 VALUES ('live-session', 1, 1, 1, 'user', 'live row')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let scoped = engine
             .index_with_progress(
                 IndexRequest {
                     force: true,
@@ -2428,7 +2446,7 @@ mod tests {
                 |_| {},
             )
             .unwrap();
-        assert_eq!(pruned.sessions, 1);
+        assert_eq!(scoped.sessions, 3);
 
         let ag_hits = engine
             .query(SessionGraphQuery {
@@ -2436,7 +2454,35 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        assert_eq!(ag_hits["total"], 0);
+        assert_eq!(ag_hits["total"], 1);
+
+        let live = engine
+            .query(SessionGraphQuery {
+                operation: Some("session".to_owned()),
+                session_id: Some("live-session".to_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(live["entries"][0]["text"], "live row");
+
+        // An unscoped force rebuild also retains synthetic live sessions.
+        engine
+            .index_with_progress(
+                IndexRequest {
+                    force: true,
+                    ..Default::default()
+                },
+                |_| {},
+            )
+            .unwrap();
+        let live_after_full_rebuild = engine
+            .query(SessionGraphQuery {
+                operation: Some("session".to_owned()),
+                session_id: Some("live-session".to_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(live_after_full_rebuild["entries"][0]["text"], "live row");
     }
 
     #[test]
