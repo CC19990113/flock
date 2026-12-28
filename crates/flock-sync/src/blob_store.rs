@@ -1,6 +1,7 @@
+use crate::apply::CheckedPath;
 use crate::filter::{is_safe_apply_target, validate_blake3_hex};
 use crate::manifest::set_executable;
-use flock_core::{FlockError, ManifestEntryKind, Result, WorkspaceManifest};
+use flock_core::{FlockError, ManifestEntry, ManifestEntryKind, Result, WorkspaceManifest};
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -183,21 +184,34 @@ impl BlobStore {
 
     pub fn get_raw_bytes_verified(&self, digest: &str) -> Result<Vec<u8>> {
         let expected = validate_blake3_hex(digest)?;
-        let bytes = self.get_raw_bytes(&expected)?;
-        let actual = blake3::hash(&bytes).to_hex().to_string();
-        if actual != expected {
-            return Err(FlockError::Internal(format!(
-                "blob integrity check failed for '{expected}': got '{actual}'"
-            )));
-        }
+        let rel = format!("{}/{expected}", &expected[..2]);
+        let mut file = CheckedPath::new(&self.root, &rel)?
+            .open()?
+            .ok_or_else(|| FlockError::NotFound(format!("blob '{expected}' not found")))?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        verify_bytes(&expected, &bytes)?;
         Ok(bytes)
     }
 
     pub fn get_zstd_bytes(&self, digest: &str) -> Result<Vec<u8>> {
-        let raw = self.get_raw_bytes(digest)?;
+        let raw = self.get_raw_bytes_verified(digest)?;
         zstd::stream::encode_all(raw.as_slice(), 3).map_err(|e| {
             FlockError::Internal(format!("failed to zstd-compress blob '{digest}': {e}"))
         })
+    }
+
+    /// Only ingest the version that was scanned and approved for this projection.
+    pub fn ingest_manifest_entry(&self, root: &Path, entry: &ManifestEntry) -> Result<()> {
+        let expected = entry_hash(entry)?;
+        let bytes = read_manifest_file(root, entry)?;
+        self.put_raw_bytes(Some(expected), &bytes)?;
+        Ok(())
+    }
+
+    /// Pack the snapshot without consulting the live workspace again.
+    pub fn pack_tar_zst(&self, manifest: &WorkspaceManifest) -> Result<Vec<u8>> {
+        pack_snapshot(manifest, |_, hash| self.get_raw_bytes_verified(hash))
     }
 
     /// Reads a file from `src_root` and ingests it into the blob store, returning its BLAKE3 hash.
@@ -255,8 +269,52 @@ impl BlobStore {
     }
 }
 
-/// Builds a `.tar.zst` archive strictly from regular files listed in `manifest`.
+fn entry_hash(entry: &ManifestEntry) -> Result<&str> {
+    entry
+        .blake3
+        .as_deref()
+        .ok_or_else(|| FlockError::InvalidRequest(format!("missing blake3 for '{}'", entry.path)))
+}
+
+fn verify_bytes(expected: &str, bytes: &[u8]) -> Result<()> {
+    let actual = blake3::hash(bytes).to_hex();
+    if actual.as_str() != expected {
+        return Err(FlockError::Internal(format!(
+            "blob integrity check failed for '{expected}': got '{actual}'"
+        )));
+    }
+    Ok(())
+}
+
+fn read_manifest_file(root: &Path, entry: &ManifestEntry) -> Result<Vec<u8>> {
+    let file = CheckedPath::new(root, &entry.path)?
+        .open()?
+        .ok_or_else(|| FlockError::NotFound(format!("missing file '{}'", entry.path)))?;
+    let mut bytes = Vec::new();
+    file.take(entry.size.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != entry.size {
+        return Err(FlockError::InvalidRequest(format!(
+            "file size changed since scan: '{}'",
+            entry.path
+        )));
+    }
+    Ok(bytes)
+}
+
+/// Compatibility API for local callers. Verify the exact bytes passed to tar.
 pub fn pack_tar_zst(workspace_root: &Path, manifest: &WorkspaceManifest) -> Result<Vec<u8>> {
+    pack_snapshot(manifest, |entry, hash| {
+        let bytes = read_manifest_file(workspace_root, entry)?;
+        verify_bytes(&validate_blake3_hex(hash)?, &bytes)?;
+        Ok(bytes)
+    })
+}
+
+fn pack_snapshot(
+    manifest: &WorkspaceManifest,
+    load: impl Fn(&ManifestEntry, &str) -> Result<Vec<u8>>,
+) -> Result<Vec<u8>> {
     let mut encoder = zstd::stream::Encoder::new(Vec::new(), 3)
         .map_err(|e| FlockError::Internal(format!("failed to create zstd encoder: {e}")))?;
     {
@@ -267,25 +325,19 @@ pub fn pack_tar_zst(workspace_root: &Path, manifest: &WorkspaceManifest) -> Resu
                 continue;
             }
             let clean = is_safe_apply_target(&entry.path)?;
-            let src = workspace_root.join(&clean);
-            let mut file = File::open(&src).map_err(|e| {
-                FlockError::Internal(format!("failed to open '{}' for archive: {e}", src.display()))
-            })?;
-            let meta = file.metadata().map_err(|e| {
-                FlockError::Internal(format!("failed to stat '{}': {e}", src.display()))
-            })?;
-            if !meta.is_file() {
+            let bytes = load(entry, entry_hash(entry)?)?;
+            if bytes.len() as u64 != entry.size {
                 return Err(FlockError::InvalidRequest(format!(
-                    "non-regular file rejected during archive pack: {clean}"
+                    "archive size mismatch for '{clean}'"
                 )));
             }
             let mut header = tar::Header::new_gnu();
-            header.set_size(meta.len());
+            header.set_size(entry.size);
             header.set_mode(if entry.executable { 0o755 } else { 0o644 });
             header.set_entry_type(tar::EntryType::Regular);
             header.set_cksum();
             builder
-                .append_data(&mut header, &clean, &mut file)
+                .append_data(&mut header, &clean, bytes.as_slice())
                 .map_err(|e| {
                     FlockError::Internal(format!("failed to append '{clean}' to tar: {e}"))
                 })?;
@@ -566,6 +618,80 @@ pub fn compute_dir_size(path: &Path) -> u64 {
 #[cfg(test)]
 mod audit_swap {
     use super::*;
+
+    #[test]
+    fn blob_archive_uses_only_the_verified_snapshot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        let file = workspace.join("file");
+        fs::write(&file, b"before").unwrap();
+        let manifest = crate::scan_workspace(&workspace, "proj", None, &Default::default())
+            .unwrap()
+            .manifest;
+        let entry = &manifest.entries[0];
+        let hash = entry.blake3.as_deref().unwrap();
+        let store = BlobStore::new(tmp.path().join("blobs"));
+        store.ingest_manifest_entry(&workspace, entry).unwrap();
+
+        fs::write(&file, b"edited").unwrap();
+        assert!(store.ingest_manifest_entry(&workspace, entry).is_err());
+        assert_eq!(store.list_blobs().len(), 1);
+        fs::remove_file(file).unwrap();
+        let archive = store.pack_tar_zst(&manifest).unwrap();
+        let remote = BlobStore::new(tmp.path().join("remote"));
+        unpack_tar_zst_verified(&archive, &manifest, &remote, 1024, 4096).unwrap();
+        assert_eq!(remote.get_raw_bytes_verified(hash).unwrap(), b"before");
+
+        let blob = store.blob_path(hash).unwrap();
+        fs::write(&blob, b"edited").unwrap();
+        assert!(store.pack_tar_zst(&manifest).is_err());
+        assert!(store.get_zstd_bytes(hash).is_err());
+        #[cfg(unix)]
+        {
+            fs::remove_file(&blob).unwrap();
+            std::os::unix::fs::symlink(remote.blob_path(hash).unwrap(), blob).unwrap();
+            assert!(store.pack_tar_zst(&manifest).is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pack_tar_zst_rejects_symlinks_even_when_the_bytes_match() {
+        use std::os::unix::fs::symlink;
+
+        for swapped in ["dir", "dir/file"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().join("workspace");
+            fs::create_dir_all(root.join("dir")).unwrap();
+            fs::write(root.join("dir/file"), b"before").unwrap();
+            let manifest = crate::scan_workspace(&root, "proj", None, &Default::default())
+                .unwrap()
+                .manifest;
+            let saved = tmp.path().join("saved");
+            fs::rename(root.join(swapped), &saved).unwrap();
+            symlink(&saved, root.join(swapped)).unwrap();
+            assert!(matches!(
+                pack_tar_zst(&root, &manifest),
+                Err(FlockError::PermissionDenied(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn pack_tar_zst_rejects_changed_content_and_bad_sizes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("file");
+        fs::write(&path, b"before").unwrap();
+        let mut manifest = crate::scan_workspace(tmp.path(), "proj", None, &Default::default())
+            .unwrap()
+            .manifest;
+        fs::write(&path, b"edited").unwrap();
+        assert!(pack_tar_zst(tmp.path(), &manifest).is_err());
+        fs::write(&path, b"before").unwrap();
+        manifest.entries[0].size += 1;
+        assert!(pack_tar_zst(tmp.path(), &manifest).is_err());
+    }
 
     #[test]
     fn failed_activation_restores_baseline_and_old_tree() {
