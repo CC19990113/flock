@@ -56,6 +56,9 @@ pub const MAX_TEXT_FIELD_BYTES: usize = 8192;
 pub const MAX_VERIFY_OUTPUT_BYTES: usize = 4096;
 pub const DEFAULT_VERIFY_TIMEOUT_SECS: u64 = 120;
 pub const MAX_VERIFY_TIMEOUT_SECS: u64 = 600;
+// Allow the initial abort and transport cancellation (5s each) to settle
+// before one final shutdown attempt for a retained workspace lock.
+const SHUTDOWN_GRACE_MS: i64 = 60_000;
 
 #[derive(Debug, Clone)]
 pub struct VerifyOutcome {
@@ -710,6 +713,9 @@ pub fn spawn_goal_worker(state: Arc<HubState>) {
                 state.sleep_wake_notify.notified().await;
                 continue;
             }
+            if let Err(error) = recover_stopped_task_locks(&state, now_unix_ms()).await {
+                tracing::error!("failed to recover stopped goal task locks: {error}");
+            }
             if let Ok(expired) = state.store.expire_stale_leases_mark_only(now_unix_ms()) {
                 if !expired.is_empty() {
                     let expired_tasks: Vec<GoalTask> =
@@ -810,12 +816,13 @@ fn format_task_dispatch_prompt(
     }
     out.push_str(&format!("\n\n## Your Task Instruction\n{}", task.instruction));
     out.push_str(&format!(
-        "\n\n## Mandatory Reporting Protocol\nWhen finished (or if blocked), call `flock_goal` with ONE of these exact valid calls:\n\
+        "\n\n## Mandatory Reporting Protocol\nFor attempt #{attempt}, use the task_id below. If you know your current session ID, include it as from_session when reporting.\nWhen finished (or if blocked), call `flock_goal` with ONE of these valid calls:\n\
 - Completed:\n  `flock_goal(operation=\"report\", task_id=\"{tid}\", status=\"done\", summary=\"Concise summary of changes\")`\n\
 - Blocked needing user/origin clarification:\n  `flock_goal(operation=\"report\", task_id=\"{tid}\", status=\"needs_input\", question=\"Specific question\")`\n\
 - Failed:\n  `flock_goal(operation=\"report\", task_id=\"{tid}\", status=\"failed\", summary=\"Failure reason\")`\n\
 - Long-running task (> {}s)? Extend lease anytime with:\n  `flock_goal(operation=\"control\", goal_id=\"{gid}\", action=\"renew_lease\", task_id=\"{tid}\")`",
         goal.lease_timeout_secs,
+        attempt = task.attempt,
         tid = dispatch_id,
         gid = goal.id,
     ));
@@ -825,19 +832,59 @@ fn format_task_dispatch_prompt(
 struct InflightTaskGuard {
     state: Arc<HubState>,
     task_id: String,
+    attempt: Option<u32>,
+    runtime_pending: bool,
     tx: tokio::sync::watch::Sender<bool>,
     rx: tokio::sync::watch::Receiver<bool>,
 }
 
+impl InflightTaskGuard {
+    fn finish(mut self) {
+        self.attempt = None;
+    }
+}
+
 impl Drop for InflightTaskGuard {
     fn drop(&mut self) {
+        // Unwinding or aborting before handoff must not strand a claim.
+        // Pauses, cancellations and newer attempts own their own cleanup.
+        if let Some(attempt) = self.attempt {
+            let reason =
+                "Dispatch interrupted before handoff. Inspect the workspace before retrying.";
+            match self.state.store.transition_attempt_and_release_lock(
+                &self.task_id,
+                Some(attempt),
+                &[GoalTaskStatus::Running],
+                GoalTaskStatus::NeedsReview,
+                Some(reason.into()),
+                None,
+                None,
+                false,
+                "dispatch_interrupted",
+                reason,
+                now_unix_ms(),
+            ) {
+                Ok(Some((detail, _, _))) => {
+                    self.state.broadcast_ui(WsUiEvent::GoalUpdated(detail));
+                    self.state.goal_notify.notify_one();
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::error!(task_id = %self.task_id, %error, "dispatch cleanup failed")
+                }
+            }
+        }
         if let Ok(mut map) = self.state.active_goal_dispatches.lock()
             && let Some(existing) = map.get(&self.task_id)
             && existing.done_rx.same_channel(&self.rx)
         {
             map.remove(&self.task_id);
         }
-        let _ = self.tx.send(true);
+        // A closed channel without a completion signal means abort raced an
+        // adapter call whose delivery outcome is still unknown.
+        if !self.runtime_pending {
+            let _ = self.tx.send(true);
+        }
     }
 }
 
@@ -864,15 +911,15 @@ fn spawn_tracked_task_dispatch(
         .map(|d| (d.abort_handle.clone(), d.done_rx.clone()));
     let (done_tx, done_rx) = tokio::sync::watch::channel(false);
     let st_for_task = Arc::clone(&state);
-    let rx_for_guard = done_rx.clone();
-    let task_id_for_guard = task_id.clone();
+    let guard = InflightTaskGuard {
+        state: Arc::clone(&state),
+        task_id: task_id.clone(),
+        attempt: Some(task.attempt),
+        runtime_pending: false,
+        tx: done_tx,
+        rx: done_rx.clone(),
+    };
     let join_handle = tokio::spawn(async move {
-        let guard = InflightTaskGuard {
-            state: Arc::clone(&st_for_task),
-            task_id: task_id_for_guard,
-            tx: done_tx,
-            rx: rx_for_guard,
-        };
         dispatch_claimed_task(st_for_task, goal, task, upstream, guard, prev).await;
     });
     map.insert(
@@ -889,7 +936,7 @@ async fn dispatch_claimed_task(
     goal: Goal,
     task: GoalTask,
     upstream: Vec<GoalTask>,
-    inflight_guard: InflightTaskGuard,
+    mut inflight_guard: InflightTaskGuard,
     prev: Option<(tokio::task::AbortHandle, tokio::sync::watch::Receiver<bool>)>,
 ) {
     if let Some((prev_abort, mut prev_done_rx)) = prev {
@@ -913,8 +960,8 @@ async fn dispatch_claimed_task(
     };
 
     let Some(peer) = state.store.resolve_peer(&task.assignee_peer).ok().flatten() else {
-        drop(inflight_guard);
         let _ = fail_dispatched_task(&state, &task, "assignee peer disappeared").await;
+        inflight_guard.finish();
         return;
     };
 
@@ -949,33 +996,20 @@ async fn dispatch_claimed_task(
     ) {
         Ok(m) => m,
         Err(e) => {
-            drop(inflight_guard);
             let _ = fail_dispatched_task(&state, &task, &format!("failed to insert room message: {e}")).await;
+            inflight_guard.finish();
             return;
         }
     };
     state.hub_inbox.notify_room(&goal.room_id).await;
 
-    // Only resume an existing worker session when answering a `needs_input` question.
-    // Retries (`retry_count > 0`) always start a clean new session to escape blown context or broken tool state.
-    let answer_sid = if task.pending_answer.is_some() {
-        task.worker_session_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && !s.starts_with("__new__:"))
-            .map(str::to_string)
-            .or_else(|| {
-                let discovered = state.latest_active_room_peer_session(&goal.room_id, &peer.id);
-                if let Some(ref sid) = discovered {
-                    let _ = state
-                        .store
-                        .record_attempt_binding(&task.id, Some(task.attempt), Some(sid), None, None);
-                }
-                discovered
-            })
-    } else {
-        None
-    };
+    // An answer may reuse the asking worker. A room's last session can
+    // belong to an earlier attempt or a different task on the same peer.
+    let answer_sid = task
+        .pending_answer
+        .as_ref()
+        .and_then(|_| concrete(task.worker_session_id.as_deref()))
+        .map(str::to_owned);
 
     let strategy = match answer_sid {
         Some(sid) => SessionStrategy::Existing { session_id: sid, fallback_to_new: false },
@@ -1106,6 +1140,17 @@ async fn dispatch_claimed_task(
                     || (peer.harness_kind == HarnessKind::Antigravity
                         && peer.permissions.dispatch_preference != DispatchPreference::CliOnly);
                 if !skip_idle_wait {
+                    // During a slow CLI exit the dispatch handle can be gone
+                    // before the session receipt arrives. The room's latest
+                    // session is an idle hint only, never an answer binding.
+                    let exiting_session = if task.pending_answer.is_some()
+                        && ephemeral_delivery.target_session.is_none()
+                    {
+                        state.latest_active_room_peer_session(&goal.room_id, &peer.id)
+                    } else {
+                        None
+                    };
+                    let idle_key = exiting_session.as_deref().unwrap_or(&session_key);
                     let idle_deadline = Instant::now() + Duration::from_secs(30);
                     loop {
                         let still_valid = state
@@ -1121,7 +1166,7 @@ async fn dispatch_claimed_task(
                             return;
                         }
                         if adapter
-                            .is_session_idle(&peer, &session_key)
+                            .is_session_idle(&peer, idle_key)
                             .await
                             .unwrap_or(true)
                         {
@@ -1154,10 +1199,10 @@ async fn dispatch_claimed_task(
                         drop(inflight_guard);
                         return;
                     }
-                    if attempt == 0 && !bind_for_submission() {
-                        return;
-                    }
-                    match dispatch_runtime_adapter_with_timeout_or_busy(
+                    // The runtime may defer without submitting anything. Only
+                    // persist its delivery ID after it returns Delivered.
+                    inflight_guard.runtime_pending = true;
+                    let outcome = dispatch_runtime_adapter_with_timeout_or_busy(
                         &state,
                         &adapter,
                         &peer,
@@ -1166,8 +1211,9 @@ async fn dispatch_claimed_task(
                         std::slice::from_ref(&msg),
                         Some(goal.lease_timeout_secs),
                     )
-                    .await
-                    {
+                    .await;
+                    inflight_guard.runtime_pending = false;
+                    match outcome {
                         Ok(RuntimeDispatchResult::Delivered {
                             session_id,
                             channel,
@@ -1220,11 +1266,21 @@ async fn dispatch_claimed_task(
             let latest_task = state.store.record_attempt_binding(
                 &task.id,
                 Some(task.attempt),
-                delivered_session.as_deref(),
+                concrete(delivered_session.as_deref()),
                 Some(&msg.id),
                 Some(&ephemeral_delivery.id),
             );
-            drop(inflight_guard);
+            if matches!(latest_task, Ok(None))
+                && let Err(error) = state.store.record_stopped_attempt_delivery(
+                    &task.id,
+                    task.attempt,
+                    concrete(delivered_session.as_deref()),
+                    &ephemeral_delivery.id,
+                )
+            {
+                tracing::error!(task_id = %task.id, %error, "failed to save late delivery");
+            }
+            inflight_guard.finish();
             if let Ok(Some(detail)) = state.store.get_goal_detail(&goal.id) {
                 state.broadcast_ui(WsUiEvent::GoalUpdated(detail));
             }
@@ -1249,13 +1305,13 @@ async fn dispatch_claimed_task(
             }
         }
         Err(e) => {
-            drop(inflight_guard);
             if let Ok(Some(latest_task)) = state.store.get_goal_task(&task.id)
                 && latest_task.attempt == task.attempt
                 && latest_task.status == GoalTaskStatus::Running
             {
                 let _ = fail_dispatched_task(&state, &task, &e.to_string()).await;
             }
+            inflight_guard.finish();
         }
     }
 }
@@ -1296,14 +1352,11 @@ fn concrete(id: Option<&str>) -> Option<&str> {
 }
 
 fn conflicting_worker_session(task: &GoalTask, incoming: Option<&str>) -> bool {
-    match (
-        concrete(task.worker_session_id.as_deref()),
-        concrete(incoming),
-    ) {
-        (Some(bound), Some(reported)) => bound != reported,
-        // Replacements must be bound by the tracked dispatch, not a late report.
-        _ => task.attempt > 1,
-    }
+    // A synchronous CLI can report before dispatch returns its session ID.
+    matches!(
+        (concrete(task.worker_session_id.as_deref()), concrete(incoming)),
+        (Some(bound), Some(reported)) if bound != reported
+    )
 }
 
 fn local_task_id(remote_id: &str) -> &str {
@@ -1320,16 +1373,16 @@ fn remote_task_id(task: &GoalTask) -> &str {
 }
 
 fn current_remote_attempt(task: &GoalTask, remote_id: &str) -> bool {
-    task.delivery_id.as_deref() == Some(remote_id)
-        && remote_id == format!("{}-attempt-{}", task.id, task.attempt)
+    // An answer increments the local attempt but continues the existing
+    // remote task, including when that task was itself created by a retry.
+    remote_id == remote_task_id(task)
+        && (task.attempt == 1
+            || task.pending_answer.is_some()
+            || remote_id == format!("{}-attempt-{}", task.id, task.attempt))
 }
 
 fn accepts_remote_session(task: &GoalTask, remote_id: &str, session: Option<&str>) -> bool {
-    remote_id == remote_task_id(task)
-        && (!conflicting_worker_session(task, session)
-            || (concrete(task.worker_session_id.as_deref()).is_none()
-                && concrete(session).is_some()
-                && current_remote_attempt(task, remote_id)))
+    current_remote_attempt(task, remote_id) && !conflicting_worker_session(task, session)
 }
 
 pub async fn handle_task_report(
@@ -1446,22 +1499,6 @@ pub async fn handle_task_report(
             "report session does not match the current task attempt".into(),
         ));
     }
-    let effective_sid = req
-        .session_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.starts_with("__new__:"))
-        .map(str::to_string)
-        .or_else(|| {
-            task.worker_session_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && !s.starts_with("__new__:"))
-                .map(str::to_string)
-        })
-        .or_else(|| {
-            state.latest_active_room_peer_session(&goal_detail.goal.room_id, &task.assignee_peer)
-        });
     if task.status == GoalTaskStatus::Cancelled || goal_detail.goal.status == GoalStatus::Cancelled {
         return Err(FlockError::InvalidRequest(format!(
             "task '{}' is cancelled and no longer accepts reports",
@@ -1508,7 +1545,9 @@ pub async fn handle_task_report(
             "question cannot be empty when reporting needs_input".to_string(),
         ));
     }
-    if let Some(ref sid) = effective_sid
+    // A room can contain several tasks for this peer. Leave the binding
+    // untouched on a sessionless report until the dispatch receipt arrives.
+    if let Some(sid) = concrete(req.session_id.as_deref())
         && state
             .store
             .record_attempt_binding(&task.id, Some(task.attempt), Some(sid), None, None)?
@@ -1713,9 +1752,7 @@ pub async fn handle_task_turn_finished(
     let Ok(Some(task)) = state.store.get_goal_task(task_id) else {
         return;
     };
-    if !conflicting_worker_session(&task, None) {
-        finish_task_attempt(state, &task, trailing_output).await;
-    }
+    finish_task_attempt(state, &task, trailing_output).await;
 }
 
 async fn finish_task_attempt(state: &Arc<HubState>, observed: &GoalTask, trailing_output: &str) {
@@ -2541,11 +2578,6 @@ pub async fn handle_goal_control(
                 .ok_or_else(|| {
                     FlockError::NotFound(format!("unknown task '{task_id}' in goal '{goal_id}'"))
                 })?;
-            if is_assigned_worker_renew && task.attempt > 1 {
-                return Err(FlockError::InvalidRequest(
-                    "cannot attribute worker lease renewal to a replacement attempt".into(),
-                ));
-            }
             let detail = state.store.renew_attempt_lease(
                 goal_id,
                 task_id,
@@ -2564,52 +2596,100 @@ pub async fn handle_goal_control(
 }
 
 async fn stop_and_release(state: &Arc<HubState>, tasks: &[GoalTask]) -> Result<()> {
-    let mut stopped = Vec::new();
     let mut uncertain = Vec::new();
     for task in tasks {
-        state.hub_inbox.goal_operations.stop(task).await;
-        if stop_dispatch(state, task).await {
-            stopped.push(task.clone());
-        } else {
+        if !stop_and_release_task(state, task, None).await? {
             uncertain.push(task.id.as_str());
         }
     }
-    if !stopped.is_empty() {
-        state.store.release_stopped_task_locks(&stopped)?;
-    }
     if !uncertain.is_empty() {
+        state.goal_notify.notify_one();
         return Err(FlockError::Internal(format!(
-            "worker shutdown not confirmed, retaining locks for {}",
+            "worker shutdown not confirmed, retaining locks until shutdown retry for {}",
             uncertain.join(", ")
         )));
     }
     Ok(())
 }
 
-async fn stop_dispatch(state: &Arc<HubState>, task: &GoalTask) -> bool {
+async fn recover_stopped_task_locks(state: &Arc<HubState>, now: i64) -> Result<()> {
+    let cutoff = now.saturating_sub(SHUTDOWN_GRACE_MS);
+    for task in state.store.stopped_tasks_with_locks(cutoff)? {
+        stop_and_release_task(state, &task, Some(now)).await?;
+    }
+    Ok(())
+}
+
+async fn stop_and_release_task(
+    state: &Arc<HubState>,
+    task: &GoalTask,
+    recovery: Option<i64>,
+) -> Result<bool> {
+    state.hub_inbox.goal_operations.stop(task).await;
+    // Serialize the initial stop with the sweep and recheck ownership before
+    // cancelling a session that may have been reused in the meantime.
+    let _permit = state.hub_inbox.goal_operations.enter(&task.id).await;
+    if state.store.find_held_lock_by_task(&task.id)?.is_none()
+        || !matches!(state.store.get_goal_task(&task.id)?, Some(ref t)
+            if t.attempt == task.attempt && t.status != GoalTaskStatus::Running)
+    {
+        return Ok(true);
+    }
+    if stop_dispatch(state, task, recovery.is_some()).await {
+        state
+            .store
+            .release_stopped_task_locks(std::slice::from_ref(task))?;
+    } else if let Some(now) = recovery {
+        tracing::warn!(task_id = %task.id, attempt = task.attempt,
+            "worker shutdown still unconfirmed after grace period, releasing stopped task lock");
+        state.store.release_unconfirmed_task_lock(task, now)?;
+    } else {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+async fn stop_dispatch(state: &Arc<HubState>, task: &GoalTask, retry: bool) -> bool {
     let active = {
+        let map = state
+            .active_goal_dispatches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // Keep the handle available for recovery if abort times out.
+        map.get(&task.id)
+            .map(|d| (d.abort_handle.clone(), d.done_rx.clone()))
+    };
+    let timeout = Duration::from_secs(5);
+    // An aborted runtime call can leave no receipt. On recovery, retry
+    // cancellation when possible and audit any unconfirmed release.
+    let mut unknown_outcome = retry;
+    if let Some((abort, mut done)) = active {
+        abort.abort();
+        match tokio::time::timeout(timeout, done.wait_for(|done| *done)).await {
+            Err(_) => return false,
+            Ok(Err(_)) => unknown_outcome = true,
+            Ok(Ok(_)) => unknown_outcome = false,
+        }
         let mut map = state
             .active_goal_dispatches
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        match state.store.get_goal_task(&task.id) {
-            Ok(Some(t)) if t.attempt == task.attempt => map.remove(&task.id),
-            Ok(_) => return true,
-            Err(_) => return false,
-        }
-    };
-    let timeout = Duration::from_secs(5);
-    if let Some(mut dispatch) = active {
-        dispatch.abort_handle.abort();
-        if tokio::time::timeout(timeout, dispatch.done_rx.wait_for(|done| *done))
-            .await
-            .is_err()
+        if map
+            .get(&task.id)
+            .is_some_and(|d| d.done_rx.same_channel(&done))
         {
-            return false;
+            map.remove(&task.id);
         }
     }
-    // Before dispatch binding the worker has not been submitted to an adapter.
-    if task.delivery_id.is_none() {
+    // A successful runtime submission may have raced the stop snapshot.
+    // Read its binding only after the dispatch guard has finished writing.
+    let current = match state.store.get_goal_task(&task.id) {
+        Ok(Some(t)) if t.attempt == task.attempt && t.status != GoalTaskStatus::Running => t,
+        Ok(_) => return true,
+        Err(_) => return false,
+    };
+    let task = &current;
+    if task.delivery_id.is_none() && !unknown_outcome {
         return true;
     }
     let Ok(Some(peer)) = state.store.resolve_peer(&task.assignee_peer) else {
@@ -3566,10 +3646,7 @@ pub async fn handle_remote_task_lease_renew(
     let Some(detail) = state.store.get_goal_detail(&task.goal_id)? else {
         return Ok(());
     };
-    if task.status != GoalTaskStatus::Running
-        || remote_task_id(&task) != remote_id
-        || (task.attempt > 1 && !current_remote_attempt(&task, remote_id))
-    {
+    if task.status != GoalTaskStatus::Running || !current_remote_attempt(&task, remote_id) {
         return Ok(());
     }
     let secs = extend_secs
@@ -3595,11 +3672,15 @@ pub async fn handle_remote_task_turn_finished(
     error_text: Option<&str>,
 ) {
     let task_id = local_task_id(remote_id);
+    let Ok(Some(observed)) = state.store.get_goal_task(task_id) else {
+        return;
+    };
     let permit = state.hub_inbox.goal_operations.enter(task_id).await;
     let Ok(Some(task)) = state.store.get_goal_task(task_id) else {
         return;
     };
-    if task.status != GoalTaskStatus::Running
+    if task.attempt != observed.attempt
+        || task.status != GoalTaskStatus::Running
         || !accepts_remote_session(&task, remote_id, session_id)
     {
         return;
@@ -3618,4 +3699,533 @@ pub async fn handle_remote_task_turn_finished(
         return;
     }
     finish_task_attempt(state, &task, output_text.unwrap_or("")).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flock_store::FlockStore;
+
+    async fn claim(state: &Arc<HubState>) -> (Goal, GoalTask) {
+        let workspace = tempfile::tempdir().unwrap();
+        let req = serde_json::from_value(serde_json::json!({
+            "title": "Goal dispatch",
+            "description": "Exercise worker lifecycle",
+            "workspace_path": workspace.path(),
+            "lease_timeout_secs": 60,
+            "tasks": [{"key": "job", "instruction": "Check", "assignee_peer": "dsh"}]
+        }))
+        .unwrap();
+        validate_and_create_goal(state, &CallerIdentity::Human, req)
+            .await
+            .unwrap();
+        let (goal, task, _) = state
+            .store
+            .claim_next_ready_tasks(now_unix_ms(), 1)
+            .unwrap()
+            .pop()
+            .unwrap();
+        (goal, task)
+    }
+
+    fn report(status: GoalTaskStatus, session: Option<&str>) -> GoalTaskReportRequest {
+        GoalTaskReportRequest {
+            status,
+            summary: Some("worker result".into()),
+            question: None,
+            session_id: session.map(str::to_owned),
+            from_peer: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn resumed_turn_accepts_missing_session_but_rejects_a_different_worker() {
+        let state = HubState::new(FlockStore::open_in_memory().unwrap());
+        let (goal, task) = claim(&state).await;
+        let worker = CallerIdentity::Peer(task.assignee_peer.clone());
+        state
+            .store
+            .set_goal_pause_state(&goal.id, true, now_unix_ms())
+            .unwrap();
+        state
+            .store
+            .set_goal_pause_state(&goal.id, false, now_unix_ms())
+            .unwrap();
+        let (_, next, _) = state
+            .store
+            .claim_next_ready_tasks(now_unix_ms(), 1)
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(next.attempt, 2);
+        state
+            .store
+            .record_attempt_binding(&task.id, Some(2), Some("current"), None, None)
+            .unwrap()
+            .unwrap();
+        assert!(
+            handle_task_report(
+                &state,
+                &worker,
+                &task.id,
+                report(GoalTaskStatus::Done, Some("previous"))
+            )
+            .await
+            .is_err()
+        );
+        handle_task_turn_finished(&state, &task.id, "worker output").await;
+        assert!(state.store.is_turn_end_review(&task.id).unwrap());
+        let done = handle_task_report(
+            &state,
+            &worker,
+            &task.id,
+            report(GoalTaskStatus::Done, None),
+        )
+        .await
+        .unwrap();
+        assert_eq!(done.tasks[0].worker_session_id.as_deref(), Some("current"));
+        assert_eq!(done.goal.status, GoalStatus::Completed);
+    }
+
+    #[tokio::test]
+    async fn remote_answer_keeps_the_original_or_retried_handle_for_renew_and_report() {
+        for retry in [false, true] {
+            let state = HubState::new(FlockStore::open_in_memory().unwrap());
+            let (goal, task) = claim(&state).await;
+            let id = &task.id;
+            let remote = if retry {
+                fail_dispatched_task(&state, &task, "retry").await.unwrap();
+                state.store.retry_task(&goal.id, id, now_unix_ms()).unwrap();
+                state
+                    .store
+                    .claim_next_ready_tasks(now_unix_ms(), 1)
+                    .unwrap();
+                let remote = format!("{id}-attempt-2");
+                state
+                    .store
+                    .record_attempt_binding(id, Some(2), None, None, Some(&remote))
+                    .unwrap()
+                    .unwrap();
+                remote
+            } else {
+                id.clone()
+            };
+            handle_remote_task_report(
+                &state,
+                &remote,
+                GoalTaskStatus::NeedsInput,
+                None,
+                Some("Which?".into()),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            let (_, next, claimed) = state
+                .store
+                .answer_needs_input_task(&goal.id, id, "first", now_unix_ms())
+                .unwrap();
+            assert!(claimed);
+            let wrong = if retry {
+                id.clone()
+            } else {
+                format!("{id}-attempt-2")
+            };
+            handle_remote_task_lease_renew(&state, &wrong, Some(1200))
+                .await
+                .unwrap();
+            handle_remote_task_turn_finished(&state, &wrong, None, None, Some("late")).await;
+            assert_eq!(state.store.get_goal_task(id).unwrap().unwrap(), next);
+            handle_remote_task_lease_renew(&state, &remote, Some(600))
+                .await
+                .unwrap();
+            assert!(
+                state
+                    .store
+                    .get_goal_task(id)
+                    .unwrap()
+                    .unwrap()
+                    .lease_expires_at
+                    > next.lease_expires_at
+            );
+            handle_remote_task_turn_finished(&state, &remote, None, Some("output"), None).await;
+            assert!(state.store.is_turn_end_review(id).unwrap());
+            handle_remote_task_report(
+                &state,
+                &remote,
+                GoalTaskStatus::Done,
+                None,
+                None,
+                None,
+                Some("current".into()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                state.store.get_goal_task(id).unwrap().unwrap().status,
+                GoalTaskStatus::Done
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_allows_cli_report_before_dispatch_returns_and_sessionless_renewal() {
+        let state = HubState::new(FlockStore::open_in_memory().unwrap());
+        let (goal, task) = claim(&state).await;
+        let worker = CallerIdentity::Peer(task.assignee_peer.clone());
+        handle_task_report(
+            &state,
+            &worker,
+            &task.id,
+            report(GoalTaskStatus::Failed, Some("first")),
+        )
+        .await
+        .unwrap();
+        state
+            .store
+            .retry_task(&goal.id, &task.id, now_unix_ms())
+            .unwrap();
+        let (_, next, _) = state
+            .store
+            .claim_next_ready_tasks(now_unix_ms(), 1)
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(next.attempt, 2);
+        assert_eq!(next.worker_session_id, None);
+        let renew = GoalControlRequest {
+            action: "renew_lease".into(),
+            task_id: Some(task.id.clone()),
+            text: Some("600".into()),
+            from_peer: None,
+        };
+        let renewed = handle_goal_control(&state, &worker, &goal.id, renew)
+            .await
+            .unwrap();
+        assert!(renewed.tasks[0].lease_expires_at > next.lease_expires_at);
+        let done = handle_task_report(
+            &state,
+            &worker,
+            &task.id,
+            report(GoalTaskStatus::Done, Some("second")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(done.goal.status, GoalStatus::Completed);
+        assert_eq!(done.tasks[0].worker_session_id.as_deref(), Some("second"));
+    }
+
+    enum TestAdapter {
+        Busy(Arc<tokio::sync::Notify>),
+        Panic,
+        PauseDuringDelivery(FlockStore),
+    }
+
+    #[async_trait::async_trait]
+    impl flock_core::HarnessRuntimeAdapter for TestAdapter {
+        fn kind(&self) -> HarnessKind {
+            HarnessKind::DshDesktop
+        }
+        fn capabilities(&self) -> flock_core::AdapterCapabilities {
+            Default::default()
+        }
+        async fn is_online(&self, _: &PeerProfile) -> bool {
+            true
+        }
+        async fn list_sessions(
+            &self,
+            _: &PeerProfile,
+            _: &flock_core::SessionFilter,
+        ) -> Result<Vec<flock_core::SessionRef>> {
+            Ok(vec![])
+        }
+        async fn resolve_auto_session(
+            &self,
+            _: &PeerProfile,
+            _: &flock_core::AdapterRoutingContext,
+        ) -> Result<Option<String>> {
+            Ok(None)
+        }
+        async fn refresh_session_states(
+            &self,
+            _: &PeerProfile,
+            _: &[String],
+        ) -> Result<Vec<flock_core::SessionRef>> {
+            Ok(vec![])
+        }
+        async fn is_session_idle(&self, _: &PeerProfile, _: &str) -> Result<bool> {
+            Ok(true)
+        }
+        async fn dispatch(
+            &self,
+            req: flock_core::AdapterDispatchRequest,
+        ) -> Result<flock_core::AdapterDispatchOutcome> {
+            let delivered = match self {
+                Self::Panic => panic!("dispatch panic"),
+                Self::Busy(busy) => {
+                    busy.notify_one();
+                    false
+                }
+                Self::PauseDuringDelivery(store) => {
+                    let goal = store.get_goal_by_room(&req.room_id)?.unwrap().goal;
+                    store.control_goal_tree_mark_only(&goal.id, "pause", None, now_unix_ms())?;
+                    true
+                }
+            };
+            Ok(flock_core::AdapterDispatchOutcome {
+                actual_session_id: String::new(),
+                channel: "gui".into(),
+                delivered,
+                defer_reason: (!delivered).then(|| "session is busy".into()),
+                direct_reply: None,
+            })
+        }
+    }
+
+    fn with_adapter(adapter: impl FnOnce(FlockStore) -> TestAdapter) -> Arc<HubState> {
+        let mut state = HubState::new(FlockStore::open_in_memory().unwrap());
+        let adapter = adapter(state.store.clone());
+        Arc::get_mut(&mut state)
+            .unwrap()
+            .runtime_adapters
+            .insert(HarnessKind::DshDesktop, Arc::new(adapter));
+        state
+    }
+
+    #[tokio::test]
+    async fn answer_does_not_rebind_another_tasks_room_session() {
+        check_unbound_answer(false).await;
+    }
+
+    #[tokio::test]
+    async fn answer_after_retry_does_not_rebind_a_previous_room_session() {
+        check_unbound_answer(true).await;
+    }
+
+    async fn check_unbound_answer(retry: bool) {
+        let busy = Arc::new(tokio::sync::Notify::new());
+        let state = with_adapter(|_| TestAdapter::Busy(busy.clone()));
+        let (goal, task) = claim(&state).await;
+        let worker = CallerIdentity::Peer(task.assignee_peer.clone());
+        state.record_active_room_peer_session(&goal.room_id, &task.assignee_peer, "old");
+        if retry {
+            fail_dispatched_task(&state, &task, "retry").await.unwrap();
+            state
+                .store
+                .retry_task(&goal.id, &task.id, now_unix_ms())
+                .unwrap();
+            state
+                .store
+                .claim_next_ready_tasks(now_unix_ms(), 1)
+                .unwrap();
+        }
+        let asked = handle_task_report(
+            &state,
+            &worker,
+            &task.id,
+            report(GoalTaskStatus::NeedsInput, None),
+        )
+        .await
+        .unwrap();
+        assert!(asked.tasks[0].worker_session_id.is_none());
+        handle_goal_control(
+            &state,
+            &CallerIdentity::Human,
+            &goal.id,
+            GoalControlRequest {
+                action: "answer".into(),
+                task_id: Some(task.id.clone()),
+                text: Some("continue".into()),
+                from_peer: None,
+            },
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), busy.notified())
+            .await
+            .unwrap();
+        let done = handle_task_report(
+            &state,
+            &worker,
+            &task.id,
+            report(GoalTaskStatus::Done, Some("current")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(done.tasks[0].attempt, if retry { 3 } else { 2 });
+        assert_eq!(done.goal.status, GoalStatus::Completed);
+    }
+
+    #[tokio::test]
+    async fn delivery_racing_pause_still_requires_shutdown_confirmation() {
+        let state = with_adapter(TestAdapter::PauseDuringDelivery);
+        let (goal, task) = claim(&state).await;
+        spawn_tracked_task_dispatch(state.clone(), goal, task.clone(), vec![]);
+        let mut done = state.active_goal_dispatches.lock().unwrap()[&task.id]
+            .done_rx
+            .clone();
+        tokio::time::timeout(Duration::from_secs(5), done.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        // The pause snapshot predates the runtime's successful return.
+        assert!(
+            stop_and_release(&state, std::slice::from_ref(&task))
+                .await
+                .is_err()
+        );
+        assert!(
+            state
+                .store
+                .find_held_lock_by_task(&task.id)
+                .unwrap()
+                .is_some()
+        );
+        recover_stopped_task_locks(&state, i64::MAX).await.unwrap();
+        assert!(
+            state
+                .store
+                .find_held_lock_by_task(&task.id)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn busy_dispatch_can_pause_without_a_submitted_delivery() {
+        let busy = Arc::new(tokio::sync::Notify::new());
+        let state = with_adapter(|_| TestAdapter::Busy(busy.clone()));
+        let (goal, task) = claim(&state).await;
+        spawn_tracked_task_dispatch(state.clone(), goal, task.clone(), vec![]);
+        tokio::time::timeout(Duration::from_secs(5), busy.notified())
+            .await
+            .unwrap();
+        assert!(
+            state
+                .store
+                .get_goal_task(&task.id)
+                .unwrap()
+                .unwrap()
+                .delivery_id
+                .is_none()
+        );
+        let (_, stopping) = state
+            .store
+            .control_goal_tree_mark_only(&task.goal_id, "pause", None, now_unix_ms())
+            .unwrap();
+        stop_and_release(&state, &stopping).await.unwrap();
+        assert!(
+            state
+                .store
+                .find_held_lock_by_task(&task.id)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn panicking_dispatch_marks_review_and_releases_its_lock() {
+        let state = with_adapter(|_| TestAdapter::Panic);
+        let (goal, task) = claim(&state).await;
+        spawn_tracked_task_dispatch(state.clone(), goal, task.clone(), vec![]);
+        let mut done = state.active_goal_dispatches.lock().unwrap()[&task.id]
+            .done_rx
+            .clone();
+        // A panic during an adapter call closes the channel without acknowledgement.
+        tokio::time::timeout(Duration::from_secs(5), done.changed())
+            .await
+            .unwrap()
+            .unwrap_err();
+        let stopped = state.store.get_goal_task(&task.id).unwrap().unwrap();
+        assert_eq!(stopped.status, GoalTaskStatus::NeedsReview);
+        assert!(
+            state
+                .store
+                .find_held_lock_by_task(&task.id)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            !state
+                .active_goal_dispatches
+                .lock()
+                .unwrap()
+                .contains_key(&task.id)
+        );
+        state
+            .store
+            .retry_task(&task.goal_id, &task.id, now_unix_ms())
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn unconfirmed_shutdown_retains_lock_until_recovery_and_unblocks_controls() {
+        for action in ["pause", "cancel", "retry", "approve"] {
+            let state = HubState::new(FlockStore::open_in_memory().unwrap());
+            let (goal, task) = claim(&state).await;
+            let store = &state.store;
+            store
+                .record_attempt_binding(&task.id, Some(task.attempt), None, None, Some("submitted"))
+                .unwrap()
+                .unwrap();
+            let now = task.lease_expires_at.unwrap();
+            let stopping = match action {
+                "pause" | "cancel" => {
+                    store
+                        .control_goal_tree_mark_only(&goal.id, action, None, now)
+                        .unwrap()
+                        .1
+                }
+                _ => vec![
+                    store
+                        .expire_stale_leases_mark_only(now)
+                        .unwrap()
+                        .pop()
+                        .unwrap()
+                        .1,
+                ],
+            };
+            assert!(stop_and_release(&state, &stopping).await.is_err());
+            recover_stopped_task_locks(&state, now + SHUTDOWN_GRACE_MS - 1)
+                .await
+                .unwrap();
+            assert!(store.find_held_lock_by_task(&task.id).unwrap().is_some());
+            recover_stopped_task_locks(&state, now + SHUTDOWN_GRACE_MS)
+                .await
+                .unwrap();
+            assert!(store.find_held_lock_by_task(&task.id).unwrap().is_none());
+            let detail = store.get_goal_detail(&goal.id).unwrap().unwrap();
+            assert!(
+                detail
+                    .recent_events
+                    .iter()
+                    .any(|e| e.kind == "shutdown_unconfirmed")
+            );
+            match action {
+                "pause" => {
+                    store
+                        .control_goal_tree_mark_only(&goal.id, "resume", None, now)
+                        .unwrap();
+                    let (_, next, _) = store.claim_next_ready_tasks(now, 1).unwrap().pop().unwrap();
+                    assert_eq!(next.attempt, 2);
+                    recover_stopped_task_locks(&state, i64::MAX).await.unwrap();
+                    assert!(store.find_held_lock_by_task(&task.id).unwrap().is_some());
+                }
+                "cancel" => assert!(store.delete_goal(&goal.id).unwrap().is_some()),
+                "retry" => assert_eq!(
+                    store.retry_task(&goal.id, &task.id, now).unwrap().tasks[0].status,
+                    GoalTaskStatus::Pending
+                ),
+                "approve" => assert_eq!(
+                    store
+                        .approve_goal_or_task(&goal.id, Some(&task.id), now)
+                        .unwrap()
+                        .goal
+                        .status,
+                    GoalStatus::Completed
+                ),
+                _ => unreachable!(),
+            }
+        }
+    }
 }
