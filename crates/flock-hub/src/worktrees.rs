@@ -1,9 +1,10 @@
+use crate::auth::AuthRole;
 use crate::error::HubHttpError;
 use crate::routes::ApiResult;
 use crate::state::HubState;
 use axum::{
     Json,
-    extract::{Path, Query, State},
+    extract::{Extension, Path, Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
 };
@@ -88,10 +89,16 @@ pub async fn resolve_worktree_record(
             "worktree id or name cannot be empty".to_string(),
         ));
     }
+    let repo_root = repo_root.map(str::trim);
+    if repo_root.is_some_and(str::is_empty) {
+        return Err(FlockError::InvalidRequest(
+            "repo_root cannot be empty".to_string(),
+        ));
+    }
     if let Some(record) = state.store.get_worktree(key)? {
         return Ok(record);
     }
-    if let Some(root) = repo_root.filter(|root| !root.trim().is_empty()) {
+    if let Some(root) = repo_root {
         if let Some(record) = state.store.get_worktree_by_repo_and_name(root, key)? {
             return Ok(record);
         }
@@ -189,20 +196,39 @@ pub async fn create_worktree_for_repo(
     }
 }
 
-fn normalize_repo_filter(raw: Option<&str>) -> Option<String> {
-    let trimmed = raw.map(str::trim).filter(|s| !s.is_empty())?;
-    Some(
+fn normalize_repo_filter(raw: Option<&str>) -> Result<Option<String>> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(FlockError::InvalidRequest(
+            "repo_root cannot be empty".to_string(),
+        ));
+    }
+    Ok(Some(
         std::fs::canonicalize(trimmed)
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|_| trimmed.to_string()),
-    )
+    ))
+}
+
+fn require_local_worktree_role(role: AuthRole) -> Result<()> {
+    if role == AuthRole::Federation {
+        return Err(FlockError::PermissionDenied(
+            "worktree routes do not allow federation callers".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 pub async fn list_worktrees_route(
     Query(q): Query<ListWorktreesQuery>,
     State(state): State<Arc<HubState>>,
+    Extension(role): Extension<AuthRole>,
 ) -> ApiResult<Value> {
-    let repo_filter = normalize_repo_filter(q.repo_root.as_deref());
+    require_local_worktree_role(role)?;
+    let repo_filter = normalize_repo_filter(q.repo_root.as_deref())?;
     let records = state.store.list_worktrees(
         repo_filter.as_deref(),
         q.room_id.as_deref(),
@@ -214,8 +240,15 @@ pub async fn list_worktrees_route(
 
 pub async fn create_worktree_route(
     State(state): State<Arc<HubState>>,
+    Extension(role): Extension<AuthRole>,
     Json(req): Json<CreateWorktreeRequest>,
 ) -> ApiResult<WorktreeStatusView> {
+    require_local_worktree_role(role)?;
+    if req.repo_root.trim().is_empty() {
+        return Err(HubHttpError(FlockError::InvalidRequest(
+            "repo_root cannot be empty".to_string(),
+        )));
+    }
     Ok(Json(create_worktree_for_repo(&state, req).await?))
 }
 
@@ -223,7 +256,9 @@ pub async fn get_worktree_route(
     Path(id_or_name): Path<String>,
     Query(q): Query<WorktreeLookupQuery>,
     State(state): State<Arc<HubState>>,
+    Extension(role): Extension<AuthRole>,
 ) -> ApiResult<WorktreeStatusView> {
+    require_local_worktree_role(role)?;
     let record = resolve_worktree_record(&state, &id_or_name, q.repo_root.as_deref()).await?;
     let mut view = inspect_record_status(record).await?;
     view.record.last_used_at = now_unix_ms();
@@ -237,8 +272,10 @@ pub async fn merge_worktree_route(
     Path(id_or_name): Path<String>,
     Query(q): Query<WorktreeLookupQuery>,
     State(state): State<Arc<HubState>>,
+    Extension(role): Extension<AuthRole>,
     Json(req): Json<WorktreeMergeRequest>,
 ) -> ApiResult<WorktreeMergeResult> {
+    require_local_worktree_role(role)?;
     let record = resolve_worktree_record(&state, &id_or_name, q.repo_root.as_deref()).await?;
     let into_branch = req.into_branch.unwrap_or(record.base_ref);
     if into_branch.trim().is_empty() {
@@ -261,7 +298,11 @@ pub async fn delete_worktree_route(
     Path(id_or_name): Path<String>,
     Query(q): Query<DeleteWorktreeQuery>,
     State(state): State<Arc<HubState>>,
+    Extension(role): Extension<AuthRole>,
 ) -> std::result::Result<Json<Value>, Response> {
+    if let Err(err) = require_local_worktree_role(role) {
+        return Err(http_error_response(err));
+    }
     let record = resolve_worktree_record(&state, &id_or_name, q.repo_root.as_deref())
         .await
         .map_err(http_error_response)?;
@@ -336,9 +377,11 @@ pub async fn delete_worktree_route(
 
 pub async fn gc_worktrees_route(
     State(state): State<Arc<HubState>>,
+    Extension(role): Extension<AuthRole>,
     Json(req): Json<WorktreeGcRequest>,
 ) -> ApiResult<WorktreeGcResult> {
-    let repo_filter = normalize_repo_filter(req.repo_root.as_deref());
+    require_local_worktree_role(role)?;
+    let repo_filter = normalize_repo_filter(req.repo_root.as_deref())?;
     let records = state
         .store
         .list_worktrees(repo_filter.as_deref(), None, None)?;
@@ -442,9 +485,7 @@ pub async fn gc_worktrees_route(
         let path = PathBuf::from(repo_root);
         tokio::task::spawn_blocking(move || prune_git_worktree(&path))
             .await
-            .map_err(|err| {
-                FlockError::Internal(format!("git worktree prune task failed: {err}"))
-            })?
+            .map_err(|err| FlockError::Internal(format!("git worktree prune task failed: {err}")))?
             .map_err(FlockError::Io)?;
         result.pruned_git_entries = true;
     }

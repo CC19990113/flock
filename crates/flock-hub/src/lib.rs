@@ -20,18 +20,18 @@ pub mod worktrees;
 pub mod ws;
 
 use axum::{
-    body::{to_bytes, Body},
-    extract::{Request, State},
-    http::{header::ACCEPT, HeaderValue, Method},
-    middleware::{self, Next},
-    response::Response,
-    routing::{get, patch, post, put},
     Router,
+    body::{Body, to_bytes},
+    extract::{Request, State},
+    http::{HeaderValue, Method, StatusCode, header::ACCEPT},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{get, patch, post, put},
 };
 use flock_adapter_antigravity::{AntigravityHookRequest, AntigravityHookResponse};
 use flock_core::{
-    now_unix_ms, truncate_utf8_bytes, CommandLogEntry, DeliveryRecord, DeliveryStatus,
-    DispatchPreference, HarnessKind, SessionStrategy, WsUiEvent, COMMAND_LOG_MAX_OUTPUT_BYTES,
+    COMMAND_LOG_MAX_OUTPUT_BYTES, CommandLogEntry, DeliveryRecord, DeliveryStatus,
+    DispatchPreference, HarnessKind, SessionStrategy, WsUiEvent, now_unix_ms, truncate_utf8_bytes,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -43,8 +43,8 @@ pub use inbox::HubInbox;
 pub use mcp_hub::McpHubRuntime;
 pub use queue::spawn_queue_worker;
 pub use state::{
-    default_installer_registry, new_sessiongraph_engine, sessiongraph_source_for_harness,
     AdapterHandle, HarnessManager, HubState, LiveHarnessManager, RpcResult, WsAdapterBus,
+    default_installer_registry, new_sessiongraph_engine, sessiongraph_source_for_harness,
 };
 
 /// Ensures simple HTTP MCP clients (e.g. curl without `Accept: application/json, text/event-stream`)
@@ -67,6 +67,13 @@ async fn normalize_mcp_accept_header(mut req: Request, next: Next) -> Response {
         }
     }
     next.run(req).await
+}
+
+async fn require_peer_or_admin_middleware(req: Request, next: Next) -> Response {
+    match req.extensions().get::<auth::AuthRole>() {
+        Some(auth::AuthRole::Admin | auth::AuthRole::Peer) => next.run(req).await,
+        _ => (StatusCode::FORBIDDEN, "peer or admin privileges required").into_response(),
+    }
 }
 
 /// Bridges store-backed pending deliveries into Antigravity's `Stop` lifecycle hook and
@@ -140,8 +147,7 @@ async fn antigravity_adapter_hook_bridge(
                     .flatten()
                     .filter(|p| {
                         p.harness_kind == HarnessKind::Antigravity
-                            && p.permissions.dispatch_preference
-                                != DispatchPreference::CliOnly
+                            && p.permissions.dispatch_preference != DispatchPreference::CliOnly
                     })
                 else {
                     continue;
@@ -334,6 +340,20 @@ pub fn build_router(state: Arc<HubState>) -> Router {
 
     let cors = auth::build_cors_layer();
 
+    let peer_router = Router::new()
+        .route("/api/v1/worktrees", post(worktrees::create_worktree_route))
+        .route(
+            "/api/v1/worktrees/{id}/merge",
+            post(worktrees::merge_worktree_route),
+        )
+        .route(
+            "/api/v1/worktrees/{id}",
+            axum::routing::delete(worktrees::delete_worktree_route),
+        )
+        .route("/api/v1/worktrees/gc", post(worktrees::gc_worktrees_route))
+        .route_layer(middleware::from_fn(require_peer_or_admin_middleware))
+        .with_state(Arc::clone(&state));
+
     let admin_router = Router::new()
         .route(
             "/api/v1/peers/{id}",
@@ -343,8 +363,14 @@ pub fn build_router(state: Arc<HubState>) -> Router {
             "/api/v1/rooms/{id}",
             patch(routes::update_room).delete(routes::delete_room),
         )
-        .route("/api/v1/deliveries/{id}/cancel", post(routes::cancel_delivery))
-        .route("/api/v1/deliveries/{id}/retry", post(routes::retry_delivery))
+        .route(
+            "/api/v1/deliveries/{id}/cancel",
+            post(routes::cancel_delivery),
+        )
+        .route(
+            "/api/v1/deliveries/{id}/retry",
+            post(routes::retry_delivery),
+        )
         .route("/api/v1/control/pause", post(routes::control_pause))
         .route("/api/v1/control/resume", post(routes::control_resume))
         .route(
@@ -352,7 +378,10 @@ pub fn build_router(state: Arc<HubState>) -> Router {
             get(routes::get_sleep_status).post(routes::control_sleep),
         )
         .route("/api/v1/control/wake", post(routes::control_wake))
-        .route("/api/v1/control/sleep-config", put(routes::set_sleep_config))
+        .route(
+            "/api/v1/control/sleep-config",
+            put(routes::set_sleep_config),
+        )
         .route("/api/v1/harnesses/apply", post(routes::harnesses_apply))
         .route(
             "/api/v1/harnesses/rollback",
@@ -383,10 +412,7 @@ pub fn build_router(state: Arc<HubState>) -> Router {
         .route("/api/v1/skills/{id}/peers", put(routes::skill_set_peers))
         .route("/api/v1/skills/adopt", post(routes::skill_adopt))
         .route("/api/v1/skills/rollback", post(routes::skill_rollback))
-        .route(
-            "/api/v1/assets/sources",
-            post(routes::assets_add_source),
-        )
+        .route("/api/v1/assets/sources", post(routes::assets_add_source))
         .route(
             "/api/v1/assets/sources/{kind}/{id}",
             axum::routing::delete(routes::assets_remove_source),
@@ -491,19 +517,6 @@ pub fn build_router(state: Arc<HubState>) -> Router {
             "/api/v1/workspaces/storage/gc",
             post(workspace_sync::admin_gc_route),
         )
-        .route("/api/v1/worktrees", post(worktrees::create_worktree_route))
-        .route(
-            "/api/v1/worktrees/{id}",
-            axum::routing::delete(worktrees::delete_worktree_route),
-        )
-        .route(
-            "/api/v1/worktrees/{id}/merge",
-            post(worktrees::merge_worktree_route),
-        )
-        .route(
-            "/api/v1/worktrees/gc",
-            post(worktrees::gc_worktrees_route),
-        )
         .route("/ws/ui", get(ws::ws_ui_handler))
         .merge(memory_v2::memory_v2_write_router())
         .route_layer(middleware::from_fn(auth::require_admin_middleware))
@@ -514,11 +527,17 @@ pub fn build_router(state: Arc<HubState>) -> Router {
         .route("/index.html", get(web_ui::serve_index_route))
         .route("/favicon.png", get(web_ui::serve_favicon_route))
         .route("/assets/{*path}", get(web_ui::serve_asset_route))
-        .route("/api/v1/ui/exchange", post(web_ui::exchange_ui_session_route))
+        .route(
+            "/api/v1/ui/exchange",
+            post(web_ui::exchange_ui_session_route),
+        )
         .route("/healthz", get(routes::healthz))
         .route("/api/v1/status", get(routes::status))
         .route("/api/v1/peers", get(routes::list_peers))
-        .route("/api/v1/peers/{id}/sessions", get(routes::list_peer_sessions))
+        .route(
+            "/api/v1/peers/{id}/sessions",
+            get(routes::list_peer_sessions),
+        )
         .route(
             "/api/v1/rooms",
             get(routes::list_rooms).post(routes::create_room),
@@ -537,9 +556,18 @@ pub fn build_router(state: Arc<HubState>) -> Router {
         .route("/api/v1/messages", post(routes::post_message))
         .route("/api/v1/messages/search", get(routes::search_messages))
         .route("/api/v1/deliveries", get(routes::list_deliveries))
-        .route("/api/v1/sessiongraph/query", post(routes::sessiongraph_query))
-        .route("/api/v1/sessiongraph/status", get(routes::sessiongraph_status))
-        .route("/api/v1/sessiongraph/setup", get(routes::sessiongraph_setup))
+        .route(
+            "/api/v1/sessiongraph/query",
+            post(routes::sessiongraph_query),
+        )
+        .route(
+            "/api/v1/sessiongraph/status",
+            get(routes::sessiongraph_status),
+        )
+        .route(
+            "/api/v1/sessiongraph/setup",
+            get(routes::sessiongraph_setup),
+        )
         .route(
             "/api/v1/sessiongraph/discover",
             get(routes::sessiongraph_discover),
@@ -565,7 +593,10 @@ pub fn build_router(state: Arc<HubState>) -> Router {
             get(routes::skill_read_content),
         )
         .route("/api/v1/assets/sources", get(routes::assets_list_sources))
-        .route("/api/v1/goals", get(routes::list_goals).post(routes::create_goal))
+        .route(
+            "/api/v1/goals",
+            get(routes::list_goals).post(routes::create_goal),
+        )
         .route("/api/v1/goals/{id}", get(routes::get_goal))
         .route("/api/v1/goals/{id}/wait", get(routes::wait_goal_events))
         .route("/api/v1/goals/{id}/events", get(routes::list_goal_events))
@@ -600,9 +631,18 @@ pub fn build_router(state: Arc<HubState>) -> Router {
         )
         .route("/ws/adapter/{peer_id}", get(ws::ws_adapter_handler))
         .route("/ws/federation", get(federation::ws_federation_handler))
-        .route("/api/v1/federation/info", get(federation::federation_info_route))
-        .route("/api/v1/federation/skill", get(federation::federation_skill_route))
-        .route("/api/v1/federation/peers", get(federation::federation_peers_route))
+        .route(
+            "/api/v1/federation/info",
+            get(federation::federation_info_route),
+        )
+        .route(
+            "/api/v1/federation/skill",
+            get(federation::federation_skill_route),
+        )
+        .route(
+            "/api/v1/federation/peers",
+            get(federation::federation_peers_route),
+        )
         .route(
             "/api/v1/federation/sessions",
             post(federation::federation_sessions_route),
@@ -707,6 +747,7 @@ pub fn build_router(state: Arc<HubState>) -> Router {
         )
         .merge(memory_v2::memory_v2_read_router())
         .with_state(Arc::clone(&state))
+        .merge(peer_router)
         .merge(admin_router)
         .nest("/api/v1/adapters/antigravity", antigravity_router)
         .merge(mcp_router)
@@ -844,7 +885,10 @@ async fn log_tagged_tool_requests(
         match to_bytes(resp_body, MAX_LOG_RESP_BYTES).await {
             Ok(resp_bytes) => {
                 let text = String::from_utf8_lossy(&resp_bytes).to_string();
-                (text, Response::from_parts(resp_parts, Body::from(resp_bytes)))
+                (
+                    text,
+                    Response::from_parts(resp_parts, Body::from(resp_bytes)),
+                )
             }
             Err(_) => (
                 "[response > 16 MiB omitted]".to_string(),
@@ -933,11 +977,7 @@ pub fn spawn_idle_sleep_monitor(state: Arc<HubState>) {
                 state.sleep_wake_notify.notified().await;
                 continue;
             }
-            let override_dur = state
-                .idle_sleep_test_override
-                .lock()
-                .ok()
-                .and_then(|g| *g);
+            let override_dur = state.idle_sleep_test_override.lock().ok().and_then(|g| *g);
             let timeout_dur = match override_dur {
                 Some(d) => d,
                 None => {
@@ -1016,7 +1056,10 @@ async fn bind_with_short_retry(addr: &str) -> std::io::Result<TcpListener> {
         }
     }
     Err(last_err.unwrap_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::AddrInUse, format!("failed to bind {addr}"))
+        std::io::Error::new(
+            std::io::ErrorKind::AddrInUse,
+            format!("failed to bind {addr}"),
+        )
     }))
 }
 
@@ -1178,7 +1221,9 @@ pub fn spawn_command_log_watcher(state: Arc<HubState>) {
             .await
             .unwrap_or(0)
         };
-        state.command_log_last_seq.fetch_max(init_seq, Ordering::SeqCst);
+        state
+            .command_log_last_seq
+            .fetch_max(init_seq, Ordering::SeqCst);
 
         let mut last_stamp: Option<LogFileStamp> = Some(read_log_file_stamp(&db_path));
         let mut last_prune = Instant::now();
@@ -1220,42 +1265,44 @@ pub fn spawn_command_log_watcher(state: Arc<HubState>) {
             let store = store.clone();
             let conn_slot = Arc::clone(&conn_slot);
 
-            let res = tokio::task::spawn_blocking(move || -> Option<(i64, Vec<flock_core::CommandLogEntry>)> {
-                let mut guard = conn_slot.lock().ok()?;
-                if guard.is_none() {
-                    *guard = store.open_watcher_conn(1000).ok();
-                }
-                let conn = guard.as_ref()?;
-                if should_prune {
-                    let _ = conn.prune();
-                }
-                let max_seq = match conn.max_seq() {
-                    Ok(s) => s,
-                    Err(_) => {
-                        // Drop cached connection on error so next tick reopens cleanly; never treat Err as 0.
-                        *guard = None;
-                        return None;
+            let res = tokio::task::spawn_blocking(
+                move || -> Option<(i64, Vec<flock_core::CommandLogEntry>)> {
+                    let mut guard = conn_slot.lock().ok()?;
+                    if guard.is_none() {
+                        *guard = store.open_watcher_conn(1000).ok();
                     }
-                };
-                if max_seq < cur_seq {
-                    if !has_subscribers {
-                        return Some((max_seq, Vec::new()));
+                    let conn = guard.as_ref()?;
+                    if should_prune {
+                        let _ = conn.prune();
                     }
-                    let entries = conn.list_after_seq(0, 100).unwrap_or_default();
-                    let next_seq = entries.last().map(|e| e.seq).unwrap_or(max_seq);
-                    return Some((next_seq, entries));
-                }
-                if max_seq > cur_seq {
-                    if !has_subscribers {
-                        // Always advance cursor when idle so reconnecting UIs avoid backlog replay storms.
-                        return Some((max_seq, Vec::new()));
+                    let max_seq = match conn.max_seq() {
+                        Ok(s) => s,
+                        Err(_) => {
+                            // Drop cached connection on error so next tick reopens cleanly; never treat Err as 0.
+                            *guard = None;
+                            return None;
+                        }
+                    };
+                    if max_seq < cur_seq {
+                        if !has_subscribers {
+                            return Some((max_seq, Vec::new()));
+                        }
+                        let entries = conn.list_after_seq(0, 100).unwrap_or_default();
+                        let next_seq = entries.last().map(|e| e.seq).unwrap_or(max_seq);
+                        return Some((next_seq, entries));
                     }
-                    let entries = conn.list_after_seq(cur_seq, 100).unwrap_or_default();
-                    let next_seq = entries.last().map(|e| e.seq).unwrap_or(cur_seq);
-                    return Some((next_seq, entries));
-                }
-                Some((cur_seq, Vec::new()))
-            })
+                    if max_seq > cur_seq {
+                        if !has_subscribers {
+                            // Always advance cursor when idle so reconnecting UIs avoid backlog replay storms.
+                            return Some((max_seq, Vec::new()));
+                        }
+                        let entries = conn.list_after_seq(cur_seq, 100).unwrap_or_default();
+                        let next_seq = entries.last().map(|e| e.seq).unwrap_or(cur_seq);
+                        return Some((next_seq, entries));
+                    }
+                    Some((cur_seq, Vec::new()))
+                },
+            )
             .await;
 
             if let Ok(Some((next_seq, entries))) = res {
@@ -1263,7 +1310,9 @@ pub fn spawn_command_log_watcher(state: Arc<HubState>) {
                 if next_seq < cur_seq {
                     state.command_log_last_seq.store(next_seq, Ordering::SeqCst);
                 } else {
-                    state.command_log_last_seq.fetch_max(next_seq, Ordering::SeqCst);
+                    state
+                        .command_log_last_seq
+                        .fetch_max(next_seq, Ordering::SeqCst);
                 }
                 for entry in entries {
                     state.broadcast_ui(WsUiEvent::CommandLogged(entry));

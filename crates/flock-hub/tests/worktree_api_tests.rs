@@ -1,9 +1,10 @@
 use axum::{
     Router,
+    extract::Extension,
     routing::{get as route_get, post as route_post},
 };
 use flock_core::{CreateWorktreeRequest, WorktreeMergeRequest, WorktreeStatusView};
-use flock_hub::{HubState, worktrees};
+use flock_hub::{HubState, auth::AuthRole, build_router, worktrees};
 use flock_store::FlockStore;
 use reqwest::{Client, Method, StatusCode};
 use serde_json::{Value, json};
@@ -21,6 +22,7 @@ struct TestServer {
     client: Client,
     base_url: String,
     task: JoinHandle<Result<(), std::io::Error>>,
+    bearer: Option<String>,
 }
 
 impl Drop for TestServer {
@@ -30,6 +32,10 @@ impl Drop for TestServer {
 }
 
 async fn server(state: Arc<HubState>) -> TestServer {
+    server_with_role(state, AuthRole::Peer).await
+}
+
+async fn server_with_role(state: Arc<HubState>, role: AuthRole) -> TestServer {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let app = Router::new()
@@ -46,12 +52,27 @@ async fn server(state: Arc<HubState>) -> TestServer {
             "/worktrees/{id_or_name}/merge",
             route_post(worktrees::merge_worktree_route),
         )
+        .layer(Extension(role))
         .with_state(state);
     let task = tokio::spawn(axum::serve(listener, app).into_future());
     TestServer {
         client: Client::new(),
         base_url: format!("http://{addr}"),
         task,
+        bearer: None,
+    }
+}
+
+async fn build_router_server(state: Arc<HubState>, token: &str) -> TestServer {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = build_router(state).into_make_service_with_connect_info::<std::net::SocketAddr>();
+    let task = tokio::spawn(axum::serve(listener, app).into_future());
+    TestServer {
+        client: Client::new(),
+        base_url: format!("http://{addr}"),
+        task,
+        bearer: Some(token.to_string()),
     }
 }
 
@@ -66,6 +87,9 @@ async fn http(
         .client
         .request(method, format!("{}{}", server.base_url, path))
         .query(&query);
+    if let Some(token) = &server.bearer {
+        request = request.bearer_auth(token);
+    }
     if let Some(body) = body {
         request = request.json(&body);
     }
@@ -251,6 +275,163 @@ async fn create_list_get_and_filter_worktrees_over_http() {
     let (status, by_name) = get(&server, "/worktrees/alpha", Vec::new()).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(by_name["record"]["id"], view.record.id);
+}
+
+#[tokio::test]
+async fn federation_worktree_routes_are_rejected() {
+    let repo = repo();
+    let state = HubState::new(FlockStore::open_in_memory().unwrap());
+    let peer_server = server(state.clone()).await;
+    let created = create_worktree(&peer_server, repo.path(), "federation-guard").await;
+    let id = created["record"]["id"].as_str().unwrap();
+    let federation_server = server_with_role(state, AuthRole::Federation).await;
+
+    let (status, _) = post_json(
+        &federation_server,
+        "/worktrees",
+        Vec::new(),
+        create_request(repo.path(), "should-fail", None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, _) = get(&federation_server, "/worktrees", Vec::new()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = get(&federation_server, &format!("/worktrees/{id}"), Vec::new()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = post_json(
+        &federation_server,
+        &format!("/worktrees/{id}/merge"),
+        Vec::new(),
+        json!(WorktreeMergeRequest {
+            into_branch: None,
+            ff_only: true,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = delete(&federation_server, &format!("/worktrees/{id}"), Vec::new()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = post_json(
+        &federation_server,
+        "/worktrees/gc",
+        Vec::new(),
+        json!({"dry_run": true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn explicit_blank_repo_root_is_rejected_for_filters_and_lookup() {
+    let repo = repo();
+    let state = HubState::new(FlockStore::open_in_memory().unwrap());
+    let server = server(state.clone()).await;
+    let created = create_worktree(&server, repo.path(), "blank-root-lookup").await;
+    let id = created["record"]["id"].as_str().unwrap();
+
+    let (status, _) = get(
+        &server,
+        "/worktrees",
+        vec![("repo_root", "   ".to_string())],
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, _) = get(
+        &server,
+        "/worktrees/missing",
+        vec![("repo_root", "".to_string())],
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    for repo_root in ["", "   "] {
+        let mut request = create_request(repo.path(), "blank-root-create", None);
+        request["repo_root"] = json!(repo_root);
+        let (status, _) = post_json(&server, "/worktrees", Vec::new(), request).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "repo_root={repo_root:?}");
+    }
+
+    let (status, _) = get(
+        &server,
+        &format!("/worktrees/{id}"),
+        vec![("repo_root", "".to_string())],
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, _) = post_json(
+        &server,
+        "/worktrees/gc",
+        Vec::new(),
+        json!({"repo_root": "   ", "dry_run": true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn peer_token_can_use_all_worktree_http_operations_through_build_router() {
+    let repo = repo();
+    let mut state = HubState::new(FlockStore::open_in_memory().unwrap());
+    let state_mut = Arc::get_mut(&mut state).unwrap();
+    state_mut.auth_token = Some("peer-test-token".to_string());
+    state_mut.admin_token = Some("admin-test-token".to_string());
+    let server = build_router_server(state, "peer-test-token").await;
+
+    let (status, created) = post_json(
+        &server,
+        "/api/v1/worktrees",
+        Vec::new(),
+        create_request(repo.path(), "router-peer", None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let id = created["record"]["id"].as_str().unwrap();
+
+    let (status, listed) = get(
+        &server,
+        "/api/v1/worktrees",
+        vec![(
+            "repo_root",
+            repo.path()
+                .canonicalize()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+        )],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(listed["worktrees"].as_array().unwrap().len(), 1);
+
+    let (status, merged) = post_json(
+        &server,
+        &format!("/api/v1/worktrees/{id}/merge"),
+        Vec::new(),
+        json!(WorktreeMergeRequest {
+            into_branch: None,
+            ff_only: true,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(merged["id"], id);
+
+    let (status, deleted) = delete(&server, &format!("/api/v1/worktrees/{id}"), Vec::new()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(deleted["id"], id);
+
+    let (status, gc) = post_json(
+        &server,
+        "/api/v1/worktrees/gc",
+        Vec::new(),
+        json!({"dry_run": true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(gc["dry_run"], true);
 }
 
 #[tokio::test]
