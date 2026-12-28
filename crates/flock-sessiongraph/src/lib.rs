@@ -1119,7 +1119,7 @@ impl SessionGraphEngine {
             failed: failed.len(),
             indexed_at,
         };
-        let summary = writer
+        let (summary, changed) = writer
             .write(
                 &write_plan,
                 &fingerprints,
@@ -1160,8 +1160,7 @@ impl SessionGraphEngine {
         drop(vault);
         drop(writer);
 
-        // Invalidate the in-memory vector cache after any successful index write.
-        if let Ok(mut guard) = self.vec_cache.write() {
+        if changed && let Ok(mut guard) = self.vec_cache.write() {
             *guard = None;
         }
 
@@ -2649,6 +2648,16 @@ mod tests {
             })
             .unwrap();
 
+        // Rediscovering the same registered workspace is not an index change.
+        let stamp = || {
+            let db = Connection::open(&index_path).unwrap();
+            write::read_meta_value(&db, write::META_INDEXED_AT).unwrap()
+        };
+        let initial = stamp();
+        let report = engine.index(IndexRequest::default()).unwrap();
+        assert_eq!((report.added, report.updated, report.removed), (0, 0, 0));
+        assert_eq!(stamp(), initial);
+
         // 1. All workspaces exclude Antigravity scratch & sentinel "antigravity".
         let all = engine
             .query(SessionGraphQuery {
@@ -2698,6 +2707,18 @@ mod tests {
             filtered["workspaces"][0]["workspace"],
             "/Users/dev/other-proj"
         );
+        fs::remove_file(projects.join("proj-1.json")).unwrap();
+        engine.index(IndexRequest::default()).unwrap();
+        assert_ne!(stamp(), initial);
+        let db = Connection::open(&index_path).unwrap();
+        let registered: i64 = db
+            .query_row(
+                "SELECT count(*) FROM workspace_registry WHERE workspace = '/Users/dev/flock-app'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(registered, 0);
     }
 
     #[test]
@@ -3679,6 +3700,79 @@ mod tests {
             .unwrap();
         assert_eq!(blob_len, 512);
         assert!(vec_norm > 0.0);
+    }
+
+    #[test]
+    fn noop_incremental_index_keeps_vector_cache_and_generation() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("sg.db");
+        let root = tmp.path().join("dsh");
+        let log = root.join("ws/s1/session.v4.jsonl.zstd");
+        write_zstd_jsonl(
+            &log,
+            &[
+                json!({"type":"session","version":4,"id":"s1","createdAt":10,"cwd":"/ws"}),
+                json!({"type":"user/message","seq":1,"time":20,"data":{"source":{"kind":"user"},"content":[{"type":"text","text":"vector recall"}]}}),
+            ],
+        );
+        let mut config = SessionGraphConfig::isolated(&path);
+        config.dsh_sessions_root = Some(root);
+        let engine = SessionGraphEngine::new(config);
+        assert_eq!(engine.index(IndexRequest::default()).unwrap().added, 1);
+        let recall = || {
+            let page = engine
+                .query(SessionGraphQuery {
+                    operation: Some("recall".into()),
+                    query: Some("vector recall".into()),
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(page["total"], 1);
+            query::VECTOR_LOAD_COUNT.with(|count| count.get())
+        };
+        let generation = || {
+            let db = Connection::open(&path).unwrap();
+            let value = write::read_meta_value(&db, write::META_INDEXED_AT).unwrap();
+            let stamp = value.parse::<i64>().unwrap();
+            let status: Value =
+                serde_json::from_slice(&fs::read(tmp.path().join("sg.db.status.json")).unwrap())
+                    .unwrap();
+            assert_eq!(status["indexedAt"], stamp);
+            stamp
+        };
+        let loads = recall();
+        assert!(loads > 0);
+        let initial = generation();
+        let observer = Connection::open(&path).unwrap();
+        let version = || {
+            observer
+                .query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
+                .unwrap()
+        };
+        let before = version();
+        let report = engine.index(IndexRequest::default()).unwrap();
+        assert_eq!(
+            (report.added, report.updated, report.removed, report.skipped),
+            (0, 0, 0, 1)
+        );
+        assert_eq!(version(), before);
+        drop(observer);
+        assert_eq!(generation(), initial);
+        assert_eq!(recall(), loads);
+
+        engine
+            .index(IndexRequest {
+                force: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let rebuilt = generation();
+        assert!(rebuilt > initial);
+        assert_eq!(recall(), loads + 1);
+        fs::remove_file(log).unwrap();
+        assert_eq!(engine.index(IndexRequest::default()).unwrap().removed, 1);
+        assert!(generation() > rebuilt);
+        assert!(engine.vec_cache.read().unwrap().is_none());
     }
 
     #[test]

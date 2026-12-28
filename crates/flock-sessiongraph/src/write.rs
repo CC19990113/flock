@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params, params_from_iter};
 use serde_json::json;
@@ -469,13 +469,26 @@ fn lock_error(error: TryLockError) -> IndexState {
 
 /// Readers never create a file in a legacy or read-only index directory.
 pub(crate) fn reader_lock(path: &Path) -> Result<Option<File>, IndexState> {
-    match File::open(with_suffix(path, ".lock")) {
-        Ok(file) => {
-            file.try_lock_shared().map_err(lock_error)?;
-            Ok(Some(file))
+    const RETRY: Duration = Duration::from_millis(25);
+    const TIMEOUT: Duration = Duration::from_millis(500);
+    let file = match File::open(with_suffix(path, ".lock")) {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(IndexState::Io(e.to_string())),
+    };
+    let start = Instant::now();
+    loop {
+        match file.try_lock_shared() {
+            Ok(()) => return Ok(Some(file)),
+            Err(TryLockError::WouldBlock) => {
+                let remaining = TIMEOUT.saturating_sub(start.elapsed());
+                if remaining.is_zero() {
+                    return Err(lock_error(TryLockError::WouldBlock));
+                }
+                std::thread::sleep(RETRY.min(remaining));
+            }
+            Err(error) => return Err(lock_error(error)),
         }
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(IndexState::Io(e.to_string())),
     }
 }
 
@@ -499,8 +512,18 @@ pub fn read_index_state(index_path: &Path) -> Option<IndexSnapshot> {
     read_index_state_result(index_path).ok()
 }
 
-/// Hold this guard from planning through publication. The lock file stays in
-/// place so competing processes always lock the same file, even after rename.
+fn lock_file(path: &Path, suffix: &str) -> Result<File, IndexState> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(with_suffix(path, suffix))
+        .map_err(|e| IndexState::Io(e.to_string()))
+}
+
+/// Serialize writers from planning through publication. Both lock files stay
+/// in place across renames so competing processes always lock the same files.
 pub(crate) struct WriterLock<'a> {
     path: &'a Path,
     _file: File,
@@ -513,14 +536,10 @@ impl<'a> WriterLock<'a> {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent).map_err(|e| IndexState::Io(e.to_string()))?;
         }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(with_suffix(path, ".lock"))
-            .map_err(|e| IndexState::Io(e.to_string()))?;
+        let file = lock_file(path, ".write.lock")?;
         file.try_lock().map_err(lock_error)?;
+        let reader = lock_file(path, ".lock")?;
+        reader.try_lock_shared().map_err(lock_error)?;
         let version = match open_existing(path) {
             Ok((_, version)) => Some(version),
             Err(IndexState::NotFound) => None,
@@ -533,10 +552,18 @@ impl<'a> WriterLock<'a> {
         })
     }
 
+    /// Only exclude readers while modifying or replacing the index.
+    fn publish_lock(&self) -> Result<File, String> {
+        let file = lock_file(self.path, ".lock").map_err(|e| e.to_string())?;
+        file.try_lock().map_err(|e| lock_error(e).to_string())?;
+        Ok(file)
+    }
+
     pub(crate) fn fingerprints(&self) -> Result<Fingerprints, IndexState> {
         if self.version != Some(SCHEMA_VERSION) {
             return Ok(HashMap::new());
         }
+        let _reader = reader_lock(self.path)?;
         let (connection, _) = open_existing(self.path)?;
         let mut stmt = connection
             .prepare("SELECT substr(key, 9), value FROM meta WHERE key GLOB 'fileset:*'")
@@ -551,8 +578,7 @@ impl<'a> WriterLock<'a> {
         if self.version.is_none() {
             return Ok(None);
         }
-        let (connection, version) = open_existing(self.path)?;
-        load_snapshot(&connection, version).map(Some)
+        read_index_state_result(self.path).map(Some)
     }
 }
 
@@ -807,6 +833,7 @@ pub fn sync_vault(index_path: &Path, root: &Path) -> Result<(), String> {
             |_, _, _, _| {},
         )?;
     } else {
+        let _publish = writer.publish_lock()?;
         let mut db = open_writer(index_path, false)?;
         let tx = db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -868,6 +895,7 @@ where
         backfill_hook,
         on_progress,
     )
+    .map(|(summary, _)| summary)
 }
 
 impl WriterLock<'_> {
@@ -879,13 +907,14 @@ impl WriterLock<'_> {
         vault: Option<&VaultSnapshot>,
         backfill_hook: Option<DigestBackfillHook<'_>>,
         mut on_progress: F,
-    ) -> Result<WriteSummary, String>
+    ) -> Result<(WriteSummary, bool), String>
     where
         F: FnMut(usize, usize, usize, &IndexedSession),
     {
         if self.path != plan.index_path {
             return Err("write plan does not match the locked index".to_owned());
         }
+        let _publish = self.publish_lock()?;
         let rebuild = plan.force || self.version != Some(SCHEMA_VERSION);
         let notes = NotePlan {
             copy_v7: rebuild && self.version == Some(SCHEMA_VERSION),
@@ -898,7 +927,7 @@ impl WriterLock<'_> {
         };
         let target = staged.as_ref().map_or(self.path, |tmp| tmp.0.as_path());
         let connection = open_writer(target, rebuild)?;
-        let _vault_guard = write_all(
+        let applied = write_all(
             &connection,
             plan,
             fingerprints,
@@ -907,7 +936,11 @@ impl WriterLock<'_> {
             backfill_hook,
             &mut on_progress,
         )?;
-        checkpoint(&connection)?;
+        // A TRUNCATE checkpoint can advance other readers' data_version even
+        // when the transaction made no changes.
+        if applied.changed {
+            checkpoint(&connection)?;
+        }
         let summary = summarize(&connection, target)?;
         shrink_memory(&connection)?;
         connection.close().map_err(|(_, e)| database_error(e))?;
@@ -918,8 +951,8 @@ impl WriterLock<'_> {
             fs::rename(&staged.0, self.path)
                 .map_err(|e| format!("publish {}: {e}", self.path.display()))?;
         }
-        write_status_file(self.path, plan.indexed_at, &summary)?;
-        Ok(summary)
+        write_status_file(self.path, applied.indexed_at, &summary)?;
+        Ok((summary, applied.changed))
     }
 
     fn prepare_destination(&self) -> Result<(), String> {
@@ -1117,7 +1150,8 @@ fn compact(connection: &Connection) -> Result<(), String> {
 
 /// Compact an existing v7 index. A busy checkpoint is always an error.
 pub fn vacuum_and_checkpoint(index_path: &Path) -> Result<(), String> {
-    let _lock = WriterLock::acquire(index_path).map_err(|e| e.to_string())?;
+    let writer = WriterLock::acquire(index_path).map_err(|e| e.to_string())?;
+    let _publish = writer.publish_lock()?;
     let connection = open_writer(index_path, false)?;
     compact(&connection)
 }
@@ -1126,7 +1160,8 @@ pub fn vacuum_and_checkpoint(index_path: &Path) -> Result<(), String> {
 /// and independently expired observations. Keep notes and registered workspaces.
 /// Deletions commit before VACUUM, which SQLite requires outside a transaction.
 pub fn prune_older_than(index_path: &Path, cutoff_ms: i64) -> Result<PruneStats, String> {
-    let _lock = WriterLock::acquire(index_path).map_err(|e| e.to_string())?;
+    let writer = WriterLock::acquire(index_path).map_err(|e| e.to_string())?;
+    let _publish = writer.publish_lock()?;
     let mut connection = open_writer(index_path, false)?;
     checkpoint(&connection)?;
     let tx = connection
@@ -1183,6 +1218,12 @@ fn attach_existing(connection: &Connection, path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+struct AppliedPlan {
+    _vault_guard: Option<File>,
+    indexed_at: i64,
+    changed: bool,
+}
+
 fn write_all<F>(
     connection: &Connection,
     plan: &WritePlan<'_>,
@@ -1191,7 +1232,7 @@ fn write_all<F>(
     notes: NotePlan<'_>,
     backfill_hook: Option<DigestBackfillHook<'_>>,
     on_progress: &mut F,
-) -> Result<Option<File>, String>
+) -> Result<AppliedPlan, String>
 where
     F: FnMut(usize, usize, usize, &IndexedSession),
 {
@@ -1267,6 +1308,57 @@ fn delete_sessions(connection: &Connection, ids: &[String]) -> Result<PruneStats
     Ok(stats)
 }
 
+fn refresh_workspaces(connection: &Connection, plan: &WritePlan<'_>) -> rusqlite::Result<()> {
+    if plan.workspace_sources.is_empty() && plan.workspaces.is_empty() {
+        return Ok(());
+    }
+    // Merge duplicate discoveries using the same last-name and max-time rules
+    // as the upsert. Complete sources replace old rows, partial scans preserve absent rows.
+    let mut incoming = HashMap::new();
+    for ws in plan.workspaces {
+        let workspace = ws.workspace.trim();
+        if !workspace.is_empty() {
+            let (name, updated) = incoming
+                .entry((ws.source, workspace))
+                .or_insert((None, ws.updated_at));
+            *name = ws.name.as_deref().or(*name);
+            *updated = ws.updated_at.max(*updated);
+        }
+    }
+    let mut existing = connection
+        .prepare("SELECT workspace, name, updated_at FROM workspace_registry WHERE source = ?1")?;
+    let mut delete = connection
+        .prepare("DELETE FROM workspace_registry WHERE source = ?1 AND workspace = ?2")?;
+    for &source in plan.workspace_sources {
+        let mut stale = Vec::new();
+        let mut rows = existing.query([source])?;
+        while let Some(row) = rows.next()? {
+            let workspace: String = row.get(0)?;
+            let name: Option<String> = row.get(1)?;
+            let updated: i64 = row.get(2)?;
+            if incoming.get(&(source, workspace.as_str())) != Some(&(name.as_deref(), updated)) {
+                stale.push(workspace);
+            }
+        }
+        for workspace in stale {
+            delete.execute(params![source, workspace])?;
+        }
+    }
+    let mut upsert = connection.prepare(
+        "INSERT INTO workspace_registry (source, workspace, name, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(source, workspace) DO UPDATE SET
+               name = COALESCE(excluded.name, workspace_registry.name),
+               updated_at = MAX(workspace_registry.updated_at, excluded.updated_at)
+             WHERE (excluded.name IS NOT NULL AND excluded.name IS NOT workspace_registry.name)
+                OR excluded.updated_at > workspace_registry.updated_at",
+    )?;
+    for ((source, workspace), (name, updated)) in incoming {
+        upsert.execute(params![source, workspace, name, updated])?;
+    }
+    Ok(())
+}
+
 fn apply_plan<F>(
     connection: &Connection,
     plan: &WritePlan<'_>,
@@ -1275,13 +1367,14 @@ fn apply_plan<F>(
     notes: NotePlan<'_>,
     backfill_hook: Option<DigestBackfillHook<'_>>,
     on_progress: &mut F,
-) -> Result<Option<File>, String>
+) -> Result<AppliedPlan, String>
 where
     F: FnMut(usize, usize, usize, &IndexedSession),
 {
     connection
         .execute_batch("BEGIN IMMEDIATE;")
         .map_err(database_error)?;
+    let changes_before = connection.total_changes();
 
     let preserve = notes.copy_v7 && plan.preserve_existing;
     let stored_model_id = if preserve {
@@ -1534,34 +1627,7 @@ where
         backfill_missing_digest_vectors(connection, embedder)?;
     }
 
-    if !plan.workspace_sources.is_empty() {
-        let mut del_ws = connection
-            .prepare("DELETE FROM workspace_registry WHERE source = ?1")
-            .map_err(database_error)?;
-        for src in plan.workspace_sources {
-            del_ws.execute(params![src]).map_err(database_error)?;
-        }
-    }
-    if !plan.workspaces.is_empty() {
-        let mut upsert_ws = connection
-            .prepare(
-                "INSERT INTO workspace_registry (source, workspace, name, updated_at)
-                 VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(source, workspace) DO UPDATE SET
-                   name = COALESCE(excluded.name, workspace_registry.name),
-                   updated_at = MAX(workspace_registry.updated_at, excluded.updated_at)",
-            )
-            .map_err(database_error)?;
-        for ws in plan.workspaces {
-            let trimmed = ws.workspace.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            upsert_ws
-                .execute(params![ws.source, trimmed, ws.name, ws.updated_at])
-                .map_err(database_error)?;
-        }
-    }
+    refresh_workspaces(connection, plan).map_err(database_error)?;
 
     // Even a full session rebuild must retain other vaults and unmanaged
     // notes. Attach late on a full rebuild so progress callbacks run without
@@ -1597,12 +1663,12 @@ where
     let mut upsert_meta = connection
         .prepare(
             "INSERT INTO meta (key, value) VALUES (?1, ?2)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value
+             WHERE meta.value IS NOT excluded.value",
         )
         .map_err(database_error)?;
     for (key, value) in [
         (META_SCHEMA_VERSION, SCHEMA_VERSION.to_string()),
-        (META_INDEXED_AT, plan.indexed_at.to_string()),
         (META_DISCOVERED, plan.discovered.to_string()),
         (META_FAILED, plan.failed.to_string()),
         (META_EMBEDDER_MODEL_ID, active_model_id.to_owned()),
@@ -1613,6 +1679,29 @@ where
             .map_err(database_error)?;
     }
 
+    // Even an empty session plan can repair missing vectors or reconcile vault
+    // notes. Count actual writes before touching the generation itself.
+    let previous = if notes.copy_v7 {
+        read_existing_meta_value(connection, META_INDEXED_AT)
+    } else {
+        read_meta_value(connection, META_INDEXED_AT)
+    }
+    .and_then(|value| value.parse::<i64>().ok());
+    let changed = plan.force
+        || !plan.sessions.is_empty()
+        || !plan.removed.is_empty()
+        || connection.total_changes() != changes_before
+        || previous.is_none();
+    let indexed_at = match previous {
+        Some(stamp) if !changed => stamp,
+        Some(stamp) => plan.indexed_at.max(stamp.saturating_add(1)),
+        None => plan.indexed_at,
+    };
+    if changed {
+        upsert_meta
+            .execute(params![META_INDEXED_AT, indexed_at.to_string()])
+            .map_err(database_error)?;
+    }
     let guard = match notes.vault {
         Some(snapshot) => snapshot.verify()?,
         None => None,
@@ -1620,7 +1709,11 @@ where
     connection
         .execute_batch("COMMIT;")
         .map_err(database_error)?;
-    Ok(guard)
+    Ok(AppliedPlan {
+        _vault_guard: guard,
+        indexed_at,
+        changed,
+    })
 }
 
 fn copy_existing(connection: &Connection) -> Result<(), String> {
@@ -2457,6 +2550,51 @@ mod tests {
     }
 
     #[test]
+    fn incremental_vault_index_only_advances_generation_for_real_changes() {
+        use crate::vault::{MemoryMetadata, MemoryScope, MemoryType};
+        let dir = TempDir::new().unwrap();
+        let path = new_index(&dir);
+        let engine = SessionGraphEngine::new(SessionGraphConfig::isolated(&path));
+        let vault = MemoryVault::new(dir.path().join("memory")).unwrap();
+        let meta = MemoryMetadata::new(
+            "one",
+            "topic",
+            MemoryScope::Global,
+            None::<String>,
+            MemoryType::Project,
+            1,
+        );
+        let note = vault.save(&meta, "original", None).unwrap();
+        let index = || {
+            let report = engine
+                .index_with_vault(IndexRequest::default(), Some(vault.root()), |_| {})
+                .unwrap();
+            assert!(report.failed.is_empty());
+            let db = open_existing(&path).unwrap().0;
+            read_meta_value(&db, META_INDEXED_AT)
+                .unwrap()
+                .parse::<i64>()
+                .unwrap()
+        };
+        let reader = reader_lock(&path).unwrap().unwrap();
+        for result in [
+            sync_vault(&path, vault.root()),
+            vacuum_and_checkpoint(&path),
+            prune_older_than(&path, 0).map(|_| ()),
+        ] {
+            assert!(result.unwrap_err().starts_with("SESSIONGRAPH_BUSY"));
+        }
+        drop(reader);
+        let added = index();
+        assert!(added > 100);
+        assert_eq!(index(), added);
+        fs::remove_file(note.path).unwrap();
+        let removed = index();
+        assert!(removed > added);
+        assert_eq!(index(), removed);
+    }
+
+    #[test]
     fn external_edit_during_session_write_never_publishes_a_stale_snapshot() {
         use crate::vault::{MemoryMetadata, MemoryScope, MemoryType};
         let dir = TempDir::new().unwrap();
@@ -2725,11 +2863,18 @@ mod tests {
     }
 
     #[test]
-    fn advisory_lock_blocks_competing_plans_and_releases_on_drop() {
+    fn advisory_lock_allows_readers_during_planning_and_blocks_competing_writers() {
         let tmp = TempDir::new().unwrap();
         let path = new_index(&tmp);
         let lock = WriterLock::acquire(&path).unwrap();
-        assert!(matches!(index_state(&path), IndexState::Busy(_)));
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| read_index_state_result(&path))
+                .join()
+                .unwrap()
+                .unwrap();
+        });
+        assert!(with_suffix(&path, ".write.lock").is_file());
         let engine = SessionGraphEngine::new(SessionGraphConfig::isolated(&path));
         let err = engine
             .index(IndexRequest {
@@ -2746,11 +2891,54 @@ mod tests {
         assert!(!with_suffix(&path, ".tmp").exists());
         drop(lock);
         assert_eq!(index_state(&path), IndexState::Valid);
-        let _reader = reader_lock(&path).unwrap();
-        assert!(matches!(
-            WriterLock::acquire(&path),
-            Err(IndexState::Busy(_))
-        ));
+        let reader = reader_lock(&path).unwrap().unwrap();
+        let writer = WriterLock::acquire(&path).unwrap();
+        assert!(writer.previous().unwrap().is_some());
+        writer.fingerprints().unwrap();
+        let publish = || {
+            writer.write(
+                &plan(&path),
+                &HashMap::new(),
+                &HashedCharNgramEmbedder::default(),
+                None,
+                None,
+                |_, _, _, _| {},
+            )
+        };
+        assert!(publish().unwrap_err().starts_with("SESSIONGRAPH_BUSY"));
+        drop(reader);
+        publish().unwrap();
+        assert_eq!(index_state(&path), IndexState::Valid);
+    }
+
+    #[test]
+    fn reader_lock_retries_until_brief_publication_finishes() {
+        let tmp = TempDir::new().unwrap();
+        let path = new_index(&tmp);
+        let writer = WriterLock::acquire(&path).unwrap();
+        let publish = writer.publish_lock().unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                drop(publish);
+            });
+            read_index_state_result(&path).unwrap();
+        });
+    }
+
+    #[test]
+    fn reader_lock_returns_busy_after_bounded_wait() {
+        let tmp = TempDir::new().unwrap();
+        let path = new_index(&tmp);
+        let writer = WriterLock::acquire(&path).unwrap();
+        let _publish = writer.publish_lock().unwrap();
+        let start = Instant::now();
+        assert_eq!(
+            reader_lock(&path).unwrap_err(),
+            IndexState::Busy("index lock in use".to_owned())
+        );
+        assert!(start.elapsed() >= Duration::from_millis(500));
+        assert!(start.elapsed() < Duration::from_secs(2));
     }
 
     #[test]
