@@ -11,8 +11,8 @@ use crate::summaries_db::{
     read_summaries_reporting,
 };
 use crate::transcript::{
-    TranscriptEventKind, complete_utf8_lines, extract_work_record_from_transcript,
-    has_truncated_fields, infer_workspace_from_paths, parse_transcript_file,
+    TranscriptEventKind, extract_work_record_from_transcript, infer_workspace_from_paths,
+    parse_transcript_file, read_raw_record,
 };
 use chrono::DateTime;
 use flock_sessiongraph::antigravity::transcript_metadata;
@@ -26,7 +26,7 @@ use flock_sessiongraph::{
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs;
-use std::io::{Error, ErrorKind};
+use std::io::{BufRead, BufReader, Error, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -209,7 +209,9 @@ impl SessionSourceScanner for AntigravitySessionScanner {
                 if previous.is_none_or(|rows| {
                     rows.values().any(|row| {
                         row.source == self.source_id()
-                            && missing.iter().any(|root| Path::new(&row.source_key).starts_with(root))
+                            && missing
+                                .iter()
+                                .any(|root| Path::new(&row.source_key).starts_with(root))
                     })
                 }) {
                     outcome.health = Health::Partial;
@@ -623,36 +625,10 @@ pub fn read_raw_event_from_source(
     if seq < 0 || transcript_metadata(source_path).is_err() {
         return Ok(None);
     }
-    let bytes = fs::read(source_path)
-        .map_err(|e| SessionGraphError::Io(format!("read {}: {e}", source_path.display())))?;
-
-    let mut matched = None;
-    for (line_seq, raw_line) in complete_utf8_lines(&bytes, false) {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let Ok(compact) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        if !compact.is_object() {
-            continue;
-        }
-        let step_index = json_i64(&compact, "step_index");
-        if step_index.unwrap_or(line_seq as i64) == seq {
-            matched = Some((line_seq, step_index, compact));
-            break;
-        }
-    }
-
-    let Some((line_seq, step_index, compact)) = matched else {
+    let Some(hydrated) = read_raw_record(source_path, seq)
+        .map_err(|e| SessionGraphError::Io(format!("read {}: {e}", source_path.display())))?
+    else {
         return Ok(None);
-    };
-
-    let hydrated = if has_truncated_fields(&compact) {
-        hydrate_from_transcript_full(source_path, step_index, line_seq, compact)
-    } else {
-        compact
     };
 
     let event_time = hydrated
@@ -674,38 +650,6 @@ pub fn read_raw_event_from_source(
         "type": event_type,
         "record": hydrated,
     })))
-}
-
-fn hydrate_from_transcript_full(
-    transcript_path: &Path,
-    target_step: Option<i64>,
-    target_line_seq: usize,
-    compact: Value,
-) -> Value {
-    let full_path = AntigravityLayout::transcript_full_path_for(transcript_path);
-    let Ok(full_bytes) = transcript_metadata(&full_path).and_then(|_| fs::read(&full_path)) else {
-        return compact;
-    };
-    let mut by_line_idx: Option<Value> = None;
-    for (line_seq, raw_line) in complete_utf8_lines(&full_bytes, false) {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let Ok(val) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        if !val.is_object() {
-            continue;
-        }
-        if target_step.is_some() && json_i64(&val, "step_index") == target_step {
-            return val;
-        }
-        if line_seq == target_line_seq {
-            by_line_idx = Some(val);
-        }
-    }
-    by_line_idx.unwrap_or(compact)
 }
 
 fn json_i64(val: &Value, key: &str) -> Option<i64> {
@@ -823,14 +767,24 @@ fn scan_brain_root(
 }
 
 fn read_brain_title(brain_dir: &Path) -> Option<String> {
+    const TITLE_SCAN_BYTES: u64 = 256 * 1024;
     for candidate in ["task.md", "implementation_plan.md"] {
         let path = brain_dir.join(candidate);
-        let Ok(content) = flock_sessiongraph::scan::source_file_metadata(&path, 3)
-            .and_then(|_| fs::read_to_string(path))
+        let Ok(file) = flock_sessiongraph::scan::source_file_metadata(&path, 3)
+            .and_then(|_| fs::File::open(path))
         else {
             continue;
         };
-        for line in content.lines() {
+        // One byte of lookahead distinguishes a real final line without LF
+        // from a heading cut short by the scan limit.
+        let mut reader = BufReader::new(file.take(TITLE_SCAN_BYTES + 1));
+        let mut bytes_read = 0;
+        let mut line = String::new();
+        while let Ok(n) = reader.read_line(&mut line) {
+            bytes_read += n as u64;
+            if n == 0 || bytes_read > TITLE_SCAN_BYTES {
+                break;
+            }
             let trimmed = line.trim();
             if let Some(heading) = trimmed.strip_prefix("# ") {
                 let heading = heading.trim();
@@ -838,6 +792,7 @@ fn read_brain_title(brain_dir: &Path) -> Option<String> {
                     return Some(heading.to_owned());
                 }
             }
+            line.clear();
         }
     }
     None

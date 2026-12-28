@@ -10,7 +10,7 @@ use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -533,11 +533,22 @@ pub struct RegisteredAntigravityWorkspace {
     pub updated_at_ms: i64,
 }
 
+fn read_project(path: &Path) -> Option<(fs::Metadata, Value)> {
+    const MAX_PROJECT_BYTES: u64 = 1024 * 1024;
+    let meta = source_file_metadata(path, 2).ok()?;
+    if meta.len() > MAX_PROJECT_BYTES {
+        return None;
+    }
+    // Keep the limit effective if the file grows between stat and EOF.
+    let mut input = BufReader::new(fs::File::open(path).ok()?.take(MAX_PROJECT_BYTES + 1));
+    let project = serde_json::from_reader(&mut input).ok()?;
+    (input.get_ref().limit() > 0).then_some((meta, project))
+}
+
 /// Reads `$GEMINI_HOME/config/projects/*.json` strictly read-only to list registered Antigravity
 /// project workspaces (even before any conversation exists).
 pub fn read_registered_workspaces(projects_dir: &Path) -> Vec<RegisteredAntigravityWorkspace> {
-    let Ok(entries) = source_metadata(projects_dir, 1)
-        .and_then(|_| fs::read_dir(projects_dir))
+    let Ok(entries) = source_metadata(projects_dir, 1).and_then(|_| fs::read_dir(projects_dir))
     else {
         return Vec::new();
     };
@@ -549,7 +560,7 @@ pub fn read_registered_workspaces(projects_dir: &Path) -> Vec<RegisteredAntigrav
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
-        let Ok(meta) = source_file_metadata(&path, 2) else {
+        let Some((meta, val)) = read_project(&path) else {
             continue;
         };
         let updated_at_ms = meta
@@ -558,12 +569,6 @@ pub fn read_registered_workspaces(projects_dir: &Path) -> Vec<RegisteredAntigrav
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
-        let Ok(raw) = fs::read_to_string(&path) else {
-            continue;
-        };
-        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
-            continue;
-        };
         let project_id = val
             .get("id")
             .or_else(|| val.get("projectId"))
@@ -641,15 +646,10 @@ pub fn resolve_project_id_for_cwd(projects_dir: &Path, cwd: &str) -> Option<Stri
 
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("json")
-            || source_file_metadata(&path, 2).is_err()
-        {
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
-        let Ok(raw) = fs::read_to_string(&path) else {
-            continue;
-        };
-        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        let Some((_, val)) = read_project(&path) else {
             continue;
         };
         let project_id = val

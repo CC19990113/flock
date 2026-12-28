@@ -4,10 +4,14 @@
 use crate::layout::AntigravityLayout;
 use chrono::DateTime;
 use flock_core::{StreamDeltaKind, StreamDeltaPayload};
-use flock_sessiongraph::{WorkRecordRequest, WorkRecordResult, WorkRecordStep, WorkStepKind};
+use flock_sessiongraph::antigravity::transcript_metadata;
+use flock_sessiongraph::{
+    DEFAULT_MAX_FILE_BYTES, WorkRecordRequest, WorkRecordResult, WorkRecordStep, WorkStepKind,
+};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs;
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
 
 const INJECTED_USER_BLOCKS: [(&str, &str); 3] = [
@@ -16,6 +20,8 @@ const INJECTED_USER_BLOCKS: [(&str, &str); 3] = [
     ("<EXTRAS>", "</EXTRAS>"),
 ];
 
+pub(crate) const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_RECORDS: usize = 100_000;
 const MAX_WORK_STEP_CHARS: usize = 8_000;
 const DEFAULT_MAX_WORK_STEPS: usize = 100;
 const TIME_MATCH_WINDOW_MS: u64 = 10 * 60 * 1_000;
@@ -168,29 +174,32 @@ fn parse_line_with<'a>(
         compact
     };
 
-    let step_index = step.unwrap_or(line_seq as i64);
-    let time_ms = string_field(&record, "created_at")
+    Some(record_to_event(step.unwrap_or(line_seq as i64), &record))
+}
+
+fn record_to_event(step_index: i64, record: &Value) -> TranscriptEvent {
+    let time_ms = string_field(record, "created_at")
         .and_then(parse_iso_millis)
-        .or_else(|| number_field(&record, "time").map(normalize_epoch_ms));
+        .or_else(|| number_field(record, "time").map(normalize_epoch_ms));
 
-    let cwd = string_field(&record, "cwd")
-        .or_else(|| string_field(&record, "workspace"))
+    let cwd = string_field(record, "cwd")
+        .or_else(|| string_field(record, "workspace"))
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
 
-    let title = string_field(&record, "title")
+    let title = string_field(record, "title")
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
 
-    let source = string_field(&record, "source").unwrap_or("");
-    let ev_type = string_field(&record, "type").unwrap_or("");
+    let source = string_field(record, "source").unwrap_or("");
+    let ev_type = string_field(record, "type").unwrap_or("");
 
     let kind = if source == "SYSTEM" && ev_type == "SYSTEM_MESSAGE" {
         TranscriptEventKind::Ignored
     } else if ev_type == "USER_INPUT" || source == "USER_EXPLICIT" {
-        let text = string_field(&record, "content")
+        let text = string_field(record, "content")
             .map(clean_user_input)
             .unwrap_or_default();
         if text.is_empty() {
@@ -199,10 +208,10 @@ fn parse_line_with<'a>(
             TranscriptEventKind::UserInput { text }
         }
     } else if ev_type == "PLANNER_RESPONSE" {
-        let thinking = string_field(&record, "thinking")
+        let thinking = string_field(record, "thinking")
             .filter(|s| !s.trim().is_empty())
             .map(str::to_owned);
-        let content = string_field(&record, "content")
+        let content = string_field(record, "content")
             .filter(|s| !s.trim().is_empty())
             .map(str::to_owned);
         let mut tool_calls = Vec::new();
@@ -239,15 +248,15 @@ fn parse_line_with<'a>(
         if output.trim().is_empty() {
             TranscriptEventKind::Ignored
         } else {
-            let call_id = string_field(&record, "call_id")
-                .or_else(|| string_field(&record, "tool_call_id"))
-                .or_else(|| string_field(&record, "id"))
+            let call_id = string_field(record, "call_id")
+                .or_else(|| string_field(record, "tool_call_id"))
+                .or_else(|| string_field(record, "id"))
                 .map(str::to_owned);
-            let tool_name = string_field(&record, "name")
-                .or_else(|| string_field(&record, "tool_name"))
+            let tool_name = string_field(record, "name")
+                .or_else(|| string_field(record, "tool_name"))
                 .map(str::to_owned);
             let is_error = record.get("is_error").and_then(Value::as_bool).or_else(|| {
-                string_field(&record, "status").map(|s| {
+                string_field(record, "status").map(|s| {
                     s.eq_ignore_ascii_case("ERROR")
                         || s.eq_ignore_ascii_case("FAILED")
                         || s.eq_ignore_ascii_case("CANCELED")
@@ -264,13 +273,13 @@ fn parse_line_with<'a>(
         TranscriptEventKind::Ignored
     };
 
-    Some(TranscriptEvent {
+    TranscriptEvent {
         step_index,
         time_ms,
         cwd,
         title,
         kind,
-    })
+    }
 }
 
 /// Parses an entire `transcript.jsonl` string, optionally hydrating truncated lines from
@@ -290,9 +299,21 @@ fn parse_transcript_bytes_inner(
     full_bytes: Option<&[u8]>,
     include_unterminated_tail: bool,
 ) -> ParsedTranscript {
-    let full_lookup = full_bytes.map(|bytes| index_full_lines(bytes, include_unterminated_tail));
+    let mut full_lookup = None;
+    let events = complete_utf8_lines(bytes, include_unterminated_tail)
+        .filter_map(|(line_seq, line)| {
+            parse_line_with(line, line_seq, |step| {
+                let full = full_bytes?;
+                full_lookup
+                    .get_or_insert_with(|| index_full_lines(full, include_unterminated_tail))
+                    .lookup(step, line_seq)
+            })
+        })
+        .collect();
+    assemble_transcript(events)
+}
 
-    let mut events = Vec::new();
+fn assemble_transcript(events: Vec<TranscriptEvent>) -> ParsedTranscript {
     let mut turns: Vec<TranscriptTurn> = Vec::new();
     let mut first_at: Option<i64> = None;
     let mut last_at = 0i64;
@@ -301,13 +322,7 @@ fn parse_transcript_bytes_inner(
     let mut first_user_text: Option<String> = None;
     let mut inferred_paths: Vec<String> = Vec::new();
 
-    for (line_seq, line) in complete_utf8_lines(bytes, include_unterminated_tail) {
-        let Some(event) = parse_line_with(line, line_seq, |step| {
-            full_lookup.as_ref()?.lookup(step, line_seq)
-        }) else {
-            continue;
-        };
-
+    for event in &events {
         if explicit_cwd.is_none()
             && let Some(ref cwd) = event.cwd
         {
@@ -407,8 +422,6 @@ fn parse_transcript_bytes_inner(
             }
             TranscriptEventKind::Ignored => {}
         }
-
-        events.push(event);
     }
 
     let created_at = first_at.unwrap_or(0);
@@ -426,24 +439,167 @@ fn parse_transcript_bytes_inner(
     }
 }
 
-/// Reads `transcript_path` from disk and lazily loads sibling `transcript_full.jsonl`
-/// ONLY when at least one line declares `truncated_fields`.
-pub fn parse_transcript_file(transcript_path: &Path) -> Result<ParsedTranscript, String> {
-    let bytes = flock_sessiongraph::antigravity::transcript_metadata(transcript_path)
-        .and_then(|_| fs::read(transcript_path))
-        .map_err(|e| format!("read {}: {e}", transcript_path.display()))?;
-    let needs_full = bytes
-        .windows(b"\"truncated_fields\"".len())
-        .any(|window| window == b"\"truncated_fields\"");
-    let full_bytes = if needs_full {
-        let full_path = AntigravityLayout::transcript_full_path_for(transcript_path);
-        flock_sessiongraph::antigravity::transcript_metadata(&full_path)
-            .and_then(|_| fs::read(&full_path))
-            .ok()
-    } else {
-        None
+/// One bounded pass over a JSONL file. Count physical lines before filtering
+/// invalid UTF-8, malformed JSON and overlong records, just like the live tailer.
+struct TranscriptReader {
+    input: BufReader<io::Take<fs::File>>,
+    line: Vec<u8>,
+    seq: usize,
+}
+
+impl TranscriptReader {
+    fn open(path: &Path) -> io::Result<Self> {
+        Ok(Self {
+            input: BufReader::new(fs::File::open(path)?.take(DEFAULT_MAX_FILE_BYTES)),
+            line: Vec::new(),
+            seq: 0,
+        })
+    }
+
+    fn next_record(&mut self) -> io::Result<Option<(usize, Value)>> {
+        loop {
+            self.line.clear();
+            let n = self
+                .input
+                .by_ref()
+                .take(MAX_LINE_BYTES as u64 + 1)
+                .read_until(b'\n', &mut self.line)?;
+            if n == 0 {
+                return Ok(None);
+            }
+            self.seq += 1;
+            if self.line.last() != Some(&b'\n') {
+                // Either an unterminated tail or the first chunk of an oversized
+                // record. Never treat the remainder as a separate JSON object.
+                self.input.skip_until(b'\n')?;
+                continue;
+            }
+            let Ok(line) = std::str::from_utf8(&self.line) else {
+                continue;
+            };
+            let line = if self.seq == 1 {
+                line.strip_prefix('\u{feff}').unwrap_or(line)
+            } else {
+                line
+            };
+            if let Ok(record) = serde_json::from_str::<Value>(line.trim())
+                && record.is_object()
+            {
+                return Ok(Some((self.seq, record)));
+            }
+        }
+    }
+}
+
+/// Normalize compact records immediately. Keep only the positions needing
+/// hydration, never a copy or index of all lines in the full transcript.
+fn read_records<T>(
+    path: &Path,
+    target: Option<i64>,
+    convert: impl Fn(i64, &Value) -> T,
+) -> io::Result<Vec<T>> {
+    let mut compact = TranscriptReader::open(path)?;
+    let mut records = Vec::new();
+    let mut by_line = HashMap::new();
+    let mut by_step: HashMap<i64, Vec<(usize, usize)>> = HashMap::new();
+    // Each nested call also expands into a work step. Bound that fan-out
+    // across both passes, including repeated hydration of the same step.
+    let mut remaining_calls = MAX_RECORDS;
+    let mut reserve_calls = |record: &Value| {
+        let count = record
+            .get("tool_calls")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        let Some(rest) = remaining_calls.checked_sub(count) else {
+            return false;
+        };
+        remaining_calls = rest;
+        true
     };
-    Ok(parse_transcript_bytes(&bytes, full_bytes.as_deref()))
+    while let Some((line, record)) = compact.next_record()? {
+        let step = number_field(&record, "step_index");
+        let seq = step.unwrap_or(line as i64);
+        if target.is_some_and(|id| id != seq) {
+            continue;
+        }
+        // Even a file of tiny "{}" records must not expand into millions of events.
+        if records.len() >= MAX_RECORDS || !reserve_calls(&record) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "too many transcript records or tool calls",
+            ));
+        }
+        if has_truncated_fields(&record) {
+            by_line.insert(line, (seq, records.len()));
+            if let Some(step) = step {
+                by_step.entry(step).or_default().push((line, records.len()));
+            }
+        }
+        records.push(convert(seq, &record));
+        if target.is_some() {
+            break;
+        }
+    }
+    drop(compact);
+
+    if by_line.is_empty() {
+        return Ok(records);
+    }
+    let full_path = AntigravityLayout::transcript_full_path_for(path);
+    let Ok(mut full) =
+        transcript_metadata(&full_path).and_then(|_| TranscriptReader::open(&full_path))
+    else {
+        return Ok(records);
+    };
+    // Charge each substitution, including duplicate compact step IDs that
+    // would otherwise expand one large full line many times.
+    let mut remaining = DEFAULT_MAX_FILE_BYTES;
+    while let Ok(Some((line, record))) = full.next_record() {
+        let mut replace = |seq, index: usize| {
+            if let Some(rest) = remaining.checked_sub(full.line.len() as u64)
+                && reserve_calls(&record)
+            {
+                remaining = rest;
+                records[index] = convert(seq, &record);
+            }
+        };
+        if let Some(step) = number_field(&record, "step_index")
+            && let Some(matches) = by_step.remove(&step)
+        {
+            for (physical, index) in matches {
+                by_line.remove(&physical);
+                replace(step, index);
+            }
+        }
+        // A later exact step match supersedes this physical-line fallback.
+        if let Some((seq, index)) = by_line.remove(&line) {
+            replace(seq, index);
+        }
+        if by_line.is_empty() && by_step.is_empty() {
+            break;
+        }
+    }
+    Ok(records)
+}
+
+/// Caller validates the compact source with transcript_metadata before opening.
+pub(crate) fn read_raw_record(path: &Path, seq: i64) -> io::Result<Option<Value>> {
+    Ok(read_records(path, Some(seq), |_, record| record.clone())?.pop())
+}
+
+/// Reads the compact transcript within SessionGraph's byte budget. Reject
+/// oversized primary sources rather than indexing a partial session.
+pub fn parse_transcript_file(transcript_path: &Path) -> Result<ParsedTranscript, String> {
+    let read_error = |e| format!("read {}: {e}", transcript_path.display());
+    let meta = transcript_metadata(transcript_path).map_err(read_error)?;
+    if meta.len() > DEFAULT_MAX_FILE_BYTES {
+        return Err(format!(
+            "{} exceeds transcript byte limit",
+            transcript_path.display()
+        ));
+    }
+    let events = read_records(transcript_path, None, record_to_event).map_err(read_error)?;
+    Ok(assemble_transcript(events))
 }
 
 /// Converts a single [`TranscriptEvent`] into zero or more [`StreamDeltaPayload`]s

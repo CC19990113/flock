@@ -52,7 +52,7 @@ const AGY_TAIL_POLL_INTERVAL: Duration = Duration::from_millis(350);
 const AGY_TAIL_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const AGY_TAIL_MAX_DURATION: Duration = Duration::from_secs(600);
 const AGY_TAIL_CHUNK_BYTES: usize = 1024 * 1024;
-const AGY_TAIL_MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
+const AGY_TAIL_MAX_LINE_BYTES: usize = crate::transcript::MAX_LINE_BYTES;
 const STALE_HOOK_LS_RECONCILE_GRACE_SECS: i64 = 15;
 const DAEMON_DISCOVERY_COOLDOWN_MS: i64 = 15_000;
 const DAEMON_DISCOVERY_MAX_CANDIDATES: usize = 8;
@@ -116,7 +116,10 @@ pub struct HookSessionState {
 pub struct AntigravityRegistry {
     ls_entries: RwLock<HashMap<String, AntigravityEnvEntry>>,
     latest_ls_id: RwLock<Option<String>>,
+    // Hook delivery always locks live_sessions before the inbox. Keep the
+    // session guard through enqueue, Stop's drain, or LS reconciliation.
     live_sessions: RwLock<HashMap<String, HookSessionState>>,
+    inbox: AntigravityInbox,
 }
 
 impl AntigravityRegistry {
@@ -171,6 +174,26 @@ impl AntigravityRegistry {
         event: &str,
     ) -> HookSessionState {
         let mut map = self.live_sessions.write().await;
+        Self::upsert_locked(
+            &mut map,
+            session_id,
+            workspace_path,
+            transcript_path,
+            run_state,
+            title,
+            event,
+        )
+    }
+
+    fn upsert_locked(
+        map: &mut HashMap<String, HookSessionState>,
+        session_id: &str,
+        workspace_path: Option<String>,
+        transcript_path: Option<PathBuf>,
+        run_state: RunState,
+        title: Option<String>,
+        event: &str,
+    ) -> HookSessionState {
         let now = now_unix_secs();
 
         map.entry(session_id.to_string())
@@ -208,6 +231,54 @@ impl AntigravityRegistry {
             .clone()
     }
 
+    async fn enqueue_for_active_turn(&self, session_id: &str, messages: &[ChatMessage]) -> bool {
+        let sessions = self.live_sessions.read().await;
+        if !sessions
+            .get(session_id)
+            .is_some_and(|s| s.run_state == RunState::Busy)
+        {
+            return false;
+        }
+        self.inbox
+            .push_messages(session_id, messages.to_vec())
+            .await;
+        true
+    }
+
+    async fn stop_hook_turn(
+        &self,
+        session_id: &str,
+        workspace_path: Option<String>,
+        transcript_path: Option<PathBuf>,
+        fully_idle: bool,
+        continuation_active: bool,
+    ) -> Option<(HookSessionState, Vec<ChatMessage>)> {
+        // An intermediate continuation can wait for the next Stop. A final
+        // Stop must account for any messages accepted during that continuation.
+        if continuation_active && !fully_idle {
+            return None;
+        }
+        let mut sessions = self.live_sessions.write().await;
+        let drained = self.inbox.try_drain_nonblocking(session_id).await;
+        let (state, event) = if !drained.is_empty() {
+            (RunState::Busy, "Stop:continue")
+        } else if fully_idle {
+            (RunState::Idle, "Stop")
+        } else {
+            return None;
+        };
+        let updated = Self::upsert_locked(
+            &mut sessions,
+            session_id,
+            workspace_path,
+            transcript_path,
+            state,
+            None,
+            event,
+        );
+        Some((updated, drained))
+    }
+
     /// Reconciles a hook-reported `Busy` session against live Language Server state.
     /// Returns `Some(updated_state)` when a stale `Busy` entry (e.g. missed `Stop` hook)
     /// is corrected back to the LS-reported state (`Idle` / `WaitingApproval`).
@@ -228,7 +299,9 @@ impl AntigravityRegistry {
         }
         let stale_enough = ls_updated_at >= existing.updated_at
             || now.saturating_sub(existing.updated_at) >= STALE_HOOK_LS_RECONCILE_GRACE_SECS;
-        if !stale_enough {
+        // LS has no channel to return a continuation. Leave accepted messages
+        // for Stop or a waiter and allow reconciliation after consumption.
+        if !stale_enough || self.inbox.pending_count(session_id).await != 0 {
             return None;
         }
         existing.run_state = ls_state;
@@ -919,7 +992,6 @@ pub struct AntigravityRuntimeAdapter {
     layout: AntigravityLayout,
     http_client: reqwest::Client,
     registry: AntigravityRegistry,
-    inbox: AntigravityInbox,
     sidecar: AntigravitySidecarBridge,
     tailer: AntigravityTailManager,
     store: Option<FlockStore>,
@@ -951,7 +1023,6 @@ impl AntigravityRuntimeAdapter {
             layout,
             http_client,
             registry: AntigravityRegistry::default(),
-            inbox: AntigravityInbox::default(),
             sidecar: AntigravitySidecarBridge::default(),
             tailer: AntigravityTailManager::default(),
             store: None,
@@ -1018,7 +1089,7 @@ impl AntigravityRuntimeAdapter {
     }
 
     pub fn inbox(&self) -> &AntigravityInbox {
-        &self.inbox
+        &self.registry.inbox
     }
 
     pub fn sidecar(&self) -> &AntigravitySidecarBridge {
@@ -1158,7 +1229,7 @@ impl AntigravityRuntimeAdapter {
         // Notify the delivery queue *after* the RAII waiter guard and `notified.enable()` are
         // registered, unconditionally on waiter attach (even when the session was already Idle).
         Ok(self
-            .inbox
+            .inbox()
             .wait_for_messages_with_hook(sid, timeout_secs.clamp(1, 3600), || {
                 self.notify_queue();
             })
@@ -1346,7 +1417,7 @@ impl AntigravityRuntimeAdapter {
                     &state,
                 ));
                 if payload.invocation_num == Some(0) {
-                    let drained = self.inbox.try_drain_nonblocking(conv_id).await;
+                    let drained = self.inbox().try_drain_nonblocking(conv_id).await;
                     if !drained.is_empty() {
                         if let Some(last) = drained.last() {
                             self.maybe_start_tail(
@@ -1373,67 +1444,44 @@ impl AntigravityRuntimeAdapter {
                 let fully_idle = payload.fully_idle.unwrap_or(true);
                 let continuation_active = payload.continuation_active.unwrap_or(false);
 
-                // Fast non-blocking drain when not already in a continuation loop.
-                if !continuation_active {
-                    let drained = self.inbox.try_drain_nonblocking(conv_id).await;
-                    if !drained.is_empty() {
-                        let reason = format_hook_continue_reason(&drained);
-                        let state = self
-                            .registry
-                            .upsert_live_session(
-                                conv_id,
-                                workspace_path,
-                                transcript_path.clone(),
-                                RunState::Busy,
-                                None,
-                                "Stop:continue",
-                            )
-                            .await;
-                        self.persist_and_broadcast_session(&hook_state_to_session_ref(
-                            ANTIGRAVITY_PEER_ID,
-                            &state,
-                        ));
-                        if let Some(prev_reply) = self.tailer.stop_tail(conv_id).await {
-                            self.emit_turn_reply(prev_reply);
-                        }
-                        let last = drained.last().unwrap_or(&drained[0]);
-                        self.maybe_start_tail(
-                            ANTIGRAVITY_PEER_ID,
-                            conv_id,
-                            &last.room_id,
-                            &last.id,
-                            &last.from_peer,
-                            last.hop_count,
-                            now_unix_ms(),
-                            transcript_path,
-                            false,
-                        )
-                        .await;
-                        return Ok(AntigravityHookResponse::continue_with_reason(reason));
-                    }
+                let Some((state, drained)) = self
+                    .registry
+                    .stop_hook_turn(
+                        conv_id,
+                        workspace_path,
+                        transcript_path.clone(),
+                        fully_idle,
+                        continuation_active,
+                    )
+                    .await
+                else {
+                    return Ok(AntigravityHookResponse::empty());
+                };
+                self.persist_and_broadcast_session(&hook_state_to_session_ref(
+                    ANTIGRAVITY_PEER_ID,
+                    &state,
+                ));
+                if let Some(reply) = self.tailer.stop_tail(conv_id).await {
+                    self.emit_turn_reply(reply);
                 }
-
-                if fully_idle {
-                    let state = self
-                        .registry
-                        .upsert_live_session(
-                            conv_id,
-                            workspace_path,
-                            transcript_path,
-                            RunState::Idle,
-                            None,
-                            "Stop",
-                        )
-                        .await;
-                    self.persist_and_broadcast_session(&hook_state_to_session_ref(
+                if let Some(last) = drained.last() {
+                    self.maybe_start_tail(
                         ANTIGRAVITY_PEER_ID,
-                        &state,
+                        conv_id,
+                        &last.room_id,
+                        &last.id,
+                        &last.from_peer,
+                        last.hop_count,
+                        now_unix_ms(),
+                        transcript_path,
+                        false,
+                    )
+                    .await;
+                    return Ok(AntigravityHookResponse::continue_with_reason(
+                        format_hook_continue_reason(&drained),
                     ));
-                    if let Some(reply) = self.tailer.stop_tail(conv_id).await {
-                        self.emit_turn_reply(reply);
-                    }
-                    self.notify_queue();
                 }
+                self.notify_queue();
 
                 Ok(AntigravityHookResponse::empty())
             }
@@ -1846,7 +1894,7 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
                 .is_some();
         let app_live = has_ls
             || self.registry.has_live_sessions().await
-            || !self.inbox.waiter_session_ids().await.is_empty()
+            || !self.inbox().waiter_session_ids().await.is_empty()
             || self.sidecar.is_connected();
         let cli_ready = self.resolve_agy_binary().is_some();
 
@@ -2004,7 +2052,7 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
             merge_session_entry(&mut by_id, s, true);
         }
 
-        for waiter_id in self.inbox.waiter_session_ids().await {
+        for waiter_id in self.inbox().waiter_session_ids().await {
             let now = now_unix_secs();
             let sum = summaries.get(&waiter_id);
             let waiter_ref = SessionRef {
@@ -2051,7 +2099,7 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
         peer: &PeerProfile,
         ctx: &AdapterRoutingContext,
     ) -> Result<Option<String>> {
-        let waiters = self.inbox.waiter_session_ids().await;
+        let waiters = self.inbox().waiter_session_ids().await;
         let live_sessions = self.registry.all_live_sessions().await;
 
         // 1. Prefer an active wait-inbox / flock_wait_inbox waiter (matching workspace first).
@@ -2252,7 +2300,7 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
     }
 
     async fn is_session_idle(&self, peer: &PeerProfile, session_key: &str) -> Result<bool> {
-        if self.inbox.has_waiter(session_key).await {
+        if self.inbox().has_waiter(session_key).await {
             return Ok(true);
         }
         // Desktop App-only sessions cannot be resumed via `agy --resume`; park deliveries in
@@ -2284,7 +2332,7 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
         }
         if peer.permissions.dispatch_preference != DispatchPreference::CliOnly
             && !self.sidecar.is_connected()
-            && !self.inbox.has_waiter(session_key).await
+            && !self.inbox().has_waiter(session_key).await
             && self.is_app_only_session(session_key).await
         {
             if self.registry.is_active_hook_turn(session_key).await {
@@ -2334,7 +2382,7 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
         if peer.permissions.dispatch_preference == DispatchPreference::CliOnly {
             return true;
         }
-        if self.inbox.has_waiter(session_key).await
+        if self.inbox().has_waiter(session_key).await
             || self.registry.is_active_hook_turn(session_key).await
             || self.sidecar.is_connected()
         {
@@ -2373,8 +2421,8 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
         // 2. App channel attempt (`AppFirst` or `AppOnly`).
         if !req.is_new_session {
             // 2a. Active `wait-inbox` / native MCP `flock_wait_inbox` waiter -> immediate wake.
-            if self.inbox.has_waiter(&req.session_key).await {
-                self.inbox
+            if self.inbox().has_waiter(&req.session_key).await {
+                self.inbox()
                     .push_messages(&req.session_key, req.messages.clone())
                     .await;
                 if let Some(last) = req.messages.last() {
@@ -2406,10 +2454,11 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
             }
 
             // 2b. Active hook-monitored turn (`Busy`): queue for `Stop` hook fast-drain.
-            if self.registry.is_active_hook_turn(&req.session_key).await {
-                self.inbox
-                    .push_messages(&req.session_key, req.messages.clone())
-                    .await;
+            if self
+                .registry
+                .enqueue_for_active_turn(&req.session_key, &req.messages)
+                .await
+            {
                 return Ok(AdapterDispatchOutcome {
                     actual_session_id: req.session_key,
                     channel: "app_hook".to_string(),
