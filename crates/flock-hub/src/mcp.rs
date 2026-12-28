@@ -4,34 +4,35 @@ use crate::inbox::{
     DEFAULT_ANTIGRAVITY_WAIT_SECS, DEFAULT_PULL_INBOX_WAIT_SECS, MAX_WAIT_INBOX_SECS,
 };
 use crate::memory_v2::{
-    self, ConsolidateRequest, MemoryError, VaultListQuery, VaultNote, VaultStore, VaultUpsertRequest,
+    self, ConsolidateRequest, MemoryError, VaultListQuery, VaultNote, VaultStore,
+    VaultUpsertRequest,
 };
 use crate::queue::validate_and_enqueue;
 use crate::state::HubState;
-use flock_core::{
-    now_unix_ms, now_unix_secs, truncate_utf8_bytes, Attachment, CommandLogEntry,
-    CreateGoalRequest, GoalCallbackMode, GoalControlRequest, GoalStatus, GoalTaskInput,
-    GoalTaskReportRequest, GoalTaskStatus, RunState, SendMessageRequest, SessionFilter, SessionRef,
-    SessionStrategy, TargetRoute, WsUiEvent, COMMAND_LOG_MAX_OUTPUT_BYTES,
-};
+use axum::http;
 use flock_core::types::{
     WorktreeArtifactMode, WorktreeArtifactRecord, WorktreeCowBackend, WorktreeDiskUsage,
     WorktreeGcResult, WorktreeGcSkipped, WorktreeMergeResult, WorktreeRecord, WorktreeStatusView,
 };
+use flock_core::{
+    Attachment, COMMAND_LOG_MAX_OUTPUT_BYTES, CommandLogEntry, CreateGoalRequest, GoalCallbackMode,
+    GoalControlRequest, GoalStatus, GoalTaskInput, GoalTaskReportRequest, GoalTaskStatus, RunState,
+    SendMessageRequest, SessionFilter, SessionRef, SessionStrategy, TargetRoute, WsUiEvent,
+    now_unix_ms, now_unix_secs, truncate_utf8_bytes,
+};
 use flock_sessiongraph::{SessionGraphError, SessionGraphQuery};
 use flock_store::FlockStore;
 use flock_worktree::WorktreeError;
-use axum::http;
 use rmcp::{
+    ErrorData, RoleServer,
     handler::server::wrapper::Parameters,
     model::{CallToolResult, ContentBlock, ErrorCode},
     schemars::{self, JsonSchema},
     service::RequestContext,
     tool, tool_handler, tool_router,
     transport::streamable_http_server::{
-        session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
+        StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
     },
-    ErrorData, RoleServer,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -175,6 +176,25 @@ fn require_admin(role: AuthRole) -> Result<(), ErrorData> {
     )))
 }
 
+fn mcp_gateway_caller(
+    state: &HubState,
+    ctx: &RequestContext<RoleServer>,
+) -> Result<Option<String>, ErrorData> {
+    let role = auth_role_from_ctx(ctx);
+    if role == AuthRole::Federation {
+        return Err(map_flock_err(flock_core::FlockError::PermissionDenied(
+            "MCP gateway does not allow federation callers".into(),
+        )));
+    }
+    let peer_id = caller_peer_from_ctx(state, ctx);
+    if role != AuthRole::Admin && peer_id.is_none() {
+        return Err(map_flock_err(flock_core::FlockError::PermissionDenied(
+            "MCP peer identity is required for non-admin callers".into(),
+        )));
+    }
+    Ok(peer_id)
+}
+
 fn goal_caller_from_mcp_ctx(
     state: &HubState,
     ctx: &RequestContext<RoleServer>,
@@ -206,22 +226,18 @@ fn json_result(val: Value) -> Result<CallToolResult, ErrorData> {
 
 fn map_flock_err(err: flock_core::FlockError) -> ErrorData {
     match err {
-        flock_core::FlockError::InvalidRequest(msg) => ErrorData::invalid_params(
-            msg,
-            Some(json!({ "code": "invalid_request" })),
-        ),
-        flock_core::FlockError::PermissionDenied(msg) => ErrorData::invalid_params(
-            msg,
-            Some(json!({ "code": "permission_denied" })),
-        ),
-        flock_core::FlockError::NotFound(msg) => ErrorData::invalid_params(
-            msg,
-            Some(json!({ "code": "not_found" })),
-        ),
-        other => ErrorData::internal_error(
-            other.to_string(),
-            Some(json!({ "code": "internal_error" })),
-        ),
+        flock_core::FlockError::InvalidRequest(msg) => {
+            ErrorData::invalid_params(msg, Some(json!({ "code": "invalid_request" })))
+        }
+        flock_core::FlockError::PermissionDenied(msg) => {
+            ErrorData::invalid_params(msg, Some(json!({ "code": "permission_denied" })))
+        }
+        flock_core::FlockError::NotFound(msg) => {
+            ErrorData::invalid_params(msg, Some(json!({ "code": "not_found" })))
+        }
+        other => {
+            ErrorData::internal_error(other.to_string(), Some(json!({ "code": "internal_error" })))
+        }
     }
 }
 
@@ -1826,7 +1842,9 @@ fn run_worktree(store: &FlockStore, params: FlockWorktreeParams) -> Result<Value
 
 #[tool_router]
 impl FlockMcpServer {
-    #[tool(description = "List all registered Flock peers, their online status, aliases, capabilities, inbound delivery mode (push_gui, push_cli, or pull_inbox), permissions, and global pause state.")]
+    #[tool(
+        description = "List all registered Flock peers, their online status, aliases, capabilities, inbound delivery mode (push_gui, push_cli, or pull_inbox), permissions, and global pause state."
+    )]
     pub async fn flock_roster(&self) -> Result<CallToolResult, ErrorData> {
         let peers = self
             .state
@@ -1840,13 +1858,20 @@ impl FlockMcpServer {
         }))
     }
 
-    #[tool(description = "List known sessions/conversations (with Idle/Busy state) and known `workspaces` (including registered IDE/harness projects even before any session exists) for a given Flock peer ID or alias. `updated_at` is Unix seconds.")]
+    #[tool(
+        description = "List known sessions/conversations (with Idle/Busy state) and known `workspaces` (including registered IDE/harness projects even before any session exists) for a given Flock peer ID or alias. `updated_at` is Unix seconds."
+    )]
     pub async fn flock_list_sessions(
         &self,
         Parameters(params): Parameters<ListSessionsParams>,
     ) -> Result<CallToolResult, ErrorData> {
         let canonical_peer_id = resolve_peer_token(&self.state, &params.peer_id);
-        let run_state = match params.run_state.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let run_state = match params
+            .run_state
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             None => None,
             Some(raw) => {
                 let parsed: RunState =
@@ -1883,7 +1908,9 @@ impl FlockMcpServer {
         }))
     }
 
-    #[tool(description = "Send a non-blocking message to one or more Flock peer targets (by peer ID or alias, or \"human\"). IMPORTANT for coding/repo tasks: call `flock_list_sessions` or `flock_sessiongraph(operation=\"workspaces\", source=...)` first and pass explicit `session_strategy: {\"kind\":\"new\",\"cwd\":\"/abs/path\"}` or `{\"kind\":\"existing\",\"session_id\":\"...\"}` (add `\"fallback_to_new\": true` on `existing` to auto-open a new session if an App-only target is idle without a listener) instead of bare \"auto\", otherwise the target may open in a temporary/scratch directory. Responses include `hints` when workspace info is missing.")]
+    #[tool(
+        description = "Send a non-blocking message to one or more Flock peer targets (by peer ID or alias, or \"human\"). IMPORTANT for coding/repo tasks: call `flock_list_sessions` or `flock_sessiongraph(operation=\"workspaces\", source=...)` first and pass explicit `session_strategy: {\"kind\":\"new\",\"cwd\":\"/abs/path\"}` or `{\"kind\":\"existing\",\"session_id\":\"...\"}` (add `\"fallback_to_new\": true` on `existing` to auto-open a new session if an App-only target is idle without a listener) instead of bare \"auto\", otherwise the target may open in a temporary/scratch directory. Responses include `hints` when workspace info is missing."
+    )]
     pub async fn flock_send(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -1967,18 +1994,23 @@ impl FlockMcpServer {
         }))
     }
 
-    #[tool(description = "Report current session run state (idle, busy, waiting_approval, offline) to Flock.")]
+    #[tool(
+        description = "Report current session run state (idle, busy, waiting_approval, offline) to Flock."
+    )]
     pub async fn flock_report_status(
         &self,
         Parameters(params): Parameters<ReportStatusParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let run_state: RunState =
-            serde_json::from_value(Value::String(params.run_state.clone())).map_err(|_| {
-                ErrorData::invalid_params(
-                    format!("invalid run_state '{}'; expected idle|busy|waiting_approval|offline", params.run_state),
-                    None,
-                )
-            })?;
+        let run_state: RunState = serde_json::from_value(Value::String(params.run_state.clone()))
+            .map_err(|_| {
+            ErrorData::invalid_params(
+                format!(
+                    "invalid run_state '{}'; expected idle|busy|waiting_approval|offline",
+                    params.run_state
+                ),
+                None,
+            )
+        })?;
 
         let canonical_peer_id = resolve_peer_token(&self.state, &params.peer_id);
         let session = SessionRef {
@@ -1989,7 +2021,7 @@ impl FlockMcpServer {
             run_state,
             updated_at: now_unix_secs(),
             summary: params.summary,
-        
+
             stalled: false,
             busy_since: None,
         };
@@ -2018,7 +2050,9 @@ impl FlockMcpServer {
         }))
     }
 
-    #[tool(description = "Query or index SessionGraph. Sources include dsh, antigravity, chatgpt, claude, grok, codebuddy, kimi, qoder, zcode and flock_rooms. L1 recall returns compact BM25 + vector cards (sessionId, startSeq, endSeq). Default search returns entry hits, mode=cards delegates to recall. L2 timeline orders sessions. L3 session uses session_id and around_seq or start_seq/end_seq with fold_tools=true and bounded max_chars. L4 event with seq=eventSeq reveals exact evidence. trace follows lineage, touched lists files, workspaces includes registered projects, status inspects the index, and index refreshes it. node defaults to local, all explicitly fans out, or select a hub ID/prefix.")]
+    #[tool(
+        description = "Query or index SessionGraph. Sources include dsh, antigravity, chatgpt, claude, grok, codebuddy, kimi, qoder, zcode and flock_rooms. L1 recall returns compact BM25 + vector cards (sessionId, startSeq, endSeq). Default search returns entry hits, mode=cards delegates to recall. L2 timeline orders sessions. L3 session uses session_id and around_seq or start_seq/end_seq with fold_tools=true and bounded max_chars. L4 event with seq=eventSeq reveals exact evidence. trace follows lineage, touched lists files, workspaces includes registered projects, status inspects the index, and index refreshes it. node defaults to local, all explicitly fans out, or select a hub ID/prefix."
+    )]
     pub async fn flock_sessiongraph(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -2052,7 +2086,8 @@ impl FlockMcpServer {
         }
         let role = auth_role_from_ctx(&ctx);
         match (params.action, role) {
-            (MemoryAction::VaultList | MemoryAction::Context, AuthRole::Admin | AuthRole::Peer) => {}
+            (MemoryAction::VaultList | MemoryAction::Context, AuthRole::Admin | AuthRole::Peer) => {
+            }
             // REST protects all mutations, including consolidation previews.
             _ => require_admin(role)?,
         }
@@ -2063,7 +2098,9 @@ impl FlockMcpServer {
         json_result(value)
     }
 
-    #[tool(description = "Long-poll wait for incoming Flock messages or Goal progress. Supports ALL peers: pass `goal_id` (or `room_id` + optional `after_message_id`) to wait for Goal events or room replies (returns `status_snapshot` on timeout so long tasks can safely re-arm), omit both on Antigravity for native `session_id` background wakeup (300s default, up to 1800s), or omit on other peers for pull-inbox.")]
+    #[tool(
+        description = "Long-poll wait for incoming Flock messages or Goal progress. Supports ALL peers: pass `goal_id` (or `room_id` + optional `after_message_id`) to wait for Goal events or room replies (returns `status_snapshot` on timeout so long tasks can safely re-arm), omit both on Antigravity for native `session_id` background wakeup (300s default, up to 1800s), or omit on other peers for pull-inbox."
+    )]
     pub async fn flock_wait_inbox(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -2309,13 +2346,15 @@ impl FlockMcpServer {
         json_result(payload)
     }
 
-    #[tool(description = "List MCP servers and cached tool names/descriptions exposed to the calling harness through Flock's unified MCP gateway.")]
+    #[tool(
+        description = "List MCP servers and cached tool names/descriptions exposed to the calling harness through Flock's unified MCP gateway."
+    )]
     pub async fn flock_mcp_list(
         &self,
         ctx: RequestContext<RoleServer>,
         Parameters(params): Parameters<McpListParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let peer_id = caller_peer_from_ctx(&self.state, &ctx);
+        let peer_id = mcp_gateway_caller(&self.state, &ctx)?;
         let res = self
             .state
             .mcp_hub
@@ -2329,13 +2368,15 @@ impl FlockMcpServer {
         json_result(res)
     }
 
-    #[tool(description = "Fetch the full inputSchema and description for a specific tool on a Flock-managed MCP server.")]
+    #[tool(
+        description = "Fetch the full inputSchema and description for a specific tool on a Flock-managed MCP server."
+    )]
     pub async fn flock_mcp_schema(
         &self,
         ctx: RequestContext<RoleServer>,
         Parameters(params): Parameters<McpSchemaParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let peer_id = caller_peer_from_ctx(&self.state, &ctx);
+        let peer_id = mcp_gateway_caller(&self.state, &ctx)?;
         let res = self
             .state
             .mcp_hub
@@ -2345,13 +2386,15 @@ impl FlockMcpServer {
         json_result(res)
     }
 
-    #[tool(description = "Invoke a tool on a Flock-managed MCP server by server ID, tool name, and JSON arguments.")]
+    #[tool(
+        description = "Invoke a tool on a Flock-managed MCP server by server ID, tool name, and JSON arguments."
+    )]
     pub async fn flock_mcp_call(
         &self,
         ctx: RequestContext<RoleServer>,
         Parameters(params): Parameters<McpCallParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let peer_id = caller_peer_from_ctx(&self.state, &ctx);
+        let peer_id = mcp_gateway_caller(&self.state, &ctx)?;
         let args = params
             .arguments
             .map(Value::Object)
@@ -2370,7 +2413,9 @@ impl FlockMcpServer {
         Ok(reply)
     }
 
-    #[tool(description = "Manage multi-peer Goal DAGs (timestamps in Unix ms): operation='create' (submit DAG with blocked_by, optional parent_goal_id/parent_task_id, lock_key, verify_cmd), 'get'/'list' (inspect by goal_id/room_id with optional compact=true, or list summaries), 'report' (assigned worker reports done/needs_input/failed and gets a compact receipt), or 'control' (approve/skip_verify [human only], answer/retry/pause/resume/cancel [origin/parent-origin/human], or renew_lease [worker/origin/human]).")]
+    #[tool(
+        description = "Manage multi-peer Goal DAGs (timestamps in Unix ms): operation='create' (submit DAG with blocked_by, optional parent_goal_id/parent_task_id, lock_key, verify_cmd), 'get'/'list' (inspect by goal_id/room_id with optional compact=true, or list summaries), 'report' (assigned worker reports done/needs_input/failed and gets a compact receipt), or 'control' (approve/skip_verify [human only], answer/retry/pause/resume/cancel [origin/parent-origin/human], or renew_lease [worker/origin/human])."
+    )]
     pub async fn flock_goal(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -2382,15 +2427,15 @@ impl FlockMcpServer {
                 let title = params
                     .title
                     .ok_or_else(|| ErrorData::invalid_params("create requires title", None))?;
-                let description = params
-                    .description
-                    .ok_or_else(|| ErrorData::invalid_params("create requires description", None))?;
-                let workspace_path = params
-                    .workspace_path
-                    .ok_or_else(|| ErrorData::invalid_params("create requires workspace_path", None))?;
-                let raw_tasks = params
-                    .tasks
-                    .ok_or_else(|| ErrorData::invalid_params("create requires tasks array", None))?;
+                let description = params.description.ok_or_else(|| {
+                    ErrorData::invalid_params("create requires description", None)
+                })?;
+                let workspace_path = params.workspace_path.ok_or_else(|| {
+                    ErrorData::invalid_params("create requires workspace_path", None)
+                })?;
+                let raw_tasks = params.tasks.ok_or_else(|| {
+                    ErrorData::invalid_params("create requires tasks array", None)
+                })?;
                 let callback_mode = params.callback_mode.map(GoalCallbackModeParam::into_mode);
                 let tasks = raw_tasks
                     .into_iter()
@@ -2608,10 +2653,9 @@ impl FlockMcpServer {
                     session_id: params.from_session,
                     from_peer: Some(caller.as_str().to_string()),
                 };
-                let detail =
-                    crate::goal::handle_task_report(&self.state, &caller, task_id, req)
-                        .await
-                        .map_err(map_flock_err)?;
+                let detail = crate::goal::handle_task_report(&self.state, &caller, task_id, req)
+                    .await
+                    .map_err(map_flock_err)?;
                 let done_count = detail
                     .tasks
                     .iter()
@@ -2657,10 +2701,9 @@ impl FlockMcpServer {
                     text: params.text,
                     from_peer: Some(caller.as_str().to_string()),
                 };
-                let detail =
-                    crate::goal::handle_goal_control(&self.state, &caller, goal_id, req)
-                        .await
-                        .map_err(map_flock_err)?;
+                let detail = crate::goal::handle_goal_control(&self.state, &caller, goal_id, req)
+                    .await
+                    .map_err(map_flock_err)?;
                 json_result(serde_json::to_value(detail).unwrap_or(Value::Null))
             }
         }
@@ -2671,8 +2714,17 @@ impl FlockMcpServer {
     )]
     pub async fn flock_worktree(
         &self,
+        ctx: RequestContext<RoleServer>,
         Parameters(params): Parameters<FlockWorktreeParams>,
     ) -> Result<CallToolResult, ErrorData> {
+        match auth_role_from_ctx(&ctx) {
+            AuthRole::Admin | AuthRole::Peer => {}
+            AuthRole::Federation => {
+                return Err(map_flock_err(flock_core::FlockError::PermissionDenied(
+                    "flock_worktree does not allow federation callers".into(),
+                )));
+            }
+        }
         let state = Arc::clone(&self.state);
         let value = tokio::task::spawn_blocking(move || run_worktree(&state.store, params))
             .await
@@ -2680,27 +2732,17 @@ impl FlockMcpServer {
         json_result(value)
     }
 
-    #[tool(description = "Manage cross-machine workspace projections (isolated remote sandboxes with BLAKE3 content-addressed manifests, hard secret deny-list, backup-before-auto-apply, and storage GC): operation='preview' | 'seed' | 'status' | 'diff' | 'apply' | 'rollback' | 'storage' | 'cleanup'. Note: apply/rollback/cleanup require human/admin caller.")]
+    #[tool(
+        description = "Manage cross-machine workspace projections (isolated remote sandboxes with BLAKE3 content-addressed manifests, hard secret deny-list, backup-before-auto-apply, and storage GC): operation='preview' | 'seed' | 'status' | 'diff' | 'apply' | 'rollback' | 'storage' | 'cleanup'. Note: preview/seed/apply/rollback/cleanup require admin caller."
+    )]
     async fn flock_workspace(
         &self,
         Parameters(params): Parameters<WorkspaceParams>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        let is_admin_or_human = caller_peer_from_ctx(&self.state, &ctx)
-            .as_deref()
-            .is_none_or(|p| p.eq_ignore_ascii_case("human") || p.eq_ignore_ascii_case("admin"));
-        let require_admin = || -> Result<(), ErrorData> {
-            if is_admin_or_human {
-                Ok(())
-            } else {
-                Err(ErrorData::invalid_params(
-                    "this flock_workspace operation requires human/admin authorization",
-                    Some(json!({ "code": "permission_denied" })),
-                ))
-            }
-        };
         match params.operation {
             WorkspaceOperationParam::Preview => {
+                require_admin(auth_role_from_ctx(&ctx))?;
                 let ws = params
                     .workspace_path
                     .as_deref()
@@ -2719,6 +2761,7 @@ impl FlockMcpServer {
                 json_result(serde_json::to_value(res).unwrap_or(Value::Null))
             }
             WorkspaceOperationParam::Seed => {
+                require_admin(auth_role_from_ctx(&ctx))?;
                 let ws = params
                     .workspace_path
                     .as_deref()
@@ -2732,9 +2775,7 @@ impl FlockMcpServer {
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        ErrorData::invalid_params("seed requires peer_hub_id", None)
-                    })?;
+                    .ok_or_else(|| ErrorData::invalid_params("seed requires peer_hub_id", None))?;
                 let req = crate::workspace_sync::SeedProjectionRequest {
                     workspace_path: ws.to_string(),
                     peer_hub_id: hub_id.to_string(),
@@ -2795,7 +2836,7 @@ impl FlockMcpServer {
                 json_result(serde_json::to_value(res).unwrap_or(Value::Null))
             }
             WorkspaceOperationParam::Apply => {
-                require_admin()?;
+                require_admin(auth_role_from_ctx(&ctx))?;
                 let pid = params
                     .projection_id
                     .as_deref()
@@ -2804,16 +2845,14 @@ impl FlockMcpServer {
                     .ok_or_else(|| {
                         ErrorData::invalid_params("apply requires projection_id", None)
                     })?;
-                let res = crate::workspace_sync::apply_origin_candidate_and_promote(
-                    &self.state,
-                    pid,
-                )
-                .await
-                .map_err(map_flock_err)?;
+                let res =
+                    crate::workspace_sync::apply_origin_candidate_and_promote(&self.state, pid)
+                        .await
+                        .map_err(map_flock_err)?;
                 json_result(serde_json::to_value(res).unwrap_or(Value::Null))
             }
             WorkspaceOperationParam::Rollback => {
-                require_admin()?;
+                require_admin(auth_role_from_ctx(&ctx))?;
                 let pid = params
                     .projection_id
                     .as_deref()
@@ -2832,7 +2871,7 @@ impl FlockMcpServer {
                 json_result(serde_json::to_value(summary).unwrap_or(Value::Null))
             }
             WorkspaceOperationParam::Cleanup => {
-                require_admin()?;
+                require_admin(auth_role_from_ctx(&ctx))?;
                 let res = if let Some(pid) = params
                     .projection_id
                     .as_deref()
@@ -2842,8 +2881,7 @@ impl FlockMcpServer {
                     crate::workspace_sync::delete_projection_and_gc(&self.state, pid)
                         .map_err(map_flock_err)?
                 } else {
-                    crate::workspace_sync::run_projection_gc(&self.state)
-                        .map_err(map_flock_err)?
+                    crate::workspace_sync::run_projection_gc(&self.state).map_err(map_flock_err)?
                 };
                 json_result(serde_json::to_value(res).unwrap_or(Value::Null))
             }
@@ -2957,13 +2995,15 @@ impl rmcp::ServerHandler for FlockMcpServer {
         // ToolRouter::call turns decoding failures into isError text. Use
         // the enabled route's typed error before rmcp drops its error code.
         let res = if tool_name == "flock_sessiongraph" && router.has_route(&tool_name) {
-            (router.map[tool_name.as_str()].call)(tcc).await.map_err(|err| {
-                if err.code == ErrorCode::INVALID_PARAMS && err.data.is_none() {
-                    sg_invalid(err.message)
-                } else {
-                    err
-                }
-            })
+            (router.map[tool_name.as_str()].call)(tcc)
+                .await
+                .map_err(|err| {
+                    if err.code == ErrorCode::INVALID_PARAMS && err.data.is_none() {
+                        sg_invalid(err.message)
+                    } else {
+                        err
+                    }
+                })
         } else {
             router.call(tcc).await
         };
@@ -3234,7 +3274,10 @@ mod tests {
         }))
         .expect("deserialize camelCase v6 SessionGraphParams");
         assert_eq!(v6_camel.has_errors, Some(true));
-        assert_eq!(v6_camel.file.as_deref(), Some("crates/flock-hub/src/routes.rs"));
+        assert_eq!(
+            v6_camel.file.as_deref(),
+            Some("crates/flock-hub/src/routes.rs")
+        );
         assert_eq!(v6_camel.before_seq, Some(42));
 
         let v6_snake: SessionGraphParams = serde_json::from_value(json!({
@@ -3380,6 +3423,157 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.data.unwrap()["code"], "not_found");
+    }
+
+    #[tokio::test]
+    async fn mcp_gateway_requires_peer_identity_and_rejects_federation() {
+        let server = worktree_server();
+        let base = test_context(&server).await;
+        let contexts = [
+            base.clone(),
+            context_with_request(&base, Some(AuthRole::Peer), None),
+        ];
+
+        for ctx in contexts {
+            assert_permission_denied(
+                server
+                    .flock_mcp_list(
+                        ctx.clone(),
+                        Parameters(McpListParams {
+                            server: None,
+                            query: None,
+                        }),
+                    )
+                    .await
+                    .unwrap_err(),
+            );
+            assert_permission_denied(
+                server
+                    .flock_mcp_schema(
+                        ctx.clone(),
+                        Parameters(McpSchemaParams {
+                            server: "missing".into(),
+                            tool: "missing".into(),
+                        }),
+                    )
+                    .await
+                    .unwrap_err(),
+            );
+            assert_permission_denied(
+                server
+                    .flock_mcp_call(
+                        ctx,
+                        Parameters(McpCallParams {
+                            server: "missing".into(),
+                            tool: "missing".into(),
+                            arguments: None,
+                        }),
+                    )
+                    .await
+                    .unwrap_err(),
+            );
+        }
+
+        let federation = context_with_request(&base, Some(AuthRole::Federation), Some("dsh"));
+        assert_permission_denied(
+            server
+                .flock_mcp_list(
+                    federation.clone(),
+                    Parameters(McpListParams {
+                        server: None,
+                        query: None,
+                    }),
+                )
+                .await
+                .unwrap_err(),
+        );
+        assert_permission_denied(
+            server
+                .flock_mcp_schema(
+                    federation.clone(),
+                    Parameters(McpSchemaParams {
+                        server: "missing".into(),
+                        tool: "missing".into(),
+                    }),
+                )
+                .await
+                .unwrap_err(),
+        );
+        assert_permission_denied(
+            server
+                .flock_mcp_call(
+                    federation,
+                    Parameters(McpCallParams {
+                        server: "missing".into(),
+                        tool: "missing".into(),
+                        arguments: None,
+                    }),
+                )
+                .await
+                .unwrap_err(),
+        );
+    }
+
+    #[tokio::test]
+    async fn worktree_allows_admin_and_peer_but_rejects_federation() {
+        let server = worktree_server();
+        let base = test_context(&server).await;
+        for role in [AuthRole::Admin, AuthRole::Peer] {
+            server
+                .flock_worktree(
+                    context_with_request(&base, Some(role), None),
+                    Parameters(serde_json::from_value(json!({"operation":"list"})).unwrap()),
+                )
+                .await
+                .unwrap();
+        }
+
+        assert_permission_denied(
+            server
+                .flock_worktree(
+                    context_with_request(&base, Some(AuthRole::Federation), Some("dsh")),
+                    Parameters(serde_json::from_value(json!({"operation":"list"})).unwrap()),
+                )
+                .await
+                .unwrap_err(),
+        );
+    }
+
+    #[tokio::test]
+    async fn workspace_mutations_require_admin_even_with_peer_identity_hints() {
+        let server = worktree_server();
+        let base = test_context(&server).await;
+        let operations = ["preview", "seed", "apply", "rollback", "cleanup"];
+
+        for peer in [None, Some("human")] {
+            for operation in operations {
+                let params: WorkspaceParams =
+                    serde_json::from_value(json!({"operation": operation})).unwrap();
+                assert_permission_denied(
+                    server
+                        .flock_workspace(
+                            Parameters(params),
+                            context_with_request(&base, Some(AuthRole::Peer), peer),
+                        )
+                        .await
+                        .unwrap_err(),
+                );
+            }
+        }
+
+        for operation in operations {
+            let params: WorkspaceParams =
+                serde_json::from_value(json!({"operation": operation})).unwrap();
+            assert_permission_denied(
+                server
+                    .flock_workspace(
+                        Parameters(params),
+                        context_with_request(&base, Some(AuthRole::Federation), Some("dsh")),
+                    )
+                    .await
+                    .unwrap_err(),
+            );
+        }
     }
 
     fn worktree_git(dir: &Path, args: &[&str]) {
@@ -4008,6 +4202,29 @@ mod tests {
         ctx
     }
 
+    fn context_with_request(
+        base: &RequestContext<RoleServer>,
+        role: Option<AuthRole>,
+        peer: Option<&str>,
+    ) -> RequestContext<RoleServer> {
+        let mut request = http::Request::builder().uri("/mcp");
+        if let Some(role) = role {
+            request = request.extension(role);
+        }
+        if let Some(peer) = peer {
+            request = request.header("x-flock-peer", peer);
+        }
+        let (parts, _) = request.body(()).unwrap().into_parts();
+        let mut ctx = base.clone();
+        ctx.extensions.insert(parts);
+        ctx
+    }
+
+    fn assert_permission_denied(err: ErrorData) {
+        assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
+        assert_eq!(err.data.unwrap()["code"], "permission_denied");
+    }
+
     async fn memory(server: &FlockMcpServer, args: Value) -> Value {
         let result = server
             .flock_memory(admin_context(server).await, Parameters(memory_params(args)))
@@ -4102,7 +4319,10 @@ mod tests {
         ] {
             assert!(
                 server
-                    .flock_memory(admin_context(&server).await, Parameters(memory_params(args)))
+                    .flock_memory(
+                        admin_context(&server).await,
+                        Parameters(memory_params(args))
+                    )
                     .await
                     .is_err()
             );
