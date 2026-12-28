@@ -853,7 +853,7 @@ pub struct McpAttachment {
 pub struct McpTargetRoute {
     /// Target peer ID or configured alias (e.g. "dsh", "antigravity", "chatgpt", "claude" or alias "cc", "grok", "codebuddy_cn", "zcode" / "zc", "qoder" / "qodercli", "kimi" / "kimi-code", or "human" when replying directly to a human-initiated room message).
     pub peer_id: String,
-    /// Session routing strategy. For repository/workspace tasks, avoid bare "auto": discover workspaces via `flock_list_sessions` or `flock_sessiongraph(operation="workspaces", source=...)` and pass {"kind":"new","title":"...","cwd":"/abs/workspace/path"} or {"kind":"existing","session_id":"..."}. Otherwise the target may open in a temporary/scratch workspace.
+    /// Session routing strategy. For a new code or repository task, pass {"kind":"new","cwd":"/abs/path"} or an explicit {"kind":"existing","session_id":"..."}. For a reply to an existing room message via `reply_to`, omit this field to use automatic reply affinity, or pass {"kind":"existing","session_id":"<sender_session_id>"}. Never pass {"kind":"new"} when replying.
     #[serde(default)]
     pub session_strategy: Option<Value>,
 }
@@ -1909,7 +1909,7 @@ impl FlockMcpServer {
     }
 
     #[tool(
-        description = "Send a non-blocking message to one or more Flock peer targets (by peer ID or alias, or \"human\"). IMPORTANT for coding/repo tasks: call `flock_list_sessions` or `flock_sessiongraph(operation=\"workspaces\", source=...)` first and pass explicit `session_strategy: {\"kind\":\"new\",\"cwd\":\"/abs/path\"}` or `{\"kind\":\"existing\",\"session_id\":\"...\"}` (add `\"fallback_to_new\": true` on `existing` to auto-open a new session if an App-only target is idle without a listener) instead of bare \"auto\", otherwise the target may open in a temporary/scratch directory. Responses include `hints` when workspace info is missing."
+        description = "Send a non-blocking message to one or more Flock peer targets (by peer ID or alias, or \"human\"). For a new code or repository task, use session_strategy={\"kind\":\"new\",\"cwd\":\"/abs/path\"} or {\"kind\":\"existing\",\"session_id\":\"...\"}. For a reply to an existing room message, include room_id and reply_to, omit session_strategy for automatic reply affinity, or use {\"kind\":\"existing\",\"session_id\":\"<sender_session_id>\"}. Never use {\"kind\":\"new\"} for replies. Responses include `hints` when workspace info is missing."
     )]
     pub async fn flock_send(
         &self,
