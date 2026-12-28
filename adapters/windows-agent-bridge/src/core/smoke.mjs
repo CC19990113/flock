@@ -1,4 +1,5 @@
 import {guard, safeError} from './errors.mjs';
+import {isSemVer} from '../config/schema.mjs';
 import {checkNativeConfig} from '../ngrok/config.mjs';
 
 export const PROBE_TEXT = 'Reply exactly FLOCK_BRIDGE_OK. Do not use any tools.';
@@ -29,7 +30,7 @@ async function checkAgent(agent, summary) {
     await agent.start();
     const ticket = await agent.sendTask(PROBE_TEXT);
     const answer = await agent.receiveReply(ticket);
-    row.prompt = answer.text === 'FLOCK_BRIDGE_OK'
+    row.prompt = answer.text.trim() === 'FLOCK_BRIDGE_OK'
       ? {result: 'passed'} : {result: 'failed', reason: 'UNEXPECTED_REPLY'};
   } catch (e) { row.prompt = failure(e); }
   finally { await agent.stop(); }
@@ -46,7 +47,13 @@ export async function smoke(registry, ids) {
   for (const row of rows) {
     if (row.status === 'disabled') { output.push(row); continue; }
     if (row.id === 'flock') {
-      output.push({...row, version: row.health?.version, healthProbe: {result: row.status === 'healthy' ? 'passed' : 'blocked'}});
+      const version = isSemVer(row.health?.version) ? row.health.version : undefined;
+      if (!version && (row.status === 'healthy' || row.health)) {
+        output.push({id: row.id, status: 'blocked', reason: 'HEALTH_UNVERIFIED', healthProbe: {result: 'blocked'}});
+      } else {
+        output.push({...row, version,
+          healthProbe: {result: row.status === 'healthy' ? 'passed' : 'blocked'}});
+      }
     } else if (row.id === 'ngrok') {
       let configCheck;
       try {

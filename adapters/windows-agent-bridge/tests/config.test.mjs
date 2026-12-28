@@ -1,10 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import path from 'node:path';
 import {loadConfig, parseConfig, toggle} from '../src/config/index.mjs';
 import {MODULES, SECURITY, validateConfig} from '../src/config/schema.mjs';
 import {ROOT, atomicWrite, local, pretty, readSmall, scratch, validateWorkspace, withEditLock} from '../src/core/workspace.mjs';
-import {checkpointRow, runtimeSnapshot} from '../src/state/index.mjs';
+import {checkpointRow, runtimeSnapshot, saveRuntime} from '../src/state/index.mjs';
 import {BridgeError, safeError} from '../src/core/errors.mjs';
 import {buildRegistry} from '../src/core/app.mjs';
 import {Registry} from '../src/core/registry.mjs';
@@ -90,6 +91,40 @@ test('existing bad config is preserved, competing edits are blocked, locks are r
   assert.equal(readSmall(file), '{');
 });
 
+test('partial temporary writes and failed exclusive publication leave the original intact', t => {
+  const box = scratch(); t.after(() => box.cleanup());
+  const file = box.relative + '/original.json';
+  atomicWrite(file, 'original');
+  const before = fs.readdirSync(box.dir);
+  assert.throws(() => atomicWrite(file, 'second', {exclusive:true}), code('ALREADY_EXISTS'));
+  assert.deepEqual(fs.readdirSync(box.dir), before);
+  const write = fs.writeFileSync;
+  t.mock.method(fs, 'writeFileSync', fd => {
+    write(fd, 'partial');
+    throw new Error('simulated write failure');
+  });
+  assert.throws(() => atomicWrite(file, 'replacement'), /simulated write failure/);
+  assert.equal(readSmall(file), 'original');
+  assert.deepEqual(fs.readdirSync(box.dir), before);
+});
+
+test('scratch removes its own partially created directory on setup failure', t => {
+  const existing = scratch(); t.after(() => existing.cleanup());
+  const mkdir = fs.mkdirSync;
+  let partial;
+  t.mock.method(fs, 'mkdirSync', (dir, options) => {
+    if (path.basename(dir) === 'tmp') {
+      partial = path.dirname(dir);
+      assert.ok(fs.existsSync(path.join(partial, 'home')));
+      throw new Error('simulated mkdir failure');
+    }
+    return mkdir(dir, options);
+  });
+  assert.throws(() => scratch(), /simulated mkdir failure/);
+  assert.ok(partial && !fs.existsSync(partial));
+  assert.ok(fs.existsSync(existing.home));
+});
+
 test('path restrictions prevent absolute paths, parent segments, device names, streams and junctions', t => {
   for (const file of ['state/../README.md', 'state/..\\other', 'C:\\other', '../state/x', 'state//x', 'state/file:stream',
     'state/CON', 'state/com1.log', 'unknown/file', 'state/.', 'state/dir./file']) {
@@ -131,6 +166,26 @@ test('runtime and errors discard arbitrary process output and uncontrolled value
   assert.equal(JSON.stringify(safeError(new Error('untrusted-payload'))).includes('untrusted-payload'), false);
   assert.equal(new BridgeError('untrusted-payload').code, 'IO_ERROR');
   assert.equal(new BridgeError('PROCESS_TIMEOUT').retryable, true);
+});
+
+test('runtime writes only bounded observations and replaces previous snapshots', t => {
+  const box = scratch(); t.after(() => box.cleanup());
+  const output = box.relative + '/runtime.json';
+  const rename = fs.renameSync;
+  // Redirect publication without touching the current user's saved snapshot.
+  t.mock.method(fs, 'renameSync', (tmp, target) => {
+    assert.equal(target, local('state/runtime.json'));
+    rename(tmp, local(output));
+  });
+  const row = {id:'flock', status:'healthy', version:'0.4.0-beta.5+build.1', pids:[10,11],
+    healthProbe:{result:'passed', raw:'discard'}, health:{pid:10}, session:'discard'};
+  const first = saveRuntime('smoke', [row]);
+  assert.deepEqual(JSON.parse(readSmall(output)), first);
+  assert.deepEqual(first.modules, [{id:'flock', status:'healthy', version:row.version, processCount:2,
+    healthProbe:{result:'passed'}}]);
+  const second = saveRuntime('doctor', [{id:'pi', status:'blocked', version:'invalid', reason:'discard'}]);
+  assert.deepEqual(JSON.parse(readSmall(output)), {schemaVersion:1, updatedAt:second.updatedAt, operation:'doctor',
+    modules:[{id:'pi', status:'blocked'}]});
 });
 
 test('registry excludes disabled modules from inspection, construction and calls', async () => {

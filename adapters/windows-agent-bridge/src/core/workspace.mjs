@@ -68,17 +68,22 @@ export function ensureDir(relative) {
 export function atomicWrite(relative, data, {exclusive = false} = {}) {
   const target = local(relative);
   const tmp = local(relative + '.' + randomUUID() + '.tmp');
-  fs.writeFileSync(tmp, data, {encoding: 'utf8', flag: 'wx', mode: 0o600});
+  // Only clean up a file we actually created, including on a partial write.
+  const fd = fs.openSync(tmp, 'wx', 0o600);
+  let renamed = false;
   try {
+    try { fs.writeFileSync(fd, data, 'utf8'); }
+    finally { fs.closeSync(fd); }
     if (exclusive) {
       // Hard-linking the completed file gives atomic create-if-absent on NTFS.
       try { fs.linkSync(tmp, target); }
       catch (e) { if (e.code === 'EEXIST') fail('ALREADY_EXISTS'); throw e; }
     } else {
       fs.renameSync(tmp, target);
+      renamed = true;
     }
   } finally {
-    if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+    if (!renamed) fs.unlinkSync(tmp);
   }
 }
 
@@ -95,21 +100,26 @@ export function scratch() {
   const parent = ensureDir('state/scratch');
   const dir = fs.mkdtempSync(path.join(parent, 'run-'));
   const relative = 'state/scratch/' + path.basename(dir);
-  const home = ensureDir(relative + '/home');
-  const work = ensureDir(relative + '/work');
-  const temp = ensureDir(relative + '/tmp');
-  const sessions = ensureDir(relative + '/sessions');
   let closed = false;
-  return Object.freeze({dir, home, work, temp, sessions, relative,
-    cleanup() {
-      if (closed) return;
-      guard(local(relative) === dir && path.dirname(dir) === parent
-        && /^run-[a-zA-Z0-9]{6}$/.test(path.basename(dir)), 'UNSAFE_PATH');
-      // Only the fresh directory made above is removable. fs.rm does not follow links.
-      fs.rmSync(dir, {recursive: true, force: true, maxRetries: 5, retryDelay: 100});
-      closed = true;
-    },
-  });
+  function cleanup() {
+    if (closed) return;
+    guard(local(relative) === dir && path.dirname(dir) === parent
+      && /^run-[a-zA-Z0-9]{6}$/.test(path.basename(dir)), 'UNSAFE_PATH');
+    // Only the fresh directory made above is removable. fs.rm does not follow links.
+    fs.rmSync(dir, {recursive: true, force: true, maxRetries: 5, retryDelay: 100});
+    closed = true;
+  }
+  let box;
+  try {
+    const home = ensureDir(relative + '/home');
+    const work = ensureDir(relative + '/work');
+    const temp = ensureDir(relative + '/tmp');
+    const sessions = ensureDir(relative + '/sessions');
+    box = Object.freeze({dir, home, work, temp, sessions, relative, cleanup});
+    return box;
+  } finally {
+    if (!box) cleanup();
+  }
 }
 
 export const pretty = obj => JSON.stringify(obj, null, 2) + '\n';

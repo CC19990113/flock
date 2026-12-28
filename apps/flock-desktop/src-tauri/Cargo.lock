@@ -1023,7 +1023,7 @@ dependencies = [
 
 [[package]]
 name = "flock-desktop"
-version = "0.4.0-beta.3"
+version = "0.4.0-beta.5"
 dependencies = [
  "futures-util",
  "reqwest 0.12.28",

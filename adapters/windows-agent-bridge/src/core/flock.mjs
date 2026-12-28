@@ -1,7 +1,7 @@
 import {binaryVersion} from './discovery.mjs';
 import {guard, safeError} from './errors.mjs';
 import {localHealth} from './http.mjs';
-import {LOOPBACK, publicOrigin, SECURITY} from '../config/schema.mjs';
+import {isSemVer, LOOPBACK, publicOrigin, SECURITY} from '../config/schema.mjs';
 
 export function onlyFlockLoopback(meta) {
   return meta.listeners.length === 1 && meta.listeners[0].address === '127.0.0.1'
@@ -25,12 +25,15 @@ export class FlockBridge {
     const {exe, pids, listeners} = this.meta;
     const base = {id: this.id, url: LOOPBACK, pids, listeners, loopbackOnly: onlyFlockLoopback(this.meta)};
     try {
-      base.cliVersion = await this.version('flock', exe);
+      const cliVersion = await this.version('flock', exe);
+      guard(cliVersion === null || isSemVer(cliVersion), 'PROTOCOL_ERROR');
+      base.cliVersion = cliVersion;
       guard(base.loopbackOnly, listeners.length ? 'UNSAFE_BIND' : 'UNAVAILABLE');
       const {status, health} = await this.readHealth();
       base.http = status;
-      guard(status === 200 && health?.ok && health.pid === listeners[0].pid, 'HEALTH_UNVERIFIED');
-      this.#status = {...base, status: health.paused ? 'paused' : 'healthy', health};
+      guard(status === 200 && health?.ok === true && health.pid === listeners[0].pid
+        && isSemVer(health.version), 'HEALTH_UNVERIFIED');
+      this.#status = {...base, status: health.paused ? 'paused' : 'healthy', version: health.version, health};
     } catch (e) {
       this.#status = {...base, status: 'blocked', reason: safeError(e).code};
     }

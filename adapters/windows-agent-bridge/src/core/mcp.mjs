@@ -1,6 +1,6 @@
 import {loadConfig} from '../config/index.mjs';
 import {exactKeys, MODULES} from '../config/schema.mjs';
-import {requireTask} from './adapter.mjs';
+import {requireMcpReply, requireTask, TASK_LIMIT} from './adapter.mjs';
 import {buildRegistry} from './app.mjs';
 import {guard, safeError} from './errors.mjs';
 import {checkpointRow} from '../state/index.mjs';
@@ -10,7 +10,7 @@ const healthTool = {name: 'flock_bridge_health', description: 'Read sanitized lo
   inputSchema: {type: 'object', properties: {}, additionalProperties: false}};
 const taskTool = agent => ({
   name: 'flock_bridge_' + agent, description: 'Submit one non-sensitive text request to isolated ' + agent + '. No tools or session reuse.',
-  inputSchema: {type: 'object', properties: {text: {type: 'string', minLength: 1, maxLength: 4096}},
+  inputSchema: {type: 'object', properties: {text: {type: 'string', minLength: 1, maxLength: TASK_LIMIT}},
     required: ['text'], additionalProperties: false},
 });
 function result(id, value) { return {jsonrpc: '2.0', id, result: value}; }
@@ -23,21 +23,21 @@ export function createMcpSession({agent, config = loadConfig, makeRegistry = bui
   async function call(cfg, params) {
     const args = params?.arguments ?? {};
     const health = params?.name === healthTool.name;
+    let prompt;
     guard(cfg.modules.flock.enabled, 'DISABLED');
     if (health) guard(exactKeys(args, []), 'INVALID_ARGUMENT');
     else {
       guard(agent && params?.name === taskTool(agent).name && cfg.modules[agent].enabled, 'DISABLED');
       guard(exactKeys(args, ['text']), 'INVALID_ARGUMENT');
-      requireTask(args.text);
+      prompt = requireTask(args.text);
     }
     const registry = await makeRegistry(cfg, health ? MODULES : [agent]);
     try {
       if (health) return content(JSON.stringify((await registry.check()).map(checkpointRow)));
       const adapter = registry.get(agent);
       await adapter.start();
-      const reply = await adapter.receiveReply(await adapter.sendTask(args.text));
-      requireTask(reply.text); // Reject unsuitable output instead of forwarding it.
-      return content(reply.text);
+      const reply = await adapter.receiveReply(await adapter.sendTask(prompt));
+      return content(requireMcpReply(reply.text));
     } finally { await registry.stop(); }
   }
   return async function message(msg) {

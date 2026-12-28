@@ -90,7 +90,15 @@ No bridge command executes those lines. On the surveyed host the helper returns 
 
 ## 6. Verify the local and static HTTPS URLs
 
-After private service approval and activation, manually ensure Flock recognizes the **exact** external origin. In the local Flock console, review the existing external URL and allowed hosts first. If an earlier URL supports other users, stop and coordinate. Do not replace a list of unrelated hosts. Keep loopback listening, unrestricted tunnel hosts off, remote command verification off, workspace projection off, unbound identities off and LAN discovery/pairing off. The review file includes a proposed command, never executed. The [versioned Flock host checks](https://github.com/CC19990113/flock/blob/v0.3.6/crates/flock-hub/src/auth.rs) explain why a new public Host can return 403 until the URL is declared.
+### Flock v0.4.0 federation preflight
+
+Before activating an endpoint or testing CloudPull, review these settings with the Flock administrator in the local console.
+
+- Obtain explicit administrator approval for inbound federation. Confirm federation is enabled. The proposed `federation config` command in the review file neither enables federation nor runs automatically.
+- Keep the only Flock listener on `127.0.0.1:47200` (`--listen loopback`). Stop if it binds to a LAN or wildcard address.
+- Match the assigned HTTPS origin to `external_url` and check the exact public Host against the existing allowed hosts. Coordinate before changing a shared URL or host list. Keep unrestricted tunnel hosts, remote command verification, workspace projection, unbound identities and LAN discovery/pairing off.
+
+Flock rejects an unapproved external Host even when local health succeeds. After the administrator approves and activates the endpoint, check both URLs.
 
 ```powershell
 .\scripts\flock-bridge.cmd health
@@ -105,10 +113,10 @@ The second command is an explicit external request. It first validates local Flo
 .\scripts\flock-bridge.cmd cloud-bundle --url $publicOrigin --dry-run
 ```
 
-If the wizard did not create a review bundle, add `--write` to this command. Keep the file in the workspace. It is neither an importable Flock credential nor a live enrollment.
+If the wizard did not create a review bundle, replace `--dry-run` with `--write` in this command. Passing both flags returns `INVALID_ARGUMENT`. Keep the review file in the workspace. It cannot enroll a peer.
 
-1. In the local Flock interface, confirm the reviewed HTTPS origin and the listener. Obtain explicit approval from the Flock administrator before allowing inbound federation. Keeping the listener local and limiting exposed routes remain required.
-2. Use a new, unique CloudPull peer and matching node ID. The proposed `flock-bridge-cloud` must not collide with an existing member. Replace the one caller placeholder with a single approved local peer. Keep existing session reuse, no new sessions, no permission skipping and no tool escalation. Flock's [queue implementation](https://github.com/CC19990113/flock/blob/v0.3.6/crates/flock-hub/src/queue.rs) requires `can_initiate` for the reply sender. A new local agent request counts as hop 1 and its reply as hop 2. The template caps the exchange at two autonomous hops. A strictly human-initiated round can use one. The public grant and policy still exclude general dispatch.
+1. Complete the [federation preflight](#flock-v040-federation-preflight). Confirm the local agent receiving replies already has a resumable session in the approved room. Check that local peer's own permissions. For reuse only, require `allow_reuse_session=true` and `allow_new_session=false` to prevent fallback to a fresh session.
+2. Use a new, unique CloudPull peer and matching node ID. The proposed `flock-bridge-cloud` must not collide with an existing member. Replace the caller placeholder with one approved local peer. The cloud peer's reuse-only settings apply to that peer alone. Keep `can_be_called` and `can_initiate` enabled for the request and reply, with no permission skipping or tool escalation. The template allows two autonomous hops, one for the local agent's request and one for the cloud reply. The public grant and policy exclude general dispatch.
 3. **Pause for private setup.** Privately issue and bind a dedicated grant to that node using only `cloud:inbox` and `cloud:reply`. The broader cloud-peer preset includes other permissions. Do not request dispatch, room browsing, MCP, skills or workspace access. If a convenient UI automatically issues broader access, stop and choose a scoped flow. Never print grant material in a shared CLI. [Flock Cloud Bridge](https://github.com/CC19990113/flock/blob/v0.3.6/docs/cloud-bridge.md)
 4. Opt in only one approved, existing test room. The native syntax available for private review is `flock rooms cloud-opt-in <ROOM_ID> <PEER_ID>`. The bridge does not run it. Keep existing rooms and sensitive work out of the test.
 5. After separate authorization, a host-initiated test may use inbox polling, acknowledgment and reply in the same opted-in session. A client that requires discovery or proactive dispatch is incompatible with this restricted profile. Do not silently grant more access. [CloudPull protocol](https://github.com/CC19990113/flock/blob/v0.3.6/adapters/cloud-peer-flock/SKILL.md)

@@ -1,4 +1,4 @@
-import {MODULES} from '../config/schema.mjs';
+import {isSemVer, MODULES} from '../config/schema.mjs';
 import {guard} from '../core/errors.mjs';
 import {atomicWrite, pretty} from '../core/workspace.mjs';
 
@@ -15,7 +15,7 @@ const reasons = new Set(['UNAVAILABLE','NOT_INSTALLED','INTERFACE_UNVERIFIED','N
 export function checkpointRow(row) {
   guard(MODULES.includes(row.id) && states.has(row.status), 'INVALID_ARGUMENT');
   const safe = {id: row.id, status: row.status};
-  if (typeof row.version === 'string' && /^\d{1,4}\.\d{1,4}\.\d{1,5}(?:-msix-stable|-stable)?$/.test(row.version)) safe.version = row.version;
+  if (isSemVer(row.version)) safe.version = row.version;
   if (reasons.has(row.reason)) safe.reason = row.reason;
   if (Number.isInteger(row.http)) safe.http = row.http;
   if (typeof row.loopbackOnly === 'boolean') safe.loopbackOnly = row.loopbackOnly;

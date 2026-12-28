@@ -3,7 +3,7 @@ import https from 'node:https';
 import {lookup} from 'node:dns';
 import {BlockList, isIPv4} from 'node:net';
 import {BridgeError, guard} from './errors.mjs';
-import {LOOPBACK, publicOrigin} from '../config/schema.mjs';
+import {isSemVer, LOOPBACK, publicOrigin} from '../config/schema.mjs';
 
 const nonPublic = new BlockList();
 for (const [net, bits] of [
@@ -28,7 +28,7 @@ function publicLookup(host, options, callback) {
 export function parseHealth(data) {
   let value;
   try { value = JSON.parse(data); } catch { throw new BridgeError('HEALTH_UNVERIFIED'); }
-  guard(value?.ok === true && typeof value.version === 'string' && /^\d{1,4}\.\d{1,4}\.\d{1,5}$/.test(value.version)
+  guard(value?.ok === true && isSemVer(value.version)
     && Number.isSafeInteger(value.pid) && value.pid > 0 && typeof value.paused === 'boolean', 'HEALTH_UNVERIFIED');
   return {ok: true, version: value.version, pid: value.pid, paused: value.paused};
 }

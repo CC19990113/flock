@@ -7,6 +7,15 @@ export const SECURITY = Object.freeze({
 });
 export const MODULES = Object.freeze(['flock', 'omp', 'pi', 'hermes', 'ngrok']);
 export const AGENTS = Object.freeze(['omp', 'pi', 'hermes']);
+
+// Bound the entire observation, including prerelease and build identifiers.
+const semver = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+export function isSemVer(value) {
+  if (typeof value !== 'string' || value.length > 64) return false;
+  const match = semver.exec(value);
+  return !!match && !match[1]?.split('.').some(id => /^0\d+$/.test(id));
+}
+
 const origin = /^https:\/\/(?!xn--)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.ngrok(?:-free)?\.(?:app|dev)$/;
 export function publicOrigin(value) {
   guard(typeof value === 'string' && value.length < 100 && origin.test(value)

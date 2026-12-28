@@ -8,11 +8,25 @@ export const ADAPTER_METHODS = Object.freeze([
   'getSessionId', 'handleError', 'start', 'stop', 'reconnect',
 ]);
 
-export function requireTask(text) {
-  guard(typeof text === 'string' && text.trim() && text.length <= 4096 && !/^\s*[!/]/m.test(text)
-    && !/[\u0000-\u0008\u000b-\u001f\u007f@]|(?:password|authtoken|bearer|api[ _-]?key|cookie|secret|token)\b|[A-Za-z0-9_/-]{48,}/i.test(text),
-  'TASK_REJECTED');
+export const TASK_LIMIT = 4096;
+
+function requireText(value, limit, code) {
+  guard(typeof value === 'string' && value.length <= limit * 2, code);
+  const text = value.replaceAll('\r\n', '\n');
+  guard(text.length <= limit && text.trim() && !/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/.test(text), code);
+  return text;
 }
+
+// Keep the sensitive-text gate on user input and on replies forwarded over MCP.
+function requireSafeText(text, code) {
+  guard(!/^[^\S\n]*[!/]/m.test(text)
+    && !/@|(?:password|authtoken|bearer|api[ _-]?key|cookie|secret|token)\b|[A-Za-z0-9_/-]{48,}/i.test(text), code);
+  return text;
+}
+
+export const requireTask = text => requireSafeText(requireText(text, TASK_LIMIT, 'TASK_REJECTED'), 'TASK_REJECTED');
+export const requireReply = text => requireText(text, 32768, 'PROTOCOL_ERROR');
+export const requireMcpReply = text => requireSafeText(requireReply(text), 'PROTOCOL_ERROR');
 
 // A session is the lifetime of this object between start and stop. No session
 // selected by an incoming request can refer to an existing user's directory.
@@ -70,7 +84,7 @@ export class AgentAdapter {
     this.ensureEnabled();
     guard(this.#box, 'NOT_STARTED');
     guard(!this.#pending && !this.#transition, 'BUSY');
-    requireTask(text);
+    const prompt = requireTask(text);
     guard(session === 'ephemeral' || (this.id === 'omp' && this.#summary.canResume
       && ((session === 'new' && !this.#hasSavedSession) || (session === 'resume' && this.#hasSavedSession))), 'INVALID_ARGUMENT');
     const controller = new AbortController();
@@ -79,8 +93,8 @@ export class AgentAdapter {
     this.#summary.status = 'busy';
     delete this.#summary.reason;
     // Collect a bounded outcome even if the caller hasn't yet called receiveReply.
-    const outcome = Promise.resolve().then(() => this.execute(text, context)).then(reply => {
-      guard(typeof reply === 'string' && reply.length > 0 && reply.length <= 32768, 'PROTOCOL_ERROR');
+    const outcome = Promise.resolve().then(() => this.execute(prompt, context)).then(value => {
+      const reply = requireReply(value);
       if (session === 'new') this.#hasSavedSession = true;
       return {reply};
     }).catch(err => ({error: safeError(err)}));

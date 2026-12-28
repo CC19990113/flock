@@ -1,7 +1,20 @@
 import {isolatedEnv, POWERSHELL, runChild} from './child.mjs';
 import {local, scratch} from './workspace.mjs';
 import {guard} from './errors.mjs';
-import {MODULES} from '../config/schema.mjs';
+import {isSemVer, MODULES} from '../config/schema.mjs';
+
+export function discoveryPath(value = '') {
+  // Retain the restricted ASCII set and allow printable Unicode in local directories.
+  return value.split(';').filter(p => /^[A-Za-z]:\\(?:[A-Za-z0-9_. ()\\-]|[^\x00-\x7f\p{C}\p{Zl}\p{Zp}])+$/u.test(p)).join(';');
+}
+
+export function parseBinaryVersion(text) {
+  // Strip only the CLI banner and one line terminator. Whitespace in a version is invalid.
+  guard(typeof text === 'string', 'PROTOCOL_ERROR');
+  const version = text.replace(/^(?:omp\/|flock |ngrok version |pi(?: v|\/| )?|v)/, '').replace(/\r?\n$/, '');
+  guard(isSemVer(version), 'PROTOCOL_ERROR');
+  return version;
+}
 
 export async function inspect(ids) {
   guard(Array.isArray(ids) && ids.every(id => MODULES.includes(id)), 'UNKNOWN_MODULE');
@@ -14,8 +27,8 @@ export async function inspect(ids) {
     const env = isolatedEnv(box);
     // Only application lookup needs the user's search directories. Tool children
     // get the short, fixed system search path from isolatedEnv instead.
-    env.PATH += ';' + (process.env.PATH ?? '').split(';').filter(p =>
-      /^[a-z]:\\[\w .()\\-]+$/i.test(p)).join(';');
+    const extra = discoveryPath(process.env.PATH);
+    if (extra) env.PATH += ';' + extra;
     return await runChild({
       exe: POWERSHELL, box, env, timeoutMs: 25000,
       args: ['-NoLogo', '-NoProfile', '-NonInteractive', '-File', local('scripts/inspect.ps1'),
@@ -36,11 +49,7 @@ export async function binaryVersion(id, exe) {
   try {
     return await runChild({
       exe, args: [id === 'ngrok' ? 'version' : '--version'], box, agent: id,
-      onExit(text) {
-        const match = /^(?:omp\/|flock |ngrok version |pi(?: v|\/| )?|v)?(\d{1,4}\.\d{1,4}\.\d{1,5}(?:-msix-stable|-stable)?)$/.exec(text.trim());
-        guard(match, 'PROTOCOL_ERROR');
-        return match[1];
-      },
+      onExit: parseBinaryVersion,
     });
   } finally { box.cleanup(); }
 }
