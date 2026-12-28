@@ -461,35 +461,8 @@ pub fn materialize_manifest_to_dir(
         set_executable(&dest, entry.executable)?;
     }
 
-    // Preserve local synthetic `.git` baseline if target already exists.
-    let saved_git = if target_dir.join(".git").is_dir() {
-        let tmp_git = staging_dir.join(".git");
-        let old_git = target_dir.join(".git");
-        fs::rename(&old_git, &tmp_git).ok().map(|_| ())
-    } else {
-        None
-    };
-
-    if target_dir.exists() {
-        let backup_old = target_dir.with_extension(format!("old-{}", Uuid::new_v4().simple()));
-        if let Err(e) = fs::rename(target_dir, &backup_old) {
-            if saved_git.is_some() {
-                let _ = fs::rename(staging_dir.join(".git"), target_dir.join(".git"));
-            }
-            let _ = fs::remove_dir_all(staging_dir);
-            return Err(FlockError::Internal(format!(
-                "failed to swap old sandbox '{}': {e}",
-                target_dir.display()
-            )));
-        }
-        if let Err(e) = fs::rename(staging_dir, target_dir) {
-            let _ = fs::rename(&backup_old, target_dir);
-            return Err(FlockError::Internal(format!(
-                "failed to activate staged sandbox '{}': {e}",
-                target_dir.display()
-            )));
-        }
-        let _ = fs::remove_dir_all(&backup_old);
+    if target_dir.try_exists()? {
+        activate_staging(target_dir, staging_dir, |from, to| fs::rename(from, to))?;
     } else {
         if let Some(parent) = target_dir.parent() {
             fs::create_dir_all(parent).map_err(|e| {
@@ -508,6 +481,51 @@ pub fn materialize_manifest_to_dir(
         })?;
     }
 
+    Ok(())
+}
+
+// Keep the old tree until both the Git baseline and the staged tree are in place.
+fn activate_staging(
+    target: &Path,
+    staging: &Path,
+    activate: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> Result<()> {
+    let old = target.with_extension(format!("old-{}", Uuid::new_v4().simple()));
+    let old_git = old.join(".git");
+    let staged_git = staging.join(".git");
+    let preserve_git = target.join(".git").try_exists()?;
+    if preserve_git && staged_git.try_exists()? {
+        return Err(FlockError::InvalidRequest(
+            "staging already contains .git".into(),
+        ));
+    }
+    fs::rename(target, &old)?;
+    let mut moved_git = false;
+    let swap = (|| {
+        if preserve_git {
+            fs::rename(&old_git, &staged_git)?;
+            moved_git = true;
+        }
+        activate(staging, target)
+    })();
+    if let Err(err) = swap {
+        let restore = (|| -> std::io::Result<()> {
+            if moved_git {
+                fs::rename(&staged_git, &old_git)?;
+            }
+            fs::rename(&old, target)
+        })();
+        if let Err(restore_err) = restore {
+            return Err(FlockError::Internal(format!(
+                "sandbox swap failed: {err}, recovery failed: {restore_err} (old: {}, staging: {})",
+                old.display(),
+                staging.display()
+            )));
+        }
+        let _ = fs::remove_dir_all(staging);
+        return Err(FlockError::Internal(format!("sandbox swap failed: {err}")));
+    }
+    let _ = fs::remove_dir_all(old);
     Ok(())
 }
 
@@ -543,4 +561,35 @@ pub fn compute_dir_size(path: &Path) -> u64 {
         }
     }
     total
+}
+
+#[cfg(test)]
+mod audit_swap {
+    use super::*;
+
+    #[test]
+    fn failed_activation_restores_baseline_and_old_tree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("target");
+        let staging = tmp.path().join("staging");
+        fs::create_dir_all(target.join(".git")).unwrap();
+        fs::write(target.join(".git/marker"), "baseline").unwrap();
+        fs::write(target.join("old"), "content").unwrap();
+        fs::create_dir(&staging).unwrap();
+        fs::write(staging.join(".git"), "in use").unwrap();
+        assert!(activate_staging(&target, &staging, |_, _| Ok(())).is_err());
+        assert!(target.join(".git/marker").is_file());
+        if staging.join(".git").is_file() {
+            fs::remove_file(staging.join(".git")).unwrap();
+        }
+        fs::create_dir_all(&staging).unwrap();
+        assert!(
+            activate_staging(&target, &staging, |_, _| Err(std::io::Error::other(
+                "activation failed"
+            )))
+            .is_err()
+        );
+        assert_eq!(fs::read(target.join(".git/marker")).unwrap(), b"baseline");
+        assert_eq!(fs::read(target.join("old")).unwrap(), b"content");
+    }
 }

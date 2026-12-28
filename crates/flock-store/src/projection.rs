@@ -467,13 +467,27 @@ impl FlockStore {
                 .into_iter()
                 .flatten()
             {
-                if let Ok(manifest) = serde_json::from_str::<WorkspaceManifest>(&raw) {
-                    for entry in manifest.entries {
-                        if entry.kind == ManifestEntryKind::Regular
-                            && let Some(h) = entry.blake3
-                        {
-                            keep.insert(h.to_ascii_lowercase());
+                let manifest = serde_json::from_str::<WorkspaceManifest>(&raw).map_err(|e| {
+                    FlockError::Storage(format!(
+                        "invalid active manifest for projection {}: {e}",
+                        rec.id
+                    ))
+                })?;
+                for entry in manifest.entries {
+                    if entry.kind == ManifestEntryKind::Regular {
+                        let hash = entry.blake3.ok_or_else(|| {
+                            FlockError::Storage(format!(
+                                "missing blob digest for projection {}",
+                                rec.id
+                            ))
+                        })?;
+                        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                            return Err(FlockError::Storage(format!(
+                                "invalid blob digest for projection {}",
+                                rec.id
+                            )));
                         }
+                        keep.insert(hash.to_ascii_lowercase());
                     }
                 }
             }

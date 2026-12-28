@@ -45,10 +45,11 @@ pub(crate) fn paths_match(candidate: &Path, requested: &str) -> bool {
 }
 
 pub(crate) fn load_json_or_default<T: DeserializeOwned + Default>(path: &Path) -> Result<T> {
-    if !path.is_file() {
-        return Ok(T::default());
-    }
-    let raw = fs::read(path)?;
+    let raw = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(T::default()),
+        Err(e) => return Err(e.into()),
+    };
     if raw.iter().all(|b| b.is_ascii_whitespace()) {
         return Ok(T::default());
     }
@@ -1134,7 +1135,6 @@ pub fn adopt_mcp(paths: &AssetPaths, req: AdoptMcpRequest) -> Result<AssetMutati
         server_id: String,
         target: &'a McpScanTarget,
         payload: StashedMcpPayload,
-        unpatched_bytes: Vec<u8>,
     }
     let mut pending_writes: Vec<PendingWrite<'_>> = Vec::new();
     let mut latest_bytes_by_path: HashMap<PathBuf, Vec<u8>> = HashMap::new();
@@ -1160,7 +1160,6 @@ pub fn adopt_mcp(paths: &AssetPaths, req: AdoptMcpRequest) -> Result<AssetMutati
             server_id: server_id.clone(),
             target,
             payload: payload.clone(),
-            unpatched_bytes: unpatched_bytes.clone(),
         });
     }
 
@@ -1222,7 +1221,6 @@ pub fn adopt_mcp(paths: &AssetPaths, req: AdoptMcpRequest) -> Result<AssetMutati
                     server_id: stub_id,
                     target,
                     payload,
-                    unpatched_bytes: cur_bytes.clone(),
                 });
             }
         }
@@ -1258,33 +1256,39 @@ pub fn adopt_mcp(paths: &AssetPaths, req: AdoptMcpRequest) -> Result<AssetMutati
             updated_at: now,
         },
     );
-    save_mcp_library(paths, &lib)?;
-
     let mut stash = load_assets_stash(paths)?;
-    let mut written_paths: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut by_file: BTreeMap<PathBuf, Vec<McpStashEntry>> = BTreeMap::new();
     for pw in pending_writes {
         let cfg_str = pw.target.config_path.display().to_string();
-        stash.mcp.retain(|e| {
-            !(e.server_id == pw.server_id
-                && e.harness == pw.target.harness
-                && e.config_path == cfg_str)
-        });
-        stash.mcp.push(McpStashEntry {
-            server_id: pw.server_id,
-            harness: pw.target.harness.clone(),
-            config_path: cfg_str,
-            payload: pw.payload,
-            stashed_at: now,
-        });
-        save_assets_stash(paths, &stash)?;
-        if written_paths.insert(pw.target.config_path.clone()) {
-            let final_bytes = latest_bytes_by_path
-                .get(&pw.target.config_path)
-                .map(Vec::as_slice)
-                .unwrap_or(&pw.unpatched_bytes);
-            write_atomic_bytes(&pw.target.config_path, final_bytes, false)?;
-        }
+        by_file
+            .entry(pw.target.config_path.clone())
+            .or_default()
+            .push(McpStashEntry {
+                server_id: pw.server_id,
+                harness: pw.target.harness.clone(),
+                config_path: cfg_str,
+                payload: pw.payload,
+                stashed_at: now,
+            });
     }
+    // A single rewrite can remove several entries, including competing hub stubs.
+    // Persist every pre-image for this file before publishing its final bytes.
+    for (path, entries) in by_file {
+        let bytes = latest_bytes_by_path.get(&path).ok_or_else(|| {
+            FlockError::Internal(format!("missing proposed config for {}", path.display()))
+        })?;
+        stash.mcp.retain(|old| {
+            !entries.iter().any(|new| {
+                old.server_id == new.server_id
+                    && old.harness == new.harness
+                    && old.config_path == new.config_path
+            })
+        });
+        stash.mcp.extend(entries);
+        save_assets_stash(paths, &stash)?;
+        write_atomic_bytes(&path, bytes, false)?;
+    }
+    save_mcp_library(paths, &lib)?;
 
     Ok(AssetMutationResult {
         dry_run: false,
@@ -1425,6 +1429,7 @@ pub fn rollback_mcp(paths: &AssetPaths, req: RollbackMcpRequest) -> Result<Asset
         });
     }
 
+    let mut lib = load_mcp_library(paths)?;
     // Apply each target file once using the merged bytes; on partial failure,
     // persist only entries whose file writes actually succeeded so failed ones stay retryable.
     let mut succeeded_indices: BTreeSet<usize> = BTreeSet::new();
@@ -1454,10 +1459,7 @@ pub fn rollback_mcp(paths: &AssetPaths, req: RollbackMcpRequest) -> Result<Asset
             idx += 1;
             keep
         });
-        save_assets_stash(paths, &stash)?;
-
-        // Disable rolled-back harnesses in mcp-library.json so Flock doesn't double-expose them
-        let mut lib = load_mcp_library(paths)?;
+        // Preserve retry records until the managed library reflects each restored file.
         let mut lib_changed = false;
         for (server_id, harness) in rolled_back_pairs {
             if let Some(srv) = lib.servers.get_mut(&server_id)
@@ -1470,6 +1472,7 @@ pub fn rollback_mcp(paths: &AssetPaths, req: RollbackMcpRequest) -> Result<Asset
         if lib_changed {
             save_mcp_library(paths, &lib)?;
         }
+        save_assets_stash(paths, &stash)?;
     }
 
     if let Some(err) = write_err {
@@ -1481,4 +1484,95 @@ pub fn rollback_mcp(paths: &AssetPaths, req: RollbackMcpRequest) -> Result<Asset
         actions,
         message: "Rolled back MCP takeover entries cleanly".to_string(),
     })
+}
+
+#[cfg(test)]
+mod audit_mcp {
+    use super::*;
+
+    fn setup() -> (tempfile::TempDir, AssetPaths, PathBuf, AdoptMcpRequest) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let paths = AssetPaths::for_sandbox(
+            root.join("home"),
+            root.join("flock"),
+            root.join("dsh"),
+            root.join("gemini"),
+            root.join("repo"),
+        );
+        let config = paths.installer.dsh_home.join("mcp.json");
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        fs::create_dir_all(paths.flock_home()).unwrap();
+        fs::write(&config, r#"{"mcpServers":{"demo":{"command":"demo"}}}"#).unwrap();
+        let request = AdoptMcpRequest {
+            server_id: "demo".into(),
+            source_harness: "dsh".into(),
+            source_config_path: None,
+            enabled_peers: BTreeSet::new(),
+            take_over_harnesses: vec![],
+            dry_run: false,
+        };
+        (tmp, paths, config, request)
+    }
+
+    #[test]
+    fn invalid_stash_prevents_adoption_and_library_write() {
+        let (_tmp, paths, config, request) = setup();
+        let original = fs::read(&config).unwrap();
+        fs::write(paths.assets_stash_path(), "{").unwrap();
+        assert!(adopt_mcp(&paths, request).is_err());
+        assert!(!paths.mcp_library_path().exists());
+        assert_eq!(fs::read(config).unwrap(), original);
+    }
+
+    #[test]
+    fn shared_config_stashes_all_entries_before_removal() {
+        let (_tmp, paths, config, mut request) = setup();
+        let magpie = paths.installer.home_dir.join(".config/magpie/library.json");
+        fs::create_dir_all(magpie.parent().unwrap()).unwrap();
+        fs::copy(&config, &magpie).unwrap();
+        fs::write(
+            &config,
+            r#"{"mcpServers":{
+            "demo":{"command":"demo"},
+            "other":{"url":"http://localhost:3425/mcp/magpie/hub/other"},
+            "keep":{"command":"keep"}}}"#,
+        )
+        .unwrap();
+        request.take_over_harnesses = vec!["dsh".into(), "external:magpie".into()];
+        adopt_mcp(&paths, request).unwrap();
+        let stash = load_assets_stash(&paths).unwrap();
+        assert_eq!(stash.mcp.iter().filter(|e| e.harness == "dsh").count(), 2);
+        let raw: JsonValue = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+        assert_eq!(raw["mcpServers"].as_object().unwrap().len(), 1);
+        rollback_mcp(&paths, RollbackMcpRequest::default()).unwrap();
+        let raw: JsonValue = serde_json::from_slice(&fs::read(config).unwrap()).unwrap();
+        assert_eq!(raw["mcpServers"].as_object().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn failed_library_read_keeps_rollback_retryable() {
+        let (_tmp, paths, config, request) = setup();
+        adopt_mcp(&paths, request).unwrap();
+        let before = fs::read(&config).unwrap();
+        let lib = fs::read(paths.mcp_library_path()).unwrap();
+        fs::write(paths.mcp_library_path(), "{").unwrap();
+        assert!(rollback_mcp(&paths, RollbackMcpRequest::default()).is_err());
+        assert_eq!(fs::read(&config).unwrap(), before);
+        assert_eq!(load_assets_stash(&paths).unwrap().mcp.len(), 1);
+        fs::write(paths.mcp_library_path(), lib).unwrap();
+        rollback_mcp(&paths, RollbackMcpRequest::default()).unwrap();
+        assert!(load_assets_stash(&paths).unwrap().mcp.is_empty());
+        assert!(
+            load_mcp_library(&paths).unwrap().servers["demo"]
+                .enabled_peers
+                .is_empty()
+        );
+        assert!(
+            rollback_mcp(&paths, RollbackMcpRequest::default())
+                .unwrap()
+                .actions
+                .is_empty()
+        );
+    }
 }
