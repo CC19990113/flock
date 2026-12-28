@@ -12,7 +12,13 @@ const list = (value: unknown, valid: Guard) => Array.isArray(value) && value.eve
 // Keep additive fields and valid empty arrays, never partially salvage a bad list.
 const identified = strings("id");
 const peer = (v: unknown) => identified(v) && strings("kind")(v.endpoint);
-const room = strings("id", "title");
+const isString = (value: unknown) => typeof value === "string";
+const room = (v: unknown) => strings("id", "title")(v) &&
+  (v.members === undefined || list(v.members, isString)) &&
+  (v.default_cwd === undefined || isString(v.default_cwd)) &&
+  (v.worktree_id === undefined || isString(v.worktree_id)) &&
+  (v.peer_sessions === undefined || (record(v.peer_sessions) && Object.values(v.peer_sessions).every(isString)));
+const worktree = (v: unknown) => record(v) && strings("id", "path")(v.record);
 const session = strings("peer_id", "session_id", "run_state");
 const optionalString = (value: unknown) => value == null || typeof value === "string";
 const message = (v: unknown) => strings("id", "room_id", "from_peer", "content")(v) &&
@@ -30,7 +36,7 @@ export function decodeList<T>(value: unknown, key: string, valid: Guard = identi
 }
 
 export const rows = {
-  peer, room, session, message, delivery, goal, node,
+  peer, room, worktree, session, message, delivery, goal, node,
   invite: strings("invite_id"),
   source: strings("source"),
   hit: (v: unknown) => strings("snippet")(v) && message(v.message),
