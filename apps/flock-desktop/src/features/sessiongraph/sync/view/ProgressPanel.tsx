@@ -5,7 +5,7 @@ import { Badge, Button, Collapsible, ProgressBar } from "../../../../components/
 import { fmt } from "../../../../i18n";
 import { usePreferences } from "../../../../PreferencesContext";
 import type { SessionGraphSourceProgress } from "../../../../types";
-import { sourceProgress, type SyncProgress } from "../model";
+import { sourceProgress, validIndexReport, type SyncProgress } from "../model";
 import { computeOrbitLayout } from "../model/orbit";
 import { syncMetrics } from "./metrics";
 import { SyncReport, syncFailures } from "./SyncReport";
@@ -49,7 +49,7 @@ function OrbitGraphic({ sources, status, partial }: {
         {sources.map((source, index) => {
           const { x, y, title } = layout.nodes[index];
           const active = source.status === "parsing" || source.status === "scanning";
-          const done = source.status === "done" || status.phase === "done";
+          const done = sourceProgress(source, status.phase === "done").done;
           const path = `M${x},${y} Q0,${y} 0,0`;
           return (
             <g key={source.source} fill={done ? completedColor : "var(--accent)"}>
@@ -133,7 +133,9 @@ export function ProgressPanel({ wizard }: ProgressProps) {
   const done = phase === "done";
   const failed = phase === "error";
   const stopped = !running && !done && !failed;
+  const invalidReport = done && !!progress?.report && !validIndexReport(progress.report);
   const failures = done ? syncFailures(progress?.report).length : 0;
+  const warning = failures > 0 || invalidReport;
   const phaseName = phase ? t.phaseLabels[phase] ?? phase : messages.waiting;
   const { duration, processed, total, entries, rate } = syncMetrics(progress);
   const detail = [progress?.current_source, progress?.current_workspace].filter(Boolean).join(" · ");
@@ -142,23 +144,23 @@ export function ProgressPanel({ wizard }: ProgressProps) {
   return (
     <div className={styles.stack} data-animate={animate} data-sync-phase={phase ?? "waiting"}>
       <div className={styles.row}>
-        <div className={styles.phase} role="status" aria-live="polite" style={failures ? { color: "var(--amber)" } : undefined}>
-          {failures ? <TriangleAlert size={18} aria-hidden /> : failed ? <CircleAlert size={18} aria-hidden />
+        <div className={styles.phase} role="status" aria-live="polite" style={warning ? { color: "var(--amber)" } : undefined}>
+          {warning ? <TriangleAlert size={18} aria-hidden /> : failed ? <CircleAlert size={18} aria-hidden />
             : done ? <CheckCircle2 size={18} aria-hidden /> : null}
-          {failures === 1 ? messages.partialOne : failures ? fmt(messages.partial, { count: failures }) : done ? t.doneTitle :
-            failed ? messages.failed : stopped ? messages.stopped : fmt(t.syncingSubtitle, { phase: phaseName })}
+          {invalidReport ? messages.invalidReport : failures === 1 ? messages.partialOne : failures ? fmt(messages.partial, { count: failures }) : done ? t.doneTitle :
+            failed ? messages.failed : phase === "cancelled" ? messages.cancelled : stopped ? messages.stopped : fmt(t.syncingSubtitle, { phase: phaseName })}
         </div>
-        {value !== null && <strong className={styles.percent} style={failures ? { color: "var(--amber)" } : undefined}>{value}%</strong>}
+        {value !== null && <strong className={styles.percent} style={warning ? { color: "var(--amber)" } : undefined}>{value}%</strong>}
       </div>
       {failed ? (
         <div role="alert" className={styles.error}>
           {status.error || messages.failed}
         </div>
-      ) : !stopped && <div style={failures ? warningAccent : undefined}>
+      ) : !stopped && <div style={warning ? warningAccent : undefined}>
         <ProgressBar aria-label={t.syncingTitle} value={value} />
       </div>}
       {detail && <span className={styles.path}>{detail}</span>}
-      {done && progress && <SyncReport progress={progress} />}
+      {status.terminal && progress && <SyncReport progress={progress} />}
       {progress && (
         <dl className={styles.metrics}>
           <div><dt>{t.metricProcessed}</dt><dd>{processed} / {total}</dd></div>

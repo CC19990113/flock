@@ -10,14 +10,18 @@ import { syncMessages } from "./messages";
 // The modal can scroll the orbit out of view while the user reads the log.
 export function useOrbitVisibility(animate: boolean) {
   const [element, ref] = useState<HTMLDivElement | null>(null);
-  const [visible, setVisible] = useState(false);
+  const [visible, setVisible] = useState<HTMLDivElement | null>(null);
   useEffect(() => {
-    if (!element || typeof IntersectionObserver === "undefined") return;
-    const observer = new IntersectionObserver(([entry]) => setVisible(entry.isIntersecting));
+    setVisible(null);
+    if (!element || typeof IntersectionObserver !== "function") return;
+    let current = true;
+    const observer = new IntersectionObserver(([entry]) => {
+      if (current) setVisible(entry?.isIntersecting ? element : null);
+    });
     observer.observe(element);
-    return () => observer.disconnect();
+    return () => { current = false; observer.disconnect(); };
   }, [element]);
-  return { ref, moving: animate && visible };
+  return { ref, moving: animate && !!element && visible === element };
 }
 
 export function selectedSourcesFor(

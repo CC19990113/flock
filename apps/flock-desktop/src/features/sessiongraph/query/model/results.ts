@@ -35,6 +35,7 @@ export interface QueryResults {
   readonly pageOffset: number;
   readonly pageCount: number;
   readonly degraded: boolean;
+  readonly degradedReason?: string;
   readonly remoteErrors: readonly SessionGraphRemoteError[];
   /** Server estimates apply only to this page, including any overlap. */
   readonly pageBudget: { totalChars: number; estimatedTokens: number } | null;
@@ -133,7 +134,13 @@ function isRemoteError(value: unknown): value is SessionGraphRemoteError {
     && typeof value.error === "string";
 }
 
-export function validDiagnostics(value: unknown): boolean {
+export function validDiagnostics(value: unknown): value is Record<string, unknown> & {
+  remoteErrors?: SessionGraphRemoteError[];
+  unavailableNodes?: SessionGraphUnavailableNode[];
+  degraded?: boolean;
+  degradedReason?: string;
+  degraded_reason?: string;
+} {
   return record(value)
     && (value.remoteErrors === undefined || (Array.isArray(value.remoteErrors) && value.remoteErrors.every(isRemoteError)))
     && (value.unavailableNodes === undefined || (Array.isArray(value.unavailableNodes) && value.unavailableNodes.every(isUnavailableNode)))
@@ -141,7 +148,7 @@ export function validDiagnostics(value: unknown): boolean {
     && [value.degradedReason, value.degraded_reason].every(reason => reason == null || typeof reason === "string");
 }
 
-function isItem(item: unknown, operation: SessionGraphQueryRequest["operation"]): item is ResultItem {
+export function isItem(item: unknown, operation: SessionGraphQueryRequest["operation"]): item is ResultItem {
   if (!record(item) || !text(item.source) || !text(item.sessionId)
     || typeof item.workspace !== "string" || (item.title != null && typeof item.title !== "string")
     || (item.nodeName != null && typeof item.nodeName !== "string")
@@ -191,21 +198,18 @@ export function readPage(
   request: Readonly<SessionGraphQueryRequest>, response: unknown, previous: QueryResults | null,
 ): QueryResults | null {
   const { operation, offset = 0, node } = request;
-  if (!node || !record(response) || response.operation !== operation
+  if (!node || !record(response) || !validDiagnostics(response) || response.operation !== operation
     || typeof response.truncated !== "boolean") return null;
   const items = operation === "recall" ? response.cards
     : operation === "search" ? response.hits : response.sessions;
   const total = operation === "timeline" ? null : response.total;
   const unavailable = response.unavailableNodes === undefined ? [] : response.unavailableNodes;
-  if (!Array.isArray(unavailable) || !unavailable.every(isUnavailableNode)
-    || (response.hasMore !== undefined && typeof response.hasMore !== "boolean")
+  if ((response.hasMore !== undefined && typeof response.hasMore !== "boolean")
     || (response.candidateCapped !== undefined && typeof response.candidateCapped !== "boolean")
     || (response.snippetsClipped !== undefined && typeof response.snippetsClipped !== "boolean")
     || (response.nextOffset != null && !count(response.nextOffset))) return null;
   const errors = response.remoteErrors === undefined ? [] : response.remoteErrors;
-  if (!Array.isArray(items) || (operation !== "timeline" && !count(total))
-    || !Array.isArray(errors) || !errors.every(isRemoteError)
-    || (response.degraded !== undefined && typeof response.degraded !== "boolean")) return null;
+  if (!Array.isArray(items) || (operation !== "timeline" && !count(total))) return null;
 
   let pageBudget = null;
   if (operation === "recall") {
@@ -240,6 +244,7 @@ export function readPage(
     pageCount: items.length,
     ...progress,
     degraded: Boolean(prior?.degraded || response.degraded),
+    degradedReason: response.degradedReason ?? response.degraded_reason ?? prior?.degradedReason,
     remoteErrors: mergeRemoteErrors(prior?.remoteErrors, errors),
   };
 }

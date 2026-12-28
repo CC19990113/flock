@@ -90,7 +90,8 @@ export function AnchorInspector({ workspace, onClose, drawer }: {
   const first = useRef<HTMLDivElement>(null);
   const { row, data, pending, error, foldTools } = preview!;
   const more = () => dispatch({ type: "morePreview" });
-  const retry = () => select(row.key, foldTools);
+  const earlier = () => dispatch({ type: "earlierPreview" });
+  const retry = () => error?.direction ? dispatch({ type: error.direction }) : select(row.key, foldTools);
   const canJump = data?.entries.some(entry => entry.seq >= row.startSeq && entry.seq <= row.endSeq)
     && !("lastAt" in row.item);
 
@@ -119,10 +120,11 @@ export function AnchorInspector({ workspace, onClose, drawer }: {
           <LocateFixed size={15} aria-hidden />{m.jump}
         </Button>}
       </div>}
-      {pending && <span role="status">{pending.request.start_seq == null ? sg.loadingWindow : sg.loadingMoreBtn}</span>}
+      {pending && <span role="status">{pending.request.before_seq != null
+        ? sg.loadingEarlierBtn : pending.request.start_seq == null ? sg.loadingWindow : sg.loadingMoreBtn}</span>}
       {error && <div role="alert" className={styles.problem}>
-        {errorText(error)} {data && m.stale}
-        {error.code !== "requery" && <Button disabled={!online} onClick={error.continuation ? more : retry}>
+        {preview?.status === "cursor-stalled" ? m.stalled : errorText(error)} {data && m.stale}
+        {error.code !== "requery" && <Button disabled={!online} onClick={retry}>
           {m.retry}
         </Button>}
       </div>}
@@ -134,9 +136,12 @@ export function AnchorInspector({ workspace, onClose, drawer }: {
           <span className={styles.meta}>{fmt(sg.budgetUsage, { used: data.usedChars, budget: data.budgetChars })}</span>
           {data.truncated && <Badge tone="warning">{sg.budgetTruncatedBadge}</Badge>}
         </div>
+        {data.prevSeq != null && !error && (
+          <Button onClick={earlier} disabled={!online || Boolean(pending)}>{sg.loadEarlierBtn}</Button>
+        )}
         {data.entries.length === 0 && <p>{sg.windowEmpty}</p>}
         <Entries first={first} workspace={workspace} />
-        {data.nextSeq != null && !error?.continuation && (
+        {data.nextSeq != null && !error && (
           <Button onClick={more} disabled={!online || Boolean(pending)}>{sg.loadMoreBtn}</Button>
         )}
       </>}

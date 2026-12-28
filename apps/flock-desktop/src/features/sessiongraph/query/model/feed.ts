@@ -4,7 +4,7 @@ import type {
   SessionGraphTimelineSession, SessionGraphTouchedFile, SessionGraphTouchedResponse,
   SessionGraphWarnings, SessionGraphUnavailableNode,
 } from "../../../../types";
-import { listProgress, mergeRemoteErrors, mergeUnavailableNodes, validDiagnostics, type QueryReadStatus } from "./results";
+import { isItem, record, listProgress, mergeRemoteErrors, mergeUnavailableNodes, validDiagnostics, type QueryReadStatus } from "./results";
 
 export type FeedResponse = SessionGraphRecallResponse | SessionGraphSearchResponse
   | SessionGraphTouchedResponse | SessionGraphTimelineResponse;
@@ -50,12 +50,13 @@ export function mergeWarnings(
 ) {
   const remoteErrors = mergeRemoteErrors(prior?.remoteErrors, page.remoteErrors, recoveredHub);
   const unavailableNodes = mergeUnavailableNodes(prior?.unavailableNodes, page.unavailableNodes, recoveredHub);
+  const priorReason = prior?.degradedReason ?? prior?.degraded_reason;
   const recovered = recoveredHub && prior?.remoteErrors?.some(error => error.hubId === recoveredHub)
-    && !remoteErrors.length && !unavailableNodes.length && !prior.degradedReason;
+    && !remoteErrors.length && !unavailableNodes.length && !priorReason;
   return {
     remoteErrors, unavailableNodes,
     degraded: Boolean((prior?.degraded && !recovered) || page.degraded),
-    degradedReason: page.degradedReason ?? page.degraded_reason ?? prior?.degradedReason,
+    degradedReason: page.degradedReason ?? page.degraded_reason ?? priorReason,
   };
 }
 
@@ -74,6 +75,13 @@ export function appendRows<T extends FeedItem>(previous: T[], items: T[], retryH
   return rows;
 }
 
+export function validFile(file: unknown): file is SessionGraphTouchedFile {
+  const strings = (value: unknown) => Array.isArray(value) && value.every(entry => typeof entry === "string");
+  return record(file) && typeof file.path === "string" && strings(file.tools) && strings(file.sessionIds)
+    && Number.isSafeInteger(file.count) && Number.isSafeInteger(file.lastAt)
+    && [file.nodeId, file.nodeName, file.peerPrefix].every(tag => tag == null || typeof tag === "string");
+}
+
 export function readFeedPage(
   response: FeedResponse, offset: number, prior?: FeedPage, retryHub?: string,
 ): FeedPage {
@@ -89,9 +97,15 @@ export function readFeedPage(
     : response.operation === "timeline" ? response.sessions : response.files;
   // Do not commit a page that cannot be identified and replayed reliably.
   if (!Array.isArray(incoming)) throw new Error("Invalid memory response");
-  if (incoming.some(row => !row || ("path" in row ? !row.path?.trim() : !row.sessionId?.trim() || !row.source?.trim()))) {
+  if (incoming.some(row => !record(row) || ("path" in row
+    ? typeof row.path !== "string" || !row.path.trim()
+    : typeof row.sessionId !== "string" || !row.sessionId.trim() ||
+      typeof row.source !== "string" || !row.source.trim()))) {
     if (retryHub) throw new Error("Missing result identity");
     return { ...page, status: "identity-uncertain", nextOffset: null, retryOffset: offset, hasMore: false };
+  }
+  if (!incoming.every(row => response.operation === "touched" ? validFile(row) : isItem(row, response.operation))) {
+    throw new Error("Invalid memory response");
   }
   page.candidateCapped ||= !!response.candidateCapped;
   page.snippetsClipped ||= !!response.snippetsClipped;
@@ -133,7 +147,8 @@ export function readFeedPage(
   }
   // Replay a stalled offset against a fresh baseline, retaining committed rows.
   const baseline = prior?.retryOffset === offset ? undefined : prior?.seen;
-  const total = "total" in response && Number.isSafeInteger(response.total) ? response.total : null;
+  const total = typeof response.total === "number" && Number.isSafeInteger(response.total) && response.total >= 0
+    ? response.total : null;
   page.total = total ?? offset + incoming.length;
   const progress = listProgress(offset, incoming.map(feedKey), total, response.truncated, baseline, {
     hasMore: response.hasMore, nextOffset: response.nextOffset,

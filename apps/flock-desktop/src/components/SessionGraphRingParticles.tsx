@@ -112,32 +112,40 @@ export const SessionGraphRingParticles: React.FC<SessionGraphRingParticlesProps>
     let width = 0;
     let height = 0;
     let stopped = false;
-    let dpr = 0;
+    let dpr = 1;
+    let resolutionDpr = 0;
+    let rafId: number | null = null;
+    let lastTime = performance.now();
     let resolution: MediaQueryList | undefined;
 
     const resize = () => {
       if (stopped) return;
-      const nextDpr = window.devicePixelRatio || 1;
-      if (dpr !== nextDpr) {
-        resolution?.removeEventListener("change", resize);
-        dpr = nextDpr;
-        resolution = window.matchMedia?.(`(resolution: ${dpr}dppx)`);
-        resolution?.addEventListener("change", resize);
+      const ratio = window.devicePixelRatio;
+      const nextDpr = Number.isFinite(ratio) && ratio > 0 ? ratio : 1;
+      if (resolutionDpr !== nextDpr) {
+        resolution?.removeEventListener?.("change", resize);
+        resolutionDpr = nextDpr;
+        dpr = Math.min(3, nextDpr);
+        resolution = window.matchMedia?.(`(resolution: ${resolutionDpr}dppx)`);
+        resolution?.addEventListener?.("change", resize);
       }
       const rect = canvas.getBoundingClientRect();
       width = rect.width;
       height = rect.height;
-      if (width <= 0 || height <= 0) return;
-      const nextW = Math.round(width * dpr);
-      const nextH = Math.round(height * dpr);
+      if (![width, height, viewWidth, viewHeight].every(value => Number.isFinite(value) && value > 0)) {
+        if (rafId !== null) window.cancelAnimationFrame(rafId);
+        rafId = null;
+        return;
+      }
+      const nextW = Math.max(1, Math.round(width * dpr));
+      const nextH = Math.max(1, Math.round(height * dpr));
       if (canvas.width !== nextW) canvas.width = nextW;
       if (canvas.height !== nextH) canvas.height = nextH;
+      if (rafId === null) {
+        lastTime = performance.now();
+        rafId = window.requestAnimationFrame(tick);
+      }
     };
-
-    resize();
-    window.addEventListener("resize", resize);
-    const ro = new ResizeObserver(resize);
-    ro.observe(canvas);
 
     let isDark = document.documentElement.dataset.theme !== "light";
     let palette: [Rgb, Rgb, Rgb] = [
@@ -178,8 +186,7 @@ export const SessionGraphRingParticles: React.FC<SessionGraphRingParticlesProps>
     let displayedPct = targetPctRef.current;
     let sparkSpawnAccum = 0;
     let dustSpawnAccum = 0;
-    let lastTime = performance.now();
-    let rafId = 0;
+
 
     const tick = (now: number) => {
       if (stopped) return;
@@ -358,13 +365,16 @@ export const SessionGraphRingParticles: React.FC<SessionGraphRingParticlesProps>
       rafId = window.requestAnimationFrame(tick);
     };
 
-    rafId = window.requestAnimationFrame(tick);
+    const ro = typeof ResizeObserver === "function" ? new ResizeObserver(resize) : null;
+    ro?.observe(canvas);
+    window.addEventListener("resize", resize);
+    resize();
     return () => {
       stopped = true;
-      window.cancelAnimationFrame(rafId);
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
       window.removeEventListener("resize", resize);
-      resolution?.removeEventListener("change", resize);
-      ro.disconnect();
+      resolution?.removeEventListener?.("change", resize);
+      ro?.disconnect();
       themeObserver.disconnect();
     };
   }, [running, viewWidth, viewHeight]);
