@@ -1,26 +1,16 @@
-import { getHarnessLabel, getHarnessMeta, toHarnessTarget } from "../../harnesses";
+import { getHarnessLabel, getHarnessMeta } from "../../harnesses";
 import { fmt, type Messages } from "../../i18n";
 import type { DispatchPreference, HarnessDetection, PeerProfile, PeerStatusSummary } from "../../types";
 import type { MutationRequest } from "../assets/mutation/view";
 import type { harnessMessages } from "./messages";
+import { integrationRequests, writableTarget, type IntegrationChange } from "./integration";
 
-export type IntegrationChange = {
-  action: "applyHarness" | "rollbackHarness";
-  /** Omitted for a batch. Never send the aggregate "all" target. */
-  id?: string;
-  onlyNew?: boolean;
-};
+export { integrationRequests, writableTarget, type IntegrationChange } from "./integration";
+
 export type PeerChange =
   | { action: "skip"; id: string; enabled: boolean }
   | { action: "dispatch"; id: string; mode: DispatchPreference };
 export type Change = IntegrationChange | PeerChange;
-
-export function writableTarget(h: HarnessDetection) {
-  const target = toHarnessTarget(h.id);
-  // Display helpers also accept substrings and map unknown IDs to "all".
-  // Only the exact IDs returned by installer detection are write targets.
-  return !h.phase2 && target !== "all" && target === h.id ? target : null;
-}
 
 export function localPeer(h: HarnessDetection, peers: readonly PeerStatusSummary[] = []) {
   const target = writableTarget(h);
@@ -40,19 +30,6 @@ const autoApprovalTargets = new Set([
 
 export function supportsSkip(h: HarnessDetection) {
   return !!writableTarget(h) && autoApprovalTargets.has(h.id);
-}
-
-export function integrationRequests(change: IntegrationChange, list: readonly HarnessDetection[]) {
-  const requests: MutationRequest<PeerProfile>[] = [];
-  for (const h of list) {
-    if (change.id !== undefined && h.id !== change.id) continue;
-    if (change.onlyNew && h.applied) continue;
-    const target = writableTarget(h);
-    if (target && (change.action === "applyHarness" ? h.installed : h.applied)) {
-      requests.push({ action: change.action, target });
-    }
-  }
-  return requests;
 }
 
 /** Rebuild the proposed wire DTO from live inputs, including all unrelated

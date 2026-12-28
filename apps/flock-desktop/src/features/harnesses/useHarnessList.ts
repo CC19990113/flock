@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { api } from "../../api";
-import { createResourceStore, type LegacyPageProps, type Resource } from "../../runtime";
+import { createReadGate } from "./reads";
+import type { LegacyPageProps, Resource } from "../../runtime";
 import type { HarnessDetection } from "../../types";
 
 export function validList(list: HarnessDetection[]) {
@@ -16,14 +17,15 @@ export function validList(list: HarnessDetection[]) {
 }
 
 type List = HarnessDetection[];
-const key = "harnesses";
 
 /** Shell snapshots supersede outstanding page reads, including an empty list.
- * Only manual refreshes, initial discovery and reconnect need a page read. */
+ * A post-write read must finish independently of any older pending requests. */
 export function useHarnessList(
   { online, harnesses, onHarnessesUpdated }: LegacyPageProps["harnesses"], invalid: string,
 ) {
-  const store = useRef<ReturnType<typeof createResourceStore<List>> | null>(null);
+  const [gate] = useState(createReadGate);
+  const connected = useRef(false);
+  const verifying = useRef(false);
   const latest = useRef({ invalid, onHarnessesUpdated });
   const [resource, setResource] = useState<Resource<List>>(() => {
     const malformed = harnesses && !validList(harnesses);
@@ -37,9 +39,36 @@ export function useHarnessList(
   const lastGood = useRef(resource.data);
   const supplied = useRef(harnesses);
 
-  async function refresh() {
-    const current = store.current;
-    if (current) await current.refresh(key);
+  function refresh() {
+    return read(false);
+  }
+
+  function read(afterWrite: boolean) {
+    if (!connected.current) return Promise.resolve();
+    if (afterWrite) verifying.current = true;
+    setResource(prev => prev.data === null
+      ? { ...prev, status: "loading", error: null }
+      : { ...prev, refreshing: true });
+    return gate.read(async () => {
+      const list = await api.listHarnesses();
+      if (!validList(list)) throw new Error(latest.current.invalid);
+      return list;
+    }, list => {
+      verifying.current = false;
+      accept(list);
+      latest.current.onHarnessesUpdated?.(list);
+    }, afterWrite, reason => {
+      verifying.current = false;
+      setResource(prev => ({ ...prev, status: "error", refreshing: false,
+        error: reason instanceof Error ? reason : new Error(String(reason)) }));
+    });
+  }
+
+  function accept(list: List) {
+    lastGood.current = list;
+    setResource(prev => ({
+      ...prev, data: list, status: list.length ? "ready" : "empty", refreshing: false, error: null,
+    }));
   }
 
   useLayoutEffect(() => {
@@ -49,52 +78,32 @@ export function useHarnessList(
   useLayoutEffect(() => {
     if (harnesses === supplied.current) return;
     supplied.current = harnesses;
-    if (!harnesses) return;
+    // A shell read may have started before a write. Require the post-write GET.
+    if (!harnesses || verifying.current || harnesses === lastGood.current) return;
+    gate.invalidate();
     if (!validList(harnesses)) {
-      setResource(prev => ({ ...prev, status: "error", error: new Error(latest.current.invalid) }));
+      setResource(prev => ({ ...prev, status: "error", refreshing: false, error: new Error(latest.current.invalid) }));
       return;
     }
-    lastGood.current = harnesses;
-    if (store.current) store.current.replace(key, harnesses);
-    else setResource(prev => ({
-      ...prev, data: harnesses, status: harnesses.length ? "ready" : "empty", error: null,
-    }));
-  }, [harnesses]);
+    accept(harnesses);
+  }, [harnesses, gate]);
 
   const reconnect = useRef(!online);
   useLayoutEffect(() => {
+    connected.current = online;
     if (!online) {
       reconnect.current = true;
       setResource(prev => ({ ...prev, refreshing: false }));
       return;
     }
-    let fromPage: List | undefined;
-    const current = createResourceStore(async () => {
-      const list = await api.listHarnesses();
-      if (!validList(list)) throw new Error(latest.current.invalid);
-      fromPage = list;
-      return list;
-    });
-    store.current = current;
-    if (lastGood.current) current.replace(key, lastGood.current);
-    current.subscribe(key, () => {
-      const snapshot = current.getSnapshot(key);
-      setResource({ ...snapshot, retry: refresh });
-      if (snapshot.data && !snapshot.refreshing && !snapshot.error) {
-        lastGood.current = snapshot.data;
-        if (snapshot.data === fromPage) {
-          fromPage = undefined;
-          latest.current.onHarnessesUpdated?.(snapshot.data);
-        }
-      }
-    });
     if (reconnect.current || !lastGood.current?.length) void refresh();
     reconnect.current = false;
     return () => {
-      store.current = null;
-      current.dispose();
+      connected.current = false;
+      verifying.current = false;
+      gate.invalidate();
     };
-  }, [online]);
+  }, [online, gate]);
 
-  return resource;
+  return { ...resource, refreshAfterWrite: () => read(true) };
 }
