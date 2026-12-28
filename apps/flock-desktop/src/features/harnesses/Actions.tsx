@@ -4,6 +4,7 @@ import { fmt } from "../../i18n";
 import { usePreferences } from "../../PreferencesContext";
 import type { DispatchPreference, HarnessDetection, PeerStatusSummary } from "../../types";
 import { supportsSkip, writableTarget } from "./changes";
+import { canReviewRollback } from "./integration";
 import { harnessMessages } from "./messages";
 import type { useHarnessOperations } from "./useHarnessOperations";
 import styles from "./harnesses.module.css";
@@ -57,10 +58,10 @@ export function HarnessActions({ h, peer, disabled, review }: ActionProps) {
           onClick={e => review({ action: "applyHarness", id, onlyNew: !h.applied }, e.currentTarget)}>
           <Eye size={16} aria-hidden />{h.applied ? labels.viewConfig : labels.apply}
         </Button>
-        {h.applied && (
+        {canReviewRollback(h) && (
           <Button variant="danger" disabled={disabled}
             onClick={e => review({ action: "rollbackHarness", id }, e.currentTarget)}>
-            <RotateCcw size={16} aria-hidden />{labels.rollback}
+            <RotateCcw size={16} aria-hidden />{h.applied ? labels.rollback : harnessMessages[resolvedLocale].cleanup}
           </Button>
         )}
       </div>

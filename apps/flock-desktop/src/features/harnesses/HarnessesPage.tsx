@@ -1,9 +1,10 @@
 import { useRef } from "react";
 import { Database, RefreshCw, Stethoscope } from "lucide-react";
-import { AsyncState, Badge, Button, DataTable, Dialog, UiTooltip } from "../../components/ui";
+import { AsyncState, Badge, Button, UiTooltip } from "../../components/ui";
 import { usePreferences } from "../../PreferencesContext";
 import { useDesktop, type LegacyPageProps } from "../../runtime";
 import { AssetList } from "../assets/catalog/view";
+import { DoctorReport } from "./DoctorReport";
 import { BatchActions, HarnessActions } from "./Actions";
 import { localPeer } from "./changes";
 import { harnessMessages } from "./messages";
@@ -40,7 +41,7 @@ function Workspace(props: Props) {
               </Button>
             </UiTooltip>
           )}
-          <Button ref={doctorButton} disabled={!online || busy} busy={checking} onClick={() => void operations.check()}>
+          <Button ref={doctorButton} title={!doctor ? m.awaiting : undefined} disabled={!online || busy} busy={checking} onClick={() => void operations.check()}>
             <Stethoscope size={16} aria-hidden />{labels.doctor}
           </Button>
           <Button disabled={!online || busy} busy={online && loading} onClick={() => void resource.retry()}>
@@ -75,22 +76,7 @@ function Workspace(props: Props) {
 
       {operations.dialog}
       {doctor && (
-        <Dialog open title={labels.doctorReportTitle} returnFocusRef={doctorButton}
-          onOpenChange={open => { if (!open) closeDoctor(); }}
-          footer={<Button onClick={closeDoctor}>{labels.close}</Button>}>
-          <DataTable
-            caption={labels.doctorReportTitle}
-            columns={[
-              { id: "status", header: labels.colStatus, cell: c =>
-                <Badge tone={c.ok ? "success" : "danger"}>{c.ok ? labels.pass : labels.fail}</Badge> },
-              { id: "check", header: labels.colCheck, cell: c => c.name },
-              { id: "target", header: labels.colTarget, cell: c => c.target ?? "—" },
-              { id: "details", header: labels.colDetails, cell: c => c.message },
-            ]}
-            rows={doctor.checks}
-            rowKey={c => doctor.checks.indexOf(c)}
-          />
-        </Dialog>
+        <DoctorReport state={doctor} returnFocusRef={doctorButton} retry={operations.check} close={closeDoctor} />
       )}
     </div>
   );

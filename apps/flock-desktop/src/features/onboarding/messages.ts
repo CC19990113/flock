@@ -8,6 +8,7 @@ interface Topic {
 
 interface GuideMessages {
   close: string;
+  unknown: string;
   exitHint: string;
   replay: string;
   steps: [Topic, Topic, Topic, Topic, Topic];
@@ -15,6 +16,7 @@ interface GuideMessages {
 
 export const onboardingMessages = {
   en: {
+    unknown: "Unknown",
     close: "Close and resume later",
     exitHint: "Close to resume here. Skip to stop automatic prompts.",
     replay: "You can reopen the guide from Settings at any time.",
@@ -67,6 +69,7 @@ export const onboardingMessages = {
     ],
   },
   "zh-CN": {
+    unknown: "未知",
     close: "关闭，稍后继续",
     exitHint: "关闭后可从本步继续。跳过后将不再自动弹出。",
     replay: "你可以随时在「设置」中重新打开引导。",

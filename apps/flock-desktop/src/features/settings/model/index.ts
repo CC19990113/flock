@@ -1,4 +1,4 @@
-import type { UpdateCheckResult, UpdateProgressPayload } from "../../../types";
+import type { InstallUpdateResult, UpdateCheckResult, UpdateProgressPayload } from "../../../types";
 
 export type SettingsAction = () => void | Promise<void>;
 
@@ -10,7 +10,7 @@ export interface SettingsPageProps {
   updateProgress?: UpdateProgressPayload | null;
   updateError?: string | null;
   onCheckUpdate?: SettingsAction;
-  onInstallUpdate?: SettingsAction;
+  onInstallUpdate?: () => void | Promise<void | InstallUpdateResult>;
   onOpenReleaseUrl?: (url: string) => void | Promise<void>;
   onReplayOnboarding?: SettingsAction;
   sleeping?: boolean;

@@ -1,26 +1,19 @@
 import { useRef, useState } from "react";
 import {
   AlertCircle,
-  ArrowUpCircle,
   Check,
-  ChevronDown,
-  ChevronRight,
   Compass,
-  Download,
-  ExternalLink,
   Globe,
   Moon,
   Palette,
-  RefreshCw,
   RotateCcw,
   ShieldCheck,
   Sun,
   Type,
 } from "lucide-react";
-import { isTauriEnv } from "../../api";
-import { fmt } from "../../i18n";
+import { UpdateSection } from "./UpdateSection";
 import { usePreferences } from "../../PreferencesContext";
-import { Badge, Button, ConfirmDialog, ProgressBar } from "../../components/ui";
+import { Badge, Button, ConfirmDialog } from "../../components/ui";
 import {
   FONT_FAMILY_STACKS,
   MONO_FAMILY_STACKS,
@@ -35,7 +28,6 @@ import {
 import { getSettingsMessages } from "./messages";
 import {
   errorMessage,
-  formatUpdateBytes,
   type SettingsAction,
   type SettingsPageProps,
 } from "./model";
@@ -114,26 +106,11 @@ function ActionButton({
   );
 }
 
-export function SettingsPage({
-  currentVersion,
-  updateInfo,
-  checkingUpdate = false,
-  installingUpdate = false,
-  updateProgress,
-  updateError,
-  onCheckUpdate,
-  onInstallUpdate,
-  onOpenReleaseUrl,
-  onReplayOnboarding,
-  sleeping = false,
-  idleSleepMinutes = 30,
-  sleepBusy = false,
-  powerError,
-  onChangeIdleSleepMinutes,
-  onSleepDaemon,
-  onWakeDaemon,
-  inDesktop,
-}: SettingsPageProps) {
+export function SettingsPage(props: SettingsPageProps) {
+  const {
+    onReplayOnboarding, sleeping = false, idleSleepMinutes = 30, sleepBusy = false, powerError,
+    onChangeIdleSleepMinutes, onSleepDaemon, onWakeDaemon,
+  } = props;
   const {
     preferences,
     resolvedTheme,
@@ -142,28 +119,11 @@ export function SettingsPage({
     updatePreferences,
     resetPreferences,
   } = usePreferences();
-  const [notesOpen, setNotesOpen] = useState(false);
   const [resetOpen, setResetOpen] = useState(false);
-  const [localUpdateError, setLocalUpdateError] = useState<string | null>(null);
   const [localPowerError, setLocalPowerError] = useState<string | null>(null);
-  const [updatePending, setUpdatePending] = useState<"check" | "install" | null>(null);
   const [powerPending, setPowerPending] = useState(false);
   const resetButtonRef = useRef<HTMLButtonElement>(null);
-  const desktop = inDesktop ?? isTauriEnv();
   const local = getSettingsMessages(resolvedLocale);
-
-  async function runUpdateAction(kind: "check" | "install", action?: SettingsAction) {
-    if (!action || updatePending) return;
-    setLocalUpdateError(null);
-    setUpdatePending(kind);
-    try {
-      await action();
-    } catch (reason) {
-      setLocalUpdateError(errorMessage(reason));
-    } finally {
-      setUpdatePending(null);
-    }
-  }
 
   async function runPowerAction(action?: SettingsAction) {
     if (!action || powerPending) return;
@@ -184,122 +144,11 @@ export function SettingsPage({
     resolvedLocale === "zh-CN"
       ? t.settings.languageResolvedZh
       : t.settings.languageResolvedEn;
-  const updateFailure = updateError || localUpdateError;
   const powerFailure = powerError || localPowerError;
 
   return (
     <div className={`page-scroll ${styles.page}`}>
-      <section className={styles.card} aria-labelledby="settings-update-title">
-        <div className={styles.header}>
-          <div>
-            <div className={styles.title} id="settings-update-title">
-              <ArrowUpCircle size={16} aria-hidden="true" />
-              <span>{t.settings.update.title}</span>
-            </div>
-            <div className={styles.description}>{t.settings.update.desc}</div>
-          </div>
-          {updateInfo && (
-            <Badge tone={updateInfo.hasUpdate ? "success" : "neutral"}>
-              {updateInfo.hasUpdate
-                ? fmt(t.settings.update.availableBadge, { version: updateInfo.latestVersion })
-                : t.settings.update.upToDateBadge}
-            </Badge>
-          )}
-        </div>
-
-        <ErrorBanner label={t.settings.update.title} message={updateFailure} />
-
-        <div className={styles.updateMain}>
-          <div className={styles.updateCopy}>
-            <div className={styles.versionRow}>
-              <span>
-                {t.settings.update.currentVersionLabel}{" "}
-                <strong>v{updateInfo?.currentVersion ?? currentVersion ?? "0.3.1"}</strong>
-              </span>
-              {updateInfo && (
-                <span>
-                  {t.settings.update.latestVersionLabel}{" "}
-                  <strong>v{updateInfo.latestVersion}</strong>
-                </span>
-              )}
-            </div>
-            <div className={styles.hint}>
-              {!desktop
-                ? t.settings.update.desktopOnlyHint
-                : !updateInfo
-                  ? t.settings.update.uncheckedHint
-                  : !updateInfo.hasUpdate
-                    ? t.settings.update.upToDateHint
-                    : updateInfo.canInstallInApp && updateInfo.assetName
-                      ? `${updateInfo.assetName}${
-                          updateInfo.assetSize ? ` (${formatUpdateBytes(updateInfo.assetSize)})` : ""
-                        }`
-                      : t.settings.update.noAssetHint}
-            </div>
-          </div>
-
-          <div className={styles.actionRow}>
-            <Button
-              className={styles.button}
-              disabled={
-                !desktop || !onCheckUpdate || checkingUpdate || installingUpdate || Boolean(updatePending)
-              }
-              busy={checkingUpdate || updatePending === "check"}
-              onClick={() => void runUpdateAction("check", onCheckUpdate)}
-            >
-              <RefreshCw size={12} aria-hidden="true" />
-              {checkingUpdate || updatePending === "check"
-                ? t.settings.update.checkingBtn
-                : t.settings.update.checkBtn}
-            </Button>
-            {updateInfo?.hasUpdate && updateInfo.canInstallInApp && (
-              <Button
-                variant="primary"
-                className={styles.button}
-                disabled={Boolean(updatePending) || checkingUpdate || installingUpdate || !onInstallUpdate}
-                busy={installingUpdate || updatePending === "install"}
-                onClick={() => void runUpdateAction("install", onInstallUpdate)}
-              >
-                <Download size={12} aria-hidden="true" />
-                {installingUpdate || updatePending === "install"
-                  ? t.settings.update.installingBtn
-                  : t.settings.update.installBtn}
-              </Button>
-            )}
-            {updateInfo?.releaseUrl && (
-              <Button
-                className={styles.button}
-                onClick={() => void onOpenReleaseUrl?.(updateInfo.releaseUrl)}
-              >
-                <ExternalLink size={12} aria-hidden="true" />
-                {t.settings.update.openGithubBtn}
-              </Button>
-            )}
-          </div>
-        </div>
-
-        {installingUpdate && updateProgress && (
-          <div className={styles.progressRow} role="status" aria-live="polite">
-            <div className={styles.progressMeta}>
-              <span>{updateProgress.message}</span>
-              <span className={styles.mono}>
-                {updateProgress.percent != null ? `${updateProgress.percent}%` : ""}
-              </span>
-            </div>
-            <ProgressBar aria-label={updateProgress.message} value={updateProgress.percent ?? null} />
-          </div>
-        )}
-
-        {updateInfo?.hasUpdate && updateInfo.notes && (
-          <div className={styles.section}>
-            <Button onClick={() => setNotesOpen(value => !value)}>
-              {notesOpen ? <ChevronDown size={12} aria-hidden="true" /> : <ChevronRight size={12} aria-hidden="true" />}
-              {notesOpen ? t.settings.update.notesToggleHide : t.settings.update.notesToggleShow}
-            </Button>
-            {notesOpen && <pre className={styles.notes}>{updateInfo.notes}</pre>}
-          </div>
-        )}
-      </section>
+      <UpdateSection {...props} />
 
       <section className={styles.card} aria-labelledby="settings-appearance-title">
         <div className={styles.sectionHeader}>

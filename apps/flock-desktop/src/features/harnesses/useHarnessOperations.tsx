@@ -4,9 +4,12 @@ import { api } from "../../api";
 import { getHarnessRestartNotice } from "../../harnesses";
 import { usePreferences } from "../../PreferencesContext";
 import type { LegacyPageProps } from "../../runtime";
-import type { DoctorReport, PeerProfile } from "../../types";
+import type { HarnessTarget, PeerProfile } from "../../types";
 import { createMutationGuard, MutationDialog, type MutationSnapshot } from "../assets/mutation/view";
 import { integrationRequests, reviewRequests, type Change } from "./changes";
+import { normalizeDoctor, type DoctorState } from "./doctor";
+import { unchangedTarget } from "./integration";
+import { createReadGate } from "./reads";
 import { harnessMessages } from "./messages";
 import { useHarnessList } from "./useHarnessList";
 
@@ -16,52 +19,96 @@ export function useHarnessOperations(props: LegacyPageProps["harnesses"]) {
   const m = harnessMessages[resolvedLocale];
   const resource = useHarnessList(props, m.invalid);
   const list = resource.data ?? [];
-  const [doctor, setDoctor] = useState<DoctorReport | null>(null);
-  const [checking, setChecking] = useState(false);
-  const diagnostic = useRef(0);
+  const [doctor, setDoctor] = useState<DoctorState | null>(null);
+  const checking = !!doctor?.checking;
+  const [diagnostic] = useState(createReadGate);
   const [draft, setDraft] = useState<{ change: Change; source: typeof list } | null>(null);
   const change = draft?.change;
   const opener = useRef<HTMLElement | null>(null);
   const active = useRef(false);
-  const save = useRef(onSavePeer);
+  const blocked = !online || resource.status !== "ready" || resource.refreshing;
+  const live = useRef({ list, draft, blocked, onSavePeer, peers, m });
+  useLayoutEffect(() => {
+    live.current = { list, draft, blocked, onSavePeer, peers, m };
+  });
+
+  function closeDoctor() {
+    diagnostic.invalidate();
+    setDoctor(null);
+  }
+
+  function invalidateDoctor() {
+    diagnostic.invalidate();
+    setDoctor(prev => prev && { ...prev, checking: false, stale: true });
+  }
+
+  // A different detection snapshot can invalidate an otherwise successful report.
+  const previousList = useRef(resource.data);
+  useLayoutEffect(() => {
+    if (previousList.current !== resource.data) {
+      previousList.current = resource.data;
+      setDoctor(prev => prev?.report && !prev.checking ? { ...prev, stale: true } : prev);
+    }
+  }, [resource.data]);
+
+  function verifyWrite(target: HarnessTarget) {
+    const current = live.current;
+    const source = current.draft?.source;
+    if (current.blocked || !source || !unchangedTarget(target, source, current.list)) {
+      throw new Error(current.m.changed);
+    }
+    invalidateDoctor();
+  }
+
   const [guard] = useState(() => createMutationGuard<PeerProfile>({
-    applyHarness: (target, dry) => api.applyHarness(target, dry),
-    rollbackHarness: (target, dry) => api.rollbackHarness(target, dry),
+    applyHarness: (target, dry) => {
+      if (!dry) verifyWrite(target);
+      return api.applyHarness(target, dry);
+    },
+    rollbackHarness: (target, dry) => {
+      if (!dry) verifyWrite(target);
+      return api.rollbackHarness(target, dry);
+    },
     isCurrent: () => active.current,
-    confirm: ({ params }) => {
-      if (!save.current) throw new Error("Peer editor unavailable");
-      return save.current(params);
+    confirm: async ({ params }) => {
+      const current = live.current;
+      if (!current.onSavePeer || current.blocked) throw new Error(current.m.changed);
+      invalidateDoctor();
+      await current.onSavePeer(params);
+      if (!active.current) return;
+      const saved = live.current.peers?.find(peer => peer.id === params.id);
+      if (!saved || saved.permissions.skip_permissions !== params.permissions.skip_permissions ||
+          saved.permissions.dispatch_preference !== params.permissions.dispatch_preference) {
+        toast.info(live.current.m.awaitPeer);
+      }
     },
   }));
 
-  useLayoutEffect(() => { save.current = onSavePeer; }, [onSavePeer]);
   useLayoutEffect(() => {
     // Loss of connection must stop the rest of a batch, even if the socket
     // reconnects before the in-flight item settles.
     if (guard.getSnapshot().status !== "writing") active.current = online;
     if (!online) {
       active.current = false;
-      setChecking(false);
-      setDoctor(null);
+      closeDoctor();
     }
     return () => {
       active.current = false;
-      diagnostic.current++;
+      diagnostic.invalidate();
     };
-  }, [online, guard]);
+  }, [online, guard, diagnostic]);
   useLayoutEffect(() => () => {
     // A StrictMode mount replay has no outstanding operation.
     if (guard.getSnapshot().status !== "idle") guard.dispose();
   }, [guard]);
 
-  const blocked = !online || resource.status !== "ready" || resource.refreshing;
   const busy = !!change || checking;
   const disabled = busy || blocked;
   const apply = integrationRequests({ action: "applyHarness" }, list);
   const rollback = integrationRequests({ action: "rollbackHarness" }, list);
 
   function review(next: Change, trigger: HTMLElement | null) {
-    if (disabled || !active.current || guard.getSnapshot().status !== "idle") return;
+    if (disabled || diagnostic.busy || !active.current || guard.getSnapshot().status !== "idle") return;
     if ((next.action === "skip" || next.action === "dispatch") && !onSavePeer) return;
     const requests = reviewRequests(next, list, peers, t, m);
     if (!requests.length) return;
@@ -71,7 +118,6 @@ export function useHarnessOperations(props: LegacyPageProps["harnesses"]) {
   }
 
   function completed(result: MutationSnapshot<PeerProfile>) {
-    if (!online) return;
     for (const item of result.items) {
       const data = item.result;
       if (data && "target" in data && data.needs_restart) {
@@ -81,7 +127,7 @@ export function useHarnessOperations(props: LegacyPageProps["harnesses"]) {
       }
     }
     // Also re-read after an uncertain or partial write. Never replay the batch.
-    if (result.items.some(item => item.request.action !== "confirm")) void resource.retry();
+    if (result.items.some(item => item.request.action !== "confirm")) void resource.refreshAfterWrite();
   }
 
   const requests = change ? reviewRequests(change, list, peers, t, m) : [];
@@ -89,10 +135,7 @@ export function useHarnessOperations(props: LegacyPageProps["harnesses"]) {
   // different config path). Running/idle transitions alone are harmless.
   const moved = draft && draft.source !== list && requests.some(request => {
     if (request.action !== "applyHarness" && request.action !== "rollbackHarness") return false;
-    const before = draft.source.find(h => h.id === request.target);
-    const now = list.find(h => h.id === request.target);
-    return before?.details !== now?.details || before?.applied !== now?.applied ||
-      before?.installed !== now?.installed;
+    return !unchangedTarget(request.target, draft.source, list);
   });
   const unavailable = blocked || !!moved ||
     (!onSavePeer && (change?.action === "skip" || change?.action === "dispatch"));
@@ -116,29 +159,25 @@ export function useHarnessOperations(props: LegacyPageProps["harnesses"]) {
     />
   );
 
-  async function check() {
-    if (!online || busy) return;
-    const ticket = ++diagnostic.current;
-    setChecking(true);
-    try {
+  function check() {
+    if (!online || busy || diagnostic.busy || !active.current || guard.getSnapshot().status !== "idle") return;
+    setDoctor(prev => ({ report: prev?.report, checking: true, stale: !!prev?.report }));
+    return diagnostic.read(async () => {
       const report = await api.doctorHarnesses();
-      if (ticket !== diagnostic.current) return;
-      if (!Array.isArray(report?.checks) || !report.checks.every(c => c &&
-        typeof c.ok === "boolean" && typeof c.name === "string" &&
-        typeof c.message === "string" && (c.target == null || typeof c.target === "string"))) {
+      try {
+        return normalizeDoctor(report);
+      } catch {
         throw new Error(m.invalidDoctor);
       }
-      setDoctor(report);
-    } catch (err) {
-      if (ticket === diagnostic.current) toast.error(err instanceof Error ? err.message : String(err));
-    } finally {
-      if (ticket === diagnostic.current) setChecking(false);
-    }
+    }, report => setDoctor({ report, checking: false, stale: false }), false, reason => {
+      const error = reason instanceof Error ? reason.message : String(reason);
+      setDoctor(prev => ({ report: prev?.report, checking: false, stale: !!prev?.report, error: error || m.invalidDoctor }));
+    });
   }
 
   return {
     resource, list, dialog, review, busy, disabled, doctor, check, checking,
-    closeDoctor: () => setDoctor(null),
+    closeDoctor,
     canApply: apply.length > 0, canRollback: rollback.length > 0,
     hasPending: integrationRequests({ action: "applyHarness", onlyNew: true }, list).length > 0,
   };
