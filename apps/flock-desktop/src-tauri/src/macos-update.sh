@@ -3,6 +3,7 @@
 set -u
 case "${SWAP_DIR##*/}" in flock-update-?*) ;; *) exit 1 ;; esac
 case "${TEMP_DIR##*/}" in flock-update-?*) ;; *) exit 1 ;; esac
+[ -d "$SWAP_DIR" ] && [ ! -L "$SWAP_DIR" ] && [ -d "$TEMP_DIR" ] && [ ! -L "$TEMP_DIR" ] || exit 1
 NEW_APP="$SWAP_DIR/Flock.app"
 OLD_APP="$SWAP_DIR/previous.app"
 # Rust directs stderr to a separate file that survives staging cleanup.
@@ -58,32 +59,146 @@ while kill -0 "$OLD_PID" 2>/dev/null; do
   i=$((i + 1))
 done
 
-if [ ! -d "$NEW_APP" ] || [ -L "$NEW_APP" ] || [ -L "$TARGET_APP" ] || [ -e "$OLD_APP" ]; then
+if [ ! -d "$NEW_APP" ] || [ -L "$NEW_APP" ] || [ -L "$TARGET_APP" ] || [ -e "$OLD_APP" ] || [ -L "$OLD_APP" ]; then
   log "Invalid application paths. Installation unchanged."
   exit 1
 fi
-if [ -e "$TARGET_APP" ]; then
-  if [ ! -d "$TARGET_APP" ] || ! mv "$TARGET_APP" "$OLD_APP"; then
-    log "Unable to back up the current application."
-    exit 1
+# The app may have waited for the old process for 15 seconds. Check the
+# installation and the exact staged executables again before moving either.
+export LC_ALL=C
+valid_signing() {
+  case "$1" in
+    adhoc) return 0 ;;
+    team:*) team_id=${1#team:}
+      case "$team_id" in *[!A-Z0-9]*) return 1 ;; esac
+      [ "${#team_id}" -eq 10 ] ;;
+    *) return 1 ;;
+  esac
+}
+matches_digest() {
+  case "$2" in *[!a-f0-9]*) return 1 ;; esac
+  [ "${#2}" -eq 64 ] || return 1
+  digest=$(shasum -a 256 < "$1") || return 1
+  [ "${digest%% *}" = "$2" ]
+}
+verify_code() {
+  details=$(codesign --display --verbose=4 "$1" 2>&1) || return 1
+  printf '%s\n' "$details" | iconv -f UTF-8 -t UTF-8 >/dev/null || return 1
+  printf '%s\n' "$details" | awk -v mode="$2" -v id="$3" '
+    /^Identifier=/     { ids++; ident=substr($0, 12) }
+    /^TeamIdentifier=/ { teams++; team=substr($0, 16) }
+    /^Signature=/      { sigs++; sig=substr($0, 11) }
+    /^Signature size=/ { sizes++; if ($0 !~ /^Signature size=[1-9][0-9]*$/) exit 1 }
+    /^[[:space:]]+(Identifier|TeamIdentifier|Signature)/ { exit 1 }
+    /^Authority=/      { authorities++ }
+    /^Executable=/     { executables++; executable=$0 }
+    END {
+      if (ids!=1 || teams!=1 || ident !~ /[^[:space:]]/ || ident ~ /[[:cntrl:]]/) exit 1
+      if (id=="ai.flock.desktop" && (executables!=1 || executable !~ /\/Contents\/MacOS\/flock-desktop$/)) exit 1
+      if (mode=="adhoc") {
+        if (sigs!=1 || sig!="adhoc" || sizes || authorities || team!="not set") exit 1
+        if (ident!=id) {
+          suffix=ident
+          if (id!="ai.flock.cli" || !sub(/^flock-/, "", suffix) ||
+              length(suffix)<16 || length(suffix)>64 || suffix ~ /[^0-9a-f]/) exit 1
+        }
+      } else if (sigs || sizes>1 || ("team:" team)!=mode || ident!=id) exit 1
+    }' || return 1
+  if [ "$2" = adhoc ]; then
+    codesign --verify --strict --deep --all-architectures "$1"
+  else
+    codesign --verify --strict --deep --all-architectures \
+      "-R=anchor apple generic and identifier \"$3\" and certificate leaf[subject.OU] = \"${2#team:}\" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists" "$1"
   fi
+}
+verify_app() {
+  for dir in "$1" "$1/Contents" "$1/Contents/MacOS"; do
+    [ -d "$dir" ] && [ ! -L "$dir" ] || return 1
+  done
+  for exe in "$1/Contents/MacOS/flock-desktop" "$1/Contents/MacOS/flock"; do
+    [ -f "$exe" ] && [ ! -L "$exe" ] && [ -x "$exe" ] || return 1
+  done
+  verify_code "$1" "$2" ai.flock.desktop &&
+    verify_code "$1/Contents/MacOS/flock" "$2" ai.flock.cli
+}
+verify_new() {
+  verify_app "$1" "$FLOCK_UPDATE_SIGNING" &&
+    matches_digest "$1/Contents/MacOS/flock-desktop" "$FLOCK_UPDATE_APP_SHA256" &&
+    matches_digest "$1/Contents/MacOS/flock" "$FLOCK_UPDATE_CLI_SHA256"
+}
+verify_swap() {
+  valid_signing "$FLOCK_CURRENT_SIGNING" && valid_signing "$FLOCK_UPDATE_SIGNING" || return 1
+  [ "$FLOCK_CURRENT_SIGNING" = adhoc ] || [ "$FLOCK_CURRENT_SIGNING" = "$FLOCK_UPDATE_SIGNING" ] || return 1
+  if [ "$FLOCK_TARGET_SIGNING" = absent ]; then
+    [ ! -e "$TARGET_APP" ] && [ ! -L "$TARGET_APP" ] || return 1
+  else
+    valid_signing "$FLOCK_TARGET_SIGNING" || return 1
+    [ "$FLOCK_TARGET_SIGNING" = adhoc ] || [ "$FLOCK_TARGET_SIGNING" = "$FLOCK_UPDATE_SIGNING" ] || return 1
+    verify_app "$TARGET_APP" "$FLOCK_TARGET_SIGNING" || return 1
+  fi
+  verify_new "$NEW_APP" || return 1
+  if [ "$FLOCK_UPDATE_SIGNING" != adhoc ]; then
+    spctl --assess --type execute "$NEW_APP"
+    return $?
+  fi
+  # Do not follow links or strip unrelated attributes. Listing first
+  # distinguishes an absent quarantine flag from an actual deletion error.
+  find -P "$NEW_APP" ! -type l -exec sh -c '
+    for item do
+      attrs=$(xattr -s "$item") || exit 1
+      if printf "%s\n" "$attrs" | grep -Fxq com.apple.quarantine; then
+        xattr -d -s com.apple.quarantine "$item" || exit 1
+      fi
+    done
+  ' sh {} +
+}
+if ! verify_swap; then
+  log "Update verification failed. Installation unchanged."
+  exit 1
 fi
-restore() {
-  if [ -d "$OLD_APP" ] && [ ! -e "$TARGET_APP" ] && mv "$OLD_APP" "$TARGET_APP"; then
+
+restore_files() {
+  if [ ! -e "$TARGET_APP" ] && [ ! -L "$TARGET_APP" ] && mv "$OLD_APP" "$TARGET_APP"; then
     log "Restored previous application."
+    return 0
+  fi
+  log "Rollback failed. Could not restore $OLD_APP to $TARGET_APP."
+  return 1
+}
+restore() {
+  if [ "$FLOCK_TARGET_SIGNING" != absent ] && [ -d "$OLD_APP" ] && [ ! -L "$OLD_APP" ] && restore_files; then
     run_cli "$TARGET_APP/Contents/MacOS/flock" service restart ||
       log "Service restart failed after rollback (exit $?)."
     open "$TARGET_APP" || log "Could not reopen the restored application."
-  else
-    log "Rollback failed. Could not restore $OLD_APP to $TARGET_APP."
   fi
   exit 1
 }
-if [ -e "$TARGET_APP" ] || ! mv "$NEW_APP" "$TARGET_APP"; then
+
+# The destination may have changed during verification or quarantine cleanup.
+# Verify the bundle actually moved aside before installing or running anything.
+if [ "$FLOCK_TARGET_SIGNING" != absent ]; then
+  if [ ! -d "$TARGET_APP" ] || [ -L "$TARGET_APP" ] || ! mv "$TARGET_APP" "$OLD_APP"; then
+    log "Unable to back up the current application."
+    exit 1
+  fi
+  if ! verify_app "$OLD_APP" "$FLOCK_TARGET_SIGNING"; then
+    log "Backup identity changed. Restoring without launching."
+    restore_files
+    exit 1
+  fi
+fi
+if [ -e "$TARGET_APP" ] || [ -L "$TARGET_APP" ] || ! mv "$NEW_APP" "$TARGET_APP"; then
   log "Failed to put the verified application in place."
   restore
 fi
 
+# The recursive quarantine pass and the renames can take time. Never run
+# executables that changed since preflight, including after the rename.
+if ! verify_new "$TARGET_APP"; then
+  log "Installed application verification failed. Attempting rollback."
+  if mv "$TARGET_APP" "$NEW_APP"; then restore; fi
+  exit 1
+fi
 cli="$TARGET_APP/Contents/MacOS/flock"
 log "Restarting the Flock service."
 run_cli "$cli" service restart || {

@@ -116,13 +116,39 @@ struct ApplySummaryPayload {
 
 #[derive(Debug, Deserialize)]
 struct DoctorCheckPayload {
+    #[serde(default)]
+    name: serde_json::Value,
     ok: bool,
 }
 
 #[derive(Debug, Deserialize)]
 struct DoctorSummaryPayload {
-    #[serde(default)]
     checks: Vec<DoctorCheckPayload>,
+}
+
+fn safe_doctor_check_name(name: &str) -> Option<&str> {
+    (!name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)))
+    .then_some(name)
+}
+
+impl DoctorSummaryPayload {
+    fn failed_checks(self) -> Vec<String> {
+        self.checks
+            .into_iter()
+            .enumerate()
+            .filter(|(_, check)| !check.ok)
+            .map(
+                |(index, check)| match check.name.as_str().and_then(safe_doctor_check_name) {
+                    Some(name) => format!("{name}: failed"),
+                    None => format!("doctor_check_{}: failed", index + 1),
+                },
+            )
+            .collect()
+    }
 }
 
 fn evaluate_post_update_sync_action(
@@ -649,13 +675,7 @@ pub async fn run_post_update_sync(app: AppHandle) -> Result<PostUpdateSyncResult
         .await
     {
         Ok(resp) if resp.status().is_success() => match resp.json::<DoctorSummaryPayload>().await {
-            Ok(report) => {
-                for (index, chk) in report.checks.into_iter().enumerate() {
-                    if !chk.ok {
-                        failed_checks.push(format!("doctor_check_{}: failed", index + 1));
-                    }
-                }
-            }
+            Ok(report) => failed_checks = report.failed_checks(),
             Err(_) => failed_checks.push("doctor_parse: invalid response".into()),
         },
         Ok(resp) => failed_checks.push(format!("doctor_http: HTTP {}", resp.status().as_u16())),
@@ -1514,6 +1534,7 @@ pub async fn download_and_install_update(
 // cross the IPC boundary, even if a platform helper returns arbitrary text.
 fn install_error(detail: &str) -> &'static str {
     if detail.starts_with("Windows update signature verification failed")
+        || detail.starts_with("macOS signature verification failed")
         || detail.starts_with("Unexpected signature")
         || detail.starts_with("Gatekeeper")
         || detail.starts_with("No Apple team identity")
@@ -1555,19 +1576,15 @@ fn capture_update_output(command: &mut Command, dir: &Path) -> Result<PathBuf, S
 }
 
 #[cfg(target_os = "macos")]
-fn resolve_target_app_bundle() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe() {
-        for ancestor in exe.ancestors() {
-            if ancestor
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("app"))
-            {
-                return ancestor.to_path_buf();
-            }
-        }
-    }
-    PathBuf::from("/Applications/Flock.app")
+fn resolve_target_app_bundle() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(macos_signature_error)?;
+    exe.ancestors()
+        .find(|p| {
+            p.extension().is_some_and(|e| e.eq_ignore_ascii_case("app"))
+                && p.join("Contents/MacOS/flock-desktop") == exe
+        })
+        .map(Path::to_owned)
+        .ok_or_else(|| macos_signature_error("Cannot locate running app"))
 }
 
 #[cfg(target_os = "macos")]
@@ -1583,93 +1600,359 @@ fn is_dir_writable(dir: &Path) -> bool {
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn apple_team_id(details: &str) -> Result<&str, String> {
-    details
-        .lines()
-        .find_map(|line| line.strip_prefix("TeamIdentifier="))
-        .filter(|id| {
-            id.len() == 10
-                && id
-                    .bytes()
-                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MacSigningState {
+    Team(String),
+    AdHoc,
+    Invalid,
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MacPayload {
+    Dmg,
+    App,
+    Cli,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl MacPayload {
+    fn identifier(self) -> &'static str {
+        match self {
+            Self::Dmg => "ai.flock.desktop.dmg",
+            Self::App => "ai.flock.desktop",
+            Self::Cli => "ai.flock.cli",
+        }
+    }
+
+    fn accepts_adhoc_identifier(self, id: &str) -> bool {
+        id == self.identifier()
+            || (self == Self::Cli
+                && id.strip_prefix("flock-").is_some_and(|suffix| {
+                    (16..=64).contains(&suffix.len())
+                        && suffix
+                            .bytes()
+                            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                }))
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn apple_team_id(value: &str) -> bool {
+    value.len() == 10
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_signature(details: &str, kind: MacPayload) -> MacSigningState {
+    use MacSigningState::{AdHoc, Invalid, Team};
+    let (mut id, mut team, mut signature, mut size) = (None, None, None, None);
+    let mut authority = false;
+    for line in details.lines() {
+        if line.chars().any(char::is_control) {
+            return Invalid;
+        }
+        let duplicate = if let Some(value) = line.strip_prefix("Identifier=") {
+            id.replace(value).is_some()
+        } else if let Some(value) = line.strip_prefix("TeamIdentifier=") {
+            team.replace(value).is_some()
+        } else if let Some(value) = line.strip_prefix("Signature=") {
+            signature.replace(value).is_some()
+        } else if let Some(value) = line.strip_prefix("Signature size=") {
+            if value.parse::<usize>().unwrap_or(0) == 0 {
+                return Invalid;
+            }
+            size.replace(value).is_some()
+        } else if line.starts_with("Authority=") {
+            authority = true;
+            false
+        } else {
+            ["Identifier", "TeamIdentifier", "Signature"]
+                .iter()
+                .any(|key| line.trim_start().starts_with(key))
+        };
+        if duplicate {
+            return Invalid;
+        }
+    }
+    let Some(id) = id.filter(|s| !s.trim().is_empty()) else {
+        return Invalid;
+    };
+    match (team, signature) {
+        (Some("not set"), Some("adhoc"))
+            if !authority && size.is_none() && kind.accepts_adhoc_identifier(id) =>
+        {
+            AdHoc
+        }
+        (Some(value), None) if apple_team_id(value) && id == kind.identifier() => {
+            Team(value.into())
+        }
+        _ => Invalid,
+    }
+}
+
+// Only the exact diagnostic for this DMG means an unsigned container.
+// A failed display of an app, CLI or damaged image must never select ad hoc.
+#[cfg(any(target_os = "macos", test))]
+fn macos_display_result(
+    kind: MacPayload,
+    path: &Path,
+    status: Option<i32>,
+    stderr: &[u8],
+) -> Result<Option<MacSigningState>, String> {
+    let details = std::str::from_utf8(stderr).map_err(|_| "Invalid signing metadata")?;
+    if status == Some(1)
+        && kind == MacPayload::Dmg
+        && details.strip_suffix('\n').unwrap_or(details)
+            == format!("{}: code object is not signed at all", path.display())
+    {
+        return Ok(None);
+    }
+    if status != Some(0) {
+        return Err("Cannot read signing identity".into());
+    }
+    if kind == MacPayload::App {
+        let mut paths = details
+            .lines()
+            .filter_map(|line| line.strip_prefix("Executable="));
+        if !paths
+            .next()
+            .is_some_and(|exe| exe.ends_with("/Contents/MacOS/flock-desktop"))
+            || paths.next().is_some()
+        {
+            return Err("Unexpected app executable".into());
+        }
+    }
+    let state = parse_macos_signature(details, kind);
+    if state == MacSigningState::Invalid {
+        return Err("Invalid signing identity".into());
+    }
+    Ok(Some(state))
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug)]
+struct MacUpdatePlan {
+    current: MacSigningState,
+    existing: Option<MacSigningState>,
+    incoming: MacSigningState,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl MacUpdatePlan {
+    fn new(
+        current: MacSigningState,
+        existing: Option<MacSigningState>,
+        dmg: Option<MacSigningState>,
+    ) -> Result<Self, String> {
+        use MacSigningState::{AdHoc, Team};
+        let incoming = match dmg {
+            Some(team @ Team(_)) => team,
+            None => AdHoc,
+            _ => return Err("Unsupported disk image signature".into()),
+        };
+        for installed in std::iter::once(&current).chain(existing.as_ref()) {
+            if *installed != AdHoc && *installed != incoming {
+                return Err("Update would change the installed signing team".into());
+            }
+        }
+        Ok(Self {
+            current,
+            existing,
+            incoming,
         })
-        .ok_or_else(|| {
-            "No Apple team identity on this build. Install a signed release manually.".into()
-        })
+    }
+
+    fn check_incoming(&self, actual: &MacSigningState) -> Result<(), String> {
+        if actual != &self.incoming {
+            return Err("Disk image and application identities differ".into());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl MacSigningState {
+    fn helper_value(&self) -> Result<String, String> {
+        match self {
+            Self::Team(team) if apple_team_id(team) => Ok(format!("team:{team}")),
+            Self::AdHoc => Ok("adhoc".into()),
+            _ => Err("Invalid signing state".into()),
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_signature_error(reason: impl std::fmt::Display) -> String {
+    format!("macOS signature verification failed: {reason}")
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_file_digest(path: &Path) -> Result<String, String> {
+    use std::io::Read;
+    let mut input = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut sha = Sha256::new();
+    let mut buf = [0u8; 32 * 1024];
+    loop {
+        let n = input.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        sha.update(&buf[..n]);
+    }
+    Ok(hex_encode(&sha.finalize()))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn check_macos_dmg_digest(dmg: &Path, expected: &str) -> Result<(), String> {
+    if dmg.is_symlink() || !dmg.is_file() || macos_file_digest(dmg)? != expected {
+        return Err("Downloaded disk image changed".into());
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_executables(app: &Path) -> Result<[PathBuf; 2], String> {
+    let contents = app.join("Contents");
+    let macos = contents.join("MacOS");
+    for dir in [app, &contents, &macos] {
+        if dir.is_symlink() || !dir.is_dir() {
+            return Err("Invalid application bundle path".into());
+        }
+    }
+    let files = [macos.join("flock-desktop"), macos.join("flock")];
+    for path in &files {
+        let meta = path.symlink_metadata().map_err(|e| e.to_string())?;
+        if !meta.is_file() {
+            return Err("Invalid application executable".into());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o111 == 0 {
+                return Err("Missing execute permission".into());
+            }
+        }
+    }
+    Ok(files)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_verify_command(
+    path: &Path,
+    kind: MacPayload,
+    state: &MacSigningState,
+) -> Result<Command, String> {
+    let mut verify = Command::new("/usr/bin/codesign");
+    verify.args(["--verify", "--strict"]);
+    if kind != MacPayload::Dmg {
+        verify.args(["--deep", "--all-architectures"]);
+    }
+    match state {
+        MacSigningState::Team(team) if apple_team_id(team) => {
+            let identifier = kind.identifier();
+            verify.arg(format!(
+                r#"-R=anchor apple generic and identifier "{identifier}" and certificate leaf[subject.OU] = "{team}" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists"#
+            ));
+        }
+        MacSigningState::AdHoc if kind != MacPayload::Dmg => {}
+        _ => return Err("Unsupported signing identity".into()),
+    }
+    verify.arg(path);
+    Ok(verify)
 }
 
 #[cfg(target_os = "macos")]
-fn verify_macos_payload(path: &Path, identifier: &str, team: &str) -> Result<(), String> {
-    // Check Developer ID Application, not just the integrity of an ad-hoc signature.
-    let requirement = format!(
-        r#"-R=anchor apple generic and identifier "{identifier}" and certificate leaf[subject.OU] = "{team}" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists"#
-    );
-    let mut verify = Command::new("/usr/bin/codesign");
-    verify.args(["--verify", "--strict"]);
-    if !path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("dmg"))
-    {
-        verify.arg("--all-architectures");
-    }
-    if path.is_dir() {
-        verify.arg("--deep");
-    }
-    let result = verify
-        .arg(requirement)
+fn verify_macos_payload(path: &Path, kind: MacPayload) -> Result<Option<MacSigningState>, String> {
+    let output = Command::new("/usr/bin/codesign")
+        .env("LC_ALL", "C")
+        .args(["--display", "--verbose=4"])
         .arg(path)
         .output()
-        .map_err(|e| format!("Failed to run codesign: {e}"))?;
+        .map_err(|e| e.to_string())?;
+    if !output.stdout.is_empty() {
+        return Err("Unexpected signing output".into());
+    }
+    let state = macos_display_result(kind, path, output.status.code(), &output.stderr)?;
+    if let Some(identity) = &state {
+        let verification = macos_verify_command(path, kind, identity)?
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !verification.status.success() {
+            return Err(format!("Invalid {kind:?} signature"));
+        }
+    }
+    Ok(state)
+}
+
+#[cfg(target_os = "macos")]
+fn verify_macos_app(app: &Path) -> Result<MacSigningState, String> {
+    let [_, cli] = macos_executables(app)?;
+    let state = verify_macos_payload(app, MacPayload::App)?.ok_or("Unsigned app")?;
+    if verify_macos_payload(&cli, MacPayload::Cli)?.as_ref() != Some(&state) {
+        return Err("App and embedded CLI signing identities differ".into());
+    }
+    Ok(state)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_gatekeeper_command(path: &Path, kind: MacPayload) -> Command {
+    let mut command = Command::new("/usr/sbin/spctl");
+    command.args(["--assess", "--type"]);
+    if kind == MacPayload::Dmg {
+        command.args(["open", "--context", "context:primary-signature"]);
+    } else {
+        command.arg("execute");
+    }
+    command.arg(path);
+    command
+}
+
+#[cfg(target_os = "macos")]
+fn macos_gatekeeper(path: &Path, kind: MacPayload) -> Result<(), String> {
+    let result = macos_gatekeeper_command(path, kind)
+        .output()
+        .map_err(|e| e.to_string())?;
     if !result.status.success() {
-        return Err(format!(
-            "Unexpected signature on {identifier}: {}",
-            String::from_utf8_lossy(&result.stderr).trim()
-        ));
+        return Err(format!("Gatekeeper rejected {kind:?}"));
     }
     Ok(())
 }
 
 #[cfg(target_os = "macos")]
-fn verify_macos_app(app: &Path, team: &str) -> Result<(), String> {
-    let cli = app.join("Contents/MacOS/flock");
-    if !app.is_dir() || app.is_symlink() || !cli.is_file() || cli.is_symlink() {
-        return Err("Expected Flock.app with an embedded CLI".into());
+fn assess_macos_update(
+    current_app: &Path,
+    target: &Path,
+    dmg: &Path,
+    expected_sha256: &str,
+) -> Result<MacUpdatePlan, String> {
+    check_macos_dmg_digest(dmg, expected_sha256)?;
+    let current = verify_macos_app(current_app)?;
+    let existing = if target == current_app {
+        Some(current.clone())
+    } else if target.is_symlink() || target.try_exists().map_err(|e| e.to_string())? {
+        Some(verify_macos_app(target)?)
+    } else {
+        None
+    };
+    let container = verify_macos_payload(dmg, MacPayload::Dmg)?;
+    let plan = MacUpdatePlan::new(current, existing, container)?;
+    if matches!(plan.incoming, MacSigningState::Team(_)) {
+        macos_gatekeeper(dmg, MacPayload::Dmg)?;
     }
-    verify_macos_payload(app, "ai.flock.desktop", team)?;
-    verify_macos_payload(&cli, "ai.flock.cli", team)
+    Ok(plan)
 }
 
 #[cfg(target_os = "macos")]
-fn assess_macos_update(dmg: &Path) -> Result<String, String> {
-    let current = std::env::current_exe().map_err(|e| e.to_string())?;
-    let details = Command::new("/usr/bin/codesign")
-        .args(["--display", "--verbose=4"])
-        .arg(current)
-        .output()
-        .map_err(|e| format!("Cannot read installed signing identity: {e}"))?;
-    if !details.status.success() {
-        return Err("Unable to verify the installed Flock identity".into());
+fn verify_macos_candidate(app: &Path, plan: &MacUpdatePlan) -> Result<[String; 2], String> {
+    plan.check_incoming(&verify_macos_app(app)?)?;
+    if matches!(plan.incoming, MacSigningState::Team(_)) {
+        macos_gatekeeper(app, MacPayload::App)?;
     }
-    let team = apple_team_id(&String::from_utf8_lossy(&details.stderr))?.to_owned();
-    verify_macos_payload(dmg, "ai.flock.desktop.dmg", &team)?;
-    let assessment = Command::new("/usr/sbin/spctl")
-        .args([
-            "--assess",
-            "--type",
-            "open",
-            "--context",
-            "context:primary-signature",
-        ])
-        .arg(dmg)
-        .output()
-        .map_err(|e| format!("Failed to run Gatekeeper assessment: {e}"))?;
-    if !assessment.status.success() {
-        return Err(format!(
-            "Gatekeeper rejected the update: {}",
-            String::from_utf8_lossy(&assessment.stderr).trim()
-        ));
-    }
-    Ok(team)
+    let [desktop, cli] = macos_executables(app)?;
+    Ok([macos_file_digest(&desktop)?, macos_file_digest(&cli)?])
 }
 
 #[cfg(target_os = "macos")]
@@ -1677,58 +1960,28 @@ async fn install_platform_package(
     app: AppHandle,
     stage_dir: PathBuf,
     dmg_path: PathBuf,
-    _expected_sha256: String,
+    expected_sha256: String,
 ) -> Result<InstallUpdateResult, String> {
-    let dmg = dmg_path.clone();
-    let team = tokio::task::spawn_blocking(move || assess_macos_update(&dmg))
-        .await
-        .map_err(|e| format!("Update verification task failed: {e}"))??;
-    let target_app = {
-        let detected = resolve_target_app_bundle();
-        if detected.parent().is_some_and(is_dir_writable) {
-            detected
-        } else {
-            // Handles read-only launches (e.g. macOS App Translocation or mounted DMG)
-            // by installing silently into /Applications/Flock.app when writable.
-            let applications_app = PathBuf::from("/Applications/Flock.app");
-            if applications_app.parent().is_some_and(is_dir_writable) {
-                applications_app
-            } else {
-                detected
-            }
-        }
+    let current = resolve_target_app_bundle()?;
+    let target_app = if current.parent().is_some_and(is_dir_writable) {
+        current.clone()
+    } else {
+        // A translocated or mounted app must respect any /Applications install.
+        PathBuf::from("/Applications/Flock.app")
     };
     let parent_dir = target_app
         .parent()
-        .ok_or_else(|| "Invalid target application path".to_string())?
-        .to_path_buf();
-
-    if !is_dir_writable(&parent_dir) {
-        let opened = Command::new("/usr/bin/open")
-            .arg(&dmg_path)
-            .status()
-            .map_err(|e| format!("Failed to open the verified DMG: {e}"))?;
-        if !opened.success() {
-            return Err(format!("Unable to open the verified DMG: {opened}"));
-        }
-        return Ok(InstallUpdateResult {
-            action: "opened_installer".to_string(),
-            message: "Target directory requires permission. Opened DMG for manual installation."
-                .into(),
-        });
-    }
-
+        .ok_or("Invalid target application path")?;
+    let writable = is_dir_writable(parent_dir);
+    // Even a manually opened DMG must pass the mounted and copied app checks.
+    let swap = update_stage_in(if writable { parent_dir } else { &stage_dir })?;
+    let stage_new_app = swap.path().join("Flock.app");
     let stage_dir_bg = stage_dir.clone();
     let dmg_bg = dmg_path.clone();
-
-    // Stay on the destination volume so the helper can rename both bundles.
-    let swap = update_stage_in(&parent_dir)?;
-    let stage_new_app = swap.path().join("Flock.app");
     let existing_app = target_app.clone();
-    tokio::task::spawn_blocking(move || -> Result<(), String> {
-        if existing_app.try_exists().map_err(|e| e.to_string())? {
-            verify_macos_app(&existing_app, &team)?;
-        }
+    let (plan, [app_hash, cli_hash]) = tokio::task::spawn_blocking(move || {
+        let plan = assess_macos_update(&current, &existing_app, &dmg_bg, &expected_sha256)
+            .map_err(macos_signature_error)?;
         let mount_dir = stage_dir_bg.join("mnt");
         std::fs::create_dir_all(&mount_dir)
             .map_err(|e| format!("Failed to create mount point: {e}"))?;
@@ -1748,8 +2001,9 @@ async fn install_platform_package(
         }
 
         let mounted_app = mount_dir.join("Flock.app");
-        let copy_res = (|| -> Result<(), String> {
-            verify_macos_app(&mounted_app, &team)?;
+        let copy_res = (|| -> Result<[String; 2], String> {
+            let mounted =
+                verify_macos_candidate(&mounted_app, &plan).map_err(macos_signature_error)?;
             let ditto = Command::new("/usr/bin/ditto")
                 .arg(&mounted_app)
                 .arg(&stage_new_app)
@@ -1761,19 +2015,12 @@ async fn install_platform_package(
                     String::from_utf8_lossy(&ditto.stderr).trim()
                 ));
             }
-            verify_macos_app(&stage_new_app, &team)?;
-            let assessment = Command::new("/usr/sbin/spctl")
-                .args(["--assess", "--type", "execute"])
-                .arg(&stage_new_app)
-                .output()
-                .map_err(|e| format!("Failed to run Gatekeeper on the staged app: {e}"))?;
-            if !assessment.status.success() {
-                return Err(format!(
-                    "Gatekeeper rejected the copied Flock.app: {}",
-                    String::from_utf8_lossy(&assessment.stderr).trim()
-                ));
+            let copied =
+                verify_macos_candidate(&stage_new_app, &plan).map_err(macos_signature_error)?;
+            if mounted != copied {
+                return Err(macos_signature_error("Staged executables changed"));
             }
-            Ok(())
+            Ok(copied)
         })();
 
         let detach = Command::new("/usr/bin/hdiutil")
@@ -1782,7 +2029,7 @@ async fn install_platform_package(
             .arg("-force")
             .output();
 
-        copy_res?;
+        let hashes = copy_res?;
         let detached = detach.map_err(|e| format!("Failed to run hdiutil detach: {e}"))?;
         if !detached.status.success() {
             return Err(format!(
@@ -1790,10 +2037,28 @@ async fn install_platform_package(
                 String::from_utf8_lossy(&detached.stderr).trim()
             ));
         }
-        Ok(())
+        if !writable {
+            check_macos_dmg_digest(&dmg_bg, &expected_sha256).map_err(macos_signature_error)?;
+        }
+        Ok::<_, String>((plan, hashes))
     })
     .await
     .map_err(|e| format!("Update prepare task panicked: {e}"))??;
+
+    if !writable {
+        let opened = Command::new("/usr/bin/open")
+            .arg(&dmg_path)
+            .status()
+            .map_err(|e| format!("Failed to open the verified DMG: {e}"))?;
+        if !opened.success() {
+            return Err(format!("Unable to open the verified DMG: {opened}"));
+        }
+        return Ok(InstallUpdateResult {
+            action: "opened_installer".to_string(),
+            message: "Target directory requires permission. Opened DMG for manual installation."
+                .into(),
+        });
+    }
 
     let pid_str = std::process::id().to_string();
     let script = include_str!("macos-update.sh");
@@ -1803,6 +2068,27 @@ async fn install_platform_package(
     helper
         .arg("-c")
         .arg(script)
+        .env(
+            "FLOCK_CURRENT_SIGNING",
+            plan.current.helper_value().map_err(macos_signature_error)?,
+        )
+        .env(
+            "FLOCK_TARGET_SIGNING",
+            plan.existing
+                .as_ref()
+                .map(MacSigningState::helper_value)
+                .transpose()
+                .map_err(macos_signature_error)?
+                .unwrap_or_else(|| "absent".into()),
+        )
+        .env(
+            "FLOCK_UPDATE_SIGNING",
+            plan.incoming
+                .helper_value()
+                .map_err(macos_signature_error)?,
+        )
+        .env("FLOCK_UPDATE_APP_SHA256", app_hash)
+        .env("FLOCK_UPDATE_CLI_SHA256", cli_hash)
         .env("OLD_PID", &pid_str)
         .env("TARGET_APP", &target_app)
         .env("SWAP_DIR", swap.path())
@@ -3409,18 +3695,403 @@ dcb8d838ea715943fc114c82f1ce57ed11223344556677889900aabbccddeeff  Flock_0.2.6_ar
     }
 
     #[test]
-    fn apple_team_id_requires_a_stable_signing_identity() {
-        assert_eq!(
-            apple_team_id("Identifier=ai.flock.desktop\nTeamIdentifier=ABC123DE45\n").unwrap(),
-            "ABC123DE45"
-        );
-        for details in [
-            "",
-            "TeamIdentifier=not set",
-            "TeamIdentifier=ABC123DE45\"",
-            "TeamIdentifier=abcdefghij",
+    fn doctor_requires_checks_but_accepts_an_empty_array() {
+        assert!(serde_json::from_str::<DoctorSummaryPayload>("{}").is_err());
+        let report: DoctorSummaryPayload = serde_json::from_str(r#"{"checks":[]}"#).unwrap();
+        assert!(report.checks.is_empty());
+    }
+
+    #[test]
+    fn doctor_preserves_names_order_and_original_indices() {
+        let mut checks = vec![serde_json::json!({"ok": true}); 49];
+        for (index, name) in [
+            (6, "antigravity_drift"),
+            (8, "dsh_symlink"),
+            (46, "sessiongraph_schema"),
         ] {
-            assert!(apple_team_id(details).is_err());
+            checks[index - 1] =
+                serde_json::json!({"name": name, "ok": false, "detail": "Schema 4 < 7"});
+        }
+        let report: DoctorSummaryPayload =
+            serde_json::from_value(serde_json::json!({"checks": checks})).unwrap();
+        let failures = report.failed_checks();
+        assert_eq!(
+            failures,
+            [
+                "antigravity_drift: failed",
+                "dsh_symlink: failed",
+                "sessiongraph_schema: failed"
+            ]
+        );
+        let ipc = serde_json::to_value(PostUpdateSyncResult {
+            ran: true,
+            previous_version: None,
+            current_version: CURRENT_VERSION.into(),
+            daemon_restarted: false,
+            apply_ok: true,
+            apply_changed: false,
+            apply_error: None,
+            doctor_ok: failures.is_empty(),
+            failed_checks: failures,
+            iroh_update_triggered: false,
+            iroh_update_target_version: None,
+        })
+        .unwrap();
+        assert_eq!(ipc["doctorOk"], false);
+        assert_eq!(ipc["failedChecks"].as_array().unwrap().len(), 3);
+        assert!(!ipc.to_string().contains("Schema 4"));
+        for index in [6, 8, 46] {
+            checks[index - 1]["name"] = serde_json::Value::Null;
+        }
+        let report: DoctorSummaryPayload =
+            serde_json::from_value(serde_json::json!({"checks": checks})).unwrap();
+        assert_eq!(
+            report.failed_checks(),
+            [
+                "doctor_check_6: failed",
+                "doctor_check_8: failed",
+                "doctor_check_46: failed"
+            ]
+        );
+    }
+
+    #[test]
+    fn doctor_falls_back_only_for_unsafe_names() {
+        assert_eq!(safe_doctor_check_name("A-z.0_9"), Some("A-z.0_9"));
+        assert!(safe_doctor_check_name(&"a".repeat(64)).is_some());
+        for name in [
+            "",
+            " bad",
+            "a b",
+            "/path",
+            "a:b",
+            "é",
+            "a\n",
+            "a\tb",
+            &"a".repeat(65),
+        ] {
+            assert_eq!(safe_doctor_check_name(name), None);
+        }
+        let report: DoctorSummaryPayload = serde_json::from_value(serde_json::json!({"checks":[
+            {"ok":true}, {"ok":false}, {"ok":false, "name":42},
+            {"ok":false, "name":{}}, {"ok":false, "name":"bad\nname"},
+            {"ok":false, "name":"repeat"}, {"ok":false, "name":"repeat"}
+        ]}))
+        .unwrap();
+        assert_eq!(
+            report.failed_checks(),
+            [
+                "doctor_check_2: failed",
+                "doctor_check_3: failed",
+                "doctor_check_4: failed",
+                "doctor_check_5: failed",
+                "repeat: failed",
+                "repeat: failed"
+            ]
+        );
+        for invalid in [
+            r#"{"checks":null}"#,
+            r#"{"checks":[{}]}"#,
+            r#"{"checks":[{"ok":1}]}"#,
+        ] {
+            assert!(serde_json::from_str::<DoctorSummaryPayload>(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn macos_adhoc_cli_accepts_only_known_identifiers() {
+        use MacSigningState::{AdHoc, Invalid};
+        let parse = |id: &str| {
+            parse_macos_signature(
+                &format!("Identifier={id}\nSignature=adhoc\nTeamIdentifier=not set\n"),
+                MacPayload::Cli,
+            )
+        };
+        assert_eq!(parse("ai.flock.cli"), AdHoc);
+        assert_eq!(
+            parse("flock-55554944294ab80e438e3dbeba2672458bc41e8e"),
+            AdHoc
+        );
+        for (len, expected) in [(15, Invalid), (16, AdHoc), (64, AdHoc), (65, Invalid)] {
+            assert_eq!(parse(&format!("flock-{}", "a".repeat(len))), expected);
+        }
+        for id in [
+            "evil-cli",
+            "flock-short",
+            "flock-UPPER",
+            "flock-0123456789abcdeF",
+            "flock-0123456789abcdeg",
+            "flock-0123456789abcdef ",
+            "flock-0123456 89abcdef",
+            " ai.flock.cli",
+        ] {
+            assert_eq!(parse(id), Invalid, "{id:?}");
+        }
+    }
+
+    #[test]
+    fn macos_signature_requires_unambiguous_identity() {
+        use MacPayload::{App, Cli, Dmg};
+        use MacSigningState::{AdHoc, Invalid, Team};
+        let app = "Identifier=ai.flock.desktop\nSignature=adhoc\nTeamIdentifier=not set\n";
+        let signed = "Identifier=ai.flock.desktop\nSignature size=256\nTeamIdentifier=ABC123DE45\n";
+        assert_eq!(parse_macos_signature(app, App), AdHoc);
+        assert_eq!(
+            parse_macos_signature(signed, App),
+            Team("ABC123DE45".into())
+        );
+        let cli = app.replace(
+            "ai.flock.desktop",
+            "flock-55554944294ab80e438e3dbeba2672458bc41e8e",
+        );
+        assert_eq!(parse_macos_signature(&cli, Cli), AdHoc);
+        assert_eq!(parse_macos_signature(&cli, App), Invalid);
+        assert_eq!(parse_macos_signature(signed, Cli), Invalid);
+        assert_eq!(parse_macos_signature(signed, Dmg), Invalid);
+        assert_eq!(
+            parse_macos_signature(&signed.replace("desktop", "cli"), Cli),
+            Team("ABC123DE45".into())
+        );
+        assert_eq!(
+            parse_macos_signature(&signed.replace("desktop", "desktop.dmg"), Dmg),
+            Team("ABC123DE45".into())
+        );
+        for extra in [
+            "TeamIdentifier=not set",
+            "TeamIdentifier=ABC123DE45",
+            "Identifier=ai.flock.desktop",
+            "Identifier=other",
+            "Signature=adhoc",
+            " Signature=adhoc",
+            "Signature size=100",
+            "Authority=other",
+            "\0",
+        ] {
+            assert_eq!(
+                parse_macos_signature(&format!("{app}{extra}"), App),
+                Invalid
+            );
+        }
+        for id in [
+            "",
+            "abc123de45",
+            "ABC123DE4",
+            "ABC123DE451",
+            "ABC123DE4\"",
+            " ABC123DE45",
+        ] {
+            assert_eq!(
+                parse_macos_signature(&signed.replace("ABC123DE45", id), App),
+                Invalid
+            );
+        }
+        for bad in [
+            String::new(),
+            app.replace("not set", "ABC123DE45"),
+            app.replace("Signature=adhoc\n", ""),
+            app.replace("ai.flock.desktop", ""),
+            app.replace("ai.flock.desktop", "  "),
+            app.replace("adhoc", "other"),
+            app.replace("TeamIdentifier=not set", ""),
+            format!("{signed}Signature=adhoc"),
+            format!("{signed}TeamIdentifier=not set"),
+        ] {
+            assert_eq!(parse_macos_signature(&bad, Cli), Invalid);
+            assert_eq!(parse_macos_signature(&bad, App), Invalid);
+        }
+    }
+
+    #[test]
+    fn macos_only_accepts_the_exact_unsigned_dmg_diagnostic() {
+        let path = Path::new("/tmp/Flock.dmg");
+        let unsigned = "/tmp/Flock.dmg: code object is not signed at all\n";
+        let display = |kind, status, bytes: &[u8]| macos_display_result(kind, path, status, bytes);
+        assert_eq!(
+            display(MacPayload::Dmg, Some(1), unsigned.as_bytes()).unwrap(),
+            None
+        );
+        for kind in [MacPayload::App, MacPayload::Cli] {
+            assert!(display(kind, Some(1), unsigned.as_bytes()).is_err());
+        }
+        for status in [Some(0), Some(2), None] {
+            assert!(display(MacPayload::Dmg, status, unsigned.as_bytes()).is_err());
+        }
+        for error in [
+            "",
+            "invalid signature",
+            "other: code object is not signed at all",
+            &format!("{unsigned}signature invalid"),
+            &format!("TeamIdentifier=not set\n{unsigned}"),
+        ] {
+            assert!(display(MacPayload::Dmg, Some(1), error.as_bytes()).is_err());
+        }
+        assert!(display(MacPayload::Dmg, Some(0), &[0xff]).is_err());
+    }
+
+    #[test]
+    fn macos_transition_protects_running_and_destination_teams() {
+        use MacSigningState::{AdHoc, Invalid, Team};
+        let a = Team("ABC123DE45".into());
+        let b = Team("XYZ123DE45".into());
+        for current in [AdHoc, a.clone(), b.clone(), Invalid] {
+            for existing in [
+                None,
+                Some(AdHoc),
+                Some(a.clone()),
+                Some(b.clone()),
+                Some(Invalid),
+            ] {
+                for dmg in [
+                    None,
+                    Some(AdHoc),
+                    Some(a.clone()),
+                    Some(b.clone()),
+                    Some(Invalid),
+                ] {
+                    let result = MacUpdatePlan::new(current.clone(), existing.clone(), dmg.clone());
+                    let allowed = match &dmg {
+                        None => current == AdHoc && matches!(existing, None | Some(AdHoc)),
+                        Some(team @ Team(_)) => {
+                            (current == AdHoc || &current == team)
+                                && (matches!(existing, None | Some(AdHoc)) || existing == dmg)
+                        }
+                        _ => false,
+                    };
+                    assert_eq!(result.is_ok(), allowed, "{current:?} {existing:?} {dmg:?}");
+                    if let Ok(plan) = result {
+                        assert_eq!(plan.incoming, dmg.unwrap_or(AdHoc));
+                        assert!(plan.check_incoming(&Invalid).is_err());
+                        assert_eq!(plan.check_incoming(&AdHoc).is_ok(), plan.incoming == AdHoc);
+                        assert_eq!(plan.check_incoming(&a).is_ok(), plan.incoming == a);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn macos_verification_binds_exact_payload_and_gatekeeper_policy() {
+        use MacPayload::{App, Cli, Dmg};
+        use MacSigningState::{AdHoc, Invalid, Team};
+        let path = Path::new("sample");
+        let team = Team("ABC123DE45".into());
+        assert_eq!(team.helper_value().unwrap(), "team:ABC123DE45");
+        assert_eq!(AdHoc.helper_value().unwrap(), "adhoc");
+        for invalid in [Invalid, Team("bad".into())] {
+            assert!(invalid.helper_value().is_err());
+            assert!(macos_verify_command(path, App, &invalid).is_err());
+        }
+        let args = |cmd: Command| {
+            cmd.get_args()
+                .map(|s| s.to_str().unwrap())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        for kind in [App, Cli, Dmg] {
+            let signed = args(macos_verify_command(path, kind, &team).unwrap());
+            assert!(signed.contains(&format!(
+                r#"anchor apple generic and identifier "{}""#,
+                kind.identifier()
+            )));
+            assert!(signed.contains(r#"leaf[subject.OU] = "ABC123DE45""#));
+            assert!(signed.contains("leaf[field.1.2.840.113635.100.6.1.13] exists"));
+            assert_eq!(signed.contains("--all-architectures"), kind != Dmg);
+            if kind != Dmg {
+                assert_eq!(
+                    args(macos_verify_command(path, kind, &AdHoc).unwrap()),
+                    "--verify --strict --deep --all-architectures sample"
+                );
+            }
+        }
+        assert!(macos_verify_command(path, Dmg, &AdHoc).is_err());
+        assert_eq!(
+            args(macos_gatekeeper_command(path, Dmg)),
+            "--assess --type open --context context:primary-signature sample"
+        );
+        assert_eq!(
+            args(macos_gatekeeper_command(path, App)),
+            "--assess --type execute sample"
+        );
+        assert_eq!(
+            install_error(&macos_signature_error("local diagnostic")),
+            "Update failed [signature verification]"
+        );
+    }
+
+    #[test]
+    fn macos_download_rechecks_the_on_disk_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let dmg = dir.path().join("Flock.dmg");
+        std::fs::write(&dmg, b"release").unwrap();
+        let expected = hex_encode(&Sha256::digest(b"release"));
+        check_macos_dmg_digest(&dmg, &expected).unwrap();
+        std::fs::write(&dmg, b"changed").unwrap();
+        assert!(check_macos_dmg_digest(&dmg, &expected).is_err());
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            assess_macos_update(dir.path(), dir.path(), &dmg, &expected).unwrap_err(),
+            "Downloaded disk image changed"
+        );
+    }
+
+    #[test]
+    fn macos_bundle_requires_regular_executables() {
+        let app = tempfile::tempdir().unwrap();
+        let macos = app.path().join("Contents/MacOS");
+        std::fs::create_dir_all(&macos).unwrap();
+        let cli = macos.join("flock");
+        let main = macos.join("flock-desktop");
+        std::fs::write(&main, b"desktop").unwrap();
+        assert!(macos_executables(app.path()).is_err());
+        std::fs::write(&cli, b"cli").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{symlink, PermissionsExt};
+            std::fs::set_permissions(&main, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(macos_executables(app.path()).is_err());
+            std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(macos_executables(app.path()).is_ok());
+            std::fs::remove_file(&cli).unwrap();
+            symlink(&main, &cli).unwrap();
+            assert!(macos_executables(app.path()).is_err());
+        }
+    }
+
+    #[test]
+    fn macos_manual_open_and_detached_swap_follow_the_same_preflight() {
+        let source = include_str!("updater.rs");
+        let install = source
+            .split_once("async fn install_platform_package(")
+            .unwrap()
+            .1
+            .split_once("fn windows_silent_update_ps_script")
+            .unwrap()
+            .0;
+        let assess = install.find("assess_macos_update(").unwrap();
+        let mounted = install.find("verify_macos_candidate(&mounted_app").unwrap();
+        let staged = install
+            .find("verify_macos_candidate(&stage_new_app")
+            .unwrap();
+        let verified = install.find("let hashes = copy_res?").unwrap();
+        let rechecked = install.find("check_macos_dmg_digest(").unwrap();
+        let open = install.find("/usr/bin/open").unwrap();
+        assert!(
+            assess < mounted
+                && mounted < staged
+                && staged < verified
+                && verified < rechecked
+                && rechecked < open
+        );
+        let spawn = install.find(".spawn()").unwrap();
+        for field in [
+            "FLOCK_CURRENT_SIGNING",
+            "FLOCK_TARGET_SIGNING",
+            "FLOCK_UPDATE_SIGNING",
+            "FLOCK_UPDATE_APP_SHA256",
+            "FLOCK_UPDATE_CLI_SHA256",
+        ] {
+            let offset = install.find(field).unwrap();
+            assert!(verified < offset && offset < spawn);
         }
     }
 
