@@ -1,5 +1,6 @@
 //! Drive rmcp over loopback, including session negotiation and wire errors.
-use flock_assets::AssetPaths;
+use axum::{Json, response::IntoResponse};
+use flock_assets::{AssetPaths, ManagedMcpServer, McpTransport, upsert_managed_mcp};
 use flock_hub::{HubState, LiveHarnessManager, build_router, new_sessiongraph_engine};
 use flock_sessiongraph::SessionGraphConfig;
 use flock_store::FlockStore;
@@ -13,6 +14,7 @@ const GRAPH: &str = "flock_sessiongraph";
 const MEMORY: &str = "flock_memory";
 
 struct Hub {
+    state: Arc<HubState>,
     home: TempDir,
     http: Client,
     base: String,
@@ -39,7 +41,7 @@ impl Hub {
         );
         let mut cfg = SessionGraphConfig::isolated(root.join("sessiongraph.db"));
         cfg.dsh_sessions_root = Some(root.join("sessions"));
-        let state = HubState::with_all_options_and_assets(
+        let mut state = HubState::with_all_options_and_assets(
             FlockStore::open_in_memory().unwrap(),
             None,
             new_sessiongraph_engine(cfg),
@@ -50,9 +52,14 @@ impl Hub {
         assert_eq!(state.asset_paths.flock_home(), root);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
+        Arc::get_mut(&mut state).unwrap().mcp_hub = flock_hub::mcp_hub::McpHubRuntime::new(
+            state.asset_paths.clone(),
+            Client::builder().no_proxy().build().unwrap(),
+        );
+        let router_state = state.clone();
         let server = tokio::spawn(async move {
-            let app =
-                build_router(state).into_make_service_with_connect_info::<std::net::SocketAddr>();
+            let app = build_router(router_state)
+                .into_make_service_with_connect_info::<std::net::SocketAddr>();
             axum::serve(listener, app).await.unwrap();
         });
         let http = Client::builder()
@@ -61,6 +68,7 @@ impl Hub {
             .build()
             .unwrap();
         let mut hub = Self {
+            state,
             home,
             http,
             base,
@@ -751,4 +759,247 @@ async fn doctor_checks_actual_wal_mode_index_without_creating_sidecars() {
         assert!(report["sessiongraph_quick_check"].1.contains("failed"));
         assert!(report["sessiongraph_schema"].1.contains("Cannot read"));
     }
+}
+
+struct Downstream(tokio::task::JoinHandle<()>);
+
+impl Drop for Downstream {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl Hub {
+    async fn downstream(
+        &self,
+        reply: impl Fn(Value) -> axum::response::Response + Clone + Send + Sync + 'static,
+    ) -> Downstream {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/rpc", listener.local_addr().unwrap());
+        let app = axum::Router::new().route(
+            "/rpc",
+            axum::routing::post(move |Json(req): Json<Value>| {
+                let reply = reply.clone();
+                async move {
+                    match req["method"].as_str() {
+                        Some("initialize") => rpc_result(&req, json!({"capabilities":{}})),
+                        Some("notifications/initialized") => {
+                            axum::http::StatusCode::ACCEPTED.into_response()
+                        }
+                        _ => reply(req),
+                    }
+                }
+            }),
+        );
+        upsert_managed_mcp(
+            &self.state.asset_paths,
+            ManagedMcpServer {
+                id: "local".into(),
+                scope: Default::default(),
+                description: None,
+                transport: McpTransport::Http {
+                    url,
+                    headers: Default::default(),
+                },
+                enabled_peers: Default::default(),
+                keep_alive: false,
+                idle_timeout_secs: 60,
+                call_timeout_secs: 10,
+                created_at: 0,
+                updated_at: 0,
+            },
+        )
+        .unwrap();
+        Downstream(tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap()
+        }))
+    }
+}
+
+fn rpc_result(req: &Value, result: Value) -> axum::response::Response {
+    Json(json!({"jsonrpc":"2.0","id":req["id"],"result":result})).into_response()
+}
+
+#[tokio::test]
+async fn gateway_preserves_downstream_tool_error_and_payload() {
+    let hub = Hub::start().await;
+    let failure = json!({"isError":true,"content":[{"type":"text","text":"failed"}],
+                         "structuredContent":{"reason":"unavailable"}});
+    let response = failure.clone();
+    let _server = hub
+        .downstream(move |req| rpc_result(&req, response.clone()))
+        .await;
+    let msg = hub
+        .rpc(
+            "tools/call",
+            json!({
+                "name":"flock_mcp_call","arguments":{"server":"local","tool":"probe"}
+            }),
+        )
+        .await;
+    assert_eq!(msg["result"]["isError"], true, "{msg}");
+    let text = msg["result"]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(serde_json::from_str::<Value>(text).unwrap(), failure);
+}
+
+#[tokio::test]
+async fn gateway_never_replays_an_uncertain_call_and_next_request_reconnects() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let hub = Hub::start().await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let _server = hub
+        .downstream(move |req| {
+            if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                return axum::http::StatusCode::BAD_GATEWAY.into_response();
+            }
+            rpc_result(&req, json!({"content":[]}))
+        })
+        .await;
+    let call = || {
+        hub.state
+            .mcp_hub
+            .call_tool_for_peer(None, "local", "probe", json!({}))
+    };
+    let first = call().await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(first.is_err());
+    assert_eq!(call().await.unwrap(), json!({"content":[]}));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+fn event_stream(data: String, keep_open: bool) -> axum::response::Response {
+    use futures_util::StreamExt;
+
+    let frames = futures_util::stream::iter([Ok::<_, std::convert::Infallible>(data)]);
+    let body = if keep_open {
+        axum::body::Body::from_stream(frames.chain(futures_util::stream::pending()))
+    } else {
+        axum::body::Body::from_stream(frames)
+    };
+    ([(header::CONTENT_TYPE, "text/event-stream")], body).into_response()
+}
+
+#[tokio::test]
+async fn gateway_matches_only_the_requested_id_and_never_needs_sse_eof() {
+    let hub = Hub::start().await;
+    let _server = hub
+        .downstream(|req| {
+            let wrong = json!({"jsonrpc":"2.0","id":0,"result":{"other":true}});
+            let notification = json!({"jsonrpc":"2.0","method":"notifications/progress"});
+            let events = format!("data: {wrong}\n\ndata: {notification}\n\n");
+            match req["params"]["name"].as_str().unwrap() {
+                "wrong" => Json(wrong).into_response(),
+                "missing" => Json(json!({"jsonrpc":"2.0","id":req["id"]})).into_response(),
+                "empty" => axum::http::StatusCode::NO_CONTENT.into_response(),
+                "unrelated" => event_stream(events, false),
+                "stream" => {
+                    let target = json!({"jsonrpc":"2.0","id":req["id"],"result":{"text":"完成"}});
+                    event_stream(format!("{events}data: {target}\r\n\r\n"), true)
+                }
+                _ => rpc_result(&req, Value::Null),
+            }
+        })
+        .await;
+    for name in ["wrong", "missing", "empty", "unrelated"] {
+        let result = hub
+            .state
+            .mcp_hub
+            .call_tool_for_peer(None, "local", name, json!({}))
+            .await;
+        assert!(result.is_err(), "{name}: {result:?}");
+    }
+    let result = tokio::time::timeout(
+        Duration::from_secs(3),
+        hub.state
+            .mcp_hub
+            .call_tool_for_peer(None, "local", "stream", json!({})),
+    )
+    .await
+    .expect("waited for SSE EOF")
+    .unwrap();
+    assert_eq!(result, json!({"text":"完成"}));
+    assert_eq!(
+        hub.state
+            .mcp_hub
+            .call_tool_for_peer(None, "local", "null", json!({}))
+            .await
+            .unwrap(),
+        Value::Null
+    );
+}
+
+#[tokio::test]
+async fn gateway_refresh_retries_cold_failure_and_preserves_last_complete_page_set() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let hub = Hub::start().await;
+    let pages = Arc::new(AtomicUsize::new(0));
+    let count = pages.clone();
+    let _server = hub
+        .downstream(move |req| {
+            let step = count.fetch_add(1, Ordering::SeqCst);
+            let page = match step {
+                0 => return axum::http::StatusCode::BAD_GATEWAY.into_response(),
+                1 => json!({"tools":[{"name":"one"}],"nextCursor":"second"}),
+                2 if req["params"]["cursor"] == "second" => json!({"tools":[{"name":"two"}]}),
+                3 => json!({"unexpected":[]}),
+                4 | 6 => json!({"tools":[{"name":"partial"}],"nextCursor":"a"}),
+                5 => json!({"tools":[],"nextCursor":"b"}),
+                7 => json!({"tools":[],"nextCursor":"  "}),
+                8 => json!({"tools":[{"name":"bad","inputSchema":[]}]}),
+                9 => json!({"tools":[{"name":"bad","input_schema":null}]}),
+                // A regression must fail promptly rather than looping in the test.
+                _ => return axum::http::StatusCode::BAD_GATEWAY.into_response(),
+            };
+            rpc_result(&req, page)
+        })
+        .await;
+    let gateway = &hub.state.mcp_hub;
+    assert!(gateway.refresh_server_tools("local").await.is_err());
+    let list = || gateway.list_tools_for_peer(None, Some("local"), None);
+    let good = list().await.unwrap();
+    assert_eq!(good["tools"][0]["tool"], "one");
+    assert_eq!(good["tools"][1]["tool"], "two");
+    for reason in ["tools", "cursor", "cursor", "schema", "schema"] {
+        let error = gateway.refresh_server_tools("local").await.unwrap_err();
+        assert!(error.to_string().to_lowercase().contains(reason), "{error}");
+        assert_eq!(list().await.unwrap()["tools"], good["tools"]);
+    }
+    assert_eq!(pages.load(Ordering::SeqCst), 10);
+}
+
+#[tokio::test]
+async fn gateway_retries_legacy_empty_error_cache_on_list_and_schema_lookup() {
+    use flock_assets::{load_mcp_cache, save_mcp_cache};
+
+    let hub = Hub::start().await;
+    let _server = hub
+        .downstream(|req| {
+            let schema = json!({"type":"object","title":"Probe"});
+            rpc_result(
+                &req,
+                json!({"tools":[{"name":"probe","input_schema":schema}]}),
+            )
+        })
+        .await;
+    let paths = &hub.state.asset_paths;
+    let gateway = &hub.state.mcp_hub;
+    let mut legacy = load_mcp_cache(paths).unwrap();
+    legacy.servers.entry("local".into()).or_default().last_error = Some("offline".into());
+
+    save_mcp_cache(paths, &legacy).unwrap();
+    let list = gateway
+        .list_tools_for_peer(None, Some("local"), None)
+        .await
+        .unwrap();
+    assert_eq!(list["tools"][0]["tool"], "probe");
+
+    save_mcp_cache(paths, &legacy).unwrap();
+    let schema = gateway
+        .get_tool_schema_for_peer(None, "local", "probe")
+        .await
+        .unwrap();
+    assert_eq!(schema["inputSchema"]["title"], "Probe");
 }
