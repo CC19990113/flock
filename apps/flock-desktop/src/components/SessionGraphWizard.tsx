@@ -536,13 +536,24 @@ function WizardModal(props: SessionGraphWizardProps) {
                       const pathD = `M ${pos.x} ${pos.y} Q ${pos.x / 2} ${midY} 0 0`;
                       const pathId = `sg-conduit-${sp.source}`;
                       const isSourceDone = sourceProgress(sp, isDone).done;
+                      const isSourceDegraded = sp.status.startsWith("degraded(");
                       const isSourceActive =
-                        status.running && !isSourceDone && (sp.status === "parsing" || sp.status === "scanning");
+                        status.running &&
+                        !isSourceDone &&
+                        (sp.status === "parsing" ||
+                          sp.status === "scanning" ||
+                          sp.status === "writing" ||
+                          (isSourceDegraded && (sp.discovered > 0 || sp.processed > 0)));
+                      const sourceColor =
+                        SOURCE_COLOR[normalizeSessionGraphSource(sp.source)] ?? "var(--primary)";
                       const color = isSourceDone
                         ? doneColor
-                        : isSourceActive
-                          ? SOURCE_COLOR[normalizeSessionGraphSource(sp.source)] ?? "var(--primary)"
-                          : "var(--border)";
+                        : isSourceDegraded
+                          ? "var(--warning)"
+                          : isSourceActive
+                            ? sourceColor
+                            : "var(--muted-foreground)";
+                      const emphasized = isSourceActive || isSourceDone || isSourceDegraded;
 
                       return (
                         <g key={sp.source}>
@@ -551,9 +562,15 @@ function WizardModal(props: SessionGraphWizardProps) {
                             d={pathD}
                             fill="none"
                             stroke={color}
-                            strokeWidth={isSourceActive || isSourceDone ? 2.2 : 1.3}
-                            strokeOpacity={isSourceActive || isSourceDone ? 0.85 : 0.45}
-                            strokeDasharray={isSourceActive ? "6 6" : isSourceDone ? undefined : "3 5"}
+                            strokeWidth={emphasized ? 2.2 : 1.5}
+                            strokeOpacity={emphasized ? 0.85 : 0.45}
+                            strokeDasharray={
+                              isSourceActive
+                                ? "6 6"
+                                : isSourceDone || isSourceDegraded
+                                  ? undefined
+                                  : "3 5"
+                            }
                           />
                           {moving && isSourceActive && (
                             <circle r="3.6" fill={color}>
@@ -617,11 +634,21 @@ function WizardModal(props: SessionGraphWizardProps) {
                     {activePerSource.map((sp, idx) => {
                       const pos = orbit.nodes[idx];
                       const isSourceDone = sourceProgress(sp, isDone).done;
+                      const isSourceDegraded = sp.status.startsWith("degraded(");
                       const isSourceActive =
-                        status.running && !isSourceDone && (sp.status === "parsing" || sp.status === "scanning");
+                        status.running &&
+                        !isSourceDone &&
+                        (sp.status === "parsing" ||
+                          sp.status === "scanning" ||
+                          sp.status === "writing" ||
+                          (isSourceDegraded && (sp.discovered > 0 || sp.processed > 0)));
+                      const sourceColor =
+                        SOURCE_COLOR[normalizeSessionGraphSource(sp.source)] ?? "var(--primary)";
                       const nodeColor = isSourceDone
                         ? doneColor
-                        : SOURCE_COLOR[normalizeSessionGraphSource(sp.source)] ?? "var(--primary)";
+                        : isSourceDegraded
+                          ? "var(--warning)"
+                          : sourceColor;
                       const { label, countText, width: pillW, height: pillH } = pos;
                       const halfH = pillH / 2;
                       const halfW = pillW / 2;
@@ -637,8 +664,12 @@ function WizardModal(props: SessionGraphWizardProps) {
                             height={pillH}
                             rx={halfH}
                             fill="var(--card)"
-                            stroke={isSourceActive || isSourceDone ? nodeColor : "var(--border)"}
-                            strokeWidth={isSourceActive ? 2 : 1.2}
+                            stroke={
+                              isSourceActive || isSourceDone || isSourceDegraded
+                                ? nodeColor
+                                : "var(--border-strong)"
+                            }
+                            strokeWidth={isSourceActive || isSourceDegraded ? 2 : 1.2}
                           />
                           <circle cx={dotX} cy="0" r={compactOrbit ? 3.8 : 4.5} fill={nodeColor} />
                           <text

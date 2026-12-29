@@ -156,5 +156,15 @@ describe.each([
       expect(html.match(/width:100%;transition:none/g)).toHaveLength(12);
       expect(html).not.toMatch(/Parsing|Scanning/);
     });
+
+    it("keeps orbit conduit lines clearly visible for degraded and pending sources", () => {
+      const per_source = [
+        { source: "antigravity", status: "degraded(Partial): incomplete scan", processed: 85, discovered: 85, entries: 22303 },
+        { source: "claude", status: "pending", processed: 0, discovered: 0, entries: 0 },
+      ];
+      const html = show({ phase: "parsing", per_source });
+      expect(html).toMatch(/id="sg-conduit-antigravity"[^>]*stroke="var\(--warning\)"[^>]*stroke-width="2\.2"[^>]*stroke-opacity="0\.85"/);
+      expect(html).toMatch(/id="sg-conduit-claude"[^>]*stroke="var\(--muted-foreground\)"[^>]*stroke-width="1\.5"[^>]*stroke-opacity="0\.45"/);
+    });
   }
 });
