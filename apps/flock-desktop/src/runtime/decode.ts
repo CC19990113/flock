@@ -28,6 +28,13 @@ const goal = (v: unknown) => record(v) && strings("id", "status")(v.goal) &&
   list(v.tasks, strings("id", "status")) && list(v.recent_events, record);
 const node = strings("node_id");
 const pair = strings("request_id", "from_name", "verification_code");
+const roomApproval = (v: unknown) =>
+  strings("id", "room_id", "peer_id", "source", "kind", "title", "detail", "status")(v) &&
+  optionalString(v.session_id) &&
+  optionalString(v.payload_json) &&
+  optionalString(v.decision_note) &&
+  optionalString(v.scope) &&
+  Number.isFinite(v.created_at);
 
 export function decodeList<T>(value: unknown, key: string, valid: Guard = identified): T[] {
   const rows = record(value) ? value[key] : value;
@@ -37,6 +44,7 @@ export function decodeList<T>(value: unknown, key: string, valid: Guard = identi
 
 export const rows = {
   peer, room, worktree, session, message, delivery, goal, node,
+  approval: roomApproval,
   invite: strings("invite_id"),
   source: strings("source"),
   hit: (v: unknown) => strings("snippet")(v) && message(v.message),
@@ -74,6 +82,8 @@ const payloads: Record<WsUiEvent["type"], Guard> = {
   stream_delta: (v) => strings("peer_id", "session_id", "delta")(v) &&
     optionalString(v.room_id) && optionalString(v.message_id),
   approval_blocked: strings("peer_id", "session_id", "reason"),
+  approval_requested: roomApproval,
+  approval_resolved: roomApproval,
   pause_changed: (v) => record(v) && typeof v.paused === "boolean",
   sleep_changed: (v) => record(v) && typeof v.sleeping === "boolean" &&
     Number.isFinite(v.idle_sleep_minutes),

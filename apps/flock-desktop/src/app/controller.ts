@@ -21,7 +21,7 @@ import type {
   ApprovalBlockedPayload, ChatMessage, DeliveryRecord, FederationStatusResponse,
   CreateRoomRequest, CreateWorktreeRequest, GoalControlRequest, GoalDetail,
   HarnessDetection, HarnessKind, HealthResponse, PeerProfile, PeerStatusSummary,
-  Room, SendMessageRequest, SendMessageResponse, SessionGraphSetupResponse,
+  ResolveRoomApprovalRequest, Room, RoomApproval, SendMessageRequest, SendMessageResponse, SessionGraphSetupResponse,
   SessionRef, SleepStatusPayload, UpdateRoomRequest, WorktreeStatusView, WsUiEvent,
 } from "../types";
 import type { ReadKey } from "./messages";
@@ -110,7 +110,7 @@ export function useDesktopController(scopeId: number) {
   }, [scopeId, retire]);
   // HTTP reads may finish after a newer WS snapshot, push or explicit refresh.
   const revision = useRef({
-    peers: 0, sessions: 0, deliveries: 0, goals: 0,
+    peers: 0, sessions: 0, deliveries: 0, goals: 0, approvals: 0,
     harnesses: 0, pause: 0, sleep: 0,
   });
   const [failedReads, setFailedReads] = useState<ReadKey[]>([]);
@@ -172,6 +172,7 @@ export function useDesktopController(scopeId: number) {
   const [commandLogs] = useState(() => createCommandLogQueue(scopeId));
   useEffect(() => subscribeScope(commandLogs.dispose), [commandLogs]);
   const [approvalAlerts, setApprovalAlerts] = useState<ApprovalBlockedPayload[]>([]);
+  const [approvals, setApprovals] = useState<RoomApproval[]>([]);
   const replaceRooms = useCallback((next: Room[], deletedId?: string) => {
     const present = new Set(next.map(room => room.id));
     const removed = new Set<string>();
@@ -353,12 +354,13 @@ export function useDesktopController(scopeId: number) {
           setRoomRead(prev => ({ ...prev, refreshing: prev.status !== "loading" }));
           void refreshFederation();
         }
-        const [h, st, roomResult, delivs, gls] = await readWithDeadline(request, signal => Promise.all([
+        const [h, st, roomResult, delivs, gls, pendingApprovals] = await readWithDeadline(request, signal => Promise.all([
           api.healthz({ signal }),
           api.status({ passive, signal }),
           skipLists ? null : api.listRooms({ signal }).catch((e: unknown) => e instanceof Error ? e : new Error(String(e))),
           skipLists ? null : api.listDeliveries({ signal }).catch(() => null),
           skipLists ? null : api.listGoals(undefined, { signal }).catch(() => null),
+          skipLists ? null : api.listPendingApprovals({ signal }).catch(() => null),
         ]));
         if (retired()) return;
         const rms = Array.isArray(roomResult) ? mergeRoomList(roomResult, roomsRef.current, changes) : null;
@@ -388,6 +390,7 @@ export function useDesktopController(scopeId: number) {
         if (rms) replaceRooms(rms);
         if (delivs && current("deliveries")) setDeliveries(delivs);
         if (gls && current("goals")) setGoals(goalSync.snapshot(gls));
+        if (pendingApprovals && current("approvals")) setApprovals(pendingApprovals);
         setOnline(true);
         setReconnecting(false);
         setAuthSyncing(false);
@@ -693,6 +696,25 @@ export function useDesktopController(scopeId: number) {
       case "approval_blocked": {
         if (!parsed.payload.room_id?.trim()) break;
         setApprovalAlerts((prev) => [...prev.slice(-4), parsed.payload]);
+        break;
+      }
+      case "approval_requested": {
+        revision.current.approvals++;
+        const next = parsed.payload;
+        setApprovals((prev) => {
+          if (next.status !== "pending") return prev.filter((a) => a.id !== next.id);
+          const idx = prev.findIndex((a) => a.id === next.id);
+          if (idx === -1) return [next, ...prev];
+          const copy = [...prev];
+          copy[idx] = next;
+          return copy;
+        });
+        break;
+      }
+      case "approval_resolved": {
+        revision.current.approvals++;
+        const resolved = parsed.payload;
+        setApprovals((prev) => prev.filter((a) => a.id !== resolved.id));
         break;
       }
       case "pause_changed": {
@@ -1005,6 +1027,18 @@ export function useDesktopController(scopeId: number) {
   const handleCancelDelivery = (id: string) => changeDelivery(id, api.cancelDelivery);
   const handleRetryDelivery = (id: string) => changeDelivery(id, api.retryDelivery);
 
+  const handleResolveApproval = async (
+    id: string,
+    body: ResolveRoomApprovalRequest,
+  ): Promise<RoomApproval> => {
+    const resolved = await api.resolveApproval(id, body);
+    if (scopeId === getScopeId()) {
+      revision.current.approvals++;
+      setApprovals((prev) => prev.filter((a) => a.id !== id));
+    }
+    return resolved;
+  };
+
   const handleSavePeer = async (peer: PeerProfile) => {
     await api.updatePeer(peer.id, peer);
     await refreshAll();
@@ -1144,9 +1178,10 @@ export function useDesktopController(scopeId: number) {
     onWakeDaemon: () => changePower(api.wakeDaemon, true),
     refreshAll, refreshHarnesses, refreshFederation, applyHarnessesSnapshot,
     peers, peersLoading, peersError, visiblePeers, peersOnlineCount, peerAvatars, harnesses, sessions, federationStatus,
-    rooms, selectedRoomId, messages, deliveries, currentRoomGoal, roomStore, approvalAlerts,
+    rooms, selectedRoomId, messages, deliveries, currentRoomGoal, roomStore, approvalAlerts, approvals,
     roomRead: { ...roomRead, retry: refreshAll }, messageReads,
     handleUpdateRoom, handleDeleteRoom, handleCreateRoom, handleSendRoomMessage,
+    handleResolveApproval,
     handleCreateWorktree, handleSavePeer, handleDeletePeer,
     goals, selectedGoalId, handleControlGoal, handleDeleteGoal,
     commandLogs, activeRoomsCount, goalsAttentionCount, pendingPairCount,
