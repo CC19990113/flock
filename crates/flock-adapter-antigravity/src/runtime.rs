@@ -1640,6 +1640,7 @@ impl AntigravityRuntimeAdapter {
             delivered: true,
             defer_reason: None,
             direct_reply: outcome.reply_text,
+            token_usage: outcome.usage.as_ref().and_then(flock_core::TokenUsage::from_provider_json),
         })
     }
 
@@ -1858,6 +1859,7 @@ impl AntigravityRuntimeAdapter {
             delivered: true,
             defer_reason: None,
             direct_reply: None,
+            token_usage: None,
         }))
     }
 }
@@ -2425,6 +2427,7 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
                     delivered: false,
                     defer_reason: Some(reason.to_string()),
                     direct_reply: None,
+                    token_usage: None,
                 });
             };
             return self
@@ -2464,6 +2467,7 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
                     delivered: true,
                     defer_reason: None,
                     direct_reply: None,
+                    token_usage: None,
                 });
             }
 
@@ -2479,6 +2483,7 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
                     delivered: true,
                     defer_reason: None,
                     direct_reply: None,
+                    token_usage: None,
                 });
             }
 
@@ -2532,6 +2537,7 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
                             delivered: true,
                             defer_reason: None,
                             direct_reply: None,
+                            token_usage: None,
                         });
                     }
                     Err(FlockError::Internal(reason)) if reason == SIDECAR_DELIVERY_UNCERTAIN => {
@@ -2542,6 +2548,7 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
                             delivered: false,
                             defer_reason: Some(reason),
                             direct_reply: None,
+                            token_usage: None,
                         });
                     }
                     Err(err) => {
@@ -2595,6 +2602,7 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
                                     "Antigravity sidecar agentapi send-message failed: {err}"
                                 )),
                                 direct_reply: None,
+                                token_usage: None,
                             });
                         }
                     }
@@ -2641,6 +2649,7 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
                 delivered: false,
                 defer_reason: Some(defer_reason.to_string()),
                 direct_reply: None,
+                token_usage: None,
             });
         }
 
@@ -2667,6 +2676,7 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
                     .to_string(),
             ),
             direct_reply: None,
+            token_usage: None,
         })
     }
 
@@ -3215,6 +3225,7 @@ mod prompt_tests {
             hop_count: 0,
             attachments: Vec::new(),
             created_at: 1,
+            token_usage: None,
         }
     }
 

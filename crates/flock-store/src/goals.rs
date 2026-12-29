@@ -2025,6 +2025,7 @@ mod tests {
             default_cwd: None,
             worktree_id: None,
             peer_sessions: std::collections::HashMap::new(),
+            peer_models: std::collections::HashMap::new(),
         };
         let goal = Goal {
             id: goal_id.to_string(),
@@ -2551,6 +2552,7 @@ kind = "local"
                     hop_count: 0,
                     attachments: Vec::new(),
                     created_at: ts,
+                    token_usage: None,
                 })
                 .unwrap();
         }

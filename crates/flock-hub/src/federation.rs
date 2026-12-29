@@ -6986,6 +6986,7 @@ async fn handle_inbound_goal_dispatch(
         hop_count: 0,
         attachments: Vec::new(),
         created_at: now_unix_ms(),
+        token_usage: None,
     };
     state.store.insert_message(&msg)?;
     state.broadcast_ui(WsUiEvent::MessageCreated(msg.clone()));
@@ -7080,6 +7081,7 @@ async fn handle_inbound_goal_answer(
         hop_count: 0,
         attachments: Vec::new(),
         created_at: now_unix_ms(),
+        token_usage: None,
     };
     state.store.insert_message(&msg)?;
     state.broadcast_ui(WsUiEvent::MessageCreated(msg.clone()));
@@ -8088,6 +8090,7 @@ pub async fn handle_federation_push_event(
                 hop_count: message.as_ref().map(|m| m.hop_count).unwrap_or(0),
                 attachments: message.map(|m| m.attachments).unwrap_or_default(),
                 created_at: now_unix_ms(),
+                token_usage: None,
             };
             state.store.insert_message(&chat_msg)?;
             state.broadcast_ui(WsUiEvent::MessageCreated(chat_msg.clone()));

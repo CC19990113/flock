@@ -869,6 +869,119 @@ pub struct Attachment {
     pub text: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenUsage {
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub cache_read_tokens: u64,
+    #[serde(default)]
+    pub cache_write_tokens: u64,
+    #[serde(default)]
+    pub total_tokens: u64,
+    #[serde(default)]
+    pub estimated: bool,
+}
+
+impl TokenUsage {
+    pub fn is_zero(&self) -> bool {
+        self.input_tokens == 0
+            && self.output_tokens == 0
+            && self.cache_read_tokens == 0
+            && self.cache_write_tokens == 0
+            && self.total_tokens == 0
+    }
+
+    pub fn from_provider_json(val: &serde_json::Value) -> Option<Self> {
+        let obj = val.as_object()?;
+        let read_u64 = |keys: &[&str]| -> u64 {
+            for key in keys {
+                if let Some(v) = obj.get(*key) {
+                    if let Some(n) = v.as_u64() {
+                        return n;
+                    }
+                    if let Some(f) = v.as_f64()
+                        && f.is_finite()
+                        && f >= 0.0
+                    {
+                        return f.round() as u64;
+                    }
+                }
+            }
+            0
+        };
+        let input_tokens = read_u64(&["input_tokens", "prompt_tokens", "input"]);
+        let output_tokens = read_u64(&["output_tokens", "completion_tokens", "output"]);
+        let cache_read_tokens = read_u64(&[
+            "cache_read_input_tokens",
+            "cache_read_tokens",
+            "cached_tokens",
+            "cacheRead",
+        ]);
+        let cache_write_tokens = read_u64(&[
+            "cache_creation_input_tokens",
+            "cache_write_tokens",
+            "cacheWrite",
+        ]);
+        let explicit_total = read_u64(&["total_tokens", "total"]);
+        let computed_total = input_tokens
+            .saturating_add(output_tokens)
+            .saturating_add(cache_read_tokens)
+            .saturating_add(cache_write_tokens);
+        let total_tokens = if explicit_total > 0 {
+            explicit_total
+        } else {
+            computed_total
+        };
+        let usage = Self {
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_write_tokens,
+            total_tokens,
+            estimated: false,
+        };
+        (!usage.is_zero()).then_some(usage)
+    }
+
+    pub fn estimate_from_text(input: &str, output: &str) -> Self {
+        let estimate_tokens = |text: &str| -> u64 {
+            let chars = text.chars().count() as u64;
+            if chars == 0 {
+                0
+            } else {
+                chars.div_ceil(4)
+            }
+        };
+        let input_tokens = estimate_tokens(input);
+        let output_tokens = estimate_tokens(output);
+        Self {
+            input_tokens,
+            output_tokens,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            total_tokens: input_tokens.saturating_add(output_tokens),
+            estimated: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomTokenUsageSummary {
+    pub room_id: String,
+    pub message_count: usize,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub total_tokens: u64,
+    pub estimated_count: usize,
+    #[serde(default)]
+    pub by_peer: std::collections::BTreeMap<String, TokenUsage>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Room {
     pub id: String,
@@ -889,6 +1002,8 @@ pub struct Room {
     pub worktree_id: Option<String>,
     #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
     pub peer_sessions: std::collections::HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub peer_models: std::collections::HashMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -903,6 +1018,8 @@ pub struct CreateRoomRequest {
     pub worktree_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub create_worktree: Option<CreateWorktreeRequest>,
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub peer_models: std::collections::HashMap<String, String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1063,6 +1180,8 @@ pub struct ChatMessage {
     #[serde(default)]
     pub attachments: Vec<Attachment>,
     pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_usage: Option<TokenUsage>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2471,5 +2590,75 @@ elicitation_policy = "deny_all"
         assert!(encoded.contains("\"model\":\"openai/gpt-5\""));
         let decoded: TargetRoute = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, route_with_model);
+    }
+
+    #[test]
+    fn token_usage_provider_json_and_estimation() {
+        assert!(TokenUsage::default().is_zero());
+        assert_eq!(TokenUsage::from_provider_json(&serde_json::json!({})), None);
+        assert_eq!(
+            TokenUsage::from_provider_json(&serde_json::json!({ "input_tokens": 0, "output_tokens": 0 })),
+            None
+        );
+        assert_eq!(TokenUsage::from_provider_json(&serde_json::json!("bad")), None);
+
+        // Anthropic / Pi / standard snake_case keys
+        let u1 = TokenUsage::from_provider_json(&serde_json::json!({
+            "input_tokens": 120,
+            "output_tokens": 45,
+            "cache_read_input_tokens": 30,
+            "cache_creation_input_tokens": 15,
+        }))
+        .unwrap();
+        assert_eq!(u1.input_tokens, 120);
+        assert_eq!(u1.output_tokens, 45);
+        assert_eq!(u1.cache_read_tokens, 30);
+        assert_eq!(u1.cache_write_tokens, 15);
+        assert_eq!(u1.total_tokens, 210);
+        assert!(!u1.estimated);
+        assert!(!u1.is_zero());
+
+        // OpenAI / camelCase aliases with explicit total
+        let u2 = TokenUsage::from_provider_json(&serde_json::json!({
+            "prompt_tokens": 50,
+            "completion_tokens": 25,
+            "cached_tokens": 10,
+            "cacheWrite": 5,
+            "total": 99
+        }))
+        .unwrap();
+        assert_eq!(u2.input_tokens, 50);
+        assert_eq!(u2.output_tokens, 25);
+        assert_eq!(u2.cache_read_tokens, 10);
+        assert_eq!(u2.cache_write_tokens, 5);
+        assert_eq!(u2.total_tokens, 99);
+        assert!(!u2.estimated);
+
+        // Short aliases input/output/cacheRead/total_tokens
+        let u3 = TokenUsage::from_provider_json(&serde_json::json!({
+            "input": 10,
+            "output": 20,
+            "cacheRead": 5,
+            "total_tokens": 35
+        }))
+        .unwrap();
+        assert_eq!(u3.input_tokens, 10);
+        assert_eq!(u3.output_tokens, 20);
+        assert_eq!(u3.cache_read_tokens, 5);
+        assert_eq!(u3.cache_write_tokens, 0);
+        assert_eq!(u3.total_tokens, 35);
+
+        // Estimation from UTF-8 text (chars / 4 rounded up)
+        let est = TokenUsage::estimate_from_text("你好世界!", "abcd1234");
+        assert!(est.estimated);
+        assert_eq!(est.input_tokens, 2);
+        assert_eq!(est.output_tokens, 2);
+        assert_eq!(est.total_tokens, 4);
+        assert_eq!(est.cache_read_tokens, 0);
+        assert_eq!(est.cache_write_tokens, 0);
+
+        let empty_est = TokenUsage::estimate_from_text("", "");
+        assert!(empty_est.is_zero());
+        assert!(empty_est.estimated);
     }
 }

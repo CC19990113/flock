@@ -1224,6 +1224,7 @@ echo '{"type":"result","is_error":false,"result":"Reply from claude CLI","sessio
         hop_count: 1,
         attachments: Vec::new(),
         created_at: now_unix_ms(),
+        token_usage: None,
     };
 
     // AppOnly defers cleanly explaining Claude.app has no external window injection protocol
@@ -1370,6 +1371,7 @@ echo '{"type":"result","is_error":false,"result":"Reply from claude CLI","sessio
                 hop_count: 2,
                 attachments: Vec::new(),
                 created_at: now_unix_ms() + 10_000,
+                token_usage: None,
             },
         )
         .await;
@@ -1468,6 +1470,7 @@ echo '{{"type":"result","is_error":false,"result":"Finished","session_id":"claud
         hop_count: 1,
         attachments: Vec::new(),
         created_at: now_unix_ms(),
+        token_usage: None,
     };
 
     let rt_task = Arc::clone(&runtime);
@@ -1671,6 +1674,7 @@ exit 1
             hop_count: 0,
             attachments: vec![],
             created_at: now_unix_ms(),
+            token_usage: None,
         }],
         caller_workspace: None,
         is_new_session: true,

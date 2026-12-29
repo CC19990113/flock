@@ -881,6 +881,7 @@ impl HarnessRuntimeAdapter for CodexRuntimeAdapter {
                         .to_string(),
                 ),
                 direct_reply: None,
+                token_usage: None,
             });
         }
 
@@ -891,6 +892,7 @@ impl HarnessRuntimeAdapter for CodexRuntimeAdapter {
                 delivered: false,
                 defer_reason: Some("Codex CLI (`codex`) binary not found".to_string()),
                 direct_reply: None,
+                token_usage: None,
             });
         };
 
@@ -910,6 +912,7 @@ impl HarnessRuntimeAdapter for CodexRuntimeAdapter {
                     req.session_key
                 )),
                 direct_reply: None,
+                token_usage: None,
             });
         };
 
@@ -1048,6 +1051,7 @@ impl HarnessRuntimeAdapter for CodexRuntimeAdapter {
             delivered: true,
             defer_reason: None,
             direct_reply,
+            token_usage: None,
         })
     }
 
@@ -1289,6 +1293,7 @@ mod tests {
                 hop_count: 1,
                 attachments: Vec::new(),
                 created_at: 1,
+                token_usage: None,
             }],
             caller_workspace: None,
             is_new_session: false,

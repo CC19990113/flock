@@ -118,6 +118,7 @@ fn sample_msg(id: &str, room_id: &str, from_peer: &str, content: &str) -> ChatMe
         hop_count: 0,
         attachments: Vec::new(),
         created_at: now_unix_ms(),
+        token_usage: None,
     }
 }
 
@@ -526,6 +527,7 @@ async fn runtime_create_session_inject_prompt_and_echo_safe_turn_completed() {
         hop_count: 1,
         attachments: Vec::new(),
         created_at: now_unix_ms(),
+        token_usage: None,
     };
     store.insert_message(&outbound_via_flock_send).unwrap();
     adapter

@@ -211,6 +211,7 @@ fn chat_msg(room_id: &str, content: &str) -> ChatMessage {
         hop_count: 0,
         attachments: Vec::new(),
         created_at: now_unix_ms(),
+        token_usage: None,
     }
 }
 
@@ -1591,6 +1592,7 @@ async fn antigravity_stop_fallback_wakes_muse_poller_and_dedupes_flock_send() {
         hop_count: 0,
         attachments: Vec::new(),
         created_at: now_unix_ms() - 20,
+        token_usage: None,
     };
     node.state.store.insert_message(&in_b).unwrap();
     let turn_start_b = now_unix_ms() - 10;
@@ -1625,6 +1627,7 @@ async fn antigravity_stop_fallback_wakes_muse_poller_and_dedupes_flock_send() {
             hop_count: 1,
             attachments: Vec::new(),
             created_at: now_unix_ms(),
+            token_usage: None,
         })
         .unwrap();
     std::fs::write(
@@ -1678,6 +1681,7 @@ async fn work_record_enforces_room_ownership_on_http_and_rpc() {
         hop_count: 0,
         attachments: Vec::new(),
         created_at: now_unix_ms(),
+        token_usage: None,
     };
     node.state.store.insert_message(&private_msg).unwrap();
 
@@ -1705,6 +1709,7 @@ async fn work_record_enforces_room_ownership_on_http_and_rpc() {
         hop_count: 1,
         attachments: Vec::new(),
         created_at: now_unix_ms(),
+        token_usage: None,
     };
     node.state.store.insert_message(&msg_a).unwrap();
 
@@ -2422,6 +2427,7 @@ fn insert_cloud_delivery(
         hop_count: 1,
         attachments: Vec::new(),
         created_at: now,
+        token_usage: None,
     };
     store.insert_message(&msg).unwrap();
     let delivery = flock_core::DeliveryRecord {
@@ -2857,6 +2863,7 @@ async fn cloud_reply_succeeds_to_original_participant_existing_session() {
         hop_count: 1,
         attachments: Vec::new(),
         created_at: now_unix_ms() - 10_000,
+        token_usage: None,
     };
     node.state.store.insert_message(&origin_msg).unwrap();
     node.state
@@ -3011,6 +3018,7 @@ async fn cloud_reply_rejects_unowned_or_missing_or_non_opt_in_room_with_403() {
             hop_count: 1,
             attachments: Vec::new(),
             created_at: now_unix_ms() - 10_000,
+            token_usage: None,
         })
         .unwrap();
     let unowned_resp = node
@@ -3081,6 +3089,7 @@ async fn cloud_reply_rejects_unowned_or_missing_or_non_opt_in_room_with_403() {
             hop_count: 1,
             attachments: Vec::new(),
             created_at: now_unix_ms() - 10_000,
+            token_usage: None,
         })
         .unwrap();
     let no_opt_resp = node
@@ -3137,6 +3146,7 @@ async fn cloud_reply_rejects_non_participant_peer_and_other_cloud_peers_with_403
         hop_count: 1,
         attachments: Vec::new(),
         created_at: now_unix_ms() - 10_000,
+        token_usage: None,
     };
     node.state.store.insert_message(&msg).unwrap();
     node.state
@@ -3255,6 +3265,7 @@ async fn cloud_reply_rejects_new_session_and_missing_session_without_waiter_then
         hop_count: 1,
         attachments: Vec::new(),
         created_at: now_unix_ms() - 10_000,
+        token_usage: None,
     };
     node.state.store.insert_message(&msg).unwrap();
     node.state
@@ -3378,6 +3389,7 @@ async fn cloud_reply_rejects_spoofed_from_peer_and_non_federation_auth_with_403(
         hop_count: 1,
         attachments: Vec::new(),
         created_at: now_unix_ms() - 10_000,
+        token_usage: None,
     };
     node.state.store.insert_message(&msg).unwrap();
     node.state
@@ -3516,6 +3528,7 @@ async fn cloud_peer_ttl_is_5m_and_other_federation_endpoints_mark_online() {
             hop_count: 0,
             attachments: Vec::new(),
             created_at: now_unix_ms() - 10,
+            token_usage: None,
         })
         .unwrap();
     node2
@@ -3997,6 +4010,7 @@ async fn cloud_reply_sets_fallback_to_new_for_unresumable_app_only_and_dispatche
                 delivered: true,
                 defer_reason: None,
                 direct_reply: None,
+                token_usage: None,
             })
         }
     }
@@ -4105,6 +4119,7 @@ async fn cloud_reply_sets_fallback_to_new_for_unresumable_app_only_and_dispatche
         hop_count: 1,
         attachments: Vec::new(),
         created_at: now_unix_ms() - 5_000,
+        token_usage: None,
     };
     node.state.store.insert_message(&agy_msg).unwrap();
     node.state
@@ -4219,6 +4234,7 @@ async fn cloud_reply_sets_fallback_to_new_for_unresumable_app_only_and_dispatche
         hop_count: 1,
         attachments: Vec::new(),
         created_at: now_unix_ms() - 5_000,
+        token_usage: None,
     };
     node.state.store.insert_message(&res_msg).unwrap();
     node.state

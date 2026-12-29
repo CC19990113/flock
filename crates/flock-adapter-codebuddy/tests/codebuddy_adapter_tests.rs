@@ -1212,6 +1212,7 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
                 attachments: vec![],
                 reply_to: None,
                 created_at: now_unix_ms(),
+                token_usage: None,
             }],
             caller_workspace: Some(sb.home.to_string_lossy().into_owned()),
             is_new_session: true,
@@ -1300,6 +1301,7 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
                     attachments: vec![],
                     reply_to: None,
                     created_at: now_unix_ms() + 10_000,
+                    token_usage: None,
                 },
             )
             .await;

@@ -1089,6 +1089,7 @@ echo {"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"R
         hop_count: 1,
         attachments: Vec::new(),
         created_at: now_unix_ms(),
+        token_usage: None,
     };
     let out1 = runtime
         .dispatch(AdapterDispatchRequest {
@@ -1143,6 +1144,7 @@ echo {"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"R
                 hop_count: 2,
                 attachments: Vec::new(),
                 created_at: now_unix_ms() + 10_000,
+                token_usage: None,
             },
         )
         .await;
@@ -1265,6 +1267,7 @@ echo {"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"F
         hop_count: 1,
         attachments: Vec::new(),
         created_at: now_unix_ms(),
+        token_usage: None,
     };
 
     let rt_task = Arc::clone(&runtime);

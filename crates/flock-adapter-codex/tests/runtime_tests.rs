@@ -62,6 +62,7 @@ fn msg(room: &str) -> ChatMessage {
         hop_count: 1,
         attachments: Vec::new(),
         created_at: now_unix_ms(),
+        token_usage: None,
     }
 }
 

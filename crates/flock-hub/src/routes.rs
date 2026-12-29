@@ -23,7 +23,7 @@ use flock_core::{
     HarnessActionRequest, HarnessDetection, HealthResponse, MessageSearchHit,
     MessageWorkRecordResponse, PeerEndpoint, PeerProfile, PeerStatusSummary,
     ResolveRoomApprovalRequest, Room, RoomApproval, RoomApprovalStatus, RoomDeletedPayload,
-    RunState, SendMessageRequest, SendMessageResponse, SessionFilter, SessionGraphSetupResponse,
+    RoomTokenUsageSummary, RunState, SendMessageRequest, SendMessageResponse, SessionFilter, SessionGraphSetupResponse,
     SessionGraphSourceDiscovery, SessionGraphSyncRequest, SleepStatusPayload, StatusResponse,
     UpdateRoomRequest, WorkRecordStep, WorkStepKind, WorktreeArtifactMode,
     WorktreeArtifactRecord, WorktreeCowBackend, WorktreeRecord, WsUiEvent, now_unix_ms,
@@ -326,6 +326,38 @@ fn canonicalize_room_members(
     Ok(members)
 }
 
+fn canonicalize_room_peer_models(
+    state: &Arc<HubState>,
+    raw_models: &std::collections::HashMap<String, String>,
+) -> flock_core::Result<std::collections::HashMap<String, String>> {
+    let mut normalized = std::collections::HashMap::new();
+    for (raw_peer, raw_model) in raw_models {
+        let Some(model) = flock_core::validate_model_override(Some(raw_model))? else {
+            continue;
+        };
+        let peer_token = raw_peer.trim();
+        if peer_token.is_empty() {
+            return Err(FlockError::InvalidRequest(
+                "peer_models key cannot be empty".to_string(),
+            ));
+        }
+        let peer = state
+            .store
+            .resolve_peer(peer_token)?
+            .ok_or_else(|| FlockError::NotFound(format!("unknown peer '{raw_peer}'")))?;
+        if matches!(peer.endpoint, PeerEndpoint::Local)
+            && !peer.harness_kind.supports_cli_model_override()
+        {
+            return Err(FlockError::InvalidRequest(format!(
+                "peer '{}' ({}) does not support per-invocation model override",
+                peer.id, peer.harness_kind
+            )));
+        }
+        normalized.insert(peer.id, model);
+    }
+    Ok(normalized)
+}
+
 async fn create_worktree_inline(
     state: &Arc<HubState>,
     req: flock_core::CreateWorktreeRequest,
@@ -409,6 +441,7 @@ pub async fn create_room(
     Json(req): Json<CreateRoomRequest>,
 ) -> ApiResult<Room> {
     let members = canonicalize_room_members(&state, &req.members)?;
+    let peer_models = canonicalize_room_peer_models(&state, &req.peer_models)?;
     let requested_worktree_id = req
         .worktree_id
         .as_deref()
@@ -450,6 +483,12 @@ pub async fn create_room(
         default_cwd.as_deref(),
         worktree_id.as_deref(),
     )?;
+    if !peer_models.is_empty() {
+        room = state
+            .store
+            .set_room_peer_models(&room.id, &peer_models)?
+            .ok_or_else(|| FlockError::NotFound(format!("unknown room '{}'", room.id)))?;
+    }
     if let Some(record) = inline_worktree.as_mut() {
         record.room_id = Some(room.id.clone());
         state.store.upsert_worktree(record)?;
@@ -478,6 +517,11 @@ pub async fn update_room(
         .members
         .as_deref()
         .map(|members| canonicalize_room_members(&state, members))
+        .transpose()?;
+    let canonical_peer_models = req
+        .peer_models
+        .as_ref()
+        .map(|models| canonicalize_room_peer_models(&state, models))
         .transpose()?;
     let canonical_opt_in = if let Some(ref peers) = req.cloud_opt_in_peers {
         let mut canonical = Vec::with_capacity(peers.len());
@@ -528,6 +572,12 @@ pub async fn update_room(
             .set_room_cloud_opt_in_peers(&id, &canonical)?
             .ok_or_else(|| FlockError::NotFound(format!("unknown room '{id}'")))?;
     }
+    if let Some(models) = canonical_peer_models {
+        state
+            .store
+            .set_room_peer_models(&id, &models)?
+            .ok_or_else(|| FlockError::NotFound(format!("unknown room '{id}'")))?;
+    }
     let room = state
         .store
         .get_room(&id)?
@@ -571,6 +621,18 @@ pub async fn get_room_messages(
         "room": room,
         "messages": messages,
     })))
+}
+
+pub async fn get_room_usage(
+    Path(id): Path<String>,
+    State(state): State<Arc<HubState>>,
+) -> ApiResult<RoomTokenUsageSummary> {
+    let _room = state
+        .store
+        .get_room(&id)?
+        .ok_or_else(|| FlockError::NotFound(format!("unknown room '{id}'")))?;
+    let summary = state.store.room_token_usage(&id)?;
+    Ok(Json(summary))
 }
 
 #[derive(Debug, Deserialize)]
