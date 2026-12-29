@@ -46,7 +46,10 @@ export const RoomRow = memo(function RoomRow({
 }: RoomRowProps) {
   const title = room.title?.trim() || labels.untitledRoom;
   const compactTime = formatCompactTime(room.updated_at, locale);
-  const agents = getRoomAgentSummary(room, peerLookup, 3);
+  const agents = getRoomAgentSummary(room, peerLookup, 5);
+  const fullAgentLabel = agents.allIds
+    .map((id) => peerLookup.get(id)?.display_name?.trim() || id)
+    .join(", ");
   const pinLabel = pinned ? labels.unpinRoom : labels.pinRoom;
 
   return (
@@ -102,48 +105,45 @@ export const RoomRow = memo(function RoomRow({
           )}
         </div>
 
-        {/* Row 2: Stacked agent avatars (max 3 + +N) + short agent label. NO room_id! */}
+        {/* Row 2: Stacked agent avatars only (max 5 + +N). NO room_id, NO text labels! */}
         <div
           className="flex w-full min-w-0 items-center justify-start gap-2"
           style={{ paddingLeft: 18 }}
         >
           {agents.visibleIds.length > 0 ? (
-            <>
-              <span
-                data-avatar-stack=""
-                className="flex shrink-0 items-center justify-start"
-                aria-hidden="true"
-              >
-                {agents.visibleIds.map((peerId, index) => {
-                  const peer = peerLookup.get(peerId);
-                  return (
-                    <span
-                      key={peerId}
-                      style={{ marginLeft: index === 0 ? 0 : -6 }}
-                      className="inline-flex h-[18px] w-[18px] shrink-0 items-center justify-center overflow-hidden rounded-full bg-card ring-[1.5px] ring-sidebar"
-                    >
-                      <PeerAvatar
-                        peerId={peerId}
-                        harnessKind={peer?.harness_kind}
-                        avatarUrl={peerAvatars?.[peerId]}
-                        size={16}
-                      />
-                    </span>
-                  );
-                })}
-                {agents.overflowCount > 0 && (
+            <span
+              data-avatar-stack=""
+              role="img"
+              aria-label={fullAgentLabel}
+              title={fullAgentLabel}
+              className="flex shrink-0 items-center justify-start"
+            >
+              {agents.visibleIds.map((peerId, index) => {
+                const peer = peerLookup.get(peerId);
+                return (
                   <span
-                    style={{ marginLeft: -6 }}
-                    className="inline-flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-full bg-secondary px-1 text-[9px] font-semibold tabular-nums text-muted-foreground ring-[1.5px] ring-sidebar"
+                    key={peerId}
+                    style={{ marginLeft: index === 0 ? 0 : -6 }}
+                    className="inline-flex h-[18px] w-[18px] shrink-0 items-center justify-center overflow-hidden rounded-full bg-card ring-[1.5px] ring-sidebar"
                   >
-                    +{agents.overflowCount}
+                    <PeerAvatar
+                      peerId={peerId}
+                      harnessKind={peer?.harness_kind}
+                      avatarUrl={peerAvatars?.[peerId]}
+                      size={16}
+                    />
                   </span>
-                )}
-              </span>
-              <span className="min-w-0 flex-1 truncate text-left text-[11px] leading-none text-muted-foreground">
-                {agents.shortLabel}
-              </span>
-            </>
+                );
+              })}
+              {agents.overflowCount > 0 && (
+                <span
+                  style={{ marginLeft: -6 }}
+                  className="inline-flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-full bg-secondary px-1 text-[9px] font-semibold tabular-nums text-muted-foreground ring-[1.5px] ring-sidebar"
+                >
+                  +{agents.overflowCount}
+                </span>
+              )}
+            </span>
           ) : (
             <span className="text-[11px] leading-none text-muted-foreground/75">
               {labels.noAgents}

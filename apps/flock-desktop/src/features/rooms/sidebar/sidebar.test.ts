@@ -1,4 +1,7 @@
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
+import { TooltipProvider } from "@/components/ui/Tooltip";
 import type {
   ApprovalBlockedPayload,
   DeliveryRecord,
@@ -6,6 +9,7 @@ import type {
   Room,
   SessionRef,
 } from "../../../types";
+import { getSidebarMessages } from "./messages";
 import {
   GENERAL_WORKSPACE_KEY,
   deriveRoomStatusIndex,
@@ -15,6 +19,8 @@ import {
   groupRoomsByWorkspace,
   normalizeWorkspacePath,
 } from "./model";
+import { RoomRow } from "./RoomRow";
+import { RoomsSidebar } from "./RoomsSidebar";
 
 function makeRoom(overrides: Partial<Room> & { id: string }): Room {
   return {
@@ -225,5 +231,104 @@ describe("sidebar/model", () => {
     expect(formatCompactTime(now - 5 * 60_000, "en", now)).toBe("5m");
     expect(formatCompactTime(now - 3 * 3600_000, "zh-CN", now)).toBe("3时");
     expect(formatCompactTime(now - 2 * 86400_000, "en", now)).toBe("2d");
+  });
+});
+
+describe("sidebar components (SSR)", () => {
+  it("centers the top New Conversation button icon and label in RoomsSidebar", () => {
+    const html = renderToStaticMarkup(
+      createElement(
+        TooltipProvider,
+        null,
+        createElement(RoomsSidebar, {
+          rooms: [],
+          selectedRoomId: "",
+          peers: [],
+          locale: "zh-CN",
+          onSelectRoom: () => undefined,
+          onCreateRoom: () => undefined,
+        }),
+      ),
+    );
+    const newRoomBtnMatch = html.match(/<button[^>]*>[\s\S]*?新建对话[\s\S]*?<\/button>/);
+    expect(newRoomBtnMatch).not.toBeNull();
+    expect(newRoomBtnMatch![0]).toContain("justify-center");
+    expect(newRoomBtnMatch![0]).not.toContain("justify-start");
+  });
+
+  it("renders only stacked agent avatars (max 5 + +N) in RoomRow row 2 with accessible full list", () => {
+    const peers: PeerStatusSummary[] = [
+      { id: "chatgpt", display_name: "ChatGPT" } as PeerStatusSummary,
+      { id: "claude", display_name: "Claude" } as PeerStatusSummary,
+      { id: "gemini", display_name: "Gemini" } as PeerStatusSummary,
+      { id: "kimi", display_name: "Kimi" } as PeerStatusSummary,
+      { id: "grok", display_name: "Grok" } as PeerStatusSummary,
+      { id: "qoder", display_name: "Qoder" } as PeerStatusSummary,
+    ];
+    const peerLookup = new Map(peers.map((p) => [p.id, p]));
+    const labels = getSidebarMessages("zh-CN");
+
+    const sixAgentRoom = makeRoom({
+      id: "r-6",
+      title: "Architecture",
+      members: ["human", "chatgpt", "claude", "gemini", "kimi", "grok", "qoder"],
+    });
+    const html6 = renderToStaticMarkup(
+      createElement(
+        TooltipProvider,
+        null,
+        createElement(RoomRow, {
+          room: sixAgentRoom,
+          active: false,
+          pinned: false,
+          statusTone: "idle",
+          locale: "zh-CN",
+          labels,
+          peerLookup,
+          onSelect: () => undefined,
+          onTogglePin: () => undefined,
+        }),
+      ),
+    );
+
+    const expectedFull = "ChatGPT, Claude, Gemini, Kimi, Grok, Qoder";
+    expect(html6).toContain("data-avatar-stack=\"\"");
+    expect(html6).toContain(`title="${expectedFull}"`);
+    expect(html6).toContain(`aria-label="${expectedFull}"`);
+    expect(html6).toContain("+1");
+    expect(html6).not.toContain("ChatGPT, Claude +4");
+    expect(html6).not.toContain("ChatGPT, Claude +3");
+    // Ensure no shortLabel text node appears outside attributes
+    const stackEnd = html6.indexOf("+1</span></span>");
+    expect(stackEnd).toBeGreaterThan(-1);
+    const afterStack = html6.slice(stackEnd, html6.indexOf("</button>", stackEnd));
+    expect(afterStack).not.toContain("ChatGPT");
+    expect(afterStack).not.toContain("Claude");
+
+    const fiveAgentRoom = makeRoom({
+      id: "r-5",
+      title: "Sprint",
+      members: ["chatgpt", "claude", "gemini", "kimi", "grok"],
+    });
+    const html5 = renderToStaticMarkup(
+      createElement(
+        TooltipProvider,
+        null,
+        createElement(RoomRow, {
+          room: fiveAgentRoom,
+          active: false,
+          pinned: false,
+          statusTone: "idle",
+          locale: "zh-CN",
+          labels,
+          peerLookup,
+          onSelect: () => undefined,
+          onTogglePin: () => undefined,
+        }),
+      ),
+    );
+    expect(html5).toContain('aria-label="ChatGPT, Claude, Gemini, Kimi, Grok"');
+    expect(html5).not.toContain("+1");
+    expect(html5).not.toContain("ChatGPT, Claude +3");
   });
 });

@@ -274,7 +274,7 @@ export function RoomsSidebar({
             title={canCreate ? undefined : labels.offlineTooltip}
             onClick={() => (onCreateRoom ? onCreateRoom() : onCreateRoomInWorkspace?.(""))}
             className={cn(
-              "h-8 w-full justify-start gap-2 rounded-lg font-medium",
+              "h-8 w-full justify-center gap-2 rounded-lg font-medium",
               "bg-primary/[0.1] text-foreground hover:bg-primary/[0.16]",
               "border border-primary/15 shadow-none",
             )}

@@ -141,6 +141,24 @@ describe("composer v2 model", () => {
     expect(buildTargetRoutes(["codex"], room, { codex: { kind: "auto" } }, { codex: "o3" }, "gpt-5.4")).toEqual([
       { peer_id: "codex", session_strategy: { kind: "auto" }, model: "o3" },
     ]);
+
+    const roomWithModels: ComposerV2Room = {
+      ...room,
+      peer_models: {
+        codex: "gpt-5.3-codex",
+        claude: "   ",
+        gemini: null,
+      },
+    };
+    expect(buildTargetRoutes(["codex", "claude", "gemini"], roomWithModels)).toEqual([
+      { peer_id: "codex", session_strategy: { kind: "existing", session_id: "sess-codex-1" }, model: "gpt-5.3-codex" },
+      { peer_id: "claude", session_strategy: { kind: "new", cwd: "/workspace/flock" } },
+      { peer_id: "gemini", session_strategy: { kind: "new", cwd: "/workspace/flock" } },
+    ]);
+    expect(buildTargetRoutes(["codex", "claude"], roomWithModels, {}, { codex: "o4-mini" }, "fallback-m")).toEqual([
+      { peer_id: "codex", session_strategy: { kind: "existing", session_id: "sess-codex-1" }, model: "o4-mini" },
+      { peer_id: "claude", session_strategy: { kind: "new", cwd: "/workspace/flock" }, model: "fallback-m" },
+    ]);
   });
 
   it("guards Enter sends during IME composition and prioritizes autocomplete navigation", () => {
@@ -251,7 +269,7 @@ describe("composer v2 model", () => {
 });
 
 describe("composer v2 components (SSR)", () => {
-  it("renders floating island composer with max-w-[800px], bottom glow line, embedded send button, and zero cwd controls", () => {
+  it("renders floating island composer with max-w-[800px], U-border, embedded send button, no model selector, and zero cwd controls", () => {
     const html = renderToStaticMarkup(createElement(RoomComposerV2, {
       peers,
       room,
@@ -260,8 +278,10 @@ describe("composer v2 components (SSR)", () => {
       locale: "zh",
     }));
     expect(html).toContain("max-w-[800px]");
+    expect(html).toContain("flock-composer-u-border");
+    expect(html).not.toContain("inset-x-4 bottom-0");
+    expect(html).not.toContain('aria-label="模型"');
     expect(html).toContain("#4f5ee8");
-    expect(html).toContain("#a855f7");
     expect(html).toContain("bg-card");
     expect(html).toContain("aria-label=\"发送\"");
     expect(html).toContain("投递中");
@@ -508,7 +528,7 @@ describe("composer v2 components (SSR)", () => {
     }));
     expect(html).toContain('aria-label="选择 Agent 提及"');
     expect(html).toContain("全员");
-    expect(html).toContain('aria-label="模型"');
+    expect(html).not.toContain('aria-label="模型"');
     expect(html).not.toContain("使用自定义模型");
   });
 
