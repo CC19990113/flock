@@ -27,18 +27,41 @@ select {
   color: inherit;
 }
 
+/* Circular View Transition reveal for theme toggle (aligned with apps/flock-docs). */
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+::view-transition-old(root) {
+  z-index: 1;
+}
+::view-transition-new(root) {
+  z-index: 9999;
+}
+[data-theme="dark"]::view-transition-old(root) {
+  z-index: 9999;
+}
+[data-theme="dark"]::view-transition-new(root) {
+  z-index: 1;
+}
+
 /* Also stop legacy animations with fixed durations and infinite iterations. */
 :root[data-motion="reduce"],
 :root[data-motion="reduce"] *,
 :root[data-motion="reduce"] *::before,
-:root[data-motion="reduce"] *::after {
+:root[data-motion="reduce"] *::after,
+:root[data-motion="reduce"]::view-transition-old(root),
+:root[data-motion="reduce"]::view-transition-new(root) {
   animation: none !important;
   transition: none !important;
   scroll-behavior: auto !important;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after {
+  *, *::before, *::after,
+  ::view-transition-old(root),
+  ::view-transition-new(root) {
     animation: none !important;
     transition: none !important;
     scroll-behavior: auto !important;

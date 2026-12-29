@@ -1,5 +1,14 @@
 import React, { useState } from "react";
 import { Target, User } from "lucide-react";
+import antigravityAvatar from "../../assets/harnesses/antigravity.png";
+import chatgptAvatar from "../../assets/harnesses/chatgpt.png";
+import claudeAvatar from "../../assets/harnesses/claude.png";
+import codebuddyAvatar from "../../assets/harnesses/codebuddy.png";
+import dshAvatar from "../../assets/harnesses/dsh.png";
+import grokAvatar from "../../assets/harnesses/grok.png";
+import kimiAvatar from "../../assets/harnesses/kimi.png";
+import qoderAvatar from "../../assets/harnesses/qoder.png";
+import zcodeAvatar from "../../assets/harnesses/zcode.png";
 import { getHarnessMeta } from "../../harnesses";
 import type { HarnessKind } from "../../types";
 import type { PeerIdentityProps } from "./index";
@@ -11,6 +20,18 @@ export interface PeerAvatarProps {
   size?: number;
   isHuman?: boolean;
 }
+
+const HARNESS_AVATAR: Partial<Record<HarnessKind, string>> = {
+  antigravity: antigravityAvatar,
+  dsh_desktop: dshAvatar,
+  chatgpt: chatgptAvatar,
+  claude: claudeAvatar,
+  grok: grokAvatar,
+  codebuddy_cn: codebuddyAvatar,
+  zcode: zcodeAvatar,
+  qoder: qoderAvatar,
+  kimi: kimiAvatar,
+};
 
 const HARNESS_MONOGRAM: Record<HarnessKind, string> = {
   antigravity: "AG",
@@ -26,8 +47,11 @@ const HARNESS_MONOGRAM: Record<HarnessKind, string> = {
   cloud: "CP",
 };
 
-export const PeerAvatar: React.FC<PeerAvatarProps> = props => (
-  <Avatar key={props.avatarUrl} {...props} />
+export const PeerAvatar: React.FC<PeerAvatarProps> = (props) => (
+  <Avatar
+    key={`${props.avatarUrl ?? ""}|${props.harnessKind ?? ""}|${props.peerId}|${props.isHuman ? "1" : "0"}`}
+    {...props}
+  />
 );
 
 function Avatar({
@@ -38,6 +62,7 @@ function Avatar({
   isHuman = false,
 }: PeerAvatarProps) {
   const [imgFailed, setImgFailed] = useState(false);
+  const [bundledFailed, setBundledFailed] = useState(false);
 
   if (avatarUrl && !imgFailed) {
     return (
@@ -50,6 +75,7 @@ function Avatar({
           src={avatarUrl}
           alt={peerId}
           className="peer-avatar-img"
+          draggable={false}
           onError={() => setImgFailed(true)}
         />
       </span>
@@ -82,7 +108,32 @@ function Avatar({
     );
   }
 
-  const meta = getHarnessMeta(harnessKind ?? peerId);
+  const primaryMeta = getHarnessMeta(harnessKind ?? peerId);
+  const meta =
+    primaryMeta.kind === "remote" && harnessKind != null
+      ? getHarnessMeta(peerId)
+      : primaryMeta;
+  const bundledAvatar = HARNESS_AVATAR[meta.kind];
+
+  if (bundledAvatar && !bundledFailed) {
+    return (
+      <span
+        className="peer-avatar has-img"
+        style={{ width: size, height: size }}
+        title={peerId}
+        aria-hidden="true"
+      >
+        <img
+          src={bundledAvatar}
+          alt={peerId}
+          className="peer-avatar-img"
+          draggable={false}
+          onError={() => setBundledFailed(true)}
+        />
+      </span>
+    );
+  }
+
   const monogram =
     meta.kind !== "remote"
       ? HARNESS_MONOGRAM[meta.kind]

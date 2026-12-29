@@ -77,9 +77,11 @@
 
 .section {
   margin: 0;
-  padding: var(--space-12);
+  padding: var(--space-16);
   border-radius: var(--radius-card);
   border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-sm);
   gap: var(--space-8);
 }
 
@@ -95,9 +97,9 @@
   flex: 1 1 10em;
   min-width: 0;
   min-height: var(--control-min-height);
-  padding-inline: var(--space-8);
+  padding-inline: var(--space-12);
   border: 1px solid var(--border-control);
-  border-radius: var(--radius-btn);
+  border-radius: 10px;
   background: var(--bg-surface);
 }
 
@@ -120,14 +122,42 @@
   grid-template-columns: auto minmax(0, 1fr);
   align-items: start;
   gap: var(--space-8);
-  padding: var(--space-8);
+  padding: var(--space-12);
   border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-btn);
+  border-radius: 12px;
+  background: var(--bg-surface);
+  transition: border-color 140ms ease, background 140ms ease, box-shadow 140ms ease;
+}
+
+.source:hover {
+  border-color: var(--border-strong);
+  box-shadow: var(--shadow-sm);
 }
 
 .source:has(:checked) {
   border-color: var(--accent);
-  background: var(--bg-subtle);
+  background: var(--accent-soft);
+}
+
+.docsLink {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 9999px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  color: var(--accent);
+  font-size: var(--text-xs);
+  font-weight: 550;
+  text-decoration: none;
+  white-space: nowrap;
+  transition: background 140ms ease, border-color 140ms ease;
+}
+
+.docsLink:hover {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 36%, transparent);
 }
 
 .section input:is([type="checkbox"], [type="radio"]) { accent-color: var(--accent); }

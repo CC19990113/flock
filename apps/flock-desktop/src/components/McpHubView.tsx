@@ -1,10 +1,11 @@
 import React, { useMemo, useState } from "react";
 import {
-  AlertTriangle, FolderSearch, Lock, Pencil, PlugZap, Plus, RefreshCw, Search, Server, Trash2, Wrench,
+  AlertTriangle, ExternalLink, FolderSearch, Lock, Pencil, PlugZap, Plus, RefreshCw, Search, Server, Trash2, Wrench,
 } from "lucide-react";
 import { formatDateTime } from "../api";
 import { getHarnessMeta } from "../harnesses";
 import { fmt } from "../i18n";
+import { handleExternalLinkClick } from "../lib/externalUrl";
 import { usePreferences } from "../PreferencesContext";
 import type { HarnessDetection, ManagedMcpServer, McpServerView, McpTransport } from "../types";
 import {
@@ -240,8 +241,23 @@ function LegacyCatalog({
       {/* Header Toolbar */}
       <div className="card asset-header-bar">
         <div style={{ minWidth: 0 }}>
-          <div style={{ fontSize: "var(--text-lg)", fontWeight: 650 }}>
-            {t.mcp.headerTitle}
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", fontSize: "var(--text-lg)", fontWeight: 650 }}>
+            <span>{t.mcp.headerTitle}</span>
+            <span className="pill accent" style={{ fontSize: 11 }}>
+              {locale === "zh-CN" ? "内置 14 工具" : "14 built-in tools"}
+            </span>
+            <a
+              className="gm-docs-link"
+              href={locale === "zh-CN"
+                ? "https://cc19990113.github.io/flock/docs/tools/mcp-gateway/"
+                : "https://cc19990113.github.io/flock/docs/en/tools/mcp-gateway/"}
+              target="_blank"
+              rel="noopener noreferrer"
+              onClick={handleExternalLinkClick}
+            >
+              <ExternalLink size={11} aria-hidden />
+              <span>{locale === "zh-CN" ? "网关文档" : "Gateway Docs"}</span>
+            </a>
           </div>
           <div style={{ color: "var(--text-muted)", fontSize: "var(--text-sm)" }}>
             {t.mcp.headerDesc}

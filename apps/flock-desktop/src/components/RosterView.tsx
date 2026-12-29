@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, Plus, Save, Shield, Trash2, Users } from "lucide-react";
+import { AlertTriangle, BookOpen, Plus, Save, Shield, Trash2, Users } from "lucide-react";
 import { toast } from "sonner";
 import { api, formatDateTime } from "../api";
 import { usePreferences } from "../PreferencesContext";
@@ -11,6 +11,7 @@ import {
   resolvePeerHarnessKind,
 } from "../harnesses";
 import { fmt } from "../i18n";
+import { handleExternalLinkClick } from "../lib/externalUrl";
 import { MultiSelectDropdown, SelectDropdown, type DropdownOption } from "./Dropdown";
 import { PeerAvatar } from "./PeerAvatar";
 import { ConfirmDialog } from "./ui/AlertDialog";
@@ -18,6 +19,10 @@ import { UiSwitch } from "./ui/Switch";
 import type { ImmediatePermissionKey as BooleanPermissionKey } from "../features/roster/model";
 import { useRosterEditor } from "../features/roster/view/useRosterEditor";
 import { RosterLeaveDialog } from "../features/roster/view/RosterLeaveDialog";
+import {
+  getRosterDocsOverviewUrl,
+  getRosterViewMessages,
+} from "../features/roster/view/messages";
 import type {
   DispatchPreference,
   ElicitationPolicy,
@@ -53,8 +58,10 @@ export const RosterView: React.FC<RosterViewProps> = ({
   peerAvatars,
 }) => {
   const { t, resolvedLocale } = usePreferences();
+  const rm = getRosterViewMessages(resolvedLocale);
+  const docsUrl = getRosterDocsOverviewUrl(resolvedLocale);
   const {
-    activeTab, selectedId, filteredPeers, tabCounts, current: draft, selectedRecord, isNew,
+    activeTab, selectedId, selectedPeer, filteredPeers, tabCounts, current: draft, selectedRecord, isNew,
     newAlias, setNewAlias, newCapability: newCap, setNewCapability: setNewCap,
     updateCurrent, updatePermission,
     busy, writing: saving, submit: handleSave, confirmDelete: handleDelete,
@@ -139,6 +146,8 @@ export const RosterView: React.FC<RosterViewProps> = ({
     const found = peers.find((p) => p.id === draft.id);
     return found && isCloudPullEndpoint(found) ? found : undefined;
   }, [peers, draft, isNew]);
+  const selectedInboundMode = selectedPeer?.inbound_mode;
+  const selectedInboundLabel = selectedInboundMode ? rm.inboundMode[selectedInboundMode] : undefined;
 
   const validateSingleAlias = (raw: string, selfId: string): string | null => {
     const cleaned = raw.trim().replace(/^@+/, "").trim().toLowerCase();
@@ -307,6 +316,8 @@ export const RosterView: React.FC<RosterViewProps> = ({
             const isCloudPeer = isCloudPullEndpoint(peer);
             const peerBusy =
               Boolean(peer.busy) || (peer.unacked_deliveries ?? 0) > 0;
+            const inboundMode = peer.inbound_mode;
+            const inboundLabel = inboundMode ? rm.inboundMode[inboundMode] : undefined;
             return (
               <button
                 key={peer.id}
@@ -318,20 +329,26 @@ export const RosterView: React.FC<RosterViewProps> = ({
                 <div className="list-row-top">
                   <span className="list-row-title" style={{ display: "flex", alignItems: "center", gap: 6 }}>
                     <span className={`dot ${peer.online ? "green" : "gray"}`} />
+                    <PeerAvatar
+                      peerId={peer.id}
+                      harnessKind={visualKind}
+                      avatarUrl={resolveAvatarUrl(peer.id, visualKind)}
+                      size={20}
+                    />
                     {peer.display_name}
                   </span>
-                  <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
-                    {peer.inbound_mode === "pull_inbox" && (
+                  <div style={{ display: "flex", alignItems: "center", gap: 4, flexWrap: "wrap", justifyContent: "flex-end" }}>
+                    {inboundLabel && (
                       <span
-                        className="pill"
+                        className={`pill ${inboundMode === "push_gui" ? "green" : inboundMode === "push_cli" ? "blue" : "amber"}`}
+                        data-inbound-mode={inboundMode}
+                        title={inboundMode}
                         style={{
                           fontSize: 10,
                           padding: "1px 6px",
-                          background: "rgba(245, 158, 11, 0.14)",
-                          color: "#d97706",
                         }}
                       >
-                        Pull-Inbox
+                        {inboundLabel}
                       </span>
                     )}
                     {peer.permissions.skip_permissions && (
@@ -456,6 +473,15 @@ export const RosterView: React.FC<RosterViewProps> = ({
                     {draft.endpoint.kind === "remote" && (
                       <span className="pill teal">{t.roster.remoteBadge}</span>
                     )}
+                    {selectedInboundLabel && selectedInboundMode && (
+                      <span
+                        className={`pill ${selectedInboundMode === "push_gui" ? "green" : selectedInboundMode === "push_cli" ? "blue" : "amber"}`}
+                        data-inbound-mode={selectedInboundMode}
+                        title={selectedInboundMode}
+                      >
+                        {selectedInboundLabel}
+                      </span>
+                    )}
                     {draftIsCloudPull && (
                       <span
                         className="pill"
@@ -472,7 +498,25 @@ export const RosterView: React.FC<RosterViewProps> = ({
                     @{draft.id || "new-peer"} · {draft.harness_kind}
                   </div>
                 </div>
-                <div style={{ display: "flex", gap: 8 }}>
+                <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                  <a
+                    href={docsUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={handleExternalLinkClick}
+                    className="pill slate"
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 4,
+                      fontSize: 11,
+                      textDecoration: "none",
+                      color: "var(--accent)",
+                    }}
+                  >
+                    <BookOpen size={11} aria-hidden="true" />
+                    {rm.docsLinkLabel}
+                  </a>
                   {!isNew && (
                     <button
                       type="button"

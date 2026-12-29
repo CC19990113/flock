@@ -510,6 +510,7 @@ export function MemoryVaultPanel({ client, online = true, lang = "en", fallbackC
         <div className="gm-dash-hero">
           <BookOpen size={20} aria-hidden="true" />
           <h2 className="gm-dash-title" style={{ margin: 0 }}>{heading}</h2>
+          <span className="gm-version-pill mono">{zh ? "记忆库 v2" : "Memory v2"}</span>
         </div>
         {snapshot && !offline && (
           <button type="button" className="btn btn-primary btn-sm" disabled={busy || !!draft || conflict}

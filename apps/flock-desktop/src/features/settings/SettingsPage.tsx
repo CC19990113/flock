@@ -12,6 +12,7 @@ import {
   Type,
 } from "lucide-react";
 import { UpdateSection } from "./UpdateSection";
+import { DocsLink } from "./DocsLink";
 import { usePreferences } from "../../PreferencesContext";
 import { Badge, Button, ConfirmDialog } from "../../components/ui";
 import {
@@ -452,6 +453,11 @@ export function SettingsPage(props: SettingsPageProps) {
                 {t.settings.replayOnboarding}
               </ActionButton>
             )}
+            <DocsLink
+              topic="getting-started/faq"
+              locale={resolvedLocale}
+              label={local.faqLink}
+            />
             <Button ref={resetButtonRef} onClick={() => setResetOpen(true)}>
               <RotateCcw size={13} aria-hidden="true" />
               {t.settings.resetDefaults}

@@ -1,7 +1,8 @@
-import { FolderSearch, Lock, Pencil, PlugZap, Plus, RefreshCw, Trash2, Wrench } from "lucide-react";
+import { ExternalLink, FolderSearch, Lock, Pencil, PlugZap, Plus, RefreshCw, Trash2, Wrench } from "lucide-react";
 import { formatDateTime } from "../../api";
 import { Badge, Button, UiSwitch } from "../../components/ui";
 import { fmt } from "../../i18n";
+import { handleExternalLinkClick } from "../../lib/externalUrl";
 import { usePreferences } from "../../PreferencesContext";
 import { useDesktop, type LegacyPageProps } from "../../runtime";
 import { AssetList, PeerToggleMatrix, type AssetRow } from "../assets/catalog/view";
@@ -76,12 +77,28 @@ function Actions({ row, controls }: { row: AssetRow; controls: McpControls }) {
 }
 
 export function McpCatalog({ controls }: { controls: McpControls }) {
-  const { t: { mcp: m } } = usePreferences();
+  const { t: { mcp: m }, resolvedLocale } = usePreferences();
   const { snapshot, peerAvatars, disabled, busy, refreshing } = controls;
+  const zh = resolvedLocale === "zh-CN";
   return (
     <div className={styles.page}>
       <header className={styles.heading}>
-        <h2>{m.headerTitle}</h2>
+        <div className={styles.line}>
+          <h2>{m.headerTitle}</h2>
+          <Badge tone="info">{zh ? "内置 14 个工具" : "14 built-in tools"}</Badge>
+          <a
+            className={styles.docsLink}
+            href={zh
+              ? "https://cc19990113.github.io/flock/docs/tools/mcp-gateway/"
+              : "https://cc19990113.github.io/flock/docs/en/tools/mcp-gateway/"}
+            target="_blank"
+            rel="noopener noreferrer"
+            onClick={handleExternalLinkClick}
+          >
+            <ExternalLink size={12} aria-hidden />
+            <span>{zh ? "MCP 网关文档" : "Gateway Docs"}</span>
+          </a>
+        </div>
         <div className={styles.line}>
           <Button busy={refreshing} disabled={disabled} onClick={() => void controls.refresh()}>
             <RefreshCw size={16} aria-hidden />{m.refreshScan}

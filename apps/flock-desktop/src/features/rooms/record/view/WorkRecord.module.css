@@ -3,15 +3,16 @@
   max-inline-size: 100%;
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-card);
-  background: var(--bg-subtle);
+  background: var(--bg-elevated);
   color: var(--text-primary);
+  box-shadow: var(--shadow-sm);
   font-size: var(--text-sm);
   line-height: var(--line-height-sm);
   overflow-wrap: anywhere;
 }
 
 .record[data-live="true"] {
-  border-inline-start: 2px solid var(--accent-primary);
+  border-inline-start: 2px solid var(--accent-primary, var(--accent));
 }
 
 .header {
@@ -102,7 +103,8 @@
   max-block-size: min(18rem, 36vh);
   padding: var(--space-8);
   background: var(--bg-surface);
-  border-radius: var(--radius-btn);
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   user-select: text;

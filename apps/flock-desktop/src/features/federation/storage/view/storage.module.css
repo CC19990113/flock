@@ -39,9 +39,10 @@
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-card);
   background: var(--bg-surface);
+  box-shadow: var(--shadow-sm);
 }
 
-.usage { background: var(--bg-subtle); }
+.usage { background: var(--bg-elevated); }
 .usage, .policy, .row { padding: var(--space-12) var(--space-16); }
 .panel[data-compact] :is(.usage, .row) { padding: var(--space-8); }
 .line, .path, .toggle span {
@@ -78,7 +79,7 @@
 .warning,
 .error {
   padding: var(--space-8) var(--space-12);
-  border-radius: var(--radius-btn);
+  border-radius: 10px;
   font-size: var(--text-sm);
   line-height: var(--line-height-sm);
   background: var(--status-warning-bg);

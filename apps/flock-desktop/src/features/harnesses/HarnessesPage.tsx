@@ -1,6 +1,7 @@
 import { useRef } from "react";
-import { Database, RefreshCw, Stethoscope } from "lucide-react";
+import { BookOpen, Database, RefreshCw, ShieldCheck, Stethoscope } from "lucide-react";
 import { AsyncState, Badge, Button, UiTooltip } from "../../components/ui";
+import { handleExternalLinkClick } from "../../lib/externalUrl";
 import { usePreferences } from "../../PreferencesContext";
 import { useDesktop, type LegacyPageProps } from "../../runtime";
 import { AssetList } from "../assets/catalog/view";
@@ -32,7 +33,18 @@ function Workspace(props: Props) {
   return (
     <div className={`page-scroll ${styles.page}`}>
       <header className={styles.header}>
-        <h2 className={styles.title}>{t.app.tabs.harnesses.title}</h2>
+        <div className={styles.titleGroup}>
+          <h2 className={styles.title}>{t.app.tabs.harnesses.title}</h2>
+          <a
+            className={styles.docsLink}
+            href={m.docsUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            onClick={handleExternalLinkClick}
+          >
+            <BookOpen size={13} aria-hidden />{m.docsLinkLabel}
+          </a>
+        </div>
         <div className={styles.row}>
           {onOpenWizard && (
             <UiTooltip content={t.settings.sessiongraphDesc}>
@@ -50,10 +62,17 @@ function Workspace(props: Props) {
         </div>
       </header>
 
+      <div className={styles.safetyStrip} role="note">
+        <span className={styles.safetyBadge}>
+          <ShieldCheck className={styles.safetyIcon} size={14} aria-hidden />
+          {m.zeroInterferenceBadge}
+        </span>
+        <p className={styles.scope}>{m.scope}</p>
+      </div>
+
       <div role="group" aria-label={labels.allTargetsLabel} className={styles.row}>
         <BatchActions operations={operations} />
       </div>
-      <p className={styles.scope}>{m.scope}</p>
       {!online && <div role="status"><Badge tone="warning">{m.offline}</Badge></div>}
       {online && <AsyncState resource={resource} empty={empty}>{() => null}</AsyncState>}
       {!!resource.data?.length && (
@@ -62,14 +81,19 @@ function Workspace(props: Props) {
             snapshot={{ kind: "harness", harnesses: resource.data }}
             peerAvatars={peerAvatars}
             busy={busy}
-            renderActions={row => row.kind === "harness" && (
-              <HarnessActions
-                h={row.data}
-                peer={onSavePeer ? localPeer(row.data, peers) : undefined}
-                disabled={disabled}
-                review={review}
-              />
-            )}
+            renderActions={row => {
+              if (row.kind !== "harness") return null;
+              const peer = localPeer(row.data, peers);
+              return (
+                <HarnessActions
+                  h={row.data}
+                  peer={onSavePeer ? peer : undefined}
+                  inboundMode={peer?.inbound_mode}
+                  disabled={disabled}
+                  review={review}
+                />
+              );
+            }}
           />
         </div>
       )}

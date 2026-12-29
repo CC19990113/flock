@@ -1,12 +1,13 @@
 import { useId, useRef } from "react";
-import { ArrowLeft, ArrowRight, ArrowUpRight, Check, Compass, Globe, History, MessageSquare, Plug } from "lucide-react";
+import { ArrowLeft, ArrowRight, ArrowUpRight, BookOpen, Check, Compass, Globe, History, MessageSquare, Plug, ShieldCheck } from "lucide-react";
 import { Badge, Button, ModalDialog, Tabs, type DialogProps } from "../../components/ui";
 import { fmt } from "../../i18n";
+import { handleExternalLinkClick } from "../../lib/externalUrl";
 import { usePreferences } from "../../PreferencesContext";
 import { useDesktop, useViewState, type LegacyOverlayProps, type RouteTarget } from "../../runtime";
 import { displayCount, guideStep, moveStep, type ExitReason } from "./model";
 import { useGuideExit } from "./useGuideExit";
-import { onboardingMessages } from "./messages";
+import { onboardingFaqUrl, onboardingMessages } from "./messages";
 import styles from "./Onboarding.module.css";
 
 export type OnboardingProps = Omit<LegacyOverlayProps["onboarding"], "onFinish" | "onDismiss" | "resumeStep"> & {
@@ -27,6 +28,7 @@ export function Onboarding({
   const { navigate, online } = useDesktop();
   const ob = t.onboarding;
   const copy = onboardingMessages[resolvedLocale];
+  const docsFaqUrl = onboardingFaqUrl(resolvedLocale);
   const total = copy.steps.length;
   // The guide can be reopened from any route. Keep one cursor per desktop scope.
   const [saved, setStep] = useViewState<number | null>("settings", "onboarding.step", null);
@@ -103,6 +105,15 @@ export function Onboarding({
             {ob.skipBtn}
           </Button>
           <span id={exitHintId} className={styles.hint}>{copy.exitHint}</span>
+          <a
+            className={styles.docsLink}
+            href={docsFaqUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            onClick={handleExternalLinkClick}
+          >
+            <BookOpen size={13} aria-hidden />{copy.docsFaqLabel}
+          </a>
           <div className={styles.controls}>
             {step > 0 && (
               <Button onClick={() => {
@@ -125,6 +136,10 @@ export function Onboarding({
       }
     >
       <div ref={start} className={styles.guide}>
+        <div className={styles.safetyStrip} role="note">
+          <ShieldCheck size={16} aria-hidden />
+          <span>{copy.zeroInterferenceBadge}</span>
+        </div>
         <Tabs
           aria-label={ob.dialogAria}
           value={String(step)}

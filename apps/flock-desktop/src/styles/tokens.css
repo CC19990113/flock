@@ -42,7 +42,9 @@
   --ease-out-expo: cubic-bezier(0.22, 1, 0.36, 1);
   --duration-fast: 120ms;
   --duration-normal: 180ms;
+  --duration-theme: 420ms;
   --duration-reduced: 0ms;
+  --radius-pill: 9999px;
 }
 
 :root[data-density="compact"] {
@@ -56,11 +58,13 @@
 :root[data-motion="reduce"] {
   --duration-fast: var(--duration-reduced);
   --duration-normal: var(--duration-reduced);
+  --duration-theme: var(--duration-reduced);
 }
 
 @media (prefers-reduced-motion: reduce) {
   :root {
     --duration-fast: var(--duration-reduced);
     --duration-normal: var(--duration-reduced);
+    --duration-theme: var(--duration-reduced);
   }
 }
