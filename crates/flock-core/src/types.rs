@@ -1626,10 +1626,259 @@ pub struct GoalTaskReportRequest {
     pub from_peer: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoomApprovalStatus {
+    #[default]
+    Pending,
+    Approved,
+    Denied,
+    Expired,
+}
+
+impl RoomApprovalStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Approved => "approved",
+            Self::Denied => "denied",
+            Self::Expired => "expired",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "pending" => Some(Self::Pending),
+            "approved" => Some(Self::Approved),
+            "denied" => Some(Self::Denied),
+            "expired" => Some(Self::Expired),
+            _ => None,
+        }
+    }
+
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Approved | Self::Denied | Self::Expired)
+    }
+}
+
+impl fmt::Display for RoomApprovalStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoomApprovalSource {
+    #[default]
+    Mcp,
+    CodexRpc,
+    Goal,
+    AdapterBlocked,
+}
+
+impl RoomApprovalSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Mcp => "mcp",
+            Self::CodexRpc => "codex_rpc",
+            Self::Goal => "goal",
+            Self::AdapterBlocked => "adapter_blocked",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "mcp" => Some(Self::Mcp),
+            "codex_rpc" => Some(Self::CodexRpc),
+            "goal" => Some(Self::Goal),
+            "adapter_blocked" => Some(Self::AdapterBlocked),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for RoomApprovalSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoomApprovalKind {
+    Command,
+    FileChange,
+    Permissions,
+    Elicitation,
+    #[default]
+    Custom,
+}
+
+impl RoomApprovalKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Command => "command",
+            Self::FileChange => "file_change",
+            Self::Permissions => "permissions",
+            Self::Elicitation => "elicitation",
+            Self::Custom => "custom",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "command" => Some(Self::Command),
+            "file_change" => Some(Self::FileChange),
+            "permissions" => Some(Self::Permissions),
+            "elicitation" => Some(Self::Elicitation),
+            "custom" => Some(Self::Custom),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for RoomApprovalKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoomApprovalDecision {
+    Approve,
+    Deny,
+}
+
+impl RoomApprovalDecision {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Approve => "approve",
+            Self::Deny => "deny",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "approve" => Some(Self::Approve),
+            "deny" => Some(Self::Deny),
+            _ => None,
+        }
+    }
+
+    pub fn to_status(self) -> RoomApprovalStatus {
+        match self {
+            Self::Approve => RoomApprovalStatus::Approved,
+            Self::Deny => RoomApprovalStatus::Denied,
+        }
+    }
+}
+
+impl fmt::Display for RoomApprovalDecision {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoomApprovalScope {
+    #[default]
+    Once,
+    Session,
+}
+
+impl RoomApprovalScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Once => "once",
+            Self::Session => "session",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "once" => Some(Self::Once),
+            "session" => Some(Self::Session),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for RoomApprovalScope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomApproval {
+    pub id: String,
+    pub room_id: String,
+    pub peer_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    pub source: RoomApprovalSource,
+    pub kind: RoomApprovalKind,
+    pub title: String,
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_json: Option<String>,
+    pub status: RoomApprovalStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<RoomApprovalScope>,
+    pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolveRoomApprovalRequest {
+    pub decision: RoomApprovalDecision,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<RoomApprovalScope>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::wire::{RoomDeletedPayload, SessionsBatchPayload, UpdateRoomRequest, WsUiEvent};
+
+    #[test]
+    fn room_approval_serde_roundtrip() {
+        let approval = RoomApproval {
+            id: "appr-1".to_string(),
+            room_id: "room-1".to_string(),
+            peer_id: "chatgpt".to_string(),
+            session_id: Some("sess-1".to_string()),
+            source: RoomApprovalSource::CodexRpc,
+            kind: RoomApprovalKind::Command,
+            title: "Run command".to_string(),
+            detail: "cargo test".to_string(),
+            payload_json: Some("{\"command\":\"cargo test\"}".to_string()),
+            status: RoomApprovalStatus::Pending,
+            decision_note: None,
+            scope: None,
+            created_at: 1000,
+            resolved_at: None,
+        };
+        let encoded = serde_json::to_string(&approval).unwrap();
+        let decoded: RoomApproval = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, approval);
+        assert_eq!(RoomApprovalStatus::parse_str("approved"), Some(RoomApprovalStatus::Approved));
+        assert_eq!(RoomApprovalSource::parse_str("adapter_blocked"), Some(RoomApprovalSource::AdapterBlocked));
+        assert_eq!(RoomApprovalKind::parse_str("file_change"), Some(RoomApprovalKind::FileChange));
+        assert_eq!(RoomApprovalDecision::Approve.to_status(), RoomApprovalStatus::Approved);
+        assert_eq!(RoomApprovalDecision::Deny.to_status(), RoomApprovalStatus::Denied);
+        assert_eq!(RoomApprovalScope::parse_str("session"), Some(RoomApprovalScope::Session));
+        assert!(!RoomApprovalStatus::Pending.is_terminal());
+        assert!(RoomApprovalStatus::Expired.is_terminal());
+    }
 
     #[test]
     fn test_serde_defaults_and_new_types() {
