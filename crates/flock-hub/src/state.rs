@@ -167,6 +167,8 @@ pub struct HubState {
     pub queue_notify: Arc<Notify>,
     delivery_updates: Mutex<()>,
     pub goal_notify: Arc<Notify>,
+    pub schedule_notify: Arc<Notify>,
+    pub(crate) schedule_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub active_goal_dispatches: std::sync::Mutex<HashMap<String, ActiveGoalDispatch>>,
     pub active_room_peer_sessions: std::sync::Mutex<HashMap<(String, String), String>>,
     pub gui_turn_settle_ms: AtomicU64,
@@ -1150,6 +1152,8 @@ impl HubState {
             queue_notify,
             delivery_updates: Mutex::new(()),
             goal_notify,
+            schedule_notify: Arc::new(Notify::new()),
+            schedule_locks: Mutex::new(HashMap::new()),
             active_goal_dispatches: std::sync::Mutex::new(HashMap::new()),
             active_room_peer_sessions: std::sync::Mutex::new(HashMap::new()),
             gui_turn_settle_ms: AtomicU64::new(gui_turn_settle_ms),
@@ -2019,6 +2023,7 @@ impl HubState {
             self.federation.notify_supervisor();
             self.queue_notify.notify_one();
             self.goal_notify.notify_one();
+            self.schedule_notify.notify_one();
             let status = self.sleep_status();
             self.broadcast_ui(WsUiEvent::SleepChanged(status.clone()));
             tracing::info!("flockd woke from deep sleep");

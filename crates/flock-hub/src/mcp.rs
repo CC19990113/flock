@@ -1427,6 +1427,114 @@ fn memory_context_response(
     Ok(response)
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FlockScheduleParams {
+    #[schemars(extend("enum" = ["create", "list", "get", "update", "delete", "run_now", "runs"]))]
+    pub operation: String,
+    /// Required except for create and list.
+    pub id: Option<String>,
+    pub name: Option<String>,
+    pub enabled: Option<bool>,
+    /// Once uses Unix milliseconds, interval uses seconds, cron uses five fields.
+    #[schemars(with = "Option<ScheduleTriggerSchema>")]
+    pub trigger: Option<flock_core::ScheduleTrigger>,
+    pub prompt: Option<String>,
+    /// Ordered routes. Use distinct existing session IDs for multiple sessions on one peer.
+    #[schemars(with = "Option<Vec<McpTargetRoute>>")]
+    pub targets: Option<Vec<TargetRoute>>,
+    #[schemars(with = "Option<ScheduleRoomModeSchema>")]
+    pub room_mode: Option<flock_core::ScheduleRoomMode>,
+    pub room_id: Option<String>,
+    #[serde(default)]
+    pub clear_room_id: bool,
+    pub default_cwd: Option<String>,
+    #[serde(default)]
+    pub clear_default_cwd: bool,
+    /// Recent runs for get or runs, default 50.
+    #[schemars(range(min = 1))]
+    pub limit: Option<usize>,
+}
+
+#[derive(JsonSchema)]
+#[schemars(tag = "kind", rename_all = "snake_case")]
+#[allow(dead_code)]
+enum ScheduleTriggerSchema {
+    Once {
+        run_at_ms: i64,
+    },
+    Interval {
+        every_secs: u64,
+    },
+    Cron {
+        expr: String,
+        timezone: Option<String>,
+    },
+}
+
+#[derive(JsonSchema)]
+#[schemars(rename_all = "snake_case")]
+#[allow(dead_code)]
+enum ScheduleRoomModeSchema {
+    ReuseBoundRoom,
+    NewRoomPerRun,
+}
+
+impl FlockScheduleParams {
+    async fn execute(self, state: &Arc<HubState>) -> flock_core::Result<Value> {
+        use crate::schedules;
+        use flock_core::{CreateScheduleRequest, FlockError, UpdateScheduleRequest};
+
+        let missing = |field: &str| FlockError::InvalidRequest(format!("missing {field}"));
+        let id = || self.id.as_deref().ok_or_else(|| missing("id"));
+        match self.operation.as_str() {
+            "create" => {
+                if self.clear_room_id || self.clear_default_cwd {
+                    return Err(FlockError::InvalidRequest(
+                        "clear flags require update".into(),
+                    ));
+                }
+                let req = CreateScheduleRequest {
+                    name: self.name.ok_or_else(|| missing("name"))?,
+                    enabled: self.enabled.unwrap_or(true),
+                    trigger: self.trigger.ok_or_else(|| missing("trigger"))?,
+                    prompt: self.prompt.ok_or_else(|| missing("prompt"))?,
+                    targets: self.targets.ok_or_else(|| missing("targets"))?,
+                    room_mode: self.room_mode.unwrap_or_default(),
+                    room_id: self.room_id,
+                    default_cwd: self.default_cwd,
+                };
+                Ok(json!(schedules::create_schedule_op(state, &req)?))
+            }
+            "list" => schedules::list_schedules_op(state),
+            "get" => schedules::get_schedule_op(state, id()?, self.limit),
+            "update" => {
+                let req = UpdateScheduleRequest {
+                    name: self.name,
+                    enabled: self.enabled,
+                    trigger: self.trigger,
+                    prompt: self.prompt,
+                    targets: self.targets,
+                    room_mode: self.room_mode,
+                    room_id: self.room_id,
+                    clear_room_id: self.clear_room_id,
+                    default_cwd: self.default_cwd,
+                    clear_default_cwd: self.clear_default_cwd,
+                };
+                Ok(json!(
+                    schedules::update_schedule_op(state, id()?, &req).await?
+                ))
+            }
+            "delete" => schedules::delete_schedule_op(state, id()?).await,
+            "run_now" => Ok(json!(schedules::run_schedule_now_op(state, id()?).await?)),
+            "runs" => schedules::list_schedule_runs_op(state, id()?, self.limit),
+            _ => Err(FlockError::InvalidRequest(
+                "unknown schedule operation".into(),
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FlockWorktreeParams {
@@ -2710,6 +2818,25 @@ impl FlockMcpServer {
     }
 
     #[tool(
+        description = "Manage room schedules. Use create with name, trigger, prompt and targets, list, or get/update/delete/run_now/runs with an id. Manual runs preserve the next scheduled time. Use limit for run history."
+    )]
+    pub async fn flock_schedule(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(params): Parameters<FlockScheduleParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        match auth_role_from_ctx(&ctx) {
+            AuthRole::Admin | AuthRole::Peer => {}
+            AuthRole::Federation => {
+                return Err(map_flock_err(flock_core::FlockError::PermissionDenied(
+                    "flock_schedule does not allow federation callers".into(),
+                )));
+            }
+        }
+        json_result(params.execute(&self.state).await.map_err(map_flock_err)?)
+    }
+
+    #[tool(
         description = "Manage local Git worktrees. Use create with repo_root and name, list with optional repo_root/room_id/goal_id filters, or status, merge and remove with an id or unique name. Preview garbage collection with gc and dry_run=true."
     )]
     pub async fn flock_worktree(
@@ -2961,7 +3088,7 @@ fn compact_goal_detail_json(detail: &flock_core::GoalDetail) -> Value {
 
 #[tool_handler(
     name = "flock",
-    instructions = "Flock multi-harness communication hub & unified MCP gateway. Use flock_roster (check inbound_mode: push_gui | push_cli | pull_inbox), flock_list_sessions, flock_send, flock_wait_inbox (goal_id, room_id + after_message_id, or Antigravity session_id, includes status_snapshot on timeout), flock_room_history and flock_report_status. Start a new session with flock_memory(action='context'). Use claude-mem style progressive retrieval with flock_memory actions or flock_sessiongraph operations: L1 index/recall (sessionId + startSeq/endSeq) → L2 timeline → L3 details/session (session_id, around_seq or start_seq/end_seq, fold_tools=true, max_chars) → L4 evidence/event with seq=eventSeq only for exact evidence. Use node=all explicitly to include remote machines. Manage local Markdown notes via vault_list, vault_save, vault_delete and vault_consolidate (preview with dry_run=true). Use flock_goal (create/get/report/control Goal DAGs), flock_worktree (create/list/status/merge/remove/gc local Git worktrees), flock_workspace (cross-machine projection preview/seed/status/diff/apply/rollback/storage/cleanup), and flock_mcp_list / flock_mcp_schema / flock_mcp_call for managed tools."
+    instructions = "Flock multi-harness communication hub & unified MCP gateway. Use flock_roster (check inbound_mode: push_gui | push_cli | pull_inbox), flock_list_sessions, flock_send, flock_wait_inbox (goal_id, room_id + after_message_id, or Antigravity session_id, includes status_snapshot on timeout), flock_room_history and flock_report_status. Start a new session with flock_memory(action='context'). Use claude-mem style progressive retrieval with flock_memory actions or flock_sessiongraph operations: L1 index/recall (sessionId + startSeq/endSeq) → L2 timeline → L3 details/session (session_id, around_seq or start_seq/end_seq, fold_tools=true, max_chars) → L4 evidence/event with seq=eventSeq only for exact evidence. Use node=all explicitly to include remote machines. Manage local Markdown notes via vault_list, vault_save, vault_delete and vault_consolidate (preview with dry_run=true). Use flock_goal (create/get/report/control Goal DAGs), flock_schedule (create/list/get/update/delete/run_now/runs for room schedules), flock_worktree (create/list/status/merge/remove/gc local Git worktrees), flock_workspace (cross-machine projection preview/seed/status/diff/apply/rollback/storage/cleanup), and flock_mcp_list / flock_mcp_schema / flock_mcp_call for managed tools."
 )]
 impl rmcp::ServerHandler for FlockMcpServer {
     async fn call_tool(
