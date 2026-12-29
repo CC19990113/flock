@@ -200,6 +200,27 @@ export interface Attachment {
   text?: string | null;
 }
 
+export interface TokenUsage {
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  total_tokens: number;
+  estimated?: boolean;
+}
+
+export interface RoomTokenUsageSummary {
+  room_id: string;
+  message_count: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  total_tokens: number;
+  estimated_count: number;
+  by_peer: Record<string, TokenUsage>;
+}
+
 export interface Room {
   id: string;
   title: string;
@@ -212,6 +233,7 @@ export interface Room {
   default_cwd?: string;
   worktree_id?: string;
   peer_sessions?: Record<string, string>;
+  peer_models?: Record<string, string>;
 }
 
 export interface CreateRoomRequest {
@@ -220,6 +242,7 @@ export interface CreateRoomRequest {
   default_cwd?: string;
   worktree_id?: string;
   create_worktree?: CreateWorktreeRequest;
+  peer_models?: Record<string, string>;
 }
 
 export interface UpdateRoomRequest {
@@ -229,6 +252,7 @@ export interface UpdateRoomRequest {
   members?: string[];
   default_cwd?: string;
   worktree_id?: string;
+  peer_models?: Record<string, string>;
 }
 
 export type WorktreeCowBackend = "apfs_clonefile" | "linux_reflink" | "fallback_copy";
@@ -342,6 +366,7 @@ export interface ChatMessage {
   hop_count: number;
   attachments: Attachment[];
   created_at: number;
+  token_usage?: TokenUsage | null;
 }
 
 export interface MessageSearchHit {

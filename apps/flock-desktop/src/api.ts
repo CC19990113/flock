@@ -63,6 +63,7 @@ import type {
   Room,
   RoomApproval,
   RoomApprovalStatus,
+  RoomTokenUsageSummary,
   SendMessageRequest,
   SendMessageResponse,
   UploadRoomAttachmentRequest,
@@ -544,6 +545,10 @@ export const api = {
   getMessageWorkRecord: (roomId: string, messageId: string, opts?: { signal?: AbortSignal }) =>
     request<MessageWorkRecordResponse>(
       `/api/v1/rooms/${encodeURIComponent(roomId)}/messages/${encodeURIComponent(messageId)}/work-record`, opts
+    ),
+  getRoomUsage: (roomId: string, opts?: { signal?: AbortSignal }): Promise<RoomTokenUsageSummary> =>
+    request<RoomTokenUsageSummary>(
+      `/api/v1/rooms/${encodeURIComponent(roomId)}/usage`, opts
     ),
   searchMessages: async (
     query: string,

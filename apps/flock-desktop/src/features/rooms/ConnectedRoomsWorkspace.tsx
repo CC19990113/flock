@@ -12,6 +12,7 @@ import type {
   MessageSearchHit,
   PeerModelsResponse,
   Room,
+  RoomTokenUsageSummary,
   SendMessageRequest,
 } from "@/types";
 import { ScheduleDialog } from "../schedules/ScheduleDialog";
@@ -81,6 +82,7 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
   const [highlightedRoomId, setHighlightedRoomId] = useState<string | null>(null);
   const [peerModelsById, setPeerModelsById] = useState<Record<string, PeerModelsResponse | undefined>>({});
   const [modelsLoading, setModelsLoading] = useState(false);
+  const [roomUsage, setRoomUsage] = useState<RoomTokenUsageSummary | null>(null);
   const requestedModelsRef = useRef<Set<string>>(new Set());
   const workspaceCacheRef = useRef<Map<string, string[]>>(new Map());
   const [scheduleRoom, setScheduleRoom] = useState<Room | null>(null);
@@ -208,6 +210,28 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
     return () => controller.abort();
   }, [canInteract, currentRoom?.members, peers]);
 
+  // Load aggregated room token usage whenever the active room or message count changes.
+  useEffect(() => {
+    if (!canInteract || !selectedRoomId) {
+      setRoomUsage(null);
+      return;
+    }
+    const controller = new AbortController();
+    void api
+      .getRoomUsage(selectedRoomId, { signal: controller.signal })
+      .then((summary) => {
+        if (!controller.signal.aborted) {
+          setRoomUsage(summary ?? null);
+        }
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          setRoomUsage(null);
+        }
+      });
+    return () => controller.abort();
+  }, [canInteract, selectedRoomId, history.length]);
+
   const handleOpenNewRoom = useCallback((cwd: string) => {
     setNewRoomDefaultCwd(cwd ?? "");
     setCreateError(null);
@@ -333,6 +357,9 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
         approvalAlerts={approvalAlerts}
         activeStreamRoomIds={activeStreamRoomIds}
         peerAvatars={peerAvatars}
+        peerModelsById={peerModelsById}
+        modelsLoading={modelsLoading}
+        roomUsage={roomUsage}
         messageCount={history.length}
         goalDetail={currentRoomGoal}
         locale={resolvedLocale}

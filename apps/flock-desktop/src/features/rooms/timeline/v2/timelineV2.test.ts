@@ -460,6 +460,7 @@ describe("MessageV2 bottom footer and token usage", () => {
         input_tokens: 1000,
         output_tokens: 300,
         cache_read_tokens: 200,
+        cache_write_tokens: 0,
         total_tokens: 1500,
       } satisfies MessageTokenUsage,
     } as ChatMessage;

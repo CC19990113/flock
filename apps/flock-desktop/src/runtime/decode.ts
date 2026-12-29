@@ -17,12 +17,15 @@ const room = (v: unknown) => strings("id", "title")(v) &&
   (v.members === undefined || list(v.members, isString)) &&
   (v.default_cwd === undefined || isString(v.default_cwd)) &&
   (v.worktree_id === undefined || isString(v.worktree_id)) &&
-  (v.peer_sessions === undefined || (record(v.peer_sessions) && Object.values(v.peer_sessions).every(isString)));
+  (v.peer_sessions === undefined || (record(v.peer_sessions) && Object.values(v.peer_sessions).every(isString))) &&
+  (v.peer_models === undefined || (record(v.peer_models) && Object.values(v.peer_models).every(isString)));
 const worktree = (v: unknown) => record(v) && strings("id", "path")(v.record);
 const session = strings("peer_id", "session_id", "run_state");
 const optionalString = (value: unknown) => value == null || typeof value === "string";
+const tokenUsage = (value: unknown) => value == null || record(value);
 const message = (v: unknown) => strings("id", "room_id", "from_peer", "content")(v) &&
-  optionalString(v.from_session) && optionalString(v.reply_to) && list(v.attachments, strings("name"));
+  optionalString(v.from_session) && optionalString(v.reply_to) && list(v.attachments, strings("name")) &&
+  tokenUsage(v.token_usage);
 const delivery = strings("id", "message_id", "room_id", "from_peer", "target_peer", "status");
 const goal = (v: unknown) => record(v) && strings("id", "status")(v.goal) &&
   list(v.tasks, strings("id", "status")) && list(v.recent_events, record);
