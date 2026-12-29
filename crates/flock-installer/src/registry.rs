@@ -116,6 +116,17 @@ pub const HARNESS_REGISTRY: &[HarnessDescriptor] = &[
         supports_cli: true,
         integration: HarnessIntegrationKind::ExternalAdapter,
     },
+    HarnessDescriptor {
+        id: "pi",
+        peer_id: "pi",
+        name: "Pi",
+        target: HarnessTarget::Pi,
+        cli_binary: Some("pi"),
+        cli_binary_aliases: &["pi"],
+        supports_gui: false,
+        supports_cli: true,
+        integration: HarnessIntegrationKind::ExternalAdapter,
+    },
 ];
 
 impl HarnessDescriptor {

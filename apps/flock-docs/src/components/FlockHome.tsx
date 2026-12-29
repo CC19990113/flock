@@ -83,17 +83,17 @@ export function FlockHome({ locale }: { locale: 'zh' | 'en' }) {
   const docModules = isEn
     ? [
         { icon: Rocket, tag: '01 · 4 pages', title: 'Getting Started', desc: 'Install via Desktop DMG / npm, 5-minute plain-English handoff, architecture, and beginner FAQ.', href: `${base}/getting-started/quickstart/` },
-        { icon: Cpu, tag: '02 · 4 pages', title: 'Harnesses & Models', desc: 'All 9 native harnesses, zero-interference model policy, desktop vs CLI adapters, and session etiquette.', href: `${base}/harnesses/overview/` },
+        { icon: Cpu, tag: '02 · 4 pages', title: 'Harnesses & Models', desc: 'All 10 native harnesses, zero-interference model policy, desktop vs CLI adapters, and session etiquette.', href: `${base}/harnesses/overview/` },
         { icon: Wrench, tag: '03 · 5 pages', title: 'Built-in MCP Tools', desc: 'Reference for all 14 MCP tools: rooms, messaging, Goal DAG, MCP gateway, worktrees, and projections.', href: `${base}/tools/overview/` },
-        { icon: Brain, tag: '04 · 2 pages', title: 'Memory & Retrieval', desc: 'SessionGraph v7 across 10 sources, L1–L4 progressive disclosure, and bidirectional Markdown Vault sync.', href: `${base}/memory/sessiongraph-v7/` },
+        { icon: Brain, tag: '04 · 2 pages', title: 'Memory & Retrieval', desc: 'SessionGraph v7 across 11 sources, L1–L4 progressive disclosure, and bidirectional Markdown Vault sync.', href: `${base}/memory/sessiongraph-v7/` },
         { icon: Terminal, tag: '05 · 3 pages', title: 'CLI Reference', desc: 'Global flags, flock init/daemon/service/web/doctor, goal, mcp, skill, worktree, and workspace commands.', href: `${base}/cli/overview/` },
         { icon: ShieldCheck, tag: '06 · 2 pages', title: 'Federation & Security', desc: 'Iroh P2P NAT traversal, standalone blind WSS relay, CloudPull bridge, and release-signing trust boundaries.', href: `${base}/federation/iroh-and-relay/` },
       ]
     : [
         { icon: Rocket, tag: '01 · 4 篇', title: '快速开始（含小白 FAQ）', desc: '桌面端 / npm 安装、大白话 5 分钟首次接力、架构总览、名词速懂与高频排障。', href: `${base}/getting-started/quickstart/` },
-        { icon: Cpu, tag: '02 · 4 篇', title: '客户端与模型生态', desc: '9 大原生 Harness 接入矩阵、零干扰模型原则、桌面/CLI 适配与会话礼仪规范。', href: `${base}/harnesses/overview/` },
+        { icon: Cpu, tag: '02 · 4 篇', title: '客户端与模型生态', desc: '10 大原生 Harness 接入矩阵、零干扰模型原则、桌面/CLI 适配与会话礼仪规范。', href: `${base}/harnesses/overview/` },
         { icon: Wrench, tag: '03 · 5 篇', title: '内置 MCP 工具', desc: '完整覆盖 14 个内置工具：消息与房间、Goal DAG 编排、MCP 网关、CoW Worktree 与跨机投影。', href: `${base}/tools/overview/` },
-        { icon: Brain, tag: '04 · 2 篇', title: '记忆与跨端检索', desc: 'SessionGraph v7 十大源联合索引、L1–L4 渐进披露与 Markdown Vault 双向同步。', href: `${base}/memory/sessiongraph-v7/` },
+        { icon: Brain, tag: '04 · 2 篇', title: '记忆与跨端检索', desc: 'SessionGraph v7 十一大源联合索引、L1–L4 渐进披露与 Markdown Vault 双向同步。', href: `${base}/memory/sessiongraph-v7/` },
         { icon: Terminal, tag: '05 · 3 篇', title: 'CLI 命令手册', desc: '全局参数、init/daemon/service/web/doctor 初始化与 goal、worktree、mcp、skill 运维命令。', href: `${base}/cli/overview/` },
         { icon: ShieldCheck, tag: '06 · 2 篇', title: '跨机联邦与安全', desc: 'Iroh P2P 打洞、独立盲 WSS 中继、CloudPull 云桥接以及发布签名信任边界。', href: `${base}/federation/iroh-and-relay/` },
       ];
@@ -127,9 +127,9 @@ export function FlockHome({ locale }: { locale: 'zh' | 'en' }) {
           </div>
           <h1 className="fb-h1">
             {isEn ? (
-              <>Nine coding agents.<br /><span className="fb-h1-accent">One local-first bus.</span></>
+              <>Ten coding agents.<br /><span className="fb-h1-accent">One local-first bus.</span></>
             ) : (
-              <>让 9 个编码 Agent，<br /><span className="fb-h1-accent">在原生工具里协同。</span></>
+              <>让 10 个编码 Agent，<br /><span className="fb-h1-accent">在原生工具里协同。</span></>
             )}
           </h1>
           <p className="fb-sub">
@@ -203,7 +203,7 @@ export function FlockHome({ locale }: { locale: 'zh' | 'en' }) {
               <span className="fb-eyebrow">FIG 0.3 · SESSIONGRAPH V7 & VAULT</span>
               <ArrowRight className="size-4 fb-bento-arrow" />
             </div>
-            <h3 className="fb-bento-title">{isEn ? 'L1–L4 progressive disclosure recall' : '跨 10 大源的 L1–L4 渐进记忆检索'}</h3>
+            <h3 className="fb-bento-title">{isEn ? 'L1–L4 progressive disclosure recall' : '跨 11 大源的 L1–L4 渐进记忆检索'}</h3>
             <p className="fb-bento-desc">
               {isEn
                 ? 'Load compact context cards within ~1,000 tokens and drill down to exact evidence, synced with Markdown Vault.'
@@ -304,11 +304,11 @@ export function FlockHome({ locale }: { locale: 'zh' | 'en' }) {
         </div>
       </section>
 
-      {/* 9 Harnesses Grid */}
+      {/* 10 Harnesses Grid */}
       <section className="fb-wrap fb-section" style={{ paddingBottom: 72 }}>
         <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'flex-end', gap: 12, marginBottom: 20 }}>
           <div>
-            <p className="fb-eyebrow">NATIVE HARNESSES · 9 / 9</p>
+            <p className="fb-eyebrow">NATIVE HARNESSES · 10 / 10</p>
             <h2 className="fb-h2">{isEn ? 'Every tool you already love' : '你常用的工具，全都在里面'}</h2>
           </div>
           <Link className="fb-btn" href={`${base}/harnesses/overview/`}>{isEn ? 'Full matrix & config paths →' : '完整接入矩阵与配置路径 →'}</Link>

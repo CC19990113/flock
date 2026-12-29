@@ -998,6 +998,7 @@ async fn mcp_tools_list_locks_input_schema_enums_types_bounds_and_defaults() {
                 "zcode",
                 "qoder",
                 "kimi",
+                "pi",
                 "flock_rooms"
             ])
         );

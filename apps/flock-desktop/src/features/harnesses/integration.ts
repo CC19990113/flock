@@ -10,7 +10,7 @@ export type IntegrationChange = {
 type Target = Exclude<HarnessTarget, "all">;
 // Only exact installer IDs are writable. Display aliases and unknown IDs are read-only.
 const targets: readonly Target[] = [
-  "antigravity", "dsh_desktop", "chatgpt", "claude", "grok", "codebuddy_cn", "zcode", "qoder", "kimi",
+  "antigravity", "dsh_desktop", "chatgpt", "claude", "grok", "codebuddy_cn", "zcode", "qoder", "kimi", "pi",
 ];
 
 export function writableTarget(h: HarnessDetection) {

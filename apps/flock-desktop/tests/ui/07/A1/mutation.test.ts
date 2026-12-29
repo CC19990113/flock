@@ -216,8 +216,9 @@ describe("batch diagnostics and explicit confirmation", () => {
     expect(done?.items.map((item) => item.status)).toEqual(batch.partial);
     expect(done?.items[1]).toMatchObject({ request: targets[1], error: batch.diagnostic });
     expect(done?.items[2].result).toEqual(harness("kimi", false));
+    expect(done?.items[3].result).toEqual(harness("pi", false));
     expect(await guard.confirm(review!, targets)).toBeNull();
-    expect(run).toHaveBeenCalledTimes(6);
+    expect(run).toHaveBeenCalledTimes(8);
   });
 
   it("skips unchanged targets and prevents confirming a no-op", async () => {
@@ -229,7 +230,9 @@ describe("batch diagnostics and explicit confirmation", () => {
     const unchanged = await guard.prepare([targets[1]]);
     expect(unchanged?.status).toBe("unchanged");
     expect(await guard.confirm(unchanged!, [targets[1]])).toBeNull();
-    expect(run.mock.calls.filter(([, dry]) => !dry)).toEqual([["claude", false], ["kimi", false]]);
+    expect(run.mock.calls.filter(([, dry]) => !dry)).toEqual([
+      ["claude", false], ["kimi", false], ["pi", false],
+    ]);
   });
 
   it("blocks a batch with any failed preview, mismatched response or duplicate target", async () => {
@@ -274,8 +277,8 @@ describe("batch diagnostics and explicit confirmation", () => {
     expect(result?.status).toBe("failed");
     expect(result?.items.map((item) => item.error)).toEqual(batch.targets);
     expect(rollbackHarness.mock.calls).toEqual([
-      ["claude", true], ["grok", true], ["kimi", true],
-      ["claude", false], ["grok", false], ["kimi", false],
+      ["claude", true], ["grok", true], ["kimi", true], ["pi", true],
+      ["claude", false], ["grok", false], ["kimi", false], ["pi", false],
     ]);
   });
 

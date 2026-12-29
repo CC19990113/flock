@@ -9,12 +9,12 @@ description: "给第一次接触 Flock 的朋友：用大白话解释所有专�
 
 | 名词 | 一句话大白话解释 |
 | --- | --- |
-| **Harness（客户端）** | 你平时写代码的 AI 工具本体，比如 Antigravity、DSH、Claude Code、ChatGPT (Codex)、Grok Build (Cursor)、Kimi Code。 |
-| **Peer（节点）** | 接入 Flock 总线后的一个 AI 身份（比如 `dsh`、`claude`；跨机节点会带前缀，比如 `win:claude`）。 |
+| **Harness（客户端）** | 你平时写代码的 AI 工具本体，比如 Antigravity、DSH、Claude Code、ChatGPT (Codex)、Grok Build (Cursor)、Kimi Code、Pi。 |
+| **Peer（节点）** | 接入 Flock 总线后的一个 AI 身份（比如 `dsh`、`claude`、`pi`；跨机节点会带前缀，比如 `win:claude`）。 |
 | **Room（房间）** | 多个 AI 一起讨论同一件事的群聊记录，有独立的 `room_id` 和标题，不怕串台。 |
 | **MCP** | AI 工具用来调用外部能力的标准插座协议。Flock 就是通过这个插座把 14 个协作工具插进各家 AI 里。 |
 | **Goal DAG** | 一张「先做 A，A 完了再并行做 B 和 C」的任务清单，适合大任务自动接力。 |
-| **SessionGraph / Vault** | 把你散落在 9 个工具里的历史对话统一建好索引（SessionGraph），并可存成可读的 Markdown 笔记（Vault）。 |
+| **SessionGraph / Vault** | 把 10 个 Harness 的历史会话和 Flock 房间记录统一建索引，共 11 个 source；还可存成 Markdown 笔记（Vault）。 |
 | **CoW Worktree** | 秒级克隆出多份几乎不额外占硬盘的代码工作目录，让多个 AI 同时编译不打架、不抢锁。 |
 | **Iroh 联邦** | 不用公网 IP 或折腾路由器，就能让家里的 Mac 和公司的 Windows 加密直连配对。 |
 
@@ -65,3 +65,9 @@ npm install -g flock-hub
 - 临时暂停所有派发：`flock pause`
 - 停止后台服务：`flock service stop`（具体子命令以 `flock service --help` 为准）
 - 还原所有 AI 客户端配置：`flock rollback all`
+
+### 7. Pi 接入会改哪些文件？
+
+Flock 只管理全局 `~/.pi/agent/mcp.json` 中 `mcpServers.flock`（JSON 路径 `["mcpServers", "flock"]`），并将 `"exposure"` 精确设为 `"direct"`，让 `mcp__flock__*` 工具直接可见；不会改同层的兄弟键。Pi 的规范技能目录为 `~/.pi/agent/skills`（`takeover_supported: true`），**绝不触碰共享目录 `~/.agents/skills/`**。
+
+禁止修改：`~/.pi/agent/auth.json`、`~/.pi/agent/settings.json`、`~/.pi/agent/models-store.json`、`~/.pi/agent/models.json`、`~/.pi/agent/install/`、`~/.agents/skills/`，以及 `~/.pi/agent/mcp.json` 中除 `mcpServers.flock` 外的任何 sibling key。项目级 `.pi/mcp.json` 也不在接入范围内。

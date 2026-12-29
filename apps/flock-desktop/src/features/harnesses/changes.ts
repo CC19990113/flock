@@ -23,7 +23,7 @@ export function localPeer(h: HarnessDetection, peers: readonly PeerStatusSummary
     (candidates.length === 1 ? candidates[0] : undefined);
 }
 
-// Keep the existing opt-in list. Kimi's prompt and auto flags are mutually exclusive.
+// Keep the existing opt-in list. Kimi's prompt and auto flags are mutually exclusive, and Pi runs zero-interference headless -p.
 const autoApprovalTargets = new Set([
   "antigravity", "chatgpt", "claude", "grok", "codebuddy_cn", "zcode", "qoder",
 ]);

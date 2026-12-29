@@ -107,6 +107,18 @@ it("discards edited adoption parameters and submits the exact fresh source, peer
     skill_id: "beta", source_harness: "custom:Atlas", take_over_harnesses: ["kimi"],
     enabled_peers: ["claude"], dry_run,
   }]));
+
+  const piExtra = { ...group.instances[0], path: "/mock/pi/beta", harness: "pi" };
+  const piCurrent = requests({
+    ...draft, group: { ...group, instances: [...group.instances, piExtra] },
+    source: "pi", targets: ["pi"],
+  });
+  const piReady = await guard.prepare(piCurrent);
+  await guard.confirm(piReady!, piCurrent);
+  expect(client.adoptSkill.mock.calls.slice(-2)).toEqual([true, false].map(dry_run => [{
+    skill_id: "beta", source_harness: "pi", take_over_harnesses: ["pi"],
+    enabled_peers: ["claude"], dry_run,
+  }]));
 });
 
 it("rejects ambiguous, locked or implicitly expanded takeover scopes", () => {

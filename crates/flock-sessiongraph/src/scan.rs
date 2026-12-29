@@ -1494,4 +1494,32 @@ mod tests {
         assert_eq!(log_version("session.v3.jsonl.zstd"), Some(3));
         assert_eq!(log_version("session.lock"), None);
     }
+
+    #[test]
+    fn pi_source_aliases_normalize_and_reconcile() {
+        for alias in [
+            "pi",
+            "pi-code",
+            "pi_code",
+            "pi-agent",
+            "pi_agent",
+            "pi-coding-agent",
+            "pi_coding_agent",
+        ] {
+            assert_eq!(
+                source_key(alias, "/Users/dev/.pi/agent/sessions/--Users-dev--/s.jsonl"),
+                Some((
+                    "pi",
+                    "/Users/dev/.pi/agent/sessions/--Users-dev--/s.jsonl".to_owned()
+                ))
+            );
+        }
+        let old = [("pi-coding-agent", r"\\?\C:\Work\s.jsonl")];
+        let new = [("pi", "c:/work/./s.jsonl")];
+        let plan = reconcile_legacy_source_paths(old, new);
+        assert_eq!(
+            plan.migrations,
+            BTreeMap::from([(old[0].into(), new[0].into())])
+        );
+    }
 }

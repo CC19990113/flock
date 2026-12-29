@@ -75,6 +75,28 @@ export const ENTRY_KIND_TONE: Record<string, string> = {
   session_link: "teal",
 };
 
+/** Canonical SessionGraph source aliases. Backend source identity remains `pi`. */
+export const PI_SOURCE_ALIASES = [
+  "pi",
+  "pi-code",
+  "pi_code",
+  "pi-agent",
+  "pi_agent",
+  "pi-coding-agent",
+  "pi_coding_agent",
+] as const;
+
+const PI_SOURCE_KEYS = new Set(PI_SOURCE_ALIASES.map((source) => source.replace(/-/g, "_")));
+
+export function normalizeSessionGraphSource(raw: string): string {
+  const normalized = raw.trim().toLowerCase().replace(/-/g, "_");
+  return PI_SOURCE_KEYS.has(normalized) ? "pi" : normalized;
+}
+
+function withPiSourceAliases<T>(value: T): Record<string, T> {
+  return Object.fromEntries(PI_SOURCE_ALIASES.map((source) => [source, value]));
+}
+
 export const SOURCE_TONE: Record<string, string> = {
   dsh: "accent",
   antigravity: "green",
@@ -92,6 +114,7 @@ export const SOURCE_TONE: Record<string, string> = {
   qodercli: "green",
   kimi: "blue",
   kimi_code: "blue",
+  ...withPiSourceAliases("purple"),
   flock_rooms: "slate",
 };
 
@@ -112,6 +135,7 @@ export const SOURCE_COLOR_VAR: Record<string, string> = {
   qodercli: "var(--green)",
   kimi: "var(--blue)",
   kimi_code: "var(--blue)",
+  ...withPiSourceAliases("var(--purple)"),
   flock_rooms: "var(--text-muted)",
 };
 
@@ -125,6 +149,7 @@ export const SOURCES: SessionGraphSource[] = [
   "zcode",
   "qoder",
   "kimi",
+  "pi",
   "flock_rooms",
 ];
 

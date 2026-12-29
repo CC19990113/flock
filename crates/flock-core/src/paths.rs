@@ -257,6 +257,22 @@ pub fn kimi_home() -> PathBuf {
     user_home_dir().join(".kimi-code")
 }
 
+/// Returns `$PI_CODING_AGENT_DIR` or `~/.pi/agent`.
+pub fn pi_home() -> PathBuf {
+    if let Some(val) = std::env::var_os("PI_CODING_AGENT_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(val);
+    }
+    user_home_dir().join(".pi").join("agent")
+}
+
+/// Returns `$PI_CODING_AGENT_SESSION_DIR` or `<pi_home>/sessions`.
+pub fn pi_sessions_dir() -> PathBuf {
+    if let Some(val) = std::env::var_os("PI_CODING_AGENT_SESSION_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(val);
+    }
+    pi_home().join("sessions")
+}
+
 /// Returns `~/.claude.json` (Claude Code CLI user config file).
 pub fn claude_json_path() -> PathBuf {
     user_home_dir().join(".claude.json")
@@ -1064,6 +1080,79 @@ pub fn is_kimi_forbidden_write_path_with_roots(
     )
 }
 
+fn is_pi_forbidden_write_path_impl(
+    candidate_lex: &str,
+    candidate_canon: &str,
+    home_dir: &Path,
+    pi_home_dir: &Path,
+    case_insensitive: bool,
+) -> bool {
+    let pi_roots = [
+        home_dir.join(".pi").join("agent"),
+        pi_home_dir.to_path_buf(),
+    ];
+    for root in &pi_roots {
+        for file_name in [
+            "auth.json",
+            "settings.json",
+            "models-store.json",
+            "models.json",
+        ] {
+            if candidate_matches_exact(
+                candidate_lex,
+                candidate_canon,
+                &root.join(file_name),
+                case_insensitive,
+            ) {
+                return true;
+            }
+        }
+        if candidate_is_at_or_under_dir(
+            candidate_lex,
+            candidate_canon,
+            &root.join("install"),
+            case_insensitive,
+        ) {
+            return true;
+        }
+    }
+    // Shared `~/.agents/skills/` is strictly forbidden under Zero-Interference.
+    if candidate_is_at_or_under_dir(
+        candidate_lex,
+        candidate_canon,
+        &home_dir.join(".agents").join("skills"),
+        case_insensitive,
+    ) {
+        return true;
+    }
+    false
+}
+
+/// Hard Zero-Interference Redline write-path check for Pi Coding Agent sensitive files
+/// (`auth.json`, `settings.json`, `models-store.json`, `models.json`), managed `install/`,
+/// and shared `~/.agents/skills/` against explicit roots.
+pub fn is_pi_forbidden_write_path_with_roots(
+    path: &Path,
+    home_dir: &Path,
+    pi_home_dir: &Path,
+) -> bool {
+    let case_insensitive = cfg!(any(windows, target_os = "macos"));
+    let candidate_lex = normalized_cmp_key(path, case_insensitive);
+    let candidate_canon = normalized_cmp_key(&canonicalize_best_effort(path), case_insensitive);
+    if path_touches_macos_app_bundle(&candidate_lex)
+        || path_touches_macos_app_bundle(&candidate_canon)
+    {
+        return true;
+    }
+    is_pi_forbidden_write_path_impl(
+        &candidate_lex,
+        &candidate_canon,
+        home_dir,
+        pi_home_dir,
+        case_insensitive,
+    )
+}
+
 /// Hard Zero-Interference Redline write-path check for CodeBuddy / CodeBuddy CN sensitive files
 /// against explicit `(home_dir, codebuddy_home_dir, codebuddy_cn_home_dir)` roots.
 pub fn is_codebuddy_forbidden_write_path_with_roots(
@@ -1208,6 +1297,17 @@ fn is_forbidden_write_keys_impl(
         candidate_canon,
         home_dir,
         &home_dir.join(".kimi-code"),
+        case_insensitive,
+    ) {
+        return true;
+    }
+
+    // 10. Pi Coding Agent auth.json, settings.json, models-store.json, models.json, install/, ~/.agents/skills/
+    if is_pi_forbidden_write_path_impl(
+        candidate_lex,
+        candidate_canon,
+        home_dir,
+        &home_dir.join(".pi").join("agent"),
         case_insensitive,
     ) {
         return true;
@@ -1396,11 +1496,20 @@ fn is_forbidden_env_extra_keys_impl(
     ) {
         return true;
     }
-    is_kimi_forbidden_write_path_impl(
+    if is_kimi_forbidden_write_path_impl(
         candidate_lex,
         candidate_canon,
         home,
         &kimi_home(),
+        case_insensitive,
+    ) {
+        return true;
+    }
+    is_pi_forbidden_write_path_impl(
+        candidate_lex,
+        candidate_canon,
+        home,
+        &pi_home(),
         case_insensitive,
     )
 }
@@ -1752,6 +1861,14 @@ mod tests {
             kimi_home().ends_with(".kimi-code")
                 || std::env::var_os("KIMI_CODE_HOME").is_some()
                 || std::env::var_os("KIMI_HOME").is_some()
+        );
+        assert!(
+            pi_home().ends_with(Path::new(".pi").join("agent"))
+                || std::env::var_os("PI_CODING_AGENT_DIR").is_some()
+        );
+        assert!(
+            pi_sessions_dir().ends_with("sessions")
+                || std::env::var_os("PI_CODING_AGENT_SESSION_DIR").is_some()
         );
     }
 
@@ -2550,6 +2667,35 @@ mod tests {
             ] {
                 assert!(
                     !is_kimi_forbidden_write_path_with_roots(&allowed, &home, &custom_kimi),
+                    "expected {} to be allowed",
+                    allowed.display()
+                );
+            }
+        }
+
+        // 10. Pi Coding Agent sensitive files, install dir, shared ~/.agents/skills/, and allowed siblings
+        let custom_pi = tmp.path().join("custom-pi");
+        for root in [home.join(".pi").join("agent"), custom_pi.clone()] {
+            for p in [
+                root.join("auth.json"),
+                root.join("settings.json"),
+                root.join("models-store.json"),
+                root.join("models.json"),
+                root.join("install").join("current-version"),
+                home.join(".agents").join("skills").join("shared").join("SKILL.md"),
+            ] {
+                assert!(
+                    is_pi_forbidden_write_path_with_roots(&p, &home, &custom_pi),
+                    "expected {} to be forbidden",
+                    p.display()
+                );
+            }
+            for allowed in [
+                root.join("mcp.json"),
+                root.join("skills").join("demo").join("SKILL.md"),
+            ] {
+                assert!(
+                    !is_pi_forbidden_write_path_with_roots(&allowed, &home, &custom_pi),
                     "expected {} to be allowed",
                     allowed.display()
                 );

@@ -120,7 +120,7 @@ export const RosterView: React.FC<RosterViewProps> = ({
   const draftSupportsElicitationPolicy =
     draft !== null && getHarnessMeta(draft.harness_kind).kind === "chatgpt";
 
-  // Note: kimi is intentionally excluded because --prompt and --yolo/--auto are mutually exclusive
+  // Note: kimi is intentionally excluded because --prompt and --yolo/--auto are mutually exclusive; pi uses zero-interference -p mode without skip flags
   const draftSupportsSkipPermissions =
     draft !== null &&
     [

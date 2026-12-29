@@ -13,7 +13,7 @@ fn test_peers_sessions_rooms_fts_and_recovery() {
 
     // Default peers seeded + peers.toml written
     let peers = store.list_peers().unwrap();
-    assert_eq!(peers.len(), 9);
+    assert_eq!(peers.len(), 10);
     assert!(dir.path().join("peers.toml").exists());
 
     // Custom peer upsert & delete
@@ -443,7 +443,7 @@ retry_backoff_ms = 1000
 
     let store = FlockStore::open(dir.path()).unwrap();
     let peers = store.list_peers().unwrap();
-    assert_eq!(peers.len(), 9);
+    assert_eq!(peers.len(), 10);
 
     // Existing user-configured peer must remain intact
     let agy = store.get_peer("antigravity").unwrap().unwrap();
@@ -485,7 +485,7 @@ retry_backoff_ms = 1000
     // Re-opening must preserve both custom peer and seeded defaults
     drop(store);
     let reopened = FlockStore::open(dir.path()).unwrap();
-    assert_eq!(reopened.list_peers().unwrap().len(), 9);
+    assert_eq!(reopened.list_peers().unwrap().len(), 10);
     let zcode = reopened.get_peer("zcode").unwrap().expect("expected zcode default peer");
     assert_eq!(zcode.display_name, "ZCode");
     assert_eq!(zcode.aliases, vec!["zc".to_string()]);
@@ -509,6 +509,21 @@ retry_backoff_ms = 1000
     assert_eq!(
         reopened.resolve_peer("kimi-code").unwrap().map(|p| p.id),
         Some("kimi".to_string())
+    );
+    let pi = reopened.get_peer("pi").unwrap().expect("expected pi default peer");
+    assert_eq!(pi.display_name, "Pi");
+    assert_eq!(
+        pi.aliases,
+        vec![
+            "pi-code".to_string(),
+            "pi-agent".to_string(),
+            "pi-coding-agent".to_string(),
+        ]
+    );
+    assert_eq!(pi.harness_kind, HarnessKind::Pi);
+    assert_eq!(
+        reopened.resolve_peer("pi-coding-agent").unwrap().map(|p| p.id),
+        Some("pi".to_string())
     );
     assert_eq!(
         reopened.get_peer("antigravity").unwrap().unwrap().display_name,
@@ -556,6 +571,7 @@ url = "http://10.0.0.2:47200"
             "grok",
             "kimi",
             "partner-remote",
+            "pi",
             "qoder",
             "zcode",
         ]
@@ -573,7 +589,7 @@ url = "http://10.0.0.2:47200"
     // Second boot is idempotent
     drop(store);
     let reopened = FlockStore::open(dir.path()).unwrap();
-    assert_eq!(reopened.list_peers().unwrap().len(), 10);
+    assert_eq!(reopened.list_peers().unwrap().len(), 11);
 }
 
 #[test]
@@ -658,6 +674,7 @@ description = "Deprecated CLI peer"
                 "dsh",
                 "grok",
                 "kimi",
+                "pi",
                 "qoder",
                 "zcode",
             ]
@@ -704,7 +721,7 @@ description = "Deprecated CLI peer"
         .unwrap();
     }
     let reopened = FlockStore::open(dir.path()).unwrap();
-    assert_eq!(reopened.list_peers().unwrap().len(), 9);
+    assert_eq!(reopened.list_peers().unwrap().len(), 10);
     let zcode = reopened.get_peer("zcode").unwrap().expect("expected zcode default peer");
     assert_eq!(zcode.display_name, "ZCode");
     assert_eq!(zcode.aliases, vec!["zc".to_string()]);

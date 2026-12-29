@@ -52,7 +52,7 @@ const SESSIONGRAPH_OPERATIONS: [&str; 10] = [
     "status",
     "index",
 ];
-const SESSIONGRAPH_SOURCES: [&str; 10] = [
+const SESSIONGRAPH_SOURCES: [&str; 11] = [
     "dsh",
     "antigravity",
     "chatgpt",
@@ -62,6 +62,7 @@ const SESSIONGRAPH_SOURCES: [&str; 10] = [
     "zcode",
     "qoder",
     "kimi",
+    "pi",
     "flock_rooms",
 ];
 const SESSIONGRAPH_KINDS: [&str; 6] = [
@@ -267,6 +268,9 @@ fn canonical_source(raw: &str) -> Option<&'static str> {
         "zc" => "zcode",
         "qodercli" => "qoder",
         "kimi-code" => "kimi",
+        "pi-code" | "pi_code" | "pi-agent" | "pi_agent" | "pi-coding-agent" | "pi_coding_agent" => {
+            "pi"
+        }
         "agy" => "antigravity",
         value => value,
     };
@@ -278,7 +282,7 @@ fn canonical_source(raw: &str) -> Option<&'static str> {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ListSessionsParams {
-    /// Target peer ID or configured alias (e.g. "dsh", "antigravity", "chatgpt", "claude" or alias "cc", "grok", "codebuddy_cn", "zcode" / "zc", "qoder" / "qodercli", or "kimi" / "kimi-code").
+    /// Target peer ID or configured alias (e.g. "dsh", "antigravity", "chatgpt", "claude" or alias "cc", "grok", "codebuddy_cn", "zcode" / "zc", "qoder" / "qodercli", "kimi" / "kimi-code", or "pi" / "pi-code" / "pi-agent" / "pi-coding-agent").
     pub peer_id: String,
     /// Optional workspace path substring filter.
     #[serde(default)]
@@ -336,7 +340,7 @@ pub struct SessionGraphParams {
     /// Workspace path filter.
     #[serde(default)]
     pub workspace: Option<String>,
-    /// Canonical source filter. Accepted aliases are codex→chatgpt, cc→claude, codebuddy_cn→codebuddy, zc→zcode, qodercli→qoder, kimi-code→kimi, and agy→antigravity.
+    /// Canonical source filter. Accepted aliases are codex→chatgpt, cc→claude, codebuddy_cn→codebuddy, zc→zcode, qodercli→qoder, kimi-code→kimi, pi-code/pi-agent/pi-coding-agent→pi, and agy→antigravity.
     #[serde(default, deserialize_with = "present_string")]
     #[schemars(with = "SessionGraphSourceSchema")]
     pub source: Option<String>,
@@ -427,6 +431,7 @@ enum SessionGraphSourceSchema {
     Zcode,
     Qoder,
     Kimi,
+    Pi,
     FlockRooms,
 }
 
@@ -851,7 +856,7 @@ pub struct McpAttachment {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct McpTargetRoute {
-    /// Target peer ID or configured alias (e.g. "dsh", "antigravity", "chatgpt", "claude" or alias "cc", "grok", "codebuddy_cn", "zcode" / "zc", "qoder" / "qodercli", "kimi" / "kimi-code", or "human" when replying directly to a human-initiated room message).
+    /// Target peer ID or configured alias (e.g. "dsh", "antigravity", "chatgpt", "claude" or alias "cc", "grok", "codebuddy_cn", "zcode" / "zc", "qoder" / "qodercli", "kimi" / "kimi-code", "pi" / "pi-code" / "pi-agent" / "pi-coding-agent", or "human" when replying directly to a human-initiated room message).
     pub peer_id: String,
     /// Session routing strategy. For a new code or repository task, pass {"kind":"new","cwd":"/abs/path"} or an explicit {"kind":"existing","session_id":"..."}. For a reply to an existing room message via `reply_to`, omit this field to use automatic reply affinity, or pass {"kind":"existing","session_id":"<sender_session_id>"}. Never pass {"kind":"new"} when replying.
     #[serde(default)]
@@ -895,7 +900,7 @@ pub struct RoomHistoryParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ReportStatusParams {
-    /// Peer ID reporting status (e.g. "antigravity", "dsh", "chatgpt", "claude", "grok", "codebuddy_cn", "zcode", "qoder", "kimi").
+    /// Peer ID reporting status (e.g. "antigravity", "dsh", "chatgpt", "claude", "grok", "codebuddy_cn", "zcode", "qoder", "kimi", "pi").
     pub peer_id: String,
     /// Session or conversation ID.
     pub session_id: String,
@@ -917,7 +922,7 @@ pub struct WaitInboxParams {
     /// Optional Antigravity conversation/session ID to listen on (Antigravity native background wakeup; also receives Goal attention wakeups for Goals created by this session).
     #[serde(default)]
     pub session_id: Option<String>,
-    /// Optional Flock room ID to long-poll for new replies from other peers (supported for all peers: Antigravity, DSH, Codex, Claude, Grok, CodeBuddy CN, ZCode, Qoder, and Kimi Code).
+    /// Optional Flock room ID to long-poll for new replies from other peers (supported for all peers: Antigravity, DSH, Codex, Claude, Grok, CodeBuddy CN, ZCode, Qoder, Kimi Code, and Pi).
     #[serde(default)]
     pub room_id: Option<String>,
     /// Optional Goal ID to long-poll for Goal progress, task completions, attention/approval requests, or terminal completion across all peers.
@@ -1078,7 +1083,7 @@ pub struct GoalTaskInputParam {
     pub title: Option<String>,
     /// Detailed execution instruction for the assigned peer.
     pub instruction: String,
-    /// Target peer ID or alias (e.g. "claude", "cc", "chatgpt", "dsh", "antigravity", "grok", "codebuddy_cn", "zcode", "qoder", "kimi").
+    /// Target peer ID or alias (e.g. "claude", "cc", "chatgpt", "dsh", "antigravity", "grok", "codebuddy_cn", "zcode", "qoder", "kimi", "pi").
     pub assignee_peer: String,
     /// Optional keys of upstream tasks in this goal that must finish (`done`) before dispatching this task.
     #[serde(default)]
@@ -2051,7 +2056,7 @@ impl FlockMcpServer {
     }
 
     #[tool(
-        description = "Query or index SessionGraph. Sources include dsh, antigravity, chatgpt, claude, grok, codebuddy, kimi, qoder, zcode and flock_rooms. L1 recall returns compact BM25 + vector cards (sessionId, startSeq, endSeq). Default search returns entry hits, mode=cards delegates to recall. L2 timeline orders sessions. L3 session uses session_id and around_seq or start_seq/end_seq with fold_tools=true and bounded max_chars. L4 event with seq=eventSeq reveals exact evidence. trace follows lineage, touched lists files, workspaces includes registered projects, status inspects the index, and index refreshes it. node defaults to local, all explicitly fans out, or select a hub ID/prefix."
+        description = "Query or index SessionGraph. Sources include dsh, antigravity, chatgpt, claude, grok, codebuddy, kimi, pi, qoder, zcode and flock_rooms. L1 recall returns compact BM25 + vector cards (sessionId, startSeq, endSeq). Default search returns entry hits, mode=cards delegates to recall. L2 timeline orders sessions. L3 session uses session_id and around_seq or start_seq/end_seq with fold_tools=true and bounded max_chars. L4 event with seq=eventSeq reveals exact evidence. trace follows lineage, touched lists files, workspaces includes registered projects, status inspects the index, and index refreshes it. node defaults to local, all explicitly fans out, or select a hub ID/prefix."
     )]
     pub async fn flock_sessiongraph(
         &self,
@@ -4047,6 +4052,12 @@ mod tests {
             ("zc", "zcode"),
             ("qodercli", "qoder"),
             ("kimi-code", "kimi"),
+            ("pi-code", "pi"),
+            ("pi_code", "pi"),
+            ("pi-agent", "pi"),
+            ("pi_agent", "pi"),
+            ("pi-coding-agent", "pi"),
+            ("pi_coding_agent", "pi"),
             ("agy", "antigravity"),
         ] {
             let params = graph(json!({"operation":"index","source":alias,"force":true})).unwrap();

@@ -356,7 +356,7 @@ fn registered_doctor_error_keeps_later_and_global_checks() {
     let mut registry = InstallerAdapterRegistry::with_builtins();
     registry.register(Box::new(DoctorProbe(Antigravity)));
     registry.register(Box::new(DoctorProbe(DshDesktop)));
-    assert_eq!(registry.all().len(), 8);
+    assert_eq!(registry.all().len(), 9);
     let report = registry.doctor(&sb.paths).unwrap();
     assert!(report.checks.iter().any(|c| !c.ok
         && c.target.as_deref() == Some("antigravity")

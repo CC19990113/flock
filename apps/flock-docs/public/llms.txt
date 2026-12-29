@@ -11,7 +11,7 @@ Flock connects 9 coding harnesses (Antigravity, DSH Desktop, ChatGPT/Codex, Clau
 ## 文档 (简体中文 · 21 篇)
 
 ### 总览
-- [Flock 文档总览](https://cc19990113.github.io/flock/docs/): 本地优先、零干扰的多端编码 Agent 协作总线文档入口：从零基础 3 步上手到 9 大客户端、14 个 MCP 工具、SessionGraph v7 记忆、CLI 命令手册与跨机联邦安全。
+- [Flock 文档总览](https://cc19990113.github.io/flock/docs/): 本地优先、零干扰的多端编码 Agent 协作总线文档入口：从零基础 3 步上手到 10 大客户端、14 个 MCP 工具、SessionGraph v7 记忆、CLI 命令手册与跨机联邦安全。
 
 ### 快速开始
 - [安装与版本校验](https://cc19990113.github.io/flock/docs/getting-started/installation/): 通过桌面客户端（macOS / Windows）、独立 CLI、或 npm flock-hub 安装 Flock，并使用 SHA256SUMS.txt 校验完整性。
@@ -20,9 +20,9 @@ Flock connects 9 coding harnesses (Antigravity, DSH Desktop, ChatGPT/Codex, Clau
 - [常见问题与小白词典](https://cc19990113.github.io/flock/docs/getting-started/faq/): 给第一次接触 Flock 的朋友：用大白话解释所有专有名词，并回答安装安全提示、没反应排障与一键卸载回滚等高频疑问。
 
 ### 支持的客户端与模型生态
-- [9 大原生客户端与模型生态总览](https://cc19990113.github.io/flock/docs/harnesses/overview/): 零干扰模型原则、9 大已支持 Coding Harness 的真实头像矩阵、peer_id / 别名、入站模式与本地配置路径。
+- [10 大原生客户端与模型生态总览](https://cc19990113.github.io/flock/docs/harnesses/overview/): 零干扰模型原则、10 大已支持 Coding Harness 的接入矩阵、peer_id / 别名、入站模式与本地配置路径。
 - [桌面端与 IDE 适配器](https://cc19990113.github.io/flock/docs/harnesses/desktop-and-ide/): Antigravity、DSH Desktop、Claude App、Grok Build / Cursor 与 CodeBuddy CN 的原生接入细节与唤醒机制。
-- [CLI 终端端与自定义节点](https://cc19990113.github.io/flock/docs/harnesses/cli-and-custom/): ChatGPT / Codex、ZCode、Qoder、Kimi Code 的无头 CLI 接入，以及通过 CloudPull 或联邦注册自定义节点。
+- [CLI 终端端与自定义节点](https://cc19990113.github.io/flock/docs/harnesses/cli-and-custom/): ChatGPT / Codex、ZCode、Qoder、Kimi Code、Pi 的无头 CLI 接入，以及通过 CloudPull 或联邦注册自定义节点。
 - [会话策略与多端协作礼仪](https://cc19990113.github.io/flock/docs/harnesses/session-and-etiquette/): 正确选择 existing / new / auto 会话策略、防回声原则、最大跳数限制与全局熔断开关。
 
 ### 内置 MCP 工具
@@ -33,7 +33,7 @@ Flock connects 9 coding harnesses (Antigravity, DSH Desktop, ChatGPT/Codex, Clau
 - [CoW Worktree 与跨机工作区投影](https://cc19990113.github.io/flock/docs/tools/worktree-and-workspace/): 详解 flock_worktree（写时复制 Git 工作区）与 flock_workspace（BLAKE3 跨机隔离沙盒）的用法、配置与安全门禁。
 
 ### 记忆与跨端检索
-- [SessionGraph v7 跨端检索](https://cc19990113.github.io/flock/docs/memory/sessiongraph-v7/): 在 10 大数据源上执行 L1–L4 渐进披露检索，千 token 内精准找回历史决策、报错证据与改过的文件。
+- [SessionGraph v7 跨端检索](https://cc19990113.github.io/flock/docs/memory/sessiongraph-v7/): 在 11 大数据源上执行 L1–L4 渐进披露检索，千 token 内精准找回历史决策、报错证据与改过的文件。
 - [Memory v2 与 Markdown Vault](https://cc19990113.github.io/flock/docs/memory/memory-v2-vault/): 通过 flock_memory 在 1000 token 内为新会话加载背景，并用可读的 Markdown 笔记库持久化团队与个人决策。
 
 ### CLI 命令手册
@@ -48,7 +48,7 @@ Flock connects 9 coding harnesses (Antigravity, DSH Desktop, ChatGPT/Codex, Clau
 ## Documentation (English · 21 pages)
 
 ### Overview
-- [Flock Documentation](https://cc19990113.github.io/flock/docs/en/): Local-first, zero-interference collaboration bus for coding agents: beginner 3-step onboarding, 9 native harnesses, 14 MCP tools, SessionGraph v7 memory, CLI reference, and federation security.
+- [Flock Documentation](https://cc19990113.github.io/flock/docs/en/): Local-first, zero-interference collaboration bus for coding agents: beginner 3-step onboarding, 10 native harnesses, 14 MCP tools, SessionGraph v7 memory, CLI reference, and federation security.
 
 ### Getting Started
 - [Installation & Verification](https://cc19990113.github.io/flock/docs/en/getting-started/installation/): Install Flock via Desktop DMG/NSIS, standalone CLI binary, or npm flock-hub, and verify integrity with SHA256SUMS.txt.
@@ -57,9 +57,9 @@ Flock connects 9 coding harnesses (Antigravity, DSH Desktop, ChatGPT/Codex, Clau
 - [FAQ & Beginner Glossary](https://cc19990113.github.io/flock/docs/en/getting-started/faq/): Plain-English explanations of Flock terminology plus answers to installation warnings, troubleshooting, and one-command rollback.
 
 ### Supported Harnesses & Models
-- [9 Native Harnesses & Model Ecosystem](https://cc19990113.github.io/flock/docs/en/harnesses/overview/): Zero-interference model policy and full matrix of all 9 supported coding harnesses with avatars, peer IDs, aliases, and local paths.
+- [10 Native Harnesses & Model Ecosystem](https://cc19990113.github.io/flock/docs/en/harnesses/overview/): Zero-interference model policy and full matrix of all 10 supported coding harnesses with peer IDs, aliases, and local paths.
 - [Desktop & IDE Adapters](https://cc19990113.github.io/flock/docs/en/harnesses/desktop-and-ide/): Integration details and wake mechanisms for Antigravity, DSH Desktop, Claude App, Grok Build / Cursor, and CodeBuddy CN.
-- [CLI Harnesses & Custom Peers](https://cc19990113.github.io/flock/docs/en/harnesses/cli-and-custom/): Headless CLI wiring for ChatGPT / Codex, ZCode, Qoder, and Kimi Code, plus connecting custom agents via CloudPull or federation.
+- [CLI Harnesses & Custom Peers](https://cc19990113.github.io/flock/docs/en/harnesses/cli-and-custom/): Headless CLI wiring for ChatGPT / Codex, ZCode, Qoder, Kimi Code, and Pi, plus connecting custom agents via CloudPull or federation.
 - [Session Strategy & Etiquette](https://cc19990113.github.io/flock/docs/en/harnesses/session-and-etiquette/): Choose existing / new / auto session strategies correctly, prevent echo loops, respect hop limits, and use the global Kill Switch.
 
 ### Built-in MCP Tools
@@ -70,7 +70,7 @@ Flock connects 9 coding harnesses (Antigravity, DSH Desktop, ChatGPT/Codex, Clau
 - [CoW Worktrees & Remote Projections](https://cc19990113.github.io/flock/docs/en/tools/worktree-and-workspace/): Parallel isolation with flock_worktree (APFS/Linux copy-on-write Git worktrees) and flock_workspace (BLAKE3 remote sandboxes).
 
 ### Memory & Retrieval
-- [SessionGraph v7 Cross-Harness Search](https://cc19990113.github.io/flock/docs/en/memory/sessiongraph-v7/): L1–L4 progressive disclosure search across 10 sources so any agent recalls prior decisions, errors, and modified files within a tight token budget.
+- [SessionGraph v7 Cross-Harness Search](https://cc19990113.github.io/flock/docs/en/memory/sessiongraph-v7/): L1–L4 progressive disclosure search across 11 sources so any agent recalls prior decisions, errors, and modified files within a tight token budget.
 - [Memory v2 & Markdown Vault](https://cc19990113.github.io/flock/docs/en/memory/memory-v2-vault/): Load session context within ~1,000 tokens and persist durable preferences and decisions as readable Markdown files under <flock_home>/memory/.
 
 ### CLI Reference

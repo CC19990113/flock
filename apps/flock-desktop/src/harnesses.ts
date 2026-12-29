@@ -82,6 +82,13 @@ const HARNESS_META: Record<HarnessKind, HarnessVisualMeta> = {
     tone: "blue",
     colorVar: "var(--blue)",
   },
+  pi: {
+    kind: "pi",
+    target: "pi",
+    defaultPeerId: "pi",
+    tone: "purple",
+    colorVar: "var(--purple)",
+  },
   remote: {
     kind: "remote",
     target: "all",
@@ -108,6 +115,7 @@ export const LOCAL_HARNESS_KINDS: HarnessKind[] = [
   "zcode",
   "qoder",
   "kimi",
+  "pi",
 ];
 
 /**
@@ -183,6 +191,14 @@ export function normalizeHarnessKind(raw?: string | null): HarnessKind {
     norm.includes("kimi")
   ) {
     return "kimi";
+  }
+  if (
+    norm === "pi" ||
+    norm === "pi_code" ||
+    norm === "pi_agent" ||
+    norm === "pi_coding_agent"
+  ) {
+    return "pi";
   }
   if (
     norm === "cloud" ||

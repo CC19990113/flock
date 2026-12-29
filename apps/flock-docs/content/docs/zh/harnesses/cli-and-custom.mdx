@@ -1,6 +1,6 @@
 ---
 title: CLI 终端端与自定义节点
-description: "ChatGPT / Codex、ZCode、Qoder、Kimi Code 的无头 CLI 接入，以及通过 CloudPull 或联邦注册自定义节点。"
+description: "ChatGPT / Codex、ZCode、Qoder、Kimi Code、Pi 的无头 CLI 接入，以及通过 CloudPull 或联邦注册自定义节点。"
 ---
 
 这批客户端以高效无头 CLI 为入站主力，同时与各自的桌面 App 共享同一套本地会话库，既省内存又适合批量并行编排。
@@ -25,6 +25,21 @@ description: "ChatGPT / Codex、ZCode、Qoder、Kimi Code 的无头 CLI 接入�
 
 - **桌面 + CLI**：兼容 `Kimi Code.app` 与 `MoonshotAI/kimi-code` 的 `kimi` CLI。
 - **配置与会话**：共享 `~/.kimi-code/mcp.json` 与 `~/.kimi-code/sessions/`。
+
+## Pi（规范 peer `pi`；别名 `pi`、`pi-code`、`pi_code`、`pi-agent`、`pi_agent`、`pi-coding-agent`、`pi_coding_agent`）
+
+- **CLI 接入**：支持 `@earendil-works/pi-coding-agent`（`pi` CLI），通过 `pi -p --mode json` 无头运行，绝不传入 `--model`、`--provider`、`--api-key`、`--no-mcp` 或 `--no-session`。
+- **MCP 配置**：只管理全局 `~/.pi/agent/mcp.json` 的 JSON 路径 `["mcpServers", "flock"]`；项目级 `.pi/mcp.json` 不在范围内。精确接入项如下，`exposure` 必须为 `direct`，否则 Pi 默认的 codemode 会隐藏工具；`mcpServers` 下其他兄弟项保持原样：
+
+  ```json
+  {
+    "url": "http://127.0.0.1:47200/mcp?peer=pi",
+    "headers": { "Authorization": "Bearer <token>" },
+    "exposure": "direct"
+  }
+  ```
+- **会话与技能**：会话目录 `~/.pi/agent/sessions/`（JSONL v3，按 `--<cwd>--` 分目录），标准技能目录 `~/.pi/agent/skills`（`takeover_supported: true`，绝不触碰共享 `~/.agents/skills`）。
+- **零干扰禁区**：绝不修改 `~/.pi/agent/auth.json`、`~/.pi/agent/settings.json`、`~/.pi/agent/models-store.json`、`~/.pi/agent/models.json`、`~/.pi/agent/install/`、`~/.agents/skills/`，以及 `mcpServers.flock` 以外的任何兄弟键。
 
 ## 模型兼容与自定义节点
 
