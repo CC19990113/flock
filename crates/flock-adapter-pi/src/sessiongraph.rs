@@ -453,10 +453,9 @@ fn discover_session_file(sessions_root: &Path, log_path: &Path) -> Option<Discov
         .filter(|s| !s.trim().is_empty())
         .map(str::to_owned)
         .or_else(|| {
-            session_dir
-                .file_name()
-                .and_then(|n| n.to_str())
-                .and_then(decode_cwd_dir)
+            // A custom sessions root can itself look like a --cwd-- bucket.
+            let bucket = SessionRoot::new(sessions_root)?.resolve_dir(&session_dir)?;
+            decode_cwd_dir(bucket.file_name()?.to_str()?)
         })
         .unwrap_or_default();
 

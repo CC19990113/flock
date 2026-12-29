@@ -248,6 +248,20 @@ fn installer_detect_anti_false_positive_and_process_classification() {
 }
 
 #[test]
+fn doctor_suggests_positional_apply_for_missing_pi_mcp_config() {
+    let tmp = TempDir::new().unwrap();
+    let paths = sandbox_paths(&tmp);
+    fs::create_dir_all(PiLayout::from_installer_paths(&paths).agent_dir).unwrap();
+
+    let checks = PiInstallerAdapter::new().doctor(&paths).unwrap();
+    let check = checks.iter().find(|c| c.name == "pi_mcp_config").unwrap();
+    assert!(!check.ok);
+    let message = &check.message;
+    assert!(message.contains("run `flock apply pi`"), "{message}");
+    assert!(!message.contains("--target pi"), "{message}");
+}
+
+#[test]
 fn installer_apply_exposure_direct_sibling_preservation_and_lossless_rollback() {
     let tmp = TempDir::new().unwrap();
     let paths = sandbox_paths(&tmp);

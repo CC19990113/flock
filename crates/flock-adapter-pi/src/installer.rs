@@ -420,7 +420,7 @@ impl HarnessInstallerAdapter for PiInstallerAdapter {
             )
         } else {
             format!(
-                "Pi mcpServers.flock missing or drifted in {} (has_entry={}, url_valid={}, token_synced={}, exposure_valid={}, enabled_valid={}; run `flock apply --target pi`)",
+                "Pi mcpServers.flock missing or drifted in {} (has_entry={}, url_valid={}, token_synced={}, exposure_valid={}, enabled_valid={}; run `flock apply pi`)",
                 config_path.display(),
                 inspect.has_entry,
                 inspect.url_valid,
