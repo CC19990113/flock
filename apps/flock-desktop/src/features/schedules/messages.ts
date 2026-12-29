@@ -38,6 +38,7 @@ const en = {
   fields: ["Minute", "Hour", "Day", "Month", "Weekday"],
   once: "Once", cron: "Cron", interval: "Interval",
   auto: "Auto", new: "New", existing: "Existing",
+  fromRoom: "Schedule from room", createdFromRoom: "Scheduled task created.", viewSchedules: "View schedules", dismissNotice: "Dismiss",
 };
 
 const zh: typeof en = {
@@ -77,6 +78,7 @@ const zh: typeof en = {
   fields: ["分钟", "小时", "日期", "月份", "星期"],
   once: "单次", cron: "Cron", interval: "间隔",
   auto: "自动", new: "新建", existing: "已有",
+  fromRoom: "定时发送", createdFromRoom: "定时任务已创建。", viewSchedules: "查看定时任务", dismissNotice: "关闭提示",
 };
 
 export const scheduleMessages = { en, "zh-CN": zh } satisfies Record<ResolvedLocale, typeof en>;

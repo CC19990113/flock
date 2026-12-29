@@ -1,7 +1,9 @@
 import { useId, useMemo, useState, type FormEvent } from "react";
 import { Plus, X } from "lucide-react";
 import { Badge, Button, Field, ModalDialog, Segmented, UiSwitch } from "../../components/ui";
-import type { CreateScheduleRequest, Room, ScheduledTask, SessionRef, TargetRoute, UpdateScheduleRequest } from "../../types";
+import type {
+  CreateScheduleRequest, Room, ScheduledTask, ScheduleRoomMode, SessionRef, TargetRoute, UpdateScheduleRequest,
+} from "../../types";
 import { cronPresets, formatCron, nextRunPreview } from "./cron";
 import { useScheduleMessages, withCount } from "./messages";
 import {
@@ -13,12 +15,23 @@ import styles from "./Schedules.module.css";
 
 export interface ScheduleDialogProps {
   task?: ScheduledTask;
+  prefill?: ScheduleDialogPrefill;
   peers: SchedulePeer[];
   sessions: SessionRef[];
   rooms: Room[];
-  onCreateSchedule: (body: CreateScheduleRequest) => Promise<void>;
+  onCreateSchedule: (body: CreateScheduleRequest) => Promise<void | ScheduledTask>;
   onUpdateSchedule: (id: string, body: UpdateScheduleRequest) => Promise<void>;
   onClose: () => void;
+}
+
+export interface ScheduleDialogPrefill {
+  room_mode?: ScheduleRoomMode;
+  room_id?: string | null;
+  default_cwd?: string | null;
+  targets?: TargetRoute[];
+  name?: string;
+  prompt?: string;
+  enabled?: boolean;
 }
 
 const zones = ["local", "UTC", "+08:00", "-05:00"];
@@ -178,10 +191,29 @@ function TargetFields({ row, number, peers, sessions, workspaces, change, remove
   );
 }
 
-export function ScheduleDialog({ task, peers, sessions, rooms, onCreateSchedule, onUpdateSchedule, onClose }: ScheduleDialogProps) {
+function createPrefilledDraft(task: ScheduledTask | undefined, prefill: ScheduleDialogPrefill | undefined) {
+  const draft = createDraft(task);
+  if (task || !prefill) return draft;
+  const targets = prefill.targets?.length
+    ? prefill.targets.map((target, key) => ({ ...target, key }))
+    : draft.targets;
+  return {
+    ...draft,
+    ...(prefill.name !== undefined ? { name: prefill.name } : {}),
+    ...(prefill.prompt !== undefined ? { prompt: prefill.prompt } : {}),
+    ...(prefill.enabled !== undefined ? { enabled: prefill.enabled } : {}),
+    ...(prefill.room_mode !== undefined ? { roomMode: prefill.room_mode } : {}),
+    ...(prefill.room_id !== undefined ? { roomId: prefill.room_id ?? "" } : {}),
+    ...(prefill.default_cwd !== undefined ? { defaultCwd: prefill.default_cwd ?? "" } : {}),
+    targets,
+    nextKey: targets.length,
+  };
+}
+
+export function ScheduleDialog({ task, prefill, peers, sessions, rooms, onCreateSchedule, onUpdateSchedule, onClose }: ScheduleDialogProps) {
   const { t } = useScheduleMessages();
   const id = useId();
-  const [draft, setDraft] = useState(() => createDraft(task));
+  const [draft, setDraft] = useState(() => createPrefilledDraft(task, prefill));
   const [submitted, setSubmitted] = useState(false);
   const [saving, setSaving] = useState(false);
   const [failure, setFailure] = useState("");
