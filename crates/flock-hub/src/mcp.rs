@@ -16,7 +16,8 @@ use flock_core::types::{
 };
 use flock_core::{
     Attachment, COMMAND_LOG_MAX_OUTPUT_BYTES, CommandLogEntry, CreateGoalRequest, GoalCallbackMode,
-    GoalControlRequest, GoalStatus, GoalTaskInput, GoalTaskReportRequest, GoalTaskStatus, RunState,
+    GoalControlRequest, GoalStatus, GoalTaskInput, GoalTaskReportRequest, GoalTaskStatus,
+    RoomApproval, RoomApprovalKind, RoomApprovalSource, RoomApprovalStatus, RunState,
     SendMessageRequest, SessionFilter, SessionRef, SessionStrategy, TargetRoute, WsUiEvent,
     now_unix_ms, now_unix_secs, truncate_utf8_bytes,
 };
@@ -1976,6 +1977,28 @@ fn run_worktree(store: &FlockStore, params: FlockWorktreeParams) -> Result<Value
     }
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct RequestApprovalParams {
+    /// Target Flock room ID where the approval indicator will appear.
+    pub room_id: String,
+    /// Concise title shown in the room approval prompt.
+    pub title: String,
+    /// Detailed context explaining what is being approved.
+    pub detail: String,
+    /// Optional approval kind: command | file_change | permissions | elicitation | custom.
+    #[serde(default)]
+    pub kind: Option<String>,
+    /// Optional timeout in seconds (default 300, clamped to 1..=3600).
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+    /// Optional caller peer ID (resolved automatically from MCP header/query when omitted).
+    #[serde(default)]
+    pub from_peer: Option<String>,
+    /// Optional caller session ID.
+    #[serde(default)]
+    pub from_session: Option<String>,
+}
+
 #[tool_router]
 impl FlockMcpServer {
     #[tool(
@@ -2850,6 +2873,120 @@ impl FlockMcpServer {
     }
 
     #[tool(
+        description = "Request human approval inside a Flock room and wait for a decision (approve/deny or timeout). Returns JSON with `id`, `status`, `decision`, `note`, `scope`, and `expired`."
+    )]
+    pub async fn flock_request_approval(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(params): Parameters<RequestApprovalParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let role = auth_role_from_ctx(&ctx);
+        if role == AuthRole::Federation {
+            return Err(map_flock_err(flock_core::FlockError::PermissionDenied(
+                "flock_request_approval does not allow federation callers".into(),
+            )));
+        }
+        let room_id = params.room_id.trim();
+        let title = params.title.trim();
+        let detail = params.detail.trim();
+        if room_id.is_empty() || title.is_empty() {
+            return Err(ErrorData::invalid_params(
+                "room_id and title must be non-empty",
+                None,
+            ));
+        }
+        let kind = match params.kind.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            None => RoomApprovalKind::Custom,
+            Some(raw) => RoomApprovalKind::parse_str(raw).ok_or_else(|| {
+                ErrorData::invalid_params(
+                    format!("invalid kind '{raw}'; expected command|file_change|permissions|elicitation|custom"),
+                    None,
+                )
+            })?,
+        };
+        let peer_id = caller_peer_from_ctx(&self.state, &ctx)
+            .or_else(|| {
+                params
+                    .from_peer
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|raw| resolve_peer_token(&self.state, raw))
+            })
+            .or_else(|| {
+                let sid = params.from_session.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+                self.state
+                    .store
+                    .find_unique_peer_by_session(sid, Some(room_id))
+                    .ok()
+                    .flatten()
+            })
+            .unwrap_or_else(|| "mcp".to_string());
+        let session_id = params
+            .from_session
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let timeout_secs = params
+            .timeout_secs
+            .unwrap_or(crate::approvals::DEFAULT_APPROVAL_TIMEOUT_SECS)
+            .clamp(1, crate::approvals::MAX_APPROVAL_TIMEOUT_SECS);
+        let approval = RoomApproval {
+            id: format!("appr-{}", uuid::Uuid::new_v4()),
+            room_id: room_id.to_string(),
+            peer_id,
+            session_id,
+            source: RoomApprovalSource::Mcp,
+            kind,
+            title: title.to_string(),
+            detail: detail.to_string(),
+            payload_json: None,
+            status: RoomApprovalStatus::Pending,
+            decision_note: None,
+            scope: None,
+            created_at: now_unix_ms(),
+            resolved_at: None,
+        };
+        let (stored, rx) = self
+            .state
+            .approval_broker
+            .create_and_register(&self.state.store, &self.state.ui_tx, approval)
+            .map_err(map_flock_err)?;
+        let resolution = self
+            .state
+            .approval_broker
+            .wait_for_resolution(
+                &stored.id,
+                rx,
+                std::time::Duration::from_secs(timeout_secs),
+                &self.state.store,
+                &self.state.ui_tx,
+            )
+            .await;
+        match resolution {
+            Some(res) => json_result(json!({
+                "id": stored.id,
+                "room_id": stored.room_id,
+                "status": res.decision.to_status().as_str(),
+                "decision": res.decision.as_str(),
+                "note": res.note,
+                "scope": res.scope.as_str(),
+                "expired": false,
+            })),
+            None => json_result(json!({
+                "id": stored.id,
+                "room_id": stored.room_id,
+                "status": "expired",
+                "decision": "deny",
+                "note": "timed out",
+                "scope": "once",
+                "expired": true,
+            })),
+        }
+    }
+
+    #[tool(
         description = "Manage local Git worktrees. Use create with repo_root and name, list with optional repo_root/room_id/goal_id filters, or status, merge and remove with an id or unique name. Preview garbage collection with gc and dry_run=true."
     )]
     pub async fn flock_worktree(
@@ -3101,7 +3238,7 @@ fn compact_goal_detail_json(detail: &flock_core::GoalDetail) -> Value {
 
 #[tool_handler(
     name = "flock",
-    instructions = "Flock multi-harness communication hub & unified MCP gateway. Use flock_roster (check inbound_mode: push_gui | push_cli | pull_inbox), flock_list_sessions, flock_send, flock_wait_inbox (goal_id, room_id + after_message_id, or Antigravity session_id, includes status_snapshot on timeout), flock_room_history and flock_report_status. Start a new session with flock_memory(action='context'). Use claude-mem style progressive retrieval with flock_memory actions or flock_sessiongraph operations: L1 index/recall (sessionId + startSeq/endSeq) → L2 timeline → L3 details/session (session_id, around_seq or start_seq/end_seq, fold_tools=true, max_chars) → L4 evidence/event with seq=eventSeq only for exact evidence. Use node=all explicitly to include remote machines. Manage local Markdown notes via vault_list, vault_save, vault_delete and vault_consolidate (preview with dry_run=true). Use flock_goal (create/get/report/control Goal DAGs), flock_worktree (create/list/status/merge/remove/gc local Git worktrees), flock_workspace (cross-machine projection preview/seed/status/diff/apply/rollback/storage/cleanup), and flock_mcp_list / flock_mcp_schema / flock_mcp_call for managed tools."
+    instructions = "Flock multi-harness communication hub & unified MCP gateway. Use flock_roster (check inbound_mode: push_gui | push_cli | pull_inbox), flock_list_sessions, flock_send, flock_wait_inbox (goal_id, room_id + after_message_id, or Antigravity session_id, includes status_snapshot on timeout), flock_room_history, flock_report_status, and flock_request_approval. Start a new session with flock_memory(action='context'). Use claude-mem style progressive retrieval with flock_memory actions or flock_sessiongraph operations: L1 index/recall (sessionId + startSeq/endSeq) → L2 timeline → L3 details/session (session_id, around_seq or start_seq/end_seq, fold_tools=true, max_chars) → L4 evidence/event with seq=eventSeq only for exact evidence. Use node=all explicitly to include remote machines. Manage local Markdown notes via vault_list, vault_save, vault_delete and vault_consolidate (preview with dry_run=true). Use flock_goal (create/get/report/control Goal DAGs), flock_worktree (create/list/status/merge/remove/gc local Git worktrees), flock_workspace (cross-machine projection preview/seed/status/diff/apply/rollback/storage/cleanup), and flock_mcp_list / flock_mcp_schema / flock_mcp_call for managed tools."
 )]
 impl rmcp::ServerHandler for FlockMcpServer {
     async fn call_tool(

@@ -17,15 +17,17 @@ use flock_assets::{
     scan_unmanaged_mcps, scan_unmanaged_skills, set_mcp_peers, set_skill_peers, upsert_managed_mcp,
 };
 use flock_core::{
-    ApplyResult, CommandLogsResponse, CreateGoalRequest, CreateRoomRequest, DaemonLogsResponse,
-    DeliveryRecord, DeliveryStatus, DoctorReport, FlockError, GoalControlRequest, GoalDetail,
-    GoalEventsPage, GoalStatus, GoalTaskReportRequest, HarnessActionRequest, HarnessDetection,
-    HealthResponse, MessageSearchHit, MessageWorkRecordResponse, PeerEndpoint, PeerProfile,
-    PeerStatusSummary, Room, RoomDeletedPayload, RunState, SendMessageRequest, SendMessageResponse,
-    SessionFilter, SessionGraphSetupResponse, SessionGraphSourceDiscovery, SessionGraphSyncRequest,
-    SleepStatusPayload, StatusResponse, UpdateRoomRequest, WorkRecordStep, WorkStepKind,
-    WorktreeArtifactMode, WorktreeArtifactRecord, WorktreeCowBackend, WorktreeRecord, WsUiEvent,
-    now_unix_ms, read_daemon_log_tail_at,
+    ApplyResult, Attachment, CommandLogsResponse, CreateGoalRequest, CreateRoomRequest,
+    DaemonLogsResponse, DeliveryRecord, DeliveryStatus, DoctorReport, FlockError,
+    GoalControlRequest, GoalDetail, GoalEventsPage, GoalStatus, GoalTaskReportRequest,
+    HarnessActionRequest, HarnessDetection, HealthResponse, MessageSearchHit,
+    MessageWorkRecordResponse, PeerEndpoint, PeerProfile, PeerStatusSummary,
+    ResolveRoomApprovalRequest, Room, RoomApproval, RoomApprovalStatus, RoomDeletedPayload,
+    RunState, SendMessageRequest, SendMessageResponse, SessionFilter, SessionGraphSetupResponse,
+    SessionGraphSourceDiscovery, SessionGraphSyncRequest, SleepStatusPayload, StatusResponse,
+    UpdateRoomRequest, WorkRecordStep, WorkStepKind, WorktreeArtifactMode,
+    WorktreeArtifactRecord, WorktreeCowBackend, WorktreeRecord, WsUiEvent, now_unix_ms,
+    read_daemon_log_tail_at,
 };
 use flock_sessiongraph::{
     IndexRequest, SessionGraphError, SessionGraphQuery, WorkRecordRequest,
@@ -2293,6 +2295,273 @@ pub async fn get_daemon_logs(
     Ok(Json(resp))
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct ApprovalsQuery {
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub room_id: Option<String>,
+}
+
+fn parse_approval_status_filter(raw: Option<&str>) -> std::result::Result<Option<RoomApprovalStatus>, FlockError> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    RoomApprovalStatus::parse_str(s)
+        .map(Some)
+        .ok_or_else(|| {
+            FlockError::InvalidRequest(format!(
+                "invalid approval status '{s}'; expected pending|approved|denied|expired"
+            ))
+        })
+}
+
+pub async fn list_approvals(
+    State(state): State<Arc<HubState>>,
+    Query(q): Query<ApprovalsQuery>,
+) -> ApiResult<Vec<RoomApproval>> {
+    let status = parse_approval_status_filter(q.status.as_deref())?;
+    let approvals = state
+        .store
+        .list_approvals(q.room_id.as_deref(), status)?;
+    Ok(Json(approvals))
+}
+
+pub async fn list_room_approvals(
+    State(state): State<Arc<HubState>>,
+    Path(room_id): Path<String>,
+    Query(q): Query<ApprovalsQuery>,
+) -> ApiResult<Vec<RoomApproval>> {
+    let status = parse_approval_status_filter(q.status.as_deref())?;
+    let approvals = state.store.list_room_approvals(&room_id, status)?;
+    Ok(Json(approvals))
+}
+
+pub async fn resolve_approval(
+    State(state): State<Arc<HubState>>,
+    Path(id): Path<String>,
+    Json(body): Json<ResolveRoomApprovalRequest>,
+) -> ApiResult<RoomApproval> {
+    let updated = state.approval_broker.resolve(
+        &state.store,
+        &state.ui_tx,
+        &id,
+        body.decision,
+        body.note,
+        body.scope,
+    )?;
+    Ok(Json(updated))
+}
+
+const MAX_ROOM_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
+
+#[derive(Debug, Deserialize)]
+pub struct UploadRoomAttachmentRequest {
+    pub name: String,
+    #[serde(default)]
+    pub mime_type: Option<String>,
+    pub data_base64: String,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct UploadRoomAttachmentResponse {
+    #[serde(flatten)]
+    pub attachment: Attachment,
+    pub preview_url: String,
+    pub size_bytes: usize,
+}
+
+fn is_safe_path_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment != "."
+        && segment != ".."
+        && !segment.starts_with('.')
+        && !segment.contains(['/', '\\', '\0'])
+        && !segment.contains("..")
+}
+
+fn sanitize_attachment_filename(raw: &str) -> std::result::Result<String, FlockError> {
+    let base = raw
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if base.is_empty() || base == "." || base == ".." {
+        return Err(FlockError::InvalidRequest(
+            "attachment filename cannot be empty".to_string(),
+        ));
+    }
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('.').trim_matches('_');
+    let safe = if trimmed.is_empty() || trimmed.contains("..") {
+        "attachment".to_string()
+    } else if trimmed.len() > 120 {
+        // Preserve short extension when truncating long names.
+        if let Some((stem, ext)) = trimmed.rsplit_once('.')
+            && !ext.is_empty()
+            && ext.len() <= 16
+        {
+            let keep = 120usize.saturating_sub(ext.len() + 1);
+            format!("{}.{}", &stem[..stem.len().min(keep)], ext)
+        } else {
+            trimmed[..120].to_string()
+        }
+    } else {
+        trimmed.to_string()
+    };
+    if !is_safe_path_segment(&safe) {
+        return Err(FlockError::InvalidRequest(
+            "invalid attachment filename".to_string(),
+        ));
+    }
+    Ok(safe)
+}
+
+fn strip_data_url_prefix(raw: &str) -> (Option<String>, &str) {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("data:")
+        && let Some((meta, data)) = rest.split_once(',')
+        && meta.ends_with(";base64")
+    {
+        let mime = meta
+            .strip_suffix(";base64")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        return (mime, data);
+    }
+    (None, trimmed)
+}
+
+fn content_type_for_attachment(filename: &str) -> &'static str {
+    let ext = filename
+        .rsplit('.')
+        .next()
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "avif" => "image/avif",
+        "pdf" => "application/pdf",
+        "txt" | "log" | "md" | "markdown" | "csv" => "text/plain; charset=utf-8",
+        "json" => "application/json; charset=utf-8",
+        // Serve SVG / HTML as inert octet-stream (combined with X-Content-Type-Options: nosniff).
+        _ => "application/octet-stream",
+    }
+}
+
+pub async fn upload_room_attachment(
+    State(state): State<Arc<HubState>>,
+    Path(room_id): Path<String>,
+    Json(body): Json<UploadRoomAttachmentRequest>,
+) -> ApiResult<UploadRoomAttachmentResponse> {
+    if !is_safe_path_segment(&room_id) {
+        return Err(FlockError::InvalidRequest("invalid room_id".to_string()).into());
+    }
+    if state.store.get_room(&room_id)?.is_none() {
+        return Err(FlockError::NotFound(format!("room '{room_id}' not found")).into());
+    }
+    let safe_name = sanitize_attachment_filename(&body.name)?;
+    let (data_url_mime, b64_payload) = strip_data_url_prefix(&body.data_base64);
+    let max_b64_len = (MAX_ROOM_ATTACHMENT_BYTES / 3 + 2) * 4 + 4096;
+    if b64_payload.len() > max_b64_len {
+        return Err(FlockError::InvalidRequest(format!(
+            "attachment exceeds maximum size of {MAX_ROOM_ATTACHMENT_BYTES} bytes"
+        ))
+        .into());
+    }
+    let bytes = crate::workspace_sync::b64_decode(b64_payload)?;
+    if bytes.len() > MAX_ROOM_ATTACHMENT_BYTES {
+        return Err(FlockError::InvalidRequest(format!(
+            "attachment exceeds maximum size of {MAX_ROOM_ATTACHMENT_BYTES} bytes"
+        ))
+        .into());
+    }
+    let stored_filename = format!("{}-{}", uuid::Uuid::new_v4(), safe_name);
+    let room_dir = state
+        .asset_paths
+        .flock_home()
+        .join("attachments")
+        .join(&room_id);
+    std::fs::create_dir_all(&room_dir).map_err(FlockError::Io)?;
+    let file_path = room_dir.join(&stored_filename);
+    std::fs::write(&file_path, &bytes).map_err(FlockError::Io)?;
+
+    let mime_type = body
+        .mime_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or(data_url_mime)
+        .or_else(|| {
+            let inferred = content_type_for_attachment(&safe_name);
+            (inferred != "application/octet-stream").then(|| inferred.to_string())
+        });
+    let uri = file_path.to_string_lossy().to_string();
+    let preview_url = format!("/api/v1/attachments/{room_id}/{stored_filename}");
+    Ok(Json(UploadRoomAttachmentResponse {
+        attachment: Attachment {
+            name: body.name.trim().to_string(),
+            mime_type,
+            uri: Some(uri),
+            text: None,
+        },
+        preview_url,
+        size_bytes: bytes.len(),
+    }))
+}
+
+pub async fn get_room_attachment(
+    State(state): State<Arc<HubState>>,
+    Path((room_id, filename)): Path<(String, String)>,
+) -> std::result::Result<axum::response::Response, HubHttpError> {
+    use axum::http::header;
+    use axum::response::IntoResponse;
+
+    if !is_safe_path_segment(&room_id) || !is_safe_path_segment(&filename) {
+        return Err(FlockError::InvalidRequest("invalid attachment path".to_string()).into());
+    }
+    let base_dir = state
+        .asset_paths
+        .flock_home()
+        .join("attachments")
+        .join(&room_id);
+    let canonical_base = std::fs::canonicalize(&base_dir)
+        .map_err(|_| FlockError::NotFound("attachment not found".to_string()))?;
+    let target_path = base_dir.join(&filename);
+    let canonical_target = std::fs::canonicalize(&target_path)
+        .map_err(|_| FlockError::NotFound("attachment not found".to_string()))?;
+    if !canonical_target.starts_with(&canonical_base) || !canonical_target.is_file() {
+        return Err(FlockError::InvalidRequest("invalid attachment path".to_string()).into());
+    }
+    let bytes = std::fs::read(&canonical_target).map_err(FlockError::Io)?;
+    let content_type = content_type_for_attachment(&filename);
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static(content_type),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        axum::http::HeaderValue::from_static("nosniff"),
+    );
+    Ok((StatusCode::OK, headers, bytes).into_response())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2557,5 +2826,147 @@ mod tests {
         assert_eq!(status_q.node.as_deref(), Some("hub-win"));
         let status_empty: SessionGraphStatusQuery = serde_json::from_value(json!({})).unwrap();
         assert!(status_empty.node.is_none());
+    }
+
+    #[tokio::test]
+    async fn room_approvals_http_list_and_resolve_roundtrip() {
+        let (_dir, state) = fixture(|| {});
+        let room = state
+            .store
+            .create_room(Some("appr-room"), &["chatgpt".into()], None, None)
+            .unwrap();
+        let addr = serve(crate::build_router(state.clone())).await;
+        let client = reqwest::Client::new();
+        let pending = RoomApproval {
+            id: "appr-http-1".into(),
+            room_id: room.id.clone(),
+            peer_id: "chatgpt".into(),
+            session_id: Some("s1".into()),
+            source: flock_core::RoomApprovalSource::Mcp,
+            kind: flock_core::RoomApprovalKind::Custom,
+            title: "Confirm action".into(),
+            detail: "Proceed?".into(),
+            payload_json: None,
+            status: RoomApprovalStatus::Pending,
+            decision_note: None,
+            scope: None,
+            created_at: now_unix_ms(),
+            resolved_at: None,
+        };
+        let (_, waiter) = state
+            .approval_broker
+            .create_and_register(&state.store, &state.ui_tx, pending)
+            .unwrap();
+
+        let listed: Vec<RoomApproval> = client
+            .get(format!("http://{addr}/api/v1/approvals?status=pending&room_id={}", room.id))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "appr-http-1");
+
+        let by_room: Vec<RoomApproval> = client
+            .get(format!("http://{addr}/api/v1/rooms/{}/approvals", room.id))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(by_room.len(), 1);
+
+        let resolved: RoomApproval = client
+            .post(format!("http://{addr}/api/v1/approvals/appr-http-1/resolve"))
+            .json(&json!({ "decision": "approve", "note": "ship it", "scope": "session" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(resolved.status, RoomApprovalStatus::Approved);
+        assert_eq!(resolved.decision_note.as_deref(), Some("ship it"));
+        assert_eq!(resolved.scope, Some(flock_core::RoomApprovalScope::Session));
+
+        let decision = waiter.await.unwrap();
+        assert_eq!(decision.decision, flock_core::RoomApprovalDecision::Approve);
+        assert_eq!(decision.scope, flock_core::RoomApprovalScope::Session);
+
+        // Resolving again returns 400.
+        let dup_status = client
+            .post(format!("http://{addr}/api/v1/approvals/appr-http-1/resolve"))
+            .json(&json!({ "decision": "deny" }))
+            .send()
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(dup_status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn room_attachment_upload_preview_and_path_traversal_blocked() {
+        let (_dir, state) = fixture(|| {});
+        let room = state
+            .store
+            .create_room(Some("att-room"), &["chatgpt".into()], None, None)
+            .unwrap();
+        let addr = serve(crate::build_router(state.clone())).await;
+        let client = reqwest::Client::new();
+
+        // 1x1 PNG-like bytes encoded as base64 data URL.
+        let payload_b64 = "data:image/png;base64,iVBORw0KGgo=";
+        let resp = client
+            .post(format!("http://{addr}/api/v1/rooms/{}/attachments", room.id))
+            .json(&json!({
+                "name": "../../evil/shot.png",
+                "mime_type": "image/png",
+                "data_base64": payload_b64
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value = resp.json().await.unwrap();
+        let preview_url = body["preview_url"].as_str().unwrap().to_string();
+        assert!(preview_url.starts_with(&format!("/api/v1/attachments/{}/", room.id)));
+        assert!(!preview_url.contains(".."));
+        assert!(body["uri"].as_str().unwrap().ends_with("shot.png"));
+
+        let fetched = client
+            .get(format!("http://{addr}{preview_url}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(fetched.status(), StatusCode::OK);
+        assert_eq!(
+            fetched.headers().get("content-type").and_then(|v| v.to_str().ok()),
+            Some("image/png")
+        );
+        assert_eq!(
+            fetched
+                .headers()
+                .get("x-content-type-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+
+        // Path traversal must be rejected with 400.
+        for bad in [
+            format!("/api/v1/attachments/{}/..%2Fsecret.txt", room.id),
+            "/api/v1/attachments/..%2Fother/file.png".to_string(),
+            format!("/api/v1/attachments/{}/.hidden.png", room.id),
+        ] {
+            let status = client
+                .get(format!("http://{addr}{bad}"))
+                .send()
+                .await
+                .unwrap()
+                .status();
+            assert_eq!(status, StatusCode::BAD_REQUEST, "expected 400 for {bad}");
+        }
     }
 }
