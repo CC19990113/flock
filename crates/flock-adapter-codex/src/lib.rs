@@ -30,11 +30,13 @@ pub use app_server::{
     APP_SERVER_SHUTDOWN_GRACE, AppServerEventMapper, COMPUTER_USE_CONNECTOR_ID,
     CodexAppServerError, CodexAppServerRequest, DEFAULT_APP_SERVER_HANDSHAKE_TIMEOUT,
     DefaultElicitationHandler, ElicitationHandler, ElicitationRequestContext,
-    ElicitationResolution, METHOD_MCP_ELICITATION_REQUEST, PolicyElicitationHandler,
+    ElicitationResolution, InteractiveApprovalCallback, InteractiveApprovalRequest,
+    InteractiveApprovalResponse, METHOD_MCP_ELICITATION_REQUEST, PolicyElicitationHandler,
     ServerRequestReply,
     build_app_server_args, build_initialize_params, build_thread_request, build_turn_start_params,
     elicitation_accept_session_result, elicitation_connector_id, elicitation_decline_result,
-    is_computer_use_elicitation, resolve_server_request, run_codex_app_server,
+    is_computer_use_elicitation, resolve_server_request, resolve_server_request_interactive,
+    run_codex_app_server,
 };
 pub use assets::CodexAssetProvider;
 pub use cli_stream::{
