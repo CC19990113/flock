@@ -101,6 +101,7 @@ export type SessionStrategy =
 export interface TargetRoute {
   peer_id: string;
   session_strategy: SessionStrategy;
+  model?: string | null;
 }
 
 export type DeliveryStatus =
@@ -289,6 +290,7 @@ export interface DeliveryRecord {
   remote_delivery_id?: string | null;
   remote_status?: DeliveryStatus | null;
   remote_wait_reason?: string | null;
+  model?: string | null;
 }
 
 export interface HealthResponse {
