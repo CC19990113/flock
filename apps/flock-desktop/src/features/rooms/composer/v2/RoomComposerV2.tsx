@@ -135,6 +135,10 @@ export function RoomComposerV2({
   const objectUrlsRef = useRef<Set<string>>(new Set());
 
   const draft = value ?? internalDraft;
+  const roomDeliveries = useMemo(
+    () => deliveries.filter((d) => !d.room_id || d.room_id === room.id),
+    [deliveries, room.id],
+  );
   const autocompleteId = `${instanceId}-mention-listbox`;
   const peerMap = useMemo(() => new Map(peers.map((peer) => [peer.id, peer])), [peers]);
   const roomMembers = room.members ?? peers.map((peer) => peer.id);
@@ -538,7 +542,7 @@ export function RoomComposerV2({
   return (
     <TooltipProvider delayDuration={250}>
       <section
-        className={cn("mx-auto w-full max-w-[800px] px-4 pb-4", className)}
+        className={cn("mx-auto w-full max-w-[800px]", className)}
         aria-busy={sendingNow || hasUploadingAttachments || undefined}
       >
         <div
@@ -570,7 +574,8 @@ export function RoomComposerV2({
 
           {/* Hairline top shimmer delivery progress & expandable queue */}
           <DeliveryStrip
-            deliveries={deliveries}
+            roomId={room.id}
+            deliveries={roomDeliveries}
             peers={peers}
             sending={sendingNow}
             messages={messages}

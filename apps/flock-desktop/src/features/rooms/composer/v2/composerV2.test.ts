@@ -268,6 +268,58 @@ describe("composer v2 components (SSR)", () => {
     expect(html).not.toContain("Create lightweight Worktree");
     // Must NOT repeat the room title in a heavy footer bar
     expect(html).not.toContain(`>${room.title}<`);
+    // Outer section must NOT duplicate TimelineV2 dock horizontal/bottom padding
+    expect(html).not.toContain('max-w-[800px] px-4 pb-4');
+  });
+
+  it("filters out deliveries from other rooms and shows dismissible failed-only state without '投递中'", () => {
+    const otherRoomDelivery: DeliveryRecord = {
+      id: "del-other",
+      message_id: "msg-other",
+      room_id: "room-other",
+      from_peer: "human",
+      target_peer: "codex",
+      session_strategy: { kind: "auto" },
+      status: "queued",
+      attempts: 0,
+      created_at: 110,
+      updated_at: 110,
+    };
+    const filteredHtml = renderToStaticMarkup(createElement(RoomComposerV2, {
+      peers,
+      room,
+      deliveries: [otherRoomDelivery],
+      onSend: () => undefined,
+      locale: "zh",
+    }));
+    expect(filteredHtml).not.toContain("投递中");
+    expect(filteredHtml).not.toContain("投递失败");
+
+    const failedOnly: DeliveryRecord = {
+      id: "del-fail",
+      message_id: "msg-fail",
+      room_id: "room-v2",
+      from_peer: "human",
+      target_peer: "codex",
+      session_strategy: { kind: "auto" },
+      status: "failed",
+      attempts: 1,
+      last_error: "codex exited non-zero",
+      created_at: 120,
+      updated_at: 121,
+    };
+    const failedHtml = renderToStaticMarkup(createElement(DeliveryStrip, {
+      roomId: room.id,
+      deliveries: [failedOnly],
+      peers,
+      sending: false,
+      messages: getComposerV2Messages("zh"),
+    }));
+    expect(failedHtml).toContain("rounded-t-2xl");
+    expect(failedHtml).toContain("overflow-hidden");
+    expect(failedHtml).toContain("投递失败");
+    expect(failedHtml).not.toContain("投递中");
+    expect(failedHtml).toContain('aria-label="关闭提示"');
   });
 
   it("renders mention popover grouped with room members before online peers", () => {

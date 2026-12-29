@@ -390,7 +390,7 @@ export function TimelineV2({
               scroll.remember();
             }
           }}
-          className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pb-6 pt-3 outline-none"
+          className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pb-12 pt-3 outline-none"
         >
           <div
             ref={scroll.list}
@@ -495,7 +495,7 @@ export function TimelineV2({
 
         {/* Floating scroll-to-bottom capsule with unread/new count */}
         {scroll.reading && (
-          <div className="pointer-events-none absolute inset-x-0 bottom-4 z-10 flex justify-center">
+          <div className="pointer-events-none absolute inset-x-0 bottom-3 z-10 flex justify-center">
             <Button
               type="button"
               size="sm"

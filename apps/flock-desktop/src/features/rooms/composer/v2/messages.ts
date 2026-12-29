@@ -46,6 +46,8 @@ export interface ComposerV2Messages {
   modelCustomErrorControl: string;
   modelEmpty: string;
   deliveriesSending: string;
+  deliveriesIssue: string;
+  deliveriesDismiss: string;
   deliveriesQueued: string;
   deliveriesWaiting: string;
   deliveriesDispatched: string;
@@ -124,12 +126,14 @@ const en: ComposerV2Messages = {
   modelCustomErrorControl: "Model ID cannot contain control characters.",
   modelEmpty: "No preset matches. Press Enter to use your custom ID.",
   deliveriesSending: "Sending",
+  deliveriesIssue: "Delivery failed",
+  deliveriesDismiss: "Dismiss",
   deliveriesQueued: "queued",
   deliveriesWaiting: "waiting",
   deliveriesDispatched: "dispatched",
   deliveriesFailed: "failed",
-  deliveriesExpand: "Show active deliveries",
-  deliveriesCollapse: "Hide active deliveries",
+  deliveriesExpand: "Show deliveries",
+  deliveriesCollapse: "Hide deliveries",
   sendError: "Message could not be sent.",
   newRoom: "New room",
   newRoomDescription: "Pick initial agents and an optional workspace for this conversation.",
@@ -202,12 +206,14 @@ const zh: ComposerV2Messages = {
   modelCustomErrorControl: "模型 ID 不能包含控制字符。",
   modelEmpty: "无预设匹配，按 Enter 直接使用自定义 ID。",
   deliveriesSending: "投递中",
+  deliveriesIssue: "投递失败",
+  deliveriesDismiss: "关闭提示",
   deliveriesQueued: "排队",
   deliveriesWaiting: "等待",
   deliveriesDispatched: "已派发",
   deliveriesFailed: "失败",
-  deliveriesExpand: "展开投递中列表",
-  deliveriesCollapse: "收起投递中列表",
+  deliveriesExpand: "展开投递列表",
+  deliveriesCollapse: "收起投递列表",
   sendError: "消息发送失败。",
   newRoom: "新建房间",
   newRoomDescription: "选择初始协作 Agent，并可为新对话指定工作区。",
