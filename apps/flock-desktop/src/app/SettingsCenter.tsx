@@ -9,6 +9,7 @@ import {
 } from "react";
 import {
   Brain,
+  CalendarClock,
   Check,
   Compass,
   Download,
@@ -64,6 +65,7 @@ export type SettingsSectionId =
   | "general"
   | "appearance"
   | "goals"
+  | "schedules"
   | "sessiongraph"
   | "logs"
   | "roster"
@@ -137,6 +139,19 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionMeta[] = [
     },
     keywords: ["goals", "dag", "tasks", "target", "长期目标", "目标", "任务"],
     badge: (c) => c.goalsAttentionCount || null,
+  },
+  {
+    id: "schedules",
+    group: "workspace",
+    icon: CalendarClock,
+    routeTab: "schedules",
+    label: { "zh-CN": "定时任务", en: "Schedules" },
+    description: {
+      "zh-CN": "配置一次性、固定间隔或 Cron 定时消息任务并查看运行记录。",
+      en: "Manage one-time, interval, and cron room schedules and inspect run history.",
+    },
+    keywords: ["schedule", "schedules", "cron", "timer", "recurring", "定时任务", "定时", "计划任务"],
+    badge: (c) => c.enabledSchedulesCount || null,
   },
   {
     id: "sessiongraph",

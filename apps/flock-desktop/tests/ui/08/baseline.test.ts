@@ -4,10 +4,10 @@ import { commandPage } from "../shared/data";
 import { scenarios, tabs } from "../shared/scenarios";
 
 describe("08a fixture invariants", () => {
-  test("each of the 240 page scenarios has a unique name", () => {
+  test("each of the 264 page scenarios has a unique name", () => {
     const cases = scenarios.flatMap(({ id }) => tabs.map(tab => id + "/" + tab));
-    expect(cases).toHaveLength(240);
-    expect(new Set(cases).size).toBe(240);
+    expect(cases).toHaveLength(264);
+    expect(new Set(cases).size).toBe(264);
     for (const locale of ["zh-CN", "en"] as const) {
       expect(Object.keys(getMessages(locale).app.tabs).sort()).toEqual([...tabs, "webhooks"].sort());
     }

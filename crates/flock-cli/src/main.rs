@@ -42,6 +42,7 @@ use tracing_subscriber::fmt::writer::MakeWriterExt;
 use uuid::Uuid;
 
 mod cloud_bridge;
+mod schedules;
 mod webhook;
 mod worktree;
 
@@ -374,6 +375,11 @@ enum Commands {
     Webhook {
         #[command(subcommand)]
         action: webhook::WebhookAction,
+    },
+    /// Manage scheduled tasks on the Hub
+    Schedule {
+        #[command(subcommand)]
+        action: schedules::ScheduleAction,
     },
 }
 
@@ -1743,6 +1749,17 @@ fn command_label(cmd: &Commands) -> String {
             worktree::WorktreeAction::Gc { .. } => "worktree gc".to_string(),
         },
         Commands::Webhook { action } => webhook::command_label(action),
+        Commands::Schedule { action } => match action {
+            schedules::ScheduleAction::List => "schedule list".to_string(),
+            schedules::ScheduleAction::Create { .. } => "schedule create".to_string(),
+            schedules::ScheduleAction::Get { .. } => "schedule get".to_string(),
+            schedules::ScheduleAction::Update { .. } => "schedule update".to_string(),
+            schedules::ScheduleAction::Enable { .. } => "schedule enable".to_string(),
+            schedules::ScheduleAction::Disable { .. } => "schedule disable".to_string(),
+            schedules::ScheduleAction::Delete { .. } => "schedule delete".to_string(),
+            schedules::ScheduleAction::Run { .. } => "schedule run".to_string(),
+            schedules::ScheduleAction::Runs { .. } => "schedule runs".to_string(),
+        },
     }
 }
 
@@ -2734,6 +2751,10 @@ async fn execute_command(
             let token = resolve_cli_auth_token();
             webhook::handle_webhook_command(action, &client, base_url, token.as_deref(), json_out)
                 .await
+        }
+        Commands::Schedule { action } => {
+            let token = resolve_cli_auth_token();
+            schedules::handle_schedule_command(action, base_url, token.as_deref(), json_out).await
         }
     }
 }

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import {
   Archive,
   ArchiveRestore,
+  CalendarClock,
   Check,
   Cloud,
   Copy,
@@ -96,6 +97,7 @@ export interface RoomOverviewCardProps {
   onUpdateRoom: (roomId: string, patch: UpdateRoomRequest) => Promise<void>;
   onDeleteRoom: (roomId: string) => Promise<void>;
   onOpenGoal?: (goalId: string) => void;
+  onScheduleFromRoom?: (room: Room) => void;
   onArchived?: () => void;
   onClose: () => void;
   className?: string;
@@ -113,6 +115,7 @@ export function RoomOverviewCard({
   onUpdateRoom,
   onDeleteRoom,
   onOpenGoal,
+  onScheduleFromRoom,
   onArchived,
   onClose,
   className,
@@ -702,35 +705,50 @@ export function RoomOverviewCard({
           </div>
         </ScrollArea>
 
-        {/* Actions footer: Archive & Delete */}
+        {/* Quick actions & destructive footer */}
         <Separator className="opacity-60" />
-        <footer className="flex items-center gap-2 p-3">
-          <Button
-            type="button"
-            variant="secondary"
-            size="sm"
-            disabled={disabled || busy}
-            onClick={() => void applyPatch({ archived: !room.archived })}
-            className="h-8 flex-1 gap-1.5 rounded-lg text-xs"
-          >
-            {room.archived ? (
-              <ArchiveRestore className="h-3.5 w-3.5" aria-hidden="true" />
-            ) : (
-              <Archive className="h-3.5 w-3.5" aria-hidden="true" />
-            )}
-            {room.archived ? labels.unarchiveRoom : labels.archiveRoom}
-          </Button>
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            disabled={disabled || busy}
-            onClick={() => setConfirmState({ kind: "delete" })}
-            className="h-8 gap-1.5 rounded-lg text-xs text-destructive hover:bg-destructive/10 hover:text-destructive"
-          >
-            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-            {labels.deleteRoom}
-          </Button>
+        <footer className="flex flex-col gap-2 p-3">
+          {onScheduleFromRoom && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={disabled || busy}
+              onClick={() => onScheduleFromRoom(room)}
+              className="h-8 w-full gap-1.5 rounded-lg text-xs"
+            >
+              <CalendarClock className="h-3.5 w-3.5 text-primary" aria-hidden="true" />
+              {locale === "zh-CN" ? "创建定时任务" : "Schedule from room"}
+            </Button>
+          )}
+          <div className="flex items-center gap-2">
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              disabled={disabled || busy}
+              onClick={() => void applyPatch({ archived: !room.archived })}
+              className="h-8 flex-1 gap-1.5 rounded-lg text-xs"
+            >
+              {room.archived ? (
+                <ArchiveRestore className="h-3.5 w-3.5" aria-hidden="true" />
+              ) : (
+                <Archive className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+              {room.archived ? labels.unarchiveRoom : labels.archiveRoom}
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              disabled={disabled || busy}
+              onClick={() => setConfirmState({ kind: "delete" })}
+              className="h-8 gap-1.5 rounded-lg text-xs text-destructive hover:bg-destructive/10 hover:text-destructive"
+            >
+              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+              {labels.deleteRoom}
+            </Button>
+          </div>
         </footer>
       </aside>
 

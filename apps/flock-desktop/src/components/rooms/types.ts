@@ -1,12 +1,14 @@
 import type {
   ApprovalBlockedPayload,
   ChatMessage,
+  CreateScheduleRequest,
   DeliveryRecord,
   DeliveryStatus,
   GoalDetail,
   LiveStreamState,
   PeerStatusSummary,
   Room,
+  ScheduledTask,
   SessionRef,
   UpdateRoomRequest,
   WorkRecordStep,
@@ -93,6 +95,8 @@ export interface RoomsViewProps {
   peerAvatars?: Record<string, string>;
   goalDetail?: GoalDetail | null;
   onOpenGoal?: (goalId: string) => void;
+  onCreateSchedule?: (body: CreateScheduleRequest) => Promise<void | ScheduledTask>;
+  onOpenSchedule?: (scheduleId?: string) => void;
 }
 
 export const CANCELLABLE_DELIVERY_STATUSES = new Set<DeliveryStatus>([

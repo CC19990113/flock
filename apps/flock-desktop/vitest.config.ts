@@ -20,6 +20,8 @@ export default defineConfig({
       "src/features/rooms/composer/v2/composerV2.test.ts",
       "src/features/rooms/approvals/approvals.test.ts",
       "src/features/rooms/timeline/v2/timelineV2.test.ts",
+      "src/features/schedules/schedules.test.tsx",
+      "src/components/RoomsView.schedule.test.tsx",
     ],
     environment: "node",
     setupFiles: ["./tests/ui/shared/isolate.ts"],

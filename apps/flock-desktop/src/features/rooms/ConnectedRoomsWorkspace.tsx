@@ -7,9 +7,14 @@ import { mapComposerSendPayload } from "@/components/rooms/utils";
 import type {
   ChatMessage,
   CreateRoomRequest,
+  CreateScheduleRequest,
   MessageSearchHit,
+  Room,
   SendMessageRequest,
 } from "@/types";
+import { ScheduleDialog } from "../schedules/ScheduleDialog";
+import { scheduleMessages } from "../schedules/messages";
+import { buildRoomSchedulePrefill } from "./schedulePrefill";
 import { selectRoomItems, useRoomSnapshot } from "./stream/view";
 import {
   NewRoomDialogV2,
@@ -56,6 +61,8 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
     handleCancelDelivery,
     handleRetryDelivery,
     handleResolveApproval,
+    handleCreateSchedule,
+    handleUpdateSchedule,
   } = model;
 
   const canInteract = online && !sleeping;
@@ -70,6 +77,7 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
   const [createBusy, setCreateBusy] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
   const [highlightedRoomId, setHighlightedRoomId] = useState<string | null>(null);
+  const [scheduleRoom, setScheduleRoom] = useState<Room | null>(null);
 
   const [localLock] = useState(createDeliveryLock);
   const effectiveLock = deliveryLock ?? localLock;
@@ -117,6 +125,7 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
   useEffect(() => {
     setReplyTo(null);
     setComposerError(null);
+    setScheduleRoom(null);
     setSearchHit((prev) =>
       prev && prev.message.room_id === selectedRoomId ? prev : null,
     );
@@ -296,6 +305,7 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
         onUpdateRoom={handleUpdateRoom}
         onDeleteRoom={handleDeleteRoom}
         onOpenGoal={(goalId) => navigate({ tab: "goals", goalId })}
+        onScheduleFromRoom={(room) => setScheduleRoom(room)}
         renderSearchBar={({ searchOpen, setSearchOpen }) => (
           <SearchOverlay
             rooms={rooms}
@@ -385,6 +395,28 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
         busy={createBusy}
         error={createError}
       />
+
+      {scheduleRoom && (
+        <ScheduleDialog
+          prefill={buildRoomSchedulePrefill(scheduleRoom)}
+          peers={peers}
+          sessions={sessions}
+          rooms={rooms}
+          onClose={() => setScheduleRoom(null)}
+          onCreateSchedule={async (body: CreateScheduleRequest) => {
+            const task = await handleCreateSchedule(body);
+            const labels = scheduleMessages[resolvedLocale];
+            toast.success(labels.createdFromRoom, {
+              action: {
+                label: labels.viewSchedules,
+                onClick: () => navigate({ tab: "schedules", scheduleId: task.id }),
+              },
+            });
+            return task;
+          }}
+          onUpdateSchedule={handleUpdateSchedule}
+        />
+      )}
     </>
   );
 }

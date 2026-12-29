@@ -1,7 +1,7 @@
 import type { WsUiEvent } from "../types";
 
 export const NAV_TABS = [
-  "rooms", "goals", "sessiongraph", "roster", "federation",
+  "rooms", "goals", "schedules", "sessiongraph", "roster", "federation",
   "harnesses", "webhooks", "mcp", "skills", "logs", "settings",
 ] as const;
 
@@ -10,6 +10,7 @@ export type NavTab = (typeof NAV_TABS)[number];
 interface Destinations {
   rooms: { roomId?: string; messageId?: string };
   goals: { goalId?: string; taskId?: string };
+  schedules: { scheduleId?: string };
   roster: { peerId?: string };
   federation: { hubId?: string; section?: string };
 }

@@ -21,6 +21,7 @@ export interface Messages {
     tabs: {
       rooms: { nav: string; title: string; subtitle: string };
       goals: { nav: string; title: string; subtitle: string };
+      schedules: { nav: string; title: string; subtitle: string };
       sessiongraph: { nav: string; title: string; subtitle: string };
       roster: { nav: string; title: string; subtitle: string };
       federation: { nav: string; title: string; subtitle: string };
@@ -1687,6 +1688,11 @@ const EN_MESSAGES: Messages = {
         nav: "Goal DAGs",
         title: "Goal DAGs",
         subtitle: "Deterministic dependency scheduling, cross-goal locks & verification gates",
+      },
+      schedules: {
+        nav: "Schedules",
+        title: "Scheduled Tasks",
+        subtitle: "Timed room dispatches across AI peers or pinned conversations",
       },
       sessiongraph: {
         nav: "Global Memory",
@@ -3774,6 +3780,11 @@ const ZH_MESSAGES: Messages = {
         nav: "长期目标",
         title: "长期目标 (Goal DAG)",
         subtitle: "确定性依赖调度、跨目标事务锁与人工审批门禁",
+      },
+      schedules: {
+        nav: "定时任务",
+        title: "定时任务",
+        subtitle: "按房间路由定时向多个 AI 工具或指定对话批量投递消息",
       },
       sessiongraph: {
         nav: "全局记忆",

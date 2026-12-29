@@ -2,6 +2,7 @@ import React from "react";
 import {
   Archive,
   ArchiveRestore,
+  CalendarClock,
   Check,
   Cloud,
   Copy,
@@ -51,6 +52,8 @@ export interface RoomHeaderProps {
   onMemberChange: (peerId: string, action: "add" | "remove") => void;
   onToggleSearch: () => void;
   onToggleInspector: () => void;
+  onScheduleFromRoom?: () => void;
+  scheduleActionLabel?: string;
 }
 
 export const RoomHeader: React.FC<RoomHeaderProps> = ({
@@ -80,6 +83,8 @@ export const RoomHeader: React.FC<RoomHeaderProps> = ({
   onMemberChange,
   onToggleSearch,
   onToggleInspector,
+  onScheduleFromRoom,
+  scheduleActionLabel,
 }) => {
   const { t } = usePreferences();
   const chat = getComposerMessages(chatLocale);
@@ -211,6 +216,17 @@ export const RoomHeader: React.FC<RoomHeaderProps> = ({
 
         <div className="rooms-header-actions">
           {paused && <span className="pill red">{t.rooms.killSwitchPill}</span>}
+
+          {currentRoom && onScheduleFromRoom && scheduleActionLabel && (
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={onScheduleFromRoom}
+            >
+              <CalendarClock size={13} aria-hidden="true" />
+              <span>{scheduleActionLabel}</span>
+            </button>
+          )}
 
           <UiTooltip content={t.rooms.toggleMessageSearch} side="bottom">
             <button

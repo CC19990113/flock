@@ -837,6 +837,7 @@ async fn build_ui_snapshot(state: &Arc<HubState>) -> Result<UiSnapshotPayload> {
         peers,
         sessions,
         rooms: state.store.list_rooms()?,
+        schedules: state.store.list_schedules()?,
         deliveries: state.store.list_deliveries(None, 200)?,
         goals: state.store.list_goal_details(None)?,
         sleeping,

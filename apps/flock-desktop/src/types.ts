@@ -96,12 +96,69 @@ export interface SessionRef {
 export type SessionStrategy =
   | { kind: "auto" }
   | { kind: "new"; title?: string; cwd?: string }
-  | { kind: "existing"; session_id: string };
+  | { kind: "existing"; session_id: string; fallback_to_new?: boolean };
 
 export interface TargetRoute {
   peer_id: string;
   session_strategy: SessionStrategy;
   model?: string | null;
+}
+
+export type ScheduleTrigger =
+  | { kind: "once"; run_at_ms: number }
+  | { kind: "interval"; every_secs: number }
+  | { kind: "cron"; expr: string; timezone?: string | null };
+
+export type ScheduleRoomMode = "reuse_bound_room" | "new_room_per_run";
+export type ScheduleRunStatus = "succeeded" | "partial" | "failed" | "skipped_paused";
+
+export interface CreateScheduleRequest {
+  name: string;
+  enabled?: boolean;
+  trigger: ScheduleTrigger;
+  prompt: string;
+  targets: TargetRoute[];
+  room_mode?: ScheduleRoomMode;
+  room_id?: string | null;
+  default_cwd?: string | null;
+}
+
+export interface UpdateScheduleRequest extends Partial<CreateScheduleRequest> {
+  clear_room_id?: boolean;
+  clear_default_cwd?: boolean;
+}
+
+export interface ScheduledTask extends CreateScheduleRequest {
+  id: string;
+  enabled: boolean;
+  room_mode: ScheduleRoomMode;
+  next_run_at?: number | null;
+  last_run_at?: number | null;
+  last_run_status?: ScheduleRunStatus | null;
+  last_room_id?: string | null;
+  last_message_id?: string | null;
+  last_error?: string | null;
+  run_count: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface ScheduleRunRecord {
+  id: string;
+  schedule_id: string;
+  triggered_at: number;
+  manual: boolean;
+  status: ScheduleRunStatus;
+  room_id?: string | null;
+  message_id?: string | null;
+  target_count: number;
+  dispatched_count: number;
+  delivery_ids: string[];
+  error?: string | null;
+}
+
+export interface ScheduleDeletedPayload {
+  id: string;
 }
 
 export type DeliveryStatus =
@@ -393,6 +450,7 @@ export interface UiSnapshotPayload {
   rooms: Room[];
   deliveries: DeliveryRecord[];
   goals?: GoalDetail[];
+  schedules?: ScheduledTask[];
   sleeping?: boolean;
   idle_sleep_minutes?: number;
   remote_waiting_deliveries?: number;
@@ -750,6 +808,9 @@ export type WsUiEvent =
   | { type: "goal_updated"; payload: GoalDetail }
   | { type: "goal_attention"; payload: GoalAttentionPayload }
   | { type: "goal_deleted"; payload: { id: string } }
+  | { type: "schedule_updated"; payload: ScheduledTask }
+  | { type: "schedule_deleted"; payload: ScheduleDeletedPayload }
+  | { type: "schedule_run_recorded"; payload: ScheduleRunRecord }
   | { type: "command_logged"; payload: CommandLogEntry }
   | { type: "command_logs_cleared" }
   | { type: "federation_updated" }

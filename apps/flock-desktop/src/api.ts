@@ -15,6 +15,10 @@ import type {
   CreateGoalRequest,
   CreateRemoteHubRequest,
   CreateRoomRequest,
+  CreateScheduleRequest,
+  ScheduledTask,
+  ScheduleRunRecord,
+  UpdateScheduleRequest,
   CreateWorktreeRequest,
   DaemonLogsResponse,
   DeliveryRecord,
@@ -884,6 +888,28 @@ export const api = {
     request<{ deleted: boolean }>(
       `/api/v1/assets/sources/${encodeURIComponent(kind)}/${encodeURIComponent(id)}`,
       { method: "DELETE" }
+    ),
+
+  listSchedules: async (opts?: { signal?: AbortSignal }) =>
+    decodeList<ScheduledTask>(await request<unknown>("/api/v1/schedules", opts), "schedules", rows.schedule),
+  createSchedule: (body: CreateScheduleRequest) =>
+    request<ScheduledTask>("/api/v1/schedules", { method: "POST", body: JSON.stringify(body) }),
+  getSchedule: (id: string) =>
+    request<{ schedule: ScheduledTask; recent_runs: ScheduleRunRecord[] }>(`/api/v1/schedules/${encodeURIComponent(id)}`),
+  updateSchedule: (id: string, body: UpdateScheduleRequest) =>
+    request<ScheduledTask>(`/api/v1/schedules/${encodeURIComponent(id)}`, {
+      method: "PATCH", body: JSON.stringify(body),
+    }),
+  deleteSchedule: (id: string) =>
+    request<{ deleted: boolean; id: string }>(`/api/v1/schedules/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  runScheduleNow: (id: string) =>
+    request<{ schedule: ScheduledTask; run: ScheduleRunRecord }>(
+      `/api/v1/schedules/${encodeURIComponent(id)}/run`, { method: "POST" }
+    ),
+  listScheduleRuns: async (id: string, limit = 50, opts?: { signal?: AbortSignal }) =>
+    decodeList<ScheduleRunRecord>(
+      await request<unknown>(`/api/v1/schedules/${encodeURIComponent(id)}/runs?limit=${limit}`, opts),
+      "runs", rows.scheduleRun
     ),
 
   listGoals: async (status?: GoalStatus, opts?: { signal?: AbortSignal }) => {

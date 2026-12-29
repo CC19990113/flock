@@ -3,6 +3,7 @@ mod federation;
 mod goals;
 mod projection;
 mod room_approvals;
+mod schedules;
 mod webhooks;
 mod worktrees;
 
@@ -508,6 +509,7 @@ impl FlockStore {
             "awaiting_input",
             "INTEGER NOT NULL DEFAULT 0",
         )?;
+        schedules::init_schedules_schema(&conn)?;
         worktrees::init_worktrees_schema(&conn)?;
         webhooks::init_webhooks_schema(&conn)?;
         room_approvals::init_room_approvals_schema(&conn)?;

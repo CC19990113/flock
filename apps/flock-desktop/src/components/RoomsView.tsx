@@ -6,6 +6,9 @@ import {
   RoomComposer,
 } from "../features/rooms/composer";
 import { orderedRoomMessages } from "../features/rooms/stream/view";
+import { buildRoomSchedulePrefill } from "../features/rooms/schedulePrefill";
+import { ScheduleDialog } from "../features/schedules/ScheduleDialog";
+import { scheduleMessages } from "../features/schedules/messages";
 import { groupDeliveries } from "../features/rooms/timeline/view/DeliveryGroup";
 import { createDeliveryLock } from "../features/rooms/timeline/model";
 import { roomMessages as timelineLabels } from "../features/rooms/timeline/view/messages";
@@ -16,6 +19,7 @@ import { ConfirmDialog } from "./ui/AlertDialog";
 import { composing } from "./ui/keyboard";
 import type {
   ChatMessage,
+  CreateScheduleRequest,
   MessageSearchHit,
   Room,
 } from "../types";
@@ -72,10 +76,14 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
   peerAvatars,
   goalDetail,
   onOpenGoal,
+  onCreateSchedule,
+  onOpenSchedule,
 }) => {
   const { t, resolvedLocale } = usePreferences();
   const chatLocale = resolvedLocale === "zh-CN" ? "zh" : "en";
   const [newRoomOpen, setNewRoomOpen] = useState(false);
+  const [scheduleOpen, setScheduleOpen] = useState(false);
+  const [scheduleToast, setScheduleToast] = useState<{ text: string; scheduleId?: string } | null>(null);
   const [replyTo, setReplyTo] = useState<ChatMessage | null>(null);
   const [roomChatError, setRoomChatError] = useState<string | null>(null);
 
@@ -197,6 +205,7 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
     setDraftRoomTitle(currentRoom?.title || selectedRoomId);
     setReplyTo(null);
     setRoomChatError(null);
+    setScheduleOpen(false);
   }, [selectedRoomId]);
 
   useEffect(() => {
@@ -665,6 +674,8 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
           onMemberChange={handleMemberChange}
           onToggleSearch={() => setSearchOpen((prev) => !prev)}
           onToggleInspector={() => setInspectorOpen((prev) => !prev)}
+          onScheduleFromRoom={currentRoom ? () => setScheduleOpen(true) : undefined}
+          scheduleActionLabel={scheduleMessages[resolvedLocale].fromRoom}
         />
 
         <RoomTimeline
@@ -732,9 +743,21 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
             </button>
           )}
 
-          {toastMessage && (
+          {(toastMessage || scheduleToast) && (
             <div className="rooms-toast" role="status">
-              <span>{toastMessage}</span>
+              <span>{scheduleToast?.text ?? toastMessage}</span>
+              {scheduleToast && onOpenSchedule && (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => {
+                    onOpenSchedule(scheduleToast.scheduleId);
+                    setScheduleToast(null);
+                  }}
+                >
+                  {scheduleMessages[resolvedLocale].viewSchedules}
+                </button>
+              )}
             </div>
           )}
         </div>
@@ -832,6 +855,28 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
             const id = typeof created === "string" ? created : created.id;
             if (id) onSelectRoom(id);
           }}
+        />
+      )}
+
+      {currentRoom && scheduleOpen && (
+        <ScheduleDialog
+          prefill={buildRoomSchedulePrefill(currentRoom)}
+          peers={peers}
+          sessions={sessions}
+          rooms={rooms}
+          onClose={() => setScheduleOpen(false)}
+          onCreateSchedule={async (body: CreateScheduleRequest) => {
+            const task = await (onCreateSchedule ?? api.createSchedule)(body);
+            if (!visit.active) return task;
+            setScheduleOpen(false);
+            const labels = scheduleMessages[resolvedLocale];
+            setScheduleToast({
+              text: labels.createdFromRoom,
+              scheduleId: task?.id,
+            });
+            return task;
+          }}
+          onUpdateSchedule={async () => {}}
         />
       )}
 

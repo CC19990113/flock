@@ -82,6 +82,8 @@ export interface RoomsWorkspaceProps {
   onDeleteRoom: (roomId: string) => Promise<void>;
   /** Callback to open the linked Goal detail view. */
   onOpenGoal?: (goalId: string) => void;
+  /** Callback to open ScheduleDialog prefilled from the current room. */
+  onScheduleFromRoom?: (room: Room) => void;
   /** Newly created or focused room ID to auto-expand its workspace group & highlight. */
   highlightedRoomId?: string | null;
   /** Optional render slot for the collapsible search bar (default hidden). */
@@ -123,6 +125,7 @@ export function RoomsWorkspace({
   onUpdateRoom,
   onDeleteRoom,
   onOpenGoal,
+  onScheduleFromRoom,
   highlightedRoomId = null,
   renderSearchBar,
   renderTimeline,
@@ -534,6 +537,7 @@ export function RoomsWorkspace({
                 onUpdateRoom={onUpdateRoom}
                 onDeleteRoom={onDeleteRoom}
                 onOpenGoal={onOpenGoal}
+                onScheduleFromRoom={onScheduleFromRoom}
                 onArchived={handleArchived}
                 onClose={() => setOverviewPinned(false)}
                 className="pointer-events-auto h-full max-h-full"

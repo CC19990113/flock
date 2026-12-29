@@ -13,6 +13,7 @@ pub mod memory_v2;
 pub mod queue;
 pub mod relay;
 pub mod routes;
+pub mod schedules;
 pub mod state;
 pub mod stdio_cmd;
 pub mod web_ui;
@@ -343,6 +344,12 @@ pub fn build_router(state: Arc<HubState>) -> Router {
     let cors = auth::build_cors_layer();
 
     let peer_router = Router::new()
+        .route("/api/v1/schedules", get(schedules::list_schedules))
+        .route("/api/v1/schedules/{id}", get(schedules::get_schedule))
+        .route(
+            "/api/v1/schedules/{id}/runs",
+            get(schedules::list_schedule_runs),
+        )
         .route("/api/v1/worktrees", post(worktrees::create_worktree_route))
         .route(
             "/api/v1/worktrees/{id}/merge",
@@ -357,6 +364,15 @@ pub fn build_router(state: Arc<HubState>) -> Router {
         .with_state(Arc::clone(&state));
 
     let admin_router = Router::new()
+        .route("/api/v1/schedules", post(schedules::create_schedule))
+        .route(
+            "/api/v1/schedules/{id}",
+            patch(schedules::update_schedule).delete(schedules::delete_schedule),
+        )
+        .route(
+            "/api/v1/schedules/{id}/run",
+            post(schedules::run_schedule_now),
+        )
         .route(
             "/api/v1/peers/{id}",
             put(routes::upsert_peer).delete(routes::delete_peer),
@@ -1010,6 +1026,7 @@ async fn init_and_spawn_workers(state: &Arc<HubState>) {
         }
     }
     spawn_queue_worker(Arc::clone(state));
+    schedules::spawn_scheduler(Arc::clone(state));
     workspace_sync::spawn_projection_ttl_sweeper(Arc::clone(state));
     state.spawn_antigravity_reply_worker();
     goal::spawn_goal_worker(Arc::clone(state));
