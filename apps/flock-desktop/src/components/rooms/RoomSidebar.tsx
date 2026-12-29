@@ -1,17 +1,16 @@
 import React, { useMemo } from "react";
-import { Archive, ArchiveRestore, Plus, Search, Trash2, X } from "lucide-react";
-import { formatTimestamp } from "../../api";
+import { Archive, ArchiveRestore, Cloud, Plus, Search, Trash2, X } from "lucide-react";
+import { formatDateTime } from "../../api";
 import { getComposerMessages, type ComposerLocale } from "../../features/rooms/composer";
 import { resolvePeerHarnessKind } from "../../harnesses";
 import { fmt } from "../../i18n";
 import { usePreferences } from "../../PreferencesContext";
 import { PeerAvatar } from "../PeerAvatar";
 import { SelectDropdown } from "../Dropdown";
-import { Badge } from "../ui";
 import { UiTooltip } from "../ui/Tooltip";
 import type { LiveStreamState, PeerStatusSummary, Room } from "../../types";
 import type { ChatRoom, RoomFilterMode, RoomSortMode } from "./types";
-import { resolvePeerAvatarUrl } from "./utils";
+import { normalizeEpochMs, resolvePeerAvatarUrl } from "./utils";
 
 export interface RoomSidebarProps {
   totalRoomsCount: number;
@@ -70,6 +69,9 @@ export const RoomSidebar: React.FC<RoomSidebarProps> = ({
   }, [liveStreams]);
 
   const peerMap = useMemo(() => new Map(peers.map((p) => [p.id, p])), [peers]);
+  const timeFormatter = useMemo(() => new Intl.DateTimeFormat(resolvedLocale, {
+    hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+  }), [resolvedLocale]);
   const activeCount = totalRoomsCount - archivedCount;
 
   return (
@@ -173,6 +175,12 @@ export const RoomSidebar: React.FC<RoomSidebarProps> = ({
             const unread = isSelected ? 0 : unreadCounts.get(room.id) ?? 0;
             const hasOnlinePeer = members.some((id) => peerMap.get(id)?.online);
             const hasBusyPeer = members.some((id) => peerMap.get(id)?.busy);
+            const status = isStreaming ? "streaming" : hasBusyPeer ? "busy" : hasOnlinePeer ? "online" : "offline";
+            const cloudCount = room.cloud_opt_in_peers?.length ?? 0;
+            const shortId = room.id.replace(/^room-/, "").slice(0, 8);
+            const title = room.title || fmt(t.rooms.roomFallbackTitle, { id: shortId });
+            const updated = new Date(normalizeEpochMs(room.updated_at));
+            const memberNames = members.map((id) => peerMap.get(id)?.display_name?.trim() || id).join(", ");
             const visibleMembers = members.slice(0, 3);
             const extraMembers = Math.max(0, members.length - visibleMembers.length);
 
@@ -186,15 +194,13 @@ export const RoomSidebar: React.FC<RoomSidebarProps> = ({
                 >
                   <span className="list-row-top rooms-row-top">
                     <span className="rooms-row-title-wrap">
-                      {(isStreaming || hasBusyPeer || hasOnlinePeer) && (
-                        <span
-                          className={`rooms-status-dot ${isStreaming ? "is-streaming" : hasBusyPeer ? "is-busy" : "is-online"}`}
-                          aria-hidden="true"
-                        />
-                      )}
-                      <span className="list-row-title">{room.title || room.id}</span>
+                      <span className={`rooms-status-dot is-${status}`} aria-hidden="true" />
+                      <span className="list-row-title" title={title}>{title}</span>
                     </span>
                     <span className="rooms-row-badges">
+                      <span className="rooms-row-time" title={formatDateTime(room.updated_at, resolvedLocale)}>
+                        {updated.getTime() > 0 ? timeFormatter.format(updated) : "—"}
+                      </span>
                       {unread > 0 && (
                         <span
                           className="rooms-unread-pill"
@@ -212,7 +218,7 @@ export const RoomSidebar: React.FC<RoomSidebarProps> = ({
                   </span>
 
                   <span className="rooms-row-mid">
-                    {visibleMembers.length > 0 ? (
+                    {visibleMembers.length > 0 && (
                       <span className="rooms-avatar-stack" aria-hidden="true">
                         {visibleMembers.map((peerId) => {
                           const kind = resolvePeerHarnessKind(peerId, peers);
@@ -231,25 +237,20 @@ export const RoomSidebar: React.FC<RoomSidebarProps> = ({
                           <span className="rooms-avatar-overflow">+{extraMembers}</span>
                         )}
                       </span>
-                    ) : (
-                      <span className="mono rooms-row-id" title={room.id}>
-                        {room.id}
-                      </span>
                     )}
+                    <span className="rooms-row-members" title={memberNames || room.id}>
+                      {memberNames || shortId}
+                    </span>
 
                     <span className="rooms-row-meta-tags">
-                      {!!room.cloud_opt_in_peers?.length && (
-                        <Badge tone="warning">
-                          {fmt(t.rooms.cloudOptInBadge, { count: room.cloud_opt_in_peers.length })}
-                        </Badge>
+                      {cloudCount > 0 && (
+                        <span className="pill amber" title={fmt(t.rooms.cloudOptInBadge, { count: cloudCount })}>
+                          <Cloud size={11} aria-hidden="true" />
+                          {cloudCount}
+                        </span>
                       )}
                       {room.archived && <span className="pill slate">{t.rooms.archivedBadge}</span>}
                     </span>
-                  </span>
-
-                  <span className="list-row-sub rooms-row-sub">
-                    <span className="mono" title={room.id}>{room.id}</span>
-                    <span>{formatTimestamp(room.updated_at, resolvedLocale)}</span>
                   </span>
                 </button>
 

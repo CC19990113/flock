@@ -69,6 +69,10 @@ test("08c shell ignores shortcuts during editing and dialogs and restores keyboa
   await desktop.open();
   const toggle = page.locator("header button[aria-expanded]").first();
   const before = await toggle.getAttribute("aria-expanded");
+  await expect(page.getByText(message.content, { exact: true })).toBeVisible();
+  if (await page.locator("[data-rooms-bento]").isVisible()) {
+    await page.getByRole("button", { name: t.rooms.toggleMessageSearch, exact: true }).click();
+  }
   const search = page.getByPlaceholder(t.rooms.searchPlaceholder);
   await search.press("Control+b");
   await settle(page);

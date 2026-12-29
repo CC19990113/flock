@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import { PreferencesProvider } from "../../../src/PreferencesContext";
 import { UiTooltipProvider } from "../../../src/components/ui/Tooltip";
 import { getMessages } from "../../../src/i18n";
+import { keyboardHost } from "../shared/keyboardHost";
 import {
   mapComposerSendPayload,
   resolveSenderDisplay,
@@ -51,8 +52,8 @@ const roomB: Room = {
   members: ["alice"],
 };
 
-function renderView(props: Partial<RoomsViewProps> = {}) {
-  return renderToStaticMarkup(
+function view(props: Partial<RoomsViewProps> = {}) {
+  return (
     <PreferencesProvider>
       <UiTooltipProvider>
         <RoomsView
@@ -72,11 +73,90 @@ function renderView(props: Partial<RoomsViewProps> = {}) {
           {...props}
         />
       </UiTooltipProvider>
-    </PreferencesProvider>,
+    </PreferencesProvider>
   );
 }
 
+function renderView(props: Partial<RoomsViewProps> = {}) {
+  return renderToStaticMarkup(view(props));
+}
+
 describe("RoomsView Bento & sender safety", () => {
+  it("starts with a two-pane chat and keeps search and room details behind header toggles", () => {
+    const html = renderView();
+    expect(html).toContain('data-inspector-open="false"');
+    expect(html).not.toMatch(/rooms-inspector|rooms-search-bar/);
+    expect(html).toContain(`aria-label="${t.rooms.toggleInspector}"`);
+    expect(html).toContain(`aria-label="${t.rooms.toggleMessageSearch}"`);
+  });
+
+  it("dismisses the drawer by backdrop or Escape, without stealing rename or inline Escape", async () => {
+    const ui = await keyboardHost();
+    await ui.render(view());
+    const split = ui.container.querySelector(".split-view")!;
+    const toggle = split.querySelector(`[aria-label="${t.rooms.toggleInspector}"]`)!;
+    const inspector = () => split.querySelector(".rooms-inspector");
+    const backdrop = () => split.querySelector(".rooms-inspector-backdrop");
+    await ui.fire(toggle, "click");
+    expect(inspector()?.parent).toBe(split);
+    expect(backdrop()?.parent).toBe(split);
+    await ui.fire(backdrop()!, "click");
+    expect(inspector()).toBeNull();
+    expect(backdrop()).toBeNull();
+
+    Object.assign(window, { innerWidth: 1440 });
+    await ui.fire(toggle, "click");
+    await ui.press(toggle, "Escape");
+    expect(inspector()).not.toBeNull();
+    await ui.fire(split.querySelector(".rooms-title-edit-btn")!, "click");
+    Object.assign(window, { innerWidth: 1439 });
+    await ui.press(split.querySelector(".rooms-rename-input")!, "Escape");
+    expect(split.querySelector(".rooms-rename-input")).toBeNull();
+    expect(inspector()).not.toBeNull();
+    await ui.press(toggle, "Escape");
+    expect(inspector()).toBeNull();
+    expect(backdrop()).toBeNull();
+  });
+
+  it("shows two sidebar lines and a short copy label but copies the complete room ID", async () => {
+    const ui = await keyboardHost();
+    const writeText = vi.fn();
+    Object.assign(navigator, { clipboard: { writeText } });
+    const id = "room-a818cf64-0c6a-4818-b02e-a22829757abd";
+    const empty = { ...roomA, id: "room-01234567-abcd", members: [] };
+    await ui.render(view({ rooms: [{ ...roomA, id }, empty], selectedRoomId: id }));
+    const [row, emptyRow] = ui.container.querySelectorAll(".rooms-row");
+    expect(row.children).toHaveLength(2);
+    expect(row.querySelector(".rooms-row-time")?.textContent).toMatch(/^\d{2}:\d{2}$/);
+    expect(row.querySelector(".rooms-row-members")?.textContent).toBe("Alice, bob");
+    expect(row.textContent).not.toContain(id);
+    expect(emptyRow.querySelector(".rooms-row-members")?.textContent).toBe("01234567");
+    const copy = ui.container.querySelector(".room-id-copy-btn")!;
+    expect(copy.textContent).toBe("room-a818cf64");
+    expect(copy.getAttribute("title")).toBe(id);
+    await ui.fire(copy, "click");
+    expect(writeText).toHaveBeenCalledExactlyOnceWith(id);
+  });
+
+  it("keeps hashes and long paths in wrapping message containers and diff lines in code scrollers", () => {
+    const hash = "a9bf".repeat(40);
+    const path = "/workspace/" + "segment".repeat(28);
+    const html = renderView({ messages: [{
+      id: "long", room_id: roomA.id, from_peer: "alice", hop_count: 0, attachments: [], created_at: 2000,
+      content: [hash, "- `" + path + "`", "> " + path, "```diff", "+" + hash, "```"].join("\n"),
+    }], onSendRoomMessage: vi.fn() });
+    for (const name of ["rooms-chat-pane", "rooms-timeline", "rooms-feed", "rooms-msg-card",
+      "rooms-msg-row", "rooms-msg-main", "rooms-msg-body", "rooms-markdown", "rooms-composer-dock"]) {
+      expect(html).toContain(name);
+    }
+    expect(html).toContain(`class="gm-md-p">${hash}`);
+    expect(html).toContain(`class="gm-md-inline-code mono">${path}`);
+    expect(html).toContain(`class="gm-md-quote"><div>${path}`);
+    expect(html).toContain("gm-md-codeblock");
+    expect(html).toContain("gm-md-code-pre");
+    expect(html).toContain("+" + hash);
+  });
+
   it("never fabricates empty, whitespace, system, or unknown senders as human", () => {
     expect(resolveSenderDisplay("", [peerAlice], t)).toMatchObject({
       kind: "unknown",

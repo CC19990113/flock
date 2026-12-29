@@ -13,6 +13,7 @@ import { copyToClipboard, openSession } from "../features/rooms/timeline/view/se
 import { usePreferences } from "../PreferencesContext";
 import { fmt } from "../i18n";
 import { ConfirmDialog } from "./ui/AlertDialog";
+import { composing } from "./ui/keyboard";
 import type {
   ChatMessage,
   MessageSearchHit,
@@ -82,8 +83,8 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
   const [filterMode, setFilterMode] = useState<RoomFilterMode>("active");
   const [sortMode, setSortMode] = useState<RoomSortMode>("recent");
   const [roomQuery, setRoomQuery] = useState("");
-  const [inspectorOpen, setInspectorOpen] = useState(true);
-  const [searchOpen, setSearchOpen] = useState(true);
+  const [inspectorOpen, setInspectorOpen] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
 
   const [editingRoomTitle, setEditingRoomTitle] = useState(false);
   const [draftRoomTitle, setDraftRoomTitle] = useState("");
@@ -180,6 +181,17 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
     () => rooms.find((r) => r.id === selectedRoomId) ?? null,
     [rooms, selectedRoomId],
   );
+
+  const inspectorVisible = Boolean(currentRoom && inspectorOpen);
+  useEffect(() => {
+    if (!inspectorVisible || newRoomOpen || deleteTargetRoom) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented || composing(event)) return;
+      if (window.innerWidth < 1440) setInspectorOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [inspectorVisible, newRoomOpen, deleteTargetRoom]);
 
   useLayoutEffect(() => {
     setEditingRoomTitle(false);
@@ -594,7 +606,7 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
     <div
       className="split-view"
       data-rooms-bento="true"
-      data-inspector-open={Boolean(currentRoom && inspectorOpen)}
+      data-inspector-open={inspectorVisible}
     >
       <RoomSidebar
         totalRoomsCount={rooms.length}
@@ -634,7 +646,7 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
           peers={peers}
           peerAvatars={peerAvatars}
           searchOpen={searchOpen}
-          inspectorOpen={Boolean(currentRoom && inspectorOpen)}
+          inspectorOpen={inspectorVisible}
           cloudOptInCount={currentCloudOptIn.length}
           chatLocale={chatLocale}
           onStartRename={() => {
@@ -777,6 +789,13 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
         )}
       </section>
 
+      {inspectorVisible && (
+        <div
+          className="rooms-inspector-backdrop"
+          aria-hidden="true"
+          onClick={() => setInspectorOpen(false)}
+        />
+      )}
       {currentRoom && inspectorOpen && (
         <RoomInspector
           currentRoom={currentRoom}

@@ -83,6 +83,10 @@ export const RoomHeader: React.FC<RoomHeaderProps> = ({
 }) => {
   const { t } = usePreferences();
   const chat = getComposerMessages(chatLocale);
+  const shortRoomId = selectedRoomId.slice(0, 13);
+  const title = currentRoom?.title || (selectedRoomId
+    ? fmt(t.rooms.roomFallbackTitle, { id: shortRoomId })
+    : t.app.tabs.rooms.title);
   const members = currentRoom?.members ?? [];
   const availablePeers = peers.filter(
     (peer) =>
@@ -109,6 +113,7 @@ export const RoomHeader: React.FC<RoomHeaderProps> = ({
                     e.preventDefault();
                     onSaveRename();
                   } else if (e.key === "Escape") {
+                    e.preventDefault();
                     onCancelRename();
                   }
                 }}
@@ -129,14 +134,7 @@ export const RoomHeader: React.FC<RoomHeaderProps> = ({
             </div>
           ) : (
             <div className="rooms-title-row">
-              <h2 className="rooms-title">
-                {currentRoom
-                  ? currentRoom.title ||
-                    fmt(t.rooms.roomFallbackTitle, { id: selectedRoomId })
-                  : selectedRoomId
-                    ? fmt(t.rooms.roomFallbackTitle, { id: selectedRoomId })
-                    : t.app.tabs.rooms.title}
-              </h2>
+              <h2 className="rooms-title" title={title}>{title}</h2>
               {currentRoom?.archived && (
                 <span className="pill slate">{t.rooms.archivedBadge}</span>
               )}
@@ -167,10 +165,11 @@ export const RoomHeader: React.FC<RoomHeaderProps> = ({
                 <button
                   type="button"
                   className={`room-id-copy-btn ${copiedRoomId === selectedRoomId ? "copied" : ""}`}
+                  title={selectedRoomId}
+                  aria-label={`${t.rooms.copyRoomIdTooltip}: ${selectedRoomId}`}
                   onClick={() => onCopyRoomId(selectedRoomId)}
                 >
-                  <span className="room-id-copy-label">room_id:</span>
-                  <span className="room-id-copy-value">{selectedRoomId}</span>
+                  <span className="room-id-copy-value">{shortRoomId}</span>
                   {copiedRoomId === selectedRoomId ? (
                     <Check size={11} className="room-id-copy-icon" />
                   ) : (
@@ -275,7 +274,7 @@ export const RoomHeader: React.FC<RoomHeaderProps> = ({
         </div>
       </div>
 
-      {currentRoom && !inspectorOpen && (members.length > 0 || availablePeers.length > 0 || roomChatError) && (
+      {currentRoom && !inspectorOpen && (members.length > 0 || availablePeers.length > 0) && (
         <div className="room-chat-members rooms-header-members" role="group" aria-label={chat.peers}>
           {members.map((peerId) => {
             const peer = peers.find((p) => p.id === peerId);
@@ -325,14 +324,9 @@ export const RoomHeader: React.FC<RoomHeaderProps> = ({
               }))}
             />
           )}
-          {roomChatError && (
-            <span className="room-chat-error" role="alert">
-              {roomChatError}
-            </span>
-          )}
         </div>
       )}
-      {currentRoom && inspectorOpen && roomChatError && (
+      {currentRoom && roomChatError && (
         <div className="room-chat-error" role="alert">
           {roomChatError}
         </div>

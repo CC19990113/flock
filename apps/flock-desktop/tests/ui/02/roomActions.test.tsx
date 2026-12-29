@@ -3,6 +3,7 @@ import type { Root } from "react-dom/client";
 import { afterEach, expect, it, vi } from "vitest";
 import { api, ApiError } from "../../../src/api";
 import { PreferencesProvider } from "../../../src/PreferencesContext";
+import { getMessages } from "../../../src/i18n";
 import { RoomsView } from "../../../src/components/RoomsView";
 import { SendMemoryDialog } from "../../../src/components/memory/SendMemoryDialog";
 import { WorkRecordPanel } from "../../../src/components/WorkRecordPanel";
@@ -222,13 +223,16 @@ async function rooms() {
       recentWorkRecords={{}} peers={[{ ...peer, harness_kind: "cloud" }]} sessions={[]} approvalAlerts={[]}
       paused={false} onUpdateRoom={onUpdateRoom} onDeleteRoom={vi.fn()} onSelectRoom={onSelectRoom} />);
   await render();
-  return { ...ui, render, onUpdateRoom, onSelectRoom };
+  const clickHeader = (label: string) =>
+    ui.fire(ui.nodes("header")[0].all().find(n => n.attrs.get("aria-label") === label)!);
+  return { ...ui, render, onUpdateRoom, onSelectRoom, clickHeader };
 }
 
 it("removes only the pending cloud override on failure, revealing a concurrent server edit", async () => {
   const ui = await rooms();
   const update = Promise.withResolvers<void>();
   ui.onUpdateRoom.mockReturnValueOnce(update.promise);
+  await ui.clickHeader(getMessages("en").rooms.toggleInspector);
   const toggle = (id: string) => ui.nodes("button").find(n => n.attrs.get("id") === "room-cloud-optin-" + id + "-" + peer.id)!;
   await ui.fire(toggle(room.id));
   expect(toggle(room.id).attrs.get("aria-checked")).toBe("true");
@@ -256,6 +260,7 @@ it("does not navigate on late archive success after a round trip", async () => {
 
 it("aborts obsolete searches on filter and room change without clearing the current error", async () => {
   const ui = await rooms();
+  await ui.clickHeader(getMessages("en").rooms.toggleMessageSearch);
   const old = Promise.withResolvers<MessageSearchHit[]>();
   const scoped = Promise.withResolvers<MessageSearchHit[]>();
   const search = vi.spyOn(api, "searchMessages").mockReturnValueOnce(old.promise)
