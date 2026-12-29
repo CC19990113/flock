@@ -5,6 +5,7 @@ import {
   ChevronUp,
   Copy,
   CornerUpLeft,
+  Database,
   ExternalLink,
   HelpCircle,
   Reply,
@@ -36,6 +37,13 @@ import { AttachmentsBar } from "./AttachmentsBar";
 import { getTimelineV2Labels } from "./labels";
 import { MarkdownContent } from "./MarkdownContent";
 import { resolveAvatarUrl, resolveStrictSender } from "./sender";
+import {
+  formatCompactTokens,
+  formatUsageTooltip,
+  getTotalTokens,
+  type MessageTokenUsage,
+  resolveMessageUsage,
+} from "./tokenUsage";
 import { WorkRecordPill } from "./WorkRecordPill";
 
 const LONG_MESSAGE_CHARS = 1400;
@@ -143,11 +151,20 @@ export const MessageV2 = memo(function MessageV2({
   const displayedText =
     foldable && !expanded ? truncateFolded(textContent) : textContent;
 
+  const isAiReply =
+    !sender.isHuman && !sender.isSystem && !sender.isUnknown;
+  const messageWithUsage = message as
+    | (ChatMessage & { token_usage?: MessageTokenUsage | null })
+    | undefined;
+  const hasExplicitUsage = Boolean(messageWithUsage?.token_usage);
+  const usage =
+    isAiReply || hasExplicitUsage
+      ? resolveMessageUsage(messageWithUsage, stream?.text)
+      : null;
+  const usageTotal = usage ? getTotalTokens(usage) : 0;
+
   const canShowWorkRecord =
-    !sender.isHuman &&
-    !sender.isSystem &&
-    !sender.isUnknown &&
-    Boolean(sessionId || stream || item.steps?.length);
+    isAiReply && Boolean(sessionId || stream || item.steps?.length);
   const canOpenLocal =
     sender.kind === "peer" &&
     !sender.isRemote &&
@@ -230,13 +247,8 @@ export const MessageV2 = memo(function MessageV2({
     </button>
   ) : null;
 
-  const hoverActions = (
-    <div
-      className={cn(
-        "flex items-center gap-0.5 rounded-lg border border-border/60 bg-background/90 px-1 py-0.5 shadow-sm backdrop-blur-sm transition-opacity",
-        "opacity-0 group-hover/msg:opacity-100 group-focus-within/msg:opacity-100 focus-within:opacity-100",
-      )}
-    >
+  const actionButtons = (
+    <>
       <Button
         type="button"
         variant="ghost"
@@ -244,7 +256,7 @@ export const MessageV2 = memo(function MessageV2({
         aria-label={labels.copyMessage}
         title={labels.copyMessage}
         onClick={() => void handleCopyMessage()}
-        className="h-6 w-6 p-0 text-muted-foreground hover:text-foreground"
+        className="h-6 w-6 rounded-md p-0 text-muted-foreground/80 hover:bg-muted/70 hover:text-foreground"
       >
         {copiedMsg ? (
           <Check className="h-3.5 w-3.5 text-emerald-500" aria-hidden="true" />
@@ -261,7 +273,7 @@ export const MessageV2 = memo(function MessageV2({
           aria-label={labels.openInApp}
           title={labels.openInApp}
           onClick={() => void handleOpen()}
-          className="h-6 gap-1 px-1.5 text-[11px] text-muted-foreground hover:text-foreground"
+          className="h-6 gap-1 rounded-md px-1.5 text-[11px] text-muted-foreground/80 hover:bg-muted/70 hover:text-foreground"
         >
           <ExternalLink className="h-3 w-3" aria-hidden="true" />
           <span className="hidden sm:inline">{labels.openInApp}</span>
@@ -275,14 +287,31 @@ export const MessageV2 = memo(function MessageV2({
           aria-label={`${labels.reply} ${sender.label}`}
           title={labels.reply}
           onClick={() => onReply(message)}
-          className="h-6 gap-1 px-1.5 text-[11px] text-muted-foreground hover:text-foreground"
+          className="h-6 gap-1 rounded-md px-1.5 text-[11px] text-muted-foreground/80 hover:bg-muted/70 hover:text-foreground"
         >
           <Reply className="h-3 w-3" aria-hidden="true" />
           <span className="hidden sm:inline">{labels.reply}</span>
         </Button>
       )}
-    </div>
+    </>
   );
+
+  const usageBadge =
+    usage && usageTotal > 0 ? (
+      <span
+        data-token-usage=""
+        data-estimated={usage.estimated ? "true" : "false"}
+        title={formatUsageTooltip(usage, resolvedLocale.startsWith("zh"))}
+        className="inline-flex items-center gap-1 rounded-md bg-muted/50 px-1.5 py-0.5 tabular-nums text-muted-foreground/85 transition-colors hover:bg-muted hover:text-foreground"
+      >
+        <Database className="h-3 w-3 shrink-0 opacity-75" aria-hidden="true" />
+        <span>
+          {usage.estimated
+            ? `${labels.usageEstimatedPrefix}${formatCompactTokens(usageTotal)} ${labels.usageUnit}`
+            : `${labels.usageLabel} ${formatCompactTokens(usageTotal)} ${labels.usageUnit}`}
+        </span>
+      </span>
+    ) : null;
 
   // Right-aligned soft indigo-violet rounded bubble for human messages (no heavy border)
   if (sender.isHuman) {
@@ -329,8 +358,13 @@ export const MessageV2 = memo(function MessageV2({
             <AttachmentsBar attachments={attachments} labels={labels} />
           </div>
           <div className="mt-1 flex items-center gap-2 px-1">
-            {hoverActions}
-            <span className="text-[11px] tabular-nums text-muted-foreground">
+            <div
+              data-message-actions="human"
+              className="flex items-center gap-0.5 text-muted-foreground/75 opacity-0 transition-opacity group-hover/msg:opacity-100 group-focus-within/msg:opacity-100 focus-within:opacity-100"
+            >
+              {actionButtons}
+            </div>
+            <span className="text-[11px] tabular-nums text-muted-foreground/75">
               {formatTimestamp(timestamp, resolvedLocale)}
             </span>
           </div>
@@ -465,12 +499,7 @@ export const MessageV2 = memo(function MessageV2({
               {sessionId.slice(0, 10)}
             </button>
           )}
-          <span className="text-[11px] tabular-nums text-muted-foreground">
-            {formatTimestamp(timestamp, resolvedLocale)}
-          </span>
         </div>
-
-        <div className="shrink-0">{hoverActions}</div>
       </header>
 
       {/* Content indented subtly to sit cleanly beneath the narrative header */}
@@ -521,6 +550,17 @@ export const MessageV2 = memo(function MessageV2({
         )}
 
         <AttachmentsBar attachments={attachments} labels={labels} />
+
+        <footer
+          data-message-footer=""
+          className="mt-2 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-muted-foreground/80 transition-colors hover:text-muted-foreground"
+        >
+          <div className="flex items-center gap-0.5">{actionButtons}</div>
+          {usageBadge}
+          <span className="tabular-nums text-muted-foreground/75">
+            {formatTimestamp(timestamp, resolvedLocale)}
+          </span>
+        </footer>
 
         {!!deliveries?.length && (
           <div className="mt-2.5 flex flex-wrap gap-1.5">

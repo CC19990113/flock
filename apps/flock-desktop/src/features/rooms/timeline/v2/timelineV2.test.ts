@@ -11,6 +11,13 @@ import { MessageV2 } from "./MessageV2";
 import { SearchOverlay } from "./SearchOverlay";
 import { resolveStrictSender } from "./sender";
 import { TimelineV2 } from "./TimelineV2";
+import {
+  estimateMessageTokens,
+  formatCompactTokens,
+  formatUsageTooltip,
+  type MessageTokenUsage,
+  resolveMessageUsage,
+} from "./tokenUsage";
 import { WorkRecordPill } from "./WorkRecordPill";
 
 const apiMock = vi.hoisted(() => ({
@@ -345,5 +352,208 @@ describe("TimelineV2", () => {
     expect(html).toContain("[overflow-wrap:anywhere]");
     expect(html).toContain("data-room-approvals=");
     expect(html).toContain("Run tests");
+  });
+});
+
+describe("tokenUsage helpers", () => {
+  it("formats compact token counts across ranges", () => {
+    expect(formatCompactTokens(0)).toBe("0");
+    expect(formatCompactTokens(-5)).toBe("0");
+    expect(formatCompactTokens(Number.NaN)).toBe("0");
+    expect(formatCompactTokens(42)).toBe("42");
+    expect(formatCompactTokens(999)).toBe("999");
+    expect(formatCompactTokens(1000)).toBe("1.0K");
+    expect(formatCompactTokens(1200)).toBe("1.2K");
+    expect(formatCompactTokens(12_540)).toBe("12.5K");
+    expect(formatCompactTokens(999_999)).toBe("1.0M");
+    expect(formatCompactTokens(1_000_000)).toBe("1.0M");
+    expect(formatCompactTokens(9_900_000)).toBe("9.9M");
+  });
+
+  it("estimates tokens at ceil(length / 4) and prioritizes real token_usage", () => {
+    expect(estimateMessageTokens("abcd")).toEqual({
+      output_tokens: 1,
+      total_tokens: 1,
+      estimated: true,
+    });
+    expect(estimateMessageTokens("abcde").total_tokens).toBe(2);
+
+    const real = resolveMessageUsage({
+      content: "short",
+      token_usage: {
+        input_tokens: 1000,
+        output_tokens: 250,
+        cache_read_tokens: 500,
+        total_tokens: 1750,
+      },
+    });
+    expect(real).toEqual({
+      input_tokens: 1000,
+      output_tokens: 250,
+      cache_read_tokens: 500,
+      total_tokens: 1750,
+      estimated: false,
+    });
+
+    const realWithoutTotal = resolveMessageUsage({
+      content: "short",
+      token_usage: {
+        input_tokens: 400,
+        output_tokens: 100,
+      },
+    });
+    expect(realWithoutTotal?.total_tokens).toBe(500);
+    expect(realWithoutTotal?.estimated).toBe(false);
+
+    const estimated = resolveMessageUsage({
+      content: "Hello world from assistant",
+      token_usage: { total_tokens: 0, input_tokens: 0, output_tokens: 0 },
+    });
+    expect(estimated?.estimated).toBe(true);
+    expect(estimated?.total_tokens).toBe(
+      Math.ceil("Hello world from assistant".length / 4),
+    );
+
+    expect(resolveMessageUsage({ content: "   " })).toBeNull();
+    expect(resolveMessageUsage(undefined, "stream text")?.estimated).toBe(true);
+  });
+
+  it("formats bilingual usage tooltips with breakdown and estimated hint", () => {
+    const realZh = formatUsageTooltip(
+      {
+        input_tokens: 1200,
+        output_tokens: 300,
+        cache_read_tokens: 800,
+        cache_write_tokens: 100,
+        total_tokens: 2400,
+      },
+      true,
+    );
+    expect(realZh).toContain("输入：1,200 tok");
+    expect(realZh).toContain("输出：300 tok");
+    expect(realZh).toContain("缓存读取：800 tok");
+    expect(realZh).toContain("缓存写入：100 tok");
+    expect(realZh).toContain("总计：2,400 tok");
+
+    const estZh = formatUsageTooltip({ output_tokens: 40, total_tokens: 40, estimated: true }, true);
+    expect(estZh).toContain("估算值");
+    expect(estZh).toContain("~40 tok");
+
+    const estEn = formatUsageTooltip({ output_tokens: 40, total_tokens: 40, estimated: true }, false);
+    expect(estEn).toContain("Estimated");
+    expect(estEn).toContain("~40 tok");
+  });
+});
+
+describe("MessageV2 bottom footer and token usage", () => {
+  it("places AI actions, real token usage badge, and timestamp in a persistent bottom footer", () => {
+    const msg = {
+      id: "m-ai-real",
+      room_id: room.id,
+      from_peer: "chatgpt",
+      from_session: "sess-1234567890",
+      content: "Completed analysis of the module.",
+      hop_count: 0,
+      attachments: [],
+      created_at: 1_700_000_000,
+      token_usage: {
+        input_tokens: 1000,
+        output_tokens: 300,
+        cache_read_tokens: 200,
+        total_tokens: 1500,
+      } satisfies MessageTokenUsage,
+    } as ChatMessage;
+
+    const html = renderToStaticMarkup(
+      createElement(MessageV2, {
+        item: { kind: "message", key: msg.id, message: msg },
+        peers,
+        sessions: [],
+        actions,
+        onReply: vi.fn(),
+      }),
+    );
+
+    const headerEnd = html.indexOf("</header>");
+    const bodyIndex = html.indexOf("Completed analysis of the module.");
+    const footerIndex = html.indexOf("<footer");
+    const copyIndex = html.indexOf('aria-label="Copy"');
+    const openIndex = html.indexOf('aria-label="Open in app"');
+    const replyIndex = html.indexOf('aria-label="Reply @chatgpt"');
+    const usageIndex = html.indexOf("data-token-usage");
+    const timeIndex = html.indexOf("10:24", footerIndex);
+
+    expect(headerEnd).toBeGreaterThan(-1);
+    expect(bodyIndex).toBeGreaterThan(headerEnd);
+    expect(footerIndex).toBeGreaterThan(bodyIndex);
+    expect(copyIndex).toBeGreaterThan(footerIndex);
+    expect(openIndex).toBeGreaterThan(footerIndex);
+    expect(replyIndex).toBeGreaterThan(footerIndex);
+    expect(usageIndex).toBeGreaterThan(footerIndex);
+    expect(timeIndex).toBeGreaterThan(footerIndex);
+    expect(html.slice(0, headerEnd)).not.toContain('aria-label="Copy"');
+    expect(html.slice(0, headerEnd)).not.toContain('aria-label="Open in app"');
+    expect(html.slice(0, headerEnd)).not.toContain('aria-label="Reply @chatgpt"');
+    expect(html.slice(footerIndex)).not.toContain("opacity-0");
+    expect(html).toContain('data-estimated="false"');
+    expect(html).toContain("Usage 1.5K tok");
+    expect(html).toContain("Input: 1,000 tok");
+    expect(html).toContain("Cache read: 200 tok");
+    expect(html).toContain("Total: 1,500 tok");
+  });
+
+  it("shows estimated token usage fallback for AI replies without reported usage", () => {
+    const content = "a".repeat(80);
+    const msg: ChatMessage = {
+      id: "m-ai-est",
+      room_id: room.id,
+      from_peer: "chatgpt",
+      content,
+      hop_count: 0,
+      attachments: [],
+      created_at: 1_700_000_000,
+    };
+
+    const html = renderToStaticMarkup(
+      createElement(MessageV2, {
+        item: { kind: "message", key: msg.id, message: msg },
+        peers,
+        sessions: [],
+        actions,
+      }),
+    );
+
+    expect(html).toContain('data-estimated="true"');
+    expect(html).toContain("~20 tok");
+    expect(html).toContain("Estimated");
+  });
+
+  it("keeps human actions in a subtle row below the bubble without a token usage badge", () => {
+    const msg: ChatMessage = {
+      id: "m-human-footer",
+      room_id: room.id,
+      from_peer: "human",
+      content: "Check this diff please",
+      hop_count: 0,
+      attachments: [],
+      created_at: 1_700_000_000,
+    };
+
+    const html = renderToStaticMarkup(
+      createElement(MessageV2, {
+        item: { kind: "message", key: msg.id, message: msg },
+        peers,
+        sessions: [],
+        actions,
+        onReply: vi.fn(),
+      }),
+    );
+
+    expect(html).toContain('data-message-actions="human"');
+    expect(html).not.toContain("data-message-footer");
+    expect(html).not.toContain("data-token-usage");
+    expect(html.indexOf('data-message-actions="human"')).toBeGreaterThan(
+      html.indexOf("Check this diff please"),
+    );
   });
 });
