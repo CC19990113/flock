@@ -18,7 +18,16 @@ import type {
 
 const LONG_MESSAGE_CHARS = 1400;
 const LONG_MESSAGE_LINES = 28;
-const SYSTEM_SENDER_IDS = new Set(["system", "flock", "goal", "daemon", "hub", "scheduler"]);
+const SYSTEM_SENDER_IDS = new Set([
+  "system",
+  "flock",
+  "goal",
+  "flock-goal",
+  "goal-system",
+  "daemon",
+  "hub",
+  "scheduler",
+]);
 
 export function nextRoomMembers(
   members: readonly string[],

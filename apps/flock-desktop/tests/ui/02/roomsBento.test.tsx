@@ -99,6 +99,18 @@ describe("RoomsView Bento & sender safety", () => {
       isHuman: false,
       isSystem: true,
     });
+    expect(resolveSenderDisplay("flock-goal", [peerAlice], t)).toMatchObject({
+      kind: "system",
+      isHuman: false,
+      isSystem: true,
+      label: "flock-goal",
+    });
+    expect(resolveSenderDisplay("goal-system", [peerAlice], t)).toMatchObject({
+      kind: "system",
+      isHuman: false,
+      isSystem: true,
+      label: "goal-system",
+    });
     expect(resolveSenderDisplay("alice", [peerAlice], t)).toMatchObject({
       kind: "peer",
       isHuman: false,
