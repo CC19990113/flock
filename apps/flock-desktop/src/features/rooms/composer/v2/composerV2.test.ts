@@ -24,6 +24,7 @@ import {
   MAX_ATTACHMENT_BYTES,
   parseAtMentions,
   rankMentionSuggestions,
+  resolveAllowedModelsForPeers,
   resolveAutocompleteKeyAction,
   resolveTargets,
   shouldSendOnKeyDown,
@@ -421,5 +422,92 @@ describe("composer v2 components (SSR)", () => {
     expect(el.props.defaultCwd).toBe("/workspace/flock");
     expect(el.props.workspaces).toEqual(["/workspace/flock", "/workspace/other"]);
     expect(getComposerV2Messages("zh").newRoom).toBe("新建房间");
+  });
+
+  it("strictly resolves models from real discovered harness responses only", () => {
+    // Without discovered peer responses or explicit fallback catalog, returns no models
+    const empty = resolveAllowedModelsForPeers([peers[0]]);
+    expect(empty.groups).toEqual([]);
+    expect(empty.allowedIds.size).toBe(0);
+    expect(empty.reason).toBe("none-detected");
+
+    // Unsupported harness disables model switching
+    const unsupported = resolveAllowedModelsForPeers([peers[0]], {
+      codex: {
+        peer_id: "codex",
+        harness_kind: "dsh_desktop",
+        supports_model_override: false,
+        models: [],
+      },
+    });
+    expect(unsupported.reason).toBe("unsupported");
+    expect(unsupported.allowedIds.size).toBe(0);
+
+    // Single harness returns only its real discovered models
+    const single = resolveAllowedModelsForPeers([peers[0]], {
+      codex: {
+        peer_id: "codex",
+        harness_kind: "chatgpt",
+        supports_model_override: true,
+        models: [{ id: "gpt-6.3-astra", label: "gpt-6.3-astra" }],
+      },
+    });
+    expect(single.reason).toBe("ok");
+    expect([...single.allowedIds]).toEqual(["gpt-6.3-astra"]);
+
+    // Multi-harness disjoint returns empty intersection with hint
+    const disjoint = resolveAllowedModelsForPeers([peers[0], peers[1]], {
+      codex: {
+        peer_id: "codex",
+        harness_kind: "chatgpt",
+        supports_model_override: true,
+        models: [{ id: "gpt-6.3-astra", label: "gpt-6.3-astra" }],
+      },
+      claude: {
+        peer_id: "claude",
+        harness_kind: "claude",
+        supports_model_override: true,
+        models: [{ id: "claude-sonnet-4-6", label: "claude-sonnet-4-6" }],
+      },
+    });
+    expect(disjoint.reason).toBe("multi-harness-disjoint");
+    expect(disjoint.allowedIds.size).toBe(0);
+
+    // Multi-harness overlap returns only shared models
+    const shared = resolveAllowedModelsForPeers([peers[0], peers[1]], {
+      codex: {
+        peer_id: "codex",
+        harness_kind: "chatgpt",
+        supports_model_override: true,
+        models: [
+          { id: "shared-model", label: "Shared" },
+          { id: "codex-only", label: "Codex Only" },
+        ],
+      },
+      claude: {
+        peer_id: "claude",
+        harness_kind: "claude",
+        supports_model_override: true,
+        models: [
+          { id: "shared-model", label: "Shared" },
+          { id: "claude-only", label: "Claude Only" },
+        ],
+      },
+    });
+    expect(shared.reason).toBe("ok");
+    expect([...shared.allowedIds]).toEqual(["shared-model"]);
+  });
+
+  it("renders recipient popover trigger cleanly without injecting raw @ into textarea", () => {
+    const html = renderToStaticMarkup(createElement(RoomComposerV2, {
+      peers,
+      room,
+      onSend: () => undefined,
+      locale: "zh",
+    }));
+    expect(html).toContain('aria-label="选择 Agent 提及"');
+    expect(html).toContain("全员");
+    expect(html).toContain('aria-label="模型"');
+    expect(html).not.toContain("使用自定义模型");
   });
 });

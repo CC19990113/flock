@@ -45,6 +45,17 @@ export interface ComposerV2Messages {
   modelCustomErrorDash: string;
   modelCustomErrorControl: string;
   modelEmpty: string;
+  modelLoading: string;
+  modelUnsupported: string;
+  modelMultiHarnessHint: string;
+  modelNotDetected: string;
+  modelSearchRealPlaceholder: string;
+  recipientsAllOption: string;
+  recipientsAllHint: string;
+  recipientsPickerTitle: string;
+  workspaceSelectPeerHint: string;
+  workspaceLoading: string;
+  workspaceNoneForPeers: string;
   deliveriesSending: string;
   deliveriesIssue: string;
   deliveriesDismiss: string;
@@ -124,7 +135,18 @@ const en: ComposerV2Messages = {
   modelClear: "Reset to default",
   modelCustomErrorDash: "Model ID cannot start with \"-\".",
   modelCustomErrorControl: "Model ID cannot contain control characters.",
-  modelEmpty: "No preset matches. Press Enter to use your custom ID.",
+  modelEmpty: "No matching models for this harness.",
+  modelLoading: "Loading models from harness…",
+  modelUnsupported: "Model switching is not supported for this harness.",
+  modelMultiHarnessHint: "Target a single harness via @ to choose a specific model.",
+  modelNotDetected: "No models detected for this harness; default model will be used.",
+  modelSearchRealPlaceholder: "Filter available models…",
+  recipientsAllOption: "All room members",
+  recipientsAllHint: "Send to every agent in this room",
+  recipientsPickerTitle: "Recipients",
+  workspaceSelectPeerHint: "Select an agent first to load its workspaces (defaults to unbound).",
+  workspaceLoading: "Loading workspaces…",
+  workspaceNoneForPeers: "No known workspaces for selected agent(s); leaving unbound.",
   deliveriesSending: "Sending",
   deliveriesIssue: "Delivery failed",
   deliveriesDismiss: "Dismiss",
@@ -204,7 +226,18 @@ const zh: ComposerV2Messages = {
   modelClear: "恢复默认模型",
   modelCustomErrorDash: "模型 ID 不能以 \"-\" 开头。",
   modelCustomErrorControl: "模型 ID 不能包含控制字符。",
-  modelEmpty: "无预设匹配，按 Enter 直接使用自定义 ID。",
+  modelEmpty: "当前软件下无匹配模型。",
+  modelLoading: "正在读取该软件可用模型…",
+  modelUnsupported: "当前软件不支持切换模型。",
+  modelMultiHarnessHint: "多端群发时请先通过 @ 指定单个软件再切换模型。",
+  modelNotDetected: "未检测到该软件的可用模型，将使用默认模型。",
+  modelSearchRealPlaceholder: "筛选当前软件可用模型…",
+  recipientsAllOption: "全员（房间内所有成员）",
+  recipientsAllHint: "发送给当前房间内全部 Agent",
+  recipientsPickerTitle: "选择收件人",
+  workspaceSelectPeerHint: "先选择软件/Agent 以加载其工作区，不选则默认不绑定工作区。",
+  workspaceLoading: "正在读取所选软件的工作区…",
+  workspaceNoneForPeers: "所选软件暂无历史工作区，将默认不绑定。",
   deliveriesSending: "投递中",
   deliveriesIssue: "投递失败",
   deliveriesDismiss: "关闭提示",

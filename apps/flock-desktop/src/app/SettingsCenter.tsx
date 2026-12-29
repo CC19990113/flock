@@ -8,6 +8,7 @@ import {
   type ReactNode,
 } from "react";
 import {
+  ArrowLeft,
   Brain,
   CalendarClock,
   Check,
@@ -949,7 +950,20 @@ export function SettingsCenter({
     >
       {/* Left 240px navigation column (aligned with reference screenshot 1) */}
       <aside className="flex w-[240px] shrink-0 flex-col border-r border-border bg-sidebar select-none">
-        <div className="p-3 pt-4">
+        <div className="px-2.5 pt-3">
+          <button
+            type="button"
+            data-slot="settings-back-button"
+            aria-label={zh ? "返回对话" : "Back to rooms"}
+            onClick={onClose}
+            className="flex h-8 w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 text-[13px] font-medium text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            <ArrowLeft className="size-4 shrink-0" aria-hidden="true" />
+            <span>{zh ? "返回" : "Back"}</span>
+          </button>
+        </div>
+
+        <div className="p-3 pt-2.5">
           <div className="relative flex items-center">
             <Search className="pointer-events-none absolute left-3 size-3.5 text-muted-foreground" />
             <input

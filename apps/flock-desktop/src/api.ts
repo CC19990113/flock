@@ -476,6 +476,38 @@ export const api = {
     );
   },
 
+  getPeerModels: (
+    id: string,
+    opts?: { refresh?: boolean; signal?: AbortSignal }
+  ): Promise<import("./types").PeerModelsResponse> => {
+    const qs = opts?.refresh ? "?refresh=true" : "";
+    return request<import("./types").PeerModelsResponse>(
+      `/api/v1/peers/${encodeURIComponent(id)}/models${qs}`,
+      { signal: opts?.signal }
+    );
+  },
+
+  listPeerWorkspaces: async (
+    id: string,
+    opts?: { limit?: number; signal?: AbortSignal }
+  ): Promise<import("./types").PeerWorkspaceOption[]> => {
+    const qs = typeof opts?.limit === "number" && opts.limit > 0
+      ? `?limit=${Math.floor(opts.limit)}`
+      : "";
+    const data = await request<{ peer_id?: string; workspaces?: unknown[] }>(
+      `/api/v1/peers/${encodeURIComponent(id)}/workspaces${qs}`,
+      { signal: opts?.signal }
+    );
+    const items = Array.isArray(data?.workspaces) ? data.workspaces : [];
+    return items.filter(
+      (item): item is import("./types").PeerWorkspaceOption =>
+        Boolean(item)
+        && typeof item === "object"
+        && typeof (item as { workspace?: unknown }).workspace === "string"
+        && (item as { workspace: string }).workspace.trim().length > 0
+    );
+  },
+
   listRooms: async (opts?: { signal?: AbortSignal }): Promise<Room[]> =>
     decodeList<Room>(await request<unknown>("/api/v1/rooms", opts), "rooms", rows.room),
   createRoom: (body: CreateRoomRequest, opts?: { signal?: AbortSignal }) =>

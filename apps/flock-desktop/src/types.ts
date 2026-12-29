@@ -104,6 +104,28 @@ export interface TargetRoute {
   model?: string | null;
 }
 
+export interface HarnessModelOption {
+  id: string;
+  label?: string | null;
+  provider?: string | null;
+}
+
+export interface PeerModelsResponse {
+  peer_id: string;
+  harness_kind: HarnessKind;
+  supports_model_override: boolean;
+  models: HarnessModelOption[];
+  default_model?: string | null;
+  source?: string | null;
+}
+
+export interface PeerWorkspaceOption {
+  workspace: string;
+  sessions?: number;
+  lastAt?: number;
+  registered?: boolean;
+}
+
 export type ScheduleTrigger =
   | { kind: "once"; run_at_ms: number }
   | { kind: "interval"; every_secs: number }

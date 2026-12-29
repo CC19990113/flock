@@ -33,6 +33,8 @@ export interface NewRoomDialogV2Props {
   peers: readonly ComposerV2Peer[];
   sessions?: readonly ComposerV2Session[];
   workspaces?: readonly string[];
+  /** Optional loader fetching known workspaces strictly for one selected peer. */
+  loadPeerWorkspaces?: (peerId: string, signal?: AbortSignal) => Promise<string[]>;
   defaultCwd?: string | null;
   onCreateRoom: (payload: CreateRoomPayload) => void | Promise<void>;
   locale?: ComposerV2Locale;
@@ -54,6 +56,7 @@ export function NewRoomDialogV2({
   peers,
   sessions = [],
   workspaces = [],
+  loadPeerWorkspaces,
   defaultCwd,
   onCreateRoom,
   locale = "en",
@@ -75,18 +78,72 @@ export function NewRoomDialogV2({
   const [repoRoot, setRepoRoot] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
+  const [peerWorkspacesById, setPeerWorkspacesById] = useState<Record<string, string[]>>({});
+  const [loadingWorkspaces, setLoadingWorkspaces] = useState(false);
+
+  const explicitDefaultCwd = defaultCwd?.trim() ?? "";
 
   useEffect(() => {
     if (open) {
-      setCwd(defaultCwd?.trim() ?? "");
+      setCwd(explicitDefaultCwd);
       setLocalError(null);
     }
-  }, [defaultCwd, open]);
+  }, [explicitDefaultCwd, open]);
 
-  const workspaceCandidates = useMemo(
-    () => collectWorkspaceCandidates(sessions, [defaultCwd, ...workspaces]),
-    [defaultCwd, sessions, workspaces],
-  );
+  useEffect(() => {
+    if (!open || !loadPeerWorkspaces || selectedPeers.length === 0) {
+      setLoadingWorkspaces(false);
+      return;
+    }
+    const missing = selectedPeers.filter((peerId) => !Object.prototype.hasOwnProperty.call(peerWorkspacesById, peerId));
+    if (missing.length === 0) {
+      setLoadingWorkspaces(false);
+      return;
+    }
+    const controller = new AbortController();
+    setLoadingWorkspaces(true);
+    void Promise.all(
+      missing.map(async (peerId) => {
+        try {
+          const list = await loadPeerWorkspaces(peerId, controller.signal);
+          return [peerId, list] as const;
+        } catch {
+          return [peerId, [] as string[]] as const;
+        }
+      }),
+    ).then((results) => {
+      if (controller.signal.aborted) return;
+      setPeerWorkspacesById((prev) => {
+        const next = { ...prev };
+        for (const [peerId, list] of results) {
+          next[peerId] = list;
+        }
+        return next;
+      });
+    }).finally(() => {
+      if (!controller.signal.aborted) setLoadingWorkspaces(false);
+    });
+    return () => controller.abort();
+  }, [loadPeerWorkspaces, open, peerWorkspacesById, selectedPeers]);
+
+  // Strictly pull workspaces ONLY from selected software/peers.
+  // When no peer is selected, show no peer workspaces (leave default unbound unless explicitly launched from a workspace group `+`).
+  const workspaceCandidates = useMemo(() => {
+    if (selectedPeers.length === 0) {
+      return explicitDefaultCwd ? [explicitDefaultCwd] : [];
+    }
+    const selectedSet = new Set(selectedPeers);
+    const peerSessions = sessions.filter((s) => selectedSet.has(s.peer_id));
+    const fetchedPaths: string[] = [];
+    for (const peerId of selectedPeers) {
+      const list = peerWorkspacesById[peerId];
+      if (list) fetchedPaths.push(...list);
+    }
+    const extras = explicitDefaultCwd
+      ? [explicitDefaultCwd, ...fetchedPaths, ...workspaces]
+      : [...fetchedPaths, ...workspaces];
+    return collectWorkspaceCandidates(peerSessions, extras);
+  }, [explicitDefaultCwd, peerWorkspacesById, selectedPeers, sessions, workspaces]);
 
   const selectablePeers = useMemo(() => {
     const needle = peerQuery.trim().toLocaleLowerCase();
@@ -106,11 +163,15 @@ export function NewRoomDialogV2({
 
   function togglePeer(peerId: string) {
     setLocalError(null);
-    setSelectedPeers((current) =>
-      current.includes(peerId)
+    setSelectedPeers((current) => {
+      const next = current.includes(peerId)
         ? current.filter((id) => id !== peerId)
-        : [...current, peerId],
-    );
+        : [...current, peerId];
+      if (next.length === 0 && !explicitDefaultCwd) {
+        setCwd("");
+      }
+      return next;
+    });
   }
 
   function resetForm() {
@@ -306,42 +367,49 @@ export function NewRoomDialogV2({
                 <option key={candidate} value={candidate} />
               ))}
             </datalist>
-            {workspaceCandidates.length > 0 && (
-              <div className="flex flex-wrap gap-1">
-                <button
-                  type="button"
-                  onClick={() => setCwd("")}
-                  disabled={submittingNow}
-                  className={cn(
-                    "rounded-md px-2 py-0.5 text-[11px] transition-colors",
-                    !cwd.trim()
-                      ? "bg-primary/12 font-medium text-primary"
-                      : "bg-secondary/60 text-muted-foreground hover:text-foreground",
-                  )}
-                >
-                  {messages.workspaceGeneral}
-                </button>
-                {workspaceCandidates.slice(0, 6).map((candidate) => {
-                  const active = cwd.trim() === candidate;
-                  return (
-                    <button
-                      key={candidate}
-                      type="button"
-                      title={candidate}
-                      onClick={() => setCwd(candidate)}
-                      disabled={submittingNow}
-                      className={cn(
-                        "max-w-[160px] truncate rounded-md px-2 py-0.5 text-[11px] transition-colors",
-                        active
-                          ? "bg-primary/12 font-medium text-primary"
-                          : "bg-secondary/60 text-muted-foreground hover:text-foreground",
-                      )}
-                    >
-                      {workspaceDisplayName(candidate)}
-                    </button>
-                  );
-                })}
-              </div>
+            <div className="flex flex-wrap gap-1">
+              <button
+                type="button"
+                onClick={() => setCwd("")}
+                disabled={submittingNow}
+                className={cn(
+                  "rounded-md px-2 py-0.5 text-[11px] transition-colors",
+                  !cwd.trim()
+                    ? "bg-primary/12 font-medium text-primary"
+                    : "bg-secondary/60 text-muted-foreground hover:text-foreground",
+                )}
+              >
+                {messages.workspaceGeneral}
+              </button>
+              {workspaceCandidates.slice(0, 6).map((candidate) => {
+                const active = cwd.trim() === candidate;
+                return (
+                  <button
+                    key={candidate}
+                    type="button"
+                    title={candidate}
+                    onClick={() => setCwd(candidate)}
+                    disabled={submittingNow}
+                    className={cn(
+                      "max-w-[160px] truncate rounded-md px-2 py-0.5 text-[11px] transition-colors",
+                      active
+                        ? "bg-primary/12 font-medium text-primary"
+                        : "bg-secondary/60 text-muted-foreground hover:text-foreground",
+                    )}
+                  >
+                    {workspaceDisplayName(candidate)}
+                  </button>
+                );
+              })}
+            </div>
+            {selectedPeers.length === 0 && workspaceCandidates.length === 0 && (
+              <p className="text-[11px] text-muted-foreground">{messages.workspaceSelectPeerHint}</p>
+            )}
+            {selectedPeers.length > 0 && loadingWorkspaces && (
+              <p className="text-[11px] text-muted-foreground">{messages.workspaceLoading}</p>
+            )}
+            {selectedPeers.length > 0 && !loadingWorkspaces && workspaceCandidates.length === 0 && (
+              <p className="text-[11px] text-muted-foreground">{messages.workspaceNoneForPeers}</p>
             )}
           </div>
 

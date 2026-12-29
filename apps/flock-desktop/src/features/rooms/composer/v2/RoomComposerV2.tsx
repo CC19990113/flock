@@ -11,13 +11,16 @@ import {
   type KeyboardEvent,
   type SyntheticEvent,
 } from "react";
-import { ArrowUp, AtSign, Loader2, Paperclip, X } from "lucide-react";
+import { ArrowUp, AtSign, Check, Loader2, Paperclip, Users, X } from "lucide-react";
+import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { ScrollArea } from "@/components/ui/scroll-area";
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/Tooltip";
 import { cn } from "@/lib/utils";
-import type { DeliveryRecord, SessionStrategy } from "../../../../types";
+import type { DeliveryRecord, PeerModelsResponse, SessionStrategy } from "../../../../types";
 import { AttachmentTray } from "./AttachmentTray";
 import { DeliveryStrip } from "./DeliveryStrip";
 import { MentionPopover } from "./MentionPopover";
@@ -28,15 +31,18 @@ import {
   defaultUploadRoomAttachment,
   extractClipboardFiles,
   getAtAutocompleteTokenAtCursor,
+  groupMentionSuggestions,
   isImageMimeOrName,
   MAX_ATTACHMENT_BYTES,
   parseAtMentions,
+  peerInitials,
   rankMentionSuggestions,
+  resolveAllowedModelsForPeers,
   resolveAutocompleteKeyAction,
   resolveTargets,
+  shortHarnessBadge,
   shouldSendOnKeyDown,
   toOutgoingAttachments,
-  validateModelId,
   type ComposerAttachmentItem,
   type ComposerKeyDownInput,
   type ComposerV2Peer,
@@ -57,6 +63,8 @@ export interface RoomComposerV2Props {
   deliveries?: readonly DeliveryRecord[];
   onSend: (payload: ComposerV2SendPayload) => void | Promise<void>;
   onUploadAttachment?: UploadRoomAttachmentFn;
+  peerModelsById?: Readonly<Record<string, PeerModelsResponse | undefined>>;
+  modelsLoading?: boolean;
   modelCatalog?: readonly ModelCatalogGroup[];
   replyTo?: ComposerV2ReplyMessage | null;
   onCancelReply?: () => void;
@@ -101,6 +109,8 @@ export function RoomComposerV2({
   deliveries = [],
   onSend,
   onUploadAttachment,
+  peerModelsById,
+  modelsLoading = false,
   modelCatalog,
   replyTo,
   onCancelReply,
@@ -124,6 +134,7 @@ export function RoomComposerV2({
   const [selectedModel, setSelectedModel] = useState("");
   const [attachments, setAttachments] = useState<ComposerAttachmentItem[]>([]);
   const [autocompleteOpen, setAutocompleteOpen] = useState(false);
+  const [recipientPickerOpen, setRecipientPickerOpen] = useState(false);
   const [highlightedIndex, setHighlightedIndex] = useState(0);
   const [draggingOver, setDraggingOver] = useState(false);
   const [sending, setSending] = useState(false);
@@ -177,6 +188,21 @@ export function RoomComposerV2({
   const canSend = hasContent && targetPeerIds.length > 0 && !disabled && !sendingNow && !hasUploadingAttachments;
   const displayError = actionError ?? error;
   const isTargeted = mentionedPeerIds.length > 0 || pinnedTargetIds.length > 0;
+  const recipientGroups = useMemo(
+    () => groupMentionSuggestions(peers, roomMembers, ""),
+    [peers, roomMembers],
+  );
+  const resolvedModels = useMemo(
+    () => resolveAllowedModelsForPeers(targetPeers, peerModelsById, modelCatalog ?? []),
+    [modelCatalog, peerModelsById, targetPeers],
+  );
+
+  // Auto-reset selectedModel if target peers changed and it is no longer valid for them.
+  useEffect(() => {
+    if (selectedModel && !resolvedModels.allowedIds.has(selectedModel)) {
+      setSelectedModel("");
+    }
+  }, [resolvedModels.allowedIds, selectedModel]);
 
   const revokeObjectUrl = useCallback((url: string | undefined) => {
     if (!url || !objectUrlsRef.current.has(url)) return;
@@ -243,23 +269,12 @@ export function RoomComposerV2({
     updateAutocomplete(draft, nextCursor);
   }
 
-  function insertMentionTrigger() {
-    const el = textareaRef.current;
-    const start = el?.selectionStart ?? draft.length;
-    const end = el?.selectionEnd ?? draft.length;
-    const before = draft.slice(0, start);
-    const needsLeadingSpace = before.length > 0 && !/\s$/.test(before);
-    const insertion = needsLeadingSpace ? " @" : "@";
-    const next = before + insertion + draft.slice(end);
-    const nextCursor = before.length + insertion.length;
-    setDraft(next);
-    setCursorOffset(nextCursor);
-    setHighlightedIndex(0);
-    setAutocompleteOpen(true);
-    requestAnimationFrame(() => {
-      textareaRef.current?.focus();
-      textareaRef.current?.setSelectionRange(nextCursor, nextCursor);
-    });
+  function togglePinnedTarget(peerId: string) {
+    setPinnedTargetIds((current) =>
+      current.includes(peerId)
+        ? current.filter((id) => id !== peerId)
+        : [...current, peerId],
+    );
   }
 
   function selectMention(peer: ComposerV2Peer) {
@@ -458,22 +473,16 @@ export function RoomComposerV2({
     }
     if (!canSend) return;
 
-    const modelIssue = validateModelId(selectedModel);
-    if (modelIssue === "leading-dash") {
-      setActionError(messages.modelCustomErrorDash);
-      return;
-    }
-    if (modelIssue === "control-char") {
-      setActionError(messages.modelCustomErrorControl);
-      return;
-    }
+    const effectiveModel = selectedModel && resolvedModels.allowedIds.has(selectedModel)
+      ? selectedModel
+      : "";
 
     setSending(true);
     setActionError(null);
     try {
       await onSend({
         content: draft,
-        targets: buildTargetRoutes(targetPeerIds, room, strategyOverrides, {}, selectedModel),
+        targets: buildTargetRoutes(targetPeerIds, room, strategyOverrides, {}, effectiveModel),
         ...(replyTo?.id ? { reply_to: replyTo.id } : {}),
         ...(readyAttachments.length > 0 ? { attachments: readyAttachments } : {}),
       });
@@ -678,7 +687,119 @@ export function RoomComposerV2({
                 <TooltipContent side="top">{messages.attachFile}</TooltipContent>
               </Tooltip>
 
-              {isTargeted && targetPeerIds.length > 0 ? (
+              <Popover open={recipientPickerOpen} onOpenChange={setRecipientPickerOpen}>
+                <PopoverTrigger asChild>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    disabled={disabled || sendingNow}
+                    aria-label={messages.mentionLabel}
+                    className={cn(
+                      "h-7 gap-1 rounded-lg px-2 text-xs font-normal",
+                      isTargeted
+                        ? "bg-primary/10 text-primary hover:bg-primary/15"
+                        : "text-muted-foreground hover:bg-secondary hover:text-foreground",
+                    )}
+                  >
+                    <AtSign className="h-3.5 w-3.5" aria-hidden="true" />
+                    {!isTargeted && (
+                      <span>{targetPeerIds.length > 0 ? messages.allMembers : messages.noRecipients}</span>
+                    )}
+                  </Button>
+                </PopoverTrigger>
+                <PopoverContent align="start" side="top" className="w-72 overflow-hidden rounded-xl p-1.5 shadow-lg">
+                  <div className="px-2.5 pb-1 pt-0.5 text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
+                    {messages.recipientsPickerTitle}
+                  </div>
+                  <button
+                    type="button"
+                    disabled={disabled || sendingNow}
+                    onClick={() => {
+                      clearTargets();
+                      setRecipientPickerOpen(false);
+                    }}
+                    className={cn(
+                      "flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left transition-colors",
+                      !isTargeted
+                        ? "bg-primary/12 text-foreground"
+                        : "text-foreground/90 hover:bg-secondary/70",
+                    )}
+                  >
+                    <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-primary/15 text-primary">
+                      <Users className="h-3.5 w-3.5" aria-hidden="true" />
+                    </span>
+                    <span className="flex min-w-0 flex-1 flex-col">
+                      <span className="truncate text-xs font-medium">{messages.recipientsAllOption}</span>
+                      <span className="truncate text-[10px] text-muted-foreground">{messages.recipientsAllHint}</span>
+                    </span>
+                    {!isTargeted && <Check className="h-3.5 w-3.5 shrink-0 text-primary" aria-hidden="true" />}
+                  </button>
+
+                  {recipientGroups.length > 0 && (
+                    <ScrollArea className="mt-1 max-h-56 border-t border-border/50 pt-1">
+                      {recipientGroups.map((section, idx) => (
+                        <div key={section.group} className={idx > 0 ? "mt-1.5 border-t border-border/40 pt-1.5" : undefined}>
+                          <div className="px-2.5 pb-1 text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
+                            {section.group === "room"
+                              ? messages.mentionRoomMembers
+                              : section.group === "online"
+                                ? messages.mentionOnlinePeers
+                                : messages.mentionOtherPeers}
+                          </div>
+                          <div className="flex flex-col gap-0.5">
+                            {section.peers.map((peer) => {
+                              const selected = pinnedTargetIds.includes(peer.id) || mentionedPeerIds.includes(peer.id);
+                              return (
+                                <button
+                                  key={peer.id}
+                                  type="button"
+                                  role="checkbox"
+                                  aria-checked={selected}
+                                  disabled={disabled || sendingNow}
+                                  onClick={() => togglePinnedTarget(peer.id)}
+                                  className={cn(
+                                    "flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left transition-colors",
+                                    selected
+                                      ? "bg-primary/12 text-foreground"
+                                      : "text-foreground/90 hover:bg-secondary/70",
+                                  )}
+                                >
+                                  <span className="relative shrink-0">
+                                    <Avatar className="h-6 w-6">
+                                      <AvatarFallback className="bg-primary/15 text-[10px] font-semibold text-primary">
+                                        {peerInitials(peer)}
+                                      </AvatarFallback>
+                                    </Avatar>
+                                    <span
+                                      className={cn(
+                                        "absolute -bottom-0.5 -right-0.5 h-2 w-2 rounded-full ring-2 ring-popover",
+                                        peer.busy ? "bg-amber-400" : peer.online ? "bg-emerald-500" : "bg-muted-foreground/40",
+                                      )}
+                                    />
+                                  </span>
+                                  <span className="flex min-w-0 flex-1 flex-col">
+                                    <span className="truncate text-xs font-medium leading-tight">
+                                      {peer.display_name || peer.id}
+                                    </span>
+                                    <span className="truncate text-[10px] text-muted-foreground">@{peer.id}</span>
+                                  </span>
+                                  <Badge variant="secondary" className="shrink-0 rounded px-1.5 py-0 text-[10px] text-muted-foreground">
+                                    {shortHarnessBadge(peer.harness_kind ?? peer.id)}
+                                  </Badge>
+                                  {selected && <Check className="h-3.5 w-3.5 shrink-0 text-primary" aria-hidden="true" />}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      ))}
+                    </ScrollArea>
+                  )}
+                </PopoverContent>
+              </Popover>
+
+              {isTargeted && targetPeerIds.length > 0 && (
                 <div className="flex flex-wrap items-center gap-1" aria-label={messages.recipients}>
                   {targetPeerIds.map((peerId) => {
                     const isPinnedOnly = pinnedTargetIds.includes(peerId) && !mentionedPeerIds.includes(peerId);
@@ -711,24 +832,6 @@ export function RoomComposerV2({
                     {messages.clearTargets}
                   </button>
                 </div>
-              ) : (
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="sm"
-                      disabled={disabled || sendingNow}
-                      onClick={insertMentionTrigger}
-                      aria-label={messages.mentionLabel}
-                      className="h-7 gap-1 rounded-lg px-2 text-xs font-normal text-muted-foreground hover:bg-secondary hover:text-foreground"
-                    >
-                      <AtSign className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>{targetPeerIds.length > 0 ? messages.allMembers : messages.noRecipients}</span>
-                    </Button>
-                  </TooltipTrigger>
-                  <TooltipContent side="top">{messages.mentionLabel}</TooltipContent>
-                </Tooltip>
               )}
 
               <SessionStrategyPopover
@@ -754,6 +857,8 @@ export function RoomComposerV2({
                   setActionError(null);
                 }}
                 targetPeers={targetPeers}
+                peerModelsById={peerModelsById}
+                loading={modelsLoading}
                 catalog={modelCatalog}
                 messages={messages}
                 disabled={disabled || sendingNow}

@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { toast } from "sonner";
+import { api } from "@/api";
 import { usePreferences } from "@/PreferencesContext";
 import { useSettingsCenter } from "@/app/SettingsCenter";
 import type { Controller } from "@/app/controller";
@@ -9,6 +10,7 @@ import type {
   CreateRoomRequest,
   CreateScheduleRequest,
   MessageSearchHit,
+  PeerModelsResponse,
   Room,
   SendMessageRequest,
 } from "@/types";
@@ -77,6 +79,10 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
   const [createBusy, setCreateBusy] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
   const [highlightedRoomId, setHighlightedRoomId] = useState<string | null>(null);
+  const [peerModelsById, setPeerModelsById] = useState<Record<string, PeerModelsResponse | undefined>>({});
+  const [modelsLoading, setModelsLoading] = useState(false);
+  const requestedModelsRef = useRef<Set<string>>(new Set());
+  const workspaceCacheRef = useRef<Map<string, string[]>>(new Map());
   const [scheduleRoom, setScheduleRoom] = useState<Room | null>(null);
 
   const [localLock] = useState(createDeliveryLock);
@@ -151,18 +157,56 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
     return ids;
   }, [snapshot.liveStreams, selectedRoomId]);
 
-  const workspaceSuggestions = useMemo(() => {
-    const seen = new Set<string>();
-    const list: string[] = [];
-    for (const room of rooms) {
-      const cwd = room.default_cwd?.trim();
-      if (cwd && !seen.has(cwd)) {
-        seen.add(cwd);
-        list.push(cwd);
-      }
+  const loadPeerWorkspaces = useCallback(async (peerId: string, signal?: AbortSignal): Promise<string[]> => {
+    const cached = workspaceCacheRef.current.get(peerId);
+    if (cached) return cached;
+    const rows = await api.listPeerWorkspaces(peerId, { limit: 50, signal });
+    const paths = rows.map((row) => row.workspace.trim()).filter(Boolean);
+    workspaceCacheRef.current.set(peerId, paths);
+    return paths;
+  }, []);
+
+  // Load real discovered models from each local peer in the active room (or peer roster).
+  useEffect(() => {
+    if (!canInteract) return;
+    const targetIds = new Set<string>();
+    for (const member of currentRoom?.members ?? []) {
+      const id = member.trim();
+      if (id && id.toLowerCase() !== "human") targetIds.add(id);
     }
-    return list;
-  }, [rooms]);
+    for (const peer of peers) {
+      if (peer.id && peer.id.toLowerCase() !== "human") targetIds.add(peer.id);
+    }
+    const missing = [...targetIds].filter((id) => !requestedModelsRef.current.has(id));
+    if (missing.length === 0) return;
+    for (const id of missing) requestedModelsRef.current.add(id);
+
+    const controller = new AbortController();
+    setModelsLoading(true);
+    void Promise.all(
+      missing.map(async (peerId) => {
+        try {
+          const resp = await api.getPeerModels(peerId, { signal: controller.signal });
+          return [peerId, resp] as const;
+        } catch {
+          requestedModelsRef.current.delete(peerId);
+          return [peerId, undefined] as const;
+        }
+      }),
+    ).then((results) => {
+      if (controller.signal.aborted) return;
+      setPeerModelsById((prev) => {
+        const next = { ...prev };
+        for (const [peerId, resp] of results) {
+          if (resp) next[peerId] = resp;
+        }
+        return next;
+      });
+    }).finally(() => {
+      if (!controller.signal.aborted) setModelsLoading(false);
+    });
+    return () => controller.abort();
+  }, [canInteract, currentRoom?.members, peers]);
 
   const handleOpenNewRoom = useCallback((cwd: string) => {
     setNewRoomDefaultCwd(cwd ?? "");
@@ -349,6 +393,8 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
                   deliveries={deliveries}
                   onSend={handleSend}
                   onUploadAttachment={defaultUploadRoomAttachment}
+                  peerModelsById={peerModelsById}
+                  modelsLoading={modelsLoading}
                   replyTo={replyTo}
                   onCancelReply={() => setReplyTo(null)}
                   locale={chatLocale}
@@ -388,7 +434,7 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
         onOpenChange={setNewRoomOpen}
         peers={peers}
         sessions={sessions}
-        workspaces={workspaceSuggestions}
+        loadPeerWorkspaces={loadPeerWorkspaces}
         defaultCwd={newRoomDefaultCwd}
         onCreateRoom={handleCreateRoomSubmit}
         locale={chatLocale}

@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { Check, Cpu, RotateCcw } from "lucide-react";
+import { Check, Cpu, Loader2, RotateCcw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
   Command,
@@ -12,20 +12,20 @@ import {
 } from "@/components/ui/command";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { cn } from "@/lib/utils";
+import type { PeerModelsResponse } from "../../../../types";
 import type { ComposerV2Messages } from "./messages";
-import {
-  DEFAULT_MODEL_CATALOG,
-  groupModelCatalogForPeers,
-  validateModelId,
-  type ComposerV2Peer,
-  type ModelCatalogGroup,
-} from "./model";
+import type { ComposerV2Peer, ModelCatalogGroup } from "./model";
+import { resolveAllowedModelsForPeers } from "./model";
 
 export interface ModelSelectorProps {
   value: string;
   onChange: (modelId: string) => void;
   targetPeers: readonly ComposerV2Peer[];
+  /** Live discovered models keyed by peer_id (from GET /api/v1/peers/:id/models). */
+  peerModelsById?: Readonly<Record<string, PeerModelsResponse | undefined>>;
+  /** Optional explicit catalog override for unit tests; defaults to empty (strict mode). */
   catalog?: readonly ModelCatalogGroup[];
+  loading?: boolean;
   messages: ComposerV2Messages;
   disabled?: boolean;
 }
@@ -34,25 +34,25 @@ export function ModelSelector({
   value,
   onChange,
   targetPeers,
-  catalog = DEFAULT_MODEL_CATALOG,
+  peerModelsById,
+  catalog = [],
+  loading = false,
   messages,
   disabled = false,
 }: ModelSelectorProps) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
-  const [customError, setCustomError] = useState<string | null>(null);
 
-  const orderedCatalog = useMemo(
-    () => groupModelCatalogForPeers(catalog, targetPeers),
-    [catalog, targetPeers],
+  const resolved = useMemo(
+    () => resolveAllowedModelsForPeers(targetPeers, peerModelsById, catalog),
+    [catalog, peerModelsById, targetPeers],
   );
 
-  const trimmedQuery = query.trim();
-  const lowerQuery = trimmedQuery.toLocaleLowerCase();
+  const lowerQuery = query.trim().toLocaleLowerCase();
 
-  const filteredCatalog = useMemo(() => {
-    if (!lowerQuery) return orderedCatalog;
-    return orderedCatalog
+  const filteredGroups = useMemo(() => {
+    if (!lowerQuery) return resolved.groups;
+    return resolved.groups
       .map((group) => ({
         ...group,
         models: group.models.filter(
@@ -63,25 +63,32 @@ export function ModelSelector({
         ),
       }))
       .filter((group) => group.models.length > 0);
-  }, [lowerQuery, orderedCatalog]);
+  }, [lowerQuery, resolved.groups]);
 
-  const hasExactPreset = useMemo(
-    () => orderedCatalog.some((group) => group.models.some((model) => model.id === trimmedQuery)),
-    [orderedCatalog, trimmedQuery],
-  );
+  const reasonText = useMemo(() => {
+    if (loading && resolved.groups.length === 0) return messages.modelLoading;
+    if (resolved.reason === "unsupported") return messages.modelUnsupported;
+    if (resolved.reason === "multi-harness-disjoint") return messages.modelMultiHarnessHint;
+    if (resolved.reason === "none-detected") return messages.modelNotDetected;
+    return null;
+  }, [loading, messages, resolved.groups.length, resolved.reason]);
+
+  const selectedLabel = useMemo(() => {
+    if (!value) return messages.modelDefault;
+    for (const group of resolved.groups) {
+      const hit = group.models.find((m) => m.id === value);
+      if (hit) return hit.label || hit.id;
+    }
+    return value;
+  }, [messages.modelDefault, resolved.groups, value]);
+
+  const triggerDisabled = disabled || resolved.reason === "unsupported";
 
   function applyModel(nextModel: string) {
     const trimmed = nextModel.trim();
-    const issue = validateModelId(trimmed);
-    if (issue === "leading-dash") {
-      setCustomError(messages.modelCustomErrorDash);
+    if (trimmed && !resolved.allowedIds.has(trimmed)) {
       return;
     }
-    if (issue === "control-char") {
-      setCustomError(messages.modelCustomErrorControl);
-      return;
-    }
-    setCustomError(null);
     onChange(trimmed);
     setQuery("");
     setOpen(false);
@@ -94,7 +101,6 @@ export function ModelSelector({
         setOpen(next);
         if (!next) {
           setQuery("");
-          setCustomError(null);
         }
       }}
     >
@@ -103,8 +109,9 @@ export function ModelSelector({
           type="button"
           variant="ghost"
           size="sm"
-          disabled={disabled}
+          disabled={triggerDisabled}
           aria-label={messages.modelSelector}
+          title={reasonText ?? undefined}
           className={cn(
             "h-7 max-w-[168px] gap-1.5 rounded-lg px-2 text-xs font-normal",
             value
@@ -112,31 +119,23 @@ export function ModelSelector({
               : "text-muted-foreground hover:bg-secondary hover:text-foreground",
           )}
         >
-          <Cpu className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-          <span className="truncate">{value || messages.modelDefault}</span>
+          {loading ? (
+            <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" aria-hidden="true" />
+          ) : (
+            <Cpu className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          )}
+          <span className="truncate">{selectedLabel}</span>
         </Button>
       </PopoverTrigger>
 
       <PopoverContent align="end" side="top" className="w-72 overflow-hidden rounded-xl p-0 shadow-lg">
         <Command>
-          <CommandInput
-            value={query}
-            onChange={(event) => {
-              setQuery(event.currentTarget.value);
-              setCustomError(null);
-            }}
-            placeholder={messages.modelSearchPlaceholder}
-            onKeyDown={(event) => {
-              if (event.key === "Enter" && trimmedQuery && !hasExactPreset) {
-                event.preventDefault();
-                applyModel(trimmedQuery);
-              }
-            }}
-          />
-          {customError && (
-            <div role="alert" className="border-b border-border/50 bg-destructive/10 px-3 py-1.5 text-[11px] text-destructive">
-              {customError}
-            </div>
+          {resolved.groups.length > 0 && (
+            <CommandInput
+              value={query}
+              onChange={(event) => setQuery(event.currentTarget.value)}
+              placeholder={messages.modelSearchRealPlaceholder}
+            />
           )}
           <CommandList className="max-h-64">
             <CommandGroup>
@@ -151,35 +150,28 @@ export function ModelSelector({
                 </span>
                 {!value && <Check className="h-3.5 w-3.5 text-primary" aria-hidden="true" />}
               </CommandItem>
-
-              {trimmedQuery && !hasExactPreset && (
-                <CommandItem
-                  value={trimmedQuery}
-                  onSelect={() => applyModel(trimmedQuery)}
-                  className="flex items-center justify-between text-xs font-medium text-primary"
-                >
-                  <span className="truncate">
-                    {messages.modelUseCustom}: {trimmedQuery}
-                  </span>
-                </CommandItem>
-              )}
             </CommandGroup>
 
-            {filteredCatalog.length > 0 ? (
+            {filteredGroups.length > 0 ? (
               <>
                 <CommandSeparator />
-                {filteredCatalog.map((group) => (
+                {filteredGroups.map((group) => (
                   <CommandGroup key={group.harness} heading={group.label}>
                     {group.models.map((option) => {
                       const selected = value === option.id;
                       return (
                         <CommandItem
-                          key={option.id}
+                          key={`${group.harness}:${option.id}`}
                           value={`${group.label} ${option.id} ${option.label}`}
                           onSelect={() => applyModel(option.id)}
-                          className="flex items-center justify-between text-xs"
+                          className="flex items-center justify-between gap-2 text-xs"
                         >
-                          <span className="truncate font-mono text-[11px]">{option.label}</span>
+                          <span className="flex min-w-0 flex-col">
+                            <span className="truncate font-mono text-[11px]">{option.label}</span>
+                            {option.label !== option.id && (
+                              <span className="truncate font-mono text-[10px] text-muted-foreground">{option.id}</span>
+                            )}
+                          </span>
                           {selected && <Check className="h-3.5 w-3.5 shrink-0 text-primary" aria-hidden="true" />}
                         </CommandItem>
                       );
@@ -187,18 +179,14 @@ export function ModelSelector({
                   </CommandGroup>
                 ))}
               </>
-            ) : (
-              !trimmedQuery && (
-                <CommandEmpty className="px-3 py-3 text-center text-xs text-muted-foreground">
-                  {messages.modelEmpty}
-                </CommandEmpty>
-              )
-            )}
-
-            {trimmedQuery && filteredCatalog.length === 0 && (
-              <div className="px-3 py-2 text-center text-[11px] text-muted-foreground">
-                {messages.modelEmpty}
+            ) : reasonText ? (
+              <div className="border-t border-border/50 px-3 py-3 text-center text-[11px] text-muted-foreground">
+                {reasonText}
               </div>
+            ) : (
+              <CommandEmpty className="px-3 py-3 text-center text-xs text-muted-foreground">
+                {messages.modelEmpty}
+              </CommandEmpty>
             )}
           </CommandList>
         </Command>

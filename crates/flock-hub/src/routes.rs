@@ -210,6 +210,54 @@ pub struct PeerSessionsQuery {
     pub offset: Option<usize>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct PeerModelsQuery {
+    #[serde(default)]
+    pub refresh: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PeerWorkspacesQuery {
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+pub async fn list_peer_models(
+    Path(id): Path<String>,
+    Query(q): Query<PeerModelsQuery>,
+    State(state): State<Arc<HubState>>,
+) -> ApiResult<flock_core::PeerModelsResponse> {
+    let canonical_id = state.store.resolve_peer(&id)?.map(|p| p.id).unwrap_or(id);
+    let resp = state
+        .list_models_for_peer(&canonical_id, q.refresh.unwrap_or(false))
+        .await;
+    Ok(Json(resp))
+}
+
+pub async fn list_peer_workspaces(
+    Path(id): Path<String>,
+    Query(q): Query<PeerWorkspacesQuery>,
+    State(state): State<Arc<HubState>>,
+) -> ApiResult<Value> {
+    let canonical_id = state.store.resolve_peer(&id)?.map(|p| p.id).unwrap_or(id);
+    let filter = SessionFilter {
+        limit: Some(50),
+        ..SessionFilter::default()
+    };
+    let sessions = state
+        .list_sessions_filtered_for_peer(&canonical_id, &filter)
+        .await
+        .unwrap_or_default();
+    let limit = q.limit.unwrap_or(50).clamp(1, 200);
+    let workspaces = state
+        .list_known_workspaces_for_peer(&canonical_id, &sessions, limit)
+        .await;
+    Ok(Json(json!({
+        "peer_id": canonical_id,
+        "workspaces": workspaces,
+    })))
+}
+
 pub async fn list_peer_sessions(
     Path(id): Path<String>,
     Query(q): Query<PeerSessionsQuery>,
@@ -226,9 +274,13 @@ pub async fn list_peer_sessions(
     let sessions = state
         .list_sessions_filtered_for_peer(&canonical_id, &filter)
         .await?;
+    let workspaces = state
+        .list_known_workspaces_for_peer(&canonical_id, &sessions, 25)
+        .await;
     Ok(Json(json!({
         "peer_id": canonical_id,
         "sessions": sessions,
+        "workspaces": workspaces,
     })))
 }
 

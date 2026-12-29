@@ -4,6 +4,7 @@ import type {
   DeliveryRecord,
   DeliveryStatus,
   HarnessKind,
+  PeerModelsResponse,
   SessionStrategy,
   TargetRoute,
   UploadRoomAttachmentResponse,
@@ -678,6 +679,117 @@ export function summarizeDeliveries(deliveries: readonly DeliveryRecord[]): Deli
     failed,
     items: relevant,
   };
+}
+
+export interface ResolvedPeerModels {
+  groups: ModelCatalogGroup[];
+  allowedIds: Set<string>;
+  reason: "ok" | "unsupported" | "multi-harness-disjoint" | "none-detected";
+}
+
+export function resolveAllowedModelsForPeers(
+  targetPeers: readonly ComposerV2Peer[],
+  peerModelsById?: Readonly<Record<string, PeerModelsResponse | undefined>>,
+  fallbackCatalog: readonly ModelCatalogGroup[] = [],
+): ResolvedPeerModels {
+  if (targetPeers.length === 0) {
+    return { groups: [], allowedIds: new Set(), reason: "none-detected" };
+  }
+
+  if (peerModelsById) {
+    const entries = targetPeers.map((peer) => ({
+      peer,
+      resp: peerModelsById[peer.id],
+    }));
+
+    if (entries.some((e) => e.resp?.supports_model_override === false)) {
+      return { groups: [], allowedIds: new Set(), reason: "unsupported" };
+    }
+
+    const loaded = entries.filter((e): e is { peer: ComposerV2Peer; resp: PeerModelsResponse } => Boolean(e.resp));
+    if (loaded.length === 0) {
+      return { groups: [], allowedIds: new Set(), reason: "none-detected" };
+    }
+
+    const harnessBuckets = new Set(
+      targetPeers.map((peer) => normalizeHarnessBucket(peer.harness_kind ?? peer.id)),
+    );
+
+    if (loaded.some((e) => e.resp.models.length === 0)) {
+      return {
+        groups: [],
+        allowedIds: new Set(),
+        reason: harnessBuckets.size > 1 ? "multi-harness-disjoint" : "none-detected",
+      };
+    }
+
+    // Intersect model IDs across all loaded target peers so a chosen model is valid on every target.
+    const firstSet = new Set(loaded[0].resp.models.map((m) => m.id));
+    for (let i = 1; i < loaded.length; i += 1) {
+      const nextSet = new Set(loaded[i].resp.models.map((m) => m.id));
+      for (const id of firstSet) {
+        if (!nextSet.has(id)) firstSet.delete(id);
+      }
+    }
+
+    if (firstSet.size === 0) {
+      return {
+        groups: [],
+        allowedIds: new Set(),
+        reason: harnessBuckets.size > 1 ? "multi-harness-disjoint" : "none-detected",
+      };
+    }
+
+    const grouped = new Map<string, ModelCatalogOption[]>();
+    const labelByBucket = new Map<string, string>();
+    const seen = new Set<string>();
+    for (const entry of loaded) {
+      const bucket = normalizeHarnessBucket(entry.resp.harness_kind ?? entry.peer.harness_kind ?? entry.peer.id);
+      if (!labelByBucket.has(bucket)) {
+        labelByBucket.set(bucket, shortHarnessBadge(bucket));
+      }
+      const list = grouped.get(bucket) ?? [];
+      for (const m of entry.resp.models) {
+        if (!firstSet.has(m.id) || seen.has(m.id)) continue;
+        seen.add(m.id);
+        list.push({
+          id: m.id,
+          label: m.label?.trim() || m.id,
+          ...(m.provider ? { note: m.provider } : {}),
+        });
+      }
+      grouped.set(bucket, list);
+    }
+
+    const groups: ModelCatalogGroup[] = [...grouped.entries()]
+      .filter(([, models]) => models.length > 0)
+      .map(([harness, models]) => ({
+        harness,
+        label: labelByBucket.get(harness) ?? harness,
+        models,
+      }));
+
+    return {
+      groups,
+      allowedIds: firstSet,
+      reason: "ok",
+    };
+  }
+
+  if (fallbackCatalog.length > 0) {
+    const ordered = groupModelCatalogForPeers(fallbackCatalog, targetPeers);
+    const allowedIds = new Set<string>();
+    for (const group of ordered) {
+      for (const m of group.models) allowedIds.add(m.id);
+    }
+    return {
+      groups: ordered,
+      allowedIds,
+      reason: allowedIds.size > 0 ? "ok" : "none-detected",
+    };
+  }
+
+  return { groups: [], allowedIds: new Set(), reason: "none-detected" };
 }
 
 export function groupModelCatalogForPeers(

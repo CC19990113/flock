@@ -10,6 +10,7 @@ pub mod inbox;
 pub mod mcp;
 pub mod mcp_hub;
 pub mod memory_v2;
+pub mod models;
 pub mod queue;
 pub mod relay;
 pub mod routes;
@@ -598,6 +599,14 @@ pub fn build_router(state: Arc<HubState>) -> Router {
         .route(
             "/api/v1/peers/{id}/sessions",
             get(routes::list_peer_sessions),
+        )
+        .route(
+            "/api/v1/peers/{id}/models",
+            get(routes::list_peer_models),
+        )
+        .route(
+            "/api/v1/peers/{id}/workspaces",
+            get(routes::list_peer_workspaces),
         )
         .route(
             "/api/v1/rooms",

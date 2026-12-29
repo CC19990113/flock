@@ -199,6 +199,8 @@ pub struct HubState {
     sg_timeline_cache: std::sync::Mutex<HashMap<String, (SessionGraphDbStamp, Vec<SessionRef>)>>,
     /// Short-TTL cache for remote federation `list_sessions` responses keyed by canonical `peer_id`.
     remote_sessions_cache: RwLock<HashMap<String, (Instant, Vec<SessionRef>)>>,
+    /// 60s TTL cache for discovered harness models keyed by canonical `peer_id`.
+    model_cache: RwLock<HashMap<String, (Instant, flock_core::PeerModelsResponse)>>,
     /// Single-flight map coalescing concurrent `list_sessions` calls for the same `peer_id`.
     sessions_inflight: Mutex<HashMap<String, SessionListSender>>,
     /// Deep-sleep state flags & coordination.
@@ -1229,6 +1231,7 @@ impl HubState {
             approval_broker,
             sg_timeline_cache: std::sync::Mutex::new(HashMap::new()),
             remote_sessions_cache: RwLock::new(HashMap::new()),
+            model_cache: RwLock::new(HashMap::new()),
             sessions_inflight: Mutex::new(HashMap::new()),
             sleeping: Arc::new(AtomicBool::new(false)),
             last_activity_ms: AtomicI64::new(now_unix_ms()),
@@ -2372,6 +2375,33 @@ impl HubState {
                 .then_with(|| a.session_id.cmp(&b.session_id))
         });
         merged
+    }
+
+    pub async fn list_models_for_peer(
+        &self,
+        peer_id: &str,
+        refresh: bool,
+    ) -> flock_core::PeerModelsResponse {
+        let kind = self
+            .store
+            .get_peer(peer_id)
+            .ok()
+            .flatten()
+            .map(|p| p.harness_kind)
+            .unwrap_or(HarnessKind::Remote);
+        if !refresh {
+            let guard = self.model_cache.read().await;
+            if let Some((cached_at, resp)) = guard.get(peer_id)
+                && cached_at.elapsed() < crate::models::MODEL_CACHE_TTL
+                && resp.harness_kind == kind
+            {
+                return resp.clone();
+            }
+        }
+        let discovered = crate::models::discover_peer_models(peer_id, kind).await;
+        let mut guard = self.model_cache.write().await;
+        guard.insert(peer_id.to_string(), (Instant::now(), discovered.clone()));
+        discovered
     }
 
     /// Lists known non-scratch workspaces for `peer_id` by combining `sessions` and

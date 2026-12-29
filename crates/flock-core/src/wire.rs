@@ -2,8 +2,8 @@ use crate::adapter::InboundMode;
 use crate::federation::{DiscoveredLanNode, FederationPairRequest};
 use crate::schedule::{ScheduleDeletedPayload, ScheduleRunRecord, ScheduledTask};
 use crate::types::{
-    Attachment, ChatMessage, DeliveryRecord, GoalDetail, HarnessTarget, PeerProfile, Room,
-    RoomApproval, RunState, SessionRef, TargetRoute,
+    Attachment, ChatMessage, DeliveryRecord, GoalDetail, HarnessKind, HarnessTarget, PeerProfile,
+    Room, RoomApproval, RunState, SessionRef, TargetRoute,
 };
 use serde::{Deserialize, Serialize};
 
@@ -509,6 +509,28 @@ pub enum WsUiEvent {
     FederationUpdated,
     FederationPairRequested(FederationPairRequest),
     FederationLanUpdated(Vec<DiscoveredLanNode>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessModelOption {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerModelsResponse {
+    pub peer_id: String,
+    pub harness_kind: HarnessKind,
+    pub supports_model_override: bool,
+    #[serde(default)]
+    pub models: Vec<HarnessModelOption>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 #[cfg(test)]
