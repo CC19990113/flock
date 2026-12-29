@@ -589,6 +589,7 @@ impl HarnessRuntimeAdapter for ClaudeRuntimeAdapter {
                         .to_string(),
                 ),
                 direct_reply: None,
+                token_usage: None,
             });
         }
 
@@ -601,6 +602,7 @@ impl HarnessRuntimeAdapter for ClaudeRuntimeAdapter {
                     "Claude subagent transcripts cannot be resumed independently".to_string(),
                 ),
                 direct_reply: None,
+                token_usage: None,
             });
         }
 
@@ -611,6 +613,7 @@ impl HarnessRuntimeAdapter for ClaudeRuntimeAdapter {
                 delivered: false,
                 defer_reason: Some("Claude Code CLI (`claude`) binary not found".to_string()),
                 direct_reply: None,
+                token_usage: None,
             });
         };
 
@@ -630,6 +633,7 @@ impl HarnessRuntimeAdapter for ClaudeRuntimeAdapter {
                     req.session_key
                 )),
                 direct_reply: None,
+                token_usage: None,
             });
         };
 
@@ -721,6 +725,7 @@ impl HarnessRuntimeAdapter for ClaudeRuntimeAdapter {
             delivered: true,
             defer_reason: None,
             direct_reply,
+            token_usage: None,
         })
     }
 
@@ -958,6 +963,7 @@ mod tests {
                 hop_count: 1,
                 attachments: Vec::new(),
                 created_at: 1,
+                token_usage: None,
             }],
             caller_workspace: None,
             is_new_session: false,

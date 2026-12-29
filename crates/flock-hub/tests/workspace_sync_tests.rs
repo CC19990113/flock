@@ -456,6 +456,7 @@ async fn workspace_projection_mixed_conflict_halts_batch_and_goal_verify_runs_on
         peer_sessions: std::collections::HashMap::new(),
         created_at: now,
         updated_at: now,
+        peer_models: std::collections::HashMap::new(),
     };
     let goal = flock_core::Goal {
         id: "goal-proj-1".into(),
@@ -651,6 +652,7 @@ async fn needs_review_approve_applies_verifies_and_remote_verify_fail_pulls_diff
         peer_sessions: std::collections::HashMap::new(),
         created_at: now,
         updated_at: now,
+        peer_models: std::collections::HashMap::new(),
     };
     let goal = flock_core::Goal {
         id: "goal-nr-1".into(),

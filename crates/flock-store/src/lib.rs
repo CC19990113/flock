@@ -15,7 +15,7 @@ use flock_core::{
     default_peers, normalize_peer_alias, now_unix_ms, now_unix_secs, validate_peer_aliases,
     Attachment, ChatMessage, DeliveryRecord, DeliveryStatus, FlockError, HarnessKind,
     MessageSearchHit, PeerEndpoint, PeerPermissions, PeerProfile, PeersConfig, Result, Room,
-    RunState, SessionFilter, SessionRef, SessionStrategy,
+    RoomTokenUsageSummary, RunState, SessionFilter, SessionRef, SessionStrategy, TokenUsage,
 };
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, params_from_iter};
@@ -23,7 +23,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
-const ROOM_COLUMNS: &str = "id, title, archived, created_at, updated_at, goal_id, cloud_opt_in_peers_json, members_json, default_cwd, worktree_id";
+const ROOM_COLUMNS: &str = "id, title, archived, created_at, updated_at, goal_id, cloud_opt_in_peers_json, members_json, default_cwd, worktree_id, peer_models_json";
+const MESSAGE_COLUMNS: &str = "id, room_id, from_peer, from_session, content, reply_to, hop_count, attachments_json, created_at, token_usage_json";
 const SESSION_COLUMNS: &str = "peer_id, session_id, title, workspace_path, run_state, updated_at, summary, stalled, busy_since";
 const DELIVERY_COLUMNS: &str = "id, message_id, room_id, from_peer, target_peer, target_session, session_strategy_json, status, attempts, last_error, debounce_until, created_at, updated_at, delivered_at, next_retry_at, lease_until, wait_reason, remote_delivery_id, remote_status, remote_wait_reason, model";
 const DEPRECATED_PEER_IDS: [&str; 15] = [
@@ -204,7 +205,8 @@ impl FlockStore {
                 cloud_opt_in_peers_json TEXT NOT NULL DEFAULT '[]',
                 members_json TEXT NOT NULL DEFAULT '[]',
                 default_cwd TEXT,
-                worktree_id TEXT
+                worktree_id TEXT,
+                peer_models_json TEXT NOT NULL DEFAULT '{}'
             );
 
             CREATE TABLE IF NOT EXISTS messages (
@@ -217,6 +219,7 @@ impl FlockStore {
                 hop_count INTEGER NOT NULL DEFAULT 0,
                 attachments_json TEXT NOT NULL DEFAULT '[]',
                 created_at INTEGER NOT NULL,
+                token_usage_json TEXT,
                 FOREIGN KEY (room_id) REFERENCES rooms(id) ON DELETE CASCADE
             );
 
@@ -478,6 +481,13 @@ impl FlockStore {
         Self::ensure_column_exists(&conn, "rooms", "members_json", "TEXT NOT NULL DEFAULT '[]'")?;
         Self::ensure_column_exists(&conn, "rooms", "default_cwd", "TEXT")?;
         Self::ensure_column_exists(&conn, "rooms", "worktree_id", "TEXT")?;
+        Self::ensure_column_exists(
+            &conn,
+            "rooms",
+            "peer_models_json",
+            "TEXT NOT NULL DEFAULT '{}'",
+        )?;
+        Self::ensure_column_exists(&conn, "messages", "token_usage_json", "TEXT")?;
         Self::ensure_column_exists(&conn, "deliveries", "next_retry_at", "INTEGER")?;
         Self::ensure_column_exists(&conn, "deliveries", "lease_until", "INTEGER")?;
         Self::ensure_column_exists(&conn, "deliveries", "wait_reason", "TEXT")?;
@@ -1274,7 +1284,7 @@ impl FlockStore {
             .map(str::to_string)
             .unwrap_or_else(|| format!("Room {}", id.chars().take(12).collect::<String>()));
         conn.execute(
-            "INSERT INTO rooms (id, title, archived, created_at, updated_at, cloud_opt_in_peers_json, members_json, default_cwd, worktree_id) VALUES (?1, ?2, 0, ?3, ?4, '[]', '[]', NULL, NULL)",
+            "INSERT INTO rooms (id, title, archived, created_at, updated_at, cloud_opt_in_peers_json, members_json, default_cwd, worktree_id, peer_models_json) VALUES (?1, ?2, 0, ?3, ?4, '[]', '[]', NULL, NULL, '{}')",
             params![id, room_title, now, now],
         )
         .map_err(|e| FlockError::Storage(e.to_string()))?;
@@ -1290,6 +1300,7 @@ impl FlockStore {
             default_cwd: None,
             worktree_id: None,
             peer_sessions: std::collections::HashMap::new(),
+            peer_models: std::collections::HashMap::new(),
         })
     }
 
@@ -1318,8 +1329,8 @@ impl FlockStore {
         let members_json = serde_json::to_string(&members)?;
         let conn = self.lock_conn()?;
         conn.execute(
-            "INSERT INTO rooms (id, title, archived, created_at, updated_at, cloud_opt_in_peers_json, members_json, default_cwd, worktree_id)
-             VALUES (?1, ?2, 0, ?3, ?4, '[]', ?5, ?6, ?7)",
+            "INSERT INTO rooms (id, title, archived, created_at, updated_at, cloud_opt_in_peers_json, members_json, default_cwd, worktree_id, peer_models_json)
+             VALUES (?1, ?2, 0, ?3, ?4, '[]', ?5, ?6, ?7, '{}')",
             params![id, room_title, now, now, members_json, default_cwd, worktree_id],
         )
         .map_err(|e| FlockError::Storage(e.to_string()))?;
@@ -1335,6 +1346,7 @@ impl FlockStore {
             default_cwd,
             worktree_id,
             peer_sessions: std::collections::HashMap::new(),
+            peer_models: std::collections::HashMap::new(),
         })
     }
 
@@ -1531,6 +1543,44 @@ impl FlockStore {
         Ok(Some(cur))
     }
 
+    pub fn set_room_peer_models(
+        &self,
+        id: &str,
+        peer_models: &std::collections::HashMap<String, String>,
+    ) -> Result<Option<Room>> {
+        let mut normalized: std::collections::BTreeMap<String, String> =
+            std::collections::BTreeMap::new();
+        for (peer_id, model) in peer_models {
+            let p = peer_id.trim();
+            let m = model.trim();
+            if !p.is_empty() && !m.is_empty() {
+                normalized.insert(p.to_string(), m.to_string());
+            }
+        }
+        let next_map: std::collections::HashMap<String, String> =
+            normalized.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        let conn = self.lock_conn()?;
+        let select_sql = format!("SELECT {ROOM_COLUMNS} FROM rooms WHERE id = ?1");
+        let Some(mut cur) = conn
+            .query_row(&select_sql, params![id], row_to_room)
+            .optional()
+            .map_err(|e| FlockError::Storage(e.to_string()))?
+        else {
+            return Ok(None);
+        };
+        if cur.peer_models != next_map {
+            cur.peer_models = next_map;
+            cur.updated_at = now_unix_ms();
+            let json = serde_json::to_string(&normalized)?;
+            conn.execute(
+                "UPDATE rooms SET peer_models_json = ?2, updated_at = ?3 WHERE id = ?1",
+                params![cur.id, json, cur.updated_at],
+            )
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        }
+        Ok(Some(hydrate_room(&conn, cur)?))
+    }
+
     pub fn delete_room(&self, id: &str) -> Result<bool> {
         let mut conn = self.lock_conn()?;
         let tx = conn
@@ -1555,12 +1605,19 @@ impl FlockStore {
     pub fn insert_message(&self, msg: &ChatMessage) -> Result<()> {
         let mut conn = self.lock_conn()?;
         let attachments_json = serde_json::to_string(&msg.attachments)?;
+        let token_usage_json = msg
+            .token_usage
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
         let tx = conn
             .transaction()
             .map_err(|e| FlockError::Storage(e.to_string()))?;
         tx.execute(
-            "INSERT INTO messages (id, room_id, from_peer, from_session, content, reply_to, hop_count, attachments_json, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            &format!(
+                "INSERT INTO messages ({MESSAGE_COLUMNS})
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"
+            ),
             params![
                 msg.id,
                 msg.room_id,
@@ -1570,7 +1627,8 @@ impl FlockStore {
                 msg.reply_to,
                 msg.hop_count,
                 attachments_json,
-                msg.created_at
+                msg.created_at,
+                token_usage_json
             ],
         )
         .map_err(|e| FlockError::Storage(e.to_string()))?;
@@ -1585,14 +1643,114 @@ impl FlockStore {
 
     pub fn get_message(&self, message_id: &str) -> Result<Option<ChatMessage>> {
         let conn = self.lock_conn()?;
-        conn.query_row(
-            "SELECT id, room_id, from_peer, from_session, content, reply_to, hop_count, attachments_json, created_at
-             FROM messages WHERE id = ?1",
-            params![message_id],
-            row_to_message,
-        )
-        .optional()
-        .map_err(|e| FlockError::Storage(e.to_string()))
+        let sql = format!("SELECT {MESSAGE_COLUMNS} FROM messages WHERE id = ?1");
+        conn.query_row(&sql, params![message_id], row_to_message)
+            .optional()
+            .map_err(|e| FlockError::Storage(e.to_string()))
+    }
+
+    pub fn attach_token_usage_to_latest_peer_message(
+        &self,
+        room_id: &str,
+        peer_id: &str,
+        session_id: Option<&str>,
+        since_ms: i64,
+        usage: &TokenUsage,
+    ) -> Result<bool> {
+        if usage.is_zero() {
+            return Ok(false);
+        }
+        let conn = self.lock_conn()?;
+        let target_id: Option<String> = if let Some(sid) =
+            session_id.map(str::trim).filter(|s| !s.is_empty())
+        {
+            conn.query_row(
+                "SELECT id FROM messages
+                 WHERE room_id = ?1 AND from_peer = ?2 AND from_session = ?3
+                   AND created_at >= ?4 AND token_usage_json IS NULL
+                 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                params![room_id, peer_id, sid, since_ms],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| FlockError::Storage(e.to_string()))?
+        } else {
+            conn.query_row(
+                "SELECT id FROM messages
+                 WHERE room_id = ?1 AND from_peer = ?2
+                   AND created_at >= ?3 AND token_usage_json IS NULL
+                 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                params![room_id, peer_id, since_ms],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| FlockError::Storage(e.to_string()))?
+        };
+        let Some(message_id) = target_id else {
+            return Ok(false);
+        };
+        let json = serde_json::to_string(usage)?;
+        let updated = conn
+            .execute(
+                "UPDATE messages SET token_usage_json = ?2 WHERE id = ?1 AND token_usage_json IS NULL",
+                params![message_id, json],
+            )
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        Ok(updated > 0)
+    }
+
+    pub fn room_token_usage(&self, room_id: &str) -> Result<RoomTokenUsageSummary> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT from_peer, token_usage_json FROM messages
+                 WHERE room_id = ?1 AND token_usage_json IS NOT NULL",
+            )
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![room_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+
+        let mut summary = RoomTokenUsageSummary {
+            room_id: room_id.to_string(),
+            ..Default::default()
+        };
+        for row in rows {
+            let (from_peer, raw_json) = row.map_err(|e| FlockError::Storage(e.to_string()))?;
+            let Ok(usage) = serde_json::from_str::<TokenUsage>(&raw_json) else {
+                continue;
+            };
+            if usage.is_zero() {
+                continue;
+            }
+            summary.message_count += 1;
+            summary.input_tokens = summary.input_tokens.saturating_add(usage.input_tokens);
+            summary.output_tokens = summary.output_tokens.saturating_add(usage.output_tokens);
+            summary.cache_read_tokens = summary
+                .cache_read_tokens
+                .saturating_add(usage.cache_read_tokens);
+            summary.cache_write_tokens = summary
+                .cache_write_tokens
+                .saturating_add(usage.cache_write_tokens);
+            summary.total_tokens = summary.total_tokens.saturating_add(usage.total_tokens);
+            if usage.estimated {
+                summary.estimated_count += 1;
+            }
+            let entry = summary.by_peer.entry(from_peer).or_default();
+            entry.input_tokens = entry.input_tokens.saturating_add(usage.input_tokens);
+            entry.output_tokens = entry.output_tokens.saturating_add(usage.output_tokens);
+            entry.cache_read_tokens = entry
+                .cache_read_tokens
+                .saturating_add(usage.cache_read_tokens);
+            entry.cache_write_tokens = entry
+                .cache_write_tokens
+                .saturating_add(usage.cache_write_tokens);
+            entry.total_tokens = entry.total_tokens.saturating_add(usage.total_tokens);
+            entry.estimated |= usage.estimated;
+        }
+        Ok(summary)
     }
 
     /// Returns distinct local `room_id`s in which `session_id` participated (via `messages.from_session`,
@@ -1626,11 +1784,12 @@ impl FlockStore {
 
     pub fn list_room_messages(&self, room_id: &str, limit: usize) -> Result<Vec<ChatMessage>> {
         let conn = self.lock_conn()?;
+        let sql = format!(
+            "SELECT {MESSAGE_COLUMNS}
+             FROM messages WHERE room_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT ?2"
+        );
         let mut stmt = conn
-            .prepare(
-                "SELECT id, room_id, from_peer, from_session, content, reply_to, hop_count, attachments_json, created_at
-                 FROM messages WHERE room_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT ?2",
-            )
+            .prepare(&sql)
             .map_err(|e| FlockError::Storage(e.to_string()))?;
         let rows = stmt
             .query_map(params![room_id, limit as i64], row_to_message)
@@ -1670,13 +1829,14 @@ impl FlockStore {
                 .ok_or_else(|| {
                     FlockError::InvalidRequest("unknown after_message_id in room".into())
                 })?;
+            let sql = format!(
+                "SELECT {MESSAGE_COLUMNS}
+                 FROM messages
+                 WHERE room_id = ?1 AND (created_at > ?2 OR (created_at = ?2 AND rowid > ?3))
+                 ORDER BY created_at ASC, rowid ASC LIMIT ?4"
+            );
             let mut stmt = conn
-                .prepare(
-                    "SELECT id, room_id, from_peer, from_session, content, reply_to, hop_count, attachments_json, created_at
-                     FROM messages
-                     WHERE room_id = ?1 AND (created_at > ?2 OR (created_at = ?2 AND rowid > ?3))
-                     ORDER BY created_at ASC, rowid ASC LIMIT ?4",
-                )
+                .prepare(&sql)
                 .map_err(|e| FlockError::Storage(e.to_string()))?;
             let rows = stmt
                 .query_map(params![room_id, created_at, rowid, fetch], row_to_message)
@@ -1685,12 +1845,13 @@ impl FlockStore {
                 out.push(r.map_err(|e| FlockError::Storage(e.to_string()))?);
             }
         } else {
+            let sql = format!(
+                "SELECT {MESSAGE_COLUMNS}
+                 FROM messages WHERE room_id = ?1
+                 ORDER BY created_at ASC, rowid ASC LIMIT ?2"
+            );
             let mut stmt = conn
-                .prepare(
-                    "SELECT id, room_id, from_peer, from_session, content, reply_to, hop_count, attachments_json, created_at
-                     FROM messages WHERE room_id = ?1
-                     ORDER BY created_at ASC, rowid ASC LIMIT ?2",
-                )
+                .prepare(&sql)
                 .map_err(|e| FlockError::Storage(e.to_string()))?;
             let rows = stmt
                 .query_map(params![room_id, fetch], row_to_message)
@@ -1723,7 +1884,7 @@ impl FlockStore {
             let mut out = Vec::new();
             if let Some(rid) = room_filter {
                 let mut stmt = conn.prepare(
-                    "SELECT m.id, m.room_id, m.from_peer, m.from_session, m.content, m.reply_to, m.hop_count, m.attachments_json, m.created_at
+                    "SELECT m.id, m.room_id, m.from_peer, m.from_session, m.content, m.reply_to, m.hop_count, m.attachments_json, m.created_at, m.token_usage_json
                      FROM messages_fts f
                      JOIN messages m ON m.id = f.message_id
                      WHERE messages_fts MATCH ?1 AND m.room_id = ?2
@@ -1736,7 +1897,7 @@ impl FlockStore {
                 }
             } else {
                 let mut stmt = conn.prepare(
-                    "SELECT m.id, m.room_id, m.from_peer, m.from_session, m.content, m.reply_to, m.hop_count, m.attachments_json, m.created_at
+                    "SELECT m.id, m.room_id, m.from_peer, m.from_session, m.content, m.reply_to, m.hop_count, m.attachments_json, m.created_at, m.token_usage_json
                      FROM messages_fts f
                      JOIN messages m ON m.id = f.message_id
                      WHERE messages_fts MATCH ?1
@@ -1766,14 +1927,15 @@ impl FlockStore {
         let pattern = format!("%{}%", escape_like_lower(trimmed));
         let mut out = Vec::new();
         if let Some(rid) = room_filter {
+            let sql = format!(
+                "SELECT {MESSAGE_COLUMNS}
+                 FROM messages
+                 WHERE room_id = ?1 AND LOWER(content) LIKE ?2 ESCAPE '\\'
+                 ORDER BY created_at DESC, rowid DESC
+                 LIMIT ?3"
+            );
             let mut stmt = conn
-                .prepare(
-                    "SELECT id, room_id, from_peer, from_session, content, reply_to, hop_count, attachments_json, created_at
-                     FROM messages
-                     WHERE room_id = ?1 AND LOWER(content) LIKE ?2 ESCAPE '\\'
-                     ORDER BY created_at DESC, rowid DESC
-                     LIMIT ?3",
-                )
+                .prepare(&sql)
                 .map_err(|e| FlockError::Storage(e.to_string()))?;
             let rows = stmt
                 .query_map(params![rid, pattern, effective_limit], row_to_message)
@@ -1784,14 +1946,15 @@ impl FlockStore {
                 out.push(MessageSearchHit { message, snippet });
             }
         } else {
+            let sql = format!(
+                "SELECT {MESSAGE_COLUMNS}
+                 FROM messages
+                 WHERE LOWER(content) LIKE ?1 ESCAPE '\\'
+                 ORDER BY created_at DESC, rowid DESC
+                 LIMIT ?2"
+            );
             let mut stmt = conn
-                .prepare(
-                    "SELECT id, room_id, from_peer, from_session, content, reply_to, hop_count, attachments_json, created_at
-                     FROM messages
-                     WHERE LOWER(content) LIKE ?1 ESCAPE '\\'
-                     ORDER BY created_at DESC, rowid DESC
-                     LIMIT ?2",
-                )
+                .prepare(&sql)
                 .map_err(|e| FlockError::Storage(e.to_string()))?;
             let rows = stmt
                 .query_map(params![pattern, effective_limit], row_to_message)
@@ -2613,13 +2776,9 @@ impl FlockStore {
             if room.archived || !room.cloud_opt_in_peers.iter().any(|p| p == peer_id) {
                 continue;
             }
+            let msg_sql = format!("SELECT {MESSAGE_COLUMNS} FROM messages WHERE id = ?1");
             let Some(msg) = tx
-                .query_row(
-                    "SELECT id, room_id, from_peer, from_session, content, reply_to, hop_count, attachments_json, created_at
-                     FROM messages WHERE id = ?1",
-                    params![d.message_id],
-                    row_to_message,
-                )
+                .query_row(&msg_sql, params![d.message_id], row_to_message)
                 .optional()
                 .map_err(|e| FlockError::Storage(e.to_string()))?
             else {
@@ -3073,6 +3232,10 @@ fn row_to_room(row: &rusqlite::Row<'_>) -> rusqlite::Result<Room> {
     let cloud_opt_in_peers: Vec<String> = serde_json::from_str(&opt_in_raw).unwrap_or_default();
     let members_raw: String = row.get::<_, Option<String>>(7)?.unwrap_or_else(|| "[]".to_string());
     let members: Vec<String> = serde_json::from_str(&members_raw).unwrap_or_default();
+    let peer_models_raw: String =
+        row.get::<_, Option<String>>(10)?.unwrap_or_else(|| "{}".to_string());
+    let peer_models: std::collections::HashMap<String, String> =
+        serde_json::from_str(&peer_models_raw).unwrap_or_default();
     Ok(Room {
         id: row.get(0)?,
         title: row.get(1)?,
@@ -3085,6 +3248,7 @@ fn row_to_room(row: &rusqlite::Row<'_>) -> rusqlite::Result<Room> {
         default_cwd: row.get(8)?,
         worktree_id: row.get(9)?,
         peer_sessions: std::collections::HashMap::new(),
+        peer_models,
     })
 }
 
@@ -3176,6 +3340,9 @@ fn hydrate_room(conn: &Connection, mut room: Room) -> Result<Room> {
 fn row_to_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatMessage> {
     let attachments_raw: String = row.get(7)?;
     let attachments: Vec<Attachment> = serde_json::from_str(&attachments_raw).unwrap_or_default();
+    let token_usage_raw: Option<String> = row.get(9)?;
+    let token_usage: Option<TokenUsage> =
+        token_usage_raw.and_then(|raw| serde_json::from_str(&raw).ok());
     Ok(ChatMessage {
         id: row.get(0)?,
         room_id: row.get(1)?,
@@ -3186,6 +3353,7 @@ fn row_to_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatMessage> {
         hop_count: row.get(6)?,
         attachments,
         created_at: row.get(8)?,
+        token_usage,
     })
 }
 
@@ -3611,6 +3779,7 @@ mod audit_store {
                 hop_count: 1,
                 attachments: vec![],
                 created_at: 10,
+                token_usage: None,
             })
             .unwrap();
         assert_eq!(
@@ -3632,6 +3801,7 @@ mod audit_store {
                 hop_count: 0,
                 attachments: vec![],
                 created_at: 11,
+                token_usage: None,
             })
             .unwrap();
         store
@@ -3645,6 +3815,7 @@ mod audit_store {
                 hop_count: 0,
                 attachments: vec![],
                 created_at: 12,
+                token_usage: None,
             })
             .unwrap();
         store
@@ -3682,5 +3853,157 @@ mod audit_store {
                 .as_deref(),
             Some("claude")
         );
+    }
+
+    #[test]
+    fn peer_models_and_room_token_usage_persist_and_aggregate() {
+        let store = FlockStore::open_in_memory().unwrap();
+        let room = store
+            .create_room(
+                Some("Usage Room"),
+                &["pi".into(), "chatgpt".into()],
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(room.peer_models.is_empty());
+
+        let mut models = std::collections::HashMap::new();
+        models.insert("pi".to_string(), "  openai/gpt-5  ".to_string());
+        models.insert("chatgpt".to_string(), "   ".to_string());
+        let updated = store
+            .set_room_peer_models(&room.id, &models)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            updated.peer_models.get("pi").map(String::as_str),
+            Some("openai/gpt-5")
+        );
+        assert!(!updated.peer_models.contains_key("chatgpt"));
+
+        let listed = store.list_rooms().unwrap();
+        assert_eq!(
+            listed
+                .iter()
+                .find(|r| r.id == room.id)
+                .unwrap()
+                .peer_models
+                .get("pi")
+                .map(String::as_str),
+            Some("openai/gpt-5")
+        );
+
+        let u_pi = TokenUsage {
+            input_tokens: 100,
+            output_tokens: 40,
+            cache_read_tokens: 20,
+            cache_write_tokens: 5,
+            total_tokens: 165,
+            estimated: false,
+        };
+        store
+            .insert_message(&ChatMessage {
+                id: "m-pi-1".into(),
+                room_id: room.id.clone(),
+                from_peer: "pi".into(),
+                from_session: Some("s-pi".into()),
+                content: "needle exact".into(),
+                reply_to: None,
+                hop_count: 1,
+                attachments: vec![],
+                created_at: 100,
+                token_usage: Some(u_pi.clone()),
+            })
+            .unwrap();
+        let u_est = TokenUsage::estimate_from_text("hello world", "reply text");
+        store
+            .insert_message(&ChatMessage {
+                id: "m-gpt-1".into(),
+                room_id: room.id.clone(),
+                from_peer: "chatgpt".into(),
+                from_session: Some("s-gpt".into()),
+                content: "estimated reply".into(),
+                reply_to: Some("m-pi-1".into()),
+                hop_count: 1,
+                attachments: vec![],
+                created_at: 200,
+                token_usage: Some(u_est.clone()),
+            })
+            .unwrap();
+        store
+            .insert_message(&ChatMessage {
+                id: "m-human-1".into(),
+                room_id: room.id.clone(),
+                from_peer: "human".into(),
+                from_session: None,
+                content: "no usage".into(),
+                reply_to: None,
+                hop_count: 0,
+                attachments: vec![],
+                created_at: 50,
+                token_usage: None,
+            })
+            .unwrap();
+        store
+            .insert_message(&ChatMessage {
+                id: "m-pi-2".into(),
+                room_id: room.id.clone(),
+                from_peer: "pi".into(),
+                from_session: Some("s-pi".into()),
+                content: "sent via flock_send".into(),
+                reply_to: None,
+                hop_count: 1,
+                attachments: vec![],
+                created_at: 300,
+                token_usage: None,
+            })
+            .unwrap();
+        assert!(
+            store
+                .attach_token_usage_to_latest_peer_message(
+                    &room.id,
+                    "pi",
+                    Some("s-pi"),
+                    250,
+                    &TokenUsage {
+                        input_tokens: 10,
+                        output_tokens: 5,
+                        cache_read_tokens: 0,
+                        cache_write_tokens: 0,
+                        total_tokens: 15,
+                        estimated: false,
+                    }
+                )
+                .unwrap()
+        );
+
+        assert_eq!(
+            store.get_message("m-pi-1").unwrap().unwrap().token_usage,
+            Some(u_pi)
+        );
+        assert_eq!(
+            store
+                .search_messages("needle", Some(&room.id), 10)
+                .unwrap()[0]
+                .message
+                .token_usage
+                .as_ref()
+                .map(|u| u.total_tokens),
+            Some(165)
+        );
+
+        let summary = store.room_token_usage(&room.id).unwrap();
+        assert_eq!(summary.room_id, room.id);
+        assert_eq!(summary.message_count, 3);
+        assert_eq!(summary.estimated_count, 1);
+        assert_eq!(summary.input_tokens, 110 + u_est.input_tokens);
+        assert_eq!(summary.output_tokens, 45 + u_est.output_tokens);
+        assert_eq!(summary.cache_read_tokens, 20);
+        assert_eq!(summary.cache_write_tokens, 5);
+        assert_eq!(summary.total_tokens, 180 + u_est.total_tokens);
+        assert_eq!(summary.by_peer["pi"].total_tokens, 180);
+        assert!(!summary.by_peer["pi"].estimated);
+        assert_eq!(summary.by_peer["chatgpt"].total_tokens, u_est.total_tokens);
+        assert!(summary.by_peer["chatgpt"].estimated);
     }
 }

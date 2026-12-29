@@ -2082,6 +2082,7 @@ async fn local_goal_answer_slow_turn1_exit_does_not_fail_or_clobber_turn2() {
                         req.session_key
                     )),
                     direct_reply: None,
+                    token_usage: None,
                 });
             };
 
@@ -2173,6 +2174,7 @@ async fn local_goal_answer_slow_turn1_exit_does_not_fail_or_clobber_turn2() {
                     delivered: true,
                     defer_reason: None,
                     direct_reply: Some("Turn 1 exiting".into()),
+                    token_usage: None,
                 });
             }
 
@@ -2199,6 +2201,7 @@ async fn local_goal_answer_slow_turn1_exit_does_not_fail_or_clobber_turn2() {
                 delivered: true,
                 defer_reason: None,
                 direct_reply: Some("Local turn 2 done".into()),
+                token_usage: None,
             })
         }
     }
@@ -2630,6 +2633,7 @@ async fn retry_validates_before_aborting_live_dispatch_and_cross_goal_task() {
                 delivered: true,
                 defer_reason: None,
                 direct_reply: Some("Finished cleanly".into()),
+                token_usage: None,
             })
         }
     }

@@ -525,6 +525,7 @@ impl HarnessRuntimeAdapter for DshRuntimeAdapter {
                         .to_string(),
                 ),
                 direct_reply: None,
+                token_usage: None,
             });
         }
 
@@ -538,6 +539,7 @@ impl HarnessRuntimeAdapter for DshRuntimeAdapter {
                     req.peer.id
                 )),
                 direct_reply: None,
+                token_usage: None,
             });
         }
 
@@ -684,6 +686,7 @@ impl HarnessRuntimeAdapter for DshRuntimeAdapter {
             delivered: true,
             defer_reason: None,
             direct_reply: None,
+            token_usage: None,
         })
     }
 
@@ -818,6 +821,7 @@ impl HarnessRuntimeAdapter for DshRuntimeAdapter {
                                 hop_count: active.hop_count.saturating_add(1),
                                 attachments: Vec::new(),
                                 created_at: now_unix_ms(),
+                                token_usage: None,
                             };
                             store.insert_message(&reply_msg)?;
                             self.broadcast_ui(WsUiEvent::MessageCreated(reply_msg));
@@ -839,6 +843,7 @@ fn dispatch_busy(session_id: String) -> AdapterDispatchOutcome {
         delivered: false,
         defer_reason: Some("dispatch already in flight".to_string()),
         direct_reply: None,
+        token_usage: None,
     }
 }
 

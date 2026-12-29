@@ -2594,6 +2594,7 @@ async fn test_schedule_background_index_debounces_and_respects_initialization() 
             hop_count: 0,
             attachments: Vec::new(),
             created_at: 1000,
+            token_usage: None,
         })
         .unwrap();
 
@@ -2638,6 +2639,7 @@ async fn test_peer_can_reply_directly_to_human_in_room() {
         hop_count: 0,
         attachments: Vec::new(),
         created_at: flock_core::now_unix_ms(),
+        token_usage: None,
     };
     state.store.insert_message(&human_msg).unwrap();
 
@@ -2973,6 +2975,7 @@ async fn test_message_work_record_endpoint_reads_source_log() {
         hop_count: 1,
         attachments: Vec::new(),
         created_at: 1_796_378_403_000, // 2026-12-04T10:00:03Z
+        token_usage: None,
     };
     state.store.insert_message(&msg).unwrap();
 
@@ -4140,6 +4143,7 @@ async fn test_stop_hook_bridge_skips_when_waiter_active_and_respects_permissions
                 hop_count: 0,
                 attachments: Vec::new(),
                 created_at: now,
+                token_usage: None,
             })
             .unwrap();
         state
@@ -5021,6 +5025,7 @@ async fn test_dsh_work_record_and_session_enrichment_use_dsh_session_scanner() {
         hop_count: 1,
         attachments: Vec::new(),
         created_at: 1_770_000_005_000,
+        token_usage: None,
     };
     state.store.insert_message(&msg).unwrap();
 
@@ -5435,6 +5440,7 @@ async fn test_claude_work_record_and_session_enrichment_use_claude_session_scann
         hop_count: 1,
         attachments: Vec::new(),
         created_at: 1_796_810_405_000, // 2026-12-09T10:00:05Z
+        token_usage: None,
     };
     state.store.insert_message(&msg).unwrap();
 
@@ -5650,6 +5656,7 @@ async fn test_grok_work_record_and_session_enrichment_use_grok_session_scanner()
         hop_count: 1,
         attachments: Vec::new(),
         created_at: 1_765_274_405_000,
+        token_usage: None,
     };
     state.store.insert_message(&msg).unwrap();
 
@@ -5939,6 +5946,7 @@ async fn test_codebuddy_cn_work_records_and_session_enrichment() {
         hop_count: 1,
         attachments: Vec::new(),
         created_at: 1_765_360_805_000,
+        token_usage: None,
     };
     state.store.insert_message(&msg).unwrap();
 
@@ -6047,6 +6055,7 @@ async fn test_mcp_flock_wait_inbox_room_long_poll_and_fast_reply_no_race() {
             hop_count: 1,
             attachments: Vec::new(),
             created_at: now_unix_ms() + 10,
+            token_usage: None,
         })
         .unwrap();
     state.hub_inbox().notify_room(room_id).await;
@@ -6137,6 +6146,7 @@ async fn test_mcp_flock_wait_inbox_room_long_poll_and_fast_reply_no_race() {
             hop_count: 2,
             attachments: Vec::new(),
             created_at: now_unix_ms() + 20,
+            token_usage: None,
         })
         .unwrap();
     state.hub_inbox().notify_room(room_id).await;
@@ -6561,6 +6571,7 @@ async fn test_zcode_work_record_and_session_enrichment() {
         hop_count: 1,
         attachments: Vec::new(),
         created_at: 1_797_217_005_000,
+        token_usage: None,
     };
     state.store.insert_message(&msg).unwrap();
 
@@ -6703,6 +6714,7 @@ async fn test_mcp_wait_inbox_room_acks_delivery_and_prevents_stop_hook_replay() 
         hop_count: 0,
         attachments: Vec::new(),
         created_at: now_unix_ms() - 10,
+        token_usage: None,
     };
     state.store.insert_message(&initial_q).unwrap();
 
@@ -7469,6 +7481,7 @@ async fn status_and_deliveries_routes_expose_wait_reason_remote_waiting_and_stal
             hop_count: 1,
             attachments: Vec::new(),
             created_at: 1000,
+            token_usage: None,
         })
         .unwrap();
     state

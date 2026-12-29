@@ -3,8 +3,8 @@ use flock_core::{
     AdapterDispatchRequest, AdapterRoutingContext, ChatMessage, DEFAULT_MAX_AUTONOMOUS_HOPS,
     DeliveryRecord, DeliveryStatus, DispatchPreference, FlockError, HarnessRuntimeAdapter,
     PeerEndpoint, PeerProfile, Result, RunState, SendMessageRequest, SendMessageResponse,
-    SessionRef, SessionStrategy, TargetRoute, WsAdapterTransport, WsUiEvent, now_unix_ms,
-    now_unix_secs,
+    SessionRef, SessionStrategy, TargetRoute, TokenUsage, WsAdapterTransport, WsUiEvent,
+    now_unix_ms, now_unix_secs,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
@@ -609,6 +609,7 @@ async fn validate_and_enqueue_inner(
         hop_count,
         attachments: req.attachments.unwrap_or_default(),
         created_at: now_ms,
+        token_usage: None,
     };
     let mut direct_remote_hubs: HashSet<String> = HashSet::new();
     if let Some(skip_hid) = skip_mirror_hub_id {
@@ -2351,6 +2352,31 @@ pub(crate) async fn dispatch_runtime_adapter_with_timeout_or_busy(
     let is_new_session = is_new_session_key(session_key);
     let dispatch_started_at = now_unix_ms();
 
+    let effective_model = if first_delivery
+        .model
+        .as_deref()
+        .is_some_and(|m| !m.trim().is_empty())
+    {
+        flock_core::validate_model_override(first_delivery.model.as_deref())?
+    } else if let Ok(Some(room)) = state.store.get_room(&first_msg.room_id) {
+        let candidate = room
+            .peer_models
+            .get(&first_delivery.target_peer)
+            .or_else(|| room.peer_models.get(&peer.id))
+            .map(String::as_str);
+        match flock_core::validate_model_override(candidate)? {
+            Some(m)
+                if !matches!(peer.endpoint, PeerEndpoint::Local)
+                    || peer.harness_kind.supports_cli_model_override() =>
+            {
+                Some(m)
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+
     let outcome = adapter
         .dispatch(AdapterDispatchRequest {
             peer: peer.clone(),
@@ -2361,7 +2387,7 @@ pub(crate) async fn dispatch_runtime_adapter_with_timeout_or_busy(
             caller_workspace,
             is_new_session,
             timeout_secs,
-            model: first_delivery.model.clone(),
+            model: effective_model,
         })
         .await?;
 
@@ -2380,9 +2406,19 @@ pub(crate) async fn dispatch_runtime_adapter_with_timeout_or_busy(
 
     let actual_sid = outcome.actual_session_id.trim();
     let delivered_session = (!actual_sid.is_empty()).then(|| actual_sid.to_string());
+    let real_usage = outcome.token_usage.clone().filter(|u| !u.is_zero());
 
-    if let Some(ref reply) = outcome.direct_reply
-        && let Err(error) = post_direct_reply_if_missing(
+    if let Some(ref reply) = outcome.direct_reply {
+        let input_text = messages
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let reply_token_usage = real_usage.clone().or_else(|| {
+            let trimmed = reply.trim();
+            (!trimmed.is_empty()).then(|| TokenUsage::estimate_from_text(&input_text, trimmed))
+        });
+        match post_direct_reply_if_missing(
             state,
             &peer.id,
             delivered_session.clone(),
@@ -2392,12 +2428,36 @@ pub(crate) async fn dispatch_runtime_adapter_with_timeout_or_busy(
             first_msg.hop_count,
             dispatch_started_at,
             reply,
+            reply_token_usage,
         )
         .await
-    {
-        // Dispatch succeeded. Retrying the prompt to repair a local reply
-        // would duplicate the worker's side effects.
-        tracing::warn!(message_id = %first_msg.id, %error, "failed to persist delivered reply");
+        {
+            Ok(false) => {
+                if let Some(ref usage) = real_usage {
+                    let _ = state.store.attach_token_usage_to_latest_peer_message(
+                        &first_msg.room_id,
+                        &peer.id,
+                        delivered_session.as_deref(),
+                        dispatch_started_at,
+                        usage,
+                    );
+                }
+            }
+            Ok(true) => {}
+            Err(error) => {
+                // Dispatch succeeded. Retrying the prompt to repair a local reply
+                // would duplicate the worker's side effects.
+                tracing::warn!(message_id = %first_msg.id, %error, "failed to persist delivered reply");
+            }
+        }
+    } else if let Some(ref usage) = real_usage {
+        let _ = state.store.attach_token_usage_to_latest_peer_message(
+            &first_msg.room_id,
+            &peer.id,
+            delivered_session.as_deref(),
+            dispatch_started_at,
+            usage,
+        );
     }
 
     if outcome.channel == "cli"
@@ -2446,6 +2506,7 @@ pub(crate) async fn post_direct_reply_if_missing(
     source_hop_count: u32,
     dispatch_started_at: i64,
     reply_content: &str,
+    token_usage: Option<TokenUsage>,
 ) -> Result<bool> {
     let reply_trimmed = reply_content.trim();
     if reply_trimmed.is_empty() {
@@ -2471,6 +2532,7 @@ pub(crate) async fn post_direct_reply_if_missing(
         hop_count: source_hop_count.saturating_add(1),
         attachments: Vec::new(),
         created_at: now_unix_ms(),
+        token_usage,
     };
     state.store.insert_message(&reply_msg)?;
     state.broadcast_ui(WsUiEvent::MessageCreated(reply_msg.clone()));
@@ -2819,6 +2881,7 @@ mod tests {
                 hop_count: 1,
                 attachments: Vec::new(),
                 created_at: started_at - 10,
+                token_usage: None,
             })
             .unwrap();
         store
@@ -2832,6 +2895,7 @@ mod tests {
                 hop_count: 1,
                 attachments: Vec::new(),
                 created_at: started_at + 10,
+                token_usage: None,
             })
             .unwrap();
         assert!(!should_skip_cli_stdout_reply(
@@ -2852,6 +2916,7 @@ mod tests {
                 hop_count: 2,
                 attachments: Vec::new(),
                 created_at: started_at,
+                token_usage: None,
             })
             .unwrap();
         assert!(should_skip_cli_stdout_reply(
@@ -2874,6 +2939,7 @@ mod tests {
             hop_count,
             attachments: Vec::new(),
             created_at,
+            token_usage: None,
         };
 
         let now = 10_000_000i64;
@@ -2968,6 +3034,7 @@ mod tests {
                 hop_count: 1,
                 attachments: Vec::new(),
                 created_at: 1_000,
+                token_usage: None,
             })
             .unwrap();
         store
@@ -3037,6 +3104,7 @@ mod tests {
                 hop_count: 1,
                 attachments: Vec::new(),
                 created_at: 1_000,
+                token_usage: None,
             })
             .unwrap();
     }
@@ -3209,6 +3277,7 @@ mod tests {
                 hop_count: 1,
                 attachments: Vec::new(),
                 created_at: 1_000,
+                token_usage: None,
             })
             .unwrap();
         store
@@ -3252,6 +3321,7 @@ mod tests {
                 hop_count: 2,
                 attachments: Vec::new(),
                 created_at: 2_000,
+                token_usage: None,
             })
             .unwrap();
         // Failed delivery with poisoned target_session
@@ -3316,6 +3386,7 @@ mod tests {
                 hop_count: 1,
                 attachments: Vec::new(),
                 created_at: 1_000,
+                token_usage: None,
             })
             .unwrap();
         store
@@ -3385,6 +3456,7 @@ mod tests {
                 text: None,
             }],
             created_at: 100,
+            token_usage: None,
         };
         let single = format_remote_dispatch_content(std::slice::from_ref(&m1));
         assert!(single.starts_with("First part"));
@@ -3402,6 +3474,7 @@ mod tests {
             hop_count: 1,
             attachments: Vec::new(),
             created_at: 101,
+            token_usage: None,
         };
         let batch = format_remote_dispatch_content(&[m1, m2]);
         assert!(batch.contains("[Flock batch: 2 messages]"));
@@ -3587,6 +3660,7 @@ mod tests {
                     delivered: true,
                     defer_reason: None,
                     direct_reply: None,
+                    token_usage: None,
                 })
             }
         }
@@ -3624,6 +3698,7 @@ mod tests {
                 hop_count: 1,
                 attachments: Vec::new(),
                 created_at: 1000,
+                token_usage: None,
             })
             .unwrap();
 
@@ -4038,5 +4113,198 @@ mod tests {
             }
         }
         assert!(saw_room_updated, "expected RoomUpdated broadcast with inferred default_cwd");
+    }
+
+    #[tokio::test]
+    async fn dispatch_falls_back_to_room_peer_model_and_records_token_usage() {
+        use std::sync::Mutex;
+
+        struct RecordingAdapter {
+            seen_models: Arc<Mutex<Vec<Option<String>>>>,
+            outcome_usage: Option<TokenUsage>,
+            reply_text: Option<String>,
+        }
+
+        #[async_trait::async_trait]
+        impl HarnessRuntimeAdapter for RecordingAdapter {
+            fn kind(&self) -> flock_core::HarnessKind {
+                flock_core::HarnessKind::Pi
+            }
+            fn capabilities(&self) -> flock_core::AdapterCapabilities {
+                flock_core::AdapterCapabilities::default()
+            }
+            async fn is_online(&self, _peer: &PeerProfile) -> bool {
+                true
+            }
+            async fn list_sessions(
+                &self,
+                _peer: &PeerProfile,
+                _filter: &flock_core::SessionFilter,
+            ) -> flock_core::Result<Vec<SessionRef>> {
+                Ok(vec![])
+            }
+            async fn resolve_auto_session(
+                &self,
+                _peer: &PeerProfile,
+                _ctx: &AdapterRoutingContext,
+            ) -> flock_core::Result<Option<String>> {
+                Ok(None)
+            }
+            async fn refresh_session_states(
+                &self,
+                _peer: &PeerProfile,
+                _session_ids: &[String],
+            ) -> flock_core::Result<Vec<SessionRef>> {
+                Ok(vec![])
+            }
+            async fn is_session_idle(
+                &self,
+                _peer: &PeerProfile,
+                _session_key: &str,
+            ) -> flock_core::Result<bool> {
+                Ok(true)
+            }
+            async fn dispatch(
+                &self,
+                req: AdapterDispatchRequest,
+            ) -> flock_core::Result<flock_core::AdapterDispatchOutcome> {
+                self.seen_models.lock().unwrap().push(req.model);
+                Ok(flock_core::AdapterDispatchOutcome {
+                    actual_session_id: req.session_key,
+                    channel: "cli".to_string(),
+                    delivered: true,
+                    defer_reason: None,
+                    direct_reply: self.reply_text.clone(),
+                    token_usage: self.outcome_usage.clone(),
+                })
+            }
+        }
+
+        let store = FlockStore::open_in_memory().unwrap();
+        let pi_peer = test_peer("pi", flock_core::HarnessKind::Pi);
+        store.upsert_peer(&pi_peer).unwrap();
+        let room = store
+            .create_room(Some("Fallback Room"), &["pi".into()], None, None)
+            .unwrap();
+        store
+            .set_room_peer_models(
+                &room.id,
+                &[("pi".to_string(), "openai/gpt-5".to_string())]
+                    .into_iter()
+                    .collect(),
+            )
+            .unwrap();
+
+        let prompt_msg = ChatMessage {
+            id: "msg-prompt-1".into(),
+            room_id: room.id.clone(),
+            from_peer: "human".into(),
+            from_session: None,
+            content: "Please summarize this module.".into(),
+            reply_to: None,
+            hop_count: 0,
+            attachments: vec![],
+            created_at: now_unix_ms() - 500,
+            token_usage: None,
+        };
+        store.insert_message(&prompt_msg).unwrap();
+
+        let delivery_none_model = DeliveryRecord {
+            id: "del-1".into(),
+            message_id: prompt_msg.id.clone(),
+            room_id: room.id.clone(),
+            from_peer: "human".into(),
+            target_peer: "pi".into(),
+            target_session: None,
+            session_strategy: SessionStrategy::Auto,
+            status: DeliveryStatus::Dispatched,
+            attempts: 1,
+            last_error: None,
+            debounce_until: None,
+            next_retry_at: None,
+            created_at: prompt_msg.created_at,
+            updated_at: prompt_msg.created_at,
+            delivered_at: None,
+            lease_until: None,
+            wait_reason: None,
+            remote_delivery_id: None,
+            remote_status: None,
+            remote_wait_reason: None,
+            model: None,
+        };
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let state = HubState::new(store);
+
+        // 1. Estimated usage when adapter returns direct_reply without provider usage.
+        let est_adapter: Arc<dyn HarnessRuntimeAdapter> = Arc::new(RecordingAdapter {
+            seen_models: Arc::clone(&seen),
+            outcome_usage: None,
+            reply_text: Some("Summary ready.".into()),
+        });
+        dispatch_runtime_adapter_with_timeout_or_busy(
+            &state,
+            &est_adapter,
+            &pi_peer,
+            "sid-est",
+            &delivery_none_model,
+            &[prompt_msg.clone()],
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(seen.lock().unwrap().as_slice(), &[Some("openai/gpt-5".into())]);
+
+        let msgs = state.store.list_room_messages(&room.id, 10).unwrap();
+        let reply_est = msgs.iter().find(|m| m.from_peer == "pi").unwrap();
+        let est_usage = reply_est.token_usage.as_ref().expect("estimated token usage");
+        assert!(est_usage.estimated);
+        assert!(est_usage.total_tokens > 0);
+
+        // 2. Exact provider usage preferred over estimation; explicit delivery model wins.
+        let mut delivery_explicit = delivery_none_model.clone();
+        delivery_explicit.id = "del-2".into();
+        delivery_explicit.model = Some("explicit/model".into());
+        let exact = TokenUsage {
+            input_tokens: 77,
+            output_tokens: 33,
+            cache_read_tokens: 11,
+            cache_write_tokens: 0,
+            total_tokens: 121,
+            estimated: false,
+        };
+        let exact_adapter: Arc<dyn HarnessRuntimeAdapter> = Arc::new(RecordingAdapter {
+            seen_models: Arc::clone(&seen),
+            outcome_usage: Some(exact.clone()),
+            reply_text: Some("Exact reply.".into()),
+        });
+        let prompt_msg_2 = ChatMessage {
+            id: "msg-prompt-2".into(),
+            created_at: now_unix_ms() - 10,
+            ..prompt_msg
+        };
+        state.store.insert_message(&prompt_msg_2).unwrap();
+        dispatch_runtime_adapter_with_timeout_or_busy(
+            &state,
+            &exact_adapter,
+            &pi_peer,
+            "sid-exact",
+            &delivery_explicit,
+            &[prompt_msg_2],
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            &[Some("openai/gpt-5".into()), Some("explicit/model".into())]
+        );
+
+        let msgs2 = state.store.list_room_messages(&room.id, 10).unwrap();
+        let reply_exact = msgs2
+            .iter()
+            .find(|m| m.content == "Exact reply.")
+            .unwrap();
+        assert_eq!(reply_exact.token_usage, Some(exact));
     }
 }

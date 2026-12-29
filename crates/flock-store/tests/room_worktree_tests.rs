@@ -56,6 +56,7 @@ fn insert_message(
             hop_count: 0,
             attachments: vec![],
             created_at,
+            token_usage: None,
         })
         .unwrap();
 }
@@ -181,6 +182,7 @@ fn legacy_empty_members_backfill_and_peer_sessions_use_latest_event() {
                 hop_count: 0,
                 attachments: vec![],
                 created_at,
+                token_usage: None,
             })
             .unwrap();
     }

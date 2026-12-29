@@ -617,6 +617,7 @@ impl HarnessRuntimeAdapter for ZCodeRuntimeAdapter {
                         .to_string(),
                 ),
                 direct_reply: None,
+                token_usage: None,
             });
         }
 
@@ -629,6 +630,7 @@ impl HarnessRuntimeAdapter for ZCodeRuntimeAdapter {
                     "ZCode CLI (`zcode` or bundled `ZCode.app` `zcode.cjs`) not found".to_string(),
                 ),
                 direct_reply: None,
+                token_usage: None,
             });
         };
 
@@ -648,6 +650,7 @@ impl HarnessRuntimeAdapter for ZCodeRuntimeAdapter {
                     req.session_key
                 )),
                 direct_reply: None,
+                token_usage: None,
             });
         };
 
@@ -722,6 +725,7 @@ impl HarnessRuntimeAdapter for ZCodeRuntimeAdapter {
             delivered: true,
             defer_reason: None,
             direct_reply,
+            token_usage: None,
         })
     }
 
@@ -966,6 +970,7 @@ mod busy_tests {
                 hop_count: 1,
                 attachments: Vec::new(),
                 created_at: 1,
+                token_usage: None,
             }],
             caller_workspace: None,
             is_new_session: false,

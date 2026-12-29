@@ -676,6 +676,7 @@ impl HarnessRuntimeAdapter for GrokRuntimeAdapter {
                         .to_string(),
                 ),
                 direct_reply: None,
+                token_usage: None,
             });
         }
 
@@ -689,6 +690,7 @@ impl HarnessRuntimeAdapter for GrokRuntimeAdapter {
                         .to_string(),
                 ),
                 direct_reply: None,
+                token_usage: None,
             });
         };
 
@@ -708,6 +710,7 @@ impl HarnessRuntimeAdapter for GrokRuntimeAdapter {
                     req.session_key
                 )),
                 direct_reply: None,
+                token_usage: None,
             });
         };
 
@@ -786,6 +789,7 @@ impl HarnessRuntimeAdapter for GrokRuntimeAdapter {
             delivered: true,
             defer_reason: None,
             direct_reply,
+            token_usage: None,
         })
     }
 
@@ -1051,6 +1055,7 @@ mod tests {
                 hop_count: 1,
                 attachments: Vec::new(),
                 created_at: 1,
+                token_usage: None,
             }],
             caller_workspace: None,
             is_new_session: false,

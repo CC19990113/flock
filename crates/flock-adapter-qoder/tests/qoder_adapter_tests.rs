@@ -88,6 +88,7 @@ fn make_chat_msg(id: &str, room_id: &str, from_peer: &str, content: &str, create
         hop_count: 0,
         attachments: vec![],
         created_at,
+        token_usage: None,
     }
 }
 

@@ -337,6 +337,8 @@ pub struct UpdateRoomRequest {
     pub default_cwd: Option<String>,
     #[serde(default)]
     pub worktree_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_models: Option<std::collections::HashMap<String, String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

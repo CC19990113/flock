@@ -1276,6 +1276,7 @@ impl HubState {
                     reply.source_hop_count,
                     reply.dispatch_started_at,
                     &reply.content,
+                    None,
                 )
                 .await
                 {

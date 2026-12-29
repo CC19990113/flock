@@ -695,6 +695,7 @@ impl HarnessRuntimeAdapter for CodeBuddyRuntimeAdapter {
                     self.variant.peer_id()
                 )),
                 direct_reply: None,
+                token_usage: None,
             });
         }
 
@@ -709,6 +710,7 @@ impl HarnessRuntimeAdapter for CodeBuddyRuntimeAdapter {
                     self.variant.cli_binary_aliases().join(", ")
                 )),
                 direct_reply: None,
+                token_usage: None,
             });
         };
 
@@ -725,6 +727,7 @@ impl HarnessRuntimeAdapter for CodeBuddyRuntimeAdapter {
                     cli_bin.display()
                 )),
                 direct_reply: None,
+                token_usage: None,
             });
         }
 
@@ -745,6 +748,7 @@ impl HarnessRuntimeAdapter for CodeBuddyRuntimeAdapter {
                     req.session_key
                 )),
                 direct_reply: None,
+                token_usage: None,
             });
         };
 
@@ -825,6 +829,7 @@ impl HarnessRuntimeAdapter for CodeBuddyRuntimeAdapter {
             delivered: true,
             defer_reason: None,
             direct_reply,
+            token_usage: None,
         })
     }
 
@@ -1093,6 +1098,7 @@ mod busy_tests {
                 hop_count: 1,
                 attachments: Vec::new(),
                 created_at: 1,
+                token_usage: None,
             }],
             caller_workspace: None,
             is_new_session: false,

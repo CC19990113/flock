@@ -207,6 +207,7 @@ async fn outbound_webhook_signs_retries_logs_and_masks_secret() {
         hop_count: 0,
         attachments: Vec::new(),
         created_at: 12345,
+        token_usage: None,
     }));
 
     // Wait briefly for detached background delivery task to finish.

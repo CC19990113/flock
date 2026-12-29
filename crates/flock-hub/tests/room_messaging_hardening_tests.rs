@@ -107,6 +107,7 @@ impl HarnessRuntimeAdapter for Runtime {
             channel: "app".into(),
             defer_reason: None,
             direct_reply: None,
+            token_usage: None,
         })
     }
 }
@@ -224,6 +225,7 @@ impl Hub {
                 hop_count: 0,
                 attachments: vec![],
                 created_at,
+                token_usage: None,
             })
             .unwrap();
     }

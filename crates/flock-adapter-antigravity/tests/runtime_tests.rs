@@ -50,6 +50,7 @@ fn make_msg(id: &str, room_id: &str, from_peer: &str, content: &str) -> ChatMess
         hop_count: 0,
         attachments: Vec::new(),
         created_at: 1_765_188_000_000,
+        token_usage: None,
     }
 }
 

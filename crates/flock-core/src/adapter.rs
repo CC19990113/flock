@@ -1,5 +1,5 @@
 use crate::types::{
-    ChatMessage, HarnessKind, PeerProfile, SessionFilter, SessionRef, SessionStrategy,
+    ChatMessage, HarnessKind, PeerProfile, SessionFilter, SessionRef, SessionStrategy, TokenUsage,
 };
 use crate::wire::WsAdapterMessage;
 use crate::Result;
@@ -127,6 +127,8 @@ pub struct AdapterDispatchOutcome {
     pub defer_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub direct_reply: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_usage: Option<TokenUsage>,
 }
 
 /// Clean runtime boundary between Flock Hub Core and a harness-specific runtime adapter.
@@ -234,6 +236,7 @@ mod tests {
             delivered: true,
             defer_reason: None,
             direct_reply: None,
+            token_usage: None,
         };
         let encoded_out = serde_json::to_string(&outcome).unwrap();
         let decoded_out: AdapterDispatchOutcome = serde_json::from_str(&encoded_out).unwrap();

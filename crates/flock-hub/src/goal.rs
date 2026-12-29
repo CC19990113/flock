@@ -168,6 +168,7 @@ fn insert_goal_room_message(
         hop_count: 0,
         attachments: Vec::new(),
         created_at: now_unix_ms(),
+        token_usage: None,
     };
     state.store.insert_message(&msg)?;
     state.broadcast_ui(WsUiEvent::MessageCreated(msg.clone()));
@@ -521,6 +522,7 @@ pub async fn validate_and_create_goal(
         default_cwd: None,
         worktree_id: None,
         peer_sessions: std::collections::HashMap::new(),
+        peer_models: std::collections::HashMap::new(),
     };
 
     let goal = Goal {
@@ -3179,6 +3181,7 @@ pub async fn emit_goal_attention(
             hop_count: 0,
             attachments: Vec::new(),
             created_at: now_unix_ms(),
+            token_usage: None,
         };
         state
             .antigravity_adapter()
@@ -4000,6 +4003,7 @@ mod tests {
                 delivered,
                 defer_reason: (!delivered).then(|| "session is busy".into()),
                 direct_reply: None,
+                token_usage: None,
             })
         }
     }

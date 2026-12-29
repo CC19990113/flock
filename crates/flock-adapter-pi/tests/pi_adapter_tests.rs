@@ -1125,6 +1125,7 @@ echo '{"type":"agent_settled","aborted":false}'
         reply_to: None,
         hop_count: 0,
         created_at: now_unix_ms(),
+        token_usage: None,
     };
 
     let out_plain = adapter_plain
@@ -1226,6 +1227,7 @@ echo '{"type":"agent_settled","aborted":false}'
             reply_to: None,
             hop_count: 1,
             created_at: now_unix_ms(),
+            token_usage: None,
         };
         adapter_hook_bg.on_outbound_message("pi", &outbound).await;
     });

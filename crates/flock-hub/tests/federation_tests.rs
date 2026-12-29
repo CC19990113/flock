@@ -1547,6 +1547,7 @@ async fn nat_inbound_ws_reverse_rpc_http_push_fallback_and_token_revocation() {
             hop_count: 1,
             attachments: Vec::new(),
             created_at: flock_core::now_unix_ms(),
+            token_usage: None,
         })
         .unwrap();
     drop(nat_ws_tx);
@@ -2902,6 +2903,7 @@ async fn federated_cli_needs_input_answer_preserves_inbound_task() {
                 } else {
                     "CLI resumed and finished".to_string()
                 }),
+                token_usage: None,
             })
         }
     }
@@ -4770,6 +4772,7 @@ async fn federated_goal_answer_rapid_reply_waits_for_inflight_cli_turn_and_resum
                     delivered: false,
                     defer_reason: Some(reason),
                     direct_reply: None,
+                    token_usage: None,
                 });
             };
 
@@ -4835,6 +4838,7 @@ async fn federated_goal_answer_rapid_reply_waits_for_inflight_cli_turn_and_resum
                     delivered: true,
                     defer_reason: None,
                     direct_reply: Some("Asked question".to_string()),
+                    token_usage: None,
                 });
             }
 
@@ -4871,6 +4875,7 @@ async fn federated_goal_answer_rapid_reply_waits_for_inflight_cli_turn_and_resum
                 delivered: true,
                 defer_reason: None,
                 direct_reply: Some(format!("Completed turn {turn}")),
+                token_usage: None,
             })
         }
     }
@@ -5210,6 +5215,7 @@ async fn federated_goal_answer_survives_turn1_post_report_exit_error_and_grace_t
                     delivered: false,
                     defer_reason: Some(reason),
                     direct_reply: None,
+                    token_usage: None,
                 });
             };
             let turn = self.turn_count.fetch_add(1, Ordering::SeqCst) + 1;
@@ -5304,6 +5310,7 @@ async fn federated_goal_answer_survives_turn1_post_report_exit_error_and_grace_t
                 delivered: true,
                 defer_reason: None,
                 direct_reply: Some("Recovered and finished".to_string()),
+                token_usage: None,
             })
         }
     }
@@ -5642,6 +5649,7 @@ async fn federated_goal_cancel_during_answer_handoff_aborts_both_turns() {
                 delivered: true,
                 defer_reason: None,
                 direct_reply: None,
+                token_usage: None,
             })
         }
     }
@@ -5945,6 +5953,7 @@ async fn federated_goal_retry_resets_stale_worker_session_id_and_avoids_busy_col
                     delivered: false,
                     defer_reason: Some(reason),
                     direct_reply: None,
+                    token_usage: None,
                 });
             };
             let attempt = self.attempt_count.fetch_add(1, Ordering::SeqCst) + 1;
@@ -5996,6 +6005,7 @@ async fn federated_goal_retry_resets_stale_worker_session_id_and_avoids_busy_col
                     delivered: true,
                     defer_reason: None,
                     direct_reply: Some("Failed".into()),
+                    token_usage: None,
                 });
             }
 
@@ -6037,6 +6047,7 @@ async fn federated_goal_retry_resets_stale_worker_session_id_and_avoids_busy_col
                 delivered: true,
                 defer_reason: None,
                 direct_reply: Some("Succeeded on retry".into()),
+                token_usage: None,
             })
         }
     }
@@ -6373,6 +6384,7 @@ async fn federated_goal_dsh_rapid_answer_waits_for_session_idle() {
                     delivered: true,
                     defer_reason: None,
                     direct_reply: None,
+                    token_usage: None,
                 });
             }
 
@@ -6399,6 +6411,7 @@ async fn federated_goal_dsh_rapid_answer_waits_for_session_idle() {
                 delivered: true,
                 defer_reason: None,
                 direct_reply: None,
+                token_usage: None,
             })
         }
     }
@@ -6716,6 +6729,7 @@ async fn federated_goal_answer_rejects_premature_and_duplicate_without_breaking_
                     delivered: true,
                     defer_reason: None,
                     direct_reply: Some("Asked round 1".into()),
+                    token_usage: None,
                 });
             }
 
@@ -6741,6 +6755,7 @@ async fn federated_goal_answer_rejects_premature_and_duplicate_without_breaking_
                     delivered: true,
                     defer_reason: None,
                     direct_reply: Some("Asked round 2".into()),
+                    token_usage: None,
                 });
             }
 
@@ -6764,6 +6779,7 @@ async fn federated_goal_answer_rejects_premature_and_duplicate_without_breaking_
                 delivered: true,
                 defer_reason: None,
                 direct_reply: Some("Done".into()),
+                token_usage: None,
             })
         }
     }
@@ -7128,6 +7144,7 @@ async fn inbound_dispatch_aborts_prior_turn_before_upsert_and_guards_stale_repor
                 delivered: true,
                 defer_reason: None,
                 direct_reply: None,
+                token_usage: None,
             })
         }
     }
