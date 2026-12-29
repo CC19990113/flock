@@ -1,6 +1,7 @@
 import { useRef } from "react";
 import { BookOpen, Database, RefreshCw, ShieldCheck, Stethoscope } from "lucide-react";
 import { AsyncState, Badge, Button, UiTooltip } from "../../components/ui";
+import { handleExternalLinkClick } from "../../lib/externalUrl";
 import { usePreferences } from "../../PreferencesContext";
 import { useDesktop, type LegacyPageProps } from "../../runtime";
 import { AssetList } from "../assets/catalog/view";
@@ -34,7 +35,13 @@ function Workspace(props: Props) {
       <header className={styles.header}>
         <div className={styles.titleGroup}>
           <h2 className={styles.title}>{t.app.tabs.harnesses.title}</h2>
-          <a className={styles.docsLink} href={m.docsUrl} target="_blank" rel="noreferrer">
+          <a
+            className={styles.docsLink}
+            href={m.docsUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            onClick={handleExternalLinkClick}
+          >
             <BookOpen size={13} aria-hidden />{m.docsLinkLabel}
           </a>
         </div>

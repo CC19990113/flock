@@ -20,6 +20,7 @@ import {
   resolvePeerHarnessKind,
 } from "../../../harnesses";
 import { fmt } from "../../../i18n";
+import { handleExternalLinkClick } from "../../../lib/externalUrl";
 import type {
   DispatchPreference,
   ElicitationPolicy,
@@ -287,7 +288,13 @@ export function RosterPage(props: RosterPageProps) {
           )}
         </div>
         <div className={styles.actions}>
-          <a className={styles.docsLink} href={docsUrl} target="_blank" rel="noreferrer">
+          <a
+            className={styles.docsLink}
+            href={docsUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            onClick={handleExternalLinkClick}
+          >
             <BookOpen size={13} aria-hidden="true" />{rm.docsLinkLabel}
           </a>
           {!isNew && <Button variant="danger" onClick={() => setDeleteOpen(true)} disabled={busy}>

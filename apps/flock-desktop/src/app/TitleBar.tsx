@@ -6,6 +6,7 @@ import { formatUptime } from "../api";
 import { selectProgress } from "../features/sessiongraph";
 import { useForeground } from "../features/sessiongraph/sync/model/foreground";
 import { fmt } from "../i18n";
+import { handleExternalLinkClick } from "../lib/externalUrl";
 import { usePreferences } from "../PreferencesContext";
 import flockLogoUrl from "../assets/flock-logo.png";
 import { LegacyBarNav } from "./Sidebar";
@@ -61,10 +62,7 @@ export function TitleBar({ model, workspace, collapsed, toggle }: TitleProps) {
     }
   };
   const handleDocsClick = (event: MouseEvent<HTMLAnchorElement>) => {
-    if (typeof handleOpenExternalUrl === "function") {
-      event.preventDefault();
-      void handleOpenExternalUrl(docsUrl);
-    }
+    handleExternalLinkClick(event, docsUrl, handleOpenExternalUrl);
   };
   const docsLink = (
     <UiTooltip content={labels.docsTitle} side="bottom">
@@ -72,7 +70,7 @@ export function TitleBar({ model, workspace, collapsed, toggle }: TitleProps) {
         className={workspace ? styles.docsLink : "btn btn-sm"}
         href={docsUrl}
         target="_blank"
-        rel="noreferrer"
+        rel="noopener noreferrer"
         aria-label={labels.docsTitle}
         onClick={handleDocsClick}
       >

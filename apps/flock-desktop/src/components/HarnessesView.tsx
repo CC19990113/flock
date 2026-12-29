@@ -13,6 +13,7 @@ import { useHarnessOperations } from "../features/harnesses/useHarnessOperations
 import { getHarnessLabel, getHarnessMeta } from "../harnesses";
 import { usePreferences } from "../PreferencesContext";
 import { fmt } from "../i18n";
+import { handleExternalLinkClick } from "../lib/externalUrl";
 import { PeerAvatar } from "./PeerAvatar";
 import { AsyncState, UiTooltip } from "./ui";
 import styles from "../features/harnesses/harnesses.module.css";
@@ -191,7 +192,8 @@ export const HarnessesView: React.FC<HarnessesViewProps> = (props) => {
             <a
               href={m.docsUrl}
               target="_blank"
-              rel="noreferrer"
+              rel="noopener noreferrer"
+              onClick={handleExternalLinkClick}
               className={styles.docsLink}
             >
               <BookOpen size={13} aria-hidden="true" />

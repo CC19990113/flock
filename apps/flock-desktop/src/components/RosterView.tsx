@@ -11,6 +11,7 @@ import {
   resolvePeerHarnessKind,
 } from "../harnesses";
 import { fmt } from "../i18n";
+import { handleExternalLinkClick } from "../lib/externalUrl";
 import { MultiSelectDropdown, SelectDropdown, type DropdownOption } from "./Dropdown";
 import { PeerAvatar } from "./PeerAvatar";
 import { ConfirmDialog } from "./ui/AlertDialog";
@@ -501,7 +502,8 @@ export const RosterView: React.FC<RosterViewProps> = ({
                   <a
                     href={docsUrl}
                     target="_blank"
-                    rel="noreferrer"
+                    rel="noopener noreferrer"
+                    onClick={handleExternalLinkClick}
                     className="pill slate"
                     style={{
                       display: "inline-flex",

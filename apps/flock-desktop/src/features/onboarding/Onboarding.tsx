@@ -2,6 +2,7 @@ import { useId, useRef } from "react";
 import { ArrowLeft, ArrowRight, ArrowUpRight, BookOpen, Check, Compass, Globe, History, MessageSquare, Plug, ShieldCheck } from "lucide-react";
 import { Badge, Button, ModalDialog, Tabs, type DialogProps } from "../../components/ui";
 import { fmt } from "../../i18n";
+import { handleExternalLinkClick } from "../../lib/externalUrl";
 import { usePreferences } from "../../PreferencesContext";
 import { useDesktop, useViewState, type LegacyOverlayProps, type RouteTarget } from "../../runtime";
 import { displayCount, guideStep, moveStep, type ExitReason } from "./model";
@@ -104,7 +105,13 @@ export function Onboarding({
             {ob.skipBtn}
           </Button>
           <span id={exitHintId} className={styles.hint}>{copy.exitHint}</span>
-          <a className={styles.docsLink} href={docsFaqUrl} target="_blank" rel="noreferrer">
+          <a
+            className={styles.docsLink}
+            href={docsFaqUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            onClick={handleExternalLinkClick}
+          >
             <BookOpen size={13} aria-hidden />{copy.docsFaqLabel}
           </a>
           <div className={styles.controls}>

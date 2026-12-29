@@ -48,6 +48,7 @@ import {
 } from "../goalDag";
 import { formatCounts } from "../formatCounts";
 import { fmt } from "../i18n";
+import { handleExternalLinkClick } from "../lib/externalUrl";
 import { usePreferences } from "../PreferencesContext";
 import type { GoalStatus } from "../types";
 import { guardActivation, ignoreKey } from "./ui/keyboard";
@@ -104,7 +105,8 @@ export function GoalDagView(props: GoalDagProps) {
         <a
           href={goalDagDocsUrl(resolvedLocale)}
           target="_blank"
-          rel="noreferrer"
+          rel="noopener noreferrer"
+          onClick={handleExternalLinkClick}
           className="goal-dag-docs-link"
         >
           <BookOpen size={12} aria-hidden="true" />
@@ -405,7 +407,8 @@ function GoalDagPanel({ ref, goalTitle, goalStatus, graph, selectedId, onSelect,
           <a
             href={goalDagDocsUrl(resolvedLocale)}
             target="_blank"
-            rel="noreferrer"
+            rel="noopener noreferrer"
+            onClick={handleExternalLinkClick}
             className="goal-dag-docs-link"
             title={resolvedLocale.startsWith("zh") ? "查看 Goal DAG 字段与审批门禁文档" : "Open Goal DAG & approval gate docs"}
           >

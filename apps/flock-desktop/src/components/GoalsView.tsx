@@ -21,6 +21,7 @@ import { buildGoalDag, dagStatus, resolveGoalDetail } from "../goalDag";
 import { createGoalActions, validGoalDetail } from "../goalSync";
 import { resolvePeerHarnessKind } from "../harnesses";
 import { fmt } from "../i18n";
+import { handleExternalLinkClick } from "../lib/externalUrl";
 import { usePreferences } from "../PreferencesContext";
 import type {
   GoalControlRequest,
@@ -786,7 +787,8 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                 <a
                   href={goalDagDocsUrl(resolvedLocale)}
                   target="_blank"
-                  rel="noreferrer"
+                  rel="noopener noreferrer"
+                  onClick={handleExternalLinkClick}
                   className="goal-dag-docs-link"
                   style={{ marginTop: 10 }}
                 >
@@ -935,7 +937,8 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                     <a
                       href={goalDagDocsUrl(resolvedLocale)}
                       target="_blank"
-                      rel="noreferrer"
+                      rel="noopener noreferrer"
+                      onClick={handleExternalLinkClick}
                       className="goal-dag-docs-link"
                       title={resolvedLocale.startsWith("zh") ? "查看 Goal DAG 多端任务编排文档" : "Open Goal DAG orchestration docs"}
                     >

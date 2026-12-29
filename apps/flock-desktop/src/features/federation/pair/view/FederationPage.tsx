@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Cloud, ExternalLink, HardDrive, Laptop, RefreshCw, Settings2 } from "lucide-react";
 import { Badge, Button, Tabs, Toolbar } from "../../../../components/ui";
+import { handleExternalLinkClick } from "../../../../lib/externalUrl";
 import { usePreferences } from "../../../../PreferencesContext";
 import { useDesktop } from "../../../../runtime";
 import type { FederationStatusResponse } from "../../../../types";
@@ -72,7 +73,8 @@ export function ConnectionSummary({ c }: { c: Controller }) {
         ? "https://cc19990113.github.io/flock/docs/federation/iroh-and-relay/"
         : "https://cc19990113.github.io/flock/docs/en/federation/iroh-and-relay/"}
       target="_blank"
-      rel="noreferrer"
+      rel="noopener noreferrer"
+      onClick={handleExternalLinkClick}
     >
       <ExternalLink size={12} aria-hidden />
       <span>{zh ? "Iroh 与盲中继文档" : "Iroh & Relay Docs"}</span>

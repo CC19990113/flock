@@ -2,6 +2,7 @@ import { ExternalLink, FolderSearch, Lock, Pencil, PlugZap, Plus, RefreshCw, Tra
 import { formatDateTime } from "../../api";
 import { Badge, Button, UiSwitch } from "../../components/ui";
 import { fmt } from "../../i18n";
+import { handleExternalLinkClick } from "../../lib/externalUrl";
 import { usePreferences } from "../../PreferencesContext";
 import { useDesktop, type LegacyPageProps } from "../../runtime";
 import { AssetList, PeerToggleMatrix, type AssetRow } from "../assets/catalog/view";
@@ -91,7 +92,8 @@ export function McpCatalog({ controls }: { controls: McpControls }) {
               ? "https://cc19990113.github.io/flock/docs/tools/mcp-gateway/"
               : "https://cc19990113.github.io/flock/docs/en/tools/mcp-gateway/"}
             target="_blank"
-            rel="noreferrer"
+            rel="noopener noreferrer"
+            onClick={handleExternalLinkClick}
           >
             <ExternalLink size={12} aria-hidden />
             <span>{zh ? "MCP 网关文档" : "Gateway Docs"}</span>

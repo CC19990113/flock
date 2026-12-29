@@ -3,6 +3,7 @@ import { AlertTriangle, Brain, ExternalLink, Info, RefreshCw } from "lucide-reac
 import { formatBytes, formatDateTime } from "../../api";
 import { countValue } from "../../formatCounts";
 import { fmt } from "../../i18n";
+import { handleExternalLinkClick } from "../../lib/externalUrl";
 import { usePreferences } from "../../PreferencesContext";
 import { UiTooltip } from "../ui/Tooltip";
 import type {
@@ -332,7 +333,8 @@ export const MemoryDashboard: React.FC<MemoryDashboardProps> = ({
               ? "https://cc19990113.github.io/flock/docs/memory/memory-v2-vault/"
               : "https://cc19990113.github.io/flock/docs/en/memory/memory-v2-vault/"}
             target="_blank"
-            rel="noreferrer"
+            rel="noopener noreferrer"
+            onClick={handleExternalLinkClick}
           >
             <ExternalLink size={11} aria-hidden="true" />
             <span>{resolvedLocale === "zh-CN" ? "记忆库 v2 文档" : "Memory v2 Docs"}</span>
@@ -343,7 +345,8 @@ export const MemoryDashboard: React.FC<MemoryDashboardProps> = ({
               ? "https://cc19990113.github.io/flock/docs/memory/sessiongraph-v7/"
               : "https://cc19990113.github.io/flock/docs/en/memory/sessiongraph-v7/"}
             target="_blank"
-            rel="noreferrer"
+            rel="noopener noreferrer"
+            onClick={handleExternalLinkClick}
           >
             <ExternalLink size={11} aria-hidden="true" />
             <span>{resolvedLocale === "zh-CN" ? "SessionGraph v7 文档" : "SessionGraph v7 Docs"}</span>

@@ -16,6 +16,7 @@ import {
   Users,
 } from "lucide-react";
 import { fmt } from "../i18n";
+import { handleExternalLinkClick } from "../lib/externalUrl";
 import { usePreferences } from "../PreferencesContext";
 import { displayCount, guideStep, moveStep, type ExitReason } from "../features/onboarding/model";
 import { useGuideExit } from "../features/onboarding/useGuideExit";
@@ -375,7 +376,8 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
             <a
               href={docsFaqUrl}
               target="_blank"
-              rel="noreferrer"
+              rel="noopener noreferrer"
+              onClick={handleExternalLinkClick}
               className={`${styles.docsLink} pill slate`}
             >
               <BookOpen size={11} aria-hidden="true" />

@@ -4,6 +4,7 @@ import { api, formatBytes } from "../../../../api";
 import { Badge, Button, ConfirmDialog, ProgressBar } from "../../../../components/ui";
 import { usePreferences } from "../../../../PreferencesContext";
 import { fmt } from "../../../../i18n";
+import { handleExternalLinkClick } from "../../../../lib/externalUrl";
 import { useDesktop, useViewState, type LegacyPageProps } from "../../../../runtime";
 import type {
   SessionGraphIndexResponse, SessionGraphProgressPayload, SessionGraphStatusResponse,
@@ -111,7 +112,8 @@ export function IndexPanel({ info, online, syncing = false, progress, onOpenWiza
             ? "https://cc19990113.github.io/flock/docs/memory/sessiongraph-v7/"
             : "https://cc19990113.github.io/flock/docs/en/memory/sessiongraph-v7/"}
           target="_blank"
-          rel="noreferrer"
+          rel="noopener noreferrer"
+          onClick={handleExternalLinkClick}
         >
           <ExternalLink size={12} aria-hidden />
           <span>{resolvedLocale === "zh-CN" ? "v7 文档" : "v7 Docs"}</span>
