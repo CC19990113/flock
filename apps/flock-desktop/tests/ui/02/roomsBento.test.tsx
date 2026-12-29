@@ -158,16 +158,29 @@ describe("RoomsView Bento & sender safety", () => {
     expect(html).toContain("gm-md-code-copy");
   });
 
-  it("computes unread counts and date dividers accurately", () => {
+  it("computes unread counts and date dividers accurately across seconds and ms epochs", () => {
     const msgs: ChatMessage[] = [
-      { id: "1", room_id: "room-alpha", from_peer: "alice", content: "old", hop_count: 0, attachments: [], created_at: 100 },
-      { id: "2", room_id: "room-alpha", from_peer: "alice", content: "new1", hop_count: 0, attachments: [], created_at: 200 },
-      { id: "3", room_id: "room-alpha", from_peer: "alice", content: "new2", hop_count: 0, attachments: [], created_at: 300 },
+      { id: "1", room_id: "room-alpha", from_peer: "alice", content: "old", hop_count: 0, attachments: [], created_at: 1_700_000_100 },
+      { id: "2", room_id: "room-alpha", from_peer: "alice", content: "new1", hop_count: 0, attachments: [], created_at: 1_700_000_200_000 },
+      { id: "3", room_id: "room-alpha", from_peer: "alice", content: "new2", hop_count: 0, attachments: [], created_at: 1_700_000_300 },
     ];
     expect(getRoomUnreadCount("room-alpha", msgs, new Map())).toBe(0);
-    expect(getRoomUnreadCount("room-alpha", msgs, new Map([["room-alpha", 150]]))).toBe(2);
+    expect(getRoomUnreadCount("room-alpha", msgs, new Map([["room-alpha", 1_700_000_150]]))).toBe(2);
     expect(formatDateDivider(Date.now(), "en", t)).toBe(t.rooms.todayLabel);
     expect(formatDateDivider(Date.now() - 86_400_000, "en", t)).toBe(t.rooms.yesterdayLabel);
+  });
+
+  it("does not group same-sender messages more than 180s apart when timestamps are in Unix seconds", () => {
+    const baseSec = Math.floor(Date.now() / 1000) - 3600;
+    const msgs: ChatMessage[] = [
+      { id: "s1", room_id: roomA.id, from_peer: "alice", content: "First turn", hop_count: 0, attachments: [], created_at: baseSec },
+      { id: "s2", room_id: roomA.id, from_peer: "alice", content: "Ten minutes later", hop_count: 0, attachments: [], created_at: baseSec + 600 },
+      { id: "s3", room_id: roomA.id, from_peer: "alice", content: "Thirty seconds later", hop_count: 0, attachments: [], created_at: baseSec + 630 },
+    ];
+    const html = renderView({ messages: msgs });
+    const groupedMatches = html.match(/rooms-msg-card[^"]*is-grouped/g) ?? [];
+    expect(groupedMatches).toHaveLength(1);
+    expect(html).toMatch(/data-message-id="s3"[^>]*class="[^"]*is-grouped/);
   });
 
   it("passes per-target model override cleanly and omits blank values", () => {

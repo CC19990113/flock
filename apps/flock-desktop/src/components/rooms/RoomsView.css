@@ -454,6 +454,11 @@
   color: var(--accent);
 }
 
+.rooms-icon-btn-danger:hover:not(:disabled) {
+  background: var(--red-soft);
+  color: var(--red);
+}
+
 .rooms-hdr-btn {
   border-radius: 8px;
 }
@@ -943,11 +948,11 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 5px 16px;
+  padding: 3px 16px;
   background: var(--blue-soft);
   border-top: 1px solid var(--accent-line);
   color: var(--status-info-fg);
-  font-size: var(--text-xs);
+  font-size: 11px;
   font-weight: 550;
 }
 
@@ -959,12 +964,35 @@
 
 .rooms-composer-dock {
   flex-shrink: 0;
-  max-height: 44%;
+  max-height: 40%;
   overflow-y: auto;
-  padding: 8px 16px 12px;
+  padding: 6px 14px 8px;
   border-top: 1px solid var(--border-subtle);
   background: color-mix(in srgb, var(--bg-surface) 94%, transparent);
   backdrop-filter: var(--glass-blur);
+}
+
+.rooms-composer-dock > section {
+  padding: 8px 10px;
+  gap: 5px;
+  border-radius: 13px;
+}
+
+.rooms-composer-dock textarea {
+  min-height: 2.35rem;
+  padding: 6px 10px;
+  font-size: var(--text-sm);
+}
+
+.rooms-composer-dock details summary {
+  padding: 3px 9px;
+}
+
+.rooms-composer-dock button[data-variant="primary"] {
+  min-height: 28px;
+  padding: 0 12px;
+  font-size: var(--text-sm);
+  border-radius: var(--radius-pill);
 }
 
 /* ── Right Inspector Drawer ───────────────────────────── */

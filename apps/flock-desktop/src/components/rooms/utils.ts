@@ -259,11 +259,12 @@ export function getRoomUnreadCount(
   messages: readonly ChatMessage[],
   lastSeenByRoom: ReadonlyMap<string, number>,
 ): number {
-  const lastSeen = lastSeenByRoom.get(roomId);
-  if (lastSeen === undefined) return 0;
+  const rawLastSeen = lastSeenByRoom.get(roomId);
+  if (rawLastSeen === undefined) return 0;
+  const lastSeenMs = normalizeEpochMs(rawLastSeen);
   let count = 0;
   for (const m of messages) {
-    if (m.room_id === roomId && m.created_at > lastSeen) {
+    if (m.room_id === roomId && normalizeEpochMs(m.created_at) > lastSeenMs) {
       count += 1;
     }
   }

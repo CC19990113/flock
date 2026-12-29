@@ -225,7 +225,7 @@ export const RoomHeader: React.FC<RoomHeaderProps> = ({
             </button>
           </UiTooltip>
 
-          {currentRoom && (
+          {currentRoom && !inspectorOpen && (
             <>
               <UiTooltip
                 content={currentRoom.archived ? t.rooms.unarchiveRoom : t.rooms.archiveRoom}
@@ -233,29 +233,27 @@ export const RoomHeader: React.FC<RoomHeaderProps> = ({
               >
                 <button
                   type="button"
-                  className="btn btn-sm rooms-hdr-btn"
+                  className="rooms-icon-btn"
+                  aria-label={currentRoom.archived ? t.rooms.unarchiveRoom : t.rooms.archiveRoom}
                   disabled={roomActionBusy}
                   onClick={() => onToggleArchive(currentRoom)}
                 >
                   {currentRoom.archived ? (
-                    <ArchiveRestore size={12} />
+                    <ArchiveRestore size={14} />
                   ) : (
-                    <Archive size={12} />
+                    <Archive size={14} />
                   )}
-                  <span className="rooms-hdr-btn-label">
-                    {currentRoom.archived ? t.rooms.unarchiveRoom : t.rooms.archiveRoom}
-                  </span>
                 </button>
               </UiTooltip>
               <UiTooltip content={t.rooms.deleteRoom} side="bottom">
                 <button
                   type="button"
-                  className="btn btn-danger btn-sm rooms-hdr-btn"
+                  className="rooms-icon-btn rooms-icon-btn-danger"
+                  aria-label={t.rooms.deleteRoom}
                   disabled={roomActionBusy}
                   onClick={() => onRequestDelete(currentRoom)}
                 >
-                  <Trash2 size={12} />
-                  <span className="rooms-hdr-btn-label">{t.rooms.deleteRoom}</span>
+                  <Trash2 size={14} />
                 </button>
               </UiTooltip>
             </>

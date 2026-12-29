@@ -16,7 +16,7 @@ import type {
   WorkRecordStep,
 } from "../../types";
 import type { ChatRoom } from "./types";
-import { findReplyQuote, formatDateDivider, getDateBucketKey, resolveSenderDisplay } from "./utils";
+import { findReplyQuote, formatDateDivider, getDateBucketKey, normalizeEpochMs, resolveSenderDisplay } from "./utils";
 import { RoomMessageItem } from "./RoomMessageItem";
 import { RoomStreamingCard } from "./RoomStreamingCard";
 
@@ -281,7 +281,7 @@ export const RoomTimeline: React.FC<RoomTimelineProps> = ({
                 prev !== null &&
                 prev.from_peer === msg.from_peer &&
                 (prev.from_session ?? "") === (msg.from_session ?? "") &&
-                Math.abs(msg.created_at - prev.created_at) <= 180_000;
+                Math.abs(normalizeEpochMs(msg.created_at) - normalizeEpochMs(prev.created_at)) <= 180_000;
               const quote = findReplyQuote(roomMessages, msg);
               const msgDeliveries = deliveriesByMessage.get(msg.id) ?? [];
 

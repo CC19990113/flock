@@ -31,6 +31,7 @@ import {
   mapComposerSendPayload,
   mapCreateWorktreePayload,
   nextRoomMembers,
+  normalizeEpochMs,
   resolveSenderDisplay,
 } from "./rooms/utils";
 import { RoomSidebar } from "./rooms/RoomSidebar";
@@ -232,10 +233,14 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
 
   useEffect(() => {
     if (!selectedRoomId) return;
-    const latestTs = roomMessages.reduce((max, m) => Math.max(max, m.created_at), 0);
+    const latestTs = roomMessages.reduce(
+      (max, m) => Math.max(max, normalizeEpochMs(m.created_at)),
+      0,
+    );
+    const roomUpdatedMs = currentRoom?.updated_at ? normalizeEpochMs(currentRoom.updated_at) : 0;
     setLastSeenByRoom((prev) => {
       const current = prev.get(selectedRoomId) ?? 0;
-      const nextTs = Math.max(current, latestTs, currentRoom?.updated_at ?? 0);
+      const nextTs = Math.max(current, latestTs, roomUpdatedMs);
       if (prev.has(selectedRoomId) && nextTs === current) return prev;
       const next = new Map(prev);
       next.set(selectedRoomId, nextTs);
@@ -380,8 +385,10 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
   }, [roomMessages, deliveriesByMessage, streamScrollSignature, selectedRoomId]);
 
   const handleJumpToMessage = useCallback((messageId: string) => {
-    const el = timelineRef.current?.querySelector<HTMLElement>(
-      `[data-message-id="${CSS.escape ? CSS.escape(messageId) : messageId}"]`,
+    const container = timelineRef.current;
+    if (!container) return;
+    const el = Array.from(container.querySelectorAll<HTMLElement>("[data-message-id]")).find(
+      (node) => node.dataset.messageId === messageId,
     );
     if (!el) return;
     stickyBottomRef.current = false;
