@@ -946,7 +946,7 @@ export function SettingsCenter({
       role="dialog"
       aria-modal="true"
       aria-label={zh ? "设置中心" : "Settings Center"}
-      className="fixed inset-0 z-[900] flex bg-background text-foreground"
+      className="flock-settings-enter fixed inset-0 z-[900] flex bg-background text-foreground"
     >
       {/* Left 240px navigation column (aligned with reference screenshot 1) */}
       <aside className="flex w-[240px] shrink-0 flex-col border-r border-border bg-sidebar select-none">
@@ -1002,7 +1002,7 @@ export function SettingsCenter({
                         aria-current={active ? "page" : undefined}
                         onClick={() => onSectionChange(item.id)}
                         className={cn(
-                          "flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-[13px] transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                          "flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-[13px] transition-all duration-150 outline-none focus-visible:ring-2 focus-visible:ring-ring",
                           active
                             ? "bg-sidebar-accent font-medium text-sidebar-accent-foreground shadow-xs"
                             : "text-sidebar-foreground hover:bg-sidebar-accent/60 hover:text-sidebar-accent-foreground"
@@ -1116,11 +1116,17 @@ export function SettingsCenter({
         </button>
 
         {customRenderer ? (
-          <div className="min-h-0 flex-1 overflow-y-auto px-8 pt-10 pr-14 pb-6">
+          <div
+            key={activeMeta.id}
+            className="flock-settings-section-enter min-h-0 flex-1 overflow-y-auto px-8 pt-10 pr-14 pb-6"
+          >
             {customRenderer(model)}
           </div>
         ) : isBuiltIn ? (
-          <div className="min-h-0 flex-1 overflow-y-auto px-8 pt-10 pr-14 pb-6">
+          <div
+            key={activeMeta.id}
+            className="flock-settings-section-enter min-h-0 flex-1 overflow-y-auto px-8 pt-10 pr-14 pb-6"
+          >
             {activeMeta.id === "general" ? (
               <GeneralPanel model={model} />
             ) : (
@@ -1128,7 +1134,10 @@ export function SettingsCenter({
             )}
           </div>
         ) : (
-          <div className="flex min-h-0 flex-1 flex-col">
+          <div
+            key={activeMeta.id}
+            className="flock-settings-section-enter flex min-h-0 flex-1 flex-col"
+          >
             <div className="flex shrink-0 items-center justify-between border-b border-border px-6 py-3.5 pr-14">
               <div className="min-w-0">
                 <h1 className="text-[16px] font-semibold tracking-tight text-foreground">
