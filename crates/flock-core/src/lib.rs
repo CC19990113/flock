@@ -5,6 +5,7 @@ pub mod federation;
 pub mod fs_util;
 pub mod paths;
 pub mod projection;
+pub mod schedule;
 pub mod types;
 pub mod wire;
 
@@ -15,5 +16,6 @@ pub use federation::*;
 pub use fs_util::*;
 pub use paths::*;
 pub use projection::*;
+pub use schedule::*;
 pub use types::*;
 pub use wire::*;

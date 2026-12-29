@@ -1,5 +1,6 @@
 use crate::adapter::InboundMode;
 use crate::federation::{DiscoveredLanNode, FederationPairRequest};
+use crate::schedule::{ScheduleDeletedPayload, ScheduleRunRecord, ScheduledTask};
 use crate::types::{
     Attachment, ChatMessage, DeliveryRecord, GoalDetail, HarnessTarget, PeerProfile, Room,
     RunState, SessionRef, TargetRoute,
@@ -261,6 +262,8 @@ pub struct UiSnapshotPayload {
     #[serde(default)]
     pub goals: Vec<GoalDetail>,
     #[serde(default)]
+    pub schedules: Vec<ScheduledTask>,
+    #[serde(default)]
     pub sleeping: bool,
     #[serde(default)]
     pub idle_sleep_minutes: u32,
@@ -496,6 +499,9 @@ pub enum WsUiEvent {
     GoalUpdated(GoalDetail),
     GoalAttention(GoalAttentionPayload),
     GoalDeleted(GoalDeletedPayload),
+    ScheduleUpdated(ScheduledTask),
+    ScheduleDeleted(ScheduleDeletedPayload),
+    ScheduleRunRecorded(ScheduleRunRecord),
     CommandLogged(CommandLogEntry),
     CommandLogsCleared,
     FederationUpdated,
