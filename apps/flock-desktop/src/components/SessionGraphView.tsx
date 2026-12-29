@@ -36,6 +36,8 @@ import { MemoryCommandDeck } from "./memory/MemoryCommandDeck";
 import { MemoryDashboard, MemoryWarnings } from "./memory/MemoryDashboard";
 import { MemoryFeed } from "./memory/MemoryFeed";
 import { listIndex } from "./ui/keyboard";
+import { Button } from "@/components/ui/button";
+import { cn } from "@/lib/utils";
 import { UiTooltipProvider } from "./ui/Tooltip";
 import { memoryError } from "./memory/memoryMessages";
 import { MemoryInspector } from "./memory/MemoryInspector";
@@ -1176,7 +1178,7 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
 
   const diagnostic = (message: string | null) => memoryError(message, resolvedLocale) ?? null;
   const workbench = (
-    <div className={`gm-shell ${selected ? "has-selection" : ""}`}>
+    <div className="flex h-full min-h-0 flex-col gap-3 overflow-hidden bg-background p-4 text-foreground flock-glow-bg sm:px-5 sm:py-4">
       <MemoryCommandDeck
         online={online}
         query={query}
@@ -1229,13 +1231,21 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
       />
 
       {vaultVisited && (
-        <div className="gm-vault-pane" hidden={!vaultOpen}>
+        <div className="min-h-0 flex-1 overflow-hidden" hidden={!vaultOpen}>
           <MemoryVaultPanel online={online} lang={resolvedLocale === "zh-CN" ? "zh" : "en"}
             fallbackCards={feed?.cards.length ? feed.cards : recentErrors} />
         </div>
       )}
-      <div className="gm-workbench" ref={workbenchRef} hidden={vaultOpen}>
-        <MemoryFeed
+      <div
+        className={cn(
+          "gm-workbench grid min-h-0 flex-1 grid-cols-1 gap-3 overflow-hidden",
+          "lg:grid-cols-[minmax(0,1fr)_minmax(380px,46%)]"
+        )}
+        ref={workbenchRef}
+        hidden={vaultOpen}
+      >
+        <div className={cn("min-h-0 flex flex-col overflow-hidden rounded-xl border border-border bg-card shadow-xs", selected && "hidden lg:flex")}>
+          <MemoryFeed
           online={online}
           status={status}
           searchMode={searchMode}
@@ -1276,12 +1286,32 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
           onShareMemory={setSharePayload}
           sourceLabel={sourceLabel}
           entryKindLabel={entryKindLabel}
-        />
+          />
+        </div>
 
-        <aside className="gm-inspector-pane">
-          {selected && online && <MemoryWarnings warnings={warnings}
-            busy={retryingMeta || recentErrorsLoading} onRetryNode={retryWarning} />}
-          {selected && online && metaRetryError && <div role="alert">{diagnostic(metaRetryError)}</div>}
+        <aside
+          className={cn(
+            "min-h-0 flex-col overflow-hidden rounded-xl border border-border bg-card shadow-xs",
+            selected ? "flex" : "hidden lg:flex"
+          )}
+        >
+          {selected && online && (
+            <div className="flex flex-col gap-1.5 px-3 pt-2.5">
+              <MemoryWarnings
+                warnings={warnings}
+                busy={retryingMeta || recentErrorsLoading}
+                onRetryNode={retryWarning}
+              />
+            </div>
+          )}
+          {selected && online && metaRetryError && (
+            <div
+              className="mx-3 mt-2 rounded-lg bg-destructive/12 px-3 py-2 text-xs text-destructive dark:bg-destructive/18 dark:text-red-200"
+              role="alert"
+            >
+              {diagnostic(metaRetryError)}
+            </div>
+          )}
           {!selected || !online ? (
             <MemoryDashboard
               online={online}
@@ -1362,15 +1392,19 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
       />
 
       {sendToast && (
-        <div className="gm-toast" role="status">
-          <CheckCircle2 size={15} className="gm-toast-icon" />
-          <span className="gm-toast-text">
+        <div
+          className="fixed right-5 bottom-5 z-50 flex max-w-md items-center gap-2.5 rounded-xl border border-border bg-card px-3.5 py-2.5 text-xs text-foreground shadow-lg"
+          role="status"
+        >
+          <CheckCircle2 size={15} className="shrink-0 text-emerald-600 dark:text-emerald-400" />
+          <span className="min-w-0 flex-1 font-medium">
             {fmt(t.sessiongraph.sendToastSent, { target: sendToast.targetLabel })}
           </span>
           {onNavigateToRoom && (
-            <button
+            <Button
               type="button"
-              className="btn btn-sm btn-primary gm-toast-action"
+              size="sm"
+              className="h-7 shrink-0 px-2.5 text-xs"
               onClick={() => {
                 const rid = sendToast.roomId;
                 setSendToast(null);
@@ -1379,11 +1413,11 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
             >
               <span>{t.sessiongraph.sendToastOpenRoom}</span>
               <ArrowRight size={12} />
-            </button>
+            </Button>
           )}
           <button
             type="button"
-            className="gm-notice-close"
+            className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             onClick={() => setSendToast(null)}
             aria-label={t.sessiongraph.sendCloseBtn}
           >
