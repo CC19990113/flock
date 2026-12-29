@@ -301,7 +301,7 @@ fn b64_encode(bytes: &[u8]) -> String {
     out
 }
 
-fn b64_decode(input: &str) -> Result<Vec<u8>> {
+pub(crate) fn b64_decode(input: &str) -> Result<Vec<u8>> {
     let val = |b: u8| -> Option<u32> {
         match b {
             b'A'..=b'Z' => Some((b - b'A') as u32),

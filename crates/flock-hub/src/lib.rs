@@ -1,3 +1,4 @@
+pub mod approvals;
 pub mod auth;
 pub mod error;
 pub mod federation;
@@ -365,6 +366,10 @@ pub fn build_router(state: Arc<HubState>) -> Router {
             patch(routes::update_room).delete(routes::delete_room),
         )
         .route(
+            "/api/v1/approvals/{id}/resolve",
+            post(routes::resolve_approval),
+        )
+        .route(
             "/api/v1/deliveries/{id}/cancel",
             post(routes::cancel_delivery),
         )
@@ -595,6 +600,19 @@ pub fn build_router(state: Arc<HubState>) -> Router {
         )
         .route("/api/v1/messages", post(routes::post_message))
         .route("/api/v1/messages/search", get(routes::search_messages))
+        .route("/api/v1/approvals", get(routes::list_approvals))
+        .route(
+            "/api/v1/rooms/{id}/approvals",
+            get(routes::list_room_approvals),
+        )
+        .route(
+            "/api/v1/rooms/{id}/attachments",
+            post(routes::upload_room_attachment),
+        )
+        .route(
+            "/api/v1/attachments/{room_id}/{filename}",
+            get(routes::get_room_attachment),
+        )
         .route("/api/v1/deliveries", get(routes::list_deliveries))
         .route(
             "/api/v1/sessiongraph/query",
