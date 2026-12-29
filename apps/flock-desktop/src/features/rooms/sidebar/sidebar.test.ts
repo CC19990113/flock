@@ -196,6 +196,28 @@ describe("sidebar/model", () => {
     expect(grouped.archivedRooms).toHaveLength(10);
   });
 
+  it("merges Windows workspace paths differing only by slash style or drive letter casing", () => {
+    const rooms: Room[] = [
+      makeRoom({ id: "r-win-1", default_cwd: "C:\\Users\\cc\\Desktop\\flock", updated_at: 2_000 }),
+      makeRoom({ id: "r-win-2", default_cwd: "C:/Users/cc/Desktop/flock/", updated_at: 3_000 }),
+      makeRoom({ id: "r-win-3", default_cwd: "c:\\users\\cc\\desktop\\flock", updated_at: 1_000 }),
+      makeRoom({ id: "r-win-root-1", default_cwd: "C:\\", updated_at: 500 }),
+      makeRoom({ id: "r-win-root-2", default_cwd: "c:/", updated_at: 600 }),
+    ];
+    const grouped = groupRoomsByWorkspace({
+      rooms,
+      pinnedRoomIds: new Set(),
+      query: "",
+      generalLabel: "General",
+    });
+    expect(grouped.workspaceGroups).toHaveLength(2);
+    const flockGroup = grouped.workspaceGroups.find((g) => g.label === "flock");
+    expect(flockGroup?.rooms.map((r) => r.id)).toEqual(["r-win-2", "r-win-1", "r-win-3"]);
+    expect(flockGroup?.cwd).toBe("C:\\Users\\cc\\Desktop\\flock");
+    const rootGroup = grouped.workspaceGroups.find((g) => g.key === "c:/");
+    expect(rootGroup?.rooms.map((r) => r.id)).toEqual(["r-win-root-2", "r-win-root-1"]);
+  });
+
   it("formats compact relative timestamps", () => {
     const now = 1_700_000_000_000;
     expect(formatCompactTime(now - 20_000, "en", now)).toBe("now");

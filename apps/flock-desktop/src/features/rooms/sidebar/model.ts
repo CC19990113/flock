@@ -61,8 +61,21 @@ export function normalizeWorkspacePath(raw?: string | null): string {
   return trimmed.replace(/[\\/]+$/, "");
 }
 
+export function workspaceGroupKey(raw?: string | null): string {
+  const normalized = normalizeWorkspacePath(raw);
+  if (!normalized) return GENERAL_WORKSPACE_KEY;
+  if (/^[a-zA-Z]:(?:[\\/]|$)/.test(normalized)) {
+    const slash = normalized.replace(/\\/g, "/");
+    if (/^[a-zA-Z]:\/?$/.test(slash)) {
+      return `${slash[0].toLowerCase()}:/`;
+    }
+    return slash.replace(/\/+$/, "").toLowerCase();
+  }
+  return normalized;
+}
+
 export function extractWorkspaceKey(room: Pick<Room, "default_cwd">): string {
-  return normalizeWorkspacePath(room.default_cwd);
+  return workspaceGroupKey(room.default_cwd);
 }
 
 export function extractWorkspaceLabel(
@@ -323,18 +336,23 @@ export function groupRoomsByWorkspace(params: {
       continue;
     }
 
-    const key = extractWorkspaceKey(room);
+    const displayCwd = normalizeWorkspacePath(room.default_cwd);
+    const key = workspaceGroupKey(room.default_cwd);
     let group = groupsByKey.get(key);
     if (!group) {
       group = {
         key,
-        label: extractWorkspaceLabel(key, generalLabel),
-        cwd: key,
+        label: extractWorkspaceLabel(displayCwd, generalLabel),
+        cwd: displayCwd,
         rooms: [],
         latestUpdatedAt: room.updated_at || 0,
         isGeneral: key === GENERAL_WORKSPACE_KEY,
       };
       groupsByKey.set(key, group);
+    } else if (!group.cwd.includes("\\") && displayCwd.includes("\\")) {
+      // Prefer native backslash display path on Windows when both styles appear.
+      group.cwd = displayCwd;
+      group.label = extractWorkspaceLabel(displayCwd, generalLabel);
     }
     group.rooms.push(room);
     if ((room.updated_at || 0) > group.latestUpdatedAt) {

@@ -104,6 +104,12 @@ export function TitleBar({
     }
   };
 
+  const isApple =
+    isMacTauri ||
+    (typeof navigator !== "undefined" &&
+      /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent));
+  const cmdK = isApple ? "⌘K" : "Ctrl+K";
+
   return (
     <header
       data-slot="titlebar"
@@ -204,16 +210,22 @@ export function TitleBar({
             <TooltipTrigger asChild>
               <button
                 type="button"
-                aria-label={resolvedLocale === "zh-CN" ? "命令面板 (⌘K)" : "Command palette (⌘K)"}
+                aria-label={resolvedLocale === "zh-CN" ? `命令面板 (${cmdK})` : `Command palette (${cmdK})`}
                 onClick={onOpenCommand}
                 className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md border border-border/80 bg-secondary/60 px-1.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
               >
-                <Command className="size-3" aria-hidden="true" />
-                <span className="font-mono text-[10px] leading-none">K</span>
+                {isApple ? (
+                  <>
+                    <Command className="size-3" aria-hidden="true" />
+                    <span className="font-mono text-[10px] leading-none">K</span>
+                  </>
+                ) : (
+                  <span className="font-mono text-[10px] leading-none">Ctrl+K</span>
+                )}
               </button>
             </TooltipTrigger>
             <TooltipContent side="bottom">
-              {resolvedLocale === "zh-CN" ? "命令面板 ⌘K" : "Command ⌘K"}
+              {resolvedLocale === "zh-CN" ? `命令面板 ${cmdK}` : `Command ${cmdK}`}
             </TooltipContent>
           </Tooltip>
         )}

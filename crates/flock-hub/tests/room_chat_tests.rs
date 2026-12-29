@@ -7,7 +7,7 @@ use axum::{
 use flock_core::{
     CreateRoomRequest, CreateWorktreeRequest, DispatchPreference, FlockError, HarnessKind,
     PeerEndpoint, PeerPermissions, PeerProfile, Room, SendMessageRequest, SessionStrategy,
-    TargetRoute, UpdateRoomRequest, WorktreeArtifactMode, WsUiEvent,
+    TargetRoute, UpdateRoomRequest, WorktreeArtifactMode, WsUiEvent, strip_windows_verbatim_prefix,
 };
 use flock_hub::{
     HubState,
@@ -220,7 +220,7 @@ async fn create_validates_first_then_links_a_real_worktree_and_defaults_the_cwd(
     assert_eq!(record.room_id.as_deref(), Some(room.id.as_str()));
     assert_eq!(
         record.path,
-        path.canonicalize().unwrap().display().to_string()
+        strip_windows_verbatim_prefix(&path.canonicalize().unwrap().to_string_lossy())
     );
     assert_eq!(room.default_cwd.as_deref(), Some(record.path.as_str()));
     assert_eq!(record.ttl_secs, Some(3600));

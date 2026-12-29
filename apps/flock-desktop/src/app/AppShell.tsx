@@ -148,6 +148,12 @@ function Frame({
     [settingsOpen, settingsSection, openSettings, closeSettings]
   );
 
+  const isApple =
+    model.isMacTauri ||
+    (typeof navigator !== "undefined" &&
+      /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent));
+  const settingsShortcut = isApple ? "⌘," : "Ctrl+,";
+
   const RoomsHome = routes.rooms.Page;
   const usesSidebarGear = RoomsHome === ConnectedRoomsWorkspace;
   const hasUpdate = Boolean(model.updateInfo?.hasUpdate);
@@ -199,7 +205,7 @@ function Frame({
                   <button
                     type="button"
                     data-slot="settings-launcher"
-                    aria-label={zh ? "打开设置中心 (⌘,)" : "Open Settings (⌘,)"}
+                    aria-label={zh ? `打开设置中心 (${settingsShortcut})` : `Open Settings (${settingsShortcut})`}
                     onClick={() => openSettings("general")}
                     className={cn(
                       "fixed bottom-3 left-3 z-40 inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full border border-border bg-card/90 px-2.5 text-xs font-medium text-muted-foreground shadow-sm backdrop-blur-md transition-all outline-none",
@@ -219,7 +225,7 @@ function Frame({
                   </button>
                 </TooltipTrigger>
                 <TooltipContent side="right">
-                  {zh ? "设置中心 ⌘," : "Settings ⌘,"}
+                  {zh ? `设置中心 ${settingsShortcut}` : `Settings ${settingsShortcut}`}
                 </TooltipContent>
               </Tooltip>
             )}
@@ -289,7 +295,7 @@ function Frame({
                     >
                       <Icon />
                       <span>{item.label[resolvedLocale]}</span>
-                      {item.id === "general" && <CommandShortcut>⌘,</CommandShortcut>}
+                      {item.id === "general" && <CommandShortcut>{settingsShortcut}</CommandShortcut>}
                     </CommandItem>
                   );
                 })}

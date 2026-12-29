@@ -30,7 +30,25 @@ struct Repo {
 impl Repo {
     fn new() -> Self {
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().canonicalize().unwrap().join("repo");
+        let canon = tmp.path().canonicalize().unwrap();
+        let canon = {
+            #[cfg(windows)]
+            {
+                let s = canon.to_string_lossy();
+                if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+                    PathBuf::from(format!(r"\\{unc}"))
+                } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+                    PathBuf::from(rest)
+                } else {
+                    canon
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                canon
+            }
+        };
+        let root = canon.join("repo");
         fs::create_dir(&root).unwrap();
         git(&root, &["init", "-b", "main"]);
         for (key, value) in [

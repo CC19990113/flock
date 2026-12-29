@@ -512,6 +512,19 @@ export function buildTargetRoutes(
   });
 }
 
+function workspaceDedupeKey(raw: string): string {
+  const cleaned = raw.trim();
+  if (!cleaned) return "";
+  if (/^[a-zA-Z]:(?:[\\/]|$)/.test(cleaned)) {
+    const slash = cleaned.replace(/\\/g, "/");
+    if (/^[a-zA-Z]:\/?$/.test(slash)) {
+      return `${slash[0].toLowerCase()}:/`;
+    }
+    return slash.replace(/\/+$/, "").toLowerCase();
+  }
+  return cleaned === "/" ? "/" : cleaned.replace(/\/+$/, "");
+}
+
 export function collectWorkspaceCandidates(
   sessions: readonly ComposerV2Session[],
   extraCwds: readonly (string | null | undefined)[] = [],
@@ -525,18 +538,27 @@ export function collectWorkspaceCandidates(
     .filter(entry => entry.path.length > 0)
     .sort((left, right) => right.updated_at - left.updated_at || left.index - right.index);
 
-  const seen = new Set<string>();
+  const seen = new Map<string, number>();
   const result: string[] = [];
-  for (const extra of extraCwds) {
-    const path = normalized(extra);
-    if (!path || seen.has(path)) continue;
-    seen.add(path);
+  const pushCandidate = (path: string) => {
+    const key = workspaceDedupeKey(path);
+    if (!key) return;
+    const existingIdx = seen.get(key);
+    if (existingIdx !== undefined) {
+      // Prefer native backslash display form on Windows when both styles appear.
+      if (!result[existingIdx].includes("\\") && path.includes("\\")) {
+        result[existingIdx] = path;
+      }
+      return;
+    }
+    seen.set(key, result.length);
     result.push(path);
+  };
+  for (const extra of extraCwds) {
+    pushCandidate(normalized(extra));
   }
   for (const entry of entries) {
-    if (seen.has(entry.path)) continue;
-    seen.add(entry.path);
-    result.push(entry.path);
+    pushCandidate(entry.path);
   }
   return result;
 }

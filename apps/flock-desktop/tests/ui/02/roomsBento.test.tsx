@@ -1,5 +1,5 @@
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PreferencesProvider } from "../../../src/PreferencesContext";
 import { UiTooltipProvider } from "../../../src/components/ui/Tooltip";
 import { getMessages } from "../../../src/i18n";
@@ -82,6 +82,24 @@ function renderView(props: Partial<RoomsViewProps> = {}) {
 }
 
 describe("RoomsView Bento & sender safety", () => {
+  const originalNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+
+  beforeEach(() => {
+    Object.defineProperty(globalThis, "navigator", {
+      value: { language: "en-US" },
+      configurable: true,
+      writable: true,
+    });
+  });
+
+  afterEach(() => {
+    if (originalNavigator) {
+      Object.defineProperty(globalThis, "navigator", originalNavigator);
+    } else {
+      delete (globalThis as { navigator?: unknown }).navigator;
+    }
+  });
+
   it("starts with a two-pane chat and keeps search and room details behind header toggles", () => {
     const html = renderView();
     expect(html).toContain('data-inspector-open="false"');

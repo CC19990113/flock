@@ -521,9 +521,9 @@ function McpCatalogView({
       </div>
 
       {/* Filter segments + Search */}
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div
-          className="inline-flex w-fit items-center gap-1 rounded-lg border border-border bg-secondary/50 p-1"
+          className="inline-flex w-fit shrink-0 items-center gap-1 rounded-lg border border-border bg-secondary/50 p-1"
           role="group"
           aria-label={t.mcp.kvStatus}
         >
@@ -542,7 +542,7 @@ function McpCatalogView({
                 aria-pressed={active}
                 onClick={() => setFilterMode(status)}
                 className={cn(
-                  "cursor-pointer rounded-md px-2.5 py-1 text-xs font-medium tabular-nums transition-colors outline-none",
+                  "cursor-pointer whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-medium tabular-nums transition-colors outline-none",
                   "focus-visible:ring-2 focus-visible:ring-ring/50",
                   active
                     ? "bg-card text-foreground shadow-xs"
@@ -555,7 +555,7 @@ function McpCatalogView({
           })}
         </div>
 
-        <div className="relative w-full min-w-[280px] sm:w-80">
+        <div className="relative w-full min-w-[220px] flex-1 sm:max-w-80">
           <Search
             className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground"
             aria-hidden="true"

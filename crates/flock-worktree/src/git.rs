@@ -63,14 +63,32 @@ fn path_from_bytes(raw: &[u8]) -> Result<&Path> {
     }
 }
 
+fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let s = path.to_string_lossy();
+        if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{unc}"));
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path
+}
+
+fn canonical_path(path: &Path) -> std::io::Result<PathBuf> {
+    Ok(strip_windows_verbatim(path.canonicalize()?))
+}
+
 fn text_path(path: &Path) -> Result<&str> {
     path.to_str().ok_or_else(|| Error::InvalidPath(path.into()))
 }
 
 fn repo_root(dir: &Path) -> Result<PathBuf> {
-    let root = dir.canonicalize()?;
+    let root = canonical_path(dir)?;
     let actual = git(&root, &["rev-parse", "--show-toplevel"])?;
-    if Path::new(&actual).canonicalize()? != root {
+    if canonical_path(Path::new(&actual))? != root {
         return Err(Error::InvalidPath(root));
     }
     Ok(root)
@@ -100,13 +118,11 @@ fn destination(root: &Path, req: &CreateWorktreeRequest) -> Result<PathBuf> {
         .ancestors()
         .find(|p| p.exists())
         .ok_or_else(|| Error::InvalidPath(path.clone()))?;
-    if existing.canonicalize()?.starts_with(root) {
+    if canonical_path(existing)?.starts_with(root) {
         return Err(Error::InvalidPath(path));
     }
     fs::create_dir_all(parent)?;
-    Ok(parent
-        .canonicalize()?
-        .join(path.file_name().unwrap_or_default()))
+    Ok(canonical_path(parent)?.join(path.file_name().unwrap_or_default()))
 }
 
 fn commit_id(dir: &Path, reference: &str) -> Result<String> {
@@ -668,8 +684,7 @@ pub fn merge_worktree(
         .unwrap_or_default()
         .as_nanos();
     let seq = SCRATCH_SEQ.fetch_add(1, Ordering::Relaxed);
-    let scratch = std::env::temp_dir()
-        .canonicalize()?
+    let scratch = canonical_path(&std::env::temp_dir())?
         .join(format!("flock-merge-{}-{stamp}-{seq}", std::process::id()));
     let path = text_path(&scratch)?;
     fs::create_dir(&scratch)?;
@@ -728,7 +743,7 @@ fn remove_linked(
 fn same_checkout(path: &Path, canonical: &Path) -> bool {
     path == canonical
         || (path.symlink_metadata().is_ok_and(|m| m.is_dir())
-            && path.canonicalize().is_ok_and(|p| p == canonical))
+            && canonical_path(path).is_ok_and(|p| p == canonical))
 }
 
 /// Remove a registered linked checkout. Force bypasses dirty and ancestry
@@ -856,7 +871,7 @@ mod tests {
 
     fn repo() -> (tempfile::TempDir, PathBuf) {
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().canonicalize().unwrap().join("repo");
+        let root = canonical_path(tmp.path()).unwrap().join("repo");
         fs::create_dir(&root).unwrap();
         git(&root, &["init", "-b", "main"]).unwrap();
         for (key, value) in [

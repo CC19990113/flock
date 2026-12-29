@@ -3,7 +3,9 @@ use axum::{
     extract::Extension,
     routing::{get as route_get, post as route_post},
 };
-use flock_core::{CreateWorktreeRequest, WorktreeMergeRequest, WorktreeStatusView};
+use flock_core::{
+    CreateWorktreeRequest, WorktreeMergeRequest, WorktreeStatusView, strip_windows_verbatim_prefix,
+};
 use flock_hub::{HubState, auth::AuthRole, build_router, worktrees};
 use flock_store::FlockStore;
 use reqwest::{Client, Method, StatusCode};
@@ -245,7 +247,9 @@ async fn create_list_get_and_filter_worktrees_over_http() {
         "alpha"
     );
 
-    let canonical_repo_root = repo.path().canonicalize().unwrap();
+    let canonical_repo_root = PathBuf::from(strip_windows_verbatim_prefix(
+        &repo.path().canonicalize().unwrap().to_string_lossy(),
+    ));
     let (status, listed) = get(
         &server,
         "/worktrees",
@@ -395,11 +399,13 @@ async fn peer_token_can_use_all_worktree_http_operations_through_build_router() 
         "/api/v1/worktrees",
         vec![(
             "repo_root",
-            repo.path()
-                .canonicalize()
-                .unwrap()
-                .to_string_lossy()
-                .into_owned(),
+            strip_windows_verbatim_prefix(
+                &repo
+                    .path()
+                    .canonicalize()
+                    .unwrap()
+                    .to_string_lossy(),
+            ),
         )],
     )
     .await;
@@ -704,7 +710,7 @@ async fn gc_skips_dirty_and_unmerged_and_respects_merged_only_and_ttl() {
         "/worktrees/gc",
         Vec::new(),
         json!({
-            "repo_root": repo.path().canonicalize().unwrap().to_string_lossy().into_owned(),
+            "repo_root": strip_windows_verbatim_prefix(&repo.path().canonicalize().unwrap().to_string_lossy()),
             "merged_only": true,
             "ttl_secs": 3600,
         }),
@@ -734,7 +740,7 @@ async fn gc_skips_dirty_and_unmerged_and_respects_merged_only_and_ttl() {
         "/worktrees/gc",
         Vec::new(),
         json!({
-            "repo_root": repo.path().canonicalize().unwrap().to_string_lossy().into_owned(),
+            "repo_root": strip_windows_verbatim_prefix(&repo.path().canonicalize().unwrap().to_string_lossy()),
             "merged_only": true,
             "ttl_secs": 0,
         }),

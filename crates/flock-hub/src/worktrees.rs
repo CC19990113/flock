@@ -12,7 +12,7 @@ use flock_core::{
     CreateWorktreeRequest, FlockError, Result, WorktreeArtifactMode, WorktreeArtifactRecord,
     WorktreeCowBackend, WorktreeGcRequest, WorktreeGcResult, WorktreeGcSkipped,
     WorktreeMergeRequest, WorktreeMergeResult, WorktreeRecord, WorktreeStatusView, now_unix_ms,
-    now_unix_secs,
+    now_unix_secs, strip_windows_verbatim_prefix,
 };
 use flock_worktree::{
     CreateWorktreeRequest as EngineCreateWorktreeRequest,
@@ -103,7 +103,7 @@ pub async fn resolve_worktree_record(
             return Ok(record);
         }
         if let Ok(canonical_root) = std::fs::canonicalize(root) {
-            let canonical_root = canonical_root.to_string_lossy();
+            let canonical_root = strip_windows_verbatim_prefix(&canonical_root.to_string_lossy());
             if let Some(record) = state
                 .store
                 .get_worktree_by_repo_and_name(&canonical_root, key)?
@@ -208,7 +208,7 @@ fn normalize_repo_filter(raw: Option<&str>) -> Result<Option<String>> {
     }
     Ok(Some(
         std::fs::canonicalize(trimmed)
-            .map(|p| p.to_string_lossy().into_owned())
+            .map(|p| strip_windows_verbatim_prefix(&p.to_string_lossy()))
             .unwrap_or_else(|_| trimmed.to_string()),
     ))
 }

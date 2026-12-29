@@ -716,7 +716,7 @@ function AppearancePanel() {
       id: "system",
       icon: Monitor,
       title: zh ? "跟随系统" : "System",
-      desc: zh ? "自动匹配 macOS 深浅外观" : "Matches your OS appearance",
+      desc: zh ? "自动匹配系统深浅外观" : "Matches your OS appearance",
     },
     {
       id: "light",

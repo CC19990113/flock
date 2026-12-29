@@ -362,7 +362,11 @@ async fn verify_cmd_rce_gate_and_lock_free_execution() {
     assert!(matches!(override_err, FlockError::PermissionDenied(_)));
 
     // Direct run_verify_cmd timeout test (clamped min 5s)
-    let timed_out = run_verify_cmd(&ws, "sleep 7", 5).await;
+    #[cfg(windows)]
+    let sleep_cmd = "ping -n 9 127.0.0.1 >nul";
+    #[cfg(not(windows))]
+    let sleep_cmd = "sleep 7";
+    let timed_out = run_verify_cmd(&ws, sleep_cmd, 5).await;
     assert!(!timed_out.passed);
     assert!(timed_out.timed_out);
 }
@@ -1185,9 +1189,16 @@ async fn push_gui_settle_window_cancel_aborts_worker_and_verify_renews_lease() {
     assert!(!decode_process_output(&[0xb2, 0xe2, 0xca, 0xd4]).is_empty());
 
     // 4. Quoted verify_cmd actually evaluates quoted expression and fails when expected
-    let quote_fail = run_verify_cmd(&ws, "test \"a\" = \"b\"", 5).await;
+    #[cfg(windows)]
+    let (fail_cmd, ok_cmd) = (
+        "if \"a\"==\"b\" (exit /b 0) else (exit /b 1)",
+        "if \"a\"==\"a\" (exit /b 0) else (exit /b 1)",
+    );
+    #[cfg(not(windows))]
+    let (fail_cmd, ok_cmd) = ("test \"a\" = \"b\"", "test \"a\" = \"a\"");
+    let quote_fail = run_verify_cmd(&ws, fail_cmd, 5).await;
     assert!(!quote_fail.passed);
-    let quote_ok = run_verify_cmd(&ws, "test \"a\" = \"a\"", 5).await;
+    let quote_ok = run_verify_cmd(&ws, ok_cmd, 5).await;
     assert!(quote_ok.passed);
 }
 

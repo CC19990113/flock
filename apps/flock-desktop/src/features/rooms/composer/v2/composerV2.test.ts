@@ -341,6 +341,21 @@ describe("composer v2 components (SSR)", () => {
     expect(active).toContain("1 waiting");
   });
 
+  it("deduplicates Windows workspace candidates across slash styles and drive casing", () => {
+    const candidates = collectWorkspaceCandidates(
+      [
+        { peer_id: "claude", session_id: "s1", workspace_path: "C:/Users/cc/Desktop/flock", updated_at: 200 },
+        { peer_id: "chatgpt", session_id: "s2", workspace_path: "c:\\users\\cc\\desktop\\flock\\", updated_at: 100 },
+        { peer_id: "claude", session_id: "s3", workspace_path: "C:\\Users\\cc\\Desktop\\demo-app", updated_at: 50 },
+      ],
+      ["C:\\Users\\cc\\Desktop\\flock"],
+    );
+    expect(candidates).toEqual([
+      "C:\\Users\\cc\\Desktop\\flock",
+      "C:\\Users\\cc\\Desktop\\demo-app",
+    ]);
+  });
+
   it("keeps NewRoomDialogV2 props clean including defaultCwd prefill", () => {
     const el = createElement(NewRoomDialogV2, {
       open: true,
