@@ -18,6 +18,9 @@ export interface TimelineV2Labels {
   copiedSession: string;
   openInApp: string;
   reply: string;
+  usageLabel: string;
+  usageEstimatedPrefix: string;
+  usageUnit: string;
   expandMessage: string;
   collapseMessage: string;
   scrollToBottom: string;
@@ -88,6 +91,9 @@ export const timelineV2Labels: Record<"en" | "zh-CN", TimelineV2Labels> = {
     copiedSession: "Session ID copied",
     openInApp: "Open in app",
     reply: "Reply",
+    usageLabel: "Usage",
+    usageEstimatedPrefix: "~",
+    usageUnit: "tok",
     expandMessage: "Show all {lines} lines",
     collapseMessage: "Collapse",
     scrollToBottom: "Jump to latest",
@@ -156,6 +162,9 @@ export const timelineV2Labels: Record<"en" | "zh-CN", TimelineV2Labels> = {
     copiedSession: "已复制会话 ID",
     openInApp: "打开原端",
     reply: "回复",
+    usageLabel: "用量",
+    usageEstimatedPrefix: "~",
+    usageUnit: "tok",
     expandMessage: "展开全部 {lines} 行",
     collapseMessage: "收起",
     scrollToBottom: "回到底部",
