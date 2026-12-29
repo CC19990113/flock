@@ -5,7 +5,8 @@ import { NAV_TABS, type NavTab } from "../contracts/desktop";
 import { waitForCommandLogPage, type CommandLogFrame } from "../runtime/commandLogs";
 import type { Controller } from "./controller";
 import { features, operationsEnabled } from "./features";
-import { RoomsPage, selectRoomItems, useRoomSnapshot, type RoomsPageProps } from "../features/rooms";
+import { RoomsPage, type RoomsPageProps } from "../features/rooms";
+import { ConnectedRoomsWorkspace } from "../features/rooms/ConnectedRoomsWorkspace";
 import type { CreateRoomPayload } from "../features/rooms/composer";
 import { RosterPage, type RosterPageProps } from "../features/roster";
 import { FederationPage, type FederationPageProps } from "../features/federation";
@@ -15,7 +16,6 @@ import { McpPage } from "../features/mcp";
 import { SkillsPage } from "../features/skills";
 import { LogsPage, type LogsDataSource } from "../features/logs";
 import { SettingsPage } from "../features/settings";
-import { RoomsView } from "../components/RoomsView";
 import { GoalsView } from "../components/GoalsView";
 import { SessionGraphView } from "../components/SessionGraphView";
 import { RosterView } from "../components/RosterView";
@@ -50,7 +50,7 @@ const operationsLogsDataSource: LogsDataSource = {
 
 export const routes: Record<NavTab, Destination> = {
   rooms: {
-    group: "work", icon: MessageSquare, Page: features.shell && features.rooms ? WorkspaceRooms : LegacyRooms,
+    group: "work", icon: MessageSquare, Page: features.shell && features.rooms ? WorkspaceRooms : ConnectedRoomsWorkspace,
     badge: (c) => c.activeRoomsCount,
   },
   goals: { group: "work", icon: Target, Page: LegacyGoals, badge: (c) => c.goalsAttentionCount },
@@ -145,28 +145,26 @@ function WorkspaceRooms({ model }: ShellProps) {
   const { roomStore, roomRead, messageReads } = model;
   const selectedRoomId = model.online && !model.sleeping ? model.selectedRoomId : "";
   const subscribe = useCallback(
-    (notify: () => void) => selectedRoomId ? messageReads.subscribe(selectedRoomId, notify) : () => {},
+    (notify: () => void) => {
+      if (!selectedRoomId) return () => {};
+      try {
+        return messageReads.subscribe(selectedRoomId, notify);
+      } catch {
+        return () => {};
+      }
+    },
     [messageReads, selectedRoomId],
   );
-  const read = () => selectedRoomId ? messageReads.getSnapshot(selectedRoomId) : undefined;
+  const read = () => {
+    if (!selectedRoomId) return undefined;
+    try {
+      return messageReads.getSnapshot(selectedRoomId);
+    } catch {
+      return undefined;
+    }
+  };
   const messageRead = useSyncExternalStore(subscribe, read, read);
   return <RoomsPage {...roomProps(model)} store={roomStore} roomRead={roomRead} messageRead={messageRead} />;
-}
-
-function LegacyRooms({ model }: ShellProps) {
-  const { roomStore, selectedRoomId, messages } = model;
-  const snapshot = useRoomSnapshot(roomStore, selectedRoomId);
-  const { liveStreams, recentWorkRecords, pendingMessages } = snapshot;
-  // A stream can finish before React commits setMessages. Use R1's handoff
-  // during that gap, and acknowledge only the actual controller list.
-  const history = pendingMessages.length
-    ? selectRoomItems(selectedRoomId, messages, snapshot).flatMap(item => item.kind === "message" ? [item.message] : [])
-    : messages;
-  useEffect(() => {
-    if (pendingMessages.length) roomStore.acknowledge(selectedRoomId, messages);
-  }, [roomStore, selectedRoomId, messages, pendingMessages]);
-  return <RoomsView {...roomProps(model)} messages={history}
-    liveStreams={liveStreams} recentWorkRecords={recentWorkRecords} />;
 }
 
 function LegacyGoals({ model }: ShellProps) {

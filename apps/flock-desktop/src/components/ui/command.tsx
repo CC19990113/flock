@@ -23,10 +23,23 @@ function matchesQuery(value: string | undefined, query: string): boolean {
 function Command({
   className,
   children,
+  query: controlledQuery,
+  onQueryChange,
   ...props
-}: React.ComponentProps<"div">) {
-  const [query, setQuery] = React.useState("");
-  const value = React.useMemo(() => ({ query, setQuery }), [query]);
+}: React.ComponentProps<"div"> & {
+  query?: string;
+  onQueryChange?: (next: string) => void;
+}) {
+  const [internalQuery, setInternalQuery] = React.useState("");
+  const query = controlledQuery ?? internalQuery;
+  const setQuery = React.useCallback(
+    (next: string) => {
+      if (controlledQuery === undefined) setInternalQuery(next);
+      onQueryChange?.(next);
+    },
+    [controlledQuery, onQueryChange]
+  );
+  const value = React.useMemo(() => ({ query, setQuery }), [query, setQuery]);
 
   return (
     <CommandContext.Provider value={value}>
@@ -50,6 +63,8 @@ function CommandDialog({
   title = "Command Palette",
   description = "Search commands and navigate quickly.",
   enableGlobalShortcut = false,
+  query,
+  onQueryChange,
   className,
   children,
 }: {
@@ -58,6 +73,8 @@ function CommandDialog({
   title?: string;
   description?: string;
   enableGlobalShortcut?: boolean;
+  query?: string;
+  onQueryChange?: (next: string) => void;
   className?: string;
   children: React.ReactNode;
 }) {
@@ -91,7 +108,11 @@ function CommandDialog({
         >
           <DialogPrimitive.Title className="sr-only">{title}</DialogPrimitive.Title>
           <span className="sr-only">{description}</span>
-          <Command className="[&_[data-slot=command-group-heading]]:px-2.5 [&_[data-slot=command-group-heading]]:py-1.5 [&_[data-slot=command-group-heading]]:text-[11px] [&_[data-slot=command-group-heading]]:font-medium [&_[data-slot=command-group-heading]]:text-muted-foreground">
+          <Command
+            query={query}
+            onQueryChange={onQueryChange}
+            className="[&_[data-slot=command-group-heading]]:px-2.5 [&_[data-slot=command-group-heading]]:py-1.5 [&_[data-slot=command-group-heading]]:text-[11px] [&_[data-slot=command-group-heading]]:font-medium [&_[data-slot=command-group-heading]]:text-muted-foreground"
+          >
             {children}
           </Command>
         </DialogPrimitive.Content>

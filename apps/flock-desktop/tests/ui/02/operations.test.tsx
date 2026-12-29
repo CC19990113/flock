@@ -49,12 +49,11 @@ it.each([
   const { getScopeId } = await import("../../../src/runtime/scope");
   const { PreferencesProvider } = await import("../../../src/PreferencesContext");
 
-  const workspace = shell === undefined || shell === "1";
   expect(features.operations).toBe(operations === "1");
   expect(operationsEnabled).toBe(enabled);
   expect(features.goals).toBe(false);
   expect(routes.goals.Page.name).toBe("LegacyGoals");
-  expect(routes.rooms.Page.name).toBe("LegacyRooms");
+  expect(routes.rooms.Page.name).toBe("ConnectedRoomsWorkspace");
   expect(routes.roster.Page.name).toBe("LegacyRoster");
   expect(routes.federation.Page.name).toBe("LegacyFederation");
   expect(routes.sessiongraph.Page.name).toBe("SessionGraph");
@@ -67,9 +66,9 @@ it.each([
     return <AppShell model={model} workspace={features.shell} />;
   }
   const markup = renderToStaticMarkup(<PreferencesProvider><Screen /></PreferencesProvider>);
-  expect(/<aside\b[^>]*\bdata-rail=/.test(markup)).toBe(workspace);
-  expect(markup).not.toContain("data-rooms-page");
-  expect(markup).toContain('class="split-view"');
+  expect(markup).toContain("data-slot=\"app-shell\"");
+  expect(markup).toContain("data-rooms-workspace");
+  expect(markup).not.toContain("data-slot=\"settings-launcher\"");
   expect(markup.match(/data-onboarding="[^"]+"/g)).toEqual([
     enabled ? 'data-onboarding="operations"' : 'data-onboarding="legacy"',
   ]);

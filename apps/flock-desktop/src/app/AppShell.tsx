@@ -1,5 +1,7 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { MessageSquare, Moon, PauseCircle, PlayCircle, Settings, Sun } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import {
   CommandDialog,
   CommandEmpty,
@@ -26,6 +28,7 @@ import {
 import { StatusBanners } from "./StatusBanners";
 import { TitleBar } from "./TitleBar";
 import { routes, type ShellProps } from "./routes";
+import { ConnectedRoomsWorkspace } from "../features/rooms/ConnectedRoomsWorkspace";
 import type { NavTab } from "../contracts/desktop";
 import styles from "./shell.module.css";
 
@@ -41,7 +44,7 @@ function Unlock({ model }: ShellProps) {
   return (
     <main className={styles.unlock}>
       <form
-        className={`card ${styles.unlockForm}`}
+        className={`flex w-full max-w-sm flex-col gap-3 rounded-2xl border border-border bg-card p-6 text-card-foreground shadow-xl ${styles.unlockForm}`}
         onSubmit={(event) => {
           event.preventDefault();
           if (!token.trim()) return;
@@ -53,22 +56,22 @@ function Unlock({ model }: ShellProps) {
           <img src={flockLogoUrl} alt="" width={30} height={30} draggable={false} />
           <div>
             <strong>{t.app.webUnlockTitle}</strong>
-            <div>{t.app.webUnlockHint}</div>
+            <div className="text-xs text-muted-foreground">{t.app.webUnlockHint}</div>
           </div>
         </div>
-        <div>{t.app.webUnlockDesc}</div>
-        <input
+        <div className="text-xs leading-relaxed text-muted-foreground">{t.app.webUnlockDesc}</div>
+        <Input
           type="password"
-          className="input mono"
+          className="font-mono"
           autoFocus
           aria-label={t.app.webUnlockTitle}
           placeholder={t.app.webUnlockPlaceholder}
           value={token}
           onChange={(event) => setToken(event.target.value)}
         />
-        <button type="submit" className="btn btn-primary" disabled={!token.trim()}>
+        <Button type="submit" disabled={!token.trim()}>
           {t.app.webUnlockBtn}
-        </button>
+        </Button>
       </form>
     </main>
   );
@@ -83,6 +86,8 @@ function Frame({
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<SettingsSectionId>("general");
   const [commandOpen, setCommandOpen] = useState(false);
+  const [commandQuery, setCommandQuery] = useState("");
+  const prevTabRef = useRef<NavTab>(model.activeTab);
 
   const openSettings = useCallback((section: SettingsSectionId = "general") => {
     setSettingsSection(section);
@@ -96,13 +101,20 @@ function Frame({
     }
   }, [model]);
 
-  // If any legacy trigger navigates away from "rooms", open the matching section in SettingsCenter.
+  // Open SettingsCenter when navigating away from "rooms"; close it automatically when returning (e.g. Goal -> Open Room).
   useEffect(() => {
     if (model.activeTab !== "rooms") {
       setSettingsSection(tabToSection(model.activeTab));
       setSettingsOpen(true);
+    } else if (prevTabRef.current !== "rooms") {
+      setSettingsOpen(false);
     }
+    prevTabRef.current = model.activeTab;
   }, [model.activeTab]);
+
+  useEffect(() => {
+    if (!commandOpen) setCommandQuery("");
+  }, [commandOpen]);
 
   // Global ⌘, shortcut to toggle SettingsCenter.
   useEffect(() => {
@@ -137,7 +149,23 @@ function Frame({
   );
 
   const RoomsHome = routes.rooms.Page;
+  const usesSidebarGear = RoomsHome === ConnectedRoomsWorkspace;
   const hasUpdate = Boolean(model.updateInfo?.hasUpdate);
+
+  // Filter all rooms (213+) before slicing so CommandDialog finds every room.
+  const filteredCommandRooms = useMemo(() => {
+    const q = commandQuery.trim().toLowerCase();
+    const matched = q
+      ? model.rooms.filter((room) =>
+          [room.title, room.id, room.default_cwd]
+            .filter(Boolean)
+            .join(" ")
+            .toLowerCase()
+            .includes(q)
+        )
+      : model.rooms;
+    return matched.slice(0, 12);
+  }, [model.rooms, commandQuery]);
 
   return (
     <SettingsCenterProvider value={settingsCtx}>
@@ -164,35 +192,37 @@ function Frame({
               <RoomsHome model={model} />
             </main>
 
-            {/* Clean bottom-left Settings entry (replaces legacy big sidebar) */}
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <button
-                  type="button"
-                  data-slot="settings-launcher"
-                  aria-label={zh ? "打开设置中心 (⌘,)" : "Open Settings (⌘,)"}
-                  onClick={() => openSettings("general")}
-                  className={cn(
-                    "fixed bottom-3 left-3 z-40 inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full border border-border bg-card/90 px-2.5 text-xs font-medium text-muted-foreground shadow-sm backdrop-blur-md transition-all outline-none",
-                    "hover:border-border/80 hover:bg-secondary hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
-                  )}
-                >
-                  <span className="relative inline-flex items-center justify-center">
-                    <Settings className="size-3.5" />
-                    {hasUpdate && (
-                      <span
-                        aria-hidden="true"
-                        className="absolute -top-0.5 -right-0.5 size-1.5 rounded-full bg-primary"
-                      />
+            {/* Clean bottom-left Settings entry (hidden when RoomsWorkspace sidebar renders its own gear) */}
+            {!usesSidebarGear && (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <button
+                    type="button"
+                    data-slot="settings-launcher"
+                    aria-label={zh ? "打开设置中心 (⌘,)" : "Open Settings (⌘,)"}
+                    onClick={() => openSettings("general")}
+                    className={cn(
+                      "fixed bottom-3 left-3 z-40 inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full border border-border bg-card/90 px-2.5 text-xs font-medium text-muted-foreground shadow-sm backdrop-blur-md transition-all outline-none",
+                      "hover:border-border/80 hover:bg-secondary hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
                     )}
-                  </span>
-                  <span>{zh ? "设置" : "Settings"}</span>
-                </button>
-              </TooltipTrigger>
-              <TooltipContent side="right">
-                {zh ? "设置中心 ⌘," : "Settings ⌘,"}
-              </TooltipContent>
-            </Tooltip>
+                  >
+                    <span className="relative inline-flex items-center justify-center">
+                      <Settings className="size-3.5" />
+                      {hasUpdate && (
+                        <span
+                          aria-hidden="true"
+                          className="absolute -top-0.5 -right-0.5 size-1.5 rounded-full bg-primary"
+                        />
+                      )}
+                    </span>
+                    <span>{zh ? "设置" : "Settings"}</span>
+                  </button>
+                </TooltipTrigger>
+                <TooltipContent side="right">
+                  {zh ? "设置中心 ⌘," : "Settings ⌘,"}
+                </TooltipContent>
+              </Tooltip>
+            )}
           </div>
 
           <SettingsCenter
@@ -208,6 +238,8 @@ function Frame({
             open={commandOpen}
             onOpenChange={setCommandOpen}
             enableGlobalShortcut
+            query={commandQuery}
+            onQueryChange={setCommandQuery}
             title={zh ? "Flock 命令面板" : "Flock Command Palette"}
           >
             <CommandInput
@@ -220,13 +252,13 @@ function Frame({
             <CommandList>
               <CommandEmpty>{zh ? "无匹配结果" : "No results found."}</CommandEmpty>
 
-              {model.rooms.length > 0 && (
+              {filteredCommandRooms.length > 0 && (
                 <CommandGroup heading={zh ? "房间" : "Rooms"}>
-                  {model.rooms.slice(0, 8).map((room) => (
+                  {filteredCommandRooms.map((room) => (
                     <CommandItem
                       key={room.id}
                       value={room.title || room.id}
-                      keywords={["room", room.id]}
+                      keywords={["room", room.id, room.default_cwd ?? ""]}
                       onSelect={() => {
                         model.navigate({ tab: "rooms", roomId: room.id });
                         setSettingsOpen(false);

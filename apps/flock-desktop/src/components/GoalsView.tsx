@@ -297,8 +297,6 @@ function GoalConfirmation({
         disabled={busy}
         className={cn(
           "h-7 gap-1.5 rounded-lg px-2.5 text-xs",
-          approve && "btn-primary",
-          action === "cancel" && "btn-danger",
           open && "hidden"
         )}
         onClick={() => onOpenChange(true)}
@@ -333,10 +331,7 @@ function GoalConfirmation({
             variant={approve ? "default" : "destructive"}
             size="sm"
             disabled={busy}
-            className={cn(
-              "h-7 gap-1 rounded-lg px-2.5 text-xs",
-              approve ? "btn-primary" : "btn-danger"
-            )}
+            className="h-7 gap-1 rounded-lg px-2.5 text-xs"
             onClick={onConfirm}
           >
             {approve && <ShieldCheck className="size-3" aria-hidden="true" />}
@@ -1036,7 +1031,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                           <Button
                             size="sm"
                             disabled={isBusy || !(answerDrafts[item.key] ?? "").trim()}
-                            className="btn-primary h-8 rounded-lg px-3 text-xs"
+                            className="h-8 rounded-lg px-3 text-xs"
                             onClick={() => {
                               const text = (answerDrafts[item.key] ?? "").trim();
                               if (!text) return;
@@ -1065,7 +1060,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                             <Button
                               size="sm"
                               disabled={isBusy}
-                              className="btn-primary h-7 gap-1 rounded-lg px-2.5 text-xs"
+                              className="h-7 gap-1 rounded-lg px-2.5 text-xs"
                               onClick={() =>
                                 void runAction(item.key, detail.goal.id, {
                                   action: "approve",
@@ -1377,7 +1372,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                     <Button
                       size="sm"
                       disabled={busyGoals.has(selectedDetail.goal.id)}
-                      className="btn-primary h-7 gap-1.5 rounded-lg px-2.5 text-xs"
+                      className="h-7 gap-1.5 rounded-lg px-2.5 text-xs"
                       onClick={() =>
                         void runAction(
                           `hdr:${selectedDetail.goal.id}`,

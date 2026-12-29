@@ -122,7 +122,10 @@ async function dialog() {
     ui.render(<SendMemoryDialog open online rooms={[room, other]} peers={[peer, partner]}
       payload={{ ...payload }} onSent={onSent} onClose={onClose} {...props} />);
   await render();
-  const submit = () => ui.nodes("button").find(n => n.attrs.get("class") === "btn btn-primary")!;
+  const submit = () => ui.nodes("button").find(n =>
+    n.textContent.includes(getMessages("en").sessiongraph.sendSubmitBtn) ||
+    n.textContent.includes(getMessages("en").sessiongraph.sendingBtn)
+  )!;
   const note = () => ui.nodes("textarea")[0];
   await ui.fire(ui.button(other.id));
   await ui.fire(ui.nodes("button").find(n => n.textContent.includes(partner.display_name))!);
@@ -179,7 +182,9 @@ it("cannot route a draft through the previous peer's late existing-session looku
   const ui = await dialog();
   const toggle = (name: string) => ui.fire(ui.nodes("button").find(n => n.textContent.includes(name))!);
   await toggle(partner.display_name);
-  const strategies = ui.nodes("button").filter(n => n.attrs.get("class")?.split(" ").includes("gm-time-pill"));
+  const strategies = ui.nodes("button").filter(n =>
+    ["Auto", "New session", "Existing session"].includes(n.textContent.trim())
+  );
   await ui.fire(strategies[2]);
   await toggle(partner.display_name);
   await toggle(peer.display_name);

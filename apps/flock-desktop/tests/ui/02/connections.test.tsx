@@ -30,24 +30,26 @@ it.each([
   vi.stubEnv("VITE_FLOCK_UI_CONNECTIONS", connections);
   vi.stubGlobal("navigator", { language: "en-US" });
   const { features } = await import("../../../src/app/features");
+  const { routes } = await import("../../../src/app/routes");
   const { PreferencesProvider } = await import("../../../src/PreferencesContext");
+  const { DesktopProvider } = await import("../../../src/runtime");
   const { getScopeId } = await import("../../../src/runtime/scope");
   const { useDesktopController } = await import("../../../src/app/controller");
-  const { AppShell } = await import("../../../src/app/AppShell");
   const roster = vi.spyOn(await import("../../../src/features/roster"), "RosterPage");
   const fed = vi.spyOn(await import("../../../src/features/federation"), "FederationPage");
   const navigate = vi.fn();
 
   function Screen({ target }: { target: RouteTarget }) {
     const model = useDesktopController(getScopeId());
-    if (model.activeTab !== target.tab) {
-      model.navigate(target);
-      return null;
-    }
-    const desktop = { ...model.desktop, online: true, navigate };
-    return <AppShell workspace={features.shell} model={{
-      ...model, desktop, navigate, online: true, peers, visiblePeers: peers, federationStatus: federation,
-    }} />;
+    const desktop = { ...model.desktop, route: target, online: true, navigate };
+    const RoutePage = routes[target.tab].Page;
+    return (
+      <DesktopProvider value={desktop}>
+        <RoutePage model={{
+          ...model, desktop, navigate, activeTab: target.tab, online: true, peers, visiblePeers: peers, federationStatus: federation,
+        }} />
+      </DesktopProvider>
+    );
   }
   const render = (target: RouteTarget) => renderToStaticMarkup(
     <PreferencesProvider><Screen target={target} /></PreferencesProvider>
@@ -55,7 +57,6 @@ it.each([
 
   expect(features.connections).toBe(connections === "1");
   const directory = render({ tab: "roster", peerId: remote.id });
-  expect(directory.includes("roster-split-view")).toBe(!enabled);
   expect(directory.includes('class="ui-split"')).toBe(enabled);
   expect(roster).toHaveBeenCalledTimes(enabled ? 1 : 0);
   expect(directory).toMatch(/<input\b[^>]*value="lab:second"/);
@@ -67,7 +68,6 @@ it.each([
   }
 
   const hubs = render({ tab: "federation", hubId: "hub-7" });
-  expect(hubs.includes('class="fed-subtabs"')).toBe(!enabled);
   expect(hubs.includes('data-federation="connections"')).toBe(enabled);
   expect(fed).toHaveBeenCalledTimes(enabled ? 1 : 0);
   if (enabled) {

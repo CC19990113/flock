@@ -14,7 +14,13 @@ export default defineConfig({
     fs: { allow: [resolve(__dirname, "../.."), resolve(__dirname)] },
   },
   test: {
-    include: ["tests/ui/**/*.{spec,test}.{ts,tsx,js,mjs}"],
+    include: [
+      "tests/ui/**/*.{spec,test}.{ts,tsx,js,mjs}",
+      "src/features/rooms/sidebar/sidebar.test.ts",
+      "src/features/rooms/composer/v2/composerV2.test.ts",
+      "src/features/rooms/approvals/approvals.test.ts",
+      "src/features/rooms/timeline/v2/timelineV2.test.ts",
+    ],
     environment: "node",
     setupFiles: ["./tests/ui/shared/isolate.ts"],
     restoreMocks: true,

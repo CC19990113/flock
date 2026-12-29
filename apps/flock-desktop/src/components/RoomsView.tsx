@@ -39,7 +39,6 @@ import { RoomSidebar } from "./rooms/RoomSidebar";
 import { RoomHeader } from "./rooms/RoomHeader";
 import { RoomTimeline } from "./rooms/RoomTimeline";
 import { RoomInspector } from "./rooms/RoomInspector";
-import "./rooms/RoomsView.css";
 
 export {
   findReplyQuote,

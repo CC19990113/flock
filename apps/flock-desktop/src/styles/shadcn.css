@@ -322,4 +322,93 @@
       radial-gradient(640px 280px at 12% 0%, color-mix(in srgb, var(--glow-start) 11%, transparent), transparent 70%),
       radial-gradient(540px 260px at 88% 0%, color-mix(in srgb, var(--glow-end) 8%, transparent), transparent 70%);
   }
+
+  /* Minimal clean scrollbars harmonized across dark/light themes */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: color-mix(in srgb, var(--muted-foreground) 28%, transparent) transparent;
+  }
+  *::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+  *::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  *::-webkit-scrollbar-thumb {
+    background: color-mix(in srgb, var(--muted-foreground) 26%, transparent);
+    border: 2px solid transparent;
+    border-radius: 999px;
+    background-clip: content-box;
+  }
+  *::-webkit-scrollbar-thumb:hover {
+    background: color-mix(in srgb, var(--muted-foreground) 44%, transparent);
+    background-clip: content-box;
+  }
+
+  .mono {
+    font-family: var(--font-mono);
+  }
+
+  .page-scroll {
+    flex: 1;
+    min-height: 0;
+    min-width: 0;
+    overflow: auto;
+  }
+
+  /* Clean modal/dialog/drawer primitives for shared Dialog & AlertDialog wrappers */
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: var(--z-modal, 1000);
+    display: grid;
+    place-items: center;
+    padding: 20px;
+    background: rgba(5, 8, 20, 0.56);
+    backdrop-filter: blur(4px);
+  }
+  .modal-panel {
+    display: flex;
+    flex-direction: column;
+    width: min(560px, calc(100vw - 32px));
+    max-height: min(88vh, 840px);
+    overflow: hidden;
+    border-radius: var(--radius-card, 14px);
+    border: 1px solid var(--border);
+    background: var(--card);
+    color: var(--card-foreground);
+    box-shadow: var(--shadow-md);
+  }
+  .modal-panel:focus {
+    outline: none;
+  }
+  .modal-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 16px 20px;
+    border-bottom: 1px solid var(--border);
+    font-weight: 600;
+  }
+  .modal-body {
+    flex: 1;
+    min-height: 0;
+    overflow: auto;
+    padding: 16px 20px;
+  }
+  .modal-footer {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+    padding: 12px 20px;
+    border-top: 1px solid var(--border);
+  }
+
+  /* Minimal typography for pre/code outside custom Markdown renderers */
+  code {
+    font-family: var(--font-mono);
+  }
 }

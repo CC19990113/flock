@@ -66,6 +66,8 @@ export interface TimelineV2Props {
   /** Controlled search bar open state (defaults to collapsed). */
   searchOpen?: boolean;
   onSearchOpenChange?: (open: boolean) => void;
+  /** Hide the internal sticky search pill when hosted inside a workspace with its own TitleBar search trigger. */
+  hideSearchOverlay?: boolean;
   /** Optional composer node docked directly beneath at strictly matching max-w-[800px]. */
   composer?: ReactNode;
   className?: string;
@@ -90,6 +92,7 @@ export function TimelineV2({
   onReply,
   searchOpen,
   onSearchOpenChange,
+  hideSearchOverlay = false,
   composer,
   className,
 }: TimelineV2Props) {
@@ -294,18 +297,20 @@ export function TimelineV2({
       )}
     >
       {/* Floating default-collapsed search bar anchored top-right/center */}
-      <div className="pointer-events-none sticky top-0 z-20 flex w-full justify-center px-4 pt-2">
-        <div className="pointer-events-auto flex w-full max-w-[800px] justify-end">
-          <SearchOverlay
-            rooms={allRooms}
-            roomId={roomId}
-            peers={peers}
-            open={searchOpen}
-            onOpenChange={onSearchOpenChange}
-            onHit={handleSearchHit}
-          />
+      {!hideSearchOverlay && (
+        <div className="pointer-events-none sticky top-0 z-20 flex w-full justify-center px-4 pt-2">
+          <div className="pointer-events-auto flex w-full max-w-[800px] justify-end">
+            <SearchOverlay
+              rooms={allRooms}
+              roomId={roomId}
+              peers={peers}
+              open={searchOpen}
+              onOpenChange={onSearchOpenChange}
+              onHit={handleSearchHit}
+            />
+          </div>
         </div>
-      </div>
+      )}
 
       {/* Status / error notice strip */}
       {(routeTarget ||

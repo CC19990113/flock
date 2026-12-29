@@ -152,8 +152,8 @@ describe("RoomsView Bento & sender safety", () => {
     expect(html).toContain(`class="gm-md-p">${hash}`);
     expect(html).toContain(`class="gm-md-inline-code mono">${path}`);
     expect(html).toContain(`class="gm-md-quote"><div>${path}`);
-    expect(html).toContain("gm-md-codeblock");
-    expect(html).toContain("gm-md-code-pre");
+    expect(html).toContain("gm-md-code-copy");
+    expect(html).toContain("<pre");
     expect(html).toContain("+" + hash);
   });
 
@@ -245,7 +245,7 @@ describe("RoomsView Bento & sender safety", () => {
       created_at: 2000,
     };
     const html = renderView({ messages: [mdMsg] });
-    expect(html).toContain("gm-md-codeblock");
+    expect(html).toContain("<pre");
     expect(html).toContain("export const ok = true;");
     expect(html).toContain("gm-md-code-copy");
   });

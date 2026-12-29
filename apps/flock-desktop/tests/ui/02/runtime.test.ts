@@ -65,7 +65,9 @@ it("validates nested locale keys and parameter sets independently of order and r
 it("rejects damaged and unknown frames before dispatch, including partial snapshots", () => {
   const payload = { rooms: [room], sessions: [], peers: [peer], goals: [goal], paused: false, deliveries: [] };
   const event = { type: "snapshot", payload };
-  expect(WS_EVENT_TYPES).toHaveLength(21);
+  expect(WS_EVENT_TYPES).toHaveLength(23);
+  expect(WS_EVENT_TYPES).toContain("approval_requested");
+  expect(WS_EVENT_TYPES).toContain("approval_resolved");
   expect(decodeWsEvent(event)).toEqual(event);
   expect(decodeWsEvent({ type: "message_created", payload: message })).toBeTruthy();
   expect(decodeWsEvent({ type: "command_logs_cleared" })).toBeTruthy();

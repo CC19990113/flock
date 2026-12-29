@@ -1,0 +1,390 @@
+import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { toast } from "sonner";
+import { usePreferences } from "@/PreferencesContext";
+import { useSettingsCenter } from "@/app/SettingsCenter";
+import type { Controller } from "@/app/controller";
+import { mapComposerSendPayload } from "@/components/rooms/utils";
+import type {
+  ChatMessage,
+  CreateRoomRequest,
+  MessageSearchHit,
+  SendMessageRequest,
+} from "@/types";
+import { selectRoomItems, useRoomSnapshot } from "./stream/view";
+import {
+  NewRoomDialogV2,
+  RoomComposerV2,
+  defaultUploadRoomAttachment,
+  type ComposerV2SendPayload,
+  type CreateRoomPayload,
+} from "./composer/v2";
+import { RoomsWorkspace } from "./RoomsWorkspace";
+import { createDeliveryLock } from "./timeline/model";
+import { SearchOverlay, TimelineV2 } from "./timeline/v2";
+
+export interface ConnectedRoomsWorkspaceProps {
+  model: Controller;
+}
+
+export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps) {
+  const { resolvedLocale } = usePreferences();
+  const { openSettings } = useSettingsCenter();
+  const chatLocale = resolvedLocale === "zh-CN" ? "zh" : "en";
+
+  const {
+    rooms,
+    selectedRoomId,
+    messages,
+    deliveries,
+    peers,
+    sessions,
+    approvals,
+    approvalAlerts,
+    peerAvatars,
+    currentRoomGoal,
+    roomStore,
+    roomRead,
+    messageReads,
+    online,
+    sleeping,
+    deliveryLock,
+    navigate,
+    handleCreateRoom,
+    handleUpdateRoom,
+    handleDeleteRoom,
+    handleSendRoomMessage,
+    handleCancelDelivery,
+    handleRetryDelivery,
+    handleResolveApproval,
+  } = model;
+
+  const canInteract = online && !sleeping;
+
+  const [replyTo, setReplyTo] = useState<ChatMessage | null>(null);
+  const [searchHit, setSearchHit] = useState<MessageSearchHit | null>(null);
+  const [composerError, setComposerError] = useState<string | null>(null);
+  const [sending, setSending] = useState(false);
+
+  const [newRoomOpen, setNewRoomOpen] = useState(false);
+  const [newRoomDefaultCwd, setNewRoomDefaultCwd] = useState<string>("");
+  const [createBusy, setCreateBusy] = useState(false);
+  const [createError, setCreateError] = useState<string | null>(null);
+  const [highlightedRoomId, setHighlightedRoomId] = useState<string | null>(null);
+
+  const [localLock] = useState(createDeliveryLock);
+  const effectiveLock = deliveryLock ?? localLock;
+
+  const activeRoomId = online && !sleeping ? selectedRoomId : "";
+  const subscribeMsgRead = useCallback(
+    (notify: () => void) => {
+      if (!activeRoomId) return () => {};
+      try {
+        return messageReads.subscribe(activeRoomId, notify);
+      } catch {
+        return () => {};
+      }
+    },
+    [messageReads, activeRoomId],
+  );
+  const readMsgRead = () => {
+    if (!activeRoomId) return undefined;
+    try {
+      return messageReads.getSnapshot(activeRoomId);
+    } catch {
+      return undefined;
+    }
+  };
+  const messageRead = useSyncExternalStore(subscribeMsgRead, readMsgRead, readMsgRead);
+
+  const snapshot = useRoomSnapshot(roomStore, selectedRoomId);
+  const history = useMemo(
+    () =>
+      snapshot.pendingMessages.length
+        ? selectRoomItems(selectedRoomId, messages, snapshot).flatMap((item) =>
+            item.kind === "message" ? [item.message] : [],
+          )
+        : messages,
+    [selectedRoomId, messages, snapshot],
+  );
+
+  useEffect(() => {
+    if (snapshot.pendingMessages.length) {
+      roomStore.acknowledge(selectedRoomId, messages);
+    }
+  }, [roomStore, selectedRoomId, messages, snapshot.pendingMessages]);
+
+  // Clear ephemeral per-room state when switching rooms.
+  useEffect(() => {
+    setReplyTo(null);
+    setComposerError(null);
+    setSearchHit((prev) =>
+      prev && prev.message.room_id === selectedRoomId ? prev : null,
+    );
+  }, [selectedRoomId]);
+
+  // Auto-clear transient highlight pulse after locating newly created room.
+  useEffect(() => {
+    if (!highlightedRoomId) return;
+    const timer = window.setTimeout(() => setHighlightedRoomId(null), 3200);
+    return () => window.clearTimeout(timer);
+  }, [highlightedRoomId]);
+
+  const currentRoom = useMemo(
+    () => rooms.find((room) => room.id === selectedRoomId) ?? null,
+    [rooms, selectedRoomId],
+  );
+
+  const activeStreamRoomIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (Object.keys(snapshot.liveStreams).length > 0 && selectedRoomId) {
+      ids.add(selectedRoomId);
+    }
+    return ids;
+  }, [snapshot.liveStreams, selectedRoomId]);
+
+  const workspaceSuggestions = useMemo(() => {
+    const seen = new Set<string>();
+    const list: string[] = [];
+    for (const room of rooms) {
+      const cwd = room.default_cwd?.trim();
+      if (cwd && !seen.has(cwd)) {
+        seen.add(cwd);
+        list.push(cwd);
+      }
+    }
+    return list;
+  }, [rooms]);
+
+  const handleOpenNewRoom = useCallback((cwd: string) => {
+    setNewRoomDefaultCwd(cwd ?? "");
+    setCreateError(null);
+    setNewRoomOpen(true);
+  }, []);
+
+  const handleCreateRoomSubmit = useCallback(
+    async (payload: CreateRoomPayload) => {
+      setCreateBusy(true);
+      setCreateError(null);
+      try {
+        const cwd = payload.cwd?.trim() || undefined;
+        const wt = payload.worktree;
+        const wtRepoRoot = wt
+          ? wt.repo_root?.trim() || wt.cwd?.trim() || cwd || ""
+          : "";
+        if (wt && !wtRepoRoot) {
+          throw new Error(
+            resolvedLocale === "zh-CN"
+              ? "创建 Worktree 需要提供仓库根目录或工作区路径。"
+              : "Repository root (or workspace cwd) is required to create a worktree.",
+          );
+        }
+        const req: CreateRoomRequest = {
+          ...(payload.title?.trim() ? { title: payload.title.trim() } : {}),
+          members: payload.members,
+          ...(cwd ? { default_cwd: cwd } : {}),
+          ...(wt
+            ? {
+                create_worktree: {
+                  repo_root: wtRepoRoot,
+                  name: wt.name.trim(),
+                  ...(wt.branch?.trim() ? { branch: wt.branch.trim() } : {}),
+                  sparse_paths: [],
+                  no_artifacts: false,
+                },
+              }
+            : {}),
+        };
+        const created = await handleCreateRoom(req);
+        const firstMessage = payload.first_message?.trim();
+        if (firstMessage) {
+          await handleSendRoomMessage(created.id, {
+            from_peer: "human",
+            room_id: created.id,
+            targets: [],
+            content: firstMessage,
+          });
+        }
+        setNewRoomOpen(false);
+        setHighlightedRoomId(created.id);
+        navigate({ tab: "rooms", roomId: created.id });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setCreateError(msg);
+        throw err;
+      } finally {
+        setCreateBusy(false);
+      }
+    },
+    [handleCreateRoom, handleSendRoomMessage, navigate, resolvedLocale],
+  );
+
+  const handleSend = useCallback(
+    async (payload: ComposerV2SendPayload) => {
+      if (!currentRoom) return;
+      setSending(true);
+      setComposerError(null);
+      try {
+        const base = mapComposerSendPayload(currentRoom.id, {
+          content: payload.content,
+          targets: payload.targets.map((target) => ({
+            ...target,
+            model: target.model ?? undefined,
+          })),
+          reply_to: payload.reply_to,
+        }) as SendMessageRequest;
+        const mapped: SendMessageRequest = payload.attachments?.length
+          ? { ...base, attachments: payload.attachments }
+          : base;
+        await handleSendRoomMessage(currentRoom.id, mapped);
+        setReplyTo(null);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setComposerError(msg);
+        toast.error(msg);
+        throw err;
+      } finally {
+        setSending(false);
+      }
+    },
+    [currentRoom, handleSendRoomMessage],
+  );
+
+  const deliveryActions = useMemo(
+    () => ({
+      lock: effectiveLock,
+      onCancelDelivery: handleCancelDelivery,
+      onRetryDelivery: handleRetryDelivery,
+    }),
+    [effectiveLock, handleCancelDelivery, handleRetryDelivery],
+  );
+
+  const handleSearchHit = useCallback(
+    (hit: MessageSearchHit) => {
+      setSearchHit(hit);
+      if (hit.message.room_id && hit.message.room_id !== selectedRoomId) {
+        navigate({ tab: "rooms", roomId: hit.message.room_id });
+      }
+    },
+    [navigate, selectedRoomId],
+  );
+
+  return (
+    <>
+      <RoomsWorkspace
+        rooms={rooms}
+        selectedRoomId={selectedRoomId}
+        peers={peers}
+        sessions={sessions}
+        deliveries={deliveries}
+        pendingApprovals={approvals}
+        approvalAlerts={approvalAlerts}
+        activeStreamRoomIds={activeStreamRoomIds}
+        peerAvatars={peerAvatars}
+        messageCount={history.length}
+        goalDetail={currentRoomGoal}
+        locale={resolvedLocale}
+        online={online}
+        sleeping={sleeping}
+        loading={roomRead.status === "loading"}
+        refreshing={roomRead.refreshing}
+        error={roomRead.error?.message ?? null}
+        onRetry={() => void roomRead.retry()}
+        highlightedRoomId={highlightedRoomId}
+        onSelectRoom={(roomId) => navigate({ tab: "rooms", roomId })}
+        onOpenSettings={() => openSettings("general")}
+        onCreateRoomInWorkspace={handleOpenNewRoom}
+        onUpdateRoom={handleUpdateRoom}
+        onDeleteRoom={handleDeleteRoom}
+        onOpenGoal={(goalId) => navigate({ tab: "goals", goalId })}
+        renderSearchBar={({ searchOpen, setSearchOpen }) => (
+          <SearchOverlay
+            rooms={rooms}
+            roomId={currentRoom?.id ?? ""}
+            peers={peers}
+            open={searchOpen}
+            onOpenChange={setSearchOpen}
+            onHit={(hit) => {
+              handleSearchHit(hit);
+              setSearchOpen(false);
+            }}
+          />
+        )}
+        renderTimeline={({ searchOpen, setSearchOpen }) =>
+          currentRoom ? (
+            <TimelineV2
+              store={roomStore}
+              room={currentRoom}
+              rooms={rooms}
+              messages={history}
+              messageRead={messageRead}
+              deliveries={deliveries}
+              peers={peers}
+              sessions={sessions}
+              peerAvatars={peerAvatars}
+              approvals={approvals}
+              onResolveApproval={handleResolveApproval}
+              actions={deliveryActions}
+              hit={searchHit}
+              onHit={handleSearchHit}
+              onClearHit={() => setSearchHit(null)}
+              onReply={setReplyTo}
+              searchOpen={searchOpen}
+              onSearchOpenChange={setSearchOpen}
+              hideSearchOverlay
+              composer={
+                <RoomComposerV2
+                  peers={peers}
+                  room={currentRoom}
+                  sessions={sessions}
+                  deliveries={deliveries}
+                  onSend={handleSend}
+                  onUploadAttachment={defaultUploadRoomAttachment}
+                  replyTo={replyTo}
+                  onCancelReply={() => setReplyTo(null)}
+                  locale={chatLocale}
+                  disabled={!canInteract}
+                  busy={sending}
+                  error={composerError}
+                />
+              }
+            />
+          ) : (
+            <div className="flex h-full flex-col items-center justify-center gap-3 px-6 text-center">
+              <div className="text-sm font-medium text-foreground">
+                {resolvedLocale === "zh-CN"
+                  ? "选择一个房间开始协作"
+                  : "Select a room to start collaborating"}
+              </div>
+              <p className="max-w-sm text-xs text-muted-foreground">
+                {resolvedLocale === "zh-CN"
+                  ? "在左侧工作区中选择已有对话，或点击 + 新建一个多智能体房间。"
+                  : "Pick an existing conversation from the sidebar, or click + to start a new room."}
+              </p>
+              <button
+                type="button"
+                disabled={!canInteract}
+                onClick={() => handleOpenNewRoom("")}
+                className="inline-flex h-8 cursor-pointer items-center rounded-lg bg-primary px-3 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {resolvedLocale === "zh-CN" ? "新建房间" : "New Room"}
+              </button>
+            </div>
+          )
+        }
+      />
+
+      <NewRoomDialogV2
+        open={newRoomOpen}
+        onOpenChange={setNewRoomOpen}
+        peers={peers}
+        sessions={sessions}
+        workspaces={workspaceSuggestions}
+        defaultCwd={newRoomDefaultCwd}
+        onCreateRoom={handleCreateRoomSubmit}
+        locale={chatLocale}
+        busy={createBusy}
+        error={createError}
+      />
+    </>
+  );
+}
