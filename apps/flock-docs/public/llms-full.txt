@@ -53,7 +53,7 @@ Flock 提供三种安装路径：桌面客户端（内嵌本地控制台与后�
 
 > **预发布与稳定版区别**
 
-  - **预发布 `v0.4.0-beta.7`**（`master` 当前版本；如 `v0.4.0-beta.7` 尚未打 Tag 发布，请先使用 GitHub Releases 最新已发布的 **`v0.4.0-beta.6`**）：包含最新 SessionGraph v7、Memory v2、权限门禁与 Iroh 按需模块。macOS DMG/CLI 为 ad-hoc 签名（未公证）；Windows NSIS 为未签名安装包。
+  - **预发布 `v0.4.0-beta.7`**：包含最新 SessionGraph v7、Memory v2、权限门禁与 Iroh 按需模块。macOS DMG/CLI 为 ad-hoc 签名（未公证）；Windows NSIS 为未签名安装包。
   - **稳定版 `v0.3.6`**：GitHub Stable Release 与 npm `flock-hub` `latest` 标签均指向此版本。Windows 稳定版 MSI 也在此发布。
 
   
@@ -1077,7 +1077,7 @@ Choose from three installation paths: Desktop app (with embedded local console &
 
 > **Pre-release vs Stable**
 
-  - **Pre-release `v0.4.0-beta.7`** (current `master` version; if the `v0.4.0-beta.7` tag is not yet published on GitHub Releases, download the latest published pre-release **`v0.4.0-beta.6`**): Includes SessionGraph v7, Memory v2, capability gates, and on-demand Iroh module. macOS binaries are ad-hoc signed (not notarized); Windows NSIS is unsigned.
+  - **Pre-release `v0.4.0-beta.7`**: Includes SessionGraph v7, Memory v2, capability gates, and on-demand Iroh module. macOS binaries are ad-hoc signed (not notarized); Windows NSIS is unsigned.
   - **Stable `v0.3.6`**: Both GitHub Stable Release and npm `flock-hub` `latest` track `0.3.6`, including the stable Windows MSI.
 
   
