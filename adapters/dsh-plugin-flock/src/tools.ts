@@ -14,6 +14,7 @@
  * - `flock_mcp_schema`
  * - `flock_mcp_call`
  * - `flock_goal`
+ * - `flock_schedule`
  * - `flock_worktree`
  * - `flock_workspace`
  *
@@ -261,6 +262,116 @@ function normalizeTargets(raw: unknown): Array<{
     }
     return { peer_id: peerId, session_strategy: { kind: 'auto' } }
   })
+}
+
+const scheduleRoomModes = ['reuse_bound_room', 'new_room_per_run']
+
+function readScheduleObject(value: unknown, field: string): Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new Error(`${field} must be an object`)
+  }
+  return value as Record<string, unknown>
+}
+
+function readScheduleBoolean(value: unknown, field: string): boolean {
+  if (typeof value !== 'boolean') throw new Error(`${field} must be a boolean`)
+  return value
+}
+
+function normalizeScheduleTrigger(raw: unknown) {
+  const trigger = readScheduleObject(raw, 'trigger')
+  const kind = readRequiredString(trigger.kind, 'trigger.kind')
+  if (kind === 'once') {
+    const runAt = trigger.run_at_ms
+    if (typeof runAt !== 'number' || !Number.isSafeInteger(runAt)) {
+      throw new Error('trigger.run_at_ms must be a safe integer')
+    }
+    return { kind, run_at_ms: runAt }
+  }
+  if (kind === 'interval') {
+    const seconds = trigger.every_secs
+    if (typeof seconds !== 'number' || !Number.isSafeInteger(seconds) || seconds < 10) {
+      throw new Error('trigger.every_secs must be a safe integer of at least 10')
+    }
+    return { kind, every_secs: seconds }
+  }
+  if (kind === 'cron') {
+    const expr = readRequiredString(trigger.expr, 'trigger.expr')
+    if (expr.split(/\s+/).length !== 5) throw new Error('trigger.expr must contain 5 cron fields')
+    if (trigger.timezone === undefined) return { kind, expr }
+    const timezone = trigger.timezone === null ? null : readRequiredString(trigger.timezone, 'trigger.timezone')
+    return { kind, expr, timezone }
+  }
+  throw new Error('trigger.kind must be once, interval, or cron')
+}
+
+function normalizeScheduleStrategy(raw: unknown, field: string) {
+  if (raw === undefined || raw === null || raw === 'auto') return { kind: 'auto' }
+  const strategy = readScheduleObject(raw, field)
+  const kind = readRequiredString(strategy.kind, `${field}.kind`)
+  if (kind === 'auto') return { kind }
+  if (kind === 'new') {
+    const { title, cwd } = strategy
+    return {
+      kind,
+      ...(title !== undefined ? { title: readRequiredString(title, `${field}.title`) } : {}),
+      ...(cwd !== undefined ? { cwd: readRequiredString(cwd, `${field}.cwd`) } : {}),
+    }
+  }
+  if (kind === 'existing') {
+    const session_id = readRequiredString(strategy.session_id, `${field}.session_id`)
+    if (strategy.fallback_to_new === undefined) return { kind, session_id }
+    return {
+      kind,
+      session_id,
+      fallback_to_new: readScheduleBoolean(strategy.fallback_to_new, `${field}.fallback_to_new`),
+    }
+  }
+  throw new Error(`${field}.kind must be auto, new, or existing`)
+}
+
+function normalizeScheduleTargets(raw: unknown) {
+  if (!Array.isArray(raw) || raw.length === 0) throw new Error('targets must be a non-empty array')
+  return raw.map((entry, index) => {
+    const field = `targets[${index}]`
+    const target = typeof entry === 'string' ? { peer_id: entry } : readScheduleObject(entry, field)
+    return {
+      peer_id: readRequiredString(target.peer_id, `${field}.peer_id`),
+      session_strategy: normalizeScheduleStrategy(target.session_strategy, `${field}.session_strategy`),
+    }
+  })
+}
+
+function schedulePayload(operation: 'create' | 'update', args: Record<string, unknown>) {
+  const payload: Record<string, unknown> = {}
+  const creating = operation === 'create'
+  for (const key of ['name', 'prompt']) {
+    if (creating || args[key] !== undefined) payload[key] = readRequiredString(args[key], key)
+  }
+  if (creating || args.trigger !== undefined) payload.trigger = normalizeScheduleTrigger(args.trigger)
+  if (creating || args.targets !== undefined) payload.targets = normalizeScheduleTargets(args.targets)
+  if (args.enabled !== undefined) payload.enabled = readScheduleBoolean(args.enabled, 'enabled')
+  if (args.room_mode !== undefined) {
+    const mode = readRequiredString(args.room_mode, 'room_mode')
+    if (!scheduleRoomModes.includes(mode)) {
+      throw new Error('room_mode must be reuse_bound_room or new_room_per_run')
+    }
+    payload.room_mode = mode
+  }
+  for (const key of ['room_id', 'default_cwd']) {
+    if (args[key] !== undefined) payload[key] = readRequiredString(args[key], key)
+    const clear = `clear_${key}`
+    if (!creating && args[clear] !== undefined) {
+      payload[clear] = readScheduleBoolean(args[clear], clear)
+      if (payload[clear] && args[key] !== undefined) {
+        throw new Error(`cannot supply ${key} when ${clear} is true`)
+      }
+    }
+  }
+  if (!creating && Object.keys(payload).length === 0) {
+    throw new Error('flock_schedule update requires at least one field to change')
+  }
+  return payload
 }
 
 export function createFlockToolDefinitions(options: FlockToolsOptions = {}): ToolDefinition[] {
@@ -1738,6 +1849,140 @@ export function createFlockToolDefinitions(options: FlockToolsOptions = {}): Too
     },
   }
 
+  const scheduleTool: ToolDefinition = {
+    name: 'flock_schedule',
+    description:
+      'Schedule prompts for Flock sessions. Create requires name, trigger, prompt, and targets. Use list to find an id for get, update, delete, run_now, or runs. On update, clear_room_id and clear_default_cwd reset the room and working directory respectively.',
+    parameters: {
+      type: 'object',
+      properties: {
+        operation: {
+          type: 'string',
+          enum: ['create', 'list', 'get', 'update', 'delete', 'run_now', 'runs'],
+        },
+        id: { type: 'string' },
+        name: { type: 'string' },
+        enabled: { type: 'boolean' },
+        trigger: {
+          type: 'object',
+          properties: {
+            kind: { type: 'string', enum: ['once', 'interval', 'cron'] },
+            run_at_ms: { type: 'integer', description: 'Unix time in milliseconds for once.' },
+            every_secs: { type: 'integer', minimum: 10, description: 'Seconds between runs for interval.' },
+            expr: { type: 'string', description: 'Five cron fields (minute hour day-of-month month day-of-week).' },
+            timezone: {
+              anyOf: [{ type: 'string' }, { type: 'null' }],
+              description: 'Optional cron timezone such as local, UTC, +08:00, or -05:00.',
+            },
+          },
+          required: ['kind'],
+          additionalProperties: false,
+        },
+        prompt: { type: 'string' },
+        targets: {
+          type: 'array',
+          minItems: 1,
+          description:
+            'Peer IDs or routes. Omit session_strategy for auto. Use new with optional title and cwd, or existing with session_id to pin sessions, even on the same peer. Set fallback_to_new to true to open a session if the pinned one is missing.',
+          items: {
+            anyOf: [
+              { type: 'string' },
+              {
+                type: 'object',
+                properties: {
+                  peer_id: { type: 'string' },
+                  session_strategy: {
+                    anyOf: [
+                      { type: 'null' },
+                      { type: 'string', enum: ['auto'] },
+                      {
+                        type: 'object',
+                        properties: {
+                          kind: { type: 'string', enum: ['auto', 'new', 'existing'] },
+                          title: { type: 'string' },
+                          cwd: { type: 'string' },
+                          session_id: { type: 'string' },
+                          fallback_to_new: { type: 'boolean' },
+                        },
+                        required: ['kind'],
+                        additionalProperties: false,
+                      },
+                    ],
+                  },
+                },
+                required: ['peer_id'],
+                additionalProperties: false,
+              },
+            ],
+          },
+        },
+        room_mode: {
+          type: 'string',
+          enum: scheduleRoomModes,
+          description: 'reuse_bound_room keeps runs together. new_room_per_run opens a room for each run.',
+        },
+        room_id: { type: 'string' },
+        clear_room_id: { type: 'boolean', description: 'Clear the bound room on update.' },
+        default_cwd: { type: 'string' },
+        clear_default_cwd: { type: 'boolean', description: 'Clear the default working directory on update.' },
+        limit: { type: 'integer', minimum: 1, description: 'Maximum number of runs to return (default 50).' },
+      },
+      required: ['operation'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
+    },
+    execute: async (args, exec) => {
+      const operation = readRequiredString(args.operation, 'operation').toLowerCase()
+      const baseUrl = `${httpUrl}/api/v1/schedules`
+      const signal = exec.signal
+      const itemUrl = () => {
+        const id = readRequiredString(args.id, 'id')
+        // URL parsers resolve dot segments even after encodeURIComponent.
+        if (id === '.' || id === '..') throw new Error('id cannot be a "." or ".." path segment')
+        return `${baseUrl}/${encodeURIComponent(id)}`
+      }
+      if (operation === 'list') {
+        return await fetchJson(baseUrl, { method: 'GET', signal }, 'flock_schedule')
+      }
+      if (operation === 'create' || operation === 'update') {
+        const creating = operation === 'create'
+        return await fetchJson(
+          creating ? baseUrl : itemUrl(),
+          {
+            method: creating ? 'POST' : 'PATCH',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(schedulePayload(operation, args)),
+            signal,
+          },
+          'flock_schedule',
+        )
+      }
+      if (operation === 'get' || operation === 'delete') {
+        const method = operation === 'get' ? 'GET' : 'DELETE'
+        return await fetchJson(itemUrl(), { method, signal }, 'flock_schedule')
+      }
+      if (operation === 'run_now') {
+        return await fetchJson(`${itemUrl()}/run`, { method: 'POST', signal }, 'flock_schedule')
+      }
+      if (operation === 'runs') {
+        const params = new URLSearchParams()
+        const limit = args.limit
+        if (limit !== undefined) {
+          if (typeof limit !== 'number' || !Number.isSafeInteger(limit) || limit < 1) {
+            throw new Error(`limit must be a positive integer no greater than ${Number.MAX_SAFE_INTEGER}`)
+          }
+          params.set('limit', String(limit))
+        }
+        const url = withQuery(`${itemUrl()}/runs`, params)
+        return await fetchJson(url, { method: 'GET', signal }, 'flock_schedule')
+      }
+      throw new Error(`unsupported flock_schedule operation '${operation}'`)
+    },
+  }
+
   const workspaceTool: ToolDefinition = {
     name: 'flock_workspace',
     description:
@@ -1955,6 +2200,7 @@ export function createFlockToolDefinitions(options: FlockToolsOptions = {}): Too
     mcpSchemaTool,
     mcpCallTool,
     goalTool,
+    scheduleTool,
     memoryTool,
     worktreeTool,
     workspaceTool,
