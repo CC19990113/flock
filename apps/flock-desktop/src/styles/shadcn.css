@@ -454,3 +454,59 @@
     animation: none;
   }
 }
+
+/*
+ * Continuous rounded U-shaped gradient border for RoomComposerV2.
+ * Full blue-purple gradient across the bottom edge and both rounded-2xl (1rem)
+ * bottom corners, fading smoothly up both vertical edges to transparent right
+ * where the top rounded corners begin. Avoids overflow:hidden so popovers
+ * (e.g. MentionPopover) remain unclipped.
+ */
+.flock-composer-u-border {
+  position: relative;
+}
+
+.flock-composer-u-border::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  border-radius: inherit;
+  padding: 1.5px;
+  pointer-events: none;
+  opacity: 0.88;
+  transition: opacity 200ms ease;
+  background:
+    linear-gradient(
+      to top,
+      #4f5ee8 0%,
+      rgba(79, 94, 232, 0.72) 30%,
+      rgba(79, 94, 232, 0.22) 68%,
+      transparent 100%
+    ) left 1rem / 3px calc(100% - 2rem + 1px) no-repeat,
+    linear-gradient(
+      to top,
+      #a855f7 0%,
+      rgba(168, 85, 247, 0.72) 30%,
+      rgba(168, 85, 247, 0.22) 68%,
+      transparent 100%
+    ) right 1rem / 3px calc(100% - 2rem + 1px) no-repeat,
+    linear-gradient(
+      90deg,
+      #4f5ee8 0%,
+      #7c5cf2 50%,
+      #a855f7 100%
+    ) bottom / 100% calc(1rem + 1px) no-repeat;
+  -webkit-mask:
+    linear-gradient(#fff 0 0) content-box,
+    linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask:
+    linear-gradient(#fff 0 0) content-box,
+    linear-gradient(#fff 0 0);
+  mask-composite: exclude;
+}
+
+.flock-composer-u-border:focus-within::before {
+  opacity: 1;
+}

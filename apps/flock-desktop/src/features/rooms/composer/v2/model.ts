@@ -34,6 +34,7 @@ export interface ComposerV2Room {
   members?: readonly string[];
   default_cwd?: string | null;
   worktree_id?: string | null;
+  peer_models?: Readonly<Record<string, string | null | undefined>>;
   peer_sessions?: Readonly<
     Record<
       string,
@@ -518,7 +519,9 @@ export function buildTargetRoutes(
           ? { kind: "new", cwd }
           : { kind: "auto" };
     }
-    const model = normalized(modelOverrides[peer_id]) || fallbackModel;
+    const model = normalized(modelOverrides[peer_id])
+      || normalized(room.peer_models?.[peer_id])
+      || fallbackModel;
     return {
       peer_id,
       session_strategy,

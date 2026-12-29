@@ -37,7 +37,6 @@ import {
   parseAtMentions,
   peerInitials,
   rankMentionSuggestions,
-  resolveAllowedModelsForPeers,
   resolveAutocompleteKeyAction,
   resolveTargets,
   shortHarnessBadge,
@@ -53,7 +52,6 @@ import {
   type ModelCatalogGroup,
   type UploadRoomAttachmentFn,
 } from "./model";
-import { ModelSelector } from "./ModelSelector";
 import { SessionStrategyPopover } from "./SessionStrategyPopover";
 
 export interface RoomComposerV2Props {
@@ -109,9 +107,6 @@ export function RoomComposerV2({
   deliveries = [],
   onSend,
   onUploadAttachment,
-  peerModelsById,
-  modelsLoading = false,
-  modelCatalog,
   replyTo,
   onCancelReply,
   locale = "en",
@@ -131,7 +126,6 @@ export function RoomComposerV2({
   const [cursorOffset, setCursorOffset] = useState(controlled ? value.length : defaultValue.length);
   const [pinnedTargetIds, setPinnedTargetIds] = useState<string[]>([]);
   const [strategyOverrides, setStrategyOverrides] = useState<Record<string, SessionStrategy>>({});
-  const [selectedModel, setSelectedModel] = useState("");
   const [attachments, setAttachments] = useState<ComposerAttachmentItem[]>([]);
   const [autocompleteOpen, setAutocompleteOpen] = useState(false);
   const [recipientPickerOpen, setRecipientPickerOpen] = useState(false);
@@ -158,10 +152,6 @@ export function RoomComposerV2({
   const targetPeerIds = useMemo(
     () => resolveTargets(draft, roomMembers, peers, pinnedTargetIds),
     [draft, peers, pinnedTargetIds, roomMembers],
-  );
-  const targetPeers = useMemo(
-    () => targetPeerIds.map((id) => peerMap.get(id)).filter((peer): peer is ComposerV2Peer => Boolean(peer)),
-    [peerMap, targetPeerIds],
   );
   const defaultRoutes = useMemo(
     () => buildTargetRoutes(targetPeerIds, room),
@@ -192,17 +182,6 @@ export function RoomComposerV2({
     () => groupMentionSuggestions(peers, roomMembers, ""),
     [peers, roomMembers],
   );
-  const resolvedModels = useMemo(
-    () => resolveAllowedModelsForPeers(targetPeers, peerModelsById, modelCatalog ?? []),
-    [modelCatalog, peerModelsById, targetPeers],
-  );
-
-  // Auto-reset selectedModel if target peers changed and it is no longer valid for them.
-  useEffect(() => {
-    if (selectedModel && !resolvedModels.allowedIds.has(selectedModel)) {
-      setSelectedModel("");
-    }
-  }, [resolvedModels.allowedIds, selectedModel]);
 
   const revokeObjectUrl = useCallback((url: string | undefined) => {
     if (!url || !objectUrlsRef.current.has(url)) return;
@@ -227,7 +206,6 @@ export function RoomComposerV2({
   useEffect(() => {
     setPinnedTargetIds([]);
     setStrategyOverrides({});
-    setSelectedModel("");
     setAttachments([]);
     clearAllObjectUrls();
     setAutocompleteOpen(false);
@@ -473,16 +451,12 @@ export function RoomComposerV2({
     }
     if (!canSend) return;
 
-    const effectiveModel = selectedModel && resolvedModels.allowedIds.has(selectedModel)
-      ? selectedModel
-      : "";
-
     setSending(true);
     setActionError(null);
     try {
       await onSend({
         content: draft,
-        targets: buildTargetRoutes(targetPeerIds, room, strategyOverrides, {}, effectiveModel),
+        targets: buildTargetRoutes(targetPeerIds, room, strategyOverrides),
         ...(replyTo?.id ? { reply_to: replyTo.id } : {}),
         ...(readyAttachments.length > 0 ? { attachments: readyAttachments } : {}),
       });
@@ -560,9 +534,9 @@ export function RoomComposerV2({
           onDragLeave={onDragLeave}
           onDrop={onDrop}
           className={cn(
-            "relative rounded-2xl bg-card text-card-foreground",
-            "shadow-[0_10px_32px_-14px_rgba(15,23,42,0.22)] ring-1 ring-border/70",
-            "transition-shadow duration-200 focus-within:ring-[#4f5ee8]/50",
+            "flock-composer-u-border relative rounded-2xl bg-card text-card-foreground",
+            "shadow-[0_10px_32px_-14px_rgba(15,23,42,0.22)] ring-1 ring-border/40",
+            "transition-shadow duration-200 focus-within:ring-[#4f5ee8]/25 focus-within:shadow-[0_14px_38px_-14px_rgba(79,94,232,0.28)]",
             draggingOver && "ring-2 ring-[#4f5ee8]/70",
           )}
         >
@@ -848,22 +822,8 @@ export function RoomComposerV2({
               />
             </div>
 
-            {/* Right controls: model selector + embedded blue-purple send button */}
+            {/* Right controls: embedded blue-purple send button */}
             <div className="ml-auto flex items-center gap-1.5">
-              <ModelSelector
-                value={selectedModel}
-                onChange={(nextModel) => {
-                  setSelectedModel(nextModel);
-                  setActionError(null);
-                }}
-                targetPeers={targetPeers}
-                peerModelsById={peerModelsById}
-                loading={modelsLoading}
-                catalog={modelCatalog}
-                messages={messages}
-                disabled={disabled || sendingNow}
-              />
-
               <Button
                 type="button"
                 size="sm"
@@ -894,12 +854,6 @@ export function RoomComposerV2({
               </div>
             </div>
           )}
-
-          {/* Subtle 2px bottom blue-purple micro-glow accent line */}
-          <div
-            aria-hidden="true"
-            className="pointer-events-none absolute inset-x-4 bottom-0 h-[2px] rounded-full bg-gradient-to-r from-[#4f5ee8] via-[#7c5cf2] to-[#a855f7] opacity-80"
-          />
         </div>
       </section>
     </TooltipProvider>
