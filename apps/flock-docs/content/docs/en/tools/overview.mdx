@@ -5,8 +5,8 @@ description: "Categorized index of all 14 MCP tools exposed to connected harness
 
 Flock exposes communication, orchestration, memory, workspace isolation, and gateway proxying as standard MCP tools across every connected harness.
 
-<Aside type="note" title="13 vs 14 Tools">
-  Pre-release **`v0.4.0-beta.6`** ships **13** MCP tools; `master` adds the **14th** tool **`flock_worktree`** for copy-on-write Git worktrees. All 14 are documented below.
+<Aside type="note" title="14 Built-in Tools">
+  Pre-release **`v0.4.0-beta.7`** ships all **14** MCP tools, including **`flock_worktree`** for copy-on-write Git worktrees.
 </Aside>
 
 ## Tool Index
@@ -26,7 +26,7 @@ Flock exposes communication, orchestration, memory, workspace isolation, and gat
 | **Memory** | `flock_sessiongraph` | Default `node=local` | L1–L4 search/recall, timeline, trace, touched files across 10 sources |
 | **Memory** | `flock_memory` | Conditional `if_match` | Progressive ~1000-token context loading & Markdown Vault CRUD |
 | **Projections** | `flock_workspace` | `apply`/`rollback`/`cleanup` admin-only | BLAKE3 cross-machine sandbox preview, seed, diff, apply, rollback, cleanup |
-| **Worktrees** | `flock_worktree` | Added on `master` | APFS / Linux CoW Git worktree create, list, status, merge, remove, gc |
+| **Worktrees** | `flock_worktree` | Added in `v0.4.0-beta.7` | APFS / Linux CoW Git worktree create, list, status, merge, remove, gc |
 
 <CardGrid>
   <LinkCard title="Messaging, Discovery & Rooms" description="flock_roster, flock_list_sessions, flock_send, flock_wait_inbox, flock_room_history, flock_report_status." href="/docs/en/tools/messaging-and-rooms/" />

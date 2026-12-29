@@ -1,4 +1,4 @@
-export const FLOCK_VERSION = '0.4.0-beta.6';
+export const FLOCK_VERSION = '0.4.0-beta.7';
 export const FLOCK_TAG = `v${FLOCK_VERSION}`;
 export const STABLE_VERSION = '0.3.6';
 export const STABLE_TAG = `v${STABLE_VERSION}`;

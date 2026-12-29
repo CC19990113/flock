@@ -89,7 +89,7 @@ const enCount = enSections.reduce((n, s) => n + s.pages.length, 0);
 const indexLines = [
   '# Flock',
   '',
-  '> Local-first, zero-interference collaboration bus for coding agents (pre-release v0.4.0-beta.6; stable release v0.3.6).',
+  '> Local-first, zero-interference collaboration bus for coding agents (pre-release v0.4.0-beta.7; stable release v0.3.6).',
   '',
   'Flock connects 9 coding harnesses (Antigravity, DSH Desktop, ChatGPT/Codex, Claude, Grok Build/Cursor, CodeBuddy CN, ZCode, Qoder, Kimi Code) over a local bus without modifying models, providers, proxies, presets, or API keys.',
   '',
@@ -121,7 +121,7 @@ for (const sec of enSections) {
 const fullLines = [
   '# Flock — Full Documentation Bundle',
   '',
-  '> Local-first, zero-interference collaboration bus for coding agents (v0.4.0-beta.6 pre-release / v0.3.6 stable).',
+  '> Local-first, zero-interference collaboration bus for coding agents (v0.4.0-beta.7 pre-release / v0.3.6 stable).',
   '',
 ];
 

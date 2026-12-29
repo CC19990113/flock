@@ -17,8 +17,8 @@ export function FlockDownload({ locale }: { locale: 'zh' | 'en' }) {
     window.setTimeout(() => setCopiedKey(null), 1600);
   };
   const platforms = [
-    { name: isEn ? 'macOS (Apple Silicon)' : 'macOS（Apple Silicon）', meta: 'arm64 · DMG + CLI', note: isEn ? 'Ad-hoc signed, not notarized.' : 'ad-hoc 签名未公证。', l1: ['Desktop DMG', `${dlBase}/Flock_${FLOCK_VERSION}_aarch64.dmg`], l2: ['CLI tar.gz', `${dlBase}/flock-${FLOCK_TAG}-aarch64-apple-darwin.tar.gz`] },
-    { name: isEn ? 'macOS (Intel)' : 'macOS（Intel）', meta: 'x64 · DMG + CLI', note: isEn ? 'Ad-hoc signed, not notarized.' : 'ad-hoc 签名未公证。', l1: ['Desktop DMG', `${dlBase}/Flock_${FLOCK_VERSION}_x64.dmg`], l2: ['CLI tar.gz', `${dlBase}/flock-${FLOCK_TAG}-x86_64-apple-darwin.tar.gz`] },
+    { name: isEn ? 'macOS (Apple Silicon)' : 'macOS（Apple Silicon）', meta: 'arm64 · DMG + CLI', note: isEn ? 'Ad-hoc signed, not notarized.' : 'ad-hoc 签名未公证。', l1: ['Desktop DMG', `${dlBase}/Flock_${FLOCK_VERSION}_arm64.dmg`], l2: ['CLI tar.gz', `${dlBase}/flock-${FLOCK_TAG}-aarch64-apple-darwin.tar.gz`] },
+    { name: isEn ? 'macOS (Intel)' : 'macOS（Intel）', meta: 'x64 · DMG + CLI', note: isEn ? 'Ad-hoc signed, not notarized.' : 'ad-hoc 签名未公证。', l1: ['Desktop DMG', `${dlBase}/Flock_${FLOCK_VERSION}_x86_64.dmg`], l2: ['CLI tar.gz', `${dlBase}/flock-${FLOCK_TAG}-x86_64-apple-darwin.tar.gz`] },
     { name: 'Windows', meta: 'x64 · NSIS + CLI', note: isEn ? 'Unsigned binary. Stable MSI remains v0.3.6.' : '未签名；稳定版 MSI 仍为 v0.3.6。', l1: ['NSIS Setup', `${dlBase}/Flock_${FLOCK_VERSION}_x64-setup.exe`], l2: ['CLI zip', `${dlBase}/flock-${FLOCK_TAG}-x86_64-pc-windows-msvc.zip`] },
     { name: 'Linux', meta: 'x64 / arm64 · CLI', note: isEn ? 'Headless daemon & CLI for servers/WSL.' : '无头服务器 / WSL / CI 节点适用。', l1: ['CLI x64', `${dlBase}/flock-${FLOCK_TAG}-x86_64-unknown-linux-gnu.tar.gz`], l2: ['CLI arm64', `${dlBase}/flock-${FLOCK_TAG}-aarch64-unknown-linux-gnu.tar.gz`] },
   ];
