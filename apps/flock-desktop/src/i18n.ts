@@ -1600,7 +1600,9 @@ export interface Messages {
       command: string;
       file_change: string;
       permission: string;
+      permissions: string;
       question: string;
+      elicitation: string;
       custom: string;
     };
     approveOnce: string;
@@ -3685,7 +3687,9 @@ const EN_MESSAGES: Messages = {
       command: "Command",
       file_change: "File change",
       permission: "Permission",
+      permissions: "Permissions",
       question: "Question",
+      elicitation: "Question",
       custom: "Custom",
     },
     approveOnce: "Approve once",
@@ -5761,7 +5765,9 @@ const ZH_MESSAGES: Messages = {
       command: "命令",
       file_change: "修改文件",
       permission: "权限",
+      permissions: "权限",
       question: "询问",
+      elicitation: "询问",
       custom: "自定义",
     },
     approveOnce: "批准本次",
