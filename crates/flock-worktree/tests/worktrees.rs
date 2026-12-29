@@ -184,9 +184,13 @@ fn artifacts_are_independent_and_follow_the_config() {
         fs::write(wt.path.join(rel), "changed").unwrap();
         assert_eq!(fs::read(root.join(rel)).unwrap(), b"original");
     }
+    let normalize_link = |p: &Path| {
+        let s = p.to_string_lossy().replace('\\', "/");
+        s.strip_prefix("//?/").unwrap_or(&s).to_string()
+    };
     assert_eq!(
-        fs::read_link(wt.path.join("node_modules")).unwrap(),
-        root.join("node_modules")
+        normalize_link(&fs::read_link(wt.path.join("node_modules")).unwrap()),
+        normalize_link(&root.join("node_modules"))
     );
     for rel in ["dist", "out"] {
         assert!(!wt.path.join(rel).exists());

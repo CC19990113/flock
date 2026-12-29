@@ -14,6 +14,7 @@ import {
   buildTargetRoutes,
   clearAtMentions,
   collectWorkspaceCandidates,
+  defaultReuseWorktreeArtifacts,
   defaultUploadRoomAttachment,
   extractClipboardFiles,
   formatFileSize,
@@ -509,5 +510,12 @@ describe("composer v2 components (SSR)", () => {
     expect(html).toContain("全员");
     expect(html).toContain('aria-label="模型"');
     expect(html).not.toContain("使用自定义模型");
+  });
+
+  it("defaults worktree artifact reuse off on Windows and on for macOS/Linux", () => {
+    expect(defaultReuseWorktreeArtifacts("Win32")).toBe(false);
+    expect(defaultReuseWorktreeArtifacts("Mozilla/5.0 (Windows NT 10.0; Win64; x64)")).toBe(false);
+    expect(defaultReuseWorktreeArtifacts("MacIntel")).toBe(true);
+    expect(defaultReuseWorktreeArtifacts("Linux x86_64")).toBe(true);
   });
 });

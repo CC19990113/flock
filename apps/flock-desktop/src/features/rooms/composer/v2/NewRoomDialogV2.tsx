@@ -19,6 +19,7 @@ import { cn } from "@/lib/utils";
 import { getComposerV2Messages, type ComposerV2Locale } from "./messages";
 import {
   collectWorkspaceCandidates,
+  defaultReuseWorktreeArtifacts,
   peerInitials,
   shortHarnessBadge,
   workspaceDisplayName,
@@ -73,6 +74,7 @@ export function NewRoomDialogV2({
   const [cwd, setCwd] = useState(defaultCwd?.trim() ?? "");
   const [firstMessage, setFirstMessage] = useState("");
   const [worktreeEnabled, setWorktreeEnabled] = useState(false);
+  const [reuseArtifacts, setReuseArtifacts] = useState(() => defaultReuseWorktreeArtifacts());
   const [worktreeName, setWorktreeName] = useState("");
   const [branch, setBranch] = useState("");
   const [repoRoot, setRepoRoot] = useState("");
@@ -181,6 +183,7 @@ export function NewRoomDialogV2({
     setCwd("");
     setFirstMessage("");
     setWorktreeEnabled(false);
+    setReuseArtifacts(defaultReuseWorktreeArtifacts());
     setWorktreeName("");
     setBranch("");
     setRepoRoot("");
@@ -210,6 +213,7 @@ export function NewRoomDialogV2({
                 name: worktreeName.trim(),
                 ...(branch.trim() ? { branch: branch.trim() } : {}),
                 ...(repoRoot.trim() ? { repo_root: repoRoot.trim() } : {}),
+                no_artifacts: !reuseArtifacts,
               },
             }
           : {}),
@@ -474,6 +478,24 @@ export function NewRoomDialogV2({
                   list={fieldId("workspaces")}
                   disabled={submittingNow}
                   className="h-8 font-mono text-xs"
+                />
+              </div>
+              <div className="flex items-start justify-between gap-3 rounded-lg bg-secondary/30 px-2.5 py-2 sm:col-span-2">
+                <div className="flex min-w-0 flex-col gap-0.5">
+                  <label htmlFor={fieldId("reuse-artifacts")} className="text-xs font-medium text-foreground">
+                    {messages.worktreeReuseArtifacts}
+                  </label>
+                  <span className="text-[11px] text-muted-foreground">
+                    {defaultReuseWorktreeArtifacts()
+                      ? messages.worktreeReuseArtifactsHintUnix
+                      : messages.worktreeReuseArtifactsHintWindows}
+                  </span>
+                </div>
+                <Switch
+                  id={fieldId("reuse-artifacts")}
+                  checked={reuseArtifacts}
+                  onCheckedChange={setReuseArtifacts}
+                  disabled={submittingNow}
                 />
               </div>
             </div>

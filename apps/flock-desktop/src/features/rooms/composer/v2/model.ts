@@ -79,6 +79,20 @@ export interface CreateWorktreePayload {
   room_id?: string;
   peer_id?: string;
   cwd?: string;
+  no_artifacts?: boolean;
+}
+
+/**
+ * Defaults to zero-copy CoW artifact reuse on macOS/Linux, and defaults to
+ * skipping artifact copying on Windows (where CoW falls back to full byte-copy).
+ */
+export function defaultReuseWorktreeArtifacts(platform?: string): boolean {
+  const hint =
+    platform
+    ?? (typeof navigator !== "undefined"
+      ? `${navigator.platform || ""} ${navigator.userAgent || ""}`
+      : "");
+  return !/\bwin/i.test(hint);
 }
 
 export interface CreateRoomPayload {

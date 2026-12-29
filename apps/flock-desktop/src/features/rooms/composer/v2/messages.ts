@@ -79,6 +79,9 @@ export interface ComposerV2Messages {
   workspaceCustomPlaceholder: string;
   worktreeToggle: string;
   worktreeHint: string;
+  worktreeReuseArtifacts: string;
+  worktreeReuseArtifactsHintUnix: string;
+  worktreeReuseArtifactsHintWindows: string;
   worktreeName: string;
   worktreeNameRequired: string;
   worktreeBranch: string;
@@ -170,6 +173,9 @@ const en: ComposerV2Messages = {
   workspaceCustomPlaceholder: "Select or enter workspace path…",
   worktreeToggle: "Create isolated Worktree",
   worktreeHint: "Creates a lightweight flock_worktree bound to this new room.",
+  worktreeReuseArtifacts: "Copy build artifacts (target / node_modules)",
+  worktreeReuseArtifactsHintUnix: "Uses APFS clonefile / reflink when available.",
+  worktreeReuseArtifactsHintWindows: "Off by default on Windows to avoid full byte-copy of large folders.",
   worktreeName: "Worktree name",
   worktreeNameRequired: "Enter a worktree name to enable isolation.",
   worktreeBranch: "Branch (optional)",
@@ -261,6 +267,9 @@ const zh: ComposerV2Messages = {
   workspaceCustomPlaceholder: "选择或输入工作区路径…",
   worktreeToggle: "创建独立 Worktree",
   worktreeHint: "为此新房间创建轻量 flock_worktree 隔离环境。",
+  worktreeReuseArtifacts: "复制构建产物（target / node_modules）",
+  worktreeReuseArtifactsHintUnix: "macOS / Linux 默认启用零拷贝 CoW（clonefile / reflink）。",
+  worktreeReuseArtifactsHintWindows: "Windows 无 CoW，默认关闭避免全量深拷贝数 GB 产物。",
   worktreeName: "Worktree 名称",
   worktreeNameRequired: "请输入 Worktree 名称以启用隔离。",
   worktreeBranch: "分支（可选）",

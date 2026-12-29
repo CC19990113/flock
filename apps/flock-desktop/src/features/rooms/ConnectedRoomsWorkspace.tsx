@@ -242,7 +242,7 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
                   name: wt.name.trim(),
                   ...(wt.branch?.trim() ? { branch: wt.branch.trim() } : {}),
                   sparse_paths: [],
-                  no_artifacts: false,
+                  no_artifacts: Boolean(wt.no_artifacts),
                 },
               }
             : {}),
