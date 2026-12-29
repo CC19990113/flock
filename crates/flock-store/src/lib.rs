@@ -2797,6 +2797,150 @@ impl FlockStore {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty() && !s.starts_with("__new__:")))
     }
+
+    /// Reverse-looks up the unique non-human, non-system peer associated with `session_id`.
+    ///
+    /// Priority:
+    /// 1. `sessions` table exact match (canonicalized, deduplicated).
+    /// 2. `messages` (`from_peer`, `from_session`) and `deliveries` (`target_peer`, `target_session`
+    ///    with `Delivered`/`Dispatched` status), scoped to `room_id` when provided.
+    ///
+    /// Returns `Ok(None)` when no non-human peer matches or when multiple distinct peers share the
+    /// same `session_id` (ambiguous — callers must never guess).
+    pub fn find_unique_peer_by_session(
+        &self,
+        session_id: &str,
+        room_id: Option<&str>,
+    ) -> Result<Option<String>> {
+        let sid = session_id.trim();
+        if sid.is_empty() || sid.starts_with("__new__:") {
+            return Ok(None);
+        }
+
+        let is_non_peer = |raw: &str| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return true;
+            }
+            let norm = normalize_peer_alias(trimmed);
+            matches!(
+                norm.as_deref(),
+                None | Some("human") | Some("flock-goal") | Some("goal-system")
+            )
+        };
+
+        enum PeerMatch {
+            None,
+            Unique(String),
+            Ambiguous,
+        }
+
+        let classify_candidates = |raws: Vec<String>| -> Result<PeerMatch> {
+            let mut unique: Vec<String> = Vec::new();
+            for raw in raws {
+                if is_non_peer(&raw) {
+                    continue;
+                }
+                let canonical = self
+                    .resolve_peer(&raw)?
+                    .map(|p| p.id)
+                    .or_else(|| normalize_peer_alias(&raw))
+                    .unwrap_or_else(|| raw.trim().to_string());
+                if is_non_peer(&canonical) {
+                    continue;
+                }
+                if !unique.iter().any(|existing| existing == &canonical) {
+                    unique.push(canonical);
+                    if unique.len() > 1 {
+                        return Ok(PeerMatch::Ambiguous);
+                    }
+                }
+            }
+            Ok(match unique.into_iter().next() {
+                Some(peer) => PeerMatch::Unique(peer),
+                None => PeerMatch::None,
+            })
+        };
+
+        let session_candidates = {
+            let conn = self.lock_conn()?;
+            let mut stmt = conn
+                .prepare("SELECT DISTINCT peer_id FROM sessions WHERE session_id = ?1")
+                .map_err(|e| FlockError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![sid], |row| row.get::<_, String>(0))
+                .map_err(|e| FlockError::Storage(e.to_string()))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(|e| FlockError::Storage(e.to_string()))?);
+            }
+            out
+        };
+        match classify_candidates(session_candidates)? {
+            PeerMatch::Unique(peer) => return Ok(Some(peer)),
+            // Multiple distinct peers share this session_id in `sessions`; never guess from activity.
+            PeerMatch::Ambiguous => return Ok(None),
+            PeerMatch::None => {}
+        }
+
+        let delivered = serde_json::to_string(&DeliveryStatus::Delivered)?;
+        let dispatched = serde_json::to_string(&DeliveryStatus::Dispatched)?;
+        let scoped_room = room_id.map(str::trim).filter(|s| !s.is_empty());
+
+        let activity_candidates = {
+            let conn = self.lock_conn()?;
+            if let Some(rid) = scoped_room {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT DISTINCT peer_id FROM (
+                            SELECT from_peer AS peer_id FROM messages
+                            WHERE room_id = ?1 AND from_session = ?2
+                            UNION ALL
+                            SELECT target_peer AS peer_id FROM deliveries
+                            WHERE room_id = ?1 AND target_session = ?2 AND status IN (?3, ?4)
+                        )",
+                    )
+                    .map_err(|e| FlockError::Storage(e.to_string()))?;
+                let rows = stmt
+                    .query_map(params![rid, sid, delivered, dispatched], |row| {
+                        row.get::<_, String>(0)
+                    })
+                    .map_err(|e| FlockError::Storage(e.to_string()))?;
+                let mut out = Vec::new();
+                for row in rows {
+                    out.push(row.map_err(|e| FlockError::Storage(e.to_string()))?);
+                }
+                out
+            } else {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT DISTINCT peer_id FROM (
+                            SELECT from_peer AS peer_id FROM messages
+                            WHERE from_session = ?1
+                            UNION ALL
+                            SELECT target_peer AS peer_id FROM deliveries
+                            WHERE target_session = ?1 AND status IN (?2, ?3)
+                        )",
+                    )
+                    .map_err(|e| FlockError::Storage(e.to_string()))?;
+                let rows = stmt
+                    .query_map(params![sid, delivered, dispatched], |row| {
+                        row.get::<_, String>(0)
+                    })
+                    .map_err(|e| FlockError::Storage(e.to_string()))?;
+                let mut out = Vec::new();
+                for row in rows {
+                    out.push(row.map_err(|e| FlockError::Storage(e.to_string()))?);
+                }
+                out
+            }
+        };
+
+        Ok(match classify_candidates(activity_candidates)? {
+            PeerMatch::Unique(peer) => Some(peer),
+            PeerMatch::None | PeerMatch::Ambiguous => None,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -3380,5 +3524,155 @@ mod audit_store {
                 candidate_manifest_json) VALUES ('proj','worker','node','ready',1,1,'{');"
         ).unwrap();
         assert!(store.list_active_projection_blob_hashes().is_err());
+    }
+
+    #[test]
+    fn find_unique_peer_by_session_resolves_unique_and_rejects_ambiguous() {
+        let store = FlockStore::open_in_memory().unwrap();
+        for (id, alias) in [("chatgpt", "codex"), ("claude", "cc")] {
+            store
+                .upsert_peer(&PeerProfile {
+                    id: id.into(),
+                    display_name: id.into(),
+                    aliases: vec![alias.into()],
+                    harness_kind: HarnessKind::DshDesktop,
+                    capabilities: vec![],
+                    description: String::new(),
+                    endpoint: PeerEndpoint::Local,
+                    permissions: PeerPermissions::default(),
+                })
+                .unwrap();
+        }
+        store
+            .upsert_session(&SessionRef {
+                peer_id: "chatgpt".into(),
+                session_id: "sid-codex-1".into(),
+                title: None,
+                workspace_path: None,
+                run_state: RunState::Idle,
+                updated_at: 1,
+                summary: None,
+                stalled: false,
+                busy_since: None,
+            })
+            .unwrap();
+        // Ambiguous across two peers in sessions table.
+        for peer in ["chatgpt", "claude"] {
+            store
+                .upsert_session(&SessionRef {
+                    peer_id: peer.into(),
+                    session_id: "sid-shared".into(),
+                    title: None,
+                    workspace_path: None,
+                    run_state: RunState::Idle,
+                    updated_at: 1,
+                    summary: None,
+                    stalled: false,
+                    busy_since: None,
+                })
+                .unwrap();
+        }
+
+        // Empty and ephemeral placeholders never resolve.
+        assert_eq!(store.find_unique_peer_by_session("", None).unwrap(), None);
+        assert_eq!(
+            store
+                .find_unique_peer_by_session("__new__:room:1", None)
+                .unwrap(),
+            None
+        );
+        // Unique match in `sessions`.
+        assert_eq!(
+            store
+                .find_unique_peer_by_session("sid-codex-1", None)
+                .unwrap()
+                .as_deref(),
+            Some("chatgpt")
+        );
+        // Ambiguous match in `sessions` returns None even if a single message exists in room.
+        let room = store
+            .create_room(Some("r-ambig"), &["chatgpt".into(), "claude".into()], None, None)
+            .unwrap();
+        store
+            .insert_message(&ChatMessage {
+                id: "m-ambig".into(),
+                room_id: room.id.clone(),
+                from_peer: "chatgpt".into(),
+                from_session: Some("sid-shared".into()),
+                content: "hi".into(),
+                reply_to: None,
+                hop_count: 1,
+                attachments: vec![],
+                created_at: 10,
+            })
+            .unwrap();
+        assert_eq!(
+            store
+                .find_unique_peer_by_session("sid-shared", Some(&room.id))
+                .unwrap(),
+            None
+        );
+
+        // Fallback to messages/deliveries ignores prior buggy `human` / `flock-goal` rows.
+        store
+            .insert_message(&ChatMessage {
+                id: "m-human-bug".into(),
+                room_id: room.id.clone(),
+                from_peer: "human".into(),
+                from_session: Some("sid-del-only".into()),
+                content: "misattributed".into(),
+                reply_to: None,
+                hop_count: 0,
+                attachments: vec![],
+                created_at: 11,
+            })
+            .unwrap();
+        store
+            .insert_message(&ChatMessage {
+                id: "m-goal-sys".into(),
+                room_id: room.id.clone(),
+                from_peer: "flock-goal".into(),
+                from_session: Some("sid-del-only".into()),
+                content: "system".into(),
+                reply_to: None,
+                hop_count: 0,
+                attachments: vec![],
+                created_at: 12,
+            })
+            .unwrap();
+        store
+            .insert_delivery(&DeliveryRecord {
+                id: "d-del-only".into(),
+                message_id: "m-human-bug".into(),
+                room_id: room.id.clone(),
+                from_peer: "human".into(),
+                target_peer: "cc".into(),
+                target_session: Some("sid-del-only".into()),
+                session_strategy: SessionStrategy::Existing {
+                    session_id: "sid-del-only".into(),
+                    fallback_to_new: false,
+                },
+                status: DeliveryStatus::Delivered,
+                attempts: 1,
+                last_error: None,
+                debounce_until: None,
+                next_retry_at: None,
+                created_at: 13,
+                updated_at: 13,
+                delivered_at: Some(13),
+                lease_until: None,
+                wait_reason: None,
+                remote_delivery_id: None,
+                remote_status: None,
+                remote_wait_reason: None,
+            })
+            .unwrap();
+        assert_eq!(
+            store
+                .find_unique_peer_by_session("sid-del-only", Some(&room.id))
+                .unwrap()
+                .as_deref(),
+            Some("claude")
+        );
     }
 }

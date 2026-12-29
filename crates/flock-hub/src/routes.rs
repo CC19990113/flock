@@ -926,20 +926,47 @@ pub async fn post_message(
     headers: HeaderMap,
     Json(mut req): Json<SendMessageRequest>,
 ) -> ApiResult<SendMessageResponse> {
-    if role == AuthRole::Peer {
-        let raw = peer_from_headers(&headers).ok_or_else(|| {
-            FlockError::PermissionDenied("a valid x-flock-peer header is required".into())
-        })?;
-        let caller = registered_message_peer(&state, raw)?;
-        if let Some(sender) = req.from_peer.as_deref()
-            && sender != caller
-            && registered_message_peer(&state, sender)? != caller
-        {
-            return Err(
-                FlockError::PermissionDenied("from_peer must match x-flock-peer".into()).into(),
-            );
+    match role {
+        AuthRole::Federation => {
+            return Err(FlockError::PermissionDenied(
+                "federation credentials must use /api/v1/federation/* endpoints".into(),
+            )
+            .into());
         }
-        req.from_peer = Some(caller);
+        AuthRole::Peer => {
+            let raw = peer_from_headers(&headers).ok_or_else(|| {
+                FlockError::PermissionDenied("a valid x-flock-peer header is required".into())
+            })?;
+            let caller = registered_message_peer(&state, raw)?;
+            if let Some(sender) = req.from_peer.as_deref()
+                && sender != caller
+                && registered_message_peer(&state, sender)? != caller
+            {
+                return Err(
+                    FlockError::PermissionDenied("from_peer must match x-flock-peer".into()).into(),
+                );
+            }
+            req.from_peer = Some(caller);
+        }
+        AuthRole::Admin => {
+            let missing_from_peer = req
+                .from_peer
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(str::is_empty);
+            if missing_from_peer && let Some(raw) = peer_from_headers(&headers) {
+                if flock_core::normalize_peer_alias(raw).as_deref() == Some("human") {
+                    req.from_peer = Some("human".to_string());
+                } else {
+                    let resolved = state
+                        .store
+                        .resolve_peer(raw)?
+                        .map(|p| p.id)
+                        .unwrap_or_else(|| raw.trim_start_matches('@').to_string());
+                    req.from_peer = Some(resolved);
+                }
+            }
+        }
     }
     let resp = validate_and_enqueue(&state, req).await?;
     Ok(Json(resp))
