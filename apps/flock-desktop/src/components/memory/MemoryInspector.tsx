@@ -21,8 +21,11 @@ import { memoryError } from "./memoryMessages";
 import { formatCounts } from "../../formatCounts";
 import { fmt } from "../../i18n";
 import { usePreferences } from "../../PreferencesContext";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { ignoreKey } from "../ui/keyboard";
 import { UiTooltip } from "../ui/Tooltip";
+import { cn } from "@/lib/utils";
 import type {
   SessionGraphSessionResponse,
   SessionGraphTouchedFile,
@@ -40,11 +43,11 @@ import {
   BUDGET_OPTIONS,
   buildContextMarkdown,
   countTraceDescendants,
-  ENTRY_KIND_TONE,
+  entryKindBadgeClass,
   extractHighlightTerms,
   isRealFilePath,
   shortBaseName,
-  SOURCE_TONE,
+  sourceBadgeClass,
   WINDOW_TURN_OPTIONS,
   type ExpandedEventState,
   type InspectorTab,
@@ -106,7 +109,15 @@ interface MemoryInspectorProps {
   entryKindLabel: (kind: string) => string;
 }
 
-function RawEventDetail({ state, seq, online, blocked, copied, onRetry, onCopy }: {
+function RawEventDetail({
+  state,
+  seq,
+  online,
+  blocked,
+  copied,
+  onRetry,
+  onCopy,
+}: {
   state: ExpandedEventState;
   seq: number;
   online: boolean;
@@ -127,28 +138,40 @@ function RawEventDetail({ state, seq, online, blocked, copied, onRetry, onCopy }
     return preview.ok ? { ...preview, type: result.data.type } : preview;
   }, [seq, state.loading, state.error, state.event]);
 
-  if (state.loading) return (
-    <div className="gm-feed-loading" role="status" aria-live="polite">
-      <RefreshCw size={12} className="spin" />
-      <span>{t.sessiongraph.loadingEvent}</span>
-    </div>
-  );
-  if (!raw?.ok) return (
-    <div className="gm-inspector-error" role="alert">
-      <span>{memoryError(state.error || raw?.error, resolvedLocale)}</span>
-      <button type="button" className="btn btn-sm" disabled={!online || blocked} onClick={onRetry}>
-        <RefreshCw size={12} />
-        <span>{t.app.retry}</span>
-      </button>
-    </div>
-  );
+  if (state.loading) {
+    return (
+      <div className="flex items-center gap-2 py-2 text-xs text-muted-foreground" role="status" aria-live="polite">
+        <RefreshCw size={12} className="animate-spin" />
+        <span>{t.sessiongraph.loadingEvent}</span>
+      </div>
+    );
+  }
+  if (!raw?.ok) {
+    return (
+      <div
+        className="gm-inspector-error flex flex-wrap items-center justify-between gap-2 rounded-lg bg-destructive/12 px-3 py-2 text-xs text-destructive dark:bg-destructive/18 dark:text-red-200"
+        role="alert"
+      >
+        <span>{memoryError(state.error || raw?.error, resolvedLocale)}</span>
+        <Button type="button" variant="outline" size="sm" disabled={!online || blocked} onClick={onRetry} className="h-7 px-2 text-xs">
+          <RefreshCw size={12} />
+          <span>{t.app.retry}</span>
+        </Button>
+      </div>
+    );
+  }
   return (
-    <>
-      <div className="gm-raw-head mono">
+    <div className="flex flex-col gap-1.5">
+      <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] text-muted-foreground">
         <span>{`${raw.type} · seq #${seq}`}</span>
         <button
           type="button"
-          className={`gm-id-btn mono ${copied ? "copied" : ""}`}
+          className={cn(
+            "inline-flex h-6 cursor-pointer items-center gap-1 rounded-md px-1.5 font-mono text-[11px] transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50",
+            copied
+              ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+              : "bg-secondary text-muted-foreground hover:text-foreground"
+          )}
           disabled={blocked}
           onClick={() => onCopy(raw.full)}
         >
@@ -157,20 +180,24 @@ function RawEventDetail({ state, seq, online, blocked, copied, onRetry, onCopy }
         </button>
       </div>
       {raw.truncated && (
-        <div className="gm-raw-head">
+        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
           <span>{zh ? `共 ${raw.totalChars} 个字符` : `${raw.totalChars} characters total`}</span>
-          <button
+          <Button
             type="button"
-            className="btn btn-sm"
+            variant="ghost"
+            size="sm"
             aria-expanded={expanded}
             onClick={() => setExpandedEvent(expanded ? null : state.event)}
+            className="h-6 px-2 text-[11px]"
           >
             {expanded ? (zh ? "收起" : "Collapse") : (zh ? "展开全文" : "Show full event")}
-          </button>
+          </Button>
         </div>
       )}
-      <pre className="gm-raw-pre mono">{expanded ? raw.full : raw.preview}</pre>
-    </>
+      <pre className="gm-raw-pre m-0 max-h-80 overflow-auto rounded-lg bg-background/80 p-2.5 font-mono text-[11px] leading-relaxed text-foreground whitespace-pre-wrap break-all">
+        {expanded ? raw.full : raw.preview}
+      </pre>
+    </div>
   );
 }
 
@@ -214,7 +241,7 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
   const { t, resolvedLocale, reducedMotion: preferReducedMotion } = usePreferences();
   const zh = resolvedLocale === "zh-CN";
   const id = useId();
-  const decoded = useMemo(() => response === null ? null : decodeInspectorSessionResponse(response), [response]);
+  const decoded = useMemo(() => (response === null ? null : decodeInspectorSessionResponse(response)), [response]);
   const inspectorData = decoded?.ok ? decoded.data : null;
   const blocked = !!settingsMismatch || isInspectorAnchorMismatch(inspectorData, selected, inspectorLoading);
   const busy = inspectorLoading || inspectorLoadingEarlier || inspectorLoadingMore;
@@ -233,15 +260,12 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
       : (zh ? "未收到会话数据，请重试。" : "Missing session response. Please retry.");
   }
 
-  // Paging and lineage navigation capture the parent's budget. Refetch first if invalid.
   const pageDisabled = !online || blocked || busy || unsafeBudget;
   const pageLock = useRef(false);
   const loadPage = async (load: () => void | Promise<void>) => {
     if (pageDisabled || pageLock.current) return;
     pageLock.current = true;
     try {
-      // Legacy callbacks discard their promise. Keep the lock through this task's
-      // microtasks so React can commit the parent's loading flags.
       await (load() ?? new Promise<void>(resolve => setTimeout(resolve, 0)));
     } finally {
       pageLock.current = false;
@@ -288,10 +312,7 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
     },
   });
 
-  const highlightTerms = useMemo(
-    () => extractHighlightTerms(activeQuery),
-    [activeQuery]
-  );
+  const highlightTerms = useMemo(() => extractHighlightTerms(activeQuery), [activeQuery]);
 
   const visibleSessionFiles = useMemo(
     () => (sessionFiles ?? []).filter((f) => isRealFilePath(f.path)),
@@ -315,21 +336,35 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
     return Math.min(1, inspectorData.usedChars / inspectorData.budgetChars);
   }, [inspectorData]);
 
-  const budgetTone =
+  const budgetFillClass =
     inspectorData?.truncated || budgetRatio >= 0.9
-      ? "danger"
+      ? "bg-destructive"
       : budgetRatio >= 0.7
-        ? "warn"
-        : "ok";
+        ? "bg-amber-500"
+        : "bg-emerald-500";
+
+  const tabClass = (active: boolean) =>
+    cn(
+      "inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-2.5 text-xs font-medium whitespace-nowrap transition-all outline-none",
+      "focus-visible:ring-2 focus-visible:ring-ring",
+      active ? "bg-card text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground"
+    );
+
+  const miniSegBtn = (active: boolean) =>
+    cn(
+      "inline-flex h-6 cursor-pointer items-center rounded-md px-2 font-mono text-[10px] font-medium transition-all outline-none",
+      "focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50",
+      active ? "bg-card text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground"
+    );
 
   const renderTraceNodes = (nodes: SessionGraphTraceNode[], depth = 0): React.ReactNode =>
     nodes.map((node) => {
       const s = node.session;
       return (
-        <div key={s.sessionId} className="gm-lineage-branch" style={{ marginLeft: depth * 14 }}>
+        <div key={s.sessionId} className="flex flex-col gap-1.5" style={{ marginLeft: depth * 14 }}>
           <button
             type="button"
-            className="gm-lineage-card"
+            className="gm-lineage-card flex cursor-pointer flex-col gap-1 rounded-xl bg-secondary/45 px-3 py-2.5 text-left transition-colors outline-none hover:bg-secondary/80 focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
             disabled={unsafeBudget}
             onClick={() =>
               onSelectSessionById(
@@ -341,20 +376,20 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
               )
             }
           >
-            <div className="gm-card-head">
-              <div className="gm-card-title-group">
-                <span className={`pill ${SOURCE_TONE[s.source] ?? "slate"}`}>
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                <Badge className={cn("text-[10px]", sourceBadgeClass(s.source))}>
                   {sourceLabel(s.source)}
-                </span>
-                <span className="gm-card-title">
+                </Badge>
+                <span className="truncate text-xs font-semibold text-foreground">
                   {s.title || t.sessiongraph.untitledSession}
                 </span>
               </div>
-              <span className="gm-card-time mono">
+              <span className="shrink-0 font-mono text-[10px] text-muted-foreground tabular-nums">
                 {formatDateTime(s.lastAt || s.createdAt, resolvedLocale)}
               </span>
             </div>
-            <div className="gm-lineage-meta mono">
+            <div className="flex flex-wrap gap-1.5 font-mono text-[10px] text-muted-foreground">
               <span>{s.sessionId.slice(0, 14)}</span>
               {s.workspace && <span>· {shortBaseName(s.workspace)}</span>}
               <span>
@@ -377,7 +412,8 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
     const start = window.startSeq ?? entries[0]?.seq ?? Math.max(0, selected.anchorStartSeq);
     const end = window.endSeq ?? entries.at(-1)?.seq ?? Math.max(0, selected.anchorEndSeq);
     const seqRange = `seq ${start}..${end}`;
-    const digestPreview = entries.slice(0, 3)
+    const digestPreview = entries
+      .slice(0, 3)
       .map(e => `- **${entryKindLabel(e.kind)} (#${e.seq}):** ${e.text.slice(0, 200)}`)
       .join("\n");
 
@@ -393,38 +429,39 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
   };
 
   return (
-    <>
-      <div className="gm-inspector-head" onKeyDown={handleEscape}>
-        <div className="gm-inspector-title-row">
-          <button
-            type="button"
-            className="btn btn-sm gm-back-btn"
-            onClick={onClose}
-          >
+    <div className="flex h-full min-h-0 flex-col">
+      <div className="flex shrink-0 flex-col gap-2.5 border-b border-border px-4 py-3" onKeyDown={handleEscape}>
+        <div className="flex items-center gap-2">
+          <Button type="button" variant="ghost" size="sm" onClick={onClose} className="h-7 px-2 lg:hidden">
             <ArrowLeft size={13} />
             <span>{t.sessiongraph.inspectorBackBtn}</span>
-          </button>
-          <span className={`pill ${SOURCE_TONE[selected.source] ?? "slate"}`} title={sourceLabel(selected.source)}>
+          </Button>
+          <Badge className={cn("shrink-0 text-[10px]", sourceBadgeClass(selected.source))} title={sourceLabel(selected.source)}>
             {sourceLabel(selected.source)}
-          </span>
-          <div className="gm-inspector-title" title={selected.title}>
+          </Badge>
+          <div className="min-w-0 flex-1 truncate text-sm font-semibold text-foreground" title={selected.title}>
             {selected.title}
           </div>
           <UiTooltip content={t.sessiongraph.sendToCollabTooltip}>
-            <button
+            <Button
               type="button"
-              className="gm-mini-action gm-send-header-btn"
+              variant="secondary"
+              size="sm"
+              className="gm-send-header-btn h-7 px-2.5 text-xs"
               aria-label={t.sessiongraph.sendToCollabBtn}
               disabled={blocked}
-              onClick={event => { event.currentTarget.focus({ preventScroll: true }); handleShareInspector(); }}
+              onClick={event => {
+                event.currentTarget.focus({ preventScroll: true });
+                handleShareInspector();
+              }}
             >
               <Send size={12} />
-              <span className="gm-hide-narrow">{t.sessiongraph.sendToCollabBtn}</span>
-            </button>
+              <span className="hidden xl:inline">{t.sessiongraph.sendToCollabBtn}</span>
+            </Button>
           </UiTooltip>
           <button
             type="button"
-            className="gm-icon-close"
+            className="gm-icon-close inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             title={t.sessiongraph.inspectorCloseBtn}
             aria-label={t.sessiongraph.inspectorCloseBtn}
             onClick={onClose}
@@ -433,120 +470,108 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
           </button>
         </div>
 
-        <div className="gm-inspector-meta">
+        <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
           <button
             type="button"
-            className={`gm-id-btn mono ${
-              copiedKey === `insp:${selected.sessionId}` ? "copied" : ""
-            }`}
+            className={cn(
+              "inline-flex cursor-pointer items-center gap-1 rounded-md px-1.5 py-0.5 font-mono transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50",
+              copiedKey === `insp:${selected.sessionId}`
+                ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                : "bg-secondary/70 text-muted-foreground hover:text-foreground"
+            )}
             title={t.sessiongraph.copySessionTooltip}
             aria-label={t.sessiongraph.copySessionTooltip}
             disabled={blocked}
             onClick={() => onCopyText(`insp:${selected.sessionId}`, selected.sessionId)}
           >
-            {copiedKey === `insp:${selected.sessionId}` ? (
-              <Check size={11} />
-            ) : (
-              <Copy size={11} />
-            )}
-            <span>{selected.sessionId}</span>
+            {copiedKey === `insp:${selected.sessionId}` ? <Check size={11} /> : <Copy size={11} />}
+            <span className="max-w-[200px] truncate">{selected.sessionId}</span>
           </button>
           {selected.workspace && (
-            <span className="gm-inspector-ws mono" title={selected.workspace}>
-              <FolderGit2 size={11} />
-              <span>{selected.workspace}</span>
+            <span className="inline-flex min-w-0 items-center gap-1 font-mono" title={selected.workspace}>
+              <FolderGit2 size={11} className="shrink-0" />
+              <span className="truncate">{selected.workspace}</span>
             </span>
           )}
         </div>
 
         {/* Inspector Sub-Tabs & Export Actions */}
-        <div className="gm-insp-tabs-row">
-          <div className="gm-insp-tabs" role="tablist" aria-label={selected.title}>
-            <button
-              type="button"
-              role="tab"
-              {...tabProps("context")}
-              className={`gm-insp-tab ${inspectorTab === "context" ? "active" : ""}`}
-            >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div
+            className="inline-flex items-center gap-0.5 rounded-lg bg-secondary/70 p-1"
+            role="tablist"
+            aria-label={selected.title}
+          >
+            <button type="button" role="tab" {...tabProps("context")} className={tabClass(inspectorTab === "context")}>
               <Layers size={12} />
               <span>{t.sessiongraph.inspectorTabContext}</span>
             </button>
-            <button
-              type="button"
-              role="tab"
-              {...tabProps("files")}
-              className={`gm-insp-tab ${inspectorTab === "files" ? "active" : ""}`}
-            >
+            <button type="button" role="tab" {...tabProps("files")} className={tabClass(inspectorTab === "files")}>
               <FileCode2 size={12} />
               <span>{t.sessiongraph.inspectorTabFiles}</span>
               {sessionFiles !== null && visibleSessionFiles.length > 0 && (
-                <span className="gm-tab-count mono">{visibleSessionFiles.length}</span>
+                <span className="rounded bg-background/80 px-1 font-mono text-[10px] text-muted-foreground">
+                  {visibleSessionFiles.length}
+                </span>
               )}
             </button>
-            <button
-              type="button"
-              role="tab"
-              {...tabProps("lineage")}
-              className={`gm-insp-tab ${inspectorTab === "lineage" ? "active" : ""}`}
-            >
+            <button type="button" role="tab" {...tabProps("lineage")} className={tabClass(inspectorTab === "lineage")}>
               <GitBranch size={12} />
               <span>{t.sessiongraph.inspectorTabLineage}</span>
               {sessionTrace !== null && lineageCount > 0 && (
-                <span className="gm-tab-count mono">{lineageCount}</span>
+                <span className="rounded bg-background/80 px-1 font-mono text-[10px] text-muted-foreground">
+                  {lineageCount}
+                </span>
               )}
             </button>
           </div>
 
           {inspectorTab === "context" && inspectorData && (
-            <div className="gm-insp-actions">
+            <div className="flex items-center gap-1.5">
               {selected.anchorStartSeq >= 0 && (
-                <button
+                <Button
                   type="button"
-                  className="gm-mini-action"
+                  variant="ghost"
+                  size="icon-xs"
                   title={t.sessiongraph.jumpToAnchorBtn}
                   aria-label={t.sessiongraph.jumpToAnchorBtn}
                   disabled={blocked}
                   onClick={jumpToAnchor}
                 >
-                  <Crosshair size={12} />
-                </button>
+                  <Crosshair size={13} />
+                </Button>
               )}
-              <button
+              <Button
                 type="button"
-                className={`gm-mini-action ${
-                  copiedKey === `md:${selected.sessionId}` ? "copied" : ""
-                }`}
+                variant="outline"
+                size="sm"
+                className={cn(
+                  "h-7 px-2 font-mono text-[11px]",
+                  copiedKey === `md:${selected.sessionId}` &&
+                    "border-emerald-500/40 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300"
+                )}
                 title={t.sessiongraph.copyMarkdownBtn}
                 aria-label={t.sessiongraph.copyMarkdownBtn}
                 disabled={blocked}
                 onClick={() =>
-                  onCopyText(
-                    `md:${selected.sessionId}`,
-                    buildContextMarkdown(selected, inspectorData)
-                  )
+                  onCopyText(`md:${selected.sessionId}`, buildContextMarkdown(selected, inspectorData))
                 }
               >
-                {copiedKey === `md:${selected.sessionId}` ? (
-                  <Check size={12} />
-                ) : (
-                  <Copy size={12} />
-                )}
+                {copiedKey === `md:${selected.sessionId}` ? <Check size={12} /> : <Copy size={12} />}
                 <span>
-                  {copiedKey === `md:${selected.sessionId}`
-                    ? t.sessiongraph.copiedMarkdownBadge
-                    : "MD"}
+                  {copiedKey === `md:${selected.sessionId}` ? t.sessiongraph.copiedMarkdownBadge : "MD"}
                 </span>
-              </button>
+              </Button>
             </div>
           )}
         </div>
 
         {/* Safety Valve Control Bar (Context Tab) */}
         {inspectorTab === "context" && (
-          <div className="gm-valves-panel">
-            <div className="gm-valves-bar">
-              <div className="gm-valves-left">
-                <span className="gm-anchor-pill mono">
+          <div className="flex flex-col gap-2 rounded-xl bg-secondary/40 p-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="rounded-md bg-card px-2 py-0.5 font-mono text-[10px] font-medium text-foreground shadow-xs">
                   {fmt(t.sessiongraph.windowHeader, {
                     start:
                       inspectorData?.window?.startSeq ??
@@ -561,12 +586,12 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
                   })}
                 </span>
                 {selected.aroundSeq !== null && (
-                  <div className="gm-mini-seg" title={t.sessiongraph.windowTurnsLabel}>
+                  <div className="inline-flex items-center gap-0.5 rounded-lg bg-secondary p-0.5" title={t.sessiongraph.windowTurnsLabel}>
                     {WINDOW_TURN_OPTIONS.map((n) => (
                       <button
                         key={n}
                         type="button"
-                        className={`gm-mini-seg-btn mono ${windowTurns === n ? "active" : ""}`}
+                        className={miniSegBtn(windowTurns === n)}
                         aria-pressed={windowTurns === n}
                         disabled={busy}
                         onClick={() => refetch({ turns: n })}
@@ -578,55 +603,57 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
                 )}
               </div>
 
-              <div className="gm-valves-right">
-                <div className="gm-mini-seg" title={t.sessiongraph.budgetLabel}>
-                  {budgets.map((opt) => (
-                    <button
-                      key={opt.value}
-                      type="button"
-                      className={`gm-mini-seg-btn mono ${
-                        safeBudget === opt.value ? "active" : ""
-                      }`}
-                      aria-pressed={safeBudget === opt.value}
-                      disabled={busy}
-                      onClick={() => refetch({ maxChars: opt.value })}
-                    >
-                      {opt.label}
-                    </button>
-                  ))}
-                </div>
+              <div className="inline-flex items-center gap-0.5 rounded-lg bg-secondary p-0.5" title={t.sessiongraph.budgetLabel}>
+                {budgets.map((opt) => (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    className={miniSegBtn(safeBudget === opt.value)}
+                    aria-pressed={safeBudget === opt.value}
+                    disabled={busy}
+                    onClick={() => refetch({ maxChars: opt.value })}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
               </div>
             </div>
 
-            <div className="gm-fold-bar">
-              <label className="gm-fold-toggle">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label className="gm-fold-toggle inline-flex cursor-pointer items-center gap-1.5 text-[11px] font-medium text-foreground select-none">
                 <input
                   type="checkbox"
+                  className="size-3.5 rounded accent-primary"
                   checked={inspectorFoldTools}
                   disabled={busy}
                   onChange={() => refetch({ foldTools: !inspectorFoldTools })}
                 />
-                <ShieldCheck size={13} />
+                <ShieldCheck size={12} className="text-primary" />
                 <span>{t.sessiongraph.foldToolsLabel}</span>
               </label>
 
-              <div className="gm-fold-bar-right">
+              <div className="flex flex-wrap items-center gap-2">
                 {foldedCount > 0 && (
-                  <span className="gm-folded-count-pill mono">
+                  <Badge variant="secondary" className="font-mono text-[10px]">
                     {fmt(t.sessiongraph.foldedCountBadge, { count: foldedCount })}
-                  </span>
+                  </Badge>
                 )}
                 {inspectorData && inspectorData.budgetChars > 0 && (
-                  <div className="gm-budget-meter" title={t.sessiongraph.budgetLabel}>
-                    <div className="gm-budget-track" role="meter" aria-label={t.sessiongraph.budgetLabel}
-                      aria-valuemin={0} aria-valuemax={inspectorData.budgetChars}
-                      aria-valuenow={Math.max(0, Math.min(inspectorData.usedChars, inspectorData.budgetChars))}>
+                  <div className="flex items-center gap-1.5" title={t.sessiongraph.budgetLabel}>
+                    <div
+                      className="h-1.5 w-16 overflow-hidden rounded-full bg-secondary"
+                      role="meter"
+                      aria-label={t.sessiongraph.budgetLabel}
+                      aria-valuemin={0}
+                      aria-valuemax={inspectorData.budgetChars}
+                      aria-valuenow={Math.max(0, Math.min(inspectorData.usedChars, inspectorData.budgetChars))}
+                    >
                       <div
-                        className={`gm-budget-fill ${budgetTone}`}
+                        className={cn("h-full rounded-full transition-all", budgetFillClass)}
                         style={{ width: `${Math.round(budgetRatio * 100)}%` }}
                       />
                     </div>
-                    <span className="mono gm-budget-text">
+                    <span className="font-mono text-[10px] text-muted-foreground tabular-nums">
                       {fmt(t.sessiongraph.budgetUsage, {
                         used: inspectorData.usedChars,
                         budget: inspectorData.budgetChars,
@@ -635,37 +662,46 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
                   </div>
                 )}
                 {inspectorData?.truncated && (
-                  <span className="pill amber">{t.sessiongraph.budgetTruncatedBadge}</span>
+                  <Badge variant="warning" className="text-[10px]">
+                    {t.sessiongraph.budgetTruncatedBadge}
+                  </Badge>
                 )}
               </div>
             </div>
           </div>
         )}
+
         {unsafeBudget && (
-          <div role="status" aria-live="polite">
+          <div className="rounded-lg bg-amber-500/12 px-3 py-1.5 text-xs text-amber-800 dark:bg-amber-400/18 dark:text-amber-200" role="status" aria-live="polite">
             {zh
               ? "预算无效。请在上下文中选择不超过 200K 的预算，再翻页或切换会话。"
               : "Invalid budget. Select 200K or less in Context before paging or switching sessions."}
           </div>
         )}
         {inspectorLoading && (
-          <div className="gm-feed-loading" role="status" aria-live="polite">
-            <RefreshCw size={14} className="spin" />
+          <div className="flex items-center gap-2 text-xs text-muted-foreground" role="status" aria-live="polite">
+            <RefreshCw size={13} className="animate-spin" />
             <span>{t.sessiongraph.loadingWindow}</span>
             {inspectorData && (zh ? "复制和分享已停用。" : "Copy and share disabled.")}
           </div>
         )}
-        {settingsMismatch && !inspectorLoading && <div role="status">
-          {zh ? "仍显示旧设置的内容。刷新成功前已停用复制、分享和翻页。" :
-            "Showing the previous settings. Copy, share and paging are disabled until refresh succeeds."}
-        </div>}
+        {settingsMismatch && !inspectorLoading && (
+          <div className="rounded-lg bg-amber-500/12 px-3 py-1.5 text-xs text-amber-800 dark:bg-amber-400/18 dark:text-amber-200" role="status">
+            {zh
+              ? "仍显示旧设置的内容。刷新成功前已停用复制、分享和翻页。"
+              : "Showing the previous settings. Copy, share and paging are disabled until refresh succeeds."}
+          </div>
+        )}
         {error && (
-          <div className="gm-inspector-error" role="alert">
+          <div
+            className="gm-inspector-error flex flex-wrap items-center justify-between gap-2 rounded-lg bg-destructive/12 px-3 py-2 text-xs text-destructive dark:bg-destructive/18 dark:text-red-200"
+            role="alert"
+          >
             <span>{memoryError(error, resolvedLocale)}</span>
-            <button type="button" className="btn btn-sm" disabled={!online || busy} onClick={() => refetch()}>
+            <Button type="button" variant="outline" size="sm" disabled={!online || busy} onClick={() => refetch()} className="h-7 px-2 text-xs">
               <RefreshCw size={12} />
               <span>{t.app.retry}</span>
-            </button>
+            </Button>
           </div>
         )}
       </div>
@@ -674,57 +710,74 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
         <div key={tab} role="tabpanel" id={`${id}-panel-${tab}`} aria-labelledby={`${id}-tab-${tab}`} hidden />
       ))}
       <div
-        className="gm-inspector-scroll"
+        className="gm-inspector-scroll flex-1 overflow-y-auto px-4 py-3 outline-none"
         ref={inspectorScrollRef}
         role="tabpanel"
-        aria-busy={inspectorTab === "files" ? sessionFilesLoading : inspectorTab === "lineage" ? sessionTraceLoading : busy}
+        aria-busy={
+          inspectorTab === "files"
+            ? sessionFilesLoading
+            : inspectorTab === "lineage"
+              ? sessionTraceLoading
+              : busy
+        }
         tabIndex={0}
         id={`${id}-panel-${inspectorTab}`}
         aria-labelledby={`${id}-tab-${inspectorTab}`}
         onKeyDown={handleEscape}
       >
         {tabError ? (
-          <div className="gm-inspector-error" role="alert">
+          <div
+            className="gm-inspector-error flex flex-wrap items-center justify-between gap-2 rounded-lg bg-destructive/12 px-3 py-2 text-xs text-destructive dark:bg-destructive/18 dark:text-red-200"
+            role="alert"
+          >
             <span>{tabError}</span>
-            <button type="button" className="btn btn-sm" onClick={() => {
-              document.getElementById(id + "-tab-" + inspectorTab)?.focus();
-              onTabChange(inspectorTab);
-            }}>{t.app.retry}</button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                document.getElementById(id + "-tab-" + inspectorTab)?.focus();
+                onTabChange(inspectorTab);
+              }}
+            >
+              {t.app.retry}
+            </Button>
           </div>
         ) : inspectorTab === "files" ? (
           sessionFilesLoading ? (
-            <div className="gm-feed-loading" role="status" aria-live="polite">
-              <RefreshCw size={14} className="spin" />
+            <div className="flex items-center gap-2 py-6 text-xs text-muted-foreground" role="status" aria-live="polite">
+              <RefreshCw size={14} className="animate-spin" />
               <span>{t.sessiongraph.filesLoading}</span>
             </div>
           ) : visibleSessionFiles.length === 0 ? (
-            <div className="gm-empty-inline">{t.sessiongraph.filesEmpty}</div>
+            <div className="rounded-xl bg-secondary/35 px-4 py-6 text-center text-xs text-muted-foreground">
+              {t.sessiongraph.filesEmpty}
+            </div>
           ) : (
-            <div className="gm-card-list">
+            <div className="flex flex-col gap-2">
               {visibleSessionFiles.map((file) => (
-                <div key={file.path} className="gm-session-file-row">
-                  <div className="gm-session-file-main">
-                    <FileCode2 size={13} style={{ color: "var(--purple)", flexShrink: 0 }} />
-                    <div className="gm-session-file-copy">
-                      <span className="gm-session-file-name mono">
+                <div
+                  key={file.path}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-secondary/40 px-3 py-2.5"
+                >
+                  <div className="flex min-w-0 flex-1 items-center gap-2">
+                    <FileCode2 size={14} className="shrink-0 text-violet-600 dark:text-violet-300" />
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate font-mono text-xs font-semibold text-foreground">
                         {shortBaseName(file.path)}
-                      </span>
-                      <span className="gm-session-file-path mono" title={file.path}>
+                      </div>
+                      <div className="truncate font-mono text-[10px] text-muted-foreground" title={file.path}>
                         {file.path}
-                      </span>
+                      </div>
                     </div>
                   </div>
-                  <div className="gm-session-file-right">
-                    <span className="gm-meta-chip mono">
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <Badge variant="secondary" className="font-mono text-[10px]">
                       {formatCounts(t.sessiongraph.touchedCountBadge, { count: file.count })}
-                    </span>
-                    <button
-                      type="button"
-                      className="gm-id-btn"
-                      onClick={() => onTraceFile(file.path)}
-                    >
+                    </Badge>
+                    <Button type="button" variant="ghost" size="sm" className="h-6 px-2 text-[11px]" onClick={() => onTraceFile(file.path)}>
                       {t.sessiongraph.modeTouched}
-                    </button>
+                    </Button>
                   </div>
                 </div>
               ))}
@@ -732,22 +785,26 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
           )
         ) : inspectorTab === "lineage" ? (
           sessionTraceLoading ? (
-            <div className="gm-feed-loading" role="status" aria-live="polite">
-              <RefreshCw size={14} className="spin" />
+            <div className="flex items-center gap-2 py-6 text-xs text-muted-foreground" role="status" aria-live="polite">
+              <RefreshCw size={14} className="animate-spin" />
               <span>{t.sessiongraph.lineageLoading}</span>
             </div>
           ) : !sessionTrace || lineageCount === 0 ? (
-            <div className="gm-empty-inline">{t.sessiongraph.lineageEmpty}</div>
+            <div className="rounded-xl bg-secondary/35 px-4 py-6 text-center text-xs text-muted-foreground">
+              {t.sessiongraph.lineageEmpty}
+            </div>
           ) : (
-            <div className="gm-lineage-wrap">
+            <div className="flex flex-col gap-3">
               {sessionTrace.ancestors && sessionTrace.ancestors.length > 0 && (
-                <div className="gm-lineage-group">
-                  <div className="gm-section-label">{t.sessiongraph.lineageAncestors}</div>
+                <div className="flex flex-col gap-1.5">
+                  <div className="text-[11px] font-semibold text-muted-foreground">
+                    {t.sessiongraph.lineageAncestors}
+                  </div>
                   {[...sessionTrace.ancestors].reverse().map((anc) => (
                     <button
                       key={anc.sessionId}
                       type="button"
-                      className="gm-lineage-card"
+                      className="gm-lineage-card flex cursor-pointer flex-col gap-1 rounded-xl bg-secondary/45 px-3 py-2.5 text-left transition-colors outline-none hover:bg-secondary/80 focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
                       disabled={unsafeBudget}
                       onClick={() =>
                         onSelectSessionById(
@@ -759,17 +816,15 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
                         )
                       }
                     >
-                      <div className="gm-card-head">
-                        <div className="gm-card-title-group">
-                          <span className={`pill ${SOURCE_TONE[anc.source] ?? "slate"}`}>
-                            {sourceLabel(anc.source)}
-                          </span>
-                          <span className="gm-card-title">
-                            {anc.title || t.sessiongraph.untitledSession}
-                          </span>
-                        </div>
+                      <div className="flex items-center gap-1.5">
+                        <Badge className={cn("text-[10px]", sourceBadgeClass(anc.source))}>
+                          {sourceLabel(anc.source)}
+                        </Badge>
+                        <span className="truncate text-xs font-semibold text-foreground">
+                          {anc.title || t.sessiongraph.untitledSession}
+                        </span>
                       </div>
-                      <div className="gm-lineage-meta mono">
+                      <div className="font-mono text-[10px] text-muted-foreground">
                         {anc.sessionId.slice(0, 14)} · {shortBaseName(anc.workspace)}
                       </div>
                     </button>
@@ -777,48 +832,49 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
                 </div>
               )}
 
-              <div className="gm-lineage-current">
-                <span className="pill blue">{t.sessiongraph.lineageCurrent}</span>
-                <span className="gm-card-title">{selected.title}</span>
+              <div className="flex items-center gap-2 rounded-xl bg-primary/12 px-3 py-2 ring-1 ring-inset ring-primary/30">
+                <Badge className="border-transparent bg-primary text-primary-foreground text-[10px]">
+                  {t.sessiongraph.lineageCurrent}
+                </Badge>
+                <span className="truncate text-xs font-semibold text-foreground">{selected.title}</span>
               </div>
 
               {sessionTrace.descendants && sessionTrace.descendants.length > 0 && (
-                <div className="gm-lineage-group">
-                  <div className="gm-section-label">{t.sessiongraph.lineageDescendants}</div>
+                <div className="flex flex-col gap-1.5">
+                  <div className="text-[11px] font-semibold text-muted-foreground">
+                    {t.sessiongraph.lineageDescendants}
+                  </div>
                   {renderTraceNodes(sessionTrace.descendants)}
                 </div>
               )}
             </div>
           )
         ) : inspectorData ? (
-          <>
+          <div className="flex flex-col gap-3">
             {/* Upward L3 Pagination */}
             {inspectorData.prevSeq != null && (
-              <div className="gm-inspector-top-pager">
-                <button
+              <div className="gm-inspector-top-pager flex justify-center">
+                <Button
                   type="button"
-                  className="btn btn-sm"
+                  variant="outline"
+                  size="sm"
                   disabled={pageDisabled}
                   onClick={() => void loadPage(onLoadEarlier)}
                 >
-                  {inspectorLoadingEarlier ? (
-                    <RefreshCw size={12} className="spin" />
-                  ) : (
-                    <ChevronUp size={12} />
-                  )}
+                  {inspectorLoadingEarlier ? <RefreshCw size={12} className="animate-spin" /> : <ChevronUp size={12} />}
                   <span role="status" aria-live="polite">
-                    {inspectorLoadingEarlier
-                      ? t.sessiongraph.loadingEarlierBtn
-                      : t.sessiongraph.loadEarlierBtn}
+                    {inspectorLoadingEarlier ? t.sessiongraph.loadingEarlierBtn : t.sessiongraph.loadEarlierBtn}
                   </span>
-                </button>
+                </Button>
               </div>
             )}
 
             {inspectorData.entries.length === 0 ? (
-              <div className="gm-empty-inline">{t.sessiongraph.windowEmpty}</div>
+              <div className="rounded-xl bg-secondary/35 px-4 py-6 text-center text-xs text-muted-foreground">
+                {t.sessiongraph.windowEmpty}
+              </div>
             ) : (
-              <div className="gm-transcript">
+              <div className="flex flex-col gap-2.5">
                 {inspectorData.entries.map(entry => {
                   const idx = occurrences.get(entry.seq) ?? 0;
                   occurrences.set(entry.seq, idx + 1);
@@ -827,7 +883,6 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
                     selected.anchorStartSeq >= 0 &&
                     entry.seq >= selected.anchorStartSeq &&
                     entry.seq <= selected.anchorEndSeq;
-                  const kindTone = ENTRY_KIND_TONE[entry.kind] ?? "slate";
                   const evState = expandedEvents[entryKey];
                   const eventSeq = entry.eventSeq ?? entry.seq;
                   const summary = entry.toolSummary;
@@ -840,120 +895,121 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
                   );
                   const copyEvKey = `ev:${entryKey}`;
                   const copyMsgKey = `msg:${entryKey}`;
-                  const isToolLike =
-                    entry.kind === "tool" || entry.kind === "tool_result";
+                  const isToolLike = entry.kind === "tool" || entry.kind === "tool_result";
 
                   return (
                     <div
                       key={entryKey}
-                      className={`gm-msg kind-${entry.kind} ${isAnchored ? "anchored" : ""}`}
+                      className={cn(
+                        "gm-msg flex flex-col gap-2 rounded-xl px-3.5 py-2.5 transition-colors",
+                        isAnchored
+                          ? "anchored border-l-2 border-l-primary bg-primary/10 ring-1 ring-inset ring-primary/30 dark:bg-primary/14"
+                          : entry.kind === "user"
+                            ? "bg-blue-500/7 dark:bg-blue-400/9"
+                            : "bg-secondary/40"
+                      )}
                     >
-                      <div className="gm-msg-head">
-                        <div className="gm-msg-meta">
-                          <span className={`pill ${kindTone}`}>
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <Badge className={cn("text-[10px]", entryKindBadgeClass(entry.kind))}>
                             {entryKindLabel(entry.kind)}
-                          </span>
-                          <span className="gm-msg-seq mono">{`#${entry.seq}`}</span>
+                          </Badge>
+                          <span className="font-mono text-[10px] text-muted-foreground">{`#${entry.seq}`}</span>
                           {typeof entry.turn === "number" && (
-                            <span className="gm-msg-turn mono">{`T${entry.turn}`}</span>
+                            <span className="font-mono text-[10px] text-muted-foreground">{`T${entry.turn}`}</span>
                           )}
                           {isAnchored && (
-                            <span className="gm-msg-anchor-tag">
+                            <Badge className="border-transparent bg-primary text-primary-foreground text-[10px]">
                               {t.sessiongraph.anchorLabel}
-                            </span>
+                            </Badge>
                           )}
                         </div>
-                        <div className="gm-msg-head-right">
+                        <div className="flex items-center gap-1.5">
                           {!entry.folded && (
                             <button
                               type="button"
-                              className={`gm-msg-copy ${
-                                copiedKey === copyMsgKey ? "copied" : ""
-                              }`}
+                              className={cn(
+                                "inline-flex size-6 cursor-pointer items-center justify-center rounded-md transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50",
+                                copiedKey === copyMsgKey
+                                  ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                                  : "text-muted-foreground hover:bg-secondary hover:text-foreground"
+                              )}
                               title={t.sessiongraph.copyMsgTooltip}
                               aria-label={t.sessiongraph.copyMsgTooltip}
                               disabled={blocked}
                               onClick={() => onCopyText(copyMsgKey, entry.text)}
                             >
-                              {copiedKey === copyMsgKey ? (
-                                <Check size={11} />
-                              ) : (
-                                <Copy size={11} />
-                              )}
+                              {copiedKey === copyMsgKey ? <Check size={11} /> : <Copy size={11} />}
                             </button>
                           )}
-                          <span className="gm-card-time mono">
+                          <span className="font-mono text-[10px] text-muted-foreground tabular-nums">
                             {formatDateTime(entry.time, resolvedLocale)}
                           </span>
                         </div>
                       </div>
 
                       {entry.folded ? (
-                        <div className="gm-folded-box">
-                          <div className="gm-folded-bar">
-                            <div className="gm-folded-info">
-                              <Terminal size={12} style={{ flexShrink: 0 }} />
+                        <div className="flex flex-col gap-2 rounded-lg bg-background/60 p-2.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-[11px]">
+                              <Terminal size={12} className="shrink-0 text-muted-foreground" />
                               {summary?.toolName && (
-                                <span className="gm-folded-name mono">
+                                <span className="font-mono font-semibold text-foreground">
                                   {summary.toolName}
                                 </span>
                               )}
                               {summary?.path && isRealFilePath(summary.path) && (
-                                <span className="gm-folded-path mono" title={summary.path}>
+                                <span className="max-w-[240px] truncate font-mono text-muted-foreground" title={summary.path}>
                                   {summary.path}
                                 </span>
                               )}
                               {summary?.status && (
-                                <span
-                                  className={`pill ${
-                                    summary.status === "error" ? "red" : "slate"
-                                  }`}
-                                >
+                                <Badge variant={summary.status === "error" ? "destructive" : "secondary"} className="text-[10px]">
                                   {summary.status}
-                                </span>
+                                </Badge>
                               )}
                               {summary?.exitCode != null && (
-                                <span className="gm-meta-chip mono">
+                                <span className="font-mono text-[10px] text-muted-foreground">
                                   {fmt(t.sessiongraph.toolExitCodeLabel, {
                                     code: summary.exitCode,
                                   })}
                                 </span>
                               )}
-                              <span className="gm-meta-chip mono">
+                              <span className="font-mono text-[10px] text-muted-foreground">
                                 {formatCounts(t.sessiongraph.foldedBadge, {
                                   chars: entry.originalChars ?? entry.text.length,
                                 })}
                               </span>
                             </div>
 
-                            <button
+                            <Button
                               type="button"
-                              className="btn btn-sm gm-expand-btn"
-                          aria-expanded={!!evState?.open}
+                              variant="outline"
+                              size="sm"
+                              className="h-6 px-2 text-[11px]"
+                              aria-expanded={!!evState?.open}
                               disabled={!online || blocked || Boolean(evState?.loading)}
                               onClick={() => onToggleRawEvent(entryKey, eventSeq)}
                             >
-                              {evState?.open ? (
-                                <ChevronUp size={12} />
-                              ) : (
-                                <ChevronDown size={12} />
-                              )}
+                              {evState?.open ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
                               <span>
-                                {evState?.open
-                                  ? t.sessiongraph.collapseToolBtn
-                                  : t.sessiongraph.expandToolBtn}
+                                {evState?.open ? t.sessiongraph.collapseToolBtn : t.sessiongraph.expandToolBtn}
                               </span>
-                            </button>
+                            </Button>
                           </div>
 
                           {summary?.errorHint ? (
-                            <div className="gm-folded-error mono">{summary.errorHint}</div>
+                            <div className="rounded-md bg-destructive/10 px-2.5 py-1.5 font-mono text-[11px] text-destructive dark:bg-destructive/18 dark:text-red-200 break-all">
+                              {summary.errorHint}
+                            </div>
                           ) : !hasSummaryDetails ? (
-                            <div className="gm-folded-fallback mono">{entry.text}</div>
+                            <div className="font-mono text-[11px] text-muted-foreground whitespace-pre-wrap break-all">
+                              {entry.text}
+                            </div>
                           ) : null}
 
                           {evState?.open && (
-                            <div className="gm-raw-detail">
+                            <div className="border-t border-border/70 pt-2">
                               <RawEventDetail
                                 state={evState}
                                 seq={eventSeq}
@@ -967,7 +1023,9 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
                           )}
                         </div>
                       ) : isToolLike ? (
-                        <div className="gm-msg-text mono">{entry.text}</div>
+                        <div className="overflow-x-auto rounded-lg bg-background/60 p-2.5 font-mono text-[11px] leading-relaxed text-foreground whitespace-pre-wrap break-words">
+                          {entry.text}
+                        </div>
                       ) : (
                         <MarkdownLite
                           text={entry.text}
@@ -985,18 +1043,15 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
             )}
 
             {inspectorData.truncated && inspectorData.nextSeq != null && (
-              <div className="gm-inspector-footer">
-                <button
+              <div className="gm-inspector-footer flex justify-center pt-1 pb-2">
+                <Button
                   type="button"
-                  className="btn btn-sm"
+                  variant="outline"
+                  size="sm"
                   disabled={pageDisabled}
                   onClick={() => void loadPage(onLoadMore)}
                 >
-                  {inspectorLoadingMore ? (
-                    <RefreshCw size={12} className="spin" />
-                  ) : (
-                    <ChevronDown size={12} />
-                  )}
+                  {inspectorLoadingMore ? <RefreshCw size={12} className="animate-spin" /> : <ChevronDown size={12} />}
                   <span role="status" aria-live="polite">
                     {inspectorLoadingMore
                       ? t.sessiongraph.loadingMoreBtn
@@ -1004,12 +1059,12 @@ export const MemoryInspector: React.FC<MemoryInspectorProps> = ({
                           seq: inspectorData.nextSeq,
                         })}
                   </span>
-                </button>
+                </Button>
               </div>
             )}
-          </>
+          </div>
         ) : null}
       </div>
-    </>
+    </div>
   );
 };

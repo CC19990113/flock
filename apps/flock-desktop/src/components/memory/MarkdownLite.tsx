@@ -1,5 +1,6 @@
 import React, { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Check, Copy } from "lucide-react";
+import { cn } from "@/lib/utils";
 
 interface MarkdownLiteProps {
   text: string;
@@ -73,12 +74,17 @@ function CodeBlock({ lang, content, copyLabel, copiedLabel, copyDisabled }: {
   };
 
   return (
-    <div className="gm-md-codeblock">
-      <div className="gm-md-code-head">
-        <span className="gm-md-code-lang mono">{lang}</span>
+    <div className="my-2 overflow-hidden rounded-lg border border-border bg-secondary/50">
+      <div className="flex items-center justify-between gap-2 border-b border-border/80 bg-secondary/70 px-3 py-1.5">
+        <span className="font-mono text-[11px] font-medium text-muted-foreground">{lang}</span>
         <button
           type="button"
-          className={`gm-md-code-copy ${copied ? "copied" : ""}`}
+          className={cn(
+            "gm-md-code-copy inline-flex cursor-pointer items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50",
+            copied
+              ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+              : "text-muted-foreground hover:bg-card hover:text-foreground"
+          )}
           disabled={copyDisabled}
           onClick={() => void handleCopy()}
         >
@@ -86,7 +92,7 @@ function CodeBlock({ lang, content, copyLabel, copiedLabel, copyDisabled }: {
           <span role="status" aria-live="polite">{copied ? copiedLabel : copyLabel}</span>
         </button>
       </div>
-      <pre className="gm-md-code-pre mono">
+      <pre className="m-0 overflow-x-auto px-3 py-2.5 font-mono text-[12px] leading-relaxed text-foreground">
         <code>{content}</code>
       </pre>
     </div>
@@ -178,7 +184,20 @@ function inlineRenderer(pattern: RegExp | null, spend: (count: number) => void) 
 export function parseMarkdownLite({
   text, highlightTerms, plainTextLabel = "text", copyLabel = "Copy", copiedLabel = "Copied", copyDisabled, className,
 }: MarkdownLiteProps) {
-  const style = `gm-md ${className ?? ""}`;
+  const style = cn(
+    "text-[13px] leading-relaxed text-foreground break-words",
+    "[&_.gm-md-p]:my-1.5 [&_.gm-md-p:first-child]:mt-0 [&_.gm-md-p:last-child]:mb-0 [&_.gm-md-p]:whitespace-pre-wrap",
+    "[&_.gm-md-h]:mt-3 [&_.gm-md-h]:mb-1.5 [&_.gm-md-h]:font-semibold [&_.gm-md-h]:tracking-tight [&_.gm-md-h]:text-foreground",
+    "[&_.gm-md-h1]:text-base [&_.gm-md-h2]:text-[15px] [&_.gm-md-h3]:text-sm [&_.gm-md-h4]:text-[13px]",
+    "[&_.gm-md-list]:my-1.5 [&_.gm-md-list]:pl-5 [&_.gm-md-list]:space-y-0.5 [&_.gm-md-list]:list-disc",
+    "[&_.gm-md-list.ordered]:list-decimal",
+    "[&_.gm-md-quote]:my-2 [&_.gm-md-quote]:border-l-2 [&_.gm-md-quote]:border-primary/50 [&_.gm-md-quote]:pl-3 [&_.gm-md-quote]:text-muted-foreground",
+    "[&_.gm-md-hr]:my-3 [&_.gm-md-hr]:border-0 [&_.gm-md-hr]:border-t [&_.gm-md-hr]:border-border",
+    "[&_.gm-md-inline-code]:rounded [&_.gm-md-inline-code]:bg-secondary [&_.gm-md-inline-code]:px-1.5 [&_.gm-md-inline-code]:py-0.5 [&_.gm-md-inline-code]:font-mono [&_.gm-md-inline-code]:text-[12px] [&_.gm-md-inline-code]:text-foreground",
+    "[&_.gm-md-strong]:font-semibold [&_.gm-md-strong]:text-foreground",
+    "[&_.sg-highlight]:rounded-xs [&_.sg-highlight]:bg-indigo-500/20 [&_.sg-highlight]:px-0.5 [&_.sg-highlight]:font-medium [&_.sg-highlight]:text-indigo-900 dark:[&_.sg-highlight]:bg-indigo-400/28 dark:[&_.sg-highlight]:text-indigo-100",
+    className
+  );
   const plain = () => <div className={style}><p className="gm-md-p">{text}</p></div>;
   if (text.length > MAX_CHARS) return plain();
 

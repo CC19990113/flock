@@ -75,6 +75,50 @@ export const ENTRY_KIND_TONE: Record<string, string> = {
   session_link: "teal",
 };
 
+/**
+ * Accessible dual-theme Tailwind badge styles (contrast >= 4.5:1 on both
+ * Cloud White light and Midnight Indigo dark surfaces).
+ */
+export const TONE_BADGE_CLASS: Record<string, string> = {
+  accent: "bg-indigo-500/12 text-indigo-700 dark:bg-indigo-400/18 dark:text-indigo-200 border-transparent",
+  blue: "bg-blue-500/12 text-blue-700 dark:bg-blue-400/18 dark:text-blue-200 border-transparent",
+  green: "bg-emerald-500/12 text-emerald-800 dark:bg-emerald-400/18 dark:text-emerald-200 border-transparent",
+  amber: "bg-amber-500/14 text-amber-800 dark:bg-amber-400/18 dark:text-amber-200 border-transparent",
+  purple: "bg-violet-500/12 text-violet-700 dark:bg-violet-400/18 dark:text-violet-200 border-transparent",
+  teal: "bg-teal-500/12 text-teal-800 dark:bg-teal-400/18 dark:text-teal-200 border-transparent",
+  red: "bg-red-500/12 text-red-700 dark:bg-red-400/18 dark:text-red-200 border-transparent",
+  slate: "bg-secondary text-secondary-foreground border-transparent",
+};
+
+export const TONE_DOT_CLASS: Record<string, string> = {
+  accent: "bg-indigo-500 dark:bg-indigo-400",
+  blue: "bg-blue-500 dark:bg-blue-400",
+  green: "bg-emerald-500 dark:bg-emerald-400",
+  amber: "bg-amber-500 dark:bg-amber-400",
+  purple: "bg-violet-500 dark:bg-violet-400",
+  teal: "bg-teal-500 dark:bg-teal-400",
+  red: "bg-red-500 dark:bg-red-400",
+  slate: "bg-muted-foreground",
+};
+
+export function toneBadgeClass(tone?: string): string {
+  return (tone && TONE_BADGE_CLASS[tone]) || TONE_BADGE_CLASS.slate;
+}
+
+export function sourceBadgeClass(source: string): string {
+  const tone = SOURCE_TONE[source] ?? SOURCE_TONE[normalizeSessionGraphSource(source)] ?? "slate";
+  return toneBadgeClass(tone);
+}
+
+export function sourceDotClass(source: string): string {
+  const tone = SOURCE_TONE[source] ?? SOURCE_TONE[normalizeSessionGraphSource(source)] ?? "slate";
+  return TONE_DOT_CLASS[tone] ?? TONE_DOT_CLASS.slate;
+}
+
+export function entryKindBadgeClass(kind: string): string {
+  return toneBadgeClass(ENTRY_KIND_TONE[kind] ?? "slate");
+}
+
 /** Canonical SessionGraph source aliases. Backend source identity remains `pi`. */
 export const PI_SOURCE_ALIASES = [
   "pi",
