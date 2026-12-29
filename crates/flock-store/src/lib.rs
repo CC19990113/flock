@@ -2,6 +2,7 @@ pub mod command_log;
 mod federation;
 mod goals;
 mod projection;
+mod room_approvals;
 mod webhooks;
 mod worktrees;
 
@@ -509,6 +510,7 @@ impl FlockStore {
         )?;
         worktrees::init_worktrees_schema(&conn)?;
         webhooks::init_webhooks_schema(&conn)?;
+        room_approvals::init_room_approvals_schema(&conn)?;
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_goals_parent ON goals (parent_goal_id);
              CREATE INDEX IF NOT EXISTS idx_goals_root ON goals (root_goal_id);",

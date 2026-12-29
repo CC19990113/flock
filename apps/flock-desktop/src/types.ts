@@ -463,6 +463,46 @@ export interface ApprovalBlockedPayload {
   request_id?: string | null;
 }
 
+export type RoomApprovalStatus = "pending" | "approved" | "denied" | "expired";
+export type RoomApprovalSource = "mcp" | "codex_rpc" | "goal" | "adapter_blocked";
+export type RoomApprovalKind = "command" | "file_change" | "permissions" | "elicitation" | "custom";
+export type RoomApprovalDecision = "approve" | "deny";
+export type RoomApprovalScope = "once" | "session";
+
+export interface RoomApproval {
+  id: string;
+  room_id: string;
+  peer_id: string;
+  session_id?: string | null;
+  source: RoomApprovalSource;
+  kind: RoomApprovalKind;
+  title: string;
+  detail: string;
+  payload_json?: string | null;
+  status: RoomApprovalStatus;
+  decision_note?: string | null;
+  scope?: RoomApprovalScope | null;
+  created_at: number;
+  resolved_at?: number | null;
+}
+
+export interface ResolveRoomApprovalRequest {
+  decision: RoomApprovalDecision;
+  note?: string;
+  scope?: RoomApprovalScope;
+}
+
+export interface UploadRoomAttachmentRequest {
+  name: string;
+  mime_type?: string;
+  data_base64: string;
+}
+
+export interface UploadRoomAttachmentResponse extends Attachment {
+  preview_url: string;
+  size_bytes: number;
+}
+
 export interface SessionsBatchPayload {
   peer_id: string;
   sessions: SessionRef[];
@@ -702,6 +742,8 @@ export type WsUiEvent =
   | { type: "delivery_updated"; payload: DeliveryRecord }
   | { type: "stream_delta"; payload: StreamDeltaPayload }
   | { type: "approval_blocked"; payload: ApprovalBlockedPayload }
+  | { type: "approval_requested"; payload: RoomApproval }
+  | { type: "approval_resolved"; payload: RoomApproval }
   | { type: "pause_changed"; payload: PauseChangedPayload }
   | { type: "sleep_changed"; payload: SleepStatusPayload }
   | { type: "session_graph_progress"; payload: SessionGraphProgressPayload }
