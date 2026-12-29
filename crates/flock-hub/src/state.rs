@@ -192,6 +192,7 @@ pub struct HubState {
     pub federation: Arc<FederationManager>,
     pub web_ui_sessions: Arc<crate::web_ui::WebUiSessionStore>,
     pub webhooks: Arc<crate::webhook::WebhookRuntime>,
+    pub approval_broker: Arc<crate::approvals::ApprovalBroker>,
     /// Cached `sessiongraph.db` timeline rows per source keyed by `(db, wal)` stamp.
     sg_timeline_cache: std::sync::Mutex<HashMap<String, (SessionGraphDbStamp, Vec<SessionRef>)>>,
     /// Short-TTL cache for remote federation `list_sessions` responses keyed by canonical `peer_id`.
@@ -1037,12 +1038,18 @@ impl HubState {
             .with_ui_tx(ui_tx.clone())
             .with_queue_notify(Arc::clone(&queue_notify)),
         );
+        let approval_broker = Arc::new(crate::approvals::ApprovalBroker::new());
         let codex_layout = CodexLayout::from_installer_paths(&asset_paths.installer);
         let mut codex_builder = CodexRuntimeAdapter::new()
             .with_layout(codex_layout)
             .with_store(store.clone())
             .with_ui_tx(ui_tx.clone())
-            .with_queue_notify(Arc::clone(&queue_notify));
+            .with_queue_notify(Arc::clone(&queue_notify))
+            .with_interactive_approval(crate::approvals::build_codex_interactive_callback(
+                Arc::clone(&approval_broker),
+                store.clone(),
+                ui_tx.clone(),
+            ));
         if asset_paths.installer.path_env.is_none() {
             codex_builder = codex_builder.with_binary_override(None, false);
         }
@@ -1215,6 +1222,7 @@ impl HubState {
             federation,
             web_ui_sessions: Arc::new(crate::web_ui::WebUiSessionStore::new()),
             webhooks,
+            approval_broker,
             sg_timeline_cache: std::sync::Mutex::new(HashMap::new()),
             remote_sessions_cache: RwLock::new(HashMap::new()),
             sessions_inflight: Mutex::new(HashMap::new()),

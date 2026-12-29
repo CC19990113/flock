@@ -53,11 +53,16 @@ import type {
   PeerStatusSummary,
   RedeemFederationInviteResult,
   RemoteHubSummary,
+  ResolveRoomApprovalRequest,
   RollbackMcpRequest,
   RollbackSkillRequest,
   Room,
+  RoomApproval,
+  RoomApprovalStatus,
   SendMessageRequest,
   SendMessageResponse,
+  UploadRoomAttachmentRequest,
+  UploadRoomAttachmentResponse,
   SessionFilter,
   SessionGraphProgressPayload,
   SessionGraphQueryRequest,
@@ -597,6 +602,64 @@ export const api = {
         method: "POST",
       }
     ),
+
+  listPendingApprovals: async (opts?: { signal?: AbortSignal }): Promise<RoomApproval[]> =>
+    decodeList<RoomApproval>(
+      await request<unknown>("/api/v1/approvals?status=pending", opts),
+      "approvals",
+      rows.approval
+    ),
+  listRoomApprovals: async (
+    roomId: string,
+    status?: RoomApprovalStatus,
+    opts?: { signal?: AbortSignal }
+  ): Promise<RoomApproval[]> => {
+    const qs = status ? `?status=${encodeURIComponent(status)}` : "";
+    return decodeList<RoomApproval>(
+      await request<unknown>(`/api/v1/rooms/${encodeURIComponent(roomId)}/approvals${qs}`, opts),
+      "approvals",
+      rows.approval
+    );
+  },
+  resolveApproval: (id: string, body: ResolveRoomApprovalRequest) =>
+    request<RoomApproval>(`/api/v1/approvals/${encodeURIComponent(id)}/resolve`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  uploadRoomAttachment: (roomId: string, payload: UploadRoomAttachmentRequest) =>
+    request<UploadRoomAttachmentResponse>(
+      `/api/v1/rooms/${encodeURIComponent(roomId)}/attachments`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    ),
+  attachmentUrl: (pathOrUri: string): string => {
+    const trimmed = pathOrUri.trim();
+    if (!trimmed) return "";
+    if (/^https?:\/\//i.test(trimmed)) return trimmed;
+    let relPath = "";
+    if (trimmed.startsWith("/api/v1/attachments/")) {
+      relPath = trimmed;
+    } else {
+      const normalized = trimmed.replace(/\\/g, "/");
+      const marker = "/attachments/";
+      const idx = normalized.lastIndexOf(marker);
+      if (idx !== -1) {
+        const rest = normalized.slice(idx + marker.length);
+        const parts = rest.split("/").filter(Boolean);
+        if (parts.length === 2) {
+          relPath = `/api/v1/attachments/${encodeURIComponent(parts[0])}/${encodeURIComponent(parts[1])}`;
+        }
+      }
+    }
+    if (!relPath) return trimmed;
+    const base = `${baseHttpUrl}${relPath}`;
+    if (!authToken) return base;
+    const sep = base.includes("?") ? "&" : "?";
+    return `${base}${sep}token=${encodeURIComponent(authToken)}`;
+  },
 
   querySessionGraph: async <T = unknown>(
     req: SessionGraphQueryRequest,

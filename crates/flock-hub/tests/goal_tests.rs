@@ -573,8 +573,12 @@ async fn mcp_tools_list_exposes_flock_goal() {
         .unwrap();
     let list_resp = parse_mcp_json_or_sse(list_http_resp).await;
     let tools = list_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 13);
+    assert_eq!(tools.len(), 15);
     assert!(tools.iter().any(|t| t["name"] == "flock_memory"));
+    assert!(
+        tools.iter().any(|t| t["name"] == "flock_request_approval"),
+        "flock_request_approval must be exposed in MCP tools/list"
+    );
     assert!(
         tools.iter().any(|t| t["name"] == "flock_goal"),
         "flock_goal must be exposed in MCP tools/list"
