@@ -1,66 +1,324 @@
-import { useState } from "react";
-import { UiTooltipProvider } from "../components/ui/Tooltip";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { MessageSquare, Moon, PauseCircle, PlayCircle, Settings, Sun } from "lucide-react";
+import {
+  CommandDialog,
+  CommandEmpty,
+  CommandGroup,
+  CommandInput,
+  CommandItem,
+  CommandList,
+  CommandSeparator,
+  CommandShortcut,
+} from "@/components/ui/command";
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/Tooltip";
+import { cn } from "@/lib/utils";
 import { usePreferences } from "../PreferencesContext";
 import { DesktopProvider } from "../runtime";
 import flockLogoUrl from "../assets/flock-logo.png";
 import { OverlayHost } from "./OverlayHost";
-import { Sidebar } from "./Sidebar";
+import {
+  SETTINGS_SECTIONS,
+  SettingsCenter,
+  SettingsCenterProvider,
+  type SettingsSectionId,
+  type SettingsSectionRegistry,
+} from "./SettingsCenter";
 import { StatusBanners } from "./StatusBanners";
 import { TitleBar } from "./TitleBar";
-import { ViewHost } from "./ViewHost";
-import { useSidebar } from "./shortcuts";
-import type { ShellProps } from "./routes";
+import { routes, type ShellProps } from "./routes";
+import type { NavTab } from "../contracts/desktop";
 import styles from "./shell.module.css";
+
+function tabToSection(tab: NavTab): SettingsSectionId {
+  if (tab === "settings") return "general";
+  if (tab === "rooms") return "general";
+  return tab;
+}
 
 function Unlock({ model }: ShellProps) {
   const { t } = usePreferences();
   const [token, setToken] = useState("");
   return (
     <main className={styles.unlock}>
-      <form className={`card ${styles.unlockForm}`} onSubmit={(event) => {
-        event.preventDefault();
-        if (!token.trim()) return;
-        model.unlock(token.trim());
-        setToken("");
-      }}>
+      <form
+        className={`card ${styles.unlockForm}`}
+        onSubmit={(event) => {
+          event.preventDefault();
+          if (!token.trim()) return;
+          model.unlock(token.trim());
+          setToken("");
+        }}
+      >
         <div className={styles.unlockTitle}>
           <img src={flockLogoUrl} alt="" width={30} height={30} draggable={false} />
-          <div><strong>{t.app.webUnlockTitle}</strong><div>{t.app.webUnlockHint}</div></div>
+          <div>
+            <strong>{t.app.webUnlockTitle}</strong>
+            <div>{t.app.webUnlockHint}</div>
+          </div>
         </div>
         <div>{t.app.webUnlockDesc}</div>
-        <input type="password" className="input mono" autoFocus
-          aria-label={t.app.webUnlockTitle} placeholder={t.app.webUnlockPlaceholder}
-          value={token} onChange={(event) => setToken(event.target.value)} />
-        <button type="submit" className="btn btn-primary" disabled={!token.trim()}>{t.app.webUnlockBtn}</button>
+        <input
+          type="password"
+          className="input mono"
+          autoFocus
+          aria-label={t.app.webUnlockTitle}
+          placeholder={t.app.webUnlockPlaceholder}
+          value={token}
+          onChange={(event) => setToken(event.target.value)}
+        />
+        <button type="submit" className="btn btn-primary" disabled={!token.trim()}>
+          {t.app.webUnlockBtn}
+        </button>
       </form>
     </main>
   );
 }
 
-function Frame({ model, workspace }: ShellProps & { workspace: boolean }) {
-  const { collapsed, toggle } = useSidebar(workspace);
-  const frame = workspace ? styles.workspace : `app-shell ${collapsed ? "sidebar-collapsed" : ""}`;
+function Frame({
+  model,
+  settingsRegistry,
+}: ShellProps & { settingsRegistry?: SettingsSectionRegistry }) {
+  const { resolvedLocale, resolvedTheme, setThemeWithTransition } = usePreferences();
+  const zh = resolvedLocale === "zh-CN";
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsSection, setSettingsSection] = useState<SettingsSectionId>("general");
+  const [commandOpen, setCommandOpen] = useState(false);
+
+  const openSettings = useCallback((section: SettingsSectionId = "general") => {
+    setSettingsSection(section);
+    setSettingsOpen(true);
+  }, []);
+
+  const closeSettings = useCallback(() => {
+    setSettingsOpen(false);
+    if (model.activeTab !== "rooms") {
+      model.navigate({ tab: "rooms" });
+    }
+  }, [model]);
+
+  // If any legacy trigger navigates away from "rooms", open the matching section in SettingsCenter.
+  useEffect(() => {
+    if (model.activeTab !== "rooms") {
+      setSettingsSection(tabToSection(model.activeTab));
+      setSettingsOpen(true);
+    }
+  }, [model.activeTab]);
+
+  // Global ⌘, shortcut to toggle SettingsCenter.
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (
+        (event.metaKey || event.ctrlKey) &&
+        !event.altKey &&
+        !event.shiftKey &&
+        event.key === ","
+      ) {
+        event.preventDefault();
+        if (settingsOpen) {
+          closeSettings();
+        } else {
+          openSettings(settingsSection);
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [settingsOpen, settingsSection, openSettings, closeSettings]);
+
+  const settingsCtx = useMemo(
+    () => ({
+      isOpen: settingsOpen,
+      activeSection: settingsSection,
+      openSettings,
+      closeSettings,
+      setSection: setSettingsSection,
+    }),
+    [settingsOpen, settingsSection, openSettings, closeSettings]
+  );
+
+  const RoomsHome = routes.rooms.Page;
+  const hasUpdate = Boolean(model.updateInfo?.hasUpdate);
+
   return (
-    <UiTooltipProvider>
-      <div className={`${frame} ${model.isMacTauri ? "tauri-overlay" : ""}`} data-rail={collapsed}>
-        <TitleBar model={model} workspace={workspace} collapsed={collapsed} toggle={toggle} />
-        <div className={workspace ? styles.body : "app-body"}>
-          <Sidebar model={model} workspace={workspace} collapsed={collapsed} />
-          <div className="main-area">
+    <SettingsCenterProvider value={settingsCtx}>
+      <TooltipProvider>
+        <div
+          data-slot="app-shell"
+          className={cn(
+            "fixed inset-0 flex h-full w-full flex-col overflow-hidden bg-background text-foreground",
+            model.isMacTauri && "tauri-overlay"
+          )}
+        >
+          <TitleBar
+            model={model}
+            workspace
+            onOpenCommand={() => setCommandOpen(true)}
+          />
+
+          <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
             <StatusBanners model={model} />
-            <ViewHost model={model} />
+            <main
+              id="desktop-content"
+              className="relative flex min-h-0 flex-1 flex-col overflow-hidden"
+            >
+              <RoomsHome model={model} />
+            </main>
+
+            {/* Clean bottom-left Settings entry (replaces legacy big sidebar) */}
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <button
+                  type="button"
+                  data-slot="settings-launcher"
+                  aria-label={zh ? "打开设置中心 (⌘,)" : "Open Settings (⌘,)"}
+                  onClick={() => openSettings("general")}
+                  className={cn(
+                    "fixed bottom-3 left-3 z-40 inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full border border-border bg-card/90 px-2.5 text-xs font-medium text-muted-foreground shadow-sm backdrop-blur-md transition-all outline-none",
+                    "hover:border-border/80 hover:bg-secondary hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+                  )}
+                >
+                  <span className="relative inline-flex items-center justify-center">
+                    <Settings className="size-3.5" />
+                    {hasUpdate && (
+                      <span
+                        aria-hidden="true"
+                        className="absolute -top-0.5 -right-0.5 size-1.5 rounded-full bg-primary"
+                      />
+                    )}
+                  </span>
+                  <span>{zh ? "设置" : "Settings"}</span>
+                </button>
+              </TooltipTrigger>
+              <TooltipContent side="right">
+                {zh ? "设置中心 ⌘," : "Settings ⌘,"}
+              </TooltipContent>
+            </Tooltip>
           </div>
+
+          <SettingsCenter
+            model={model}
+            open={settingsOpen}
+            section={settingsSection}
+            onSectionChange={setSettingsSection}
+            onClose={closeSettings}
+            registry={settingsRegistry}
+          />
+
+          <CommandDialog
+            open={commandOpen}
+            onOpenChange={setCommandOpen}
+            enableGlobalShortcut
+            title={zh ? "Flock 命令面板" : "Flock Command Palette"}
+          >
+            <CommandInput
+              placeholder={
+                zh
+                  ? "搜索房间、设置项或快捷操作..."
+                  : "Search rooms, settings, or actions..."
+              }
+            />
+            <CommandList>
+              <CommandEmpty>{zh ? "无匹配结果" : "No results found."}</CommandEmpty>
+
+              {model.rooms.length > 0 && (
+                <CommandGroup heading={zh ? "房间" : "Rooms"}>
+                  {model.rooms.slice(0, 8).map((room) => (
+                    <CommandItem
+                      key={room.id}
+                      value={room.title || room.id}
+                      keywords={["room", room.id]}
+                      onSelect={() => {
+                        model.navigate({ tab: "rooms", roomId: room.id });
+                        setSettingsOpen(false);
+                        setCommandOpen(false);
+                      }}
+                    >
+                      <MessageSquare />
+                      <span className="truncate">{room.title || room.id}</span>
+                    </CommandItem>
+                  ))}
+                </CommandGroup>
+              )}
+
+              <CommandSeparator />
+
+              <CommandGroup heading={zh ? "设置中心" : "Settings Center"}>
+                {SETTINGS_SECTIONS.map((item) => {
+                  const Icon = item.icon;
+                  return (
+                    <CommandItem
+                      key={item.id}
+                      value={item.label[resolvedLocale]}
+                      keywords={item.keywords}
+                      onSelect={() => {
+                        openSettings(item.id);
+                        setCommandOpen(false);
+                      }}
+                    >
+                      <Icon />
+                      <span>{item.label[resolvedLocale]}</span>
+                      {item.id === "general" && <CommandShortcut>⌘,</CommandShortcut>}
+                    </CommandItem>
+                  );
+                })}
+              </CommandGroup>
+
+              <CommandSeparator />
+
+              <CommandGroup heading={zh ? "快捷操作" : "Actions"}>
+                <CommandItem
+                  value={resolvedTheme === "dark" ? "Light theme 浅色模式" : "Dark theme 深色模式"}
+                  onSelect={() => {
+                    setThemeWithTransition(resolvedTheme === "dark" ? "light" : "dark");
+                    setCommandOpen(false);
+                  }}
+                >
+                  {resolvedTheme === "dark" ? <Sun /> : <Moon />}
+                  <span>
+                    {resolvedTheme === "dark"
+                      ? zh ? "切换到浅色模式" : "Switch to light mode"
+                      : zh ? "切换到深色模式" : "Switch to dark mode"}
+                  </span>
+                </CommandItem>
+                <CommandItem
+                  value={model.paused ? "Resume deliveries 恢复投递" : "Pause deliveries 暂停投递"}
+                  onSelect={() => {
+                    void model.handleTogglePause();
+                    setCommandOpen(false);
+                  }}
+                >
+                  {model.paused ? <PlayCircle /> : <PauseCircle />}
+                  <span>
+                    {model.paused
+                      ? zh ? "恢复消息投递" : "Resume deliveries"
+                      : zh ? "暂停消息投递" : "Pause deliveries"}
+                  </span>
+                </CommandItem>
+              </CommandGroup>
+            </CommandList>
+          </CommandDialog>
+
+          <OverlayHost model={model} />
         </div>
-        <OverlayHost model={model} />
-      </div>
-    </UiTooltipProvider>
+      </TooltipProvider>
+    </SettingsCenterProvider>
   );
 }
 
-export function AppShell({ model, workspace = false }: ShellProps & { workspace?: boolean }) {
+export function AppShell({
+  model,
+  settingsRegistry,
+}: ShellProps & {
+  workspace?: boolean;
+  settingsRegistry?: SettingsSectionRegistry;
+}) {
   return (
     <DesktopProvider value={model.desktop}>
-      {model.showWebUnlockCard ? <Unlock model={model} /> : <Frame model={model} workspace={workspace} />}
+      {model.showWebUnlockCard ? (
+        <Unlock model={model} />
+      ) : (
+        <Frame model={model} settingsRegistry={settingsRegistry} />
+      )}
     </DesktopProvider>
   );
 }
