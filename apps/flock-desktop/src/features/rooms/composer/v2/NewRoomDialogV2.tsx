@@ -1,0 +1,458 @@
+import { useEffect, useId, useMemo, useState } from "react";
+import { Check, Folder, GitBranch, Search } from "lucide-react";
+import { Avatar, AvatarFallback } from "@/components/ui/avatar";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  DialogRoot,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/Dialog";
+import { Input } from "@/components/ui/input";
+import { ScrollArea } from "@/components/ui/scroll-area";
+import { Switch } from "@/components/ui/Switch";
+import { Textarea } from "@/components/ui/textarea";
+import { cn } from "@/lib/utils";
+import { getComposerV2Messages, type ComposerV2Locale } from "./messages";
+import {
+  collectWorkspaceCandidates,
+  peerInitials,
+  shortHarnessBadge,
+  workspaceDisplayName,
+  type ComposerV2Peer,
+  type ComposerV2Session,
+  type CreateRoomPayload,
+} from "./model";
+
+export interface NewRoomDialogV2Props {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  peers: readonly ComposerV2Peer[];
+  sessions?: readonly ComposerV2Session[];
+  workspaces?: readonly string[];
+  defaultCwd?: string | null;
+  onCreateRoom: (payload: CreateRoomPayload) => void | Promise<void>;
+  locale?: ComposerV2Locale;
+  error?: string | null;
+  busy?: boolean;
+}
+
+function errorMessage(error: unknown, fallback: string): string {
+  return error instanceof Error && error.message.trim() ? error.message : fallback;
+}
+
+function safeIdPart(value: string): string {
+  return value.replace(/[^A-Za-z0-9_-]+/g, "-") || "item";
+}
+
+export function NewRoomDialogV2({
+  open,
+  onOpenChange,
+  peers,
+  sessions = [],
+  workspaces = [],
+  defaultCwd,
+  onCreateRoom,
+  locale = "en",
+  error,
+  busy = false,
+}: NewRoomDialogV2Props) {
+  const messages = getComposerV2Messages(locale);
+  const instanceId = safeIdPart(useId());
+  const fieldId = (suffix: string) => `${instanceId}-${suffix}`;
+
+  const [selectedPeers, setSelectedPeers] = useState<string[]>([]);
+  const [peerQuery, setPeerQuery] = useState("");
+  const [title, setTitle] = useState("");
+  const [cwd, setCwd] = useState(defaultCwd?.trim() ?? "");
+  const [firstMessage, setFirstMessage] = useState("");
+  const [worktreeEnabled, setWorktreeEnabled] = useState(false);
+  const [worktreeName, setWorktreeName] = useState("");
+  const [branch, setBranch] = useState("");
+  const [repoRoot, setRepoRoot] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [localError, setLocalError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (open) {
+      setCwd(defaultCwd?.trim() ?? "");
+      setLocalError(null);
+    }
+  }, [defaultCwd, open]);
+
+  const workspaceCandidates = useMemo(
+    () => collectWorkspaceCandidates(sessions, [defaultCwd, ...workspaces]),
+    [defaultCwd, sessions, workspaces],
+  );
+
+  const selectablePeers = useMemo(() => {
+    const needle = peerQuery.trim().toLocaleLowerCase();
+    return peers
+      .filter((peer) => peer.id.trim().toLocaleLowerCase() !== "human")
+      .filter((peer) => {
+        if (!needle) return true;
+        return [peer.id, peer.display_name, ...(peer.aliases ?? [])]
+          .some((val) => val.toLocaleLowerCase().includes(needle));
+      });
+  }, [peerQuery, peers]);
+
+  const submittingNow = submitting || busy;
+  const worktreeInvalid = worktreeEnabled && !worktreeName.trim();
+  const canCreate = selectedPeers.length > 0 && !worktreeInvalid && !submittingNow;
+  const displayError = localError ?? error;
+
+  function togglePeer(peerId: string) {
+    setLocalError(null);
+    setSelectedPeers((current) =>
+      current.includes(peerId)
+        ? current.filter((id) => id !== peerId)
+        : [...current, peerId],
+    );
+  }
+
+  function resetForm() {
+    setSelectedPeers([]);
+    setPeerQuery("");
+    setTitle("");
+    setCwd("");
+    setFirstMessage("");
+    setWorktreeEnabled(false);
+    setWorktreeName("");
+    setBranch("");
+    setRepoRoot("");
+    setLocalError(null);
+  }
+
+  async function submit() {
+    if (selectedPeers.length === 0) {
+      setLocalError(messages.membersRequired);
+      return;
+    }
+    if (worktreeInvalid) {
+      setLocalError(messages.worktreeNameRequired);
+      return;
+    }
+    setSubmitting(true);
+    setLocalError(null);
+    try {
+      await onCreateRoom({
+        members: [...selectedPeers],
+        ...(title.trim() ? { title: title.trim() } : {}),
+        ...(firstMessage.trim() ? { first_message: firstMessage } : {}),
+        ...(cwd.trim() ? { cwd: cwd.trim() } : {}),
+        ...(worktreeEnabled
+          ? {
+              worktree: {
+                name: worktreeName.trim(),
+                ...(branch.trim() ? { branch: branch.trim() } : {}),
+                ...(repoRoot.trim() ? { repo_root: repoRoot.trim() } : {}),
+              },
+            }
+          : {}),
+      });
+      resetForm();
+      onOpenChange(false);
+    } catch (createError) {
+      setLocalError(errorMessage(createError, messages.createError));
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  return (
+    <DialogRoot
+      open={open}
+      onOpenChange={(next) => {
+        if (!next && !submittingNow) resetForm();
+        onOpenChange(next);
+      }}
+    >
+      <DialogContent className="max-w-lg rounded-2xl p-6 shadow-xl">
+        <DialogHeader>
+          <DialogTitle className="text-base font-semibold">{messages.newRoom}</DialogTitle>
+          <DialogDescription className="text-xs text-muted-foreground">
+            {messages.newRoomDescription}
+          </DialogDescription>
+        </DialogHeader>
+
+        <div className="flex flex-col gap-4 py-1">
+          {/* Room Title */}
+          <div className="flex flex-col gap-1.5">
+            <label htmlFor={fieldId("title")} className="text-xs font-medium text-foreground">
+              {messages.roomTitle}
+            </label>
+            <Input
+              id={fieldId("title")}
+              value={title}
+              onChange={(event) => setTitle(event.currentTarget.value)}
+              placeholder={messages.roomTitlePlaceholder}
+              disabled={submittingNow}
+              className="h-9 text-sm"
+            />
+          </div>
+
+          {/* Initial Members Multi-select */}
+          <div className="flex flex-col gap-1.5">
+            <div className="flex items-center justify-between">
+              <label htmlFor={fieldId("peer-search")} className="text-xs font-medium text-foreground">
+                {messages.members}
+              </label>
+              {selectedPeers.length > 0 && (
+                <span className="text-[11px] font-medium text-primary">
+                  {selectedPeers.length}
+                </span>
+              )}
+            </div>
+
+            <div className="relative">
+              <Search
+                className="pointer-events-none absolute left-2.5 top-2.5 h-3.5 w-3.5 text-muted-foreground"
+                aria-hidden="true"
+              />
+              <Input
+                id={fieldId("peer-search")}
+                value={peerQuery}
+                onChange={(event) => setPeerQuery(event.currentTarget.value)}
+                placeholder={messages.membersSearch}
+                disabled={submittingNow}
+                className="h-8 pl-8 text-xs"
+              />
+            </div>
+
+            <ScrollArea className="max-h-36 rounded-xl bg-secondary/35 p-1">
+              {selectablePeers.length === 0 ? (
+                <div className="px-3 py-4 text-center text-xs text-muted-foreground">
+                  {messages.noPeers}
+                </div>
+              ) : (
+                <div className="flex flex-col gap-0.5">
+                  {selectablePeers.map((peer) => {
+                    const selected = selectedPeers.includes(peer.id);
+                    return (
+                      <button
+                        key={peer.id}
+                        type="button"
+                        role="checkbox"
+                        aria-checked={selected}
+                        disabled={submittingNow}
+                        onClick={() => togglePeer(peer.id)}
+                        className={cn(
+                          "flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left transition-colors",
+                          selected
+                            ? "bg-primary/12 text-foreground"
+                            : "hover:bg-secondary/70 text-foreground/90",
+                        )}
+                      >
+                        <span className="relative shrink-0">
+                          <Avatar className="h-6 w-6">
+                            <AvatarFallback className="bg-primary/15 text-[10px] font-semibold text-primary">
+                              {peerInitials(peer)}
+                            </AvatarFallback>
+                          </Avatar>
+                          <span
+                            className={cn(
+                              "absolute -bottom-0.5 -right-0.5 h-2 w-2 rounded-full ring-2 ring-background",
+                              peer.busy ? "bg-amber-400" : peer.online ? "bg-emerald-500" : "bg-muted-foreground/40",
+                            )}
+                          />
+                        </span>
+                        <span className="flex min-w-0 flex-1 flex-col">
+                          <span className="truncate text-xs font-medium leading-tight">
+                            {peer.display_name || peer.id}
+                          </span>
+                          <span className="truncate text-[10px] text-muted-foreground">@{peer.id}</span>
+                        </span>
+                        <Badge variant="secondary" className="shrink-0 rounded px-1.5 py-0 text-[10px] text-muted-foreground">
+                          {shortHarnessBadge(peer.harness_kind ?? peer.id)}
+                        </Badge>
+                        <span
+                          className={cn(
+                            "flex h-4 w-4 shrink-0 items-center justify-center rounded border",
+                            selected
+                              ? "border-primary bg-primary text-primary-foreground"
+                              : "border-border bg-transparent",
+                          )}
+                        >
+                          {selected && <Check className="h-3 w-3" aria-hidden="true" />}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </ScrollArea>
+          </div>
+
+          {/* Workspace Picker (new rooms only) */}
+          <div className="flex flex-col gap-1.5">
+            <label htmlFor={fieldId("cwd")} className="flex items-center gap-1.5 text-xs font-medium text-foreground">
+              <Folder className="h-3.5 w-3.5 text-muted-foreground" aria-hidden="true" />
+              <span>{messages.workspace}</span>
+            </label>
+            <Input
+              id={fieldId("cwd")}
+              value={cwd}
+              onChange={(event) => setCwd(event.currentTarget.value)}
+              placeholder={messages.workspaceCustomPlaceholder}
+              list={fieldId("workspaces")}
+              disabled={submittingNow}
+              className="h-9 font-mono text-xs"
+            />
+            <datalist id={fieldId("workspaces")}>
+              {workspaceCandidates.map((candidate) => (
+                <option key={candidate} value={candidate} />
+              ))}
+            </datalist>
+            {workspaceCandidates.length > 0 && (
+              <div className="flex flex-wrap gap-1">
+                <button
+                  type="button"
+                  onClick={() => setCwd("")}
+                  disabled={submittingNow}
+                  className={cn(
+                    "rounded-md px-2 py-0.5 text-[11px] transition-colors",
+                    !cwd.trim()
+                      ? "bg-primary/12 font-medium text-primary"
+                      : "bg-secondary/60 text-muted-foreground hover:text-foreground",
+                  )}
+                >
+                  {messages.workspaceGeneral}
+                </button>
+                {workspaceCandidates.slice(0, 6).map((candidate) => {
+                  const active = cwd.trim() === candidate;
+                  return (
+                    <button
+                      key={candidate}
+                      type="button"
+                      title={candidate}
+                      onClick={() => setCwd(candidate)}
+                      disabled={submittingNow}
+                      className={cn(
+                        "max-w-[160px] truncate rounded-md px-2 py-0.5 text-[11px] transition-colors",
+                        active
+                          ? "bg-primary/12 font-medium text-primary"
+                          : "bg-secondary/60 text-muted-foreground hover:text-foreground",
+                      )}
+                    >
+                      {workspaceDisplayName(candidate)}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {/* Optional Worktree Creation */}
+          <div className="flex items-start justify-between gap-3 rounded-xl bg-secondary/40 px-3 py-2.5">
+            <div className="flex min-w-0 flex-col gap-0.5">
+              <label
+                htmlFor={fieldId("worktree")}
+                className="flex items-center gap-1.5 text-xs font-medium text-foreground"
+              >
+                <GitBranch className="h-3.5 w-3.5 text-muted-foreground" aria-hidden="true" />
+                <span>{messages.worktreeToggle}</span>
+              </label>
+              <span className="text-[11px] text-muted-foreground">{messages.worktreeHint}</span>
+            </div>
+            <Switch
+              id={fieldId("worktree")}
+              checked={worktreeEnabled}
+              onCheckedChange={setWorktreeEnabled}
+              disabled={submittingNow}
+            />
+          </div>
+
+          {worktreeEnabled && (
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+              <div className="flex flex-col gap-1 sm:col-span-2">
+                <label htmlFor={fieldId("worktree-name")} className="text-xs font-medium text-foreground">
+                  {messages.worktreeName}
+                </label>
+                <Input
+                  id={fieldId("worktree-name")}
+                  value={worktreeName}
+                  onChange={(event) => {
+                    setWorktreeName(event.currentTarget.value);
+                    setLocalError(null);
+                  }}
+                  disabled={submittingNow}
+                  aria-invalid={worktreeInvalid || undefined}
+                  className="h-8 text-xs"
+                />
+              </div>
+              <div className="flex flex-col gap-1">
+                <label htmlFor={fieldId("branch")} className="text-xs font-medium text-foreground">
+                  {messages.worktreeBranch}
+                </label>
+                <Input
+                  id={fieldId("branch")}
+                  value={branch}
+                  onChange={(event) => setBranch(event.currentTarget.value)}
+                  disabled={submittingNow}
+                  className="h-8 font-mono text-xs"
+                />
+              </div>
+              <div className="flex flex-col gap-1">
+                <label htmlFor={fieldId("repo-root")} className="text-xs font-medium text-foreground">
+                  {messages.worktreeRepoRoot}
+                </label>
+                <Input
+                  id={fieldId("repo-root")}
+                  value={repoRoot}
+                  onChange={(event) => setRepoRoot(event.currentTarget.value)}
+                  list={fieldId("workspaces")}
+                  disabled={submittingNow}
+                  className="h-8 font-mono text-xs"
+                />
+              </div>
+            </div>
+          )}
+
+          {/* Optional First Message */}
+          <div className="flex flex-col gap-1.5">
+            <label htmlFor={fieldId("first-message")} className="text-xs font-medium text-foreground">
+              {messages.firstMessage}
+            </label>
+            <Textarea
+              id={fieldId("first-message")}
+              value={firstMessage}
+              onChange={(event) => setFirstMessage(event.currentTarget.value)}
+              placeholder={messages.firstMessagePlaceholder}
+              disabled={submittingNow}
+              rows={2}
+              className="resize-none text-xs"
+            />
+          </div>
+
+          {displayError && (
+            <div role="alert" className="rounded-lg bg-destructive/10 px-3 py-2 text-xs text-destructive">
+              {displayError}
+            </div>
+          )}
+        </div>
+
+        <DialogFooter className="gap-2">
+          <Button
+            type="button"
+            variant="ghost"
+            onClick={() => onOpenChange(false)}
+            disabled={submittingNow}
+          >
+            {messages.cancel}
+          </Button>
+          <Button
+            type="button"
+            disabled={!canCreate}
+            onClick={() => void submit()}
+            className="bg-gradient-to-br from-[#4f5ee8] to-[#7c5cf2] text-white hover:brightness-110 disabled:opacity-40"
+          >
+            {messages.createRoom}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </DialogRoot>
+  );
+}
