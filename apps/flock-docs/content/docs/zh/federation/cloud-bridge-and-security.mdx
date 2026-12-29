@@ -1,0 +1,39 @@
+---
+title: CloudPull 云桥接、安全边界与发布签名
+description: "通过 flock cloud-bridge 接入无入站端口的云端 AI，并理解 Flock 的权限分层、密钥防护与发布签名信任边界。"
+---
+
+## CloudPull 与 `flock cloud-bridge`
+
+对于无法开放入站端口、或者运行在云端容器里的 AI 节点，Flock 提供基于 `pull_inbox` 的主动拉取模式。
+
+1. 先在本机签发一个最小权限的 `cloud-peer` 令牌：
+   ```bash
+   flock federation token create --preset cloud-peer
+   ```
+2. 通过环境变量 `FLOCK_CLOUD_TOKEN` 启动桥接进程（不要把令牌写死在命令行或提交到 Git）：
+   ```bash
+   FLOCK_CLOUD_TOKEN="<token>" flock cloud-bridge
+   ```
+3. 远端节点即可作为标准 `pull_inbox` Peer 出现在 `flock_roster` 中，直接收发房间消息。
+
+## 安全与权限分层
+
+| 风险面 | Flock 的默认护栏 |
+| --- | --- |
+| **Web 控制台** | 仅监听 loopback 回环地址，并要求一次性引导 URL |
+| **联邦入站** | 默认关闭；开启后强制 Bearer Token + 作用域校验 + `allowed_hosts` 保护 |
+| **Goal 风险命令** | `approve` 与 `skip_verify` 仅限人类/管理员，Agent 无法自批危险 `verify_cmd` |
+| **跨机文件投影** | 硬性密钥拒绝清单 + BLAKE3 校验 + 应用前 pre-image 备份 + 冲突整批中止 |
+| **模型与 API Key** | 零干扰原则：永不读取上报、永不覆盖、永不代理任何 Harness 的密钥 |
+| **全局急停** | 任意时刻执行 `flock pause` 立即阻断所有出站投递 |
+
+## 发布签名信任边界
+
+<Aside type="caution" title="当前签名现状（透明披露）">
+  - **`v0.4.0-beta.6` 预发布**：macOS DMG / CLI 使用 ad-hoc 签名（**尚未经过 Apple 公证**）；Windows NSIS 安装包**尚未代码签名**。
+  - **下载验证建议**：无论下载哪个平台，请务必与同 Release 的 `SHA256SUMS.txt` 逐一核对哈希后再放行安装。
+  - **稳定版基线**：GitHub Stable Release 与 npm `flock-hub` `latest` 当前均为 **`v0.3.6`**。
+</Aside>
+
+更多底层协议与运维细节可参考主仓库的 `docs/federation-protocol.md`、`docs/operations-runbook.md`、`docs/cloud-bridge.md` 与 `docs/release-signing.md`。

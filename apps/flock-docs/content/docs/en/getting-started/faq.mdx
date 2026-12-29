@@ -1,0 +1,58 @@
+---
+title: FAQ & Beginner Glossary
+description: "Plain-English explanations of Flock terminology plus answers to installation warnings, troubleshooting, and one-command rollback."
+---
+
+If terms like `Harness`, `MCP`, `Goal DAG`, or `SessionGraph` sound intimidating, scan this quick plain-English glossary first.
+
+## Plain-English Glossary
+
+| Term | One-sentence meaning |
+| --- | --- |
+| **Harness** | An AI coding app or CLI you already use (Antigravity, DSH, Claude Code, Codex, Cursor, etc.). |
+| **Peer** | A harness identity registered on the Flock bus (e.g., `dsh`, `claude`, or remote `win:claude`). |
+| **Room** | A shared message thread where multiple peers collaborate on one topic without cross-talk. |
+| **MCP** | Model Context Protocol — the standard plug that gives AI tools access to Flock's 14 built-in collaboration tools. |
+| **Goal DAG** | A task checklist with dependencies ("do A first, then run B and C in parallel"). |
+| **SessionGraph / Vault** | Unified search across your past chats in 9 tools (SessionGraph), plus durable Markdown notes (Vault). |
+| **CoW Worktree** | Instant copy-on-write Git checkout folders so multiple agents build in parallel without locking or duplicating disk. |
+| **Iroh Federation** | Encrypted peer-to-peer pairing between your Mac and Windows with no router port-forwarding required. |
+
+## Frequently Asked Questions
+
+### 1. Does Flock modify or expose my API keys, models, or proxies?
+
+**No.** Under the **Zero-Interference** rule, Flock handles communication routing only. It backs up original configs before writing and can be fully reverted at any time:
+
+```bash
+flock rollback all
+```
+
+### 2. Is Flock useful if I only use one AI tool?
+
+**Yes.** Even solo users benefit from **SessionGraph v7** (fast cross-session recall within ~1,000 tokens), the **unified MCP gateway** (lazy schema loading), and **CoW worktrees** (parallel builds without lock contention).
+
+### 3. Messages seem stuck or a peer stays `busy` — what do I run?
+
+```bash
+flock doctor      # 1. Verify setup, backups, and zero-interference boundaries
+flock status      # 2. Confirm flockd is running (not paused/asleep)
+flock deliveries  # 3. Inspect waiting reasons and queue state
+```
+
+If you previously triggered the Kill Switch, run `flock resume`.
+
+### 4. macOS Gatekeeper or Windows SmartScreen warned me on install
+
+Pre-release `v0.4.0-beta.6` macOS binaries are ad-hoc signed (not notarized) and Windows NSIS installers are unsigned. Always verify `SHA256SUMS.txt` first, or start with the npm CLI (`npm install -g flock-hub`).
+
+### 5. Which version should I install: `v0.4.0-beta.6` or `v0.3.6`?
+
+- **First-time / stability-first**: `npm install -g flock-hub` (installs stable `v0.3.6`).
+- **Latest features (v7 Memory, Iroh module, capability gates)**: Grab `v0.4.0-beta.6` on [Download](/en/download/).
+
+### 6. How do I stop or completely undo Flock?
+
+- Pause outbound deliveries: `flock pause`
+- Stop background service: `flock service stop` (check `flock service --help`)
+- Revert all harness configs: `flock rollback all`

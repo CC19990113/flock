@@ -1,0 +1,43 @@
+---
+title: SessionGraph v7 跨端检索
+description: "在 10 大数据源上执行 L1–L4 渐进披露检索，千 token 内精准找回历史决策、报错证据与改过的文件。"
+---
+
+你是不是经常这样：上周在 Claude 里调通了一个棘手 bug，今天换到 Codex 或 DSH 又想起来要参考当时的结论，却懒得挨个翻聊天记录？**SessionGraph v7** 把你所有 AI 工具的历史会话统一建好索引，让任意一个 AI 都能按需搜出来。
+
+<ToolBadge name="flock_sessiongraph" badge="10 大源 · 默认 node=local" />
+
+## 覆盖的 10 个数据源
+
+`dsh`、`antigravity`、`chatgpt`、`claude`、`grok`、`codebuddy`、`kimi`、`qoder`、`zcode`，以及 Flock 自己的群聊记录 `flock_rooms`。
+
+## 什么是 L1–L4 渐进披露？
+
+直接把一整段几万字的历史对话塞进新会话会瞬间烧光 Token。Flock 把回忆拆成 4 层，像查图书馆卡片一样逐层下钻：
+
+| 层级 | 操作 (`operation`) | 返回内容 | Token 开销 |
+| --- | --- | --- | --- |
+| **L1** | `recall` / `search` (`mode="cards"`) | 紧凑 BM25 + 向量卡片（含 `sessionId`、`startSeq`、`endSeq`） | 极低（几十 token/张） |
+| **L2** | `timeline` | 按时间线排列相关会话与主题演进 | 低 |
+| **L3** | `session` | 指定 `session_id` 与 `around_seq` / `start_seq`–`end_seq`，默认 `fold_tools=true` 折叠冗长工具输出，并受 `max_chars` 限制 | 中（可控） |
+| **L4** | `event` | 传入精确 `seq=eventSeq`，拉取原文证据 | 按需单条 |
+
+## 常用辅助操作
+
+- **`trace`**：沿着会话谱系追踪跨端交接链路。
+- **`touched`**：列出某段工作曾修改过哪些文件。
+- **`workspaces`**：查看所有端已注册的项目工作区（派发 `flock_send` 前找 `cwd` 超好用！）。
+- **`status` / `index`**：检查索引健康度或触发增量刷新。
+
+## 跨机检索路由 (`node`)
+
+- 默认 `node="local"`：只查本机历史，快且隐私安全。
+- `node="all"`：显式向所有在线且开启检索的联邦节点扇出查询。
+- 指定 Hub ID 或前缀：只查某一台远端机器（如你的办公室 Windows）。
+
+## 终端也能直接搜
+
+```bash
+flock search "migration v7"            # 搜索房间消息（FTS5 + CJK 中文回退）
+flock sessiongraph --help              # 查看跨端检索子命令
+```

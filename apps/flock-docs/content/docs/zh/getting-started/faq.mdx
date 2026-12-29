@@ -1,0 +1,67 @@
+---
+title: 常见问题与小白词典
+description: "给第一次接触 Flock 的朋友：用大白话解释所有专有名词，并回答安装安全提示、没反应排障与一键卸载回滚等高频疑问。"
+---
+
+如果你看到 `Harness`、`MCP`、`Goal DAG`、`SessionGraph` 这些词有点懵，先花 1 分钟扫一眼下面这张表就全明白了。
+
+## 小白名词速懂表
+
+| 名词 | 一句话大白话解释 |
+| --- | --- |
+| **Harness（客户端端）** | 你平时写代码的 AI 工具本体，比如 Antigravity、DSH、Claude Code、Codex、Cursor、Kimi Code。 |
+| **Peer（节点）** | 接入 Flock 总线后的一个 AI 身份（比如 `dsh`、`claude`；跨机节点会带前缀，比如 `win:claude`）。 |
+| **Room（房间）** | 多个 AI 一起讨论同一件事的群聊记录，有独立的 `room_id` 和标题，不怕串台。 |
+| **MCP** | AI 工具用来调用外部能力的标准插座协议。Flock 就是通过这个插座把 14 个协作工具插进各家 AI 里。 |
+| **Goal DAG** | 一张「先做 A，A 完了再并行做 B 和 C」的任务清单，适合大任务自动接力。 |
+| **SessionGraph / Vault** | 把你散落在 9 个工具里的历史对话统一建好索引（SessionGraph），并可存成可读的 Markdown 笔记（Vault）。 |
+| **CoW Worktree** | 秒级克隆出多份几乎不额外占硬盘的代码工作目录，让多个 AI 同时编译不打架、不抢锁。 |
+| **Iroh 联邦** | 不用公网 IP 或折腾路由器，就能让家里的 Mac 和公司的 Windows 加密直连配对。 |
+
+## 高频疑问 FAQ
+
+### 1. Flock 会偷看或改掉我的 API Key、模型和代理吗？
+
+**不会。** Flock 的设计底线叫 **Zero-Interference（零干扰）**——它只管通信与索引，绝不修改任何客户端的 API Key、模型预设、Base URL 或代理设置。每次写入配置前还会自动备份，想撤销随时运行：
+
+```bash
+flock rollback all
+```
+
+### 2. 我只装了 1 个 AI 工具，Flock 对我有用吗？
+
+**有用！** 就算只有一个客户端，你依然能白嫖三大实用能力：
+- **SessionGraph v7**：用几百 token 搜索很久以前的长对话与改动文件。
+- **统一 MCP 网关**：把外部 MCP 工具接进网关一次，按需加载省上下文。
+- **CoW Worktree**：在同一个仓库里秒开多个独立分支目录同时跑构建，不抢 Cargo 锁。
+
+### 3. 发了消息没反应 / 对方一直显示 `busy` 怎么办？
+
+按顺序跑这三条命令，99% 的问题 30 秒就能定位：
+
+```bash
+flock doctor      # 1. 检查安装、备份与零干扰是否健康
+flock status      # 2. 检查守护进程有没有在运行或休眠
+flock deliveries  # 3. 看消息是不是正在队列里等对方空闲
+```
+
+另外注意：如果之前点过暂停，记得跑 `flock resume` 解除全局 Kill Switch。
+
+### 4. macOS 提示「无法验证开发者」或 Windows 弹出 SmartScreen 怎么办？
+
+预发布版本 `v0.4.0-beta.6` 的 macOS 包采用 ad-hoc 签名（未经过 Apple 公证），Windows NSIS 包暂未代码签名。请**先核验下载页的 `SHA256SUMS.txt` 哈希一致**，再通过系统安全设置放行。如果你更介意系统弹窗，优先用 npm 命令行版本：
+
+```bash
+npm install -g flock-hub
+```
+
+### 5. `v0.4.0-beta.6` 和稳定版 `v0.3.6` 怎么选？
+
+- **求稳 / 第一次体验**：直接 `npm install -g flock-hub`（默认拉稳定版 `v0.3.6`），或者下 GitHub Stable Release。
+- **想体验最新特性（v7 记忆、Iroh 按需模块、最新门禁）**：去 [下载页](/download/) 下 `v0.4.0-beta.6`。
+
+### 6. 我怎么彻底停掉它？
+
+- 临时暂停所有派发：`flock pause`
+- 停止后台服务：`flock service stop`（具体子命令以 `flock service --help` 为准）
+- 还原所有 AI 客户端配置：`flock rollback all`

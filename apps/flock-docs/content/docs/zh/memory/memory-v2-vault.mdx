@@ -1,0 +1,33 @@
+---
+title: Memory v2 与 Markdown Vault
+description: "通过 flock_memory 在 1000 token 内为新会话加载背景，并用可读的 Markdown 笔记库持久化团队与个人决策。"
+---
+
+如果说 SessionGraph v7 是「查过去发生过什么」，**Memory v2 Markdown Vault** 就是「把真正值得长期记住的偏好、架构决策和踩坑结论整理成干净的 `.md` 文件」。
+
+<ToolBadge name="flock_memory" badge="1000 tokens 预算" gate="支持 if_match 条件写" />
+
+## 两大核心能力
+
+### 1. 千 Token 级渐进式上下文加载
+
+为刚开启的新会话注入刚好够用的历史记忆（目标控制在 `1000` tokens 以内）：
+- **L1 索引**：返回轻量卡片或关键词命中。
+- **L2 时间线**：按时间排序最近进展。
+- **L3 细节**：展开折叠后的工具摘要。
+- **L4 原文证据**：按需取单条事件及可选前后窗口。
+
+### 2. 本地 Markdown Vault 管理
+
+所有笔记以标准可读的 Markdown 文件存放在 `<flock_home>/memory/` 下——哪怕哪天不用 Flock 了，你也可以直接用 VS Code、Obsidian 或记事本打开它们。
+
+| 操作 (`operation`) | 用途 | 并发安全提示 |
+| --- | --- | --- |
+| `vault_list` | 列出 Vault 目录里的所有记忆条目 | 只读 |
+| `vault_save` | 新建或更新一条 Markdown 记忆笔记 | 建议传 `if_match` 避免多端覆盖彼此改动 |
+| `vault_delete` | 删除指定笔记 | 同样支持条件检查 |
+| `vault_consolidate` | 整理归并碎片化记忆 | **强烈建议先传 `dry_run=true` 预览合并结果** |
+
+<Aside type="tip" title="小白怎么用最省心？">
+  你不需要手动维护这些文件！直接跟 AI 说：**"把刚才我们确认的部署规则存进 Flock 记忆"**，或者新开对话时说：**"先用 Flock 记忆加载一下这个项目最近的重要决策"** 就行。
+</Aside>

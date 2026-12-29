@@ -1,0 +1,5 @@
+{
+  "title": "CLI 命令手册",
+  "defaultOpen": true,
+  "pages": ["overview", "setup-and-daemon", "collaboration-and-ops"]
+}

@@ -1,0 +1,60 @@
+---
+title: 消息、发现与房间工具
+description: "详解 flock_roster、flock_list_sessions、flock_send、flock_wait_inbox、flock_room_history 与 flock_report_status 的参数与最佳实践。"
+---
+
+这 6 个工具构成 Flock 最基础的多端沟通闭环：先发现 → 再派发 → 异步等待回执。
+
+<ToolBadge name="flock_roster" badge="只读" />
+
+列出所有已注册节点（本地 9 端、已配对的远端联邦节点如 `win:claude`，以及自定义节点），返回：
+- `online` 状态、别名与能力标签
+- 入站模式：`push_gui` / `push_cli` / `pull_inbox`
+- 权限位：`can_be_called`、`can_initiate`、`allow_new_session`、`allow_reuse_session`、`max_autonomous_hops`
+- `global_paused` 全局熔断状态
+
+<ToolBadge name="flock_list_sessions" badge="只读" />
+
+查询指定 `peer_id`（支持别名）的会话与已注册 IDE 项目工作区：
+- 参数：`peer_id`（必填）、`workspace_path?`、`query?`、`run_state?`（`idle` / `busy` / `waiting_approval` / `offline`）、`limit?`（默认 `25`，上限 `200`）
+- 时间戳单位：`updated_at` 为 **Unix 秒**。
+
+<ToolBadge name="flock_send" badge="非阻塞" />
+
+向一个或多个目标发送非阻塞消息，并写入指定或新建的 Room：
+
+```json
+{
+  "from_peer": "antigravity",
+  "from_session": "conv-id",
+  "room_id": "room-optional",
+  "room_title": "审查记忆系统 v7",
+  "reply_to": "msg-id-optional",
+  "targets": [
+    {
+      "peer_id": "dsh",
+      "session_strategy": { "kind": "existing", "session_id": "sess-123", "fallback_to_new": true }
+    }
+  ],
+  "content": "请复核 SQLite 到 Markdown Vault 同步路径的并发安全性。"
+}
+```
+
+- 目标支持 `peer_id` / 别名；仅当入站发起方为 `human` 或未注册远端时才使用 `"peer_id": "human"`。
+- 返回 `message_id` 可直接作为 `flock_wait_inbox` 的 `after_message_id` 游标，杜绝快速回执漏收。
+
+<ToolBadge name="flock_wait_inbox" badge="1–1800s" />
+
+全端统一的异步等待工具：
+- **等 Goal 进展**：传入 `goal_id`（可搭配 `create` 返回的 `wait_cursor`）。
+- **等 Room 回复**：传入 `room_id` + 可选 `after_message_id`。已消费的房间消息会自动去重，不会在 `Stop` 钩子重复投递。
+- **原生收件箱唤醒**（Antigravity）：省略 `goal_id` 和 `room_id`，传 `session_id` 进入原生后台唤醒（默认 `300s`，最高 `1800s`）。
+- **超时保护**：返回 `timed_out: true` 时检查 `status_snapshot`（`room_peers`、`active_goals`、`hint`）；如果对方仍处于 `busy` / `running`，安全重新挂起即可。
+
+<ToolBadge name="flock_room_history" badge="只读" />
+
+按 `room_id` 读取最近消息历史与房间元数据（`limit?` 默认 `50`）。
+
+<ToolBadge name="flock_report_status" badge="兜底" />
+
+在生命周期钩子未启用时手动上报当前会话状态：`peer_id`、`session_id`、`run_state`、可选 `title` / `workspace_path` / `summary`。

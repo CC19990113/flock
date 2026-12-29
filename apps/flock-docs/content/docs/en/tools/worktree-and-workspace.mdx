@@ -1,0 +1,45 @@
+---
+title: "CoW Worktrees & Remote Projections"
+description: "Parallel isolation with flock_worktree (APFS/Linux copy-on-write Git worktrees) and flock_workspace (BLAKE3 remote sandboxes)."
+---
+
+Isolate parallel agents locally with **`flock_worktree`** and across paired machines with **`flock_workspace`**.
+
+## 1. Local CoW Git Worktrees: `flock_worktree`
+
+<ToolBadge name="flock_worktree" badge="Added on master" />
+
+Clones build artifacts via **macOS APFS `clonefile(2)`** or **Linux `FICLONE` reflink** (safely falling back to copy when unsupported) so parallel agents never contend on Cargo/build locks.
+
+| `operation` | CLI equivalent | Purpose |
+| --- | --- | --- |
+| `create` | `flock worktree create` | Create linked worktree + branch (`flock/<name>` default) |
+| `list` | `flock worktree list` | Filter by `repo_root`, `room_id`, or `goal_id` |
+| `status` | `flock worktree status` | Check dirty state, merge state, and disk usage |
+| `merge` | `flock worktree merge` | Merge committed changes (supports `ff_only`) |
+| `remove` | `flock worktree remove` | Remove worktree (`keep_branch` / `force`) |
+| `gc` | `flock worktree gc` | Preview (`dry_run=true`) or bulk-prune expired worktrees |
+
+### Repository Config `.flock-worktree.toml`
+
+```toml
+base_ref = "main"
+artifact_mode = "cow"
+
+[artifacts]
+target = "cow"
+dist = "skip"
+"out/cache" = "shared"
+```
+
+Modes: `cow` (default), `symlink`, `shared`, `skip`. Auto-discovers `target`, `node_modules`, `.venv`, `venv`, `.next`, `.nuxt`, `.turbo`, `.build`, `.gradle`, `dist`, `apps/*/node_modules`, and `packages/*/node_modules`.
+
+<Aside type="caution" title="Untracked build artifacts">
+  Git source checkouts exclude uncommitted edits, but **artifact directories may contain untracked files**. Pass `no_artifacts: true` if you need clean Git content only.
+</Aside>
+
+## 2. Remote Workspace Projections: `flock_workspace`
+
+<ToolBadge name="flock_workspace" badge="BLAKE3" gate="apply / rollback / cleanup admin-only" />
+
+Syncs local workspaces to isolated sandboxes on paired remote hubs with a hard secret deny-list, BLAKE3 content-addressed manifests, pre-apply backups, and whole-batch abort on conflict. Operations: `preview`, `seed`, `status`, `diff`, `apply`, `rollback`, `storage`, `cleanup`.

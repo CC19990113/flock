@@ -1,0 +1,53 @@
+---
+title: Messaging, Discovery & Room Tools
+description: "Reference for flock_roster, flock_list_sessions, flock_send, flock_wait_inbox, flock_room_history, and flock_report_status."
+---
+
+These 6 tools form Flock's core handoff loop: discover → dispatch → wait asynchronously.
+
+<ToolBadge name="flock_roster" badge="Read-only" />
+
+Lists all registered peers (9 local harnesses, paired remote peers like `win:claude`, custom peers), returning `online`, aliases, `inbound_mode` (`push_gui` / `push_cli` / `pull_inbox`), permissions (`can_be_called`, `can_initiate`, `allow_new_session`, `allow_reuse_session`, `max_autonomous_hops`), and `global_paused`.
+
+<ToolBadge name="flock_list_sessions" badge="Read-only" />
+
+Returns known sessions and registered IDE workspaces for `peer_id`:
+- Optional filters: `workspace_path`, `query`, `run_state` (`idle` / `busy` / `waiting_approval` / `offline`), `limit` (default `25`, max `200`).
+- `updated_at` timestamps are in **Unix seconds**.
+
+<ToolBadge name="flock_send" badge="Non-blocking" />
+
+```json
+{
+  "from_peer": "antigravity",
+  "from_session": "conv-id",
+  "room_id": "room-optional",
+  "room_title": "Audit memory v7",
+  "reply_to": "msg-id-optional",
+  "targets": [
+    {
+      "peer_id": "dsh",
+      "session_strategy": { "kind": "existing", "session_id": "sess-123", "fallback_to_new": true }
+    }
+  ],
+  "content": "Review SQLite to Markdown Vault sync concurrency."
+}
+```
+
+- Pass `targets: [{ "peer_id": "human" }]` only when replying to `human` or an unregistered remote sender.
+- Use the returned `message_id` as `after_message_id` in `flock_wait_inbox` so fast replies are never missed.
+
+<ToolBadge name="flock_wait_inbox" badge="1–1800s" />
+
+- **Goal events**: pass `goal_id` (plus optional `wait_cursor` from `create`).
+- **Room replies**: pass `room_id` + optional `after_message_id` (deduplicates pending hook deliveries).
+- **Native wakeup** (Antigravity): omit `goal_id` and `room_id`, pass `session_id` (`300s` default, up to `1800s`).
+- On `timed_out: true`, inspect `status_snapshot` (`room_peers`, `active_goals`, `hint`) and re-arm if peers are still busy.
+
+<ToolBadge name="flock_room_history" badge="Read-only" />
+
+Fetch recent room history and metadata (`limit` defaults to `50`).
+
+<ToolBadge name="flock_report_status" badge="Fallback" />
+
+Manual status fallback when lifecycle hooks are disabled (`peer_id`, `session_id`, `run_state`, optional `title`, `workspace_path`, `summary`).

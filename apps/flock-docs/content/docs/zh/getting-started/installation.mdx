@@ -1,0 +1,57 @@
+---
+title: 安装与版本校验
+description: "通过桌面客户端（macOS / Windows）、独立 CLI、或 npm flock-hub 安装 Flock，并使用 SHA256SUMS.txt 校验完整性。"
+---
+
+Flock 提供三种安装路径：桌面客户端（内嵌本地控制台与后台守护进程）、独立 Rust CLI 二进制，以及 npm 包装包 `flock-hub`。
+
+<Aside type="note" title="预发布与稳定版区别">
+  - **预发布 `v0.4.0-beta.6`**：包含最新 SessionGraph v7、Memory v2、权限门禁与 Iroh 按需模块。macOS DMG/CLI 为 ad-hoc 签名（未公证）；Windows NSIS 为未签名安装包。
+  - **稳定版 `v0.3.6`**：GitHub Stable Release 与 npm `flock-hub` `latest` 标签均指向此版本。Windows 稳定版 MSI 也在此发布。
+</Aside>
+
+<Tabs>
+  <TabItem label="npm CLI（推荐快速体验）">
+    全局安装 `flock-hub`（默认拉取稳定版 `0.3.6`）并检查环境：
+
+    ```bash
+    npm install -g flock-hub
+    flock --version
+    flock doctor
+    ```
+
+    如需升级独立二进制版，可运行 `flock self-update --check` 检查 GitHub Releases 新版本。
+  </TabItem>
+  <TabItem label="macOS 桌面端 / CLI">
+    前往 [下载页](/download/) 获取对应架构资产：
+
+    - **Apple Silicon (arm64)**：`Flock_0.4.0-beta.6_aarch64.dmg` 或 `flock-v0.4.0-beta.6-aarch64-apple-darwin.tar.gz`
+    - **Intel (x64)**：`Flock_0.4.0-beta.6_x64.dmg` 或 `flock-v0.4.0-beta.6-x86_64-apple-darwin.tar.gz`
+
+    因预发布包未经过 Apple 公证，首次打开如遇 Gatekeeper 提示，请在确认 SHA-256 校验通过后按系统安全设置放行。
+  </TabItem>
+  <TabItem label="Windows / Linux">
+    - **Windows (x64)**：桌面安装 `Flock_0.4.0-beta.6_x64-setup.exe`（NSIS），命令行使用 `flock-v0.4.0-beta.6-x86_64-pc-windows-msvc.zip`。
+    - **Linux (x64 / arm64)**：适合无头服务器、WSL 或 CI 节点，下载对应 `flock-v0.4.0-beta.6-*-unknown-linux-gnu.tar.gz`。
+  </TabItem>
+</Tabs>
+
+## SHA-256 完整性校验
+
+从 GitHub Releases 下载后，务必使用同目录的 `SHA256SUMS.txt` 核验哈希：
+
+```bash
+curl -fsSLO https://github.com/CC19990113/flock/releases/download/v0.4.0-beta.6/SHA256SUMS.txt
+# macOS
+shasum -a 256 -c SHA256SUMS.txt --ignore-missing
+# Linux
+sha256sum -c SHA256SUMS.txt --ignore-missing
+```
+
+## 下一步
+
+<LinkCard
+  title="5 分钟完成首次双端接力"
+  description="运行 flock init --dry-run、接入本地 Harness、发起第一次 flock_send 协作。"
+  href="/docs/getting-started/quickstart/"
+/>

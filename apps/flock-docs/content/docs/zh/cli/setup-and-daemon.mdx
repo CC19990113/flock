@@ -1,0 +1,45 @@
+---
+title: 初始化、守护进程与诊断命令
+description: "详解 flock init、daemon、service、web、self-update、detect、apply、rollback、status 与 doctor 的常用参数。"
+---
+
+这组命令负责把 Flock 装好、跑起来、体检、以及随时安全撤回。
+
+## `flock init` — 一键初始化
+
+自动检测本机已安装的 AI Harness、写入零干扰守护后的 MCP 配置、启动后台服务并跑一遍 `doctor`。
+
+```bash
+flock init --dry-run      # 仅预览检测结果与计划改动，不改文件也不启服务
+flock init                # 交互式一键完成接入
+flock init --yes          # 非交互模式，自动接入全部已检测到端
+flock init --no-service   # 只写配置，不安装/启动后台系统服务
+```
+
+## `flock daemon` & `flock service` — 守护进程管理
+
+- `flock daemon`：在前台直接运行 HTTP / WebSocket / MCP 守护进程（默认绑定 `127.0.0.1:47200` 或 `$FLOCK_ADDR`）。
+- `flock service`：管理后台系统服务（macOS `launchd`、Linux `systemd --user`、Windows `schtasks`）。运行 `flock service --help` 查看 `install` / `start` / `stop` / `status` 等子命令。
+
+## `flock web`（别名 `ui`）— 本地可视化控制台
+
+打开内嵌在 `flockd` 中的仅限回环地址（loopback-only）Web 控制台：
+
+```bash
+flock web               # 自动拉起服务（若未运行）并在浏览器打开
+flock web --print-url   # 只打印一次性引导 URL，不自动弹浏览器
+flock web --no-start    # 如果本地守护进程未运行，直接报错退出
+```
+
+## `flock detect` / `apply` / `rollback` / `doctor`
+
+| 命令 | 作用 |
+| --- | --- |
+| `flock detect` | 检测本机已安装哪些客户端以及当前的 Flock 接入状态 |
+| `flock apply <target>` | 为指定端（或 `all`）写入适配器接线（Zero-Interference 守护） |
+| `flock rollback <target>` | 从自动备份中回滚指定端（或 `all`）的改动 |
+| `flock doctor` | 全面体检安装状态、备份完整性与零干扰边界 |
+| `flock status` | 查询实时 `flockd` 守护进程状态 |
+| `flock self-update --check` | 检查 GitHub Releases 是否有新版独立 CLI（去掉 `--check` 执行升级） |
+
+支持的 `<target>`：`all`、`antigravity`、`dsh` / `dsh-desktop`、`chatgpt` / `codex`、`claude`、`grok` / `cursor`、`codebuddy-cn` / `buddycn`、`zcode` / `zc`、`qoder` / `qodercli`、`kimi` / `kimi-code`。

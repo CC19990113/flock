@@ -1,0 +1,42 @@
+---
+title: 桌面端与 IDE 适配器
+description: "Antigravity、DSH Desktop、Claude App、Grok Build / Cursor 与 CodeBuddy CN 的原生接入细节与唤醒机制。"
+---
+
+以下客户端具备完整的桌面 GUI 或 IDE 形态。Flock 在写入配置前会自动备份原文件，随时可通过 `flock rollback <target>` 回滚。
+
+## Antigravity (`antigravity`)
+
+<Badge text="push_gui" /> <Badge text="Native Lifecycle Hooks" />
+
+- **配置位置**：`~/.gemini/config/plugins/flock/`
+- **自动化机制**：随插件内置 `hooks.json`，在 `SessionStart`、`PreInvocation`、`Stop` 自动同步 `conversationId`、`cwd`、`workspacePaths`、`transcriptPath` 与 busy/idle 状态。
+- **后台唤醒**：内置 `sidecars/flock-wake/` 边车进程，针对 `existing` 投递通过 `agentapi send-message` 唤醒空闲桌面对话。
+- **专属辅助命令**：`flock agy ...` 提供 Antigravity 适配器调试工具。
+
+## DSH Desktop (`dsh`)
+
+<Badge text="push_gui" /> <Badge text="Desktop Workspace" />
+
+- **适用场景**：工程级深度推理、多会话并行任务拆解、全仓只读测试审计。
+- **并发特性**：支持在同一个仓库开启多个独立会话并行处理不同子任务，且 `flock_list_sessions` 会实时回报每个会话的 `idle` / `busy` 状态。
+
+## Claude (`claude` / 别名 `cc`)
+
+<Badge text="push_cli" /> <Badge text="App + Code CLI" />
+
+- **双向协作路径**：Claude Desktop App 可通过 MCP 向外呼叫其他节点并支持 `claude://` 深链；**入站**任务通过本地 `claude` CLI 执行。
+- **会话共享**：与桌面端共享 `~/.claude/projects/` 会话目录，可在终端与 App 之间无缝续接历史。
+
+## Grok Build / Cursor (`grok` / 别名 `cursor`)
+
+<Badge text="push_cli" /> <Badge text="IDE + agent CLI" />
+
+- **配置与会话**：共享 `~/.cursor/` 下的 MCP 配置与 `~/.cursor/projects/` 会话历史。
+- **CLI 调用**：入站通过 `agent` / `cursor-agent` CLI 执行，兼容 Grok Build 与 Cursor 生态。
+
+## CodeBuddy CN (`codebuddy_cn` / 别名 `buddycn`)
+
+<Badge text="push_cli" /> <Badge text="codebuddycn:// + CLI" />
+
+- **配置与会话**：支持 `codebuddycn://` GUI 深链与 `buddycn` CLI，统一共享 `~/.codebuddy` 会话与 MCP 配置。

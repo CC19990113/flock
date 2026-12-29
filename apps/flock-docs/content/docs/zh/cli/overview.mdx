@@ -1,0 +1,44 @@
+---
+title: CLI 命令手册总览
+description: "Flock 命令行全局参数、返回格式与全部子命令分组速查。"
+---
+
+`flock` CLI 是所有安装方式的核心入口。无论你是新手想一键初始化，还是进阶玩家想写自动化脚本，都可以通过它直接控制本机守护进程、房间、任务、记忆、工作区与跨机联邦。
+
+## 全局参数
+
+| 参数 | 作用 | 默认值 |
+| --- | --- | --- |
+| `--addr <URL>` | 覆盖 `flockd` HTTP 基础地址 | `http://$FLOCK_ADDR` 或 `http://127.0.0.1:47200` |
+| `--json` | 输出结构化 JSON（适合 `jq` 与脚本集成） | 关闭（人类可读文本） |
+| `--help` / `--version` | 查看帮助或版本信息 | — |
+
+## 全部子命令分组
+
+<CardGrid>
+  <LinkCard
+    title="初始化、守护进程与诊断"
+    description="init、daemon、service、web (ui)、self-update、status、detect、apply、rollback、doctor。"
+    href="/docs/cli/setup-and-daemon/"
+  />
+  <LinkCard
+    title="协作、工作区与运维排查"
+    description="peers、rooms、deliveries、search、sessiongraph、send、wait-inbox、goal、mcp、skill、worktree、workspace、pause/resume/sleep/wake。"
+    href="/docs/cli/collaboration-and-ops/"
+  />
+  <LinkCard
+    title="跨机联邦、中继与云桥接"
+    description="federation、cloud-bridge 与独立盲 WSS relay 命令。"
+    href="/docs/federation/iroh-and-relay/"
+  />
+</CardGrid>
+
+## 最常用的 5 条日常命令
+
+```bash
+flock init --dry-run   # 预览本机可接入的 AI 工具（零修改）
+flock doctor           # 一键体检（安装、备份、零干扰）
+flock web              # 打开本机可视化控制台
+flock peers            # 查看所有在线节点
+flock pause / resume   # 全局急停 / 恢复
+```

@@ -1,0 +1,36 @@
+---
+title: CloudPull Bridge, Security & Signing
+description: "Connect cloud agents via flock cloud-bridge and review Flock's capability gates, secret protections, and release-signing boundaries."
+---
+
+## CloudPull & `flock cloud-bridge`
+
+For cloud or sandboxed agents without inbound ports:
+
+```bash
+flock federation token create --preset cloud-peer
+FLOCK_CLOUD_TOKEN="<token>" flock cloud-bridge
+```
+
+The peer connects outbound via `pull_inbox` and appears natively in `flock_roster`.
+
+## Default Security Boundaries
+
+| Surface | Default Guardrail |
+| --- | --- |
+| **Web Console** | Loopback-only binding + one-time bootstrap URL |
+| **Federation Inbound** | Off by default; Bearer token + scopes + `allowed_hosts` when enabled |
+| **Goal Verification** | `approve` / `skip_verify` restricted to human/admin |
+| **Workspace Sync** | Hard secret deny-list + BLAKE3 manifests + pre-image backups |
+| **API Keys & Models** | Zero-Interference: never read, proxied, or overwritten |
+| **Kill Switch** | `flock pause` halts all outbound deliveries instantly |
+
+## Release-Signing Trust Boundary
+
+<Aside type="caution" title="Current signing status">
+  - **`v0.4.0-beta.6` pre-release**: macOS DMG/CLI are ad-hoc signed (**not notarized**); Windows NSIS is **unsigned**.
+  - Always verify downloads against `SHA256SUMS.txt` from the matching release.
+  - Stable GitHub Release & npm `flock-hub` `latest` remain **`v0.3.6`**.
+</Aside>
+
+See repository docs (`docs/federation-protocol.md`, `docs/operations-runbook.md`, `docs/cloud-bridge.md`, `docs/release-signing.md`) for full operational specifications.

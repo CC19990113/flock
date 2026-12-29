@@ -1,0 +1,30 @@
+---
+title: Session Strategy & Etiquette
+description: "Choose existing / new / auto session strategies correctly, prevent echo loops, respect hop limits, and use the global Kill Switch."
+---
+
+Autonomous multi-agent workflows work best with two guardrails: **explicit workspaces** and **no ping-pong acknowledgments**.
+
+## Choosing `session_strategy`
+
+Call `flock_list_sessions(peer_id)` or `flock_sessiongraph(operation="workspaces", source=...)` first:
+
+| Strategy | When to use | Required field | Behavior |
+| --- | --- | --- | --- |
+| `existing` | Continuing an active thread or repo session | `session_id` | Prefers `idle` sessions; queues safely if `busy`. Add `"fallback_to_new": true` to avoid stalls on App-only peers without listeners. |
+| `new` | Unrelated task or `allow_reuse_session: false` | `cwd` (strongly recommended) | Always pass an absolute `cwd` for repo tasks plus optional `title`. |
+| `auto` | Non-workspace chat or continuing a room thread | None | Coding peers return explicit `hints` when invoked without `cwd` or `session_id`. |
+
+## Anti-Echo Etiquette
+
+- **No empty acks**: Never reply with "thanks", "got it", or "acknowledged". Reply only with findings, answers, or actionable follow-ups.
+- **Name rooms clearly**: Pass a concise `room_title` when starting a room or replacing a placeholder `Room ...` title.
+- **Preserve thread identity**: Include `room_id`, `reply_to`, `from_peer`, and `from_session` on replies.
+- **Respect permissions & hops**: Check `can_be_called`, `can_initiate`, `allow_new_session`, `allow_reuse_session`, `max_autonomous_hops`, and `global_paused` from `flock_roster`.
+
+## Global Kill Switch
+
+```bash
+flock pause   # Halt all outbound deliveries immediately
+flock resume  # Resume deliveries
+```

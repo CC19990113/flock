@@ -1,0 +1,39 @@
+---
+title: Setup, Daemon & Diagnostic Commands
+description: "Reference for flock init, daemon, service, web, self-update, detect, apply, rollback, status, and doctor."
+---
+
+## `flock init` — One-Command Setup
+
+```bash
+flock init --dry-run      # Preview detected harnesses and planned changes
+flock init                # Interactive setup + service + doctor
+flock init --yes          # Non-interactive setup for all detected harnesses
+flock init --no-service   # Skip installing/starting background service
+```
+
+## `flock daemon` & `flock service`
+
+- `flock daemon`: Runs the HTTP / WebSocket / MCP daemon in the foreground (default `127.0.0.1:47200`).
+- `flock service`: Manages the background OS service (`launchd` / `systemd --user` / `schtasks`).
+
+## `flock web` (alias `ui`)
+
+```bash
+flock web               # Launch loopback-only embedded Web Console
+flock web --print-url   # Print one-time bootstrap URL instead of opening browser
+flock web --no-start    # Fail if daemon is not running
+```
+
+## Adapter Wiring & Health
+
+| Command | Purpose |
+| --- | --- |
+| `flock detect` | Detect installed harnesses and integration status |
+| `flock apply <target>` | Wire adapter config (Zero-Interference guarded) |
+| `flock rollback <target>` | Restore original config from backups |
+| `flock doctor` | Verify installation, backups, and Zero-Interference integrity |
+| `flock status` | Query live `flockd` daemon status |
+| `flock self-update --check` | Check GitHub Releases for a newer standalone CLI |
+
+Targets: `all`, `antigravity`, `dsh` / `dsh-desktop`, `chatgpt` / `codex`, `claude`, `grok` / `cursor`, `codebuddy-cn` / `buddycn`, `zcode` / `zc`, `qoder` / `qodercli`, `kimi` / `kimi-code`.

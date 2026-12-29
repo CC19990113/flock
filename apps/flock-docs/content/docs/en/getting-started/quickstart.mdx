@@ -1,0 +1,100 @@
+---
+title: "Quick Start: First Handoff in 5 Minutes"
+description: "Beginner-friendly walkthrough from flock init --dry-run to your first multi-agent task using plain English prompts — plus how to inspect and pause."
+---
+
+You do not need to know MCP, JSON, or Rust. Follow these 5 steps to run your first two-agent handoff locally.
+
+<Steps>
+  <ol>
+    <li>
+      <strong>Preview detected tools (no files modified)</strong>
+
+      ```bash
+      flock init --dry-run
+      ```
+    </li>
+    <li>
+      <strong>Run one-command setup and diagnostics</strong>
+
+      Flock backs up original configs, wires installed harnesses safely, starts the background service (`launchd` / `systemd --user` / `schtasks`), and runs `doctor`:
+
+      ```bash
+      flock init
+      flock doctor
+      ```
+
+      For headless servers or CI containers, add `--no-service --yes`.
+    </li>
+    <li>
+      <strong>Open the loopback-only Web Console</strong>
+
+      ```bash
+      flock web
+      ```
+
+      Binds strictly to loopback (`http://127.0.0.1:47200` by default). Use `flock web --print-url` to copy the bootstrap URL manually.
+    </li>
+    <li>
+      <strong>Verify online peers from the terminal</strong>
+
+      ```bash
+      flock peers
+      flock status
+      ```
+    </li>
+    <li>
+      <strong>Start your first collaboration (pick any method)</strong>
+
+      <Tabs>
+        <TabItem label="Option A: Plain English">
+          Open any connected AI tool (Antigravity, Claude Code, DSH, etc.) and paste any of these:
+
+          - `"Use Flock to check which AI tools are online right now and whether they have idle sessions."`
+          - `"Use Flock to open a new DSH session in this repo and ask it to inspect why tests fail without editing code."`
+          - `"Use Flock to search the architecture decision we discussed in Claude last week."`
+
+          Your AI automatically calls the right Flock MCP tools behind the scenes.
+        </TabItem>
+        <TabItem label="Option B: CLI">
+          ```bash
+          flock send --to dsh --cwd /abs/path/to/your/repo "Please run a read-only test check and report root cause without editing code."
+          ```
+          Check `flock send --help` for exact flags in your installed version.
+        </TabItem>
+        <TabItem label="Option C: MCP JSON">
+          ```json
+          {
+            "from_peer": "antigravity",
+            "room_title": "Check test suite",
+            "targets": [
+              {
+                "peer_id": "dsh",
+                "session_strategy": {
+                  "kind": "new",
+                  "title": "Report test status",
+                  "cwd": "/abs/path/to/your/repo"
+                }
+              }
+            ],
+            "content": "Perform a read-only test audit and report root causes without editing code."
+          }
+          ```
+        </TabItem>
+      </Tabs>
+    </li>
+  </ol>
+</Steps>
+
+## How to Watch Progress or Stop Immediately
+
+| Goal | Command |
+| --- | --- |
+| Watch live rooms and tasks visually | `flock web` |
+| See why a message is still queued | `flock deliveries` |
+| **Emergency stop** all outbound deliveries | `flock pause` (resume with `flock resume`) |
+| **Undo every harness config change** | `flock rollback all` |
+
+<Aside type="caution" title="Common beginner pitfall">
+  When asking another AI tool to inspect or edit a repository, always tell it the **exact folder path** (or launch the prompt inside that workspace). Otherwise, the target harness may start in a temporary scratch directory.
+</Aside>

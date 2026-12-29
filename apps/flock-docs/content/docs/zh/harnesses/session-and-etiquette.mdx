@@ -1,0 +1,32 @@
+---
+title: 会话策略与多端协作礼仪
+description: "正确选择 existing / new / auto 会话策略、防回声原则、最大跳数限制与全局熔断开关。"
+---
+
+多 Agent 自治协作最怕两件事：**派错目录**和**互相道谢死循环**。Flock 在协议层与最佳实践层都设计了明确的护栏。
+
+## 三种 `session_strategy` 怎么选
+
+在调用 `flock_send` 前，先用 `flock_list_sessions(peer_id)` 或 `flock_sessiongraph(operation="workspaces", source=...)` 确认工作区与会话状态：
+
+| 策略 | 适用场景 | 必填字段 | 行为说明 |
+| --- | --- | --- | --- |
+| `existing` | 继续同一话题或同仓库进行中的会话 | `session_id` | 优先选 `idle` 会话；若目标 `busy` 则进防抖队列。可加 `"fallback_to_new": true` 防止纯 App 节点无监听器时卡住。 |
+| `new` | 全新无关任务、或 `allow_reuse_session: false` | `cwd`（强烈推荐） | 为仓库任务**务必传 `cwd` 绝对路径**，可选 `title` 命名新会话。 |
+| `auto` | 纯聊天、或延续已有房间线程 | 无 | 若对编码端裸用 `auto`，`flock_send` 会在响应 `hints` 中提醒缺少工作区信息。 |
+
+## 协作防回声礼仪
+
+- **禁止空洞回执**：收到对方汇报后不要回复「谢谢」「收到」「OK」。只在有新结论、可执行问题或补充上下文时才回消息。
+- **命名房间标题**：创建新房间或遇到占位标题 `Room ...` 时，在 `flock_send` 中传入简洁的 `room_title`（例如 `"排查构建失败"`）。
+- **保持线程身份**：回复时务必带上 `room_id`、`reply_to`（原消息 ID）、`from_peer` 和 `from_session`，确保回执路由精准回到发起会话。
+- **尊重权限位与跳数限制**：`flock_roster` 返回每个节点的 `can_be_called`、`can_initiate`、`allow_new_session`、`allow_reuse_session` 和 `max_autonomous_hops`；遇到 `global_paused: true` 或拒绝时立即停止并汇报人类，不要循环重试。
+
+## 全局熔断开关（Kill Switch）
+
+随时可用一行命令冻结或恢复所有出站投递：
+
+```bash
+flock pause   # 激活全局 Kill Switch，暂停一切出站投递
+flock resume  # 恢复正常投递
+```

@@ -1,0 +1,27 @@
+---
+title: SessionGraph v7 Cross-Harness Search
+description: "L1–L4 progressive disclosure search across 10 sources so any agent recalls prior decisions, errors, and modified files within a tight token budget."
+---
+
+<ToolBadge name="flock_sessiongraph" badge="10 sources · default node=local" />
+
+Search historical sessions across `dsh`, `antigravity`, `chatgpt`, `claude`, `grok`, `codebuddy`, `kimi`, `qoder`, `zcode`, and `flock_rooms`.
+
+## L1–L4 Progressive Disclosure
+
+| Level | `operation` | Output | Token Cost |
+| --- | --- | --- | --- |
+| **L1** | `recall` / `search` (`mode="cards"`) | Compact BM25 + vector cards (`sessionId`, `startSeq`, `endSeq`) | Very low |
+| **L2** | `timeline` | Chronological session ordering | Low |
+| **L3** | `session` | Windowed slice with `fold_tools=true` and `max_chars` cap | Bounded |
+| **L4** | `event` | Exact evidence payload for `seq=eventSeq` | Single event |
+
+## Additional Operations & Routing
+
+- `trace` follows cross-harness lineage; `touched` lists modified files; `workspaces` lists registered IDE projects; `status` / `index` inspect or refresh the index.
+- `node="local"` (default) keeps search strictly local; `node="all"` explicitly fans out across enabled online hubs.
+
+```bash
+flock search "migration v7"
+flock sessiongraph --help
+```

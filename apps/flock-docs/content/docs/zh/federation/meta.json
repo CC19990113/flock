@@ -1,0 +1,5 @@
+{
+  "title": "跨机联邦与安全",
+  "defaultOpen": true,
+  "pages": ["iroh-and-relay", "cloud-bridge-and-security"]
+}
