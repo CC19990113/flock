@@ -53,13 +53,41 @@ async fn validate_and_enqueue_inner(
         ));
     }
 
-    let raw_from_peer = req
+    let explicit_from_peer = req
         .from_peer
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty());
+    let inferred_from_session_peer = if explicit_from_peer.is_none() {
+        req.from_session.as_deref().and_then(|sid| {
+            let room_hint = req
+                .room_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            state
+                .store
+                .find_unique_peer_by_session(sid, room_hint)
+                .ok()
+                .flatten()
+        })
+    } else {
+        None
+    };
+    if let Some(ref inferred) = inferred_from_session_peer {
+        tracing::info!(
+            inferred_peer = %inferred,
+            from_session = ?req.from_session,
+            room_id = ?req.room_id,
+            "inferred missing from_peer from from_session"
+        );
+    }
+    let raw_from_peer = explicit_from_peer
+        .or(inferred_from_session_peer.as_deref())
         .unwrap_or("human");
-    let is_human = raw_from_peer.eq_ignore_ascii_case("human");
+    let is_human = flock_core::normalize_peer_alias(raw_from_peer).as_deref() == Some("human");
+    let is_system_goal =
+        raw_from_peer == crate::goal::GOAL_SYSTEM_PEER || raw_from_peer == "goal-system";
 
     let (from_peer, caller_profile) = if !is_human {
         let p = state.store.resolve_peer(raw_from_peer)?;
@@ -291,19 +319,19 @@ async fn validate_and_enqueue_inner(
     let now_ms = now_unix_ms();
 
     // Compute autonomous hop count (reset across quiet inter-round gaps so multi-round rooms never brick)
-    let latest_room_msg = if !is_human {
+    let latest_room_msg = if !is_human && !is_system_goal {
         state.store.list_room_messages(&room.id, 1)?.pop()
     } else {
         None
     };
     let hop_count = compute_autonomous_hop_count(
-        is_human,
+        is_human || is_system_goal,
         now_ms,
         parent_msg.as_ref(),
         latest_room_msg.as_ref(),
     );
 
-    let recent_msgs = if !is_human {
+    let recent_msgs = if !is_human && !is_system_goal {
         state.store.list_room_messages(&room.id, 12)?
     } else {
         Vec::new()
@@ -392,6 +420,7 @@ async fn validate_and_enqueue_inner(
         }
 
         if !is_human
+            && !is_system_goal
             && let Some(ref allowed) = target_peer.permissions.allowed_callers
         {
             let caller_allowed = allowed.iter().any(|c| {
@@ -410,7 +439,7 @@ async fn validate_and_enqueue_inner(
             }
         }
 
-        if !is_human {
+        if !is_human && !is_system_goal {
             let max_hops = caller_profile
                 .as_ref()
                 .map(|c| {
@@ -477,7 +506,7 @@ async fn validate_and_enqueue_inner(
         }
 
         // Echo guard for autonomous peers
-        if !is_human && !normalized_content.is_empty() {
+        if !is_human && !is_system_goal && !normalized_content.is_empty() {
             let is_echo = recent_msgs.iter().any(|m| {
                 (now_ms - m.created_at) <= ECHO_GUARD_WINDOW_MS
                     && m.content.trim() == normalized_content
@@ -936,7 +965,10 @@ fn sanitize_sender_session(
     room_id: &str,
     recent_msgs: &[ChatMessage],
 ) -> Option<String> {
-    if from_peer.eq_ignore_ascii_case("human") || from_peer == "goal-system" {
+    if from_peer.eq_ignore_ascii_case("human")
+        || from_peer == crate::goal::GOAL_SYSTEM_PEER
+        || from_peer == "goal-system"
+    {
         return raw_from_session
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -3553,5 +3585,101 @@ mod tests {
             Some("app-only-idle")
         );
         assert!(resp.hints.iter().any(|h| h.contains("waiting_idle")));
+    }
+
+    #[tokio::test]
+    async fn validate_and_enqueue_infers_peer_from_session_and_supports_flock_goal_system_sender() {
+        let store = FlockStore::open_in_memory().unwrap();
+        let state = HubState::new(store);
+        for (id, allowed_callers, max_hops) in [
+            ("chatgpt", None, 4),
+            ("restricted", Some(vec!["chatgpt".to_string()]), 1),
+        ] {
+            state
+                .store
+                .upsert_peer(&PeerProfile {
+                    id: id.into(),
+                    display_name: id.into(),
+                    aliases: vec![],
+                    harness_kind: flock_core::HarnessKind::DshDesktop,
+                    capabilities: vec![],
+                    description: String::new(),
+                    endpoint: PeerEndpoint::Local,
+                    permissions: flock_core::PeerPermissions {
+                        allowed_callers,
+                        max_autonomous_hops: max_hops,
+                        ..Default::default()
+                    },
+                })
+                .unwrap();
+        }
+        state
+            .store
+            .upsert_session(&SessionRef {
+                peer_id: "chatgpt".into(),
+                session_id: "sid-chatgpt-q".into(),
+                title: None,
+                workspace_path: None,
+                run_state: RunState::Idle,
+                updated_at: 1,
+                summary: None,
+                stalled: false,
+                busy_since: None,
+            })
+            .unwrap();
+
+        // Missing from_peer + unique from_session infers `chatgpt` instead of `human`.
+        let inferred = validate_and_enqueue(
+            &state,
+            SendMessageRequest {
+                from_peer: None,
+                from_session: Some("sid-chatgpt-q".into()),
+                room_id: Some("room-infer".into()),
+                room_title: None,
+                targets: vec![TargetRoute {
+                    peer_id: "restricted".into(),
+                    session_strategy: SessionStrategy::Auto,
+                }],
+                content: "inferred sender".into(),
+                reply_to: None,
+                attachments: None,
+            },
+        )
+        .await
+        .unwrap();
+        let msg = state
+            .store
+            .get_message(&inferred.message_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(msg.from_peer, "chatgpt");
+        assert_eq!(msg.hop_count, 1);
+
+        // `flock-goal` system sender bypasses allowed_callers / max_hops and is never recorded as `human`.
+        let goal_resp = validate_and_enqueue(
+            &state,
+            SendMessageRequest {
+                from_peer: Some(crate::goal::GOAL_SYSTEM_PEER.into()),
+                from_session: None,
+                room_id: Some("room-infer".into()),
+                room_title: None,
+                targets: vec![TargetRoute {
+                    peer_id: "restricted".into(),
+                    session_strategy: SessionStrategy::Auto,
+                }],
+                content: "[Goal Attention: needs_input] check".into(),
+                reply_to: Some(inferred.message_id.clone()),
+                attachments: None,
+            },
+        )
+        .await
+        .unwrap();
+        let goal_msg = state
+            .store
+            .get_message(&goal_resp.message_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(goal_msg.from_peer, crate::goal::GOAL_SYSTEM_PEER);
+        assert_eq!(goal_msg.hop_count, 0);
     }
 }

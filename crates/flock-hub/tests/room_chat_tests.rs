@@ -666,3 +666,55 @@ async fn broadcast_checks_every_member_before_enqueue_and_honors_cloud_opt_in() 
         .unwrap();
     assert_eq!(sent.deliveries.len(), 2);
 }
+
+#[tokio::test]
+async fn admin_post_message_honors_x_flock_peer_and_rejects_federation_role() {
+    let state = hub();
+    let room = state
+        .store
+        .create_room(None, &["alpha".into(), "beta".into()], None, None)
+        .unwrap();
+
+    // Admin with x-flock-peer header and omitted from_peer must NOT default to human.
+    let mut req = message(&room.id);
+    req.from_peer = None;
+    let Json(sent) = post_message(
+        State(state.clone()),
+        Extension(AuthRole::Admin),
+        peer_headers(" @ALPHA-alias "),
+        Json(req.clone()),
+    )
+    .await
+    .map_err(|e| e.0)
+    .unwrap();
+    let stored = state.store.get_message(&sent.message_id).unwrap().unwrap();
+    assert_eq!(stored.from_peer, "alpha");
+
+    // Admin with explicit scoped room endpoint and x-flock-peer header also resolves sender.
+    let mut scoped_req = req.clone();
+    scoped_req.content = "Scoped planning update".into();
+    let Json(scoped) = post_room_message(
+        Path(room.id.clone()),
+        State(state.clone()),
+        Extension(AuthRole::Admin),
+        peer_headers("beta"),
+        Json(scoped_req),
+    )
+    .await
+    .map_err(|e| e.0)
+    .unwrap();
+    let stored_scoped = state.store.get_message(&scoped.message_id).unwrap().unwrap();
+    assert_eq!(stored_scoped.from_peer, "beta");
+
+    // Federation role is rejected outright.
+    let err = post_message(
+        State(state),
+        Extension(AuthRole::Federation),
+        HeaderMap::new(),
+        Json(req),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err.0, FlockError::PermissionDenied(_)));
+    assert_eq!(err.into_response().status(), StatusCode::FORBIDDEN);
+}

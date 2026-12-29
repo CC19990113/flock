@@ -3184,7 +3184,7 @@ pub async fn emit_goal_attention(
             .is_some_and(|s| s.run_state == RunState::Idle);
         if is_idle {
             let req = SendMessageRequest {
-                from_peer: Some("human".to_string()),
+                from_peer: Some(GOAL_SYSTEM_PEER.to_string()),
                 from_session: None,
                 room_id: Some(detail.goal.room_id.clone()),
                 room_title: None,

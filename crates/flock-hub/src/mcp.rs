@@ -121,10 +121,41 @@ pub fn build_mcp_service(
     )
 }
 
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_query_value(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_string())
+}
+
 fn resolve_peer_token(state: &HubState, raw: &str) -> String {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("human") {
-        return trimmed.to_string();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if flock_core::normalize_peer_alias(trimmed).as_deref() == Some("human") {
+        return "human".to_string();
     }
     state
         .store
@@ -137,27 +168,121 @@ fn resolve_peer_token(state: &HubState, raw: &str) -> String {
 
 fn caller_peer_from_ctx(state: &HubState, ctx: &RequestContext<RoleServer>) -> Option<String> {
     let parts = ctx.extensions.get::<http::request::Parts>()?;
-    if let Some(hdr) = parts
-        .headers
-        .get("x-flock-peer")
-        .and_then(|v| v.to_str().ok())
-    {
-        let trimmed = hdr.trim();
-        if !trimmed.is_empty() {
-            return Some(resolve_peer_token(state, trimmed));
+    let mut hdr_values = parts.headers.get_all("x-flock-peer").iter();
+    if let Some(first) = hdr_values.next() {
+        // Reject ambiguous multi-value or comma/whitespace-combined proxy headers.
+        if hdr_values.next().is_some() {
+            return None;
+        }
+        if let Ok(raw) = first.to_str() {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                if trimmed.trim_start_matches('@').is_empty()
+                    || trimmed
+                        .bytes()
+                        .any(|b| b == b',' || b.is_ascii_whitespace())
+                {
+                    return None;
+                }
+                return Some(resolve_peer_token(state, trimmed));
+            }
         }
     }
     if let Some(query) = parts.uri.query() {
         for pair in query.split('&') {
             if let Some((k, v)) = pair.split_once('=')
                 && k == "peer"
-                && !v.trim().is_empty()
             {
-                return Some(resolve_peer_token(state, v));
+                let decoded = percent_decode_query_value(v);
+                let trimmed = decoded.trim();
+                if !trimmed.is_empty() {
+                    return Some(resolve_peer_token(state, trimmed));
+                }
             }
         }
     }
     None
+}
+
+fn resolve_mcp_send_caller(
+    state: &HubState,
+    ctx: &RequestContext<RoleServer>,
+    params_from_peer: Option<&str>,
+    params_from_session: Option<&str>,
+    params_room_id: Option<&str>,
+) -> Result<String, ErrorData> {
+    let role = auth_role_from_ctx(ctx);
+    if role == AuthRole::Federation {
+        return Err(map_flock_err(flock_core::FlockError::PermissionDenied(
+            "MCP flock_send does not allow federation callers".into(),
+        )));
+    }
+    let transport_peer = caller_peer_from_ctx(state, ctx);
+    let param_peer = params_from_peer
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|raw| resolve_peer_token(state, raw));
+
+    match role {
+        AuthRole::Peer => {
+            if transport_peer
+                .as_deref()
+                .is_some_and(|p| p.eq_ignore_ascii_case("human"))
+                || param_peer
+                    .as_deref()
+                    .is_some_and(|p| p.eq_ignore_ascii_case("human"))
+            {
+                return Err(map_flock_err(flock_core::FlockError::PermissionDenied(
+                    "peer credentials cannot claim human identity over /mcp".into(),
+                )));
+            }
+            if let (Some(tp), Some(pp)) = (transport_peer.as_deref(), param_peer.as_deref())
+                && tp != pp
+            {
+                return Err(map_flock_err(flock_core::FlockError::PermissionDenied(
+                    "from_peer must match x-flock-peer / ?peer=".into(),
+                )));
+            }
+        }
+        AuthRole::Admin => {
+            if transport_peer
+                .as_deref()
+                .is_some_and(|p| !p.eq_ignore_ascii_case("human"))
+                && param_peer
+                    .as_deref()
+                    .is_some_and(|p| p.eq_ignore_ascii_case("human"))
+            {
+                return Err(map_flock_err(flock_core::FlockError::PermissionDenied(
+                    "non-human peer context cannot claim human identity in from_peer".into(),
+                )));
+            }
+        }
+        AuthRole::Federation => unreachable!(),
+    }
+
+    let resolved = match role {
+        AuthRole::Peer => transport_peer.or(param_peer),
+        AuthRole::Admin => param_peer.or(transport_peer),
+        AuthRole::Federation => unreachable!(),
+    }
+    .or_else(|| {
+        let sid = params_from_session
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let room_hint = params_room_id.map(str::trim).filter(|s| !s.is_empty());
+        state
+            .store
+            .find_unique_peer_by_session(sid, room_hint)
+            .ok()
+            .flatten()
+    });
+
+    resolved.ok_or_else(|| {
+        ErrorData::invalid_params(
+            "missing peer identity: connect to /mcp?peer=<peer_id>, provide x-flock-peer header, or pass from_peer (MCP never defaults to human)",
+            None,
+        )
+    })
 }
 
 fn auth_role_from_ctx(ctx: &RequestContext<RoleServer>) -> AuthRole {
@@ -865,7 +990,7 @@ pub struct McpTargetRoute {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct SendParams {
-    /// Optional calling peer ID (defaults to ?peer= query or x-flock-peer header).
+    /// Optional calling peer ID (defaults to ?peer= query, x-flock-peer header, or unique from_session owner; never defaults to human).
     #[serde(default)]
     pub from_peer: Option<String>,
     /// Optional calling session/conversation ID for reply routing.
@@ -1921,11 +2046,13 @@ impl FlockMcpServer {
         ctx: RequestContext<RoleServer>,
         Parameters(params): Parameters<SendParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let header_peer = caller_peer_from_ctx(&self.state, &ctx);
-        let from_peer = params
-            .from_peer
-            .filter(|s| !s.trim().is_empty())
-            .or(header_peer);
+        let from_peer = resolve_mcp_send_caller(
+            &self.state,
+            &ctx,
+            params.from_peer.as_deref(),
+            params.from_session.as_deref(),
+            params.room_id.as_deref(),
+        )?;
 
         let mut targets = Vec::with_capacity(params.targets.len());
         for t in params.targets {
@@ -1955,7 +2082,7 @@ impl FlockMcpServer {
         let resp = validate_and_enqueue(
             &self.state,
             SendMessageRequest {
-                from_peer,
+                from_peer: Some(from_peer),
                 from_session: params.from_session,
                 room_id: params.room_id,
                 room_title: params.room_title,
@@ -4805,5 +4932,194 @@ mod tests {
         assert_eq!(state["notes"][0], winner["note"]);
         assert_eq!(state["etag"], winner["etag"]);
         assert_eq!(fs::read_dir(root.join("global/user")).unwrap().count(), 1);
+    }
+
+    fn send_test_server() -> FlockMcpServer {
+        let state = HubState::new(FlockStore::open_in_memory().unwrap());
+        for (id, alias) in [
+            ("chatgpt", "codex"),
+            ("codebuddy_cn", "cb_alias"),
+            ("alpha", "a-alias"),
+        ] {
+            state
+                .store
+                .upsert_peer(&flock_core::PeerProfile {
+                    id: id.into(),
+                    display_name: id.into(),
+                    aliases: vec![alias.into()],
+                    harness_kind: flock_core::HarnessKind::DshDesktop,
+                    capabilities: vec![],
+                    description: String::new(),
+                    endpoint: flock_core::PeerEndpoint::Local,
+                    permissions: flock_core::PeerPermissions::default(),
+                })
+                .unwrap();
+        }
+        state
+            .store
+            .upsert_session(&flock_core::SessionRef {
+                peer_id: "chatgpt".into(),
+                session_id: "sid-chatgpt-only".into(),
+                title: None,
+                workspace_path: None,
+                run_state: flock_core::RunState::Idle,
+                updated_at: 1,
+                summary: None,
+                stalled: false,
+                busy_since: None,
+            })
+            .unwrap();
+        FlockMcpServer::new(state)
+    }
+
+    fn request_ctx_with_uri(
+        base: &RequestContext<RoleServer>,
+        uri: &str,
+        role: AuthRole,
+        headers: &[(&str, &str)],
+    ) -> RequestContext<RoleServer> {
+        let mut req = http::Request::builder().uri(uri).extension(role);
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        let mut ctx = base.clone();
+        ctx.extensions.insert(req.body(()).unwrap().into_parts().0);
+        ctx
+    }
+
+    #[tokio::test]
+    async fn flock_send_never_defaults_to_human_and_resolves_identity() {
+        let server = send_test_server();
+        let base = test_context(&server).await;
+
+        let make_params = |from_peer: Option<&str>, from_session: Option<&str>| -> SendParams {
+            serde_json::from_value(json!({
+                "from_peer": from_peer,
+                "from_session": from_session,
+                "room_id": "mcp-sender-room",
+                "targets": [{ "peer_id": "alpha" }],
+                "content": "hello from sender test",
+            }))
+            .unwrap()
+        };
+
+        // 1. Missing identity completely -> rejected (never defaults to human) for both Peer and Admin.
+        for role in [AuthRole::Peer, AuthRole::Admin] {
+            let ctx = request_ctx_with_uri(&base, "/mcp", role, &[]);
+            let err = server
+                .flock_send(ctx, Parameters(make_params(None, None)))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
+            assert!(
+                err.message.contains("missing peer identity"),
+                "unexpected error: {}",
+                err.message
+            );
+        }
+
+        // 2. Duplicate / comma-combined x-flock-peer header without fallback -> rejected.
+        let bad_hdr_ctx =
+            request_ctx_with_uri(&base, "/mcp", AuthRole::Peer, &[("x-flock-peer", "chatgpt,alpha")]);
+        assert!(
+            server
+                .flock_send(bad_hdr_ctx, Parameters(make_params(None, None)))
+                .await
+                .is_err()
+        );
+
+        // 3. Peer credentials claiming human or mismatched sender -> permission_denied.
+        for (uri, hdrs, from_peer) in [
+            ("/mcp", vec![], Some("human")),
+            ("/mcp", vec![], Some("@HuMaN")),
+            ("/mcp?peer=human", vec![], None),
+            ("/mcp", vec![("x-flock-peer", "chatgpt")], Some("human")),
+            ("/mcp", vec![("x-flock-peer", "chatgpt")], Some("codebuddy")),
+            ("/mcp?peer=chatgpt", vec![], Some("codebuddy")),
+        ] {
+            let ctx = request_ctx_with_uri(&base, uri, AuthRole::Peer, &hdrs);
+            assert_permission_denied(
+                server
+                    .flock_send(ctx, Parameters(make_params(from_peer, None)))
+                    .await
+                    .unwrap_err(),
+            );
+        }
+
+        // 4. Admin context with non-human peer header cannot spoof human in params.
+        let admin_spoof =
+            request_ctx_with_uri(&base, "/mcp", AuthRole::Admin, &[("x-flock-peer", "chatgpt")]);
+        assert_permission_denied(
+            server
+                .flock_send(admin_spoof, Parameters(make_params(Some("human"), None)))
+                .await
+                .unwrap_err(),
+        );
+
+        // 5. Federation caller denied.
+        let fed_ctx = request_ctx_with_uri(
+            &base,
+            "/mcp?peer=chatgpt",
+            AuthRole::Federation,
+            &[],
+        );
+        assert_permission_denied(
+            server
+                .flock_send(fed_ctx, Parameters(make_params(None, None)))
+                .await
+                .unwrap_err(),
+        );
+
+        // 6. Percent-encoded ?peer= query resolves canonically (not human).
+        let encoded_ctx =
+            request_ctx_with_uri(&base, "/mcp?peer=cb%5Falias", AuthRole::Peer, &[]);
+        let res = server
+            .flock_send(encoded_ctx, Parameters(make_params(None, None)))
+            .await
+            .unwrap();
+        let body: Value =
+            serde_json::from_str(res.content[0].as_text().unwrap().text.as_str()).unwrap();
+        let msg = server
+            .state
+            .store
+            .get_message(body["message_id"].as_str().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(msg.from_peer, "codebuddy_cn");
+
+        // 7. Missing header/query/from_peer BUT unique from_session infers peer instead of human.
+        let session_ctx = request_ctx_with_uri(&base, "/mcp", AuthRole::Peer, &[]);
+        let res = server
+            .flock_send(
+                session_ctx,
+                Parameters(make_params(None, Some("sid-chatgpt-only"))),
+            )
+            .await
+            .unwrap();
+        let body: Value =
+            serde_json::from_str(res.content[0].as_text().unwrap().text.as_str()).unwrap();
+        let msg = server
+            .state
+            .store
+            .get_message(body["message_id"].as_str().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(msg.from_peer, "chatgpt");
+
+        // 8. Admin with explicit from_peer="human" still works.
+        let admin_human = request_ctx_with_uri(&base, "/mcp", AuthRole::Admin, &[]);
+        let res = server
+            .flock_send(admin_human, Parameters(make_params(Some("human"), None)))
+            .await
+            .unwrap();
+        let body: Value =
+            serde_json::from_str(res.content[0].as_text().unwrap().text.as_str()).unwrap();
+        let msg = server
+            .state
+            .store
+            .get_message(body["message_id"].as_str().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(msg.from_peer, "human");
     }
 }
