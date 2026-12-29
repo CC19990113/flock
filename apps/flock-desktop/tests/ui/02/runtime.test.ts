@@ -38,14 +38,15 @@ it.each([
   });
 });
 
-it("routes the original ten tabs and optional deep links", () => {
-  expect(NAV_TABS).toEqual(["rooms", "goals", "sessiongraph", "roster", "federation",
+it("routes the eleven tabs and optional deep links", () => {
+  expect(NAV_TABS).toEqual(["rooms", "goals", "schedules", "sessiongraph", "roster", "federation",
     "harnesses", "mcp", "skills", "logs", "settings"]);
   const handler = vi.fn();
   const unbind = bindNavigation(handler);
   const targets: RouteTarget[] = [
     ...NAV_TABS.map(tab => ({ tab })),
     { tab: "rooms", roomId: "r", messageId: "m" }, { tab: "goals", goalId: "g", taskId: "t" },
+    { tab: "schedules", scheduleId: "daily" },
     { tab: "roster", peerId: "p" }, { tab: "federation", hubId: "h", section: "cloud" },
   ];
   targets.forEach(navigate);
@@ -65,8 +66,11 @@ it("validates nested locale keys and parameter sets independently of order and r
 it("rejects damaged and unknown frames before dispatch, including partial snapshots", () => {
   const payload = { rooms: [room], sessions: [], peers: [peer], goals: [goal], paused: false, deliveries: [] };
   const event = { type: "snapshot", payload };
-  expect(WS_EVENT_TYPES).toHaveLength(21);
+  expect(WS_EVENT_TYPES).toHaveLength(24);
   expect(decodeWsEvent(event)).toEqual(event);
+  const withSchedules = { ...event, payload: { ...payload, schedules: [] } };
+  expect(decodeWsEvent(withSchedules)).toEqual(withSchedules);
+  expect(decodeWsEvent({ type: "schedule_deleted", payload: { id: "daily" } })).toBeTruthy();
   expect(decodeWsEvent({ type: "message_created", payload: message })).toBeTruthy();
   expect(decodeWsEvent({ type: "command_logs_cleared" })).toBeTruthy();
   for (const frame of [
@@ -79,6 +83,10 @@ it("rejects damaged and unknown frames before dispatch, including partial snapsh
     { type: "message_created", payload: { ...message, attachments: {} } },
     { ...event, payload: { ...payload, sessions: null } },
     { ...event, payload: { ...payload, goals: [{}] } },
+    { ...event, payload: { ...payload, schedules: [{}] } },
+    { type: "schedule_updated", payload: { id: "daily" } },
+    { type: "schedule_deleted", payload: { id: null } },
+    { type: "schedule_run_recorded", payload: { id: "run" } },
   ]) expect(decodeWsEvent(frame)).toBeNull();
 });
 

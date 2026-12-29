@@ -1,5 +1,5 @@
 export const tabs = [
-  "rooms", "goals", "sessiongraph", "roster", "federation",
+  "rooms", "goals", "schedules", "sessiongraph", "roster", "federation",
   "harnesses", "mcp", "skills", "logs", "settings",
 ] as const;
 

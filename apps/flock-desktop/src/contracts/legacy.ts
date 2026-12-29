@@ -1,6 +1,7 @@
 import type { ComponentProps } from "react";
 import type { RoomsView } from "../components/RoomsView";
 import type { GoalsView } from "../components/GoalsView";
+import type { SchedulesPage } from "../features/schedules";
 import type { SessionGraphView } from "../components/SessionGraphView";
 import type { RosterView } from "../components/RosterView";
 import type { FederationView } from "../components/FederationView";
@@ -17,6 +18,7 @@ import type { NavTab } from "./desktop";
 type LegacyViews = {
   rooms: typeof RoomsView;
   goals: typeof GoalsView;
+  schedules: typeof SchedulesPage;
   sessiongraph: typeof SessionGraphView;
   roster: typeof RosterView;
   federation: typeof FederationView;

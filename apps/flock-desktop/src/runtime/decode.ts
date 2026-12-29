@@ -29,6 +29,34 @@ const goal = (v: unknown) => record(v) && strings("id", "status")(v.goal) &&
 const node = strings("node_id");
 const pair = strings("request_id", "from_name", "verification_code");
 
+const count = (v: unknown) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+const runStatus = (v: unknown) =>
+  v === "succeeded" || v === "partial" || v === "failed" || v === "skipped_paused";
+const trigger = (v: unknown) => record(v) && (
+  (v.kind === "once" && Number.isSafeInteger(v.run_at_ms)) ||
+  (v.kind === "interval" && typeof v.every_secs === "number" && count(v.every_secs) && v.every_secs >= 10) ||
+  (v.kind === "cron" && isString(v.expr) && optionalString(v.timezone))
+);
+const target = (v: unknown) => {
+  if (!strings("peer_id")(v) || !record(v.session_strategy)) return false;
+  const s = v.session_strategy;
+  return s.kind === "auto" ||
+    (s.kind === "new" && optionalString(s.title) && optionalString(s.cwd)) ||
+    (s.kind === "existing" && isString(s.session_id) &&
+      (s.fallback_to_new === undefined || typeof s.fallback_to_new === "boolean"));
+};
+const schedule = (v: unknown) => strings("id", "name", "prompt")(v) && typeof v.enabled === "boolean" &&
+  trigger(v.trigger) && list(v.targets, target) &&
+  (v.room_mode === "reuse_bound_room" || v.room_mode === "new_room_per_run") &&
+  count(v.run_count) && Number.isSafeInteger(v.created_at) && Number.isSafeInteger(v.updated_at) &&
+  [v.room_id, v.default_cwd, v.last_room_id, v.last_message_id, v.last_error].every(optionalString) &&
+  [v.next_run_at, v.last_run_at].every(t => t == null || Number.isSafeInteger(t)) &&
+  (v.last_run_status == null || runStatus(v.last_run_status));
+const scheduleRun = (v: unknown) => strings("id", "schedule_id")(v) &&
+  Number.isSafeInteger(v.triggered_at) && typeof v.manual === "boolean" && runStatus(v.status) &&
+  count(v.target_count) && count(v.dispatched_count) && list(v.delivery_ids, isString) &&
+  [v.room_id, v.message_id, v.error].every(optionalString);
+
 export function decodeList<T>(value: unknown, key: string, valid: Guard = identified): T[] {
   const rows = record(value) ? value[key] : value;
   if (!list(rows, valid)) throw new Error(`Invalid list response: ${key}`);
@@ -36,7 +64,7 @@ export function decodeList<T>(value: unknown, key: string, valid: Guard = identi
 }
 
 export const rows = {
-  peer, room, worktree, session, message, delivery, goal, node,
+  peer, room, worktree, session, message, delivery, goal, schedule, scheduleRun, node,
   invite: strings("invite_id"),
   source: strings("source"),
   hit: (v: unknown) => strings("snippet")(v) && message(v.message),
@@ -62,7 +90,8 @@ export function decodeFederation<T>(value: T): T {
 const payloads: Record<WsUiEvent["type"], Guard> = {
   snapshot: (v) => record(v) && typeof v.paused === "boolean" &&
     list(v.peers, peer) && list(v.sessions, session) && list(v.rooms, room) &&
-    list(v.deliveries, delivery) && (v.goals === undefined || list(v.goals, goal)),
+    list(v.deliveries, delivery) && (v.goals === undefined || list(v.goals, goal)) &&
+    (v.schedules === undefined || list(v.schedules, schedule)),
   peer_updated: peer,
   session_updated: session,
   sessions_batch: (v) => strings("peer_id")(v) &&
@@ -83,6 +112,9 @@ const payloads: Record<WsUiEvent["type"], Guard> = {
   goal_updated: goal,
   goal_attention: strings("goal_id", "goal_title", "kind", "message"),
   goal_deleted: identified,
+  schedule_updated: schedule,
+  schedule_deleted: identified,
+  schedule_run_recorded: scheduleRun,
   command_logged: (v) => strings("id", "command")(v) && Number.isFinite(v.seq),
   command_logs_cleared: () => true,
   federation_updated: () => true,

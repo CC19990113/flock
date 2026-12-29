@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useState, useSyncExternalStore, type ComponentType } from "react";
-import { MessageSquare, Target, Brain, Users, Globe, Plug, Server, Sparkles, Terminal, Settings, type LucideIcon } from "lucide-react";
+import { MessageSquare, Target, Clock, Brain, Users, Globe, Plug, Server, Sparkles, Terminal, Settings, type LucideIcon } from "lucide-react";
 import { api } from "../api";
 import { NAV_TABS, type NavTab } from "../contracts/desktop";
 import { waitForCommandLogPage, type CommandLogFrame } from "../runtime/commandLogs";
@@ -8,6 +8,7 @@ import { features, operationsEnabled } from "./features";
 import { RoomsPage, selectRoomItems, useRoomSnapshot, type RoomsPageProps } from "../features/rooms";
 import type { CreateRoomPayload } from "../features/rooms/composer";
 import { RosterPage, type RosterPageProps } from "../features/roster";
+import { SchedulesPage } from "../features/schedules";
 import { FederationPage, type FederationPageProps } from "../features/federation";
 import { SessionGraphPage, type SessionGraphPageProps } from "../features/sessiongraph";
 import { HarnessesPage } from "../features/harnesses";
@@ -53,6 +54,7 @@ export const routes: Record<NavTab, Destination> = {
     badge: (c) => c.activeRoomsCount,
   },
   goals: { group: "work", icon: Target, Page: LegacyGoals, badge: (c) => c.goalsAttentionCount },
+  schedules: { group: "work", icon: Clock, Page: Schedules, badge: (c) => c.enabledSchedulesCount },
   sessiongraph: { group: "work", icon: Brain, Page: queryPageEnabled ? SessionGraphQuery : SessionGraph },
   roster: {
     group: "connections", icon: Users,
@@ -165,6 +167,23 @@ function LegacyRooms({ model }: ShellProps) {
   }, [roomStore, selectedRoomId, messages, pendingMessages]);
   return <RoomsView {...roomProps(model)} messages={history}
     liveStreams={liveStreams} recentWorkRecords={recentWorkRecords} />;
+}
+
+function Schedules({ model }: ShellProps) {
+  const { navigate } = model;
+  return (
+    <SchedulesPage
+      schedules={model.schedules} schedulesLoading={model.schedulesLoading} schedulesError={model.schedulesError}
+      selectedScheduleId={model.selectedScheduleId} scheduleRunsById={model.scheduleRunsById}
+      peers={model.peers} sessions={model.sessions} rooms={model.rooms}
+      onSelectSchedule={scheduleId => navigate({ tab: "schedules", scheduleId })}
+      onOpenRoom={roomId => navigate({ tab: "rooms", roomId })}
+      onRefresh={model.refreshSchedules}
+      onCreateSchedule={model.handleCreateSchedule} onUpdateSchedule={model.handleUpdateSchedule}
+      onDeleteSchedule={model.handleDeleteSchedule} onToggleScheduleEnabled={model.handleToggleScheduleEnabled}
+      onRunScheduleNow={model.handleRunScheduleNow} onLoadScheduleRuns={model.handleLoadScheduleRuns}
+    />
+  );
 }
 
 function LegacyGoals({ model }: ShellProps) {
