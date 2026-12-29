@@ -388,6 +388,31 @@ async fn inbound_webhook_enforces_auth_hmac_model_override_and_triggers_actions(
     assert_eq!(msgs[0].content, "Run smoke checks from inbound webhook");
     assert_eq!(msgs[0].from_peer, format!("webhook:{hook_id}"));
 
+    // 5b. Spoofing from_peer ("human", "@HuMaN", or another peer) must be rejected with 403.
+    for spoof in ["human", "@HuMaN", "chatgpt"] {
+        let spoof_body = serde_json::to_vec(&json!({
+            "content": "Attempted spoof",
+            "from_peer": spoof
+        }))
+        .expect("spoof body");
+        let spoof_sig = format_signature_header(&hmac_input, &spoof_body);
+        let spoof_status = client
+            .post(format!("{base_url}{endpoint}"))
+            .bearer_auth(&token)
+            .header(WEBHOOK_SIGNATURE_HEADER, spoof_sig)
+            .header("Content-Type", "application/json")
+            .body(spoof_body)
+            .send()
+            .await
+            .expect("spoof request")
+            .status();
+        assert_eq!(
+            spoof_status,
+            StatusCode::FORBIDDEN,
+            "spoofed from_peer={spoof} must be forbidden"
+        );
+    }
+
     // 6. Disable model override -> payload model ignored, default_model kept
     let patch_resp = client
         .patch(format!("{base_url}/api/webhooks/inbound/{hook_id}"))
@@ -491,6 +516,20 @@ async fn inbound_webhook_enforces_auth_hmac_model_override_and_triggers_actions(
         .as_str()
         .expect("endpoint");
     let goal_tok = goal_created["token"].as_str().expect("token");
+    let goal_spoof_status = client
+        .post(format!("{base_url}{goal_hook_endpoint}"))
+        .bearer_auth(goal_tok)
+        .json(&json!({
+            "title": "Spoofed Goal",
+            "description": "Must reject spoofed from_peer",
+            "from_peer": "human"
+        }))
+        .send()
+        .await
+        .expect("spoofed goal")
+        .status();
+    assert_eq!(goal_spoof_status, StatusCode::FORBIDDEN);
+
     let goal_http = client
         .post(format!("{base_url}{goal_hook_endpoint}"))
         .bearer_auth(goal_tok)

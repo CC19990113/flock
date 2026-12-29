@@ -609,8 +609,14 @@ pub async fn trigger_inbound_webhook(
             .as_deref()
             .or(webhook.default_room_id.as_deref()),
     );
-    let from_peer = normalize_optional_trimmed(payload.from_peer.as_deref())
-        .unwrap_or_else(|| format!("webhook:{}", webhook.id));
+    let canonical_sender = format!("webhook:{}", webhook.id);
+    if let Some(claimed) = normalize_optional_trimmed(payload.from_peer.as_deref())
+        && claimed != canonical_sender
+    {
+        return Err(WebhookHttpError::Forbidden(
+            "inbound webhook payload cannot spoof from_peer".to_string(),
+        ));
+    }
 
     let response = match webhook.action {
         InboundWebhookAction::SendMessage => {
@@ -645,7 +651,7 @@ pub async fn trigger_inbound_webhook(
             let sent = crate::queue::validate_and_enqueue(
                 &state,
                 SendMessageRequest {
-                    from_peer: Some(from_peer),
+                    from_peer: Some(canonical_sender),
                     from_session: None,
                     room_id: resolved_room,
                     room_title: payload.title,
@@ -705,8 +711,10 @@ pub async fn trigger_inbound_webhook(
                     )]
                 }
             };
+            // `CallerIdentity::Human` is used strictly as the admin-authorized Goal API
+            // permission boundary for this pre-registered webhook; external payloads are
+            // already forbidden from spoofing `from_peer` above.
             let caller = CallerIdentity::Human;
-            let goal_from_peer = normalize_optional_trimmed(payload.from_peer.as_deref());
             let detail = crate::goal::validate_and_create_goal(
                 &state,
                 &caller,
@@ -715,7 +723,7 @@ pub async fn trigger_inbound_webhook(
                     description,
                     acceptance: payload.acceptance,
                     workspace_path,
-                    from_peer: goal_from_peer,
+                    from_peer: None,
                     from_session: None,
                     callback_mode: None,
                     lease_timeout_secs: None,
