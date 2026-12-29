@@ -1,0 +1,207 @@
+import { describe, expect, it } from "vitest";
+import type {
+  ApprovalBlockedPayload,
+  DeliveryRecord,
+  PeerStatusSummary,
+  Room,
+  SessionRef,
+} from "../../../types";
+import {
+  GENERAL_WORKSPACE_KEY,
+  deriveRoomStatusIndex,
+  extractWorkspaceLabel,
+  formatCompactTime,
+  getRoomAgentSummary,
+  groupRoomsByWorkspace,
+  normalizeWorkspacePath,
+} from "./model";
+
+function makeRoom(overrides: Partial<Room> & { id: string }): Room {
+  return {
+    title: overrides.id,
+    created_at: 1_000,
+    updated_at: 1_000,
+    ...overrides,
+  };
+}
+
+function makeDelivery(
+  overrides: Partial<DeliveryRecord> & { room_id: string; status: DeliveryRecord["status"] },
+): DeliveryRecord {
+  return {
+    id: `del-${Math.random().toString(36).slice(2, 8)}`,
+    message_id: "msg-1",
+    from_peer: "human",
+    target_peer: "codex",
+    session_strategy: { kind: "auto" },
+    attempts: 1,
+    created_at: 1_000,
+    updated_at: 1_000,
+    ...overrides,
+  };
+}
+
+describe("sidebar/model", () => {
+  it("normalizes workspace paths and extracts last directory name", () => {
+    expect(normalizeWorkspacePath(undefined)).toBe(GENERAL_WORKSPACE_KEY);
+    expect(normalizeWorkspacePath("   ")).toBe(GENERAL_WORKSPACE_KEY);
+    expect(normalizeWorkspacePath("/Users/dev/flock/")).toBe("/Users/dev/flock");
+    expect(normalizeWorkspacePath("C:\\repos\\flock\\\\")).toBe("C:\\repos\\flock");
+    expect(normalizeWorkspacePath("/")).toBe("/");
+
+    expect(extractWorkspaceLabel("", "General")).toBe("General");
+    expect(extractWorkspaceLabel("/Users/dev/flock", "General")).toBe("flock");
+    expect(extractWorkspaceLabel("C:\\repos\\desktop-ui", "General")).toBe("desktop-ui");
+    expect(extractWorkspaceLabel("/", "General")).toBe("/");
+  });
+
+  it("derives 4-color room status with strict priority: approval > error > running > idle", () => {
+    const rooms = [
+      makeRoom({ id: "r-approval" }),
+      makeRoom({ id: "r-alert" }),
+      makeRoom({ id: "r-session-approval", peer_sessions: { codex: "s-wait" } }),
+      makeRoom({ id: "r-error" }),
+      makeRoom({ id: "r-running-stream" }),
+      makeRoom({ id: "r-running-delivery" }),
+      makeRoom({ id: "r-running-session", peer_sessions: { pi: "s-busy" } }),
+      makeRoom({ id: "r-idle" }),
+    ];
+
+    const index = deriveRoomStatusIndex({
+      rooms,
+      pendingApprovals: [
+        { id: "ap-1", room_id: "r-approval", status: "pending" },
+        { id: "ap-2", room_id: "r-idle", status: "approved" },
+      ],
+      approvalAlerts: [
+        {
+          peer_id: "codex",
+          session_id: "s-1",
+          room_id: "r-alert",
+          reason: "exec approval",
+        } as ApprovalBlockedPayload,
+      ],
+      deliveries: [
+        // Approval must win over failed & running
+        makeDelivery({ room_id: "r-approval", status: "failed" }),
+        makeDelivery({ room_id: "r-approval", status: "dispatched" }),
+        // Error must win over running
+        makeDelivery({ room_id: "r-error", status: "failed" }),
+        makeDelivery({ room_id: "r-error", status: "queued" }),
+        // Active delivery triggers running
+        makeDelivery({ room_id: "r-running-delivery", status: "waiting_idle" }),
+        // Completed delivery stays idle
+        makeDelivery({ room_id: "r-idle", status: "delivered" }),
+      ],
+      sessions: [
+        { peer_id: "codex", session_id: "s-wait", run_state: "waiting_approval", updated_at: 1 } as SessionRef,
+        { peer_id: "pi", session_id: "s-busy", run_state: "busy", updated_at: 1 } as SessionRef,
+      ],
+      activeStreamRoomIds: new Set(["r-running-stream"]),
+    });
+
+    expect(index.get("r-approval")?.tone).toBe("approval");
+    expect(index.get("r-alert")?.tone).toBe("approval");
+    expect(index.get("r-session-approval")?.tone).toBe("approval");
+    expect(index.get("r-error")?.tone).toBe("error");
+    expect(index.get("r-running-stream")?.tone).toBe("running");
+    expect(index.get("r-running-delivery")?.tone).toBe("running");
+    expect(index.get("r-running-session")?.tone).toBe("running");
+    expect(index.get("r-idle")?.tone).toBe("idle");
+  });
+
+  it("summarizes room agents with max 3 visible avatars and +N overflow", () => {
+    const peerLookup = new Map<string, PeerStatusSummary>([
+      ["codex", { id: "codex", display_name: "Codex" } as PeerStatusSummary],
+      ["claude", { id: "claude", display_name: "Claude" } as PeerStatusSummary],
+    ]);
+
+    const summary = getRoomAgentSummary(
+      makeRoom({
+        id: "r1",
+        members: ["human", "codex", "claude", "pi", "dsh", "codex", "flock-goal"],
+      }),
+      peerLookup,
+      3,
+    );
+    expect(summary.allIds).toEqual(["codex", "claude", "pi", "dsh"]);
+    expect(summary.visibleIds).toEqual(["codex", "claude", "pi"]);
+    expect(summary.overflowCount).toBe(1);
+    expect(summary.shortLabel).toBe("Codex, Claude +2");
+
+    const fallback = getRoomAgentSummary(
+      makeRoom({
+        id: "r2",
+        peer_sessions: { dsh: "s1", system: "sys", kimi: "s2" },
+      }),
+      peerLookup,
+      3,
+    );
+    expect(fallback.allIds).toEqual(["dsh", "kimi"]);
+    expect(fallback.overflowCount).toBe(0);
+  });
+
+  it("groups active rooms by workspace, isolates pinned & archived, and filters cleanly", () => {
+    const rooms = [
+      makeRoom({ id: "r-gen", title: "Quick note", updated_at: 5_000 }),
+      makeRoom({ id: "r-a1", title: "Fix auth", default_cwd: "/work/alpha/", updated_at: 2_000 }),
+      makeRoom({ id: "r-a2", title: "Ship UI", default_cwd: "/work/alpha", updated_at: 4_000 }),
+      makeRoom({ id: "r-b1", title: "Refactor", default_cwd: "/work/beta", updated_at: 3_000, members: ["pi"] }),
+      makeRoom({ id: "r-pin", title: "Pinned chat", default_cwd: "/work/beta", updated_at: 1_000 }),
+      makeRoom({ id: "r-arch", title: "Old chat", default_cwd: "/work/alpha", updated_at: 9_000, archived: true }),
+    ];
+
+    const grouped = groupRoomsByWorkspace({
+      rooms,
+      pinnedRoomIds: new Set(["r-pin"]),
+      query: "",
+      generalLabel: "General",
+    });
+
+    expect(grouped.pinnedRooms.map((r) => r.id)).toEqual(["r-pin"]);
+    expect(grouped.archivedRooms.map((r) => r.id)).toEqual(["r-arch"]);
+    // Bound workspaces sorted by latestUpdatedAt desc, General placed last.
+    expect(grouped.workspaceGroups.map((g) => g.label)).toEqual(["alpha", "beta", "General"]);
+    expect(grouped.workspaceGroups[0].rooms.map((r) => r.id)).toEqual(["r-a2", "r-a1"]);
+
+    const filtered = groupRoomsByWorkspace({
+      rooms,
+      pinnedRoomIds: new Set(["r-pin"]),
+      query: "beta",
+      generalLabel: "General",
+    });
+    expect(filtered.pinnedRooms.map((r) => r.id)).toEqual(["r-pin"]);
+    expect(filtered.workspaceGroups.map((g) => g.label)).toEqual(["beta"]);
+    expect(filtered.totalMatchedCount).toBe(2);
+  });
+
+  it("handles 250 rooms smoothly without losing entries", () => {
+    const rooms: Room[] = Array.from({ length: 250 }, (_, i) =>
+      makeRoom({
+        id: `room-${i}`,
+        title: `Conversation #${i}`,
+        default_cwd: i % 10 === 0 ? undefined : `/repos/project-${i % 8}`,
+        updated_at: 1_000_000 + i,
+        archived: i % 25 === 0,
+      }),
+    );
+    const grouped = groupRoomsByWorkspace({
+      rooms,
+      pinnedRoomIds: new Set(["room-1", "room-2"]),
+      query: "",
+      generalLabel: "General",
+    });
+    expect(grouped.totalMatchedCount).toBe(250);
+    expect(grouped.pinnedRooms).toHaveLength(2);
+    expect(grouped.archivedRooms).toHaveLength(10);
+  });
+
+  it("formats compact relative timestamps", () => {
+    const now = 1_700_000_000_000;
+    expect(formatCompactTime(now - 20_000, "en", now)).toBe("now");
+    expect(formatCompactTime(now - 20_000, "zh-CN", now)).toBe("刚刚");
+    expect(formatCompactTime(now - 5 * 60_000, "en", now)).toBe("5m");
+    expect(formatCompactTime(now - 3 * 3600_000, "zh-CN", now)).toBe("3时");
+    expect(formatCompactTime(now - 2 * 86400_000, "en", now)).toBe("2d");
+  });
+});
