@@ -6,6 +6,7 @@ pub mod fs_util;
 pub mod paths;
 pub mod projection;
 pub mod types;
+pub mod webhook;
 pub mod wire;
 
 pub use adapter::*;
@@ -16,4 +17,5 @@ pub use fs_util::*;
 pub use paths::*;
 pub use projection::*;
 pub use types::*;
+pub use webhook::*;
 pub use wire::*;

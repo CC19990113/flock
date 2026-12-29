@@ -15,6 +15,7 @@ pub mod routes;
 pub mod state;
 pub mod stdio_cmd;
 pub mod web_ui;
+pub mod webhook;
 pub mod workspace_sync;
 pub mod worktrees;
 pub mod ws;
@@ -518,6 +519,44 @@ pub fn build_router(state: Arc<HubState>) -> Router {
             post(workspace_sync::admin_gc_route),
         )
         .route("/ws/ui", get(ws::ws_ui_handler))
+        .route(
+            "/api/webhooks/outbound",
+            get(webhook::list_outbound_webhooks).post(webhook::create_outbound_webhook),
+        )
+        .route(
+            "/api/webhooks/outbound/{id}",
+            get(webhook::get_outbound_webhook)
+                .put(webhook::update_outbound_webhook)
+                .patch(webhook::update_outbound_webhook)
+                .delete(webhook::delete_outbound_webhook),
+        )
+        .route(
+            "/api/webhooks/outbound/{id}/test",
+            post(webhook::test_outbound_webhook),
+        )
+        .route(
+            "/api/webhooks/outbound/{id}/deliveries",
+            get(webhook::list_outbound_deliveries),
+        )
+        .route(
+            "/api/webhooks/deliveries",
+            get(webhook::list_all_deliveries),
+        )
+        .route(
+            "/api/webhooks/inbound",
+            get(webhook::list_inbound_webhooks).post(webhook::create_inbound_webhook),
+        )
+        .route(
+            "/api/webhooks/inbound/{id}",
+            get(webhook::get_inbound_webhook)
+                .put(webhook::update_inbound_webhook)
+                .patch(webhook::update_inbound_webhook)
+                .delete(webhook::delete_inbound_webhook),
+        )
+        .route(
+            "/api/webhooks/inbound/{id}/rotate-token",
+            post(webhook::rotate_inbound_webhook_token),
+        )
         .merge(memory_v2::memory_v2_write_router())
         .route_layer(middleware::from_fn(auth::require_admin_middleware))
         .with_state(Arc::clone(&state));
@@ -531,6 +570,7 @@ pub fn build_router(state: Arc<HubState>) -> Router {
             "/api/v1/ui/exchange",
             post(web_ui::exchange_ui_session_route),
         )
+        .route("/webhooks/in/{id}", post(webhook::trigger_inbound_webhook))
         .route("/healthz", get(routes::healthz))
         .route("/api/v1/status", get(routes::status))
         .route("/api/v1/peers", get(routes::list_peers))

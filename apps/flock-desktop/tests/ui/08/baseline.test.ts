@@ -9,7 +9,7 @@ describe("08a fixture invariants", () => {
     expect(cases).toHaveLength(240);
     expect(new Set(cases).size).toBe(240);
     for (const locale of ["zh-CN", "en"] as const) {
-      expect(Object.keys(getMessages(locale).app.tabs).sort()).toEqual([...tabs].sort());
+      expect(Object.keys(getMessages(locale).app.tabs).sort()).toEqual([...tabs, "webhooks"].sort());
     }
   });
 

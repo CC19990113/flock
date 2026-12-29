@@ -38,9 +38,9 @@ it.each([
   });
 });
 
-it("routes the original ten tabs and optional deep links", () => {
+it("routes the eleven tabs and optional deep links", () => {
   expect(NAV_TABS).toEqual(["rooms", "goals", "sessiongraph", "roster", "federation",
-    "harnesses", "mcp", "skills", "logs", "settings"]);
+    "harnesses", "webhooks", "mcp", "skills", "logs", "settings"]);
   const handler = vi.fn();
   const unbind = bindNavigation(handler);
   const targets: RouteTarget[] = [

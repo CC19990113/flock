@@ -1847,3 +1847,119 @@ export type MemoryMaintenanceRequest = MemoryVaultMaintenanceRequest;
 export type MemoryMaintenanceResponse = MemoryVaultMaintenanceResponse;
 export type MemoryContextParams = MemoryVaultContextQuery;
 export type MemoryContextResponse = MemoryVaultContextResponse;
+
+export type WebhookEventKind =
+  | "room.message.created"
+  | "goal.status.changed"
+  | "goal.attention_required"
+  | "peer.status.changed"
+  | "delivery.failed";
+
+export interface WebhookRetryPolicy {
+  max_retries: number;
+  initial_backoff_ms: number;
+  timeout_ms: number;
+}
+
+export interface OutboundWebhookView {
+  id: string;
+  name: string;
+  url: string;
+  enabled: boolean;
+  events: WebhookEventKind[];
+  has_signing_secret: boolean;
+  headers: Record<string, string>;
+  retry_policy: WebhookRetryPolicy;
+  created_at: number;
+  updated_at: number;
+}
+
+export type WebhookDeliveryStatus = "pending" | "delivered" | "failed";
+
+export interface WebhookDeliveryLog {
+  id: string;
+  webhook_id: string;
+  event: string;
+  status: WebhookDeliveryStatus;
+  http_status?: number | null;
+  duration_ms: number;
+  attempts: number;
+  error_summary?: string | null;
+  created_at: number;
+}
+
+export type InboundWebhookAction = "send_message" | "create_goal";
+
+export interface InboundWebhookView {
+  id: string;
+  name: string;
+  enabled: boolean;
+  token_prefix: string;
+  has_signing_secret: boolean;
+  action: InboundWebhookAction;
+  default_peer_id?: string | null;
+  default_room_id?: string | null;
+  default_cwd?: string | null;
+  default_session_strategy?: SessionStrategy | null;
+  default_model?: string | null;
+  allow_model_override: boolean;
+  endpoint_path: string;
+  created_at: number;
+  updated_at: number;
+  last_triggered_at?: number | null;
+}
+
+export interface InboundWebhookSecretResponse {
+  webhook: InboundWebhookView;
+  token: string;
+}
+
+export interface CreateOutboundWebhookRequest {
+  name: string;
+  url: string;
+  enabled?: boolean;
+  events?: WebhookEventKind[];
+  signing_secret?: string;
+  headers?: Record<string, string>;
+  retry_policy?: WebhookRetryPolicy;
+}
+
+export interface UpdateOutboundWebhookRequest {
+  name?: string;
+  url?: string;
+  enabled?: boolean;
+  events?: WebhookEventKind[];
+  signing_secret?: string;
+  headers?: Record<string, string>;
+  retry_policy?: WebhookRetryPolicy;
+}
+
+export interface CreateInboundWebhookRequest {
+  name: string;
+  enabled?: boolean;
+  signing_secret?: string;
+  action?: InboundWebhookAction;
+  default_peer_id?: string;
+  default_room_id?: string;
+  default_cwd?: string;
+  default_session_strategy?: SessionStrategy;
+  default_model?: string;
+  allow_model_override?: boolean;
+}
+
+export interface UpdateInboundWebhookRequest {
+  name?: string;
+  enabled?: boolean;
+  signing_secret?: string;
+  action?: InboundWebhookAction;
+  default_peer_id?: string;
+  default_room_id?: string;
+  default_cwd?: string;
+  default_session_strategy?: SessionStrategy;
+  default_model?: string;
+  allow_model_override?: boolean;
+}
+
+export interface WebhookTestResponse {
+  delivery: WebhookDeliveryLog;
+}

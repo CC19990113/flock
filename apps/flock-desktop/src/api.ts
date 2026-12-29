@@ -79,6 +79,15 @@ import type {
   WorktreeMergeRequest,
   WorktreeMergeResult,
   WorktreeStatusView,
+  CreateInboundWebhookRequest,
+  CreateOutboundWebhookRequest,
+  InboundWebhookSecretResponse,
+  InboundWebhookView,
+  OutboundWebhookView,
+  UpdateInboundWebhookRequest,
+  UpdateOutboundWebhookRequest,
+  WebhookDeliveryLog,
+  WebhookTestResponse,
   MemoryVaultScope, MemoryVaultSnapshot, MemoryVaultListQuery, MemoryVaultDeleteResponse,
   MemoryVaultSaveRequest, MemoryVaultSaveResponse,
   MemoryVaultConsolidateRequest, MemoryVaultConsolidateResponse,
@@ -993,6 +1002,58 @@ export const api = {
   rejectPairRequest: (id: string) =>
     request<FederationPairRequest>(
       `/api/v1/federation/pair/requests/${encodeURIComponent(id)}/reject`,
+      { method: "POST" }
+    ),
+  listOutboundWebhooks: () =>
+    request<OutboundWebhookView[]>("/api/webhooks/outbound"),
+  createOutboundWebhook: (body: CreateOutboundWebhookRequest) =>
+    request<OutboundWebhookView>("/api/webhooks/outbound", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  updateOutboundWebhook: (id: string, body: UpdateOutboundWebhookRequest) =>
+    request<OutboundWebhookView>(
+      `/api/webhooks/outbound/${encodeURIComponent(id)}`,
+      { method: "PATCH", body: JSON.stringify(body) }
+    ),
+  deleteOutboundWebhook: (id: string) =>
+    request<{ deleted: boolean; id: string }>(
+      `/api/webhooks/outbound/${encodeURIComponent(id)}`,
+      { method: "DELETE" }
+    ),
+  testOutboundWebhook: (id: string) =>
+    request<WebhookTestResponse>(
+      `/api/webhooks/outbound/${encodeURIComponent(id)}/test`,
+      { method: "POST" }
+    ),
+  listOutboundDeliveries: (id: string, limit = 50) =>
+    request<WebhookDeliveryLog[]>(
+      `/api/webhooks/outbound/${encodeURIComponent(id)}/deliveries?limit=${encodeURIComponent(String(limit))}`
+    ),
+  listAllWebhookDeliveries: (limit = 50) =>
+    request<WebhookDeliveryLog[]>(
+      `/api/webhooks/deliveries?limit=${encodeURIComponent(String(limit))}`
+    ),
+  listInboundWebhooks: () =>
+    request<InboundWebhookView[]>("/api/webhooks/inbound"),
+  createInboundWebhook: (body: CreateInboundWebhookRequest) =>
+    request<InboundWebhookSecretResponse>("/api/webhooks/inbound", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  updateInboundWebhook: (id: string, body: UpdateInboundWebhookRequest) =>
+    request<InboundWebhookView>(
+      `/api/webhooks/inbound/${encodeURIComponent(id)}`,
+      { method: "PATCH", body: JSON.stringify(body) }
+    ),
+  deleteInboundWebhook: (id: string) =>
+    request<{ deleted: boolean; id: string }>(
+      `/api/webhooks/inbound/${encodeURIComponent(id)}`,
+      { method: "DELETE" }
+    ),
+  rotateInboundWebhookToken: (id: string) =>
+    request<InboundWebhookSecretResponse>(
+      `/api/webhooks/inbound/${encodeURIComponent(id)}/rotate-token`,
       { method: "POST" }
     ),
 };

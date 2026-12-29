@@ -2,10 +2,12 @@ pub mod command_log;
 mod federation;
 mod goals;
 mod projection;
+mod webhooks;
 mod worktrees;
 
 pub use command_log::*;
 pub use projection::ProjectionLockLease;
+pub use webhooks::WEBHOOKS_SCHEMA_VERSION;
 
 use flock_core::{
     default_peers, normalize_peer_alias, now_unix_ms, now_unix_secs, validate_peer_aliases,
@@ -506,6 +508,7 @@ impl FlockStore {
             "INTEGER NOT NULL DEFAULT 0",
         )?;
         worktrees::init_worktrees_schema(&conn)?;
+        webhooks::init_webhooks_schema(&conn)?;
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_goals_parent ON goals (parent_goal_id);
              CREATE INDEX IF NOT EXISTS idx_goals_root ON goals (root_goal_id);",

@@ -2,7 +2,7 @@ import type { WsUiEvent } from "../types";
 
 export const NAV_TABS = [
   "rooms", "goals", "sessiongraph", "roster", "federation",
-  "harnesses", "mcp", "skills", "logs", "settings",
+  "harnesses", "webhooks", "mcp", "skills", "logs", "settings",
 ] as const;
 
 export type NavTab = (typeof NAV_TABS)[number];
