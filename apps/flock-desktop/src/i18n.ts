@@ -25,6 +25,7 @@ export interface Messages {
       roster: { nav: string; title: string; subtitle: string };
       federation: { nav: string; title: string; subtitle: string };
       harnesses: { nav: string; title: string; subtitle: string };
+      webhooks: { nav: string; title: string; subtitle: string };
       mcp: { nav: string; title: string; subtitle: string };
       skills: { nav: string; title: string; subtitle: string };
       logs: { nav: string; title: string; subtitle: string };
@@ -1450,6 +1451,59 @@ export interface Messages {
       }
     ];
   };
+  webhooks: {
+    tabOutbound: string;
+    tabInbound: string;
+    addOutbound: string;
+    addInbound: string;
+    editTitle: string;
+    save: string;
+    cancel: string;
+    delete: string;
+    testSend: string;
+    testing: string;
+    rotateToken: string;
+    copyUrl: string;
+    copyToken: string;
+    copied: string;
+    enabled: string;
+    disabled: string;
+    nameLabel: string;
+    urlLabel: string;
+    secretLabel: string;
+    secretKeepHint: string;
+    eventsLabel: string;
+    allEventsHint: string;
+    headersLabel: string;
+    headersHint: string;
+    retryLabel: string;
+    maxRetries: string;
+    backoffMs: string;
+    timeoutMs: string;
+    actionLabel: string;
+    actionSendMessage: string;
+    actionCreateGoal: string;
+    defaultPeerLabel: string;
+    defaultRoomLabel: string;
+    defaultCwdLabel: string;
+    defaultModelLabel: string;
+    allowModelOverrideLabel: string;
+    deliveriesHeading: string;
+    deliveriesFilterAll: string;
+    deliveriesEmpty: string;
+    emptyOutbound: string;
+    emptyInbound: string;
+    tokenOnceTitle: string;
+    tokenOnceDesc: string;
+    dismiss: string;
+    refresh: string;
+    hmacBadge: string;
+    noHmacBadge: string;
+    modelOverrideBadge: string;
+    neverTriggered: string;
+    lastTriggered: string;
+    attempts: string;
+  };
 }
 
 const EN_MESSAGES: Messages = {
@@ -1487,6 +1541,11 @@ const EN_MESSAGES: Messages = {
         nav: "Harnesses",
         title: "Harnesses",
         subtitle: "Zero-interference plugin detection, config preview & uninstall",
+      },
+      webhooks: {
+        nav: "Webhooks",
+        title: "Bidirectional Webhooks",
+        subtitle: "Outbound event push with HMAC-SHA256 & retries, plus inbound token-authenticated triggers",
       },
       mcp: {
         nav: "MCP",
@@ -3313,6 +3372,59 @@ const EN_MESSAGES: Messages = {
       },
     ],
   },
+  webhooks: {
+    tabOutbound: "Outbound",
+    tabInbound: "Inbound",
+    addOutbound: "New Outbound",
+    addInbound: "New Inbound",
+    editTitle: "Edit Webhook",
+    save: "Save",
+    cancel: "Cancel",
+    delete: "Delete",
+    testSend: "Test Send",
+    testing: "Sending...",
+    rotateToken: "Rotate Token",
+    copyUrl: "Copy URL",
+    copyToken: "Copy Token",
+    copied: "Copied",
+    enabled: "Enabled",
+    disabled: "Disabled",
+    nameLabel: "Name",
+    urlLabel: "Target URL",
+    secretLabel: "Signing Secret (HMAC-SHA256, optional)",
+    secretKeepHint: "Leave blank to keep existing secret",
+    eventsLabel: "Subscribed Events",
+    allEventsHint: "Leave all unchecked to receive every event",
+    headersLabel: "Custom Headers (one Key=Value per line)",
+    headersHint: "X-Custom-Source=flock",
+    retryLabel: "Retry Policy",
+    maxRetries: "Max Retries",
+    backoffMs: "Initial Backoff (ms)",
+    timeoutMs: "Timeout (ms)",
+    actionLabel: "Action",
+    actionSendMessage: "Send Message",
+    actionCreateGoal: "Create Goal",
+    defaultPeerLabel: "Default Peer ID",
+    defaultRoomLabel: "Default Room ID",
+    defaultCwdLabel: "Default Working Directory",
+    defaultModelLabel: "Default Model",
+    allowModelOverrideLabel: "Allow caller payload to override model",
+    deliveriesHeading: "Recent Deliveries",
+    deliveriesFilterAll: "All Webhooks",
+    deliveriesEmpty: "No delivery attempts recorded yet.",
+    emptyOutbound: "No outbound webhooks configured.",
+    emptyInbound: "No inbound webhooks configured.",
+    tokenOnceTitle: "Copy your inbound token now",
+    tokenOnceDesc: "Flock only stores a SHA-256 hash. This plaintext token will not be shown again.",
+    dismiss: "Dismiss",
+    refresh: "Refresh",
+    hmacBadge: "HMAC-SHA256",
+    noHmacBadge: "Unsigned",
+    modelOverrideBadge: "Model override",
+    neverTriggered: "Never triggered",
+    lastTriggered: "Last triggered",
+    attempts: "attempts",
+  },
 };
 
 const ZH_MESSAGES: Messages = {
@@ -3350,6 +3462,11 @@ const ZH_MESSAGES: Messages = {
         nav: "接入管理",
         title: "Harness 接入",
         subtitle: "零侵入插件检测、配置预览与一键卸载",
+      },
+      webhooks: {
+        nav: "Webhooks",
+        title: "双向 Webhook",
+        subtitle: "带 HMAC-SHA256 与退避重试的出站事件推送，以及令牌鉴权的入站触发端点",
       },
       mcp: {
         nav: "MCP",
@@ -5166,6 +5283,59 @@ const ZH_MESSAGES: Messages = {
         quickJumpFederation: "前往跨机互联",
       },
     ],
+  },
+  webhooks: {
+    tabOutbound: "出站推送",
+    tabInbound: "入站触发",
+    addOutbound: "新建出站 Webhook",
+    addInbound: "新建入站 Webhook",
+    editTitle: "编辑 Webhook",
+    save: "保存",
+    cancel: "取消",
+    delete: "删除",
+    testSend: "测试发送",
+    testing: "发送中...",
+    rotateToken: "轮换令牌",
+    copyUrl: "复制 URL",
+    copyToken: "复制令牌",
+    copied: "已复制",
+    enabled: "已启用",
+    disabled: "已禁用",
+    nameLabel: "名称",
+    urlLabel: "目标 URL",
+    secretLabel: "签名密钥 (HMAC-SHA256，可选)",
+    secretKeepHint: "留空则保留现有密钥",
+    eventsLabel: "订阅事件",
+    allEventsHint: "全部不选表示订阅所有事件",
+    headersLabel: "自定义请求头（每行一个 Key=Value）",
+    headersHint: "X-Custom-Source=flock",
+    retryLabel: "重试策略",
+    maxRetries: "最大重试次数",
+    backoffMs: "初始退避 (ms)",
+    timeoutMs: "超时 (ms)",
+    actionLabel: "触发动作",
+    actionSendMessage: "发送消息",
+    actionCreateGoal: "创建 Goal",
+    defaultPeerLabel: "默认目标 Peer ID",
+    defaultRoomLabel: "默认 Room ID",
+    defaultCwdLabel: "默认工作目录",
+    defaultModelLabel: "默认模型",
+    allowModelOverrideLabel: "允许入站请求覆写 model",
+    deliveriesHeading: "最近投递记录",
+    deliveriesFilterAll: "全部 Webhook",
+    deliveriesEmpty: "暂无投递记录。",
+    emptyOutbound: "尚未配置出站 Webhook。",
+    emptyInbound: "尚未配置入站 Webhook。",
+    tokenOnceTitle: "请立即复制入站令牌",
+    tokenOnceDesc: "Flock 仅在数据库保存 SHA-256 哈希，此明文令牌仅显示一次。",
+    dismiss: "我知道了",
+    refresh: "刷新",
+    hmacBadge: "HMAC-SHA256",
+    noHmacBadge: "未签名",
+    modelOverrideBadge: "允许覆写 model",
+    neverTriggered: "从未触发",
+    lastTriggered: "最近触发",
+    attempts: "次尝试",
   },
 };
 

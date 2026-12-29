@@ -191,6 +191,7 @@ pub struct HubState {
     pub command_log_last_seq: Arc<AtomicI64>,
     pub federation: Arc<FederationManager>,
     pub web_ui_sessions: Arc<crate::web_ui::WebUiSessionStore>,
+    pub webhooks: Arc<crate::webhook::WebhookRuntime>,
     /// Cached `sessiongraph.db` timeline rows per source keyed by `(db, wal)` stamp.
     sg_timeline_cache: std::sync::Mutex<HashMap<String, (SessionGraphDbStamp, Vec<SessionRef>)>>,
     /// Short-TTL cache for remote federation `list_sessions` responses keyed by canonical `peer_id`.
@@ -1170,6 +1171,7 @@ impl HubState {
         let initial_idle_sleep_minutes = store
             .get_idle_sleep_minutes()
             .unwrap_or(DEFAULT_IDLE_SLEEP_MINUTES);
+        let webhooks = Arc::new(crate::webhook::WebhookRuntime::from_store(&store));
         Arc::new(Self {
             store,
             started_at: Instant::now(),
@@ -1212,6 +1214,7 @@ impl HubState {
             command_log_last_seq: Arc::new(AtomicI64::new(0)),
             federation,
             web_ui_sessions: Arc::new(crate::web_ui::WebUiSessionStore::new()),
+            webhooks,
             sg_timeline_cache: std::sync::Mutex::new(HashMap::new()),
             remote_sessions_cache: RwLock::new(HashMap::new()),
             sessions_inflight: Mutex::new(HashMap::new()),
@@ -1773,6 +1776,8 @@ impl HubState {
         {
             self.record_active_room_peer_session(rid, &delta.peer_id, &delta.session_id);
         }
+        self.webhooks
+            .dispatch_ui_event(&self.store, &self.http_client, &event);
         let _ = self.ui_tx.send(event);
     }
 

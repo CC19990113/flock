@@ -5,6 +5,7 @@ import type { SessionGraphView } from "../components/SessionGraphView";
 import type { RosterView } from "../components/RosterView";
 import type { FederationView } from "../components/FederationView";
 import type { HarnessesView } from "../components/HarnessesView";
+import type { WebhooksView } from "../components/WebhooksView";
 import type { McpHubView } from "../components/McpHubView";
 import type { SkillsView } from "../components/SkillsView";
 import type { LogsView } from "../components/LogsView";
@@ -21,6 +22,7 @@ type LegacyViews = {
   roster: typeof RosterView;
   federation: typeof FederationView;
   harnesses: typeof HarnessesView;
+  webhooks: typeof WebhooksView;
   mcp: typeof McpHubView;
   skills: typeof SkillsView;
   logs: typeof LogsView;

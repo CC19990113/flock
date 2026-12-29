@@ -42,6 +42,7 @@ use tracing_subscriber::fmt::writer::MakeWriterExt;
 use uuid::Uuid;
 
 mod cloud_bridge;
+mod webhook;
 mod worktree;
 
 static CLI_OUT_CAPTURE: OnceLock<Mutex<String>> = OnceLock::new();
@@ -368,6 +369,11 @@ enum Commands {
     Worktree {
         #[command(subcommand)]
         action: worktree::WorktreeAction,
+    },
+    /// Manage outbound and inbound webhooks
+    Webhook {
+        #[command(subcommand)]
+        action: webhook::WebhookAction,
     },
 }
 
@@ -1733,6 +1739,7 @@ fn command_label(cmd: &Commands) -> String {
             worktree::WorktreeAction::Remove { .. } => "worktree remove".to_string(),
             worktree::WorktreeAction::Gc { .. } => "worktree gc".to_string(),
         },
+        Commands::Webhook { action } => webhook::command_label(action),
     }
 }
 
@@ -2718,6 +2725,11 @@ async fn execute_command(
         Commands::Worktree { action } => {
             let token = resolve_cli_auth_token();
             worktree::handle_worktree_command(action, base_url, token.as_deref(), json_out).await
+        }
+        Commands::Webhook { action } => {
+            let token = resolve_cli_auth_token();
+            webhook::handle_webhook_command(action, &client, base_url, token.as_deref(), json_out)
+                .await
         }
     }
 }

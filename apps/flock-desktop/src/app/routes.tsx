@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useState, useSyncExternalStore, type ComponentType } from "react";
-import { MessageSquare, Target, Brain, Users, Globe, Plug, Server, Sparkles, Terminal, Settings, type LucideIcon } from "lucide-react";
+import { MessageSquare, Target, Brain, Users, Globe, Plug, Webhook, Server, Sparkles, Terminal, Settings, type LucideIcon } from "lucide-react";
 import { api } from "../api";
 import { NAV_TABS, type NavTab } from "../contracts/desktop";
 import { waitForCommandLogPage, type CommandLogFrame } from "../runtime/commandLogs";
@@ -21,6 +21,7 @@ import { SessionGraphView } from "../components/SessionGraphView";
 import { RosterView } from "../components/RosterView";
 import { FederationView } from "../components/FederationView";
 import { HarnessesView } from "../components/HarnessesView";
+import { WebhooksView } from "../components/WebhooksView";
 import { McpHubView } from "../components/McpHubView";
 import { SkillsView } from "../components/SkillsView";
 import { LogsView } from "../components/LogsView";
@@ -65,6 +66,7 @@ export const routes: Record<NavTab, Destination> = {
     badge: (c) => c.pendingPairCount,
   },
   harnesses: { group: "connections", icon: Plug, Page: operationsEnabled ? OperationsHarnesses : LegacyHarnesses },
+  webhooks: { group: "connections", icon: Webhook, Page: WebhooksRoute },
   mcp: { group: "capabilities", icon: Server, Page: operationsEnabled ? OperationsMcp : LegacyMcp },
   skills: { group: "capabilities", icon: Sparkles, Page: operationsEnabled ? OperationsSkills : LegacySkills },
   logs: { group: "system", icon: Terminal, Page: operationsEnabled ? OperationsLogs : LegacyLogs },
@@ -331,6 +333,10 @@ function useCommandLogFrame(queue: Controller["commandLogs"], ready = true) {
     if (ready && frame) queue.acknowledge(frame);
   }, [queue, frame, ready]);
   return ready && frame ? frame : { liveEntry: null, clearSignal: 0 };
+}
+
+function WebhooksRoute({ model }: ShellProps) {
+  return <WebhooksView online={model.online} peers={model.visiblePeers} rooms={model.rooms} />;
 }
 
 function LegacyLogs({ model }: ShellProps) {
