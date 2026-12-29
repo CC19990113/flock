@@ -387,6 +387,12 @@ async fn inbound_webhook_enforces_auth_hmac_model_override_and_triggers_actions(
     assert_eq!(msgs.len(), 1);
     assert_eq!(msgs[0].content, "Run smoke checks from inbound webhook");
     assert_eq!(msgs[0].from_peer, format!("webhook:{hook_id}"));
+    let deliveries = state
+        .store
+        .list_deliveries_filtered(None, None, Some(room_id), false, 10)
+        .expect("deliveries for room");
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0].model.as_deref(), Some("override-model"));
 
     // 5b. Spoofing from_peer ("human", "@HuMaN", or another peer) must be rejected with 403.
     for spoof in ["human", "@HuMaN", "chatgpt"] {
@@ -436,6 +442,16 @@ async fn inbound_webhook_enforces_auth_hmac_model_override_and_triggers_actions(
         .await
         .expect("json");
     assert_eq!(no_override["effective_model"], json!("default-model"));
+    let no_override_room = no_override["room_id"].as_str().expect("room_id");
+    let no_override_deliveries = state
+        .store
+        .list_deliveries_filtered(None, None, Some(no_override_room), false, 10)
+        .expect("deliveries");
+    let latest_delivery = no_override_deliveries
+        .iter()
+        .find(|d| d.message_id == no_override["message_id"].as_str().unwrap())
+        .expect("delivery for no_override message");
+    assert_eq!(latest_delivery.model.as_deref(), Some("default-model"));
 
     // 7. Token rotation invalidates old token & accepts new token
     let rotated: Value = client
@@ -496,7 +512,7 @@ async fn inbound_webhook_enforces_auth_hmac_model_override_and_triggers_actions(
         .status();
     assert_eq!(disabled_status, StatusCode::FORBIDDEN);
 
-    // 9. CreateGoal inbound action
+    // 9. CreateGoal inbound action (default model, override model, and payload.tasks[].model guard)
     let goal_created: Value = client
         .post(format!("{base_url}/api/webhooks/inbound"))
         .bearer_auth(&admin_cred)
@@ -504,7 +520,9 @@ async fn inbound_webhook_enforces_auth_hmac_model_override_and_triggers_actions(
             "name": "Goal Trigger",
             "action": "create_goal",
             "default_peer_id": "chatgpt",
-            "default_cwd": dir.path().to_string_lossy()
+            "default_cwd": dir.path().to_string_lossy(),
+            "default_model": "goal-default",
+            "allow_model_override": false
         }))
         .send()
         .await
@@ -512,6 +530,7 @@ async fn inbound_webhook_enforces_auth_hmac_model_override_and_triggers_actions(
         .json()
         .await
         .expect("json");
+    let goal_hook_id = goal_created["webhook"]["id"].as_str().expect("id");
     let goal_hook_endpoint = goal_created["webhook"]["endpoint_path"]
         .as_str()
         .expect("endpoint");
@@ -530,12 +549,14 @@ async fn inbound_webhook_enforces_auth_hmac_model_override_and_triggers_actions(
         .status();
     assert_eq!(goal_spoof_status, StatusCode::FORBIDDEN);
 
+    // 9a. allow_model_override=false: default task ignores payload.model and uses default_model
     let goal_http = client
         .post(format!("{base_url}{goal_hook_endpoint}"))
         .bearer_auth(goal_tok)
         .json(&json!({
-            "title": "Inbound Goal",
-            "description": "Verify goal creation via webhook"
+            "title": "Inbound Goal Default",
+            "description": "Verify goal creation via webhook",
+            "model": "ignored-goal-override"
         }))
         .send()
         .await
@@ -544,7 +565,150 @@ async fn inbound_webhook_enforces_auth_hmac_model_override_and_triggers_actions(
     let goal_resp: Value = goal_http.json().await.expect("json");
     assert_eq!(goal_status, StatusCode::OK, "goal trigger error: {goal_resp}");
     assert_eq!(goal_resp["ok"], json!(true));
-    assert!(goal_resp["goal_id"].as_str().is_some());
+    assert_eq!(goal_resp["effective_model"], json!("goal-default"));
+    let goal_id = goal_resp["goal_id"].as_str().expect("goal_id");
+    let goal_tasks = state
+        .store
+        .get_goal_detail(goal_id)
+        .expect("goal detail")
+        .expect("goal exists")
+        .tasks;
+    assert_eq!(goal_tasks.len(), 1);
+    assert_eq!(goal_tasks[0].model.as_deref(), Some("goal-default"));
+
+    // 9b. allow_model_override=false: payload.tasks[].model must be rejected with 403
+    let task_bypass_status = client
+        .post(format!("{base_url}{goal_hook_endpoint}"))
+        .bearer_auth(goal_tok)
+        .json(&json!({
+            "title": "Bypass Attempt",
+            "description": "Task model override must be rejected",
+            "tasks": [{
+                "key": "t1",
+                "title": "Task 1",
+                "instruction": "Do work",
+                "assignee_peer": "chatgpt",
+                "model": "bypass-model"
+            }]
+        }))
+        .send()
+        .await
+        .expect("task bypass")
+        .status();
+    assert_eq!(task_bypass_status, StatusCode::FORBIDDEN);
+
+    // 9c. allow_model_override=false: payload.tasks[] without model inherits default_model
+    let task_inherit_http = client
+        .post(format!("{base_url}{goal_hook_endpoint}"))
+        .bearer_auth(goal_tok)
+        .json(&json!({
+            "title": "Inherit Default Goal",
+            "description": "Task without model inherits default_model",
+            "tasks": [{
+                "key": "t1",
+                "title": "Task 1",
+                "instruction": "Do work",
+                "assignee_peer": "chatgpt"
+            }]
+        }))
+        .send()
+        .await
+        .expect("task inherit");
+    assert_eq!(task_inherit_http.status(), StatusCode::OK);
+    let task_inherit_resp: Value = task_inherit_http.json().await.expect("json");
+    let inherit_goal_id = task_inherit_resp["goal_id"].as_str().expect("goal_id");
+    let inherit_tasks = state
+        .store
+        .get_goal_detail(inherit_goal_id)
+        .expect("inherit detail")
+        .expect("inherit goal exists")
+        .tasks;
+    assert_eq!(inherit_tasks[0].model.as_deref(), Some("goal-default"));
+
+    // 9d. Enable allow_model_override: default task uses payload.model; explicit task.model is trimmed & persisted
+    let enable_resp = client
+        .patch(format!("{base_url}/api/webhooks/inbound/{goal_hook_id}"))
+        .bearer_auth(&admin_cred)
+        .json(&json!({ "allow_model_override": true }))
+        .send()
+        .await
+        .expect("enable override");
+    assert_eq!(enable_resp.status(), StatusCode::OK);
+
+    let override_goal_http = client
+        .post(format!("{base_url}{goal_hook_endpoint}"))
+        .bearer_auth(goal_tok)
+        .json(&json!({
+            "title": "Inbound Goal Override",
+            "description": "Override default task model",
+            "model": "goal-override"
+        }))
+        .send()
+        .await
+        .expect("override goal");
+    assert_eq!(override_goal_http.status(), StatusCode::OK);
+    let override_goal_resp: Value = override_goal_http.json().await.expect("json");
+    assert_eq!(override_goal_resp["effective_model"], json!("goal-override"));
+    let override_goal_id = override_goal_resp["goal_id"].as_str().expect("goal_id");
+    let override_tasks = state
+        .store
+        .get_goal_detail(override_goal_id)
+        .expect("override detail")
+        .expect("override goal exists")
+        .tasks;
+    assert_eq!(override_tasks[0].model.as_deref(), Some("goal-override"));
+
+    let task_override_http = client
+        .post(format!("{base_url}{goal_hook_endpoint}"))
+        .bearer_auth(goal_tok)
+        .json(&json!({
+            "title": "Task Model Override",
+            "description": "Explicit per-task model allowed",
+            "tasks": [{
+                "key": "t1",
+                "title": "Task 1",
+                "instruction": "Do work",
+                "assignee_peer": "chatgpt",
+                "model": "  task-override-model  "
+            }]
+        }))
+        .send()
+        .await
+        .expect("task override");
+    assert_eq!(task_override_http.status(), StatusCode::OK);
+    let task_override_resp: Value = task_override_http.json().await.expect("json");
+    let task_override_goal_id = task_override_resp["goal_id"].as_str().expect("goal_id");
+    let task_override_tasks = state
+        .store
+        .get_goal_detail(task_override_goal_id)
+        .expect("task override detail")
+        .expect("task override goal exists")
+        .tasks;
+    assert_eq!(
+        task_override_tasks[0].model.as_deref(),
+        Some("task-override-model")
+    );
+
+    // 9e. Flag-like model on payload.tasks[].model rejected with 400
+    let bad_task_model_status = client
+        .post(format!("{base_url}{goal_hook_endpoint}"))
+        .bearer_auth(goal_tok)
+        .json(&json!({
+            "title": "Bad Task Model",
+            "description": "Reject flag-like model",
+            "tasks": [{
+                "key": "t1",
+                "title": "Task 1",
+                "instruction": "Do work",
+                "assignee_peer": "chatgpt",
+                "model": "--bad-flag"
+            }]
+        }))
+        .send()
+        .await
+        .expect("bad task model")
+        .status();
+    assert_eq!(bad_task_model_status, StatusCode::BAD_REQUEST);
 
     hub_task.abort();
 }

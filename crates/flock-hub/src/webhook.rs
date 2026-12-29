@@ -22,8 +22,8 @@ use flock_core::{
     WEBHOOK_EVENT_HEADER, WEBHOOK_SIGNATURE_HEADER, WEBHOOK_TEST_EVENT, WEBHOOK_TOKEN_HEADER,
     WEBHOOK_TOKEN_PREFIX, WebhookDeliveryLog, WebhookDeliveryStatus, WebhookEventKind,
     WebhookTestResponse, WsUiEvent, normalize_optional_trimmed, now_unix_ms,
-    truncate_utf8_bytes, validate_optional_model, validate_webhook_headers, validate_webhook_name,
-    validate_webhook_url,
+    truncate_utf8_bytes, validate_model_override, validate_optional_model,
+    validate_webhook_headers, validate_webhook_name, validate_webhook_url,
 };
 use flock_store::FlockStore;
 use serde::Deserialize;
@@ -443,29 +443,26 @@ fn extract_inbound_token(headers: &HeaderMap) -> Option<String> {
 }
 
 /// Builds a [`TargetRoute`] from resolved inbound webhook parameters.
-/// Post-merge hookup for `model-override` (board #7): forward `effective_model` into
-/// `TargetRoute.model` once that branch is merged.
 fn build_inbound_target_route(
     peer_id: String,
     session_strategy: SessionStrategy,
-    _effective_model: Option<&str>,
+    effective_model: Option<&str>,
 ) -> TargetRoute {
     TargetRoute {
         peer_id,
         session_strategy,
+        model: effective_model.map(str::to_string),
     }
 }
 
 /// Builds a [`GoalTaskInput`] from resolved inbound webhook parameters.
-/// Post-merge hookup for `model-override` (board #7): forward `effective_model` into
-/// `GoalTaskInput.model` once that branch is merged.
 fn build_inbound_goal_task(
     key: String,
     title: String,
     instruction: String,
     assignee_peer: String,
     workspace_path: Option<String>,
-    _effective_model: Option<&str>,
+    effective_model: Option<&str>,
 ) -> GoalTaskInput {
     GoalTaskInput {
         key,
@@ -477,6 +474,7 @@ fn build_inbound_goal_task(
         projection: None,
         lock_key: None,
         verify_cmd: None,
+        model: effective_model.map(str::to_string),
     }
 }
 
@@ -694,7 +692,23 @@ pub async fn trigger_inbound_webhook(
                 })?;
             let description = body_text.unwrap_or_else(|| title.clone());
             let tasks = match payload.tasks {
-                Some(list) if !list.is_empty() => list,
+                Some(mut list) if !list.is_empty() => {
+                    for task in &mut list {
+                        let task_model = validate_model_override(task.model.as_deref())?;
+                        if let Some(m) = task_model {
+                            if !webhook.allow_model_override {
+                                return Err(WebhookHttpError::Forbidden(
+                                    "model override is disabled for this inbound webhook"
+                                        .to_string(),
+                                ));
+                            }
+                            task.model = Some(m);
+                        } else {
+                            task.model = effective_model.clone();
+                        }
+                    }
+                    list
+                }
                 _ => {
                     let assignee = resolved_peer.ok_or_else(|| {
                         FlockError::InvalidRequest(

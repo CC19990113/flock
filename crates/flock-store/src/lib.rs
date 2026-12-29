@@ -3668,6 +3668,7 @@ mod audit_store {
                 remote_delivery_id: None,
                 remote_status: None,
                 remote_wait_reason: None,
+                model: None,
             })
             .unwrap();
         assert_eq!(

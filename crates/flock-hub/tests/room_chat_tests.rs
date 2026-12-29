@@ -75,6 +75,7 @@ fn existing(peer: &str, session: &str) -> TargetRoute {
             session_id: session.into(),
             fallback_to_new: false,
         },
+        model: None,
     }
 }
 
