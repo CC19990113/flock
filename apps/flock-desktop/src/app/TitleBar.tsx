@@ -1,5 +1,5 @@
 import { type MouseEvent, type ReactNode } from "react";
-import { Moon, PauseCircle, PlayCircle, Search, Sun } from "lucide-react";
+import { Command, Moon, PauseCircle, PlayCircle, Sun } from "lucide-react";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/Tooltip";
 import { cn } from "@/lib/utils";
 import { formatUptime } from "../api";
@@ -206,9 +206,10 @@ export function TitleBar({
                 type="button"
                 aria-label={resolvedLocale === "zh-CN" ? "命令面板 (⌘K)" : "Command palette (⌘K)"}
                 onClick={onOpenCommand}
-                className="inline-flex size-7 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md border border-border/80 bg-secondary/60 px-1.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
               >
-                <Search className="size-3.5" />
+                <Command className="size-3" aria-hidden="true" />
+                <span className="font-mono text-[10px] leading-none">K</span>
               </button>
             </TooltipTrigger>
             <TooltipContent side="bottom">

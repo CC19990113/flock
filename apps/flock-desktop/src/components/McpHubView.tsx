@@ -555,7 +555,7 @@ function McpCatalogView({
           })}
         </div>
 
-        <div className="relative w-full sm:w-72">
+        <div className="relative w-full min-w-[280px] sm:w-80">
           <Search
             className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground"
             aria-hidden="true"
