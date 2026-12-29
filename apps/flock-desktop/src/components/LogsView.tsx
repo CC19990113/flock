@@ -8,8 +8,24 @@ import {
   Search,
   Terminal,
   Trash2,
+  X,
 } from "lucide-react";
 import { toast } from "sonner";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { cn } from "@/lib/utils";
 import { api, formatBytes } from "../api";
 import { fmt } from "../i18n";
 import { usePreferences } from "../PreferencesContext";
@@ -19,8 +35,6 @@ import type {
   DaemonLogsResponse,
 } from "../types";
 
-// The legacy LogsView remains the old-entry implementation until 02c switches
-// the operations route. L1.V exposes the new page without changing that entry.
 export { LogsPage } from "../features/logs";
 export type { LogsDataSource, LogsPageProps } from "../features/logs";
 
@@ -31,7 +45,14 @@ interface LogsViewProps {
 }
 
 type LogsSubTab = "commands" | "daemon";
-type CommandFilterKind = "all" | "cli" | "mcp" | "hook" | "worker" | "ok" | "failed";
+type CommandFilterKind =
+  | "all"
+  | "cli"
+  | "mcp"
+  | "hook"
+  | "worker"
+  | "ok"
+  | "failed";
 type DaemonLevel = "INFO" | "WARN" | "ERROR" | "DEBUG" | "RAW";
 type DaemonLevelFilter = "ALL" | "INFO" | "WARN" | "ERROR";
 
@@ -86,6 +107,13 @@ function formatFullDateTime(tsMs: number, locale: string): string {
   });
 }
 
+function stripOuterQuotes(v: string): string {
+  if (v.length >= 2 && v.startsWith('"') && v.endsWith('"')) {
+    return v.slice(1, -1);
+  }
+  return v;
+}
+
 function parseDaemonLogLine(raw: string): ParsedDaemonLine {
   let rest = raw.trimEnd();
   let tsMs: number | null = null;
@@ -127,7 +155,6 @@ function parseDaemonLogLine(raw: string): ParsedDaemonLine {
     while ((m = KV_PAIR_RE.exec(kvStr)) !== null) {
       const key = m[1];
       if (key === "error") {
-        // Capture free-text error message through end of line cleanly.
         const valStart = m.index + key.length + 1;
         const val = kvStr.slice(valStart).trim();
         fields.push({ key, value: stripOuterQuotes(val) });
@@ -155,13 +182,6 @@ function parseDaemonLogLine(raw: string): ParsedDaemonLine {
   };
 }
 
-function stripOuterQuotes(v: string): string {
-  if (v.length >= 2 && v.startsWith('"') && v.endsWith('"')) {
-    return v.slice(1, -1);
-  }
-  return v;
-}
-
 function previewLine(entry: CommandLogEntry): string {
   const raw = (entry.error || entry.output || "").trim();
   if (!raw) return "";
@@ -173,12 +193,27 @@ function isMcpSource(source: string): boolean {
   return source === "mcp" || source.startsWith("mcp:");
 }
 
-function sourcePillClass(source: string): string {
-  if (isMcpSource(source)) return "source-mcp";
-  if (source === "cli" || source === "daemon") return "source-cli";
-  if (source.startsWith("worker:")) return "source-worker";
-  if (source === "hook") return "source-hook";
-  return "";
+function sourceBadgeTone(source: string): string {
+  if (isMcpSource(source)) return "bg-primary/12 text-primary";
+  if (source === "cli" || source === "daemon")
+    return "bg-sky-500/12 text-sky-700 dark:text-sky-300";
+  if (source.startsWith("worker:"))
+    return "bg-violet-500/12 text-violet-700 dark:text-violet-300";
+  if (source === "hook")
+    return "bg-amber-500/12 text-amber-700 dark:text-amber-300";
+  return "bg-muted text-muted-foreground";
+}
+
+function daemonBadgeTone(level: DaemonLevel): string {
+  if (level === "ERROR")
+    return "bg-destructive/15 text-destructive";
+  if (level === "WARN")
+    return "bg-amber-500/15 text-amber-700 dark:text-amber-300";
+  if (level === "INFO")
+    return "bg-primary/12 text-primary";
+  if (level === "DEBUG")
+    return "bg-muted text-muted-foreground";
+  return "bg-muted/70 text-muted-foreground";
 }
 
 function matchesCommandFilter(
@@ -214,7 +249,12 @@ function buildCommandQueryParams(kind: CommandFilterKind, query: string): {
   const q = query.trim() || undefined;
   let source: string | undefined;
   let ok: boolean | undefined;
-  if (kind === "cli" || kind === "mcp" || kind === "hook" || kind === "worker") {
+  if (
+    kind === "cli" ||
+    kind === "mcp" ||
+    kind === "hook" ||
+    kind === "worker"
+  ) {
     source = kind;
   } else if (kind === "ok") {
     ok = true;
@@ -249,7 +289,9 @@ export const LogsView: React.FC<LogsViewProps> = ({
   const [filterKind, setFilterKind] = useState<CommandFilterKind>("all");
   const [searchQuery, setSearchQuery] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
-  const [commandLogs, setCommandLogs] = useState<CommandLogsResponse | null>(null);
+  const [commandLogs, setCommandLogs] = useState<CommandLogsResponse | null>(
+    null
+  );
   const [selectedId, setSelectedId] = useState<string>("");
   const [loadingCommands, setLoadingCommands] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -260,7 +302,8 @@ export const LogsView: React.FC<LogsViewProps> = ({
   const [daemonLines, setDaemonLines] = useState<number>(200);
   const [daemonQuery, setDaemonQuery] = useState("");
   const [debouncedDaemonQuery, setDebouncedDaemonQuery] = useState("");
-  const [daemonLevelFilter, setDaemonLevelFilter] = useState<DaemonLevelFilter>("ALL");
+  const [daemonLevelFilter, setDaemonLevelFilter] =
+    useState<DaemonLevelFilter>("ALL");
   const [daemonNewestFirst, setDaemonNewestFirst] = useState(true);
   const [collapseRepeats, setCollapseRepeats] = useState(true);
   const [loadingDaemon, setLoadingDaemon] = useState(false);
@@ -389,8 +432,11 @@ export const LogsView: React.FC<LogsViewProps> = ({
     setCommandLogs((prev) => {
       if (!prev) return prev;
       const alreadyPresent = prev.entries.some((e) => e.id === liveEntry.id);
-      const nextTotal = alreadyPresent ? prev.total_count : prev.total_count + 1;
-      const { filterKind: curKind, debouncedQuery: curQuery } = activeFilterRef.current;
+      const nextTotal = alreadyPresent
+        ? prev.total_count
+        : prev.total_count + 1;
+      const { filterKind: curKind, debouncedQuery: curQuery } =
+        activeFilterRef.current;
       if (!matchesCommandFilter(liveEntry, curKind, curQuery)) {
         return { ...prev, total_count: nextTotal };
       }
@@ -495,16 +541,17 @@ export const LogsView: React.FC<LogsViewProps> = ({
       }
     }
     return groups;
-  }, [parsedDaemonLines, daemonNewestFirst, daemonLevelFilter, collapseRepeats]);
+  }, [
+    parsedDaemonLines,
+    daemonNewestFirst,
+    daemonLevelFilter,
+    collapseRepeats,
+  ]);
 
   useEffect(() => {
     const el = daemonViewerRef.current;
     if (!el || !daemonData) return;
-    if (daemonNewestFirst) {
-      el.scrollTop = 0;
-    } else {
-      el.scrollTop = el.scrollHeight;
-    }
+    el.scrollTop = daemonNewestFirst ? 0 : el.scrollHeight;
   }, [daemonNewestFirst, daemonData]);
 
   const handleClearLogs = async () => {
@@ -540,66 +587,78 @@ export const LogsView: React.FC<LogsViewProps> = ({
   const filteredTotal = commandLogs?.filtered_count ?? entries.length;
 
   return (
-    <div className="logs-view">
-      <div className="logs-header-bar">
-        <div className="logs-subtabs" role="tablist">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={subTab === "commands"}
-            className={`logs-subtab-btn ${subTab === "commands" ? "active" : ""}`}
-            onClick={() => setSubTab("commands")}
-          >
-            <Terminal size={13} />
-            {t.logs.tabCommands}
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={subTab === "daemon"}
-            className={`logs-subtab-btn ${subTab === "daemon" ? "active" : ""}`}
-            onClick={() => setSubTab("daemon")}
-          >
-            {t.logs.tabDaemon}
-          </button>
-        </div>
+    <div className="flex h-full min-h-0 flex-col bg-background text-foreground">
+      <Tabs
+        value={subTab}
+        onValueChange={(v) => setSubTab(v as LogsSubTab)}
+        className="flex min-h-0 flex-1 flex-col"
+      >
+        {/* Top bar */}
+        <header className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-5 py-3">
+          <TabsList className="h-8 bg-muted p-0.5">
+            <TabsTrigger value="commands" className="h-7 gap-1.5 px-3 text-xs">
+              <Terminal className="h-3.5 w-3.5" />
+              {t.logs.tabCommands}
+            </TabsTrigger>
+            <TabsTrigger value="daemon" className="h-7 px-3 text-xs">
+              {t.logs.tabDaemon}
+            </TabsTrigger>
+          </TabsList>
 
-        {subTab === "commands" && (
-          <div className="logs-retention-meta">
-            <span className={`pill ${online ? "green" : ""}`}>
-              <span className={`dot ${online ? "green" : ""}`} />
-              {online ? t.logs.liveBadge : t.logs.offlineBadge}
-            </span>
-            {commandLogs && (
-              <span className="mono muted">
-                {fmt(t.logs.retentionSummary, {
-                  count: commandLogs.total_count,
-                  size: formatBytes(commandLogs.db_bytes),
-                  days: commandLogs.retention_days,
-                  cliMax: commandLogs.max_cli_entries,
-                  hookMax: commandLogs.max_hook_entries,
-                })}
+          {subTab === "commands" && (
+            <div className="flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
+              <span className="inline-flex items-center gap-1.5 font-medium">
+                <span
+                  className={cn(
+                    "h-1.5 w-1.5 rounded-full",
+                    online ? "bg-emerald-500" : "bg-muted-foreground/50"
+                  )}
+                />
+                {online ? t.logs.liveBadge : t.logs.offlineBadge}
               </span>
-            )}
-          </div>
-        )}
-      </div>
+              {commandLogs && (
+                <span className="font-mono text-[11px]">
+                  {fmt(t.logs.retentionSummary, {
+                    count: commandLogs.total_count,
+                    size: formatBytes(commandLogs.db_bytes),
+                    days: commandLogs.retention_days,
+                    cliMax: commandLogs.max_cli_entries,
+                    hookMax: commandLogs.max_hook_entries,
+                  })}
+                </span>
+              )}
+            </div>
+          )}
+        </header>
 
-      {subTab === "commands" ? (
-        <>
-          <div className="logs-toolbar">
-            <div className="logs-search-wrap">
-              <Search size={14} />
-              <input
-                type="text"
-                className="input logs-search-input"
-                placeholder={t.logs.searchPlaceholder}
+        {/* Commands Tab */}
+        <TabsContent
+          value="commands"
+          className="mt-0 flex min-h-0 flex-1 flex-col data-[state=inactive]:hidden"
+        >
+          {/* Toolbar */}
+          <div className="flex flex-wrap items-center gap-2.5 border-b border-border px-5 py-2.5">
+            <div className="relative min-w-[200px] flex-1 max-w-xs">
+              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+              <Input
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder={t.logs.searchPlaceholder}
+                className="h-8 pl-8 pr-7 font-mono text-xs"
               />
+              {searchQuery && (
+                <button
+                  type="button"
+                  aria-label={resolvedLocale === "zh-CN" ? "清除搜索" : "Clear search"}
+                  onClick={() => setSearchQuery("")}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
             </div>
 
-            <div className="logs-filter-pills">
+            <div className="flex flex-wrap items-center gap-1 rounded-full bg-muted p-0.5">
               {(
                 [
                   ["all", t.logs.filterAll],
@@ -610,69 +669,66 @@ export const LogsView: React.FC<LogsViewProps> = ({
                   ["ok", t.logs.filterOk],
                   ["failed", t.logs.filterFailed],
                 ] as Array<[CommandFilterKind, string]>
-              ).map(([kind, label]) => (
-                <button
-                  key={kind}
-                  type="button"
-                  className={`filter-pill ${filterKind === kind ? "active" : ""}`}
-                  onClick={() => setFilterKind(kind)}
-                >
-                  {label}
-                </button>
-              ))}
+              ).map(([kind, label]) => {
+                const active = filterKind === kind;
+                return (
+                  <button
+                    key={kind}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => setFilterKind(kind)}
+                    className={cn(
+                      "h-6 rounded-full px-2.5 text-[11px] font-medium transition-colors",
+                      active
+                        ? "bg-card text-foreground shadow-sm"
+                        : "text-muted-foreground hover:text-foreground"
+                    )}
+                  >
+                    {label}
+                  </button>
+                );
+              })}
             </div>
 
-            <div className="logs-toolbar-actions">
-              <button
-                type="button"
-                className="btn ghost sm"
+            <div className="ml-auto flex items-center gap-1">
+              <Button
+                variant="ghost"
+                size="sm"
+                className="h-8 px-2.5 text-xs"
                 disabled={!online || loadingCommands}
                 onClick={() => void fetchCommands(filterKind, debouncedQuery)}
               >
-                <RefreshCw size={13} className={loadingCommands ? "spin" : ""} />
+                <RefreshCw
+                  className={cn(
+                    "h-3.5 w-3.5",
+                    loadingCommands && "animate-spin"
+                  )}
+                />
                 {t.logs.refresh}
-              </button>
-
-              {confirmClear ? (
-                <div className="logs-clear-confirm">
-                  <span className="muted" style={{ fontSize: "var(--text-xs)" }}>
-                    {t.logs.confirmClearPrompt}
-                  </span>
-                  <button
-                    type="button"
-                    className="btn danger sm"
-                    onClick={() => void handleClearLogs()}
-                  >
-                    {t.logs.confirmClearYes}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn ghost sm"
-                    onClick={() => setConfirmClear(false)}
-                  >
-                    {t.logs.cancel}
-                  </button>
-                </div>
-              ) : (
-                <button
-                  type="button"
-                  className="btn ghost sm"
-                  disabled={!online || (commandLogs?.total_count ?? 0) === 0}
-                  onClick={() => setConfirmClear(true)}
-                >
-                  <Trash2 size={13} />
-                  {t.logs.clearLogs}
-                </button>
-              )}
+              </Button>
+              <Button
+                variant="ghost"
+                size="sm"
+                className="h-8 px-2.5 text-xs text-muted-foreground hover:text-destructive"
+                disabled={!online || (commandLogs?.total_count ?? 0) === 0}
+                onClick={() => setConfirmClear(true)}
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                {t.logs.clearLogs}
+              </Button>
             </div>
           </div>
 
-          <div className="logs-split">
-            <div className="logs-list">
+          {/* Split pane */}
+          <div className="grid min-h-0 flex-1 grid-cols-1 lg:grid-cols-[minmax(320px,420px)_1fr]">
+            {/* Left log list */}
+            <div className="min-h-0 overflow-y-auto border-b border-border lg:border-b-0 lg:border-r">
               {entries.length === 0 ? (
-                <div className="logs-empty muted">{t.logs.emptyCommands}</div>
+                <div className="flex h-full min-h-[200px] items-center justify-center px-6 text-xs text-muted-foreground">
+                  {t.logs.emptyCommands}
+                </div>
               ) : (
-                <>
+                <div className="divide-y divide-border/60">
                   {entries.map((entry) => {
                     const preview = previewLine(entry);
                     const active = selectedEntry?.id === entry.id;
@@ -681,33 +737,66 @@ export const LogsView: React.FC<LogsViewProps> = ({
                       <button
                         key={entry.id}
                         type="button"
-                        className={`logs-row ${active ? "active" : ""} ${entry.ok ? "" : "failed"}`}
                         onClick={() => setSelectedId(entry.id)}
+                        className={cn(
+                          "block w-full border-l-2 px-4 py-2.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring",
+                          !entry.ok
+                            ? active
+                              ? "border-l-destructive bg-destructive/10"
+                              : "border-l-destructive/75 bg-destructive/[0.04] hover:bg-destructive/[0.08]"
+                            : active
+                            ? "border-l-primary bg-primary/[0.08]"
+                            : "border-l-transparent hover:bg-muted/50"
+                        )}
                       >
-                        <div className="logs-row-top">
-                          <span className={`pill ${entry.ok ? "green" : "red"}`}>
-                            {entry.ok ? `OK ${entry.exit_code}` : `ERR ${entry.exit_code}`}
-                          </span>
-                          <span className={`pill ${sourcePillClass(entry.source)}`}>
+                        <div className="flex items-center gap-1.5">
+                          <Badge
+                            variant="secondary"
+                            className={cn(
+                              "h-4.5 px-1.5 font-mono text-[10px]",
+                              entry.ok
+                                ? "bg-emerald-500/12 text-emerald-700 dark:text-emerald-400"
+                                : "bg-destructive/15 text-destructive"
+                            )}
+                          >
+                            {entry.ok
+                              ? `OK ${entry.exit_code}`
+                              : `ERR ${entry.exit_code}`}
+                          </Badge>
+                          <Badge
+                            variant="secondary"
+                            className={cn(
+                              "h-4.5 px-1.5 font-mono text-[10px]",
+                              sourceBadgeTone(entry.source)
+                            )}
+                          >
                             {entry.source}
-                          </span>
-                          <span className="mono logs-row-time">
+                          </Badge>
+                          <span className="ml-auto font-mono text-[10px] text-muted-foreground">
                             {formatLogTime(entry.timestamp_ms)}
                           </span>
-                          <span className="mono logs-row-dur">{entry.duration_ms}ms</span>
+                          <span className="font-mono text-[10px] text-muted-foreground/80">
+                            {entry.duration_ms}ms
+                          </span>
                         </div>
-                        <div className="mono logs-row-cmd">
+                        <div className="mt-1.5 truncate font-mono text-xs text-foreground">
                           {mcp ? entry.command_line : `$ ${entry.command_line}`}
                         </div>
-                        {preview && <div className="mono logs-row-preview">{preview}</div>}
+                        {preview && (
+                          <div className="mt-0.5 truncate font-mono text-[11px] text-muted-foreground">
+                            {preview}
+                          </div>
+                        )}
                       </button>
                     );
                   })}
+
                   {commandLogs?.has_more && (
-                    <div className="logs-load-more">
-                      <button
-                        type="button"
-                        className="btn ghost sm"
+                    <div className="flex justify-center py-3">
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        className="h-7 text-xs"
                         disabled={!online || loadingMore}
                         onClick={handleLoadMore}
                       >
@@ -717,36 +806,49 @@ export const LogsView: React.FC<LogsViewProps> = ({
                               shown: entries.length,
                               total: filteredTotal,
                             })}
-                      </button>
+                      </Button>
                     </div>
                   )}
-                </>
+                </div>
               )}
             </div>
 
-            <div className="logs-detail">
+            {/* Right frameless detail pane */}
+            <div className="min-h-0 overflow-y-auto px-6 py-5">
               {!selectedEntry ? (
-                <div className="logs-empty muted">{t.logs.selectHint}</div>
+                <div className="flex h-full min-h-[200px] items-center justify-center text-xs text-muted-foreground">
+                  {t.logs.selectHint}
+                </div>
               ) : (
-                <div className="logs-detail-inner">
-                  <div className="logs-detail-head">
-                    <div className="logs-detail-cmd mono">
+                <div className="space-y-6">
+                  <div className="flex flex-wrap items-start justify-between gap-3 border-b border-border pb-4">
+                    <div className="min-w-0 flex-1 font-mono text-sm font-medium text-foreground break-words [overflow-wrap:anywhere]">
                       {isMcpSource(selectedEntry.source)
                         ? selectedEntry.command_line
                         : `$ ${selectedEntry.command_line}`}
                     </div>
-                    <div className="logs-detail-actions">
-                      <button
-                        type="button"
-                        className="btn ghost sm"
-                        onClick={() => void handleCopy("cmd", selectedEntry.command_line)}
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        className="h-7 gap-1 px-2.5 text-xs"
+                        onClick={() =>
+                          void handleCopy("cmd", selectedEntry.command_line)
+                        }
                       >
-                        {copiedKey === "cmd" ? <Check size={12} /> : <Copy size={12} />}
-                        {copiedKey === "cmd" ? t.logs.copied : t.logs.copyCommand}
-                      </button>
-                      <button
-                        type="button"
-                        className="btn ghost sm"
+                        {copiedKey === "cmd" ? (
+                          <Check className="h-3 w-3 text-emerald-500" />
+                        ) : (
+                          <Copy className="h-3 w-3" />
+                        )}
+                        {copiedKey === "cmd"
+                          ? t.logs.copied
+                          : t.logs.copyCommand}
+                      </Button>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        className="h-7 gap-1 px-2.5 text-xs"
                         disabled={!selectedEntry.output && !selectedEntry.error}
                         onClick={() =>
                           void handleCopy(
@@ -757,83 +859,143 @@ export const LogsView: React.FC<LogsViewProps> = ({
                           )
                         }
                       >
-                        {copiedKey === "out" ? <Check size={12} /> : <Copy size={12} />}
-                        {copiedKey === "out" ? t.logs.copied : t.logs.copyOutput}
-                      </button>
+                        {copiedKey === "out" ? (
+                          <Check className="h-3 w-3 text-emerald-500" />
+                        ) : (
+                          <Copy className="h-3 w-3" />
+                        )}
+                        {copiedKey === "out"
+                          ? t.logs.copied
+                          : t.logs.copyOutput}
+                      </Button>
                     </div>
                   </div>
 
-                  <div className="logs-meta-grid">
-                    <div className="logs-meta-item">
-                      <span className="logs-meta-label">{t.logs.labelTime}</span>
-                      <span className="mono">
-                        {formatFullDateTime(selectedEntry.timestamp_ms, resolvedLocale)}
-                      </span>
+                  {/* Frameless metadata strip */}
+                  <dl className="grid grid-cols-2 gap-x-6 gap-y-3 text-xs sm:grid-cols-3">
+                    <div>
+                      <dt className="text-[11px] text-muted-foreground">
+                        {t.logs.labelTime}
+                      </dt>
+                      <dd className="mt-0.5 font-mono text-foreground">
+                        {formatFullDateTime(
+                          selectedEntry.timestamp_ms,
+                          resolvedLocale
+                        )}
+                      </dd>
                     </div>
-                    <div className="logs-meta-item">
-                      <span className="logs-meta-label">{t.logs.labelSource}</span>
-                      <span className="mono">{selectedEntry.source}</span>
+                    <div>
+                      <dt className="text-[11px] text-muted-foreground">
+                        {t.logs.labelSource}
+                      </dt>
+                      <dd className="mt-0.5 font-mono text-foreground">
+                        {selectedEntry.source}
+                      </dd>
                     </div>
-                    <div className="logs-meta-item">
-                      <span className="logs-meta-label">{t.logs.labelExitCode}</span>
-                      <span className={`mono ${selectedEntry.ok ? "" : "text-red"}`}>
+                    <div>
+                      <dt className="text-[11px] text-muted-foreground">
+                        {t.logs.labelExitCode}
+                      </dt>
+                      <dd
+                        className={cn(
+                          "mt-0.5 font-mono",
+                          selectedEntry.ok
+                            ? "text-foreground"
+                            : "font-medium text-destructive"
+                        )}
+                      >
                         {selectedEntry.exit_code}
-                      </span>
+                      </dd>
                     </div>
-                    <div className="logs-meta-item">
-                      <span className="logs-meta-label">{t.logs.labelDuration}</span>
-                      <span className="mono">{selectedEntry.duration_ms} ms</span>
+                    <div>
+                      <dt className="text-[11px] text-muted-foreground">
+                        {t.logs.labelDuration}
+                      </dt>
+                      <dd className="mt-0.5 font-mono text-foreground">
+                        {selectedEntry.duration_ms} ms
+                      </dd>
                     </div>
-                    <div className="logs-meta-item">
-                      <span className="logs-meta-label">{t.logs.labelPid}</span>
-                      <span className="mono">{selectedEntry.pid}</span>
+                    <div>
+                      <dt className="text-[11px] text-muted-foreground">
+                        {t.logs.labelPid}
+                      </dt>
+                      <dd className="mt-0.5 font-mono text-foreground">
+                        {selectedEntry.pid}
+                      </dd>
                     </div>
-                    <div className="logs-meta-item logs-meta-cwd">
-                      <span className="logs-meta-label">{t.logs.labelCwd}</span>
-                      <span className="mono">{selectedEntry.cwd || "—"}</span>
+                    <div className="col-span-2 sm:col-span-3">
+                      <dt className="text-[11px] text-muted-foreground">
+                        {t.logs.labelCwd}
+                      </dt>
+                      <dd className="mt-0.5 font-mono text-foreground break-words [overflow-wrap:anywhere]">
+                        {selectedEntry.cwd || "—"}
+                      </dd>
                     </div>
-                  </div>
+                  </dl>
 
                   {selectedToolArgs && (
-                    <div className="logs-block">
-                      <div className="logs-block-title">{t.logs.labelArguments}</div>
-                      <pre className="logs-pre mono">{selectedToolArgs}</pre>
-                    </div>
+                    <section className="space-y-1.5">
+                      <h3 className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
+                        {t.logs.labelArguments}
+                      </h3>
+                      <pre className="overflow-x-auto rounded-lg bg-muted/45 p-3.5 font-mono text-xs leading-relaxed text-foreground">
+                        {selectedToolArgs}
+                      </pre>
+                    </section>
                   )}
 
                   {selectedEntry.error && (
-                    <div className="logs-block error">
-                      <div className="logs-block-title">{t.logs.labelError}</div>
-                      <pre className="logs-pre mono">{selectedEntry.error}</pre>
-                    </div>
+                    <section className="space-y-1.5">
+                      <h3 className="text-[11px] font-medium uppercase tracking-wide text-destructive">
+                        {t.logs.labelError}
+                      </h3>
+                      <pre className="overflow-x-auto rounded-r-lg border-l-2 border-l-destructive bg-destructive/[0.06] p-3.5 font-mono text-xs leading-relaxed text-destructive whitespace-pre-wrap break-words">
+                        {selectedEntry.error}
+                      </pre>
+                    </section>
                   )}
 
-                  <div className="logs-block">
-                    <div className="logs-block-title">{t.logs.labelOutput}</div>
-                    <pre className="logs-pre mono">
+                  <section className="space-y-1.5">
+                    <h3 className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
+                      {t.logs.labelOutput}
+                    </h3>
+                    <pre className="overflow-x-auto rounded-lg bg-muted/45 p-3.5 font-mono text-xs leading-relaxed text-foreground whitespace-pre-wrap break-words">
                       {selectedEntry.output || t.logs.noOutput}
                     </pre>
-                  </div>
+                  </section>
                 </div>
               )}
             </div>
           </div>
-        </>
-      ) : (
-        <>
-          <div className="logs-toolbar">
-            <div className="logs-search-wrap">
-              <Search size={14} />
-              <input
-                type="text"
-                className="input logs-search-input"
-                placeholder={t.logs.daemonSearchPlaceholder}
+        </TabsContent>
+
+        {/* Daemon Tab */}
+        <TabsContent
+          value="daemon"
+          className="mt-0 flex min-h-0 flex-1 flex-col data-[state=inactive]:hidden"
+        >
+          <div className="flex flex-wrap items-center gap-2.5 border-b border-border px-5 py-2.5">
+            <div className="relative min-w-[200px] flex-1 max-w-xs">
+              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+              <Input
                 value={daemonQuery}
                 onChange={(e) => setDaemonQuery(e.target.value)}
+                placeholder={t.logs.daemonSearchPlaceholder}
+                className="h-8 pl-8 pr-7 font-mono text-xs"
               />
+              {daemonQuery && (
+                <button
+                  type="button"
+                  aria-label={resolvedLocale === "zh-CN" ? "清除搜索" : "Clear search"}
+                  onClick={() => setDaemonQuery("")}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
             </div>
 
-            <div className="daemon-level-pills">
+            <div className="flex items-center gap-1 rounded-full bg-muted p-0.5">
               {(
                 [
                   ["ALL", t.logs.daemonLevelAll, daemonLevelCounts.ALL],
@@ -841,64 +1003,91 @@ export const LogsView: React.FC<LogsViewProps> = ({
                   ["WARN", "WARN", daemonLevelCounts.WARN],
                   ["ERROR", "ERROR", daemonLevelCounts.ERROR],
                 ] as Array<[DaemonLevelFilter, string, number]>
-              ).map(([lvl, label, cnt]) => (
-                <button
-                  key={lvl}
-                  type="button"
-                  className={`filter-pill ${daemonLevelFilter === lvl ? "active" : ""}`}
-                  onClick={() => setDaemonLevelFilter(lvl)}
-                >
-                  {label}
-                  {cnt > 0 ? ` ${cnt}` : ""}
-                </button>
-              ))}
+              ).map(([lvl, label, cnt]) => {
+                const active = daemonLevelFilter === lvl;
+                return (
+                  <button
+                    key={lvl}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => setDaemonLevelFilter(lvl)}
+                    className={cn(
+                      "h-6 rounded-full px-2.5 text-[11px] font-medium transition-colors",
+                      active
+                        ? "bg-card text-foreground shadow-sm"
+                        : "text-muted-foreground hover:text-foreground"
+                    )}
+                  >
+                    {label}
+                    {cnt > 0 ? (
+                      <span className="ml-1 font-mono text-[10px] opacity-70">
+                        {cnt}
+                      </span>
+                    ) : null}
+                  </button>
+                );
+              })}
             </div>
 
-            <div className="logs-filter-pills">
+            <div className="flex items-center gap-0.5 rounded-full bg-muted p-0.5">
               {[200, 500, 1000].map((n) => (
                 <button
                   key={n}
                   type="button"
-                  className={`filter-pill ${daemonLines === n ? "active" : ""}`}
+                  aria-pressed={daemonLines === n}
                   onClick={() => setDaemonLines(n)}
+                  className={cn(
+                    "h-6 rounded-full px-2.5 font-mono text-[11px] font-medium transition-colors",
+                    daemonLines === n
+                      ? "bg-card text-foreground shadow-sm"
+                      : "text-muted-foreground hover:text-foreground"
+                  )}
                 >
                   {n}
                 </button>
               ))}
             </div>
 
-            <div className="logs-toolbar-actions">
-              <button
-                type="button"
-                className={`btn ghost sm ${collapseRepeats ? "active" : ""}`}
+            <div className="ml-auto flex flex-wrap items-center gap-1">
+              <Button
+                variant={collapseRepeats ? "secondary" : "ghost"}
+                size="sm"
+                className="h-8 gap-1 px-2.5 text-xs"
                 aria-pressed={collapseRepeats}
                 onClick={() => setCollapseRepeats((v) => !v)}
               >
-                <Layers size={13} />
+                <Layers className="h-3.5 w-3.5" />
                 {t.logs.daemonCollapseDupes}
-              </button>
-              <button
-                type="button"
-                className="btn ghost sm"
+              </Button>
+              <Button
+                variant="ghost"
+                size="sm"
+                className="h-8 gap-1 px-2.5 text-xs"
                 onClick={() => setDaemonNewestFirst((v) => !v)}
               >
-                <ArrowDownUp size={13} />
+                <ArrowDownUp className="h-3.5 w-3.5" />
                 {daemonNewestFirst
                   ? t.logs.daemonNewestFirst
                   : t.logs.daemonOldestFirst}
-              </button>
-              <button
-                type="button"
-                className="btn ghost sm"
+              </Button>
+              <Button
+                variant="ghost"
+                size="sm"
+                className="h-8 gap-1 px-2.5 text-xs"
                 disabled={!online || loadingDaemon}
-                onClick={() => void fetchDaemon(daemonLines, debouncedDaemonQuery)}
+                onClick={() =>
+                  void fetchDaemon(daemonLines, debouncedDaemonQuery)
+                }
               >
-                <RefreshCw size={13} className={loadingDaemon ? "spin" : ""} />
+                <RefreshCw
+                  className={cn("h-3.5 w-3.5", loadingDaemon && "animate-spin")}
+                />
                 {t.logs.refresh}
-              </button>
-              <button
-                type="button"
-                className="btn ghost sm"
+              </Button>
+              <Button
+                variant="ghost"
+                size="sm"
+                className="h-8 gap-1 px-2.5 text-xs"
                 disabled={groupedDaemonRows.length === 0}
                 onClick={() =>
                   void handleCopy(
@@ -907,23 +1096,28 @@ export const LogsView: React.FC<LogsViewProps> = ({
                   )
                 }
               >
-                {copiedKey === "daemon" ? <Check size={12} /> : <Copy size={12} />}
+                {copiedKey === "daemon" ? (
+                  <Check className="h-3.5 w-3.5 text-emerald-500" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" />
+                )}
                 {copiedKey === "daemon" ? t.logs.copied : t.logs.copyAll}
-              </button>
+              </Button>
             </div>
           </div>
 
           {daemonData && (
-            <div className="logs-daemon-meta mono muted">
-              <span>
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 bg-muted/25 px-5 py-1.5 font-mono text-[11px] text-muted-foreground">
+              <span className="truncate">
                 {t.logs.daemonPathLabel}: {daemonData.log_path}
                 {daemonData.truncated ? ` (${t.logs.daemonTruncatedNote})` : ""}
               </span>
-              <span>
+              <span className="shrink-0">
                 {debouncedDaemonQuery.trim()
                   ? fmt(t.logs.daemonMatchedLabel, {
                       shown: daemonData.lines.length,
-                      matched: daemonData.matched_lines ?? daemonData.lines.length,
+                      matched:
+                        daemonData.matched_lines ?? daemonData.lines.length,
                       total: daemonData.total_lines,
                     })
                   : fmt(t.logs.daemonLinesLabel, {
@@ -934,66 +1128,131 @@ export const LogsView: React.FC<LogsViewProps> = ({
             </div>
           )}
 
-          <div ref={daemonViewerRef} className="daemon-log-viewer">
+          <div
+            ref={daemonViewerRef}
+            className="min-h-0 flex-1 overflow-y-auto font-mono text-xs"
+          >
             {groupedDaemonRows.length === 0 ? (
-              <div className="logs-empty muted">{t.logs.emptyDaemon}</div>
+              <div className="flex h-full min-h-[200px] items-center justify-center text-xs text-muted-foreground">
+                {t.logs.emptyDaemon}
+              </div>
             ) : (
-              groupedDaemonRows.map((group, idx) => {
-                const { entry, count, firstTs, lastTs, rawLines } = group;
-                const levelClass = `level-${entry.level.toLowerCase()}`;
-                const badgeClass = entry.level.toLowerCase();
-                const copyId = `dline-${idx}`;
-                return (
-                  <div key={`${idx}-${entry.tsLabel}`} className={`daemon-row ${levelClass}`}>
-                    <span className="daemon-row-ts mono">{entry.tsLabel}</span>
-                    <span className={`daemon-level-badge ${badgeClass}`}>
-                      {entry.level}
-                    </span>
-                    <div className="daemon-row-body">
-                      <span className="daemon-row-msg">{entry.message}</span>
-                      {entry.fields.length > 0 && (
-                        <div className="daemon-kv-list mono">
-                          {entry.fields.map((f, fIdx) => (
-                            <span
-                              key={`${f.key}-${fIdx}`}
-                              className={`daemon-kv ${f.key === "error" ? "is-error" : ""}`}
-                            >
-                              <span className="daemon-kv-key">{f.key}=</span>
-                              <span className="daemon-kv-val">{f.value}</span>
-                            </span>
-                          ))}
-                        </div>
+              <div className="divide-y divide-border/50">
+                {groupedDaemonRows.map((group, idx) => {
+                  const { entry, count, firstTs, lastTs, rawLines } = group;
+                  const copyId = `dline-${idx}`;
+                  return (
+                    <div
+                      key={`${idx}-${entry.tsLabel}`}
+                      className={cn(
+                        "group flex items-start gap-3 border-l-2 px-4 py-2 transition-colors hover:bg-muted/35",
+                        entry.level === "ERROR"
+                          ? "border-l-destructive bg-destructive/[0.05]"
+                          : entry.level === "WARN"
+                          ? "border-l-amber-500/80 bg-amber-500/[0.04]"
+                          : "border-l-transparent"
                       )}
-                    </div>
-                    <div className="daemon-row-right">
-                      {count > 1 && (
-                        <span
-                          className="daemon-repeat-badge"
-                          title={fmt(t.logs.daemonRepeatTooltip, {
-                            count,
-                            from: daemonNewestFirst ? lastTs : firstTs,
-                            to: daemonNewestFirst ? firstTs : lastTs,
-                          })}
-                        >
-                          ×{count}
-                        </span>
-                      )}
-                      <button
-                        type="button"
-                        className={`daemon-row-copy ${copiedKey === copyId ? "copied" : ""}`}
-                        title={t.logs.daemonCopyLine}
-                        onClick={() => void handleCopy(copyId, rawLines.join("\n"))}
+                    >
+                      <span className="w-[126px] shrink-0 pt-0.5 text-[11px] text-muted-foreground tabular-nums">
+                        {entry.tsLabel}
+                      </span>
+                      <Badge
+                        variant="secondary"
+                        className={cn(
+                          "mt-0.5 h-4.5 w-[50px] shrink-0 justify-center px-1 text-[10px]",
+                          daemonBadgeTone(entry.level)
+                        )}
                       >
-                        {copiedKey === copyId ? <Check size={12} /> : <Copy size={12} />}
-                      </button>
+                        {entry.level}
+                      </Badge>
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="leading-relaxed text-foreground break-words [overflow-wrap:anywhere]">
+                          {entry.message}
+                        </div>
+                        {entry.fields.length > 0 && (
+                          <div className="flex flex-wrap gap-x-3 gap-y-1 text-[11px]">
+                            {entry.fields.map((f, fIdx) => (
+                              <span
+                                key={`${f.key}-${fIdx}`}
+                                className={cn(
+                                  "break-words [overflow-wrap:anywhere]",
+                                  f.key === "error"
+                                    ? "text-destructive"
+                                    : "text-muted-foreground"
+                                )}
+                              >
+                                <span className="opacity-70">{f.key}=</span>
+                                <span className="text-foreground/90">
+                                  {f.value}
+                                </span>
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1.5 pt-0.5">
+                        {count > 1 && (
+                          <Badge
+                            variant="secondary"
+                            className="h-4.5 px-1.5 font-mono text-[10px]"
+                            title={fmt(t.logs.daemonRepeatTooltip, {
+                              count,
+                              from: daemonNewestFirst ? lastTs : firstTs,
+                              to: daemonNewestFirst ? firstTs : lastTs,
+                            })}
+                          >
+                            ×{count}
+                          </Badge>
+                        )}
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          className={cn(
+                            "h-6 w-6 opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100",
+                            copiedKey === copyId && "opacity-100"
+                          )}
+                          title={t.logs.daemonCopyLine}
+                          aria-label={t.logs.daemonCopyLine}
+                          onClick={() =>
+                            void handleCopy(copyId, rawLines.join("\n"))
+                          }
+                        >
+                          {copiedKey === copyId ? (
+                            <Check className="h-3 w-3 text-emerald-500" />
+                          ) : (
+                            <Copy className="h-3 w-3" />
+                          )}
+                        </Button>
+                      </div>
                     </div>
-                  </div>
-                );
-              })
+                  );
+                })}
+              </div>
             )}
           </div>
-        </>
-      )}
+        </TabsContent>
+      </Tabs>
+
+      {/* Confirm Clear Logs Dialog */}
+      <AlertDialog open={confirmClear} onOpenChange={setConfirmClear}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>{t.logs.clearLogs}</AlertDialogTitle>
+            <AlertDialogDescription>
+              {t.logs.confirmClearPrompt}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>{t.logs.cancel}</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={() => void handleClearLogs()}
+              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+            >
+              {t.logs.confirmClearYes}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   );
 };
