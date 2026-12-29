@@ -41,6 +41,7 @@ use tracing_subscriber::fmt::writer::MakeWriterExt;
 use uuid::Uuid;
 
 mod cloud_bridge;
+mod schedules;
 mod worktree;
 
 static CLI_OUT_CAPTURE: OnceLock<Mutex<String>> = OnceLock::new();
@@ -356,6 +357,11 @@ enum Commands {
     Worktree {
         #[command(subcommand)]
         action: worktree::WorktreeAction,
+    },
+    /// Manage scheduled tasks on the Hub
+    Schedule {
+        #[command(subcommand)]
+        action: schedules::ScheduleAction,
     },
 }
 
@@ -1720,6 +1726,17 @@ fn command_label(cmd: &Commands) -> String {
             worktree::WorktreeAction::Remove { .. } => "worktree remove".to_string(),
             worktree::WorktreeAction::Gc { .. } => "worktree gc".to_string(),
         },
+        Commands::Schedule { action } => match action {
+            schedules::ScheduleAction::List => "schedule list".to_string(),
+            schedules::ScheduleAction::Create { .. } => "schedule create".to_string(),
+            schedules::ScheduleAction::Get { .. } => "schedule get".to_string(),
+            schedules::ScheduleAction::Update { .. } => "schedule update".to_string(),
+            schedules::ScheduleAction::Enable { .. } => "schedule enable".to_string(),
+            schedules::ScheduleAction::Disable { .. } => "schedule disable".to_string(),
+            schedules::ScheduleAction::Delete { .. } => "schedule delete".to_string(),
+            schedules::ScheduleAction::Run { .. } => "schedule run".to_string(),
+            schedules::ScheduleAction::Runs { .. } => "schedule runs".to_string(),
+        },
     }
 }
 
@@ -2705,6 +2722,10 @@ async fn execute_command(
         Commands::Worktree { action } => {
             let token = resolve_cli_auth_token();
             worktree::handle_worktree_command(action, base_url, token.as_deref(), json_out).await
+        }
+        Commands::Schedule { action } => {
+            let token = resolve_cli_auth_token();
+            schedules::handle_schedule_command(action, base_url, token.as_deref(), json_out).await
         }
     }
 }
