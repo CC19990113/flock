@@ -21,7 +21,7 @@ use uuid::Uuid;
 
 const ROOM_COLUMNS: &str = "id, title, archived, created_at, updated_at, goal_id, cloud_opt_in_peers_json, members_json, default_cwd, worktree_id";
 const SESSION_COLUMNS: &str = "peer_id, session_id, title, workspace_path, run_state, updated_at, summary, stalled, busy_since";
-const DELIVERY_COLUMNS: &str = "id, message_id, room_id, from_peer, target_peer, target_session, session_strategy_json, status, attempts, last_error, debounce_until, created_at, updated_at, delivered_at, next_retry_at, lease_until, wait_reason, remote_delivery_id, remote_status, remote_wait_reason";
+const DELIVERY_COLUMNS: &str = "id, message_id, room_id, from_peer, target_peer, target_session, session_strategy_json, status, attempts, last_error, debounce_until, created_at, updated_at, delivered_at, next_retry_at, lease_until, wait_reason, remote_delivery_id, remote_status, remote_wait_reason, model";
 const DEPRECATED_PEER_IDS: [&str; 15] = [
     "workbuddy",
     "workbuddy_ai",
@@ -480,6 +480,7 @@ impl FlockStore {
         Self::ensure_column_exists(&conn, "deliveries", "remote_delivery_id", "TEXT")?;
         Self::ensure_column_exists(&conn, "deliveries", "remote_status", "TEXT")?;
         Self::ensure_column_exists(&conn, "deliveries", "remote_wait_reason", "TEXT")?;
+        Self::ensure_column_exists(&conn, "deliveries", "model", "TEXT")?;
         Self::ensure_column_exists(&conn, "deliveries", "origin_hub_id", "TEXT")?;
         Self::ensure_column_exists(&conn, "deliveries", "origin_delivery_id", "TEXT")?;
         Self::ensure_column_exists(&conn, "deliveries", "origin_room_id", "TEXT")?;
@@ -493,6 +494,7 @@ impl FlockStore {
         Self::ensure_column_exists(&conn, "goal_tasks", "approved_by", "TEXT")?;
         Self::ensure_column_exists(&conn, "goal_tasks", "workspace_path", "TEXT")?;
         Self::ensure_column_exists(&conn, "goal_tasks", "projection_json", "TEXT")?;
+        Self::ensure_column_exists(&conn, "goal_tasks", "model", "TEXT")?;
         Self::ensure_column_exists(&conn, "federation_inbound_tasks", "workspace_path", "TEXT")?;
         Self::ensure_column_exists(&conn, "federation_inbound_tasks", "verify_cmd", "TEXT")?;
         Self::ensure_column_exists(&conn, "federation_room_links", "origin_token_id", "TEXT")?;
@@ -1808,7 +1810,7 @@ impl FlockStore {
             .transpose()?;
         let sql = format!(
             "INSERT INTO deliveries ({DELIVERY_COLUMNS})
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)"
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)"
         );
         conn.execute(
             &sql,
@@ -1832,7 +1834,8 @@ impl FlockStore {
                 delivery.wait_reason,
                 delivery.remote_delivery_id,
                 remote_status_json,
-                delivery.remote_wait_reason
+                delivery.remote_wait_reason,
+                delivery.model
             ],
         )
         .map_err(|e| FlockError::Storage(e.to_string()))?;
@@ -3066,6 +3069,7 @@ fn row_to_delivery(row: &rusqlite::Row<'_>) -> rusqlite::Result<DeliveryRecord> 
         remote_delivery_id: row.get(17)?,
         remote_status,
         remote_wait_reason: row.get(19)?,
+        model: row.get(20)?,
     })
 }
 

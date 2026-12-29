@@ -133,7 +133,8 @@ pub fn should_omit_temp_mcp_config(
 
 /// Builds argv for headless CodeBuddy CLI invocation.
 ///
-/// Zero-Interference Invariant: NEVER emits `--model`, `--agent`, `--agent-mode`, `--api-key`,
+/// Per-invocation model override: only emits `--model <m>` when `model` is explicitly provided;
+/// never modifies local config files, and never emits `--agent`, `--agent-mode`, `--api-key`,
 /// `--settings`, `--permission-mode`, `-y`, or write/bash tools; only emits
 /// `--dangerously-skip-permissions` when `skip_permissions` is explicitly `true`.
 pub fn build_codebuddy_args(
@@ -143,6 +144,26 @@ pub fn build_codebuddy_args(
     mcp_config_path: Option<&Path>,
     use_stdin: bool,
     skip_permissions: bool,
+) -> Result<Vec<String>> {
+    build_codebuddy_args_with_model(
+        mode,
+        prompt,
+        capability,
+        mcp_config_path,
+        use_stdin,
+        skip_permissions,
+        None,
+    )
+}
+
+pub fn build_codebuddy_args_with_model(
+    mode: &CodeBuddyCliMode,
+    prompt: &str,
+    capability: CodeBuddyCliCapability,
+    mcp_config_path: Option<&Path>,
+    use_stdin: bool,
+    skip_permissions: bool,
+    model: Option<&str>,
 ) -> Result<Vec<String>> {
     let mut args = Vec::new();
     match capability {
@@ -162,6 +183,11 @@ pub fn build_codebuddy_args(
     args.push("-p".to_string());
     args.push("--output-format".to_string());
     args.push("stream-json".to_string());
+
+    if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--model".to_string());
+        args.push(m.to_string());
+    }
 
     if let CodeBuddyCliMode::Resume { session_id, .. } = mode {
         args.push("-r".to_string());
@@ -613,6 +639,7 @@ pub async fn run_codebuddy_cli(
     on_session_discovered: Option<&(dyn Fn(&str) + Send + Sync)>,
     timeout: Duration,
     skip_permissions: bool,
+    model: Option<&str>,
 ) -> Result<CodeBuddyCliRunOutcome> {
     let capability = probe_cli_capability_with_dirs(cli_bin, search_dirs);
     if !capability.supports_headless() {
@@ -644,13 +671,14 @@ pub async fn run_codebuddy_cli(
         && unwrapped.is_none()
         && (prompt.contains('\n') || prompt.contains('\r'));
 
-    let raw_args = build_codebuddy_args(
+    let raw_args = build_codebuddy_args_with_model(
         mode,
         prompt,
         capability,
         mcp_config_guard.as_ref().map(TempMcpConfigGuard::path),
         use_stdin,
         skip_permissions,
+        model,
     )?;
     let (program, spawn_args) = match unwrapped {
         Some((prog, mut prefix_args)) => {
@@ -1239,5 +1267,43 @@ mod tests {
             assert_eq!(deltas[0].call_id.as_deref(), Some("call"));
             assert_eq!(deltas[0].tool_output.as_deref(), Some(expected));
         }
+    }
+
+    #[test]
+    fn codebuddy_args_model_override_preserves_default_and_injects_when_set() {
+        let mode = CodeBuddyCliMode::New { cwd: None };
+        let base = build_codebuddy_args(
+            &mode,
+            "hello",
+            CodeBuddyCliCapability::StandaloneDirectCli,
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+        let none_m = build_codebuddy_args_with_model(
+            &mode,
+            "hello",
+            CodeBuddyCliCapability::StandaloneDirectCli,
+            None,
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(none_m, base);
+        assert!(!base.iter().any(|a| a == "--model"));
+
+        let with_m = build_codebuddy_args_with_model(
+            &mode,
+            "hello",
+            CodeBuddyCliCapability::StandaloneDirectCli,
+            None,
+            false,
+            false,
+            Some("my-model-1"),
+        )
+        .unwrap();
+        assert!(with_m.windows(2).any(|w| w == ["--model", "my-model-1"]));
     }
 }

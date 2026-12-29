@@ -657,6 +657,7 @@ impl HarnessRuntimeAdapter for QoderRuntimeAdapter {
             Some(req.room_id.clone()),
             first_msg.map(|m| m.id.clone()),
         );
+        let model = flock_core::validate_model_override(req.model.as_deref())?;
         let outcome = run_qoder_command_with_delivery(
             &qoder_cmd,
             &search_dirs,
@@ -667,6 +668,7 @@ impl HarnessRuntimeAdapter for QoderRuntimeAdapter {
             Some(&on_session_discovered),
             effective_timeout,
             req.peer.permissions.skip_permissions,
+            model.as_deref(),
             || self.was_sent_via_flock_send(&req.room_id, &req.peer.id, dispatch_started_at),
         )
         .await?;
@@ -955,6 +957,7 @@ mod busy_tests {
             caller_workspace: None,
             is_new_session: false,
             timeout_secs: None,
+            model: None,
         });
 
         assert!(prompt.contains("From antigravity (session=sender-sid, msg_id=msg-1):"));

@@ -6654,6 +6654,7 @@ async fn handle_inbound_dispatch(
             targets: vec![TargetRoute {
                 peer_id: target_peer.id.clone(),
                 session_strategy: req.session_strategy,
+                model: None,
             }],
             content: req.content,
             reply_to: req.reply_to,
@@ -7438,6 +7439,7 @@ fn spawn_inbound_goal_worker(
             remote_delivery_id: None,
             remote_status: None,
             remote_wait_reason: None,
+            model: None,
         };
 
         let dispatch_res: Result<(Option<String>, String)> =
@@ -10164,6 +10166,7 @@ pub async fn federation_cloud_reply_route(
             targets: vec![TargetRoute {
                 peer_id: resolved_target.clone(),
                 session_strategy,
+                model: None,
             }],
             content: req.content,
             reply_to,

@@ -4166,6 +4166,7 @@ async fn test_stop_hook_bridge_skips_when_waiter_active_and_respects_permissions
                 remote_delivery_id: None,
                 remote_status: None,
                 remote_wait_reason: None,
+                model: None,
             })
             .unwrap();
     };
@@ -7496,6 +7497,7 @@ async fn status_and_deliveries_routes_expose_wait_reason_remote_waiting_and_stal
             remote_delivery_id: Some("rem-1".to_string()),
             remote_status: Some(DeliveryStatus::WaitingIdle),
             remote_wait_reason: Some("app_only_no_waiter: idle".to_string()),
+            model: None,
         })
         .unwrap();
 

@@ -1241,6 +1241,7 @@ echo '{"type":"result","is_error":false,"result":"Reply from claude CLI","sessio
             caller_workspace: Some("/work/repo-a".to_string()),
             is_new_session: false,
             timeout_secs: None,
+            model: None,
         })
         .await
         .unwrap();
@@ -1326,6 +1327,7 @@ echo '{"type":"result","is_error":false,"result":"Reply from claude CLI","sessio
             caller_workspace: Some(sb.home.display().to_string()),
             is_new_session: true,
             timeout_secs: None,
+            model: None,
         })
         .await
         .unwrap();
@@ -1385,6 +1387,7 @@ echo '{"type":"result","is_error":false,"result":"Reply from claude CLI","sessio
             caller_workspace: Some(sb.home.display().to_string()),
             is_new_session: false,
             timeout_secs: None,
+            model: None,
         })
         .await
         .unwrap();
@@ -1485,6 +1488,7 @@ echo '{{"type":"result","is_error":false,"result":"Finished","session_id":"claud
                 caller_workspace: None,
                 is_new_session: true,
             timeout_secs: None,
+            model: None,
             })
             .await
     });
@@ -1523,6 +1527,7 @@ echo '{{"type":"result","is_error":false,"result":"Finished","session_id":"claud
             caller_workspace: None,
             is_new_session: false,
             timeout_secs: None,
+            model: None,
         })
         .await
         .unwrap();
@@ -1565,6 +1570,7 @@ echo '{{"type":"result","is_error":false,"result":"Finished","session_id":"claud
                 caller_workspace: None,
                 is_new_session: true,
             timeout_secs: None,
+            model: None,
             })
             .await
     });
@@ -1669,6 +1675,7 @@ exit 1
         caller_workspace: None,
         is_new_session: true,
         timeout_secs,
+        model: None,
     };
 
     // 1. Total runtime ~1.0s+ (> 800ms cli_timeout), but lines arrive every 250ms -> MUST SUCCEED
@@ -1862,6 +1869,7 @@ async fn runtime_lists_child_but_only_routes_to_parent_for_equivalent_unc_paths(
             caller_workspace: None,
             is_new_session: false,
             timeout_secs: None,
+            model: None,
         })
         .await
         .unwrap();

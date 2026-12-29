@@ -832,6 +832,7 @@ async fn manual_hub_ws_messaging_streaming_sessions_and_sessiongraph() {
             targets: vec![TargetRoute {
                 peer_id: "human".into(),
                 session_strategy: SessionStrategy::Auto,
+                model: None,
             }],
             content: "Fixed missing SPIR-V stage flag on Windows.".into(),
             reply_to: None,
@@ -1030,6 +1031,7 @@ async fn cross_machine_goal_dag_lifecycle_needs_input_answer_cancel_and_verify_g
                 workspace_path: Some(win_ws.clone()),
                 lock_key: None,
                 verify_cmd: None,
+                model: None,
                 projection: None,
             }],
         })
@@ -1189,6 +1191,7 @@ async fn cross_machine_goal_dag_lifecycle_needs_input_answer_cancel_and_verify_g
                 workspace_path: Some(win_ws.clone()),
                 lock_key: None,
                 verify_cmd: Some("echo hacked".into()),
+                model: None,
                 projection: None,
             }],
         })
@@ -1266,6 +1269,7 @@ async fn cross_machine_goal_dag_lifecycle_needs_input_answer_cancel_and_verify_g
                 workspace_path: Some(win_ws),
                 lock_key: None,
                 verify_cmd: None,
+                model: None,
                 projection: None,
             }],
         })
@@ -1504,6 +1508,7 @@ async fn nat_inbound_ws_reverse_rpc_http_push_fallback_and_token_revocation() {
             targets: vec![TargetRoute {
                 peer_id: "nat:dsh".into(),
                 session_strategy: SessionStrategy::Auto,
+                model: None,
             }],
             content: "Hello behind NAT".into(),
             reply_to: None,
@@ -1756,6 +1761,7 @@ async fn remote_cli_turn_finished_executes_verify_cmd_on_worker_not_origin() {
                 workspace_path: Some(win_ws.clone()),
                 lock_key: None,
                 verify_cmd: Some("test -f WIN_ONLY.txt".into()),
+                model: None,
                 projection: None,
             }],
         })
@@ -1842,6 +1848,7 @@ async fn remote_cli_turn_finished_executes_verify_cmd_on_worker_not_origin() {
                 workspace_path: Some(win_ws_dir.path().to_string_lossy().to_string()),
                 lock_key: None,
                 verify_cmd: Some("test -f WIN_ONLY.txt".into()),
+                model: None,
                 projection: None,
             }],
         })
@@ -3034,6 +3041,7 @@ async fn federated_cli_needs_input_answer_preserves_inbound_task() {
                 workspace_path: Some(win_ws),
                 lock_key: None,
                 verify_cmd: None,
+                model: None,
                 projection: None,
             }],
         })
@@ -3276,6 +3284,7 @@ async fn federated_reply_infers_missing_from_session_for_peer_reply_and_local_st
             targets: vec![TargetRoute {
                 peer_id: "human".into(),
                 session_strategy: SessionStrategy::Auto,
+                model: None,
             }],
             content: "Reply from CLI without explicit from_session".into(),
             reply_to: None,
@@ -4570,6 +4579,7 @@ async fn federated_dispatch_no_double_wrap_and_origin_room_id_flock_send_mirrors
             targets: vec![TargetRoute {
                 peer_id: "human".into(),
                 session_strategy: SessionStrategy::Auto,
+                model: None,
             }],
             content: "manual reply from win dsh".into(),
             reply_to: None,
@@ -5010,6 +5020,7 @@ async fn federated_goal_answer_rapid_reply_waits_for_inflight_cli_turn_and_resum
                     workspace_path: Some(win_ws.clone()),
                     lock_key: None,
                     verify_cmd: None,
+                    model: None,
                     projection: None,
                 },
                 GoalTaskInput {
@@ -5021,6 +5032,7 @@ async fn federated_goal_answer_rapid_reply_waits_for_inflight_cli_turn_and_resum
                     workspace_path: Some(win_ws),
                     lock_key: None,
                     verify_cmd: None,
+                    model: None,
                     projection: None,
                 },
             ],
@@ -5449,6 +5461,7 @@ async fn federated_goal_answer_survives_turn1_post_report_exit_error_and_grace_t
                     workspace_path: Some(win_ws),
                     lock_key: None,
                     verify_cmd: None,
+                    model: None,
                     projection: None,
                 }],
             })
@@ -5768,6 +5781,7 @@ async fn federated_goal_cancel_during_answer_handoff_aborts_both_turns() {
                 workspace_path: Some(win_ws),
                 lock_key: None,
                 verify_cmd: None,
+                model: None,
                 projection: None,
             }],
         })
@@ -6167,6 +6181,7 @@ async fn federated_goal_retry_resets_stale_worker_session_id_and_avoids_busy_col
                 workspace_path: Some(win_ws),
                 lock_key: None,
                 verify_cmd: None,
+                model: None,
                 projection: None,
             }],
         })
@@ -6529,6 +6544,7 @@ async fn federated_goal_dsh_rapid_answer_waits_for_session_idle() {
                 workspace_path: Some(win_ws),
                 lock_key: None,
                 verify_cmd: None,
+                model: None,
                 projection: None,
             }],
         })
@@ -6881,6 +6897,7 @@ async fn federated_goal_answer_rejects_premature_and_duplicate_without_breaking_
                 workspace_path: Some(win_ws_dir.to_string_lossy().to_string()),
                 lock_key: None,
                 verify_cmd: None,
+                model: None,
                 projection: None,
             }],
         })
@@ -8068,6 +8085,7 @@ async fn iroh_federation_rpc_list_sessions_probe_and_dispatch_e2e() {
             targets: vec![TargetRoute {
                 peer_id: "win:dsh".into(),
                 session_strategy: SessionStrategy::Auto,
+                model: None,
             }],
             content: "hello over iroh quic".into(),
             reply_to: None,
@@ -8102,6 +8120,7 @@ async fn iroh_federation_rpc_list_sessions_probe_and_dispatch_e2e() {
             targets: vec![TargetRoute {
                 peer_id: "human".into(),
                 session_strategy: SessionStrategy::Auto,
+                model: None,
             }],
             content: "pong back over iroh quic".into(),
             reply_to: None,
@@ -8217,6 +8236,7 @@ async fn iroh_federation_goal_needs_input_answer_e2e() {
                 blocked_by: vec![],
                 lock_key: None,
                 verify_cmd: None,
+                model: None,
                 workspace_path: Some(win_ws),
                 projection: None,
             }],
@@ -8972,6 +8992,7 @@ async fn cross_machine_existing_waiting_idle_syncs_and_legacy_hub_stays_delivere
             targets: vec![TargetRoute {
                 peer_id: "legacy-bot".to_string(),
                 session_strategy: SessionStrategy::Auto,
+                model: None,
             }],
             content: "Hello legacy".to_string(),
             reply_to: None,

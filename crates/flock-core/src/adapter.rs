@@ -80,6 +80,10 @@ pub struct AdapterDispatchRequest {
     /// Optional per-dispatch CLI idle timeout override in seconds (e.g. Goal `lease_timeout_secs`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
+    /// Optional per-invocation model override passed to the harness CLI/RPC without
+    /// modifying any local config file. `None` keeps the harness default behavior.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 /// Resolves the default headless CLI idle timeout from `FLOCK_CLI_TIMEOUT_SECS` (clamped `60..=86_400`),

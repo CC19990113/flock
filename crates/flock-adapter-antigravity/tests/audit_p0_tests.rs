@@ -55,6 +55,7 @@ fn request() -> AdapterDispatchRequest {
         caller_workspace: None,
         is_new_session: false,
         timeout_secs: None,
+        model: None,
     }
 }
 

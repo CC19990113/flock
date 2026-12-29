@@ -171,6 +171,50 @@ impl HarnessKind {
                 | Self::Qoder
         )
     }
+
+    /// Returns `true` when this harness supports explicit per-invocation `model` override
+    /// via CLI flag or RPC request parameter without modifying any local config files.
+    ///
+    /// Note:
+    /// - `HarnessKind::Antigravity` supports `--model` in CLI mode (`agy -p=... --model <m>`),
+    ///   but NOT via GUI LS RPC (`CreateConversation`).
+    /// - `HarnessKind::DshDesktop` returns `false`: WS plugin RPC intentionally omits `selectModel`.
+    /// - `HarnessKind::ZCode` returns `false`: `zcode 0.18.4` CLI has no `--model` flag.
+    pub fn supports_cli_model_override(self) -> bool {
+        matches!(
+            self,
+            Self::Antigravity
+                | Self::ChatGpt
+                | Self::Claude
+                | Self::Grok
+                | Self::CodeBuddyCn
+                | Self::Qoder
+                | Self::Kimi
+                | Self::Pi
+        )
+    }
+}
+
+/// Normalizes and validates an optional per-invocation `model` override.
+///
+/// - `None` or whitespace-only strings normalize to `Ok(None)` (keep harness default).
+/// - Values starting with `-` or containing control characters are rejected to prevent
+///   CLI flag injection or malformed argument passing.
+pub fn validate_model_override(raw: Option<&str>) -> crate::Result<Option<String>> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if trimmed.starts_with('-') {
+        return Err(crate::FlockError::InvalidRequest(format!(
+            "invalid model override '{trimmed}': model cannot start with '-'"
+        )));
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err(crate::FlockError::InvalidRequest(
+            "invalid model override: model cannot contain control characters".to_string(),
+        ));
+    }
+    Ok(Some(trimmed.to_string()))
 }
 
 impl fmt::Display for HarnessKind {
@@ -761,6 +805,10 @@ pub struct TargetRoute {
     pub peer_id: String,
     #[serde(default)]
     pub session_strategy: SessionStrategy,
+    /// Optional per-invocation model override passed to the harness CLI/RPC without
+    /// modifying any local config file. `None` keeps the harness default behavior.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1057,6 +1105,8 @@ pub struct DeliveryRecord {
     pub remote_status: Option<DeliveryStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_wait_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 // --- Shared Harness / Installer Types ---
@@ -1447,6 +1497,8 @@ pub struct GoalTask {
     pub blocked_by_lock_holder: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verify_cmd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     pub status: GoalTaskStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completion_source: Option<String>,
@@ -1524,6 +1576,8 @@ pub struct GoalTaskInput {
     pub lock_key: Option<String>,
     #[serde(default)]
     pub verify_cmd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2112,5 +2166,61 @@ elicitation_policy = "deny_all"
             serde_json::from_str(r#"{"peer_id":"antigravity","session_id":"s1"}"#).unwrap();
         assert!(!legacy_session.stalled);
         assert_eq!(legacy_session.busy_since, None);
+    }
+
+    #[test]
+    fn model_override_capability_matrix_and_validation() {
+        for kind in [
+            HarnessKind::Antigravity,
+            HarnessKind::ChatGpt,
+            HarnessKind::Claude,
+            HarnessKind::Grok,
+            HarnessKind::CodeBuddyCn,
+            HarnessKind::Qoder,
+            HarnessKind::Kimi,
+            HarnessKind::Pi,
+        ] {
+            assert!(
+                kind.supports_cli_model_override(),
+                "{kind} should support CLI model override"
+            );
+        }
+        for kind in [
+            HarnessKind::DshDesktop,
+            HarnessKind::ZCode,
+            HarnessKind::Remote,
+            HarnessKind::Cloud,
+        ] {
+            assert!(
+                !kind.supports_cli_model_override(),
+                "{kind} should not report CLI model override support"
+            );
+        }
+
+        assert_eq!(validate_model_override(None).unwrap(), None);
+        assert_eq!(validate_model_override(Some("")).unwrap(), None);
+        assert_eq!(validate_model_override(Some("   \t ")).unwrap(), None);
+        assert_eq!(
+            validate_model_override(Some("  openai/gpt-5  ")).unwrap(),
+            Some("openai/gpt-5".to_string())
+        );
+        assert!(validate_model_override(Some("-x")).is_err());
+        assert!(validate_model_override(Some("--bad")).is_err());
+        assert!(validate_model_override(Some("foo\nbar")).is_err());
+
+        let legacy_route: TargetRoute =
+            serde_json::from_str(r#"{"peer_id":"pi","session_strategy":"auto"}"#).unwrap();
+        assert_eq!(legacy_route.model, None);
+        assert!(!serde_json::to_string(&legacy_route).unwrap().contains("model"));
+
+        let route_with_model = TargetRoute {
+            peer_id: "pi".to_string(),
+            session_strategy: SessionStrategy::Auto,
+            model: Some("openai/gpt-5".to_string()),
+        };
+        let encoded = serde_json::to_string(&route_with_model).unwrap();
+        assert!(encoded.contains("\"model\":\"openai/gpt-5\""));
+        let decoded: TargetRoute = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, route_with_model);
     }
 }

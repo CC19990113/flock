@@ -544,6 +544,7 @@ async fn run_fake(
         timeout,
         handshake_timeout,
         skip_permissions: false,
+        model: None,
     })
     .await;
     let elapsed = started.elapsed();
@@ -774,6 +775,7 @@ async fn app_server_reports_handshake_then_session_once_before_turn_starts() {
             timeout: T,
             handshake_timeout: HS,
             skip_permissions: false,
+            model: None,
         })
         .await
     });
@@ -984,6 +986,7 @@ async fn app_server_cancellation_kills_child() {
             timeout: T,
             handshake_timeout: HS,
             skip_permissions: false,
+            model: None,
         })
         .await
     });

@@ -702,6 +702,7 @@ echo '{"type":"agent_settled","aborted":false}'
         Some(&on_sid),
         DEFAULT_PI_CLI_TIMEOUT,
         true,
+        None,
     )
     .await
     .unwrap();
@@ -969,6 +970,7 @@ async fn runtime_app_only_defers_and_missing_cli_defers_cleanly() {
             caller_workspace: None,
             messages: vec![],
             timeout_secs: None,
+            model: None,
         })
         .await
         .unwrap();
@@ -991,6 +993,7 @@ async fn runtime_app_only_defers_and_missing_cli_defers_cleanly() {
             caller_workspace: None,
             messages: vec![],
             timeout_secs: None,
+            model: None,
         })
         .await
         .unwrap();
@@ -1137,6 +1140,7 @@ echo '{"type":"agent_settled","aborted":false}'
             caller_workspace: Some(workdir.to_string_lossy().into_owned()),
             messages: vec![msg.clone()],
             timeout_secs: None,
+            model: None,
         })
         .await
         .unwrap();
@@ -1183,6 +1187,7 @@ echo '{"type":"agent_settled","aborted":false}'
             caller_workspace: Some(workdir.to_string_lossy().into_owned()),
             messages: vec![msg.clone()],
             timeout_secs: None,
+            model: None,
         })
         .await
         .unwrap();
@@ -1235,6 +1240,7 @@ echo '{"type":"agent_settled","aborted":false}'
             caller_workspace: Some(workdir.to_string_lossy().into_owned()),
             messages: vec![msg],
             timeout_secs: None,
+            model: None,
         })
         .await
         .unwrap();

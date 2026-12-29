@@ -76,12 +76,24 @@ pub fn build_initialize_params() -> Value {
 
 /// Returns `(method, params)` for `thread/start` (new) or `thread/resume` (existing).
 ///
-/// Only `cwd` / `threadId` / `excludeTurns` are sent by default; when `skip_permissions` is
-/// explicitly `true`, also sets `approvalPolicy: "never"` and `sandbox: "danger-full-access"`.
+/// Per-invocation model override: only includes `model` when explicitly provided;
+/// never modifies local config files. Only sets `approvalPolicy: "never"` and
+/// `sandbox: "danger-full-access"` when `skip_permissions` is explicitly `true`.
 pub fn build_thread_request(mode: &CodexCliMode, skip_permissions: bool) -> (&'static str, Value) {
+    build_thread_request_with_model(mode, skip_permissions, None)
+}
+
+pub fn build_thread_request_with_model(
+    mode: &CodexCliMode,
+    skip_permissions: bool,
+    model: Option<&str>,
+) -> (&'static str, Value) {
     let mut params = serde_json::Map::new();
     if let Some(cwd) = mode.cwd() {
         params.insert("cwd".to_string(), Value::String(cwd.to_string()));
+    }
+    if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+        params.insert("model".to_string(), Value::String(m.to_string()));
     }
     if skip_permissions {
         params.insert(
@@ -913,6 +925,8 @@ pub struct CodexAppServerRequest<'a> {
     /// When `true`, launches threads with `approvalPolicy="never"`, `sandbox="danger-full-access"`,
     /// and auto-approves command/file/patch/permission server requests.
     pub skip_permissions: bool,
+    /// Optional per-invocation model override passed on `thread/start` / `thread/resume`.
+    pub model: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -1380,7 +1394,8 @@ async fn drive_session(
                         cb();
                     }
                     send!(rpc_notification("initialized"));
-                    let (method, params) = build_thread_request(req.mode, req.skip_permissions);
+                    let (method, params) =
+                        build_thread_request_with_model(req.mode, req.skip_permissions, req.model);
                     send!(rpc_request(THREAD_ID, method, params));
                 } else if id_matches(&id, THREAD_ID) && phase == Phase::OpeningThread {
                     let tid = result
@@ -1489,6 +1504,7 @@ echo '{{"id":2,"result":{{"thread":{{"id":"s"}}}}}}'
             timeout: Duration::from_secs(1),
             handshake_timeout: Duration::from_secs(2),
             skip_permissions: false,
+            model: None,
         })
         .await
     }
@@ -1528,5 +1544,26 @@ echo '{"method":"turn/completed","params":{"turn":{"id":"t","status":"completed"
         .await
         .unwrap();
         assert_eq!(result.reply_text.as_deref(), Some("mine"));
+    }
+
+    #[test]
+    fn thread_request_model_override_preserves_default_and_sets_when_given() {
+        for mode in [
+            CodexCliMode::New { cwd: Some("/tmp".into()) },
+            CodexCliMode::Resume {
+                session_id: "s-1".into(),
+                cwd: Some("/tmp".into()),
+            },
+        ] {
+            let (m0, p0) = build_thread_request(&mode, false);
+            let (m1, p1) = build_thread_request_with_model(&mode, false, None);
+            assert_eq!(m0, m1);
+            assert_eq!(p0, p1);
+            assert!(p0.get("model").is_none());
+
+            let (m2, p2) = build_thread_request_with_model(&mode, false, Some("my-model-1"));
+            assert_eq!(m0, m2);
+            assert_eq!(p2.get("model").and_then(Value::as_str), Some("my-model-1"));
+        }
     }
 }

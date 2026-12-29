@@ -1103,6 +1103,7 @@ echo {"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"R
             caller_workspace: Some(sb.home.display().to_string()),
             is_new_session: true,
             timeout_secs: None,
+            model: None,
         })
         .await
         .unwrap();
@@ -1159,6 +1160,7 @@ echo {"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"R
             caller_workspace: Some(sb.home.display().to_string()),
             is_new_session: false,
             timeout_secs: None,
+            model: None,
         })
         .await
         .unwrap();
@@ -1180,6 +1182,7 @@ echo {"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"R
             caller_workspace: Some(sb.home.display().to_string()),
             is_new_session: false,
             timeout_secs: None,
+            model: None,
         })
         .await
         .unwrap();
@@ -1282,6 +1285,7 @@ echo {"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"F
                 caller_workspace: None,
                 is_new_session: true,
             timeout_secs: None,
+            model: None,
             })
             .await
     });
@@ -1321,6 +1325,7 @@ echo {"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"F
             caller_workspace: None,
             is_new_session: false,
             timeout_secs: None,
+            model: None,
         })
         .await
         .unwrap();
@@ -1362,6 +1367,7 @@ echo {"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"F
                 caller_workspace: None,
                 is_new_session: true,
             timeout_secs: None,
+            model: None,
             })
             .await
     });

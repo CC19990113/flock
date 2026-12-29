@@ -1047,6 +1047,9 @@ struct SendArgs {
     /// Working directory when --new-session is used
     #[arg(long)]
     cwd: Option<String>,
+    /// Optional per-invocation model override (never modifies local config files)
+    #[arg(long)]
+    model: Option<String>,
     /// Reply-to message ID
     #[arg(long)]
     reply_to: Option<String>,
@@ -2452,6 +2455,7 @@ async fn execute_command(
                 .map(|peer_id| TargetRoute {
                     peer_id,
                     session_strategy: strategy.clone(),
+                    model: args.model.clone(),
                 })
                 .collect();
 

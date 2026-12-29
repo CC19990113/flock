@@ -101,6 +101,7 @@ export type SessionStrategy =
 export interface TargetRoute {
   peer_id: string;
   session_strategy: SessionStrategy;
+  model?: string | null;
 }
 
 export type DeliveryStatus =
@@ -289,6 +290,7 @@ export interface DeliveryRecord {
   remote_delivery_id?: string | null;
   remote_status?: DeliveryStatus | null;
   remote_wait_reason?: string | null;
+  model?: string | null;
 }
 
 export interface HealthResponse {
@@ -528,6 +530,7 @@ export interface GoalTask {
   lock_key?: string | null;
   blocked_by_lock_holder?: string | null;
   verify_cmd?: string | null;
+  model?: string | null;
   status: GoalTaskStatus;
   completion_source?: string | null;
   approved_by?: string | null;
@@ -590,6 +593,7 @@ export interface GoalTaskInput {
   blocked_by?: string[];
   lock_key?: string | null;
   verify_cmd?: string | null;
+  model?: string | null;
 }
 
 export interface CreateGoalRequest {

@@ -1595,6 +1595,7 @@ impl AntigravityRuntimeAdapter {
         req: &AdapterDispatchRequest,
         agy_bin: &Path,
         prompt: &str,
+        model: Option<&str>,
     ) -> Result<AdapterDispatchOutcome> {
         let cwd = resolve_dispatch_cwd(req);
         let mode = if req.is_new_session {
@@ -1625,6 +1626,7 @@ impl AntigravityRuntimeAdapter {
             self.ui_tx.as_ref(),
             effective_timeout,
             req.peer.permissions.skip_permissions,
+            model,
         )
         .await?;
 
@@ -2400,22 +2402,34 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
         }
         let prompt = format_dispatch_prompt(&req);
         let pref = req.peer.permissions.dispatch_preference;
+        let model = flock_core::validate_model_override(req.model.as_deref())?;
 
-        // 1. CliOnly: always execute via `agy` CLI.
-        if pref == DispatchPreference::CliOnly {
+        if model.is_some() && pref == DispatchPreference::AppOnly {
+            return Err(FlockError::InvalidRequest(
+                "antigravity GUI/app_only mode does not support per-invocation model override; switch dispatch_preference to app_first or cli_only"
+                    .to_string(),
+            ));
+        }
+
+        // 1. CliOnly (or explicit per-invocation `model` override, which GUI LS RPC does not support).
+        if pref == DispatchPreference::CliOnly || model.is_some() {
             let Some(agy_bin) = self.resolve_agy_binary() else {
+                let reason = if model.is_some() {
+                    "Antigravity CLI (`agy`) binary not found; per-invocation model override requires CLI mode"
+                } else {
+                    "Antigravity CLI (`agy`) binary not found while dispatch_preference=cli_only"
+                };
                 return Ok(AdapterDispatchOutcome {
                     actual_session_id: req.session_key,
                     channel: "cli".to_string(),
                     delivered: false,
-                    defer_reason: Some(
-                        "Antigravity CLI (`agy`) binary not found while dispatch_preference=cli_only"
-                            .to_string(),
-                    ),
+                    defer_reason: Some(reason.to_string()),
                     direct_reply: None,
                 });
             };
-            return self.dispatch_via_cli(&req, &agy_bin, &prompt).await;
+            return self
+                .dispatch_via_cli(&req, &agy_bin, &prompt, model.as_deref())
+                .await;
         }
 
         // 2. App channel attempt (`AppFirst` or `AppOnly`).
@@ -2613,7 +2627,7 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
                 && !app_only
                 && let Some(agy_bin) = self.resolve_agy_binary()
             {
-                return self.dispatch_via_cli(&req, &agy_bin, &prompt).await;
+                return self.dispatch_via_cli(&req, &agy_bin, &prompt, None).await;
             }
 
             let defer_reason = if app_only {
@@ -2641,7 +2655,7 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
         if pref == DispatchPreference::AppFirst
             && let Some(agy_bin) = self.resolve_agy_binary()
         {
-            return self.dispatch_via_cli(&req, &agy_bin, &prompt).await;
+            return self.dispatch_via_cli(&req, &agy_bin, &prompt, None).await;
         }
 
         Ok(AdapterDispatchOutcome {
@@ -3223,6 +3237,7 @@ mod prompt_tests {
             messages: vec![msg],
             caller_workspace: None,
             timeout_secs: Some(60),
+            model: None,
         }
     }
 

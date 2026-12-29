@@ -613,6 +613,7 @@ impl HarnessRuntimeAdapter for KimiRuntimeAdapter {
             .map(Duration::from_secs)
             .unwrap_or(self.cli_timeout);
 
+        let model = flock_core::validate_model_override(req.model.as_deref())?;
         let outcome = run_kimi_cli(
             &cli_bin,
             &self.layout,
@@ -626,6 +627,7 @@ impl HarnessRuntimeAdapter for KimiRuntimeAdapter {
             Some(&on_session_discovered),
             effective_timeout,
             req.peer.permissions.skip_permissions,
+            model.as_deref(),
         )
         .await?;
 
@@ -959,6 +961,7 @@ mod busy_tests {
             caller_workspace: None,
             is_new_session: false,
             timeout_secs: None,
+            model: None,
         });
 
         assert!(prompt.contains("From antigravity (session=sender-sid, msg_id=msg-1):"));

@@ -37,6 +37,7 @@ fn task_in(
         workspace_path: None,
         lock_key: lock_key.map(str::to_string),
         verify_cmd: verify_cmd.map(str::to_string),
+        model: None,
         projection: None,
     }
 }
@@ -1209,6 +1210,7 @@ async fn test_late_worker_report_recovers_premature_turn_end_needs_review() {
                 workspace_path: None,
                 lock_key: None,
                 verify_cmd: None,
+                model: None,
                 projection: None,
             }],
         },

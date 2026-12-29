@@ -158,6 +158,7 @@ async fn validate_and_enqueue_inner(
                 targets.push(TargetRoute {
                     peer_id: canonical_id,
                     session_strategy,
+                    model: None,
                 });
             }
         }
@@ -361,6 +362,7 @@ async fn validate_and_enqueue_inner(
                 TargetRoute {
                     peer_id: "human".to_string(),
                     session_strategy: SessionStrategy::Auto,
+                    model: None,
                 },
                 None,
                 None,
@@ -490,12 +492,32 @@ async fn validate_and_enqueue_inner(
             }
         }
 
+        let model = flock_core::validate_model_override(target.model.as_deref())?;
+        if model.is_some() && matches!(target_peer.endpoint, PeerEndpoint::Local) {
+            if !target_peer.harness_kind.supports_cli_model_override() {
+                return Err(FlockError::InvalidRequest(format!(
+                    "peer '{}' ({}) does not support per-invocation model override; supported harnesses: chatgpt, claude, pi, kimi, qoder, codebuddy_cn, grok, antigravity (CLI mode)",
+                    target_peer.id, target_peer.harness_kind
+                )));
+            }
+            if target_peer.harness_kind == flock_core::HarnessKind::Antigravity
+                && target_peer.permissions.dispatch_preference == DispatchPreference::AppOnly
+            {
+                return Err(FlockError::InvalidRequest(
+                    "antigravity GUI/app_only mode does not support per-invocation model override; switch dispatch_preference to app_first or cli_only"
+                        .to_string(),
+                ));
+            }
+        }
+
         let canonical_target = TargetRoute {
             peer_id: canonical_target_id,
             session_strategy: effective_strategy,
+            model,
         };
         if validated_targets.iter().any(|(route, _, sid)| {
             route.peer_id == canonical_target.peer_id
+                && route.model == canonical_target.model
                 && (route.session_strategy == canonical_target.session_strategy
                     || (sid.is_some() && *sid == resolved_session))
         }) {
@@ -572,6 +594,7 @@ async fn validate_and_enqueue_inner(
             remote_delivery_id: None,
             remote_status: None,
             remote_wait_reason: None,
+            model: target.model,
         };
         routes.push((is_human_target, is_cloud_pull_target, is_local, pull_only));
         deliveries.push(delivery);
@@ -1814,7 +1837,9 @@ pub async fn run_queue_tick(state: &Arc<HubState>) -> Result<Option<Instant>> {
                 // Each adapter request carries one room ID. Preserve session order when
                 // consecutive messages belong to different rooms.
                 for batch in dispatched.chunk_by(|a, b| {
-                    a.room_id == b.room_id && a.session_strategy == b.session_strategy
+                    a.room_id == b.room_id
+                        && a.session_strategy == b.session_strategy
+                        && a.model == b.model
                 }) {
                     let active: Vec<_> = batch
                         .iter()
@@ -2248,6 +2273,7 @@ pub(crate) async fn dispatch_runtime_adapter_with_timeout_or_busy(
             caller_workspace,
             is_new_session,
             timeout_secs,
+            model: first_delivery.model.clone(),
         })
         .await?;
 
@@ -2879,6 +2905,7 @@ mod tests {
                 remote_delivery_id: None,
                 remote_status: None,
                 remote_wait_reason: None,
+                model: None,
             })
             .unwrap();
 
@@ -2893,6 +2920,7 @@ mod tests {
                 targets: vec![TargetRoute {
                     peer_id: "human".to_string(),
                     session_strategy: SessionStrategy::Auto,
+                    model: None,
                 }],
                 content: "reply".to_string(),
                 reply_to: None,
@@ -2946,6 +2974,7 @@ mod tests {
                         title: Some("Reply".to_string()),
                         cwd: Some("/tmp/reply".to_string()),
                     },
+                    model: None,
                 }],
                 content: "answer".to_string(),
                 reply_to: Some("msg-parent".to_string()),
@@ -2994,6 +3023,7 @@ mod tests {
                         title: Some("Fresh".to_string()),
                         cwd: Some("/tmp/fresh".to_string()),
                     },
+                    model: None,
                 }],
                 content: "start".to_string(),
                 reply_to: None,
@@ -3033,6 +3063,7 @@ mod tests {
                         title: Some("Separate".to_string()),
                         cwd: Some("/tmp/separate".to_string()),
                     },
+                    model: None,
                 }],
                 content: "separate reply".to_string(),
                 reply_to: Some("msg-parent".to_string()),
@@ -3118,6 +3149,7 @@ mod tests {
                 remote_delivery_id: None,
                 remote_status: None,
                 remote_wait_reason: None,
+                model: None,
             })
             .unwrap();
         // Legacy poisoned row already in DB (e.g. before sanitization)
@@ -3158,6 +3190,7 @@ mod tests {
                 remote_delivery_id: None,
                 remote_status: None,
                 remote_wait_reason: None,
+                model: None,
             })
             .unwrap();
 
@@ -3223,6 +3256,7 @@ mod tests {
                 remote_delivery_id: None,
                 remote_status: None,
                 remote_wait_reason: None,
+                model: None,
             })
             .unwrap();
 
@@ -3328,6 +3362,7 @@ mod tests {
                 targets: vec![TargetRoute {
                     peer_id: "antigravity".to_string(),
                     session_strategy: SessionStrategy::Auto,
+                    model: None,
                 }],
                 content: "check /Users/dev/flock".to_string(),
                 reply_to: None,
@@ -3355,6 +3390,7 @@ mod tests {
                         title: Some("Work".to_string()),
                         cwd: Some("/Users/dev/flock".to_string()),
                     },
+                    model: None,
                 }],
                 content: "do work".to_string(),
                 reply_to: None,
@@ -3380,6 +3416,7 @@ mod tests {
 
                         fallback_to_new: false,
                     },
+                    model: None,
                 }],
                 content: "continue".to_string(),
                 reply_to: None,
@@ -3540,6 +3577,7 @@ mod tests {
 
                         fallback_to_new: false,
                     },
+                    model: None,
                 }],
                 content: "follow up".to_string(),
                 reply_to: None,
@@ -3553,5 +3591,176 @@ mod tests {
             Some("app-only-idle")
         );
         assert!(resp.hints.iter().any(|h| h.contains("waiting_idle")));
+    }
+
+    #[tokio::test]
+    async fn model_override_validation_and_persistence() {
+        let store = flock_store::FlockStore::open_in_memory().unwrap();
+        let state = HubState::new(store);
+        state
+            .store
+            .upsert_peer(&PeerProfile {
+                id: "codex-test".to_string(),
+                display_name: "Codex Test".to_string(),
+                aliases: vec![],
+                harness_kind: flock_core::HarnessKind::ChatGpt,
+                capabilities: vec![],
+                description: String::new(),
+                endpoint: PeerEndpoint::Local,
+                permissions: flock_core::PeerPermissions::default(),
+            })
+            .unwrap();
+        state
+            .store
+            .upsert_peer(&PeerProfile {
+                id: "dsh-test".to_string(),
+                display_name: "DSH Test".to_string(),
+                aliases: vec![],
+                harness_kind: flock_core::HarnessKind::DshDesktop,
+                capabilities: vec![],
+                description: String::new(),
+                endpoint: PeerEndpoint::Local,
+                permissions: flock_core::PeerPermissions::default(),
+            })
+            .unwrap();
+        state
+            .store
+            .upsert_peer(&PeerProfile {
+                id: "zcode-test".to_string(),
+                display_name: "ZCode Test".to_string(),
+                aliases: vec![],
+                harness_kind: flock_core::HarnessKind::ZCode,
+                capabilities: vec![],
+                description: String::new(),
+                endpoint: PeerEndpoint::Local,
+                permissions: flock_core::PeerPermissions::default(),
+            })
+            .unwrap();
+        let mut agy_app_only = flock_core::PeerPermissions::default();
+        agy_app_only.dispatch_preference = DispatchPreference::AppOnly;
+        state
+            .store
+            .upsert_peer(&PeerProfile {
+                id: "agy-app-only".to_string(),
+                display_name: "AGY App Only".to_string(),
+                aliases: vec![],
+                harness_kind: flock_core::HarnessKind::Antigravity,
+                capabilities: vec![],
+                description: String::new(),
+                endpoint: PeerEndpoint::Local,
+                permissions: agy_app_only,
+            })
+            .unwrap();
+
+        // Supported peer persists normalized model
+        let ok_resp = validate_and_enqueue(
+            &state,
+            SendMessageRequest {
+                from_peer: Some("human".to_string()),
+                from_session: None,
+                room_id: None,
+                room_title: Some("Model override".to_string()),
+                targets: vec![TargetRoute {
+                    peer_id: "codex-test".to_string(),
+                    session_strategy: SessionStrategy::New {
+                        title: None,
+                        cwd: Some("/tmp/repo".to_string()),
+                    },
+                    model: Some("  custom-model-1  ".to_string()),
+                }],
+                content: "hi".to_string(),
+                reply_to: None,
+                attachments: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok_resp.deliveries[0].model.as_deref(), Some("custom-model-1"));
+        let stored = state
+            .store
+            .get_delivery(&ok_resp.deliveries[0].id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.model.as_deref(), Some("custom-model-1"));
+
+        // Blank model normalizes to None
+        let default_resp = validate_and_enqueue(
+            &state,
+            SendMessageRequest {
+                from_peer: Some("human".to_string()),
+                from_session: None,
+                room_id: Some(ok_resp.room_id.clone()),
+                room_title: None,
+                targets: vec![TargetRoute {
+                    peer_id: "codex-test".to_string(),
+                    session_strategy: SessionStrategy::New {
+                        title: None,
+                        cwd: Some("/tmp/repo".to_string()),
+                    },
+                    model: Some("   ".to_string()),
+                }],
+                content: "default".to_string(),
+                reply_to: None,
+                attachments: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(default_resp.deliveries[0].model, None);
+
+        // Unsupported harnesses & AppOnly Antigravity reject explicit model
+        for peer in ["dsh-test", "zcode-test", "agy-app-only"] {
+            let err = validate_and_enqueue(
+                &state,
+                SendMessageRequest {
+                    from_peer: Some("human".to_string()),
+                    from_session: None,
+                    room_id: None,
+                    room_title: None,
+                    targets: vec![TargetRoute {
+                        peer_id: peer.to_string(),
+                        session_strategy: SessionStrategy::New {
+                            title: None,
+                            cwd: Some("/tmp/repo".to_string()),
+                        },
+                        model: Some("custom-model-1".to_string()),
+                    }],
+                    content: "hi".to_string(),
+                    reply_to: None,
+                    attachments: None,
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(err, FlockError::InvalidRequest(_)),
+                "expected InvalidRequest for {peer}, got {err:?}"
+            );
+        }
+
+        // Flag-like model rejected
+        let err = validate_and_enqueue(
+            &state,
+            SendMessageRequest {
+                from_peer: Some("human".to_string()),
+                from_session: None,
+                room_id: None,
+                room_title: None,
+                targets: vec![TargetRoute {
+                    peer_id: "codex-test".to_string(),
+                    session_strategy: SessionStrategy::New {
+                        title: None,
+                        cwd: Some("/tmp/repo".to_string()),
+                    },
+                    model: Some("--config=x".to_string()),
+                }],
+                content: "hi".to_string(),
+                reply_to: None,
+                attachments: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, FlockError::InvalidRequest(_)));
     }
 }

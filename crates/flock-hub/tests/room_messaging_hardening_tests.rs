@@ -248,6 +248,7 @@ fn route(peer: &str, strategy: SessionStrategy) -> TargetRoute {
     TargetRoute {
         peer_id: peer.into(),
         session_strategy: strategy,
+        model: None,
     }
 }
 

@@ -1248,6 +1248,7 @@ fn send_req(room_id: &str, peer: &str, strategy: SessionStrategy) -> SendMessage
         targets: vec![TargetRoute {
             peer_id: peer.to_string(),
             session_strategy: strategy,
+            model: None,
         }],
         content: "ping".into(),
         reply_to: None,
@@ -2138,6 +2139,7 @@ fn cloud_send_req(room_id: Option<&str>, target: &str) -> SendMessageRequest {
         targets: vec![TargetRoute {
             peer_id: target.to_string(),
             session_strategy: SessionStrategy::Auto,
+            model: None,
         }],
         content: "cloud ping".into(),
         reply_to: None,
@@ -2444,6 +2446,7 @@ fn insert_cloud_delivery(
         remote_delivery_id: None,
         remote_status: None,
         remote_wait_reason: None,
+        model: None,
     };
     store.insert_delivery(&delivery).unwrap();
     (msg, delivery)
@@ -2880,6 +2883,7 @@ async fn cloud_reply_succeeds_to_original_participant_existing_session() {
             remote_delivery_id: None,
             remote_status: None,
             remote_wait_reason: None,
+            model: None,
         })
         .unwrap();
 
@@ -3159,6 +3163,7 @@ async fn cloud_reply_rejects_non_participant_peer_and_other_cloud_peers_with_403
             remote_delivery_id: None,
             remote_status: None,
             remote_wait_reason: None,
+            model: None,
         })
         .unwrap();
     node.state
@@ -3185,6 +3190,7 @@ async fn cloud_reply_rejects_non_participant_peer_and_other_cloud_peers_with_403
             remote_delivery_id: None,
             remote_status: None,
             remote_wait_reason: None,
+            model: None,
         })
         .unwrap();
 
@@ -3275,6 +3281,7 @@ async fn cloud_reply_rejects_new_session_and_missing_session_without_waiter_then
             remote_delivery_id: None,
             remote_status: None,
             remote_wait_reason: None,
+            model: None,
         })
         .unwrap();
 
@@ -3397,6 +3404,7 @@ async fn cloud_reply_rejects_spoofed_from_peer_and_non_federation_auth_with_403(
             remote_delivery_id: None,
             remote_status: None,
             remote_wait_reason: None,
+            model: None,
         })
         .unwrap();
 
@@ -3535,6 +3543,7 @@ async fn cloud_peer_ttl_is_5m_and_other_federation_endpoints_mark_online() {
             remote_delivery_id: None,
             remote_status: None,
             remote_wait_reason: None,
+            model: None,
         })
         .unwrap();
     assert!(!node2.state.is_peer_online(&peer2).await);
@@ -4121,6 +4130,7 @@ async fn cloud_reply_sets_fallback_to_new_for_unresumable_app_only_and_dispatche
             remote_delivery_id: None,
             remote_status: None,
             remote_wait_reason: None,
+            model: None,
         })
         .unwrap();
 
@@ -4234,6 +4244,7 @@ async fn cloud_reply_sets_fallback_to_new_for_unresumable_app_only_and_dispatche
             remote_delivery_id: None,
             remote_status: None,
             remote_wait_reason: None,
+            model: None,
         })
         .unwrap();
 

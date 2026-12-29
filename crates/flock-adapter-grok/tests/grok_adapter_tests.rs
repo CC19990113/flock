@@ -1489,6 +1489,7 @@ async fn runtime_dispatches_cli_streams_deltas_rejects_apponly_and_enforces_anti
             caller_workspace: Some(ws_dir.display().to_string()),
             is_new_session: false,
             timeout_secs: None,
+            model: None,
         })
         .await
         .unwrap();
@@ -1524,6 +1525,7 @@ async fn runtime_dispatches_cli_streams_deltas_rejects_apponly_and_enforces_anti
                 caller_workspace: Some(ws_dir.display().to_string()),
                 is_new_session: true,
                 timeout_secs: None,
+                model: None,
             })
             .await
             .unwrap();
@@ -1619,6 +1621,7 @@ async fn runtime_dispatches_cli_streams_deltas_rejects_apponly_and_enforces_anti
                 caller_workspace: Some(ws_dir.display().to_string()),
                 is_new_session: false,
                 timeout_secs: None,
+                model: None,
             })
             .await
             .unwrap();
@@ -1659,6 +1662,7 @@ async fn runtime_dispatches_cli_streams_deltas_rejects_apponly_and_enforces_anti
                 caller_workspace: Some(ws_dir.display().to_string()),
                 is_new_session: true,
                 timeout_secs: None,
+                model: None,
             })
             .await
             .unwrap();

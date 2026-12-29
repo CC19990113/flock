@@ -702,6 +702,7 @@ echo '{"sessionId":"sess_fake_100","type":"turn.completed","payload":{"response"
             messages: vec![],
             is_new_session: false,
             timeout_secs: None,
+            model: None,
         })
         .await
         .unwrap();
@@ -723,6 +724,7 @@ echo '{"sessionId":"sess_fake_100","type":"turn.completed","payload":{"response"
                 messages: vec![],
                 is_new_session: true,
                 timeout_secs: None,
+                model: None,
             })
             .await
             .unwrap();
@@ -770,6 +772,7 @@ echo '{"sessionId":"sess_fake_200","type":"turn.completed","payload":{"response"
                 messages: vec![],
                 is_new_session: true,
                 timeout_secs: None,
+                model: None,
             })
             .await
             .unwrap();
