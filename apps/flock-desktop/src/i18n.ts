@@ -1554,6 +1554,122 @@ export interface Messages {
     lastTriggered: string;
     attempts: string;
   };
+  roomStatus: {
+    approval: string;
+    error: string;
+    running: string;
+    idle: string;
+    approvalTooltip: string;
+    errorTooltip: string;
+    runningTooltip: string;
+    idleTooltip: string;
+  };
+  workspaceSidebar: {
+    workspacesHeading: string;
+    generalGroup: string;
+    generalGroupUnbound: string;
+    newChatInWorkspace: string;
+    newChatInWorkspaceLabel: string;
+    expandGroup: string;
+    collapseGroup: string;
+    pinRoom: string;
+    unpinRoom: string;
+    pinnedGroup: string;
+    archivedGroup: string;
+    roomCount: string;
+    roomCountSingular: string;
+    settingsEntry: string;
+    settingsTooltip: string;
+    moreAgents: string;
+    emptyGroup: string;
+  };
+  roomApprovals: {
+    pendingBadge: string;
+    approvedBadge: string;
+    deniedBadge: string;
+    expiredBadge: string;
+    sourceLabel: string;
+    sources: {
+      codex_rpc: string;
+      mcp: string;
+      goal: string;
+      adapter_blocked: string;
+    };
+    kindLabel: string;
+    kinds: {
+      command: string;
+      file_change: string;
+      permission: string;
+      permissions: string;
+      question: string;
+      elicitation: string;
+      custom: string;
+    };
+    approveOnce: string;
+    approveSession: string;
+    deny: string;
+    noteLabel: string;
+    notePlaceholder: string;
+    detailsToggleShow: string;
+    detailsToggleHide: string;
+    resolvedBy: string;
+    fromAgent: string;
+    submitting: string;
+    submitFailed: string;
+  };
+  attachments: {
+    uploadFile: string;
+    pasteImage: string;
+    dropHint: string;
+    uploading: string;
+    uploadFailed: string;
+    retryUpload: string;
+    removeAttachment: string;
+    viewFullImage: string;
+    closePreview: string;
+    imageAlt: string;
+    fileFallbackName: string;
+    downloadFile: string;
+  };
+  mentions: {
+    pickerTitle: string;
+    pickerPlaceholder: string;
+    noMatches: string;
+    keyboardHint: string;
+  };
+  roomOverview: {
+    pinOverview: string;
+    unpinOverview: string;
+    title: string;
+    workspaceReadOnly: string;
+    copyRoomId: string;
+    copiedRoomId: string;
+    statusSummary: string;
+    participants: string;
+    linkedGoals: string;
+    noLinkedGoals: string;
+    noWorkspace: string;
+    close: string;
+  };
+  settingsCenter: {
+    title: string;
+    searchPlaceholder: string;
+    noMatches: string;
+    clearSearch: string;
+    backToChat: string;
+    groups: {
+      preferences: string;
+      work: string;
+      connections: string;
+      extensions: string;
+    };
+    appearance: {
+      label: string;
+      light: string;
+      dark: string;
+      system: string;
+    };
+  };
 }
 
 const EN_MESSAGES: Messages = {
@@ -3525,6 +3641,122 @@ const EN_MESSAGES: Messages = {
     lastTriggered: "Last triggered",
     attempts: "attempts",
   },
+  roomStatus: {
+    approval: "Approval needed",
+    error: "Error",
+    running: "Running",
+    idle: "Completed",
+    approvalTooltip: "Action waiting for your approval",
+    errorTooltip: "Last turn failed or needs attention",
+    runningTooltip: "Agents are currently running",
+    idleTooltip: "Ready — last run completed",
+  },
+  workspaceSidebar: {
+    workspacesHeading: "Workspaces",
+    generalGroup: "General",
+    generalGroupUnbound: "General (unbound)",
+    newChatInWorkspace: "New chat in this workspace",
+    newChatInWorkspaceLabel: "New chat in {name}",
+    expandGroup: "Expand group",
+    collapseGroup: "Collapse group",
+    pinRoom: "Pin",
+    unpinRoom: "Unpin",
+    pinnedGroup: "Pinned",
+    archivedGroup: "Archived",
+    roomCount: "{count} rooms",
+    roomCountSingular: "{count} room",
+    settingsEntry: "Settings",
+    settingsTooltip: "Open settings center",
+    moreAgents: "+{count}",
+    emptyGroup: "No conversations in this workspace",
+  },
+  roomApprovals: {
+    pendingBadge: "Pending approval",
+    approvedBadge: "Approved",
+    deniedBadge: "Denied",
+    expiredBadge: "Expired",
+    sourceLabel: "Source",
+    sources: {
+      codex_rpc: "Codex Live Approval",
+      mcp: "MCP",
+      goal: "Goal",
+      adapter_blocked: "Blocked",
+    },
+    kindLabel: "Type",
+    kinds: {
+      command: "Command",
+      file_change: "File change",
+      permission: "Permission",
+      permissions: "Permissions",
+      question: "Question",
+      elicitation: "Question",
+      custom: "Custom",
+    },
+    approveOnce: "Approve once",
+    approveSession: "Allow for session",
+    deny: "Deny",
+    noteLabel: "Approval note",
+    notePlaceholder: "Optional note for this decision...",
+    detailsToggleShow: "Show details",
+    detailsToggleHide: "Hide details",
+    resolvedBy: "Resolved by {actor}",
+    fromAgent: "From {agent}",
+    submitting: "Submitting...",
+    submitFailed: "Failed to submit approval decision",
+  },
+  attachments: {
+    uploadFile: "Upload file",
+    pasteImage: "Paste image",
+    dropHint: "Drop files here to upload",
+    uploading: "Uploading...",
+    uploadFailed: "Upload failed",
+    retryUpload: "Retry upload",
+    removeAttachment: "Remove attachment",
+    viewFullImage: "Click to view full image",
+    closePreview: "Close preview",
+    imageAlt: "Image attachment",
+    fileFallbackName: "Attachment",
+    downloadFile: "Download file",
+  },
+  mentions: {
+    pickerTitle: "Mention an agent",
+    pickerPlaceholder: "Filter agents...",
+    noMatches: "No matching agents",
+    keyboardHint: "Enter to select · Esc to close",
+  },
+  roomOverview: {
+    pinOverview: "Pin overview panel",
+    unpinOverview: "Unpin overview panel",
+    title: "Room Overview",
+    workspaceReadOnly: "Workspace (read-only)",
+    copyRoomId: "Copy room ID",
+    copiedRoomId: "Room ID copied",
+    statusSummary: "Status",
+    participants: "Participants",
+    linkedGoals: "Linked Goals",
+    noLinkedGoals: "No linked goals",
+    noWorkspace: "Not bound to a workspace",
+    close: "Close overview",
+  },
+  settingsCenter: {
+    title: "Settings",
+    searchPlaceholder: "Search settings...",
+    noMatches: "No matching settings",
+    clearSearch: "Clear search",
+    backToChat: "Back to chat",
+    groups: {
+      preferences: "Preferences",
+      work: "Work & Collaboration",
+      connections: "Connections & Nodes",
+      extensions: "Extensions",
+    },
+    appearance: {
+      label: "Appearance",
+      light: "Light",
+      dark: "Dark",
+      system: "System",
+    },
+  },
 };
 
 const ZH_MESSAGES: Messages = {
@@ -5486,6 +5718,122 @@ const ZH_MESSAGES: Messages = {
     neverTriggered: "从未触发",
     lastTriggered: "最近触发",
     attempts: "次尝试",
+  },
+  roomStatus: {
+    approval: "需批准",
+    error: "报错",
+    running: "运行中",
+    idle: "运行结束",
+    approvalTooltip: "有操作等待你的批准",
+    errorTooltip: "最近一轮报错或需要处理",
+    runningTooltip: "智能体正在运行",
+    idleTooltip: "就绪 · 运行已结束",
+  },
+  workspaceSidebar: {
+    workspacesHeading: "工作区目录",
+    generalGroup: "通用",
+    generalGroupUnbound: "通用（未绑定）",
+    newChatInWorkspace: "在此工作区新建对话",
+    newChatInWorkspaceLabel: "在 {name} 新建对话",
+    expandGroup: "展开分组",
+    collapseGroup: "折叠分组",
+    pinRoom: "置顶",
+    unpinRoom: "取消置顶",
+    pinnedGroup: "已置顶",
+    archivedGroup: "已归档",
+    roomCount: "{count} 个对话",
+    roomCountSingular: "{count} 个对话",
+    settingsEntry: "设置",
+    settingsTooltip: "打开设置中心",
+    moreAgents: "+{count}",
+    emptyGroup: "该工作区暂无对话",
+  },
+  roomApprovals: {
+    pendingBadge: "待批准",
+    approvedBadge: "已批准",
+    deniedBadge: "已拒绝",
+    expiredBadge: "已过期",
+    sourceLabel: "来源",
+    sources: {
+      codex_rpc: "Codex 实时审批",
+      mcp: "MCP",
+      goal: "Goal",
+      adapter_blocked: "被拦截",
+    },
+    kindLabel: "类型",
+    kinds: {
+      command: "命令",
+      file_change: "修改文件",
+      permission: "权限",
+      permissions: "权限",
+      question: "询问",
+      elicitation: "询问",
+      custom: "自定义",
+    },
+    approveOnce: "批准本次",
+    approveSession: "本会话放行",
+    deny: "拒绝",
+    noteLabel: "审批备注",
+    notePlaceholder: "可选：填写审批备注...",
+    detailsToggleShow: "展开详情",
+    detailsToggleHide: "收起详情",
+    resolvedBy: "由 {actor} 处理",
+    fromAgent: "来自 {agent}",
+    submitting: "提交中...",
+    submitFailed: "提交审批结果失败",
+  },
+  attachments: {
+    uploadFile: "上传文件",
+    pasteImage: "粘贴图片",
+    dropHint: "拖拽文件到此上传",
+    uploading: "上传中...",
+    uploadFailed: "上传失败",
+    retryUpload: "重新上传",
+    removeAttachment: "移除附件",
+    viewFullImage: "点击查看大图",
+    closePreview: "关闭预览",
+    imageAlt: "图片附件",
+    fileFallbackName: "附件",
+    downloadFile: "下载文件",
+  },
+  mentions: {
+    pickerTitle: "选择 Agent 提及",
+    pickerPlaceholder: "筛选 Agent...",
+    noMatches: "无匹配 Agent",
+    keyboardHint: "回车选择 · Esc 关闭",
+  },
+  roomOverview: {
+    pinOverview: "固钉概览面板",
+    unpinOverview: "取消固钉概览面板",
+    title: "房间概览",
+    workspaceReadOnly: "工作区（只读）",
+    copyRoomId: "复制房间 ID",
+    copiedRoomId: "已复制房间 ID",
+    statusSummary: "状态",
+    participants: "参与者",
+    linkedGoals: "关联 Goal",
+    noLinkedGoals: "暂无关联 Goal",
+    noWorkspace: "未绑定工作区",
+    close: "关闭概览",
+  },
+  settingsCenter: {
+    title: "设置",
+    searchPlaceholder: "搜索设置...",
+    noMatches: "无匹配设置项",
+    clearSearch: "清空搜索",
+    backToChat: "返回对话",
+    groups: {
+      preferences: "偏好设置",
+      work: "工作与协作",
+      connections: "连接与节点",
+      extensions: "能力扩展",
+    },
+    appearance: {
+      label: "外观",
+      light: "浅色",
+      dark: "深色",
+      system: "跟随系统",
+    },
   },
 };
 
