@@ -2399,8 +2399,10 @@ impl HubState {
             }
         }
         let discovered = crate::models::discover_peer_models(peer_id, kind).await;
-        let mut guard = self.model_cache.write().await;
-        guard.insert(peer_id.to_string(), (Instant::now(), discovered.clone()));
+        if !discovered.models.is_empty() || !discovered.supports_model_override {
+            let mut guard = self.model_cache.write().await;
+            guard.insert(peer_id.to_string(), (Instant::now(), discovered.clone()));
+        }
         discovered
     }
 

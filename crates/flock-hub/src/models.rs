@@ -6,7 +6,7 @@ use std::process::Stdio;
 use std::time::Duration;
 use tokio::process::Command;
 
-const CLI_TIMEOUT: Duration = Duration::from_secs(5);
+const CLI_TIMEOUT: Duration = Duration::from_secs(15);
 pub const MODEL_CACHE_TTL: Duration = Duration::from_secs(60);
 
 /// Returns `true` for local harnesses whose runtime adapter accepts per-call `model` overrides.
