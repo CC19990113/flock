@@ -1,0 +1,44 @@
+---
+title: "Federation: Iroh P2P & Blind WSS Relay"
+description: "Pair Mac and Windows via LAN discovery, one-time flock-invite:// codes, on-demand Iroh P2P NAT traversal, or a standalone blind WSS relay."
+---
+
+Pair your Mac and Windows into one bus so any local agent can delegate tasks directly to `win:claude` or `win:codex`.
+
+## 1. LAN Discovery & One-Time Invite Codes
+
+```bash
+flock federation status
+flock federation enable
+flock federation invite create --label "Office Windows"
+flock federation connect "flock-invite://v1/..." --alias-prefix win
+```
+
+On the same LAN, you can also run `flock federation discover`, `pair`, `requests`, and `approve`.
+
+## 2. On-Demand Iroh P2P NAT Traversal
+
+```bash
+flock federation iroh status
+flock federation iroh install
+flock federation config --iroh-relay-mode default   # default | custom | disabled
+```
+
+## 3. Standalone Blind WSS Relay (`flock relay`)
+
+Run a stateless, database-free TLS relay forwarding encrypted traffic only:
+
+```bash
+flock relay --listen 0.0.0.0:47443 \
+  --cert fullchain.pem \
+  --key privkey.pem \
+  --token-file /path/to/relay.token
+```
+
+The token file must hold a dedicated 64-hex-character access token.
+
+## Maintenance
+
+- `flock federation hubs` / `add` / `remove` / `test` / `sync`
+- `flock federation token list` / `create` / `revoke`
+- `flock federation disable`

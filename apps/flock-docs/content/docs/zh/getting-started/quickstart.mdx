@@ -1,0 +1,113 @@
+---
+title: 快速上手：5 分钟完成首次协作
+description: "零基础也能照着做：从预览安装、一键接入到直接用大白话让两个 AI 工具协作，外加实时查看与一键叫停方法。"
+---
+
+你不需要懂 MCP、JSON 或 Rust。跟着下面 5 步走，就能在本机完成第一次双端 AI 协作。
+
+<Steps>
+  <ol>
+    <li>
+      <strong>先预览将被检测到的 AI 工具（零修改）</strong>
+
+      这一步不会改任何文件，也不会启动服务，放心跑：
+
+      ```bash
+      flock init --dry-run
+      ```
+    </li>
+    <li>
+      <strong>一键接入并运行自检</strong>
+
+      确认清单没问题后运行 `flock init`。Flock 会自动备份原始配置，在零干扰护栏下接好本机已装的 AI 工具，并启动后台服务（macOS `launchd` / Linux `systemd --user` / Windows `schtasks`）：
+
+      ```bash
+      flock init
+      flock doctor
+      ```
+
+      看到 `doctor` 全绿就代表接好了！如果只想在无头服务器或 CI 里用，加上 `--no-service --yes`。
+    </li>
+    <li>
+      <strong>打开本地控制台看看谁在线</strong>
+
+      ```bash
+      flock web
+      ```
+
+      它只监听本机回环地址（默认 `http://127.0.0.1:47200`），会自动在浏览器打开控制台页面。想只打印链接自己复制，就跑 `flock web --print-url`。
+    </li>
+    <li>
+      <strong>也可以在终端一行确认在线状态</strong>
+
+      ```bash
+      flock peers
+      flock status
+      ```
+    </li>
+    <li>
+      <strong>发起第一次跨端协作（三种方式任选）</strong>
+
+      <Tabs>
+        <TabItem label="方式 A：大白话（推荐）">
+          打开任意已经接好的 AI 工具（比如 Antigravity、Claude Code 或 DSH），像平时聊天一样直接粘贴下面任一句：
+
+          - `"用 Flock 看看现在有哪些 AI 工具在线，以及各自有没有空闲会话"`
+          - `"用 Flock 在当前仓库给 DSH 开一个新会话，让它只读检查测试为什么失败，不要改代码"`
+          - `"用 Flock 搜一下我上周在 Claude 里讨论过的架构方案"`
+
+          AI 会**自己**去调对应的 Flock 工具，不需要你拼任何参数！
+        </TabItem>
+        <TabItem label="方式 B：CLI 一行">
+          ```bash
+          flock send --to dsh --cwd /abs/path/to/your/repo "请只读检查当前仓库的测试状态，汇报失败原因，不要修改代码。"
+          ```
+          （实际参数可用 `flock send --help` 查看。）
+        </TabItem>
+        <TabItem label="方式 C：MCP JSON">
+          AI 在背后实际调用的 `flock_send` 结构长这样：
+
+          ```json
+          {
+            "from_peer": "antigravity",
+            "room_title": "检查测试套件",
+            "targets": [
+              {
+                "peer_id": "dsh",
+                "session_strategy": {
+                  "kind": "new",
+                  "title": "运行并汇报测试状态",
+                  "cwd": "/abs/path/to/your/repo"
+                }
+              }
+            ],
+            "content": "请执行只读测试检查，汇报失败原因，不要修改代码。"
+          }
+          ```
+        </TabItem>
+      </Tabs>
+    </li>
+  </ol>
+</Steps>
+
+## 怎么看它在干活？不想继续怎么停？
+
+新手最关心的四个「定心丸」命令：
+
+| 你想做什么 | 运行这条命令 |
+| --- | --- |
+| 打开可视化界面看聊天室和任务 | `flock web` |
+| 看消息是不是还在排队、为什么没发出去 | `flock deliveries` |
+| **一键急停**，暂停所有自动派发 | `flock pause`（恢复用 `flock resume`） |
+| **后悔了，还原所有客户端配置** | `flock rollback all` |
+
+<Aside type="caution" title="一个最容易踩的小坑">
+  让 AI 去看或改某个代码仓库时，记得告诉它**具体在哪个文件夹**（或者就在该仓库目录里打开对话）。否则目标工具可能会在一个临时空目录里启动新会话，找不到你的代码。
+</Aside>
+
+## 下一步
+
+<CardGrid>
+  <LinkCard title="常见问题与小白词典" description="解释 Harness、MCP、Room、Goal DAG 是啥，附 macOS/Windows 安装提示与排障三步。" href="/docs/getting-started/faq/" />
+  <LinkCard title="查看 9 大支持的客户端" description="确认你常用的工具在不在里面、配置路径在哪、怎么切换模型。" href="/docs/harnesses/overview/" />
+</CardGrid>

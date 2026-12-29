@@ -1,0 +1,52 @@
+---
+title: CoW Worktree 与跨机工作区投影
+description: "详解 flock_worktree（写时复制 Git 工作区）与 flock_workspace（BLAKE3 跨机隔离沙盒）的用法、配置与安全门禁。"
+---
+
+多 Agent 并行改动同一仓库时，Flock 提供两种隔离机制：**本机用 `flock_worktree` 零成本克隆构建产物**，**跨机用 `flock_workspace` 同步带密钥拦截的隔离沙盒**。
+
+## 1. 本机写时复制工作区：`flock_worktree`
+
+<ToolBadge name="flock_worktree" badge="master 新增" />
+
+当多个 Agent 并行构建同一个 Rust / Node 项目时，共享 `target` 会争用 Cargo 锁，完整复制又太占磁盘。`flock_worktree` 自动创建关联 Git worktree，并使用 **macOS APFS `clonefile(2)`** 或 **Linux `FICLONE` reflink** 对已有产物做写时复制（不支持时安全回退普通复制）。
+
+| 操作 (`operation`) | CLI 等价命令 | 用途 |
+| --- | --- | --- |
+| `create` | `flock worktree create` | 从基准提交创建 worktree 与分支（默认 `flock/<name>`） |
+| `list` | `flock worktree list` | 列出工作区（支持按 `repo_root` / `room_id` / `goal_id` 过滤） |
+| `status` | `flock worktree status` | 查看改动状态、合并状态与磁盘占用口径 |
+| `merge` | `flock worktree merge` | 将已提交改动合入目标分支（支持 `ff_only`） |
+| `remove` | `flock worktree remove` | 移除工作区（`keep_branch` / `force`） |
+| `gc` | `flock worktree gc` | 预览（`dry_run=true`）或批量清理过期/已合并工作区 |
+
+### 仓库级配置文件 `.flock-worktree.toml`
+
+放在仓库根目录（严格校验未知字段）：
+
+```toml
+base_ref = "main"
+artifact_mode = "cow"
+
+[artifacts]
+target = "cow"
+dist = "skip"
+"out/cache" = "shared"
+```
+
+四种产物模式：`cow`（默认，独立写副本）、`symlink`（共享源目录且共享构建锁）、`shared`（仅记录源路径不创建副本）、`skip`（跳过该目录）。自动发现 `target`、`node_modules`、`.venv`、`venv`、`.next`、`.nuxt`、`.turbo`、`.build`、`.gradle`、`dist`、`apps/*/node_modules`、`packages/*/node_modules`。
+
+<Aside type="caution" title="未跟踪产物提醒">
+  源码检出本身不会带入未提交改动；但**产物目录会单独处理，可能包含未跟踪文件**。仅需干净 Git 内容时请启用 `no_artifacts: true`。
+</Aside>
+
+## 2. 跨机隔离投影：`flock_workspace`
+
+<ToolBadge name="flock_workspace" badge="BLAKE3" gate="apply / rollback / cleanup 仅人类/管理员" />
+
+在 Mac ↔ Windows 跨机协作时，`flock_workspace` 将本机工作区增量投影到已配对远端的隔离沙盒：
+
+- **硬性密钥拒绝清单**：传输前自动扫描并拦截敏感文件与密文（脱敏报告）。
+- **内容寻址清单**：基于 BLAKE3 哈希做增量同步与 blob 缓存去重。
+- **自动备份回滚**：`apply` 前保存 pre-image 备份；遇到任意冲突即整批中止，可一键 `rollback`。
+- **8 个操作**：`preview`、`seed`、`status`、`diff`、`apply`、`rollback`、`storage`、`cleanup`。

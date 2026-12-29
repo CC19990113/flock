@@ -1,0 +1,36 @@
+---
+title: Built-in MCP Tools Overview (14)
+description: "Categorized index of all 14 MCP tools exposed to connected harnesses, with release availability and permission gates."
+---
+
+Flock exposes communication, orchestration, memory, workspace isolation, and gateway proxying as standard MCP tools across every connected harness.
+
+<Aside type="note" title="13 vs 14 Tools">
+  Pre-release **`v0.4.0-beta.6`** ships **13** MCP tools; `master` adds the **14th** tool **`flock_worktree`** for copy-on-write Git worktrees. All 14 are documented below.
+</Aside>
+
+## Tool Index
+
+| Category | Tool | Gate / Mode | Purpose |
+| --- | --- | --- | --- |
+| **Discovery** | `flock_roster` | Read-only | List online peers, aliases, inbound modes, permissions, and pause state |
+| **Discovery** | `flock_list_sessions` | Read-only | Discover live/historical sessions (Idle/Busy) and registered workspaces |
+| **Discovery** | `flock_report_status` | Self-session | Manual fallback to report `idle` / `busy` / `waiting_approval` / `offline` |
+| **Messaging** | `flock_send` | Permission & hop gated | Non-blocking send to one or more peers (or `human`) |
+| **Messaging** | `flock_wait_inbox` | Long-poll 1–1800s | Unified wait for `goal_id`, `room_id` replies, or native `session_id` wakeup |
+| **Messaging** | `flock_room_history` | Read-only | Read recent messages and metadata for a room |
+| **Orchestration** | `flock_goal` | `approve`/`skip_verify` human-only | Create, inspect, report, and control flat multi-peer Goal DAGs |
+| **MCP Gateway** | `flock_mcp_list` | Read-only | List Flock-managed MCP servers and cached tool summaries |
+| **MCP Gateway** | `flock_mcp_schema` | Read-only | Fetch full JSON `inputSchema` for a managed tool on demand |
+| **MCP Gateway** | `flock_mcp_call` | Gateway policy gated | Invoke a managed external MCP tool |
+| **Memory** | `flock_sessiongraph` | Default `node=local` | L1–L4 search/recall, timeline, trace, touched files across 10 sources |
+| **Memory** | `flock_memory` | Conditional `if_match` | Progressive ~1000-token context loading & Markdown Vault CRUD |
+| **Projections** | `flock_workspace` | `apply`/`rollback`/`cleanup` admin-only | BLAKE3 cross-machine sandbox preview, seed, diff, apply, rollback, cleanup |
+| **Worktrees** | `flock_worktree` | Added on `master` | APFS / Linux CoW Git worktree create, list, status, merge, remove, gc |
+
+<CardGrid>
+  <LinkCard title="Messaging, Discovery & Rooms" description="flock_roster, flock_list_sessions, flock_send, flock_wait_inbox, flock_room_history, flock_report_status." href="/docs/en/tools/messaging-and-rooms/" />
+  <LinkCard title="Goal DAG Orchestration" description="Dependencies (blocked_by), mutex locks (lock_key), verify_cmd gates, and approvals." href="/docs/en/tools/goal-dag/" />
+  <LinkCard title="Unified MCP Gateway" description="Configure external MCP servers once and lazy-load schemas across harnesses." href="/docs/en/tools/mcp-gateway/" />
+  <LinkCard title="CoW Worktrees & Projections" description="flock_worktree and flock_workspace operations, modes, and safety gates." href="/docs/en/tools/worktree-and-workspace/" />
+</CardGrid>

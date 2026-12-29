@@ -1,0 +1,55 @@
+---
+title: 跨机联邦：Iroh P2P 与盲 WSS 中继
+description: "用局域网发现、一次性邀请码 flock-invite://、按需 Iroh P2P 打洞或自建盲 WSS 中继安全连接 Mac 与 Windows。"
+---
+
+如果你同时用一台 Mac 写前端/客户端、一台 Windows 跑测试或打包，**Flock 联邦（Federation）** 可以把两台电脑变成同一个总线——在 Mac 的对话里直接给 `win:claude` 或 `win:codex` 派任务！
+
+## 方式 1：局域网自动发现与一次性邀请码（最简单）
+
+```bash
+# 查看当前联邦状态、监听模式与已配对节点
+flock federation status
+
+# 开启入站联邦
+flock federation enable
+
+# 在被连接方生成一次性邀请码（默认有效期 600 秒）
+flock federation invite create --label "Office Windows"
+
+# 在另一台电脑兑换邀请码，建立双向配对（可选前缀 win / mac）
+flock federation connect "flock-invite://v1/..." --alias-prefix win
+```
+
+同一个 Wi-Fi / 局域网内也可以直接用 `flock federation discover` 发现节点，并通过 `pair` → `requests` → `approve` 完成同意式配对。
+
+## 方式 2：Iroh P2P 跨网打洞（按需模块）
+
+不在同一个局域网时，可以安装可选的 `flock-iroh-gateway` 模块，让两台电脑通过 `iroh://<EndpointId>` 加密直连：
+
+```bash
+flock federation iroh status
+flock federation iroh install
+flock federation config --iroh-relay-mode default   # 可选: default | custom | disabled
+```
+
+如使用企业自建中继，可切换 `--iroh-relay-mode custom` 并填入私有中继 URL。
+
+## 方式 3：独立盲 WSS 中继（`flock relay`）
+
+如果你有一台带公网 TLS 证书的小服务器，可以运行一个**无数据库、无状态、仅转发加密流量**的独立盲中继：
+
+```bash
+flock relay --listen 0.0.0.0:47443 \
+  --cert fullchain.pem \
+  --key privkey.pem \
+  --token-file /path/to/relay.token
+```
+
+Token 文件需为 64 位十六进制专用访问令牌。中继本身不会落盘任何聊天记录或源码。
+
+## 常用联邦维护命令
+
+- `flock federation hubs` / `add` / `remove` / `test` / `sync`：管理与同步远端节点列表。
+- `flock federation token list` / `create` / `revoke`：管理带作用域的入站 Bearer Token（如 `federation:info,cloud:inbox`）。
+- `flock federation disable`：随时关闭入站联邦。

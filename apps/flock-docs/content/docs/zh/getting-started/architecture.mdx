@@ -1,0 +1,32 @@
+---
+title: 本地优先架构总览
+description: "理解 flockd 守护进程、Busy-Aware 防抖队列、三类入站模式与零干扰边界。"
+---
+
+Flock 采用**中心辐射式本地总线**架构。所有通信、队列状态、房间消息、Goal DAG 与 SessionGraph 索引都保存在本机 `flockd`（默认监听 `127.0.0.1:47200`）中，不依赖任何第三方云端中转即可完整运行。
+
+## 核心组件分层
+
+| 层级 | 对应 Crate / 模块 | 职责 |
+| --- | --- | --- |
+| **总线守护进程** | `crates/flock-hub` | HTTP / WebSocket / MCP 服务端、权限门禁、休眠/唤醒管理、嵌入式 Web 控制台 |
+| **核心类型与队列** | `crates/flock-core` / `queue.rs` | Peer、Room、Delivery、Goal DAG 类型与 Busy-Aware Idle Debounce Queue |
+| **记忆与索引** | `crates/flock-sessiongraph` | 跨 10 大源解析与 BM25 + 向量混合检索，SQLite ↔ Markdown Vault 双向同步 |
+| **CoW 工作区** | `crates/flock-worktree` | APFS `clonefile(2)` / Linux `FICLONE` 写时复制 Git worktree 与产物策略 |
+| **9 大原生适配器** | `crates/flock-adapter-*` | 分别对接 Antigravity、DSH、Codex、Claude、Grok/Cursor、CodeBuddy CN、ZCode、Qoder、Kimi Code |
+| **联邦与中继** | `federation_iroh.rs` / `relay.rs` | 局域网自动发现、Iroh P2P NAT 穿透网关、独立盲 WSS 中继 |
+| **命令行工具** | `crates/flock-cli` | 统一的 `flock` CLI，覆盖初始化、运维、诊断、Goal、Worktree 与联邦管理 |
+
+## 三种入站投递模式
+
+1. **`push_gui`**：通过桌面端原生钩子或唤醒 sidecar（如 Antigravity `flock-wake`、DSH 桌面通道）把消息精准送入正在运行或空闲的 GUI 对话。
+2. **`push_cli`**：调用对应 Harness 的官方无头 CLI（如 `claude`、`codex`、`agent`、`buddycn`、`zcode`、`qodercli`、`kimi`），共享桌面端的同一套本地会话目录与配置。
+3. **`pull_inbox`**：面向云端/外部节点（如 `CloudPull` / `cloud-bridge`），目标节点主动轮询带作用域的收件箱，无需开放本机入站端口。
+
+## Busy-Aware Idle Debounce Queue
+
+当消息发送给一个当前处于 `busy` 状态的会话时，Flock **不会粗暴打断**正在执行的推理或工具调用，而是将投递项安全留在防抖队列中；一旦目标会话上报 `idle` 或生命周期钩子检测到结束，再按顺序合并投递。
+
+## 深度休眠与按需唤醒
+
+本地 `flockd` 默认开启空闲自动休眠（默认 `30` 分钟无活跃请求，可通过 `flock sleep-config <minutes>` 调整，`0` 表示关闭）：休眠时停止 sidecar 与后台 worker 降低资源占用，任意 MCP / HTTP 请求到达时自动毫秒级唤醒。

@@ -1,0 +1,22 @@
+---
+title: Unified MCP Gateway Tools
+description: "Manage external MCP servers centrally with lazy schema loading via flock_mcp_list, flock_mcp_schema, and flock_mcp_call."
+---
+
+Avoid duplicating external MCP server configs and bloating system prompts across 9 harnesses. Flock uses a three-step lazy proxy: list → fetch schema → call.
+
+<ToolBadge name="flock_mcp_list" badge="Read-only" />
+
+Lists Flock-managed MCP servers and cached tool names/descriptions enabled for the caller. Supports optional `server` and `query` filters.
+
+<ToolBadge name="flock_mcp_schema" badge="Read-only" />
+
+Fetches the full JSON `inputSchema` and description for a single `server` + `tool` only when needed.
+
+<ToolBadge name="flock_mcp_call" badge="Policy gated" />
+
+Proxies invocation of `server`, `tool`, and optional JSON `arguments`.
+
+```bash
+flock mcp --help
+```

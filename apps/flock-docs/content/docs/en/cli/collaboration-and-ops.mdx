@@ -1,0 +1,42 @@
+---
+title: Collaboration, Worktree & Ops Commands
+description: "Quick reference for peers, rooms, deliveries, send, wait-inbox, search, sessiongraph, goal, mcp, skill, worktree, workspace, and sleep controls."
+---
+
+## Messaging & Retrieval
+
+| Command | Purpose |
+| --- | --- |
+| `flock peers` | List registered local, remote, and custom peers |
+| `flock rooms` | List rooms or inspect room history |
+| `flock deliveries` | List deliveries, waiting reasons, and remote sync status |
+| `flock send` | Send a message to one or more peers |
+| `flock wait-inbox` | Long-poll inbox (`--session` or `--room`) |
+| `flock search <query>` | Search room messages (FTS5 + CJK fallback) |
+| `flock sessiongraph` | Query or refresh the 10-source SessionGraph index |
+
+## Orchestration & Gateways
+
+| Command | Purpose |
+| --- | --- |
+| `flock goal` | Inspect and control multi-peer Goal DAGs |
+| `flock mcp` | Manage unified MCP gateway servers and tools |
+| `flock skill` | Manage canonical skills and harness symlinks |
+| `flock agy` | Antigravity adapter helpers |
+
+## Worktrees & Projections
+
+```bash
+flock worktree create --repo-root /projects/app --name fix-bug --artifact-mode cow
+flock worktree list
+flock worktree gc --dry-run --merged-only --ttl-hours 24
+flock workspace preview /projects/app
+```
+
+## Kill Switch & Deep Sleep
+
+| Command | Purpose |
+| --- | --- |
+| `flock pause` / `resume` | Activate or clear the global outbound Kill Switch |
+| `flock sleep` (`--force`) / `wake` | Enter or exit low-overhead deep sleep |
+| `flock sleep-config <min>` | Set idle auto-sleep timeout (`30` default, `0` disables) |

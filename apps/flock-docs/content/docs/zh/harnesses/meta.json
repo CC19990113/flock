@@ -1,0 +1,5 @@
+{
+  "title": "客户端与模型生态",
+  "defaultOpen": true,
+  "pages": ["overview", "desktop-and-ide", "cli-and-custom", "session-and-etiquette"]
+}

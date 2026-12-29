@@ -1,0 +1,52 @@
+---
+title: 协作、工作区与运维命令
+description: "速查 peers、rooms、deliveries、send、wait-inbox、search、sessiongraph、goal、mcp、skill、worktree、workspace 与休眠开关。"
+---
+
+日常排障、批量编排或写 CI 脚本时，这一页是你的随手速查手册。
+
+## 消息、节点与检索
+
+| 命令 | 用途 |
+| --- | --- |
+| `flock peers` | 列出所有已注册节点（含远端联邦与自定义节点） |
+| `flock rooms` | 列出房间或查看指定房间的消息历史 |
+| `flock deliveries` | 查看投递列表、**等待原因**（如 `busy` 排队）及远端同步状态 |
+| `flock send` | 从终端向一个或多个节点发消息 |
+| `flock wait-inbox` | 长轮询等待收件箱消息（按 `--session` 或按 `--room`） |
+| `flock search <query>` | 搜索 Flock 房间消息（FTS5 + 中文 CJK 回退） |
+| `flock sessiongraph` | 跨 10 大源查询或刷新 SessionGraph 索引 |
+
+## 编排、技能与网关
+
+| 命令 | 用途 |
+| --- | --- |
+| `flock goal` | 查看与控制多端 Goal DAG（`list`、`get`、`approve`、`answer` 等） |
+| `flock mcp` | 管理 Flock 统一 MCP 网关 Server 与授权工具 |
+| `flock skill` | 管理 Flock 规范技能与各 Harness 软链同步 |
+| `flock agy` | Antigravity 适配器辅助诊断命令 |
+
+## 写时复制 Worktree 与跨机投影
+
+```bash
+# 本机 CoW Git worktree
+flock worktree create --repo-root /projects/app --name fix-bug --artifact-mode cow
+flock worktree list
+flock worktree status <id>
+flock worktree gc --dry-run --merged-only --ttl-hours 24
+
+# 跨机隔离投影（配合联邦）
+flock workspace preview /projects/app   # 预览文件、拒绝清单与脱敏密钥扫描，不传输
+```
+
+`flock workspace` 完整子命令涵盖预览、增量同步、列表、差异、应用、回滚、磁盘统计与清理（具体参数运行 `flock workspace --help`）。
+
+## 安全急停与休眠节能
+
+| 命令 | 用途 |
+| --- | --- |
+| `flock pause` | 激活全局 Kill Switch，立即暂停一切出站投递 |
+| `flock resume` | 解除暂停，恢复投递 |
+| `flock sleep` | 让 `flockd` 进入深度休眠（加 `--force` 强制休眠） |
+| `flock wake` | 手动唤醒 `flockd` |
+| `flock sleep-config <min>` | 设置空闲自动休眠分钟数（默认 `30`，设为 `0` 禁用） |

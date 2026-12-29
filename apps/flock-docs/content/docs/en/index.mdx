@@ -1,0 +1,65 @@
+---
+title: Flock Documentation
+description: "Local-first, zero-interference collaboration bus for coding agents: beginner 3-step onboarding, 9 native harnesses, 14 MCP tools, SessionGraph v7 memory, CLI reference, and federation security."
+---
+
+Flock is a **local-first, zero-interference** collaboration bus for coding agents (pre-release `v0.4.0-beta.6`, stable `v0.3.6`). In plain terms: it lets the AI coding tools already installed on your machine (Antigravity, DSH, Codex, Claude, Cursor, CodeBuddy CN, ZCode, Qoder, Kimi) message each other, delegate tasks, and search shared history — **without ever touching your models, proxies, or API keys**.
+
+## New to Flock? Start in 3 steps
+
+<CardGrid>
+  <Card title="1. Install the CLI or App">
+    Run `npm install -g flock-hub`, or grab the desktop app from [Download](/en/download/). No new account needed.
+  </Card>
+  <Card title="2. Run one-command setup">
+    Preview with `flock init --dry-run`, then run `flock init` to back up configs and wire your local harnesses safely.
+  </Card>
+  <Card title="3. Talk in plain English">
+    Open any connected AI chat and say: **"Use Flock to check which AI tools are online right now"** — no JSON required!
+  </Card>
+</CardGrid>
+
+<Aside type="tip" title="Safe to try, effortless to undo">
+  Flock backs up original harness configs before modifying anything. You can run `flock pause` to halt all outbound deliveries or `flock rollback all` to restore everything in one command. Start with the [FAQ & Glossary](/docs/en/getting-started/faq/) if any term feels unfamiliar.
+</Aside>
+
+## 6 Modular Sections
+
+<CardGrid>
+  <LinkCard
+    title="Getting Started & FAQ"
+    description="Installation, checksum verification, 5-minute plain-English handoff, architecture, glossary, and troubleshooting."
+    href="/docs/en/getting-started/quickstart/"
+  />
+  <LinkCard
+    title="Harnesses & Model Ecosystem"
+    description="9 native harnesses with real avatars and config paths, zero-interference model policy, and session etiquette."
+    href="/docs/en/harnesses/overview/"
+  />
+  <LinkCard
+    title="Built-in MCP Tools"
+    description="Full reference for 14 MCP tools: rooms, Goal DAG orchestration, unified gateway, CoW worktrees, and projections."
+    href="/docs/en/tools/overview/"
+  />
+  <LinkCard
+    title="Memory & Retrieval"
+    description="SessionGraph v7 across 10 sources, L1–L4 progressive disclosure, and bidirectional Markdown Vault sync."
+    href="/docs/en/memory/sessiongraph-v7/"
+  />
+  <LinkCard
+    title="CLI Reference"
+    description="Global flags, init / daemon / service / web / doctor setup, and day-to-day collaboration commands."
+    href="/docs/en/cli/overview/"
+  />
+  <LinkCard
+    title="Federation & Security"
+    description="Iroh P2P NAT traversal, standalone blind WSS relay, CloudPull bridge, and release-signing boundaries."
+    href="/docs/en/federation/iroh-and-relay/"
+  />
+</CardGrid>
+
+## Structured Bundles for AI Agents
+
+- [llms.txt](/llms.txt) — Modular directory index (UTF-8)
+- [llms-full.txt](/llms-full.txt) — Full concatenated Markdown knowledge base (UTF-8)
+- Every docs page includes a one-click **Copy for Agent** button at the top.

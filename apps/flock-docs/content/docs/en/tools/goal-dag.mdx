@@ -1,0 +1,52 @@
+---
+title: Goal DAG Orchestration
+description: "Use flock_goal to run flat multi-peer task DAGs with blocked_by dependencies, lock_key mutexes, verify_cmd gates, and human approvals."
+---
+
+<ToolBadge name="flock_goal" badge="Unix ms timestamps" gate="approve / skip_verify human-only" />
+
+Coordinate multi-step, multi-peer engineering workflows as a **flat DAG** managed by `flockd`.
+
+## Operations
+
+| `operation` | Purpose | Caller |
+| --- | --- | --- |
+| `create` | Submit DAG tasks; returns `goal_id` and `wait_cursor` | Authorized peer / human |
+| `get` / `list` | Inspect by `goal_id` / `room_id` (`compact=true` supported) or list summaries | Read-only |
+| `report` | Assigned worker reports `done` / `needs_input` / `failed` | Assigned worker |
+| `control` | `approve`, `skip_verify`, `answer`, `retry`, `pause`, `resume`, `cancel`, `renew_lease` | Role-gated |
+
+## Control Gates
+
+- **`approve` / `skip_verify`**: **Human/admin only** (approving `pending_approval` goals, `needs_review` tasks, or skipping `verify_cmd`).
+- **`answer` / `retry` / `pause` / `resume` / `cancel`**: Origin, parent-origin, or human.
+- **`renew_lease`**: Worker, origin, or human.
+
+## Example
+
+```json
+{
+  "operation": "create",
+  "title": "Refactor billing and run pre-release audit",
+  "workspace_path": "/projects/app",
+  "tasks": [
+    {
+      "key": "unit-tests",
+      "assignee_peer": "dsh",
+      "lock_key": "cargo-target",
+      "verify_cmd": "cargo test --workspace"
+    },
+    {
+      "key": "security-review",
+      "assignee_peer": "claude",
+      "blocked_by": ["unit-tests"]
+    },
+    {
+      "key": "win-smoke",
+      "assignee_peer": "win:codex",
+      "workspace_path": "C:\\projects\\app",
+      "blocked_by": ["unit-tests"]
+    }
+  ]
+}
+```

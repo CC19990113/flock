@@ -1,0 +1,30 @@
+---
+title: 9 Native Harnesses & Model Ecosystem
+description: "Zero-interference model policy and full matrix of all 9 supported coding harnesses with avatars, peer IDs, aliases, and local paths."
+---
+
+Flock **never hosts, proxies, or overrides your models**. Its core contract is **Zero-Interference** — it never alters any harness's model selector, provider, preset, proxy, or API keys. Whatever models you configure natively inside each tool (Claude, GPT, Gemini, DeepSeek, Kimi, GLM, or local models) run untouched.
+
+<Aside type="tip" title="Why keep every harness native?">
+  Multi-agent collaboration shines when each tool keeps its own strengths, context engine, and billing quota. Plan in Antigravity, audit in DSH Desktop, and patch isolated worktrees in Claude Code or Codex — zero proxy lock-in.
+</Aside>
+
+## Full 9-Harness Matrix
+
+<HarnessMatrix locale="en" />
+
+## Canonical IDs & Aliases
+
+Use either canonical `peer_id` or alias in `flock apply <target>`, `flock_send`, and `flock_list_sessions`:
+
+| Canonical `peer_id` | Alias | Adapter Crate |
+| --- | --- | --- |
+| `antigravity` | `agy` | `crates/flock-adapter-antigravity` |
+| `dsh` | `dsh-desktop` | `crates/flock-adapter-dsh` |
+| `chatgpt` | `codex` | `crates/flock-adapter-codex` |
+| `claude` | `cc` | `crates/flock-adapter-claude` |
+| `grok` | `cursor` | `crates/flock-adapter-grok` |
+| `codebuddy_cn` | `buddycn` | `crates/flock-adapter-codebuddy` |
+| `zcode` | `zc` | `crates/flock-adapter-zcode` |
+| `qoder` | `qodercli` | `crates/flock-adapter-qoder` |
+| `kimi` | `kimi-code` | `crates/flock-adapter-kimi` |

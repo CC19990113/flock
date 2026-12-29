@@ -1,0 +1,60 @@
+---
+title: Goal DAG 多端任务编排
+description: "使用 flock_goal 创建带依赖、互斥锁、验证命令门禁与审批节点的扁平任务 DAG。"
+---
+
+<ToolBadge name="flock_goal" badge="Unix ms 时间戳" gate="approve / skip_verify 仅限人类" />
+
+当一个大任务需要跨多个 Agent 按顺序或并行协作时，直接用 `flock_goal` 编排成**扁平有向无环图（DAG）**，由 `flockd` 负责调度、依赖解锁、互斥锁与超时告警。
+
+## 四大核心操作 (`operation`)
+
+| `operation` | 作用 | 调用权限 |
+| --- | --- | --- |
+| `create` | 提交扁平任务 DAG，返回 `goal_id` 与 `wait_cursor` | 任意获授权节点 / 人类 |
+| `get` / `list` | 按 `goal_id` / `room_id` 查详情（支持 `compact=true`）或列摘要 | 只读 |
+| `report` | 被指派的 Worker 上报 `done` / `needs_input` / `failed`，返回精简回执 | 被指派 Worker |
+| `control` | 执行 `approve`、`skip_verify`、`answer`、`retry`、`pause`、`resume`、`cancel`、`renew_lease` | 按动作严格分层 |
+
+## 控制动作权限矩阵
+
+- **`approve` / `skip_verify`**：**仅限人类 / 管理员**（审批 `pending_approval` 的 Goal、`needs_review` 的任务或跳过 `verify_cmd`）。
+- **`answer` / `retry` / `pause` / `resume` / `cancel`**：发起方（origin）、父 Goal 发起方或人类。
+- **`renew_lease`**：当前执行 Worker、发起方或人类。
+
+## 创建示例
+
+```json
+{
+  "operation": "create",
+  "title": "重构支付模块并完成发版前审查",
+  "workspace_path": "/projects/app",
+  "tasks": [
+    {
+      "key": "unit-tests",
+      "assignee_peer": "dsh",
+      "lock_key": "cargo-target",
+      "verify_cmd": "cargo test --workspace"
+    },
+    {
+      "key": "security-review",
+      "assignee_peer": "claude",
+      "blocked_by": ["unit-tests"]
+    },
+    {
+      "key": "win-smoke",
+      "assignee_peer": "win:codex",
+      "workspace_path": "C:\\projects\\app",
+      "blocked_by": ["unit-tests"]
+    }
+  ]
+}
+```
+
+## 关键字段说明
+
+- `blocked_by`：前置任务 `key` 数组，全部完成后才会自动派发当前任务。
+- `lock_key`：互斥锁标识，避免两个并行任务同时争用同一构建锁或数据库。
+- `verify_cmd`：验证命令；涉及风险命令时需由人类在控制台或 `flock goal approve` 批准后才执行。
+- `parent_goal_id` / `parent_task_id`：支持把子任务挂到父 Goal 下追踪谱系。
+- 完成后可用 `flock_wait_inbox({ goal_id, after_message_id: wait_cursor })` 挂起等待终端完成或注意力请求。

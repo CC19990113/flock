@@ -1,0 +1,12 @@
+{
+  "title": "Flock Docs",
+  "pages": [
+    "index",
+    "getting-started",
+    "harnesses",
+    "tools",
+    "memory",
+    "cli",
+    "federation"
+  ]
+}

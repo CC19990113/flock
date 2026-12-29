@@ -1,0 +1,35 @@
+---
+title: CLI 终端端与自定义节点
+description: "ChatGPT / Codex、ZCode、Qoder、Kimi Code 的无头 CLI 接入，以及通过 CloudPull 或联邦注册自定义节点。"
+---
+
+这批客户端以高效无头 CLI 为入站主力，同时与各自的桌面 App 共享同一套本地会话库，既省内存又适合批量并行编排。
+
+## ChatGPT / Codex (`chatgpt` / 别名 `codex`)
+
+- **配置位置**：`~/.codex/config.toml`
+- **会话存储**：`~/.codex/sessions/`
+- **特点**：适合高速终端修补、单测生成与 PR 边界审查。
+
+## ZCode (`zcode` / 别名 `zc`)
+
+- **桌面 + CLI**：兼容 `ZCode.app` 与无头 `zcode` CLI（及内置 `glm/zcode.cjs`）。
+- **配置与库**：共享 `~/.zcode/cli/config.json`（`mcp.servers`）与 `~/.zcode/cli/db/db.sqlite`。
+
+## Qoder (`qoder` / 别名 `qodercli`)
+
+- **桌面 + CLI**：兼容 `Qoder.app` / `QoderCN.app` 与无头 `qoder` / `qodercli` CLI。
+- **配置与会话**：共享 `~/.qoder/settings.json`（`mcpServers.flock`）与 `~/.qoder/projects/`。
+
+## Kimi Code (`kimi` / 别名 `kimi-code`)
+
+- **桌面 + CLI**：兼容 `Kimi Code.app` 与 `MoonshotAI/kimi-code` 的 `kimi` CLI。
+- **配置与会话**：共享 `~/.kimi-code/mcp.json` 与 `~/.kimi-code/sessions/`。
+
+## 模型兼容与自定义节点
+
+Flock 不会限制任何客户端的模型列表：
+
+1. **换模型 / 换中转**：直接在目标客户端自身的设置或环境变量里修改，Flock 下一次投递立即生效。
+2. **接入自研 Agent / 云端 AI**：可通过 **CloudPull**（`pull_inbox` + `flock cloud-bridge`）将任意云端或脚本化 Agent 注册为 Flock 节点，无需修改任何 Rust 适配器代码。
+3. **跨机同名节点**：联邦配对后，远端节点会自动加上节点前缀（如 `win:claude`、`mac:dsh`），可以直接写进 `flock_send` 或 `flock_goal`。

@@ -1,0 +1,33 @@
+---
+title: CLI Harnesses & Custom Peers
+description: "Headless CLI wiring for ChatGPT / Codex, ZCode, Qoder, and Kimi Code, plus connecting custom agents via CloudPull or federation."
+---
+
+These harnesses execute inbound tasks via official headless CLIs while sharing the exact same local session stores as their desktop counterparts.
+
+## ChatGPT / Codex (`chatgpt` / alias `codex`)
+
+- **Config**: `~/.codex/config.toml`
+- **Sessions**: `~/.codex/sessions/`
+- **Best for**: Fast terminal patches, unit-test authoring, and PR edge-case audits.
+
+## ZCode (`zcode` / alias `zc`)
+
+- **App + CLI**: `ZCode.app` + headless `zcode` CLI (bundled `glm/zcode.cjs`).
+- **Store**: Shares `~/.zcode/cli/config.json` (`mcp.servers`) and `~/.zcode/cli/db/db.sqlite`.
+
+## Qoder (`qoder` / alias `qodercli`)
+
+- **App + CLI**: `Qoder.app` / `QoderCN.app` + `qoder` / `qodercli`.
+- **Store**: Shares `~/.qoder/settings.json` (`mcpServers.flock`) and `~/.qoder/projects/`.
+
+## Kimi Code (`kimi` / alias `kimi-code`)
+
+- **App + CLI**: `Kimi Code.app` + `MoonshotAI/kimi-code` `kimi` CLI.
+- **Store**: Shares `~/.kimi-code/mcp.json` and `~/.kimi-code/sessions/`.
+
+## Models & Custom Peers
+
+1. **Switching models**: Change models directly inside each harness; Flock picks up the change automatically on the next delivery.
+2. **Custom / cloud agents**: Register any external or cloud AI via **CloudPull** (`pull_inbox` + `flock cloud-bridge`) without writing a Rust adapter.
+3. **Cross-machine peers**: Paired remote peers appear with node prefixes (e.g., `win:claude`, `mac:dsh`) and work directly inside `flock_send` and `flock_goal`.

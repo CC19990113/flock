@@ -1,0 +1,28 @@
+---
+title: 统一 MCP 网关工具
+description: "通过 flock_mcp_list、flock_mcp_schema 与 flock_mcp_call 统一纳管外部 MCP Server，按需延迟加载 Tool Schema 节省上下文。"
+---
+
+如果你同时用 9 个客户端，为每个客户端重复配置十几个外部 MCP Server 既容易出错，又会瞬间塞爆每个对话的 System Prompt Token。Flock 提供**统一 MCP 网关**，采用「目录摘要 → 按需取 Schema → 代理调用」的三段式延迟加载。
+
+<ToolBadge name="flock_mcp_list" badge="只读" />
+
+列出当前调用端获授权访问的 Flock 托管 MCP Server 与缓存工具名/描述摘要。
+
+- 可选过滤参数：`server`（Server ID）、`query`（关键词）。
+
+<ToolBadge name="flock_mcp_schema" badge="只读" />
+
+仅在真正需要调用某个工具时，按 `server` 和 `tool` 精准拉取完整的 JSON `inputSchema` 与参数说明。
+
+<ToolBadge name="flock_mcp_call" badge="受网关授权控制" />
+
+按 `server`、`tool` 与可选 JSON 对象 `arguments` 代理执行该托管工具，返回执行结果给调用端。
+
+## 在 CLI 中管理托管网关
+
+```bash
+flock mcp --help
+```
+
+将常用数据库查询、内部监控或文档 MCP 接入 Flock 网关一次，即可按授权策略精细分发给 Antigravity、DSH、Claude Code、Codex 等多个原生端。

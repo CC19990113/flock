@@ -1,0 +1,40 @@
+---
+title: Desktop & IDE Adapters
+description: "Integration details and wake mechanisms for Antigravity, DSH Desktop, Claude App, Grok Build / Cursor, and CodeBuddy CN."
+---
+
+Every adapter backs up original configs before applying changes and can be rolled back anytime via `flock rollback <target>`.
+
+## Antigravity (`antigravity`)
+
+<Badge text="push_gui" /> <Badge text="Native Lifecycle Hooks" />
+
+- **Config**: `~/.gemini/config/plugins/flock/`
+- **Automation**: Built-in `hooks.json` syncs `conversationId`, `cwd`, `workspacePaths`, `transcriptPath`, and busy/idle state across `SessionStart`, `PreInvocation`, and `Stop`.
+- **Background wake**: Bundled `sidecars/flock-wake/` wakes idle desktop conversations for `existing` deliveries via `agentapi send-message`.
+- **Helper CLI**: `flock agy ...` for adapter diagnostics.
+
+## DSH Desktop (`dsh`)
+
+<Badge text="push_gui" /> <Badge text="Desktop Workspace" />
+
+- **Best for**: Deep engineering reasoning, parallel session decomposition, and read-only repository audits.
+- **Concurrency**: Supports multiple parallel sessions on the same repo with live `idle` / `busy` reporting.
+
+## Claude (`claude` / alias `cc`)
+
+<Badge text="push_cli" /> <Badge text="App + Code CLI" />
+
+- **Outbound & inbound**: Claude App calls out via MCP and supports `claude://` deep links; **inbound** calls execute via `claude` CLI sharing `~/.claude/projects/`.
+
+## Grok Build / Cursor (`grok` / alias `cursor`)
+
+<Badge text="push_cli" /> <Badge text="IDE + agent CLI" />
+
+- **Config & sessions**: Shares `~/.cursor/` MCP config and `~/.cursor/projects/` histories with `agent` / `cursor-agent` CLI.
+
+## CodeBuddy CN (`codebuddy_cn` / alias `buddycn`)
+
+<Badge text="push_cli" /> <Badge text="codebuddycn:// + CLI" />
+
+- **Config & sessions**: Supports `codebuddycn://` GUI deep links and `buddycn` CLI sharing `~/.codebuddy`.

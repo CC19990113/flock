@@ -1,0 +1,28 @@
+---
+title: CLI Reference Overview
+description: "Global flags, output formats, and complete command group index for the flock CLI."
+---
+
+## Global Flags
+
+| Flag | Purpose | Default |
+| --- | --- | --- |
+| `--addr <URL>` | Override `flockd` HTTP base URL | `http://$FLOCK_ADDR` or `http://127.0.0.1:47200` |
+| `--json` | Emit structured JSON output for scripts / `jq` | Off (human-readable) |
+| `--help` / `--version` | Show help or version | — |
+
+## Command Groups
+
+<CardGrid>
+  <LinkCard title="Setup, Daemon & Diagnostics" description="init, daemon, service, web (ui), self-update, status, detect, apply, rollback, doctor." href="/docs/en/cli/setup-and-daemon/" />
+  <LinkCard title="Collaboration & Operations" description="peers, rooms, deliveries, search, sessiongraph, send, wait-inbox, goal, mcp, skill, worktree, workspace, pause/resume/sleep/wake." href="/docs/en/cli/collaboration-and-ops/" />
+  <LinkCard title="Federation, Relay & Cloud Bridge" description="federation, cloud-bridge, and standalone blind WSS relay." href="/docs/en/federation/iroh-and-relay/" />
+</CardGrid>
+
+```bash
+flock init --dry-run
+flock doctor
+flock web
+flock peers
+flock pause / resume
+```

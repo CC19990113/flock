@@ -1,0 +1,25 @@
+---
+title: Memory v2 & Markdown Vault
+description: "Load session context within ~1,000 tokens and persist durable preferences and decisions as readable Markdown files under <flock_home>/memory/."
+---
+
+<ToolBadge name="flock_memory" badge="~1,000 token budget" gate="if_match conditional writes" />
+
+## Progressive Context Loading
+
+Loads new-session background across L1 index → L2 timeline → L3 folded details → L4 evidence without blowing up your prompt window.
+
+## Local Markdown Vault
+
+All notes live as human-readable `.md` files under `<flock_home>/memory/` — open them anytime in VS Code or Obsidian.
+
+| `operation` | Purpose | Safety note |
+| --- | --- | --- |
+| `vault_list` | List stored Markdown notes | Read-only |
+| `vault_save` | Create or update a note | Pass `if_match` to prevent concurrent overwrites |
+| `vault_delete` | Delete a note | Supports conditional check |
+| `vault_consolidate` | Merge fragmented notes | Always preview with `dry_run=true` first |
+
+<Aside type="tip" title="Zero manual upkeep">
+  Just tell your AI: **"Save the deployment rules we agreed on into Flock memory"**, or in a new session: **"Load recent project decisions from Flock memory."**
+</Aside>
