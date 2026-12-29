@@ -24,14 +24,17 @@ use crate::cli_stream::{
 use crate::elicitation::{ElicitationDecision, evaluate_elicitation, parse_elicitation_request};
 use crate::layout::{is_windows_batch_file, unwrap_windows_cmd_shim};
 use flock_core::{
-    ApprovalBlockedPayload, ElicitationPolicy, FlockError, StreamDeltaKind, StreamDeltaPayload,
-    WsUiEvent,
+    ApprovalBlockedPayload, ElicitationPolicy, FlockError, RoomApprovalDecision, RoomApprovalKind,
+    RoomApprovalScope, StreamDeltaKind, StreamDeltaPayload, WsUiEvent,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
@@ -177,6 +180,12 @@ impl From<ElicitationDecision> for ElicitationResolution {
 /// automatically; [`PolicyElicitationHandler`] applies a peer's [`ElicitationPolicy`].
 pub trait ElicitationHandler: Send + Sync {
     fn resolve(&self, params: &Value, ctx: &ElicitationRequestContext) -> ElicitationResolution;
+
+    /// Returns the configured [`ElicitationPolicy`] when backed by policy evaluation,
+    /// so interactive approval routing can respect explicit `DenyAll` without prompting.
+    fn policy(&self) -> Option<ElicitationPolicy> {
+        None
+    }
 }
 
 impl<F> ElicitationHandler for F
@@ -205,6 +214,10 @@ impl ElicitationHandler for PolicyElicitationHandler {
     fn resolve(&self, params: &Value, ctx: &ElicitationRequestContext) -> ElicitationResolution {
         evaluate_elicitation(self.policy, params, ctx).into()
     }
+
+    fn policy(&self) -> Option<ElicitationPolicy> {
+        Some(self.policy)
+    }
 }
 
 /// Built-in default ([`ElicitationPolicy::ApproveComputerUse`]): auto-accept Computer Use
@@ -216,7 +229,42 @@ impl ElicitationHandler for DefaultElicitationHandler {
     fn resolve(&self, params: &Value, ctx: &ElicitationRequestContext) -> ElicitationResolution {
         PolicyElicitationHandler::new(ElicitationPolicy::ApproveComputerUse).resolve(params, ctx)
     }
+
+    fn policy(&self) -> Option<ElicitationPolicy> {
+        Some(ElicitationPolicy::ApproveComputerUse)
+    }
 }
+
+/// Request payload forwarded to an [`InteractiveApprovalCallback`] when a Codex `app-server`
+/// approval RPC cannot be auto-resolved by policy or `skip_permissions`.
+#[derive(Debug, Clone)]
+pub struct InteractiveApprovalRequest {
+    pub rpc_id: String,
+    pub method: String,
+    pub kind: RoomApprovalKind,
+    pub title: String,
+    pub detail: String,
+    pub payload: Value,
+    pub ctx: ElicitationRequestContext,
+}
+
+/// User decision returned by an [`InteractiveApprovalCallback`].
+#[derive(Debug, Clone)]
+pub struct InteractiveApprovalResponse {
+    pub decision: RoomApprovalDecision,
+    pub note: Option<String>,
+    pub scope: RoomApprovalScope,
+}
+
+/// Optional async callback suspending a `codex app-server` approval RPC until the room user
+/// approves, denies, or the approval request times out (`None` -> safe decline).
+pub type InteractiveApprovalCallback = Arc<
+    dyn Fn(
+            InteractiveApprovalRequest,
+        ) -> Pin<Box<dyn Future<Output = Option<InteractiveApprovalResponse>> + Send>>
+        + Send
+        + Sync,
+>;
 
 /// `{"action":"accept","content":{},"_meta":{"persist":"session"}}`
 pub fn elicitation_accept_session_result() -> Value {
@@ -271,6 +319,233 @@ pub struct ServerRequestReply {
     /// Full JSON-RPC response object (`{"id":..,"result":..}` or `{"id":..,"error":..}`).
     pub response: Value,
     pub events: Vec<WsUiEvent>,
+}
+
+fn summarize_approval_detail(params: &Value) -> String {
+    params
+        .get("command")
+        .or_else(|| params.get("reason"))
+        .or_else(|| params.get("message"))
+        .map(extract_any_text)
+        .map(|s| s.trim().chars().take(400).collect::<String>())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_default()
+}
+
+fn build_interactive_approval_request(
+    id: &Value,
+    method: &str,
+    params: &Value,
+    ctx: &ElicitationRequestContext,
+) -> Option<InteractiveApprovalRequest> {
+    let (kind, title) = match method {
+        METHOD_MCP_ELICITATION_REQUEST => {
+            let parsed = parse_elicitation_request(params);
+            if parsed.is_malformed {
+                return None;
+            }
+            let title = format!("Codex elicitation: {}", parsed.source_label());
+            let detail = parsed
+                .message
+                .clone()
+                .or_else(|| parsed.target_app.clone())
+                .unwrap_or_else(|| summarize_approval_detail(params));
+            return Some(InteractiveApprovalRequest {
+                rpc_id: id_to_string(id),
+                method: method.to_string(),
+                kind: RoomApprovalKind::Elicitation,
+                title,
+                detail,
+                payload: params.clone(),
+                ctx: ctx.clone(),
+            });
+        }
+        "item/commandExecution/requestApproval" => {
+            (RoomApprovalKind::Command, "Codex command approval".to_string())
+        }
+        "item/fileChange/requestApproval" => {
+            (RoomApprovalKind::FileChange, "Codex file change approval".to_string())
+        }
+        "item/permissions/requestApproval" => {
+            (RoomApprovalKind::Permissions, "Codex permissions approval".to_string())
+        }
+        _ => return None,
+    };
+    Some(InteractiveApprovalRequest {
+        rpc_id: id_to_string(id),
+        method: method.to_string(),
+        kind,
+        title,
+        detail: summarize_approval_detail(params),
+        payload: params.clone(),
+        ctx: ctx.clone(),
+    })
+}
+
+fn apply_interactive_decision(
+    id: &Value,
+    method: &str,
+    params: &Value,
+    ctx: &ElicitationRequestContext,
+    resp: Option<InteractiveApprovalResponse>,
+) -> ServerRequestReply {
+    let approved = |reason: String| -> Vec<WsUiEvent> {
+        vec![WsUiEvent::StreamDelta(status_delta(ctx, reason, None))]
+    };
+    let blocked = |reason: String| -> Vec<WsUiEvent> {
+        vec![
+            WsUiEvent::StreamDelta(status_delta(ctx, reason.clone(), Some(true))),
+            WsUiEvent::ApprovalBlocked(ApprovalBlockedPayload {
+                peer_id: ctx.peer_id.clone(),
+                session_id: ctx.session_id.clone(),
+                room_id: ctx.room_id.clone(),
+                reason,
+                request_id: ctx.request_id.clone(),
+            }),
+        ]
+    };
+    let suffix = match resp.as_ref().and_then(|r| r.note.as_deref()) {
+        Some(n) if !n.trim().is_empty() => format!(" ({})", n.trim()),
+        _ => String::new(),
+    };
+    match resp {
+        Some(r) if r.decision == RoomApprovalDecision::Approve => {
+            let is_session = r.scope == RoomApprovalScope::Session;
+            match method {
+                METHOD_MCP_ELICITATION_REQUEST => {
+                    let result = if is_session {
+                        elicitation_accept_session_result()
+                    } else {
+                        json!({ "action": "accept", "content": {} })
+                    };
+                    ServerRequestReply {
+                        response: rpc_result(id, result),
+                        events: approved(format!("User approved Codex MCP elicitation{suffix}")),
+                    }
+                }
+                "item/commandExecution/requestApproval" => ServerRequestReply {
+                    response: rpc_result(
+                        id,
+                        json!({ "decision": if is_session { "acceptForSession" } else { "accept" } }),
+                    ),
+                    events: approved(format!("User approved Codex command execution{suffix}")),
+                },
+                "item/fileChange/requestApproval" => ServerRequestReply {
+                    response: rpc_result(
+                        id,
+                        json!({ "decision": if is_session { "acceptForSession" } else { "accept" } }),
+                    ),
+                    events: approved(format!("User approved Codex file change{suffix}")),
+                },
+                "item/permissions/requestApproval" => {
+                    let granted = params
+                        .get("permissions")
+                        .cloned()
+                        .unwrap_or_else(|| json!({}));
+                    ServerRequestReply {
+                        response: rpc_result(
+                            id,
+                            json!({
+                                "permissions": granted,
+                                "scope": if is_session { "session" } else { "turn" },
+                            }),
+                        ),
+                        events: approved(format!("User approved Codex additional permissions{suffix}")),
+                    }
+                }
+                _ => unreachable!("interactive approval only invoked for the 4 supported RPCs"),
+            }
+        }
+        other => {
+            let reason_prefix = if other.is_some() {
+                "User denied"
+            } else {
+                "Timed out waiting for approval of"
+            };
+            match method {
+                METHOD_MCP_ELICITATION_REQUEST => ServerRequestReply {
+                    response: rpc_result(id, elicitation_decline_result()),
+                    events: blocked(format!("{reason_prefix} Codex MCP elicitation{suffix}")),
+                },
+                "item/commandExecution/requestApproval" => ServerRequestReply {
+                    response: rpc_result(id, json!({ "decision": "decline" })),
+                    events: blocked(format!("{reason_prefix} Codex command execution{suffix}")),
+                },
+                "item/fileChange/requestApproval" => ServerRequestReply {
+                    response: rpc_result(id, json!({ "decision": "decline" })),
+                    events: blocked(format!("{reason_prefix} Codex file change{suffix}")),
+                },
+                "item/permissions/requestApproval" => ServerRequestReply {
+                    response: rpc_result(id, json!({ "permissions": {}, "scope": "turn" })),
+                    events: blocked(format!("{reason_prefix} Codex additional permissions{suffix}")),
+                },
+                _ => unreachable!("interactive approval only invoked for the 4 supported RPCs"),
+            }
+        }
+    }
+}
+
+/// Async counterpart of [`resolve_server_request`] that consults `interactive_approval` when
+/// policy / `skip_permissions` neither auto-approves nor explicitly denies (`DenyAll`) a request
+/// scoped to a Flock room.
+pub async fn resolve_server_request_interactive(
+    id: &Value,
+    method: &str,
+    params: &Value,
+    ctx: &ElicitationRequestContext,
+    handler: Option<&dyn ElicitationHandler>,
+    skip_permissions: bool,
+    interactive_approval: Option<&InteractiveApprovalCallback>,
+) -> ServerRequestReply {
+    let can_prompt = interactive_approval.is_some()
+        && ctx
+            .room_id
+            .as_deref()
+            .is_some_and(|r| !r.trim().is_empty());
+
+    if can_prompt {
+        let should_prompt = match method {
+            METHOD_MCP_ELICITATION_REQUEST => {
+                let effective_policy = handler
+                    .and_then(|h| h.policy())
+                    .unwrap_or(ElicitationPolicy::ApproveComputerUse);
+                let initial = match handler {
+                    Some(h) => h.resolve(params, ctx),
+                    None => DefaultElicitationHandler.resolve(params, ctx),
+                };
+                // Already auto-approved -> reply immediately without blocking.
+                if initial.blocked.is_none() {
+                    let mut events = Vec::new();
+                    if let Some(audit) = initial.audit {
+                        events.push(WsUiEvent::StreamDelta(audit));
+                    }
+                    return ServerRequestReply {
+                        response: rpc_result(id, initial.result),
+                        events,
+                    };
+                }
+                // Respect explicit DenyAll; otherwise prompt the room if well-formed.
+                effective_policy != ElicitationPolicy::DenyAll
+                    && !parse_elicitation_request(params).is_malformed
+            }
+            "item/commandExecution/requestApproval"
+            | "item/fileChange/requestApproval"
+            | "item/permissions/requestApproval" => !skip_permissions,
+            _ => false,
+        };
+
+        if should_prompt
+            && let (Some(cb), Some(req)) = (
+                interactive_approval,
+                build_interactive_approval_request(id, method, params, ctx),
+            )
+        {
+            let decision = cb(req).await;
+            return apply_interactive_decision(id, method, params, ctx, decision);
+        }
+    }
+
+    resolve_server_request(id, method, params, ctx, handler, skip_permissions)
 }
 
 /// Resolves any server -> client request so Codex is never left blocked waiting on stdin.
@@ -918,6 +1193,8 @@ pub struct CodexAppServerRequest<'a> {
     pub on_session_discovered: Option<&'a (dyn Fn(&str) + Send + Sync)>,
     /// Elicitation policy; `None` uses [`DefaultElicitationHandler`].
     pub elicitation_handler: Option<&'a dyn ElicitationHandler>,
+    /// Optional interactive room approval callback for bidirectional approval RPCs.
+    pub interactive_approval: Option<&'a InteractiveApprovalCallback>,
     /// Overall wall-clock budget for the whole turn.
     pub timeout: Duration,
     /// Budget for the `initialize` response.
@@ -1306,14 +1583,17 @@ async fn drive_session(
                     req.message_id.clone(),
                 )
                 .with_request_id(request_id.clone());
-                let reply = resolve_server_request(
+                let reply = resolve_server_request_interactive(
                     &id,
                     &method,
                     &params,
                     &ctx,
                     req.elicitation_handler,
                     req.skip_permissions,
-                );
+                    req.interactive_approval,
+                )
+                .await;
+                idle_deadline = Instant::now() + req.timeout;
                 tracing::info!(
                     peer = %req.peer_id,
                     method = %method,
@@ -1501,6 +1781,7 @@ echo '{{"id":2,"result":{{"thread":{{"id":"s"}}}}}}'
             on_handshake_complete: None,
             on_session_discovered: None,
             elicitation_handler: None,
+            interactive_approval: None,
             timeout: Duration::from_secs(1),
             handshake_timeout: Duration::from_secs(2),
             skip_permissions: false,
@@ -1565,5 +1846,151 @@ echo '{"method":"turn/completed","params":{"turn":{"id":"t","status":"completed"
             assert_eq!(m0, m2);
             assert_eq!(p2.get("model").and_then(Value::as_str), Some("my-model-1"));
         }
+    }
+
+    #[tokio::test]
+    async fn interactive_approval_handles_all_four_rpcs_and_respects_policy() {
+        let ctx = ElicitationRequestContext::new(
+            "chatgpt",
+            "sess-1",
+            Some("room-1".into()),
+            Some("msg-1".into()),
+        )
+        .with_request_id("rpc-42");
+
+        let called = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let make_cb = |resp: Option<InteractiveApprovalResponse>| -> InteractiveApprovalCallback {
+            let called = Arc::clone(&called);
+            Arc::new(move |_req| {
+                called.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let out = resp.clone();
+                Box::pin(async move { out })
+            })
+        };
+
+        // 1. Command approval -> Approve (session)
+        let cb = make_cb(Some(InteractiveApprovalResponse {
+            decision: RoomApprovalDecision::Approve,
+            note: Some("ok".into()),
+            scope: RoomApprovalScope::Session,
+        }));
+        let reply = resolve_server_request_interactive(
+            &json!(1),
+            "item/commandExecution/requestApproval",
+            &json!({"command": "cargo test"}),
+            &ctx,
+            None,
+            false,
+            Some(&cb),
+        )
+        .await;
+        assert_eq!(reply.response["result"]["decision"], "acceptForSession");
+        assert!(reply
+            .events
+            .iter()
+            .all(|e| !matches!(e, WsUiEvent::ApprovalBlocked(_))));
+
+        // 2. File change approval -> Approve (once)
+        let cb_once = make_cb(Some(InteractiveApprovalResponse {
+            decision: RoomApprovalDecision::Approve,
+            note: None,
+            scope: RoomApprovalScope::Once,
+        }));
+        let reply = resolve_server_request_interactive(
+            &json!(2),
+            "item/fileChange/requestApproval",
+            &json!({"reason": "edit lib.rs"}),
+            &ctx,
+            None,
+            false,
+            Some(&cb_once),
+        )
+        .await;
+        assert_eq!(reply.response["result"]["decision"], "accept");
+
+        // 3. Permissions approval -> Approve (session)
+        let reply = resolve_server_request_interactive(
+            &json!(3),
+            "item/permissions/requestApproval",
+            &json!({"permissions": {"network": true}}),
+            &ctx,
+            None,
+            false,
+            Some(&cb),
+        )
+        .await;
+        assert_eq!(reply.response["result"]["scope"], "session");
+        assert_eq!(reply.response["result"]["permissions"]["network"], true);
+
+        // 4. Non-CUA elicitation under ApproveComputerUse -> prompts & honors Deny
+        let cb_deny = make_cb(Some(InteractiveApprovalResponse {
+            decision: RoomApprovalDecision::Deny,
+            note: Some("nope".into()),
+            scope: RoomApprovalScope::Once,
+        }));
+        let reply = resolve_server_request_interactive(
+            &json!(4),
+            METHOD_MCP_ELICITATION_REQUEST,
+            &json!({"serverName": "custom_mcp", "message": "allow?"}),
+            &ctx,
+            Some(&DefaultElicitationHandler),
+            false,
+            Some(&cb_deny),
+        )
+        .await;
+        assert_eq!(reply.response["result"]["action"], "decline");
+        assert!(reply
+            .events
+            .iter()
+            .any(|e| matches!(e, WsUiEvent::ApprovalBlocked(_))));
+
+        // 5. Timeout (None) -> safe decline + ApprovalBlocked
+        let cb_timeout = make_cb(None);
+        let reply = resolve_server_request_interactive(
+            &json!(5),
+            "item/commandExecution/requestApproval",
+            &json!({"command": "rm -rf /tmp/x"}),
+            &ctx,
+            None,
+            false,
+            Some(&cb_timeout),
+        )
+        .await;
+        assert_eq!(reply.response["result"]["decision"], "decline");
+        assert!(reply
+            .events
+            .iter()
+            .any(|e| matches!(e, WsUiEvent::ApprovalBlocked(_))));
+
+        let calls_before_auto = called.load(std::sync::atomic::Ordering::SeqCst);
+        // 6. CUA elicitation auto-approved without prompting
+        let reply = resolve_server_request_interactive(
+            &json!(6),
+            METHOD_MCP_ELICITATION_REQUEST,
+            &json!({"serverName": "cua_repl", "_meta": {"connector_id": "computer-use"}}),
+            &ctx,
+            Some(&DefaultElicitationHandler),
+            false,
+            Some(&cb_deny),
+        )
+        .await;
+        assert_eq!(reply.response["result"]["action"], "accept");
+        // 7. DenyAll declines immediately without prompting
+        let deny_handler = PolicyElicitationHandler::new(ElicitationPolicy::DenyAll);
+        let reply = resolve_server_request_interactive(
+            &json!(7),
+            METHOD_MCP_ELICITATION_REQUEST,
+            &json!({"serverName": "custom_mcp", "message": "allow?"}),
+            &ctx,
+            Some(&deny_handler),
+            false,
+            Some(&cb_once),
+        )
+        .await;
+        assert_eq!(reply.response["result"]["action"], "decline");
+        assert_eq!(
+            called.load(std::sync::atomic::Ordering::SeqCst),
+            calls_before_auto
+        );
     }
 }

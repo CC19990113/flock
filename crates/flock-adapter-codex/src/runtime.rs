@@ -12,7 +12,8 @@
 
 use crate::app_server::{
     CodexAppServerError, CodexAppServerRequest, DEFAULT_APP_SERVER_HANDSHAKE_TIMEOUT,
-    ElicitationHandler, PolicyElicitationHandler, run_codex_app_server,
+    ElicitationHandler, InteractiveApprovalCallback, PolicyElicitationHandler,
+    run_codex_app_server,
 };
 use crate::cli_stream::{
     CodexCliMode, CodexCliRunOutcome, DEFAULT_CODEX_CLI_TIMEOUT, is_codex_missing_thread_error,
@@ -208,6 +209,7 @@ pub struct CodexRuntimeAdapter {
     startup_semaphore: Arc<Semaphore>,
     turn_semaphore: Arc<Semaphore>,
     elicitation_factory: Option<ElicitationHandlerFactory>,
+    interactive_approval: Option<InteractiveApprovalCallback>,
     active_sessions: Arc<StdMutex<HashSet<(String, String)>>>,
     /// `(room_id, peer_id) -> latest outbound message timestamp_ms` recorded via `on_outbound_message`.
     sent_via_flock_send: StdMutex<HashMap<(String, String), i64>>,
@@ -245,6 +247,7 @@ impl CodexRuntimeAdapter {
                 MAX_CONCURRENT_TURNS,
             ),
             elicitation_factory: None,
+            interactive_approval: None,
             active_sessions: Arc::new(StdMutex::new(HashSet::new())),
             sent_via_flock_send: StdMutex::new(HashMap::new()),
             session_file_cache: Arc::new(StdMutex::new(HashMap::new())),
@@ -315,6 +318,13 @@ impl CodexRuntimeAdapter {
     /// `peer.permissions.elicitation_policy` evaluation.
     pub fn with_elicitation_handler_factory(mut self, factory: ElicitationHandlerFactory) -> Self {
         self.elicitation_factory = Some(factory);
+        self
+    }
+
+    /// Installs an optional async room approval callback for bidirectional Codex `app-server`
+    /// approval RPCs (`elicitation`, `commandExecution`, `fileChange`, `permissions`).
+    pub fn with_interactive_approval(mut self, callback: InteractiveApprovalCallback) -> Self {
+        self.interactive_approval = Some(callback);
         self
     }
 
@@ -609,6 +619,7 @@ impl CodexRuntimeAdapter {
             on_handshake_complete: Some(&on_handshake_complete),
             on_session_discovered: Some(t.on_session_discovered),
             elicitation_handler: Some(t.elicitation_handler),
+            interactive_approval: self.interactive_approval.as_ref(),
             timeout: t.timeout,
             handshake_timeout: self.app_server_handshake_timeout,
             skip_permissions: t.skip_permissions,
