@@ -186,7 +186,9 @@ fn artifacts_are_independent_and_follow_the_config() {
     }
     let normalize_link = |p: &Path| {
         let s = p.to_string_lossy().replace('\\', "/");
-        s.strip_prefix("//?/").unwrap_or(&s).to_string()
+        let s = s.strip_prefix("//?/").unwrap_or(&s);
+        let s = s.strip_prefix("Global/").unwrap_or(s);
+        s.to_string()
     };
     assert_eq!(
         normalize_link(&fs::read_link(wt.path.join("node_modules")).unwrap()),
