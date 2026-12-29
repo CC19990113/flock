@@ -27,6 +27,9 @@ use flock_adapter_grok::{
 use flock_adapter_kimi::{
     KimiAssetProvider, KimiInstallerAdapter, KimiLayout, KimiRuntimeAdapter, KimiSessionScanner,
 };
+use flock_adapter_pi::{
+    PiAssetProvider, PiInstallerAdapter, PiLayout, PiRuntimeAdapter, PiSessionScanner,
+};
 use flock_adapter_qoder::{
     QoderAssetProvider, QoderInstallerAdapter, QoderLayout, QoderRuntimeAdapter,
     QoderSessionScanner,
@@ -74,6 +77,7 @@ pub fn sessiongraph_source_for_harness(kind: HarnessKind) -> Option<&'static str
         HarnessKind::ZCode => Some("zcode"),
         HarnessKind::Qoder => Some("qoder"),
         HarnessKind::Kimi => Some("kimi"),
+        HarnessKind::Pi => Some("pi"),
         HarnessKind::Remote | HarnessKind::Cloud => None,
     }
 }
@@ -88,7 +92,7 @@ pub trait HarnessManager: Send + Sync {
 
 /// Builds the default [`InstallerAdapterRegistry`] with built-in adapters plus the
 /// first-class Antigravity, DSH, Codex, Claude, Grok Build, CodeBuddy CN, ZCode, Qoder,
-/// and Kimi Code installer adapters.
+/// Kimi Code, and Pi installer adapters.
 pub fn default_installer_registry() -> InstallerAdapterRegistry {
     let mut registry = InstallerAdapterRegistry::with_builtins();
     registry.register(Box::new(AntigravityInstallerAdapter::new()));
@@ -102,6 +106,7 @@ pub fn default_installer_registry() -> InstallerAdapterRegistry {
     registry.register(Box::new(ZCodeInstallerAdapter::new()));
     registry.register(Box::new(QoderInstallerAdapter::new()));
     registry.register(Box::new(KimiInstallerAdapter::new()));
+    registry.register(Box::new(PiInstallerAdapter::new()));
     registry
 }
 
@@ -164,6 +169,7 @@ pub struct HubState {
     zcode_adapter: Arc<ZCodeRuntimeAdapter>,
     qoder_adapter: Arc<QoderRuntimeAdapter>,
     kimi_adapter: Arc<KimiRuntimeAdapter>,
+    pi_adapter: Arc<PiRuntimeAdapter>,
     pub queue_notify: Arc<Notify>,
     delivery_updates: Mutex<()>,
     pub goal_notify: Arc<Notify>,
@@ -209,10 +215,10 @@ pub struct HubState {
 }
 
 /// Builds a [`SessionGraphEngine`] with first-class Antigravity, DSH, Codex, Claude, Grok Build,
-/// CodeBuddy CN, ZCode, Qoder, and Kimi Code scanners registered.
+/// CodeBuddy CN, ZCode, Qoder, Kimi Code, and Pi scanners registered.
 ///
 /// When `cfg` has any built-in source disabled (e.g. `SessionGraphConfig::isolated`), external
-/// adapter scanners are sandboxed to `<index_dir>/.{codex,claude,cursor,codebuddy,zcode,qoder,kimi-code}`
+/// adapter scanners are sandboxed to `<index_dir>/.{codex,claude,cursor,codebuddy,zcode,qoder,kimi-code,pi/agent}`
 /// so hermetic tests never scan the host's real home directories.
 pub fn new_sessiongraph_engine(cfg: SessionGraphConfig) -> Arc<SessionGraphEngine> {
     let is_full_env_cfg = cfg.dsh_sessions_root.is_some()
@@ -226,6 +232,7 @@ pub fn new_sessiongraph_engine(cfg: SessionGraphConfig) -> Arc<SessionGraphEngin
         zcode_scanner,
         qoder_scanner,
         kimi_scanner,
+        pi_scanner,
     ) = if is_full_env_cfg {
         (
             CodexSessionScanner::new(),
@@ -235,6 +242,7 @@ pub fn new_sessiongraph_engine(cfg: SessionGraphConfig) -> Arc<SessionGraphEngin
             ZCodeSessionScanner::new(),
             QoderSessionScanner::new(),
             KimiSessionScanner::new(),
+            PiSessionScanner::new(),
         )
     } else {
         let sandbox_root = cfg
@@ -273,6 +281,10 @@ pub fn new_sessiongraph_engine(cfg: SessionGraphConfig) -> Arc<SessionGraphEngin
                 sandbox_root.clone(),
                 sandbox_root.join(".kimi-code"),
             )),
+            PiSessionScanner::with_layout(PiLayout::from_roots(
+                sandbox_root.clone(),
+                sandbox_root.join(".pi").join("agent"),
+            )),
         )
     };
     let mut engine = SessionGraphEngine::new(cfg);
@@ -285,6 +297,7 @@ pub fn new_sessiongraph_engine(cfg: SessionGraphConfig) -> Arc<SessionGraphEngin
     engine.replace_scanner(Box::new(zcode_scanner));
     engine.replace_scanner(Box::new(qoder_scanner));
     engine.replace_scanner(Box::new(kimi_scanner));
+    engine.replace_scanner(Box::new(pi_scanner));
     Arc::new(engine)
 }
 
@@ -299,6 +312,7 @@ fn new_sessiongraph_engine_with_layouts(
     zcode_layout: ZCodeLayout,
     qoder_layout: QoderLayout,
     kimi_layout: KimiLayout,
+    pi_layout: PiLayout,
 ) -> Arc<SessionGraphEngine> {
     let mut engine = SessionGraphEngine::new(cfg);
     engine.replace_scanner(Box::new(AntigravitySessionScanner::new()));
@@ -312,6 +326,7 @@ fn new_sessiongraph_engine_with_layouts(
     engine.replace_scanner(Box::new(ZCodeSessionScanner::with_layout(zcode_layout)));
     engine.replace_scanner(Box::new(QoderSessionScanner::with_layout(qoder_layout)));
     engine.replace_scanner(Box::new(KimiSessionScanner::with_layout(kimi_layout)));
+    engine.replace_scanner(Box::new(PiSessionScanner::with_layout(pi_layout)));
     Arc::new(engine)
 }
 
@@ -332,6 +347,8 @@ fn isolated_test_sessiongraph() -> Arc<SessionGraphEngine> {
     let zcode_layout = ZCodeLayout::from_roots(sandbox_home.clone(), sandbox_home.join(".zcode"));
     let qoder_layout = QoderLayout::from_roots(sandbox_home.clone(), sandbox_home.join(".qoder"));
     let kimi_layout = KimiLayout::from_roots(sandbox_home.clone(), sandbox_home.join(".kimi-code"));
+    let pi_layout =
+        PiLayout::from_roots(sandbox_home.clone(), sandbox_home.join(".pi").join("agent"));
     new_sessiongraph_engine_with_layouts(
         SessionGraphConfig::isolated(path),
         dsh_layout,
@@ -342,6 +359,7 @@ fn isolated_test_sessiongraph() -> Arc<SessionGraphEngine> {
         zcode_layout,
         qoder_layout,
         kimi_layout,
+        pi_layout,
     )
 }
 
@@ -366,7 +384,8 @@ fn isolated_test_asset_paths() -> AssetPaths {
     .with_provider(Arc::new(GrokAssetProvider::new()))
     .with_provider(Arc::new(ZCodeAssetProvider::new()))
     .with_provider(Arc::new(QoderAssetProvider::new()))
-    .with_provider(Arc::new(KimiAssetProvider::new()));
+    .with_provider(Arc::new(KimiAssetProvider::new()))
+    .with_provider(Arc::new(PiAssetProvider::new()));
     for provider in CodeBuddyAssetProvider::all() {
         paths.register_provider(Arc::new(provider));
     }
@@ -812,6 +831,7 @@ impl HubState {
         let zcode_layout = ZCodeLayout::from_env();
         let qoder_layout = QoderLayout::from_env();
         let kimi_layout = KimiLayout::from_env();
+        let pi_layout = PiLayout::from_env();
         let mut asset_paths = AssetPaths::from_env()
             .with_provider(Arc::new(AntigravityAssetProvider::new()))
             .with_provider(Arc::new(DshAssetProvider::new()))
@@ -820,7 +840,8 @@ impl HubState {
             .with_provider(Arc::new(GrokAssetProvider::new()))
             .with_provider(Arc::new(ZCodeAssetProvider::new()))
             .with_provider(Arc::new(QoderAssetProvider::new()))
-            .with_provider(Arc::new(KimiAssetProvider::new()));
+            .with_provider(Arc::new(KimiAssetProvider::new()))
+            .with_provider(Arc::new(PiAssetProvider::new()));
         for provider in CodeBuddyAssetProvider::all() {
             asset_paths.register_provider(Arc::new(provider));
         }
@@ -839,6 +860,7 @@ impl HubState {
                 zcode_layout,
                 qoder_layout,
                 kimi_layout,
+                pi_layout,
             ),
             sessiongraph_config_path(),
             Arc::new(LiveHarnessManager),
@@ -977,6 +999,9 @@ impl HubState {
         }
         if asset_paths.provider_for("kimi").is_none() {
             asset_paths.register_provider(Arc::new(KimiAssetProvider::new()));
+        }
+        if asset_paths.provider_for("pi").is_none() {
+            asset_paths.register_provider(Arc::new(PiAssetProvider::new()));
         }
         for provider in CodeBuddyAssetProvider::all() {
             if asset_paths.provider_for(provider.peer_id()).is_none() {
@@ -1125,6 +1150,20 @@ impl HubState {
             kimi_adapter.kind(),
             Arc::clone(&kimi_adapter) as Arc<dyn HarnessRuntimeAdapter>,
         );
+        let pi_layout = PiLayout::from_installer_paths(&asset_paths.installer);
+        let mut pi_builder = PiRuntimeAdapter::new()
+            .with_layout(pi_layout)
+            .with_store(store.clone())
+            .with_ui_tx(ui_tx.clone())
+            .with_queue_notify(Arc::clone(&queue_notify));
+        if asset_paths.installer.path_env.is_none() {
+            pi_builder = pi_builder.with_binary_override(None, false);
+        }
+        let pi_adapter = Arc::new(pi_builder);
+        runtime_adapters.insert(
+            pi_adapter.kind(),
+            Arc::clone(&pi_adapter) as Arc<dyn HarnessRuntimeAdapter>,
+        );
         let mcp_hub = McpHubRuntime::new(asset_paths.clone(), http_client.clone());
         let federation =
             FederationManager::new(asset_paths.installer.flock_home.join("federation.json"));
@@ -1147,6 +1186,7 @@ impl HubState {
             zcode_adapter,
             qoder_adapter,
             kimi_adapter,
+            pi_adapter,
             queue_notify,
             delivery_updates: Mutex::new(()),
             goal_notify,
@@ -1318,6 +1358,11 @@ impl HubState {
     /// Direct accessor for the registered [`KimiRuntimeAdapter`].
     pub fn kimi_adapter(&self) -> Arc<KimiRuntimeAdapter> {
         Arc::clone(&self.kimi_adapter)
+    }
+
+    /// Direct accessor for the registered [`PiRuntimeAdapter`].
+    pub fn pi_adapter(&self) -> Arc<PiRuntimeAdapter> {
+        Arc::clone(&self.pi_adapter)
     }
 
     fn registered_sessiongraph_sources(&self) -> HashSet<&'static str> {

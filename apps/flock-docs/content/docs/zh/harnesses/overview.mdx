@@ -1,6 +1,6 @@
 ---
-title: 9 大原生客户端与模型生态总览
-description: "零干扰模型原则、9 大已支持 Coding Harness 的真实头像矩阵、peer_id / 别名、入站模式与本地配置路径。"
+title: 10 大原生客户端与模型生态总览
+description: "零干扰模型原则、10 大已支持 Coding Harness 的接入矩阵、peer_id / 别名、入站模式与本地配置路径。"
 ---
 
 Flock **不自带也不代理任何大模型**。它的核心设计是 **Zero-Interference（零干扰）**——绝不修改、覆盖或暴露任何客户端的模型选择、Provider、预设、代理地址或 API Key。你在哪个客户端里配了什么模型（Claude、GPT、Gemini、DeepSeek、Kimi、GLM 或本地 Ollama），协作时就原样跑什么模型。
@@ -9,13 +9,15 @@ Flock **不自带也不代理任何大模型**。它的核心设计是 **Zero-In
   多模型协同的价值在于让每个 Harness 发挥自己最擅长的生态与配额，而不是把所有请求硬塞进同一套代理。你可以用 Antigravity 做规划与界面验收，让 DSH Desktop 跑深度工程审计，让 Claude Code 或 Codex 并行修改不同 worktree——互不干扰密钥与计费。
 </Aside>
 
-## 9 端完整接入矩阵
+## 10 端完整接入矩阵
 
 <HarnessMatrix locale="zh" />
 
 ## 常用别名速查
 
 在 `flock apply <target>`、`flock_send` 与 `flock_list_sessions` 中均支持别名简写：
+
+Pi 的规范 Harness ID 与 Peer ID 是 `pi`；SessionGraph source 也使用 `pi`。
 
 | 规范 `peer_id` | 常用别名 | 适配器 Crate |
 | --- | --- | --- |
@@ -28,3 +30,4 @@ Flock **不自带也不代理任何大模型**。它的核心设计是 **Zero-In
 | `zcode` | `zc` | `crates/flock-adapter-zcode` |
 | `qoder` | `qodercli` | `crates/flock-adapter-qoder` |
 | `kimi` | `kimi-code` | `crates/flock-adapter-kimi` |
+| `pi` | `pi` / `pi-code` / `pi_code` / `pi-agent` / `pi_agent` / `pi-coding-agent` / `pi_coding_agent` | `crates/flock-adapter-pi` |

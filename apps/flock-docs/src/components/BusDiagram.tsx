@@ -28,7 +28,7 @@ export function BusDiagram({ locale }: { locale: 'zh' | 'en' }) {
   return (
     <div className="bus-stage" onMouseLeave={() => setFocusedId(null)}>
       <div className="bus-top">
-        <span className="bus-pill"><span className="fb-live-dot" />{isEn ? 'LIVE TOPOLOGY · 9 / 9 HARNESSES CONNECTED' : '实时总线拓扑 · 9 / 9 原生端在线'}</span>
+        <span className="bus-pill"><span className="fb-live-dot" />{isEn ? 'LIVE TOPOLOGY · 10 / 10 HARNESSES CONNECTED' : '实时总线拓扑 · 10 / 10 原生端在线'}</span>
         <span style={{ fontSize: 12.5, color: 'var(--ink-3)' }}>{isEn ? 'Hover or click any avatar to inspect routing' : '悬停或点击任意头像查看路由与入站模式'}</span>
       </div>
 

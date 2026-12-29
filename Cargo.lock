@@ -1253,6 +1253,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "flock-adapter-pi"
+version = "0.4.0-beta.7"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "flock-assets",
+ "flock-core",
+ "flock-installer",
+ "flock-sessiongraph",
+ "flock-store",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "flock-adapter-qoder"
 version = "0.4.0-beta.7"
 dependencies = [
@@ -1320,6 +1339,7 @@ dependencies = [
  "flock-adapter-dsh",
  "flock-adapter-grok",
  "flock-adapter-kimi",
+ "flock-adapter-pi",
  "flock-adapter-qoder",
  "flock-adapter-zcode",
  "flock-core",
@@ -1369,6 +1389,7 @@ dependencies = [
  "flock-adapter-dsh",
  "flock-adapter-grok",
  "flock-adapter-kimi",
+ "flock-adapter-pi",
  "flock-adapter-qoder",
  "flock-adapter-zcode",
  "flock-assets",

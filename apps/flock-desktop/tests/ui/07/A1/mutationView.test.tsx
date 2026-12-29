@@ -198,7 +198,7 @@ it("shows each Harness diff then preserves errors, successful results and restar
   await guard.prepare(requests);
   const html = render();
   for (const target of batch.targets) expect(html).toContain("+ fixture " + target);
-  expect(html).toContain("Pending confirmation (3)");
+  expect(html).toContain("Pending confirmation (4)");
   expect(ui.primary?.variant).toBe("primary");
   await click();
   ui.primary = undefined;
@@ -209,6 +209,7 @@ it("shows each Harness diff then preserves errors, successful results and restar
   expect(results).not.toContain("preview grok");
   expect(results).toContain("applied claude");
   expect(results).toContain("applied kimi");
+  expect(results).toContain("applied pi");
   expect(ui.primary).toBeUndefined();
   expect(done).toHaveBeenCalledExactlyOnceWith(guard.getSnapshot());
 });

@@ -24,11 +24,11 @@ export const changedMcp = [
 ];
 
 export const batch = {
-  targets: ["claude", "grok", "kimi"],
+  targets: ["claude", "grok", "kimi", "pi"],
   failure: "grok",
   diagnostic: "fixture: configuration unavailable",
-  partial: ["succeeded", "failed", "succeeded"],
-  unchanged: ["succeeded", "unchanged", "succeeded"],
+  partial: ["succeeded", "failed", "succeeded", "succeeded"],
+  unchanged: ["succeeded", "unchanged", "succeeded", "succeeded"],
 } as const;
 
 export const races = [

@@ -8,6 +8,7 @@ export type HarnessKind =
   | "zcode"
   | "qoder"
   | "kimi"
+  | "pi"
   | "remote"
   | "cloud";
 
@@ -345,7 +346,8 @@ export type HarnessTarget =
   | "codebuddy_cn"
   | "zcode"
   | "qoder"
-  | "kimi";
+  | "kimi"
+  | "pi";
 
 export interface HarnessDetection {
   id: string;
@@ -718,6 +720,7 @@ export type SessionGraphSource =
   | "zcode"
   | "qoder"
   | "kimi"
+  | "pi"
   | "flock_rooms";
 
 export type SessionGraphOperation =
@@ -1101,6 +1104,7 @@ export const ASSET_PEERS = [
   "zcode",
   "qoder",
   "kimi",
+  "pi",
 ] as const;
 
 export type AssetPeerId = (typeof ASSET_PEERS)[number];

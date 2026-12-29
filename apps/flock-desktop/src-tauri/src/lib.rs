@@ -1410,6 +1410,8 @@ fn normalize_open_kind(raw: &str) -> &str {
         "kimi" | "kimi_code" | "kimi-code" | "kimicode" | "kimi_cli" | "kimi-cli" | "moonshot" => {
             "kimi"
         }
+        "pi" | "pi_code" | "pi-code" | "pi_agent" | "pi-agent" | "pi_coding_agent"
+        | "pi-coding-agent" => "pi",
         _ => "",
     }
 }
@@ -1542,6 +1544,13 @@ fn build_cli_resume_command_with_bin_and_home(
             let bin = bin_cmd("kimi");
             match sid {
                 Some(id) => format!("{bin} --session {}", shell_single_quote(id)),
+                None => bin,
+            }
+        }
+        "pi" => {
+            let bin = bin_cmd("pi");
+            match sid {
+                Some(id) => format!("{bin} --session-id {}", shell_single_quote(id)),
                 None => bin,
             }
         }
@@ -1844,6 +1853,7 @@ fn cli_binary_search_dirs(
             dirs.push(h.join(".qoder").join("entry"));
             dirs.push(h.join(".qoder").join("bin"));
             dirs.push(h.join(".kimi-code").join("bin"));
+            dirs.push(h.join(".pi").join("agent").join("bin"));
             dirs.push(h.join(".cursor").join("bin"));
             dirs.push(h.join(".antigravity").join("antigravity").join("bin"));
             dirs.push(h.join(".claude").join("local"));
@@ -1882,6 +1892,7 @@ fn cli_binary_search_dirs(
             dirs.push(h.join(".qoder").join("entry"));
             dirs.push(h.join(".qoder").join("bin"));
             dirs.push(h.join(".kimi-code").join("bin"));
+            dirs.push(h.join(".pi").join("agent").join("bin"));
             dirs.push(h.join(".cursor").join("bin"));
             dirs.push(h.join(".antigravity").join("antigravity").join("bin"));
             dirs.push(h.join(".claude").join("local"));
@@ -2070,6 +2081,7 @@ fn resolve_cli_binary_for_kind(kind: &str) -> Option<PathBuf> {
             .or_else(|| find_cli_binary("qodercli"))
             .or_else(|| find_cli_binary("qoderclicn")),
         "kimi" => find_cli_binary("kimi"),
+        "pi" => find_cli_binary("pi"),
         _ => None,
     }
 }
@@ -2642,6 +2654,22 @@ fn open_harness_platform(
                 |bin, sid, ws| open_cli_in_macos_terminal(kind, bin, sid, ws),
             )
         }
+        "pi" => {
+            let cli_bin = resolve_cli_binary_for_kind(kind);
+            open_dual_mode_macos_with(
+                kind,
+                "Pi",
+                "Opened session in Pi.",
+                "pi CLI was not found; resume command ready to copy.",
+                &[],
+                cli_bin,
+                dispatch_preference.as_deref(),
+                session_id,
+                workspace_path,
+                |args| run_macos_open("Pi", args),
+                |bin, sid, ws| open_cli_in_macos_terminal(kind, bin, sid, ws),
+            )
+        }
         _ => Ok(OpenInHarnessResult {
             mode: "copied_fallback".to_string(),
             target: harness_kind.trim().to_string(),
@@ -2865,7 +2893,7 @@ fn open_harness_platform(
 
     match kind {
         "antigravity" | "dsh_desktop" | "chatgpt" | "claude" | "grok" | "codebuddy_cn"
-        | "zcode" | "qoder" | "kimi" => {
+        | "zcode" | "qoder" | "kimi" | "pi" => {
             let target = match kind {
                 "antigravity" => "Antigravity",
                 "chatgpt" => "ChatGPT",
@@ -2875,6 +2903,7 @@ fn open_harness_platform(
                 "zcode" => "ZCode",
                 "qoder" => "Qoder",
                 "kimi" => "Kimi Code",
+                "pi" => "Pi",
                 _ => "DeepSeek Harness",
             };
             if !force_cli {
@@ -2919,6 +2948,8 @@ fn open_harness_platform(
                 "Qoder CLI resume command ready to copy.".to_string()
             } else if kind == "kimi" && cli_bin.is_some() {
                 "Kimi Code CLI resume command ready to copy.".to_string()
+            } else if kind == "pi" && cli_bin.is_some() {
+                "Pi CLI resume command ready to copy.".to_string()
             } else {
                 format!("{target} was not found; command or session ID ready to copy.")
             };
@@ -6430,6 +6461,50 @@ mod tests {
         let kimi_win = windows_app_exe_candidates("kimi", Some(&local), Some(&pf));
         assert!(kimi_win.contains(&local.join("Programs").join("Kimi Code").join("Kimi Code.exe")));
         assert!(kimi_win.contains(&pf.join("Kimi").join("Kimi.exe")));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pi_normalize_deep_link_resume_and_candidates() {
+        for alias in [
+            "pi",
+            "pi_code",
+            "pi-code",
+            "pi_agent",
+            "pi-agent",
+            "pi_coding_agent",
+            "pi-coding-agent",
+        ] {
+            assert_eq!(normalize_open_kind(alias), "pi");
+        }
+
+        assert_eq!(resolve_deep_link_url("pi", Some("s1")), None);
+
+        let tmp = std::env::temp_dir().join(format!("flock_pi_resume_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let ws = tmp.join("project");
+        std::fs::create_dir_all(&ws).expect("create temp workspace");
+        let ws_str = ws.to_string_lossy().to_string();
+
+        let pi_bin = tmp.join(".pi").join("agent").join("bin").join("pi");
+        let pi_cmd = build_cli_resume_command_with_bin_and_home(
+            "pi-coding-agent",
+            Some(&pi_bin),
+            Some("pi_sess_1"),
+            Some(&ws_str),
+            Some(&tmp),
+        )
+        .unwrap();
+        assert!(pi_cmd.starts_with(&format!("cd {} && ", shell_single_quote(&ws_str))));
+        assert!(pi_cmd.contains("--session-id 'pi_sess_1'"));
+
+        let unix_dirs = cli_binary_search_dirs(false, None, Some(&tmp), None);
+        assert!(unix_dirs.contains(&tmp.join(".pi").join("agent").join("bin")));
+
+        let local = PathBuf::from(r"C:\Users\alice\AppData\Local");
+        let win_dirs = cli_binary_search_dirs(true, None, Some(&tmp), Some(&local));
+        assert!(win_dirs.contains(&tmp.join(".pi").join("agent").join("bin")));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

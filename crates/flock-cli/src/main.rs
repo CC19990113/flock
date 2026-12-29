@@ -10,6 +10,7 @@ use flock_adapter_codex::CodexInstallerAdapter;
 use flock_adapter_dsh::DshInstallerAdapter;
 use flock_adapter_grok::GrokInstallerAdapter;
 use flock_adapter_kimi::KimiInstallerAdapter;
+use flock_adapter_pi::PiInstallerAdapter;
 use flock_adapter_qoder::QoderInstallerAdapter;
 use flock_adapter_zcode::ZCodeInstallerAdapter;
 #[cfg(target_os = "macos")]
@@ -174,6 +175,16 @@ enum CliTarget {
         alias = "moonshot"
     )]
     Kimi,
+    #[value(
+        name = "pi",
+        alias = "pi-code",
+        alias = "pi_code",
+        alias = "pi-agent",
+        alias = "pi_agent",
+        alias = "pi-coding-agent",
+        alias = "pi_coding_agent"
+    )]
+    Pi,
 }
 
 impl From<CliTarget> for HarnessTarget {
@@ -189,6 +200,7 @@ impl From<CliTarget> for HarnessTarget {
             CliTarget::ZCode => HarnessTarget::ZCode,
             CliTarget::Qoder => HarnessTarget::Qoder,
             CliTarget::Kimi => HarnessTarget::Kimi,
+            CliTarget::Pi => HarnessTarget::Pi,
         }
     }
 }
@@ -259,7 +271,7 @@ enum Commands {
     Detect,
     /// Install/apply Flock adapter wiring for harnesses (Zero-Interference guarded)
     Apply {
-        /// Target harness (all, antigravity, dsh/dsh-desktop, chatgpt/codex, claude, grok/cursor, codebuddy-cn/buddycn, zcode/zc, qoder/qodercli, kimi/kimi-code)
+        /// Target harness (all, antigravity, dsh/dsh-desktop, chatgpt/codex, claude, grok/cursor, codebuddy-cn/buddycn, zcode/zc, qoder/qodercli, kimi/kimi-code, pi/pi-code/pi-agent/pi-coding-agent)
         #[arg(value_enum, default_value_t = CliTarget::All)]
         target: CliTarget,
         #[arg(long)]
@@ -267,7 +279,7 @@ enum Commands {
     },
     /// Roll back Flock adapter wiring from backups
     Rollback {
-        /// Target harness (all, antigravity, dsh/dsh-desktop, chatgpt/codex, claude, grok/cursor, codebuddy-cn/buddycn, zcode/zc, qoder/qodercli, kimi/kimi-code)
+        /// Target harness (all, antigravity, dsh/dsh-desktop, chatgpt/codex, claude, grok/cursor, codebuddy-cn/buddycn, zcode/zc, qoder/qodercli, kimi/kimi-code, pi/pi-code/pi-agent/pi-coding-agent)
         #[arg(value_enum, default_value_t = CliTarget::All)]
         target: CliTarget,
         #[arg(long)]
@@ -1008,7 +1020,7 @@ struct SessiongraphFilters {
 
 #[derive(Args)]
 struct SendArgs {
-    /// Target peer ID (repeatable, e.g. antigravity, dsh, chatgpt, claude, grok, codebuddy_cn, zcode, qoder, kimi)
+    /// Target peer ID (repeatable, e.g. antigravity, dsh, chatgpt, claude, grok, codebuddy_cn, zcode, qoder, kimi, pi)
     #[arg(long = "to", required = true)]
     targets: Vec<String>,
     /// Sender peer ID (defaults to "human")
@@ -1412,6 +1424,7 @@ fn build_installer_registry() -> InstallerAdapterRegistry {
     registry.register(Box::new(ZCodeInstallerAdapter::new()));
     registry.register(Box::new(QoderInstallerAdapter::new()));
     registry.register(Box::new(KimiInstallerAdapter::new()));
+    registry.register(Box::new(PiInstallerAdapter::new()));
     registry
 }
 
@@ -6882,6 +6895,13 @@ mod tests {
             ("kimi-cli", HarnessTarget::Kimi),
             ("kimi_cli", HarnessTarget::Kimi),
             ("moonshot", HarnessTarget::Kimi),
+            ("pi", HarnessTarget::Pi),
+            ("pi-code", HarnessTarget::Pi),
+            ("pi_code", HarnessTarget::Pi),
+            ("pi-agent", HarnessTarget::Pi),
+            ("pi_agent", HarnessTarget::Pi),
+            ("pi-coding-agent", HarnessTarget::Pi),
+            ("pi_coding_agent", HarnessTarget::Pi),
         ];
 
         for (arg, expected) in cases {
@@ -7328,7 +7348,7 @@ mod tests {
     }
 
     #[test]
-    fn installer_registry_uses_all_9_first_class_adapters() {
+    fn installer_registry_uses_all_10_first_class_adapters() {
         let reg = build_installer_registry();
         let expected = [
             ("antigravity", HarnessTarget::Antigravity),
@@ -7340,6 +7360,7 @@ mod tests {
             ("zcode", HarnessTarget::ZCode),
             ("qoder", HarnessTarget::Qoder),
             ("kimi", HarnessTarget::Kimi),
+            ("pi", HarnessTarget::Pi),
         ];
         for (id, target) in expected {
             let adapter = reg
@@ -7351,8 +7372,8 @@ mod tests {
             );
             assert_eq!(adapter.descriptor().target, target, "target mismatch for {id}");
         }
-        assert_eq!(flock_installer::HARNESS_REGISTRY.len(), 8);
-        assert_eq!(reg.all().len(), 9);
+        assert_eq!(flock_installer::HARNESS_REGISTRY.len(), 9);
+        assert_eq!(reg.all().len(), 10);
         assert_eq!(reg.all().len(), flock_installer::HARNESS_REGISTRY.len() + 1);
     }
 

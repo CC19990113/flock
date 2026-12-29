@@ -23,7 +23,7 @@ Flock exposes communication, orchestration, memory, workspace isolation, and gat
 | **MCP Gateway** | `flock_mcp_list` | Read-only | List Flock-managed MCP servers and cached tool summaries |
 | **MCP Gateway** | `flock_mcp_schema` | Read-only | Fetch full JSON `inputSchema` for a managed tool on demand |
 | **MCP Gateway** | `flock_mcp_call` | Gateway policy gated | Invoke a managed external MCP tool |
-| **Memory** | `flock_sessiongraph` | Default `node=local` | L1–L4 search/recall, timeline, trace, touched files across 10 sources |
+| **Memory** | `flock_sessiongraph` | Default `node=local` | L1–L4 search/recall, timeline, trace, touched files across 11 sources |
 | **Memory** | `flock_memory` | Conditional `if_match` | Progressive ~1000-token context loading & Markdown Vault CRUD |
 | **Projections** | `flock_workspace` | `apply`/`rollback`/`cleanup` admin-only | BLAKE3 cross-machine sandbox preview, seed, diff, apply, rollback, cleanup |
 | **Worktrees** | `flock_worktree` | Added in `v0.4.0-beta.7` | APFS / Linux CoW Git worktree create, list, status, merge, remove, gc |

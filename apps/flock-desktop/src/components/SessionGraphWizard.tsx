@@ -24,6 +24,7 @@ import { formatCounts } from "../formatCounts";
 import { fmt } from "../i18n";
 import { ModalDialog } from "./ui/Dialog";
 import { SessionGraphRingParticles } from "./SessionGraphRingParticles";
+import { normalizeSessionGraphSource } from "./memory/memoryUtils";
 import type {
   SessionGraphProgressPayload,
   SessionGraphSetupResponse,
@@ -62,6 +63,7 @@ const SOURCE_COLOR: Record<string, string> = {
   qodercli: "var(--green)",
   kimi: "var(--blue)",
   kimi_code: "var(--blue)",
+  pi: "var(--purple)",
   flock_rooms: "var(--text-secondary)",
 };
 
@@ -82,13 +84,15 @@ const SOURCE_SHORT: Record<string, string> = {
   qodercli: "Qoder",
   kimi: "Kimi Code",
   kimi_code: "Kimi Code",
+  pi: "Pi",
   flock_rooms: "Rooms",
 };
 
 function getFeedTagColor(tag: string): string {
-  if (tag === "sqlite") return "var(--green)";
-  if (tag === "scan") return "var(--blue)";
-  return SOURCE_COLOR[tag] ?? "var(--accent)";
+  const source = normalizeSessionGraphSource(tag);
+  if (source === "sqlite") return "var(--green)";
+  if (source === "scan") return "var(--blue)";
+  return SOURCE_COLOR[source] ?? "var(--accent)";
 }
 
 function splitFeedLine(line: string): { tag: string | null; rest: string } {
@@ -139,7 +143,10 @@ function LegacyWizard(props: SessionGraphWizardProps) {
   const ringRadius = 40;
   const ringCircumference = 2 * Math.PI * ringRadius;
   const ringOffset = ringCircumference * (1 - (pct ?? 0) / 100);
-  const orbit = computeOrbitLayout(activePerSource, source => SOURCE_SHORT[source] ?? source);
+  const orbit = computeOrbitLayout(activePerSource, source => {
+    const key = normalizeSessionGraphSource(source);
+    return SOURCE_SHORT[key] ?? source;
+  });
   const compactOrbit = orbit.compact;
 
   return (
@@ -340,7 +347,7 @@ function LegacyWizard(props: SessionGraphWizardProps) {
                   const disabled = !src.available || starting;
                   const checked =
                     src.available && selectedSources.includes(src.source);
-                  const accentColor = SOURCE_COLOR[src.source] ?? "var(--accent)";
+                  const accentColor = SOURCE_COLOR[normalizeSessionGraphSource(src.source)] ?? "var(--accent)";
                   return (
                     <button
                       key={src.source}
@@ -515,7 +522,7 @@ function LegacyWizard(props: SessionGraphWizardProps) {
                       const color = isSourceDone
                         ? doneColor
                         : isSourceActive
-                          ? SOURCE_COLOR[sp.source] ?? "var(--accent)"
+                          ? SOURCE_COLOR[normalizeSessionGraphSource(sp.source)] ?? "var(--accent)"
                           : "var(--border-strong)";
 
                       return (
@@ -601,7 +608,7 @@ function LegacyWizard(props: SessionGraphWizardProps) {
                         (sp.status === "parsing" || sp.status === "scanning");
                       const nodeColor = isSourceDone
                         ? doneColor
-                        : SOURCE_COLOR[sp.source] ?? "var(--accent)";
+                        : SOURCE_COLOR[normalizeSessionGraphSource(sp.source)] ?? "var(--accent)";
                       const { label, countText, width: pillW, height: pillH } = pos;
                       const halfH = pillH / 2;
                       const halfW = pillW / 2;
@@ -690,7 +697,7 @@ function LegacyWizard(props: SessionGraphWizardProps) {
                     <div key={sp.source} className="sg-per-source-row">
                       <div className="sg-per-source-top">
                         <span title={sp.source} style={{ fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis" }}>
-                          {SOURCE_SHORT[sp.source] ?? sp.source}
+                          {SOURCE_SHORT[normalizeSessionGraphSource(sp.source)] ?? sp.source}
                         </span>
                         <span
                           className="mono"
@@ -718,7 +725,7 @@ function LegacyWizard(props: SessionGraphWizardProps) {
                             background:
                               done
                                 ? doneColor
-                                : SOURCE_COLOR[sp.source] ?? "var(--accent)",
+                                : SOURCE_COLOR[normalizeSessionGraphSource(sp.source)] ?? "var(--accent)",
                           }}
                         />
                       </div>

@@ -5684,7 +5684,7 @@ async fn hub_wires_all_7_peers_and_8_sessiongraph_sources() {
     let store = FlockStore::open_in_memory().unwrap();
     let state = HubState::new(store);
 
-    // 1. All 6 default bidirectional peers seeded
+    // 1. All 10 default bidirectional peers seeded
     let peers = state.store.list_peers().unwrap();
     let mut peer_ids: Vec<&str> = peers.iter().map(|p| p.id.as_str()).collect();
     peer_ids.sort_unstable();
@@ -5698,6 +5698,7 @@ async fn hub_wires_all_7_peers_and_8_sessiongraph_sources() {
         "zcode",
         "qoder",
         "kimi",
+        "pi",
     ];
     expected_peers.sort_unstable();
     assert_eq!(peer_ids, expected_peers);
@@ -5716,10 +5717,10 @@ async fn hub_wires_all_7_peers_and_8_sessiongraph_sources() {
         assert!(state.codebuddy_adapter(cb_variant).is_some());
     }
 
-    // 3. All 9 installer adapters registered (8 HARNESS_REGISTRY builtins + chatgpt; zero external placeholders)
+    // 3. All 10 installer adapters registered (9 HARNESS_REGISTRY builtins + chatgpt; zero external placeholders)
     let installer_reg = flock_hub::default_installer_registry();
-    assert_eq!(flock_installer::HARNESS_REGISTRY.len(), 8);
-    assert_eq!(installer_reg.all().len(), 9);
+    assert_eq!(flock_installer::HARNESS_REGISTRY.len(), 9);
+    assert_eq!(installer_reg.all().len(), 10);
     assert_eq!(
         installer_reg.all().len(),
         flock_installer::HARNESS_REGISTRY.len() + 1
@@ -5734,6 +5735,7 @@ async fn hub_wires_all_7_peers_and_8_sessiongraph_sources() {
         ("zcode", flock_core::HarnessTarget::ZCode),
         ("qoder", flock_core::HarnessTarget::Qoder),
         ("kimi", flock_core::HarnessTarget::Kimi),
+        ("pi", flock_core::HarnessTarget::Pi),
     ] {
         let adapter = installer_reg
             .get_by_id(id)
@@ -5742,7 +5744,7 @@ async fn hub_wires_all_7_peers_and_8_sessiongraph_sources() {
         assert_eq!(adapter.descriptor().target, target);
     }
 
-    // 4. All 10 SessionGraph scanners registered & harness source mapping complete
+    // 4. All 11 SessionGraph scanners registered & harness source mapping complete
     let mut scanner_ids: Vec<&str> = state
         .sessiongraph
         .scanners()
@@ -5761,6 +5763,7 @@ async fn hub_wires_all_7_peers_and_8_sessiongraph_sources() {
             "flock_rooms",
             "grok",
             "kimi",
+            "pi",
             "qoder",
             "zcode",
         ]
@@ -7052,6 +7055,44 @@ async fn hub_wires_qoder_and_kimi_across_installer_sessiongraph_assets_and_runti
     );
     assert!(state.asset_paths.provider_for("kimi").is_some());
     assert!(state.asset_paths.canonical_skill_dir("kimi").is_some());
+
+    // 3. Pi Coding Agent CLI (CLI-only, skip_permissions intentionally false)
+    let pi_peer = state.store.get_peer("pi").unwrap().unwrap();
+    assert_eq!(pi_peer.display_name, "Pi");
+    assert_eq!(
+        pi_peer.aliases,
+        vec![
+            "pi-code".to_string(),
+            "pi-agent".to_string(),
+            "pi-coding-agent".to_string(),
+        ]
+    );
+    assert_eq!(pi_peer.harness_kind, flock_core::HarnessKind::Pi);
+    assert!(!pi_peer.harness_kind.supports_cli_skip_permissions());
+    for alias in ["pi-code", "pi-agent", "pi-coding-agent"] {
+        assert_eq!(
+            state.store.resolve_peer(alias).unwrap().map(|p| p.id),
+            Some("pi".to_string())
+        );
+    }
+    let pi_rt = state.runtime_adapter(flock_core::HarnessKind::Pi).unwrap();
+    assert_eq!(pi_rt.kind(), flock_core::HarnessKind::Pi);
+    assert!(!pi_rt.capabilities().supports_gui);
+    assert!(pi_rt.capabilities().supports_cli);
+    assert!(pi_rt.capabilities().supports_live_stream);
+    assert_eq!(
+        flock_core::HarnessRuntimeAdapter::kind(state.pi_adapter().as_ref()),
+        flock_core::HarnessKind::Pi
+    );
+    let pi_inst = installer_reg.get_by_id("pi").unwrap();
+    assert_eq!(pi_inst.descriptor().target, flock_core::HarnessTarget::Pi);
+    assert!(!pi_inst.is_external_placeholder());
+    assert_eq!(
+        flock_hub::sessiongraph_source_for_harness(flock_core::HarnessKind::Pi),
+        Some("pi")
+    );
+    assert!(state.asset_paths.provider_for("pi").is_some());
+    assert!(state.asset_paths.canonical_skill_dir("pi").is_some());
 }
 
 #[tokio::test]

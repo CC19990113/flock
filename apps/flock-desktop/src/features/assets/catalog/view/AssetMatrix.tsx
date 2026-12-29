@@ -15,6 +15,7 @@ export function formatSourceHarnessLabel(
   raw?: string | null
 ): string {
   const s = (raw ?? "").trim();
+  const normalized = s.toLowerCase().replace(/_/g, "-");
   if (s === "external:cursor") return "Cursor";
   if (s === "external:windsurf") return "Windsurf";
   if (s === "external:claude-desktop") return "Claude Desktop";
@@ -23,6 +24,14 @@ export function formatSourceHarnessLabel(
   if (s === "external:zcode") return "ZCode";
   if (s === "external:qoder") return "Qoder";
   if (s === "external:kimi") return "Kimi Code";
+  if (
+    normalized === "external:pi" ||
+    normalized === "external:pi-code" ||
+    normalized === "external:pi-agent" ||
+    normalized === "external:pi-coding-agent"
+  ) {
+    return "Pi";
+  }
   if (s === "external:vscode") return "VS Code";
   if (s === "external:magpie") return "Magpie";
   if (s === "external:agents") return "~/.agents/skills";

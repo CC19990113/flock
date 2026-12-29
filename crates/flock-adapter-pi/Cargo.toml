@@ -1,0 +1,25 @@
+[package]
+name = "flock-adapter-pi"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+authors.workspace = true
+description = "Self-contained Pi coding agent CLI adapter crate for Flock (layout, JSON zero-interference installer with exposure=direct, JSONL v3 SessionGraph scanner, assets, headless --mode json CLI & runtime)"
+
+[dependencies]
+flock-assets = { path = "../flock-assets" }
+flock-core = { path = "../flock-core" }
+flock-installer = { path = "../flock-installer" }
+flock-sessiongraph = { path = "../flock-sessiongraph" }
+flock-store = { path = "../flock-store" }
+
+async-trait = { workspace = true }
+chrono = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

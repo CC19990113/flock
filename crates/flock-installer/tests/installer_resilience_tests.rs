@@ -127,8 +127,8 @@ const STDIO_MCP_JSON: &str = r#"{
 }"#;
 
 #[test]
-fn harness_registry_covers_all_eight_entries_consistently() {
-    assert_eq!(HARNESS_REGISTRY.len(), 8);
+fn harness_registry_covers_all_nine_entries_consistently() {
+    assert_eq!(HARNESS_REGISTRY.len(), 9);
     let mut ids = HashSet::new();
     let mut targets = HashSet::new();
     let mut peer_ids = HashSet::new();
@@ -151,7 +151,7 @@ fn harness_registry_covers_all_eight_entries_consistently() {
 
     let sb = TempSandbox::new("registry");
     let reg = InstallerAdapterRegistry::with_builtins();
-    assert_eq!(reg.all().len(), 8);
+    assert_eq!(reg.all().len(), 9);
     for desc in HARNESS_REGISTRY {
         if desc.integration == HarnessIntegrationKind::ExternalAdapter {
             assert!(reg.apply_target(&sb.paths, desc.target, true).is_err());

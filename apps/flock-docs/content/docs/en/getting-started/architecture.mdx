@@ -11,16 +11,16 @@ Flock uses a **local hub-and-spoke bus**. All routing, delivery queues, room his
 | --- | --- | --- |
 | **Daemon & Gateway** | `crates/flock-hub` | HTTP / WebSocket / MCP server, capability gates, sleep/wake lifecycle, embedded Web Console |
 | **Types & Queue** | `crates/flock-core` / `queue.rs` | Peer, Room, Delivery, Goal DAG types, Busy-Aware Idle Debounce Queue |
-| **Memory & Search** | `crates/flock-sessiongraph` | 10-source indexing, BM25 + vector hybrid recall, SQLite ↔ Markdown Vault sync |
+| **Memory & Search** | `crates/flock-sessiongraph` | 11-source indexing, BM25 + vector hybrid recall, SQLite ↔ Markdown Vault sync |
 | **CoW Worktrees** | `crates/flock-worktree` | APFS `clonefile(2)` / Linux `FICLONE` copy-on-write Git worktrees & artifact policies |
-| **9 Native Adapters** | `crates/flock-adapter-*` | Antigravity, DSH, Codex, Claude, Grok/Cursor, CodeBuddy CN, ZCode, Qoder, Kimi Code |
+| **10 Native Adapters** | `crates/flock-adapter-*` | Antigravity, DSH, Codex, Claude, Grok/Cursor, CodeBuddy CN, ZCode, Qoder, Kimi Code, Pi |
 | **Federation & Relay** | `federation_iroh.rs` / `relay.rs` | LAN discovery, optional Iroh P2P gateway, standalone blind WSS relay |
 | **Unified CLI** | `crates/flock-cli` | Setup, diagnostics, goals, worktrees, workspaces, and federation operations |
 
 ## Three Inbound Delivery Modes
 
 1. **`push_gui`**: Routes directly into running or idle desktop/IDE conversations via native hooks and wake sidecars (e.g., Antigravity `flock-wake`, DSH desktop channel).
-2. **`push_cli`**: Invokes the harness's official headless CLI (`claude`, `codex`, `agent`, `buddycn`, `zcode`, `qodercli`, `kimi`) sharing the exact same local session storage as the desktop app.
+2. **`push_cli`**: Invokes the harness's official headless CLI (`claude`, `codex`, `agent`, `buddycn`, `zcode`, `qodercli`, `kimi`, `pi`) sharing the exact same local session storage as the desktop app.
 3. **`pull_inbox`**: For cloud or sandboxed agents (`CloudPull` / `cloud-bridge`) that poll a scoped inbox with no inbound port exposed.
 
 ## Busy-Aware Idle Debounce Queue

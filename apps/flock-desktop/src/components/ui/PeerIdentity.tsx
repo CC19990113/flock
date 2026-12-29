@@ -43,6 +43,7 @@ const HARNESS_MONOGRAM: Record<HarnessKind, string> = {
   zcode: "ZC",
   qoder: "QD",
   kimi: "KM",
+  pi: "PI",
   remote: "RM",
   cloud: "CP",
 };
@@ -113,6 +114,35 @@ function Avatar({
     primaryMeta.kind === "remote" && harnessKind != null
       ? getHarnessMeta(peerId)
       : primaryMeta;
+
+  // Pi has no bundled artwork by design. Keep its identity distinct from Kimi
+  // with a small Apple Bento-style squircle monogram instead of an avatar PNG.
+  if (meta.kind === "pi") {
+    const radius = Math.max(7, Math.round(size * 0.28));
+    return (
+      <span
+        className="peer-avatar pi-monogram"
+        style={{
+          width: size,
+          height: size,
+          borderRadius: radius,
+          fontSize: Math.max(9, Math.round(size * 0.34)),
+          fontFamily: "-apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif",
+          fontWeight: 800,
+          letterSpacing: "-0.08em",
+          color: "var(--purple)",
+          background: "linear-gradient(145deg, var(--bg-elevated) 12%, rgba(168, 85, 247, 0.28) 100%)",
+          border: "1px solid rgba(168, 85, 247, 0.48)",
+          boxShadow: "inset 0 1px 0 rgba(255, 255, 255, 0.24), 0 2px 8px rgba(88, 28, 135, 0.18)",
+        }}
+        title={peerId}
+        aria-hidden="true"
+      >
+        <span style={{ transform: "translateX(-0.04em)" }}>PI</span>
+      </span>
+    );
+  }
+
   const bundledAvatar = HARNESS_AVATAR[meta.kind];
 
   if (bundledAvatar && !bundledFailed) {

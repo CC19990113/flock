@@ -1,6 +1,6 @@
 ---
 title: CLI Harnesses & Custom Peers
-description: "Headless CLI wiring for ChatGPT / Codex, ZCode, Qoder, and Kimi Code, plus connecting custom agents via CloudPull or federation."
+description: "Headless CLI wiring for ChatGPT / Codex, ZCode, Qoder, Kimi Code, and Pi, plus connecting custom agents via CloudPull or federation."
 ---
 
 These harnesses execute inbound tasks via official headless CLIs while sharing the exact same local session stores as their desktop counterparts.
@@ -25,6 +25,21 @@ These harnesses execute inbound tasks via official headless CLIs while sharing t
 
 - **App + CLI**: `Kimi Code.app` + `MoonshotAI/kimi-code` `kimi` CLI.
 - **Store**: Shares `~/.kimi-code/mcp.json` and `~/.kimi-code/sessions/`.
+
+## Pi (canonical peer `pi`; aliases `pi`, `pi-code`, `pi_code`, `pi-agent`, `pi_agent`, `pi-coding-agent`, `pi_coding_agent`)
+
+- **CLI**: `@earendil-works/pi-coding-agent` (`pi` CLI) via headless `pi -p --mode json` — never passes `--model`, `--provider`, `--api-key`, `--no-mcp`, or `--no-session`.
+- **MCP config**: Manages only JSON key path `["mcpServers", "flock"]` in global `~/.pi/agent/mcp.json`; project-local `.pi/mcp.json` is out of scope. The exact managed entry is below. `exposure` must be `direct`, or Pi's default codemode hides the tools; all other `mcpServers` siblings are preserved.
+
+  ```json
+  {
+    "url": "http://127.0.0.1:47200/mcp?peer=pi",
+    "headers": { "Authorization": "Bearer <token>" },
+    "exposure": "direct"
+  }
+  ```
+- **Sessions & skills**: `~/.pi/agent/sessions/` (JSONL v3 under `--<cwd>--` folders) and canonical skills dir `~/.pi/agent/skills` (`takeover_supported: true`; never touches shared `~/.agents/skills`).
+- **Forbidden paths and keys**: `~/.pi/agent/auth.json`, `~/.pi/agent/settings.json`, `~/.pi/agent/models-store.json`, `~/.pi/agent/models.json`, `~/.pi/agent/install/`, and `~/.agents/skills/`; never modify any sibling key under `mcpServers` other than `flock`. Never pass `--model`, `--provider`, `--api-key`, `--no-mcp`, `--no-session`, or proxy-environment overrides to `pi`.
 
 ## Models & Custom Peers
 

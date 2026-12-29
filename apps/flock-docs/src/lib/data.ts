@@ -104,6 +104,15 @@ export const HARNESSES: HarnessInfo[] = [
     zhDetail: 'Kimi Code.app 与 kimi CLI 共享 ~/.kimi-code/sessions 与 mcp.json。',
     enDetail: 'Kimi Code.app and kimi CLI share ~/.kimi-code/sessions and mcp.json.',
   },
+  {
+    id: 'pi', peerId: 'pi', name: 'Pi', alias: 'pi-code · pi-agent · pi-coding-agent',
+    avatar: "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='128' height='128' viewBox='0 0 128 128'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%237C3AED'/%3E%3Cstop offset='100%25' stop-color='%234F46E5'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='128' height='128' rx='28' fill='url(%23g)'/%3E%3Ctext x='64' y='80' font-family='system-ui,-apple-system,sans-serif' font-size='56' font-weight='700' fill='%23ffffff' text-anchor='middle' letter-spacing='-2'%3EPI%3C/text%3E%3C/svg%3E",
+    inboundMode: 'push_cli', accent: '#7C3AED', side: 'left',
+    configPath: '~/.pi/agent/mcp.json · mcpServers.flock · exposure: direct', sessionPath: '~/.pi/agent/sessions/ · JSONL v3 · CWD: --<path>--',
+    zhRole: 'Pi 编码 Agent CLI', enRole: 'Pi Coding Agent',
+    zhDetail: 'pi、pi-code、pi-agent 与 pi-coding-agent 共用全局 mcpServers.flock（exposure: direct）；读取 JSONL v3 会话，并按 CWD 编码为 --<path>--；canonical skills 为 ~/.pi/agent/skills（takeover_supported: true）。',
+    enDetail: 'Aliases pi, pi-code, pi-agent, and pi-coding-agent share global mcpServers.flock (exposure: direct); reads JSONL v3 sessions under CWD-encoded --<path>--; canonical skills: ~/.pi/agent/skills (takeover_supported: true).',
+  },
 ];
 
 export const BUS_ROUTES = [

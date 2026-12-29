@@ -116,8 +116,12 @@ it("preserves independent matrix controls, advisories and disabled state", () =>
     onToggle={toggle} compact disabled advisories={{ claude: "Restart required" }} />);
   expect(html.match(/aria-pressed="true"/g)).toHaveLength(2);
   expect(html).toContain("Restart required");
-  expect(html.match(/disabled=""/g)).toHaveLength(9);
+  expect(html.match(/disabled=""/g)).toHaveLength(10);
   expect(toggle).not.toHaveBeenCalled();
+  expect(legacy.toAssetPeerId("pi")).toBe("pi");
+  const piSelected = legacy.togglePeerInList([], "pi");
+  expect(piSelected).toEqual(["pi"]);
+  expect(legacy.togglePeerInList(piSelected, "pi")).toEqual([]);
 });
 
 it("renders escaped file previews, action summaries, and the no-op result", () => {

@@ -8,9 +8,9 @@
 
 ## Flock 文档总览 (/docs/)
 
-> 本地优先、零干扰的多端编码 Agent 协作总线文档入口：从零基础 3 步上手到 9 大客户端、14 个 MCP 工具、SessionGraph v7 记忆、CLI 命令手册与跨机联邦安全。
+> 本地优先、零干扰的多端编码 Agent 协作总线文档入口：从零基础 3 步上手到 10 大客户端、14 个 MCP 工具、SessionGraph v7 记忆、CLI 命令手册与跨机联邦安全。
 
-Flock 是一条**本地优先、零干扰**的多端编码 Agent 协作总线（预发布 `v0.4.0-beta.7`，稳定版 `v0.3.6`）。简单说：它让电脑里装好的多个 AI 编程工具（Antigravity、DSH、ChatGPT/Codex、Claude、Grok Build/Cursor、CodeBuddy CN、ZCode、Qoder、Kimi）能像同事一样**互相发消息、派任务、查历史记录**，同时**绝不碰你原本的模型、代理或 API Key**。
+Flock 是一条**本地优先、零干扰**的多端编码 Agent 协作总线（预发布 `v0.4.0-beta.7`，稳定版 `v0.3.6`）。简单说：它让电脑里装好的多个 AI 编程工具（Antigravity、DSH、ChatGPT/Codex、Claude、Grok Build/Cursor、CodeBuddy CN、ZCode、Qoder、Kimi、Pi）能像同事一样**互相发消息、派任务、查历史记录**，同时**绝不碰你原本的模型、代理或 API Key**。
 
 ## 第一次用 Flock？3 步就够了
 
@@ -31,9 +31,9 @@ Flock 是一条**本地优先、零干扰**的多端编码 Agent 协作总线（
 ## 6 大核心模块
 
   - [快速开始（含小白 FAQ）](/docs/getting-started/quickstart/): 安装校验、5 分钟首次协作（大白话示例）、架构总览、名词速懂与高频排障。
-  - [支持的客户端与模型生态](/docs/harnesses/overview/): 9 大原生 Harness 接入矩阵（真头像 + 配置路径）、零干扰模型原则、会话礼仪。
+  - [支持的客户端与模型生态](/docs/harnesses/overview/): 10 大原生 Harness 接入矩阵（真头像 + 配置路径）、零干扰模型原则、会话礼仪。
   - [内置 MCP 工具](/docs/tools/overview/): 完整参考 14 个内置 MCP 工具：房间消息、Goal DAG、统一网关、CoW Worktree 与跨机投影。
-  - [记忆与跨端检索](/docs/memory/sessiongraph-v7/): SessionGraph v7 十大源索引、L1–L4 渐进披露与 Markdown Vault 双向同步。
+  - [记忆与跨端检索](/docs/memory/sessiongraph-v7/): SessionGraph v7 十一大源索引、L1–L4 渐进披露与 Markdown Vault 双向同步。
   - [CLI 命令手册](/docs/cli/overview/): 全局选项、init / daemon / service / web / doctor 初始化与日常运维排查速查。
   - [跨机联邦与安全](/docs/federation/iroh-and-relay/): Iroh P2P NAT 穿透、独立盲 WSS 中继、CloudPull 云桥接与发布签名信任边界。
 
@@ -217,7 +217,7 @@ sha256sum -c SHA256SUMS.txt --ignore-missing
 ## 下一步
 
   - [常见问题与小白词典](/docs/getting-started/faq/): 解释 Harness、MCP、Room、Goal DAG 是啥，附 macOS/Windows 安装提示与排障三步。
-  - [查看 9 大支持的客户端](/docs/harnesses/overview/): 确认你常用的工具在不在里面、配置路径在哪、怎么切换模型。
+  - [查看 10 大支持的客户端](/docs/harnesses/overview/): 确认你常用的工具在不在里面、配置路径在哪、怎么切换模型。
 
 ---
 
@@ -233,16 +233,16 @@ Flock 采用**中心辐射式本地总线**架构。所有通信、队列状态�
 | --- | --- | --- |
 | **总线守护进程** | `crates/flock-hub` | HTTP / WebSocket / MCP 服务端、权限门禁、休眠/唤醒管理、嵌入式 Web 控制台 |
 | **核心类型与队列** | `crates/flock-core` / `queue.rs` | Peer、Room、Delivery、Goal DAG 类型与 Busy-Aware Idle Debounce Queue |
-| **记忆与索引** | `crates/flock-sessiongraph` | 跨 10 大源解析与 BM25 + 向量混合检索，SQLite ↔ Markdown Vault 双向同步 |
+| **记忆与索引** | `crates/flock-sessiongraph` | 跨 11 大源解析与 BM25 + 向量混合检索，SQLite ↔ Markdown Vault 双向同步 |
 | **CoW 工作区** | `crates/flock-worktree` | APFS `clonefile(2)` / Linux `FICLONE` 写时复制 Git worktree 与产物策略 |
-| **9 大原生适配器** | `crates/flock-adapter-*` | 分别对接 Antigravity、DSH、Codex、Claude、Grok/Cursor、CodeBuddy CN、ZCode、Qoder、Kimi Code |
+| **10 大原生适配器** | `crates/flock-adapter-*` | 分别对接 Antigravity、DSH、Codex、Claude、Grok/Cursor、CodeBuddy CN、ZCode、Qoder、Kimi Code、Pi |
 | **联邦与中继** | `federation_iroh.rs` / `relay.rs` | 局域网自动发现、Iroh P2P NAT 穿透网关、独立盲 WSS 中继 |
 | **命令行工具** | `crates/flock-cli` | 统一的 `flock` CLI，覆盖初始化、运维、诊断、Goal、Worktree 与联邦管理 |
 
 ## 三种入站投递模式
 
 1. **`push_gui`**：通过桌面端原生钩子或唤醒 sidecar（如 Antigravity `flock-wake`、DSH 桌面通道）把消息精准送入正在运行或空闲的 GUI 对话。
-2. **`push_cli`**：调用对应 Harness 的官方无头 CLI（如 `claude`、`codex`、`agent`、`buddycn`、`zcode`、`qodercli`、`kimi`），共享桌面端的同一套本地会话目录与配置。
+2. **`push_cli`**：调用对应 Harness 的官方无头 CLI（如 `claude`、`codex`、`agent`、`buddycn`、`zcode`、`qodercli`、`kimi`、`pi`），共享桌面端的同一套本地会话目录与配置。
 3. **`pull_inbox`**：面向云端/外部节点（如 `CloudPull` / `cloud-bridge`），目标节点主动轮询带作用域的收件箱，无需开放本机入站端口。
 
 ## Busy-Aware Idle Debounce Queue
@@ -265,12 +265,12 @@ Flock 采用**中心辐射式本地总线**架构。所有通信、队列状态�
 
 | 名词 | 一句话大白话解释 |
 | --- | --- |
-| **Harness（客户端）** | 你平时写代码的 AI 工具本体，比如 Antigravity、DSH、Claude Code、ChatGPT (Codex)、Grok Build (Cursor)、Kimi Code。 |
-| **Peer（节点）** | 接入 Flock 总线后的一个 AI 身份（比如 `dsh`、`claude`；跨机节点会带前缀，比如 `win:claude`）。 |
+| **Harness（客户端）** | 你平时写代码的 AI 工具本体，比如 Antigravity、DSH、Claude Code、ChatGPT (Codex)、Grok Build (Cursor)、Kimi Code、Pi。 |
+| **Peer（节点）** | 接入 Flock 总线后的一个 AI 身份（比如 `dsh`、`claude`、`pi`；跨机节点会带前缀，比如 `win:claude`）。 |
 | **Room（房间）** | 多个 AI 一起讨论同一件事的群聊记录，有独立的 `room_id` 和标题，不怕串台。 |
 | **MCP** | AI 工具用来调用外部能力的标准插座协议。Flock 就是通过这个插座把 14 个协作工具插进各家 AI 里。 |
 | **Goal DAG** | 一张「先做 A，A 完了再并行做 B 和 C」的任务清单，适合大任务自动接力。 |
-| **SessionGraph / Vault** | 把你散落在 9 个工具里的历史对话统一建好索引（SessionGraph），并可存成可读的 Markdown 笔记（Vault）。 |
+| **SessionGraph / Vault** | 把 10 个 Harness 的历史会话和 Flock 房间记录统一建索引，共 11 个 source；还可存成 Markdown 笔记（Vault）。 |
 | **CoW Worktree** | 秒级克隆出多份几乎不额外占硬盘的代码工作目录，让多个 AI 同时编译不打架、不抢锁。 |
 | **Iroh 联邦** | 不用公网 IP 或折腾路由器，就能让家里的 Mac 和公司的 Windows 加密直连配对。 |
 
@@ -322,11 +322,17 @@ npm install -g flock-hub
 - 停止后台服务：`flock service stop`（具体子命令以 `flock service --help` 为准）
 - 还原所有 AI 客户端配置：`flock rollback all`
 
+### 7. Pi 接入会改哪些文件？
+
+Flock 只管理全局 `~/.pi/agent/mcp.json` 中 `mcpServers.flock`（JSON 路径 `["mcpServers", "flock"]`），并将 `"exposure"` 精确设为 `"direct"`，让 `mcp__flock__*` 工具直接可见；不会改同层的兄弟键。Pi 的规范技能目录为 `~/.pi/agent/skills`（`takeover_supported: true`），**绝不触碰共享目录 `~/.agents/skills/`**。
+
+禁止修改：`~/.pi/agent/auth.json`、`~/.pi/agent/settings.json`、`~/.pi/agent/models-store.json`、`~/.pi/agent/models.json`、`~/.pi/agent/install/`、`~/.agents/skills/`，以及 `~/.pi/agent/mcp.json` 中除 `mcpServers.flock` 外的任何 sibling key。项目级 `.pi/mcp.json` 也不在接入范围内。
+
 ---
 
-## 9 大原生客户端与模型生态总览 (/docs/harnesses/overview/)
+## 10 大原生客户端与模型生态总览 (/docs/harnesses/overview/)
 
-> 零干扰模型原则、9 大已支持 Coding Harness 的真实头像矩阵、peer_id / 别名、入站模式与本地配置路径。
+> 零干扰模型原则、10 大已支持 Coding Harness 的接入矩阵、peer_id / 别名、入站模式与本地配置路径。
 
 Flock **不自带也不代理任何大模型**。它的核心设计是 **Zero-Interference（零干扰）**——绝不修改、覆盖或暴露任何客户端的模型选择、Provider、预设、代理地址或 API Key。你在哪个客户端里配了什么模型（Claude、GPT、Gemini、DeepSeek、Kimi、GLM 或本地 Ollama），协作时就原样跑什么模型。
 
@@ -334,13 +340,15 @@ Flock **不自带也不代理任何大模型**。它的核心设计是 **Zero-In
 
   多模型协同的价值在于让每个 Harness 发挥自己最擅长的生态与配额，而不是把所有请求硬塞进同一套代理。你可以用 Antigravity 做规划与界面验收，让 DSH Desktop 跑深度工程审计，让 Claude Code 或 Codex 并行修改不同 worktree——互不干扰密钥与计费。
 
-## 9 端完整接入矩阵
+## 10 端完整接入矩阵
 
 _(See the 9-harness matrix on the web docs: Antigravity, DSH Desktop, ChatGPT/Codex, Claude, Grok Build/Cursor, CodeBuddy CN, ZCode, Qoder, Kimi Code.)_
 
 ## 常用别名速查
 
 在 `flock apply <target>`、`flock_send` 与 `flock_list_sessions` 中均支持别名简写：
+
+Pi 的规范 Harness ID 与 Peer ID 是 `pi`；SessionGraph source 也使用 `pi`。
 
 | 规范 `peer_id` | 常用别名 | 适配器 Crate |
 | --- | --- | --- |
@@ -353,6 +361,7 @@ _(See the 9-harness matrix on the web docs: Antigravity, DSH Desktop, ChatGPT/Co
 | `zcode` | `zc` | `crates/flock-adapter-zcode` |
 | `qoder` | `qodercli` | `crates/flock-adapter-qoder` |
 | `kimi` | `kimi-code` | `crates/flock-adapter-kimi` |
+| `pi` | `pi` / `pi-code` / `pi_code` / `pi-agent` / `pi_agent` / `pi-coding-agent` / `pi_coding_agent` | `crates/flock-adapter-pi` |
 
 ---
 
@@ -402,7 +411,7 @@ _(See the 9-harness matrix on the web docs: Antigravity, DSH Desktop, ChatGPT/Co
 
 ## CLI 终端端与自定义节点 (/docs/harnesses/cli-and-custom/)
 
-> ChatGPT / Codex、ZCode、Qoder、Kimi Code 的无头 CLI 接入，以及通过 CloudPull 或联邦注册自定义节点。
+> ChatGPT / Codex、ZCode、Qoder、Kimi Code、Pi 的无头 CLI 接入，以及通过 CloudPull 或联邦注册自定义节点。
 
 这批客户端以高效无头 CLI 为入站主力，同时与各自的桌面 App 共享同一套本地会话库，既省内存又适合批量并行编排。
 
@@ -426,6 +435,21 @@ _(See the 9-harness matrix on the web docs: Antigravity, DSH Desktop, ChatGPT/Co
 
 - **桌面 + CLI**：兼容 `Kimi Code.app` 与 `MoonshotAI/kimi-code` 的 `kimi` CLI。
 - **配置与会话**：共享 `~/.kimi-code/mcp.json` 与 `~/.kimi-code/sessions/`。
+
+## Pi（规范 peer `pi`；别名 `pi`、`pi-code`、`pi_code`、`pi-agent`、`pi_agent`、`pi-coding-agent`、`pi_coding_agent`）
+
+- **CLI 接入**：支持 `@earendil-works/pi-coding-agent`（`pi` CLI），通过 `pi -p --mode json` 无头运行，绝不传入 `--model`、`--provider`、`--api-key`、`--no-mcp` 或 `--no-session`。
+- **MCP 配置**：只管理全局 `~/.pi/agent/mcp.json` 的 JSON 路径 `["mcpServers", "flock"]`；项目级 `.pi/mcp.json` 不在范围内。精确接入项如下，`exposure` 必须为 `direct`，否则 Pi 默认的 codemode 会隐藏工具；`mcpServers` 下其他兄弟项保持原样：
+
+  ```json
+  {
+    "url": "http://127.0.0.1:47200/mcp?peer=pi",
+    "headers": { "Authorization": "Bearer <token>" },
+    "exposure": "direct"
+  }
+  ```
+- **会话与技能**：会话目录 `~/.pi/agent/sessions/`（JSONL v3，按 `--<cwd>--` 分目录），标准技能目录 `~/.pi/agent/skills`（`takeover_supported: true`，绝不触碰共享 `~/.agents/skills`）。
+- **零干扰禁区**：绝不修改 `~/.pi/agent/auth.json`、`~/.pi/agent/settings.json`、`~/.pi/agent/models-store.json`、`~/.pi/agent/models.json`、`~/.pi/agent/install/`、`~/.agents/skills/`，以及 `mcpServers.flock` 以外的任何兄弟键。
 
 ## 模型兼容与自定义节点
 
@@ -495,7 +519,7 @@ Flock 通过标准 MCP（Model Context Protocol）把通信、编排、记忆、
 | **MCP 网关** | `flock_mcp_list` | 只读 | 列出 Flock 统一托管并授权给当前端的 MCP Server 与工具摘要 |
 | **MCP 网关** | `flock_mcp_schema` | 只读 | 获取某个托管工具的完整 JSON `inputSchema` |
 | **MCP 网关** | `flock_mcp_call` | 受网关授权限制 | 代理调用 Flock 托管的外部 MCP 工具 |
-| **记忆与检索** | `flock_sessiongraph` | 节点路由默认 `local` | 跨 10 大源执行 L1–L4 搜索/回溯、时间线、文件追踪与索引刷新 |
+| **记忆与检索** | `flock_sessiongraph` | 节点路由默认 `local` | 跨 11 大源执行 L1–L4 搜索/回溯、时间线、文件追踪与索引刷新 |
 | **记忆与检索** | `flock_memory` | 条件写 `if_match` | 千 token 内渐进加载上下文，管理 Markdown Vault 笔记 |
 | **跨机工作区** | `flock_workspace` | `apply`/`rollback`/`cleanup` 仅人类/管理员 | BLAKE3 跨机沙盒预览、同步、差异、应用、回滚与清理 |
 | **CoW 工作区** | `flock_worktree` | `v0.4.0-beta.7` 新增 | APFS / Linux 写时复制 Git worktree 创建、合并、移除与 GC |
@@ -517,7 +541,7 @@ Flock 通过标准 MCP（Model Context Protocol）把通信、编排、记忆、
 
 ### `flock_roster`
 
-列出所有已注册节点（本地 9 端、已配对的远端联邦节点如 `win:claude`，以及自定义节点），返回：
+列出所有已注册节点（本地 10 端、已配对的远端联邦节点如 `win:claude`，以及自定义节点），返回：
 - `online` 状态、别名与能力标签
 - 入站模式：`push_gui` / `push_cli` / `pull_inbox`
 - 权限位：`can_be_called`、`can_initiate`、`allow_new_session`、`allow_reuse_session`、`max_autonomous_hops`
@@ -637,7 +661,7 @@ Flock 通过标准 MCP（Model Context Protocol）把通信、编排、记忆、
 
 > 通过 flock_mcp_list、flock_mcp_schema 与 flock_mcp_call 统一纳管外部 MCP Server，按需延迟加载 Tool Schema 节省上下文。
 
-如果你同时用 9 个客户端，为每个客户端重复配置十几个外部 MCP Server 既容易出错，又会瞬间塞爆每个对话的 System Prompt Token。Flock 提供**统一 MCP 网关**，采用「目录摘要 → 按需取 Schema → 代理调用」的三段式延迟加载。
+如果你同时用 10 个客户端，为每个客户端重复配置十几个外部 MCP Server 既容易出错，又会瞬间塞爆每个对话的 System Prompt Token。Flock 提供**统一 MCP 网关**，采用「目录摘要 → 按需取 Schema → 代理调用」的三段式延迟加载。
 
 ### `flock_mcp_list`
 
@@ -719,15 +743,19 @@ dist = "skip"
 
 ## SessionGraph v7 跨端检索 (/docs/memory/sessiongraph-v7/)
 
-> 在 10 大数据源上执行 L1–L4 渐进披露检索，千 token 内精准找回历史决策、报错证据与改过的文件。
+> 在 11 大数据源上执行 L1–L4 渐进披露检索，千 token 内精准找回历史决策、报错证据与改过的文件。
 
 你是不是经常这样：上周在 Claude 里调通了一个棘手 bug，今天换到 Codex 或 DSH 又想起来要参考当时的结论，却懒得挨个翻聊天记录？**SessionGraph v7** 把你所有 AI 工具的历史会话统一建好索引，让任意一个 AI 都能按需搜出来。
 
 ### `flock_sessiongraph`
 
-## 覆盖的 10 个数据源
+## 覆盖的 11 个数据源
 
-`dsh`、`antigravity`、`chatgpt`、`claude`、`grok`、`codebuddy`、`kimi`、`qoder`、`zcode`，以及 Flock 自己的群聊记录 `flock_rooms`。
+`dsh`、`antigravity`、`chatgpt`、`claude`、`grok`、`codebuddy`、`kimi`、`qoder`、`zcode`、`pi`，以及 Flock 自己的群聊记录 `flock_rooms`。共 10 个 Harness 来源，加上 `flock_rooms`，合计 11 个 source。Pi 的 Harness ID、Peer ID 和 source 规范值均为 `pi`。
+
+### Pi 会话文件
+
+默认会话根目录为 `~/.pi/agent/sessions/`，也可由 `$PI_CODING_AGENT_SESSION_DIR` 指定。工作目录编码成 `--<path>--` 子目录；例如 `/Users/admin` 对应 `--Users-admin--`（去掉开头斜杠，再把路径分隔符和冒号换成连字符）。文件名格式为 `<ISO 时间戳>_<UUID>.jsonl`。首行是 JSONL v3 会话头，字段包括 `type: "session"`、`version: 3`、`id`、`timestamp`、绝对路径 `cwd`，以及可选的 `parentSession`。后续行记录 session metadata、消息与工具结果；未知类型需安全忽略。
 
 ## 什么是 L1–L4 渐进披露？
 
@@ -872,7 +900,7 @@ flock web --no-start    # 如果本地守护进程未运行，直接报错退出
 | `flock status` | 查询实时 `flockd` 守护进程状态 |
 | `flock self-update --check` | 检查 GitHub Releases 是否有新版独立 CLI（去掉 `--check` 执行升级） |
 
-支持的 `<target>`：`all`、`antigravity`、`dsh` / `dsh-desktop`、`chatgpt` / `codex`、`claude`、`grok` / `cursor`、`codebuddy-cn` / `buddycn`、`zcode` / `zc`、`qoder` / `qodercli`、`kimi` / `kimi-code`。
+支持的 `<target>`：`all`、`antigravity`、`dsh` / `dsh-desktop`、`chatgpt` / `codex`、`claude`、`grok` / `cursor`、`codebuddy-cn` / `buddycn`、`zcode` / `zc`、`qoder` / `qodercli`、`kimi` / `kimi-code`、`pi` / `pi-code` / `pi_code` / `pi-agent` / `pi_agent` / `pi-coding-agent` / `pi_coding_agent`。
 
 ---
 
@@ -892,7 +920,7 @@ flock web --no-start    # 如果本地守护进程未运行，直接报错退出
 | `flock send` | 从终端向一个或多个节点发消息 |
 | `flock wait-inbox` | 长轮询等待收件箱消息（按 `--session` 或按 `--room`） |
 | `flock search <query>` | 搜索 Flock 房间消息（FTS5 + 中文 CJK 回退） |
-| `flock sessiongraph` | 跨 10 大源查询或刷新 SessionGraph 索引 |
+| `flock sessiongraph` | 跨 11 大源查询或刷新 SessionGraph 索引 |
 
 ## 编排、技能与网关
 
@@ -1032,9 +1060,9 @@ Token 文件需为 64 位十六进制专用访问令牌。中继本身不会落�
 
 ## Flock Documentation (/docs/en/)
 
-> Local-first, zero-interference collaboration bus for coding agents: beginner 3-step onboarding, 9 native harnesses, 14 MCP tools, SessionGraph v7 memory, CLI reference, and federation security.
+> Local-first, zero-interference collaboration bus for coding agents: beginner 3-step onboarding, 10 native harnesses, 14 MCP tools, SessionGraph v7 memory, CLI reference, and federation security.
 
-Flock is a **local-first, zero-interference** collaboration bus for coding agents (pre-release `v0.4.0-beta.7`, stable `v0.3.6`). In plain terms: it lets the AI coding tools already installed on your machine (Antigravity, DSH, ChatGPT/Codex, Claude, Grok Build/Cursor, CodeBuddy CN, ZCode, Qoder, Kimi) message each other, delegate tasks, and search shared history — **without ever touching your models, proxies, or API keys**.
+Flock is a **local-first, zero-interference** collaboration bus for coding agents (pre-release `v0.4.0-beta.7`, stable `v0.3.6`). In plain terms: it lets the AI coding tools already installed on your machine (Antigravity, DSH, ChatGPT/Codex, Claude, Grok Build/Cursor, CodeBuddy CN, ZCode, Qoder, Kimi, Pi) message each other, delegate tasks, and search shared history — **without ever touching your models, proxies, or API keys**.
 
 ## New to Flock? Start in 3 steps
 
@@ -1055,9 +1083,9 @@ Flock is a **local-first, zero-interference** collaboration bus for coding agent
 ## 6 Modular Sections
 
   - [Getting Started & FAQ](/docs/en/getting-started/quickstart/): Installation, checksum verification, 5-minute plain-English handoff, architecture, glossary, and troubleshooting.
-  - [Harnesses & Model Ecosystem](/docs/en/harnesses/overview/): 9 native harnesses with real avatars and config paths, zero-interference model policy, and session etiquette.
+  - [Harnesses & Model Ecosystem](/docs/en/harnesses/overview/): 10 native harnesses with real avatars and config paths, zero-interference model policy, and session etiquette.
   - [Built-in MCP Tools](/docs/en/tools/overview/): Full reference for 14 MCP tools: rooms, Goal DAG orchestration, unified gateway, CoW worktrees, and projections.
-  - [Memory & Retrieval](/docs/en/memory/sessiongraph-v7/): SessionGraph v7 across 10 sources, L1–L4 progressive disclosure, and bidirectional Markdown Vault sync.
+  - [Memory & Retrieval](/docs/en/memory/sessiongraph-v7/): SessionGraph v7 across 11 sources, L1–L4 progressive disclosure, and bidirectional Markdown Vault sync.
   - [CLI Reference](/docs/en/cli/overview/): Global flags, init / daemon / service / web / doctor setup, and day-to-day collaboration commands.
   - [Federation & Security](/docs/en/federation/iroh-and-relay/): Iroh P2P NAT traversal, standalone blind WSS relay, CloudPull bridge, and release-signing boundaries.
 
@@ -1244,16 +1272,16 @@ Flock uses a **local hub-and-spoke bus**. All routing, delivery queues, room his
 | --- | --- | --- |
 | **Daemon & Gateway** | `crates/flock-hub` | HTTP / WebSocket / MCP server, capability gates, sleep/wake lifecycle, embedded Web Console |
 | **Types & Queue** | `crates/flock-core` / `queue.rs` | Peer, Room, Delivery, Goal DAG types, Busy-Aware Idle Debounce Queue |
-| **Memory & Search** | `crates/flock-sessiongraph` | 10-source indexing, BM25 + vector hybrid recall, SQLite ↔ Markdown Vault sync |
+| **Memory & Search** | `crates/flock-sessiongraph` | 11-source indexing, BM25 + vector hybrid recall, SQLite ↔ Markdown Vault sync |
 | **CoW Worktrees** | `crates/flock-worktree` | APFS `clonefile(2)` / Linux `FICLONE` copy-on-write Git worktrees & artifact policies |
-| **9 Native Adapters** | `crates/flock-adapter-*` | Antigravity, DSH, Codex, Claude, Grok/Cursor, CodeBuddy CN, ZCode, Qoder, Kimi Code |
+| **10 Native Adapters** | `crates/flock-adapter-*` | Antigravity, DSH, Codex, Claude, Grok/Cursor, CodeBuddy CN, ZCode, Qoder, Kimi Code, Pi |
 | **Federation & Relay** | `federation_iroh.rs` / `relay.rs` | LAN discovery, optional Iroh P2P gateway, standalone blind WSS relay |
 | **Unified CLI** | `crates/flock-cli` | Setup, diagnostics, goals, worktrees, workspaces, and federation operations |
 
 ## Three Inbound Delivery Modes
 
 1. **`push_gui`**: Routes directly into running or idle desktop/IDE conversations via native hooks and wake sidecars (e.g., Antigravity `flock-wake`, DSH desktop channel).
-2. **`push_cli`**: Invokes the harness's official headless CLI (`claude`, `codex`, `agent`, `buddycn`, `zcode`, `qodercli`, `kimi`) sharing the exact same local session storage as the desktop app.
+2. **`push_cli`**: Invokes the harness's official headless CLI (`claude`, `codex`, `agent`, `buddycn`, `zcode`, `qodercli`, `kimi`, `pi`) sharing the exact same local session storage as the desktop app.
 3. **`pull_inbox`**: For cloud or sandboxed agents (`CloudPull` / `cloud-bridge`) that poll a scoped inbox with no inbound port exposed.
 
 ## Busy-Aware Idle Debounce Queue
@@ -1276,12 +1304,12 @@ If terms like `Harness`, `MCP`, `Goal DAG`, or `SessionGraph` sound intimidating
 
 | Term | One-sentence meaning |
 | --- | --- |
-| **Harness** | An AI coding app or CLI you already use (Antigravity, DSH, Claude Code, ChatGPT/Codex, Grok Build/Cursor, etc.). |
-| **Peer** | A harness identity registered on the Flock bus (e.g., `dsh`, `claude`, or remote `win:claude`). |
+| **Harness** | An AI coding app or CLI you already use (Antigravity, DSH, Claude Code, ChatGPT/Codex, Grok Build/Cursor, Pi, etc.). |
+| **Peer** | A harness identity registered on the Flock bus (e.g., `dsh`, `claude`, `pi`, or remote `win:claude`). |
 | **Room** | A shared message thread where multiple peers collaborate on one topic without cross-talk. |
 | **MCP** | Model Context Protocol — the standard plug that gives AI tools access to Flock's 14 built-in collaboration tools. |
 | **Goal DAG** | A task checklist with dependencies ("do A first, then run B and C in parallel"). |
-| **SessionGraph / Vault** | Unified search across your past chats in 9 tools (SessionGraph), plus durable Markdown notes (Vault). |
+| **SessionGraph / Vault** | Unified search across 10 harnesses plus Flock room history (11 sources total), with durable Markdown notes (Vault). |
 | **CoW Worktree** | Instant copy-on-write Git checkout folders so multiple agents build in parallel without locking or duplicating disk. |
 | **Iroh Federation** | Encrypted peer-to-peer pairing between your Mac and Windows with no router port-forwarding required. |
 
@@ -1324,11 +1352,17 @@ Pre-release `v0.4.0-beta.7` macOS binaries are ad-hoc signed (not notarized) and
 - Stop background service: `flock service stop` (check `flock service --help`)
 - Revert all harness configs: `flock rollback all`
 
+### 7. Which Pi files can Flock change?
+
+Flock manages only `mcpServers.flock` (JSON path `["mcpServers", "flock"]`) in global `~/.pi/agent/mcp.json`. It sets `"exposure"` exactly to `"direct"` so `mcp__flock__*` tools are exposed directly, and preserves all sibling keys. Pi's canonical skills directory is `~/.pi/agent/skills` (`takeover_supported: true`); Flock **never touches the shared `~/.agents/skills/` directory**.
+
+Forbidden modifications: `~/.pi/agent/auth.json`, `~/.pi/agent/settings.json`, `~/.pi/agent/models-store.json`, `~/.pi/agent/models.json`, `~/.pi/agent/install/`, `~/.agents/skills/`, and any sibling key in `~/.pi/agent/mcp.json` outside `mcpServers.flock`. Project-local `.pi/mcp.json` is also out of scope.
+
 ---
 
-## 9 Native Harnesses & Model Ecosystem (/docs/en/harnesses/overview/)
+## 10 Native Harnesses & Model Ecosystem (/docs/en/harnesses/overview/)
 
-> Zero-interference model policy and full matrix of all 9 supported coding harnesses with avatars, peer IDs, aliases, and local paths.
+> Zero-interference model policy and full matrix of all 10 supported coding harnesses with peer IDs, aliases, and local paths.
 
 Flock **never hosts, proxies, or overrides your models**. Its core contract is **Zero-Interference** — it never alters any harness's model selector, provider, preset, proxy, or API keys. Whatever models you configure natively inside each tool (Claude, GPT, Gemini, DeepSeek, Kimi, GLM, or local models) run untouched.
 
@@ -1336,13 +1370,15 @@ Flock **never hosts, proxies, or overrides your models**. Its core contract is *
 
   Multi-agent collaboration shines when each tool keeps its own strengths, context engine, and billing quota. Plan in Antigravity, audit in DSH Desktop, and patch isolated worktrees in Claude Code or Codex — zero proxy lock-in.
 
-## Full 9-Harness Matrix
+## Full 10-Harness Matrix
 
 _(See the 9-harness matrix on the web docs: Antigravity, DSH Desktop, ChatGPT/Codex, Claude, Grok Build/Cursor, CodeBuddy CN, ZCode, Qoder, Kimi Code.)_
 
 ## Canonical IDs & Aliases
 
 Use either canonical `peer_id` or alias in `flock apply <target>`, `flock_send`, and `flock_list_sessions`:
+
+Pi's canonical Harness ID and Peer ID are `pi`; its SessionGraph source is also `pi`.
 
 | Canonical `peer_id` | Alias | Adapter Crate |
 | --- | --- | --- |
@@ -1355,6 +1391,7 @@ Use either canonical `peer_id` or alias in `flock apply <target>`, `flock_send`,
 | `zcode` | `zc` | `crates/flock-adapter-zcode` |
 | `qoder` | `qodercli` | `crates/flock-adapter-qoder` |
 | `kimi` | `kimi-code` | `crates/flock-adapter-kimi` |
+| `pi` | `pi` / `pi-code` / `pi_code` / `pi-agent` / `pi_agent` / `pi-coding-agent` / `pi_coding_agent` | `crates/flock-adapter-pi` |
 
 ---
 
@@ -1402,7 +1439,7 @@ Every adapter backs up original configs before applying changes and can be rolle
 
 ## CLI Harnesses & Custom Peers (/docs/en/harnesses/cli-and-custom/)
 
-> Headless CLI wiring for ChatGPT / Codex, ZCode, Qoder, and Kimi Code, plus connecting custom agents via CloudPull or federation.
+> Headless CLI wiring for ChatGPT / Codex, ZCode, Qoder, Kimi Code, and Pi, plus connecting custom agents via CloudPull or federation.
 
 These harnesses execute inbound tasks via official headless CLIs while sharing the exact same local session stores as their desktop counterparts.
 
@@ -1426,6 +1463,21 @@ These harnesses execute inbound tasks via official headless CLIs while sharing t
 
 - **App + CLI**: `Kimi Code.app` + `MoonshotAI/kimi-code` `kimi` CLI.
 - **Store**: Shares `~/.kimi-code/mcp.json` and `~/.kimi-code/sessions/`.
+
+## Pi (canonical peer `pi`; aliases `pi`, `pi-code`, `pi_code`, `pi-agent`, `pi_agent`, `pi-coding-agent`, `pi_coding_agent`)
+
+- **CLI**: `@earendil-works/pi-coding-agent` (`pi` CLI) via headless `pi -p --mode json` — never passes `--model`, `--provider`, `--api-key`, `--no-mcp`, or `--no-session`.
+- **MCP config**: Manages only JSON key path `["mcpServers", "flock"]` in global `~/.pi/agent/mcp.json`; project-local `.pi/mcp.json` is out of scope. The exact managed entry is below. `exposure` must be `direct`, or Pi's default codemode hides the tools; all other `mcpServers` siblings are preserved.
+
+  ```json
+  {
+    "url": "http://127.0.0.1:47200/mcp?peer=pi",
+    "headers": { "Authorization": "Bearer <token>" },
+    "exposure": "direct"
+  }
+  ```
+- **Sessions & skills**: `~/.pi/agent/sessions/` (JSONL v3 under `--<cwd>--` folders) and canonical skills dir `~/.pi/agent/skills` (`takeover_supported: true`; never touches shared `~/.agents/skills`).
+- **Forbidden paths and keys**: `~/.pi/agent/auth.json`, `~/.pi/agent/settings.json`, `~/.pi/agent/models-store.json`, `~/.pi/agent/models.json`, `~/.pi/agent/install/`, and `~/.agents/skills/`; never modify any sibling key under `mcpServers` other than `flock`. Never pass `--model`, `--provider`, `--api-key`, `--no-mcp`, `--no-session`, or proxy-environment overrides to `pi`.
 
 ## Models & Custom Peers
 
@@ -1491,7 +1543,7 @@ Flock exposes communication, orchestration, memory, workspace isolation, and gat
 | **MCP Gateway** | `flock_mcp_list` | Read-only | List Flock-managed MCP servers and cached tool summaries |
 | **MCP Gateway** | `flock_mcp_schema` | Read-only | Fetch full JSON `inputSchema` for a managed tool on demand |
 | **MCP Gateway** | `flock_mcp_call` | Gateway policy gated | Invoke a managed external MCP tool |
-| **Memory** | `flock_sessiongraph` | Default `node=local` | L1–L4 search/recall, timeline, trace, touched files across 10 sources |
+| **Memory** | `flock_sessiongraph` | Default `node=local` | L1–L4 search/recall, timeline, trace, touched files across 11 sources |
 | **Memory** | `flock_memory` | Conditional `if_match` | Progressive ~1000-token context loading & Markdown Vault CRUD |
 | **Projections** | `flock_workspace` | `apply`/`rollback`/`cleanup` admin-only | BLAKE3 cross-machine sandbox preview, seed, diff, apply, rollback, cleanup |
 | **Worktrees** | `flock_worktree` | Added in `v0.4.0-beta.7` | APFS / Linux CoW Git worktree create, list, status, merge, remove, gc |
@@ -1685,11 +1737,15 @@ Syncs local workspaces to isolated sandboxes on paired remote hubs with a hard s
 
 ## SessionGraph v7 Cross-Harness Search (/docs/en/memory/sessiongraph-v7/)
 
-> L1–L4 progressive disclosure search across 10 sources so any agent recalls prior decisions, errors, and modified files within a tight token budget.
+> L1–L4 progressive disclosure search across 11 sources so any agent recalls prior decisions, errors, and modified files within a tight token budget.
 
 ### `flock_sessiongraph`
 
-Search historical sessions across `dsh`, `antigravity`, `chatgpt`, `claude`, `grok`, `codebuddy`, `kimi`, `qoder`, `zcode`, and `flock_rooms`.
+Search historical sessions across `dsh`, `antigravity`, `chatgpt`, `claude`, `grok`, `codebuddy`, `kimi`, `qoder`, `zcode`, `pi`, and `flock_rooms`: 10 harness sources plus Flock room history, 11 sources total. Pi's canonical Harness ID, Peer ID, and source are all `pi`.
+
+### Pi Session Files
+
+The default session root is `~/.pi/agent/sessions/`, configurable with `$PI_CODING_AGENT_SESSION_DIR`. Working directories map to `--<path>--` subdirectories; for example, `/Users/admin` maps to `--Users-admin--` (strip the leading slash and replace path separators and colons with hyphens). Files are named `<ISO timestamp>_<UUID>.jsonl`. The first line is a JSONL v3 session header with `type: "session"`, `version: 3`, `id`, `timestamp`, absolute `cwd`, and optional `parentSession`. Later lines contain session metadata, messages, and tool results; unknown types must be ignored safely.
 
 ## L1–L4 Progressive Disclosure
 
@@ -1804,7 +1860,7 @@ flock web --no-start    # Fail if daemon is not running
 | `flock status` | Query live `flockd` daemon status |
 | `flock self-update --check` | Check GitHub Releases for a newer standalone CLI |
 
-Targets: `all`, `antigravity`, `dsh` / `dsh-desktop`, `chatgpt` / `codex`, `claude`, `grok` / `cursor`, `codebuddy-cn` / `buddycn`, `zcode` / `zc`, `qoder` / `qodercli`, `kimi` / `kimi-code`.
+Targets: `all`, `antigravity`, `dsh` / `dsh-desktop`, `chatgpt` / `codex`, `claude`, `grok` / `cursor`, `codebuddy-cn` / `buddycn`, `zcode` / `zc`, `qoder` / `qodercli`, `kimi` / `kimi-code`, `pi` / `pi-code` / `pi_code` / `pi-agent` / `pi_agent` / `pi-coding-agent` / `pi_coding_agent`.
 
 ---
 
@@ -1822,7 +1878,7 @@ Targets: `all`, `antigravity`, `dsh` / `dsh-desktop`, `chatgpt` / `codex`, `clau
 | `flock send` | Send a message to one or more peers |
 | `flock wait-inbox` | Long-poll inbox (`--session` or `--room`) |
 | `flock search <query>` | Search room messages (FTS5 + CJK fallback) |
-| `flock sessiongraph` | Query or refresh the 10-source SessionGraph index |
+| `flock sessiongraph` | Query or refresh the 11-source SessionGraph index |
 
 ## Orchestration & Gateways
 

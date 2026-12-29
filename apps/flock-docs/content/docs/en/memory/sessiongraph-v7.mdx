@@ -1,11 +1,15 @@
 ---
 title: SessionGraph v7 Cross-Harness Search
-description: "L1–L4 progressive disclosure search across 10 sources so any agent recalls prior decisions, errors, and modified files within a tight token budget."
+description: "L1–L4 progressive disclosure search across 11 sources so any agent recalls prior decisions, errors, and modified files within a tight token budget."
 ---
 
-<ToolBadge name="flock_sessiongraph" badge="10 sources · default node=local" />
+<ToolBadge name="flock_sessiongraph" badge="11 sources · default node=local" />
 
-Search historical sessions across `dsh`, `antigravity`, `chatgpt`, `claude`, `grok`, `codebuddy`, `kimi`, `qoder`, `zcode`, and `flock_rooms`.
+Search historical sessions across `dsh`, `antigravity`, `chatgpt`, `claude`, `grok`, `codebuddy`, `kimi`, `qoder`, `zcode`, `pi`, and `flock_rooms`: 10 harness sources plus Flock room history, 11 sources total. Pi's canonical Harness ID, Peer ID, and source are all `pi`.
+
+### Pi Session Files
+
+The default session root is `~/.pi/agent/sessions/`, configurable with `$PI_CODING_AGENT_SESSION_DIR`. Working directories map to `--<path>--` subdirectories; for example, `/Users/admin` maps to `--Users-admin--` (strip the leading slash and replace path separators and colons with hyphens). Files are named `<ISO timestamp>_<UUID>.jsonl`. The first line is a JSONL v3 session header with `type: "session"`, `version: 3`, `id`, `timestamp`, absolute `cwd`, and optional `parentSession`. Later lines contain session metadata, messages, and tool results; unknown types must be ignored safely.
 
 ## L1–L4 Progressive Disclosure
 

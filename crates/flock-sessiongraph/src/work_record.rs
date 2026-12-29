@@ -1829,7 +1829,7 @@ mod tests {
         }
 
         let tmp = tempfile::tempdir().unwrap();
-        let sources: [&'static str; 4] = ["codebuddy", "zcode", "qoder", "kimi"];
+        let sources: [&'static str; 5] = ["codebuddy", "zcode", "qoder", "kimi", "pi"];
         let mut scanners: Vec<Box<dyn SessionSourceScanner>> = Vec::new();
         for src in sources {
             let indexed_log = tmp.path().join(format!("{src}-indexed.jsonl"));

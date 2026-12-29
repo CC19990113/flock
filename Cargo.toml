@@ -20,6 +20,7 @@ members = [
     "crates/flock-adapter-zcode",
     "crates/flock-adapter-qoder",
     "crates/flock-adapter-kimi",
+    "crates/flock-adapter-pi",
 ]
 
 [workspace.package]

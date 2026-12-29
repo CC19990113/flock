@@ -3,7 +3,7 @@ title: 统一 MCP 网关工具
 description: "通过 flock_mcp_list、flock_mcp_schema 与 flock_mcp_call 统一纳管外部 MCP Server，按需延迟加载 Tool Schema 节省上下文。"
 ---
 
-如果你同时用 9 个客户端，为每个客户端重复配置十几个外部 MCP Server 既容易出错，又会瞬间塞爆每个对话的 System Prompt Token。Flock 提供**统一 MCP 网关**，采用「目录摘要 → 按需取 Schema → 代理调用」的三段式延迟加载。
+如果你同时用 10 个客户端，为每个客户端重复配置十几个外部 MCP Server 既容易出错，又会瞬间塞爆每个对话的 System Prompt Token。Flock 提供**统一 MCP 网关**，采用「目录摘要 → 按需取 Schema → 代理调用」的三段式延迟加载。
 
 <ToolBadge name="flock_mcp_list" badge="只读" />
 

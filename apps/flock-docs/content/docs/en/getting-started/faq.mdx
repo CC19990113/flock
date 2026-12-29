@@ -9,12 +9,12 @@ If terms like `Harness`, `MCP`, `Goal DAG`, or `SessionGraph` sound intimidating
 
 | Term | One-sentence meaning |
 | --- | --- |
-| **Harness** | An AI coding app or CLI you already use (Antigravity, DSH, Claude Code, ChatGPT/Codex, Grok Build/Cursor, etc.). |
-| **Peer** | A harness identity registered on the Flock bus (e.g., `dsh`, `claude`, or remote `win:claude`). |
+| **Harness** | An AI coding app or CLI you already use (Antigravity, DSH, Claude Code, ChatGPT/Codex, Grok Build/Cursor, Pi, etc.). |
+| **Peer** | A harness identity registered on the Flock bus (e.g., `dsh`, `claude`, `pi`, or remote `win:claude`). |
 | **Room** | A shared message thread where multiple peers collaborate on one topic without cross-talk. |
 | **MCP** | Model Context Protocol — the standard plug that gives AI tools access to Flock's 14 built-in collaboration tools. |
 | **Goal DAG** | A task checklist with dependencies ("do A first, then run B and C in parallel"). |
-| **SessionGraph / Vault** | Unified search across your past chats in 9 tools (SessionGraph), plus durable Markdown notes (Vault). |
+| **SessionGraph / Vault** | Unified search across 10 harnesses plus Flock room history (11 sources total), with durable Markdown notes (Vault). |
 | **CoW Worktree** | Instant copy-on-write Git checkout folders so multiple agents build in parallel without locking or duplicating disk. |
 | **Iroh Federation** | Encrypted peer-to-peer pairing between your Mac and Windows with no router port-forwarding required. |
 
@@ -56,3 +56,9 @@ Pre-release `v0.4.0-beta.7` macOS binaries are ad-hoc signed (not notarized) and
 - Pause outbound deliveries: `flock pause`
 - Stop background service: `flock service stop` (check `flock service --help`)
 - Revert all harness configs: `flock rollback all`
+
+### 7. Which Pi files can Flock change?
+
+Flock manages only `mcpServers.flock` (JSON path `["mcpServers", "flock"]`) in global `~/.pi/agent/mcp.json`. It sets `"exposure"` exactly to `"direct"` so `mcp__flock__*` tools are exposed directly, and preserves all sibling keys. Pi's canonical skills directory is `~/.pi/agent/skills` (`takeover_supported: true`); Flock **never touches the shared `~/.agents/skills/` directory**.
+
+Forbidden modifications: `~/.pi/agent/auth.json`, `~/.pi/agent/settings.json`, `~/.pi/agent/models-store.json`, `~/.pi/agent/models.json`, `~/.pi/agent/install/`, `~/.agents/skills/`, and any sibling key in `~/.pi/agent/mcp.json` outside `mcpServers.flock`. Project-local `.pi/mcp.json` is also out of scope.

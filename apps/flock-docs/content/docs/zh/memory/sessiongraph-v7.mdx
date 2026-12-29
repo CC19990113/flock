@@ -1,15 +1,19 @@
 ---
 title: SessionGraph v7 跨端检索
-description: "在 10 大数据源上执行 L1–L4 渐进披露检索，千 token 内精准找回历史决策、报错证据与改过的文件。"
+description: "在 11 大数据源上执行 L1–L4 渐进披露检索，千 token 内精准找回历史决策、报错证据与改过的文件。"
 ---
 
 你是不是经常这样：上周在 Claude 里调通了一个棘手 bug，今天换到 Codex 或 DSH 又想起来要参考当时的结论，却懒得挨个翻聊天记录？**SessionGraph v7** 把你所有 AI 工具的历史会话统一建好索引，让任意一个 AI 都能按需搜出来。
 
-<ToolBadge name="flock_sessiongraph" badge="10 大源 · 默认 node=local" />
+<ToolBadge name="flock_sessiongraph" badge="11 大源 · 默认 node=local" />
 
-## 覆盖的 10 个数据源
+## 覆盖的 11 个数据源
 
-`dsh`、`antigravity`、`chatgpt`、`claude`、`grok`、`codebuddy`、`kimi`、`qoder`、`zcode`，以及 Flock 自己的群聊记录 `flock_rooms`。
+`dsh`、`antigravity`、`chatgpt`、`claude`、`grok`、`codebuddy`、`kimi`、`qoder`、`zcode`、`pi`，以及 Flock 自己的群聊记录 `flock_rooms`。共 10 个 Harness 来源，加上 `flock_rooms`，合计 11 个 source。Pi 的 Harness ID、Peer ID 和 source 规范值均为 `pi`。
+
+### Pi 会话文件
+
+默认会话根目录为 `~/.pi/agent/sessions/`，也可由 `$PI_CODING_AGENT_SESSION_DIR` 指定。工作目录编码成 `--<path>--` 子目录；例如 `/Users/admin` 对应 `--Users-admin--`（去掉开头斜杠，再把路径分隔符和冒号换成连字符）。文件名格式为 `<ISO 时间戳>_<UUID>.jsonl`。首行是 JSONL v3 会话头，字段包括 `type: "session"`、`version: 3`、`id`、`timestamp`、绝对路径 `cwd`，以及可选的 `parentSession`。后续行记录 session metadata、消息与工具结果；未知类型需安全忽略。
 
 ## 什么是 L1–L4 渐进披露？
 

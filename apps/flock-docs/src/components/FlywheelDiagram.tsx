@@ -45,8 +45,8 @@ export function FlywheelDiagram({ locale }: { locale: 'zh' | 'en' }) {
       title: isEn ? 'REMEMBER' : '长期记忆',
       sub: isEn ? 'SessionGraph v7 & Vault' : 'SessionGraph v7 与 Vault',
       desc: isEn
-        ? 'Progressive L1–L4 recall across 10 sources synced bidirectionally with Markdown Vault notes.'
-        : '跨 10 大源执行 L1–L4 渐进披露检索，并与 Markdown Vault 双向同步。',
+        ? 'Progressive L1–L4 recall across 11 sources synced bidirectionally with Markdown Vault notes.'
+        : '跨 11 大源执行 L1–L4 渐进披露检索，并与 Markdown Vault 双向同步。',
       code: 'flock_memory({ operation: "recall", query: "migration v7", limit: 6 })',
       href: `${base}/memory/sessiongraph-v7/`,
     },

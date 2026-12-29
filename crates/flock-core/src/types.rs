@@ -134,6 +134,17 @@ pub enum HarnessKind {
         alias = "Moonshot"
     )]
     Kimi,
+    #[serde(
+        rename = "pi",
+        alias = "Pi",
+        alias = "pi-code",
+        alias = "pi_code",
+        alias = "pi-agent",
+        alias = "pi_agent",
+        alias = "pi-coding-agent",
+        alias = "pi_coding_agent"
+    )]
+    Pi,
     #[serde(alias = "Remote")]
     Remote,
     #[serde(rename = "cloud", alias = "cloud_pull", alias = "Cloud", alias = "CloudPull")]
@@ -146,6 +157,8 @@ impl HarnessKind {
     /// Note: `HarnessKind::Kimi` intentionally returns `false`: in `MoonshotAI/kimi-code`,
     /// `--prompt` (`-p`) and `--yolo`/`--auto` are mutually exclusive (combining them errors out),
     /// and non-interactive `-p` mode already auto-approves tool execution natively.
+    /// `HarnessKind::Pi` also returns `false`: Pi headless `-p` mode does not emit
+    /// tool-approval bypass flags under Zero-Interference.
     pub fn supports_cli_skip_permissions(self) -> bool {
         matches!(
             self,
@@ -172,6 +185,7 @@ impl fmt::Display for HarnessKind {
             Self::ZCode => "zcode",
             Self::Qoder => "qoder",
             Self::Kimi => "kimi",
+            Self::Pi => "pi",
             Self::Remote => "remote",
             Self::Cloud => "cloud",
         };
@@ -534,6 +548,25 @@ pub fn default_peers() -> Vec<PeerProfile> {
                 "sessions".to_string(),
             ],
             description: "Kimi Code CLI agent peer".to_string(),
+            endpoint: PeerEndpoint::Local,
+            permissions: PeerPermissions::default(),
+        },
+        PeerProfile {
+            id: "pi".to_string(),
+            display_name: "Pi".to_string(),
+            aliases: vec![
+                "pi-code".to_string(),
+                "pi-agent".to_string(),
+                "pi-coding-agent".to_string(),
+            ],
+            harness_kind: HarnessKind::Pi,
+            capabilities: vec![
+                "coding".to_string(),
+                "terminal".to_string(),
+                "workspace".to_string(),
+                "sessions".to_string(),
+            ],
+            description: "Pi coding agent CLI peer".to_string(),
             endpoint: PeerEndpoint::Local,
             permissions: PeerPermissions::default(),
         },
@@ -1139,6 +1172,17 @@ pub enum HarnessTarget {
         alias = "Moonshot"
     )]
     Kimi,
+    #[serde(
+        rename = "pi",
+        alias = "Pi",
+        alias = "pi-code",
+        alias = "pi_code",
+        alias = "pi-agent",
+        alias = "pi_agent",
+        alias = "pi-coding-agent",
+        alias = "pi_coding_agent"
+    )]
+    Pi,
 }
 
 impl fmt::Display for HarnessTarget {
@@ -1154,6 +1198,7 @@ impl fmt::Display for HarnessTarget {
             Self::ZCode => f.write_str("zcode"),
             Self::Qoder => f.write_str("qoder"),
             Self::Kimi => f.write_str("kimi"),
+            Self::Pi => f.write_str("pi"),
         }
     }
 }
@@ -1832,6 +1877,21 @@ elicitation_policy = "deny_all"
                 HarnessKind::Kimi,
                 "kimi",
             ),
+            (
+                &[
+                    "\"pi\"",
+                    "\"Pi\"",
+                    "\"pi-code\"",
+                    "\"pi_code\"",
+                    "\"pi-agent\"",
+                    "\"pi_agent\"",
+                    "\"pi-coding-agent\"",
+                    "\"pi_coding_agent\"",
+                ],
+                HarnessTarget::Pi,
+                HarnessKind::Pi,
+                "pi",
+            ),
         ];
         for (aliases, expected_target, expected_kind, canonical) in buddy_cases {
             for alias in *aliases {
@@ -1861,11 +1921,12 @@ elicitation_policy = "deny_all"
         // CLI skip_permissions support matrix
         assert!(HarnessKind::Qoder.supports_cli_skip_permissions());
         assert!(!HarnessKind::Kimi.supports_cli_skip_permissions());
+        assert!(!HarnessKind::Pi.supports_cli_skip_permissions());
         assert!(!HarnessKind::DshDesktop.supports_cli_skip_permissions());
         assert!(!HarnessKind::Remote.supports_cli_skip_permissions());
 
         let peers = default_peers();
-        assert_eq!(peers.len(), 9);
+        assert_eq!(peers.len(), 10);
         assert_eq!(
             peers.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
             vec![
@@ -1878,6 +1939,7 @@ elicitation_policy = "deny_all"
                 "zcode",
                 "qoder",
                 "kimi",
+                "pi",
             ]
         );
         let chatgpt = peers.iter().find(|p| p.id == "chatgpt").unwrap();
@@ -1926,6 +1988,22 @@ elicitation_policy = "deny_all"
         assert_eq!(kimi.permissions.dispatch_preference, DispatchPreference::AppFirst);
         assert_eq!(
             kimi.capabilities,
+            vec!["coding", "terminal", "workspace", "sessions"]
+        );
+        let pi = peers.iter().find(|p| p.id == "pi").unwrap();
+        assert_eq!(pi.display_name, "Pi");
+        assert_eq!(
+            pi.aliases,
+            vec![
+                "pi-code".to_string(),
+                "pi-agent".to_string(),
+                "pi-coding-agent".to_string(),
+            ]
+        );
+        assert_eq!(pi.harness_kind, HarnessKind::Pi);
+        assert_eq!(pi.permissions.dispatch_preference, DispatchPreference::AppFirst);
+        assert_eq!(
+            pi.capabilities,
             vec!["coding", "terminal", "workspace", "sessions"]
         );
         assert_eq!(

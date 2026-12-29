@@ -104,5 +104,6 @@ export const invalidations = [
   { name: "change text", action: { type: "submit", snapshot: { ...filters, query: "ship" } } },
   { name: "change workspace", action: { type: "submit", snapshot: { ...filters, workspace: "/two" } } },
   { name: "change source", action: { type: "submit", snapshot: { ...filters, source: "kimi" } } },
+  { name: "change Pi source", action: { type: "submit", snapshot: { ...filters, source: "pi" } } },
   { name: "change scope", action: { type: "submit", snapshot: { ...filters, scopeId: 8 } } },
 ] as const;

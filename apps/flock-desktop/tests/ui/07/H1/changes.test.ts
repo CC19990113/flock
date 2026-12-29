@@ -5,6 +5,7 @@ import {
 } from "../../../../src/features/harnesses/changes";
 import { harnessMessages } from "../../../../src/features/harnesses/messages";
 import { validList } from "../../../../src/features/harnesses/useHarnessList";
+import { getHarnessLabel } from "../../../../src/harnesses";
 import { getMessages } from "../../../../src/i18n";
 import type { HarnessTarget, PeerProfile } from "../../../../src/types";
 import { harness, peer } from "../../shared/data";
@@ -16,8 +17,12 @@ const list = [
   { ...harness, id: "dsh_desktop", applied: false },
   { ...harness, id: "qoder", phase2: true },
   { ...harness, id: "kimi", installed: false, applied: false },
+  { ...harness, id: "pi", name: "Pi", installed: false, applied: false },
   { ...harness, id: "external:claude" },
 ];
+const supportedTargets = [
+  "antigravity", "dsh_desktop", "chatgpt", "claude", "grok", "codebuddy_cn", "zcode", "qoder", "kimi", "pi",
+] as const;
 const t = getMessages("en");
 const enable = { action: "skip", id: harness.id, enabled: true } as const;
 const draft = (change: Change, peers = [peer]) =>
@@ -32,13 +37,26 @@ it("preserves an empty list but rejects duplicate IDs, missing flags and broken 
 });
 
 it("never promotes a display alias, future integration or an external source to a write target", () => {
-  for (const id of ["cloud", "remote", "all", "", "external:claude", "other-codex", "unknown"]) {
+  const piAliases = ["pi-code", "pi_code", "pi-agent", "pi_agent", "pi-coding-agent", "pi_coding_agent"];
+  for (const id of ["cloud", "remote", "all", "", "external:claude", "other-codex", "unknown", ...piAliases]) {
     expect(writableTarget({ ...harness, id })).toBeNull();
     expect(integrationRequests({ action: "applyHarness", id }, list)).toEqual([]);
   }
+  expect(writableTarget({ ...harness, id: "pi" })).toBe("pi");
+  for (const alias of piAliases) expect(getHarnessLabel(t, alias)).toBe("Pi");
   expect(writableTarget(list[4])).toBeNull();
   expect(supportsSkip(list[3])).toBe(false);
   expect(supportsSkip(list[5])).toBe(false);
+  expect(supportsSkip(list[6])).toBe(false);
+});
+
+it("keeps all ten supported integration targets writable", () => {
+  expect(supportedTargets).toHaveLength(10);
+  expect(supportedTargets.map(id => writableTarget({ ...harness, id }))).toEqual(supportedTargets);
+  const installed = supportedTargets.map(id => ({ ...harness, id, installed: true, applied: false }));
+  expect(integrationRequests({ action: "applyHarness" }, installed)).toEqual(
+    supportedTargets.map(target => ({ action: "applyHarness", target })),
+  );
 });
 
 it.each([
