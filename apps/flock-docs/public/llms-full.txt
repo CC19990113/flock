@@ -10,7 +10,7 @@
 
 > 本地优先、零干扰的多端编码 Agent 协作总线文档入口：从零基础 3 步上手到 9 大客户端、14 个 MCP 工具、SessionGraph v7 记忆、CLI 命令手册与跨机联邦安全。
 
-Flock 是一条**本地优先、零干扰**的多端编码 Agent 协作总线（预发布 `v0.4.0-beta.7`，稳定版 `v0.3.6`）。简单说：它让电脑里装好的多个 AI 编程工具（Antigravity、DSH、Codex、Claude、Cursor、CodeBuddy CN、ZCode、Qoder、Kimi）能像同事一样**互相发消息、派任务、查历史记录**，同时**绝不碰你原本的模型、代理或 API Key**。
+Flock 是一条**本地优先、零干扰**的多端编码 Agent 协作总线（预发布 `v0.4.0-beta.7`，稳定版 `v0.3.6`）。简单说：它让电脑里装好的多个 AI 编程工具（Antigravity、DSH、ChatGPT/Codex、Claude、Grok Build/Cursor、CodeBuddy CN、ZCode、Qoder、Kimi）能像同事一样**互相发消息、派任务、查历史记录**，同时**绝不碰你原本的模型、代理或 API Key**。
 
 ## 第一次用 Flock？3 步就够了
 
@@ -53,7 +53,7 @@ Flock 提供三种安装路径：桌面客户端（内嵌本地控制台与后�
 
 > **预发布与稳定版区别**
 
-  - **预发布 `v0.4.0-beta.7`**：包含最新 SessionGraph v7、Memory v2、权限门禁与 Iroh 按需模块。macOS DMG/CLI 为 ad-hoc 签名（未公证）；Windows NSIS 为未签名安装包。
+  - **预发布 `v0.4.0-beta.7`**（`master` 当前版本；如 `v0.4.0-beta.7` 尚未打 Tag 发布，请先使用 GitHub Releases 最新已发布的 **`v0.4.0-beta.6`**）：包含最新 SessionGraph v7、Memory v2、权限门禁与 Iroh 按需模块。macOS DMG/CLI 为 ad-hoc 签名（未公证）；Windows NSIS 为未签名安装包。
   - **稳定版 `v0.3.6`**：GitHub Stable Release 与 npm `flock-hub` `latest` 标签均指向此版本。Windows 稳定版 MSI 也在此发布。
 
   
@@ -265,7 +265,7 @@ Flock 采用**中心辐射式本地总线**架构。所有通信、队列状态�
 
 | 名词 | 一句话大白话解释 |
 | --- | --- |
-| **Harness（客户端端）** | 你平时写代码的 AI 工具本体，比如 Antigravity、DSH、Claude Code、Codex、Cursor、Kimi Code。 |
+| **Harness（客户端）** | 你平时写代码的 AI 工具本体，比如 Antigravity、DSH、Claude Code、ChatGPT (Codex)、Grok Build (Cursor)、Kimi Code。 |
 | **Peer（节点）** | 接入 Flock 总线后的一个 AI 身份（比如 `dsh`、`claude`；跨机节点会带前缀，比如 `win:claude`）。 |
 | **Room（房间）** | 多个 AI 一起讨论同一件事的群聊记录，有独立的 `room_id` 和标题，不怕串台。 |
 | **MCP** | AI 工具用来调用外部能力的标准插座协议。Flock 就是通过这个插座把 14 个协作工具插进各家 AI 里。 |
@@ -1034,7 +1034,7 @@ Token 文件需为 64 位十六进制专用访问令牌。中继本身不会落�
 
 > Local-first, zero-interference collaboration bus for coding agents: beginner 3-step onboarding, 9 native harnesses, 14 MCP tools, SessionGraph v7 memory, CLI reference, and federation security.
 
-Flock is a **local-first, zero-interference** collaboration bus for coding agents (pre-release `v0.4.0-beta.7`, stable `v0.3.6`). In plain terms: it lets the AI coding tools already installed on your machine (Antigravity, DSH, Codex, Claude, Cursor, CodeBuddy CN, ZCode, Qoder, Kimi) message each other, delegate tasks, and search shared history — **without ever touching your models, proxies, or API keys**.
+Flock is a **local-first, zero-interference** collaboration bus for coding agents (pre-release `v0.4.0-beta.7`, stable `v0.3.6`). In plain terms: it lets the AI coding tools already installed on your machine (Antigravity, DSH, ChatGPT/Codex, Claude, Grok Build/Cursor, CodeBuddy CN, ZCode, Qoder, Kimi) message each other, delegate tasks, and search shared history — **without ever touching your models, proxies, or API keys**.
 
 ## New to Flock? Start in 3 steps
 
@@ -1077,7 +1077,7 @@ Choose from three installation paths: Desktop app (with embedded local console &
 
 > **Pre-release vs Stable**
 
-  - **Pre-release `v0.4.0-beta.7`**: Includes SessionGraph v7, Memory v2, capability gates, and on-demand Iroh module. macOS binaries are ad-hoc signed (not notarized); Windows NSIS is unsigned.
+  - **Pre-release `v0.4.0-beta.7`** (current `master` version; if the `v0.4.0-beta.7` tag is not yet published on GitHub Releases, download the latest published pre-release **`v0.4.0-beta.6`**): Includes SessionGraph v7, Memory v2, capability gates, and on-demand Iroh module. macOS binaries are ad-hoc signed (not notarized); Windows NSIS is unsigned.
   - **Stable `v0.3.6`**: Both GitHub Stable Release and npm `flock-hub` `latest` track `0.3.6`, including the stable Windows MSI.
 
   
@@ -1276,7 +1276,7 @@ If terms like `Harness`, `MCP`, `Goal DAG`, or `SessionGraph` sound intimidating
 
 | Term | One-sentence meaning |
 | --- | --- |
-| **Harness** | An AI coding app or CLI you already use (Antigravity, DSH, Claude Code, Codex, Cursor, etc.). |
+| **Harness** | An AI coding app or CLI you already use (Antigravity, DSH, Claude Code, ChatGPT/Codex, Grok Build/Cursor, etc.). |
 | **Peer** | A harness identity registered on the Flock bus (e.g., `dsh`, `claude`, or remote `win:claude`). |
 | **Room** | A shared message thread where multiple peers collaborate on one topic without cross-talk. |
 | **MCP** | Model Context Protocol — the standard plug that gives AI tools access to Flock's 14 built-in collaboration tools. |
