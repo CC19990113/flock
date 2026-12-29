@@ -49,6 +49,7 @@ export type SessionStrategy =
 export interface TargetRoute {
   peer_id: string;
   session_strategy: SessionStrategy;
+  model?: string;
 }
 
 export interface CreateWorktreePayload {
@@ -261,6 +262,7 @@ export function buildTargetRoutes(
   targetPeerIds: readonly string[],
   room: Room,
   overrides: Readonly<Record<string, SessionStrategy | undefined>> = {},
+  modelOverrides: Readonly<Record<string, string | undefined>> = {},
 ): TargetRoute[] {
   const peerIds = uniquePeerIds(targetPeerIds);
   return peerIds.map(peer_id => {
@@ -278,7 +280,12 @@ export function buildTargetRoutes(
           ? { kind: "new", cwd }
           : { kind: "auto" };
     }
-    return { peer_id, session_strategy };
+    const model = normalized(modelOverrides[peer_id]);
+    return {
+      peer_id,
+      session_strategy,
+      ...(model ? { model } : {}),
+    };
   });
 }
 

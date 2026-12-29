@@ -130,6 +130,56 @@ export interface Messages {
     cloudOptInBadge: string;
     cloudOptInSavedToast: string;
     cloudOptInFailedToast: string;
+    unknownSender: string;
+    systemSender: string;
+    filterRoomsPlaceholder: string;
+    clearRoomFilter: string;
+    sortRoomsLabel: string;
+    sortRecent: string;
+    sortTitle: string;
+    sortMembers: string;
+    filterAll: string;
+    filterActive: string;
+    filterArchived: string;
+    roomSearchNoMatches: string;
+    toggleInspector: string;
+    inspectorTitle: string;
+    inspectorOverview: string;
+    inspectorWorkspace: string;
+    inspectorParticipants: string;
+    inspectorNoMembers: string;
+    inspectorAddPeer: string;
+    inspectorRemovePeer: string;
+    inspectorDangerZone: string;
+    inspectorNoCwd: string;
+    inspectorNoWorktree: string;
+    inspectorOnline: string;
+    inspectorBusy: string;
+    inspectorOffline: string;
+    inspectorRemote: string;
+    inspectorCloud: string;
+    toggleMessageSearch: string;
+    copyMessage: string;
+    copiedMessageToast: string;
+    expandMessage: string;
+    collapseMessage: string;
+    longMessageHint: string;
+    newMessagesCount: string;
+    todayLabel: string;
+    yesterdayLabel: string;
+    unreadBadge: string;
+    queuedDeliveriesBar: string;
+    queuedDeliveriesCount: string;
+    emptySelectRoom: string;
+    emptySelectRoomHint: string;
+    emptyTimelineHint: string;
+    jumpToQuoted: string;
+    membersCount: string;
+    modelOverrideLabel: string;
+    modelOverridePlaceholder: string;
+    kpiMessages: string;
+    kpiPeers: string;
+    kpiQueued: string;
     workRecord: {
       toggle: string;
       liveLabel: string;
@@ -1679,6 +1729,56 @@ const EN_MESSAGES: Messages = {
     cloudOptInBadge: "Cloud {count}",
     cloudOptInSavedToast: "Updated cloud opt-in for this room.",
     cloudOptInFailedToast: "Failed to update cloud opt-in: {error}",
+    unknownSender: "Unknown sender",
+    systemSender: "System",
+    filterRoomsPlaceholder: "Filter rooms...",
+    clearRoomFilter: "Clear filter",
+    sortRoomsLabel: "Sort rooms",
+    sortRecent: "Recent",
+    sortTitle: "Title",
+    sortMembers: "Members",
+    filterAll: "All",
+    filterActive: "Active",
+    filterArchived: "Archived",
+    roomSearchNoMatches: "No rooms match \"{query}\".",
+    toggleInspector: "Room details",
+    inspectorTitle: "Room Inspector",
+    inspectorOverview: "Overview",
+    inspectorWorkspace: "Workspace",
+    inspectorParticipants: "Participants ({count})",
+    inspectorNoMembers: "No members assigned yet.",
+    inspectorAddPeer: "Add peer",
+    inspectorRemovePeer: "Remove {peer}",
+    inspectorDangerZone: "Room Actions",
+    inspectorNoCwd: "No default workspace path",
+    inspectorNoWorktree: "Shared workspace (no worktree)",
+    inspectorOnline: "Online",
+    inspectorBusy: "Busy",
+    inspectorOffline: "Offline",
+    inspectorRemote: "Remote",
+    inspectorCloud: "Cloud",
+    toggleMessageSearch: "Search messages",
+    copyMessage: "Copy",
+    copiedMessageToast: "Copied message to clipboard",
+    expandMessage: "Show full message ({lines} lines)",
+    collapseMessage: "Collapse message",
+    longMessageHint: "Long output folded",
+    newMessagesCount: "{count} new",
+    todayLabel: "Today",
+    yesterdayLabel: "Yesterday",
+    unreadBadge: "{count} unread",
+    queuedDeliveriesBar: "Deliveries in flight",
+    queuedDeliveriesCount: "{count} active",
+    emptySelectRoom: "Select a collaboration room",
+    emptySelectRoomHint: "Choose a room on the left or start a new multi-agent chat.",
+    emptyTimelineHint: "Mention @peer below or write to all room members to start collaborating.",
+    jumpToQuoted: "Jump to quoted message",
+    membersCount: "{count} members",
+    modelOverrideLabel: "Model override",
+    modelOverridePlaceholder: "Optional model ID",
+    kpiMessages: "Messages",
+    kpiPeers: "Peers",
+    kpiQueued: "Queued",
     workRecord: {
       toggle: "Work log",
       liveLabel: "Working trace",
@@ -3598,6 +3698,56 @@ const ZH_MESSAGES: Messages = {
     cloudOptInBadge: "云端 {count}",
     cloudOptInSavedToast: "已更新当前房间的云端授权。",
     cloudOptInFailedToast: "更新云端授权失败：{error}",
+    unknownSender: "未知发信人",
+    systemSender: "系统",
+    filterRoomsPlaceholder: "筛选房间...",
+    clearRoomFilter: "清空筛选",
+    sortRoomsLabel: "房间排序",
+    sortRecent: "最近活跃",
+    sortTitle: "名称",
+    sortMembers: "成员数",
+    filterAll: "全部",
+    filterActive: "活跃",
+    filterArchived: "已归档",
+    roomSearchNoMatches: "未找到匹配「{query}」的房间。",
+    toggleInspector: "房间详情",
+    inspectorTitle: "房间信息",
+    inspectorOverview: "概览",
+    inspectorWorkspace: "工作区",
+    inspectorParticipants: "参与者 ({count})",
+    inspectorNoMembers: "暂未指定成员。",
+    inspectorAddPeer: "添加成员",
+    inspectorRemovePeer: "移除 {peer}",
+    inspectorDangerZone: "房间操作",
+    inspectorNoCwd: "未设置默认工作区路径",
+    inspectorNoWorktree: "共享工作区（未绑定 Worktree）",
+    inspectorOnline: "在线",
+    inspectorBusy: "忙碌",
+    inspectorOffline: "离线",
+    inspectorRemote: "远程",
+    inspectorCloud: "云端",
+    toggleMessageSearch: "搜索消息",
+    copyMessage: "复制",
+    copiedMessageToast: "已复制消息内容",
+    expandMessage: "展开完整内容（共 {lines} 行）",
+    collapseMessage: "收起内容",
+    longMessageHint: "长内容已折叠",
+    newMessagesCount: "{count} 条新消息",
+    todayLabel: "今天",
+    yesterdayLabel: "昨天",
+    unreadBadge: "{count} 未读",
+    queuedDeliveriesBar: "投递队列处理中",
+    queuedDeliveriesCount: "{count} 进行中",
+    emptySelectRoom: "选择一个协作房间",
+    emptySelectRoomHint: "从左侧选择房间，或点击「新建聊天」发起多 Agent 协作。",
+    emptyTimelineHint: "在下方输入消息或使用 @成员 即可开始协作对话。",
+    jumpToQuoted: "跳转到引用消息",
+    membersCount: "{count} 位成员",
+    modelOverrideLabel: "模型覆写",
+    modelOverridePlaceholder: "可选 model ID",
+    kpiMessages: "消息",
+    kpiPeers: "成员",
+    kpiQueued: "队列",
     workRecord: {
       toggle: "工作记录",
       liveLabel: "执行轨迹",

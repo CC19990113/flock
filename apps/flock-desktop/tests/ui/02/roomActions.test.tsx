@@ -261,7 +261,8 @@ it("aborts obsolete searches on filter and room change without clearing the curr
   const search = vi.spyOn(api, "searchMessages").mockReturnValueOnce(old.promise)
     .mockReturnValueOnce(scoped.promise).mockRejectedValueOnce(new Error("current failure"));
   const submit = () => ui.fire(ui.nodes("form")[0], "submit");
-  await ui.change(ui.nodes("input")[0], "review");
+  const searchInput = () => ui.nodes("form")[0].all().find(n => n.tagName === "INPUT")!;
+  await ui.change(searchInput(), "review");
   await submit();
   await ui.fire(ui.button("current"));
   expect(search.mock.calls[0][3]?.signal?.aborted).toBe(true);
