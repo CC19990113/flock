@@ -133,6 +133,7 @@ export function GoalDagMinimap({ graph, statuses, selectedId, viewport, scale }:
           ))}
         </g>
         <rect className="goal-dag-mini-frame"
+          rx={4} ry={4}
           x={frame.x * width} y={frame.y * height} width={frame.width * width} height={frame.height * height} />
       </svg>
     </div>

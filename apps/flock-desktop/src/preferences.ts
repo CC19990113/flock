@@ -1,6 +1,7 @@
 import { isTauriEnv } from "./api";
 
 export type ThemeMode = "system" | "light" | "dark";
+export type ThemeTransitionOrigin = { x: number; y: number };
 export type ResolvedTheme = "light" | "dark";
 export type UiStyleId = "instrument" | "graphite" | "ledger";
 export type Density = "compact" | "comfortable";

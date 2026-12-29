@@ -23,6 +23,7 @@
   background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-card);
+  box-shadow: var(--shadow-sm);
 }
 
 .row,
@@ -91,16 +92,16 @@
   gap: var(--space-8);
   background: var(--bg-subtle);
   padding: var(--space-12);
-  border-radius: var(--radius-btn);
+  border-radius: 10px;
   border: 1px solid var(--border-subtle);
 }
 
 .secret {
   color: var(--text-primary);
-  padding: var(--space-8);
+  padding: var(--space-8) var(--space-12);
   background: var(--bg-surface);
   border: 1px solid var(--border-strong);
-  border-radius: var(--radius-btn);
+  border-radius: 10px;
   user-select: all;
 }
 

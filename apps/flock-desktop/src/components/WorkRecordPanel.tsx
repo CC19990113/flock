@@ -88,6 +88,12 @@ const RecordDetails: React.FC<WorkRecordPanelProps> = ({
       open={expanded}
       onOpenChange={setExpanded}
       className={`work-record ${streaming ? "is-live" : ""}`}
+      style={{
+        borderRadius: "var(--radius-card)",
+        borderColor: streaming ? "var(--accent)" : "var(--border-subtle)",
+        background: "var(--bg-elevated)",
+        boxShadow: "var(--shadow-sm)",
+      }}
     >
       <Collapsible.Trigger asChild>
         <button type="button" className="work-record-toggle">

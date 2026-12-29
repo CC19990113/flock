@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { Compass, Ellipsis, PanelLeftClose, PanelLeftOpen, PauseCircle, PlayCircle } from "lucide-react";
+import { useState, type MouseEvent } from "react";
+import { BookOpen, Compass, Ellipsis, Moon, PanelLeftClose, PanelLeftOpen, PauseCircle, PlayCircle, Sun } from "lucide-react";
 import { Popover } from "radix-ui";
 import { UiTooltip } from "../components/ui/Tooltip";
 import { formatUptime } from "../api";
@@ -17,12 +17,19 @@ import styles from "./shell.module.css";
 type TitleProps = ShellProps & { workspace: boolean; collapsed: boolean; toggle: () => void };
 
 export function TitleBar({ model, workspace, collapsed, toggle }: TitleProps) {
-  const { t, resolvedLocale, reducedMotion } = usePreferences();
+  const {
+    t,
+    resolvedLocale,
+    reducedMotion,
+    resolvedTheme = "light",
+    updatePreferences,
+    setThemeWithTransition,
+  } = usePreferences();
   const labels = shellMessages[resolvedLocale];
   const [more, setMore] = useState(false);
   const { health, online, paused, uptimeSecs, peersOnlineCount, visiblePeers, activeTab,
     isMacTauri, tauriEnv, sgRun, handleOpenWizard, setOnboardingOpen,
-    handleTogglePause, togglingPause } = model;
+    handleTogglePause, togglingPause, handleOpenExternalUrl } = model;
   const foreground = useForeground();
   const run = sgRun ?? { active: model.sgSyncing, progress: model.sgProgress };
   const sync = selectProgress({ syncing: run.active, progress: run.progress }, {
@@ -36,6 +43,56 @@ export function TitleBar({ model, workspace, collapsed, toggle }: TitleProps) {
   const toggleName = collapsed ? t.app.expandSidebar : t.app.collapseSidebar;
   const connection = online ? paused ? t.app.daemonPaused : t.app.daemonOnline : t.app.daemonOffline;
   const peerCount = fmt(t.app.onlineCount, { online: peersOnlineCount, total: visiblePeers.length });
+  const docsUrl = resolvedLocale === "zh-CN"
+    ? "https://cc19990113.github.io/flock/docs/"
+    : "https://cc19990113.github.io/flock/docs/en/";
+  const isDark = resolvedTheme === "dark";
+  const nextTheme = isDark ? "light" : "dark";
+  const themeLabel = isDark ? labels.switchToLight : labels.switchToDark;
+  const handleToggleTheme = (event: MouseEvent<HTMLButtonElement>) => {
+    const rect = event.currentTarget.getBoundingClientRect?.();
+    const origin = rect
+      ? { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }
+      : undefined;
+    if (typeof setThemeWithTransition === "function") {
+      setThemeWithTransition(nextTheme, origin);
+    } else {
+      updatePreferences?.({ theme: nextTheme });
+    }
+  };
+  const handleDocsClick = (event: MouseEvent<HTMLAnchorElement>) => {
+    if (typeof handleOpenExternalUrl === "function") {
+      event.preventDefault();
+      void handleOpenExternalUrl(docsUrl);
+    }
+  };
+  const docsLink = (
+    <UiTooltip content={labels.docsTitle} side="bottom">
+      <a
+        className={workspace ? styles.docsLink : "btn btn-sm"}
+        href={docsUrl}
+        target="_blank"
+        rel="noreferrer"
+        aria-label={labels.docsTitle}
+        onClick={handleDocsClick}
+      >
+        <BookOpen size={14} aria-hidden />
+        <span className={workspace ? styles.docsLinkLabel : undefined}>{labels.docs}</span>
+      </a>
+    </UiTooltip>
+  );
+  const themeToggle = (
+    <UiTooltip content={themeLabel} side="bottom">
+      <button
+        type="button"
+        className={workspace ? styles.themeToggle : "sidebar-toggle-btn"}
+        aria-label={themeLabel}
+        onClick={handleToggleTheme}
+      >
+        {isDark ? <Sun size={15} aria-hidden /> : <Moon size={15} aria-hidden />}
+      </button>
+    </UiTooltip>
+  );
   const guide = (
     <button className={workspace ? styles.menuAction : "btn btn-sm"} type="button"
       onClick={() => { setMore(false); setOnboardingOpen(true); }}>
@@ -57,7 +114,14 @@ export function TitleBar({ model, workspace, collapsed, toggle }: TitleProps) {
           </div>
           {(!collapsed || workspace) && (
             <div className="brand-text" data-tauri-drag-region={drag}>
-              <div className="brand-title" data-tauri-drag-region={drag}>Flock</div>
+              <div className={workspace ? styles.brandRow : undefined} data-tauri-drag-region={drag}>
+                <div className="brand-title" data-tauri-drag-region={drag}>Flock</div>
+                {workspace && health?.version && (
+                  <span className={styles.versionPill} data-tauri-drag-region={drag}>
+                    v{health.version}
+                  </span>
+                )}
+              </div>
               {!workspace && <div className="brand-sub" data-tauri-drag-region={drag}>
                 {health?.version ? `v${health.version}` : t.app.brandFallbackSub}
               </div>}
@@ -87,6 +151,8 @@ export function TitleBar({ model, workspace, collapsed, toggle }: TitleProps) {
           {workspace ? connection : peerCount}
         </span>
         <Queue model={model} />
+        {docsLink}
+        {themeToggle}
         {!workspace && guide}
         <UiTooltip content={t.app.killSwitchTooltip} side="bottom">
           <button type="button" className={`btn btn-sm btn-kill ${paused ? "paused" : ""}`}

@@ -1,7 +1,10 @@
 .panel {
   width: min(100%, 760px);
   max-height: 100%;
-  border-radius: var(--radius-card);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-card, 16px);
+  background: var(--bg-surface, var(--bg-subtle));
+  box-shadow: var(--shadow-md, 0 16px 42px rgba(0, 0, 0, 0.08));
 }
 
 .guide {
@@ -9,6 +12,43 @@
   min-width: 0;
   scroll-margin-block-start: var(--space-16);
   overflow-wrap: anywhere;
+}
+
+.safetyStrip {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-8, 8px);
+  min-width: 0;
+  margin-block: var(--space-12, 12px) 0;
+  padding: var(--space-8, 8px) var(--space-12, 12px);
+  border: 1px solid color-mix(in srgb, var(--green, #05875a) 26%, var(--border-subtle));
+  border-radius: var(--radius-card, 16px);
+  background: var(--green-soft, rgba(5, 135, 90, 0.1));
+  color: var(--text-secondary, #424245);
+  font-size: var(--text-sm, 13px);
+  line-height: var(--line-height-sm, 1.45);
+  overflow-wrap: anywhere;
+}
+
+.safetyIcon {
+  flex: none;
+  margin-top: 1px;
+  color: var(--green, #05875a);
+}
+
+.safetyContent {
+  display: grid;
+  min-width: 0;
+  gap: 4px;
+}
+
+.safetyCopy {
+  color: var(--text-primary, #1d1d1f);
+  font-weight: 650;
+}
+
+.safetyDetail {
+  color: var(--text-secondary, #424245);
 }
 
 .guide [role="tab"] {
@@ -35,9 +75,9 @@
   place-items: center;
   width: 44px;
   height: 44px;
-  background: var(--accent-soft);
-  color: var(--accent);
-  border-radius: var(--radius-card);
+  background: var(--accent-soft, rgba(0, 113, 227, 0.09));
+  color: var(--accent, #0071e3);
+  border-radius: var(--radius-card, 16px);
 }
 
 .intro h2 {
@@ -54,8 +94,33 @@
 .points {
   margin: 0;
   padding-inline: var(--space-16);
-  border-radius: var(--radius-card);
-  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle, rgba(0, 0, 0, 0.07));
+  border-radius: var(--radius-card, 16px);
+  background: var(--bg-elevated, var(--bg-subtle));
+  box-shadow: var(--shadow-sm, 0 2px 12px rgba(0, 0, 0, 0.04));
+}
+
+.docsLink {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 10px;
+  border-radius: 9999px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--accent, #0071e3);
+  font-size: var(--text-xs, 12px);
+  font-weight: 550;
+  text-decoration: none;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  transition: background 140ms ease, border-color 140ms ease;
+}
+
+.docsLink:hover,
+.docsLink:focus-visible {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 32%, var(--border-subtle));
 }
 
 .points > div {
@@ -94,6 +159,15 @@
 
 .footer {
   width: 100%;
+  align-items: flex-start;
+}
+
+.footerLinks {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-8, 8px);
+  min-width: 0;
 }
 
 .hint {

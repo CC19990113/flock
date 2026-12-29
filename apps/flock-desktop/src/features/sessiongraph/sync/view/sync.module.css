@@ -44,7 +44,7 @@
 .log { font-family: var(--font-mono); }
 .error,
 .warning {
-  border-radius: var(--radius-btn);
+  border-radius: 10px;
   padding: var(--space-12);
   white-space: pre-wrap;
 }
@@ -56,7 +56,9 @@
 .sources,
 .disclosure {
   border-radius: var(--radius-card);
-  border: 1px solid var(--border-strong);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-sm);
 }
 
 .source {
@@ -84,8 +86,9 @@
   gap: var(--space-12);
   margin: 0;
   border-radius: var(--radius-card);
-  background: var(--bg-subtle);
-  padding: var(--space-12);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  padding: var(--space-12) var(--space-16);
 }
 
 .metrics dd { font-weight: 600; margin: var(--space-4) 0 0; }
@@ -119,9 +122,10 @@
   overflow: auto;
   overscroll-behavior: contain;
   background: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
   font-size: var(--text-sm);
   line-height: var(--line-height-sm);
-  border-radius: var(--radius-btn);
+  border-radius: 10px;
   padding: var(--space-12);
   white-space: pre-wrap;
   user-select: text;

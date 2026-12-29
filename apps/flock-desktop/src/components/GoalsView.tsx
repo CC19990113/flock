@@ -1,6 +1,7 @@
 import React, { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
+  BookOpen,
   Check,
   ChevronDown,
   ChevronRight,
@@ -46,6 +47,12 @@ function formatDisplayPath(raw: string): string {
 
 function formatDisplayLockKey(raw: string): string {
   return raw.replace(/workspace:\\\\\?\\UNC\\/g, "workspace:\\\\").replace(/workspace:\\\\\?\\([A-Za-z]:)/g, "workspace:$1");
+}
+
+function goalDagDocsUrl(locale: string): string {
+  return locale.startsWith("zh")
+    ? "https://cc19990113.github.io/flock/docs/tools/goal-dag/"
+    : "https://cc19990113.github.io/flock/docs/en/tools/goal-dag/";
 }
 
 interface GoalsViewProps {
@@ -421,8 +428,10 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
           className="card"
           style={{
             padding: 0,
+            borderRadius: "var(--radius-card)",
             borderColor: "var(--amber)",
             background: "var(--amber-soft)",
+            boxShadow: "var(--shadow-sm)",
             maxHeight: attentionCollapsed ? undefined : "min(36vh, 320px)",
             overflowY: attentionCollapsed ? "hidden" : "auto",
             flexShrink: 0,
@@ -477,8 +486,11 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                   key={item.key}
                   className="card"
                   style={{
-                    padding: 10,
-                    background: "var(--bg-elevated)",
+                    padding: 12,
+                    borderRadius: "var(--radius-card)",
+                    border: "1px solid var(--border-subtle)",
+                    background: "var(--bg-surface)",
+                    boxShadow: "var(--shadow-sm)",
                     display: "flex",
                     flexDirection: "column",
                     gap: 8,
@@ -507,6 +519,20 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                           ? t.goals.statuses.pending_approval
                           : t.goals.taskStatuses[kind]}
                       </span>
+                      {(kind === "pending_approval" || kind === "needs_review") && (
+                        <span
+                          className="pill slate"
+                          title={
+                            resolvedLocale.startsWith("zh")
+                              ? "approve / skip_verify 仅限人类执行"
+                              : "approve / skip_verify are human-only gates"
+                          }
+                          style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
+                        >
+                          <ShieldCheck size={11} aria-hidden="true" />
+                          {resolvedLocale.startsWith("zh") ? "仅限人类审批" : "Human gate"}
+                        </span>
+                      )}
                       <button
                         type="button"
                         style={{
@@ -757,6 +783,16 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
               >
                 <Target size={22} style={{ marginBottom: 8, opacity: 0.5 }} />
                 <div>{t.goals.emptyList}</div>
+                <a
+                  href={goalDagDocsUrl(resolvedLocale)}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="goal-dag-docs-link"
+                  style={{ marginTop: 10 }}
+                >
+                  <BookOpen size={12} aria-hidden="true" />
+                  <span>{resolvedLocale.startsWith("zh") ? "Goal DAG 文档" : "Goal DAG Docs"}</span>
+                </a>
               </div>
             ) : (
               filteredGoals.map((d, index) => {
@@ -782,14 +818,16 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                     onClick={() => onSelectGoal(d.goal.id)}
                     style={{
                       textAlign: "left",
-                      padding: 10,
-                      borderRadius: 10,
+                      padding: 11,
+                      borderRadius: 12,
                       border: `1px solid ${active ? "var(--accent)" : "var(--border-subtle)"}`,
                       background: active ? "var(--accent-soft)" : "var(--bg-elevated)",
+                      boxShadow: active ? "var(--shadow-sm)" : "none",
                       cursor: "pointer",
                       display: "flex",
                       flexDirection: "column",
                       gap: 6,
+                      transition: "background-color 140ms ease, border-color 140ms ease, box-shadow 140ms ease",
                     }}
                   >
                     <div
@@ -894,6 +932,16 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                       {t.goals.statuses[selectedDetail.goal.status] ??
                         selectedDetail.goal.status}
                     </span>
+                    <a
+                      href={goalDagDocsUrl(resolvedLocale)}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="goal-dag-docs-link"
+                      title={resolvedLocale.startsWith("zh") ? "查看 Goal DAG 多端任务编排文档" : "Open Goal DAG orchestration docs"}
+                    >
+                      <BookOpen size={12} aria-hidden="true" />
+                      <span>{resolvedLocale.startsWith("zh") ? "DAG 文档" : "DAG Docs"}</span>
+                    </a>
                   </div>
                   <div
                     className="mono"
@@ -1086,9 +1134,10 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                       className={`goal-task-card${selectedTaskId === id ? " selected" : ""}`}
                       style={{
                         padding: 12,
-                        borderRadius: 10,
-                        border: "1px solid var(--border-subtle)",
+                        borderRadius: "var(--radius-card)",
+                        border: `1px solid ${status === "needs_review" ? "var(--purple)" : status === "approval" ? "var(--amber)" : "var(--border-subtle)"}`,
                         background: "var(--bg-elevated)",
+                        boxShadow: "var(--shadow-sm)",
                         display: "flex",
                         flexDirection: "column",
                         gap: 8,
@@ -1132,32 +1181,47 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                         style={{
                           display: "flex",
                           alignItems: "center",
-                          gap: 8,
+                          gap: 6,
                           flexWrap: "wrap",
                           fontSize: "var(--text-xs)",
                           color: "var(--text-muted)",
                         }}
                       >
                         {task.blocked_by.length > 0 && (
-                          <span>
-                            {t.goals.blockedByLabel}:{" "}
+                          <span
+                            className="pill slate"
+                            title={`${t.goals.blockedByLabel} (blocked_by): ${task.blocked_by.join(", ")}`}
+                            style={{ fontWeight: 500 }}
+                          >
+                            {`${t.goals.blockedByLabel} (blocked_by): `}
                             <span className="mono">{task.blocked_by.join(", ")}</span>
                           </span>
                         )}
                         {task.lock_key && (
-                          <span>
-                            {t.goals.lockLabel}:{" "}
+                          <span
+                            className="pill slate"
+                            title={`${t.goals.lockLabel} (lock_key): ${formatDisplayLockKey(task.lock_key)}`}
+                            style={{ fontWeight: 500 }}
+                          >
+                            {`${t.goals.lockLabel} (lock_key): `}
                             <span className="mono">{formatDisplayLockKey(task.lock_key)}</span>
                           </span>
                         )}
                         {task.workspace_path && (
-                          <span>
+                          <span className="pill slate" style={{ fontWeight: 500 }}>
                             {t.goals.taskWorkspaceLabel}:{" "}
                             <span className="mono">{formatDisplayPath(task.workspace_path)}</span>
                           </span>
                         )}
                         {task.verify_cmd && (
-                          <span className="mono">{resolvedLocale === "zh-CN" ? "验证命令" : "verify"}: `{task.verify_cmd}`</span>
+                          <span
+                            className="pill slate"
+                            title={`${resolvedLocale.startsWith("zh") ? "验证命令" : "Verify"} (verify_cmd): ${task.verify_cmd}`}
+                            style={{ fontWeight: 500 }}
+                          >
+                            {`${resolvedLocale.startsWith("zh") ? "验证命令" : "Verify"} (verify_cmd): `}
+                            <span className="mono">{task.verify_cmd}</span>
+                          </span>
                         )}
                         {task.attempt > 0 && (
                           <span>{t.goals.attemptLabel}: {task.attempt}</span>

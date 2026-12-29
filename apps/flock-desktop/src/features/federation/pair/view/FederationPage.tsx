@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { Cloud, HardDrive, Laptop, RefreshCw, Settings2 } from "lucide-react";
+import { Cloud, ExternalLink, HardDrive, Laptop, RefreshCw, Settings2 } from "lucide-react";
 import { Badge, Button, Tabs, Toolbar } from "../../../../components/ui";
 import { usePreferences } from "../../../../PreferencesContext";
 import { useDesktop } from "../../../../runtime";
@@ -58,12 +58,25 @@ export function FederationBoundary({ props, children }: {
 
 export function ConnectionSummary({ c }: { c: Controller }) {
   const { status: s, f } = c;
+  const { resolvedLocale } = usePreferences();
+  const zh = resolvedLocale === "zh-CN";
   return <Toolbar aria-label={c.m.local} className={styles.line}>
     <strong className={styles.grow}>{s.config.display_name}</strong>
     <Badge tone={s.config.enabled ? "success" : "neutral"}>{s.config.enabled ? f.statusEnabledBadge : f.statusDisabledBadge}</Badge>
     <Badge tone={s.iroh_online ? "success" : "neutral"}>
       {s.iroh_online ? f.irohOnlineBadge : s.iroh_module_installed ? f.irohOfflineBadge : f.irohNotInstalledBadge}
     </Badge>
+    <a
+      className={styles.docsLink}
+      href={zh
+        ? "https://cc19990113.github.io/flock/docs/federation/iroh-and-relay/"
+        : "https://cc19990113.github.io/flock/docs/en/federation/iroh-and-relay/"}
+      target="_blank"
+      rel="noreferrer"
+    >
+      <ExternalLink size={12} aria-hidden />
+      <span>{zh ? "Iroh 与盲中继文档" : "Iroh & Relay Docs"}</span>
+    </a>
     <Button disabled={c.blocked} busy={c.refreshing} onClick={() => void c.refresh()}>
       <RefreshCw size={15} aria-hidden />{f.refreshBtn}
     </Button>

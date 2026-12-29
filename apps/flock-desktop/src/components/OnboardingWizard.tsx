@@ -2,6 +2,7 @@ import React, { useLayoutEffect, useRef, useState } from "react";
 import {
   ArrowLeft,
   ArrowRight,
+  BookOpen,
   Check,
   Compass,
   Globe,
@@ -18,7 +19,8 @@ import { fmt } from "../i18n";
 import { usePreferences } from "../PreferencesContext";
 import { displayCount, guideStep, moveStep, type ExitReason } from "../features/onboarding/model";
 import { useGuideExit } from "../features/onboarding/useGuideExit";
-import { onboardingMessages } from "../features/onboarding/messages";
+import { onboardingFaqUrl, onboardingMessages } from "../features/onboarding/messages";
+import styles from "../features/onboarding/Onboarding.module.css";
 import { ModalDialog } from "./ui/Dialog";
 
 export type OnboardingJumpTab =
@@ -52,6 +54,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
   const { t, resolvedLocale } = usePreferences();
   const ob = t.onboarding;
   const copy = onboardingMessages[resolvedLocale];
+  const docsFaqUrl = onboardingFaqUrl(resolvedLocale);
   const total = ob.steps.length;
   const initial = guideStep(null, resumeStep, total);
   const [step, setStep] = useState(initial);
@@ -131,12 +134,15 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
             ))}
           </div>
 
-          <div className="onboarding-callout">
+          <div className={`onboarding-callout ${styles.safetyStrip}`} role="note">
             <ShieldCheck
               size={15}
-              style={{ color: "var(--green)", flexShrink: 0, marginTop: 1 }}
+              className={styles.safetyIcon}
             />
-            <span>{s.zeroInterference}</span>
+            <div className={styles.safetyContent}>
+              <span className={styles.safetyCopy}>{copy.zeroInterferenceBadge}</span>
+              <span className={styles.safetyDetail}>{s.zeroInterference}</span>
+            </div>
           </div>
         </>
       );
@@ -351,7 +357,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
         if (!next) leave("dismiss");
       }}
       ariaLabel={ob.dialogAria}
-      panelClassName="onboarding-panel"
+      panelClassName={`${styles.panel} onboarding-panel`}
       title={
         <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
           <span className="pill green">{ob.badge}</span>
@@ -361,11 +367,22 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
         </div>
       }
       footer={
-        <div className="onboarding-footer">
-          <button type="button" className="btn btn-sm" onClick={() => leave("skip")}>
-            {ob.skipBtn}
-          </button>
-          <div className="onboarding-footer-actions">
+        <div className={`onboarding-footer ${styles.footer}`}>
+          <div className={styles.footerLinks}>
+            <button type="button" className="btn btn-sm" onClick={() => leave("skip")}>
+              {ob.skipBtn}
+            </button>
+            <a
+              href={docsFaqUrl}
+              target="_blank"
+              rel="noreferrer"
+              className={`${styles.docsLink} pill slate`}
+            >
+              <BookOpen size={11} aria-hidden="true" />
+              {copy.docsFaqLabel}
+            </a>
+          </div>
+          <div className={`onboarding-footer-actions ${styles.controls}`}>
             {!isFirst && (
               <button
                 type="button"

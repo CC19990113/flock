@@ -1,5 +1,6 @@
 import {
   ArrowUpRight,
+  BookOpen,
   Check,
   Cloud,
   ExternalLink,
@@ -42,6 +43,7 @@ import {
 } from "../../../components/ui";
 import { normalizeProfile, useRosterEditor } from "./useRosterEditor";
 import { RosterLeaveDialog } from "./RosterLeaveDialog";
+import { getRosterDocsOverviewUrl, getRosterViewMessages } from "./messages";
 import styles from "./RosterPage.module.css";
 
 export interface RosterPageProps {
@@ -67,6 +69,12 @@ function statusTone(peer: PeerStatusSummary): "success" | "warning" | "neutral" 
   return "neutral";
 }
 
+function inboundTone(mode: PeerStatusSummary["inbound_mode"]): "success" | "info" | "warning" {
+  if (mode === "push_gui") return "success";
+  if (mode === "push_cli") return "info";
+  return "warning";
+}
+
 // SplitPane may mount the directory after measuring the container.
 function revealSelection(row: HTMLButtonElement | null) {
   row?.scrollIntoView({ block: "nearest" });
@@ -74,7 +82,9 @@ function revealSelection(row: HTMLButtonElement | null) {
 
 export function RosterPage(props: RosterPageProps) {
   const { peers, harnesses = [], peerAvatars, onOpenHub } = props;
-  const { t } = usePreferences();
+  const { t, resolvedLocale } = usePreferences();
+  const rm = getRosterViewMessages(resolvedLocale);
+  const docsUrl = getRosterDocsOverviewUrl(resolvedLocale);
   const {
     activeTab, tabCounts, filteredPeers, selectedId, selectedPeer, selectedRecord, current, isNew,
     showDetail, setShowDetail, newAlias, setNewAlias, newCapability, setNewCapability,
@@ -162,6 +172,8 @@ export function RosterPage(props: RosterPageProps) {
   const emptyText = activeTab === "local"
     ? t.roster.emptyTabLocal
     : activeTab === "remote" ? t.roster.emptyTabRemote : t.roster.emptyTabCloud;
+  const selectedInboundMode = selectedPeer?.inbound_mode;
+  const selectedInboundLabel = selectedInboundMode ? rm.inboundMode[selectedInboundMode] : undefined;
 
   const directory = (
     <div className={`${styles.pane} ${styles.directory}`}>
@@ -202,6 +214,8 @@ export function RosterPage(props: RosterPageProps) {
         ) : filteredPeers.map(peer => {
           const kind = resolvePeerHarnessKind(peer.id, peers);
           const peerBusy = Boolean(peer.busy) || (peer.unacked_deliveries ?? 0) > 0;
+          const inboundMode = peer.inbound_mode;
+          const inboundLabel = inboundMode ? rm.inboundMode[inboundMode] : undefined;
           return (
             <button
               key={peer.id}
@@ -229,6 +243,16 @@ export function RosterPage(props: RosterPageProps) {
               <div className={styles.rowBottom}>
                 <span>{getHarnessLabel(t, kind)}</span>
                 <span className={styles.statusLine}>
+                  {inboundLabel && (
+                    <Badge
+                      className={styles.modePill}
+                      tone={inboundTone(inboundMode)}
+                      data-inbound-mode={inboundMode}
+                      title={inboundMode}
+                    >
+                      {inboundLabel}
+                    </Badge>
+                  )}
                   <Badge tone={statusTone(peer)}>{peerBusy ? t.roster.cloudBusyBadge : peer.online ? t.roster.cloudStatusOnline : t.roster.cloudStatusOffline}</Badge>
                   {peer.endpoint.kind === "remote" && peer.endpoint.remote_hub_id && <ExternalLink size={13} aria-hidden="true" />}
                 </span>
@@ -251,8 +275,21 @@ export function RosterPage(props: RosterPageProps) {
             name={current.display_name || current.id || t.roster.newPeerTitle}
             detail={current.id ? `@${current.id}` : t.roster.newPeerTitle}
           />
+          {selectedInboundLabel && selectedInboundMode && (
+            <Badge
+              className={styles.modePill}
+              tone={inboundTone(selectedInboundMode)}
+              data-inbound-mode={selectedInboundMode}
+              title={selectedInboundMode}
+            >
+              {selectedInboundLabel}
+            </Badge>
+          )}
         </div>
         <div className={styles.actions}>
+          <a className={styles.docsLink} href={docsUrl} target="_blank" rel="noreferrer">
+            <BookOpen size={13} aria-hidden="true" />{rm.docsLinkLabel}
+          </a>
           {!isNew && <Button variant="danger" onClick={() => setDeleteOpen(true)} disabled={busy}>
             <Trash2 size={14} aria-hidden="true" />{t.roster.deleteBtn}
           </Button>}

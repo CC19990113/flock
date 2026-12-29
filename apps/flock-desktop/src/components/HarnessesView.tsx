@@ -1,7 +1,7 @@
 import React, { useState } from "react";
 import {
-  AppWindow, Database, Eye, RefreshCw,
-  SlidersHorizontal, Stethoscope, Terminal,
+  AppWindow, BookOpen, Database, Eye, RefreshCw,
+  ShieldCheck, SlidersHorizontal, Stethoscope, Terminal,
 } from "lucide-react";
 import { selectAssetRows } from "../features/assets/catalog/view";
 import { DoctorReport } from "../features/harnesses/DoctorReport";
@@ -15,6 +15,7 @@ import { usePreferences } from "../PreferencesContext";
 import { fmt } from "../i18n";
 import { PeerAvatar } from "./PeerAvatar";
 import { AsyncState, UiTooltip } from "./ui";
+import styles from "../features/harnesses/harnesses.module.css";
 import type {
   DispatchPreference, HarnessDetection, PeerProfile, PeerStatusSummary,
 } from "../types";
@@ -123,11 +124,17 @@ export const HarnessesView: React.FC<HarnessesViewProps> = (props) => {
   };
 
   const renderHarnessActions = (h: HarnessDetection, peer?: PeerStatusSummary) => (
-    <HarnessActions h={h} peer={onSavePeer ? peer : undefined} disabled={disabled} review={review} />
+    <HarnessActions
+      h={h}
+      peer={onSavePeer ? peer : undefined}
+      inboundMode={peer?.inbound_mode}
+      disabled={disabled}
+      review={review}
+    />
   );
 
   return (
-    <div className="page-scroll">
+    <div className={`page-scroll ${styles.legacyPage}`}>
       {/* SessionGraph Sync Sources */}
       {onOpenWizard && (
         <section className="card settings-footer-bar">
@@ -175,26 +182,28 @@ export const HarnessesView: React.FC<HarnessesViewProps> = (props) => {
       )}
 
       {/* Global Harness Actions */}
-      <div
-        className="card harness-header-bar"
-        style={{
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          flexWrap: "wrap",
-          gap: 12,
-        }}
-      >
-        <div>
-          <div style={{ fontSize: "var(--text-lg)", fontWeight: 650 }}>
-            {t.harnesses.headerTitle}
+      <div className={`card harness-header-bar ${styles.legacyHeader}`}>
+        <div className={styles.legacyHeading}>
+          <div className={styles.legacyTitleRow}>
+            <span className={styles.legacyTitle}>
+              {t.harnesses.headerTitle}
+            </span>
+            <a
+              href={m.docsUrl}
+              target="_blank"
+              rel="noreferrer"
+              className={styles.docsLink}
+            >
+              <BookOpen size={13} aria-hidden="true" />
+              {m.docsLinkLabel}
+            </a>
           </div>
-          <div style={{ color: "var(--text-muted)", fontSize: "var(--text-sm)" }}>
+          <div className={styles.legacyDescription}>
             {t.harnesses.headerDesc}
           </div>
         </div>
 
-        <div className="harness-toolbar-actions">
+        <div className={`harness-toolbar-actions ${styles.legacyToolbar}`}>
           <div className="harness-segmented" role="group" aria-label={t.harnesses.colStatus}>
             <button
               type="button"
@@ -262,6 +271,13 @@ export const HarnessesView: React.FC<HarnessesViewProps> = (props) => {
           </div>
           <small>{harnessMessages[resolvedLocale].scope}</small>
         </div>
+      </div>
+
+      <div className={styles.safetyStrip} role="note">
+        <span className={styles.safetyBadge}>
+          <ShieldCheck className={styles.safetyIcon} size={14} aria-hidden="true" />
+          {m.zeroInterferenceBadge}
+        </span>
       </div>
 
       {!online && <div role="status">{harnessMessages[resolvedLocale].offline}</div>}
@@ -344,7 +360,7 @@ export const HarnessesView: React.FC<HarnessesViewProps> = (props) => {
               status: t.harnesses.kvStatus,
             });
             return (
-              <article key={h.id} className="inst-card">
+              <article key={h.id} className={`inst-card ${styles.legacyCard}`}>
                 <div className="inst-head">
                   <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
                     <PeerAvatar
@@ -392,7 +408,7 @@ export const HarnessesView: React.FC<HarnessesViewProps> = (props) => {
             const pref: DispatchPreference =
               peer?.permissions.dispatch_preference ?? "app_first";
             return (
-              <article key={h.id} className="card graphite-card">
+              <article key={h.id} className={`card graphite-card ${styles.legacyCard}`}>
                 <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 10 }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 12, minWidth: 0 }}>
                     <PeerAvatar

@@ -11,7 +11,15 @@ interface GuideMessages {
   unknown: string;
   exitHint: string;
   replay: string;
+  zeroInterferenceBadge: string;
+  docsFaqLabel: string;
   steps: [Topic, Topic, Topic, Topic, Topic];
+}
+
+export function onboardingFaqUrl(locale: ResolvedLocale) {
+  return locale === "zh-CN"
+    ? "https://cc19990113.github.io/flock/docs/getting-started/faq/"
+    : "https://cc19990113.github.io/flock/docs/en/getting-started/faq/";
 }
 
 export const onboardingMessages = {
@@ -20,6 +28,8 @@ export const onboardingMessages = {
     close: "Close and resume later",
     exitHint: "Close to resume here. Skip to stop automatic prompts.",
     replay: "You can reopen the guide from Settings at any time.",
+    zeroInterferenceBadge: "Auto-backup · Zero-Interference · One-click rollback",
+    docsFaqLabel: "Docs & FAQ",
     steps: [
       {
         title: "Welcome to Flock",
@@ -73,6 +83,8 @@ export const onboardingMessages = {
     close: "关闭，稍后继续",
     exitHint: "关闭后可从本步继续。跳过后将不再自动弹出。",
     replay: "你可以随时在「设置」中重新打开引导。",
+    zeroInterferenceBadge: "自动备份 · 零干扰 · 随时一键回滚",
+    docsFaqLabel: "文档与 FAQ",
     steps: [
       {
         title: "欢迎使用 Flock",

@@ -10,6 +10,7 @@ import {
 import {
   ArrowDown,
   ArrowRight,
+  BookOpen,
   ChevronRight,
   CircleAlert,
   CircleCheck,
@@ -83,11 +84,35 @@ interface GoalDagProps {
   onOpenTask: (id: string) => void;
 }
 
+const GOAL_DAG_DOCS_URL = {
+  zh: "https://cc19990113.github.io/flock/docs/tools/goal-dag/",
+  en: "https://cc19990113.github.io/flock/docs/en/tools/goal-dag/",
+};
+
+function goalDagDocsUrl(locale: string): string {
+  return locale.startsWith("zh") ? GOAL_DAG_DOCS_URL.zh : GOAL_DAG_DOCS_URL.en;
+}
+
 export function GoalDagView(props: GoalDagProps) {
-  const { t } = usePreferences();
+  const { t, resolvedLocale } = usePreferences();
   // Discard the whole interaction state (including the native dialog and
   // scroll observers) on a goal switch or when the last task disappears.
-  if (!props.graph.nodes.length) return <div className="goal-dag-empty">{t.goals.dag.empty}</div>;
+  if (!props.graph.nodes.length) {
+    return (
+      <div className="goal-dag-empty">
+        <span>{t.goals.dag.empty}</span>
+        <a
+          href={goalDagDocsUrl(resolvedLocale)}
+          target="_blank"
+          rel="noreferrer"
+          className="goal-dag-docs-link"
+        >
+          <BookOpen size={12} aria-hidden="true" />
+          <span>{resolvedLocale.startsWith("zh") ? "Goal DAG 文档" : "Goal DAG Docs"}</span>
+        </a>
+      </div>
+    );
+  }
   return <GoalDagPanel key={props.goalId} {...props} />;
 }
 
@@ -376,6 +401,18 @@ function GoalDagPanel({ ref, goalTitle, goalStatus, graph, selectedId, onSelect,
           {expanded && <span className="goal-dag-title" title={goalTitle}>{goalTitle}</span>}
         </h3>
         <span className="goal-dag-progress">{progress}</span>
+        {!expanded && (
+          <a
+            href={goalDagDocsUrl(resolvedLocale)}
+            target="_blank"
+            rel="noreferrer"
+            className="goal-dag-docs-link"
+            title={resolvedLocale.startsWith("zh") ? "查看 Goal DAG 字段与审批门禁文档" : "Open Goal DAG & approval gate docs"}
+          >
+            <BookOpen size={12} aria-hidden="true" />
+            <span>{resolvedLocale.startsWith("zh") ? "文档" : "Docs"}</span>
+          </a>
+        )}
         <div className="goal-dag-tools">
           <button type="button" title={labels.zoomOut} aria-label={labels.zoomOut}
             disabled={scale <= Math.min(0.3, fit)}
@@ -497,7 +534,9 @@ function GoalDagPanel({ ref, goalTitle, goalStatus, graph, selectedId, onSelect,
               const title = [
                 `[${node.key}] ${node.task.title}`, text,
                 node.task.assignee_peer && `@${node.task.assignee_peer}`,
-                node.task.blocked_by.length && `${t.goals.blockedByLabel}: ${node.task.blocked_by.join(", ")}`,
+                node.task.blocked_by.length && `${t.goals.blockedByLabel} (blocked_by): ${node.task.blocked_by.join(", ")}`,
+                node.task.lock_key && `${t.goals.lockLabel} (lock_key): ${node.task.lock_key}`,
+                node.task.verify_cmd && `${resolvedLocale.startsWith("zh") ? "验证命令" : "Verify"} (verify_cmd): ${node.task.verify_cmd}`,
                 node.task.attempt > 0 && `${t.goals.attemptLabel}: ${node.task.attempt}`,
                 node.task.retry_count > 0 && `${t.goals.retryLabel}: ${node.task.retry_count}`,
                 node.task.lease_expires_at && `${t.goals.leaseLabel}: ${formatDateTime(node.task.lease_expires_at, resolvedLocale)}`,

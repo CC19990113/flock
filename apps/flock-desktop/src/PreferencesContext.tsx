@@ -9,6 +9,7 @@ import React, {
   useState,
   useSyncExternalStore,
 } from "react";
+import { flushSync } from "react-dom";
 import { getMessages, type Messages } from "./i18n";
 import {
   applyPreferencesToDocument,
@@ -22,7 +23,12 @@ import {
   type ResolvedLocale,
   type ResolvedTheme,
   type ThemeMode,
+  type ThemeTransitionOrigin,
 } from "./preferences";
+
+type ViewTransitionDocument = Document & {
+  startViewTransition?: (updateCallback: () => void) => { ready: Promise<void> };
+};
 
 interface PreferencesContextValue {
   preferences: AppPreferences;
@@ -32,6 +38,7 @@ interface PreferencesContextValue {
   reducedMotion: boolean;
   t: Messages;
   updatePreferences: (patch: Partial<AppPreferences>) => void;
+  setThemeWithTransition: (theme: ThemeMode, origin?: ThemeTransitionOrigin) => void;
   resetPreferences: () => void;
 }
 
@@ -91,6 +98,69 @@ export const PreferencesProvider: React.FC<{ children: React.ReactNode }> = ({
     setPreferences((prev) => ({ ...prev, ...patch }));
   }, []);
 
+  const setThemeWithTransition = useCallback(
+    (theme: ThemeMode, origin?: ThemeTransitionOrigin): void => {
+      const nextResolved = resolveTheme(theme, systemTheme);
+      if (
+        typeof document === "undefined" ||
+        typeof window === "undefined" ||
+        reducedMotion ||
+        nextResolved === resolvedTheme
+      ) {
+        updatePreferences({ theme });
+        return;
+      }
+
+      const doc = document as ViewTransitionDocument;
+      if (typeof doc.startViewTransition !== "function") {
+        updatePreferences({ theme });
+        return;
+      }
+
+      const x = origin?.x ?? window.innerWidth / 2;
+      const y = origin?.y ?? window.innerHeight / 2;
+      const endRadius = Math.hypot(
+        Math.max(x, window.innerWidth - x),
+        Math.max(y, window.innerHeight - y),
+      );
+      const root = document.documentElement;
+      if (!root) {
+        updatePreferences({ theme });
+        return;
+      }
+
+      try {
+        const transition = doc.startViewTransition(() => {
+          flushSync(() => updatePreferences({ theme }));
+          root.dataset.theme = nextResolved;
+          root.style.colorScheme = nextResolved;
+        });
+
+        transition.ready
+          .then(() => {
+            if (typeof root.animate !== "function") return;
+            const start = `circle(0px at ${x}px ${y}px)`;
+            const end = `circle(${endRadius}px at ${x}px ${y}px)`;
+            const toDark = nextResolved === "dark";
+            root.animate(
+              { clipPath: toDark ? [end, start] : [start, end] },
+              {
+                duration: 420,
+                easing: "cubic-bezier(0.22, 1, 0.36, 1)",
+                pseudoElement: toDark
+                  ? "::view-transition-old(root)"
+                  : "::view-transition-new(root)",
+              },
+            );
+          })
+          .catch(() => {});
+      } catch {
+        updatePreferences({ theme });
+      }
+    },
+    [reducedMotion, resolvedTheme, systemTheme, updatePreferences],
+  );
+
   const resetPreferences = useCallback(() => {
     setPreferences({ ...DEFAULT_PREFERENCES });
   }, []);
@@ -106,6 +176,7 @@ export const PreferencesProvider: React.FC<{ children: React.ReactNode }> = ({
       reducedMotion,
       t,
       updatePreferences,
+      setThemeWithTransition,
       resetPreferences,
     }),
     [
@@ -116,6 +187,7 @@ export const PreferencesProvider: React.FC<{ children: React.ReactNode }> = ({
       reducedMotion,
       t,
       updatePreferences,
+      setThemeWithTransition,
       resetPreferences,
     ]
   );

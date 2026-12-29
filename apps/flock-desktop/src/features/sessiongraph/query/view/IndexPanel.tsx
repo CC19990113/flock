@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Database, RefreshCw, SlidersHorizontal } from "lucide-react";
+import { Database, ExternalLink, RefreshCw, SlidersHorizontal } from "lucide-react";
 import { api, formatBytes } from "../../../../api";
 import { Badge, Button, ConfirmDialog, ProgressBar } from "../../../../components/ui";
 import { usePreferences } from "../../../../PreferencesContext";
@@ -103,7 +103,20 @@ export function IndexPanel({ info, online, syncing = false, progress, onOpenWiza
   }, [online, syncing, busy]);
   return (
     <section className={styles.stack} aria-label={m.index}>
-      <div className={styles.line}><Database size={16} aria-hidden /><strong>{m.index}</strong></div>
+      <div className={styles.between}>
+        <div className={styles.line}><Database size={16} aria-hidden /><strong>{m.index}</strong></div>
+        <a
+          className={styles.docsLink}
+          href={resolvedLocale === "zh-CN"
+            ? "https://cc19990113.github.io/flock/docs/memory/sessiongraph-v7/"
+            : "https://cc19990113.github.io/flock/docs/en/memory/sessiongraph-v7/"}
+          target="_blank"
+          rel="noreferrer"
+        >
+          <ExternalLink size={12} aria-hidden />
+          <span>{resolvedLocale === "zh-CN" ? "v7 文档" : "v7 Docs"}</span>
+        </a>
+      </div>
       {online && !status && !error && <span role="status">{sg.loadingMoreBtn}</span>}
       {status && <div className={styles.meta}>
         {status.indexed ? fmt(sg.statsIndexed, {

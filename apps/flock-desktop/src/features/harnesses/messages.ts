@@ -1,4 +1,5 @@
 import type { ResolvedLocale } from "../../preferences";
+import type { InboundMode } from "../../types";
 
 export const harnessMessages = {
   "zh-CN": {
@@ -21,6 +22,12 @@ export const harnessMessages = {
     restoreImpact: "Flock 下次启动 {name} 的 CLI 时，将不再请求自动批准工具操作。",
     dispatchImpact: "将 {name} 后续任务的分发方式从“{from}”改为“{mode}”。",
     changed: "接入端或成员信息已变化。请重新核对变更。",
+    zeroInterferenceBadge: "自动备份 · 零干扰 · 随时一键回滚",
+    docsLinkLabel: "接入说明",
+    docsUrl: "https://cc19990113.github.io/flock/docs/harnesses/overview/",
+    modePushGui: "GUI 推送",
+    modePushCli: "CLI 推送",
+    modePullInbox: "收件箱拉取",
   },
   en: {
     cleanup: "Preview residual configuration cleanup",
@@ -42,5 +49,24 @@ export const harnessMessages = {
     restoreImpact: "The next time Flock starts the CLI for {name}, it will no longer request automatic tool approval.",
     dispatchImpact: "Switch future tasks for {name} from {from} to {mode}.",
     changed: "Harness or peer information changed. Review the changes again.",
+    zeroInterferenceBadge: "Auto-backup · Zero-Interference · One-click rollback",
+    docsLinkLabel: "Setup Guide",
+    docsUrl: "https://cc19990113.github.io/flock/docs/en/harnesses/overview/",
+    modePushGui: "GUI push",
+    modePushCli: "CLI push",
+    modePullInbox: "Inbox pull",
   },
 } satisfies Record<ResolvedLocale, Record<string, string>>;
+
+export function getInboundModeInfo(mode: unknown, locale: ResolvedLocale) {
+  switch (mode) {
+    case "push_gui":
+      return { mode: mode satisfies InboundMode, label: harnessMessages[locale].modePushGui };
+    case "push_cli":
+      return { mode: mode satisfies InboundMode, label: harnessMessages[locale].modePushCli };
+    case "pull_inbox":
+      return { mode: mode satisfies InboundMode, label: harnessMessages[locale].modePullInbox };
+    default:
+      return undefined;
+  }
+}

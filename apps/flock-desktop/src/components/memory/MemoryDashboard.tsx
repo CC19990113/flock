@@ -1,5 +1,5 @@
 import React from "react";
-import { AlertTriangle, Brain, Info, RefreshCw } from "lucide-react";
+import { AlertTriangle, Brain, ExternalLink, Info, RefreshCw } from "lucide-react";
 import { formatBytes, formatDateTime } from "../../api";
 import { countValue } from "../../formatCounts";
 import { fmt } from "../../i18n";
@@ -111,7 +111,12 @@ export const MemoryDashboard: React.FC<MemoryDashboardProps> = ({
           <Brain size={22} />
         </div>
         <div className="gm-dash-hero-copy">
-          <div className="gm-dash-title">{t.sessiongraph.inspectorEmptyTitle}</div>
+          <div className="gm-dash-title" style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <span>{t.sessiongraph.inspectorEmptyTitle}</span>
+            <span className="gm-version-pill mono">
+              {resolvedLocale === "zh-CN" ? "SessionGraph v7 · 10 源" : "SessionGraph v7 · 10 sources"}
+            </span>
+          </div>
           <div className="gm-dash-sub">{t.sessiongraph.inspectorEmptyDesc}</div>
         </div>
       </div>
@@ -273,10 +278,10 @@ export const MemoryDashboard: React.FC<MemoryDashboardProps> = ({
         </>
       )}
 
-      {/* De-jargoned 3-Step Overview (technical engine details in tooltip) */}
+      {/* L1–L4 Progressive Disclosure Ladder (aligned with apps/flock-docs) */}
       <div className="gm-tier-stack">
         <div className="gm-tier-item">
-          <div className="gm-tier-badge t1 mono">1</div>
+          <div className="gm-tier-badge t1 mono">L1</div>
           <div className="gm-tier-copy">
             <div className="gm-tier-title gm-tier-title-row">
               <span>{t.sessiongraph.inspectorLayer1Title}</span>
@@ -290,22 +295,61 @@ export const MemoryDashboard: React.FC<MemoryDashboardProps> = ({
           </div>
         </div>
         <div className="gm-tier-item">
-          <div className="gm-tier-badge t2 mono">2</div>
+          <div className="gm-tier-badge t2 mono">L2</div>
           <div className="gm-tier-copy">
             <div className="gm-tier-title">{t.sessiongraph.inspectorLayer2Title}</div>
             <div className="gm-tier-desc">{t.sessiongraph.inspectorLayer2Desc}</div>
           </div>
         </div>
         <div className="gm-tier-item">
-          <div className="gm-tier-badge t3 mono">3</div>
+          <div className="gm-tier-badge t3 mono">L3</div>
           <div className="gm-tier-copy">
             <div className="gm-tier-title">{t.sessiongraph.inspectorLayer3Title}</div>
             <div className="gm-tier-desc">{t.sessiongraph.inspectorLayer3Desc}</div>
           </div>
         </div>
+        <div className="gm-tier-item">
+          <div className="gm-tier-badge t4 mono">L4</div>
+          <div className="gm-tier-copy">
+            <div className="gm-tier-title">
+              {resolvedLocale === "zh-CN" ? "原文事件证据 (event)" : "Raw event evidence (event)"}
+            </div>
+            <div className="gm-tier-desc">
+              {resolvedLocale === "zh-CN"
+                ? "按精确 seq 按需拉取单条原始事件，避免整段历史塞爆上下文。"
+                : "Fetch one exact raw event by seq on demand without bloating context."}
+            </div>
+          </div>
+        </div>
       </div>
 
-      <div className="gm-dash-footer mono">{t.sessiongraph.keyboardHint}</div>
+      <div className="gm-dash-footer">
+        <span className="mono">{t.sessiongraph.keyboardHint}</span>
+        <div className="gm-quick-pills">
+          <a
+            className="gm-docs-link"
+            href={resolvedLocale === "zh-CN"
+              ? "https://cc19990113.github.io/flock/docs/memory/memory-v2-vault/"
+              : "https://cc19990113.github.io/flock/docs/en/memory/memory-v2-vault/"}
+            target="_blank"
+            rel="noreferrer"
+          >
+            <ExternalLink size={11} aria-hidden="true" />
+            <span>{resolvedLocale === "zh-CN" ? "记忆库 v2 文档" : "Memory v2 Docs"}</span>
+          </a>
+          <a
+            className="gm-docs-link"
+            href={resolvedLocale === "zh-CN"
+              ? "https://cc19990113.github.io/flock/docs/memory/sessiongraph-v7/"
+              : "https://cc19990113.github.io/flock/docs/en/memory/sessiongraph-v7/"}
+            target="_blank"
+            rel="noreferrer"
+          >
+            <ExternalLink size={11} aria-hidden="true" />
+            <span>{resolvedLocale === "zh-CN" ? "SessionGraph v7 文档" : "SessionGraph v7 Docs"}</span>
+          </a>
+        </div>
+      </div>
     </div>
   );
 };
