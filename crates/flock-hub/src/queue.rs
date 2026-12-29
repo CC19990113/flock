@@ -30,6 +30,45 @@ pub async fn validate_and_enqueue(
     validate_and_enqueue_inner(state, req, None).await
 }
 
+fn infer_room_default_cwd(
+    store: &flock_store::FlockStore,
+    from_peer: &str,
+    from_session: Option<&str>,
+    deliveries: &[DeliveryRecord],
+) -> Option<String> {
+    let clean = |s: Option<&str>| -> Option<String> {
+        s.map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    };
+    for delivery in deliveries {
+        if let SessionStrategy::New { cwd: Some(ref p), .. } = delivery.session_strategy
+            && let Some(c) = clean(Some(p.as_str()))
+        {
+            return Some(c);
+        }
+    }
+    for delivery in deliveries {
+        let target_sid = delivery.target_session.as_deref().or_else(|| match &delivery.session_strategy {
+            SessionStrategy::Existing { session_id, .. } => Some(session_id.as_str()),
+            _ => None,
+        });
+        if let Some(sid) = clean(target_sid)
+            && let Ok(Some(sess)) = store.get_session(&delivery.target_peer, &sid)
+            && let Some(ws) = clean(sess.workspace_path.as_deref())
+        {
+            return Some(ws);
+        }
+    }
+    if let Some(sid) = clean(from_session)
+        && let Ok(Some(sess)) = store.get_session(from_peer, &sid)
+        && let Some(ws) = clean(sess.workspace_path.as_deref())
+    {
+        return Some(ws);
+    }
+    None
+}
+
 pub(crate) async fn validate_and_enqueue_federated(
     state: &Arc<HubState>,
     req: SendMessageRequest,
@@ -681,6 +720,23 @@ async fn validate_and_enqueue_inner(
     {
         room_changed |= updated_room.members != room.members;
         room = updated_room;
+    }
+    if room.default_cwd.is_none() {
+        let inferred_cwd = infer_room_default_cwd(
+            &state.store,
+            &from_peer,
+            sanitized_from_session.as_deref(),
+            &deliveries,
+        );
+        if let Some(ref cwd) = inferred_cwd
+            && let Some(updated_room) =
+                state
+                    .store
+                    .set_room_workspace(&room.id, Some(cwd), room.worktree_id.as_deref())?
+        {
+            room_changed |= updated_room.default_cwd != room.default_cwd;
+            room = updated_room;
+        }
     }
     if room_changed {
         state.broadcast_ui(WsUiEvent::RoomUpdated(room.clone()));
@@ -3892,5 +3948,95 @@ mod tests {
             .unwrap();
         assert_eq!(goal_msg.from_peer, crate::goal::GOAL_SYSTEM_PEER);
         assert_eq!(goal_msg.hop_count, 0);
+    }
+
+    #[tokio::test]
+    async fn validate_and_enqueue_auto_backfills_room_default_cwd() {
+        let store = FlockStore::open_in_memory().unwrap();
+        let state = HubState::new(store);
+        let peer = test_peer("chatgpt", flock_core::HarnessKind::ChatGpt);
+        state.store.upsert_peer(&peer).unwrap();
+
+        // 1. Auto-created room infers default_cwd from SessionStrategy::New { cwd }.
+        let sent_new = validate_and_enqueue(
+            &state,
+            SendMessageRequest {
+                from_peer: Some("human".into()),
+                from_session: None,
+                room_id: None,
+                room_title: Some("Auto CWD".into()),
+                targets: vec![TargetRoute {
+                    peer_id: "chatgpt".into(),
+                    session_strategy: SessionStrategy::New {
+                        title: None,
+                        cwd: Some("  /tmp/project-alpha  ".into()),
+                    },
+                    model: None,
+                }],
+                content: "hello".into(),
+                reply_to: None,
+                attachments: None,
+            },
+        )
+        .await
+        .unwrap();
+        let r1 = state.store.get_room(&sent_new.room_id).unwrap().unwrap();
+        assert_eq!(r1.default_cwd.as_deref(), Some("/tmp/project-alpha"));
+
+        // 2. Existing room with default_cwd=None infers from target session workspace_path.
+        let r2_init = state
+            .store
+            .create_room(Some("No CWD Room"), &["chatgpt".into()], None, None)
+            .unwrap();
+        assert!(r2_init.default_cwd.is_none());
+        state
+            .store
+            .upsert_session(&SessionRef {
+                peer_id: "chatgpt".into(),
+                session_id: "sess-ws-1".into(),
+                title: Some("T".into()),
+                workspace_path: Some("/tmp/project-beta".into()),
+                run_state: RunState::Idle,
+                updated_at: now_unix_secs(),
+                summary: None,
+                stalled: false,
+                busy_since: None,
+            })
+            .unwrap();
+        let mut rx = state.ui_tx.subscribe();
+        validate_and_enqueue(
+            &state,
+            SendMessageRequest {
+                from_peer: Some("human".into()),
+                from_session: None,
+                room_id: Some(r2_init.id.clone()),
+                room_title: None,
+                targets: vec![TargetRoute {
+                    peer_id: "chatgpt".into(),
+                    session_strategy: SessionStrategy::Existing {
+                        session_id: "sess-ws-1".into(),
+                        fallback_to_new: false,
+                    },
+                    model: None,
+                }],
+                content: "continue".into(),
+                reply_to: None,
+                attachments: None,
+            },
+        )
+        .await
+        .unwrap();
+        let r2 = state.store.get_room(&r2_init.id).unwrap().unwrap();
+        assert_eq!(r2.default_cwd.as_deref(), Some("/tmp/project-beta"));
+        let mut saw_room_updated = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let WsUiEvent::RoomUpdated(r) = ev
+                && r.id == r2_init.id
+                && r.default_cwd.as_deref() == Some("/tmp/project-beta")
+            {
+                saw_room_updated = true;
+            }
+        }
+        assert!(saw_room_updated, "expected RoomUpdated broadcast with inferred default_cwd");
     }
 }
