@@ -6,6 +6,7 @@ import {
   Check,
   Cloud,
   Copy,
+  Database,
   Folder,
   GitBranch,
   PinOff,
@@ -29,13 +30,6 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
 import { Separator } from "@/components/ui/separator";
 import { Switch } from "@/components/ui/Switch";
 import {
@@ -46,6 +40,7 @@ import {
 import { PeerAvatar } from "@/components/ui/PeerIdentity";
 import type {
   GoalDetail,
+  PeerModelsResponse,
   PeerStatusSummary,
   Room,
   UpdateRoomRequest,
@@ -53,7 +48,33 @@ import type {
 import { getSidebarMessages } from "../sidebar/messages";
 import type { RoomStatusInfo } from "../sidebar/model";
 import { RoomStatusDot, getStatusLabel } from "../sidebar/RoomStatusDot";
+import { RoomParticipantsDialog } from "./RoomParticipantsDialog";
 import { getOverviewMessages } from "./messages";
+
+export interface OverviewRoomUsage {
+  total_tokens: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  message_count?: number;
+  estimated_count?: number;
+}
+
+export type OverviewRoom = Room & {
+  peer_models?: Record<string, string>;
+};
+
+export type OverviewRoomPatch = UpdateRoomRequest & {
+  peer_models?: Record<string, string>;
+};
+
+export function formatCompactTokenCount(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return "0";
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
+  return String(Math.round(n));
+}
 
 async function copyText(text: string): Promise<boolean> {
   if (!text) return false;
@@ -86,15 +107,18 @@ async function copyText(text: string): Promise<boolean> {
 }
 
 export interface RoomOverviewCardProps {
-  room: Room;
+  room: OverviewRoom;
   peers: readonly PeerStatusSummary[];
   peerAvatars?: Readonly<Record<string, string>>;
+  peerModelsById?: Readonly<Record<string, PeerModelsResponse | undefined>>;
+  modelsLoading?: boolean;
+  roomUsage?: OverviewRoomUsage | null;
   statusInfo?: RoomStatusInfo;
   messageCount?: number;
   goalDetail?: GoalDetail | null;
   locale?: string;
   disabled?: boolean;
-  onUpdateRoom: (roomId: string, patch: UpdateRoomRequest) => Promise<void>;
+  onUpdateRoom: (roomId: string, patch: OverviewRoomPatch) => Promise<void>;
   onDeleteRoom: (roomId: string) => Promise<void>;
   onOpenGoal?: (goalId: string) => void;
   onScheduleFromRoom?: (room: Room) => void;
@@ -107,6 +131,9 @@ export function RoomOverviewCard({
   room,
   peers,
   peerAvatars,
+  peerModelsById,
+  modelsLoading = false,
+  roomUsage = null,
   statusInfo,
   messageCount = 0,
   goalDetail,
@@ -126,7 +153,7 @@ export function RoomOverviewCard({
   const [copied, setCopied] = useState(false);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
-  const [selectedPeerToAdd, setSelectedPeerToAdd] = useState("");
+  const [participantsDialogOpen, setParticipantsDialogOpen] = useState(false);
   const [optimisticOptIn, setOptimisticOptIn] = useState<string[] | null>(null);
   const [confirmState, setConfirmState] = useState<
     | { kind: "delete" }
@@ -149,7 +176,7 @@ export function RoomOverviewCard({
 
   useEffect(() => {
     setOptimisticOptIn(null);
-    setSelectedPeerToAdd("");
+    setParticipantsDialogOpen(false);
     setNotice("");
     setError("");
     setCopied(false);
@@ -166,14 +193,8 @@ export function RoomOverviewCard({
         .filter((id) => id && id.toLowerCase() !== "human"),
     ),
   ];
-  const availablePeers = peers
-    .map((peer) => ({ ...peer, id: peer.id.trim() }))
-    .filter(
-      (peer) =>
-        peer.id &&
-        peer.id.toLowerCase() !== "human" &&
-        !members.includes(peer.id),
-    );
+  const peerModels = room.peer_models ?? {};
+  const hasUsage = Boolean(roomUsage && roomUsage.total_tokens > 0);
 
   // Cloud opt-in computation: includes BOTH known cloud peers AND orphan IDs.
   const cloudPullPeers = peers.filter(
@@ -208,7 +229,7 @@ export function RoomOverviewCard({
     }
   };
 
-  const applyPatch = async (patch: UpdateRoomRequest) => {
+  const applyPatch = async (patch: OverviewRoomPatch) => {
     if (disabled || busy) return;
     setBusy(true);
     setError("");
@@ -216,7 +237,6 @@ export function RoomOverviewCard({
     try {
       await onUpdateRoom(room.id, patch);
       if (!mountedRef.current) return;
-      if (patch.members) setSelectedPeerToAdd("");
       if (patch.cloud_opt_in_peers) {
         setNotice(labels.cloudOptInSaved);
       }
@@ -232,6 +252,24 @@ export function RoomOverviewCard({
           ? labels.cloudOptInFailed.replace("{error}", msg)
           : msg,
       );
+    } finally {
+      if (mountedRef.current) setBusy(false);
+    }
+  };
+
+  const handleSaveParticipants = async (
+    nextMembers: string[],
+    nextPeerModels: Record<string, string>,
+  ) => {
+    if (disabled || busy) return;
+    setBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      await onUpdateRoom(room.id, {
+        members: nextMembers,
+        peer_models: nextPeerModels,
+      });
     } finally {
       if (mountedRef.current) setBusy(false);
     }
@@ -410,6 +448,77 @@ export function RoomOverviewCard({
 
             <Separator className="opacity-50" />
 
+            {/* Token usage card */}
+            <section
+              className="flex flex-col gap-1.5"
+              aria-label={labels.usageTitle}
+              data-room-usage-card=""
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <Database className="h-3.5 w-3.5 text-primary/80" aria-hidden="true" />
+                  <span className="text-[11px] font-medium text-muted-foreground">
+                    {labels.usageTitle}
+                  </span>
+                </div>
+                {hasUsage && (roomUsage?.estimated_count ?? 0) > 0 && (
+                  <span className="text-[10px] tabular-nums text-muted-foreground/80">
+                    {labels.usageEstimatedHint.replace(
+                      "{count}",
+                      String(roomUsage?.estimated_count ?? 0),
+                    )}
+                  </span>
+                )}
+              </div>
+              {hasUsage && roomUsage ? (
+                <div className="flex flex-col gap-2 rounded-xl border border-border/60 bg-muted/45 px-3 py-2.5">
+                  <div className="flex items-baseline justify-between gap-2">
+                    <span className="text-[11px] text-muted-foreground">
+                      {labels.usageTotalLabel}
+                    </span>
+                    <span className="text-sm font-semibold tabular-nums text-foreground">
+                      {formatCompactTokenCount(roomUsage.total_tokens)}{" "}
+                      <span className="text-[11px] font-normal text-muted-foreground">
+                        {labels.usageUnit}
+                      </span>
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-x-3 gap-y-1 border-t border-border/50 pt-1.5 text-[10px]">
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="text-muted-foreground">{labels.usageInput}</span>
+                      <span className="font-medium tabular-nums text-foreground/90">
+                        {formatCompactTokenCount(roomUsage.input_tokens)}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="text-muted-foreground">{labels.usageOutput}</span>
+                      <span className="font-medium tabular-nums text-foreground/90">
+                        {formatCompactTokenCount(roomUsage.output_tokens)}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="text-muted-foreground">{labels.usageCacheRead}</span>
+                      <span className="font-medium tabular-nums text-foreground/90">
+                        {formatCompactTokenCount(roomUsage.cache_read_tokens)}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="text-muted-foreground">{labels.usageCacheWrite}</span>
+                      <span className="font-medium tabular-nums text-foreground/90">
+                        {formatCompactTokenCount(roomUsage.cache_write_tokens)}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <p className="rounded-xl bg-muted/45 px-3 py-2 text-[11px] text-muted-foreground">
+                  {labels.usageEmpty}
+                </p>
+              )}
+            </section>
+
+            <Separator className="opacity-50" />
+
             {/* Workspace (STRICTLY READ-ONLY for existing rooms!) */}
             <section className="flex flex-col gap-1.5" aria-label={labels.workspaceReadOnlyTitle}>
               <div className="flex items-center justify-between">
@@ -464,15 +573,29 @@ export function RoomOverviewCard({
 
             <Separator className="opacity-50" />
 
-            {/* Participants add/remove */}
+            {/* Participants management (single Add button -> multi-select + per-agent model dialog) */}
             <section className="flex flex-col gap-2" aria-label={labels.participantsTitle}>
-              <div className="flex items-center justify-between">
-                <span className="text-[11px] font-medium text-muted-foreground">
-                  {labels.participantsTitle}
-                </span>
-                <span className="text-[10px] tabular-nums text-muted-foreground">
-                  {members.length}
-                </span>
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <span className="text-[11px] font-medium text-muted-foreground">
+                    {labels.participantsTitle}
+                  </span>
+                  <span className="text-[10px] tabular-nums text-muted-foreground">
+                    {members.length}
+                  </span>
+                </div>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="secondary"
+                  disabled={disabled || busy}
+                  data-participants-add-btn=""
+                  onClick={() => setParticipantsDialogOpen(true)}
+                  className="h-6 shrink-0 gap-1 rounded-md px-2 text-[11px]"
+                >
+                  <Plus className="h-3 w-3" aria-hidden="true" />
+                  {labels.addParticipant}
+                </Button>
               </div>
 
               {members.length === 0 ? (
@@ -480,13 +603,16 @@ export function RoomOverviewCard({
                   {room.members ? labels.emptyMembers : labels.unrestrictedMembers}
                 </p>
               ) : (
-                <ul className="flex flex-col gap-0.5">
+                <ul className="flex flex-col gap-1">
                   {members.map((peerId) => {
                     const peer = peerLookup.get(peerId);
                     const isLast = members.length <= 1;
+                    const assignedModel = peerModels[peerId]?.trim() || "";
+                    const modelLabel = assignedModel || labels.defaultModelLabel;
                     return (
                       <li
                         key={peerId}
+                        data-overview-member={peerId}
                         className="flex items-center gap-2 rounded-lg px-2 py-1.5 transition-colors hover:bg-muted/50"
                       >
                         <PeerAvatar
@@ -499,8 +625,31 @@ export function RoomOverviewCard({
                           <div className="truncate text-xs font-medium leading-tight">
                             {peer?.display_name || peerId}
                           </div>
-                          <div className="truncate text-[10px] text-muted-foreground">
-                            @{peerId}
+                          <div className="mt-0.5 flex items-center gap-1.5">
+                            <span className="truncate text-[10px] text-muted-foreground">
+                              @{peerId}
+                            </span>
+                            <button
+                              type="button"
+                              disabled={disabled || busy}
+                              data-member-model-badge={peerId}
+                              aria-label={labels.editMemberModelAria.replace("{peer}", peerId)}
+                              title={modelLabel}
+                              onClick={() => setParticipantsDialogOpen(true)}
+                              className="inline-flex max-w-[132px] shrink-0 items-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60"
+                            >
+                              <Badge
+                                variant={assignedModel ? "secondary" : "outline"}
+                                className={cn(
+                                  "max-w-full cursor-pointer truncate rounded-full px-1.5 py-0 text-[9.5px] font-normal transition-colors",
+                                  assignedModel
+                                    ? "bg-primary/10 text-primary hover:bg-primary/18"
+                                    : "text-muted-foreground hover:bg-muted hover:text-foreground",
+                                )}
+                              >
+                                <span className="truncate">{modelLabel}</span>
+                              </Badge>
+                            </button>
                           </div>
                         </div>
                         <Button
@@ -511,9 +660,14 @@ export function RoomOverviewCard({
                           disabled={disabled || busy || isLast}
                           onClick={() => {
                             if (!isLast) {
-                              void applyPatch({
-                                members: members.filter((id) => id !== peerId),
-                              });
+                              const nextMembers = members.filter((id) => id !== peerId);
+                              const patch: OverviewRoomPatch = { members: nextMembers };
+                              if (room.peer_models && peerId in room.peer_models) {
+                                const nextModels = { ...room.peer_models };
+                                delete nextModels[peerId];
+                                patch.peer_models = nextModels;
+                              }
+                              void applyPatch(patch);
                             }
                           }}
                           className="h-6 w-6 shrink-0 rounded-md text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
@@ -530,47 +684,6 @@ export function RoomOverviewCard({
                 <p className="text-[10px] text-muted-foreground/80">
                   {labels.lastMemberHint}
                 </p>
-              )}
-
-              {availablePeers.length > 0 && (
-                <div className="flex items-center gap-1.5 pt-0.5">
-                  <Select
-                    value={selectedPeerToAdd}
-                    onValueChange={setSelectedPeerToAdd}
-                    disabled={disabled || busy}
-                  >
-                    <SelectTrigger className="h-8 min-w-0 flex-1 rounded-lg bg-background/70 text-xs">
-                      <SelectValue placeholder={labels.selectPeerPlaceholder} />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {availablePeers.map((peer) => (
-                        <SelectItem key={peer.id} value={peer.id} className="text-xs">
-                          @{peer.id}
-                          {peer.display_name && peer.display_name !== peer.id
-                            ? ` (${peer.display_name})`
-                            : ""}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="secondary"
-                    disabled={disabled || busy || !selectedPeerToAdd}
-                    onClick={() => {
-                      if (selectedPeerToAdd) {
-                        void applyPatch({
-                          members: [...members, selectedPeerToAdd],
-                        });
-                      }
-                    }}
-                    className="h-8 shrink-0 gap-1 rounded-lg px-2.5 text-xs"
-                  >
-                    <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-                    {labels.addParticipant}
-                  </Button>
-                </div>
               )}
             </section>
 
@@ -751,6 +864,21 @@ export function RoomOverviewCard({
           </div>
         </footer>
       </aside>
+
+      {/* Participants multi-select & per-agent model dialog */}
+      <RoomParticipantsDialog
+        open={participantsDialogOpen}
+        onOpenChange={setParticipantsDialogOpen}
+        peers={peers}
+        peerAvatars={peerAvatars}
+        peerModelsById={peerModelsById}
+        modelsLoading={modelsLoading}
+        initialMembers={members}
+        initialPeerModels={peerModels}
+        labels={labels}
+        disabled={disabled}
+        onSave={handleSaveParticipants}
+      />
 
       {/* Delete confirmation dialog */}
       <AlertDialog

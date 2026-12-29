@@ -10,6 +10,16 @@ export interface OverviewMessages {
   messagesCount: string;
   pendingApprovalsCount: string;
   activeDeliveriesCount: string;
+  usageTitle: string;
+  usageTotalLabel: string;
+  usageEmpty: string;
+  usageInput: string;
+  usageOutput: string;
+  usageCacheRead: string;
+  usageCacheWrite: string;
+  usageUnit: string;
+  usageEstimatedHint: string;
+  usageMessagesCount: string;
   renameLabel: string;
   renameSave: string;
   renameCancel: string;
@@ -21,6 +31,20 @@ export interface OverviewMessages {
   unrestrictedMembers: string;
   emptyMembers: string;
   lastMemberHint: string;
+  defaultModelLabel: string;
+  editMemberModelAria: string;
+  participantsDialogTitle: string;
+  participantsDialogDescription: string;
+  participantsSearchPlaceholder: string;
+  participantsEmptySearch: string;
+  participantsSelectedCount: string;
+  participantsSave: string;
+  participantsSaving: string;
+  participantsOfflineBadge: string;
+  participantsModelLoading: string;
+  participantsModelUnsupported: string;
+  participantsModelNone: string;
+  participantsModelPlaceholder: string;
   workspaceReadOnlyTitle: string;
   workspaceReadOnlyHint: string;
   workspaceCwd: string;
@@ -62,6 +86,16 @@ export const overviewMessages: Record<"en" | "zh-CN", OverviewMessages> = {
     messagesCount: "{count} messages",
     pendingApprovalsCount: "{count} pending",
     activeDeliveriesCount: "{count} running",
+    usageTitle: "Token usage",
+    usageTotalLabel: "Total",
+    usageEmpty: "No usage yet",
+    usageInput: "Input",
+    usageOutput: "Output",
+    usageCacheRead: "Cache read",
+    usageCacheWrite: "Cache write",
+    usageUnit: "tok",
+    usageEstimatedHint: "{count} est.",
+    usageMessagesCount: "{count} msgs",
     renameLabel: "Room title",
     renameSave: "Save",
     renameCancel: "Cancel",
@@ -73,6 +107,20 @@ export const overviewMessages: Record<"en" | "zh-CN", OverviewMessages> = {
     unrestrictedMembers: "All online agents can join.",
     emptyMembers: "No members configured.",
     lastMemberHint: "Cannot remove the last participant.",
+    defaultModelLabel: "Default model",
+    editMemberModelAria: "Change model for @{peer}",
+    participantsDialogTitle: "Manage participants & models",
+    participantsDialogDescription: "Select room agents and optionally assign a model to each participant.",
+    participantsSearchPlaceholder: "Search agents…",
+    participantsEmptySearch: "No matching agents",
+    participantsSelectedCount: "{count} selected",
+    participantsSave: "Save",
+    participantsSaving: "Saving…",
+    participantsOfflineBadge: "offline",
+    participantsModelLoading: "Loading models…",
+    participantsModelUnsupported: "Model override unsupported",
+    participantsModelNone: "No models detected",
+    participantsModelPlaceholder: "Default model",
     workspaceReadOnlyTitle: "Workspace (read-only)",
     workspaceReadOnlyHint: "Bound at creation time.",
     workspaceCwd: "Directory",
@@ -112,6 +160,16 @@ export const overviewMessages: Record<"en" | "zh-CN", OverviewMessages> = {
     messagesCount: "{count} 条消息",
     pendingApprovalsCount: "{count} 项待批",
     activeDeliveriesCount: "{count} 项投递中",
+    usageTitle: "Token 统计",
+    usageTotalLabel: "总用量",
+    usageEmpty: "暂无用量",
+    usageInput: "输入",
+    usageOutput: "输出",
+    usageCacheRead: "缓存读取",
+    usageCacheWrite: "缓存写入",
+    usageUnit: "tok",
+    usageEstimatedHint: "含 {count} 条估算",
+    usageMessagesCount: "{count} 条",
     renameLabel: "房间标题",
     renameSave: "保存",
     renameCancel: "取消",
@@ -123,6 +181,20 @@ export const overviewMessages: Record<"en" | "zh-CN", OverviewMessages> = {
     unrestrictedMembers: "未限制房间参与者。",
     emptyMembers: "暂无参与者。",
     lastMemberHint: "不能移除最后一名参与者。",
+    defaultModelLabel: "默认模型",
+    editMemberModelAria: "修改 @{peer} 的模型",
+    participantsDialogTitle: "管理参与者与模型",
+    participantsDialogDescription: "勾选房间参与者，并可为每个参与者指定默认模型。",
+    participantsSearchPlaceholder: "搜索 Agent…",
+    participantsEmptySearch: "未找到匹配的 Agent",
+    participantsSelectedCount: "已选 {count}",
+    participantsSave: "保存",
+    participantsSaving: "保存中…",
+    participantsOfflineBadge: "离线",
+    participantsModelLoading: "加载模型中…",
+    participantsModelUnsupported: "不支持切换模型",
+    participantsModelNone: "未检测到可用模型",
+    participantsModelPlaceholder: "默认模型",
     workspaceReadOnlyTitle: "工作区（只读）",
     workspaceReadOnlyHint: "工作区在创建房间时绑定，不可变更。",
     workspaceCwd: "目录",

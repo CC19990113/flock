@@ -23,12 +23,17 @@ import type {
   ApprovalBlockedPayload,
   DeliveryRecord,
   GoalDetail,
+  PeerModelsResponse,
   PeerStatusSummary,
   Room,
   SessionRef,
-  UpdateRoomRequest,
 } from "../../types";
-import { RoomOverviewCard, getOverviewMessages } from "./overview";
+import {
+  RoomOverviewCard,
+  getOverviewMessages,
+  type OverviewRoomPatch,
+  type OverviewRoomUsage,
+} from "./overview";
 import {
   RoomsSidebar,
   deriveRoomStatusIndex,
@@ -55,6 +60,9 @@ export interface RoomsWorkspaceProps {
   approvalAlerts?: readonly ApprovalBlockedPayload[];
   activeStreamRoomIds?: ReadonlySet<string> | readonly string[];
   peerAvatars?: Readonly<Record<string, string>>;
+  peerModelsById?: Readonly<Record<string, PeerModelsResponse | undefined>>;
+  modelsLoading?: boolean;
+  roomUsage?: OverviewRoomUsage | null;
   messageCount?: number;
   goalDetail?: GoalDetail | null;
   locale?: string;
@@ -76,8 +84,8 @@ export interface RoomsWorkspaceProps {
   onOpenSettings?: () => void;
   /** Callback to create a new room (optionally pre-filling `default_cwd`). */
   onCreateRoomInWorkspace?: (cwd: string) => void;
-  /** Callback to update room (title rename, members, cloud opt-in, archive). */
-  onUpdateRoom: (roomId: string, patch: UpdateRoomRequest) => Promise<void>;
+  /** Callback to update room (title rename, members, peer_models, cloud opt-in, archive). */
+  onUpdateRoom: (roomId: string, patch: OverviewRoomPatch) => Promise<void>;
   /** Callback to permanently delete a room. */
   onDeleteRoom: (roomId: string) => Promise<void>;
   /** Callback to open the linked Goal detail view. */
@@ -107,6 +115,9 @@ export function RoomsWorkspace({
   approvalAlerts,
   activeStreamRoomIds,
   peerAvatars,
+  peerModelsById,
+  modelsLoading = false,
+  roomUsage = null,
   messageCount = 0,
   goalDetail,
   locale = "zh-CN",
@@ -529,6 +540,9 @@ export function RoomsWorkspace({
                 room={currentRoom}
                 peers={peers}
                 peerAvatars={peerAvatars}
+                peerModelsById={peerModelsById}
+                modelsLoading={modelsLoading}
+                roomUsage={roomUsage}
                 statusInfo={currentStatus}
                 messageCount={messageCount}
                 goalDetail={goalDetail}
