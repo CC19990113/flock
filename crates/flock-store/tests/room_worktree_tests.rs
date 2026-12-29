@@ -91,6 +91,7 @@ fn insert_delivery(
             remote_delivery_id: None,
             remote_status: None,
             remote_wait_reason: None,
+            model: None,
         })
         .unwrap();
 }
@@ -205,6 +206,7 @@ fn legacy_empty_members_backfill_and_peer_sessions_use_latest_event() {
             remote_delivery_id: None,
             remote_status: None,
             remote_wait_reason: None,
+            model: None,
         })
         .unwrap();
 

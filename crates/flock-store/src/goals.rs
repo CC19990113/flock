@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 const GOAL_COLUMNS: &str = "id, title, description, acceptance, workspace_path, canonical_workspace, origin_peer, origin_session, room_id, status, callback_mode, lease_timeout_secs, created_at, updated_at, parent_goal_id, parent_task_id, root_goal_id, depth";
-const GOAL_TASK_COLUMNS: &str = "id, goal_id, key, title, instruction, assignee_peer, blocked_by_json, lock_key, verify_cmd, status, summary, question, pending_answer, verify_output, worker_session_id, dispatch_message_id, delivery_id, attempt, retry_count, started_at, lease_expires_at, created_at, updated_at, completion_source, approved_by, workspace_path, projection_json";
+const GOAL_TASK_COLUMNS: &str = "id, goal_id, key, title, instruction, assignee_peer, blocked_by_json, lock_key, verify_cmd, status, summary, question, pending_answer, verify_output, worker_session_id, dispatch_message_id, delivery_id, attempt, retry_count, started_at, lease_expires_at, created_at, updated_at, completion_source, approved_by, workspace_path, projection_json, model";
 const GOAL_EVENT_COLUMNS: &str = "id, goal_id, task_id, kind, detail, created_at";
 
 fn row_to_goal(row: &rusqlite::Row<'_>) -> rusqlite::Result<Goal> {
@@ -61,6 +61,7 @@ fn row_to_goal_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<GoalTask> {
         lock_key: row.get(7)?,
         blocked_by_lock_holder: None,
         verify_cmd: row.get(8)?,
+        model: row.get(27)?,
         status: GoalTaskStatus::parse_str(&status_raw).unwrap_or(GoalTaskStatus::Pending),
         completion_source: row.get(23)?,
         approved_by: row.get(24)?,
@@ -456,11 +457,11 @@ impl FlockStore {
                     summary, question, pending_answer, verify_output,
                     worker_session_id, dispatch_message_id, delivery_id,
                     attempt, retry_count, started_at, lease_expires_at,
-                    created_at, updated_at, completion_source, approved_by, workspace_path, projection_json
+                    created_at, updated_at, completion_source, approved_by, workspace_path, projection_json, model
                  ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
                     ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20,
-                    ?21, ?22, ?23, ?24, ?25, ?26, ?27
+                    ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28
                  )",
                 params![
                     t.id,
@@ -490,6 +491,7 @@ impl FlockStore {
                     t.approved_by,
                     t.workspace_path,
                     projection_json,
+                    t.model,
                 ],
             )
             .map_err(|e| FlockError::Storage(e.to_string()))?;
@@ -2059,6 +2061,7 @@ mod tests {
                 lock_key: lock_key.map(str::to_string),
                 blocked_by_lock_holder: None,
                 verify_cmd: None,
+                model: None,
                 status: GoalTaskStatus::Pending,
                 completion_source: None,
                 approved_by: None,

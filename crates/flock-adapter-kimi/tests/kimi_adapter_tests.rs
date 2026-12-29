@@ -590,6 +590,7 @@ echo '{"role":"meta","type":"session.resume_hint","session_id":"real-stdout-sid"
         Some(&on_sid),
         DEFAULT_KIMI_CLI_TIMEOUT,
         true, // even when true, must NOT pass --yolo/-y/--auto
+        None,
     )
     .await
     .unwrap();
@@ -924,6 +925,7 @@ async fn runtime_app_only_defers_and_missing_cli_defers_cleanly() {
         caller_workspace: None,
         messages: vec![],
         timeout_secs: None,
+        model: None,
     };
     let out_app = adapter.dispatch(req_app).await.unwrap();
     assert!(!out_app.delivered);
@@ -942,6 +944,7 @@ async fn runtime_app_only_defers_and_missing_cli_defers_cleanly() {
         caller_workspace: None,
         messages: vec![],
         timeout_secs: None,
+        model: None,
     };
     let out_cli = adapter.dispatch(req_cli).await.unwrap();
     assert!(!out_cli.delivered);
@@ -1105,6 +1108,7 @@ echo '{"role":"meta","type":"session.resume_hint","session_id":"kimi-live-1"}'
             caller_workspace: Some(workdir.to_string_lossy().into_owned()),
             messages: vec![msg.clone()],
             timeout_secs: None,
+            model: None,
         })
         .await
         .unwrap();
@@ -1144,6 +1148,7 @@ echo '{"role":"tool","tool_call_id":"c1","content":"ok"}'
             caller_workspace: Some(workdir.to_string_lossy().into_owned()),
             messages: vec![msg.clone()],
             timeout_secs: None,
+            model: None,
         })
         .await
         .unwrap();
@@ -1195,6 +1200,7 @@ echo '{"role":"assistant","content":"Duplicate stdout summary"}'
             caller_workspace: Some(workdir.to_string_lossy().into_owned()),
             messages: vec![msg],
             timeout_secs: None,
+            model: None,
         })
         .await
         .unwrap();

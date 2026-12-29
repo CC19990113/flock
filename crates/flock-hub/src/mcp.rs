@@ -861,6 +861,9 @@ pub struct McpTargetRoute {
     /// Session routing strategy. For a new code or repository task, pass {"kind":"new","cwd":"/abs/path"} or an explicit {"kind":"existing","session_id":"..."}. For a reply to an existing room message via `reply_to`, omit this field to use automatic reply affinity, or pass {"kind":"existing","session_id":"<sender_session_id>"}. Never pass {"kind":"new"} when replying.
     #[serde(default)]
     pub session_strategy: Option<Value>,
+    /// Optional per-invocation model override passed to the harness CLI/RPC without modifying any local config files. Omit (or pass empty string) to keep the harness default. Supported: chatgpt, claude, pi, kimi, qoder, codebuddy_cn, grok, antigravity (CLI mode). Rejected on dsh_desktop, zcode, and antigravity app_only.
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1100,6 +1103,9 @@ pub struct GoalTaskInputParam {
     /// Optional shell verification command run in workspace_path (goals submitted by peers with verify_cmd start in `pending_approval` until approved by human).
     #[serde(default)]
     pub verify_cmd: Option<String>,
+    /// Optional per-invocation model override passed to the assigned harness CLI/RPC without modifying any local config files. Omit to keep the harness default. Supported: chatgpt, claude, pi, kimi, qoder, codebuddy_cn, grok, antigravity (CLI mode). Rejected on dsh_desktop, zcode, and antigravity app_only.
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1914,7 +1920,7 @@ impl FlockMcpServer {
     }
 
     #[tool(
-        description = "Send a non-blocking message to one or more Flock peer targets (by peer ID or alias, or \"human\"). For a new code or repository task, use session_strategy={\"kind\":\"new\",\"cwd\":\"/abs/path\"} or {\"kind\":\"existing\",\"session_id\":\"...\"}. For a reply to an existing room message, include room_id and reply_to, omit session_strategy for automatic reply affinity, or use {\"kind\":\"existing\",\"session_id\":\"<sender_session_id>\"}. Never use {\"kind\":\"new\"} for replies. Responses include `hints` when workspace info is missing."
+        description = "Send a non-blocking message to one or more Flock peer targets (by peer ID or alias, or \"human\"). Supports optional per-target `model` override (passed per invocation via CLI/RPC without modifying any local config file; omit to keep the harness default). For a new code or repository task, use session_strategy={\"kind\":\"new\",\"cwd\":\"/abs/path\"} or {\"kind\":\"existing\",\"session_id\":\"...\"}. For a reply to an existing room message, include room_id and reply_to, omit session_strategy for automatic reply affinity, or use {\"kind\":\"existing\",\"session_id\":\"<sender_session_id>\"}. Never use {\"kind\":\"new\"} for replies. Responses include `hints` when workspace info is missing."
     )]
     pub async fn flock_send(
         &self,
@@ -1938,6 +1944,7 @@ impl FlockMcpServer {
             targets.push(TargetRoute {
                 peer_id: t.peer_id,
                 session_strategy: strategy,
+                model: t.model,
             });
         }
 
@@ -2465,6 +2472,7 @@ impl FlockMcpServer {
                             }),
                             lock_key: t.lock_key,
                             verify_cmd: t.verify_cmd,
+                            model: t.model,
                         }
                     })
                     .collect();

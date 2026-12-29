@@ -64,7 +64,8 @@ impl ClaudeCliMode {
 
 /// Builds argv for headless `claude -p --output-format stream-json --verbose --include-partial-messages`.
 ///
-/// Zero-Interference Invariant: never emits `--model`, `--provider`, `--api-key`, `--settings`,
+/// Per-invocation model override: only emits `--model <m>` when `model` is explicitly provided;
+/// never modifies local config files, and never emits `--provider`, `--api-key`, `--settings`,
 /// `--permission-mode`, or write/bash tools; only emits `--dangerously-skip-permissions`
 /// when `skip_permissions` is explicitly `true`.
 pub fn build_claude_args(
@@ -73,11 +74,26 @@ pub fn build_claude_args(
     use_stdin: bool,
     skip_permissions: bool,
 ) -> Vec<String> {
+    build_claude_args_with_model(mode, prompt, use_stdin, skip_permissions, None)
+}
+
+pub fn build_claude_args_with_model(
+    mode: &ClaudeCliMode,
+    prompt: &str,
+    use_stdin: bool,
+    skip_permissions: bool,
+    model: Option<&str>,
+) -> Vec<String> {
     let mut args = vec![
         "-p".to_string(),
         "--allowedTools".to_string(),
         claude_headless_allowed_tools(),
     ];
+
+    if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--model".to_string());
+        args.push(m.to_string());
+    }
 
     if skip_permissions {
         args.push("--dangerously-skip-permissions".to_string());
@@ -511,6 +527,7 @@ pub async fn run_claude_cli(
     on_session_discovered: Option<&(dyn Fn(&str) + Send + Sync)>,
     timeout: Duration,
     skip_permissions: bool,
+    model: Option<&str>,
 ) -> Result<ClaudeCliRunOutcome> {
     let is_batch = is_windows_batch_file(claude_bin);
     let unwrapped = if is_batch {
@@ -526,7 +543,7 @@ pub async fn run_claude_cli(
         && unwrapped.is_none()
         && (prompt.contains('\n') || prompt.contains('\r'));
 
-    let raw_args = build_claude_args(mode, prompt, use_stdin, skip_permissions);
+    let raw_args = build_claude_args_with_model(mode, prompt, use_stdin, skip_permissions, model);
     let (program, spawn_args) = match unwrapped {
         Some((prog, mut prefix_args)) => {
             prefix_args.extend(raw_args);
@@ -871,6 +888,7 @@ mod pipe_tests {
                 None,
                 Duration::from_secs(3),
                 false,
+                None,
             ),
         )
         .await
@@ -889,4 +907,16 @@ fn message_start_alone_does_not_hide_text() {
     assert_eq!(parser.parse_line(text)[0].delta, "answer");
     parser.parse_line(r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"answer"}}}"#);
     assert!(parser.parse_line(text).is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn claude_args_model_override_preserves_default_and_injects_when_set() {
+    let mode = ClaudeCliMode::New { cwd: None, title: None };
+    let base = build_claude_args(&mode, "hello", false, false);
+    assert_eq!(build_claude_args_with_model(&mode, "hello", false, false, None), base);
+    assert!(!base.iter().any(|a| a == "--model"));
+
+    let with_m = build_claude_args_with_model(&mode, "hello", false, false, Some("my-model-1"));
+    assert!(with_m.windows(2).any(|w| w == ["--model", "my-model-1"]));
 }

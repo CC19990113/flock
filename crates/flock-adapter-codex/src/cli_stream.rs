@@ -48,8 +48,9 @@ impl CodexCliMode {
 
 /// Builds argv for headless `codex exec` / `codex exec resume`.
 ///
-/// Zero-Interference Invariant: never emits `--model`, `--provider`, `--profile`, `-p`,
-/// `--config`, `-c`, or `--api-key`, and only emits `--dangerously-bypass-approvals-and-sandbox`
+/// Per-invocation model override: only emits `--model <m>` when `model` is explicitly provided;
+/// never modifies local config files, and never emits `--provider`, `--profile`, `-p`,
+/// `--config`, `-c`, or `--api-key`. Only emits `--dangerously-bypass-approvals-and-sandbox`
 /// when `skip_permissions` is explicitly `true`.
 pub fn build_codex_args(
     mode: &CodexCliMode,
@@ -57,9 +58,23 @@ pub fn build_codex_args(
     use_stdin: bool,
     skip_permissions: bool,
 ) -> Vec<String> {
+    build_codex_args_with_model(mode, prompt, use_stdin, skip_permissions, None)
+}
+
+pub fn build_codex_args_with_model(
+    mode: &CodexCliMode,
+    prompt: &str,
+    use_stdin: bool,
+    skip_permissions: bool,
+    model: Option<&str>,
+) -> Vec<String> {
     let mut args = vec!["exec".to_string()];
     match mode {
         CodexCliMode::New { .. } => {
+            if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+                args.push("--model".to_string());
+                args.push(m.to_string());
+            }
             if skip_permissions {
                 args.push("--dangerously-bypass-approvals-and-sandbox".to_string());
             }
@@ -69,6 +84,10 @@ pub fn build_codex_args(
         CodexCliMode::Resume { session_id, .. } => {
             args.push("resume".to_string());
             args.push(session_id.trim().to_string());
+            if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+                args.push("--model".to_string());
+                args.push(m.to_string());
+            }
             if skip_permissions {
                 args.push("--dangerously-bypass-approvals-and-sandbox".to_string());
             }
@@ -450,6 +469,7 @@ pub async fn run_codex_cli(
         on_session_discovered,
         timeout,
         skip_permissions,
+        None,
         &mut false,
     )
     .await
@@ -469,6 +489,7 @@ pub(crate) async fn run_codex_cli_tracked(
     on_session_discovered: Option<&(dyn Fn(&str) + Send + Sync)>,
     timeout: Duration,
     skip_permissions: bool,
+    model: Option<&str>,
     turn_started: &mut bool,
 ) -> Result<CodexCliRunOutcome> {
     let is_batch = is_windows_batch_file(codex_bin);
@@ -485,7 +506,7 @@ pub(crate) async fn run_codex_cli_tracked(
         && unwrapped.is_none()
         && (prompt.contains('\n') || prompt.contains('\r'));
 
-    let raw_args = build_codex_args(mode, prompt, use_stdin, skip_permissions);
+    let raw_args = build_codex_args_with_model(mode, prompt, use_stdin, skip_permissions, model);
     let (program, spawn_args) = match unwrapped {
         Some((prog, mut prefix_args)) => {
             prefix_args.extend(raw_args);
@@ -1003,9 +1024,31 @@ exit 1
             None,
             Duration::from_secs(3),
             false,
+            None,
             &mut started,
         )
         .await;
         assert!(result.is_err() && started);
+    }
+
+    #[test]
+    fn codex_args_model_override_preserves_default_and_injects_when_set() {
+        for mode in [
+            CodexCliMode::New { cwd: None },
+            CodexCliMode::Resume {
+                session_id: "s-1".into(),
+                cwd: None,
+            },
+        ] {
+            let base = build_codex_args(&mode, "hello", false, false);
+            assert_eq!(
+                build_codex_args_with_model(&mode, "hello", false, false, None),
+                base
+            );
+            assert!(!base.iter().any(|a| a == "--model"));
+
+            let with_m = build_codex_args_with_model(&mode, "hello", false, false, Some("my-model-1"));
+            assert!(with_m.windows(2).any(|w| w == ["--model", "my-model-1"]));
+        }
     }
 }

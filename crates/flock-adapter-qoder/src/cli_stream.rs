@@ -59,15 +59,31 @@ impl QoderCliMode {
 ///
 /// Zero-Interference Invariant:
 /// - NEVER emits `--allowed-mcp-server-names` (would mask user's other MCP servers).
-/// - NEVER emits `--model`, `--provider`, `--api-key`, `--base-url`, or proxy flags.
+/// - Per-invocation model override: only emits `--model <m>` when `model` is explicitly provided;
+///   never modifies local config files.
+/// - NEVER emits `--provider`, `--api-key`, `--base-url`, or proxy flags.
 /// - Emits `--dangerously-skip-permissions` ONLY when `skip_permissions` is `true`.
 pub fn build_qoder_args(mode: &QoderCliMode, prompt: &str, skip_permissions: bool) -> Vec<String> {
+    build_qoder_args_with_model(mode, prompt, skip_permissions, None)
+}
+
+pub fn build_qoder_args_with_model(
+    mode: &QoderCliMode,
+    prompt: &str,
+    skip_permissions: bool,
+    model: Option<&str>,
+) -> Vec<String> {
     let mut args = vec![
         "-p".to_string(),
         prompt.to_string(),
         "--output-format".to_string(),
         "stream-json".to_string(),
     ];
+
+    if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--model".to_string());
+        args.push(m.to_string());
+    }
 
     if let Some(dir) = mode.cwd() {
         args.push("-w".to_string());
@@ -623,6 +639,7 @@ pub async fn run_qoder_cli(
         on_session_discovered,
         timeout,
         skip_permissions,
+        None,
     )
     .await
 }
@@ -643,6 +660,7 @@ pub async fn run_qoder_command(
     on_session_discovered: Option<&(dyn Fn(&str) + Send + Sync)>,
     timeout: Duration,
     skip_permissions: bool,
+    model: Option<&str>,
 ) -> Result<QoderCliRunOutcome> {
     run_qoder_command_with_delivery(
         cli_cmd,
@@ -654,6 +672,7 @@ pub async fn run_qoder_command(
         on_session_discovered,
         timeout,
         skip_permissions,
+        model,
         || false,
     )
     .await
@@ -671,9 +690,10 @@ pub(crate) async fn run_qoder_command_with_delivery(
     on_session_discovered: Option<&(dyn Fn(&str) + Send + Sync)>,
     timeout: Duration,
     skip_permissions: bool,
+    model: Option<&str>,
     was_sent: impl FnOnce() -> bool + Send,
 ) -> Result<QoderCliRunOutcome> {
-    let raw_args = build_qoder_args(mode, prompt, skip_permissions);
+    let raw_args = build_qoder_args_with_model(mode, prompt, skip_permissions, model);
     let (program, spawn_args, bundled_electron) = match cli_cmd {
         QoderCliCommand::Standalone { executable } => {
             let is_batch = is_windows_batch_file(executable);
@@ -1105,5 +1125,16 @@ mod tests {
             assert!(summary.is_error, "{line}");
             assert_eq!(summary.error_message.as_deref(), Some("stopped"));
         }
+    }
+
+    #[test]
+    fn qoder_args_model_override_preserves_default_and_injects_when_set() {
+        let mode = QoderCliMode::New { cwd: None };
+        let base = build_qoder_args(&mode, "hello", false);
+        assert_eq!(build_qoder_args_with_model(&mode, "hello", false, None), base);
+        assert!(!base.iter().any(|a| a == "--model"));
+
+        let with_m = build_qoder_args_with_model(&mode, "hello", false, Some("my-model-1"));
+        assert!(with_m.windows(2).any(|w| w == ["--model", "my-model-1"]));
     }
 }

@@ -539,6 +539,7 @@ struct TurnInputs<'a> {
     elicitation_handler: &'a dyn ElicitationHandler,
     timeout: Duration,
     skip_permissions: bool,
+    model: Option<&'a str>,
 }
 
 impl CodexRuntimeAdapter {
@@ -560,6 +561,7 @@ impl CodexRuntimeAdapter {
             Some(t.on_session_discovered),
             t.timeout,
             t.skip_permissions,
+            t.model,
             turn_started,
         )
         .await
@@ -610,6 +612,7 @@ impl CodexRuntimeAdapter {
             timeout: t.timeout,
             handshake_timeout: self.app_server_handshake_timeout,
             skip_permissions: t.skip_permissions,
+            model: t.model,
         })
         .await;
         // If initialize failed, release the startup permit before running a fallback.
@@ -623,6 +626,11 @@ impl CodexRuntimeAdapter {
             }
             Err(CodexAppServerError::ActiveWriterConflict(detail)) => match t.mode {
                 CodexCliMode::Resume { session_id, cwd } => {
+                    if t.model.is_some() {
+                        return Err(FlockError::InvalidRequest(format!(
+                            "codex thread '{session_id}' has an active writer; `codex queue --resume` fallback does not support per-invocation `--model` override ({detail})"
+                        )));
+                    }
                     tracing::info!(
                         peer = %t.peer_id,
                         session_id = %session_id,
@@ -931,6 +939,7 @@ impl HarnessRuntimeAdapter for CodexRuntimeAdapter {
             .timeout_secs
             .map(Duration::from_secs)
             .unwrap_or(self.cli_timeout);
+        let model = flock_core::validate_model_override(req.model.as_deref())?;
         let mut turn_started = false;
         let turn_result = self
             .run_turn(
@@ -947,6 +956,7 @@ impl HarnessRuntimeAdapter for CodexRuntimeAdapter {
                     elicitation_handler: elicitation_handler.as_ref(),
                     timeout: effective_timeout,
                     skip_permissions: req.peer.permissions.skip_permissions,
+                    model: model.as_deref(),
                 },
                 &mut turn_started,
             )
@@ -984,6 +994,7 @@ impl HarnessRuntimeAdapter for CodexRuntimeAdapter {
                         elicitation_handler: elicitation_handler.as_ref(),
                         timeout: effective_timeout,
                         skip_permissions: req.peer.permissions.skip_permissions,
+                        model: model.as_deref(),
                     },
                     &mut turn_started,
                 )
@@ -1271,6 +1282,7 @@ mod tests {
             caller_workspace: None,
             is_new_session: false,
             timeout_secs: None,
+            model: None,
         });
 
         assert!(prompt.contains("From antigravity (session=sender-sid, msg_id=msg-1):"));
@@ -1364,6 +1376,7 @@ mod tests {
             elicitation_handler: &crate::app_server::DefaultElicitationHandler,
             timeout: Duration::from_secs(10),
             skip_permissions: false,
+            model: None,
         }
     }
 

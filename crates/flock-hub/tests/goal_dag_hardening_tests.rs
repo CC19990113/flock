@@ -26,6 +26,7 @@ fn task(key: &str, deps: &[&str], lock: Option<&str>) -> GoalTaskInput {
         projection: None,
         lock_key: lock.map(str::to_owned),
         verify_cmd: None,
+        model: None,
     }
 }
 
