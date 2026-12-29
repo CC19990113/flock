@@ -300,6 +300,60 @@ fn scanner_discovers_locates_lists_and_extracts_work_record() {
 }
 
 #[test]
+fn flat_headless_session_uses_header_cwd_through_sessiongraph() {
+    let (_dir, layout) = fixture();
+    let sid = "01a2bfc0-c48d-7254-873d-630149cd3e25";
+    let cwd = "/workspace/my-repo";
+    let root = layout.sessions_dir();
+    let path = root.join(format!("2026-12-29T03-03-31-215Z_{sid}.jsonl"));
+    let header = json!({
+        "type": "session", "version": 3, "id": sid,
+        "timestamp": "2026-12-29T03:03:31.215Z", "cwd": cwd
+    });
+    fs::write(&path, format!("{header}\n")).unwrap();
+
+    let scan = scan_pi_sessions_with_layout_health(&layout);
+    assert_eq!(scan.health, ScanHealth::Ok);
+    assert!(scan.is_complete());
+    assert_eq!(scan.items.len(), 1);
+    let found = &scan.items[0];
+    assert_eq!(fs::canonicalize(&found.file_path).unwrap(), path);
+    assert_eq!(fs::canonicalize(&found.session_dir).unwrap(), root);
+    assert_eq!(found.id_fallback, sid);
+    assert_eq!(found.workspace_fallback, cwd);
+    assert_eq!(locate_pi_session_log(&layout, sid).unwrap(), found.file_path);
+    assert_eq!(parse_pi_log_file(&path).unwrap().cwd, cwd);
+
+    let local = list_local_pi_sessions(&layout);
+    assert_eq!(local.len(), 1);
+    assert_eq!(local[0].session_id, sid);
+    assert_eq!(local[0].workspace_path.as_deref(), Some(cwd));
+
+    let scanner = PiSessionScanner::with_layout(layout);
+    let parsed = scanner.parse(found, &DEFAULT_PARSE_LIMITS).unwrap();
+    assert_eq!(parsed.cwd, cwd);
+}
+
+#[test]
+fn only_nested_sessions_infer_missing_cwd_from_a_bucket_name() {
+    let (_dir, mut layout) = fixture();
+    layout.sessions_dir = layout.agent_dir.join("--work-repo--");
+    let bucket = layout.sessions_dir.join("--real-project--");
+    fs::create_dir_all(&bucket).unwrap();
+    for (dir, sid) in [(&layout.sessions_dir, "flat"), (&bucket, "nested")] {
+        let path = dir.join(format!("2026-12-29T03-03-31-215Z_{sid}.jsonl"));
+        let header = json!({"type": "session", "version": 3, "id": sid});
+        fs::write(path, header.to_string()).unwrap();
+    }
+
+    let local = list_local_pi_sessions(&layout);
+    let flat = local.iter().find(|s| s.session_id == "flat").unwrap();
+    let nested = local.iter().find(|s| s.session_id == "nested").unwrap();
+    assert_eq!(flat.workspace_path, None);
+    assert_eq!(nested.workspace_path.as_deref(), Some("/real/project"));
+}
+
+#[test]
 fn scan_health_reports_missing_and_empty_roots() {
     let dir = TempDir::new().unwrap();
     let layout = PiLayout::from_roots(dir.path(), dir.path().join(".pi").join("agent"));
@@ -312,6 +366,21 @@ fn scan_health_reports_missing_and_empty_roots() {
         scan_pi_sessions_with_layout_health(&layout).health,
         ScanHealth::Empty
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn flat_jsonl_metadata_error_marks_scan_incomplete() {
+    let (_dir, layout) = fixture();
+    let root = layout.sessions_dir();
+    let broken = root.join("2026-12-29T03-03-31-215Z_missing.jsonl");
+    std::os::unix::fs::symlink(root.join("missing"), &broken).unwrap();
+
+    let scan = scan_pi_sessions_with_layout_health(&layout);
+    assert!(!scan.is_complete());
+    assert!(scan.items.is_empty());
+    assert_eq!(scan.issues.len(), 1);
+    assert_eq!(scan.issues[0].path, broken);
 }
 
 #[cfg(unix)]
