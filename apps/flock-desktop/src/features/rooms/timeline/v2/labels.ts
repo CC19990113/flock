@@ -1,0 +1,211 @@
+export interface TimelineV2Labels {
+  messages: string;
+  emptyTitle: string;
+  emptyHint: string;
+  loading: string;
+  refreshing: string;
+  offline: string;
+  retry: string;
+  stale: string;
+  located: string;
+  missing: string;
+  limited: string;
+  closeHit: string;
+  copyMessage: string;
+  copied: string;
+  copyFailed: string;
+  copySession: string;
+  copiedSession: string;
+  openInApp: string;
+  reply: string;
+  expandMessage: string;
+  collapseMessage: string;
+  scrollToBottom: string;
+  newMessages: string;
+  attachments: string;
+  previewImage: string;
+  closePreview: string;
+  openAttachment: string;
+  filePreview: string;
+  searchToggle: string;
+  searchPlaceholder: string;
+  searchAllRooms: string;
+  searchCurrentRoom: string;
+  searchScope: string;
+  searchSubmit: string;
+  searchClear: string;
+  searchEmpty: string;
+  searchResults: string;
+  searchLocate: string;
+  searchRemovedRoom: string;
+  workRecord: {
+    pillLabel: string;
+    liveLabel: string;
+    oneStep: string;
+    steps: string;
+    thinking: string;
+    streamingThinking: string;
+    toolCall: string;
+    toolResult: string;
+    input: string;
+    output: string;
+    empty: string;
+    unavailable: string;
+    invalid: string;
+    loading: string;
+    failed: string;
+    complete: string;
+    running: string;
+    noResult: string;
+    emptyValue: string;
+  };
+  unknownSender: string;
+  systemSender: string;
+  today: string;
+  yesterday: string;
+  diagnostics: string;
+  actionFailed: string;
+}
+
+export const timelineV2Labels: Record<"en" | "zh-CN", TimelineV2Labels> = {
+  en: {
+    messages: "Room messages",
+    emptyTitle: "No messages yet",
+    emptyHint: "Mention an agent below to start the conversation.",
+    loading: "Loading messages…",
+    refreshing: "Refreshing…",
+    offline: "Hub is offline or asleep. Changes are temporarily disabled.",
+    retry: "Retry",
+    stale: "The previous results may be out of date.",
+    located: "Highlighted matching message",
+    missing: "This message is outside the latest 500 messages.",
+    limited: "Only the matching message is available. The latest 500 messages do not include its context.",
+    closeHit: "Back to timeline",
+    copyMessage: "Copy",
+    copied: "Copied",
+    copyFailed: "Could not copy to clipboard.",
+    copySession: "Copy session ID",
+    copiedSession: "Session ID copied",
+    openInApp: "Open in app",
+    reply: "Reply",
+    expandMessage: "Show all {lines} lines",
+    collapseMessage: "Collapse",
+    scrollToBottom: "Jump to latest",
+    newMessages: "{count} new",
+    attachments: "Attachments",
+    previewImage: "View full image",
+    closePreview: "Close preview",
+    openAttachment: "Open attachment",
+    filePreview: "Text preview",
+    searchToggle: "Search",
+    searchPlaceholder: "Search messages…",
+    searchAllRooms: "All rooms",
+    searchCurrentRoom: "Current room",
+    searchScope: "Search scope",
+    searchSubmit: "Search",
+    searchClear: "Clear",
+    searchEmpty: "No messages match “{query}”.",
+    searchResults: "{count} matches",
+    searchLocate: "Jump to message",
+    searchRemovedRoom: "Removed room",
+    workRecord: {
+      pillLabel: "Work record",
+      liveLabel: "Working…",
+      oneStep: "1 step",
+      steps: "{count} steps",
+      thinking: "Thinking",
+      streamingThinking: "Thinking…",
+      toolCall: "Tool call",
+      toolResult: "Tool result",
+      input: "Input",
+      output: "Output",
+      empty: "No recorded steps.",
+      unavailable: "Work record unavailable.",
+      invalid: "Work record data is malformed.",
+      loading: "Loading work record…",
+      failed: "Failed",
+      complete: "Done",
+      running: "Running",
+      noResult: "No result",
+      emptyValue: "(empty)",
+    },
+    unknownSender: "Unknown sender",
+    systemSender: "System",
+    today: "Today",
+    yesterday: "Yesterday",
+    diagnostics: "Delivery details",
+    actionFailed: "Action failed. Please check the status and retry.",
+  },
+  "zh-CN": {
+    messages: "房间消息",
+    emptyTitle: "暂无消息",
+    emptyHint: "在下方输入框 @ 任意 Agent 开始对话。",
+    loading: "正在加载消息…",
+    refreshing: "正在刷新…",
+    offline: "中心离线或休眠中，暂不可操作。",
+    retry: "重试",
+    stale: "上次的结果可能已过期。",
+    located: "已高亮定位匹配消息",
+    missing: "最近 500 条消息中找不到该消息。",
+    limited: "仅显示命中的消息，最近 500 条不包含其上下文。",
+    closeHit: "返回时间线",
+    copyMessage: "复制",
+    copied: "已复制",
+    copyFailed: "无法复制到剪贴板。",
+    copySession: "复制会话 ID",
+    copiedSession: "已复制会话 ID",
+    openInApp: "打开原端",
+    reply: "回复",
+    expandMessage: "展开全部 {lines} 行",
+    collapseMessage: "收起",
+    scrollToBottom: "回到底部",
+    newMessages: "{count} 条新消息",
+    attachments: "附件",
+    previewImage: "点击查看大图",
+    closePreview: "关闭预览",
+    openAttachment: "打开附件",
+    filePreview: "内容预览",
+    searchToggle: "搜索",
+    searchPlaceholder: "搜索消息…",
+    searchAllRooms: "全部房间",
+    searchCurrentRoom: "当前房间",
+    searchScope: "搜索范围",
+    searchSubmit: "搜索",
+    searchClear: "清除",
+    searchEmpty: "没有找到匹配「{query}」的消息。",
+    searchResults: "找到 {count} 条结果",
+    searchLocate: "跳转至消息",
+    searchRemovedRoom: "房间已移除",
+    workRecord: {
+      pillLabel: "工作记录",
+      liveLabel: "执行中…",
+      oneStep: "1 步",
+      steps: "{count} 步",
+      thinking: "思考",
+      streamingThinking: "思考中…",
+      toolCall: "工具调用",
+      toolResult: "工具结果",
+      input: "输入",
+      output: "输出",
+      empty: "暂无工作记录。",
+      unavailable: "工作记录不可用。",
+      invalid: "工作记录数据异常。",
+      loading: "正在加载工作记录…",
+      failed: "失败",
+      complete: "完成",
+      running: "运行中",
+      noResult: "无结果",
+      emptyValue: "（空）",
+    },
+    unknownSender: "未知发信人",
+    systemSender: "系统",
+    today: "今天",
+    yesterday: "昨天",
+    diagnostics: "投递详情",
+    actionFailed: "操作失败，请核实状态后重试。",
+  },
+};
+
+export function getTimelineV2Labels(locale: string): TimelineV2Labels {
+  return locale.startsWith("zh") ? timelineV2Labels["zh-CN"] : timelineV2Labels.en;
+}
