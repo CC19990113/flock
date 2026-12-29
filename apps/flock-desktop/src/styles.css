@@ -1,4 +1,4 @@
-@layer tokens, themes, base, legacy, primitives;
+@layer theme, tokens, themes, base, legacy, primitives, components, utilities;
 
 @import "./styles/tokens.css" layer(tokens);
 @import "./styles/themes.css" layer(themes);
@@ -6,3 +6,4 @@
 @import "./styles/legacy.css" layer(legacy);
 @import "./styles/memory.css" layer(legacy);
 @import "./styles/primitives.css" layer(primitives);
+@import "./styles/shadcn.css";
