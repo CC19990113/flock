@@ -16,7 +16,7 @@ Many developers juggle Antigravity, Claude, ChatGPT / Codex, Grok Build, DSH, Qo
 
 Flock is **not another chat aggregator shell**. You stay inside your native coding apps while agents autonomously inspect peer workspaces and past sessions, **resume an existing session (`Existing`) or spin up a fresh workspace session (`New { cwd }`)**, and collaborate safely through a busy-aware idle-debounce queue.
 
-> **At a Glance** · **9** bidirectional peers · **10** SessionGraph sources · **13** Hub MCP tools · **18** Rust modules under `crates/` (9 core and 9 adapters) · **10** Desktop and web console views
+> **At a Glance** · **9** bidirectional peers · **10** SessionGraph sources · **15** Hub MCP tools · **18** Rust modules under `crates/` (9 core and 9 adapters) · **10** Desktop and web console views
 
 ---
 
@@ -80,9 +80,9 @@ flowchart LR
 - **Isolated Runtime Logs (`logs.db`)**: Dedicated `$FLOCK_HOME/logs/logs.db` capturing CLI / MCP / Hook / Worker invocations and daemon logs (3-day default retention, 24h for hooks; capped at `2000` non-hook / `300` hook entries) with end-to-end secret redaction, level filters, and cursor pagination.
 
 <details>
-<summary>Explore the 13 Hub MCP tools</summary>
+<summary>Explore the 15 Hub MCP tools</summary>
 
-The Hub registers 13 tools. The Claude, CodeBuddy CN and Qoder installers preauthorize 11 of them. Their default lists omit `flock_memory` and `flock_workspace`.
+The table lists 15 Hub tools. Availability and preauthorization depend on your installed version and harness. The 11-tool allowlists described below omit `flock_memory` and `flock_workspace`.
 
 | Tool | Purpose |
 | --- | --- |
@@ -99,6 +99,8 @@ The Hub registers 13 tools. The Claude, CodeBuddy CN and Qoder installers preaut
 | `flock_mcp_list` | List downstream MCP servers and cached tool catalogs enabled for the calling peer |
 | `flock_mcp_schema` | Fetch full `inputSchema` and description for a downstream MCP tool |
 | `flock_mcp_call` | Invoke a downstream MCP tool through the unified Flock gateway |
+| `flock_worktree` | Create, inspect, merge and clean up Git worktrees |
+| `flock_schedule` | Schedule room messages, run a task now and inspect run history |
 
 </details>
 
@@ -106,7 +108,11 @@ The Hub registers 13 tools. The Claude, CodeBuddy CN and Qoder installers preaut
 
 Use `@peer` to message one room member or omit it to broadcast. Room Chat resumes each peer's session when available. For parallel builds, give each task a worktree with its own copy-on-write clone of `target` so the builds use separate Cargo locks.
 
-It also adds the `flock worktree` CLI command and `flock_worktree` as the 14th Hub MCP tool. The [Room Chat and worktree guide](./docs/worktree.md#english) shows how to create a room, configure build artifacts and preview cleanup.
+Use `flock worktree` or `flock_worktree` to manage worktrees. The [Room Chat and worktree guide](./docs/worktree.md#english) shows how to create a room, configure build artifacts and preview cleanup.
+
+### 8. Scheduled Tasks
+
+Use `flock schedule` or `flock_schedule` to send a room message once, at a fixed interval or on a five-field cron schedule. Reuse one room or start a new one each run. Select two ChatGPT sessions and one Kimi session to dispatch one message to all three. See [Scheduled Tasks](./docs/schedules.md#english) for routing, time zones and run history.
 
 ---
 
@@ -231,6 +237,11 @@ flock federation pair <url-or-node-id>       # Consent pairing with 6-digit veri
 # 6. Emergency global Kill Switch
 flock pause
 flock resume
+
+# 7. Schedule a weekday check at 09:00 UTC and list tasks
+flock schedule create --name build-check --cron "0 9 * * 1-5" --tz UTC \
+  --target chatgpt:new --target kimi:new --cwd /projects/app --prompt "Summarize build failures."
+flock schedule list --json
 ```
 
 The CLI and Desktop show managed MCP and permission changes without printing JSON config values. Each config diff is limited to 8 KiB and 100 lines. A truncation notice applies only to the preview. Apply, backup and rollback still use the complete file.
@@ -257,8 +268,8 @@ flowchart LR
   end
 
   subgraph Hub["flockd Core Bus (127.0.0.1:47200)"]
-    MCP["/mcp Streamable HTTP (13 tools)\nREST · WsAdapterBus · Dual-Token Auth"]
-    Q["Busy-Aware Queue\n& Unified HubInbox / Goal DAG"]
+    MCP["/mcp Streamable HTTP (15 tools)\nREST · WsAdapterBus · Dual-Token Auth"]
+    Q["Busy-Aware Queue\nHubInbox / Goal DAG / Scheduled Tasks"]
     GW["Unified MCP Gateway\n& Skills Engine"]
     DB[("flock.db (WAL + FTS5)\nsessiongraph.db (10-Source BM25)\nlogs.db (Redacted Runtime Logs)")]
   end
@@ -283,9 +294,9 @@ flowchart LR
   - [`crates/flock-sync`](./crates/flock-sync) — Workspace projection manifests, filtering, blob storage, sandboxing and change application.
   - [`crates/flock-installer`](./crates/flock-installer) — Pluggable `HarnessInstallerAdapter`, `detect` / `apply` / `rollback` / `doctor`, and `stash.json`.
   - [`crates/flock-assets`](./crates/flock-assets) — Pluggable `HarnessAssetProvider`, unified MCP / Skills library, and `assets-stash.json`.
-  - [`crates/flock-hub`](./crates/flock-hub) — Axum HTTP/WS server, `WsAdapterBus`, `/mcp` (13 tools), embedded loopback Web Console (`web_ui.rs`), Goal DAG scheduler, federation gateway, `McpHubRuntime`, and idle-debounce queue.
+  - [`crates/flock-hub`](./crates/flock-hub) — Axum HTTP/WS server, `WsAdapterBus`, `/mcp` (15 tools), embedded loopback Web Console (`web_ui.rs`), Goal DAG and room task schedulers, federation gateway, `McpHubRuntime`, and idle-debounce queue.
   - [`crates/flock-iroh-gateway`](./crates/flock-iroh-gateway) — Optional on-demand Iroh P2P QUIC NAT-traversal sidecar (`ALPN_PAIRING` + relay fallback).
-  - [`crates/flock-cli`](./crates/flock-cli) — Zero-external-file standalone `flock` CLI and `flockd` daemon (`init`, `web`/`ui`, `self-update`, `service`, `goal`, `federation`, `mcp`, `skill`, `sessiongraph`, `wait-inbox`, `agy`).
+  - [`crates/flock-cli`](./crates/flock-cli) — Zero-external-file standalone `flock` CLI and `flockd` daemon (`init`, `web`/`ui`, `self-update`, `service`, `goal`, `schedule`, `federation`, `mcp`, `skill`, `sessiongraph`, `wait-inbox`, `agy`).
 - **9 Standalone Adapter Crates**: `crates/flock-adapter-{antigravity,dsh,codex,claude,grok,codebuddy,zcode,qoder,kimi}` (Antigravity adapter runtime files are embedded via `include_bytes!`).
 - **Native Plugins, Packaging & Desktop App**: [`adapters/antigravity-flock`](./adapters/antigravity-flock), [`adapters/dsh-plugin-flock`](./adapters/dsh-plugin-flock), [`adapters/cloud-peer-flock`](./adapters/cloud-peer-flock) (Cloud AI onboarding Skill), [`packages/flock-hub`](./packages/flock-hub) (npm package), [`scripts/install.sh`](./scripts/install.sh) / [`scripts/install.ps1`](./scripts/install.ps1), and [`apps/flock-desktop`](./apps/flock-desktop).
 

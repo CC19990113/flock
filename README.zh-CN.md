@@ -16,7 +16,7 @@
 
 Flock **不是又一个聊天聚合壳**。它保留你熟悉的原生工作流，只让各个 Agent 自主查清彼此的工作区与历史会话，按需**复用已有会话（`Existing`）或新建工作区会话（`New { cwd }`）**直接协作，并通过空闲防抖队列安全投递。
 
-> **架构一览** · **9** 个双向节点 · **10** 个 SessionGraph 来源 · **13** 个 Hub MCP 工具 · `crates/` 下 **18** 个 Rust 模块（9 个核心模块和 9 个适配器） · 桌面与 Web 控制台共 **10** 个视图
+> **架构一览** · **9** 个双向节点 · **10** 个 SessionGraph 来源 · **15** 个 Hub MCP 工具 · `crates/` 下 **18** 个 Rust 模块（9 个核心模块和 9 个适配器） · 桌面与 Web 控制台共 **10** 个视图
 
 ---
 
@@ -80,9 +80,9 @@ flowchart LR
 - **隔离运行日志（`logs.db`）**：独立 `$FLOCK_HOME/logs/logs.db` 记录 CLI / MCP / Hook / Worker 调用与守护进程日志（默认保留 3 天，Hook 保留 24 小时；条目上限非 Hook `2000` / Hook `300`），全链路密钥脱敏，支持级别筛选与游标分页。
 
 <details>
-<summary>展开查看 Hub 的 13 个 MCP 工具</summary>
+<summary>展开查看 Hub 的 15 个 MCP 工具</summary>
 
-Hub 注册了 13 个工具。Claude、CodeBuddy CN 和 Qoder 安装器各预授权其中 11 个，默认清单不含 `flock_memory` 和 `flock_workspace`。
+下表列出 15 个 Hub 工具。可用工具及预授权范围取决于安装版本和接入端。下文提到的 11 项默认预授权清单不含 `flock_memory` 和 `flock_workspace`。
 
 | 工具名 | 作用 |
 | --- | --- |
@@ -99,6 +99,8 @@ Hub 注册了 13 个工具。Claude、CodeBuddy CN 和 Qoder 安装器各预授�
 | `flock_mcp_list` | 列出网关授权给当前端的下游 MCP 服务及缓存工具清单 |
 | `flock_mcp_schema` | 获取指定下游 MCP 工具的完整 `inputSchema` 与描述 |
 | `flock_mcp_call` | 经统一网关代理调用下游 MCP 工具 |
+| `flock_worktree` | 创建、检查、合并和清理 Git 工作区 |
+| `flock_schedule` | 定时发送房间消息、立即执行任务和查询运行记录 |
 
 </details>
 
@@ -106,7 +108,11 @@ Hub 注册了 13 个工具。Claude、CodeBuddy CN 和 Qoder 安装器各预授�
 
 用 `@peer` 向指定成员发送消息，省略时默认广播给全体成员。Room Chat 会复用各节点在房间中的已有会话。并行构建时，为每个任务分配独立工作区，通过写时复制克隆 `target`，避免争用同一把 Cargo 构建锁。
 
-同时新增 `flock worktree` 命令和第 14 个 Hub MCP 工具 `flock_worktree`。创建房间、配置构建产物和预览清理的步骤见 [Room Chat 与工作区指南](./docs/worktree.md)。
+可用 `flock worktree` 命令或 `flock_worktree` 工具管理工作区。创建房间、配置构建产物和预览清理的步骤见 [Room Chat 与工作区指南](./docs/worktree.md)。
+
+### 8. 房间定时任务（Scheduled Tasks）
+
+用 `flock schedule` 或 `flock_schedule` 按指定时间、固定间隔或五字段 cron 发送房间消息。可以复用一个房间，也可以每次新建。选中两个 ChatGPT 会话和一个 Kimi 会话，同一条消息会分别派发给这三个会话。路由、时区和运行记录见[房间定时任务指南](./docs/schedules.md)。
 
 ---
 
@@ -231,6 +237,11 @@ flock federation pair <url-or-node-id>       # 6 位验证码人工配对
 # 6. 紧急全局熔断开关
 flock pause
 flock resume
+
+# 7. 设置周一至周五 UTC 09:00 的例行检查并列出任务
+flock schedule create --name build-check --cron "0 9 * * 1-5" --tz UTC \
+  --target chatgpt:new --target kimi:new --cwd /projects/app --prompt "汇总构建失败原因。"
+flock schedule list --json
 ```
 
 CLI 和桌面端只预览 Flock 管理的 MCP 和权限变更，隐藏 JSON 配置值。每份配置的差异预览最多显示 8 KiB、100 行。截断提示仅针对预览，应用、备份和回滚仍使用完整文件。
@@ -257,8 +268,8 @@ flowchart LR
   end
 
   subgraph Hub["flockd 核心总线 (127.0.0.1:47200)"]
-    MCP["/mcp Streamable HTTP (13 tools)\nREST · WsAdapterBus · 双 Token 鉴权"]
-    Q["Busy-Aware 队列\n& 统一 HubInbox / Goal DAG"]
+    MCP["/mcp Streamable HTTP (15 tools)\nREST · WsAdapterBus · 双 Token 鉴权"]
+    Q["Busy-Aware 队列\nHubInbox / Goal DAG / 房间定时任务"]
     GW["统一 MCP 网关\n& Skills 引擎"]
     DB[("flock.db (WAL + FTS5)\nsessiongraph.db (10 源 BM25)\nlogs.db (脱敏运行日志)")]
   end
@@ -283,9 +294,9 @@ flowchart LR
   - [`crates/flock-sync`](./crates/flock-sync) — 工作区投影清单、过滤、二进制对象存储、沙箱与变更应用。
   - [`crates/flock-installer`](./crates/flock-installer) — 可插拔 `HarnessInstallerAdapter`、`detect` / `apply` / `rollback` / `doctor` 与 `stash.json`。
   - [`crates/flock-assets`](./crates/flock-assets) — 可插拔 `HarnessAssetProvider`、统一 MCP / Skills 资产库与 `assets-stash.json`。
-  - [`crates/flock-hub`](./crates/flock-hub) — Axum HTTP/WS、`WsAdapterBus`、`/mcp`（13 工具）、内嵌回环 Web 控制台（`web_ui.rs`）、Goal DAG、联邦网关、`McpHubRuntime` 与防抖队列。
+  - [`crates/flock-hub`](./crates/flock-hub) — Axum HTTP/WS、`WsAdapterBus`、`/mcp`（15 工具）、内嵌回环 Web 控制台（`web_ui.rs`）、Goal DAG 与房间定时任务调度器、联邦网关、`McpHubRuntime` 与防抖队列。
   - [`crates/flock-iroh-gateway`](./crates/flock-iroh-gateway) — 可选按需下载的 Iroh P2P QUIC 内网穿透侧车网关（`ALPN_PAIRING` + 中继兜底）。
-  - [`crates/flock-cli`](./crates/flock-cli) — 零外部文件独立 `flock` CLI 与 `flockd` 守护进程（`init`、`web`/`ui`、`self-update`、`service`、`goal`、`federation`、`mcp`、`skill`、`sessiongraph`、`wait-inbox`、`agy`）。
+  - [`crates/flock-cli`](./crates/flock-cli) — 零外部文件独立 `flock` CLI 与 `flockd` 守护进程（`init`、`web`/`ui`、`self-update`、`service`、`goal`、`schedule`、`federation`、`mcp`、`skill`、`sessiongraph`、`wait-inbox`、`agy`）。
 - **独立适配器 9 Crates**：`crates/flock-adapter-{antigravity,dsh,codex,claude,grok,codebuddy,zcode,qoder,kimi}`（其中 Antigravity 适配器运行资源已通过 `include_bytes!` 内嵌进二进制）。
 - **原生插件、分发包与桌面端**：[`adapters/antigravity-flock`](./adapters/antigravity-flock)、[`adapters/dsh-plugin-flock`](./adapters/dsh-plugin-flock)、[`adapters/cloud-peer-flock`](./adapters/cloud-peer-flock)（云端 AI 接入 Skill）、[`packages/flock-hub`](./packages/flock-hub)（npm 分发包）、[`scripts/install.sh`](./scripts/install.sh) / [`scripts/install.ps1`](./scripts/install.ps1) 与 [`apps/flock-desktop`](./apps/flock-desktop)。
 
