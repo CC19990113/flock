@@ -14,6 +14,7 @@
  * - `flock_mcp_schema`
  * - `flock_mcp_call`
  * - `flock_goal`
+ * - `flock_schedule`
  * - `flock_worktree`
  * - `flock_workspace`
  *
