@@ -303,13 +303,13 @@ export function RoomOverviewCard({
         aria-label={labels.overviewTitle}
         data-room-overview=""
         className={cn(
-          "flex flex-col overflow-hidden rounded-2xl border border-border/80 bg-popover text-popover-foreground",
+          "flex flex-col overflow-hidden rounded-3xl border border-border/60 bg-popover text-popover-foreground",
           "shadow-[var(--overlay-shadow)]",
           className,
         )}
       >
         {/* Header */}
-        <header className="flex items-center justify-between gap-2 px-3.5 py-2.5">
+        <header className="flex items-center justify-between gap-2 px-4 py-3">
           <div className="flex min-w-0 items-center gap-2">
             <RoomStatusDot tone={tone} labels={statusLabels} showTooltip={false} />
             <h2 className="truncate text-[13px] font-semibold tracking-[-0.01em]">
@@ -324,7 +324,7 @@ export function RoomOverviewCard({
                 size="icon"
                 aria-label={labels.closeOverview}
                 onClick={onClose}
-                className="h-7 w-7 shrink-0 rounded-lg text-muted-foreground hover:text-foreground"
+                className="h-7 w-7 shrink-0 rounded-full text-muted-foreground hover:bg-secondary hover:text-foreground"
               >
                 <PinOff className="h-3.5 w-3.5" aria-hidden="true" />
               </Button>
@@ -338,7 +338,7 @@ export function RoomOverviewCard({
         <Separator className="opacity-60" />
 
         <ScrollArea className="min-h-0 flex-1">
-          <div className="flex w-full min-w-0 flex-col gap-3.5 p-3.5">
+          <div className="flex w-full min-w-0 flex-col gap-4 p-4">
             {disabled && (
               <p
                 role="status"
@@ -374,8 +374,8 @@ export function RoomOverviewCard({
                 onClick={() => void handleCopyId()}
                 title={labels.copyRoomId}
                 className={cn(
-                  "flex w-full min-w-0 items-center justify-between gap-2 overflow-hidden rounded-lg border border-border/60",
-                  "bg-muted/45 px-2.5 py-1.5 text-left transition-colors hover:bg-muted/80",
+                  "flex w-full min-w-0 items-center justify-between gap-2 overflow-hidden rounded-2xl border border-border/45",
+                  "bg-secondary/55 px-3 py-2 text-left transition-colors hover:bg-secondary/85",
                 )}
               >
                 <code className="min-w-0 flex-1 truncate font-mono text-[11px] text-foreground/85">
@@ -451,7 +451,7 @@ export function RoomOverviewCard({
                       </span>
                     )}
                   </div>
-                  <div className="flex min-w-0 flex-col gap-2 rounded-xl border border-[var(--separator)] bg-[var(--surface-secondary)] px-3 py-2.5">
+                  <div className="flex min-w-0 flex-col gap-2 rounded-2xl border border-border/45 bg-secondary/55 px-3.5 py-3">
                     <div className="flex items-baseline justify-between gap-2">
                       <span className="text-[11px] text-muted-foreground">
                         {labels.usageTotalLabel}
@@ -492,7 +492,7 @@ export function RoomOverviewCard({
                   </div>
                 </>
               ) : (
-                <div className="flex min-w-0 items-center justify-between gap-2 rounded-xl border border-[var(--separator)] bg-[var(--surface-secondary)] px-3 py-2">
+                <div className="flex min-w-0 items-center justify-between gap-2 rounded-2xl border border-border/45 bg-secondary/55 px-3.5 py-2.5">
                   <div className="flex min-w-0 items-center gap-1.5">
                     <Database className="h-3.5 w-3.5 shrink-0 text-primary/80" aria-hidden="true" />
                     <span className="truncate text-[11px] font-medium text-muted-foreground">
@@ -520,7 +520,7 @@ export function RoomOverviewCard({
                   {defaultCwd && (
                     <div
                       title={defaultCwd}
-                      className="flex min-w-0 items-start gap-2 rounded-xl border border-border/55 bg-muted/35 px-2.5 py-2 text-[11px]"
+                      className="flex min-w-0 items-start gap-2 rounded-2xl border border-border/45 bg-secondary/55 px-3 py-2.5 text-[11px]"
                     >
                       <Folder className="mt-0.5 h-3.5 w-3.5 shrink-0 text-primary/75" aria-hidden="true" />
                       <div className="min-w-0 flex-1">
@@ -536,7 +536,7 @@ export function RoomOverviewCard({
                   {worktreeId && (
                     <div
                       title={worktreeId}
-                      className="flex min-w-0 items-start gap-2 rounded-xl border border-border/55 bg-muted/35 px-2.5 py-2 text-[11px]"
+                      className="flex min-w-0 items-start gap-2 rounded-2xl border border-border/45 bg-secondary/55 px-3 py-2.5 text-[11px]"
                     >
                       <GitBranch className="mt-0.5 h-3.5 w-3.5 shrink-0 text-primary/75" aria-hidden="true" />
                       <div className="min-w-0 flex-1">
@@ -551,7 +551,7 @@ export function RoomOverviewCard({
                   )}
                 </div>
               ) : (
-                <p className="rounded-xl border border-border/55 bg-muted/35 px-2.5 py-2 text-[11px] text-muted-foreground">
+                <p className="rounded-2xl border border-border/45 bg-secondary/55 px-3 py-2.5 text-[11px] text-muted-foreground">
                   {labels.workspaceUnset}
                 </p>
               )}
@@ -585,7 +585,7 @@ export function RoomOverviewCard({
                   isDisabled={disabled || busy}
                   data-participants-add-btn=""
                   onPress={() => setParticipantsDialogOpen(true)}
-                  className="h-6 shrink-0 gap-1 rounded-lg border border-[var(--separator)] px-2 text-[11px] font-medium"
+                  className="h-6 shrink-0 gap-1 rounded-full bg-secondary px-2.5 text-[11px] font-medium hover:bg-[var(--default-hover)]"
                 >
                   <Plus className="h-3 w-3" aria-hidden="true" />
                   {labels.addParticipant}
@@ -607,7 +607,7 @@ export function RoomOverviewCard({
                       <li
                         key={peerId}
                         data-overview-member={peerId}
-                        className="flex w-full min-w-0 items-center gap-2 rounded-xl border border-transparent px-2 py-1.5 transition-colors hover:border-border/55 hover:bg-muted/45"
+                        className="flex w-full min-w-0 items-center gap-2 rounded-2xl border border-transparent px-2.5 py-2 transition-colors hover:border-border/45 hover:bg-secondary/55"
                       >
                         <PeerAvatar
                           peerId={peerId}
@@ -686,7 +686,7 @@ export function RoomOverviewCard({
               <>
                 <Separator className="opacity-50" />
                 <section
-                  className="flex min-w-0 flex-col gap-2 rounded-xl border border-border/55 bg-muted/30 p-2.5"
+                  className="flex min-w-0 flex-col gap-2 rounded-2xl border border-border/45 bg-secondary/55 p-3"
                   aria-label={labels.cloudOptInTitle}
                 >
                   <div className="flex items-center gap-1.5">
@@ -705,7 +705,7 @@ export function RoomOverviewCard({
                       return (
                         <div
                           key={peer.id}
-                          className="flex min-w-0 items-center justify-between gap-2 rounded-lg border border-border/45 bg-background/60 px-2.5 py-2"
+                          className="flex min-w-0 items-center justify-between gap-2 rounded-xl bg-card px-2.5 py-2 shadow-[var(--field-shadow)]"
                         >
                           <label
                             htmlFor={switchId}
@@ -782,7 +782,7 @@ export function RoomOverviewCard({
                       {labels.linkedGoalTitle}
                     </span>
                   </div>
-                  <div className="flex flex-col gap-2 rounded-xl bg-primary/[0.06] p-3">
+                  <div className="flex flex-col gap-2 rounded-2xl bg-primary/[0.08] p-3.5">
                     <div className="flex items-start justify-between gap-2">
                       <span className="text-xs font-semibold leading-snug">
                         {goal.goal.title}
@@ -830,7 +830,7 @@ export function RoomOverviewCard({
                 fullWidth
                 isDisabled={disabled || busy}
                 onPress={() => onScheduleFromRoom(room)}
-                className="h-8 gap-1.5 rounded-lg text-xs"
+                className="h-8 gap-1.5 rounded-xl text-xs"
               >
                 <CalendarClock className="h-3.5 w-3.5 text-primary" aria-hidden="true" />
                 {locale === "zh-CN" ? "创建定时任务" : "Schedule from room"}

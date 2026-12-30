@@ -535,9 +535,9 @@ export function RoomComposerV2({
           onDragLeave={onDragLeave}
           onDrop={onDrop}
           className={cn(
-            "flock-composer-u-border relative rounded-2xl bg-card text-card-foreground",
-            "shadow-[0_10px_32px_-14px_rgba(15,23,42,0.22)] ring-1 ring-border/40",
-            "transition-shadow duration-200 focus-within:ring-[#4f5ee8]/25 focus-within:shadow-[0_14px_38px_-14px_rgba(79,94,232,0.28)]",
+            "flock-composer-u-border relative rounded-3xl bg-card text-card-foreground",
+            "shadow-[var(--surface-shadow)]",
+            "transition-shadow duration-200 focus-within:ring-2 focus-within:ring-[#4f5ee8]/20 focus-within:shadow-[var(--overlay-shadow)]",
             draggingOver && "ring-2 ring-[#4f5ee8]/70",
           )}
         >
@@ -567,7 +567,7 @@ export function RoomComposerV2({
 
           {/* Compact reply strip */}
           {replyTo && (
-            <div className="flex items-center justify-between gap-2 rounded-t-2xl bg-secondary/40 px-3.5 py-1.5 text-xs">
+            <div className="flex items-center justify-between gap-2 rounded-t-3xl bg-secondary/55 px-5 py-2 text-xs">
               <div className="flex min-w-0 items-center gap-1.5">
                 <span className="shrink-0 font-medium text-primary">
                   {messages.reply} {peerLabel(peerMap.get(replyTo.from_peer), replyTo.from_peer)}
@@ -598,7 +598,7 @@ export function RoomComposerV2({
           />
 
           {/* Editor textarea */}
-          <div className="px-4 pt-2.5 pb-1.5">
+          <div className="px-5 pt-3.5 pb-2">
             <Textarea
               ref={textareaRef}
               value={draft}
@@ -626,14 +626,14 @@ export function RoomComposerV2({
           {displayError && (
             <div
               role="alert"
-              className="mx-3.5 mb-1.5 rounded-lg bg-destructive/10 px-2.5 py-1.5 text-xs text-destructive"
+              className="mx-5 mb-2 rounded-xl bg-destructive/10 px-3 py-1.5 text-xs text-destructive"
             >
               {displayError}
             </div>
           )}
 
           {/* Bottom inline controls + embedded primary send button */}
-          <div className="flex flex-wrap items-center justify-between gap-2 px-3 pb-2.5 pt-1">
+          <div className="flex flex-wrap items-center justify-between gap-2 px-4 pb-3 pt-1">
             {/* Left controls: upload, @ recipients, session strategy (no workspace controls) */}
             <div className="flex min-w-0 flex-wrap items-center gap-1">
               <input
@@ -654,7 +654,7 @@ export function RoomComposerV2({
                     disabled={disabled || sendingNow}
                     aria-label={messages.attachFile}
                     onClick={() => fileInputRef.current?.click()}
-                    className="h-7 w-7 rounded-lg text-muted-foreground hover:bg-secondary hover:text-foreground"
+                    className="h-7 w-7 rounded-full text-muted-foreground hover:bg-secondary hover:text-foreground"
                   >
                     <Paperclip className="h-3.5 w-3.5" aria-hidden="true" />
                   </Button>
@@ -671,9 +671,9 @@ export function RoomComposerV2({
                     disabled={disabled || sendingNow}
                     aria-label={messages.mentionLabel}
                     className={cn(
-                      "h-7 gap-1 rounded-lg px-2 text-xs font-normal",
+                      "h-7 gap-1 rounded-full px-2.5 text-xs font-normal",
                       isTargeted
-                        ? "bg-primary/10 text-primary hover:bg-primary/15"
+                        ? "bg-primary/12 text-primary hover:bg-primary/18"
                         : "text-muted-foreground hover:bg-secondary hover:text-foreground",
                     )}
                   >
@@ -835,8 +835,8 @@ export function RoomComposerV2({
                 aria-label={sendingNow ? messages.sending : messages.send}
                 onPress={() => void send()}
                 className={cn(
-                  "h-8 w-8 min-w-8 rounded-xl p-0 text-white shadow-sm transition-all",
-                  "bg-gradient-to-br from-[#4f5ee8] to-[#7c5cf2] hover:brightness-110",
+                  "h-8 w-8 min-w-8 rounded-full p-0 text-white shadow-sm transition-all",
+                  "bg-gradient-to-br from-[#4f5ee8] to-[oklch(0.56_0.21_278)] hover:brightness-110",
                   "disabled:opacity-35 disabled:shadow-none",
                 )}
               >
@@ -851,8 +851,8 @@ export function RoomComposerV2({
 
           {/* Drag-and-drop soft overlay */}
           {draggingOver && (
-            <div className="pointer-events-none absolute inset-0 flex items-center justify-center rounded-2xl bg-card/95">
-              <div className="flex items-center gap-2 rounded-xl bg-primary/10 px-4 py-2 text-xs font-medium text-primary ring-1 ring-primary/30">
+            <div className="pointer-events-none absolute inset-0 flex items-center justify-center rounded-3xl bg-card/95">
+              <div className="flex items-center gap-2 rounded-2xl bg-primary/10 px-4 py-2 text-xs font-medium text-primary ring-1 ring-primary/30">
                 <Paperclip className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>{messages.dropToUpload}</span>
               </div>

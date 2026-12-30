@@ -115,8 +115,8 @@ export function TitleBar({
       data-slot="titlebar"
       data-tauri-drag-region={drag}
       className={cn(
-        "relative z-20 flex h-[46px] shrink-0 items-center gap-3 border-b border-border bg-sidebar pr-3 select-none",
-        isMacTauri ? "pl-[82px]" : "pl-3.5"
+        "relative z-20 flex h-[48px] shrink-0 items-center gap-3 border-b border-border/70 bg-sidebar pr-3.5 select-none",
+        isMacTauri ? "pl-[82px]" : "pl-4"
       )}
     >
       {/* Left: macOS traffic-light clearance + compact Flock mark & version */}
@@ -175,7 +175,7 @@ export function TitleBar({
         </div>
       </div>
 
-      {/* Right: `#flock-titlebar-right` portal slot + low-key flockd dot & minimal icons */}
+      {/* Right: `#flock-titlebar-right` portal slot + low-key flockd pill & rounded HeroUI controls */}
       <div className="flex shrink-0 items-center gap-1.5">
         <div
           id={TITLEBAR_RIGHT_ID}
@@ -212,7 +212,7 @@ export function TitleBar({
                 type="button"
                 aria-label={resolvedLocale === "zh-CN" ? `命令面板 (${cmdK})` : `Command palette (${cmdK})`}
                 onClick={onOpenCommand}
-                className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-lg border border-[var(--separator)] bg-[var(--default-soft)] px-1.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-[var(--default-hover)] hover:text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-full border border-border/70 bg-card px-2.5 text-[11px] font-medium text-muted-foreground shadow-[var(--field-shadow)] transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
               >
                 {isApple ? (
                   <>
@@ -238,9 +238,9 @@ export function TitleBar({
               disabled={!online || togglingPause}
               onClick={() => void handleTogglePause()}
               className={cn(
-                "inline-flex size-7 cursor-pointer items-center justify-center rounded-lg transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-45",
+                "inline-flex size-7 cursor-pointer items-center justify-center rounded-full transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-45",
                 paused
-                  ? "text-amber-500 hover:bg-amber-500/15"
+                  ? "bg-amber-500/12 text-amber-500 hover:bg-amber-500/20"
                   : "text-muted-foreground hover:bg-[var(--default-hover)] hover:text-foreground"
               )}
             >
@@ -262,7 +262,7 @@ export function TitleBar({
               type="button"
               aria-label={themeLabel}
               onClick={handleToggleTheme}
-              className="inline-flex size-7 cursor-pointer items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-[var(--default-hover)] hover:text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              className="inline-flex size-7 cursor-pointer items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-[var(--default-hover)] hover:text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
               {isDark ? (
                 <Sun className="size-3.5" />
@@ -279,7 +279,7 @@ export function TitleBar({
             <span
               role="status"
               aria-label={daemonTooltip}
-              className="inline-flex items-center gap-1.5 px-1.5 py-1 text-[11px] text-muted-foreground"
+              className="inline-flex h-7 items-center gap-1.5 rounded-full bg-[var(--default-soft)] px-2.5 text-[11px] text-muted-foreground"
             >
               <span
                 className={cn(

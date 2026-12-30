@@ -30,7 +30,7 @@ export interface RoomRowProps {
 }
 
 const ROW_ACTION_BUTTON_CLASS =
-  "inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors duration-100 hover:bg-background/85 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50 disabled:pointer-events-none disabled:opacity-45";
+  "inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors duration-100 hover:bg-[var(--default-hover)] hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50 disabled:pointer-events-none disabled:opacity-45";
 
 export const RoomRow = memo(function RoomRow({
   room,
@@ -66,14 +66,20 @@ export const RoomRow = memo(function RoomRow({
   return (
     <div
       className={cn(
-        "group relative flex w-full min-w-0 items-center rounded-lg transition-colors duration-150",
+        "group relative flex w-full min-w-0 items-center rounded-xl transition-[background-color,box-shadow,color] duration-150",
         active
-          ? "bg-primary/[0.11] text-foreground ring-1 ring-inset ring-primary/20"
-          : "text-foreground/90 hover:bg-[var(--default)]/70",
+          ? "bg-card text-foreground shadow-[var(--surface-shadow)]"
+          : "text-foreground/90 hover:bg-[var(--default)]/65",
         highlighted &&
           "ring-2 ring-primary/60 ring-offset-1 ring-offset-sidebar animate-[pulse_1.2s_ease-in-out_2]",
       )}
     >
+      {active && (
+        <span
+          aria-hidden="true"
+          className="pointer-events-none absolute left-1 top-1/2 h-4 w-[3px] -translate-y-1/2 rounded-full bg-primary"
+        />
+      )}
       <button
         type="button"
         data-room-id={room.id}
@@ -81,7 +87,7 @@ export const RoomRow = memo(function RoomRow({
         aria-current={active ? "page" : undefined}
         onClick={() => onSelect(room.id)}
         className={cn(
-          "room-list-item flex w-full min-w-0 flex-col gap-1 rounded-lg px-2.5 py-2 text-left",
+          "room-list-item flex w-full min-w-0 flex-col gap-1.5 rounded-xl px-3 py-2.5 text-left",
           "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50",
         )}
       >
@@ -136,7 +142,10 @@ export const RoomRow = memo(function RoomRow({
                   <span
                     key={peerId}
                     style={{ marginLeft: index === 0 ? 0 : -6 }}
-                    className="inline-flex h-[18px] w-[18px] shrink-0 items-center justify-center overflow-hidden rounded-full bg-card ring-[1.5px] ring-sidebar"
+                    className={cn(
+                      "inline-flex h-[18px] w-[18px] shrink-0 items-center justify-center overflow-hidden rounded-full bg-card ring-[1.5px]",
+                      active ? "ring-card" : "ring-sidebar",
+                    )}
                   >
                     <PeerAvatar
                       peerId={peerId}
@@ -150,7 +159,10 @@ export const RoomRow = memo(function RoomRow({
               {agents.overflowCount > 0 && (
                 <span
                   style={{ marginLeft: -6 }}
-                  className="inline-flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-full bg-secondary px-1 text-[9px] font-semibold tabular-nums text-muted-foreground ring-[1.5px] ring-sidebar"
+                  className={cn(
+                    "inline-flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-full bg-secondary px-1 text-[9px] font-semibold tabular-nums text-muted-foreground ring-[1.5px]",
+                    active ? "ring-card" : "ring-sidebar",
+                  )}
                 >
                   +{agents.overflowCount}
                 </span>
@@ -167,16 +179,16 @@ export const RoomRow = memo(function RoomRow({
       {/* Soft left-edge fade behind hover capsule so truncated titles glide instead of hard-clipping */}
       <span
         aria-hidden="true"
-        className="pointer-events-none absolute right-0 top-0 h-8 w-28 rounded-tr-lg opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100"
+        className="pointer-events-none absolute right-0 top-0 h-9 w-28 rounded-tr-xl opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100"
         style={{
           background: active
-            ? "linear-gradient(to left, color-mix(in srgb, var(--primary) 11%, var(--sidebar)) 66%, transparent 100%)"
-            : "linear-gradient(to left, color-mix(in srgb, var(--default) 70%, var(--sidebar)) 66%, transparent 100%)",
+            ? "linear-gradient(to left, var(--card) 66%, transparent 100%)"
+            : "linear-gradient(to left, color-mix(in srgb, var(--default) 65%, var(--sidebar)) 66%, transparent 100%)",
         }}
       />
 
       {/* Zero-reflow GPU-only hover action capsule (Pin | Archive | Delete) — native title/aria-label, zero Radix Tooltip trees */}
-      <div className="pointer-events-none absolute right-1.5 top-1.5 flex scale-95 items-center gap-0.5 rounded-lg bg-popover px-0.5 py-0.5 opacity-0 shadow-xs ring-1 ring-border/60 transition-[opacity,transform] duration-150 ease-[var(--m3-spring-spatial-fast)] group-hover:pointer-events-auto group-hover:scale-100 group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:scale-100 group-focus-within:opacity-100">
+      <div className="pointer-events-none absolute right-1.5 top-2 flex scale-95 items-center gap-0.5 rounded-xl bg-popover px-0.5 py-0.5 opacity-0 shadow-[var(--surface-shadow)] transition-[opacity,transform] duration-150 ease-[var(--m3-spring-spatial-fast)] group-hover:pointer-events-auto group-hover:scale-100 group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:scale-100 group-focus-within:opacity-100">
         <button
           type="button"
           data-room-action="pin"
