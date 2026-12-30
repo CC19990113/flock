@@ -295,6 +295,32 @@ impl fmt::Display for ElicitationPolicy {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodexPermissionMode {
+    #[default]
+    Default,
+    Never,
+    #[serde(alias = "approve-for-me", alias = "ApproveForMe")]
+    ApproveForMe,
+    #[serde(
+        alias = "dangerously-bypass-approvals-and-sandbox",
+        alias = "dangerously_bypass_approvals_and_sandbox",
+        alias = "DangerouslyBypass"
+    )]
+    DangerouslyBypass,
+}
+
+impl From<bool> for CodexPermissionMode {
+    fn from(skip_permissions: bool) -> Self {
+        if skip_permissions {
+            Self::DangerouslyBypass
+        } else {
+            Self::Default
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerPermissions {
     #[serde(default = "default_true")]
@@ -321,6 +347,15 @@ pub struct PeerPermissions {
     pub elicitation_policy: ElicitationPolicy,
     #[serde(default)]
     pub skip_permissions: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_permission_mode: Option<CodexPermissionMode>,
+}
+
+impl PeerPermissions {
+    pub fn effective_codex_permission_mode(&self) -> CodexPermissionMode {
+        self.codex_permission_mode
+            .unwrap_or_else(|| self.skip_permissions.into())
+    }
 }
 
 impl Default for PeerPermissions {
@@ -338,6 +373,7 @@ impl Default for PeerPermissions {
             dispatch_preference: DispatchPreference::AppFirst,
             elicitation_policy: ElicitationPolicy::ApproveComputerUse,
             skip_permissions: false,
+            codex_permission_mode: None,
         }
     }
 }
@@ -1997,6 +2033,49 @@ mod tests {
         assert_eq!(RoomApprovalScope::parse_str("session"), Some(RoomApprovalScope::Session));
         assert!(!RoomApprovalStatus::Pending.is_terminal());
         assert!(RoomApprovalStatus::Expired.is_terminal());
+    }
+
+    #[test]
+    fn codex_permission_mode_preserves_legacy_settings_and_explicit_overrides() {
+        use CodexPermissionMode::*;
+
+        let mut p: PeerPermissions = serde_json::from_str("{}").unwrap();
+        assert_eq!(p.effective_codex_permission_mode(), Default);
+        assert!(
+            serde_json::to_value(&p)
+                .unwrap()
+                .get("codex_permission_mode")
+                .is_none()
+        );
+        p.skip_permissions = true;
+        assert_eq!(p.effective_codex_permission_mode(), DangerouslyBypass);
+
+        for (name, mode, canonical) in [
+            ("default", Default, "default"),
+            ("never", Never, "never"),
+            ("approve-for-me", ApproveForMe, "approve_for_me"),
+            ("ApproveForMe", ApproveForMe, "approve_for_me"),
+            (
+                "dangerously-bypass-approvals-and-sandbox",
+                DangerouslyBypass,
+                "dangerously_bypass",
+            ),
+            (
+                "dangerously_bypass_approvals_and_sandbox",
+                DangerouslyBypass,
+                "dangerously_bypass",
+            ),
+            ("DangerouslyBypass", DangerouslyBypass, "dangerously_bypass"),
+        ] {
+            let p: PeerPermissions = toml::from_str(&format!(
+                "skip_permissions = true\ncodex_permission_mode = '{name}'"
+            ))
+            .unwrap();
+            assert_eq!(p.effective_codex_permission_mode(), mode);
+            let json = serde_json::to_value(&p).unwrap();
+            assert_eq!(json["codex_permission_mode"], canonical);
+            assert_eq!(serde_json::from_value::<PeerPermissions>(json).unwrap(), p);
+        }
     }
 
     #[test]

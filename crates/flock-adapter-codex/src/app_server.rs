@@ -13,19 +13,23 @@
 //! - Closing stdin makes `codex app-server` exit; we additionally kill it after a short grace
 //!   period so it can never linger as an orphan daemon.
 //!
-//! Zero-Interference Invariant: argv is exactly `app-server`, and RPC params NEVER contain
-//! `model`, `modelProvider`, `config`, `profile`, `apiKey`, `approvalPolicy`, `sandbox`, or any
-//! dangerous-bypass flag. Codex keeps using the user's own `~/.codex/config.toml` untouched.
+//! The child receives only `app-server` on argv. Model and permission overrides apply to
+//! individual thread requests only when configured. Local configuration stays untouched.
 
 use crate::cli_stream::{
     CodexCliMode, CodexCliRunOutcome, extract_any_text, first_non_empty_excerpt,
     is_codex_active_writer_conflict, is_nonfatal_codex_config_warning, spawn_bounded_stderr_drain,
+    terminate_process_tree,
 };
 use crate::elicitation::{ElicitationDecision, evaluate_elicitation, parse_elicitation_request};
 use crate::layout::{is_windows_batch_file, unwrap_windows_cmd_shim};
+use flock_core::subprocess::{
+    ProcessGroupGuard, configure_isolated_process_group, scrub_flock_internal_env,
+};
 use flock_core::{
-    ApprovalBlockedPayload, ElicitationPolicy, FlockError, RoomApprovalDecision, RoomApprovalKind,
-    RoomApprovalScope, StreamDeltaKind, StreamDeltaPayload, WsUiEvent,
+    ApprovalBlockedPayload, CodexPermissionMode, ElicitationPolicy, FlockError,
+    RoomApprovalDecision, RoomApprovalKind, RoomApprovalScope, StreamDeltaKind, StreamDeltaPayload,
+    WsUiEvent,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -37,7 +41,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, Command};
+use tokio::process::{ChildStdin, Command};
 use tokio::sync::broadcast;
 use tokio::time::Instant;
 
@@ -91,6 +95,14 @@ pub fn build_thread_request_with_model(
     skip_permissions: bool,
     model: Option<&str>,
 ) -> (&'static str, Value) {
+    build_thread_request_with_permission_mode(mode, skip_permissions.into(), model)
+}
+
+pub fn build_thread_request_with_permission_mode(
+    mode: &CodexCliMode,
+    permission_mode: CodexPermissionMode,
+    model: Option<&str>,
+) -> (&'static str, Value) {
     let mut params = serde_json::Map::new();
     if let Some(cwd) = mode.cwd() {
         params.insert("cwd".to_string(), Value::String(cwd.to_string()));
@@ -98,15 +110,20 @@ pub fn build_thread_request_with_model(
     if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
         params.insert("model".to_string(), Value::String(m.to_string()));
     }
-    if skip_permissions {
-        params.insert(
-            "approvalPolicy".to_string(),
-            Value::String("never".to_string()),
-        );
-        params.insert(
-            "sandbox".to_string(),
-            Value::String("danger-full-access".to_string()),
-        );
+    match permission_mode {
+        CodexPermissionMode::Default => {}
+        CodexPermissionMode::Never => {
+            params.insert("approvalPolicy".into(), json!("never"));
+        }
+        CodexPermissionMode::ApproveForMe => {
+            params.insert("approvalPolicy".into(), json!("on-request"));
+            params.insert("approvalsReviewer".into(), json!("auto_review"));
+            params.insert("sandbox".into(), json!("workspace-write"));
+        }
+        CodexPermissionMode::DangerouslyBypass => {
+            params.insert("approvalPolicy".into(), json!("never"));
+            params.insert("sandbox".into(), json!("danger-full-access"));
+        }
     }
     match mode {
         CodexCliMode::New { .. } => ("thread/start", Value::Object(params)),
@@ -1177,7 +1194,7 @@ impl From<CodexAppServerError> for FlockError {
 }
 
 /// Inputs for one `codex app-server` turn.
-pub struct CodexAppServerRequest<'a> {
+pub struct CodexAppServerRequest<'a, P = bool> {
     pub codex_bin: &'a Path,
     pub search_dirs: &'a [PathBuf],
     pub mode: &'a CodexCliMode,
@@ -1199,9 +1216,9 @@ pub struct CodexAppServerRequest<'a> {
     pub timeout: Duration,
     /// Budget for the `initialize` response.
     pub handshake_timeout: Duration,
-    /// When `true`, launches threads with `approvalPolicy="never"`, `sandbox="danger-full-access"`,
-    /// and auto-approves command/file/patch/permission server requests.
-    pub skip_permissions: bool,
+    /// Accept legacy bool literals or the resolved CodexPermissionMode. Only a full
+    /// bypass authorizes the adapter to approve incoming tool requests itself.
+    pub skip_permissions: P,
     /// Optional per-invocation model override passed on `thread/start` / `thread/resume`.
     pub model: Option<&'a str>,
 }
@@ -1286,28 +1303,93 @@ async fn write_json_line(stdin: &mut ChildStdin, msg: &Value) -> std::io::Result
     stdin.flush().await
 }
 
-/// Closes stdin, waits up to [`APP_SERVER_SHUTDOWN_GRACE`], then force-kills the child.
-async fn shutdown_child(child: &mut Child, stdin: Option<ChildStdin>) {
-    if let Some(mut s) = stdin {
-        let _ = s.shutdown().await;
-        drop(s);
-    }
-    match tokio::time::timeout(APP_SERVER_SHUTDOWN_GRACE, child.wait()).await {
-        Ok(_) => {}
-        Err(_) => {
-            let _ = child.kill().await;
-        }
-    }
-}
-
 enum TurnEnd {
     Completed,
     Failed(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CodexErrorCategory {
+    Limit,
+    Service,
+    AccessPolicy,
+    ProductError,
+    Transport,
+    Unknown,
+}
+
+impl CodexErrorCategory {
+    fn is_retryable(self) -> bool {
+        matches!(self, Self::Service | Self::Transport | Self::Unknown)
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Limit => "limit",
+            Self::Service => "service",
+            Self::AccessPolicy => "access_policy",
+            Self::ProductError => "product_error",
+            Self::Transport => "transport",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    // Only known wire variants can supply fields in the queue's retry tag.
+    fn classify(info: &Value) -> (Self, &str, Option<i64>) {
+        if let Some(code) = info.as_str() {
+            let category = match code {
+                "contextWindowExceeded" | "sessionBudgetExceeded" | "usageLimitExceeded" => {
+                    Self::Limit
+                }
+                "serverOverloaded" | "internalServerError" => Self::Service,
+                "cyberPolicy" | "misalignmentPolicyViolation" | "unauthorized" | "sandboxError" => {
+                    Self::AccessPolicy
+                }
+                "badRequest" | "threadRollbackFailed" | "other" => Self::ProductError,
+                _ => return (Self::Unknown, "unknown", None),
+            };
+            return (category, code, None);
+        }
+        if let Some(fields) = info.as_object().filter(|fields| fields.len() == 1)
+            && let Some((code, detail)) = fields.iter().next()
+        {
+            match code.as_str() {
+                "httpConnectionFailed"
+                | "responseStreamConnectionFailed"
+                | "responseStreamDisconnected"
+                | "responseTooManyFailedAttempts" => {
+                    return (Self::Transport, code, detail["httpStatusCode"].as_i64());
+                }
+                "activeTurnNotSteerable" => return (Self::ProductError, code, None),
+                _ => {}
+            }
+        }
+        (Self::Unknown, "unknown", None)
+    }
+}
+
+impl TurnEnd {
+    fn failed(turn: &Value, status: &str, fallback: Option<&str>) -> Self {
+        let error = &turn["error"];
+        let message = str_field(error, "message")
+            .or(fallback)
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("codex turn {status}"));
+        let (category, code, http_status) = CodexErrorCategory::classify(&error["codexErrorInfo"]);
+        let http = http_status
+            .map(|s| format!(" http_status={s}"))
+            .unwrap_or_default();
+        Self::Failed(format!(
+            "{message} [codex_error category={} code={code} retryable={}{http}]",
+            category.label(),
+            category.is_retryable(),
+        ))
+    }
+}
+
 /// Runs one Flock dispatch turn over `codex app-server` stdio JSON-RPC.
 pub async fn run_codex_app_server(
-    req: CodexAppServerRequest<'_>,
+    req: CodexAppServerRequest<'_, impl Into<CodexPermissionMode> + Copy>,
 ) -> std::result::Result<CodexCliRunOutcome, CodexAppServerError> {
     let raw_args = build_app_server_args();
     let (program, spawn_args) = if is_windows_batch_file(req.codex_bin) {
@@ -1325,11 +1407,12 @@ pub async fn run_codex_app_server(
     let mut cmd = Command::new(&program);
     cmd.args(&spawn_args)
         .stdin(Stdio::piped())
-        .env_remove("FLOCK_ADMIN_TOKEN")
         .env("FLOCK_WORKER_PEER", "chatgpt")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    scrub_flock_internal_env(cmd.as_std_mut());
+    configure_isolated_process_group(cmd.as_std_mut());
 
     #[cfg(windows)]
     {
@@ -1351,9 +1434,10 @@ pub async fn run_codex_app_server(
         ))
     })?;
 
+    let group = ProcessGroupGuard::new(child.id());
     let mut stdin = child.stdin.take();
     let Some(stdout) = child.stdout.take() else {
-        shutdown_child(&mut child, stdin).await;
+        terminate_process_tree(&mut child, group, stdin, APP_SERVER_SHUTDOWN_GRACE).await;
         return Err(CodexAppServerError::Unsupported(
             "codex app-server stdout pipe unavailable".to_string(),
         ));
@@ -1374,10 +1458,10 @@ pub async fn run_codex_app_server(
     // and allow a short grace period (lets Codex flush its rollout); on handshake failure,
     // timeout, or protocol error kill immediately (no reason to wait for a broken child).
     if drive.is_ok() {
-        shutdown_child(&mut child, stdin.take()).await;
+        terminate_process_tree(&mut child, group, stdin, APP_SERVER_SHUTDOWN_GRACE).await;
     } else {
-        drop(stdin.take());
-        let _ = child.kill().await;
+        drop(stdin);
+        terminate_process_tree(&mut child, group, None, Duration::ZERO).await;
     }
     // stdout EOF can race the final stderr read. finish_stderr already bounds the wait.
     let stderr_text = crate::cli_stream::finish_stderr(stderr_task).await;
@@ -1425,12 +1509,13 @@ enum DriveError {
 }
 
 async fn drive_session(
-    req: &CodexAppServerRequest<'_>,
+    req: &CodexAppServerRequest<'_, impl Into<CodexPermissionMode> + Copy>,
     stdin: &mut Option<ChildStdin>,
     stdout: tokio::process::ChildStdout,
     mapper: &mut AppServerEventMapper,
     thread_id: &mut Option<String>,
 ) -> std::result::Result<TurnEnd, DriveError> {
+    let permission_mode = req.skip_permissions.into();
     let started = Instant::now();
     let overall_cap = flock_core::cli_wall_cap(req.timeout);
     let overall_deadline = started + overall_cap;
@@ -1589,7 +1674,7 @@ async fn drive_session(
                     &params,
                     &ctx,
                     req.elicitation_handler,
-                    req.skip_permissions,
+                    permission_mode == CodexPermissionMode::DangerouslyBypass,
                     req.interactive_approval,
                 )
                 .await;
@@ -1651,16 +1736,7 @@ async fn drive_session(
                     };
                     return Ok(match status {
                         "completed" => TurnEnd::Completed,
-                        other => {
-                            let msg = turn
-                                .get("error")
-                                .and_then(|e| e.get("message"))
-                                .and_then(Value::as_str)
-                                .map(str::to_string)
-                                .or_else(|| mapper.error_message().map(str::to_string))
-                                .unwrap_or_else(|| format!("codex turn {other}"));
-                            TurnEnd::Failed(msg)
-                        }
+                        other => TurnEnd::failed(&turn, other, mapper.error_message()),
                     });
                 }
 
@@ -1674,8 +1750,11 @@ async fn drive_session(
                         cb();
                     }
                     send!(rpc_notification("initialized"));
-                    let (method, params) =
-                        build_thread_request_with_model(req.mode, req.skip_permissions, req.model);
+                    let (method, params) = build_thread_request_with_permission_mode(
+                        req.mode,
+                        permission_mode,
+                        req.model,
+                    );
                     send!(rpc_request(THREAD_ID, method, params));
                 } else if id_matches(&id, THREAD_ID) && phase == Phase::OpeningThread {
                     let tid = result
@@ -1708,13 +1787,7 @@ async fn drive_session(
                     match str_field(&turn, "status") {
                         Some("completed") => return Ok(TurnEnd::Completed),
                         Some(status @ ("failed" | "interrupted")) => {
-                            let msg = turn
-                                .get("error")
-                                .and_then(|e| e.get("message"))
-                                .and_then(Value::as_str)
-                                .map(str::to_string)
-                                .unwrap_or_else(|| format!("codex turn {status}"));
-                            return Ok(TurnEnd::Failed(msg));
+                            return Ok(TurnEnd::failed(&turn, status, mapper.error_message()));
                         }
                         _ => {}
                     }
@@ -1783,7 +1856,7 @@ echo '{{"id":2,"result":{{"thread":{{"id":"s"}}}}}}'
             elicitation_handler: None,
             interactive_approval: None,
             timeout: Duration::from_secs(1),
-            handshake_timeout: Duration::from_secs(2),
+            handshake_timeout: Duration::from_secs(6),
             skip_permissions: false,
             model: None,
         })
@@ -1799,6 +1872,101 @@ echo '{{"id":2,"result":{{"thread":{{"id":"s"}}}}}}'
         .await
         .unwrap();
         assert!(matches!(result, Err(CodexAppServerError::Failed(msg)) if msg.contains("stdin")));
+    }
+
+    #[tokio::test]
+    async fn failed_turns_report_retry_policy_on_response_and_notification() {
+        for (body, expected) in [
+            (
+                r#"echo '{"id":3,"result":{"turn":{"status":"failed","error":{"message":"full","codexErrorInfo":"contextWindowExceeded"}}}}'"#,
+                "full [codex_error category=limit code=contextWindowExceeded retryable=false]",
+            ),
+            (
+                r#"echo '{"id":3,"result":{"turn":{"id":"t","status":"inProgress"}}}'
+echo '{"method":"turn/completed","params":{"turn":{"id":"t","status":"failed","error":{"message":"lost","codexErrorInfo":{"responseStreamDisconnected":{"httpStatusCode":429}}}}}}'"#,
+                "lost [codex_error category=transport code=responseStreamDisconnected retryable=true http_status=429]",
+            ),
+            (
+                r#"echo '{"id":3,"result":{"turn":{"status":"failed"}}}'"#,
+                "codex turn failed [codex_error category=unknown code=unknown retryable=true]",
+            ),
+        ] {
+            let err = run_script(&format!("read -r turn\n{body}"), "hi")
+                .await
+                .unwrap_err();
+            assert_eq!(err, CodexAppServerError::Failed(expected.into()));
+            assert!(
+                matches!(FlockError::from(err), FlockError::Internal(msg) if msg.ends_with(expected))
+            );
+        }
+    }
+
+    #[test]
+    fn codex_error_variants_preserve_retry_policy() {
+        use CodexErrorCategory::*;
+        for (category, retryable, codes) in [
+            (
+                Limit,
+                false,
+                &[
+                    "contextWindowExceeded",
+                    "sessionBudgetExceeded",
+                    "usageLimitExceeded",
+                ][..],
+            ),
+            (Service, true, &["serverOverloaded", "internalServerError"]),
+            (
+                AccessPolicy,
+                false,
+                &[
+                    "cyberPolicy",
+                    "misalignmentPolicyViolation",
+                    "unauthorized",
+                    "sandboxError",
+                ],
+            ),
+            (
+                ProductError,
+                false,
+                &["badRequest", "threadRollbackFailed", "other"],
+            ),
+        ] {
+            for &code in codes {
+                let info = json!(code);
+                assert_eq!(CodexErrorCategory::classify(&info), (category, code, None));
+            }
+            assert_eq!(category.is_retryable(), retryable);
+        }
+        for code in [
+            "httpConnectionFailed",
+            "responseStreamConnectionFailed",
+            "responseStreamDisconnected",
+            "responseTooManyFailedAttempts",
+        ] {
+            let info = json!({(code): {"httpStatusCode": 502}});
+            assert_eq!(
+                CodexErrorCategory::classify(&info),
+                (Transport, code, Some(502))
+            );
+        }
+        assert!(Transport.is_retryable());
+        assert_eq!(
+            CodexErrorCategory::classify(&json!({"activeTurnNotSteerable": {}})),
+            (ProductError, "activeTurnNotSteerable", None)
+        );
+        assert_eq!(
+            CodexErrorCategory::classify(
+                &json!({"httpConnectionFailed": {"httpStatusCode": "429"}})
+            ),
+            (Transport, "httpConnectionFailed", None)
+        );
+        for info in [Value::Null, json!("futureCode"), json!({"futureCode": {}})] {
+            assert_eq!(
+                CodexErrorCategory::classify(&info),
+                (Unknown, "unknown", None)
+            );
+        }
+        assert!(Unknown.is_retryable());
     }
 
     #[tokio::test]
@@ -1825,6 +1993,48 @@ echo '{"method":"turn/completed","params":{"turn":{"id":"t","status":"completed"
         .await
         .unwrap();
         assert_eq!(result.reply_text.as_deref(), Some("mine"));
+    }
+
+    #[test]
+    fn permission_modes_apply_to_new_and_resumed_threads() {
+        use flock_core::CodexPermissionMode::*;
+
+        for mode in [
+            CodexCliMode::New { cwd: None },
+            CodexCliMode::Resume {
+                session_id: "s".into(),
+                cwd: None,
+            },
+        ] {
+            let (method, base) = build_thread_request_with_model(&mode, false, Some("m"));
+            for (permission, fields) in [
+                (Default, json!({})),
+                (Never, json!({"approvalPolicy":"never"})),
+                (
+                    ApproveForMe,
+                    json!({
+                        "approvalPolicy":"on-request", "approvalsReviewer":"auto_review",
+                        "sandbox":"workspace-write"
+                    }),
+                ),
+                (
+                    DangerouslyBypass,
+                    json!({
+                        "approvalPolicy":"never", "sandbox":"danger-full-access"
+                    }),
+                ),
+            ] {
+                let mut expected = base.clone();
+                expected
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(fields.as_object().unwrap().clone());
+                assert_eq!(
+                    build_thread_request_with_permission_mode(&mode, permission, Some("m")),
+                    (method, expected)
+                );
+            }
+        }
     }
 
     #[test]

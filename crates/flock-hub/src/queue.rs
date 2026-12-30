@@ -2605,10 +2605,25 @@ fn summarize_cli_reply(text: &str) -> Option<String> {
 }
 
 fn can_retry_dispatch(error: &FlockError) -> bool {
+    let FlockError::Internal(reason) = error else {
+        return true;
+    };
     // A lost acknowledgement after pickup is not a failed send. Reissuing it
     // with a fresh command ID could submit the same prompt twice.
-    !matches!(error, FlockError::Internal(reason)
-        if reason == flock_adapter_antigravity::runtime::SIDECAR_DELIVERY_UNCERTAIN)
+    if reason == flock_adapter_antigravity::runtime::SIDECAR_DELIVERY_UNCERTAIN {
+        return false;
+    }
+    // The adapter appends its tag after the upstream message. Only read fields
+    // inside that final tag, never a retry hint quoted in the message itself.
+    !reason
+        .rsplit_once("[codex_error ")
+        .and_then(|(_, tail)| tail.split_once(']'))
+        .is_some_and(|(tag, _)| {
+            !tag.contains('[')
+                && tag
+                    .split_ascii_whitespace()
+                    .any(|field| field == "retryable=false")
+        })
 }
 
 /// Delay after a failed dispatch. The configured limit includes the first attempt.
@@ -2852,6 +2867,32 @@ fn compute_autonomous_hop_count(
 mod tests {
     use super::*;
     use flock_store::FlockStore;
+
+    #[test]
+    fn codex_retry_decision_requires_a_complete_non_retryable_tag() {
+        let retry = |msg: &str| can_retry_dispatch(&FlockError::Internal(msg.into()));
+        for msg in [
+            "failed: full [codex_error category=limit code=contextWindowExceeded retryable=false]",
+            "[codex_error category=access_policy code=unauthorized retryable=false] detail",
+            "[codex_error category=product_error code=badRequest retryable=false http_status=400]",
+        ] {
+            assert!(!retry(msg), "{msg}");
+        }
+        for msg in [
+            "[codex_error category=service code=serverOverloaded retryable=true]",
+            "[codex_error category=transport code=httpConnectionFailed retryable=true http_status=429]",
+            "[codex_error category=unknown code=unknown retryable=true]",
+            "retryable=false",
+            "[other retryable=false]",
+            "[codex_error retryable=true] [other retryable=false]",
+            "[codex_error retryable=false] [codex_error category=unknown code=unknown retryable=true]",
+            "[codex_error missing [other retryable=false]",
+            "[codex_error retryable=false",
+            "[codex_error nonretryable=false]",
+        ] {
+            assert!(retry(msg), "{msg}");
+        }
+    }
 
     #[test]
     fn sidecar_unknown_status_is_terminal_for_automatic_retries() {
