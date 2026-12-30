@@ -6,8 +6,8 @@ import { getTotalTokens, resolveMessageUsage, type MessageTokenUsage } from "./t
 
 export const FLOW_NODE_WIDTH = 228;
 export const FLOW_NODE_HEIGHT = 96;
-const COLUMN_GAP = 56;
-const ROW_GAP = 18;
+const COL_GAP = 24;
+const ROW_GAP = 54;
 const PAD = 24;
 const MAX_PARENTS = 4;
 
@@ -87,12 +87,12 @@ function linkEdge(nodes: FlowNode[], parent: number, child: number) {
   }
 }
 
-function portY(node: FlowNode, neighbors: number[], index: number): number {
+function portX(node: FlowNode, neighbors: number[], index: number): number {
   const offset = index - (neighbors.length - 1) / 2;
   return (
-    node.y +
-    FLOW_NODE_HEIGHT / 2 +
-    offset * Math.min(18, 52 / Math.max(1, neighbors.length - 1))
+    node.x +
+    FLOW_NODE_WIDTH / 2 +
+    offset * Math.min(28, 120 / Math.max(1, neighbors.length - 1))
   );
 }
 
@@ -100,23 +100,23 @@ function edgePath(
   nodes: FlowNode[],
   from: number,
   to: number,
-  topLaneY: number,
+  laneX: number,
   outPort: number,
   inPort: number,
 ): string {
   const a = nodes[from];
   const b = nodes[to];
-  const x = a.x + FLOW_NODE_WIDTH;
-  const y = portY(a, a.children, outPort);
-  const endX = b.x - 4;
-  const endY = portY(b, b.parents, inPort);
+  const x = portX(a, a.children, outPort);
+  const y = a.y + FLOW_NODE_HEIGHT;
+  const endX = portX(b, b.parents, inPort);
+  const endY = b.y - 4;
   const start = `M${x} ${y}`;
   if (b.rank === a.rank + 1) {
-    return `${start} C${x + 28} ${y} ${endX - 28} ${endY} ${endX - 7} ${endY} H${endX}`;
+    return `${start} C${x} ${y + 26} ${endX} ${endY - 26} ${endX} ${endY - 7} V${endY}`;
   }
   return (
-    `${start} C${x + 36} ${y} ${x + 14} ${topLaneY} ${x + 44} ${topLaneY}` +
-    ` H${endX - 44} C${endX - 14} ${topLaneY} ${endX - 36} ${endY} ${endX - 7} ${endY} H${endX}`
+    `${start} C${x} ${y + 24} ${laneX} ${y + 12} ${laneX} ${y + 38}` +
+    ` V${endY - 38} C${laneX} ${endY - 12} ${endX} ${endY - 24} ${endX} ${endY - 7} V${endY}`
   );
 }
 
@@ -417,22 +417,22 @@ export function buildRoomFlowGraph(
     counts[node.status] += 1;
   }
 
-  // Step 4: Layered Sugiyama layout
-  const columns: number[][] = [];
+  // Step 4: Vertical (top-to-bottom) layered Sugiyama layout
+  const rows: number[][] = [];
   nodes.forEach((node, i) => {
-    (columns[node.rank] ??= []).push(i);
+    (rows[node.rank] ??= []).push(i);
   });
 
   // Preserve chronological order as initial baseline, then 1 parent/child barycentric sweep
   const positions = new Map<number, number>();
-  for (const col of columns) {
-    col.forEach((i, row) => positions.set(i, row - (col.length - 1) / 2));
+  for (const row of rows) {
+    row.forEach((i, col) => positions.set(i, col - (row.length - 1) / 2));
   }
   const sweep = (layers: number[][], direction: "parents" | "children") => {
-    for (const col of layers) {
-      if (col.length <= 1) continue;
+    for (const row of layers) {
+      if (row.length <= 1) continue;
       const weights = new Map<number, number>();
-      for (const i of col) {
+      for (const i of row) {
         const adj = nodes[i][direction];
         if (adj.length === 0) {
           weights.set(i, positions.get(i) ?? 0);
@@ -441,29 +441,31 @@ export function buildRoomFlowGraph(
           weights.set(i, sum / adj.length);
         }
       }
-      col.sort((a, b) => {
+      row.sort((a, b) => {
         const diff = (weights.get(a) ?? 0) - (weights.get(b) ?? 0);
         return Math.abs(diff) > 0.001 ? diff : a - b;
       });
-      col.forEach((i, row) => positions.set(i, row - (col.length - 1) / 2));
+      row.forEach((i, col) => positions.set(i, col - (row.length - 1) / 2));
     }
   };
-  sweep(columns, "parents");
-  sweep([...columns].reverse(), "children");
+  sweep(rows, "parents");
+  sweep([...rows].reverse(), "children");
 
-  const order = columns.flat();
-  const maxRows = columns.reduce((max, col) => Math.max(max, col.length), 0);
-  for (const col of columns) {
-    col.forEach((i, row) => {
-      nodes[i].x = PAD + nodes[i].rank * (FLOW_NODE_WIDTH + COLUMN_GAP);
-      nodes[i].y = (row + (maxRows - col.length) / 2) * (FLOW_NODE_HEIGHT + ROW_GAP);
+  const order = rows.flat();
+  const maxCols = rows.reduce((max, row) => Math.max(max, row.length), 0);
+  const maxRowWidth = maxCols * FLOW_NODE_WIDTH + Math.max(0, maxCols - 1) * COL_GAP;
+  for (const row of rows) {
+    const rowWidth = row.length * FLOW_NODE_WIDTH + Math.max(0, row.length - 1) * COL_GAP;
+    row.forEach((i, colIdx) => {
+      nodes[i].x = (maxRowWidth - rowWidth) / 2 + colIdx * (FLOW_NODE_WIDTH + COL_GAP);
+      nodes[i].y = PAD + nodes[i].rank * (FLOW_NODE_HEIGHT + ROW_GAP);
     });
   }
 
-  // Sort ports consistently & allocate horizontal top lanes for long shortcut edges
+  // Sort ports consistently & allocate left vertical lanes for multi-rank shortcut edges
   for (const node of nodes) {
-    node.parents.sort((a, b) => nodes[a].rank - nodes[b].rank || nodes[a].y - nodes[b].y);
-    node.children.sort((a, b) => nodes[b].rank - nodes[a].rank || nodes[a].y - nodes[b].y);
+    node.parents.sort((a, b) => nodes[a].rank - nodes[b].rank || nodes[a].x - nodes[b].x);
+    node.children.sort((a, b) => nodes[b].rank - nodes[a].rank || nodes[a].x - nodes[b].x);
   }
   const inputPortIndex = nodes.map(
     (node) => new Map(node.parents.map((parent, idx) => [parent, idx])),
@@ -473,9 +475,9 @@ export function buildRoomFlowGraph(
   let laneCount = 0;
   const links: Array<{ from: number; to: number; lane: number; outPort: number }> = [];
 
-  columns.forEach((col, startRank) => {
+  rows.forEach((row, startRank) => {
     for (const lane of released[startRank] ?? []) freeLanes.push(lane);
-    for (const from of col) {
+    for (const from of row) {
       nodes[from].children.forEach((to, outPort) => {
         const endRank = nodes[to].rank;
         let lane = 0;
@@ -488,10 +490,10 @@ export function buildRoomFlowGraph(
     }
   });
 
-  const laneSpacing = Math.min(10, 96 / Math.max(1, laneCount));
-  const topOffset = PAD + (laneCount > 0 ? laneCount * laneSpacing + 12 : 0);
+  const laneSpacing = Math.min(12, 96 / Math.max(1, laneCount));
+  const leftOffset = PAD + (laneCount > 0 ? laneCount * laneSpacing + 14 : 0);
   for (const node of nodes) {
-    node.y += topOffset;
+    node.x += leftOffset;
   }
 
   const edges: FlowEdge[] = links.map(({ from, to, lane, outPort }) => ({
@@ -507,8 +509,8 @@ export function buildRoomFlowGraph(
     ),
   }));
 
-  const width = PAD * 2 + columns.length * (FLOW_NODE_WIDTH + COLUMN_GAP) - COLUMN_GAP;
-  const height = topOffset + maxRows * (FLOW_NODE_HEIGHT + ROW_GAP) - ROW_GAP + PAD;
+  const width = leftOffset + maxRowWidth + PAD;
+  const height = PAD * 2 + rows.length * (FLOW_NODE_HEIGHT + ROW_GAP) - ROW_GAP;
 
   return { nodes, order, edges, width, height, counts };
 }

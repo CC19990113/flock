@@ -1,4 +1,5 @@
 import {
+  useEffect,
   useId,
   useLayoutEffect,
   useMemo,
@@ -127,6 +128,14 @@ export function RoomFlowBoard({
       : zoom === "fit"
         ? fit
         : zoom;
+  const scaleRef = useRef(scale);
+  scaleRef.current = scale;
+  const pendingAnchorRef = useRef<{
+    contentX: number;
+    contentY: number;
+    cursorX: number;
+    cursorY: number;
+  } | null>(null);
 
   useLayoutEffect(() => {
     const el = viewportRef.current;
@@ -141,10 +150,10 @@ export function RoomFlowBoard({
       setFit(Math.max(0.35, nextFit));
       if (!initializedRef.current) {
         initializedRef.current = true;
-        // For very wide flows that still exceed viewport at auto-fit, start at the newest frontier.
+        // For very tall vertical flows that exceed viewport at auto-fit, start at the newest bottom frontier.
         const effectiveScale = Math.max(0.58, Math.min(1, Math.max(0.35, nextFit)));
-        if (width * effectiveScale > el.clientWidth) {
-          el.scrollLeft = Math.max(0, width * effectiveScale - el.clientWidth);
+        if (height * effectiveScale > el.clientHeight) {
+          el.scrollTop = Math.max(0, height * effectiveScale - el.clientHeight);
         }
       }
     };
@@ -154,6 +163,50 @@ export function RoomFlowBoard({
     ro.observe(el);
     return () => ro.disconnect();
   }, [nodes.length, width, height]);
+
+  // Cursor-anchored mouse wheel zoom scoped strictly to the Flow Board canvas
+  useEffect(() => {
+    const el = viewportRef.current;
+    if (!el || nodes.length === 0) return;
+    const handleWheel = (event: WheelEvent) => {
+      event.preventDefault();
+      const rawDy =
+        event.deltaMode === 1
+          ? event.deltaY * 16
+          : event.deltaMode === 2
+            ? event.deltaY * 100
+            : event.deltaY;
+      const dy = Math.max(-120, Math.min(120, rawDy));
+      if (dy === 0) return;
+      const prevScale = scaleRef.current;
+      const nextScale = Math.min(
+        2,
+        Math.max(0.35, Math.round(prevScale * Math.exp(-dy * 0.0022) * 1000) / 1000),
+      );
+      if (nextScale === prevScale) return;
+      const rect = el.getBoundingClientRect();
+      const cursorX = event.clientX - rect.left;
+      const cursorY = event.clientY - rect.top;
+      pendingAnchorRef.current = {
+        contentX: (el.scrollLeft + cursorX) / prevScale,
+        contentY: (el.scrollTop + cursorY) / prevScale,
+        cursorX,
+        cursorY,
+      };
+      setZoom(nextScale);
+    };
+    el.addEventListener("wheel", handleWheel, { passive: false });
+    return () => el.removeEventListener("wheel", handleWheel);
+  }, [nodes.length]);
+
+  useLayoutEffect(() => {
+    const anchor = pendingAnchorRef.current;
+    const el = viewportRef.current;
+    if (!anchor || !el) return;
+    pendingAnchorRef.current = null;
+    el.scrollLeft = Math.max(0, anchor.contentX * scale - anchor.cursorX);
+    el.scrollTop = Math.max(0, anchor.contentY * scale - anchor.cursorY);
+  }, [scale]);
 
   const activeTrace = useMemo(
     () => (hoverIndex !== null ? traceFlowGraph(nodes, hoverIndex) : null),
@@ -274,6 +327,7 @@ export function RoomFlowBoard({
           </button>
           <button
             type="button"
+            data-zoom-percent={Math.round(scale * 100)}
             aria-label={labels.board.zoomReset}
             title={labels.board.zoomReset}
             disabled={nodes.length === 0}
@@ -286,8 +340,8 @@ export function RoomFlowBoard({
             type="button"
             aria-label={labels.board.zoomIn}
             title={labels.board.zoomIn}
-            disabled={nodes.length === 0 || scale >= 1.8}
-            onClick={() => setZoom(Math.min(1.8, Math.round((scale + 0.15) * 100) / 100))}
+            disabled={nodes.length === 0 || scale >= 2}
+            onClick={() => setZoom(Math.min(2, Math.round((scale + 0.15) * 100) / 100))}
             className="inline-flex h-6.5 w-6.5 cursor-pointer items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground disabled:cursor-not-allowed disabled:opacity-40"
           >
             <Plus className="h-3.5 w-3.5" aria-hidden="true" />
@@ -380,13 +434,13 @@ export function RoomFlowBoard({
                 <defs>
                   <marker
                     id={arrowId}
-                    markerWidth="7"
-                    markerHeight="8"
-                    refX="7"
-                    refY="4"
+                    markerWidth="8"
+                    markerHeight="7"
+                    refX="4"
+                    refY="7"
                     markerUnits="userSpaceOnUse"
                   >
-                    <path d="M0 0L7 4L0 8Z" fill="var(--muted-foreground)" />
+                    <path d="M0 0L8 0L4 7Z" fill="var(--muted-foreground)" />
                   </marker>
                 </defs>
                 {edges.map(({ from, to, path }) => (

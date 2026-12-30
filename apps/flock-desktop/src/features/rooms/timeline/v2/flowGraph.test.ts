@@ -130,10 +130,12 @@ describe("buildRoomFlowGraph", () => {
     const graph = buildRoomFlowGraph(items, [], peers, labels, "You");
     expect(graph.nodes[1].rank).toBe(1);
     expect(graph.nodes[2].rank).toBe(1);
-    expect(graph.nodes[1].x).toBe(graph.nodes[2].x);
-    expect(graph.nodes[1].y).not.toBe(graph.nodes[2].y);
+    expect(graph.nodes[1].y).toBe(graph.nodes[2].y);
+    expect(graph.nodes[1].x).not.toBe(graph.nodes[2].x);
+    expect(graph.nodes[0].y).toBeLessThan(graph.nodes[1].y);
     expect(graph.nodes[3].parents.sort()).toEqual([1, 2]);
     expect(graph.nodes[3].rank).toBe(2);
+    expect(graph.nodes[3].y).toBeGreaterThan(graph.nodes[1].y);
   });
 
   it("infers parallel fork and diamond merge from deliveries without reply_to", () => {
@@ -183,14 +185,20 @@ describe("buildRoomFlowGraph", () => {
     expect(graph.nodes[0].rank).toBe(0);
     expect(graph.nodes[1].rank).toBe(1);
     expect(graph.nodes[2].rank).toBe(2);
-    // C/D parallel
+    // C/D parallel side-by-side (same row y, distinct x)
     expect(graph.nodes[3].rank).toBe(3);
     expect(graph.nodes[4].rank).toBe(3);
-    expect(graph.nodes[3].x).toBe(graph.nodes[4].x);
-    // B/A parallel downstream
+    expect(graph.nodes[3].y).toBe(graph.nodes[4].y);
+    expect(graph.nodes[3].x).not.toBe(graph.nodes[4].x);
+    // B/A parallel downstream below C/D
     expect(graph.nodes[5].rank).toBe(4);
     expect(graph.nodes[6].rank).toBe(4);
-    expect(graph.nodes[5].x).toBe(graph.nodes[6].x);
+    expect(graph.nodes[5].y).toBe(graph.nodes[6].y);
+    expect(graph.nodes[5].x).not.toBe(graph.nodes[6].x);
+    expect(graph.nodes[0].y).toBeLessThan(graph.nodes[1].y);
+    expect(graph.nodes[1].y).toBeLessThan(graph.nodes[2].y);
+    expect(graph.nodes[2].y).toBeLessThan(graph.nodes[3].y);
+    expect(graph.nodes[3].y).toBeLessThan(graph.nodes[5].y);
 
     // Zero bounding-box overlap between any pair of nodes
     for (let i = 0; i < graph.nodes.length; i++) {
@@ -203,10 +211,11 @@ describe("buildRoomFlowGraph", () => {
       }
     }
 
-    // All edge paths are valid SVG Bézier curves
+    // All edge paths are valid downward SVG Bézier curves ending with V segment
     for (const edge of graph.edges) {
       expect(edge.path.startsWith("M")).toBe(true);
       expect(edge.path).toContain("C");
+      expect(edge.path).toMatch(/V[\d.-]+$/);
     }
 
     // Trace upstream & downstream from C (index 3)
