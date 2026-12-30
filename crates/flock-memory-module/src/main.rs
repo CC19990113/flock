@@ -314,6 +314,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     "deleted": true,
                     "id": saved.note.id,
                     "etag": saved.etag,
+                    "warnings": saved.warnings,
                 }))?;
             } else {
                 println!("Deleted {} (etag: {})", saved.note.id, saved.etag);

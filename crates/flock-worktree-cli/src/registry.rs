@@ -1,6 +1,10 @@
 use anyhow::{Context, Result, bail};
-use flock_worktree::WorktreeInfo;
+use flock_worktree::{
+    CreateWorktreeRequest, WorktreeInfo,
+    git::{self, CheckoutGuard},
+};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
@@ -14,7 +18,6 @@ pub struct RegistryEntry {
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Registry {
-    #[serde(default)]
     pub entries: Vec<RegistryEntry>,
 }
 
@@ -37,12 +40,46 @@ pub fn registry_path() -> Result<PathBuf> {
 }
 
 impl Registry {
+    /// Lock a stable sibling: saving replaces the registry inode by rename.
+    pub fn lock(path: &Path) -> Result<fs::File> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let lock = fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path.with_extension("lock"))?;
+        lock.lock().context("lock worktree registry")?;
+        Ok(lock)
+    }
+
     pub fn load_from(path: &Path) -> Result<Self> {
         match fs::read_to_string(path) {
-            Ok(content) if content.trim().is_empty() => Ok(Self::default()),
             Ok(content) => {
                 let registry: Self = serde_json::from_str(&content)
                     .with_context(|| format!("invalid registry JSON at {}", path.display()))?;
+                let mut ids = HashSet::new();
+                let mut paths = HashSet::new();
+                let mut names = HashSet::new();
+                for entry in &registry.entries {
+                    let info = &entry.info;
+                    flock_worktree::validate_name(&info.name)?;
+                    if entry.id.is_empty()
+                        || !info.path.is_absolute()
+                        || !info.repo_root.is_absolute()
+                        || info.branch.is_empty()
+                        || !ids.insert(&entry.id)
+                        || !paths.insert(&info.path)
+                        || !names.insert((&info.repo_root, &info.name))
+                    {
+                        bail!(
+                            "invalid or duplicate worktree registration at {}",
+                            path.display()
+                        );
+                    }
+                }
                 Ok(registry)
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
@@ -65,39 +102,47 @@ impl Registry {
             Uuid::new_v4().simple()
         );
         let tmp_path = path.with_file_name(tmp_name);
-        fs::write(&tmp_path, format!("{encoded}\n"))
-            .with_context(|| format!("write temp registry {}", tmp_path.display()))?;
-        if let Err(err) = fs::rename(&tmp_path, path) {
+        if let Err(err) =
+            fs::write(&tmp_path, format!("{encoded}\n")).and_then(|_| fs::rename(&tmp_path, path))
+        {
             let _ = fs::remove_file(&tmp_path);
             return Err(err).with_context(|| format!("commit registry {}", path.display()));
         }
         Ok(())
     }
 
-    pub fn record_created(&mut self, info: WorktreeInfo) -> RegistryEntry {
-        self.entries
-            .retain(|e| e.info.path != info.path && !(e.info.repo_root == info.repo_root && e.info.name == info.name));
+    pub fn create(&mut self, path: &Path, req: &CreateWorktreeRequest) -> Result<RegistryEntry> {
+        if self
+            .list_filtered(Some(&req.repo_root))
+            .iter()
+            .any(|e| e.info.name == req.name)
+        {
+            bail!(
+                "worktree {:?} already registered for this repository",
+                req.name
+            );
+        }
+        let (info, oid) = git::create_with_head(req)?;
         let entry = RegistryEntry {
             id: Uuid::new_v4().simple().to_string()[..12].to_string(),
             info,
         };
-        self.entries.push(entry.clone());
-        entry
-    }
-
-    pub fn remove_by_path(&mut self, path: &Path) {
-        let canon = path.canonicalize().ok();
-        self.entries.retain(|e| {
-            if e.info.path == path {
-                return false;
+        let saved = if self.entries.iter().any(|e| e.info.path == entry.info.path) {
+            Err(anyhow::anyhow!("worktree path already registered"))
+        } else {
+            self.entries.push(entry.clone());
+            self.save_to(path).inspect_err(|_| {
+                self.entries.pop();
+            })
+        };
+        if let Err(err) = saved {
+            let guard = CheckoutGuard::registered(&entry.info, Some(oid));
+            if let Err(cleanup) = git::remove_checked(&entry.info.path, &guard, false, false) {
+                bail!("registration failed: {err:#}. Cleanup failed: {cleanup}");
             }
-            if let (Some(target), Ok(existing)) = (&canon, e.info.path.canonicalize()) {
-                if &existing == target {
-                    return false;
-                }
-            }
-            true
-        });
+            return Err(err);
+        }
+        Ok(entry)
     }
 
     pub fn list_filtered(&self, repo_filter: Option<&Path>) -> Vec<&RegistryEntry> {
@@ -108,10 +153,7 @@ impl Registry {
                 (None, _) => true,
                 (Some(raw), Some(canon)) => {
                     e.info.repo_root == raw
-                        || e.info
-                            .repo_root
-                            .canonicalize()
-                            .is_ok_and(|r| &r == canon)
+                        || e.info.repo_root.canonicalize().is_ok_and(|r| &r == canon)
                 }
                 (Some(raw), None) => e.info.repo_root == raw,
             })
@@ -123,20 +165,23 @@ impl Registry {
         if key.is_empty() {
             bail!("worktree id or name cannot be empty");
         }
-        if let Some(entry) = self.entries.iter().find(|e| e.id == key) {
+        let scoped = self.list_filtered(repo_filter);
+        if let Some(entry) = scoped.iter().find(|e| e.id == key) {
             return Ok(entry);
         }
-        let scoped = self.list_filtered(repo_filter);
+        let canonical = Path::new(key).canonicalize().ok();
         let matches: Vec<&RegistryEntry> = scoped
             .into_iter()
-            .filter(|e| e.info.name == key || e.info.path == Path::new(key))
+            .filter(|e| {
+                e.info.name == key
+                    || e.info.path == Path::new(key)
+                    || canonical.as_ref().is_some_and(|p| *p == e.info.path)
+            })
             .collect();
         match matches.len() {
             0 => bail!("worktree {key:?} not found in registry"),
             1 => Ok(matches[0]),
-            _ => bail!(
-                "multiple worktrees named {key:?}; pass --repo <dir> or use an id"
-            ),
+            _ => bail!("multiple worktrees named {key:?}; pass --repo <dir> or use an id"),
         }
     }
 }
