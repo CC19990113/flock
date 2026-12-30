@@ -1,4 +1,5 @@
 import type {
+  CodexPermissionMode,
   DeliveryStatus,
   ElicitationPolicy,
   HarnessKind,
@@ -252,6 +253,8 @@ export interface Messages {
     elicitationPolicyLabel: string;
     elicitationPolicyHint: string;
     elicitationPolicies: Record<ElicitationPolicy, { label: string; desc: string }>;
+    codexPermissionModeLabel: string;
+    codexPermissionModes: Record<CodexPermissionMode, { label: string; desc: string }>;
     skipPermissionsTitle: string;
     skipPermissionsDesc: string;
     skipPermissionsBadge: string;
@@ -2035,6 +2038,25 @@ const EN_MESSAGES: Messages = {
       deny_all: {
         label: "Decline all MCP elicitations",
         desc: "Declines every MCP elicitation request and emits an Approval Blocked notice",
+      },
+    },
+    codexPermissionModeLabel: "Codex permission mode",
+    codexPermissionModes: {
+      default: {
+        label: "Use Codex settings",
+        desc: "Use ~/.codex/config.toml without overrides.",
+      },
+      never: {
+        label: "Never ask for approval",
+        desc: "Skip approval prompts but keep the native sandbox.",
+      },
+      approve_for_me: {
+        label: "Automatic review",
+        desc: "Use on-request + auto_review + workspace-write.",
+      },
+      dangerously_bypass: {
+        label: "Danger: bypass approvals and sandbox",
+        desc: "Codex can run commands without approval or sandbox restrictions.",
       },
     },
     skipPermissionsTitle: "Skip CLI Permission Prompts (Auto Mode)",
@@ -4174,6 +4196,25 @@ const ZH_MESSAGES: Messages = {
       deny_all: {
         label: "拒绝全部 MCP 授权",
         desc: "拒绝所有 MCP 交互式授权请求并在房间内推送审批拦截通知",
+      },
+    },
+    codexPermissionModeLabel: "Codex 权限模式",
+    codexPermissionModes: {
+      default: {
+        label: "跟随 Codex 配置",
+        desc: "沿用 ~/.codex/config.toml，不覆盖任何设置。",
+      },
+      never: {
+        label: "不询问审批",
+        desc: "不弹出审批提示，保留原生沙箱。",
+      },
+      approve_for_me: {
+        label: "自动审查",
+        desc: "使用 on-request + auto_review + workspace-write。",
+      },
+      dangerously_bypass: {
+        label: "危险：跳过审批与沙箱",
+        desc: "Codex 可直接执行命令，无需审批且不受沙箱限制。",
       },
     },
     skipPermissionsTitle: "跳过 CLI 工具审批（全自动免审批）",
