@@ -7,6 +7,7 @@ authors.workspace = true
 description = "Self-contained OpenAI Codex CLI adapter crate for Flock (layout, TOML zero-interference installer, rollout session log parser & SessionGraph scanner, assets, headless CLI stream & runtime)"
 
 [dependencies]
+flock-plugin = { path = "../flock-plugin" }
 flock-assets = { path = "../flock-assets" }
 flock-core = { path = "../flock-core" }
 flock-installer = { path = "../flock-installer" }

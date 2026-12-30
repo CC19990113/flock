@@ -545,9 +545,7 @@ mod tests {
             home.join(".gemini"),
             home.join("repo"),
         );
-        let agy_layout = flock_adapter_antigravity::AntigravityLayout::from_installer_paths(
-            &asset_paths.installer,
-        );
+        let agy_adapter = crate::state::isolated_antigravity(&asset_paths);
         HubState::with_all_options_and_adapter(
             store,
             None,
@@ -557,8 +555,7 @@ mod tests {
             home.join("sg.json"),
             Arc::new(crate::LiveHarnessManager),
             asset_paths,
-            flock_adapter_antigravity::AntigravityRuntimeAdapter::with_layout(agy_layout)
-                .without_system_agy_probe(),
+            agy_adapter,
         )
     }
 

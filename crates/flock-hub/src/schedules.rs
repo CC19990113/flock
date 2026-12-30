@@ -221,7 +221,7 @@ fn prepare_target(
                 return Err(format!("peer '{}' disallows session reuse", peer.id));
             }
             if peer.harness_kind == HarnessKind::Antigravity
-                && !flock_adapter_antigravity::validate_session_id(session_id)
+                && !flock_core::antigravity::validate_session_id(session_id)
             {
                 return Err(format!(
                     "invalid Antigravity session ID for peer '{}'",

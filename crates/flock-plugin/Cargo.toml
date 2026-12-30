@@ -1,0 +1,16 @@
+[package]
+name = "flock-plugin"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+
+[dependencies]
+flock-assets = { path = "../flock-assets" }
+flock-core = { path = "../flock-core" }
+flock-installer = { path = "../flock-installer" }
+flock-sessiongraph = { path = "../flock-sessiongraph" }
+flock-store = { path = "../flock-store" }
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

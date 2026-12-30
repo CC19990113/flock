@@ -1723,6 +1723,7 @@ async fn mcp_goal_rejects_unknown_fields_and_returns_compact_report_receipt() {
 }
 
 #[tokio::test]
+#[cfg(feature = "bundled-adapters")]
 async fn test_mcp_wait_inbox_goal_id_and_active_waiter_wakeup() {
     let (state, dir) = make_state();
     let ws = dir.path().to_string_lossy().to_string();

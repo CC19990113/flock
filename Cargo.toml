@@ -9,6 +9,7 @@ members = [
     "crates/flock-memory-module",
     "crates/flock-installer",
     "crates/flock-hub",
+    "crates/flock-plugin",
     "crates/flock-iroh-gateway",
     "crates/flock-cli",
     "crates/flock-sessiongraph",

@@ -1,4 +1,4 @@
-use flock_adapter_codex::{
+use flock_core::{
     InteractiveApprovalCallback, InteractiveApprovalRequest, InteractiveApprovalResponse,
 };
 use flock_core::{

@@ -99,41 +99,7 @@ impl ParsedElicitationRequest {
     }
 }
 
-/// Flock routing context attached to an active `codex app-server` turn.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ElicitationRequestContext {
-    pub peer_id: String,
-    pub session_id: String,
-    pub room_id: Option<String>,
-    pub message_id: Option<String>,
-    pub request_id: Option<String>,
-}
-
-impl ElicitationRequestContext {
-    pub fn new(
-        peer_id: impl Into<String>,
-        session_id: impl Into<String>,
-        room_id: Option<String>,
-        message_id: Option<String>,
-    ) -> Self {
-        Self {
-            peer_id: peer_id.into(),
-            session_id: session_id.into(),
-            room_id,
-            message_id,
-            request_id: None,
-        }
-    }
-
-    pub fn with_request_id(mut self, request_id: impl Into<String>) -> Self {
-        let id = request_id.into();
-        let trimmed = id.trim();
-        if !trimmed.is_empty() {
-            self.request_id = Some(trimmed.to_string());
-        }
-        self
-    }
-}
+pub use flock_core::{ElicitationRequestContext};
 
 /// Action chosen by [`evaluate_elicitation`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

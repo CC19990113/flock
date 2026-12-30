@@ -38,7 +38,7 @@ fn canonicalize_best_effort(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum McpConfigFormat {
     JsonMcpServers,
     JsonOpenCodeMcp,
@@ -47,7 +47,7 @@ pub enum McpConfigFormat {
     DshCordisPatch,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct McpScanTarget {
     pub harness: String,
     pub config_path: PathBuf,
@@ -57,7 +57,7 @@ pub struct McpScanTarget {
     pub source_note: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SkillScanTarget {
     pub harness: String,
     pub skills_dir: PathBuf,
@@ -69,6 +69,7 @@ pub struct SkillScanTarget {
 pub struct AssetPaths {
     pub installer: InstallerPaths,
     providers: Vec<Arc<dyn HarnessAssetProvider>>,
+    registered_only: bool,
 }
 
 impl fmt::Debug for AssetPaths {
@@ -82,10 +83,15 @@ impl fmt::Debug for AssetPaths {
 }
 
 impl AssetPaths {
+    pub fn from_installer(installer: InstallerPaths) -> Self {
+        Self { installer, providers: Vec::new(), registered_only: false }
+    }
+
     pub fn from_env() -> Self {
         Self {
             installer: InstallerPaths::from_env(),
             providers: Vec::new(),
+            registered_only: false,
         }
     }
 
@@ -105,7 +111,14 @@ impl AssetPaths {
                 repo_root,
             ),
             providers: Vec::new(),
+            registered_only: false,
         }
+    }
+
+    /// In a modular Hub only installed harnesses own native scan and write targets.
+    /// Explicit user sources and unrelated external tools remain available.
+    pub fn use_registered_providers_only(&mut self) {
+        self.registered_only = true;
     }
 
     /// Registers or replaces a pluggable [`HarnessAssetProvider`] matching `provider.peer_id()`.
@@ -178,14 +191,14 @@ impl AssetPaths {
     fn builtin_external_mcp_probes(&self) -> Vec<(&'static str, &'static str, PathBuf)> {
         let home = &self.installer.home_dir;
         let mut probes = Vec::new();
-        if self.provider_for("grok").is_none() {
+        if !self.registered_only && self.provider_for("grok").is_none() {
             probes.push((
                 "external:cursor",
                 "Cursor",
                 home.join(".cursor").join("mcp.json"),
             ));
         }
-        if self.provider_for("codebuddy_cn").is_none() {
+        if !self.registered_only && self.provider_for("codebuddy_cn").is_none() {
             probes.push((
                 "external:codebuddy",
                 "CodeBuddy",
@@ -205,7 +218,7 @@ impl AssetPaths {
 
         #[cfg(target_os = "macos")]
         {
-            if self.provider_for("claude").is_none() {
+            if !self.registered_only && self.provider_for("claude").is_none() {
                 probes.push((
                     "external:claude-desktop",
                     "Claude Desktop",
@@ -230,7 +243,7 @@ impl AssetPaths {
         {
             if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
                 let appdata_dir = PathBuf::from(appdata);
-                if self.provider_for("claude").is_none() {
+                if !self.registered_only && self.provider_for("claude").is_none() {
                     probes.push((
                         "external:claude-desktop",
                         "Claude Desktop",
@@ -264,14 +277,14 @@ impl AssetPaths {
                 home.join(".config").join("agents").join("skills"),
             ),
         ];
-        if self.provider_for("grok").is_none() {
+        if !self.registered_only && self.provider_for("grok").is_none() {
             probes.push((
                 "external:cursor",
                 "Cursor",
                 home.join(".cursor").join("skills"),
             ));
         }
-        if self.provider_for("codebuddy_cn").is_none() {
+        if !self.registered_only && self.provider_for("codebuddy_cn").is_none() {
             probes.push((
                 "external:codebuddy",
                 "CodeBuddy",
@@ -289,7 +302,7 @@ impl AssetPaths {
     /// Returns all MCP config files to scan across supported harnesses and external tools.
     /// Zero-Interference Redline: NEVER reads or writes `~/.gemini/config/config.json`
     /// and NEVER mutates user-written `cordis.patch.yml` or any external tool's files.
-    pub fn mcp_scan_targets(&self) -> Vec<McpScanTarget> {
+    fn legacy_mcp_targets(&self) -> Vec<McpScanTarget> {
         let mut targets = vec![
             McpScanTarget {
                 harness: "antigravity".to_string(),
@@ -367,6 +380,12 @@ impl AssetPaths {
             }
         }
 
+        targets
+    }
+
+    pub fn mcp_scan_targets(&self) -> Vec<McpScanTarget> {
+        let mut targets = if self.registered_only { Vec::new() } else { self.legacy_mcp_targets() };
+
         // Apply pluggable HarnessAssetProvider overrides (replaces built-in targets for that peer_id)
         if !self.providers.is_empty() {
             for provider in &self.providers {
@@ -440,6 +459,7 @@ impl AssetPaths {
         if let Some(provider) = self.provider_for(harness) {
             return provider.canonical_skill_dir(self);
         }
+        if self.registered_only { return None; }
         match harness {
             "dsh" => Some(self.installer.dsh_home.join("skills")),
             "antigravity" => Some(self.installer.gemini_home.join("config").join("skills")),
@@ -448,7 +468,7 @@ impl AssetPaths {
     }
 
     /// Returns all skill directories to scan across supported harnesses and external managers.
-    pub fn skill_scan_targets(&self) -> Vec<SkillScanTarget> {
+    fn legacy_skill_targets(&self) -> Vec<SkillScanTarget> {
         let mut targets = vec![
             SkillScanTarget {
                 harness: "dsh".to_string(),
@@ -480,6 +500,12 @@ impl AssetPaths {
                 source_note: Some("migrated-settings plugin".to_string()),
             });
         }
+
+        targets
+    }
+
+    pub fn skill_scan_targets(&self) -> Vec<SkillScanTarget> {
+        let mut targets = if self.registered_only { Vec::new() } else { self.legacy_skill_targets() };
 
         // Apply pluggable HarnessAssetProvider overrides (replaces built-in skill targets for that peer_id)
         if !self.providers.is_empty() {

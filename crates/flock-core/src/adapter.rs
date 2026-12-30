@@ -212,6 +212,77 @@ pub trait HarnessRuntimeAdapter: Send + Sync {
     }
 }
 
+use crate::{RoomApprovalDecision, RoomApprovalKind, RoomApprovalScope};
+use serde_json::Value;
+use std::{future::Future, pin::Pin, sync::Arc};
+
+/// Flock routing context attached to an active `codex app-server` turn.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct ElicitationRequestContext {
+    pub peer_id: String,
+    pub session_id: String,
+    pub room_id: Option<String>,
+    pub message_id: Option<String>,
+    pub request_id: Option<String>,
+}
+
+impl ElicitationRequestContext {
+    pub fn new(
+        peer_id: impl Into<String>,
+        session_id: impl Into<String>,
+        room_id: Option<String>,
+        message_id: Option<String>,
+    ) -> Self {
+        Self {
+            peer_id: peer_id.into(),
+            session_id: session_id.into(),
+            room_id,
+            message_id,
+            request_id: None,
+        }
+    }
+
+    pub fn with_request_id(mut self, request_id: impl Into<String>) -> Self {
+        let id = request_id.into();
+        let trimmed = id.trim();
+        if !trimmed.is_empty() {
+            self.request_id = Some(trimmed.to_string());
+        }
+        self
+    }
+}
+
+/// Request payload forwarded to an [`InteractiveApprovalCallback`] when a Codex `app-server`
+/// approval RPC cannot be auto-resolved by policy or `skip_permissions`.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct InteractiveApprovalRequest {
+    pub rpc_id: String,
+    pub method: String,
+    pub kind: RoomApprovalKind,
+    pub title: String,
+    pub detail: String,
+    pub payload: Value,
+    pub ctx: ElicitationRequestContext,
+}
+
+/// User decision returned by an [`InteractiveApprovalCallback`].
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct InteractiveApprovalResponse {
+    pub decision: RoomApprovalDecision,
+    pub note: Option<String>,
+    pub scope: RoomApprovalScope,
+}
+
+/// Optional async callback suspending a `codex app-server` approval RPC until the room user
+/// approves, denies, or the approval request times out (`None` -> safe decline).
+pub type InteractiveApprovalCallback = Arc<
+    dyn Fn(
+            InteractiveApprovalRequest,
+        ) -> Pin<Box<dyn Future<Output = Option<InteractiveApprovalResponse>> + Send>>
+        + Send
+        + Sync,
+>;
+
 #[cfg(test)]
 mod tests {
     use super::*;

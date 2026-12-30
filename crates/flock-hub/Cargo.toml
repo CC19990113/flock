@@ -4,17 +4,32 @@ version.workspace = true
 edition.workspace = true
 license-file.workspace = true
 
+[features]
+bundled-adapters = [
+    "dep:flock-adapter-antigravity",
+    "dep:flock-adapter-claude",
+    "dep:flock-adapter-codebuddy",
+    "dep:flock-adapter-codex",
+    "dep:flock-adapter-dsh",
+    "dep:flock-adapter-grok",
+    "dep:flock-adapter-kimi",
+    "dep:flock-adapter-pi",
+    "dep:flock-adapter-qoder",
+    "dep:flock-adapter-zcode",
+]
+
 [dependencies]
-flock-adapter-antigravity = { path = "../flock-adapter-antigravity" }
-flock-adapter-claude = { path = "../flock-adapter-claude" }
-flock-adapter-codebuddy = { path = "../flock-adapter-codebuddy" }
-flock-adapter-codex = { path = "../flock-adapter-codex" }
-flock-adapter-dsh = { path = "../flock-adapter-dsh" }
-flock-adapter-grok = { path = "../flock-adapter-grok" }
-flock-adapter-kimi = { path = "../flock-adapter-kimi" }
-flock-adapter-pi = { path = "../flock-adapter-pi" }
-flock-adapter-qoder = { path = "../flock-adapter-qoder" }
-flock-adapter-zcode = { path = "../flock-adapter-zcode" }
+flock-plugin = { path = "../flock-plugin" }
+flock-adapter-antigravity = { path = "../flock-adapter-antigravity", optional = true }
+flock-adapter-claude = { path = "../flock-adapter-claude", optional = true }
+flock-adapter-codebuddy = { path = "../flock-adapter-codebuddy", optional = true }
+flock-adapter-codex = { path = "../flock-adapter-codex", optional = true }
+flock-adapter-dsh = { path = "../flock-adapter-dsh", optional = true }
+flock-adapter-grok = { path = "../flock-adapter-grok", optional = true }
+flock-adapter-kimi = { path = "../flock-adapter-kimi", optional = true }
+flock-adapter-pi = { path = "../flock-adapter-pi", optional = true }
+flock-adapter-qoder = { path = "../flock-adapter-qoder", optional = true }
+flock-adapter-zcode = { path = "../flock-adapter-zcode", optional = true }
 flock-core = { path = "../flock-core" }
 flock-assets = { path = "../flock-assets" }
 flock-installer = { path = "../flock-installer" }
@@ -49,5 +64,8 @@ webpki-roots = "1"
 zstd = { workspace = true }
 
 [dev-dependencies]
+# Standalone scanner security tests exercise the real implementations even in a minimal Hub.
+flock-adapter-antigravity = { path = "../flock-adapter-antigravity" }
+flock-adapter-dsh = { path = "../flock-adapter-dsh" }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 rusqlite = { workspace = true }

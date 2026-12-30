@@ -118,7 +118,7 @@ Use `flock schedule` or `flock_schedule` to send a room message once, at a fixed
 
 ---
 
-## Supported Harnesses (9 Peers / 10 Sources)
+## Supported Harnesses (10 Peers / 11 Sources)
 
 | Harness | `peer_id` / Default Alias | Runtime Mode & Open in App | SessionGraph Source |
 | --- | --- | --- | --- |
@@ -131,6 +131,7 @@ Use `flock schedule` or `flock_schedule` to send a room message once, at a fixed
 | **ZCode** | `zcode` / `zc` | `ZCode.app` + headless `zcode` / bundled `glm/zcode.cjs` (`zcode://`) | `zcode` (read-only `db.sqlite`, internal messages filtered) |
 | **Qoder** | `qoder` / `qodercli` | `Qoder.app` / `QoderCN.app` + headless `qoder -p` (`qoder://`) | `qoder` (`projects/*/sessions/*.jsonl`) |
 | **Kimi Code** | `kimi` / `kimi-code` | Headless `kimi --prompt` streaming inbound + `Kimi Code.app` launcher | `kimi` (`wire.jsonl`, `<system-reminder>` filtered) |
+| **Pi** | `pi` | Headless `pi -p --mode json` | `pi` (JSONL v3) |
 
 > **Capability Boundaries**:
 > - `ChatGPT.app`, `Claude.app`, `Grok Build.app`, and `ZCode.app` do not expose external GUI prompt-submission sockets: **outbound MCP calls work directly inside the App**, **Open in App jumps back via deep links**, and **inbound collaboration dispatches via headless CLIs sharing the same session directories** (`App Only` mode cleanly reports that GUI window injection is unsupported).
@@ -200,6 +201,8 @@ Open **Harnesses** to connect local clients. Use **Settings → Software Update*
 ---
 
 ## CLI Quick Start
+
+In this source build, install only the adapters you use before running `flock init`. Run `flock adapters list` to check availability. The packages are local previews. See [building and installing an individual adapter](./packages/flock-adapters/README.md) for the Pi example and restart requirements.
 
 ```bash
 # 1. One-command setup, local Web Console & cross-platform daemon service

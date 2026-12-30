@@ -34,10 +34,9 @@ use flock_core::{
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 use std::process::Stdio;
+#[cfg(test)]
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -252,36 +251,7 @@ impl ElicitationHandler for DefaultElicitationHandler {
     }
 }
 
-/// Request payload forwarded to an [`InteractiveApprovalCallback`] when a Codex `app-server`
-/// approval RPC cannot be auto-resolved by policy or `skip_permissions`.
-#[derive(Debug, Clone)]
-pub struct InteractiveApprovalRequest {
-    pub rpc_id: String,
-    pub method: String,
-    pub kind: RoomApprovalKind,
-    pub title: String,
-    pub detail: String,
-    pub payload: Value,
-    pub ctx: ElicitationRequestContext,
-}
-
-/// User decision returned by an [`InteractiveApprovalCallback`].
-#[derive(Debug, Clone)]
-pub struct InteractiveApprovalResponse {
-    pub decision: RoomApprovalDecision,
-    pub note: Option<String>,
-    pub scope: RoomApprovalScope,
-}
-
-/// Optional async callback suspending a `codex app-server` approval RPC until the room user
-/// approves, denies, or the approval request times out (`None` -> safe decline).
-pub type InteractiveApprovalCallback = Arc<
-    dyn Fn(
-            InteractiveApprovalRequest,
-        ) -> Pin<Box<dyn Future<Output = Option<InteractiveApprovalResponse>> + Send>>
-        + Send
-        + Sync,
->;
+pub use flock_core::{InteractiveApprovalRequest, InteractiveApprovalResponse, InteractiveApprovalCallback};
 
 /// `{"action":"accept","content":{},"_meta":{"persist":"session"}}`
 pub fn elicitation_accept_session_result() -> Value {

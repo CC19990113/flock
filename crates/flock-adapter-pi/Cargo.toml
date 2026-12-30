@@ -7,6 +7,7 @@ authors.workspace = true
 description = "Self-contained Pi coding agent CLI adapter crate for Flock (layout, JSON zero-interference installer with exposure=direct, JSONL v3 SessionGraph scanner, assets, headless --mode json CLI & runtime)"
 
 [dependencies]
+flock-plugin = { path = "../flock-plugin" }
 flock-assets = { path = "../flock-assets" }
 flock-core = { path = "../flock-core" }
 flock-installer = { path = "../flock-installer" }

@@ -9,7 +9,7 @@ use zstd::stream::read::Decoder;
 pub const DEFAULT_MAX_DECOMPRESSED_BYTES: usize = crate::DEFAULT_MAX_FILE_BYTES as usize;
 
 /// Bounds applied while normalizing one session's entries.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct ParseLimits {
     /// Longest message text stored whole; longer text is clipped.
     pub max_entry_chars: usize,
@@ -18,7 +18,7 @@ pub struct ParseLimits {
 }
 
 /// One searchable entry extracted from a session log.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ParsedEntry {
     /// Event sequence number inside the session.
     pub seq: i64,
@@ -27,7 +27,8 @@ pub struct ParsedEntry {
     /// Turn the entry belongs to, when the event records one.
     pub turn: Option<i64>,
     /// What the entry is: `user`, `assistant`, `tool`, `tool_result`, or `title`.
-    pub kind: &'static str,
+    #[serde(deserialize_with = "crate::wire_kind")]
+    pub kind: crate::ScannerLabel,
     /// Entry text, already bounded by the parse limits.
     pub text: String,
     /// True when the stored text is a clipped prefix.
@@ -35,7 +36,7 @@ pub struct ParsedEntry {
 }
 
 /// One session log, normalized for the index.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ParsedSession {
     /// Session id (`session-...` or bare uuid).
     pub id: String,

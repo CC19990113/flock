@@ -62,8 +62,7 @@ const DAEMON_PROBE_HOOK_TIMEOUT: Duration = Duration::from_millis(400);
 const SIDECAR_RECONNECT_GRACE_MS: i64 = 10_000;
 // After pickup the worker uses at most 15s + 3 x 5s HTTP + 250ms + 750ms backoff.
 const SIDECAR_DISPATCH_TIMEOUT: Duration = Duration::from_secs(45);
-pub const SIDECAR_DELIVERY_UNCERTAIN: &str =
-    "app_sidecar_uncertain: delivery could not be confirmed. Check the transcript before retrying.";
+pub use flock_core::antigravity::SIDECAR_DELIVERY_UNCERTAIN;
 
 fn require_session_id(id: &str) -> Result<()> {
     if validate_session_id(id) {
@@ -774,17 +773,7 @@ impl AntigravitySidecarBridge {
 ///
 /// Consumed by `flock-hub` as a fallback only when the agent did not already post a reply to the
 /// room via `flock_send` during that turn.
-#[derive(Debug, Clone)]
-pub struct AntigravityTurnReply {
-    pub peer_id: String,
-    pub session_id: String,
-    pub room_id: String,
-    pub reply_to: String,
-    pub source_from_peer: String,
-    pub source_hop_count: u32,
-    pub dispatch_started_at: i64,
-    pub content: String,
-}
+pub use flock_core::antigravity::AntigravityTurnReply;
 
 struct TailTurnState {
     peer_id: String,

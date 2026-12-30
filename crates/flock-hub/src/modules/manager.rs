@@ -1207,9 +1207,7 @@ cp ../../candidate node_modules/@flock-hub/worktree/vendor/flock-worktree
             dir.path().join(".gemini"),
             dir.path().join("repo"),
         );
-        let agy_layout = flock_adapter_antigravity::AntigravityLayout::from_installer_paths(
-            &asset_paths.installer,
-        );
+        let agy_adapter = crate::state::isolated_antigravity(&asset_paths);
         let state = HubState::with_all_options_and_adapter(
             store,
             None,
@@ -1228,8 +1226,7 @@ cp ../../candidate node_modules/@flock-hub/worktree/vendor/flock-worktree
                     dir.path().join("repo"),
                 ),
             ),
-            flock_adapter_antigravity::AntigravityRuntimeAdapter::with_layout(agy_layout)
-                .without_system_agy_probe(),
+            agy_adapter,
         );
 
         let snap = state
@@ -1297,9 +1294,7 @@ cp ../../candidate node_modules/@flock-hub/worktree/vendor/flock-worktree
             dir.path().join(".gemini"),
             dir.path().join("repo"),
         );
-        let agy_layout = flock_adapter_antigravity::AntigravityLayout::from_installer_paths(
-            &asset_paths.installer,
-        );
+        let agy_adapter = crate::state::isolated_antigravity(&asset_paths);
         let state = HubState::with_all_options_and_tokens(
             store,
             Some("test-peer".to_string()),
@@ -1311,8 +1306,7 @@ cp ../../candidate node_modules/@flock-hub/worktree/vendor/flock-worktree
             dir.path().join("sg.json"),
             Arc::new(crate::LiveHarnessManager),
             asset_paths,
-            flock_adapter_antigravity::AntigravityRuntimeAdapter::with_layout(agy_layout)
-                .without_system_agy_probe(),
+            agy_adapter,
         );
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

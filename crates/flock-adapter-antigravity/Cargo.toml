@@ -7,6 +7,7 @@ authors.workspace = true
 description = "Self-contained Antigravity harness adapter for Flock (layout, summaries DB, transcript parser, SessionGraph scanner, installer, assets, CLI stream, runtime, HTTP routes)"
 
 [dependencies]
+flock-plugin = { path = "../flock-plugin" }
 flock-assets = { path = "../flock-assets" }
 flock-core = { path = "../flock-core" }
 flock-installer = { path = "../flock-installer" }

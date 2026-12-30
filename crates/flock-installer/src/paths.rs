@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 /// Resolved filesystem roots for the installer.
 /// Every path can be overridden via environment variables or constructed directly
 /// via [`InstallerPaths::for_sandbox`] for hermetic tests.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct InstallerPaths {
     pub home_dir: PathBuf,
     pub flock_home: PathBuf,

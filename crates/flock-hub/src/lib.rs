@@ -12,6 +12,8 @@ pub mod mcp_hub;
 pub mod memory_v2;
 pub mod models;
 pub mod modules;
+#[cfg(not(feature = "bundled-adapters"))]
+pub mod plugins;
 pub mod queue;
 pub mod relay;
 pub mod routes;
@@ -33,7 +35,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, patch, post, put},
 };
-use flock_adapter_antigravity::{AntigravityHookRequest, AntigravityHookResponse};
+use flock_core::antigravity::{AntigravityHookRequest, AntigravityHookResponse};
 use flock_core::{
     COMMAND_LOG_MAX_OUTPUT_BYTES, CommandLogEntry, DeliveryRecord, DeliveryStatus,
     DispatchPreference, HarnessKind, SessionStrategy, WsUiEvent, now_unix_ms, truncate_utf8_bytes,
@@ -92,6 +94,9 @@ async fn antigravity_adapter_hook_bridge(
     let method = req.method().clone();
     let path = req.uri().path().to_string();
 
+    if state.runtime_adapter(HarnessKind::Antigravity).is_none() {
+        return next.run(req).await;
+    }
     if method == Method::POST && path.ends_with("/register-env") {
         let resp = next.run(req).await;
         if resp.status().is_success() {
@@ -133,7 +138,7 @@ async fn antigravity_adapter_hook_bridge(
             .payload
             .conversation_id
             .as_deref()
-            .filter(|s| flock_adapter_antigravity::validate_session_id(s));
+            .filter(|s| flock_core::antigravity::validate_session_id(s));
 
         if ((is_stop && !continuation_active) || is_pre_invocation_first)
             && !state.store.is_paused().unwrap_or(false)
@@ -218,7 +223,7 @@ async fn antigravity_adapter_hook_bridge(
             .payload
             .conversation_id
             .as_deref()
-            .filter(|s| flock_adapter_antigravity::validate_session_id(s))
+            .filter(|s| flock_core::antigravity::validate_session_id(s))
             .map(str::to_string);
         if is_stop
             && !continuation_active
@@ -338,8 +343,11 @@ pub fn build_router(state: Arc<HubState>) -> Router {
         .route_service("/mcp", mcp_service)
         .layer(middleware::from_fn(normalize_mcp_accept_header));
 
-    let antigravity_router =
-        flock_adapter_antigravity::routes::router(state.antigravity_adapter()).layer(
+    #[cfg(feature = "bundled-adapters")]
+    use flock_adapter_antigravity::routes::router as ag_router;
+    #[cfg(not(feature = "bundled-adapters"))]
+    use crate::plugins::antigravity::router as ag_router;
+    let antigravity_router = ag_router(state.antigravity_adapter()).layer(
             middleware::from_fn_with_state(Arc::clone(&state), antigravity_adapter_hook_bridge),
         );
 
