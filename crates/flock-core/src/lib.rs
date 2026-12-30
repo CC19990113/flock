@@ -7,6 +7,7 @@ pub mod modules;
 pub mod paths;
 pub mod projection;
 pub mod schedule;
+pub mod subprocess;
 pub mod types;
 pub mod webhook;
 pub mod wire;

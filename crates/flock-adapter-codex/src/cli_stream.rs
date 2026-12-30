@@ -2,21 +2,67 @@
 //! `codex queue` fallback, and `--json` NDJSON stream parser.
 //!
 //! Strictly Zero-Interference by default:
-//! - NEVER passes `--model`, `--provider`, `-p`/`--profile`, `--config`/`-c`, or `--api-key`.
-//! - Only emits `--dangerously-bypass-approvals-and-sandbox` when `skip_permissions` is `true`.
+//! - Only explicit overrides add model or permission options to the invocation.
+//! - Only full bypass disables both approvals and sandboxing.
 //! - Uses `codex exec --skip-git-repo-check --json` for new sessions and
 //!   `codex exec resume <session_id> --skip-git-repo-check --json` for existing sessions.
 
 use crate::layout::{is_windows_batch_file, unwrap_windows_cmd_shim};
-use flock_core::{FlockError, Result, StreamDeltaKind, StreamDeltaPayload, WsUiEvent};
+use flock_core::subprocess::{
+    ProcessGroupGuard, configure_isolated_process_group, scrub_flock_internal_env,
+};
+use flock_core::{
+    CodexPermissionMode, FlockError, Result, StreamDeltaKind, StreamDeltaPayload, WsUiEvent,
+};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::Command;
+use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::broadcast;
+
+/// Close stdin when the protocol permits it. A reaped leader may still have
+/// workers holding pipes open, so keep the group guard until shutdown finishes.
+pub(crate) async fn terminate_process_tree(
+    child: &mut Child,
+    group: ProcessGroupGuard,
+    stdin: Option<ChildStdin>,
+    grace: Duration,
+) {
+    if let Some(mut stdin) = stdin {
+        let _ = stdin.shutdown().await;
+        drop(stdin);
+        let _ = tokio::time::timeout(grace, child.wait()).await;
+    }
+    #[cfg(unix)]
+    if child.id().is_some() || group.is_alive() {
+        group.terminate();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        let _ = tokio::time::timeout_at(deadline, child.wait()).await;
+        if child.id().is_some() || group.is_alive() {
+            tokio::time::sleep_until(deadline).await;
+            group.kill();
+        }
+    }
+    group.disarm();
+
+    if child.id().is_some() {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
+}
+
+async fn wait_for_exit(
+    child: &mut Child,
+    group: ProcessGroupGuard,
+    budget: Duration,
+) -> std::io::Result<std::process::ExitStatus> {
+    let result = tokio::time::timeout(budget, child.wait()).await;
+    terminate_process_tree(child, group, None, Duration::ZERO).await;
+    result.unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
+}
 
 /// Default headless `codex` CLI execution timeout (5 minutes).
 pub const DEFAULT_CODEX_CLI_TIMEOUT: Duration = Duration::from_secs(300);
@@ -68,33 +114,44 @@ pub fn build_codex_args_with_model(
     skip_permissions: bool,
     model: Option<&str>,
 ) -> Vec<String> {
+    build_codex_args_with_permission_mode(mode, prompt, use_stdin, skip_permissions.into(), model)
+}
+
+fn build_codex_args_with_permission_mode(
+    mode: &CodexCliMode,
+    prompt: &str,
+    use_stdin: bool,
+    permission_mode: CodexPermissionMode,
+    model: Option<&str>,
+) -> Vec<String> {
     let mut args = vec!["exec".to_string()];
-    match mode {
-        CodexCliMode::New { .. } => {
-            if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
-                args.push("--model".to_string());
-                args.push(m.to_string());
-            }
-            if skip_permissions {
-                args.push("--dangerously-bypass-approvals-and-sandbox".to_string());
-            }
-            args.push("--skip-git-repo-check".to_string());
-            args.push("--json".to_string());
-        }
-        CodexCliMode::Resume { session_id, .. } => {
-            args.push("resume".to_string());
-            args.push(session_id.trim().to_string());
-            if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
-                args.push("--model".to_string());
-                args.push(m.to_string());
-            }
-            if skip_permissions {
-                args.push("--dangerously-bypass-approvals-and-sandbox".to_string());
-            }
-            args.push("--skip-git-repo-check".to_string());
-            args.push("--json".to_string());
-        }
+    // Apply overrides at the exec level so resume gets the same sandbox and reviewer.
+    let overrides: &[&str] = match permission_mode {
+        CodexPermissionMode::Never => &["approval_policy=never"],
+        CodexPermissionMode::ApproveForMe => &[
+            "approval_policy=on-request",
+            "approvals_reviewer=auto_review",
+            "sandbox_mode=workspace-write",
+        ],
+        _ => &[],
+    };
+    for setting in overrides {
+        args.push("--config".into());
+        args.push((*setting).into());
     }
+    if let CodexCliMode::Resume { session_id, .. } = mode {
+        args.push("resume".to_string());
+        args.push(session_id.trim().to_string());
+    }
+    if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--model".to_string());
+        args.push(m.to_string());
+    }
+    if permission_mode == CodexPermissionMode::DangerouslyBypass {
+        args.push("--dangerously-bypass-approvals-and-sandbox".to_string());
+    }
+    args.push("--skip-git-repo-check".to_string());
+    args.push("--json".to_string());
 
     if use_stdin {
         args.push("-".to_string());
@@ -468,7 +525,7 @@ pub async fn run_codex_cli(
         ui_tx,
         on_session_discovered,
         timeout,
-        skip_permissions,
+        skip_permissions.into(),
         None,
         &mut false,
     )
@@ -488,7 +545,7 @@ pub(crate) async fn run_codex_cli_tracked(
     ui_tx: Option<&broadcast::Sender<WsUiEvent>>,
     on_session_discovered: Option<&(dyn Fn(&str) + Send + Sync)>,
     timeout: Duration,
-    skip_permissions: bool,
+    permission_mode: CodexPermissionMode,
     model: Option<&str>,
     turn_started: &mut bool,
 ) -> Result<CodexCliRunOutcome> {
@@ -506,7 +563,8 @@ pub(crate) async fn run_codex_cli_tracked(
         && unwrapped.is_none()
         && (prompt.contains('\n') || prompt.contains('\r'));
 
-    let raw_args = build_codex_args_with_model(mode, prompt, use_stdin, skip_permissions, model);
+    let raw_args =
+        build_codex_args_with_permission_mode(mode, prompt, use_stdin, permission_mode, model);
     let (program, spawn_args) = match unwrapped {
         Some((prog, mut prefix_args)) => {
             prefix_args.extend(raw_args);
@@ -522,11 +580,12 @@ pub(crate) async fn run_codex_cli_tracked(
         } else {
             Stdio::null()
         })
-        .env_remove("FLOCK_ADMIN_TOKEN")
         .env("FLOCK_WORKER_PEER", "chatgpt")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    scrub_flock_internal_env(cmd.as_std_mut());
+    configure_isolated_process_group(cmd.as_std_mut());
 
     #[cfg(windows)]
     {
@@ -548,6 +607,7 @@ pub(crate) async fn run_codex_cli_tracked(
         ))
     })?;
 
+    let group = ProcessGroupGuard::new(child.id());
     if use_stdin && let Some(mut child_stdin) = child.stdin.take() {
         let payload = prompt.to_string();
         tokio::spawn(async move {
@@ -557,10 +617,10 @@ pub(crate) async fn run_codex_cli_tracked(
         });
     }
 
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| FlockError::Internal("codex stdout pipe unavailable".to_string()))?;
+    let Some(stdout) = child.stdout.take() else {
+        terminate_process_tree(&mut child, group, None, Duration::ZERO).await;
+        return Err(FlockError::Internal("codex stdout pipe unavailable".into()));
+    };
     // Drain stderr concurrently (bounded to 256 KiB) so pipe buffers never deadlock.
     let stderr_task = spawn_bounded_stderr_drain(child.stderr.take());
 
@@ -607,14 +667,14 @@ pub(crate) async fn run_codex_cli_tracked(
             }
             Ok(Ok(None)) => break,
             Ok(Err(e)) => {
-                let _ = child.kill().await;
+                terminate_process_tree(&mut child, group, None, Duration::ZERO).await;
                 stderr_task.abort();
                 return Err(FlockError::Internal(format!(
                     "codex process wait error: {e}"
                 )));
             }
             Err(_) => {
-                let _ = child.kill().await;
+                terminate_process_tree(&mut child, group, None, Duration::ZERO).await;
                 stderr_task.abort();
                 let now = tokio::time::Instant::now();
                 if now >= overall_deadline {
@@ -632,24 +692,19 @@ pub(crate) async fn run_codex_cli_tracked(
     }
 
     let wait_budget = timeout.min(Duration::from_secs(30));
-    let status = match tokio::time::timeout(wait_budget, child.wait()).await {
-        Ok(Ok(status)) => status,
-        Ok(Err(e)) => {
-            let _ = child.kill().await;
+    let status = wait_for_exit(&mut child, group, wait_budget)
+        .await
+        .map_err(|e| {
             stderr_task.abort();
-            return Err(FlockError::Internal(format!(
-                "codex process wait error: {e}"
-            )));
-        }
-        Err(_) => {
-            let _ = child.kill().await;
-            stderr_task.abort();
-            return Err(FlockError::Internal(format!(
-                "codex CLI timed out after {}s waiting for exit",
-                wait_budget.as_secs()
-            )));
-        }
-    };
+            if e.kind() == std::io::ErrorKind::TimedOut {
+                FlockError::Internal(format!(
+                    "codex CLI timed out after {}s waiting for exit",
+                    wait_budget.as_secs()
+                ))
+            } else {
+                FlockError::Internal(format!("codex process wait error: {e}"))
+            }
+        })?;
 
     let stderr_text = finish_stderr(stderr_task).await;
 
@@ -742,11 +797,17 @@ pub(crate) const STDERR_CAPTURE_LIMIT: usize = 256 * 1024;
 pub(crate) fn spawn_bounded_stderr_drain(
     stderr: Option<tokio::process::ChildStderr>,
 ) -> tokio::task::JoinHandle<String> {
+    spawn_bounded_drain(stderr)
+}
+
+fn spawn_bounded_drain(
+    pipe: Option<impl tokio::io::AsyncRead + Unpin + Send + 'static>,
+) -> tokio::task::JoinHandle<String> {
     tokio::spawn(async move {
         let mut buf = Vec::new();
-        if let Some(mut err) = stderr {
+        if let Some(mut reader) = pipe {
             let mut chunk = [0u8; 4096];
-            while let Ok(n) = err.read(&mut chunk).await {
+            while let Ok(n) = reader.read(&mut chunk).await {
                 if n == 0 {
                     break;
                 }
@@ -790,11 +851,12 @@ pub(crate) async fn run_codex_queue_fallback(
     let mut cmd = Command::new(&program);
     cmd.args(&spawn_args)
         .stdin(Stdio::null())
-        .env_remove("FLOCK_ADMIN_TOKEN")
         .env("FLOCK_WORKER_PEER", "chatgpt")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    scrub_flock_internal_env(cmd.as_std_mut());
+    configure_isolated_process_group(cmd.as_std_mut());
 
     #[cfg(windows)]
     {
@@ -809,23 +871,33 @@ pub(crate) async fn run_codex_queue_fallback(
         }
     }
 
-    let output = tokio::time::timeout(DEFAULT_CODEX_QUEUE_TIMEOUT, cmd.output())
+    // Keep ownership of the child across timeouts, even when a worker holds a pipe open.
+    let mut child = cmd.spawn().map_err(|e| {
+        FlockError::Internal(format!(
+            "failed to spawn codex queue fallback ({}): {e}",
+            program.display()
+        ))
+    })?;
+    let group = ProcessGroupGuard::new(child.id());
+    let stdout = spawn_bounded_drain(child.stdout.take());
+    let stderr = spawn_bounded_drain(child.stderr.take());
+    let status = wait_for_exit(&mut child, group, DEFAULT_CODEX_QUEUE_TIMEOUT)
         .await
-        .map_err(|_| FlockError::Internal("codex queue fallback timed out after 30s".to_string()))?
         .map_err(|e| {
-            FlockError::Internal(format!(
-                "failed to spawn codex queue fallback ({}): {e}",
-                program.display()
-            ))
+            stdout.abort();
+            stderr.abort();
+            if e.kind() == std::io::ErrorKind::TimedOut {
+                FlockError::Internal("codex queue fallback timed out after 30s".into())
+            } else {
+                FlockError::Internal(format!("codex queue fallback wait error: {e}"))
+            }
         })?;
-
-    if !output.status.success() {
-        let stderr_text = String::from_utf8_lossy(&output.stderr);
-        let stdout_text = String::from_utf8_lossy(&output.stdout);
+    let (stdout_text, stderr_text) = tokio::join!(finish_stderr(stdout), finish_stderr(stderr));
+    if !status.success() {
         let detail = first_non_empty_excerpt(&stderr_text)
             .or_else(|| first_non_empty_excerpt(&stdout_text))
             .unwrap_or_else(|| "no error output".to_string());
-        let code = output.status.code().unwrap_or(-1);
+        let code = status.code().unwrap_or(-1);
         return Err(FlockError::Internal(format!(
             "codex queue fallback exited with code {code}: {detail}"
         )));
@@ -958,6 +1030,142 @@ mod pipe_tests {
     use std::os::unix::fs::PermissionsExt;
 
     #[tokio::test]
+    async fn terminating_group_reaps_child_and_stops_grandchild() {
+        let dir = tempfile::tempdir().unwrap();
+        for script in [
+            "sleep 30 & echo $!; wait",
+            "trap '' TERM; sleep 30 & echo $!; wait",
+            "trap '' TERM; sleep 30 & echo $!; read -r line",
+        ] {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", script])
+                .current_dir(dir.path())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .kill_on_drop(true);
+            configure_isolated_process_group(cmd.as_std_mut());
+            let mut child = cmd.spawn().unwrap();
+            let group = ProcessGroupGuard::new(child.id());
+            let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+            let pid: u32 = lines.next_line().await.unwrap().unwrap().parse().unwrap();
+            let stdin = script.contains("read").then(|| child.stdin.take().unwrap());
+            terminate_process_tree(&mut child, group, stdin, Duration::from_millis(250)).await;
+            assert!(child.id().is_none(), "child not reaped");
+            assert_worker_gone(pid).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn cancellation_kills_the_worker_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("cli");
+        std::fs::write(&script, "#!/bin/sh\nsleep 12 & echo $! > worker\nwait\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mode = CodexCliMode::New {
+            cwd: Some(dir.path().display().to_string()),
+        };
+        let worker = dir.path().join("worker");
+        {
+            let run = run_codex_cli(
+                &script,
+                &[],
+                &mode,
+                "hi",
+                "p",
+                "new",
+                None,
+                None,
+                None,
+                None,
+                Duration::from_secs(10),
+                false,
+            );
+            let ready = async {
+                while std::fs::read_to_string(&worker)
+                    .unwrap_or_default()
+                    .trim()
+                    .is_empty()
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            tokio::select! {
+                _ = ready => (),
+                result = run => panic!("unexpected exit: {result:?}"),
+            }
+        }
+        let pid: u32 = std::fs::read_to_string(worker)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_worker_gone(pid).await;
+    }
+
+    #[tokio::test]
+    async fn timeout_terminates_the_worker_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("cli");
+        std::fs::write(&script, "#!/bin/sh\nsleep 30 & echo $! > worker\nwait\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mode = CodexCliMode::New {
+            cwd: Some(dir.path().display().to_string()),
+        };
+        let err = run_codex_cli(
+            &script,
+            &[],
+            &mode,
+            "hi",
+            "p",
+            "new",
+            None,
+            None,
+            None,
+            None,
+            Duration::from_secs(4),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err}");
+        let worker = std::fs::read_to_string(dir.path().join("worker")).unwrap();
+        let pid: u32 = worker.trim().parse().unwrap();
+        assert_worker_gone(pid).await;
+    }
+
+    async fn assert_worker_gone(pid: u32) {
+        let gone = tokio::time::timeout(Duration::from_secs(2), async {
+            while std::process::Command::new("/bin/kill")
+                .args(["-0", &pid.to_string()])
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(gone.is_ok(), "worker survived shutdown");
+    }
+
+    #[tokio::test]
+    async fn queue_fallback_does_not_wait_for_inherited_pipes() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("cli");
+        std::fs::write(&script, "#!/bin/sh\nsleep 5 &\necho queued\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            run_codex_queue_fallback(&script, &[], "s", dir.path().to_str(), "hi"),
+        )
+        .await
+        .expect("inherited pipes held queue open")
+        .unwrap();
+        assert!(result.used_queue_fallback);
+    }
+
+    #[tokio::test]
     async fn inherited_stderr_does_not_block_after_exit() {
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("cli");
@@ -1023,7 +1231,7 @@ exit 1
             None,
             None,
             Duration::from_secs(3),
-            false,
+            CodexPermissionMode::Default,
             None,
             &mut started,
         )

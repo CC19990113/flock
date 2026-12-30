@@ -26,9 +26,9 @@ use async_trait::async_trait;
 use flock_core::paths::user_home_dir;
 use flock_core::{
     AdapterCapabilities, AdapterDispatchOutcome, AdapterDispatchRequest, AdapterRoutingContext,
-    ChatMessage, DispatchPreference, FlockError, HarnessKind, HarnessRuntimeAdapter, PeerProfile,
-    Result, RunState, SessionFilter, SessionRef, SessionStrategy, WsUiEvent, now_unix_ms,
-    now_unix_secs,
+    ChatMessage, CodexPermissionMode, DispatchPreference, FlockError, HarnessKind,
+    HarnessRuntimeAdapter, PeerProfile, Result, RunState, SessionFilter, SessionRef,
+    SessionStrategy, WsUiEvent, now_unix_ms, now_unix_secs,
 };
 use flock_store::FlockStore;
 use std::collections::{HashMap, HashSet};
@@ -548,7 +548,7 @@ struct TurnInputs<'a> {
     on_session_discovered: &'a (dyn Fn(&str) + Send + Sync),
     elicitation_handler: &'a dyn ElicitationHandler,
     timeout: Duration,
-    skip_permissions: bool,
+    permission_mode: CodexPermissionMode,
     model: Option<&'a str>,
 }
 
@@ -570,7 +570,7 @@ impl CodexRuntimeAdapter {
             self.ui_tx.as_ref(),
             Some(t.on_session_discovered),
             t.timeout,
-            t.skip_permissions,
+            t.permission_mode,
             t.model,
             turn_started,
         )
@@ -622,7 +622,7 @@ impl CodexRuntimeAdapter {
             interactive_approval: self.interactive_approval.as_ref(),
             timeout: t.timeout,
             handshake_timeout: self.app_server_handshake_timeout,
-            skip_permissions: t.skip_permissions,
+            skip_permissions: t.permission_mode,
             model: t.model,
         })
         .await;
@@ -954,6 +954,7 @@ impl HarnessRuntimeAdapter for CodexRuntimeAdapter {
             .map(Duration::from_secs)
             .unwrap_or(self.cli_timeout);
         let model = flock_core::validate_model_override(req.model.as_deref())?;
+        let permission_mode = req.peer.permissions.effective_codex_permission_mode();
         let mut turn_started = false;
         let turn_result = self
             .run_turn(
@@ -969,7 +970,7 @@ impl HarnessRuntimeAdapter for CodexRuntimeAdapter {
                     on_session_discovered: &on_session_discovered,
                     elicitation_handler: elicitation_handler.as_ref(),
                     timeout: effective_timeout,
-                    skip_permissions: req.peer.permissions.skip_permissions,
+                    permission_mode,
                     model: model.as_deref(),
                 },
                 &mut turn_started,
@@ -1007,7 +1008,7 @@ impl HarnessRuntimeAdapter for CodexRuntimeAdapter {
                         on_session_discovered: &on_session_discovered,
                         elicitation_handler: elicitation_handler.as_ref(),
                         timeout: effective_timeout,
-                        skip_permissions: req.peer.permissions.skip_permissions,
+                        permission_mode,
                         model: model.as_deref(),
                     },
                     &mut turn_started,
@@ -1391,7 +1392,7 @@ mod tests {
             on_session_discovered: &|_| {},
             elicitation_handler: &crate::app_server::DefaultElicitationHandler,
             timeout: Duration::from_secs(10),
-            skip_permissions: false,
+            permission_mode: CodexPermissionMode::Default,
             model: None,
         }
     }
@@ -1407,6 +1408,44 @@ mod tests {
             cwd: Some(dir.display().to_string()),
         };
         (bin, mode)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn permission_mode_reaches_app_server_and_exec() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bin, mode) = test_codex(
+            dir.path(),
+            r#"if [ "$1" = exec ]; then
+    printf '%s\n' "$@" > args
+    exit 0
+fi
+read -r init
+echo '{"id":1,"result":{}}'
+read -r initialized
+read -r thread
+printf '%s\n' "$thread" > request
+echo '{"id":2,"result":{"thread":{"id":"s"}}}'
+read -r turn
+echo '{"id":3,"result":{"turn":{"status":"completed"}}}'"#,
+        );
+        for transport in [
+            CodexTransportMode::AppServerOnly,
+            CodexTransportMode::ExecOnly,
+        ] {
+            let adapter = CodexRuntimeAdapter::new().with_transport_mode(transport);
+            let mut input = test_turn(&bin, &mode);
+            input.permission_mode = CodexPermissionMode::ApproveForMe;
+            adapter.run_turn(input, &mut false).await.unwrap();
+        }
+        let request: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join("request")).unwrap()).unwrap();
+        assert_eq!(request["params"]["approvalsReviewer"], "auto_review");
+        let args = std::fs::read_to_string(dir.path().join("args")).unwrap();
+        assert!(args.contains("approval_policy=on-request"));
+        assert!(args.contains("approvals_reviewer=auto_review"));
+        assert!(args.contains("sandbox_mode=workspace-write"));
+        assert!(!args.contains("bypass"));
     }
 
     #[cfg(unix)]
