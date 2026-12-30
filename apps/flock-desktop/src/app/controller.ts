@@ -12,6 +12,7 @@ import { createGoalSync } from "../goalSync";
 import { createCommandLogQueue } from "../runtime/commandLogs";
 import { useHubEvents } from "./useHubEvents";
 import { createDeliveryLock, createRoomStore } from "../features/rooms";
+import { mergeRuns, sortSchedules } from "../features/schedules/model";
 import { selectPairQueue } from "../features/federation";
 import { useNotifications } from "../runtime/notifications";
 import { useUpdates } from "../runtime/updates";
@@ -20,6 +21,7 @@ import { useSyncPoll } from "../runtime/polling";
 import type {
   ApprovalBlockedPayload, ChatMessage, DeliveryRecord, FederationStatusResponse,
   CreateRoomRequest, CreateWorktreeRequest, GoalControlRequest, GoalDetail,
+  CreateScheduleRequest, ScheduledTask, ScheduleRunRecord, UpdateScheduleRequest,
   HarnessDetection, HarnessKind, HealthResponse, PeerProfile, PeerStatusSummary,
   Room, SendMessageRequest, SendMessageResponse, SessionGraphSetupResponse,
   SessionRef, SleepStatusPayload, UpdateRoomRequest, WorktreeStatusView, WsUiEvent,
@@ -91,6 +93,10 @@ export function useDesktopController(scopeId: number) {
   const sleepingRef = useRef(false);
   sleepingRef.current = sleeping;
   const refreshInFlightRef = useRef<{ controller: AbortController; rooms: RoomChanges } | null>(null);
+  const scheduleRequest = useRef<{
+    controller: AbortController;
+    changes: Map<string, ScheduledTask | null>;
+  } | null>(null);
   const federationRequest = useRef<{
     controller: AbortController;
     lan?: FederationStatusResponse["discovered_lan_nodes"];
@@ -102,6 +108,8 @@ export function useDesktopController(scopeId: number) {
   useLayoutEffect(() => {
     const stop = () => {
       retire();
+      scheduleRequest.current?.controller.abort();
+      scheduleRequest.current = null;
       federationRequest.current?.controller.abort();
       federationRequest.current = null;
     };
@@ -110,7 +118,7 @@ export function useDesktopController(scopeId: number) {
   }, [scopeId, retire]);
   // HTTP reads may finish after a newer WS snapshot, push or explicit refresh.
   const revision = useRef({
-    peers: 0, sessions: 0, deliveries: 0, goals: 0,
+    peers: 0, sessions: 0, deliveries: 0, goals: 0, schedules: 0,
     harnesses: 0, pause: 0, sleep: 0,
   });
   const [failedReads, setFailedReads] = useState<ReadKey[]>([]);
@@ -167,6 +175,12 @@ export function useDesktopController(scopeId: number) {
   const [deliveries, setDeliveries] = useState<DeliveryRecord[]>([]);
   const [goalSync] = useState(createGoalSync);
   const [goals, setGoals] = useState<GoalDetail[]>([]);
+  const [schedules, setSchedules] = useState<ScheduledTask[]>([]);
+  const schedulesRef = useRef<ScheduledTask[]>([]);
+  const [schedulesLoading, setSchedulesLoading] = useState(true);
+  const [schedulesError, setSchedulesError] = useState<string | null>(null);
+  const [selectedScheduleId, setSelectedScheduleId] = useState("");
+  const [scheduleRunsById, setScheduleRunsById] = useState<Record<string, ScheduleRunRecord[]>>({});
   const [federationStatus, setFederationStatus] = useState<FederationStatusResponse | null>(null);
   const [selectedGoalId, setSelectedGoalId] = useState<string>("");
   const [commandLogs] = useState(() => createCommandLogQueue(scopeId));
@@ -228,6 +242,7 @@ export function useDesktopController(scopeId: number) {
     if (target.tab !== "rooms") leaveRoom();
     if (target.tab === "rooms" && target.roomId !== undefined) setSelectedRoomId(target.roomId);
     if (target.tab === "goals" && target.goalId !== undefined) setSelectedGoalId(target.goalId);
+    if (target.tab === "schedules" && target.scheduleId !== undefined) setSelectedScheduleId(target.scheduleId);
     setRoute(target);
   }, [scopeId, setSelectedRoomId, leaveRoom]);
   useLayoutEffect(() => bindNavigation(navigate), [navigate]);
@@ -336,6 +351,54 @@ export function useDesktopController(scopeId: number) {
     }
   }, [markRead, scopeId]);
 
+  const replaceSchedules = useCallback((tasks: ScheduledTask[]) => {
+    const sorted = sortSchedules(tasks);
+    schedulesRef.current = sorted;
+    setSchedules(sorted);
+    const ids = new Set(sorted.map(task => task.id));
+    setSelectedScheduleId(id => ids.has(id) ? id : "");
+    setScheduleRunsById(previous => {
+      const removed = Object.keys(previous).filter(id => !ids.has(id));
+      if (!removed.length) return previous;
+      const next = { ...previous };
+      for (const id of removed) delete next[id];
+      return next;
+    });
+  }, []);
+
+  // Independent deadline and error state keep older hubs and slow schedule
+  // reads from affecting health, room history or the other lists.
+  const refreshSchedules = useCallback(async () => {
+    if (scopeId !== getScopeId()) return;
+    scheduleRequest.current?.controller.abort();
+    const controller = new AbortController();
+    const changes = new Map<string, ScheduledTask | null>();
+    scheduleRequest.current = { controller, changes };
+    const started = revision.current.schedules;
+    const current = () => scheduleRequest.current?.controller === controller && scopeId === getScopeId();
+    setSchedulesLoading(true);
+    try {
+      const tasks = await readWithDeadline(controller, signal => api.listSchedules({ signal }));
+      if (!current()) return;
+      const byId = new Map(tasks.map(task => [task.id, task]));
+      if (started !== revision.current.schedules) {
+        for (const [id, task] of changes) {
+          if (task) byId.set(id, task);
+          else byId.delete(id);
+        }
+      }
+      replaceSchedules([...byId.values()]);
+      setSchedulesError(null);
+    } catch (error) {
+      if (current()) setSchedulesError(error instanceof Error ? error.message : String(error));
+    } finally {
+      if (current()) {
+        scheduleRequest.current = null;
+        setSchedulesLoading(false);
+      }
+    }
+  }, [scopeId, replaceSchedules]);
+
   const refreshAll = useCallback(
     async (opts?: { includeSessions?: boolean; passive?: boolean }) => {
       if (scopeId !== getScopeId() || refreshInFlightRef.current) return;
@@ -352,6 +415,7 @@ export function useDesktopController(scopeId: number) {
         if (!skipLists) {
           setRoomRead(prev => ({ ...prev, refreshing: prev.status !== "loading" }));
           void refreshFederation();
+          void refreshSchedules();
         }
         const [h, st, roomResult, delivs, gls] = await readWithDeadline(request, signal => Promise.all([
           api.healthz({ signal }),
@@ -447,7 +511,7 @@ export function useDesktopController(scopeId: number) {
         }
       }
     },
-    [markRead, replaceRooms, scopeId, refreshFederation, goalSync]
+    [markRead, replaceRooms, scopeId, refreshFederation, refreshSchedules, goalSync]
   );
 
   // An initial WS snapshot can retire the bootstrap poll before it supplied
@@ -549,6 +613,23 @@ export function useDesktopController(scopeId: number) {
     }
   }
 
+  function changeSchedule(id: string, task: ScheduledTask | null) {
+    const previous = schedulesRef.current.find(item => item.id === id);
+    if (task && previous && previous.updated_at > task.updated_at) return;
+    revision.current.schedules++;
+    scheduleRequest.current?.changes.set(id, task);
+    const next = schedulesRef.current.filter(item => item.id !== id);
+    if (task) next.push(task);
+    replaceSchedules(next);
+  }
+
+  const recordRuns = useCallback((id: string, runs: ScheduleRunRecord[]) => {
+    if (scopeId !== getScopeId() || !schedulesRef.current.some(task => task.id === id)) return;
+    setScheduleRunsById(previous => ({
+      ...previous, [id]: mergeRuns(previous[id] ?? [], runs.filter(run => run.schedule_id === id)),
+    }));
+  }, [scopeId]);
+
   function receive(parsed: WsUiEvent) {
     if (scopeId !== getScopeId()) return;
     switch (parsed.type) {
@@ -577,6 +658,14 @@ export function useDesktopController(scopeId: number) {
         replaceRooms(snap.rooms);
         setRoomRead({ status: snap.rooms.length ? "ready" : "empty", refreshing: false, error: null });
         setDeliveries(snap.deliveries);
+        if (snap.schedules) {
+          rev.schedules++;
+          scheduleRequest.current?.controller.abort();
+          scheduleRequest.current = null;
+          replaceSchedules(snap.schedules);
+          setSchedulesLoading(false);
+          setSchedulesError(null);
+        }
         if (snap.goals) {
           rev.goals++;
           markRead("goals", false);
@@ -710,6 +799,15 @@ export function useDesktopController(scopeId: number) {
         dispatchSync({ type: "push", progress: parsed.payload });
         break;
       }
+      case "schedule_updated":
+        changeSchedule(parsed.payload.id, parsed.payload);
+        break;
+      case "schedule_deleted":
+        changeSchedule(parsed.payload.id, null);
+        break;
+      case "schedule_run_recorded":
+        recordRuns(parsed.payload.schedule_id, [parsed.payload]);
+        break;
       case "goal_updated": {
         applyGoalUpdate(parsed.payload);
         break;
@@ -940,6 +1038,39 @@ export function useDesktopController(scopeId: number) {
     return goals.find((g) => g.goal.id === rm.goal_id) ?? null;
   }, [rooms, selectedRoomId, goals]);
 
+  const enabledSchedulesCount = schedules.filter(task => task.enabled).length;
+
+  const handleCreateSchedule = async (body: CreateScheduleRequest) => {
+    const task = await api.createSchedule(body);
+    if (scopeId !== getScopeId()) return;
+    changeSchedule(task.id, task);
+    setSelectedScheduleId(task.id);
+  };
+
+  const handleUpdateSchedule = async (id: string, body: UpdateScheduleRequest) => {
+    const task = await api.updateSchedule(id, body);
+    if (scopeId === getScopeId() && schedulesRef.current.some(item => item.id === id)) changeSchedule(id, task);
+  };
+
+  const handleToggleScheduleEnabled = (id: string, enabled: boolean) => handleUpdateSchedule(id, { enabled });
+
+  const handleDeleteSchedule = async (id: string) => {
+    await api.deleteSchedule(id);
+    if (scopeId === getScopeId()) changeSchedule(id, null);
+  };
+
+  const handleRunScheduleNow = async (id: string) => {
+    const { schedule, run } = await api.runScheduleNow(id);
+    if (scopeId !== getScopeId() || !schedulesRef.current.some(item => item.id === id)) return;
+    changeSchedule(id, schedule);
+    recordRuns(id, [run]);
+  };
+
+  const handleLoadScheduleRuns = useCallback(async (id: string, signal?: AbortSignal) => {
+    const runs = await api.listScheduleRuns(id, 50, { signal });
+    if (!signal?.aborted) recordRuns(id, runs);
+  }, [recordRuns]);
+
   const handleControlGoal = async (goalId: string, req: GoalControlRequest) => {
     const updated = await api.controlGoal(goalId, req);
     if (scopeId !== getScopeId()) return;
@@ -1149,6 +1280,9 @@ export function useDesktopController(scopeId: number) {
     handleUpdateRoom, handleDeleteRoom, handleCreateRoom, handleSendRoomMessage,
     handleCreateWorktree, handleSavePeer, handleDeletePeer,
     goals, selectedGoalId, handleControlGoal, handleDeleteGoal,
+    schedules, schedulesLoading, schedulesError, selectedScheduleId, scheduleRunsById, enabledSchedulesCount,
+    refreshSchedules, handleCreateSchedule, handleUpdateSchedule, handleDeleteSchedule,
+    handleToggleScheduleEnabled, handleRunScheduleNow, handleLoadScheduleRuns,
     commandLogs, activeRoomsCount, goalsAttentionCount, pendingPairCount,
     queueAttentionDeliveries, deliveryLock, pendingDeliveriesCount, handleCancelDelivery, handleRetryDelivery,
     onboardingOpen, setOnboardingOpen, onboardingStep: onboardingState.step,

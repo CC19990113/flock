@@ -1,14 +1,17 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { Archive, ChevronRight, Folder, GitBranch, Hash, MessageSquare, MessageSquarePlus, Settings2, Target } from "lucide-react";
-import { formatTimestamp } from "../../../../api";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Archive, CalendarClock, ChevronRight, Folder, GitBranch, Hash, MessageSquare, MessageSquarePlus, Settings2, Target, X } from "lucide-react";
+import { api, formatTimestamp } from "../../../../api";
 import { Badge, Button, IconButton, SplitPane, UiSwitch } from "../../../../components/ui";
 import { fmt } from "../../../../i18n";
 import { usePreferences } from "../../../../PreferencesContext";
 import { useDesktop, useViewState, type LegacyPageProps, type Resource } from "../../../../runtime";
-import type { ChatMessage, MessageSearchHit, Room } from "../../../../types";
+import type { ChatMessage, CreateScheduleRequest, MessageSearchHit, Room, ScheduledTask } from "../../../../types";
 import { getComposerMessages, NewRoomDialog, type ComposerRoom, type CreateRoomPayload } from "../../composer";
 import type { RoomStore } from "../../stream/view";
 import { createDeliveryLock } from "../model";
+import { buildRoomSchedulePrefill } from "../../schedulePrefill";
+import { ScheduleDialog } from "../../../schedules/ScheduleDialog";
+import { scheduleMessages } from "../../../schedules/messages";
 import { roomMessages } from "./messages";
 import { RoomDetails } from "./RoomDetails";
 import { Search } from "./Search";
@@ -38,6 +41,7 @@ export type RoomsPageProps = Omit<LegacyPageProps["rooms"], "liveStreams" | "rec
     branch?: string;
     room_id?: string;
   }) => Promise<{ id: string; path: string } | void>;
+  onCreateSchedule?: (body: CreateScheduleRequest) => Promise<ScheduledTask | void>;
 };
 
 export function RoomsPage(props: RoomsPageProps) {
@@ -50,6 +54,7 @@ function Workspace(props: RoomsPageProps) {
     rooms, selectedRoomId: id, onSelectRoom, store, peers, sessions, peerAvatars,
     goalDetail, onOpenGoal, paused, approvalAlerts, roomRead, onCancelDelivery, onRetryDelivery,
     onCreateRoom, onSendRoomMessage, onCreateWorktree,
+    onCreateSchedule,
   } = props;
   const { t, resolvedLocale } = usePreferences();
   const labels = roomMessages[resolvedLocale];
@@ -67,6 +72,10 @@ function Workspace(props: RoomsPageProps) {
   }, []);
   const [details, setDetails] = useState<string | null>(null);
   const [hit, setHit] = useState<MessageSearchHit | null>(null);
+  const [scheduleOpen, setScheduleOpen] = useState(false);
+  const [scheduleNotice, setScheduleNotice] = useState<{ scheduleId?: string } | null>(null);
+  const currentRoomIdRef = useRef(id);
+  const scheduleVisit = useMemo(() => ({ active: false }), [id]);
   const [localLock] = useState(createDeliveryLock);
   const lock = props.deliveryLock ?? localLock;
   const actions = useMemo(() => ({
@@ -82,9 +91,16 @@ function Workspace(props: RoomsPageProps) {
     .sort((a, b) => b.updated_at - a.updated_at);
 
   useEffect(() => {
+    currentRoomIdRef.current = id;
     setDirectory(!id);
+    setScheduleOpen(false);
+    setScheduleNotice(null);
     if (room?.archived) setArchived(true);
   }, [id, room?.archived, setArchived]);
+  useEffect(() => {
+    scheduleVisit.active = true;
+    return () => { scheduleVisit.active = false; };
+  }, [scheduleVisit]);
   useEffect(() => {
     if (route.tab === "rooms" && route.roomId && route.roomId === id) setDirectory(false);
     if (route.tab !== "rooms" || !route.messageId || route.roomId !== id) setHit(null);
@@ -111,6 +127,15 @@ function Workspace(props: RoomsPageProps) {
     setHit(result);
     setDirectory(false);
     navigate({ tab: "rooms", roomId: result.message.room_id, messageId: result.message.id });
+  }
+
+  async function createRoomSchedule(body: CreateScheduleRequest) {
+    const roomId = room?.id;
+    const task = await (onCreateSchedule ?? api.createSchedule)(body);
+    if (!scheduleVisit.active || !roomId || currentRoomIdRef.current !== roomId) return task;
+    setScheduleOpen(false);
+    setScheduleNotice({ scheduleId: task?.id });
+    return task;
   }
 
   const directoryTitle = fmt(t.rooms.roomsHeading, { count: ordered.length });
@@ -156,6 +181,10 @@ function Workspace(props: RoomsPageProps) {
         </Badge>}
         {room && <IconButton variant="ghost" aria-label={labels.details} title={labels.details}
           onClick={() => setDetails(id)}><Settings2 size={18} aria-hidden /></IconButton>}
+        {room && <Button disabled={!canChat} title={canChat ? undefined : labels.offline}
+          onClick={() => setScheduleOpen(true)}>
+          <CalendarClock size={15} aria-hidden />{scheduleMessages[resolvedLocale].fromRoom}
+        </Button>}
       </div>
       {(worktreeId || defaultCwd) && <div className={styles.line}>
         {worktreeId && <Badge className={styles.workspaceBadge} title={worktreeId}>
@@ -183,6 +212,18 @@ function Workspace(props: RoomsPageProps) {
         </Button>
       </div>}
       {paused && <Badge tone="warning">{t.rooms.killSwitchPill}</Badge>}
+      {scheduleNotice && <div className={styles.line} role="status">
+        <span>{scheduleMessages[resolvedLocale].createdFromRoom}</span>
+        <Button variant="ghost" onClick={() => navigate({
+          tab: "schedules", ...(scheduleNotice.scheduleId ? { scheduleId: scheduleNotice.scheduleId } : {}),
+        })}>
+          {scheduleMessages[resolvedLocale].viewSchedules}
+        </Button>
+        <IconButton variant="ghost" aria-label={scheduleMessages[resolvedLocale].dismissNotice}
+          title={scheduleMessages[resolvedLocale].dismissNotice} onClick={() => setScheduleNotice(null)}>
+          <X size={15} aria-hidden />
+        </IconButton>
+      </div>}
       {approvals.map((alert, index) => <div className={styles.line} role="alert" key={alert.request_id ?? index}>
         <Badge tone="warning">{t.rooms.approvalBlocked}</Badge>
         @{alert.peer_id} · {alert.session_id} · {alert.reason}
@@ -216,6 +257,15 @@ function Workspace(props: RoomsPageProps) {
       close={() => setDetails(null)} onArchived={() => {
         if (!showArchived) select(rooms.find(r => !r.archived && r.id !== id)?.id ?? "");
       }} />}
+    {room && scheduleOpen && <ScheduleDialog key={room.id}
+      peers={peers}
+      sessions={sessions}
+      rooms={rooms}
+      prefill={buildRoomSchedulePrefill(room)}
+      onCreateSchedule={createRoomSchedule}
+      onUpdateSchedule={async () => {}}
+      onClose={() => setScheduleOpen(false)}
+    />}
   </div>;
 }
 

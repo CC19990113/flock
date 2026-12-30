@@ -1034,6 +1034,7 @@ test('connects with exponential backoff when flockd starts later, handles RPCs, 
       'flock_memory',
       'flock_room_history',
       'flock_roster',
+      'flock_schedule',
       'flock_send',
       'flock_sessiongraph',
       'flock_wait_inbox',
@@ -3070,6 +3071,339 @@ test('flock_memory forwards all SessionGraph, Vault, maintenance, and alias rout
   await assert.rejects(
     denied.execute({ action: 'vault_save', type: 'project', content: 'blocked' }, { agent: {} }),
     /Flock HTTP 403: admin or Raw gate required/,
+  )
+})
+
+function mockScheduleTool(result: unknown = {}, status = 200) {
+  const calls: Array<{ method: string; url: string; body: unknown; headers: Headers }> = []
+  const tool = createFlockToolDefinitions({
+    httpUrl: 'http://127.0.0.1:47200',
+    peerId: 'dsh-scheduler',
+    authToken: '',
+    fetchImpl: async (input, init) => {
+      init?.signal?.throwIfAborted()
+      calls.push({
+        method: init?.method ?? 'GET',
+        url: String(input),
+        body: typeof init?.body === 'string' ? JSON.parse(init.body) : undefined,
+        headers: new Headers(init?.headers),
+      })
+      return Response.json(result, { status })
+    },
+  }).find((def) => def.name === 'flock_schedule')
+  assert.ok(tool, 'flock_schedule must be registered on DSH tools')
+  function assertRequest(method: string, suffix: string, body?: unknown) {
+    assert.equal(calls.length, 1)
+    const [call] = calls
+    assert.equal(call.method, method)
+    assert.equal(call.url, 'http://127.0.0.1:47200/api/v1/schedules' + suffix)
+    assert.deepEqual(call.body, body)
+    if (body !== undefined) assert.equal(call.headers.get('content-type'), 'application/json')
+    assert.equal(call.headers.get('x-flock-tool'), 'flock_schedule')
+    assert.equal(call.headers.get('x-flock-peer'), 'dsh-scheduler')
+  }
+  return { tool, calls, assertRequest }
+}
+
+test('flock_schedule exposes seven operations and renders the list response as JSON', async () => {
+  const result = { schedules: [{ id: 'daily' }] }
+  const { tool, assertRequest } = mockScheduleTool(result)
+  assert.equal(tool.name, 'flock_schedule')
+  assert.deepEqual(tool.parameters.required, ['operation'])
+  assert.equal(tool.parameters.additionalProperties, false)
+  assert.deepEqual((tool.parameters.properties.operation as { enum: string[] }).enum, [
+    'create', 'list', 'get', 'update', 'delete', 'run_now', 'runs',
+  ])
+  const trigger = tool.parameters.properties.trigger as { properties: { timezone: { anyOf: unknown } } }
+  assert.deepEqual(trigger.properties.timezone.anyOf, [{ type: 'string' }, { type: 'null' }])
+  assert.deepEqual(tool.output.schema, { type: 'object', additionalProperties: true })
+  const args = { operation: 'list' }
+  const value = await tool.execute(args, {})
+  assert.deepEqual(value, result)
+  assert.deepEqual(tool.output.render(args, value), [{ type: 'text', text: JSON.stringify(result, null, 2) }])
+  assertRequest('GET', '')
+})
+
+test('flock_schedule encodes ids for get, delete, run_now and runs with an optional limit', async () => {
+  const id = ' daily/1 ?#% '
+  const path = '/daily%2F1%20%3F%23%25'
+  const schedule = { id: id.trim() }
+  const run = { status: 'succeeded' }
+  for (const [operation, method, suffix, result, limit] of [
+    ['get', 'GET', '', { schedule, recent_runs: [run] }],
+    ['delete', 'DELETE', '', { deleted: true, id: schedule.id }],
+    ['run_now', 'POST', '/run', { schedule, run }],
+    ['runs', 'GET', '/runs', { runs: [run] }],
+    ['runs', 'GET', '/runs?limit=7', { runs: [run] }, 7],
+  ] as const) {
+    const { tool, assertRequest } = mockScheduleTool(result)
+    assert.deepEqual(await tool.execute({ operation, id, limit }, {}), result)
+    assertRequest(method, path + suffix)
+  }
+})
+
+test('flock_schedule rejects invalid operations, missing ids and invalid run limits before fetch', async () => {
+  const { tool, calls } = mockScheduleTool()
+  await assert.rejects(tool.execute({}, {}), /operation must be a non-empty string/)
+  await assert.rejects(tool.execute({ operation: 'pause' }, {}), /unsupported flock_schedule operation/)
+  for (const operation of ['get', 'update', 'delete', 'run_now', 'runs']) {
+    for (const id of [undefined, '  ']) {
+      await assert.rejects(tool.execute({ operation, id }, {}), /id must be a non-empty string/)
+    }
+    for (const id of ['.', ' .. ']) {
+      await assert.rejects(tool.execute({ operation, id }, {}), /id.*path segment/)
+    }
+  }
+  for (const limit of [0, -1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, 1e20, '50', null]) {
+    await assert.rejects(tool.execute({ operation: 'runs', id: 'daily', limit }, {}), /limit.*positive integer/)
+  }
+  assert.equal(calls.length, 0)
+})
+
+const createSchedule = {
+  operation: 'create',
+  name: 'Check build',
+  prompt: 'Summarize the build',
+  trigger: { kind: 'once', run_at_ms: 1_900_000_000_000 },
+  targets: ['dsh'],
+}
+
+test('flock_schedule trims create fields, keeps enabled false and omits update-only clear flags', async () => {
+  const result = { id: 'build', enabled: false }
+  const { tool, assertRequest } = mockScheduleTool(result)
+  const value = await tool.execute({
+    ...createSchedule,
+    name: ' Check build ',
+    prompt: ' Summarize the build ',
+    targets: [' dsh '],
+    enabled: false,
+    room_mode: 'reuse_bound_room',
+    room_id: ' room-1 ',
+    clear_room_id: true,
+    default_cwd: ' /repo ',
+    clear_default_cwd: true,
+  }, {})
+  assert.deepEqual(value, result)
+  assertRequest('POST', '', {
+    name: 'Check build',
+    prompt: 'Summarize the build',
+    trigger: createSchedule.trigger,
+    targets: [{ peer_id: 'dsh', session_strategy: { kind: 'auto' } }],
+    enabled: false,
+    room_mode: 'reuse_bound_room',
+    room_id: 'room-1',
+    default_cwd: '/repo',
+  })
+})
+
+test('flock_schedule keeps distinct sessions on one peer alongside new and automatic routes', async () => {
+  const { tool, assertRequest } = mockScheduleTool()
+  const pinned = (session_id: string, fallback_to_new: boolean) => ({
+    peer_id: 'dsh',
+    session_strategy: { kind: 'existing', session_id, fallback_to_new },
+  })
+  await tool.execute({
+    ...createSchedule,
+    targets: [
+      pinned(' first ', true),
+      pinned('second', false),
+      { peer_id: ' antigravity ', session_strategy: { kind: 'new', title: ' Review ', cwd: ' /repo ' } },
+      { peer_id: 'kimi', session_strategy: { kind: 'auto' } },
+      { peer_id: 'grok', session_strategy: null },
+      { peer_id: 'qoder' },
+      { peer_id: 'zcode', session_strategy: 'auto' },
+      'chatgpt',
+    ],
+  }, {})
+  assertRequest('POST', '', {
+    name: createSchedule.name,
+    prompt: createSchedule.prompt,
+    trigger: createSchedule.trigger,
+    targets: [
+      pinned('first', true),
+      pinned('second', false),
+      { peer_id: 'antigravity', session_strategy: { kind: 'new', title: 'Review', cwd: '/repo' } },
+      ...['kimi', 'grok', 'qoder', 'zcode', 'chatgpt'].map((peer_id) => ({
+        peer_id, session_strategy: { kind: 'auto' },
+      })),
+    ],
+  })
+})
+
+test('flock_schedule rejects malformed routes without dropping or redirecting any target', async () => {
+  const { tool, calls } = mockScheduleTool()
+  const route = (session_strategy: unknown) => ({ peer_id: 'dsh', session_strategy })
+  for (const [target, error] of [
+    [null, /targets\[1\].*object/],
+    [[], /targets\[1\].*object/],
+    ['  ', /peer_id/],
+    [{}, /peer_id/],
+    [{ peer_id: ' ' }, /peer_id/],
+    [route('existing'), /session_strategy/],
+    [route({}), /session_strategy.kind/],
+    [route({ kind: 'unknown', session_id: 'first' }), /session_strategy.kind/],
+    [route({ kind: 'existing' }), /session_id/],
+    [route({ kind: 'existing', session_id: '  ' }), /session_id/],
+    [route({ kind: 'existing', session_id: 'first', fallback_to_new: 'false' }), /fallback_to_new.*boolean/],
+    [route({ kind: 'new', cwd: 1 }), /cwd/],
+  ] as const) {
+    await assert.rejects(tool.execute({ ...createSchedule, targets: ['kimi', target] }, {}), error)
+  }
+  assert.equal(calls.length, 0)
+})
+
+test('flock_schedule accepts the minimum interval and requires safe integer times', async () => {
+  const { tool, assertRequest } = mockScheduleTool()
+  for (const invalid of [undefined, '10', 10.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, 1e20, null]) {
+    await assert.rejects(
+      tool.execute({ ...createSchedule, trigger: { kind: 'once', run_at_ms: invalid } }, {}),
+      /run_at_ms.*integer/,
+    )
+    await assert.rejects(
+      tool.execute({ ...createSchedule, trigger: { kind: 'interval', every_secs: invalid } }, {}),
+      /every_secs.*integer.*10/,
+    )
+  }
+  await assert.rejects(
+    tool.execute({ ...createSchedule, trigger: { kind: 'interval', every_secs: 9 } }, {}),
+    /every_secs.*10/,
+  )
+  const trigger = { kind: 'interval', every_secs: 10 }
+  await tool.execute({ ...createSchedule, trigger, room_mode: 'new_room_per_run' }, {})
+  assertRequest('POST', '', {
+    name: createSchedule.name,
+    prompt: createSchedule.prompt,
+    trigger,
+    targets: [{ peer_id: 'dsh', session_strategy: { kind: 'auto' } }],
+    room_mode: 'new_room_per_run',
+  })
+})
+
+test('flock_schedule trims five-field cron expressions and preserves null versus omitted timezone', async () => {
+  const expr = '30  9 * * 1-5'
+  for (const timezone of ['UTC', '+08:00', '-05:00', 'local', null, undefined]) {
+    const { tool, assertRequest } = mockScheduleTool()
+    const zone = typeof timezone === 'string' ? ` ${timezone} ` : timezone
+    await tool.execute({
+      ...createSchedule,
+      trigger: { kind: 'cron', expr: ` ${expr} `, ...(zone === undefined ? {} : { timezone: zone }) },
+    }, {})
+    assertRequest('POST', '', {
+      name: createSchedule.name,
+      prompt: createSchedule.prompt,
+      trigger: { kind: 'cron', expr, ...(timezone === undefined ? {} : { timezone }) },
+      targets: [{ peer_id: 'dsh', session_strategy: { kind: 'auto' } }],
+    })
+  }
+})
+
+test('flock_schedule validates required create fields, booleans, room mode and cron inputs locally', async () => {
+  const { tool, calls } = mockScheduleTool()
+  for (const [invalid, error] of [
+    [{ name: undefined }, /name/],
+    [{ name: ' ' }, /name/],
+    [{ prompt: undefined }, /prompt/],
+    [{ prompt: ' ' }, /prompt/],
+    [{ targets: undefined }, /targets/],
+    [{ targets: 'dsh' }, /targets/],
+    [{ targets: [] }, /targets/],
+    [{ enabled: 'false' }, /enabled.*boolean/],
+    [{ enabled: null }, /enabled.*boolean/],
+    [{ room_mode: 'new' }, /room_mode/],
+    [{ room_id: '   ' }, /room_id.*non-empty/],
+    [{ default_cwd: '   ' }, /default_cwd.*non-empty/],
+    [{ trigger: undefined }, /trigger.*object/],
+    [{ trigger: [] }, /trigger.*object/],
+    [{ trigger: 'once' }, /trigger.*object/],
+    [{ trigger: { kind: 'other' } }, /trigger.kind/],
+    [{ trigger: { kind: 'cron', expr: ' ' } }, /expr/],
+    [{ trigger: { kind: 'cron', expr: '1 2 3 4' } }, /expr.*5/],
+    [{ trigger: { kind: 'cron', expr: '1 2 3 4 5 6' } }, /expr.*5/],
+    [{ trigger: { kind: 'cron', expr: '* * * * *', timezone: ' ' } }, /timezone/],
+    [{ trigger: { kind: 'cron', expr: '* * * * *', timezone: 8 } }, /timezone/],
+  ] as const) {
+    await assert.rejects(tool.execute({ ...createSchedule, ...invalid }, {}), error)
+  }
+  assert.equal(calls.length, 0)
+})
+
+test('flock_schedule patches only supplied fields and preserves explicit false and clear flags', async () => {
+  const args = { operation: 'update', id: ' task/#1 ' }
+  const path = '/task%2F%231'
+  for (const patch of [
+    { enabled: false },
+    { clear_room_id: true, clear_default_cwd: true },
+    { room_id: 'room-1', clear_room_id: false, default_cwd: '/repo', clear_default_cwd: false },
+  ]) {
+    const { tool, assertRequest } = mockScheduleTool(patch)
+    assert.deepEqual(await tool.execute({ ...args, ...patch }, {}), patch)
+    assertRequest('PATCH', path, patch)
+  }
+
+  const { tool, assertRequest } = mockScheduleTool()
+  const trigger = { kind: 'interval', every_secs: 120 }
+  const targets = [
+    { peer_id: 'dsh', session_strategy: { kind: 'existing', session_id: 'first' } },
+    { peer_id: 'dsh', session_strategy: { kind: 'new' } },
+  ]
+  await tool.execute({
+    ...args,
+    name: ' Updated ',
+    prompt: ' Run again ',
+    enabled: true,
+    trigger,
+    targets,
+    room_mode: 'new_room_per_run',
+  }, {})
+  assertRequest('PATCH', path, {
+    name: 'Updated',
+    prompt: 'Run again',
+    enabled: true,
+    trigger,
+    targets,
+    room_mode: 'new_room_per_run',
+  })
+})
+
+test('flock_schedule rejects empty, conflicting or malformed patches before fetch', async () => {
+  const { tool, calls } = mockScheduleTool()
+  for (const [patch, error] of [
+    [{}, /update.*at least one/],
+    [{ limit: 10 }, /update.*at least one/],
+    [{ room_id: 'room-1', clear_room_id: true }, /room_id.*clear_room_id/],
+    [{ default_cwd: '/repo', clear_default_cwd: true }, /default_cwd.*clear_default_cwd/],
+    [{ clear_room_id: 0 }, /clear_room_id.*boolean/],
+    [{ clear_default_cwd: 'true' }, /clear_default_cwd.*boolean/],
+    [{ enabled: 1 }, /enabled.*boolean/],
+    [{ targets: [] }, /targets/],
+    [{ prompt: ' ' }, /prompt/],
+    [{ name: null }, /name/],
+    [{ trigger: { kind: 'interval', every_secs: 2 } }, /every_secs/],
+    [{ room_mode: 'reuse' }, /room_mode/],
+  ] as const) {
+    await assert.rejects(tool.execute({ operation: 'update', id: 'task', ...patch }, {}), error)
+  }
+  assert.equal(calls.length, 0)
+})
+
+test('flock_schedule propagates the reason for an already-aborted request', async () => {
+  const { tool, calls } = mockScheduleTool()
+  const reason = new Error('Schedule request cancelled')
+  const signal = AbortSignal.abort(reason)
+  await assert.rejects(tool.execute({ operation: 'list' }, { signal }), (error) => error === reason)
+  assert.equal(calls.length, 0)
+})
+
+test('flock_schedule propagates structured client errors and keeps server error bodies private', async () => {
+  const missing = mockScheduleTool({ detail: 'schedule missing' }, 404)
+  await assert.rejects(
+    missing.tool.execute({ operation: 'get', id: 'missing' }, {}),
+    { message: 'Flock HTTP 404: schedule missing' },
+  )
+  const unavailable = mockScheduleTool({ error: 'internal details' }, 503)
+  await assert.rejects(
+    unavailable.tool.execute({ operation: 'run_now', id: 'daily' }, {}),
+    { message: 'Flock HTTP 503' },
   )
 })
 

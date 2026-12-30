@@ -4,6 +4,7 @@ import {
   Archive,
   ArchiveRestore,
   ArrowDown,
+  CalendarClock,
   Check,
   Cloud,
   Copy,
@@ -29,6 +30,7 @@ import {
   type CreateWorktreeResult,
 } from "../features/rooms/composer";
 import { orderedRoomMessages } from "../features/rooms/stream/view";
+import { buildRoomSchedulePrefill } from "../features/rooms/schedulePrefill";
 import { groupDeliveries } from "../features/rooms/timeline/view/DeliveryGroup";
 import { createDeliveryLock } from "../features/rooms/timeline/model";
 import { roomMessages as timelineLabels } from "../features/rooms/timeline/view/messages";
@@ -47,9 +49,12 @@ import { UiSwitch } from "./ui/Switch";
 import { UiTooltip } from "./ui/Tooltip";
 import { usePreferences } from "../PreferencesContext";
 import { fmt } from "../i18n";
+import { ScheduleDialog } from "../features/schedules/ScheduleDialog";
+import { scheduleMessages } from "../features/schedules/messages";
 import type {
   ApprovalBlockedPayload,
   ChatMessage,
+  CreateScheduleRequest,
   DeliveryRecord,
   DeliveryStatus,
   GoalDetail,
@@ -58,6 +63,7 @@ import type {
   PeerStatusSummary,
   Room,
   SessionRef,
+  ScheduledTask,
   UpdateRoomRequest,
   WorkRecordStep,
 } from "../types";
@@ -170,6 +176,8 @@ export interface RoomsViewProps {
   peerAvatars?: Record<string, string>;
   goalDetail?: GoalDetail | null;
   onOpenGoal?: (goalId: string) => void;
+  onCreateSchedule?: (body: CreateScheduleRequest) => Promise<ScheduledTask | void>;
+  onOpenSchedule?: (scheduleId?: string) => void;
 }
 
 const CANCELLABLE_DELIVERY_STATUSES = new Set<DeliveryStatus>([
@@ -218,6 +226,8 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
   peerAvatars,
   goalDetail,
   onOpenGoal,
+  onCreateSchedule,
+  onOpenSchedule,
 }) => {
   const { t, resolvedLocale } = usePreferences();
   const chatLocale = resolvedLocale === "zh-CN" ? "zh" : "en";
@@ -234,6 +244,7 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
   const roomActionBusy = busyRooms.has(selectedRoomId);
   const [deleteTargetRoom, setDeleteTargetRoom] = useState<Room | null>(null);
   const [copiedRoomId, setCopiedRoomId] = useState<string | null>(null);
+  const [scheduleOpen, setScheduleOpen] = useState(false);
 
   const [searchQuery, setSearchQuery] = useState("");
   const [searchScope, setSearchScope] = useState<"all" | "current">("all");
@@ -241,6 +252,7 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
   const [searchHits, setSearchHits] = useState<MessageSearchHit[] | null>(null);
   const [lastSearchedQuery, setLastSearchedQuery] = useState("");
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [toastAction, setToastAction] = useState<{ label: string; run: () => void } | null>(null);
   const [localLock] = useState(createDeliveryLock);
   const deliveryLock = sharedLock ?? localLock;
   const busyDeliveries = useSyncExternalStore(
@@ -278,6 +290,7 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
   useLayoutEffect(() => {
     visit.active = true;
     setToastMessage(null);
+    setToastAction(null);
     setCopiedRoomId(null);
     setDeleteTargetRoom(null);
     return () => {
@@ -291,14 +304,16 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
     };
   }, [visit]);
 
-  const showToast = (msg: string) => {
+  const showToast = (msg: string, action?: { label: string; run: () => void }) => {
     if (!visit.active) return;
     setToastMessage(msg);
+    setToastAction(action ?? null);
     if (toastTimerRef.current !== null) {
       window.clearTimeout(toastTimerRef.current);
     }
     toastTimerRef.current = window.setTimeout(() => {
       setToastMessage(null);
+      setToastAction(null);
       toastTimerRef.current = null;
     }, 3200);
   };
@@ -317,6 +332,7 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
     setDraftRoomTitle(currentRoom?.title || selectedRoomId);
     setReplyTo(null);
     setRoomChatError(null);
+    setScheduleOpen(false);
   }, [selectedRoomId]);
 
   useEffect(() => {
@@ -641,6 +657,18 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
     }
   };
 
+  const handleCreateRoomSchedule = async (body: CreateScheduleRequest) => {
+    const task = await (onCreateSchedule ?? api.createSchedule)(body);
+    if (!visit.active) return task;
+    setScheduleOpen(false);
+    const labels = scheduleMessages[resolvedLocale];
+    showToast(labels.createdFromRoom, onOpenSchedule ? {
+      label: labels.viewSchedules,
+      run: () => onOpenSchedule(task?.id),
+    } : undefined);
+    return task;
+  };
+
   return (
     <div className="split-view">
       {/* Room Sidebar */}
@@ -873,6 +901,14 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
             )}
             {currentRoom && (
               <>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => setScheduleOpen(true)}
+                >
+                  <CalendarClock size={12} aria-hidden="true" />
+                  {scheduleMessages[resolvedLocale].fromRoom}
+                </button>
                 <button
                   type="button"
                   className="btn btn-sm"
@@ -1579,6 +1615,20 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
           {toastMessage && (
             <div className="rooms-toast" role="status">
               <span>{toastMessage}</span>
+              {toastAction && (
+                <button type="button" className="btn btn-sm" onClick={() => {
+                  if (toastTimerRef.current !== null) {
+                    window.clearTimeout(toastTimerRef.current);
+                    toastTimerRef.current = null;
+                  }
+                  const action = toastAction.run;
+                  setToastMessage(null);
+                  setToastAction(null);
+                  action();
+                }}>
+                  {toastAction.label}
+                </button>
+              )}
             </div>
           )}
         </div>
@@ -1621,6 +1671,19 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
             const id = typeof created === "string" ? created : created.id;
             if (id) onSelectRoom(id);
           }}
+        />
+      )}
+
+      {currentRoom && scheduleOpen && (
+        <ScheduleDialog
+          key={currentRoom.id}
+          peers={peers}
+          sessions={sessions}
+          rooms={rooms}
+          prefill={buildRoomSchedulePrefill(currentRoom)}
+          onCreateSchedule={handleCreateRoomSchedule}
+          onUpdateSchedule={async () => {}}
+          onClose={() => setScheduleOpen(false)}
         />
       )}
 

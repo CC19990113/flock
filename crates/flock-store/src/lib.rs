@@ -2,6 +2,7 @@ pub mod command_log;
 mod federation;
 mod goals;
 mod projection;
+mod schedules;
 mod worktrees;
 
 pub use command_log::*;
@@ -503,6 +504,7 @@ impl FlockStore {
             "awaiting_input",
             "INTEGER NOT NULL DEFAULT 0",
         )?;
+        schedules::init_schedules_schema(&conn)?;
         worktrees::init_worktrees_schema(&conn)?;
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_goals_parent ON goals (parent_goal_id);
