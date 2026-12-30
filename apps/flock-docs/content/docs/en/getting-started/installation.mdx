@@ -5,14 +5,13 @@ description: "Install Flock via Desktop DMG/NSIS, standalone CLI binary, or npm 
 
 Choose from three installation paths: Desktop app (with embedded local console & background daemon), standalone Rust CLI binary, or the `flock-hub` npm package.
 
-<Aside type="note" title="Pre-release vs Stable">
-  - **Pre-release `v0.4.0-beta.7`**: Includes SessionGraph v7, Memory v2, capability gates, and on-demand Iroh module. macOS binaries are ad-hoc signed (not notarized); Windows NSIS is unsigned.
-  - **Stable `v0.3.6`**: Both GitHub Stable Release and npm `flock-hub` `latest` track `0.3.6`, including the stable Windows MSI.
+<Aside type="note" title="Current stable release: v0.4.0">
+  - **Stable `v0.4.0`**: Includes SessionGraph v7, Memory v2, capability gates, CoW worktrees, and standalone `flock-iroh-gateway`, `flock-worktree`, and `flock-memory` modules. macOS binaries are ad-hoc signed (not notarized); Windows NSIS and MSI installers are unsigned.
 </Aside>
 
 <Tabs>
   <TabItem label="npm CLI (Fastest)">
-    Install `flock-hub` globally (tracks stable `0.3.6`) and run diagnostics:
+    Install `flock-hub` globally and run diagnostics:
 
     ```bash
     npm install -g flock-hub
@@ -25,21 +24,21 @@ Choose from three installation paths: Desktop app (with embedded local console &
   <TabItem label="macOS Desktop / CLI">
     Download your architecture from [Download](/en/download/):
 
-    - **Apple Silicon (arm64)**: `Flock_0.4.0-beta.7_arm64.dmg` or `flock-v0.4.0-beta.7-aarch64-apple-darwin.tar.gz`
-    - **Intel (x64)**: `Flock_0.4.0-beta.7_x86_64.dmg` or `flock-v0.4.0-beta.7-x86_64-apple-darwin.tar.gz`
+    - **Apple Silicon (arm64)**: `Flock_0.4.0_arm64.dmg` or `flock-v0.4.0-aarch64-apple-darwin.tar.gz`
+    - **Intel (x64)**: `Flock_0.4.0_x86_64.dmg` or `flock-v0.4.0-x86_64-apple-darwin.tar.gz`
 
     Verify SHA-256 checksums before approving the unnotarized app in macOS Gatekeeper.
   </TabItem>
   <TabItem label="Windows / Linux">
-    - **Windows (x64)**: `Flock_0.4.0-beta.7_x64-setup.exe` (NSIS) or `flock-v0.4.0-beta.7-x86_64-pc-windows-msvc.zip`.
-    - **Linux (x64 / arm64)**: Ideal for headless servers, WSL, or CI nodes (`flock-v0.4.0-beta.7-*-unknown-linux-gnu.tar.gz`).
+    - **Windows (x64)**: `Flock_0.4.0_x64-setup.exe` (NSIS), `Flock_0.4.0_x64_en-US.msi` (MSI), or `flock-v0.4.0-x86_64-pc-windows-msvc.zip`.
+    - **Linux (x64 / arm64)**: Ideal for headless servers, WSL, or CI nodes (`flock-v0.4.0-*-unknown-linux-gnu.tar.gz`).
   </TabItem>
 </Tabs>
 
 ## Verify SHA-256 Checksums
 
 ```bash
-curl -fsSLO https://github.com/CC19990113/flock/releases/download/v0.4.0-beta.7/SHA256SUMS.txt
+curl -fsSLO https://github.com/CC19990113/flock/releases/download/v0.4.0/SHA256SUMS.txt
 # macOS
 shasum -a 256 -c SHA256SUMS.txt --ignore-missing
 # Linux

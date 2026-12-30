@@ -1,6 +1,6 @@
-export const FLOCK_VERSION = '0.4.0-beta.7';
+export const FLOCK_VERSION = '0.4.0';
 export const FLOCK_TAG = `v${FLOCK_VERSION}`;
-export const STABLE_VERSION = '0.3.6';
+export const STABLE_VERSION = '0.4.0';
 export const STABLE_TAG = `v${STABLE_VERSION}`;
 export const GITHUB_URL = 'https://github.com/CC19990113/flock';
 export const PRE_RELEASE_URL = `${GITHUB_URL}/releases/tag/${FLOCK_TAG}`;

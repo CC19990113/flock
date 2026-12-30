@@ -1,6 +1,6 @@
 # Flock — Full Documentation Bundle
 
-> Local-first, zero-interference collaboration bus for coding agents (v0.4.0-beta.7 pre-release / v0.3.6 stable).
+> Local-first, zero-interference collaboration bus for coding agents (stable release v0.4.0).
 
 # 简体中文
 
@@ -10,7 +10,7 @@
 
 > 本地优先、零干扰的多端编码 Agent 协作总线文档入口：从零基础 3 步上手到 10 大客户端、14 个 MCP 工具、SessionGraph v7 记忆、CLI 命令手册与跨机联邦安全。
 
-Flock 是一条**本地优先、零干扰**的多端编码 Agent 协作总线（预发布 `v0.4.0-beta.7`，稳定版 `v0.3.6`）。简单说：它让电脑里装好的多个 AI 编程工具（Antigravity、DSH、ChatGPT/Codex、Claude、Grok Build/Cursor、CodeBuddy CN、ZCode、Qoder、Kimi、Pi）能像同事一样**互相发消息、派任务、查历史记录**，同时**绝不碰你原本的模型、代理或 API Key**。
+Flock 是一条**本地优先、零干扰**的多端编码 Agent 协作总线（稳定版 `v0.4.0`）。简单说：它让电脑里装好的多个 AI 编程工具（Antigravity、DSH、ChatGPT/Codex、Claude、Grok Build/Cursor、CodeBuddy CN、ZCode、Qoder、Kimi、Pi）能像同事一样**互相发消息、派任务、查历史记录**，同时**绝不碰你原本的模型、代理或 API Key**。
 
 ## 第一次用 Flock？3 步就够了
 
@@ -51,15 +51,14 @@ Flock 是一条**本地优先、零干扰**的多端编码 Agent 协作总线（
 
 Flock 提供三种安装路径：桌面客户端（内嵌本地控制台与后台守护进程）、独立 Rust CLI 二进制，以及 npm 包装包 `flock-hub`。
 
-> **预发布与稳定版区别**
+> **当前稳定版：v0.4.0**
 
-  - **预发布 `v0.4.0-beta.7`**：包含最新 SessionGraph v7、Memory v2、权限门禁与 Iroh 按需模块。macOS DMG/CLI 为 ad-hoc 签名（未公证）；Windows NSIS 为未签名安装包。
-  - **稳定版 `v0.3.6`**：GitHub Stable Release 与 npm `flock-hub` `latest` 标签均指向此版本。Windows 稳定版 MSI 也在此发布。
+  - **稳定版 `v0.4.0`**：包含 SessionGraph v7、Memory v2、权限门禁、CoW Worktree，以及独立按需模块（`flock-iroh-gateway`、`flock-worktree`、`flock-memory`）。macOS DMG/CLI 为 ad-hoc 签名（未公证）；Windows NSIS 与 MSI 为未签名安装包。
 
   
 #### npm CLI（推荐快速体验）
 
-    全局安装 `flock-hub`（默认拉取稳定版 `0.3.6`）并检查环境：
+    全局安装 `flock-hub` 并检查环境：
 
     ```bash
     npm install -g flock-hub
@@ -74,16 +73,16 @@ Flock 提供三种安装路径：桌面客户端（内嵌本地控制台与后�
 
     前往 [下载页](/download/) 获取对应架构资产：
 
-    - **Apple Silicon (arm64)**：`Flock_0.4.0-beta.7_arm64.dmg` 或 `flock-v0.4.0-beta.7-aarch64-apple-darwin.tar.gz`
-    - **Intel (x64)**：`Flock_0.4.0-beta.7_x86_64.dmg` 或 `flock-v0.4.0-beta.7-x86_64-apple-darwin.tar.gz`
+    - **Apple Silicon (arm64)**：`Flock_0.4.0_arm64.dmg` 或 `flock-v0.4.0-aarch64-apple-darwin.tar.gz`
+    - **Intel (x64)**：`Flock_0.4.0_x86_64.dmg` 或 `flock-v0.4.0-x86_64-apple-darwin.tar.gz`
 
-    因预发布包未经过 Apple 公证，首次打开如遇 Gatekeeper 提示，请在确认 SHA-256 校验通过后按系统安全设置放行。
+    因安装包未经过 Apple 公证，首次打开如遇 Gatekeeper 提示，请在确认 SHA-256 校验通过后按系统安全设置放行。
   
   
 #### Windows / Linux
 
-    - **Windows (x64)**：桌面安装 `Flock_0.4.0-beta.7_x64-setup.exe`（NSIS），命令行使用 `flock-v0.4.0-beta.7-x86_64-pc-windows-msvc.zip`。
-    - **Linux (x64 / arm64)**：适合无头服务器、WSL 或 CI 节点，下载对应 `flock-v0.4.0-beta.7-*-unknown-linux-gnu.tar.gz`。
+    - **Windows (x64)**：桌面安装 `Flock_0.4.0_x64-setup.exe`（NSIS）或 `Flock_0.4.0_x64_en-US.msi`（MSI），命令行使用 `flock-v0.4.0-x86_64-pc-windows-msvc.zip`。
+    - **Linux (x64 / arm64)**：适合无头服务器、WSL 或 CI 节点，下载对应 `flock-v0.4.0-*-unknown-linux-gnu.tar.gz`。
   
 
 ## SHA-256 完整性校验
@@ -91,7 +90,7 @@ Flock 提供三种安装路径：桌面客户端（内嵌本地控制台与后�
 从 GitHub Releases 下载后，务必使用同目录的 `SHA256SUMS.txt` 核验哈希：
 
 ```bash
-curl -fsSLO https://github.com/CC19990113/flock/releases/download/v0.4.0-beta.7/SHA256SUMS.txt
+curl -fsSLO https://github.com/CC19990113/flock/releases/download/v0.4.0/SHA256SUMS.txt
 # macOS
 shasum -a 256 -c SHA256SUMS.txt --ignore-missing
 # Linux
@@ -305,16 +304,16 @@ flock deliveries  # 3. 看消息是不是正在队列里等对方空闲
 
 ### 4. macOS 提示「无法验证开发者」或 Windows 弹出 SmartScreen 怎么办？
 
-预发布版本 `v0.4.0-beta.7` 的 macOS 包采用 ad-hoc 签名（未经过 Apple 公证），Windows NSIS 包暂未代码签名。请**先核验下载页的 `SHA256SUMS.txt` 哈希一致**，再通过系统安全设置放行。如果你更介意系统弹窗，优先用 npm 命令行版本：
+稳定版 `v0.4.0` 的 macOS 包采用 ad-hoc 签名（未经过 Apple 公证），Windows NSIS / MSI 安装包暂未代码签名。请**先核验下载页的 `SHA256SUMS.txt` 哈希一致**，再通过系统安全设置放行。如果你更介意系统弹窗，优先用 npm 命令行版本：
 
 ```bash
 npm install -g flock-hub
 ```
 
-### 5. `v0.4.0-beta.7` 和稳定版 `v0.3.6` 怎么选？
+### 5. `v0.4.0` 桌面端和 CLI 怎么选？
 
-- **求稳 / 第一次体验**：直接 `npm install -g flock-hub`（默认拉稳定版 `v0.3.6`），或者下 GitHub Stable Release。
-- **想体验最新特性（v7 记忆、Iroh 按需模块、最新门禁）**：去 [下载页](/download/) 下 `v0.4.0-beta.7`。
+- **桌面端 GUI（macOS / Windows）**：去 [下载页](/download/) 下载 `v0.4.0` 对应的 DMG、NSIS 或 MSI。
+- **纯命令行 / 无头服务器**：运行 `npm install -g flock-hub`，或从 `v0.4.0` GitHub Release 下载独立 CLI 压缩包。
 
 ### 6. 我怎么彻底停掉它？
 
@@ -503,7 +502,7 @@ Flock 通过标准 MCP（Model Context Protocol）把通信、编排、记忆、
 
 > **14 个内置工具说明**
 
-  预发布包 **`v0.4.0-beta.7`** 内置全部 **14 个** MCP 工具，包含新增的 **`flock_worktree`**（写时复制 Git 工作区管理）。
+  稳定版 **`v0.4.0`** 内置全部 **14 个** MCP 工具，包含新增的 **`flock_worktree`**（写时复制 Git 工作区管理）。
 
 ## 分类速查表
 
@@ -522,7 +521,7 @@ Flock 通过标准 MCP（Model Context Protocol）把通信、编排、记忆、
 | **记忆与检索** | `flock_sessiongraph` | 节点路由默认 `local` | 跨 11 大源执行 L1–L4 搜索/回溯、时间线、文件追踪与索引刷新 |
 | **记忆与检索** | `flock_memory` | 条件写 `if_match` | 千 token 内渐进加载上下文，管理 Markdown Vault 笔记 |
 | **跨机工作区** | `flock_workspace` | `apply`/`rollback`/`cleanup` 仅人类/管理员 | BLAKE3 跨机沙盒预览、同步、差异、应用、回滚与清理 |
-| **CoW 工作区** | `flock_worktree` | `v0.4.0-beta.7` 新增 | APFS / Linux 写时复制 Git worktree 创建、合并、移除与 GC |
+| **CoW 工作区** | `flock_worktree` | `v0.4.0` 新增 | APFS / Linux 写时复制 Git worktree 创建、合并、移除与 GC |
 
 ## 专题文档
 
@@ -1052,9 +1051,8 @@ Token 文件需为 64 位十六进制专用访问令牌。中继本身不会落�
 
 > **当前签名现状（透明披露）**
 
-  - **`v0.4.0-beta.7` 预发布**：macOS DMG / CLI 使用 ad-hoc 签名（**尚未经过 Apple 公证**）；Windows NSIS 安装包**尚未代码签名**。
+  - **`v0.4.0` 稳定版**：macOS DMG / CLI 使用 ad-hoc 签名（**尚未经过 Apple 公证**）；Windows NSIS / MSI 安装包**尚未代码签名**。
   - **下载验证建议**：无论下载哪个平台，请务必与同 Release 的 `SHA256SUMS.txt` 逐一核对哈希后再放行安装。
-  - **稳定版基线**：GitHub Stable Release 与 npm `flock-hub` `latest` 当前均为 **`v0.3.6`**。
 
 更多底层协议与运维细节可参考主仓库的 `docs/federation-protocol.md`、`docs/operations-runbook.md`、`docs/cloud-bridge.md` 与 `docs/release-signing.md`。
 
@@ -1066,7 +1064,7 @@ Token 文件需为 64 位十六进制专用访问令牌。中继本身不会落�
 
 > Local-first, zero-interference collaboration bus for coding agents: beginner 3-step onboarding, 10 native harnesses, 14 MCP tools, SessionGraph v7 memory, CLI reference, and federation security.
 
-Flock is a **local-first, zero-interference** collaboration bus for coding agents (pre-release `v0.4.0-beta.7`, stable `v0.3.6`). In plain terms: it lets the AI coding tools already installed on your machine (Antigravity, DSH, ChatGPT/Codex, Claude, Grok Build/Cursor, CodeBuddy CN, ZCode, Qoder, Kimi, Pi) message each other, delegate tasks, and search shared history — **without ever touching your models, proxies, or API keys**.
+Flock is a **local-first, zero-interference** collaboration bus for coding agents (stable release `v0.4.0`). In plain terms: it lets the AI coding tools already installed on your machine (Antigravity, DSH, ChatGPT/Codex, Claude, Grok Build/Cursor, CodeBuddy CN, ZCode, Qoder, Kimi, Pi) message each other, delegate tasks, and search shared history — **without ever touching your models, proxies, or API keys**.
 
 ## New to Flock? Start in 3 steps
 
@@ -1107,15 +1105,14 @@ Flock is a **local-first, zero-interference** collaboration bus for coding agent
 
 Choose from three installation paths: Desktop app (with embedded local console & background daemon), standalone Rust CLI binary, or the `flock-hub` npm package.
 
-> **Pre-release vs Stable**
+> **Current stable release: v0.4.0**
 
-  - **Pre-release `v0.4.0-beta.7`**: Includes SessionGraph v7, Memory v2, capability gates, and on-demand Iroh module. macOS binaries are ad-hoc signed (not notarized); Windows NSIS is unsigned.
-  - **Stable `v0.3.6`**: Both GitHub Stable Release and npm `flock-hub` `latest` track `0.3.6`, including the stable Windows MSI.
+  - **Stable `v0.4.0`**: Includes SessionGraph v7, Memory v2, capability gates, CoW worktrees, and standalone `flock-iroh-gateway`, `flock-worktree`, and `flock-memory` modules. macOS binaries are ad-hoc signed (not notarized); Windows NSIS and MSI installers are unsigned.
 
   
 #### npm CLI (Fastest)
 
-    Install `flock-hub` globally (tracks stable `0.3.6`) and run diagnostics:
+    Install `flock-hub` globally and run diagnostics:
 
     ```bash
     npm install -g flock-hub
@@ -1130,22 +1127,22 @@ Choose from three installation paths: Desktop app (with embedded local console &
 
     Download your architecture from [Download](/en/download/):
 
-    - **Apple Silicon (arm64)**: `Flock_0.4.0-beta.7_arm64.dmg` or `flock-v0.4.0-beta.7-aarch64-apple-darwin.tar.gz`
-    - **Intel (x64)**: `Flock_0.4.0-beta.7_x86_64.dmg` or `flock-v0.4.0-beta.7-x86_64-apple-darwin.tar.gz`
+    - **Apple Silicon (arm64)**: `Flock_0.4.0_arm64.dmg` or `flock-v0.4.0-aarch64-apple-darwin.tar.gz`
+    - **Intel (x64)**: `Flock_0.4.0_x86_64.dmg` or `flock-v0.4.0-x86_64-apple-darwin.tar.gz`
 
     Verify SHA-256 checksums before approving the unnotarized app in macOS Gatekeeper.
   
   
 #### Windows / Linux
 
-    - **Windows (x64)**: `Flock_0.4.0-beta.7_x64-setup.exe` (NSIS) or `flock-v0.4.0-beta.7-x86_64-pc-windows-msvc.zip`.
-    - **Linux (x64 / arm64)**: Ideal for headless servers, WSL, or CI nodes (`flock-v0.4.0-beta.7-*-unknown-linux-gnu.tar.gz`).
+    - **Windows (x64)**: `Flock_0.4.0_x64-setup.exe` (NSIS), `Flock_0.4.0_x64_en-US.msi` (MSI), or `flock-v0.4.0-x86_64-pc-windows-msvc.zip`.
+    - **Linux (x64 / arm64)**: Ideal for headless servers, WSL, or CI nodes (`flock-v0.4.0-*-unknown-linux-gnu.tar.gz`).
   
 
 ## Verify SHA-256 Checksums
 
 ```bash
-curl -fsSLO https://github.com/CC19990113/flock/releases/download/v0.4.0-beta.7/SHA256SUMS.txt
+curl -fsSLO https://github.com/CC19990113/flock/releases/download/v0.4.0/SHA256SUMS.txt
 # macOS
 shasum -a 256 -c SHA256SUMS.txt --ignore-missing
 # Linux
@@ -1343,12 +1340,12 @@ If you previously triggered the Kill Switch, run `flock resume`.
 
 ### 4. macOS Gatekeeper or Windows SmartScreen warned me on install
 
-Pre-release `v0.4.0-beta.7` macOS binaries are ad-hoc signed (not notarized) and Windows NSIS installers are unsigned. Always verify `SHA256SUMS.txt` first, or start with the npm CLI (`npm install -g flock-hub`).
+Stable `v0.4.0` macOS binaries are ad-hoc signed (not notarized) and Windows NSIS/MSI installers are unsigned. Always verify `SHA256SUMS.txt` first, or start with the npm CLI (`npm install -g flock-hub`).
 
-### 5. Which version should I install: `v0.4.0-beta.7` or `v0.3.6`?
+### 5. Which install method should I choose for `v0.4.0`?
 
-- **First-time / stability-first**: `npm install -g flock-hub` (installs stable `v0.3.6`).
-- **Latest features (v7 Memory, Iroh module, capability gates)**: Grab `v0.4.0-beta.7` on [Download](/en/download/).
+- **Desktop GUI (macOS / Windows)**: Grab `v0.4.0` DMG, NSIS, or MSI on [Download](/en/download/).
+- **CLI-only / headless servers**: Install via `npm install -g flock-hub` or download the standalone CLI archive from the `v0.4.0` GitHub Release.
 
 ### 6. How do I stop or completely undo Flock?
 
@@ -1531,7 +1528,7 @@ Flock exposes communication, orchestration, memory, workspace isolation, and gat
 
 > **14 Built-in Tools**
 
-  Pre-release **`v0.4.0-beta.7`** ships all **14** MCP tools, including **`flock_worktree`** for copy-on-write Git worktrees.
+  Stable release **`v0.4.0`** ships all **14** MCP tools, including **`flock_worktree`** for copy-on-write Git worktrees.
 
 ## Tool Index
 
@@ -1550,7 +1547,7 @@ Flock exposes communication, orchestration, memory, workspace isolation, and gat
 | **Memory** | `flock_sessiongraph` | Default `node=local` | L1–L4 search/recall, timeline, trace, touched files across 11 sources |
 | **Memory** | `flock_memory` | Conditional `if_match` | Progressive ~1000-token context loading & Markdown Vault CRUD |
 | **Projections** | `flock_workspace` | `apply`/`rollback`/`cleanup` admin-only | BLAKE3 cross-machine sandbox preview, seed, diff, apply, rollback, cleanup |
-| **Worktrees** | `flock_worktree` | Added in `v0.4.0-beta.7` | APFS / Linux CoW Git worktree create, list, status, merge, remove, gc |
+| **Worktrees** | `flock_worktree` | Added in `v0.4.0` | APFS / Linux CoW Git worktree create, list, status, merge, remove, gc |
 
   - [Messaging, Discovery & Rooms](/docs/en/tools/messaging-and-rooms/): flock_roster, flock_list_sessions, flock_send, flock_wait_inbox, flock_room_history, flock_report_status.
   - [Goal DAG Orchestration](/docs/en/tools/goal-dag/): Dependencies (blocked_by), mutex locks (lock_key), verify_cmd gates, and approvals.
@@ -1992,8 +1989,7 @@ The peer connects outbound via `pull_inbox` and appears natively in `flock_roste
 
 > **Current signing status**
 
-  - **`v0.4.0-beta.7` pre-release**: macOS DMG/CLI are ad-hoc signed (**not notarized**); Windows NSIS is **unsigned**.
+  - **`v0.4.0` stable release**: macOS DMG/CLI are ad-hoc signed (**not notarized**); Windows NSIS/MSI installers are **unsigned**.
   - Always verify downloads against `SHA256SUMS.txt` from the matching release.
-  - Stable GitHub Release & npm `flock-hub` `latest` remain **`v0.3.6`**.
 
 See repository docs (`docs/federation-protocol.md`, `docs/operations-runbook.md`, `docs/cloud-bridge.md`, `docs/release-signing.md`) for full operational specifications.

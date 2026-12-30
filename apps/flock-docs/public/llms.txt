@@ -1,6 +1,6 @@
 # Flock
 
-> Local-first, zero-interference collaboration bus for coding agents (pre-release v0.4.0-beta.7; stable release v0.3.6).
+> Local-first, zero-interference collaboration bus for coding agents (stable release v0.4.0).
 
 Flock connects 9 coding harnesses (Antigravity, DSH Desktop, ChatGPT/Codex, Claude, Grok Build/Cursor, CodeBuddy CN, ZCode, Qoder, Kimi Code) over a local bus without modifying models, providers, proxies, presets, or API keys.
 

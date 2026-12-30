@@ -49,16 +49,16 @@ flock deliveries  # 3. 看消息是不是正在队列里等对方空闲
 
 ### 4. macOS 提示「无法验证开发者」或 Windows 弹出 SmartScreen 怎么办？
 
-预发布版本 `v0.4.0-beta.7` 的 macOS 包采用 ad-hoc 签名（未经过 Apple 公证），Windows NSIS 包暂未代码签名。请**先核验下载页的 `SHA256SUMS.txt` 哈希一致**，再通过系统安全设置放行。如果你更介意系统弹窗，优先用 npm 命令行版本：
+稳定版 `v0.4.0` 的 macOS 包采用 ad-hoc 签名（未经过 Apple 公证），Windows NSIS / MSI 安装包暂未代码签名。请**先核验下载页的 `SHA256SUMS.txt` 哈希一致**，再通过系统安全设置放行。如果你更介意系统弹窗，优先用 npm 命令行版本：
 
 ```bash
 npm install -g flock-hub
 ```
 
-### 5. `v0.4.0-beta.7` 和稳定版 `v0.3.6` 怎么选？
+### 5. `v0.4.0` 桌面端和 CLI 怎么选？
 
-- **求稳 / 第一次体验**：直接 `npm install -g flock-hub`（默认拉稳定版 `v0.3.6`），或者下 GitHub Stable Release。
-- **想体验最新特性（v7 记忆、Iroh 按需模块、最新门禁）**：去 [下载页](/download/) 下 `v0.4.0-beta.7`。
+- **桌面端 GUI（macOS / Windows）**：去 [下载页](/download/) 下载 `v0.4.0` 对应的 DMG、NSIS 或 MSI。
+- **纯命令行 / 无头服务器**：运行 `npm install -g flock-hub`，或从 `v0.4.0` GitHub Release 下载独立 CLI 压缩包。
 
 ### 6. 我怎么彻底停掉它？
 

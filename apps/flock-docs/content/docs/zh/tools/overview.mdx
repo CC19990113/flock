@@ -6,7 +6,7 @@ description: "按职责分类速查 Flock 暴露给所有原生 Harness 的 14 �
 Flock 通过标准 MCP（Model Context Protocol）把通信、编排、记忆、工作区与网关能力统一暴露给所有已接入的 Harness。
 
 <Aside type="note" title="14 个内置工具说明">
-  预发布包 **`v0.4.0-beta.7`** 内置全部 **14 个** MCP 工具，包含新增的 **`flock_worktree`**（写时复制 Git 工作区管理）。
+  稳定版 **`v0.4.0`** 内置全部 **14 个** MCP 工具，包含新增的 **`flock_worktree`**（写时复制 Git 工作区管理）。
 </Aside>
 
 ## 分类速查表
@@ -26,7 +26,7 @@ Flock 通过标准 MCP（Model Context Protocol）把通信、编排、记忆、
 | **记忆与检索** | `flock_sessiongraph` | 节点路由默认 `local` | 跨 11 大源执行 L1–L4 搜索/回溯、时间线、文件追踪与索引刷新 |
 | **记忆与检索** | `flock_memory` | 条件写 `if_match` | 千 token 内渐进加载上下文，管理 Markdown Vault 笔记 |
 | **跨机工作区** | `flock_workspace` | `apply`/`rollback`/`cleanup` 仅人类/管理员 | BLAKE3 跨机沙盒预览、同步、差异、应用、回滚与清理 |
-| **CoW 工作区** | `flock_worktree` | `v0.4.0-beta.7` 新增 | APFS / Linux 写时复制 Git worktree 创建、合并、移除与 GC |
+| **CoW 工作区** | `flock_worktree` | `v0.4.0` 新增 | APFS / Linux 写时复制 Git worktree 创建、合并、移除与 GC |
 
 ## 专题文档
 
