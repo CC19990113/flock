@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 const GOAL_COLUMNS: &str = "id, title, description, acceptance, workspace_path, canonical_workspace, origin_peer, origin_session, room_id, status, callback_mode, lease_timeout_secs, created_at, updated_at, parent_goal_id, parent_task_id, root_goal_id, depth";
-const GOAL_TASK_COLUMNS: &str = "id, goal_id, key, title, instruction, assignee_peer, blocked_by_json, lock_key, verify_cmd, status, summary, question, pending_answer, verify_output, worker_session_id, dispatch_message_id, delivery_id, attempt, retry_count, started_at, lease_expires_at, created_at, updated_at, completion_source, approved_by, workspace_path, projection_json, model";
+const GOAL_TASK_COLUMNS: &str = "id, goal_id, key, title, instruction, assignee_peer, blocked_by_json, lock_key, verify_cmd, status, summary, question, pending_answer, verify_output, worker_session_id, dispatch_message_id, delivery_id, attempt, retry_count, started_at, lease_expires_at, created_at, updated_at, completion_source, approved_by, workspace_path, projection_json, model, loop_json";
 const GOAL_EVENT_COLUMNS: &str = "id, goal_id, task_id, kind, detail, created_at";
 
 fn row_to_goal(row: &rusqlite::Row<'_>) -> rusqlite::Result<Goal> {
@@ -49,6 +49,11 @@ fn row_to_goal_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<GoalTask> {
         .as_deref()
         .and_then(|s| serde_json::from_str::<flock_core::ProjectionRef>(s).ok());
     Ok(GoalTask {
+        loop_state: row.get::<_, Option<String>>(28)?.map(|json| {
+            serde_json::from_str(&json).map_err(|err| rusqlite::Error::FromSqlConversionFailure(
+                28, rusqlite::types::Type::Text, Box::new(err),
+            ))
+        }).transpose()?,
         id: row.get(0)?,
         goal_id: row.get(1)?,
         key: row.get(2)?,
@@ -457,11 +462,11 @@ impl FlockStore {
                     summary, question, pending_answer, verify_output,
                     worker_session_id, dispatch_message_id, delivery_id,
                     attempt, retry_count, started_at, lease_expires_at,
-                    created_at, updated_at, completion_source, approved_by, workspace_path, projection_json, model
+                    created_at, updated_at, completion_source, approved_by, workspace_path, projection_json, model, loop_json
                  ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
                     ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20,
-                    ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28
+                    ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29
                  )",
                 params![
                     t.id,
@@ -492,6 +497,7 @@ impl FlockStore {
                     t.workspace_path,
                     projection_json,
                     t.model,
+                    t.loop_state.as_ref().map(serde_json::to_string).transpose()?,
                 ],
             )
             .map_err(|e| FlockError::Storage(e.to_string()))?;
@@ -872,15 +878,23 @@ impl FlockStore {
                 }
                 claimed_locks.insert(lock_key.clone());
 
+                let mut loop_state = task.loop_state.clone();
+                if let Some(run) = &mut loop_state {
+                    let start = *run.started_at.get_or_insert(now_ms);
+                    run.deadline.get_or_insert(start.saturating_add(run.config.max_duration_secs as i64 * 1000));
+                    run.phase = flock_core::GoalLoopPhase::Executing;
+                    run.report = None;
+                    run.reported_at = None;
+                }
                 let next_attempt = task.attempt.saturating_add(1);
                 let lease_ms = (goal.lease_timeout_secs as i64).saturating_mul(1000);
                 let lease_expires_at = now_ms.saturating_add(lease_ms);
 
                 tx.execute(
                     "UPDATE goal_tasks
-                     SET status = 'running', attempt = ?2, started_at = ?3, lease_expires_at = ?4, updated_at = ?3
+                     SET status = 'running', attempt = ?2, started_at = ?3, lease_expires_at = ?4, updated_at = ?3, loop_json = ?5
                      WHERE id = ?1",
-                    params![task.id, next_attempt as i64, now_ms, lease_expires_at],
+                    params![task.id, next_attempt as i64, now_ms, lease_expires_at, loop_state.as_ref().map(serde_json::to_string).transpose()?],
                 )
                 .map_err(|e| FlockError::Storage(e.to_string()))?;
 
@@ -899,6 +913,7 @@ impl FlockStore {
                 let mut updated_task = task.clone();
                 updated_task.status = GoalTaskStatus::Running;
                 updated_task.attempt = next_attempt;
+                updated_task.loop_state = loop_state;
                 updated_task.started_at = Some(now_ms);
                 updated_task.lease_expires_at = Some(lease_expires_at);
                 updated_task.updated_at = now_ms;
@@ -915,6 +930,148 @@ impl FlockStore {
 
         tx.commit().map_err(|e| FlockError::Storage(e.to_string()))?;
         Ok(claimed)
+    }
+
+    pub fn save_inbound_loop_report(&self, id: &str, created_at: i64, report: &flock_core::GoalTaskReportRequest) -> Result<()> {
+        let saved = self.lock_conn()?.execute(
+            "UPDATE federation_inbound_tasks SET loop_report_json=?3 WHERE task_id=?1 AND created_at=?2
+                AND (loop_report_json IS NULL OR loop_report_json=?3)",
+            params![id, created_at, serde_json::to_string(report)?],
+        ).map_err(|e| FlockError::Storage(e.to_string()))?;
+        if saved != 1 {
+            return Err(FlockError::InvalidRequest("inbound loop attempt changed".into()));
+        }
+        Ok(())
+    }
+
+    pub fn inbound_loop_report(&self, id: &str, created_at: i64) -> Result<Option<flock_core::GoalTaskReportRequest>> {
+        let json: Option<String> = self.lock_conn()?.query_row(
+            "SELECT loop_report_json FROM federation_inbound_tasks WHERE task_id=?1 AND created_at=?2",
+            params![id, created_at], |r| r.get(0),
+        ).map_err(|e| FlockError::Storage(e.to_string()))?;
+        json.map(|s| serde_json::from_str(&s).map_err(Into::into)).transpose()
+    }
+
+    pub fn running_loop_tasks(&self) -> Result<Vec<GoalTask>> {
+        let conn = self.lock_conn()?;
+        let sql = format!("SELECT {GOAL_TASK_COLUMNS} FROM goal_tasks WHERE status='running' AND loop_json IS NOT NULL");
+        conn.prepare(&sql)
+            .and_then(|mut stmt| stmt.query_map([], row_to_goal_task)?.collect())
+            .map_err(|e| FlockError::Storage(e.to_string()))
+    }
+
+    /// Update only this generation and phase. The report and receipt survive a daemon restart.
+    pub fn set_loop_phase(&self, task: &GoalTask, next: &flock_core::GoalLoopState, now: i64) -> Result<GoalDetail> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let goal = load_goal_conn(&tx, &task.goal_id)?
+            .ok_or_else(|| FlockError::NotFound(task.goal_id.clone()))?;
+        let changed = tx.execute(
+            "UPDATE goal_tasks SET loop_json=?1, updated_at=?2, lease_expires_at=MAX(lease_expires_at,?2+30000)
+             WHERE id=?3 AND status='running' AND attempt=?4 AND loop_json=?5 AND goal_id=?6
+             AND EXISTS (SELECT 1 FROM goal_locks WHERE task_id=?3 AND goal_id=?6 AND lock_key=?7)",
+            params![serde_json::to_string(next)?, now, task.id, task.attempt, serde_json::to_string(&task.loop_state)?,
+                task.goal_id, effective_lock_key(&goal,task)],
+        ).map_err(|e| FlockError::Storage(e.to_string()))?;
+        if changed != 1 {
+            return Err(FlockError::InvalidRequest("loop attempt changed".into()));
+        }
+        insert_goal_event_conn(&tx, &task.goal_id, Some(&task.id), "loop_phase", &format!("{:?}",next.phase), now)?;
+        let detail = load_goal_detail_conn(&tx, &task.goal_id)?.ok_or_else(|| FlockError::NotFound(task.goal_id.clone()))?;
+        tx.commit().map_err(|e| FlockError::Storage(e.to_string()))?;
+        Ok(detail)
+    }
+
+    /// A completed business round either hands off under the same lock, or
+    /// publishes a final outcome and releases it. Stale callbacks do neither.
+    pub fn finish_loop_round(
+        &self,
+        observed: &GoalTask,
+        run: &flock_core::GoalLoopState,
+        summary: Option<&str>,
+        output: Option<&str>,
+        now: i64,
+    ) -> Result<Option<GoalDetail>> {
+        self.commit_loop_state(observed, run, summary, output, now, false)
+    }
+
+    /// Mark the task before stopping its worker. Keep the lock through shutdown.
+    pub fn interrupt_loop(&self, task: &GoalTask, reason: &str, note: &str, now: i64) -> Result<Option<GoalDetail>> {
+        let Some(mut run) = task.loop_state.clone() else { return Ok(None) };
+        run.phase = flock_core::GoalLoopPhase::Stopped;
+        run.stop_reason = Some(reason.to_owned());
+        self.commit_loop_state(task, &run, Some(note), None, now, true)
+    }
+
+    fn commit_loop_state(
+        &self,
+        observed: &GoalTask,
+        run: &flock_core::GoalLoopState,
+        summary: Option<&str>,
+        output: Option<&str>,
+        now: i64,
+        retain_lock: bool,
+    ) -> Result<Option<GoalDetail>> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let Some(goal) = load_goal_conn(&tx, &observed.goal_id)? else {
+            return Ok(None);
+        };
+        if !matches!(goal.status, GoalStatus::Active | GoalStatus::NeedsAttention) {
+            return Ok(None);
+        }
+        ensure_ancestors_enabled(&tx, &goal)?;
+        let (status, source) = match run.stop_reason.as_deref() {
+            Some("verified_done") => (GoalTaskStatus::Done, Some("verified")),
+            Some("reported_done") => (GoalTaskStatus::Done, Some("reported")),
+            Some(_) => (GoalTaskStatus::NeedsReview, None),
+            None => (GoalTaskStatus::Running, None),
+        };
+        let advance = status == GoalTaskStatus::Running;
+        let slot = run.slot().filter(|_| advance);
+        let peer = slot.map_or(observed.assignee_peer.as_str(), |s| &s.peer);
+        let model = slot.map_or(observed.model.as_deref(), |s| s.model.as_deref());
+        let reset_session = advance && (run.config.fresh_session || peer != observed.assignee_peer
+            || observed.delivery_id.as_deref().is_some_and(|id| id.ends_with("-loop")));
+        let changed = tx.execute(
+            "UPDATE goal_tasks SET status=?1, loop_json=?2, assignee_peer=?3, model=?4,
+               attempt=attempt+?5, started_at=CASE WHEN ?5 THEN ?6 ELSE started_at END,
+               lease_expires_at=?7, updated_at=?6, pending_answer=NULL, question=NULL,
+               worker_session_id=CASE WHEN ?8 THEN NULL ELSE worker_session_id END,
+               dispatch_message_id=CASE WHEN ?5 THEN NULL ELSE dispatch_message_id END,
+               delivery_id=CASE WHEN ?5 THEN NULL ELSE delivery_id END,
+               summary=?9, verify_output=COALESCE(?10,verify_output), completion_source=?11, approved_by=NULL,
+               projection_json=?17
+             WHERE id=?12 AND goal_id=?13 AND status='running' AND attempt=?14 AND loop_json=?15
+               AND EXISTS (SELECT 1 FROM goal_locks WHERE task_id=?12 AND goal_id=?13 AND lock_key=?16)",
+            params![
+                status.as_str(), serde_json::to_string(run)?, peer, model, advance, now,
+                advance.then(|| now.saturating_add(goal.lease_timeout_secs as i64 * 1000)),
+                reset_session, summary, output, source, observed.id, goal.id, observed.attempt,
+                serde_json::to_string(&observed.loop_state)?, effective_lock_key(&goal, observed),
+                observed.projection.as_ref().map(serde_json::to_string).transpose()?,
+            ],
+        ).map_err(|e| FlockError::Storage(e.to_string()))?;
+        if changed != 1 {
+            return Ok(None);
+        }
+        if !advance && !retain_lock {
+            tx.execute("DELETE FROM goal_locks WHERE task_id=?1", params![observed.id])
+                .map_err(|e| FlockError::Storage(e.to_string()))?;
+        }
+        let kind = run.stop_reason.as_deref().unwrap_or("loop_continue");
+        insert_goal_event_conn(
+            &tx, &goal.id, Some(&observed.id), kind,
+            &format!("round={} attempt={} peer={} {kind} {}", run.completed_rounds,
+                     observed.attempt, observed.assignee_peer, summary.unwrap_or("")),
+            now,
+        )?;
+        recompute_and_update_goal_status_conn(&tx, &goal.id, now)?;
+        let detail = load_goal_detail_conn(&tx, &goal.id)?;
+        tx.commit().map_err(|e| FlockError::Storage(e.to_string()))?;
+        Ok(detail)
     }
 
     pub fn record_task_dispatch_binding(
@@ -1246,6 +1403,12 @@ impl FlockStore {
     }
 
     pub fn retry_task(&self, goal_id: &str, task_id: &str, now_ms: i64) -> Result<GoalDetail> {
+        self.retry_task_with_guidance(goal_id, task_id, now_ms, false, None)
+    }
+
+    pub fn retry_task_with_guidance(
+        &self, goal_id: &str, task_id: &str, now_ms: i64, human: bool, guidance: Option<&str>,
+    ) -> Result<GoalDetail> {
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1287,15 +1450,44 @@ impl FlockStore {
         }
         ensure_worker_stopped(&tx, task_id)?;
         let next_retry = task.retry_count.saturating_add(1);
+        let mut run = task.loop_state.clone();
+        if let Some(r) = &mut run {
+            if human {
+                r.stagnant_cycles = 0;
+                r.fingerprints.clear();
+                r.cycle_samples.clear();
+                r.extra_rounds = r.extra_rounds.saturating_add(r.config.max_rounds);
+                r.extra_seconds = r.extra_seconds.saturating_add(r.config.max_duration_secs);
+                r.deadline = Some(r.deadline.unwrap_or(now_ms).max(now_ms)
+                    .saturating_add(r.config.max_duration_secs as i64 * 1000));
+                if let Some(text) = guidance.map(str::trim).filter(|s| !s.is_empty()) {
+                    r.guidance = Some(text.to_string());
+                }
+                insert_goal_event_conn(&tx, goal_id, Some(task_id), "loop_extended",
+                    &format!("human +{} rounds +{}s, completed={} limit={} deadline={:?} {}",
+                        r.config.max_rounds, r.config.max_duration_secs, r.completed_rounds,
+                        r.round_limit(), r.deadline, guidance.unwrap_or_default()), now_ms)?;
+            } else if r.stop_reason.is_some() || r.completed_rounds >= r.round_limit()
+                || r.deadline.is_some_and(|end| end <= now_ms) {
+                return Err(FlockError::PermissionDenied("only human Retry may restart a stopped loop".into()));
+            }
+            r.stop_reason = None;
+            r.phase = flock_core::GoalLoopPhase::Executing;
+            r.report = None;
+            r.reported_at = None;
+        }
+        let slot = run.as_ref().and_then(|r| r.slot());
         tx.execute(
             "UPDATE goal_tasks
              SET status = 'pending', retry_count = ?2, summary = NULL, question = NULL,
-                 pending_answer = NULL, verify_output = NULL, worker_session_id = NULL,
-                 dispatch_message_id = NULL, delivery_id = NULL, started_at = NULL,
+                 pending_answer = NULL, verify_output = CASE WHEN ?4 IS NOT NULL THEN verify_output END,
+                 worker_session_id = NULL, dispatch_message_id = NULL, delivery_id = NULL, started_at = NULL,
                  lease_expires_at = NULL, completion_source = NULL, approved_by = NULL,
-                 updated_at = ?3
+                 updated_at = ?3, loop_json = ?4, assignee_peer = ?5, model = ?6
              WHERE id = ?1",
-            params![task.id, next_retry as i64, now_ms],
+            params![task.id, next_retry as i64, now_ms, run.as_ref().map(serde_json::to_string).transpose()?,
+                slot.map_or(task.assignee_peer.as_str(), |s| &s.peer),
+                slot.map_or(task.model.as_deref(), |s| s.model.as_deref())],
         )
         .map_err(|e| FlockError::Storage(e.to_string()))?;
         insert_goal_event_conn(
@@ -2050,6 +2242,7 @@ mod tests {
         let tasks = tasks_spec
             .into_iter()
             .map(|(key, peer, deps, lock_key)| GoalTask {
+                loop_state: None,
                 id: format!("{goal_id}-{key}"),
                 goal_id: goal_id.to_string(),
                 key: key.to_string(),

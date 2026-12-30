@@ -1154,6 +1154,7 @@ impl GoalControlActionParam {
 #[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum GoalReportStatusParam {
+    Continue,
     Done,
     NeedsInput,
     Failed,
@@ -1162,6 +1163,7 @@ pub enum GoalReportStatusParam {
 impl GoalReportStatusParam {
     fn into_task_status(self) -> GoalTaskStatus {
         match self {
+            Self::Continue => GoalTaskStatus::Continue,
             Self::Done => GoalTaskStatus::Done,
             Self::NeedsInput => GoalTaskStatus::NeedsInput,
             Self::Failed => GoalTaskStatus::Failed,
@@ -1218,9 +1220,34 @@ pub struct ProjectionRefParam {
     pub base_revision: String,
 }
 
+#[derive(JsonSchema)]
+#[allow(dead_code)]
+struct GoalLoopSlotSchema {
+    peer: String,
+    role: Option<String>,
+    model: Option<String>,
+}
+
+#[derive(JsonSchema)]
+#[allow(dead_code)]
+struct GoalLoopSchema {
+    enabled: bool,
+    max_rounds: Option<u32>,
+    max_duration_secs: Option<u64>,
+    max_stagnant_rounds: Option<u32>,
+    max_handoff_chars: Option<usize>,
+    fresh_session: Option<bool>,
+    stop_file: Option<String>,
+    rotation: Option<Vec<GoalLoopSlotSchema>>,
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GoalTaskInputParam {
+    /// Optional bounded loop. Peer requests require human approval.
+    #[serde(default, rename = "loop")]
+    #[schemars(with = "Option<GoalLoopSchema>")]
+    pub loop_config: Option<flock_core::GoalLoopConfig>,
     /// Short unique key within the goal (e.g. "db", "api", "ui"), used in blocked_by.
     pub key: String,
     /// Optional concise task title (defaults to `key` if omitted or empty).
@@ -1306,7 +1333,10 @@ pub struct GoalParams {
     /// Task ID (required for "report", control "answer"/"retry"/"renew_lease", and task-level "approve").
     #[serde(default)]
     pub task_id: Option<String>,
-    /// Worker report status (for "report"): "done", "needs_input", or "failed".
+    /// Next-round context, required for continue. End the turn immediately after reporting.
+    #[serde(default)]
+    pub handoff: Option<String>,
+    /// Worker report status (for "report"): "done", "continue", "needs_input", or "failed".
     #[serde(default)]
     pub status: Option<GoalReportStatusParam>,
     /// Concise delivery summary (for "report").
@@ -2636,7 +2666,7 @@ impl FlockMcpServer {
     }
 
     #[tool(
-        description = "Manage multi-peer Goal DAGs (timestamps in Unix ms): operation='create' (submit DAG with blocked_by, optional parent_goal_id/parent_task_id, lock_key, verify_cmd), 'get'/'list' (inspect by goal_id/room_id with optional compact=true, or list summaries), 'report' (assigned worker reports done/needs_input/failed and gets a compact receipt), or 'control' (approve/skip_verify [human only], answer/retry/pause/resume/cancel [origin/parent-origin/human], or renew_lease [worker/origin/human])."
+        description = "Manage multi-peer Goal DAGs (timestamps in Unix ms): operation='create' (submit DAG with blocked_by, optional parent_goal_id/parent_task_id, lock_key, verify_cmd, loop), 'get'/'list' (inspect by goal_id/room_id with optional compact=true, or list summaries), 'report' (assigned worker reports done/continue with handoff/needs_input/failed and gets a compact receipt), or 'control' (approve/skip_verify [human only], answer/retry/pause/resume/cancel [origin/parent-origin/human], or renew_lease [worker/origin/human])."
     )]
     pub async fn flock_goal(
         &self,
@@ -2670,6 +2700,7 @@ impl FlockMcpServer {
                             .unwrap_or(t.key.trim())
                             .to_string();
                         GoalTaskInput {
+                            loop_config: t.loop_config,
                             key: t.key,
                             title: fallback_title,
                             instruction: t.instruction,
@@ -2804,14 +2835,15 @@ impl FlockMcpServer {
                                 )
                             })
                             .map(|t| {
-                                json!({
+                                let value = json!({
                                     "task_id": t.id,
                                     "key": t.key,
                                     "title": t.title,
                                     "status": t.status,
                                     "assignee_peer": t.assignee_peer,
                                     "question": t.question,
-                                })
+                                });
+                                crate::inbox::with_loop_progress(value, t)
                             })
                             .collect();
                         json!({
@@ -2847,7 +2879,7 @@ impl FlockMcpServer {
                     let owner = match self
                         .state
                         .store
-                        .get_goal_task(task_id)
+                        .get_goal_task(crate::goal::local_task_id(task_id))
                         .map_err(map_flock_err)?
                     {
                         Some(task) => Some(task.goal_id),
@@ -2870,6 +2902,7 @@ impl FlockMcpServer {
                     .ok_or_else(|| ErrorData::invalid_params("report requires status", None))?
                     .into_task_status();
                 let req = GoalTaskReportRequest {
+                    handoff: params.handoff,
                     status,
                     summary: params.summary,
                     question: params.question,
@@ -2884,7 +2917,7 @@ impl FlockMcpServer {
                     .iter()
                     .filter(|t| t.status == GoalTaskStatus::Done)
                     .count();
-                let reported_task = detail.tasks.iter().find(|t| t.id == task_id);
+                let reported_task = detail.tasks.iter().find(|t| t.id == task_id || t.id == crate::goal::local_task_id(task_id));
                 json_result(json!({
                     "ok": true,
                     "goal": {
@@ -2897,6 +2930,7 @@ impl FlockMcpServer {
                         "id": t.id,
                         "key": t.key,
                         "status": t.status,
+                        "loop_phase": t.loop_state.as_ref().map(|r| r.phase),
                         "completion_source": t.completion_source,
                         "summary": t.summary,
                         "verify_output": t.verify_output,
@@ -3289,7 +3323,7 @@ fn compact_goal_detail_json(detail: &flock_core::GoalDetail) -> Value {
         .tasks
         .iter()
         .map(|t| {
-            json!({
+            let value = json!({
                 "id": t.id,
                 "key": t.key,
                 "title": t.title,
@@ -3306,7 +3340,8 @@ fn compact_goal_detail_json(detail: &flock_core::GoalDetail) -> Value {
                 "worker_session_id": t.worker_session_id,
                 "lease_expires_at": t.lease_expires_at,
                 "updated_at": t.updated_at,
-            })
+            });
+            crate::inbox::with_loop_progress(value, t)
         })
         .collect();
     json!({
@@ -3524,6 +3559,26 @@ async fn resolve_latest_antigravity_session(
 mod tests {
     use super::*;
     use rmcp::ServerHandler;
+
+    #[tokio::test]
+    async fn compact_goal_includes_loop_progress_without_worker_context() {
+        let state = crate::HubState::new(flock_store::FlockStore::open_in_memory().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let request = serde_json::from_value(json!({
+            "title":"test", "description":"check", "workspace_path":dir.path(),
+            "tasks":[{"key":"step","assignee_peer":"codex","instruction":"inspect",
+                      "loop":{"enabled":true,"max_rounds":4}}]
+        })).unwrap();
+        let detail = crate::goal::validate_and_create_goal(
+            &state, &crate::goal::CallerIdentity::Human, request
+        ).await.unwrap();
+        let compact = compact_goal_detail_json(&detail);
+        let progress = &compact["tasks"][0]["loop"];
+        assert_eq!(progress["max_rounds"], 4);
+        assert_eq!(progress["completed_rounds"], 0);
+        assert!(progress.get("trajectory").is_none());
+        assert!(progress.get("handoff").is_none());
+    }
 
     #[test]
     fn sessiongraph_params_forwards_all_v5_fields_to_query() {

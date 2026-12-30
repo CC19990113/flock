@@ -666,7 +666,31 @@ export interface Goal {
   updated_at: number;
 }
 
+export interface GoalLoopConfig {
+  enabled: boolean;
+  max_rounds?: number;
+  max_duration_secs?: number;
+  max_stagnant_rounds?: number;
+  max_handoff_chars?: number;
+  fresh_session?: boolean;
+  stop_file?: string | null;
+  rotation?: { peer: string; role?: string; model?: string }[];
+}
+
+export interface GoalLoopState extends Required<GoalLoopConfig> {
+  phase: "executing" | "settling" | "awaiting_worker" | "verifying" | "stopped";
+  completed_rounds: number;
+  extra_rounds: number;
+  extra_seconds: number;
+  deadline?: number | null;
+  handoff?: string | null;
+  trajectory: string[];
+  stop_reason?: string | null;
+  stagnant_cycles: number;
+}
+
 export interface GoalTask {
+  loop?: GoalLoopState;
   id: string;
   goal_id: string;
   key: string;
@@ -733,6 +757,7 @@ export interface GoalAttentionPayload {
 }
 
 export interface GoalTaskInput {
+  loop?: GoalLoopConfig;
   key: string;
   title: string;
   instruction: string;

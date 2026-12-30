@@ -353,7 +353,36 @@ function GoalConfirmation({
   );
 }
 
+function LoopDetails({ task, zh }: { task: GoalTask; zh: boolean }) {
+  const run = task.loop;
+  if (!run) return null;
+  const limit = run.max_rounds + (run.extra_rounds ?? 0);
+  const rotation = run.rotation.map((slot) =>
+    [slot.peer, slot.role, slot.model].filter(Boolean).join(" · ")
+  ).join(" → ");
+  return (
+    <div className="my-1 grid gap-1 break-words text-xs">
+      <strong>
+        Loop · {run.completed_rounds}/{limit} {zh ? "轮已完成" : "rounds completed"} · {run.max_duration_secs + (run.extra_seconds ?? 0)}s
+        {" · "}{run.stop_reason || (task.status === "running" ? run.phase : task.status)}
+      </strong>
+      <span>{rotation || task.assignee_peer} · {run.fresh_session ? (zh ? "新会话" : "New session") : (zh ? "沿用会话" : "Reuse session")}</span>
+      <span>{zh ? "停滞上限" : "Stagnant cycles"} {run.stagnant_cycles}/{run.max_stagnant_rounds} · {zh ? "交接字数" : "Handoff limit"} {run.max_handoff_chars}</span>
+      {run.stop_file && <code>stop_file = {run.stop_file}</code>}
+      {run.deadline && task.status === "running" && <span>{zh ? "截止时间" : "Deadline"} {new Date(run.deadline).toLocaleString()}</span>}
+      {(run.handoff || run.trajectory.length > 0) && (
+        <details>
+          <summary className="cursor-pointer">{zh ? "轮次记录与最新交接" : "History and latest handoff"}</summary>
+          <pre className="max-h-48 overflow-auto whitespace-pre-wrap">{run.trajectory.join("\n")}{"\n"}{run.handoff}</pre>
+        </details>
+      )}
+    </div>
+  );
+}
+
 interface DraftTask {
+  loop?: GoalTaskInput["loop"];
+  rotation?: string;
   id: string;
   key: string;
   title: string;
@@ -580,7 +609,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
   // The attention panel accepts answers for every goal, including unselected ones.
   useEffect(() => {
     const waiting = new Set(
-      attentionItems.filter((item) => item.kind === "needs_input").map((item) => item.key)
+      attentionItems.filter((item) => item.kind === "needs_input" || item.task?.loop).map((item) => item.key)
     );
     setAnswerDrafts((current) => {
       const next = Object.fromEntries(
@@ -715,6 +744,26 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
     );
   }
 
+  function retryGuidance(task: GoalTask, key: string) {
+    if (!task.loop) return null;
+    return (
+      <label className="grid w-full gap-1 text-xs">
+        <span>{zh ? "重试后清空停滞记录，追加" : "Retry resets stagnation and adds"} {task.loop.max_rounds} {zh ? "轮" : "rounds"} + {task.loop.max_duration_secs}s</span>
+        <Textarea
+          value={answerDrafts[key] || ""}
+          onChange={(e) => setAnswerDrafts((prev) => ({ ...prev, [key]: e.target.value }))}
+          placeholder={zh ? "补充指令（可选）" : "Additional instructions (optional)"}
+          className="min-h-14 text-xs"
+        />
+      </label>
+    );
+  }
+
+  function changeLoop(row: DraftTask, values: Partial<GoalTaskInput["loop"]>) {
+    setDraftTasks((prev) => prev.map((item) => item.id === row.id
+      ? { ...item, loop: { enabled: true, ...item.loop, ...values } } : item));
+  }
+
   function resetCreateDialog() {
     setDraftTitle("");
     setDraftDesc("");
@@ -771,6 +820,17 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
         ...(row.workspace_path.trim() ? { workspace_path: row.workspace_path.trim() } : {}),
         ...(row.model.trim() ? { model: row.model.trim() } : {}),
       };
+      if (row.loop?.enabled) {
+        const rotation = (row.rotation || "").split("\n").filter((line) => line.trim()).map((line) => {
+          const [peer, role, model, ...extra] = line.split("|").map((s) => s.trim());
+          return { peer: extra.length ? "" : peer, role, model: model || undefined };
+        });
+        if (rotation.some((slot) => !slot.peer)) {
+          setCreateError(zh ? "轮转格式为 peer | 角色 | 模型，每行一个" : "Use peer | role | model, one per line");
+          return;
+        }
+        taskInput.loop = { ...row.loop, rotation };
+      }
       prepared.push(taskInput);
     }
     if (!prepared.length) {
@@ -950,13 +1010,14 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                         </div>
                         <div className="flex flex-col gap-1">
                           {detail.tasks
-                            .filter((tk) => tk?.verify_cmd)
+                            .filter((tk) => tk?.verify_cmd || tk?.loop)
                             .map((tk) => (
                               <div
                                 key={tk.id}
                                 className="rounded-md bg-secondary/75 px-2.5 py-1 font-mono text-xs text-foreground"
                               >
-                                [{tk.key}] {tk.verify_cmd}
+                                [{tk.key}] {tk.verify_cmd || (zh ? "无验收命令" : "No verification command")}
+                                <LoopDetails task={tk} zh={zh} />
                               </div>
                             ))}
                         </div>
@@ -1056,6 +1117,8 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                           </pre>
                         )}
                         <div className="flex flex-wrap items-center gap-2">
+                          <LoopDetails task={task} zh={zh} />
+                          {task.loop && retryGuidance(task, item.key)}
                           {kind === "needs_review" && (
                             <Button
                               size="sm"
@@ -1081,6 +1144,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                               void runAction(item.key, detail.goal.id, {
                                 action: "retry",
                                 task_id: task.id,
+                                ...(task.loop ? { text: answerDrafts[item.key]?.trim() } : {}),
                               })
                             }
                           >
@@ -1585,6 +1649,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                               </span>
                             </span>
                           )}
+                          <LoopDetails task={task} zh={zh} />
                           {task.verify_cmd && (
                             <span
                               title={`${copy.verifyCmdLabel} (verify_cmd): ${task.verify_cmd}`}
@@ -1971,6 +2036,39 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                           className="h-8 font-mono text-xs"
                         />
                       </label>
+                      <fieldset className="grid gap-2 rounded-lg border p-3 text-xs sm:col-span-2 sm:grid-cols-2">
+                        <label className="flex items-center gap-2 sm:col-span-2">
+                          <input type="checkbox" checked={!!row.loop?.enabled} onChange={(e) => changeLoop(row, { enabled: e.target.checked })} />
+                          {zh ? "启用多轮执行（Loop）" : "Enable Loop"}
+                        </label>
+                        {row.loop?.enabled && <>
+                          {([
+                            ["max_rounds", zh ? "轮数上限" : "Max rounds", 20, 256],
+                            ["max_duration_secs", zh ? "时长上限（秒）" : "Time limit (seconds)", 7200, 86400],
+                            ["max_stagnant_rounds", zh ? "停滞周期上限" : "Stagnant cycles", 3, 256],
+                            ["max_handoff_chars", zh ? "交接字数上限" : "Handoff characters", 16384, 65536],
+                          ] as const).map(([field, label, fallback, max]) => (
+                            <label key={field} className="grid gap-1">{label}
+                              <Input type="number" min={1} max={max} required value={row.loop?.[field] ?? fallback}
+                                onChange={(e) => changeLoop(row, { [field]: Number(e.target.value) })} />
+                            </label>
+                          ))}
+                          <label className="grid gap-1">{zh ? "停止文件（相对路径）" : "Stop file (relative path)"}
+                            <Input value={row.loop.stop_file ?? ""} placeholder="STOP"
+                              onChange={(e) => changeLoop(row, { stop_file: e.target.value || undefined })} />
+                          </label>
+                          <label className="flex items-center gap-2">
+                            <input type="checkbox" checked={row.loop.fresh_session ?? true} onChange={(e) => changeLoop(row, { fresh_session: e.target.checked })} />
+                            {zh ? "每轮新建会话" : "New session each round"}
+                          </label>
+                          <label className="grid gap-1 sm:col-span-2">
+                            {zh ? "轮转（可选，每行填写 peer | 角色 | 模型）" : "Rotation (optional, one peer | role | model per line)"}
+                            <Textarea value={row.rotation ?? ""} placeholder={row.assignee_peer}
+                              onChange={(e) => setDraftTasks((prev) => prev.map((item) => item.id === row.id
+                                ? { ...item, rotation: e.target.value } : item))} />
+                          </label>
+                        </>}
+                      </fieldset>
                       <label className="flex flex-col gap-1 text-[11px] font-medium text-muted-foreground sm:col-span-2">
                         <span>{copy.taskInstructionLabel}</span>
                         <Textarea
@@ -2122,6 +2220,8 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                       </span>
                     </div>
                   )}
+                  <LoopDetails task={task} zh={zh} />
+                  {task.loop && (task.status === "failed" || task.status === "needs_review") && retryGuidance(task, answerKey)}
                   {task.verify_cmd && (
                     <div className="flex flex-col gap-1 rounded-lg bg-secondary/35 px-3 py-2">
                       <span className="text-muted-foreground">{copy.verifyCmdLabel}</span>
@@ -2247,6 +2347,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
                         void runAction(answerKey, selectedDetail.goal.id, {
                           action: "retry",
                           task_id: task.id,
+                          ...(task.loop ? { text: answerDrafts[answerKey]?.trim() } : {}),
                         })
                       }
                     >

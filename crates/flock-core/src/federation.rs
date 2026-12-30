@@ -1879,6 +1879,8 @@ pub struct FederationGoalDispatchRequest {
     pub prompt_text: String,
     pub lease_timeout_secs: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verify_cmd: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub projection: Option<crate::projection::ProjectionRef>,
@@ -1890,6 +1892,8 @@ pub struct FederationGoalAnswerRequest {
     pub task_id: String,
     pub target_peer_id: String,
     pub answer_text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_session_id: Option<String>,
 }

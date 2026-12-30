@@ -1524,6 +1524,8 @@ impl fmt::Display for GoalStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GoalTaskStatus {
+    /// Report-only action. Never persisted as a task status.
+    Continue,
     #[default]
     Pending,
     Running,
@@ -1537,6 +1539,7 @@ pub enum GoalTaskStatus {
 impl GoalTaskStatus {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Continue => "continue",
             Self::Pending => "pending",
             Self::Running => "running",
             Self::NeedsInput => "needs_input",
@@ -1549,6 +1552,7 @@ impl GoalTaskStatus {
 
     pub fn parse_str(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
+            "continue" => Some(Self::Continue),
             "pending" => Some(Self::Pending),
             "running" => Some(Self::Running),
             "needs_input" => Some(Self::NeedsInput),
@@ -1633,7 +1637,94 @@ pub struct Goal {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GoalLoopSlot {
+    pub peer: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GoalLoopConfig {
+    pub enabled: bool,
+    pub max_rounds: u32,
+    pub fresh_session: bool,
+    pub max_handoff_chars: usize,
+    pub max_duration_secs: u64,
+    pub max_stagnant_rounds: u32,
+    pub stop_file: Option<String>,
+    pub rotation: Vec<GoalLoopSlot>,
+}
+
+impl Default for GoalLoopConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_rounds: 20,
+            fresh_session: true,
+            max_handoff_chars: 16384,
+            max_duration_secs: 7200,
+            max_stagnant_rounds: 3,
+            stop_file: None,
+            rotation: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalLoopPhase {
+    #[default]
+    Executing,
+    Settling,
+    AwaitingWorker,
+    Verifying,
+    Stopped,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct GoalLoopState {
+    #[serde(flatten)]
+    pub config: GoalLoopConfig,
+    pub phase: GoalLoopPhase,
+    pub completed_rounds: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guidance: Option<String>,
+    #[serde(default)]
+    pub extra_rounds: u32,
+    #[serde(default)]
+    pub extra_seconds: u64,
+    pub started_at: Option<i64>,
+    pub deadline: Option<i64>,
+    pub handoff: Option<String>,
+    pub trajectory: Vec<String>,
+    pub stagnant_cycles: u32,
+    #[serde(default)]
+    pub cycle_samples: Vec<String>,
+    pub fingerprints: Vec<String>,
+    pub stop_reason: Option<String>,
+    pub report: Option<GoalTaskReportRequest>,
+    pub reported_at: Option<i64>,
+}
+
+impl GoalLoopState {
+    pub fn round_limit(&self) -> u32 {
+        self.config.max_rounds.saturating_add(self.extra_rounds)
+    }
+
+    pub fn slot(&self) -> Option<&GoalLoopSlot> {
+        let slots = &self.config.rotation;
+        slots.get(self.completed_rounds as usize % slots.len().max(1))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GoalTask {
+    #[serde(default, rename = "loop", skip_serializing_if = "Option::is_none")]
+    pub loop_state: Option<GoalLoopState>,
     pub id: String,
     pub goal_id: String,
     pub key: String,
@@ -1716,6 +1807,8 @@ pub struct GoalEventsPage {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GoalTaskInput {
+    #[serde(default, rename = "loop", skip_serializing_if = "Option::is_none")]
+    pub loop_config: Option<GoalLoopConfig>,
     pub key: String,
     #[serde(default)]
     pub title: String,
@@ -1770,6 +1863,8 @@ pub struct GoalControlRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GoalTaskReportRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<String>,
     pub status: GoalTaskStatus,
     #[serde(default)]
     pub summary: Option<String>,

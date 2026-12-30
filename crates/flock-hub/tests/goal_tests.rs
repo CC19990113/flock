@@ -29,6 +29,7 @@ fn task_in(
     verify_cmd: Option<&str>,
 ) -> GoalTaskInput {
     GoalTaskInput {
+        loop_config: None,
         key: key.to_string(),
         title: format!("Task {key}"),
         instruction: format!("Execute {key}"),
@@ -302,6 +303,7 @@ async fn verify_cmd_rce_gate_and_lock_free_execution() {
         &CallerIdentity::Peer("codex".into()), // alias codex -> chatgpt works!
         &claimed[0].1.id,
         GoalTaskReportRequest {
+            handoff: None,
             status: GoalTaskStatus::Done,
             summary: Some("Implemented".into()),
             question: None,
@@ -328,6 +330,7 @@ async fn verify_cmd_rce_gate_and_lock_free_execution() {
         &CallerIdentity::Peer("grok".into()),
         &claimed2[0].1.id,
         GoalTaskReportRequest {
+            handoff: None,
             status: GoalTaskStatus::Done,
             summary: Some("Done".into()),
             question: None,
@@ -410,6 +413,7 @@ async fn forget_to_report_fallback_and_authorization_guards() {
         &CallerIdentity::Peer("grok".into()),
         &t1_id,
         GoalTaskReportRequest {
+            handoff: None,
             status: GoalTaskStatus::Done,
             summary: Some("hijack".into()),
             question: None,
@@ -502,6 +506,7 @@ async fn forget_to_report_fallback_and_authorization_guards() {
         &CallerIdentity::Peer("dsh".into()),
         &claimed2[0].1.id,
         GoalTaskReportRequest {
+            handoff: None,
             status: GoalTaskStatus::Done,
             summary: Some("late".into()),
             question: None,
@@ -665,6 +670,7 @@ async fn skip_verify_strips_commands_and_completes_tasks_without_running_verify_
         &CallerIdentity::Peer("chatgpt".into()),
         &claimed[0].1.id,
         GoalTaskReportRequest {
+            handoff: None,
             status: GoalTaskStatus::Done,
             summary: Some("Task finished cleanly without verify_cmd".into()),
             question: None,
@@ -820,6 +826,7 @@ async fn fast_answer_waits_for_inflight_dispatch_session_binding() {
         &CallerIdentity::Peer("chatgpt".into()),
         &task_id,
         GoalTaskReportRequest {
+            handoff: None,
             status: GoalTaskStatus::NeedsInput,
             summary: None,
             question: Some("Continue?".into()),
@@ -1221,6 +1228,7 @@ async fn test_late_worker_report_recovers_premature_turn_end_needs_review() {
             parent_goal_id: None,
             parent_task_id: None,
             tasks: vec![GoalTaskInput {
+                loop_config: None,
                 key: "dsh_step".into(),
                 title: "DSH step".into(),
                 instruction: "Write file then report".into(),
@@ -1252,6 +1260,7 @@ async fn test_late_worker_report_recovers_premature_turn_end_needs_review() {
         &CallerIdentity::Peer("dsh".into()),
         &task_id,
         GoalTaskReportRequest {
+            handoff: None,
             status: GoalTaskStatus::Done,
             summary: Some("Actual completed summary".into()),
             question: None,
@@ -1530,6 +1539,7 @@ async fn completion_source_audit_human_override_summary_and_worker_lease_renewal
         &CallerIdentity::Peer("claude".into()),
         &t_rep_id,
         GoalTaskReportRequest {
+            handoff: None,
             status: GoalTaskStatus::Done,
             summary: Some("Implemented cleanly".into()),
             question: None,
@@ -1894,6 +1904,7 @@ async fn test_mcp_wait_inbox_goal_id_and_active_waiter_wakeup() {
         &CallerIdentity::Peer("claude".into()),
         &task_id,
         GoalTaskReportRequest {
+            handoff: None,
             status: GoalTaskStatus::Done,
             summary: Some("All done!".to_string()),
             question: None,
@@ -2133,6 +2144,7 @@ async fn local_goal_answer_slow_turn1_exit_does_not_fail_or_clobber_turn2() {
 
                 let report_req = if self.fail_first_attempt {
                     GoalTaskReportRequest {
+                        handoff: None,
                         status: GoalTaskStatus::Failed,
                         from_peer: Some("claude".into()),
                         session_id: None,
@@ -2141,6 +2153,7 @@ async fn local_goal_answer_slow_turn1_exit_does_not_fail_or_clobber_turn2() {
                     }
                 } else {
                     GoalTaskReportRequest {
+                        handoff: None,
                         status: GoalTaskStatus::NeedsInput,
                         from_peer: Some("claude".into()),
                         session_id: None,
@@ -2185,6 +2198,7 @@ async fn local_goal_answer_slow_turn1_exit_does_not_fail_or_clobber_turn2() {
                 &CallerIdentity::Peer("claude".into()),
                 &task_id,
                 GoalTaskReportRequest {
+                    handoff: None,
                     status: GoalTaskStatus::Done,
                     from_peer: Some("claude".into()),
                     session_id: None,
@@ -2618,6 +2632,7 @@ async fn retry_validates_before_aborting_live_dispatch_and_cross_goal_task() {
                     &CallerIdentity::Peer("claude".into()),
                     &tid,
                     GoalTaskReportRequest {
+                        handoff: None,
                         status: GoalTaskStatus::Done,
                         from_peer: Some("claude".into()),
                         session_id: Some("live-sess-1".into()),

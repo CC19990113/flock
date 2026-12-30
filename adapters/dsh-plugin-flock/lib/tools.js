@@ -1430,7 +1430,7 @@ export function createFlockToolDefinitions(options = {}) {
     };
     const goalTool = {
         name: 'flock_goal',
-        description: 'Manage multi-peer Goal DAGs: operation="create" (submit flat DAG of tasks with blocked_by, optional lock_key & verify_cmd), "get" (inspect a goal by goal_id/room_id or list compact status), "report" (assigned worker reports done/needs_input/failed), or "control" (origin/human runs approve/skip_verify/answer/retry/pause/resume/cancel; approve and skip_verify require human/admin).',
+        description: 'Manage multi-peer Goal DAGs: operation="create" (submit flat DAG of tasks with blocked_by, optional lock_key & verify_cmd), "get" (inspect a goal by goal_id/room_id or list compact status), "report" (assigned worker reports done/continue with handoff/needs_input/failed), or "control" (origin/human runs approve/skip_verify/answer/retry/pause/resume/cancel; approve and skip_verify require human/admin).',
         parameters: {
             type: 'object',
             properties: {
@@ -1453,7 +1453,7 @@ export function createFlockToolDefinitions(options = {}) {
                 parent_task_id: { type: 'string', description: 'Optional parent task ID when creating a nested child goal (auto-resolves parent_goal_id and guards against lock deadlocks).' },
                 tasks: {
                     type: 'array',
-                    description: 'Inline DAG tasks array (for create). Each item accepts key, title, instruction, assignee_peer, and optional blocked_by, lock_key, verify_cmd, per-task workspace_path, and projection ({ projection_id, base_revision }).',
+                    description: 'Inline DAG tasks array (for create). Each item accepts key, title, instruction, assignee_peer, and optional blocked_by, lock_key, verify_cmd, loop ({ enabled, max_rounds, fresh_session, max_handoff_chars, max_duration_secs, max_stagnant_rounds, stop_file, rotation: [{peer, role, model}] }), per-task workspace_path, and projection ({ projection_id, base_revision }).',
                     items: { type: 'object', additionalProperties: true },
                 },
                 goal_id: { type: 'string', description: 'Goal ID (for get or control).' },
@@ -1468,9 +1468,10 @@ export function createFlockToolDefinitions(options = {}) {
                 task_id: { type: 'string', description: 'Task ID (for report, control answer/retry, or task approve).' },
                 status: {
                     type: 'string',
-                    enum: ['done', 'needs_input', 'failed'],
+                    enum: ['done', 'continue', 'needs_input', 'failed'],
                     description: 'Worker report status (for report).',
                 },
+                handoff: { type: 'string', description: 'Required for continue. End the turn immediately after reporting.' },
                 summary: { type: 'string', description: 'Concise delivery summary (for report).' },
                 question: { type: 'string', description: 'Clarification question (for report needs_input).' },
             },
@@ -1564,6 +1565,9 @@ export function createFlockToolDefinitions(options = {}) {
                     status,
                     from_peer: peerId,
                     ...(fromSession !== undefined ? { session_id: fromSession } : {}),
+                    ...(readOptionalTrimmedString(args.handoff) !== undefined
+                        ? { handoff: readOptionalTrimmedString(args.handoff) }
+                        : {}),
                     ...(readOptionalTrimmedString(args.summary) !== undefined
                         ? { summary: readOptionalTrimmedString(args.summary) }
                         : {}),

@@ -1024,6 +1024,7 @@ async fn cross_machine_goal_dag_lifecycle_needs_input_answer_cancel_and_verify_g
             parent_goal_id: None,
             parent_task_id: None,
             tasks: vec![GoalTaskInput {
+                loop_config: None,
                 key: "build_win".into(),
                 title: "Build Windows binary".into(),
                 instruction: "Run build in remote win_repo".into(),
@@ -1066,6 +1067,7 @@ async fn cross_machine_goal_dag_lifecycle_needs_input_answer_cancel_and_verify_g
         ))
         .bearer_auth(&node_win.peer_token)
         .json(&GoalTaskReportRequest {
+            handoff: None,
             status: GoalTaskStatus::NeedsInput,
             from_peer: Some("dsh".into()),
             session_id: None,
@@ -1142,6 +1144,7 @@ async fn cross_machine_goal_dag_lifecycle_needs_input_answer_cancel_and_verify_g
         ))
         .bearer_auth(&node_win.peer_token)
         .json(&GoalTaskReportRequest {
+            handoff: None,
             status: GoalTaskStatus::Done,
             from_peer: Some("dsh".into()),
             session_id: None,
@@ -1184,6 +1187,7 @@ async fn cross_machine_goal_dag_lifecycle_needs_input_answer_cancel_and_verify_g
             parent_goal_id: None,
             parent_task_id: None,
             tasks: vec![GoalTaskInput {
+                loop_config: None,
                 key: "vtask".into(),
                 title: "Verify remote".into(),
                 instruction: "Run".into(),
@@ -1262,6 +1266,7 @@ async fn cross_machine_goal_dag_lifecycle_needs_input_answer_cancel_and_verify_g
             parent_goal_id: None,
             parent_task_id: None,
             tasks: vec![GoalTaskInput {
+                loop_config: None,
                 key: "ctask".into(),
                 title: "Long task".into(),
                 instruction: "Take time".into(),
@@ -1755,6 +1760,7 @@ async fn remote_cli_turn_finished_executes_verify_cmd_on_worker_not_origin() {
             parent_goal_id: None,
             parent_task_id: None,
             tasks: vec![GoalTaskInput {
+                loop_config: None,
                 key: "vtask".into(),
                 title: "Check WIN_ONLY.txt".into(),
                 instruction: "Finish turn directly without flock_goal(report)".into(),
@@ -1842,6 +1848,7 @@ async fn remote_cli_turn_finished_executes_verify_cmd_on_worker_not_origin() {
             parent_goal_id: None,
             parent_task_id: None,
             tasks: vec![GoalTaskInput {
+                loop_config: None,
                 key: "vguard".into(),
                 title: "Guard check".into(),
                 instruction: "Run guard".into(),
@@ -2864,6 +2871,7 @@ async fn federated_cli_needs_input_answer_preserves_inbound_task() {
                     ))
                     .bearer_auth(&self.peer_token)
                     .json(&GoalTaskReportRequest {
+                        handoff: None,
                         status: GoalTaskStatus::NeedsInput,
                         from_peer: Some("claude".into()),
                         session_id: Some("claude-cli-sess-1".into()),
@@ -2882,6 +2890,7 @@ async fn federated_cli_needs_input_answer_preserves_inbound_task() {
                     ))
                     .bearer_auth(&self.peer_token)
                     .json(&GoalTaskReportRequest {
+                        handoff: None,
                         status: GoalTaskStatus::Done,
                         from_peer: Some("claude".into()),
                         session_id: Some("claude-cli-sess-1".into()),
@@ -3036,6 +3045,7 @@ async fn federated_cli_needs_input_answer_preserves_inbound_task() {
             parent_goal_id: None,
             parent_task_id: None,
             tasks: vec![GoalTaskInput {
+                loop_config: None,
                 key: "cli_ask".into(),
                 title: "Ask and resume".into(),
                 instruction: "Ask once via needs_input then complete after answer".into(),
@@ -3581,6 +3591,7 @@ async fn push_event_rpc_acks_when_outbound_disabled_and_remote_rpc_error_not_rep
             &remote_peer,
             "gtask-explicit-remote-err",
             "hi",
+            None,
             None,
         )
         .await
@@ -4819,6 +4830,7 @@ async fn federated_goal_answer_rapid_reply_waits_for_inflight_cli_turn_and_resum
                     .post(format!("{base_url}/api/v1/goals/tasks/{resolved_task_id}/report"))
                     .bearer_auth(&self.peer_token)
                     .json(&GoalTaskReportRequest {
+                        handoff: None,
                         status: GoalTaskStatus::NeedsInput,
                         from_peer: Some("claude".into()),
                         session_id: None,
@@ -4856,6 +4868,7 @@ async fn federated_goal_answer_rapid_reply_waits_for_inflight_cli_turn_and_resum
                 .post(format!("{base_url}/api/v1/goals/tasks/{resolved_task_id}/report"))
                 .bearer_auth(&self.peer_token)
                 .json(&GoalTaskReportRequest {
+                    handoff: None,
                     status: GoalTaskStatus::Done,
                     from_peer: Some("claude".into()),
                     session_id: None,
@@ -5020,6 +5033,7 @@ async fn federated_goal_answer_rapid_reply_waits_for_inflight_cli_turn_and_resum
             parent_task_id: None,
             tasks: vec![
                 GoalTaskInput {
+                    loop_config: None,
                     key: "t1".into(),
                     title: "Ask and resume".into(),
                     instruction: "Ask then finish".into(),
@@ -5032,6 +5046,7 @@ async fn federated_goal_answer_rapid_reply_waits_for_inflight_cli_turn_and_resum
                     projection: None,
                 },
                 GoalTaskInput {
+                    loop_config: None,
                     key: "t2".into(),
                     title: "Downstream task".into(),
                     instruction: "Run after t1".into(),
@@ -5261,6 +5276,7 @@ async fn federated_goal_answer_survives_turn1_post_report_exit_error_and_grace_t
                     .post(format!("{base_url}/api/v1/goals/tasks/{resolved_task_id}/report"))
                     .bearer_auth(&self.peer_token)
                     .json(&GoalTaskReportRequest {
+                        handoff: None,
                         status: GoalTaskStatus::NeedsInput,
                         from_peer: Some("claude".into()),
                         session_id: None,
@@ -5293,6 +5309,7 @@ async fn federated_goal_answer_survives_turn1_post_report_exit_error_and_grace_t
                 .post(format!("{base_url}/api/v1/goals/tasks/{resolved_task_id}/report"))
                 .bearer_auth(&self.peer_token)
                 .json(&GoalTaskReportRequest {
+                    handoff: None,
                     status: GoalTaskStatus::Done,
                     from_peer: Some("claude".into()),
                     session_id: None,
@@ -5463,6 +5480,7 @@ async fn federated_goal_answer_survives_turn1_post_report_exit_error_and_grace_t
                 parent_goal_id: None,
                 parent_task_id: None,
                 tasks: vec![GoalTaskInput {
+                    loop_config: None,
                     key: "t1".into(),
                     title: "Edge task".into(),
                     instruction: "Ask then resume".into(),
@@ -5632,6 +5650,7 @@ async fn federated_goal_cancel_during_answer_handoff_aborts_both_turns() {
                 .post(format!("{base_url}/api/v1/goals/tasks/{resolved_task_id}/report"))
                 .bearer_auth(&self.peer_token)
                 .json(&GoalTaskReportRequest {
+                    handoff: None,
                     status: GoalTaskStatus::NeedsInput,
                     from_peer: Some("claude".into()),
                     session_id: None,
@@ -5784,6 +5803,7 @@ async fn federated_goal_cancel_during_answer_handoff_aborts_both_turns() {
             parent_goal_id: None,
             parent_task_id: None,
             tasks: vec![GoalTaskInput {
+                loop_config: None,
                 key: "t1".into(),
                 title: "Cancel target".into(),
                 instruction: "Report needs_input and wait".into(),
@@ -5988,6 +6008,7 @@ async fn federated_goal_retry_resets_stale_worker_session_id_and_avoids_busy_col
                     .post(format!("{base_url}/api/v1/goals/tasks/{resolved_task_id}/report"))
                     .bearer_auth(&self.peer_token)
                     .json(&GoalTaskReportRequest {
+                        handoff: None,
                         status: GoalTaskStatus::Failed,
                         from_peer: Some("claude".into()),
                         session_id: None,
@@ -6033,6 +6054,7 @@ async fn federated_goal_retry_resets_stale_worker_session_id_and_avoids_busy_col
                 .post(format!("{base_url}/api/v1/goals/tasks/{resolved_task_id}/report"))
                 .bearer_auth(&self.peer_token)
                 .json(&GoalTaskReportRequest {
+                    handoff: None,
                     status: GoalTaskStatus::Done,
                     from_peer: Some("claude".into()),
                     session_id: None,
@@ -6187,6 +6209,7 @@ async fn federated_goal_retry_resets_stale_worker_session_id_and_avoids_busy_col
             parent_goal_id: None,
             parent_task_id: None,
             tasks: vec![GoalTaskInput {
+                loop_config: None,
                 key: "t1".into(),
                 title: "Fail then retry".into(),
                 instruction: "Fail once then succeed".into(),
@@ -6350,6 +6373,7 @@ async fn federated_goal_dsh_rapid_answer_waits_for_session_idle() {
                         .post(format!("{base_url}/api/v1/goals/tasks/{resolved_task_id}/report"))
                         .bearer_auth(&peer_token)
                         .json(&GoalTaskReportRequest {
+                            handoff: None,
                             status: GoalTaskStatus::NeedsInput,
                             from_peer: Some("dsh".into()),
                             session_id: Some("dsh-sess-1".into()),
@@ -6397,6 +6421,7 @@ async fn federated_goal_dsh_rapid_answer_waits_for_session_idle() {
                 .post(format!("{base_url}/api/v1/goals/tasks/{resolved_task_id}/report"))
                 .bearer_auth(&self.peer_token)
                 .json(&GoalTaskReportRequest {
+                    handoff: None,
                     status: GoalTaskStatus::Done,
                     from_peer: Some("dsh".into()),
                     session_id: Some("dsh-sess-1".into()),
@@ -6552,6 +6577,7 @@ async fn federated_goal_dsh_rapid_answer_waits_for_session_idle() {
             parent_goal_id: None,
             parent_task_id: None,
             tasks: vec![GoalTaskInput {
+                loop_config: None,
                 key: "t1".into(),
                 title: "DSH task".into(),
                 instruction: "Ask then finish".into(),
@@ -6714,6 +6740,7 @@ async fn federated_goal_answer_rejects_premature_and_duplicate_without_breaking_
                     .post(format!("{base_url}/api/v1/goals/tasks/{resolved_task_id}/report"))
                     .bearer_auth(&self.peer_token)
                     .json(&GoalTaskReportRequest {
+                        handoff: None,
                         status: GoalTaskStatus::NeedsInput,
                         from_peer: Some("claude".into()),
                         session_id: Some("cli-multi-1".into()),
@@ -6741,6 +6768,7 @@ async fn federated_goal_answer_rejects_premature_and_duplicate_without_breaking_
                     .post(format!("{base_url}/api/v1/goals/tasks/{resolved_task_id}/report"))
                     .bearer_auth(&self.peer_token)
                     .json(&GoalTaskReportRequest {
+                        handoff: None,
                         status: GoalTaskStatus::NeedsInput,
                         from_peer: Some("claude".into()),
                         session_id: Some("cli-multi-1".into()),
@@ -6766,6 +6794,7 @@ async fn federated_goal_answer_rejects_premature_and_duplicate_without_breaking_
                 .post(format!("{base_url}/api/v1/goals/tasks/{resolved_task_id}/report"))
                 .bearer_auth(&self.peer_token)
                 .json(&GoalTaskReportRequest {
+                    handoff: None,
                     status: GoalTaskStatus::Done,
                     from_peer: Some("claude".into()),
                     session_id: Some("cli-multi-1".into()),
@@ -6908,6 +6937,7 @@ async fn federated_goal_answer_rejects_premature_and_duplicate_without_breaking_
             parent_goal_id: None,
             parent_task_id: None,
             tasks: vec![GoalTaskInput {
+                loop_config: None,
                 key: "t1".into(),
                 title: "Multi-round".into(),
                 instruction: "Ask twice".into(),
@@ -6942,6 +6972,7 @@ async fn federated_goal_answer_rejects_premature_and_duplicate_without_breaking_
             task_id: task_id.clone(),
             target_peer_id: "claude".into(),
             answer_text: "Too early".into(),
+            model: None,
             worker_session_id: None,
         })
         .send()
@@ -7005,6 +7036,7 @@ async fn federated_goal_answer_rejects_premature_and_duplicate_without_breaking_
             task_id: task_id.clone(),
             target_peer_id: "claude".into(),
             answer_text: "Duplicate round 1 answer".into(),
+            model: None,
             worker_session_id: Some("cli-multi-1".into()),
         })
         .send()
@@ -7176,6 +7208,7 @@ async fn inbound_dispatch_aborts_prior_turn_before_upsert_and_guards_stale_repor
         .unwrap();
 
     let req1 = FederationGoalDispatchRequest {
+        model: None,
         origin_node_id: "origin-1".into(),
         origin_goal_id: "goal-1".into(),
         origin_room_id: "room-1".into(),
@@ -7243,6 +7276,7 @@ async fn inbound_dispatch_aborts_prior_turn_before_upsert_and_guards_stale_repor
         &flock_hub::goal::CallerIdentity::Peer("claude".into()),
         &stale_snapshot,
         GoalTaskReportRequest {
+            handoff: None,
             status: GoalTaskStatus::Done,
             from_peer: Some("claude".into()),
             session_id: Some("sess-1".into()),
@@ -7670,6 +7704,7 @@ async fn inbound_dsh_cli_only_skips_30s_idle_wait() {
 
     let started = std::time::Instant::now();
     let req = FederationGoalDispatchRequest {
+        model: None,
         origin_node_id: "origin-1".into(),
         origin_goal_id: "goal-1".into(),
         origin_room_id: "room-1".into(),
@@ -8249,6 +8284,7 @@ async fn iroh_federation_goal_needs_input_answer_e2e() {
             callback_mode: Default::default(),
             lease_timeout_secs: Some(120),
             tasks: vec![GoalTaskInput {
+                loop_config: None,
                 key: "t_win".into(),
                 title: "Win Iroh Task".into(),
                 instruction: "Ask for secret code then finish".into(),
@@ -8286,6 +8322,7 @@ async fn iroh_federation_goal_needs_input_answer_e2e() {
         ))
         .bearer_auth(&node_win.peer_token)
         .json(&GoalTaskReportRequest {
+            handoff: None,
             status: GoalTaskStatus::NeedsInput,
             summary: None,
             question: Some("What is the iroh code?".into()),
@@ -8349,6 +8386,7 @@ async fn iroh_federation_goal_needs_input_answer_e2e() {
     ))
     .bearer_auth(&node_win.peer_token)
     .json(&GoalTaskReportRequest {
+        handoff: None,
         status: GoalTaskStatus::Done,
         summary: Some("DONE_WITH_IROH-PASS-42".into()),
         question: None,

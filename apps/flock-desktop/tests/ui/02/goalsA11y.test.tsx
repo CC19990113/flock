@@ -86,6 +86,31 @@ it("labels the answer and sends only an unconsumed non-repeating shortcut", asyn
   expect(ui.control).toHaveBeenCalledExactlyOnceWith(goal.goal.id, { action: "answer", task_id: task.id, text: "classic" });
 });
 
+it("shows loop evidence and submits human retry instructions with the original task id", async () => {
+  const ui = await setup();
+  await ui.show([{ ...active, tasks: [{
+    ...task, status: "needs_review", question: undefined,
+    loop: {
+      enabled: true, phase: "stopped", completed_rounds: 4, max_rounds: 4, extra_rounds: 0,
+      max_duration_secs: 300, extra_seconds: 0, stagnant_cycles: 1, max_stagnant_rounds: 2,
+      stop_reason: "budget_rounds", fresh_session: true, max_handoff_chars: 2000,
+      stop_file: "STOP", rotation: [{ peer: "observer", role: "review", model: "review-model" }],
+      trajectory: ["4 observer exit=1"], handoff: "Check missing file",
+    },
+  }] }]);
+  for (const text of ["4/4", "budget_rounds", "review-model", "Check missing file", "4 rounds + 300s"]) {
+    expect(ui.container.textContent).toContain(text);
+  }
+  const guidance = ui.nodes("textarea").find(n => n.attrs.get("placeholder") === "Additional instructions (optional)")!;
+  guidance.value = "Check the fixtures";
+  await ui.fire(guidance, "input");
+  const retry = ui.nodes("button").find(n => n.textContent.trim().startsWith("Retry"))!;
+  await ui.fire(retry, "click");
+  expect(ui.control).toHaveBeenCalledExactlyOnceWith(goal.goal.id, {
+    action: "retry", task_id: task.id, text: "Check the fixtures",
+  });
+});
+
 it("traps both Tab directions, roves nodes and clears the DAG search before restoring its toggle", async () => {
   const ui = await setup();
   const toggle = () => ui.container.querySelector(".goal-dag-toggle")!;

@@ -49,6 +49,7 @@ flowchart LR
 ![多端 Agent 自主互调协作环：发光流体鸟在各个编码终端节点之间传递消息与协同工作](./docs/assets/02-agents-calling.webp)
 
 ### 2. 确定性长期目标编排（Goal DAG）
+- **[多轮任务（Loop）](./docs/goal-loop.md)** 支持在一个节点内交接、轮换角色和独立验收。由 Peer 创建的 Loop 均需人工审批。
 - **零额外规划模型**：任何一端都能作为 `origin_peer` 提交 `blocked_by` 依赖图；跨目标原子锁（`goal_locks`）确保同工作区串行、异工作区并行。
 - **可控长跑机制**：支持父子嵌套 Goal、`needs_input` 人工答复精准续跑原 Worker 会话、`renew_lease` 续租与失败 `retry`。
 - **人类专属命令审批门禁**：非人类发起且包含 `verify_cmd` 的目标自动停在 `pending_approval`，仅限人类在桌面端或 CLI 审批（支持 `--skip-verify` 拒绝命令、仅跑任务），防止 Peer 伪造自批。
