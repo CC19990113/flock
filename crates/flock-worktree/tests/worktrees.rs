@@ -389,7 +389,9 @@ fn removal_uses_recorded_base_and_respects_keep_branch() {
 fn gc_dry_run_preserves_entries_and_real_run_prunes_only_eligible_trees() {
     let repo = Repo::new();
     let root = &repo.root;
-    let clean = create_worktree(repo.request("clean")).unwrap();
+    let mut request = repo.request("clean");
+    request.ttl_secs = Some(0);
+    let clean = create_worktree(request).unwrap();
     let dirty = create_worktree(repo.request("dirty")).unwrap();
     fs::write(dirty.path.join("untracked"), "private").unwrap();
     let stale = create_worktree(repo.request("stale")).unwrap();
@@ -438,10 +440,10 @@ fn gc_combines_recorded_ttl_request_override_and_merged_only() {
     let merged = gc_worktrees(Some(root), true, Some(0), true).unwrap();
     assert_eq!(merged.would_remove, std::slice::from_ref(&fresh.path));
     let pending = gc_worktrees(Some(root), true, Some(u64::MAX), false).unwrap();
-    assert_eq!(pending.would_remove, std::slice::from_ref(&fresh.path));
+    assert!(pending.would_remove.is_empty());
     let result = gc_worktrees(Some(root), false, None, false).unwrap();
-    assert_eq!(result.removed.len(), 2);
-    assert!(!expired.path.exists() && !fresh.path.exists());
+    assert_eq!(result.removed, vec![expired.path.clone()]);
+    assert!(!expired.path.exists() && fresh.path.exists());
     assert_eq!(
         git(root, &["show", &format!("{}:unique", expired.branch)]),
         "work"
@@ -541,7 +543,7 @@ fn gc_recognizes_an_equivalent_prefix_but_rejects_different_paths() {
     wt.path = repo.root.clone();
     fs::write(&metadata, serde_json::to_vec(&wt).unwrap()).unwrap();
     assert!(
-        gc_worktrees(Some(&repo.root), true, None, false)
+        gc_worktrees(Some(&repo.root), true, Some(0), false)
             .unwrap()
             .would_remove
             .is_empty()
@@ -549,7 +551,7 @@ fn gc_recognizes_an_equivalent_prefix_but_rejects_different_paths() {
     wt.path = alias.join("prefix");
     fs::write(&metadata, serde_json::to_vec(&wt).unwrap()).unwrap();
     assert_eq!(
-        gc_worktrees(Some(&repo.root), false, None, false)
+        gc_worktrees(Some(&repo.root), false, Some(0), false)
             .unwrap()
             .removed
             .len(),
@@ -577,4 +579,79 @@ fn merge_conflict_on_inactive_target_cleans_up_scratch_checkout() {
         git(&repo.root, &["rev-parse", "release"]),
         git(&repo.root, &["rev-parse", "HEAD"])
     );
+}
+
+#[test]
+fn mutations_refuse_a_switched_checkout_even_with_force() {
+    let repo = Repo::new();
+    let wt = create_worktree(repo.request("original")).unwrap();
+    git(&wt.path, &["switch", "-c", "manual-topic"]);
+    fs::write(wt.path.join("new"), "other work").unwrap();
+    commit(&wt.path, "different branch");
+    assert!(merge_worktree(&wt.path, "main", true).is_err());
+    assert!(!repo.root.join("new").exists());
+    assert!(remove_worktree(&wt.path, true, false).is_err());
+    assert!(wt.path.exists());
+}
+
+#[test]
+fn pending_merge_is_not_a_clean_worktree() {
+    let repo = Repo::new();
+    let wt = create_worktree(repo.request("pending")).unwrap();
+    git(&repo.root, &["commit", "--allow-empty", "-m", "empty"]);
+    git(&wt.path, &["merge", "--no-commit", "--no-ff", "main"]);
+    assert!(inspect_worktree(&wt.path, None).unwrap().dirty);
+    assert!(remove_worktree(&wt.path, false, false).is_err());
+    assert!(
+        gc_worktrees(Some(&repo.root), true, Some(0), false)
+            .unwrap()
+            .would_remove
+            .is_empty()
+    );
+}
+
+#[test]
+fn gc_respects_fresh_checkouts_and_preserves_expired_unmerged_branches() {
+    let repo = Repo::new();
+    let wt = create_worktree(repo.request("in-use")).unwrap();
+    let collect = |ttl, dry_run| gc_worktrees(Some(&repo.root), dry_run, ttl, false).unwrap();
+    assert!(collect(None, true).would_remove.is_empty());
+    assert!(collect(Some(86400), true).would_remove.is_empty());
+    fs::write(wt.path.join("extra"), "saved").unwrap();
+    commit(&wt.path, "topic");
+    assert_eq!(collect(Some(0), true).would_remove, vec![wt.path.clone()]);
+    assert_eq!(collect(Some(0), false).removed, vec![wt.path]);
+    assert_eq!(
+        git(&repo.root, &["show", &format!("{}:extra", wt.branch)]),
+        "saved"
+    );
+}
+
+#[test]
+fn revision_base_uses_explicit_merge_target_for_later_inspection() {
+    let repo = Repo::new();
+    let mut req = repo.request("revision");
+    req.base_ref = Some("HEAD~0".into());
+    let wt = create_worktree(req).unwrap();
+    fs::write(wt.path.join("extra"), "new").unwrap();
+    commit(&wt.path, "topic");
+    merge_worktree(&wt.path, "main", true).unwrap();
+    assert!(
+        inspect_worktree(&wt.path, Some(wt.base_ref.as_str()))
+            .unwrap()
+            .is_merged
+    );
+    assert!(remove_worktree(&wt.path, false, false).is_ok());
+}
+
+#[test]
+fn listing_uses_the_creation_snapshot_but_status_measures_live_disk_usage() {
+    let repo = Repo::new();
+    let wt = create_worktree(repo.request("summary")).unwrap();
+    fs::create_dir(wt.path.join("target")).unwrap();
+    fs::write(wt.path.join("target/large"), vec![42; 16384]).unwrap();
+    let summary = flock_worktree::git::inspect_summary(&wt.path, &wt.base_ref).unwrap();
+    assert_eq!(summary.disk, wt.disk);
+    let status = inspect_worktree(&wt.path, None).unwrap();
+    assert!(status.disk.logical_bytes >= wt.disk.logical_bytes + 16384);
 }

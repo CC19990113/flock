@@ -84,6 +84,7 @@ type ChatSendRoomMessageRequest = {
 };
 
 type ChatCreateWorktreeRequest = {
+  peer_id?: string;
   repo_root: string;
   name: string;
   branch?: string;
@@ -141,6 +142,7 @@ export function mapCreateWorktreePayload(
   return {
     repo_root: repoRoot,
     name: payload.name,
+    ...(payload.peer_id ? { peer_id: payload.peer_id } : {}),
     ...(payload.branch ? { branch: payload.branch } : {}),
     room_id: roomId,
   };

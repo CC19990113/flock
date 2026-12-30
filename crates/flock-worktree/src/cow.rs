@@ -115,6 +115,12 @@ pub fn clone_path(src: &Path, dst: &Path) -> io::Result<Backend> {
         }
         if meta.is_dir() {
             clear_partial_directory(dst)?;
+            // clonefile already ruled out CoW. Check the entire fallback before
+            // allocating a partial copy of a large build directory.
+            check_copy_space(
+                &File::open(parent_dir(dst))?,
+                disk_usage(src)?.logical_bytes,
+            )?;
         }
     }
     Ok(clone_entry(src, dst, meta)?.unwrap_or(Backend::FallbackCopy))
@@ -185,6 +191,36 @@ fn copy_regular(src: &Path, dst: &Path, meta: &Metadata) -> io::Result<Backend> 
     result
 }
 
+#[cfg(target_os = "macos")]
+fn parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+#[cfg(unix)]
+fn check_copy_space(destination: &File, needed: u64) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: the descriptor remains open and fstatvfs initializes stats on success.
+    let stats = unsafe {
+        if libc::fstatvfs(destination.as_raw_fd(), stats.as_mut_ptr()) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        stats.assume_init()
+    };
+    let available = (stats.f_bavail as u64).saturating_mul(stats.f_frsize as u64);
+    if needed > available {
+        return Err(io::Error::new(
+            ErrorKind::StorageFull,
+            format!(
+                "worktree copy needs {needed} bytes, only {available} available; use --no-artifacts"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn copy_file(input: &mut File, output: &mut File) -> io::Result<Backend> {
     #[cfg(target_os = "linux")]
     {
@@ -194,6 +230,8 @@ fn copy_file(input: &mut File, output: &mut File) -> io::Result<Backend> {
             return Ok(Backend::LinuxReflink);
         }
     }
+    #[cfg(unix)]
+    check_copy_space(output, input.metadata()?.len())?;
     io::copy(input, output)?;
     Ok(Backend::FallbackCopy)
 }
@@ -333,4 +371,13 @@ mod tests {
             assert_eq!(orig.permissions(), copy.permissions());
         }
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn oversized_byte_copy_is_rejected_before_writing() {
+    let file = tempfile::tempfile().unwrap();
+    let err = check_copy_space(&file, u64::MAX).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+    assert_eq!(file.metadata().unwrap().len(), 0);
 }

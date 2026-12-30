@@ -1501,6 +1501,7 @@ dependencies = [
 name = "flock-worktree"
 version = "0.4.0-beta.7"
 dependencies = [
+ "libc",
  "serde",
  "serde_json",
  "tempfile",

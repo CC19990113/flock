@@ -163,7 +163,7 @@ export function Timeline({
             if (!repo_root) throw new Error(extraLabels[resolvedLocale].missingRoot);
             return onCreateWorktree({
               repo_root, name: payload.name, ...(payload.branch ? { branch: payload.branch } : {}),
-              room_id: payload.room_id ?? roomId,
+              room_id: payload.room_id ?? roomId, peer_id: payload.peer_id,
             });
           })}
         />

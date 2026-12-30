@@ -23,19 +23,16 @@ use flock_core::{
     HealthResponse, MessageSearchHit, MessageWorkRecordResponse, PeerEndpoint, PeerProfile,
     PeerStatusSummary, Room, RoomDeletedPayload, RunState, SendMessageRequest, SendMessageResponse,
     SessionFilter, SessionGraphSetupResponse, SessionGraphSourceDiscovery, SessionGraphSyncRequest,
-    SleepStatusPayload, StatusResponse, UpdateRoomRequest, WorkRecordStep, WorkStepKind,
-    WorktreeArtifactMode, WorktreeArtifactRecord, WorktreeCowBackend, WorktreeRecord, WsUiEvent,
-    now_unix_ms, read_daemon_log_tail_at,
+    SleepStatusPayload, StatusResponse, UpdateRoomRequest, WorkRecordStep, WorkStepKind, WsUiEvent,
+    read_daemon_log_tail_at,
 };
 use flock_sessiongraph::{
     IndexRequest, SessionGraphError, SessionGraphQuery, WorkRecordRequest,
     WorkStepKind as SgWorkStepKind,
 };
 use flock_store::CommandLogFilter;
-use flock_worktree::WorktreeError;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -272,84 +269,6 @@ fn canonicalize_room_members(
     Ok(members)
 }
 
-async fn create_worktree_inline(
-    state: &Arc<HubState>,
-    req: flock_core::CreateWorktreeRequest,
-) -> flock_core::Result<WorktreeRecord> {
-    let request = flock_worktree::CreateWorktreeRequest {
-        repo_root: PathBuf::from(req.repo_root),
-        name: req.name,
-        branch: req.branch,
-        base_ref: req.base_ref,
-        path: req.path.map(PathBuf::from),
-        sparse_paths: req.sparse_paths,
-        artifact_mode: req.artifact_mode.map(|mode| match mode {
-            WorktreeArtifactMode::Cow => flock_worktree::WorktreeArtifactMode::Cow,
-            WorktreeArtifactMode::Symlink => flock_worktree::WorktreeArtifactMode::Symlink,
-            WorktreeArtifactMode::Shared => flock_worktree::WorktreeArtifactMode::Shared,
-            WorktreeArtifactMode::Skip => flock_worktree::WorktreeArtifactMode::Skip,
-        }),
-        no_artifacts: req.no_artifacts,
-        ttl_secs: req.ttl_secs,
-        room_id: req.room_id,
-        goal_id: req.goal_id,
-        session_id: req.session_id,
-    };
-    let info = tokio::task::spawn_blocking(move || flock_worktree::create_worktree(request))
-        .await
-        .map_err(|error| FlockError::Internal(format!("worktree task failed: {error}")))?
-        .map_err(|error| match error {
-            WorktreeError::InvalidName(_)
-            | WorktreeError::InvalidPath(_)
-            | WorktreeError::InvalidRef(_)
-            | WorktreeError::Config(_)
-            | WorktreeError::Dirty(_)
-            | WorktreeError::Unmerged(_)
-            | WorktreeError::NotLinked(_) => FlockError::InvalidRequest(error.to_string()),
-            WorktreeError::Io(_)
-            | WorktreeError::Git { .. }
-            | WorktreeError::Cleanup { .. }
-            | WorktreeError::Metadata(_) => FlockError::Internal(error.to_string()),
-        })?;
-    let record = WorktreeRecord {
-        id: format!("wt-{}", uuid::Uuid::new_v4()),
-        repo_root: info.repo_root.to_string_lossy().into_owned(),
-        name: info.name,
-        path: info.path.to_string_lossy().into_owned(),
-        branch: info.branch,
-        base_ref: info.base_ref,
-        cow_backend: match info.cow_backend {
-            flock_worktree::WorktreeCowBackend::ApfsClonefile => WorktreeCowBackend::ApfsClonefile,
-            flock_worktree::WorktreeCowBackend::LinuxReflink => WorktreeCowBackend::LinuxReflink,
-            flock_worktree::WorktreeCowBackend::FallbackCopy => WorktreeCowBackend::FallbackCopy,
-        },
-        sparse_paths: info.sparse_paths,
-        artifacts: info
-            .artifacts
-            .into_iter()
-            .map(|artifact| WorktreeArtifactRecord {
-                rel_path: artifact.rel_path,
-                mode: match artifact.mode {
-                    flock_worktree::WorktreeArtifactMode::Cow => WorktreeArtifactMode::Cow,
-                    flock_worktree::WorktreeArtifactMode::Symlink => WorktreeArtifactMode::Symlink,
-                    flock_worktree::WorktreeArtifactMode::Shared => WorktreeArtifactMode::Shared,
-                    flock_worktree::WorktreeArtifactMode::Skip => WorktreeArtifactMode::Skip,
-                },
-                logical_bytes: artifact.logical_bytes,
-                physical_bytes: artifact.physical_bytes,
-            })
-            .collect(),
-        room_id: info.room_id,
-        goal_id: info.goal_id,
-        session_id: info.session_id,
-        ttl_secs: info.ttl_secs,
-        created_at: info.created_at.min(i64::MAX as u64) as i64,
-        last_used_at: now_unix_ms(),
-    };
-    state.store.upsert_worktree(&record)?;
-    Ok(record)
-}
-
 pub async fn create_room(
     State(state): State<Arc<HubState>>,
     Json(req): Json<CreateRoomRequest>,
@@ -361,52 +280,47 @@ pub async fn create_room(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_string);
-    let mut inline_worktree = if let Some(worktree_req) = req.create_worktree {
-        Some(create_worktree_inline(&state, worktree_req).await?)
-    } else {
-        None
-    };
-    let linked_worktree = if inline_worktree.is_none() {
-        requested_worktree_id
-            .as_deref()
-            .map(|id| {
-                state
-                    .store
-                    .get_worktree(id)?
-                    .ok_or_else(|| FlockError::NotFound(format!("unknown worktree '{id}'")))
-            })
-            .transpose()?
-    } else {
-        None
-    };
-    let worktree_id = inline_worktree
-        .as_ref()
-        .map(|record| record.id.clone())
-        .or(requested_worktree_id);
-    let default_cwd = req
-        .default_cwd
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
-        .or_else(|| inline_worktree.as_ref().map(|record| record.path.clone()));
-    let mut room = state.store.create_room(
-        req.title.as_deref(),
-        &members,
-        default_cwd.as_deref(),
-        worktree_id.as_deref(),
-    )?;
-    if let Some(record) = inline_worktree.as_mut() {
-        record.room_id = Some(room.id.clone());
-        state.store.upsert_worktree(record)?;
-    } else if let Some(mut record) = linked_worktree {
-        record.room_id = Some(room.id.clone());
-        state.store.upsert_worktree(&record)?;
+    if req.create_worktree.is_some() && requested_worktree_id.is_some() {
+        return Err(
+            FlockError::InvalidRequest("choose create_worktree or worktree_id".into()).into(),
+        );
     }
-    room = state
-        .store
-        .get_room(&room.id)?
-        .ok_or_else(|| FlockError::NotFound(format!("unknown room '{}'", room.id)))?;
+    // Clones may run concurrently. Prevent a collection between publication and binding.
+    let _guard = if req.create_worktree.is_some() || requested_worktree_id.is_some() {
+        Some(state.worktree_gate.read().await)
+    } else {
+        None
+    };
+    let inline = req.create_worktree.is_some();
+    let workspace = if let Some(request) = req.create_worktree {
+        Some(
+            crate::worktrees::create_worktree_for_repo(&state, request)
+                .await?
+                .record,
+        )
+    } else if let Some(id) = requested_worktree_id {
+        Some(crate::worktrees::linked_record(&state, &id).await?)
+    } else {
+        None
+    };
+    let worktree_id = workspace.as_ref().map(|record| record.id.as_str());
+    let default_cwd = workspace
+        .as_ref()
+        .map(|record| record.path.as_str())
+        .or(req.default_cwd.as_deref());
+    let room =
+        match state
+            .store
+            .create_room(req.title.as_deref(), &members, default_cwd, worktree_id)
+        {
+            Ok(room) => room,
+            Err(err) => {
+                if inline && let Some(record) = workspace {
+                    crate::worktrees::rollback_creation(&state, &record).await?;
+                }
+                return Err(err.into());
+            }
+        };
     state.broadcast_ui(WsUiEvent::RoomUpdated(room.clone()));
     Ok(Json(room))
 }
@@ -416,6 +330,7 @@ pub async fn update_room(
     State(state): State<Arc<HubState>>,
     Json(req): Json<UpdateRoomRequest>,
 ) -> ApiResult<Room> {
+    let _guard = state.worktree_gate.write().await;
     let existing_room = state
         .store
         .get_room(&id)?
@@ -446,13 +361,25 @@ pub async fn update_room(
     } else {
         None
     };
-    let next_default_cwd = match &req.default_cwd {
-        Some(value) => Some(value.trim()).filter(|v| !v.is_empty()),
-        None => existing_room.default_cwd.as_deref(),
-    };
     let next_worktree_id = match &req.worktree_id {
         Some(value) => Some(value.trim()).filter(|v| !v.is_empty()),
         None => existing_room.worktree_id.as_deref(),
+    };
+    let binding_changed = next_worktree_id != existing_room.worktree_id.as_deref();
+    let linked = if let Some(id) = next_worktree_id {
+        if binding_changed || req.worktree_id.is_some() {
+            Some(crate::worktrees::linked_record(&state, id).await?)
+        } else {
+            state.store.get_worktree(id)?
+        }
+    } else {
+        None
+    };
+    let next_default_cwd = match (&linked, &req.default_cwd) {
+        (Some(record), _) => Some(record.path.as_str()),
+        (_, Some(value)) => Some(value.trim()).filter(|v| !v.is_empty()),
+        _ if binding_changed => None,
+        _ => existing_room.default_cwd.as_deref(),
     };
     state
         .store
@@ -486,6 +413,7 @@ pub async fn delete_room(
     Path(id): Path<String>,
     State(state): State<Arc<HubState>>,
 ) -> ApiResult<Value> {
+    let _guard = state.worktree_gate.write().await;
     let deleted = state.store.delete_room(&id)?;
     if !deleted {
         return Err(FlockError::NotFound(format!("unknown room '{id}'")).into());

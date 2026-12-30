@@ -199,6 +199,8 @@ async fn create_validates_first_then_links_a_real_worktree_and_defaults_the_cwd(
     );
 
     req.members.pop();
+    // Older desktop clients also send the source as the default directory.
+    req.default_cwd = Some(root.display().to_string());
     let mut invalid = req.clone();
     invalid.create_worktree.as_mut().unwrap().name = "bad/name".into();
     let err = create_room(State(state.clone()), Json(invalid))
@@ -236,6 +238,53 @@ async fn create_validates_first_then_links_a_real_worktree_and_defaults_the_cwd(
     assert!(path.join(".git").is_file());
     assert_eq!(fs::read_to_string(path.join("plan")).unwrap(), "one");
     assert_eq!(state.store.get_room(&room.id).unwrap().unwrap(), room);
+
+    // Bind a second room to the same checkout. Only alpha gets an override.
+    let mut shared = room_request(&["alpha", "beta"]);
+    shared.worktree_id = Some(id.to_string());
+    let Json(other) = create_room(State(state.clone()), Json(shared))
+        .await
+        .map_err(|e| e.0)
+        .unwrap();
+    assert_eq!(other.default_cwd, room.default_cwd);
+    let mut seed = message(&other.id);
+    seed.targets.push(existing("alpha", "old"));
+    validate_and_enqueue(&state, seed).await.unwrap();
+    let peer_path = root.parent().unwrap().join("peer-checkout");
+    let member = serde_json::from_value(serde_json::json!({
+        "repo_root": root, "path":peer_path, "room_id":other.id, "peer_id":"alpha",
+        "name":"independent", "no_artifacts":true
+    }))
+    .unwrap();
+    let Json(view) = flock_hub::worktrees::create_worktree_route(
+        State(state.clone()),
+        Extension(AuthRole::Admin),
+        Json(member),
+    )
+    .await
+    .map_err(|e| e.0)
+    .unwrap();
+    let sent = validate_and_enqueue(&state, message(&other.id))
+        .await
+        .unwrap();
+    assert_eq!(
+        sent.deliveries[0].session_strategy,
+        SessionStrategy::New {
+            title: None,
+            cwd: Some(view.record.path.clone())
+        }
+    );
+    assert_eq!(
+        sent.deliveries[1].session_strategy,
+        SessionStrategy::New {
+            title: None,
+            cwd: room.default_cwd.clone()
+        }
+    );
+    assert_eq!(
+        state.store.get_room(&room.id).unwrap().unwrap().default_cwd,
+        room.default_cwd
+    );
 }
 
 #[tokio::test]

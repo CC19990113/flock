@@ -643,3 +643,68 @@ fn worktree_crud_filters_conflicts_and_updates() {
     assert!(store.delete_worktree("wt-2").unwrap());
     assert!(!store.delete_worktree("wt-2").unwrap());
 }
+
+#[test]
+fn multiple_room_links_are_searchable_and_removed_together() {
+    let store = FlockStore::open_in_memory().unwrap();
+    let wt = sample_worktree("topic", "/project", "/checkout", None, None, 42);
+    store.upsert_worktree(&wt).unwrap();
+    let link = || {
+        store
+            .create_room(None, &["peer".into()], Some(&wt.path), Some(&wt.id))
+            .unwrap()
+    };
+    let first = link();
+    let second = link();
+    for room in [&first, &second] {
+        assert_eq!(
+            store
+                .list_worktrees(None, Some(&room.id), None)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+    store.delete_room(&first.id).unwrap();
+    assert_eq!(
+        store
+            .get_worktree(&wt.id)
+            .unwrap()
+            .unwrap()
+            .room_id
+            .as_ref(),
+        Some(&second.id)
+    );
+    store.delete_worktree(&wt.id).unwrap();
+    let remaining = store.get_room(&second.id).unwrap().unwrap();
+    assert!(remaining.default_cwd.is_none() && remaining.worktree_id.is_none());
+}
+
+#[test]
+fn same_repository_name_cannot_resolve_to_multiple_checkouts() {
+    let store = FlockStore::open_in_memory().unwrap();
+    let a = sample_worktree("one", "/project", "/a", None, None, 42);
+    let mut b = sample_worktree("two", "/project", "/b", None, None, 43);
+    b.name = a.name.clone();
+    store.upsert_worktree(&a).unwrap();
+    assert!(store.upsert_worktree(&b).is_err());
+}
+
+#[test]
+fn busy_session_below_checkout_blocks_collection_until_idle() {
+    use flock_core::{RunState, SessionRef};
+    let store = FlockStore::open_in_memory().unwrap();
+    let wt = sample_worktree("topic", "/project", "/checkout", None, None, 42);
+    let mut session: SessionRef = serde_json::from_value(serde_json::json!({
+        "peer_id":"worker", "session_id":"other", "workspace_path":"/checkout/subdir", "run_state":"busy"
+    })).unwrap();
+    store.upsert_session(&session).unwrap();
+    assert_eq!(store.worktree_in_use(&wt).unwrap(), Some("active session"));
+    session.run_state = RunState::Idle;
+    store.upsert_session(&session).unwrap();
+    assert_eq!(store.worktree_in_use(&wt).unwrap(), None);
+    session.run_state = RunState::WaitingApproval;
+    session.workspace_path = Some("/checkout-elsewhere".into());
+    store.upsert_session(&session).unwrap();
+    assert_eq!(store.worktree_in_use(&wt).unwrap(), None);
+}

@@ -474,6 +474,12 @@ impl FlockStore {
         Self::ensure_column_exists(&conn, "rooms", "members_json", "TEXT NOT NULL DEFAULT '[]'")?;
         Self::ensure_column_exists(&conn, "rooms", "default_cwd", "TEXT")?;
         Self::ensure_column_exists(&conn, "rooms", "worktree_id", "TEXT")?;
+        Self::ensure_column_exists(
+            &conn,
+            "rooms",
+            "workspace_changed_at",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
         Self::ensure_column_exists(&conn, "deliveries", "next_retry_at", "INTEGER")?;
         Self::ensure_column_exists(&conn, "deliveries", "lease_until", "INTEGER")?;
         Self::ensure_column_exists(&conn, "deliveries", "wait_reason", "TEXT")?;
@@ -1307,13 +1313,25 @@ impl FlockStore {
         let default_cwd = normalize_optional_room_text(default_cwd);
         let worktree_id = normalize_optional_room_text(worktree_id);
         let members_json = serde_json::to_string(&members)?;
-        let conn = self.lock_conn()?;
-        conn.execute(
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        tx.execute(
             "INSERT INTO rooms (id, title, archived, created_at, updated_at, cloud_opt_in_peers_json, members_json, default_cwd, worktree_id)
              VALUES (?1, ?2, 0, ?3, ?4, '[]', ?5, ?6, ?7)",
             params![id, room_title, now, now, members_json, default_cwd, worktree_id],
         )
         .map_err(|e| FlockError::Storage(e.to_string()))?;
+        if let Some(ref wt) = worktree_id {
+            tx.execute(
+                "UPDATE worktrees SET room_id = COALESCE(room_id, ?1) WHERE id = ?2",
+                params![id, wt],
+            )
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        }
+        tx.commit()
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
         Ok(Room {
             id,
             title: room_title,
@@ -1436,7 +1454,8 @@ impl FlockStore {
             cur.worktree_id = worktree_id;
             cur.updated_at = now_unix_ms();
             tx.execute(
-                "UPDATE rooms SET default_cwd = ?2, worktree_id = ?3, updated_at = ?4 WHERE id = ?1",
+                "UPDATE rooms SET default_cwd = ?2, worktree_id = ?3, updated_at = ?4,
+                workspace_changed_at = CASE WHEN worktree_id IS NOT ?3 THEN ?4 ELSE workspace_changed_at END WHERE id = ?1",
                 params![cur.id, cur.default_cwd, cur.worktree_id, cur.updated_at],
             )
             .map_err(|e| FlockError::Storage(e.to_string()))?;
@@ -2969,6 +2988,8 @@ fn hydrate_room(conn: &Connection, mut room: Room) -> Result<Room> {
                        '' AS status_json, '' AS strategy_json
                 FROM messages
                 WHERE room_id = ?1 AND from_session IS NOT NULL AND trim(from_session) <> ''
+                  AND created_at >= (SELECT workspace_changed_at FROM rooms WHERE id = ?1)
+                  AND created_at >= COALESCE((SELECT changed_at FROM room_peer_worktrees b WHERE b.room_id=?1 AND b.peer_id=messages.from_peer), 0)
                 UNION ALL
                 SELECT target_peer AS peer_id, target_session AS session_id,
                        updated_at AS event_ts, 1 AS source, rowid AS sequence,
@@ -2976,6 +2997,8 @@ fn hydrate_room(conn: &Connection, mut room: Room) -> Result<Room> {
                 FROM deliveries
                 WHERE room_id = ?1 AND target_session IS NOT NULL AND trim(target_session) <> ''
                   AND status IN (?2, ?3, ?4)
+                  AND created_at >= (SELECT workspace_changed_at FROM rooms WHERE id = ?1)
+                  AND created_at >= COALESCE((SELECT changed_at FROM room_peer_worktrees b WHERE b.room_id=?1 AND b.peer_id=deliveries.target_peer), 0)
             )
             ORDER BY event_ts DESC, source DESC, sequence DESC",
         )

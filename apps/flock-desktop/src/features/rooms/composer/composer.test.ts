@@ -6,6 +6,7 @@ import { RoomComposer } from "./RoomComposer";
 import { getComposerMessages } from "./messages";
 import {
   buildTargetRoutes,
+  suggestedWorktreeName,
   clearAtMentions,
   collectWorkspaceCandidates,
   getAtAutocompleteTokenAtCursor,
@@ -34,6 +35,15 @@ const room: ComposerRoom = {
 };
 
 describe("room composer model", () => {
+  it("suggests Git-compatible names even for Chinese or default room titles", () => {
+    for (const title of ["排查构建失败", "Room room-12", "a...b.lock", ".hidden", "x".repeat(400)]) {
+      const name = suggestedWorktreeName(title, "peer/one", "room-1234");
+      expect(name).toMatch(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/);
+      expect(name).toContain("peer-one");
+    }
+    expect(suggestedWorktreeName("计划","p","room-1")).not.toBe(suggestedWorktreeName("计划","p","room-2"));
+  });
+
   it("parses canonical mentions with punctuation, CJK, deduplication, and email boundaries", () => {
     expect(parseAtMentions(
       "请 @gpt, @codex: @chatgpt) @codex 你好@codex世界 a@b.com foo@chatgpt.com @chatgptfoo",

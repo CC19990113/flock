@@ -10,10 +10,8 @@ use crate::memory_v2::{
 use crate::queue::validate_and_enqueue;
 use crate::state::HubState;
 use axum::http;
-use flock_core::types::{
-    WorktreeArtifactMode, WorktreeArtifactRecord, WorktreeCowBackend, WorktreeDiskUsage,
-    WorktreeGcResult, WorktreeGcSkipped, WorktreeMergeResult, WorktreeRecord, WorktreeStatusView,
-};
+#[cfg(test)]
+use flock_core::WorktreeMergeResult;
 use flock_core::{
     Attachment, COMMAND_LOG_MAX_OUTPUT_BYTES, CommandLogEntry, CreateGoalRequest, GoalCallbackMode,
     GoalControlRequest, GoalStatus, GoalTaskInput, GoalTaskReportRequest, GoalTaskStatus, RunState,
@@ -21,6 +19,7 @@ use flock_core::{
     now_unix_ms, now_unix_secs, truncate_utf8_bytes,
 };
 use flock_sessiongraph::{SessionGraphError, SessionGraphQuery};
+#[cfg(test)]
 use flock_store::FlockStore;
 use flock_worktree::WorktreeError;
 use rmcp::{
@@ -38,7 +37,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 #[cfg(test)]
 use std::fs;
-use std::{collections::BTreeSet, path::Path, sync::Arc};
+#[cfg(test)]
+use std::path::Path;
+use std::sync::Arc;
 
 const SESSIONGRAPH_OPERATIONS: [&str; 10] = [
     "search",
@@ -1442,6 +1443,8 @@ pub struct FlockWorktreeParams {
     pub id: Option<String>,
     /// Repository root required for create. Scopes list, gc, and name lookups.
     pub repo_root: Option<String>,
+    /// With room_id, bind the new checkout to one canonical room member.
+    pub peer_id: Option<String>,
     /// New worktree name, required for create.
     pub name: Option<String>,
     pub branch: Option<String>,
@@ -1517,60 +1520,10 @@ fn worktree_required<'a>(value: Option<&'a str>, field: &str) -> Result<&'a str,
         .ok_or_else(|| worktree_invalid(format!("A non-empty {field} is required")))
 }
 
-fn worktree_repo(root: Option<&str>) -> Result<Option<String>, ErrorData> {
-    // Git records canonical paths. Accept the original spelling for filters and
-    // keep missing roots addressable so their stored status can still be read.
-    let Some(raw) = root else {
-        return Ok(None);
-    };
-    let root = raw.trim();
-    if root.is_empty() {
-        return Err(worktree_invalid("repo_root cannot be empty"));
-    }
-    match Path::new(root).canonicalize() {
-        Ok(path) => Ok(Some(path.to_string_lossy().into_owned())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Some(root.to_owned())),
-        Err(e) => Err(map_worktree_err(WorktreeError::Io(e))),
-    }
-}
-
-fn resolve_worktree(
-    store: &FlockStore,
-    params: &FlockWorktreeParams,
-) -> Result<WorktreeRecord, ErrorData> {
-    let id = worktree_required(params.id.as_deref(), "id")?;
-    if let Some(record) = store.get_worktree(id).map_err(map_flock_err)? {
-        return Ok(record);
-    }
-    let record = if let Some(root) = worktree_repo(params.repo_root.as_deref())? {
-        store
-            .get_worktree_by_repo_and_name(&root, id)
-            .map_err(map_flock_err)?
-    } else {
-        let mut matches = store
-            .list_worktrees(None, None, None)
-            .map_err(map_flock_err)?
-            .into_iter()
-            .filter(|r| r.name == id);
-        let first = matches.next();
-        if matches.next().is_some() {
-            return Err(worktree_invalid(format!(
-                "Ambiguous worktree name '{id}'. Supply the worktree id or specify repo_root."
-            )));
-        }
-        first
-    };
-    record.ok_or_else(|| {
-        map_flock_err(flock_core::FlockError::NotFound(format!(
-            "Worktree '{id}' not found"
-        )))
-    })
-}
-
 fn worktree_request(
     params: FlockWorktreeParams,
-) -> Result<flock_worktree::CreateWorktreeRequest, ErrorData> {
-    use flock_worktree::WorktreeArtifactMode;
+) -> Result<flock_core::CreateWorktreeRequest, ErrorData> {
+    use flock_core::WorktreeArtifactMode;
     let repo_root = worktree_required(params.repo_root.as_deref(), "repo_root")?;
     let name = worktree_required(params.name.as_deref(), "name")?;
     let mode = params.artifact_mode.map(|s| s.trim().to_ascii_lowercase());
@@ -1586,7 +1539,7 @@ fn worktree_request(
             ));
         }
     };
-    Ok(flock_worktree::CreateWorktreeRequest {
+    Ok(flock_core::CreateWorktreeRequest {
         repo_root: repo_root.into(),
         name: name.into(),
         branch: opt_trimmed(params.branch),
@@ -1602,241 +1555,85 @@ fn worktree_request(
     })
 }
 
-fn map_cow_backend(backend: flock_worktree::WorktreeCowBackend) -> WorktreeCowBackend {
-    use flock_worktree::WorktreeCowBackend as Backend;
-    match backend {
-        Backend::ApfsClonefile => WorktreeCowBackend::ApfsClonefile,
-        Backend::LinuxReflink => WorktreeCowBackend::LinuxReflink,
-        Backend::FallbackCopy => WorktreeCowBackend::FallbackCopy,
-    }
-}
-
-fn map_artifact_mode(mode: flock_worktree::WorktreeArtifactMode) -> WorktreeArtifactMode {
-    use flock_worktree::WorktreeArtifactMode as Mode;
-    match mode {
-        Mode::Cow => WorktreeArtifactMode::Cow,
-        Mode::Symlink => WorktreeArtifactMode::Symlink,
-        Mode::Shared => WorktreeArtifactMode::Shared,
-        Mode::Skip => WorktreeArtifactMode::Skip,
-    }
-}
-
-fn map_artifact_record(artifact: flock_worktree::WorktreeArtifactRecord) -> WorktreeArtifactRecord {
-    WorktreeArtifactRecord {
-        rel_path: artifact.rel_path,
-        mode: map_artifact_mode(artifact.mode),
-        logical_bytes: artifact.logical_bytes,
-        physical_bytes: artifact.physical_bytes,
-    }
-}
-
-fn map_disk_usage(disk: flock_worktree::WorktreeDiskUsage) -> WorktreeDiskUsage {
-    WorktreeDiskUsage {
-        logical_bytes: disk.logical_bytes,
-        physical_bytes: disk.physical_bytes,
-        estimated_saved_bytes: disk.estimated_saved_bytes,
-    }
-}
-
-fn worktree_record(info: flock_worktree::WorktreeInfo) -> WorktreeRecord {
-    WorktreeRecord {
-        id: format!("wt-{}", uuid::Uuid::new_v4()),
-        repo_root: info.repo_root.to_string_lossy().into_owned(),
-        name: info.name,
-        path: info.path.to_string_lossy().into_owned(),
-        branch: info.branch,
-        base_ref: info.base_ref,
-        cow_backend: map_cow_backend(info.cow_backend),
-        sparse_paths: info.sparse_paths,
-        artifacts: info
-            .artifacts
-            .into_iter()
-            .map(map_artifact_record)
-            .collect(),
-        room_id: opt_trimmed(info.room_id),
-        goal_id: opt_trimmed(info.goal_id),
-        session_id: opt_trimmed(info.session_id),
-        ttl_secs: info.ttl_secs,
-        created_at: info.created_at.min(i64::MAX as u64) as i64,
-        last_used_at: now_unix_ms(),
-    }
-}
-
-fn build_status_view(
-    record: WorktreeRecord,
-    inspect: flock_worktree::WorktreeInspect,
-) -> WorktreeStatusView {
-    WorktreeStatusView {
-        record,
-        exists: inspect.exists,
-        dirty: inspect.dirty,
-        current_branch: inspect.current_branch,
-        head_oid: inspect.head_oid,
-        is_merged: inspect.is_merged,
-        disk: map_disk_usage(inspect.disk),
-    }
-}
-
-fn inspect_record(
-    record: &WorktreeRecord,
-) -> flock_worktree::Result<flock_worktree::WorktreeInspect> {
-    flock_worktree::inspect_worktree(&record.path, Some(record.base_ref.as_str()))
-}
-
-fn worktree_json(value: impl serde::Serialize) -> Result<Value, ErrorData> {
-    serde_json::to_value(value).map_err(|e| ErrorData::internal_error(e.to_string(), None))
-}
-
-fn worktree_status(record: WorktreeRecord) -> Result<Value, ErrorData> {
-    let inspect = inspect_record(&record).map_err(map_worktree_err)?;
-    worktree_json(build_status_view(record, inspect))
-}
-
-// Return the estimated bytes reclaimed, or the reason this checkout must be kept.
-fn gc_worktree_record(
-    record: &WorktreeRecord,
-    now_secs: u64,
-    ttl_secs: Option<u64>,
-    merged_only: bool,
-    dry_run: bool,
-) -> Result<u64, String> {
-    let inspect = inspect_record(record).map_err(|e| e.to_string())?;
-    // Inspection distinguishes a missing checkout from an inaccessible one.
-    if !inspect.exists {
-        return Ok(0);
-    }
-    if inspect.dirty {
-        return Err("dirty".into());
-    }
-    if !inspect.is_merged {
-        if merged_only {
-            return Err("unmerged".into());
-        }
-        let age_secs = now_secs.saturating_sub(record.created_at.max(0) as u64);
-        let expired = ttl_secs
-            .or(record.ttl_secs)
-            .is_some_and(|ttl| age_secs >= ttl);
-        if !expired {
-            return Err("unmerged and not expired".into());
-        }
-    }
-    if !dry_run {
-        // Expiry permits a removal attempt, never a forced discard of commits.
-        flock_worktree::remove_worktree(&record.path, false, false).map_err(|e| e.to_string())?;
-    }
-    Ok(inspect.disk.physical_bytes)
-}
-
-fn run_worktree(store: &FlockStore, params: FlockWorktreeParams) -> Result<Value, ErrorData> {
-    match params.operation.trim().to_ascii_lowercase().as_str() {
+async fn run_worktree(
+    state: &Arc<HubState>,
+    params: FlockWorktreeParams,
+) -> Result<Value, ErrorData> {
+    use crate::worktrees as service;
+    let operation = params.operation.trim().to_ascii_lowercase();
+    let root = params.repo_root.as_deref();
+    match operation.as_str() {
         "create" => {
+            let peer = opt_trimmed(params.peer_id.clone());
             let request = worktree_request(params)?;
-            let info = flock_worktree::create_worktree(&request).map_err(map_worktree_err)?;
-            let record = worktree_record(info);
-            store.upsert_worktree(&record).map_err(map_flock_err)?;
-            worktree_status(record)
+            Ok(json!(
+                service::create_for_member(state, request, peer)
+                    .await
+                    .map_err(map_flock_err)?
+            ))
         }
         "list" => {
-            let root = worktree_repo(params.repo_root.as_deref())?;
-            let room_id = opt_trimmed(params.room_id);
-            let goal_id = opt_trimmed(params.goal_id);
-            let records = store
-                .list_worktrees(root.as_deref(), room_id.as_deref(), goal_id.as_deref())
+            let root = service::normalize_repo_filter(root).map_err(map_flock_err)?;
+            let records = state
+                .store
+                .list_worktrees(
+                    root.as_deref(),
+                    opt_trimmed(params.room_id).as_deref(),
+                    opt_trimmed(params.goal_id).as_deref(),
+                )
                 .map_err(map_flock_err)?;
-            let views: Vec<_> = records
-                .into_iter()
-                .map(|record| {
-                    let inspect = inspect_record(&record).unwrap_or_default();
-                    build_status_view(record, inspect)
-                })
-                .collect();
-            Ok(json!({"worktrees": views}))
-        }
-        "status" => worktree_status(resolve_worktree(store, &params)?),
-        "merge" => {
-            let record = resolve_worktree(store, &params)?;
-            let into_branch =
-                opt_trimmed(params.into_branch).unwrap_or_else(|| record.base_ref.clone());
-            let result = flock_worktree::merge_worktree(
-                &record.path,
-                &into_branch,
-                params.ff_only.unwrap_or(false),
-            )
-            .map_err(map_worktree_err)?;
-            let _ = store.touch_worktree(&record.id, now_unix_ms());
-            worktree_json(WorktreeMergeResult {
-                id: record.id,
-                merged: result.merged,
-                into_branch: result.into_branch,
-                head_oid: result.head_oid,
-                message: result.message,
-            })
-        }
-        "remove" => {
-            let record = resolve_worktree(store, &params)?;
-            let result = flock_worktree::remove_worktree(
-                &record.path,
-                params.force.unwrap_or(false),
-                params.keep_branch.unwrap_or(false),
-            )
-            .map_err(map_worktree_err)?;
-            store.delete_worktree(&record.id).map_err(map_flock_err)?;
-            Ok(json!({
-                "removed": result.removed, "id": record.id, "path": result.path,
-                "branch": result.branch, "branch_deleted": result.branch_deleted,
-            }))
+            let views = service::inspect_records(records)
+                .await
+                .map_err(map_flock_err)?;
+            Ok(json!({"worktrees":views}))
         }
         "gc" => {
-            let repo_root = worktree_repo(params.repo_root.as_deref())?;
-            let dry_run = params.dry_run.unwrap_or(false);
-            let merged_only = params.merged_only.unwrap_or(false);
-            let now_secs = now_unix_secs().max(0) as u64;
-            let records = store
-                .list_worktrees(repo_root.as_deref(), None, None)
+            let req = flock_core::WorktreeGcRequest {
+                repo_root: params.repo_root,
+                dry_run: params.dry_run.unwrap_or(false),
+                merged_only: params.merged_only.unwrap_or(false),
+                ttl_secs: params.ttl_secs,
+            };
+            Ok(json!(
+                service::collect_records(state, req)
+                    .await
+                    .map_err(map_flock_err)?
+            ))
+        }
+        "status" | "merge" | "remove" => {
+            let id = worktree_required(params.id.as_deref(), "id")?;
+            let record = service::resolve_worktree_record(state, id, root)
+                .await
                 .map_err(map_flock_err)?;
-            let mut removed = Vec::new();
-            let mut skipped = Vec::new();
-            let mut freed_estimated_bytes = 0u64;
-            let mut repo_roots_to_prune: BTreeSet<_> = repo_root.into_iter().collect();
-
-            for record in records {
-                match gc_worktree_record(&record, now_secs, params.ttl_secs, merged_only, dry_run) {
-                    Ok(bytes) => {
-                        if !dry_run {
-                            store.delete_worktree(&record.id).map_err(map_flock_err)?;
-                        }
-                        removed.push(record.id);
-                        freed_estimated_bytes = freed_estimated_bytes.saturating_add(bytes);
-                        repo_roots_to_prune.insert(record.repo_root);
-                    }
-                    Err(reason) => skipped.push(WorktreeGcSkipped {
-                        id: record.id,
-                        path: record.path,
-                        reason,
-                    }),
+            match operation.as_str() {
+                "status" => Ok(json!(
+                    service::inspect_record_status(record)
+                        .await
+                        .map_err(map_flock_err)?
+                )),
+                "merge" => {
+                    let req = flock_core::WorktreeMergeRequest {
+                        into_branch: opt_trimmed(params.into_branch),
+                        ff_only: params.ff_only.unwrap_or(false),
+                    };
+                    Ok(json!(
+                        service::merge_record(state, record, req)
+                            .await
+                            .map_err(map_flock_err)?
+                    ))
                 }
+                _ => service::remove_record(
+                    state,
+                    &record,
+                    params.force.unwrap_or(false),
+                    params.keep_branch.unwrap_or(false),
+                )
+                .await
+                .map_err(|e| match e {
+                    service::RemovalError::Engine(err) => map_worktree_err(err),
+                    service::RemovalError::Hub(err) => map_flock_err(err),
+                }),
             }
-
-            let mut pruned_git_entries = false;
-            if !dry_run {
-                for root in repo_roots_to_prune {
-                    let output = std::process::Command::new("git")
-                        .env_remove("GIT_DIR")
-                        .env_remove("GIT_WORK_TREE")
-                        .env_remove("GIT_INDEX_FILE")
-                        .env_remove("GIT_COMMON_DIR")
-                        .args(["-C", &root, "worktree", "prune"])
-                        .output();
-                    pruned_git_entries |= output.is_ok_and(|out| out.status.success());
-                }
-            }
-            worktree_json(WorktreeGcResult {
-                dry_run,
-                removed,
-                skipped,
-                pruned_git_entries,
-                freed_estimated_bytes,
-            })
         }
         _ => Err(worktree_invalid(format!(
             "Unknown worktree operation '{}'; expected create, list, status, remove, gc, or merge",
@@ -2730,10 +2527,7 @@ impl FlockMcpServer {
                 )));
             }
         }
-        let state = Arc::clone(&self.state);
-        let value = tokio::task::spawn_blocking(move || run_worktree(&state.store, params))
-            .await
-            .map_err(|e| ErrorData::internal_error(e.to_string(), None))??;
+        let value = run_worktree(&self.state, params).await?;
         json_result(value)
     }
 
@@ -3805,16 +3599,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = worktree_repo_fixture(dir.path(), "repo");
         let server = worktree_server();
-        let clean = create_test_worktree(&server, &root, "clean", 86400).await;
+        let clean = create_test_worktree(&server, &root, "clean", 0).await;
         let outside = create_test_worktree(&worktree_server(), &root, "outside", 0).await;
         let merged = worktree(
             &server,
-            json!({"operation":"gc","repo_root":root,"merged_only":true,"dry_run":true}),
+            json!({"operation":"gc","repo_root":root,"merged_only":true,"ttl_secs":86400,"dry_run":true}),
         )
         .await
         .unwrap();
-        assert_eq!(merged["removed"], json!([clean["id"]]));
-        assert_eq!(merged["skipped"], json!([]));
+        assert_eq!(merged["removed"], json!([]));
+        assert_eq!(merged["skipped"][0]["reason"], "ttl not expired");
 
         let dirty = create_test_worktree(&server, &root, "dirty", 0).await;
         let ahead = create_test_worktree(&server, &root, "ahead", 86400).await;
@@ -3842,10 +3636,14 @@ mod tests {
             assert_eq!(gc["dry_run"], dry_run);
             assert_eq!(gc["pruned_git_entries"], !dry_run);
             assert_eq!(gc["removed"], json!([clean["id"]]));
-            assert_eq!(
-                gc["freed_estimated_bytes"],
-                status["disk"]["physical_bytes"]
-            );
+            if clean["cow_backend"] == "fallback_copy" {
+                assert_eq!(
+                    gc["freed_estimated_bytes"],
+                    status["disk"]["physical_bytes"]
+                );
+            } else {
+                assert_eq!(gc["freed_estimated_bytes"], 0);
+            }
             let skipped = gc["skipped"].as_array().unwrap();
             assert_eq!(skipped.len(), 2);
             for (r, reason) in [(&dirty, "dirty"), (&ahead, "unmerged and not expired")] {
@@ -3894,29 +3692,15 @@ mod tests {
                 .any(|r| r["id"] == ahead["id"] && r["reason"] == "unmerged")
         );
 
-        // Expiration never forces deletion of unmerged commits.
         let live = worktree(
             &server,
-            json!({
-                "operation":"gc", "repo_root":root, "ttl_secs":0
-            }),
+            json!({"operation":"gc", "repo_root":root, "ttl_secs":0}),
         )
         .await
         .unwrap();
-        assert_eq!(live["removed"], json!([]));
-        assert!(
-            live["skipped"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|r| r["id"] == ahead["id"])
-        );
-        assert!(path(&ahead).exists());
-        assert!(
-            worktree(&server, json!({"operation":"status","id":ahead["id"]}))
-                .await
-                .is_ok()
-        );
+        assert_eq!(live["removed"], preview["removed"]);
+        assert!(!path(&ahead).exists());
+        worktree_git(&root, &["show-ref", "--verify", "refs/heads/flock/ahead"]);
     }
 
     fn schema_enum<'a>(root: &'a Value, schema: &'a Value) -> &'a Value {

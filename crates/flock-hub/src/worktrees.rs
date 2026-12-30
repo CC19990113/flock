@@ -12,13 +12,12 @@ use flock_core::{
     CreateWorktreeRequest, FlockError, Result, WorktreeArtifactMode, WorktreeArtifactRecord,
     WorktreeCowBackend, WorktreeGcRequest, WorktreeGcResult, WorktreeGcSkipped,
     WorktreeMergeRequest, WorktreeMergeResult, WorktreeRecord, WorktreeStatusView, now_unix_ms,
-    now_unix_secs,
 };
 use flock_worktree::{
     CreateWorktreeRequest as EngineCreateWorktreeRequest,
     WorktreeArtifactMode as EngineArtifactMode, WorktreeCowBackend as EngineCowBackend,
-    WorktreeError, WorktreeInspect, WorktreeRemoveResult, create_worktree, inspect_worktree,
-    merge_worktree, remove_worktree,
+    WorktreeError, WorktreeInspect, WorktreeRemoveResult, inspect_worktree, merge_worktree,
+    remove_worktree,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -96,6 +95,13 @@ pub async fn resolve_worktree_record(
         ));
     }
     if let Some(record) = state.store.get_worktree(key)? {
+        if let Some(root) = normalize_repo_filter(repo_root)?
+            && record.repo_root != root
+        {
+            return Err(FlockError::NotFound(format!(
+                "worktree '{key}' does not belong to this repository"
+            )));
+        }
         return Ok(record);
     }
     if let Some(root) = repo_root {
@@ -135,6 +141,34 @@ pub async fn create_worktree_for_repo(
     state: &Arc<HubState>,
     req: CreateWorktreeRequest,
 ) -> Result<WorktreeStatusView> {
+    create_for_member(state, req, None).await
+}
+
+pub(crate) async fn create_for_member(
+    state: &Arc<HubState>,
+    req: CreateWorktreeRequest,
+    peer_id: Option<String>,
+) -> Result<WorktreeStatusView> {
+    let _member_guard = if peer_id.is_some() {
+        Some(state.worktree_gate.read().await)
+    } else {
+        None
+    };
+    if let Some(peer) = &peer_id {
+        let room = req
+            .room_id
+            .as_deref()
+            .ok_or_else(|| FlockError::InvalidRequest("room_id required with peer_id".into()))?;
+        if !state
+            .store
+            .get_room(room)?
+            .is_some_and(|r| r.members.contains(peer))
+        {
+            return Err(FlockError::InvalidRequest(
+                "peer_id must identify a member of room_id".into(),
+            ));
+        }
+    }
     let engine_req = EngineCreateWorktreeRequest {
         repo_root: PathBuf::from(&req.repo_root),
         name: req.name.clone(),
@@ -149,9 +183,13 @@ pub async fn create_worktree_for_repo(
         goal_id: req.goal_id.clone(),
         session_id: req.session_id.clone(),
     };
-    let info = run_engine(move || create_worktree(engine_req)).await?;
+    let id = format!("wt-{}", uuid::Uuid::new_v4());
+    let managed_id = id.clone();
+    let info =
+        run_engine(move || flock_worktree::git::create_managed(&engine_req, Some(managed_id)))
+            .await?;
     let record = WorktreeRecord {
-        id: format!("wt-{}", uuid::Uuid::new_v4()),
+        id,
         repo_root: info.repo_root.to_string_lossy().into_owned(),
         name: info.name.clone(),
         path: info.path.to_string_lossy().into_owned(),
@@ -168,35 +206,69 @@ pub async fn create_worktree_for_repo(
         last_used_at: now_unix_ms(),
     };
 
-    if let Err(err) = state.store.upsert_worktree(&record) {
-        let cleanup_path = info.path.clone();
-        let cleanup = run_engine(move || remove_worktree(cleanup_path, true, false)).await;
-        return match cleanup {
-            Ok(_) => Err(err),
-            Err(cleanup_err) => Err(FlockError::Internal(format!(
-                "failed to persist worktree record: {err}; cleanup failed: {cleanup_err}"
-            ))),
-        };
-    }
-
-    let inspect_record = record.clone();
-    match inspect_record_status(inspect_record).await {
-        Ok(view) => Ok(view),
+    // Publish only after successful inspection. The checkout just measured
+    // its contents, so avoid walking the entire build tree a second time.
+    let inspected =
+        run_engine(move || flock_worktree::git::inspect_summary(&info.path, &info.base_ref)).await;
+    match inspected.and_then(|view| {
+        state
+            .store
+            .upsert_worktree_for_peer(&record, peer_id.as_deref())?;
+        Ok(view)
+    }) {
+        Ok(view) => Ok(status_view(record, view)),
         Err(err) => {
-            let _ = state.store.delete_worktree(&record.id);
-            let cleanup_path = PathBuf::from(&record.path);
-            let cleanup = run_engine(move || remove_worktree(cleanup_path, true, false)).await;
+            let cleanup = run_engine(move || {
+                verify_record(&record)?;
+                remove_worktree(record.path, false, false)
+            })
+            .await;
             match cleanup {
                 Ok(_) => Err(err),
-                Err(cleanup_err) => Err(FlockError::Internal(format!(
-                    "failed to inspect created worktree: {err}; cleanup failed: {cleanup_err}"
+                Err(e) => Err(FlockError::Internal(format!(
+                    "create failed: {err}; cleanup failed: {e}"
                 ))),
             }
         }
     }
 }
 
-fn normalize_repo_filter(raw: Option<&str>) -> Result<Option<String>> {
+pub(crate) async fn rollback_creation(
+    state: &Arc<HubState>,
+    record: &WorktreeRecord,
+) -> Result<()> {
+    let checkout = record.clone();
+    run_engine(move || {
+        verify_record(&checkout)?;
+        remove_worktree(checkout.path, false, false)
+    })
+    .await?;
+    state.store.delete_worktree(&record.id)?;
+    Ok(())
+}
+
+fn verify_record(record: &WorktreeRecord) -> flock_worktree::Result<flock_worktree::WorktreeInfo> {
+    flock_worktree::git::verify_record(
+        FsPath::new(&record.path),
+        FsPath::new(&record.repo_root),
+        &record.branch,
+        &record.id,
+    )
+}
+
+pub(crate) async fn linked_record(state: &Arc<HubState>, id: &str) -> Result<WorktreeRecord> {
+    let record = state
+        .store
+        .get_worktree(id)?
+        .ok_or_else(|| FlockError::NotFound(format!("unknown worktree '{id}'")))?;
+    run_engine(move || {
+        verify_record(&record)?;
+        Ok(record)
+    })
+    .await
+}
+
+pub(crate) fn normalize_repo_filter(raw: Option<&str>) -> Result<Option<String>> {
     let Some(raw) = raw else {
         return Ok(None);
     };
@@ -238,10 +310,20 @@ pub async fn list_worktrees_route(
     Ok(Json(json!({ "worktrees": views })))
 }
 
+#[derive(Deserialize)]
+pub struct CreateWorktreeBody {
+    #[serde(flatten)]
+    pub request: CreateWorktreeRequest,
+    pub peer_id: Option<String>,
+}
+
 pub async fn create_worktree_route(
     State(state): State<Arc<HubState>>,
     Extension(role): Extension<AuthRole>,
-    Json(req): Json<CreateWorktreeRequest>,
+    Json(CreateWorktreeBody {
+        request: req,
+        peer_id,
+    }): Json<CreateWorktreeBody>,
 ) -> ApiResult<WorktreeStatusView> {
     require_local_worktree_role(role)?;
     if req.repo_root.trim().is_empty() {
@@ -249,7 +331,7 @@ pub async fn create_worktree_route(
             "repo_root cannot be empty".to_string(),
         )));
     }
-    Ok(Json(create_worktree_for_repo(&state, req).await?))
+    Ok(Json(create_for_member(&state, req, peer_id).await?))
 }
 
 pub async fn get_worktree_route(
@@ -277,21 +359,33 @@ pub async fn merge_worktree_route(
 ) -> ApiResult<WorktreeMergeResult> {
     require_local_worktree_role(role)?;
     let record = resolve_worktree_record(&state, &id_or_name, q.repo_root.as_deref()).await?;
-    let into_branch = req.into_branch.unwrap_or(record.base_ref);
-    if into_branch.trim().is_empty() {
-        return Err(HubHttpError(FlockError::InvalidRequest(
-            "merge target cannot be empty".to_string(),
-        )));
-    }
-    let merged = run_engine(move || merge_worktree(record.path, &into_branch, req.ff_only)).await?;
-    state.store.touch_worktree(&record.id, now_unix_ms())?;
-    Ok(Json(WorktreeMergeResult {
-        id: record.id,
+    Ok(Json(merge_record(&state, record, req).await?))
+}
+
+pub(crate) async fn merge_record(
+    state: &Arc<HubState>,
+    record: WorktreeRecord,
+    req: WorktreeMergeRequest,
+) -> Result<WorktreeMergeResult> {
+    let _guard = state.worktree_gate.write().await;
+    let id = record.id.clone();
+    let merged = run_engine(move || {
+        let info = verify_record(&record)?;
+        let into_branch = match req.into_branch {
+            Some(target) => target.trim().to_owned(),
+            None => flock_worktree::git::default_merge_target(&info)?,
+        };
+        merge_worktree(record.path, &into_branch, req.ff_only)
+    })
+    .await?;
+    state.store.touch_worktree(&id, now_unix_ms())?;
+    Ok(WorktreeMergeResult {
+        id,
         merged: merged.merged,
         into_branch: merged.into_branch,
         head_oid: merged.head_oid,
         message: merged.message,
-    }))
+    })
 }
 
 pub async fn delete_worktree_route(
@@ -306,51 +400,9 @@ pub async fn delete_worktree_route(
     let record = resolve_worktree_record(&state, &id_or_name, q.repo_root.as_deref())
         .await
         .map_err(http_error_response)?;
-    let path = PathBuf::from(&record.path);
-    let repo_root = PathBuf::from(&record.repo_root);
-    let force = q.force;
-    let keep_branch = q.keep_branch;
-    let outcome = tokio::task::spawn_blocking(move || {
-        if !path.try_exists()? {
-            if force {
-                let _ = prune_git_worktree(&repo_root);
-                return Ok(RemoveOutcome::Missing);
-            }
-            return Ok(RemoveOutcome::MissingNotForced);
-        }
-        match remove_worktree(&path, force, keep_branch) {
-            Ok(removal) => Ok(RemoveOutcome::Removed(removal)),
-            Err(_) if force && parent_repo_missing(&repo_root) => {
-                if path.join(".git").is_file() {
-                    let _ = std::fs::remove_dir_all(&path);
-                }
-                Ok(RemoveOutcome::Missing)
-            }
-            Err(err) => Err(err),
-        }
-    })
-    .await
-    .map_err(|err| {
-        http_error_response(FlockError::Internal(format!(
-            "delete worktree task failed: {err}"
-        )))
-    })?;
-
-    let removal = match outcome {
-        Ok(RemoveOutcome::Removed(removal)) => removal,
-        Ok(RemoveOutcome::Missing) => WorktreeRemoveResult {
-            removed: true,
-            path: PathBuf::from(&record.path),
-            branch: Some(record.branch.clone()),
-            branch_deleted: false,
-        },
-        Ok(RemoveOutcome::MissingNotForced) => {
-            return Err(http_error_response(FlockError::NotFound(
-                "worktree path does not exist; pass force=true to remove the stale record"
-                    .to_string(),
-            )));
-        }
-        Err(err @ (WorktreeError::Dirty(_) | WorktreeError::Unmerged(_))) => {
+    let removal = match remove_record(&state, &record, q.force, q.keep_branch).await {
+        Ok(removal) => removal,
+        Err(RemovalError::Engine(err @ (WorktreeError::Dirty(_) | WorktreeError::Unmerged(_)))) => {
             let (dirty, is_merged) = match inspect_record_status(record.clone()).await {
                 Ok(view) => (view.dirty, view.is_merged),
                 Err(_) => (
@@ -368,20 +420,78 @@ pub async fn delete_worktree_route(
             )
                 .into_response());
         }
-        Err(err) => return Err(http_error_response(worktree_error_to_flock(err))),
+        Err(RemovalError::Engine(err)) => {
+            return Err(http_error_response(worktree_error_to_flock(err)));
+        }
+        Err(RemovalError::Hub(err)) => return Err(http_error_response(err)),
     };
+    Ok(Json(removal))
+}
 
-    state
-        .store
-        .delete_worktree(&record.id)
-        .map_err(http_error_response)?;
-    Ok(Json(json!({
-        "removed": removal.removed,
-        "id": record.id,
-        "path": removal.path,
-        "branch": removal.branch.or(Some(record.branch)),
-        "branch_deleted": removal.branch_deleted,
-    })))
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum RemovalError {
+    #[error(transparent)]
+    Engine(#[from] WorktreeError),
+    #[error(transparent)]
+    Hub(#[from] FlockError),
+}
+
+pub(crate) async fn remove_record(
+    state: &Arc<HubState>,
+    record: &WorktreeRecord,
+    force: bool,
+    keep_branch: bool,
+) -> std::result::Result<Value, RemovalError> {
+    let _guard = state.worktree_gate.write().await;
+    if !force && let Some(reason) = state.store.worktree_in_use(record)? {
+        return Err(FlockError::InvalidRequest(format!("worktree in use: {reason}")).into());
+    }
+    let checkout = record.clone();
+    let outcome = tokio::task::spawn_blocking(
+        move || -> flock_worktree::Result<Option<WorktreeRemoveResult>> {
+            let path = FsPath::new(&checkout.path);
+            let repo = FsPath::new(&checkout.repo_root);
+            if !path.try_exists()? {
+                if !force {
+                    return Ok(None);
+                }
+                if !parent_repo_missing(repo) {
+                    prune_git_worktree(repo)?;
+                }
+                return Ok(Some(WorktreeRemoveResult {
+                    removed: true,
+                    path: path.to_owned(),
+                    branch: Some(checkout.branch),
+                    branch_deleted: false,
+                }));
+            }
+            if force && parent_repo_missing(repo) {
+                // A .git file alone cannot establish ownership of an orphan.
+                return Ok(Some(WorktreeRemoveResult {
+                    removed: false,
+                    path: path.to_owned(),
+                    branch: Some(checkout.branch),
+                    branch_deleted: false,
+                }));
+            }
+            verify_record(&checkout)?;
+            remove_worktree(path, force, keep_branch).map(Some)
+        },
+    )
+    .await
+    .map_err(|e| FlockError::Internal(e.to_string()))??;
+    let removal = outcome.ok_or_else(|| {
+        FlockError::NotFound(
+            "worktree path does not exist; pass force=true to remove the stale record".into(),
+        )
+    })?;
+    state.store.delete_worktree(&record.id)?;
+    let mut result = json!({"removed":removal.removed, "id":record.id, "path":removal.path,
+        "branch":removal.branch, "branch_deleted":removal.branch_deleted});
+    if !removal.removed {
+        result["record_removed"] = json!(true);
+    }
+    Ok(result)
 }
 
 pub async fn gc_worktrees_route(
@@ -390,11 +500,17 @@ pub async fn gc_worktrees_route(
     Json(req): Json<WorktreeGcRequest>,
 ) -> ApiResult<WorktreeGcResult> {
     require_local_worktree_role(role)?;
+    Ok(Json(collect_records(&state, req).await?))
+}
+
+pub(crate) async fn collect_records(
+    state: &Arc<HubState>,
+    req: WorktreeGcRequest,
+) -> Result<WorktreeGcResult> {
     let repo_filter = normalize_repo_filter(req.repo_root.as_deref())?;
     let records = state
         .store
         .list_worktrees(repo_filter.as_deref(), None, None)?;
-    let now = now_unix_secs();
     let mut result = WorktreeGcResult {
         dry_run: req.dry_run,
         removed: Vec::new(),
@@ -403,91 +519,56 @@ pub async fn gc_worktrees_route(
         freed_estimated_bytes: 0,
     };
     let mut repos_to_prune = BTreeSet::new();
-
-    for record in records {
-        let view = match inspect_record_status(record.clone()).await {
-            Ok(view) => view,
-            Err(err) => {
-                result.skipped.push(WorktreeGcSkipped {
-                    id: record.id,
-                    path: record.path,
-                    reason: format!("inspection failed: {err}"),
-                });
-                continue;
-            }
+    for candidate in records {
+        let _guard = state.worktree_gate.write().await;
+        let Some(record) = state.store.get_worktree(&candidate.id)? else {
+            continue;
         };
-        if !view.exists {
-            result.skipped.push(WorktreeGcSkipped {
-                id: record.id,
-                path: record.path,
-                reason: "missing".to_string(),
-            });
-            continue;
-        }
-        let ttl = req.ttl_secs.or(record.ttl_secs);
-        // Both values are Unix seconds. `record.created_at` comes from `now_unix_secs()`.
-        let expired = ttl.is_some_and(|seconds| {
-            now >= record.created_at && (now - record.created_at) as u64 >= seconds
-        });
-        if view.dirty {
-            result.skipped.push(WorktreeGcSkipped {
-                id: record.id,
-                path: record.path,
-                reason: "dirty".to_string(),
-            });
-            continue;
-        }
-        if req.merged_only {
-            if !view.is_merged {
-                result.skipped.push(WorktreeGcSkipped {
-                    id: record.id,
-                    path: record.path,
-                    reason: "unmerged".to_string(),
-                });
-                continue;
-            }
-            if ttl.is_some() && !expired {
-                result.skipped.push(WorktreeGcSkipped {
-                    id: record.id,
-                    path: record.path,
-                    reason: "ttl not expired".to_string(),
-                });
-                continue;
-            }
-        } else if !view.is_merged && !expired {
-            result.skipped.push(WorktreeGcSkipped {
-                id: record.id,
-                path: record.path,
-                reason: "unmerged and not expired".to_string(),
-            });
-            continue;
-        }
-
-        if req.dry_run {
-            result.removed.push(record.id);
-            result.freed_estimated_bytes = result
-                .freed_estimated_bytes
-                .saturating_add(view.disk.physical_bytes);
-            continue;
-        }
-
-        let path = PathBuf::from(&record.path);
-        let keep_branch = !view.is_merged;
-        match run_engine(move || remove_worktree(path, false, keep_branch)).await {
-            Ok(_) => {
-                state.store.delete_worktree(&record.id)?;
+        let protected = state.store.worktree_in_use(&record)?;
+        let outcome = if let Some(reason) = protected {
+            Ok((Some(reason), 0))
+        } else {
+            let checkout = record.clone();
+            run_engine(move || {
+                let path = FsPath::new(&checkout.path);
+                if !path.try_exists()? {
+                    return Ok((Some("missing"), 0));
+                }
+                let info = verify_record(&checkout)?;
+                let reason = flock_worktree::git::collect_managed(
+                    path,
+                    req.dry_run,
+                    req.ttl_secs,
+                    req.merged_only,
+                )?;
+                // Block counts on clone-capable volumes include shared extents.
+                let bytes = if matches!(info.cow_backend, EngineCowBackend::FallbackCopy) {
+                    info.disk.physical_bytes
+                } else {
+                    0
+                };
+                Ok((reason, bytes))
+            })
+            .await
+        };
+        let reason = match outcome {
+            Ok((None, bytes)) => {
+                if !req.dry_run {
+                    state.store.delete_worktree(&record.id)?;
+                    repos_to_prune.insert(record.repo_root);
+                }
                 result.removed.push(record.id);
-                result.freed_estimated_bytes = result
-                    .freed_estimated_bytes
-                    .saturating_add(view.disk.physical_bytes);
-                repos_to_prune.insert(record.repo_root);
+                result.freed_estimated_bytes = result.freed_estimated_bytes.saturating_add(bytes);
+                continue;
             }
-            Err(err) => result.skipped.push(WorktreeGcSkipped {
-                id: record.id,
-                path: record.path,
-                reason: format!("remove failed: {err}"),
-            }),
-        }
+            Ok((Some(reason), _)) => reason.to_owned(),
+            Err(err) => err.to_string(),
+        };
+        result.skipped.push(WorktreeGcSkipped {
+            id: record.id,
+            path: record.path,
+            reason,
+        });
     }
 
     for repo_root in repos_to_prune {
@@ -498,14 +579,7 @@ pub async fn gc_worktrees_route(
             .map_err(FlockError::Io)?;
         result.pruned_git_entries = true;
     }
-    Ok(Json(result))
-}
-
-#[derive(Debug)]
-enum RemoveOutcome {
-    Removed(WorktreeRemoveResult),
-    Missing,
-    MissingNotForced,
+    Ok(result)
 }
 
 fn engine_artifact_mode(mode: WorktreeArtifactMode) -> EngineArtifactMode {
@@ -559,7 +633,7 @@ fn stale_missing_status_view(record: WorktreeRecord) -> WorktreeStatusView {
     status_view(record, WorktreeInspect::default())
 }
 
-async fn inspect_record_status(record: WorktreeRecord) -> Result<WorktreeStatusView> {
+pub(crate) async fn inspect_record_status(record: WorktreeRecord) -> Result<WorktreeStatusView> {
     run_engine(move || {
         let repo_root = FsPath::new(&record.repo_root);
         if !repo_root.try_exists()? {
@@ -574,11 +648,16 @@ async fn inspect_record_status(record: WorktreeRecord) -> Result<WorktreeStatusV
     .await
 }
 
-async fn inspect_records(records: Vec<WorktreeRecord>) -> Result<Vec<WorktreeStatusView>> {
+pub(crate) async fn inspect_records(
+    records: Vec<WorktreeRecord>,
+) -> Result<Vec<WorktreeStatusView>> {
     run_engine(move || {
         let mut views = Vec::with_capacity(records.len());
         for record in records {
-            let view = match inspect_worktree(&record.path, Some(record.base_ref.as_str())) {
+            let view = match flock_worktree::git::inspect_summary(
+                FsPath::new(&record.path),
+                &record.base_ref,
+            ) {
                 Ok(inspect) => status_view(record, inspect),
                 Err(err) => {
                     tracing::warn!(

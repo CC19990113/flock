@@ -628,7 +628,7 @@ async fn delete_missing_path_requires_force_then_clears_stale_record() {
 }
 
 #[tokio::test]
-async fn orphaned_checkout_is_listed_as_missing_and_can_be_force_deleted() {
+async fn orphaned_checkout_is_listed_as_missing_and_force_only_forgets_record() {
     let repo_a = repo();
     let repo_b = repo();
     let checkouts = tempfile::tempdir().unwrap();
@@ -669,8 +669,9 @@ async fn orphaned_checkout_is_listed_as_missing_and_can_be_force_deleted() {
 
     let (status, body) = delete(&server, &route, vec![("force", "true".to_string())]).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["removed"], true);
-    assert!(!checkout_b.exists());
+    assert_eq!(body["removed"], false);
+    assert_eq!(body["record_removed"], true);
+    assert!(checkout_b.exists());
     assert!(state.store.get_worktree(&b.id).unwrap().is_none());
     assert!(state.store.get_worktree(&a.id).unwrap().is_some());
 }
@@ -745,4 +746,92 @@ async fn gc_skips_dirty_and_unmerged_and_respects_merged_only_and_ttl() {
     assert!(state.store.get_worktree(&clean_id).unwrap().is_none());
     assert!(state.store.get_worktree(&dirty_id).unwrap().is_some());
     assert!(state.store.get_worktree(&unmerged_id).unwrap().is_some());
+}
+
+#[tokio::test]
+async fn gc_protects_live_rooms_and_branch_drift_in_preview_and_execution() {
+    let repo = repo();
+    let state = HubState::new(FlockStore::open_in_memory().unwrap());
+    let server = server(state.clone()).await;
+    let active = create_worktree(&server, repo.path(), "room").await;
+    let id = active["record"]["id"].as_str().unwrap();
+    let path = active["record"]["path"].as_str().unwrap();
+    let room = state
+        .store
+        .create_room(None, &["peer".into()], Some(path), Some(id))
+        .unwrap();
+    let changed = create_worktree(&server, repo.path(), "switched").await;
+    let changed_path = Path::new(changed["record"]["path"].as_str().unwrap());
+    git(changed_path, &["switch", "-c", "manual"]);
+    for preview in [true, false] {
+        let (status, result) = post_json(
+            &server,
+            "/worktrees/gc",
+            vec![],
+            json!({"repo_root":repo.path(),"ttl_secs":0,"dry_run":preview}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(result["removed"], json!([]), "{result}");
+        assert_eq!(result["skipped"].as_array().unwrap().len(), 2);
+        assert!(Path::new(path).exists() && changed_path.exists());
+    }
+    state.store.delete_room(&room.id).unwrap();
+    let (_, result) = post_json(
+        &server,
+        "/worktrees/gc",
+        vec![],
+        json!({"repo_root":repo.path(),"ttl_secs":0}),
+    )
+    .await;
+    assert_eq!(result["removed"], json!([id]));
+    assert!(changed_path.exists());
+}
+
+#[tokio::test]
+async fn gc_preview_and_execution_keep_expired_unmerged_branch() {
+    let repo = repo();
+    let state = HubState::new(FlockStore::open_in_memory().unwrap());
+    let server = server(state.clone()).await;
+    let wt = create_worktree(&server, repo.path(), "expiry").await;
+    let path = Path::new(wt["record"]["path"].as_str().unwrap());
+    commit_file(path, "new", "save", "commit");
+    for preview in [true, false] {
+        let (_, result) = post_json(
+            &server,
+            "/worktrees/gc",
+            vec![],
+            json!({"repo_root":repo.path(),"ttl_secs":0,"dry_run":preview}),
+        )
+        .await;
+        assert_eq!(result["removed"], json!([wt["record"]["id"]]), "{result}");
+        assert_eq!(path.exists(), preview);
+        assert!(branch_exists(repo.path(), "flock/expiry"));
+    }
+}
+
+#[tokio::test]
+async fn force_forgets_unverifiable_record_but_preserves_local_files() {
+    let root = repo();
+    let parent = tempfile::tempdir().unwrap();
+    let state = HubState::new(FlockStore::open_in_memory().unwrap());
+    let server = server(state.clone()).await;
+    let mut req = create_request(root.path(), "preserved", None);
+    let checkout = parent.path().join("checkout");
+    req["path"] = json!(checkout);
+    let (status, created) = post_json(&server, "/worktrees", vec![], req).await;
+    assert_eq!(status, StatusCode::OK);
+    let id = created["record"]["id"].as_str().unwrap();
+    fs::write(checkout.join("local"), "keep").unwrap();
+    drop(root);
+    let (_, response) = delete(
+        &server,
+        &format!("/worktrees/{id}"),
+        vec![("force", "true".into())],
+    )
+    .await;
+    assert_eq!(response["record_removed"], true);
+    assert_eq!(response["removed"], false);
+    assert!(state.store.get_worktree(id).unwrap().is_none());
+    assert_eq!(fs::read_to_string(checkout.join("local")).unwrap(), "keep");
 }

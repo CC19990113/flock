@@ -427,20 +427,50 @@ async fn validate_and_enqueue_inner(
             }
         }
 
+        // An explicit existing session stays explicit. New and auto routes
+        // inherit the member checkout before falling back to the room.
+        let mut strategy = target.session_strategy.clone();
+        let mut reply_to = req.reply_to.as_deref();
+        if !matches!(strategy, SessionStrategy::Existing { .. }) {
+            let member_tree = state
+                .store
+                .peer_worktree_id(&room.id, &canonical_target_id)?;
+            let binding = member_tree.as_ref().or(room.worktree_id.as_ref());
+            if let Some(id) = binding {
+                let wt = crate::worktrees::linked_record(state, id).await?;
+                match &mut strategy {
+                    SessionStrategy::New { cwd, .. } => {
+                        if cwd.as_deref().is_none_or(|p| p.trim().is_empty())
+                            || *cwd == room.default_cwd
+                        {
+                            *cwd = Some(wt.path);
+                        }
+                    }
+                    SessionStrategy::Auto => {
+                        strategy = SessionStrategy::New {
+                            title: None,
+                            cwd: Some(wt.path),
+                        };
+                    }
+                    _ => {}
+                }
+                // A reply from before the binding must not resurrect an old session.
+                reply_to = None;
+            }
+        }
         let resolved_session = resolve_initial_session(
             state,
             &target_peer,
-            &target.session_strategy,
+            &strategy,
             &room.id,
-            req.reply_to.as_deref(),
+            reply_to,
             &from_peer,
             sanitized_from_session.as_deref(),
         )
         .await?;
 
         let reply_affinity_applied =
-            matches!(&target.session_strategy, SessionStrategy::New { .. })
-                && resolved_session.is_some();
+            matches!(&strategy, SessionStrategy::New { .. }) && resolved_session.is_some();
         let effective_strategy = if reply_affinity_applied {
             SessionStrategy::Existing {
                 session_id: resolved_session
@@ -450,7 +480,7 @@ async fn validate_and_enqueue_inner(
                 fallback_to_new: false,
             }
         } else {
-            target.session_strategy.clone()
+            strategy
         };
 
         match &effective_strategy {

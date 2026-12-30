@@ -23,11 +23,12 @@
 }
 ```
 
-也可以用 `worktree_id` 关联已有工作区，或用 `default_cwd` 指定新会话的起始目录。示例中的两名成员共用一个房间，`create_worktree` 只创建一个工作区。若两个任务要独立构建，请为它们分别创建工作区。
+房间可以用 `create_worktree` 创建一个共享工作区，也可以用 `worktree_id` 关联已有工作区，二者互斥。绑定后，工作区路径优先于请求里的 `default_cwd`。只想指定普通目录时，单独传 `default_cwd`。
 
 1. 发送「`@kimi` 请复现构建失败」只派给指定节点。省略 `@peer` 时默认广播给房间全部成员。
-2. 房间按节点查找 `peer_sessions`。已有会话时用 `existing` 续接。没有历史会话且设置了 `default_cwd` 时，用 `new` 在该目录启动。
+2. 房间按节点查找绑定后产生的 `peer_sessions`。未指定其他会话或目录时，新会话优先使用成员工作区，再使用房间工作区。切换工作区后，旧会话不会自动继承。
 3. 引用回复时，将 `reply_to` 设为原消息的 ID，方便其他成员追溯讨论。
+通过 HTTP `POST /api/v1/worktrees` 或 MCP 的 `create` 同时传入 `room_id` 和房间成员的正式 `peer_id`，可以为一名成员持久绑定独立的工作区。房间改绑后会清除旧的成员绑定。任务级隔离需要分别创建工作区，并明确分配任务和工作目录。
 
 ## 路径和仓库配置
 
@@ -49,7 +50,7 @@ dist = "skip"
 "out/cache" = "shared"
 ```
 
-- `base_ref` 优先取创建请求，其次取配置，默认用 `HEAD`。创建时会把 `HEAD` 记为当时的分支名，分离头指针时记为提交 ID。
+- `base_ref` 优先取创建请求，其次取仓库配置，默认用 `HEAD`。Git 管理目录另存起点 `base_oid` 和本地合并目标 `merge_target`。从提交、标签或远程引用起步时，首次合并请显式指定本地分支 `--into`，成功后将记录该目标。
 - `artifact_mode` 指定默认模式。请求中的模式覆盖仓库默认值。`[artifacts]` 可添加目录或逐项覆盖模式，优先级最高。`no_artifacts: true` 关闭整个产物处理步骤。
 - 自动发现已有的 `target`、`node_modules`、`.venv`、`venv`、`.next`、`.nuxt`、`.turbo`、`.build`、`.gradle`、`dist`、`apps/*/node_modules` 和 `packages/*/node_modules`。
 
@@ -77,9 +78,11 @@ macOS APFS 使用 `clonefile(2)` 和 `CLONE_NOFOLLOW`。遇到 `EXDEV`、`ENOTSU
 - Unix（含 macOS）的 `physical_bytes` 按各项的 `blocks() * 512` 累加，共享 extent 可能被重复计入。
 - `estimated_saved_bytes` 取 `max(logical_bytes - physical_bytes, 0)`，只能估计稀疏分配带来的差额。即使 CoW 生效也可能为零，无法据此推算独占空间或删除后可回收的空间。
 
+列表中的磁盘大小是创建时快照，单个 `status` 会重新统计。Hub GC 对明确识别为 CoW 的工作区不累计可回收字节。回退复制的估计来自创建时的块数，混合复制仍可能高估。Unix 普通复制前会按文件检查可用空间，macOS 整目录克隆回退还会先检查整个目录。空间检查不会预留容量。
+
 ## 命令与接口
 
-下表对照规划中的 CLI、MCP 工具 `flock_worktree` 的 `operation` 和 Hub HTTP API。对单个工作区操作时，MCP 的 `id` 和 HTTP 的 `{id}` 都取自 `WorktreeRecord.id`。
+下表对照 CLI、MCP 工具 `flock_worktree` 的 `operation` 和 Hub HTTP API。单个工作区建议用 `WorktreeRecord.id`，同名查找有歧义时必须用 ID。
 
 | CLI | `operation` | Hub HTTP API | 用途 |
 | --- | --- | --- | --- |
@@ -94,13 +97,13 @@ CLI 规划用 `--json` 输出结构化结果。下表列出常用选项与 MCP �
 
 | 操作 | 参数 |
 | --- | --- |
-| 创建 | 必填 `repo_root` 和 `name`。可用 `--branch`（`branch`）、`--base-ref`（`base_ref`）、`--path`（`path`）、`--sparse`（`sparse_paths` 数组）选择分支和检出范围。 |
+| 创建 | 必填 `repo_root` 和 `name`。可用 `--branch`（`branch`）、`--base`（`base_ref`）、`--path`（`path`）、`--sparse`（`sparse_paths` 数组）选择分支和检出范围。 |
 | 产物和关联 | `--artifact-mode`（`artifact_mode`）、`--no-artifacts`（`no_artifacts`）、`--room`（`room_id`）、`--goal`（`goal_id`）。创建请求还可带 `session_id`、`ttl_secs`。 |
 | 合并 | `into_branch` 指定目标分支，`ff_only` 为真时只允许快进合并。 |
 | 移除 | `--keep-branch`（`keep_branch`）保留分支。`--force`（`force`）跳过改动与合并检查，可能丢失工作。 |
 | 清理 | 可用 `repo_root` 指定仓库。`--dry-run`（`dry_run`）预览，`--merged-only`（`merged_only`）要求已合并。`--ttl-hours` 用小时，接口的 `ttl_secs` 用秒。 |
 
-例如，先用 `flock worktree gc --dry-run --merged-only --ttl-hours 24` 预览已合并且创建满一天的候选项。对应的 MCP 请求如下。
+例如，先用 `flock worktree gc --repo /projects/app --dry-run --merged-only --ttl-hours 24` 预览已合并且创建满一天的候选项。对应的 MCP 请求如下。
 
 ```json
 {
@@ -125,20 +128,20 @@ CLI 规划用 `--json` 输出结构化结果。下表列出常用选项与 MCP �
 **移除前先检查状态。** `remove` 只移除 Git 已登记的关联工作区。主工作区和未登记工作区受 `WorktreeError::NotLinked` 保护。`--force` 也不能绕过这项限制或 Git 工作区锁。默认还会执行两项检查。
 
 - `WorktreeError::Dirty` 表示 Git 状态显示未提交的修改、未跟踪文件或未解决的合并冲突。
-- `WorktreeError::Unmerged` 表示当前提交尚未合入基准。需要保留分支时使用 `--keep-branch`。它只保留已提交的历史。
+- `WorktreeError::Unmerged` 表示当前提交尚未合入基准。`--keep-branch` 只决定是否删除分支，不会跳过未合并检查，也不保留未提交内容。
 
-**移除或 GC 前，请先完成或中止待处理的合并，并备份需要保留的本地产物。** 这两项操作都不单独检查 `MERGE_HEAD`。Git 状态可能仍显示干净，Git 忽略的文件也可能随工作区一起被删除。
+**移除前请备份需要保留的本地产物。** 默认移除和 GC 会检查未完成的合并、变基等 Git 状态，但忽略文件仍可能随目录删除。强制移除不会越过分支、身份或 Git 锁检查。主仓库丢失且无法验证目录归属时，强制操作只清登记，返回 `removed: false` 和 `record_removed: true`。
 
 ## 预览和执行 GC
 
-先用 `--dry-run` 预览。GC 仅考虑 Flock 管理、路径与分支仍匹配、未锁定且干净的关联工作区。若工作区的 `HEAD` 是基准提交的祖先，或两者是同一提交，便算已合并。因此，**刚创建、没有新提交的干净工作区也可能立即被清理**。
+先用 `--dry-run` 并指定 `--repo`。不限定仓库时，Hub 会检查它登记的全部工作区。仅考虑 Flock 管理、路径和分支匹配、未锁定且干净的关联工作区。独立执行的底层库无法感知 Hub 的运行状态，应通过 Hub、CLI 或 MCP 清理。Hub 会跳过活跃房间、未结束目标、忙碌或等待审批的会话、待派发消息，以及其他受管工作区依赖的父目录。
 
 | GC 选项 | 清理条件 |
 | --- | --- |
-| 默认 | 已合并或 TTL 到期。仅因到期而移除时保留未合并分支。 |
-| `--merged-only` | 必须已合并。若设置了 TTL，还必须到期。 |
+| 默认 | 已合并且达到 TTL 才清理，无 TTL 时保护 24 小时。未合并工作区仅在显式 TTL 到期后移除目录，保留分支。 |
+| `--merged-only` | 必须已合并且达到 TTL，未设置时也保护 24 小时。 |
 
-TTL 从创建时间 `created_at` 起算，本次指定值覆盖创建时的值。实际清理后执行 `git worktree prune`。预览不会移除工作区或修剪 Git 登记项。
+TTL 从 `created_at` 起算，请求的值覆盖创建值。显式设为 0 表示不等待，仍受占用及 Git 状态保护。预览只列候选项。实际移除成功后才修剪对应仓库的 Git 登记。预览不会锁定状态，两个请求之间的变化可能改变结果。
 
 ## English
 
@@ -163,10 +166,10 @@ Send a `CreateRoomRequest` to `POST /api/v1/rooms`. Include at least one peer ot
 }
 ```
 
-You can also attach an existing worktree with `worktree_id` or set the starting directory for new sessions with `default_cwd`. In this example, `create_worktree` creates one worktree for the room even though it has two members. Give each task a separate worktree if the builds need to run independently.
+Choose either `create_worktree` for a new shared checkout or `worktree_id` for an existing one. The bound path takes precedence over `default_cwd`. To bind a separate checkout for a member, pass both `room_id` and the canonical `peer_id` to the HTTP or MCP worktree create operation. Rebinding a room clears previous member bindings.
 
 1. Send “`@kimi` Please reproduce the build failure” to target one peer. Omit `@peer` to broadcast to all room members.
-2. The room looks up each recipient in `peer_sessions`. A match resumes that session with `existing`. If there is no prior session and `default_cwd` is set, `new` starts a session in that directory.
+2. Room routing resumes sessions remembered since the binding changed. New sessions inherit the member checkout first, then the room directory, unless the caller explicitly chooses another directory.
 3. To quote a message in a reply, set `reply_to` to the original message ID.
 
 ### Location and repository settings
@@ -189,7 +192,7 @@ dist = "skip"
 "out/cache" = "shared"
 ```
 
-- Flock takes `base_ref` from the request, then the configuration, then `HEAD`. At creation it records `HEAD` as the current branch name or the commit ID for a detached HEAD.
+- Creation takes `base_ref` from the request, repository configuration or `HEAD`, in that order. Git metadata stores a separate origin commit and local merge target. For a commit, tag or remote base, specify a local branch with `--into` on the first merge. A successful merge records that target.
 - The request's `artifact_mode` overrides the repository default. Individual entries in `[artifacts]` add directories or override either default. Set `no_artifacts: true` to disable all artifact handling.
 - Discovery looks for existing `target`, `node_modules`, `.venv`, `venv`, `.next`, `.nuxt`, `.turbo`, `.build`, `.gradle`, `dist`, `apps/*/node_modules` and `packages/*/node_modules` directories.
 
@@ -217,6 +220,8 @@ The `disk` totals count files and links in the worktree, exclude directory metad
 - On Unix, including macOS, `physical_bytes` sums `blocks() * 512` per entry and can count shared extents more than once.
 - `estimated_saved_bytes` uses `max(logical_bytes - physical_bytes, 0)` to estimate the gap due to sparse allocation. It can be zero even with CoW and cannot tell you how many bytes the worktree owns exclusively or how much space removal will reclaim.
 
+List views show the creation-time disk snapshot. Individual status calls measure the live checkout. GC excludes known CoW checkouts from estimated reclaimed bytes. Fallback snapshots can overstate savings in mixed copies. Unix byte copies check file size against available space, and macOS checks the entire directory before a clone fallback. These checks reserve no space.
+
 ### Commands and APIs
 
 The table maps the planned CLI to the `operation` field of the `flock_worktree` MCP tool and the Hub HTTP API. For a single worktree, use `WorktreeRecord.id` as the MCP `id` or the HTTP `{id}`.
@@ -234,13 +239,13 @@ The planned CLI uses `--json` for structured output. The table pairs common opti
 
 | Operation | Parameters |
 | --- | --- |
-| Create | Supply `repo_root` and `name`. Choose the branch and checkout scope with `--branch` (`branch`), `--base-ref` (`base_ref`), `--path` (`path`) and `--sparse` (`sparse_paths` array). |
+| Create | Supply `repo_root` and `name`. Choose the branch and checkout scope with `--branch` (`branch`), `--base` (`base_ref`), `--path` (`path`) and `--sparse` (`sparse_paths` array). |
 | Artifacts and associations | Use `--artifact-mode` (`artifact_mode`), `--no-artifacts` (`no_artifacts`), `--room` (`room_id`) and `--goal` (`goal_id`). Creation also accepts `session_id` and `ttl_secs`. |
 | Merge | Set `into_branch` to choose the target. Set `ff_only` to true to require a fast-forward. |
 | Remove | `--keep-branch` (`keep_branch`) preserves the branch. `--force` (`force`) bypasses dirty and ancestry checks and can discard work. |
 | Collect | Select a repository with `repo_root`. Preview with `--dry-run` (`dry_run`) or require a merge with `--merged-only` (`merged_only`). `--ttl-hours` takes hours and `ttl_secs` takes seconds. |
 
-For example, `flock worktree gc --dry-run --merged-only --ttl-hours 24` previews merged candidates at least a day old. This MCP request runs the same preview for the example repository.
+For example, `flock worktree gc --repo /projects/app --dry-run --merged-only --ttl-hours 24` previews merged candidates at least a day old. This MCP request runs the same preview for the example repository.
 
 ```json
 {
@@ -265,17 +270,17 @@ The [Hub response types](../crates/flock-core/src/types.rs#L792-L968) expose the
 **Check status before removal.** Only Git-registered linked worktrees are eligible for `remove`. Even with `--force`, `WorktreeError::NotLinked` protects the primary and unregistered worktrees, and Git worktree locks still apply. Two additional checks run by default.
 
 - `WorktreeError::Dirty` means Git status shows uncommitted changes, untracked files or unresolved merge conflicts.
-- `WorktreeError::Unmerged` means the base history does not include the current commit. Use `--keep-branch` to keep the branch. It preserves only committed history.
+- `WorktreeError::Unmerged` means the base history does not include the current commit. The `--keep-branch` option preserves the branch and still requires a merge for normal manual removal. It preserves only committed history.
 
-**Before removal or GC, finish or abort any pending merge and back up local artifacts you need.** Neither operation checks `MERGE_HEAD` separately. Git status can still look clean, and ignored files can disappear along with the worktree.
+**Back up important local artifacts first.** Normal removal and GC check for pending Git operations, including merges and rebases. Ignored files can still disappear with the checkout. A forced removal with a missing parent repository forgets the orphan record and preserves the directory, returning `removed: false` and `record_removed: true`.
 
 ### Preview and run garbage collection
 
-Start with `--dry-run`. GC considers only clean, unlocked, Flock-managed linked worktrees whose path and branch still match the record. Git considers the worktree merged if its `HEAD` is an ancestor of the base commit or both point to the same commit. **A new clean worktree with no new commits can qualify immediately.**
+Start with `--dry-run` and `--repo`. Without a repository filter, the Hub checks all registered worktrees. GC requires clean, unlocked, managed linked checkouts with matching paths and branches. Hub operations also protect active rooms, unfinished goals, busy sessions, pending approvals and deliveries, and parents of managed checkouts. Standalone engine calls have no Hub activity data.
 
 | GC options | When a worktree qualifies |
 | --- | --- |
-| Default | The worktree is merged or its TTL has expired. Expiration alone preserves an unmerged branch. |
-| `--merged-only` | The worktree must be merged. Any configured TTL must also have expired. |
+| Default | A merged checkout must reach its TTL, or 24 hours when no TTL is set. An unmerged checkout requires an explicit expired TTL and keeps its branch. |
+| `--merged-only` | Require a merge and an expired TTL. The same 24-hour default applies. |
 
-Age starts at `created_at`. A TTL supplied for this run overrides the one set at creation. A live run ends with `git worktree prune`. A dry run neither removes worktrees nor prunes Git records.
+Age starts at `created_at`. A request TTL overrides the creation value. Zero waives the age requirement. Other protections still apply. Live Hub runs prune repositories after successful removals. Preview takes no lock across requests, so later changes may affect eligibility.

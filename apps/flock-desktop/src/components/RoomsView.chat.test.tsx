@@ -127,7 +127,9 @@ describe("legacy room chat", () => {
       cwd: " /explicit/workspace ",
       branch: "feature/planning",
       room_id: "other",
+      peer_id: "alice",
     })).toEqual({
+      peer_id: "alice",
       repo_root: "/explicit/workspace",
       name: "planning-alice",
       branch: "feature/planning",
