@@ -211,6 +211,22 @@ jobs:
             ./scripts/package-macos-app.sh --target x86_64 --stage-only
           fi
 
+      - name: Build standalone macOS modules (worktree + memory)
+        env:
+          ALLOW_UNSIGNED: ${{ inputs.allow_unsigned }}
+        run: |
+          set -euo pipefail
+          source scripts/sign-macos.sh
+          SIGN_MODE=stage
+          if [[ "${ALLOW_UNSIGNED}" == "true" ]]; then
+            SIGN_MODE=adhoc
+          fi
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --locked --target "$target" -p flock-worktree-cli -p flock-memory-module
+            stage_module "$PWD" "$PWD/target" "$target" "$SIGN_MODE" flock-worktree worktree
+            stage_module "$PWD" "$PWD/target" "$target" "$SIGN_MODE" flock-memory memory
+          done
+
       - name: Sign, notarize and verify macOS payloads
         id: sign
         if: ${{ !inputs.allow_unsigned }}
@@ -232,6 +248,8 @@ jobs:
           for target in aarch64-apple-darwin x86_64-apple-darwin; do
             gateway="dist/flock-iroh-gateway-$target"
             bash scripts/sign-macos.sh gateway "$gateway"
+            bash scripts/sign-macos.sh worktree "dist/flock-worktree-$target"
+            bash scripts/sign-macos.sh memory "dist/flock-memory-$target"
           done
           echo "mode=developer-id" >> "$GITHUB_OUTPUT"
 
@@ -244,6 +262,10 @@ jobs:
           cp "dist/Flock_${VERSION}_x86_64.dmg" dist/release-macos/
           cp "dist/flock-iroh-gateway-aarch64-apple-darwin" dist/release-macos/
           cp "dist/flock-iroh-gateway-x86_64-apple-darwin" dist/release-macos/
+          cp "dist/flock-worktree-aarch64-apple-darwin" dist/release-macos/
+          cp "dist/flock-worktree-x86_64-apple-darwin" dist/release-macos/
+          cp "dist/flock-memory-aarch64-apple-darwin" dist/release-macos/
+          cp "dist/flock-memory-x86_64-apple-darwin" dist/release-macos/
           tar -C target/aarch64-apple-darwin/release -czf "dist/release-macos/flock-v${VERSION}-aarch64-apple-darwin.tar.gz" flock
           tar -C target/x86_64-apple-darwin/release -czf "dist/release-macos/flock-v${VERSION}-x86_64-apple-darwin.tar.gz" flock
           ls -lh dist/release-macos/
@@ -255,7 +277,11 @@ jobs:
           shasum -a 256 "Flock_${{ needs.prepare.outputs.version }}_arm64.dmg" \
             "Flock_${{ needs.prepare.outputs.version }}_x86_64.dmg" \
             flock-iroh-gateway-aarch64-apple-darwin \
-            flock-iroh-gateway-x86_64-apple-darwin > SHA256SUMS-macos.txt
+            flock-iroh-gateway-x86_64-apple-darwin \
+            flock-worktree-aarch64-apple-darwin \
+            flock-worktree-x86_64-apple-darwin \
+            flock-memory-aarch64-apple-darwin \
+            flock-memory-x86_64-apple-darwin > SHA256SUMS-macos.txt
           shasum -a 256 -c SHA256SUMS-macos.txt
 
       - name: Upload macOS release artifacts
@@ -331,10 +357,10 @@ jobs:
           pnpm install --frozen-lockfile
           Pop-Location
 
-      - name: Build flock-cli and flock-iroh-gateway (Windows release, single Cargo pass)
+      - name: Build flock-cli and standalone modules (Windows release, single Cargo pass)
         env:
           FLOCK_WEB_DIST_DIR: ${{ github.workspace }}/apps/flock-desktop/dist
-        run: cargo build --release --locked -p flock-cli -p flock-iroh-gateway
+        run: cargo build --release --locked -p flock-cli -p flock-iroh-gateway -p flock-worktree-cli -p flock-memory-module
 
       - name: Stage Windows bundled resources
         shell: pwsh

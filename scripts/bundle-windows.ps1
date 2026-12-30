@@ -46,8 +46,12 @@ if ($AllowUnsigned) {
 if (Test-Path -LiteralPath $out) { throw "Expected a fresh output directory: $out" }
 $cli = 'target/release/flock.exe'
 $gateway = 'target/release/flock-iroh-gateway.exe'
+$worktree = 'target/release/flock-worktree.exe'
+$memory = 'target/release/flock-memory.exe'
 Assert-ReleaseFile $cli
 Assert-ReleaseFile $gateway
+Assert-ReleaseFile $worktree
+Assert-ReleaseFile $memory
 Assert-ReleaseFile "$release/flock-desktop.exe"
 
 # Tauri maps this adapters tree into the installation directory.
@@ -57,6 +61,8 @@ New-Item -ItemType Directory -Path $out | Out-Null
 if (-not $AllowUnsigned) {
     & $sign -Path $cli
     & $sign -Path $gateway
+    & $sign -Path $worktree
+    & $sign -Path $memory
 }
 $embeddedCli = "$tauri/win-resources/flock.exe"
 Copy-Item -LiteralPath $cli -Destination $embeddedCli -Force
@@ -66,6 +72,8 @@ if (-not $AllowUnsigned) {
 }
 Copy-Item -LiteralPath $cli -Destination "$out/flock.exe"
 Copy-Item -LiteralPath $gateway -Destination "$out/flock-iroh-gateway-x86_64-pc-windows-msvc.exe"
+Copy-Item -LiteralPath $worktree -Destination "$out/flock-worktree-x86_64-pc-windows-msvc.exe"
+Copy-Item -LiteralPath $memory -Destination "$out/flock-memory-x86_64-pc-windows-msvc.exe"
 $archive = "$out/flock-v${version}-x86_64-pc-windows-msvc.zip"
 Compress-Archive -LiteralPath "$out/flock.exe" -DestinationPath $archive -Force
 Assert-ReleaseFile $archive

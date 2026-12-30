@@ -94,6 +94,8 @@ def release_files(version: str, *, skip_macos: bool = False) -> dict[str, set[st
     windows = {
         "flock.exe",
         "flock-iroh-gateway-x86_64-pc-windows-msvc.exe",
+        "flock-worktree-x86_64-pc-windows-msvc.exe",
+        "flock-memory-x86_64-pc-windows-msvc.exe",
         f"Flock_{version}_x64-setup.exe",
     }
     if "-" not in version.partition("+")[0]:
@@ -107,7 +109,11 @@ def release_files(version: str, *, skip_macos: bool = False) -> dict[str, set[st
         groups["SHA256SUMS-macos.txt"] = {
             f"Flock_{version}_arm64.dmg",
             f"Flock_{version}_x86_64.dmg",
-        } | {f"flock-iroh-gateway-{target}" for target in darwin}
+        } | {
+            f"{binary}-{target}"
+            for binary in ("flock-iroh-gateway", "flock-worktree", "flock-memory")
+            for target in darwin
+        }
     return groups
 
 

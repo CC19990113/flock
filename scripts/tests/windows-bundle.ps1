@@ -31,6 +31,8 @@ try {
     $unsignedConfig = (Resolve-Path -LiteralPath "$tauriDir/tauri.windows.bundle.conf.json").Path
     Set-Content -LiteralPath target/release/flock.exe -Value 'cli'
     Set-Content -LiteralPath target/release/flock-iroh-gateway.exe -Value 'gateway'
+    Set-Content -LiteralPath target/release/flock-worktree.exe -Value 'worktree'
+    Set-Content -LiteralPath target/release/flock-memory.exe -Value 'memory'
     @'
 param([string]$Path, [switch]$VerifyOnly)
 if ($simulation -eq 'failed-sign') { throw 'Signer rejected the payload' }
@@ -167,9 +169,17 @@ if ((Get-Content -LiteralPath $Path -Tail 1) -ne 'signed') { throw "Unverified f
             @{version=$version} | ConvertTo-Json | Set-Content -LiteralPath "$tauriDir/tauri.conf.json"
             Set-Content -LiteralPath target/release/flock.exe -Value 'cli'
             Set-Content -LiteralPath target/release/flock-iroh-gateway.exe -Value 'gateway'
+            Set-Content -LiteralPath target/release/flock-worktree.exe -Value 'worktree'
+            Set-Content -LiteralPath target/release/flock-memory.exe -Value 'memory'
             & ./scripts/bundle-windows.ps1 -AllowUnsigned:$expectUnsigned
             $sums = (Get-Item -LiteralPath "$out/SHA256SUMS-windows.txt").FullName
-            $expected = @("Flock_${version}_x64-setup.exe", 'flock.exe', 'flock-iroh-gateway-x86_64-pc-windows-msvc.exe')
+            $expected = @(
+                "Flock_${version}_x64-setup.exe",
+                'flock.exe',
+                'flock-iroh-gateway-x86_64-pc-windows-msvc.exe',
+                'flock-worktree-x86_64-pc-windows-msvc.exe',
+                'flock-memory-x86_64-pc-windows-msvc.exe'
+            )
             if ($version -eq '1.2.3') { $expected += "Flock_${version}_x64_en-US.msi" }
             $rows = foreach ($name in ($expected | Sort-Object)) {
                 $hash = (Get-FileHash -LiteralPath "$out/$name" -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -183,6 +193,8 @@ if ((Get-Content -LiteralPath $Path -Tail 1) -ne 'signed') { throw "Unverified f
             }
             if ($expectUnsigned -and ((Get-Content -LiteralPath "$out/flock.exe") -ne 'cli' -or
                 (Get-Content -LiteralPath "$out/flock-iroh-gateway-x86_64-pc-windows-msvc.exe") -ne 'gateway' -or
+                (Get-Content -LiteralPath "$out/flock-worktree-x86_64-pc-windows-msvc.exe") -ne 'worktree' -or
+                (Get-Content -LiteralPath "$out/flock-memory-x86_64-pc-windows-msvc.exe") -ne 'memory' -or
                 (Get-Content -LiteralPath "$out/Flock_${version}_x64-setup.exe") -ne 'unsigned')) {
                 throw 'Unexpected change to unsigned payloads'
             }
@@ -192,6 +204,7 @@ if ((Get-Content -LiteralPath $Path -Tail 1) -ne 'signed') { throw "Unverified f
     }
 
     foreach ($file in 'target/release/flock.exe', 'target/release/flock-iroh-gateway.exe',
+            'target/release/flock-worktree.exe', 'target/release/flock-memory.exe',
             "$tauriDir/target/release/flock-desktop.exe", "$wake/flock-sidecar.mjs") {
         $content = Get-Content -LiteralPath $file -Raw
         Clear-Content -LiteralPath $file

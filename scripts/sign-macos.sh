@@ -65,6 +65,50 @@ publish_gateway() (
   echo "Staged gateway: $destination"
 )
 
+stage_module() (
+  local root="$1" target="$2" triple="$3" mode="$4" bin_name="$5" kind="$6" arch
+  local name="${bin_name}-${triple}"
+  case "$triple" in
+    aarch64-apple-darwin) arch=arm64 ;;
+    x86_64-apple-darwin) arch=x86_64 ;;
+    *) echo "Invalid module target: $triple" >&2; exit 1 ;;
+  esac
+  case "$kind" in
+    worktree|memory) ;;
+    *) echo "Invalid module kind: $kind" >&2; exit 1 ;;
+  esac
+  local src="$target/$triple/release/$bin_name"
+  check_macho "$src" "$arch"
+  mkdir -p "$root/dist"
+  publish_module "$src" "$root/dist/$name" "$mode" "$kind"
+)
+
+publish_module() (
+  local src="$1" destination="$2" mode="$3" kind="$4" stage file
+  local identifier="ai.flock.$kind"
+  stage="$(mktemp -d "$(dirname "$destination")/.${kind}.XXXXXXXX")"
+  trap 'rm -rf "$stage"' EXIT
+  file="$stage/${destination##*/}"
+  cp "$src" "$file"
+  chmod 755 "$file"
+  case "$mode" in
+    stage) ;;
+    adhoc)
+      local identity=- keychain=""
+      sign "$file" "$identifier"
+      ;;
+    developer) bash "$root/scripts/sign-macos.sh" "$kind" "$file" ;;
+    direct)
+      sign "$file" "$identifier"
+      if [[ -n "$profile" ]]; then notarize "$file" "$kind"; fi
+      ;;
+    *) exit 1 ;;
+  esac
+  [[ ! -d "$destination" ]] || { echo "Invalid destination: $destination" >&2; exit 1; }
+  mv -f "$file" "$destination"
+  echo "Staged $kind: $destination"
+)
+
 check_bundle() {
   local app="$1" arch="$2" executable identifier dir
   local plist="$app/Contents/Info.plist" mac="$app/Contents/MacOS"
@@ -202,7 +246,7 @@ create_dmg() (
 if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then return 0; fi
 unset CDPATH
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-kind="${1:?expected app, cli or gateway}"
+kind="${1:?expected app, cli, gateway, worktree or memory}"
 payload="${2:?missing signing target}"
 identity="${MACOS_SIGNING_IDENTITY:--}"
 team="${APPLE_TEAM_ID:-}"
@@ -213,7 +257,7 @@ case "$kind" in
     [[ -d "$payload" && -f "$payload/Contents/MacOS/flock" ]] || { echo "Missing app or embedded CLI" >&2; exit 1; }
     case "${3:-}" in arm64|x86_64|universal) arch="$3" ;; *) echo "Invalid architecture" >&2; exit 1 ;; esac
     ;;
-  cli|gateway) [[ -f "$payload" ]] || { echo "Missing $payload" >&2; exit 1; } ;;
+  cli|gateway|worktree|memory) [[ -f "$payload" ]] || { echo "Missing $payload" >&2; exit 1; } ;;
   *) echo "Unknown signing target: $kind" >&2; exit 1 ;;
 esac
 
@@ -230,10 +274,10 @@ fi
 
 case "$kind" in
   app) check_bundle "$payload" "$arch" ;;
-  cli|gateway)
+  cli|gateway|worktree|memory)
     case "$payload" in
-      */aarch64-apple-darwin/release/flock|*flock-iroh-gateway-aarch64-apple-darwin) arch=arm64 ;;
-      */x86_64-apple-darwin/release/flock|*flock-iroh-gateway-x86_64-apple-darwin) arch=x86_64 ;;
+      */aarch64-apple-darwin/release/flock|*flock-iroh-gateway-aarch64-apple-darwin|*flock-worktree-aarch64-apple-darwin|*flock-memory-aarch64-apple-darwin) arch=arm64 ;;
+      */x86_64-apple-darwin/release/flock|*flock-iroh-gateway-x86_64-apple-darwin|*flock-worktree-x86_64-apple-darwin|*flock-memory-x86_64-apple-darwin) arch=x86_64 ;;
       *) arch=any ;;
     esac
     check_macho "$payload" "$arch"
@@ -298,6 +342,7 @@ fi
 
 case "$kind" in
   gateway) publish_gateway "$payload" "$payload" direct ;;
+  worktree|memory) publish_module "$payload" "$payload" direct "$kind" ;;
   cli)
     sign "$payload" ai.flock.cli
     if [[ -n "$profile" ]]; then notarize "$payload" cli; fi
