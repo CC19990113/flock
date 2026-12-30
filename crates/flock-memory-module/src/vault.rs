@@ -1611,16 +1611,14 @@ impl VaultStore {
         Ok(report)
     }
 
-    pub fn context(&self, q: &ContextQuery) -> Result<ContextResponse> {
+    fn with_context_notes<T>(
+        &self,
+        q: &ContextQuery,
+        render: impl FnOnce(Vec<&VaultNote>, bool) -> Result<T>,
+    ) -> Result<T> {
         validate(None, None, q.workspace.as_deref(), q.agent.as_deref())?;
         let limit = checked_limit(q.limit)?;
         let term = q.query.as_deref().unwrap_or_default().to_lowercase();
-        // A conservative upper bound of one token per UTF-8 byte avoids
-        // assuming a particular model or an English chars/token ratio.
-        let budget = q
-            .max_tokens
-            .unwrap_or(CONTEXT_TOKEN_LIMIT)
-            .min(CONTEXT_TOKEN_LIMIT);
         self.with_image(false, |image| {
             let mut notes = sorted(&image.notes);
             notes.retain(|n| {
@@ -1633,10 +1631,23 @@ impl VaultStore {
             });
             notes.sort_by_key(|n| (SCOPES.iter().position(|s| *s == n.scope), n.stale));
 
-            let mut truncated = notes.len() > limit;
+            let more = notes.len() > limit;
+            notes.truncate(limit);
+            render(notes, more)
+        })
+    }
+
+    pub fn context(&self, q: &ContextQuery) -> Result<ContextResponse> {
+        // A conservative upper bound of one token per UTF-8 byte avoids
+        // assuming a particular model or an English chars/token ratio.
+        let budget = q
+            .max_tokens
+            .unwrap_or(CONTEXT_TOKEN_LIMIT)
+            .min(CONTEXT_TOKEN_LIMIT);
+        self.with_context_notes(q, |notes, mut truncated| {
             let mut context = String::new();
             let mut note_ids = Vec::new();
-            'notes: for note in notes.into_iter().take(limit) {
+            'notes: for note in notes {
                 if context.len() == budget {
                     truncated = true;
                     break;
@@ -1865,6 +1876,7 @@ pub fn memory_v2_read_router() -> Router<Arc<MemoryState>> {
     Router::new()
         .route("/api/v1/sessiongraph/vault", get(vault_get))
         .route("/api/v1/sessiongraph/context", get(context_get))
+        .route("/internal/context/notes", get(context_notes))
 }
 
 /// Merge before applying require_admin_middleware, including for dry runs.
@@ -1998,6 +2010,22 @@ pub async fn vault_consolidate(
         .for_response();
     Ok(tagged(&report.etag, &report))
 }
+// The Hub budgets the serialized MCP envelope including IDs and escapes.
+// Keep note boundaries until then, using the same selection as REST and CLI.
+async fn context_notes(
+    State(state): State<Arc<MemoryState>>,
+    query: Params<ContextQuery>,
+) -> Result<Json<serde_json::Value>> {
+    let Query(q) = query.map_err(invalid_query)?;
+    let store = VaultStore::from_state(&state);
+    blocking(move || {
+        store.with_context_notes(&q, |notes, more| {
+            Ok(Json(json!({"notes": notes, "more": more})))
+        })
+    })
+    .await
+}
+
 pub async fn context_get(
     State(state): State<Arc<MemoryState>>,
     query: Params<ContextQuery>,
@@ -3296,7 +3324,9 @@ mod tests {
         req["scope"] = json!("shared");
         let shared = http(&app, "POST", "vault", req.clone(), None, 200).await;
         assert_eq!(indexed_notes(home).len(), 2);
-        test_engine(home).index_with_vault(Default::default(), Some(&state.memory_dir), |_| {}).unwrap();
+        test_engine(home)
+            .index_with_vault(Default::default(), Some(&state.memory_dir), |_| {})
+            .unwrap();
         assert_eq!(indexed_notes(home).len(), 2);
         req["body"] = json!("updated");
         let edit = http(
@@ -3377,7 +3407,9 @@ mod tests {
         assert_eq!(snapshot(&store).notes, std::slice::from_ref(&saved.note));
         assert!(!home.join("sessiongraph.db").exists());
         drop(lock);
-        test_engine(home).index_with_vault(Default::default(), Some(&state.memory_dir), |_| {}).unwrap();
+        test_engine(home)
+            .index_with_vault(Default::default(), Some(&state.memory_dir), |_| {})
+            .unwrap();
         assert_eq!(
             indexed_notes(home)["global/user/recover.md"].1,
             saved.note.etag

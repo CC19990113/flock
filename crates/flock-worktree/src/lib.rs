@@ -51,6 +51,8 @@ pub struct WorktreeArtifactRecord {
 
 #[derive(Debug, thiserror::Error)]
 pub enum WorktreeError {
+    #[error("worktree {0:?} repository, path, branch or HEAD changed, or checkout is locked")]
+    Changed(PathBuf),
     #[error("worktree {0:?} has commits not merged into its base")]
     Unmerged(PathBuf),
     #[error("refusing to remove primary or unregistered worktree {0:?}")]

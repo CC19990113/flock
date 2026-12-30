@@ -319,16 +319,25 @@ pub(crate) struct SidecarProxyResponse {
     pub body: Vec<u8>,
 }
 
-fn collect_if_match(headers: &HeaderMap) -> std::result::Result<Option<String>, MemoryError> {
+pub(crate) fn if_match_header(value: &str) -> flock_core::Result<HeaderValue> {
+    HeaderValue::from_str(value)
+        .ok()
+        .filter(|header| header.to_str().is_ok() && !value.trim().is_empty())
+        .ok_or_else(|| FlockError::InvalidRequest("invalid If-Match header".into()))
+}
+
+fn collect_if_match(headers: &HeaderMap) -> flock_core::Result<Option<HeaderValue>> {
     let mut tags = Vec::new();
     for header in headers.get_all(IF_MATCH) {
         tags.push(
             header
                 .to_str()
-                .map_err(|_| MemoryError::bad("invalid If-Match header"))?,
+                .map_err(|_| FlockError::InvalidRequest("invalid If-Match header".into()))?,
         );
     }
-    Ok((!tags.is_empty()).then(|| tags.join(",")))
+    (!tags.is_empty())
+        .then(|| if_match_header(&tags.join(",")))
+        .transpose()
 }
 
 /// Proxies a Memory v2 HTTP request to the running `flock-memory` loopback sidecar.
@@ -338,7 +347,7 @@ pub(crate) async fn call_memory_sidecar(
     state: &Arc<HubState>,
     method: Method,
     path_and_query: &str,
-    if_match: Option<&str>,
+    if_match: Option<HeaderValue>,
     content_type: Option<&str>,
     body: Option<Vec<u8>>,
 ) -> flock_core::Result<SidecarProxyResponse> {
@@ -348,9 +357,7 @@ pub(crate) async fn call_memory_sidecar(
         .http_client
         .request(method, &url)
         .bearer_auth(&ep.token);
-    if let Some(cond) = if_match
-        && let Ok(val) = HeaderValue::from_str(cond)
-    {
+    if let Some(val) = if_match {
         req = req.header(IF_MATCH, val);
     }
     if let Some(ct) = content_type
@@ -401,7 +408,13 @@ async fn proxy_route(
 ) -> Response {
     let if_match = match collect_if_match(&headers) {
         Ok(cond) => cond,
-        Err(err) => return err.into_response(),
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"status":400, "error":err.to_string(), "code":"invalid_request"})),
+            )
+                .into_response();
+        }
     };
     let content_type = headers
         .get(CONTENT_TYPE)
@@ -415,7 +428,7 @@ async fn proxy_route(
         &state,
         method,
         path_and_query,
-        if_match.as_deref(),
+        if_match,
         content_type.as_deref(),
         body.map(|b| b.to_vec()),
     )
@@ -434,7 +447,11 @@ async fn proxy_route(
     }
 }
 
-pub async fn vault_get(State(state): State<Arc<HubState>>, uri: Uri, headers: HeaderMap) -> Response {
+pub async fn vault_get(
+    State(state): State<Arc<HubState>>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
     proxy_route(state, Method::GET, uri, headers, None).await
 }
 
@@ -589,7 +606,11 @@ mod tests {
                     .unwrap(),
             )
             .await;
-            assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE, "{method} {uri}");
+            assert_eq!(
+                res.status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{method} {uri}"
+            );
             let bytes = to_bytes(res.into_body(), 4096).await.unwrap();
             let payload: Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(payload["error"], "module_required");
@@ -754,7 +775,9 @@ srv.shutdown()
                 .uri("/api/v1/sessiongraph/vault")
                 .header(CONTENT_TYPE, "application/json")
                 .header(IF_MATCH, "\"stale\"")
-                .body(Body::from(r#"{"scope":"global","type":"user","content":"x"}"#))
+                .body(Body::from(
+                    r#"{"scope":"global","type":"user","content":"x"}"#,
+                ))
                 .unwrap(),
         )
         .await;
@@ -768,7 +791,9 @@ srv.shutdown()
                 .uri("/api/v1/sessiongraph/vault")
                 .header(CONTENT_TYPE, "application/json")
                 .header(IF_MATCH, "\"tag-v1\"")
-                .body(Body::from(r#"{"scope":"global","type":"user","content":"x"}"#))
+                .body(Body::from(
+                    r#"{"scope":"global","type":"user","content":"x"}"#,
+                ))
                 .unwrap(),
         )
         .await;

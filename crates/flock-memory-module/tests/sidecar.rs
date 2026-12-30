@@ -218,6 +218,8 @@ fn standalone_cli_round_trips_without_flockd_or_sessiongraph_db() {
     let del_json: Value = serde_json::from_slice(&del.stdout).unwrap();
     assert_eq!(del_json["deleted"], true);
 
+    assert_eq!(del_json["warnings"], json!([]));
+
     // Standalone vault never creates sessiongraph.db.
     assert!(!home.join("sessiongraph.db").exists());
     assert!(!mem_dir.join("sessiongraph.db").exists());
@@ -447,8 +449,47 @@ fn sidecar_ready_auth_etag_roundtrip_and_stdin_eof_shutdown() {
         if let Some(s) = child.try_wait().expect("try_wait") {
             break s;
         }
-        assert!(Instant::now() < deadline, "sidecar did not exit on stdin EOF");
+        assert!(
+            Instant::now() < deadline,
+            "sidecar did not exit on stdin EOF"
+        );
         std::thread::sleep(Duration::from_millis(25));
     };
     assert!(status.success(), "sidecar exited with {status}");
+}
+
+#[cfg(unix)]
+#[test]
+fn sigterm_exits_with_parent_pipe_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = Command::new(bin())
+        .args(["serve", "--port", "0"])
+        .env("FLOCK_HOME", dir.path())
+        .env("FLOCK_MODULE_TOKEN", "test")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    read_ready_line(&mut child);
+    assert!(
+        Command::new("kill")
+            .arg("-TERM")
+            .arg(child.id().to_string())
+            .status()
+            .unwrap()
+            .success()
+    );
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(status.success());
+            break;
+        }
+        if Instant::now() > deadline {
+            drop(child.stdin.take());
+            let _ = child.wait();
+            panic!("SIGTERM waited for the parent to close stdin");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }

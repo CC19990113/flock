@@ -602,3 +602,22 @@ fn merge_conflict_on_inactive_target_cleans_up_scratch_checkout() {
         git(&repo.root, &["rev-parse", "HEAD"])
     );
 }
+
+#[test]
+fn gc_does_not_collect_a_different_repository_at_a_stale_path() {
+    let first = Repo::new();
+    let second = Repo::new();
+    let old = create_worktree(first.request("shared")).unwrap();
+    fs::remove_dir_all(&old.path).unwrap();
+    let mut req = second.request("shared");
+    req.path = Some(old.path.clone());
+    let replacement = create_worktree(req).unwrap();
+    for dry_run in [true, false] {
+        let gc = gc_worktrees(Some(&first.root), dry_run, Some(0), false).unwrap();
+        assert!(
+            gc.would_remove.is_empty() && gc.removed.is_empty(),
+            "{gc:?}"
+        );
+        assert!(replacement.path.exists());
+    }
+}

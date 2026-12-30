@@ -4,7 +4,10 @@ mod server;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
-use flock_worktree::{CreateWorktreeRequest, WorktreeArtifactMode};
+use flock_worktree::{
+    CreateWorktreeRequest, WorktreeArtifactMode, WorktreeRemoveResult,
+    git::{self, CheckoutGuard},
+};
 use merge::merge_with_strategy;
 use registry::{Registry, registry_path};
 use std::path::PathBuf;
@@ -134,6 +137,12 @@ enum Commands {
         repo: Option<PathBuf>,
         #[arg(long = "dry-run")]
         dry_run: bool,
+        /// Require a merge and expiry of any configured TTL.
+        #[arg(long)]
+        merged_only: bool,
+        /// Override the lifetime recorded at creation, in seconds.
+        #[arg(long)]
+        ttl_secs: Option<u64>,
         #[arg(long)]
         json: bool,
     },
@@ -185,11 +194,10 @@ async fn main() -> Result<()> {
                 goal_id: goal,
                 session_id: session,
             };
-            let info = flock_worktree::create_worktree(req)?;
             let reg_path = registry_path()?;
+            let _lock = Registry::lock(&reg_path)?;
             let mut reg = Registry::load_from(&reg_path)?;
-            let entry = reg.record_created(info);
-            reg.save_to(&reg_path)?;
+            let entry = reg.create(&reg_path, &req)?;
             if json {
                 print_json(&entry)?;
             } else {
@@ -294,14 +302,38 @@ async fn main() -> Result<()> {
             json,
         } => {
             let reg_path = registry_path()?;
+            let _lock = Registry::lock(&reg_path)?;
             let mut reg = Registry::load_from(&reg_path)?;
-            let wt_path = match reg.resolve(&target, repo.as_deref()) {
-                Ok(entry) => entry.info.path.clone(),
-                Err(_) if PathBuf::from(&target).exists() => PathBuf::from(&target),
+            let res = match reg.resolve(&target, repo.as_deref()) {
+                Ok(entry) => {
+                    let info = &entry.info;
+                    if force
+                        && info
+                            .path
+                            .symlink_metadata()
+                            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                    {
+                        WorktreeRemoveResult {
+                            removed: true,
+                            path: info.path.clone(),
+                            branch: Some(info.branch.clone()),
+                            branch_deleted: false,
+                        }
+                    } else {
+                        git::remove_checked(
+                            &info.path,
+                            &CheckoutGuard::registered(info, None),
+                            force,
+                            keep_branch,
+                        )?
+                    }
+                }
+                Err(_) if repo.is_none() && PathBuf::from(&target).is_dir() => {
+                    flock_worktree::remove_worktree(&target, force, keep_branch)?
+                }
                 Err(err) => return Err(err),
             };
-            let res = flock_worktree::remove_worktree(&wt_path, force, keep_branch)?;
-            reg.remove_by_path(&res.path);
+            reg.entries.retain(|e| e.info.path != res.path);
             reg.save_to(&reg_path)?;
             if json {
                 print_json(&res)?;
@@ -317,15 +349,23 @@ async fn main() -> Result<()> {
         Commands::Gc {
             repo,
             dry_run,
+            merged_only,
+            ttl_secs,
             json,
         } => {
-            let res = flock_worktree::gc_worktrees(repo.as_deref(), dry_run, None, false)?;
-            if !dry_run && !res.removed.is_empty() {
-                let reg_path = registry_path()?;
-                let mut reg = Registry::load_from(&reg_path)?;
-                for path in &res.removed {
-                    reg.remove_by_path(path);
-                }
+            let reg_path = registry_path()?;
+            let _lock = Registry::lock(&reg_path)?;
+            let mut reg = Registry::load_from(&reg_path)?;
+            let res = git::gc_registered(
+                reg.list_filtered(repo.as_deref())
+                    .into_iter()
+                    .map(|e| &e.info),
+                dry_run,
+                ttl_secs,
+                merged_only,
+            );
+            if !res.removed.is_empty() {
+                reg.entries.retain(|e| !res.removed.contains(&e.info.path));
                 reg.save_to(&reg_path)?;
             }
             if json {

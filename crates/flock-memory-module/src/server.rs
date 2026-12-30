@@ -25,7 +25,6 @@ use std::io::{self, Write};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
 
 /// Configuration for running the loopback HTTP sidecar.
@@ -103,40 +102,39 @@ pub fn build_app(state: Arc<MemoryState>, token: impl Into<String>) -> Router {
         .layer(middleware::from_fn_with_state(auth, require_bearer_auth))
 }
 
-/// Wait until stdin reaches EOF (parent sidecar owner disconnected).
-async fn wait_for_stdin_eof() {
-    let mut stdin = tokio::io::stdin();
-    let mut buf = [0u8; 256];
-    loop {
-        match stdin.read(&mut buf).await {
-            Ok(0) => break,
-            Ok(_) => continue,
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
-        }
-    }
+// Tokio stdin runs a blocking read that runtime shutdown cannot cancel.
+// A detached OS thread may stay blocked until process exit after SIGTERM.
+fn watch_stdin() -> Result<tokio::sync::oneshot::Receiver<()>, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("flock-memory-stdin".into())
+        .spawn(move || {
+            let _ = io::copy(&mut io::stdin().lock(), &mut io::sink());
+            let _ = tx.send(());
+        })
+        .map_err(|e| format!("failed to watch stdin: {e}"))?;
+    Ok(rx)
 }
 
-/// Wait for SIGINT or SIGTERM (on Unix).
-async fn wait_for_signal() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut sigterm = signal(SignalKind::terminate()).ok();
-        let ctrl_c = tokio::signal::ctrl_c();
-        if let Some(ref mut term) = sigterm {
-            tokio::select! {
-                _ = ctrl_c => {}
-                _ = term.recv() => {}
-            }
-        } else {
-            let _ = ctrl_c.await;
+// Register before announcing readiness, including for an immediate SIGTERM.
+#[cfg(unix)]
+fn shutdown_signal() -> io::Result<impl Future<Output = ()>> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    Ok(async move {
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = interrupt.recv() => {}
         }
-    }
-    #[cfg(not(unix))]
-    {
+    })
+}
+
+#[cfg(not(unix))]
+fn shutdown_signal() -> io::Result<impl Future<Output = ()>> {
+    Ok(async {
         let _ = tokio::signal::ctrl_c().await;
-    }
+    })
 }
 
 /// Format the single-line stdout readiness event.
@@ -172,6 +170,8 @@ pub async fn serve(cfg: ServeConfig) -> Result<(), String> {
     });
     let app = build_app(state, cfg.token);
 
+    let signal = shutdown_signal().map_err(|err| format!("failed to watch signals: {err}"))?;
+    let eof = watch_stdin()?;
     let line = ready_line(bound_port);
     let mut stdout = io::stdout().lock();
     writeln!(stdout, "{line}").map_err(|err| format!("failed to write ready line: {err}"))?;
@@ -183,8 +183,8 @@ pub async fn serve(cfg: ServeConfig) -> Result<(), String> {
     axum::serve(listener, app)
         .with_graceful_shutdown(async {
             tokio::select! {
-                _ = wait_for_stdin_eof() => {}
-                _ = wait_for_signal() => {}
+                _ = eof => {}
+                _ = signal => {}
             }
         })
         .await
@@ -275,8 +275,8 @@ mod tests {
         )
         .await;
         assert_eq!(res.status(), StatusCode::OK);
-        let body: Value = serde_json::from_slice(&to_bytes(res.into_body(), 4096).await.unwrap())
-            .unwrap();
+        let body: Value =
+            serde_json::from_slice(&to_bytes(res.into_body(), 4096).await.unwrap()).unwrap();
         assert_eq!(
             body,
             json!({"ok": true, "module": "memory", "version": MODULE_VERSION})

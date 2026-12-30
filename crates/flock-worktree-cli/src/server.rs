@@ -6,7 +6,10 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use flock_worktree::{CreateWorktreeRequest, WorktreeError};
+use flock_worktree::{
+    CreateWorktreeRequest, WorktreeError,
+    git::{self, CheckoutGuard},
+};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -45,6 +48,8 @@ struct ErrorResponse {
 #[derive(Debug, Deserialize)]
 struct InspectPayload {
     path: PathBuf,
+    #[serde(flatten)]
+    guard: CheckoutGuard,
     #[serde(default)]
     base_ref: Option<String>,
 }
@@ -61,6 +66,8 @@ struct MergePayload {
 #[derive(Debug, Deserialize)]
 struct RemovePayload {
     path: PathBuf,
+    #[serde(flatten)]
+    guard: CheckoutGuard,
     #[serde(default)]
     force: bool,
     #[serde(default)]
@@ -91,11 +98,7 @@ fn extract_bearer(headers: &HeaderMap) -> Option<&str> {
     Some(trimmed)
 }
 
-async fn bearer_auth(
-    State(state): State<AppState>,
-    req: Request,
-    next: Next,
-) -> Response {
+async fn bearer_auth(State(state): State<AppState>, req: Request, next: Next) -> Response {
     let authorized = extract_bearer(req.headers())
         .is_some_and(|presented| constant_time_eq(presented.as_bytes(), state.token.as_bytes()));
     if !authorized {
@@ -116,6 +119,7 @@ fn worktree_error_response(err: WorktreeError) -> Response {
         WorktreeError::InvalidName(_) => (StatusCode::BAD_REQUEST, "invalid_name"),
         WorktreeError::InvalidPath(_) => (StatusCode::BAD_REQUEST, "invalid_path"),
         WorktreeError::InvalidRef(_) => (StatusCode::BAD_REQUEST, "invalid_ref"),
+        WorktreeError::Changed(_) => (StatusCode::CONFLICT, "changed"),
         WorktreeError::Dirty(_) => (StatusCode::BAD_REQUEST, "dirty"),
         WorktreeError::Unmerged(_) => (StatusCode::BAD_REQUEST, "unmerged"),
         WorktreeError::Config(_) => (StatusCode::BAD_REQUEST, "config"),
@@ -163,8 +167,14 @@ async fn health() -> impl IntoResponse {
 }
 
 async fn handle_create(Json(req): Json<CreateWorktreeRequest>) -> Response {
-    match tokio::task::spawn_blocking(move || flock_worktree::create_worktree(req)).await {
-        Ok(Ok(info)) => (StatusCode::OK, Json(info)).into_response(),
+    #[derive(Serialize)]
+    struct Created {
+        #[serde(flatten)]
+        info: flock_worktree::WorktreeInfo,
+        head_oid: String,
+    }
+    match tokio::task::spawn_blocking(move || git::create_with_head(&req)).await {
+        Ok(Ok((info, head_oid))) => Json(Created { info, head_oid }).into_response(),
         Ok(Err(err)) => worktree_error_response(err),
         Err(err) => internal_error_response(err.into()),
     }
@@ -172,7 +182,14 @@ async fn handle_create(Json(req): Json<CreateWorktreeRequest>) -> Response {
 
 async fn handle_inspect(Json(payload): Json<InspectPayload>) -> Response {
     match tokio::task::spawn_blocking(move || {
-        flock_worktree::inspect_worktree(&payload.path, payload.base_ref.as_deref())
+        if payload.guard.expected_repo_root.is_some()
+            || payload.guard.expected_branch.is_some()
+            || payload.guard.expected_head_oid.is_some()
+        {
+            git::inspect_registered(&payload.path, payload.base_ref.as_deref(), &payload.guard)
+        } else {
+            flock_worktree::inspect_worktree(&payload.path, payload.base_ref.as_deref())
+        }
     })
     .await
     {
@@ -213,7 +230,12 @@ async fn handle_merge(Json(payload): Json<MergePayload>) -> Response {
 
 async fn handle_remove(Json(payload): Json<RemovePayload>) -> Response {
     match tokio::task::spawn_blocking(move || {
-        flock_worktree::remove_worktree(&payload.path, payload.force, payload.keep_branch)
+        git::remove_checked(
+            &payload.path,
+            &payload.guard,
+            payload.force,
+            payload.keep_branch,
+        )
     })
     .await
     {

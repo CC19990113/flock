@@ -68,10 +68,11 @@ fn http_request(
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
-    let body_bytes = body.map(|v| serde_json::to_vec(v).unwrap()).unwrap_or_default();
-    let mut req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n"
-    );
+    let body_bytes = body
+        .map(|v| serde_json::to_vec(v).unwrap())
+        .unwrap_or_default();
+    let mut req =
+        format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n");
     if let Some(tok) = token {
         req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
     }
@@ -156,7 +157,15 @@ fn cli_lifecycle_create_list_status_merge_rm_and_gc() {
     commit_file(Path::new(&wt_path), "a.txt", "alpha\n", "add a");
     let (code, stdout, stderr) = run_cli(
         &wt_home,
-        &["merge", "feat-a", "--target", "main", "--strategy", "ff", "--json"],
+        &[
+            "merge",
+            "feat-a",
+            "--target",
+            "main",
+            "--strategy",
+            "ff",
+            "--json",
+        ],
     );
     assert_eq!(code, 0, "stderr: {stderr}");
     let merged: Value = serde_json::from_str(&stdout).unwrap();
@@ -167,7 +176,13 @@ fn cli_lifecycle_create_list_status_merge_rm_and_gc() {
     // gc dry-run should detect clean merged worktree
     let (code, stdout, stderr) = run_cli(
         &wt_home,
-        &["gc", "--repo", repo.to_str().unwrap(), "--dry-run", "--json"],
+        &[
+            "gc",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--dry-run",
+            "--json",
+        ],
     );
     assert_eq!(code, 0, "stderr: {stderr}");
     let gc: Value = serde_json::from_str(&stdout).unwrap();
@@ -292,7 +307,13 @@ fn sidecar_auth_routes_and_stdin_eof_shutdown() {
         "name": "http-wt",
         "no_artifacts": true
     });
-    let (st, body) = http_request(port, "POST", "/worktrees/create", Some(token), Some(&create_req));
+    let (st, body) = http_request(
+        port,
+        "POST",
+        "/worktrees/create",
+        Some(token),
+        Some(&create_req),
+    );
     assert_eq!(st, 200, "body: {body}");
     let created: Value = serde_json::from_str(&body).unwrap();
     let wt_path = created["path"].as_str().unwrap().to_string();
@@ -343,6 +364,34 @@ fn sidecar_auth_routes_and_stdin_eof_shutdown() {
     let err_rm: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(err_rm["kind"], "not_linked");
 
+    // The branch advanced after inspection. Even force must honor the old HEAD.
+    for (root, branch, head) in [
+        (
+            json!(repo),
+            created["branch"].clone(),
+            inspected["head_oid"].clone(),
+        ),
+        (json!(repo), json!("different"), merged["head_oid"].clone()),
+        (
+            json!(tmp.path()),
+            created["branch"].clone(),
+            merged["head_oid"].clone(),
+        ),
+    ] {
+        let (st, body) = http_request(
+            port,
+            "POST",
+            "/worktrees/remove",
+            Some(token),
+            Some(
+                &json!({"path":wt_path, "expected_repo_root":root, "expected_branch":branch,
+                "expected_head_oid":head, "force":true}),
+            ),
+        );
+        assert_eq!(st, 409, "{body}");
+        assert!(Path::new(&wt_path).exists());
+    }
+
     // Remove linked worktree
     let (st, body) = http_request(
         port,
@@ -363,7 +412,312 @@ fn sidecar_auth_routes_and_stdin_eof_shutdown() {
             assert!(status.success(), "sidecar exited with {status}");
             break;
         }
-        assert!(Instant::now() < deadline, "sidecar did not exit on stdin EOF");
+        assert!(
+            Instant::now() < deadline,
+            "sidecar did not exit on stdin EOF"
+        );
         std::thread::sleep(Duration::from_millis(25));
     }
+}
+
+#[test]
+fn registry_rejects_duplicate_names_before_mutating_git_and_preserves_switched_branch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("registry");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    init_temp_repo(&repo);
+    let first = tmp.path().join("first");
+    let second = tmp.path().join("second");
+    let create = |branch, dest: &Path| {
+        run_cli(
+            &home,
+            &[
+                "create",
+                "--repo",
+                repo.to_str().unwrap(),
+                "--name",
+                "same",
+                "--branch",
+                branch,
+                "--path",
+                dest.to_str().unwrap(),
+            ],
+        )
+    };
+    assert_eq!(create("one", &first).0, 0);
+    assert_ne!(create("two", &second).0, 0);
+    assert!(!second.exists());
+    assert!(
+        Command::new("git")
+            .current_dir(&first)
+            .args(["switch", "-qc", "different"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_ne!(run_cli(&home, &["remove", "same"]).0, 0);
+    assert!(first.exists());
+}
+
+#[test]
+fn squash_uses_source_branch_even_when_a_tag_shares_the_name() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("registry");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    init_temp_repo(&repo);
+    let path = tmp.path().join("topic");
+    assert_eq!(
+        run_cli(
+            &home,
+            &[
+                "create",
+                "--repo",
+                repo.to_str().unwrap(),
+                "--name",
+                "topic",
+                "--path",
+                path.to_str().unwrap()
+            ]
+        )
+        .0,
+        0
+    );
+    assert!(
+        Command::new("git")
+            .current_dir(&repo)
+            .args(["tag", "flock/topic"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    commit_file(&path, "new", "text", "new");
+    assert_eq!(
+        run_cli(&home, &["merge", "topic", "--strategy", "squash"]).0,
+        0
+    );
+    assert!(repo.join("new").exists());
+}
+
+#[test]
+fn gc_only_collects_registered_checkouts_and_repairs_missing_entries() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("registry");
+    let other = tmp.path().join("separate");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    init_temp_repo(&repo);
+    for (registry, name) in [
+        (&home, "recent"),
+        (&home, "ahead"),
+        (&home, "gone"),
+        (&other, "other"),
+    ] {
+        let (code, _, err) = run_cli(
+            registry,
+            &[
+                "create",
+                "--repo",
+                repo.to_str().unwrap(),
+                "--name",
+                name,
+                "--path",
+                tmp.path().join(name).to_str().unwrap(),
+                "--ttl-hours",
+                if name == "recent" { "1" } else { "0" },
+            ],
+        );
+        assert_eq!(code, 0, "{err}");
+    }
+    commit_file(&tmp.path().join("ahead"), "unique", "one", "ahead");
+    std::fs::remove_dir_all(tmp.path().join("gone")).unwrap();
+    let (code, out, err) = run_cli(&home, &["gc", "--merged-only", "--dry-run", "--json"]);
+    assert_eq!(code, 0, "{err}");
+    let result: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(result["would_remove"].as_array().unwrap().len(), 1);
+    assert!(
+        result["would_remove"][0]
+            .as_str()
+            .unwrap()
+            .ends_with("gone")
+    );
+    let (code, _, err) = run_cli(&home, &["gc", "--json"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(tmp.path().join("other").exists());
+    assert!(!tmp.path().join("recent").exists());
+    assert!(!tmp.path().join("ahead").exists());
+    assert!(
+        Command::new("git")
+            .current_dir(&repo)
+            .args(["show-ref", "--verify", "--quiet", "refs/heads/flock/ahead"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let (_, out, _) = run_cli(&home, &["list", "--json"]);
+    assert_eq!(serde_json::from_str::<Value>(&out).unwrap(), json!([]));
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_squash_commit_restores_clean_target_and_keeps_source() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("registry");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    init_temp_repo(&repo);
+    let path = tmp.path().join("topic");
+    assert_eq!(
+        run_cli(
+            &home,
+            &[
+                "create",
+                "--repo",
+                repo.to_str().unwrap(),
+                "--name",
+                "topic",
+                "--path",
+                path.to_str().unwrap()
+            ]
+        )
+        .0,
+        0
+    );
+    commit_file(&path, "new", "text", "new");
+    let hook = repo.join(".git/hooks/pre-commit");
+    std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_ne!(
+        run_cli(&home, &["merge", "topic", "--strategy", "squash"]).0,
+        0
+    );
+    assert!(
+        Command::new("git")
+            .current_dir(&repo)
+            .args(["status", "--porcelain"])
+            .output()
+            .unwrap()
+            .stdout
+            .is_empty()
+    );
+    assert!(!repo.join("new").exists());
+    assert!(path.join("new").exists());
+}
+
+#[test]
+fn corrupt_registry_is_rejected_before_git_is_mutated() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("registry");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    std::fs::create_dir(&home).unwrap();
+    init_temp_repo(&repo);
+    for bad in ["{", "", "{}"] {
+        std::fs::write(home.join("registry.json"), bad).unwrap();
+        let (code, _, _) = run_cli(
+            &home,
+            &[
+                "create",
+                "--repo",
+                repo.to_str().unwrap(),
+                "--name",
+                "new",
+                "--path",
+                tmp.path().join("new").to_str().unwrap(),
+            ],
+        );
+        assert_ne!(code, 0);
+        assert!(!tmp.path().join("new").exists());
+        assert_eq!(
+            std::fs::read_to_string(home.join("registry.json")).unwrap(),
+            bad
+        );
+    }
+}
+
+#[test]
+fn concurrent_creates_serialize_name_check_and_registration() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("registry");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    init_temp_repo(&repo);
+    let children: Vec<_> = ["one", "two", "three", "four"]
+        .into_iter()
+        .enumerate()
+        .map(|(i, branch)| {
+            Command::new(bin_path())
+                .env("FLOCK_WORKTREE_HOME", &home)
+                .args([
+                    "create",
+                    "--repo",
+                    repo.to_str().unwrap(),
+                    "--name",
+                    if i < 2 { "same" } else { branch },
+                    "--branch",
+                    branch,
+                    "--path",
+                    tmp.path().join(branch).to_str().unwrap(),
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    let successful = children
+        .into_iter()
+        .map(|child| child.wait_with_output().unwrap())
+        .filter(|out| out.status.success())
+        .count();
+    assert_eq!(successful, 3);
+    let (_, out, _) = run_cli(&home, &["list", "--json"]);
+    let list: Vec<Value> = serde_json::from_str(&out).unwrap();
+    assert_eq!(list.len(), 3);
+    assert_eq!(list.iter().filter(|row| row["name"] == "same").count(), 1);
+    assert_ne!(
+        tmp.path().join("one").exists(),
+        tmp.path().join("two").exists()
+    );
+}
+
+#[test]
+fn registry_save_failure_rolls_back_new_checkout_and_branch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("registry");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    init_temp_repo(&repo);
+    // A directory at the destination makes the final file rename fail.
+    let path = home.join("registry.json");
+    let (code, _, err) = run_cli(
+        &home,
+        &[
+            "create",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--name",
+            "rollback",
+            "--path",
+            path.to_str().unwrap(),
+        ],
+    );
+    assert_ne!(code, 0);
+    assert!(err.contains("commit registry"), "{err}");
+    assert!(!path.exists());
+    assert!(
+        !Command::new("git")
+            .current_dir(&repo)
+            .args([
+                "show-ref",
+                "--verify",
+                "--quiet",
+                "refs/heads/flock/rollback"
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
 }
