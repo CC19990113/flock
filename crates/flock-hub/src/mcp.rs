@@ -4,26 +4,24 @@ use crate::inbox::{
     DEFAULT_ANTIGRAVITY_WAIT_SECS, DEFAULT_PULL_INBOX_WAIT_SECS, MAX_WAIT_INBOX_SECS,
 };
 use crate::memory_v2::{
-    self, ConsolidateRequest, MemoryError, VaultListQuery, VaultNote, VaultStore,
-    VaultUpsertRequest,
+    self, ConsolidateRequest, MemoryError, MemoryVaultSnapshot, VaultNote, VaultUpsertRequest,
 };
 use crate::queue::validate_and_enqueue;
 use crate::state::HubState;
 use axum::http;
 use flock_core::types::{
-    WorktreeArtifactMode, WorktreeArtifactRecord, WorktreeCowBackend, WorktreeDiskUsage,
     WorktreeGcResult, WorktreeGcSkipped, WorktreeMergeResult, WorktreeRecord, WorktreeStatusView,
 };
 use flock_core::{
-    Attachment, COMMAND_LOG_MAX_OUTPUT_BYTES, CommandLogEntry, CreateGoalRequest, GoalCallbackMode,
-    GoalControlRequest, GoalStatus, GoalTaskInput, GoalTaskReportRequest, GoalTaskStatus,
-    RoomApproval, RoomApprovalKind, RoomApprovalSource, RoomApprovalStatus, RunState,
-    SendMessageRequest, SessionFilter, SessionRef, SessionStrategy, TargetRoute, WsUiEvent,
-    now_unix_ms, now_unix_secs, truncate_utf8_bytes,
+    Attachment, COMMAND_LOG_MAX_OUTPUT_BYTES, CommandLogEntry, CreateGoalRequest,
+    CreateWorktreeRequest, GoalCallbackMode, GoalControlRequest, GoalStatus, GoalTaskInput,
+    GoalTaskReportRequest, GoalTaskStatus, ModuleId, RoomApproval, RoomApprovalKind,
+    RoomApprovalSource, RoomApprovalStatus, RunState, SendMessageRequest, SessionFilter,
+    SessionRef, SessionStrategy, TargetRoute, WorktreeArtifactMode, WsUiEvent, now_unix_ms,
+    now_unix_secs, truncate_utf8_bytes,
 };
 use flock_sessiongraph::{SessionGraphError, SessionGraphQuery};
 use flock_store::FlockStore;
-use flock_worktree::WorktreeError;
 use rmcp::{
     ErrorData, RoleServer,
     handler::server::wrapper::Parameters,
@@ -362,6 +360,20 @@ fn map_flock_err(err: flock_core::FlockError) -> ErrorData {
         flock_core::FlockError::NotFound(msg) => {
             ErrorData::invalid_params(msg, Some(json!({ "code": "not_found" })))
         }
+        flock_core::FlockError::ModuleRequired {
+            module,
+            message,
+            install_hint,
+        } => ErrorData::new(
+            ErrorCode(-32053),
+            format!("{message} (install with: {install_hint})"),
+            Some(json!({
+                "code": "module_required",
+                "module": module,
+                "message": message,
+                "install_hint": install_hint,
+            })),
+        ),
         other => {
             ErrorData::internal_error(other.to_string(), Some(json!({ "code": "internal_error" })))
         }
@@ -1383,26 +1395,78 @@ fn map_memory_error(error: MemoryError) -> ErrorData {
     )
 }
 
-fn run_vault_action(store: &VaultStore, params: &FlockMemoryParams) -> Result<Value, ErrorData> {
+fn build_vault_list_query(params: &FlockMemoryParams) -> String {
+    let mut ser = url::form_urlencoded::Serializer::new(String::new());
+    if let Some(v) = &params.id {
+        ser.append_pair("id", v);
+    }
+    if let Some(v) = params.offset {
+        ser.append_pair("offset", &v.to_string());
+    }
+    if let Some(v) = &params.scope {
+        ser.append_pair("scope", v);
+    }
+    if let Some(v) = &params.kind {
+        ser.append_pair("type", v);
+    }
+    if let Some(v) = &params.workspace {
+        ser.append_pair("workspace", v);
+    }
+    if let Some(v) = &params.agent {
+        ser.append_pair("agent", v);
+    }
+    if let Some(v) = &params.query {
+        ser.append_pair("query", v);
+    }
+    if params.stale_only == Some(true) {
+        ser.append_pair("stale_only", "true");
+    }
+    if let Some(v) = params.staleness_days {
+        ser.append_pair("staleness_days", &v.to_string());
+    }
+    if let Some(v) = params.limit {
+        ser.append_pair("limit", &v.to_string());
+    }
+    ser.finish()
+}
+
+fn encode_path_segment(raw: &str) -> String {
+    url::form_urlencoded::byte_serialize(raw.as_bytes()).collect()
+}
+
+async fn run_vault_action(
+    state: &Arc<HubState>,
+    params: &FlockMemoryParams,
+) -> Result<Value, ErrorData> {
     validate_memory_params(params)?;
     let scope = params.scope.as_deref().unwrap_or("global");
     let condition = params.if_match.as_deref();
     match params.action {
         MemoryAction::VaultList | MemoryAction::Context => {
-            let snapshot = store
-                .snapshot(&VaultListQuery {
-                    id: params.id.clone(),
-                    scope: params.scope.clone(),
-                    kind: params.kind.clone(),
-                    workspace: params.workspace.clone(),
-                    agent: params.agent.clone(),
-                    query: params.query.clone(),
-                    limit: params.limit,
-                    offset: params.offset,
-                    staleness_days: params.staleness_days,
-                    stale_only: params.stale_only.unwrap_or_default(),
-                })
-                .map_err(map_memory_error)?;
+            let qs = build_vault_list_query(params);
+            let path = if qs.is_empty() {
+                "/api/v1/sessiongraph/vault".to_owned()
+            } else {
+                format!("/api/v1/sessiongraph/vault?{qs}")
+            };
+            let proxied = memory_v2::call_memory_sidecar(
+                state,
+                http::Method::GET,
+                &path,
+                None,
+                None,
+                None,
+            )
+            .await
+            .map_err(map_flock_err)?;
+            if !proxied.status.is_success() {
+                return Err(map_memory_error(MemoryError::from_sidecar_response(
+                    proxied.status,
+                    &proxied.body,
+                )));
+            }
+            let snapshot: MemoryVaultSnapshot = serde_json::from_slice(&proxied.body)
+                .map_err(|e| ErrorData::internal_error(format!("invalid memory snapshot: {e}"), None))?;
             let end = params
                 .offset
                 .unwrap_or_default()
@@ -1441,22 +1505,74 @@ fn run_vault_action(store: &VaultStore, params: &FlockMemoryParams) -> Result<Va
                 draft: params.draft.unwrap_or_default(),
                 staleness_days: params.staleness_days,
             };
-            Ok(json!(
-                store
-                    .upsert_with_snapshot(req, condition)
-                    .map_err(map_memory_error)?
-            ))
+            let body = serde_json::to_vec(&req)
+                .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+            let proxied = memory_v2::call_memory_sidecar(
+                state,
+                http::Method::POST,
+                "/api/v1/sessiongraph/vault",
+                condition,
+                Some("application/json"),
+                Some(body),
+            )
+            .await
+            .map_err(map_flock_err)?;
+            if !proxied.status.is_success() {
+                return Err(map_memory_error(MemoryError::from_sidecar_response(
+                    proxied.status,
+                    &proxied.body,
+                )));
+            }
+            serde_json::from_slice(&proxied.body)
+                .map_err(|e| ErrorData::internal_error(format!("invalid memory response: {e}"), None))
         }
         MemoryAction::VaultDelete => {
             let id = params.id.as_deref().expect("validated id");
-            let name = params.workspace.as_deref().or(params.agent.as_deref());
-            let saved = store
-                .delete_with_snapshot(id, Some((scope, name)), condition)
-                .map_err(map_memory_error)?;
-            let mut response = json!(saved);
-            response.as_object_mut().unwrap().remove("note");
-            response["id"] = json!(id);
-            response["deleted"] = json!(true);
+            let path = {
+                let mut ser = url::form_urlencoded::Serializer::new(String::new());
+                ser.append_pair("scope", scope);
+                if let Some(ws) = &params.workspace {
+                    ser.append_pair("workspace", ws);
+                }
+                if let Some(agent) = &params.agent {
+                    ser.append_pair("agent", agent);
+                }
+                format!(
+                    "/api/v1/sessiongraph/vault/{}?{}",
+                    encode_path_segment(id),
+                    ser.finish()
+                )
+            };
+            let proxied = memory_v2::call_memory_sidecar(
+                state,
+                http::Method::DELETE,
+                &path,
+                condition,
+                None,
+                None,
+            )
+            .await
+            .map_err(map_flock_err)?;
+            if !proxied.status.is_success() {
+                return Err(map_memory_error(MemoryError::from_sidecar_response(
+                    proxied.status,
+                    &proxied.body,
+                )));
+            }
+            let mut response: Value = serde_json::from_slice(&proxied.body)
+                .map_err(|e| ErrorData::internal_error(format!("invalid memory response: {e}"), None))?;
+            if let Some(obj) = response.as_object_mut() {
+                obj.entry("id").or_insert_with(|| json!(id));
+                obj.entry("deleted").or_insert_with(|| json!(true));
+                if proxied
+                    .headers
+                    .get(memory_v2::SYNC_HEADER)
+                    .and_then(|v| v.to_str().ok())
+                    == Some("pending")
+                {
+                    obj.insert("warnings".into(), json!([memory_v2::SYNC_PENDING]));
+                }
+            }
             Ok(response)
         }
         MemoryAction::VaultConsolidate => {
@@ -1472,13 +1588,34 @@ fn run_vault_action(store: &VaultStore, params: &FlockMemoryParams) -> Result<Va
                 stale_only: params.stale_only.unwrap_or_default(),
                 staleness_days: params.staleness_days,
             };
-            let report = store
-                .consolidate_if_match(&req, condition)
-                .map_err(map_memory_error)?
-                .for_response();
-            let mut result = json!(report);
-            result["indexLines"] = json!(report.index_lines);
-            result["indexBytes"] = json!(report.index_bytes);
+            let body = serde_json::to_vec(&req)
+                .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+            let proxied = memory_v2::call_memory_sidecar(
+                state,
+                http::Method::POST,
+                "/api/v1/sessiongraph/vault/consolidate",
+                condition,
+                Some("application/json"),
+                Some(body),
+            )
+            .await
+            .map_err(map_flock_err)?;
+            if !proxied.status.is_success() {
+                return Err(map_memory_error(MemoryError::from_sidecar_response(
+                    proxied.status,
+                    &proxied.body,
+                )));
+            }
+            let mut result: Value = serde_json::from_slice(&proxied.body)
+                .map_err(|e| ErrorData::internal_error(format!("invalid memory response: {e}"), None))?;
+            if let Some(obj) = result.as_object_mut() {
+                if let Some(v) = obj.get("index_lines").cloned() {
+                    obj.entry("indexLines").or_insert(v);
+                }
+                if let Some(v) = obj.get("index_bytes").cloned() {
+                    obj.entry("indexBytes").or_insert(v);
+                }
+            }
             Ok(result)
         }
         _ => Err(sg_invalid("expected a vault action")),
@@ -1714,38 +1851,6 @@ fn worktree_invalid(message: impl Into<String>) -> ErrorData {
     map_flock_err(flock_core::FlockError::InvalidRequest(message.into()))
 }
 
-fn map_worktree_err(err: WorktreeError) -> ErrorData {
-    let invalid = |code: &str, message: String| {
-        ErrorData::invalid_params(message, Some(json!({ "code": code })))
-    };
-    let internal = |code: &str, message: String| {
-        ErrorData::internal_error(message, Some(json!({ "code": code })))
-    };
-    match err {
-        WorktreeError::Dirty(path) => invalid(
-            "dirty",
-            format!(
-                "Worktree {path:?} has uncommitted changes or untracked files; re-run with force=true (--force) to remove it"
-            ),
-        ),
-        WorktreeError::Unmerged(path) => invalid(
-            "unmerged",
-            format!(
-                "Worktree {path:?} has unmerged commits; re-run with force=true (--force) to remove it"
-            ),
-        ),
-        WorktreeError::NotLinked(_) => invalid("not_linked", err.to_string()),
-        WorktreeError::InvalidName(_) => invalid("invalid_name", err.to_string()),
-        WorktreeError::InvalidPath(_) => invalid("invalid_path", err.to_string()),
-        WorktreeError::InvalidRef(_) => invalid("invalid_ref", err.to_string()),
-        WorktreeError::Config(e) => invalid("invalid_config", e.to_string()),
-        WorktreeError::Git { .. } => internal("git_error", err.to_string()),
-        WorktreeError::Cleanup { .. } => internal("cleanup_error", err.to_string()),
-        WorktreeError::Metadata(e) => internal("metadata_error", e.to_string()),
-        WorktreeError::Io(e) => internal("io_error", e.to_string()),
-    }
-}
-
 fn opt_trimmed(value: Option<String>) -> Option<String> {
     value.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
 }
@@ -1758,8 +1863,6 @@ fn worktree_required<'a>(value: Option<&'a str>, field: &str) -> Result<&'a str,
 }
 
 fn worktree_repo(root: Option<&str>) -> Result<Option<String>, ErrorData> {
-    // Git records canonical paths. Accept the original spelling for filters and
-    // keep missing roots addressable so their stored status can still be read.
     let Some(raw) = root else {
         return Ok(None);
     };
@@ -1770,7 +1873,7 @@ fn worktree_repo(root: Option<&str>) -> Result<Option<String>, ErrorData> {
     match Path::new(root).canonicalize() {
         Ok(path) => Ok(Some(path.to_string_lossy().into_owned())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Some(root.to_owned())),
-        Err(e) => Err(map_worktree_err(WorktreeError::Io(e))),
+        Err(e) => Err(map_flock_err(flock_core::FlockError::Io(e))),
     }
 }
 
@@ -1807,10 +1910,7 @@ fn resolve_worktree(
     })
 }
 
-fn worktree_request(
-    params: FlockWorktreeParams,
-) -> Result<flock_worktree::CreateWorktreeRequest, ErrorData> {
-    use flock_worktree::WorktreeArtifactMode;
+fn worktree_request(params: FlockWorktreeParams) -> Result<CreateWorktreeRequest, ErrorData> {
     let repo_root = worktree_required(params.repo_root.as_deref(), "repo_root")?;
     let name = worktree_required(params.name.as_deref(), "name")?;
     let mode = params.artifact_mode.map(|s| s.trim().to_ascii_lowercase());
@@ -1826,12 +1926,12 @@ fn worktree_request(
             ));
         }
     };
-    Ok(flock_worktree::CreateWorktreeRequest {
+    Ok(CreateWorktreeRequest {
         repo_root: repo_root.into(),
         name: name.into(),
         branch: opt_trimmed(params.branch),
         base_ref: opt_trimmed(params.base_ref),
-        path: opt_trimmed(params.path).map(Into::into),
+        path: opt_trimmed(params.path),
         sparse_paths: params.sparse_paths.unwrap_or_default(),
         artifact_mode,
         no_artifacts: params.no_artifacts.unwrap_or(false),
@@ -1842,106 +1942,30 @@ fn worktree_request(
     })
 }
 
-fn map_cow_backend(backend: flock_worktree::WorktreeCowBackend) -> WorktreeCowBackend {
-    use flock_worktree::WorktreeCowBackend as Backend;
-    match backend {
-        Backend::ApfsClonefile => WorktreeCowBackend::ApfsClonefile,
-        Backend::LinuxReflink => WorktreeCowBackend::LinuxReflink,
-        Backend::FallbackCopy => WorktreeCowBackend::FallbackCopy,
-    }
-}
-
-fn map_artifact_mode(mode: flock_worktree::WorktreeArtifactMode) -> WorktreeArtifactMode {
-    use flock_worktree::WorktreeArtifactMode as Mode;
-    match mode {
-        Mode::Cow => WorktreeArtifactMode::Cow,
-        Mode::Symlink => WorktreeArtifactMode::Symlink,
-        Mode::Shared => WorktreeArtifactMode::Shared,
-        Mode::Skip => WorktreeArtifactMode::Skip,
-    }
-}
-
-fn map_artifact_record(artifact: flock_worktree::WorktreeArtifactRecord) -> WorktreeArtifactRecord {
-    WorktreeArtifactRecord {
-        rel_path: artifact.rel_path,
-        mode: map_artifact_mode(artifact.mode),
-        logical_bytes: artifact.logical_bytes,
-        physical_bytes: artifact.physical_bytes,
-    }
-}
-
-fn map_disk_usage(disk: flock_worktree::WorktreeDiskUsage) -> WorktreeDiskUsage {
-    WorktreeDiskUsage {
-        logical_bytes: disk.logical_bytes,
-        physical_bytes: disk.physical_bytes,
-        estimated_saved_bytes: disk.estimated_saved_bytes,
-    }
-}
-
-fn worktree_record(info: flock_worktree::WorktreeInfo) -> WorktreeRecord {
-    WorktreeRecord {
-        id: format!("wt-{}", uuid::Uuid::new_v4()),
-        repo_root: info.repo_root.to_string_lossy().into_owned(),
-        name: info.name,
-        path: info.path.to_string_lossy().into_owned(),
-        branch: info.branch,
-        base_ref: info.base_ref,
-        cow_backend: map_cow_backend(info.cow_backend),
-        sparse_paths: info.sparse_paths,
-        artifacts: info
-            .artifacts
-            .into_iter()
-            .map(map_artifact_record)
-            .collect(),
-        room_id: opt_trimmed(info.room_id),
-        goal_id: opt_trimmed(info.goal_id),
-        session_id: opt_trimmed(info.session_id),
-        ttl_secs: info.ttl_secs,
-        created_at: info.created_at.min(i64::MAX as u64) as i64,
-        last_used_at: now_unix_ms(),
-    }
-}
-
-fn build_status_view(
-    record: WorktreeRecord,
-    inspect: flock_worktree::WorktreeInspect,
-) -> WorktreeStatusView {
-    WorktreeStatusView {
-        record,
-        exists: inspect.exists,
-        dirty: inspect.dirty,
-        current_branch: inspect.current_branch,
-        head_oid: inspect.head_oid,
-        is_merged: inspect.is_merged,
-        disk: map_disk_usage(inspect.disk),
-    }
-}
-
-fn inspect_record(
-    record: &WorktreeRecord,
-) -> flock_worktree::Result<flock_worktree::WorktreeInspect> {
-    flock_worktree::inspect_worktree(&record.path, Some(record.base_ref.as_str()))
-}
-
 fn worktree_json(value: impl serde::Serialize) -> Result<Value, ErrorData> {
     serde_json::to_value(value).map_err(|e| ErrorData::internal_error(e.to_string(), None))
 }
 
-fn worktree_status(record: WorktreeRecord) -> Result<Value, ErrorData> {
-    let inspect = inspect_record(&record).map_err(map_worktree_err)?;
-    worktree_json(build_status_view(record, inspect))
+async fn worktree_status(state: &Arc<HubState>, record: WorktreeRecord) -> Result<Value, ErrorData> {
+    let inspect =
+        crate::worktrees::sidecar_inspect_worktree(state, &record.path, Some(&record.base_ref))
+            .await
+            .map_err(map_flock_err)?;
+    worktree_json(crate::worktrees::status_view(record, inspect))
 }
 
-// Return the estimated bytes reclaimed, or the reason this checkout must be kept.
-fn gc_worktree_record(
+async fn gc_worktree_record(
+    state: &Arc<HubState>,
     record: &WorktreeRecord,
     now_secs: u64,
     ttl_secs: Option<u64>,
     merged_only: bool,
     dry_run: bool,
 ) -> Result<u64, String> {
-    let inspect = inspect_record(record).map_err(|e| e.to_string())?;
-    // Inspection distinguishes a missing checkout from an inaccessible one.
+    let inspect =
+        crate::worktrees::sidecar_inspect_worktree(state, &record.path, Some(&record.base_ref))
+            .await
+            .map_err(|e| e.to_string())?;
     if !inspect.exists {
         return Ok(0);
     }
@@ -1961,48 +1985,69 @@ fn gc_worktree_record(
         }
     }
     if !dry_run {
-        // Expiry permits a removal attempt, never a forced discard of commits.
-        flock_worktree::remove_worktree(&record.path, false, false).map_err(|e| e.to_string())?;
+        crate::worktrees::sidecar_remove_worktree(state, &record.path, false, false)
+            .await
+            .map_err(|e| e.to_string())?;
     }
     Ok(inspect.disk.physical_bytes)
 }
 
-fn run_worktree(store: &FlockStore, params: FlockWorktreeParams) -> Result<Value, ErrorData> {
+async fn run_worktree(
+    state: &Arc<HubState>,
+    params: FlockWorktreeParams,
+) -> Result<Value, ErrorData> {
+    let store = &state.store;
     match params.operation.trim().to_ascii_lowercase().as_str() {
         "create" => {
             let request = worktree_request(params)?;
-            let info = flock_worktree::create_worktree(&request).map_err(map_worktree_err)?;
-            let record = worktree_record(info);
+            let info = crate::worktrees::sidecar_create_worktree(state, &request)
+                .await
+                .map_err(map_flock_err)?;
+            let record = crate::worktrees::record_from_sidecar_info(info);
             store.upsert_worktree(&record).map_err(map_flock_err)?;
-            worktree_status(record)
+            worktree_status(state, record).await
         }
         "list" => {
+            state
+                .modules
+                .require_endpoint(ModuleId::Worktree)
+                .await
+                .map_err(map_flock_err)?;
             let root = worktree_repo(params.repo_root.as_deref())?;
             let room_id = opt_trimmed(params.room_id);
             let goal_id = opt_trimmed(params.goal_id);
             let records = store
                 .list_worktrees(root.as_deref(), room_id.as_deref(), goal_id.as_deref())
                 .map_err(map_flock_err)?;
-            let views: Vec<_> = records
-                .into_iter()
-                .map(|record| {
-                    let inspect = inspect_record(&record).unwrap_or_default();
-                    build_status_view(record, inspect)
-                })
-                .collect();
+            let mut views: Vec<WorktreeStatusView> = Vec::with_capacity(records.len());
+            for record in records {
+                let inspect = crate::worktrees::sidecar_inspect_worktree(
+                    state,
+                    &record.path,
+                    Some(&record.base_ref),
+                )
+                .await
+                .unwrap_or_default();
+                views.push(crate::worktrees::status_view(record, inspect));
+            }
             Ok(json!({"worktrees": views}))
         }
-        "status" => worktree_status(resolve_worktree(store, &params)?),
+        "status" => {
+            let record = resolve_worktree(store, &params)?;
+            worktree_status(state, record).await
+        }
         "merge" => {
             let record = resolve_worktree(store, &params)?;
             let into_branch =
                 opt_trimmed(params.into_branch).unwrap_or_else(|| record.base_ref.clone());
-            let result = flock_worktree::merge_worktree(
+            let result = crate::worktrees::sidecar_merge_worktree(
+                state,
                 &record.path,
                 &into_branch,
                 params.ff_only.unwrap_or(false),
             )
-            .map_err(map_worktree_err)?;
+            .await
+            .map_err(map_flock_err)?;
             let _ = store.touch_worktree(&record.id, now_unix_ms());
             worktree_json(WorktreeMergeResult {
                 id: record.id,
@@ -2014,12 +2059,28 @@ fn run_worktree(store: &FlockStore, params: FlockWorktreeParams) -> Result<Value
         }
         "remove" => {
             let record = resolve_worktree(store, &params)?;
-            let result = flock_worktree::remove_worktree(
+            let result = crate::worktrees::sidecar_remove_worktree_raw(
+                state,
                 &record.path,
                 params.force.unwrap_or(false),
                 params.keep_branch.unwrap_or(false),
             )
-            .map_err(map_worktree_err)?;
+            .await
+            .map_err(|err| match err {
+                crate::worktrees::SidecarCallError::Dirty(msg) => ErrorData::invalid_params(
+                    format!(
+                        "{msg}; has uncommitted changes or untracked files; re-run with force=true (--force) to remove it"
+                    ),
+                    Some(json!({ "code": "dirty" })),
+                ),
+                crate::worktrees::SidecarCallError::Unmerged(msg) => ErrorData::invalid_params(
+                    format!(
+                        "{msg}; has unmerged commits; re-run with force=true (--force) to remove it"
+                    ),
+                    Some(json!({ "code": "unmerged" })),
+                ),
+                crate::worktrees::SidecarCallError::Flock(err) => map_flock_err(err),
+            })?;
             store.delete_worktree(&record.id).map_err(map_flock_err)?;
             Ok(json!({
                 "removed": result.removed, "id": record.id, "path": result.path,
@@ -2028,6 +2089,11 @@ fn run_worktree(store: &FlockStore, params: FlockWorktreeParams) -> Result<Value
         }
         "gc" => {
             let repo_root = worktree_repo(params.repo_root.as_deref())?;
+            state
+                .modules
+                .require_endpoint(ModuleId::Worktree)
+                .await
+                .map_err(map_flock_err)?;
             let dry_run = params.dry_run.unwrap_or(false);
             let merged_only = params.merged_only.unwrap_or(false);
             let now_secs = now_unix_secs().max(0) as u64;
@@ -2040,7 +2106,16 @@ fn run_worktree(store: &FlockStore, params: FlockWorktreeParams) -> Result<Value
             let mut repo_roots_to_prune: BTreeSet<_> = repo_root.into_iter().collect();
 
             for record in records {
-                match gc_worktree_record(&record, now_secs, params.ttl_secs, merged_only, dry_run) {
+                match gc_worktree_record(
+                    state,
+                    &record,
+                    now_secs,
+                    params.ttl_secs,
+                    merged_only,
+                    dry_run,
+                )
+                .await
+                {
                     Ok(bytes) => {
                         if !dry_run {
                             store.delete_worktree(&record.id).map_err(map_flock_err)?;
@@ -2060,14 +2135,19 @@ fn run_worktree(store: &FlockStore, params: FlockWorktreeParams) -> Result<Value
             let mut pruned_git_entries = false;
             if !dry_run {
                 for root in repo_roots_to_prune {
-                    let output = std::process::Command::new("git")
-                        .env_remove("GIT_DIR")
-                        .env_remove("GIT_WORK_TREE")
-                        .env_remove("GIT_INDEX_FILE")
-                        .env_remove("GIT_COMMON_DIR")
-                        .args(["-C", &root, "worktree", "prune"])
-                        .output();
-                    pruned_git_entries |= output.is_ok_and(|out| out.status.success());
+                    let output = tokio::task::spawn_blocking(move || {
+                        std::process::Command::new("git")
+                            .env_remove("GIT_DIR")
+                            .env_remove("GIT_WORK_TREE")
+                            .env_remove("GIT_INDEX_FILE")
+                            .env_remove("GIT_COMMON_DIR")
+                            .args(["-C", &root, "worktree", "prune"])
+                            .output()
+                    })
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok());
+                    pruned_git_entries |= output.is_some_and(|out| out.status.success());
                 }
             }
             worktree_json(WorktreeGcResult {
@@ -2361,10 +2441,7 @@ impl FlockMcpServer {
             // REST protects all mutations, including consolidation previews.
             _ => require_admin(role)?,
         }
-        let store = VaultStore::from_state(&self.state);
-        let value = tokio::task::spawn_blocking(move || run_vault_action(&store, &params))
-            .await
-            .map_err(|e| ErrorData::internal_error(e.to_string(), None))??;
+        let value = run_vault_action(&self.state, &params).await?;
         json_result(value)
     }
 
@@ -3129,10 +3206,7 @@ impl FlockMcpServer {
                 )));
             }
         }
-        let state = Arc::clone(&self.state);
-        let value = tokio::task::spawn_blocking(move || run_worktree(&state.store, params))
-            .await
-            .map_err(|e| ErrorData::internal_error(e.to_string(), None))??;
+        let value = run_worktree(&self.state, params).await?;
         json_result(value)
     }
 
@@ -3368,6 +3442,61 @@ fn compact_goal_detail_json(detail: &flock_core::GoalDetail) -> Value {
     instructions = "Flock multi-harness communication hub & unified MCP gateway. Use flock_roster (check inbound_mode: push_gui | push_cli | pull_inbox), flock_list_sessions, flock_send, flock_wait_inbox (goal_id, room_id + after_message_id, or Antigravity session_id, includes status_snapshot on timeout), flock_room_history, flock_report_status, and flock_request_approval. Start a new session with flock_memory(action='context'). Use claude-mem style progressive retrieval with flock_memory actions or flock_sessiongraph operations: L1 index/recall (sessionId + startSeq/endSeq) → L2 timeline → L3 details/session (session_id, around_seq or start_seq/end_seq, fold_tools=true, max_chars) → L4 evidence/event with seq=eventSeq only for exact evidence. Use node=all explicitly to include remote machines. Manage local Markdown notes via vault_list, vault_save, vault_delete and vault_consolidate (preview with dry_run=true). Use flock_goal (create/get/report/control Goal DAGs), flock_schedule (create/list/get/update/delete/run_now/runs for room schedules), flock_worktree (create/list/status/merge/remove/gc local Git worktrees), flock_workspace (cross-machine projection preview/seed/status/diff/apply/rollback/storage/cleanup), and flock_mcp_list / flock_mcp_schema / flock_mcp_call for managed tools."
 )]
 impl rmcp::ServerHandler for FlockMcpServer {
+    async fn list_tools(
+        &self,
+        _request: Option<rmcp::model::PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::ListToolsResult, ErrorData> {
+        let cfg = self.state.modules.config_snapshot().await;
+        let flock_home = self.state.modules.flock_home();
+        let worktree_enabled = cfg.entry(ModuleId::Worktree).enabled
+            && (self
+                .state
+                .modules
+                .sidecar_endpoint(ModuleId::Worktree)
+                .await
+                .is_some()
+                || crate::modules::discover_binary(
+                    ModuleId::Worktree,
+                    flock_home,
+                    cfg.entry(ModuleId::Worktree),
+                )
+                .is_some());
+        let memory_enabled = cfg.entry(ModuleId::Memory).enabled
+            && (self
+                .state
+                .modules
+                .sidecar_endpoint(ModuleId::Memory)
+                .await
+                .is_some()
+                || crate::modules::discover_binary(
+                    ModuleId::Memory,
+                    flock_home,
+                    cfg.entry(ModuleId::Memory),
+                )
+                .is_some());
+        let tools = Self::tool_router()
+            .list_all()
+            .into_iter()
+            .filter(|tool| match tool.name.as_ref() {
+                "flock_worktree" => worktree_enabled,
+                "flock_memory" => memory_enabled,
+                _ => true,
+            })
+            .collect();
+        let supports_cache_hints = context
+            .protocol_version()
+            .is_some_and(|version| version >= rmcp::model::ProtocolVersion::V_2026_07_28);
+        Ok(rmcp::model::ListToolsResult {
+            result_type: Some(rmcp::model::ResultType::COMPLETE),
+            tools,
+            meta: None,
+            next_cursor: None,
+            ttl_ms: supports_cache_hints.then_some(0),
+            cache_scope: supports_cache_hints.then_some(rmcp::model::CacheScope::Public),
+        })
+    }
+
     async fn call_tool(
         &self,
         request: rmcp::model::CallToolRequestParams,
@@ -3923,13 +4052,14 @@ mod tests {
         let server = worktree_server();
         let base = test_context(&server).await;
         for role in [AuthRole::Admin, AuthRole::Peer] {
-            server
+            let err = server
                 .flock_worktree(
                     context_with_request(&base, Some(role), None),
                     Parameters(serde_json::from_value(json!({"operation":"list"})).unwrap()),
                 )
                 .await
-                .unwrap();
+                .unwrap_err();
+            assert_eq!(err.data.unwrap()["code"], "module_required");
         }
 
         assert_permission_denied(
@@ -4015,11 +4145,126 @@ mod tests {
         root
     }
 
+    #[cfg(unix)]
+    async fn mock_git_worktree_server(home: &Path) -> FlockMcpServer {
+        use std::os::unix::fs::PermissionsExt;
+        let bin_dir = home.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let mock_bin = bin_dir.join(ModuleId::Worktree.binary_filename());
+        let py = r#"#!/usr/bin/env python3
+import http.server, json, os, subprocess, sys, threading, time
+if "--version" in sys.argv:
+    print("flock-worktree 0.4.0-beta.7")
+    sys.exit(0)
+token = sys.argv[sys.argv.index("--token") + 1]
+base_refs = {}
+def git(cwd, *args):
+    env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR","GIT_WORK_TREE","GIT_COMMON_DIR","GIT_INDEX_FILE","GIT_PREFIX")}
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return subprocess.run(["git", *args], cwd=cwd, env=env, text=True, capture_output=True)
+class H(http.server.BaseHTTPRequestHandler):
+    def _auth(self):
+        return self.headers.get("Authorization") == f"Bearer {token}"
+    def _reply(self, status, body):
+        data = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+    def do_GET(self):
+        if not self._auth():
+            return self._reply(401, {"error": "unauthorized", "kind": "unauthorized"})
+        if self.path == "/health":
+            return self._reply(200, {"ok": True, "module": "worktree", "version": "0.4.0-beta.7"})
+        self._reply(404, {"error": "not found", "kind": "not_found"})
+    def do_POST(self):
+        if not self._auth():
+            return self._reply(401, {"error": "unauthorized", "kind": "unauthorized"})
+        length = int(self.headers.get("Content-Length", "0"))
+        body = json.loads(self.rfile.read(length) or b"{}")
+        if self.path == "/worktrees/create":
+            repo = os.path.realpath(body["repo_root"])
+            name = body["name"]
+            branch = body.get("branch") or f"flock/{name}"
+            base_ref = body.get("base_ref") or git(repo, "branch", "--show-current").stdout.strip() or "HEAD"
+            wt_path = os.path.realpath(body["path"]) if body.get("path") else os.path.join(os.path.dirname(repo), f".wt-{os.path.basename(repo)}-{name}")
+            r = git(repo, "worktree", "add", "-b", branch, wt_path, base_ref)
+            if r.returncode != 0:
+                return self._reply(400, {"error": r.stderr.strip(), "kind": "git"})
+            base_refs[wt_path] = (repo, branch, base_ref)
+            return self._reply(200, {
+                "repo_root": repo, "name": name, "path": wt_path, "branch": branch,
+                "base_ref": base_ref, "cow_backend": "fallback_copy", "sparse_paths": [],
+                "artifacts": [], "disk": {"logical_bytes": 4, "physical_bytes": 4096, "estimated_saved_bytes": 0},
+                "created_at": int(time.time()), "ttl_secs": body.get("ttl_secs"),
+                "room_id": body.get("room_id"), "goal_id": body.get("goal_id"), "session_id": body.get("session_id"),
+            })
+        if self.path == "/worktrees/inspect":
+            p = body["path"]
+            base_ref = body.get("base_ref") or "main"
+            if not os.path.exists(p):
+                return self._reply(200, {"exists": False, "dirty": False, "current_branch": None, "head_oid": None, "is_merged": False, "disk": {"logical_bytes": 0, "physical_bytes": 0, "estimated_saved_bytes": 0}})
+            dirty = bool(git(p, "status", "--porcelain").stdout.strip())
+            br = git(p, "branch", "--show-current").stdout.strip() or None
+            head = git(p, "rev-parse", "HEAD").stdout.strip() or None
+            merged = git(p, "merge-base", "--is-ancestor", "HEAD", base_ref).returncode == 0
+            total = sum(os.path.getsize(os.path.join(dp, f)) for dp, _, fs_ in os.walk(p) for f in fs_)
+            return self._reply(200, {"exists": True, "dirty": dirty, "current_branch": br, "head_oid": head, "is_merged": merged, "disk": {"logical_bytes": total, "physical_bytes": 4096, "estimated_saved_bytes": 0}})
+        if self.path == "/worktrees/merge":
+            p = os.path.realpath(body["path"])
+            target = body["target_branch"]
+            repo, branch, _ = base_refs[p]
+            args = ["merge", "--ff-only", branch] if body.get("strategy") == "ff" else ["merge", branch]
+            r = git(repo, *args)
+            if r.returncode != 0:
+                return self._reply(400, {"error": r.stderr.strip(), "kind": "git"})
+            head = git(repo, "rev-parse", "HEAD").stdout.strip()
+            return self._reply(200, {"merged": True, "into_branch": target, "head_oid": head, "message": "merged"})
+        if self.path == "/worktrees/remove":
+            p = os.path.realpath(body["path"])
+            force = bool(body.get("force"))
+            keep_branch = bool(body.get("keep_branch"))
+            repo, branch, base_ref = base_refs.get(p, (os.path.dirname(p), None, "main"))
+            if not force:
+                if git(p, "status", "--porcelain").stdout.strip():
+                    return self._reply(400, {"error": f"worktree {p!r} is dirty", "kind": "dirty"})
+                if git(p, "merge-base", "--is-ancestor", "HEAD", base_ref).returncode != 0:
+                    return self._reply(400, {"error": f"worktree {p!r} is unmerged", "kind": "unmerged"})
+            rm_args = ["worktree", "remove"] + (["--force"] if force else []) + [p]
+            r = git(repo, *rm_args)
+            if r.returncode != 0:
+                return self._reply(500, {"error": r.stderr.strip(), "kind": "git"})
+            branch_deleted = False
+            if branch and not keep_branch:
+                bd = git(repo, "branch", "-D" if force else "-d", branch)
+                branch_deleted = bd.returncode == 0
+            return self._reply(200, {"removed": True, "path": p, "branch": branch, "branch_deleted": branch_deleted})
+        self._reply(404, {"error": "unknown", "kind": "not_found"})
+    def log_message(self, *a): pass
+srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+print(json.dumps({"type": "ready", "port": srv.server_address[1], "version": "0.4.0-beta.7"}), flush=True)
+sys.stdin.read()
+srv.shutdown()
+"#;
+        fs::write(&mock_bin, py).unwrap();
+        fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let state = vault_test_state(home, &home.join("sg.db"));
+        state
+            .modules
+            .enable_module(&state, ModuleId::Worktree)
+            .await
+            .unwrap();
+        FlockMcpServer::new(state)
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn worktree_create_list_status_and_remove() {
         let dir = tempfile::tempdir().unwrap();
         let root = worktree_repo_fixture(dir.path(), "repo");
-        let server = worktree_server();
+        let server = mock_git_worktree_server(&dir.path().join("flock")).await;
         let created = worktree(
             &server,
             json!({
@@ -4087,6 +4332,7 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.data.unwrap()["code"], "not_found");
+        server.state.modules.shutdown_all(&server.state).await;
     }
 
     async fn create_test_worktree(
@@ -4107,12 +4353,13 @@ mod tests {
         created["record"].take()
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn worktree_ambiguous_name_requires_id_or_repo_root() {
         let dir = tempfile::tempdir().unwrap();
         let first = worktree_repo_fixture(dir.path(), "first");
         let second = worktree_repo_fixture(dir.path(), "second");
-        let server = worktree_server();
+        let server = mock_git_worktree_server(&dir.path().join("flock")).await;
         let record = create_test_worktree(&server, &first, "shared", 0).await;
         let other = create_test_worktree(&server, &second, "shared", 0).await;
 
@@ -4142,13 +4389,15 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(by_id["record"], other);
+        server.state.modules.shutdown_all(&server.state).await;
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn worktree_merge_and_unmerged_remove_refusal() {
         let dir = tempfile::tempdir().unwrap();
         let root = worktree_repo_fixture(dir.path(), "repo");
-        let server = worktree_server();
+        let server = mock_git_worktree_server(&dir.path().join("flock")).await;
         let record = create_test_worktree(&server, &root, "feature", 0).await;
         let checkout = Path::new(record["path"].as_str().unwrap());
         fs::write(checkout.join("tracked"), "new content").unwrap();
@@ -4197,15 +4446,18 @@ mod tests {
         assert_eq!(removed["branch_deleted"], false);
         assert!(!checkout.exists());
         worktree_git(&root, &["show-ref", "--verify", "refs/heads/flock/feature"]);
+        server.state.modules.shutdown_all(&server.state).await;
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn worktree_gc_dry_run_and_remove_skips_dirty_and_unmerged() {
         let dir = tempfile::tempdir().unwrap();
         let root = worktree_repo_fixture(dir.path(), "repo");
-        let server = worktree_server();
+        let server = mock_git_worktree_server(&dir.path().join("flock")).await;
+        let outside_server = mock_git_worktree_server(&dir.path().join("outside-flock")).await;
         let clean = create_test_worktree(&server, &root, "clean", 86400).await;
-        let outside = create_test_worktree(&worktree_server(), &root, "outside", 0).await;
+        let outside = create_test_worktree(&outside_server, &root, "outside", 0).await;
         let merged = worktree(
             &server,
             json!({"operation":"gc","repo_root":root,"merged_only":true,"dry_run":true}),
@@ -4739,25 +4991,39 @@ mod tests {
         }
     }
 
-    fn vault(root: &Path, args: Value) -> Result<Value, ErrorData> {
-        run_vault_action(&VaultStore::new(root), &memory_params(args))
-    }
-
     fn vault_test_state(dir: &Path, index: &Path) -> Arc<HubState> {
-        HubState::with_all_options_and_assets(
+        let asset_paths = flock_assets::AssetPaths::for_sandbox(
+            dir.into(),
+            dir.into(),
+            dir.join("dsh"),
+            dir.join("gemini"),
+            dir.join("repo"),
+        );
+        let agy_layout = flock_adapter_antigravity::AntigravityLayout::from_installer_paths(
+            &asset_paths.installer,
+        );
+        HubState::with_all_options_and_adapter(
             flock_store::FlockStore::open_in_memory().unwrap(),
             None,
             crate::new_sessiongraph_engine(flock_sessiongraph::SessionGraphConfig::isolated(index)),
             dir.join("sessiongraph.json"),
             Arc::new(crate::LiveHarnessManager),
-            flock_assets::AssetPaths::for_sandbox(
-                dir.into(),
-                dir.into(),
-                dir.join("dsh"),
-                dir.join("gemini"),
-                dir.join("repo"),
-            ),
+            asset_paths,
+            flock_adapter_antigravity::AntigravityRuntimeAdapter::with_layout(agy_layout)
+                .without_system_agy_probe(),
         )
+    }
+
+    fn assert_module_required(err: ErrorData, expected_module: &str) {
+        let data = err.data.expect("module_required error data");
+        assert_eq!(data["code"], "module_required", "got: {data}");
+        assert_eq!(data["module"], expected_module, "got: {data}");
+        assert!(
+            data["install_hint"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()),
+            "missing install_hint: {data}"
+        );
     }
 
     #[tokio::test]
@@ -4824,7 +5090,7 @@ mod tests {
                 if role == Some(AuthRole::Federation) {
                     denied(result.unwrap_err());
                 } else {
-                    result.unwrap();
+                    assert_module_required(result.unwrap_err(), "memory");
                 }
             }
         }
@@ -4834,7 +5100,7 @@ mod tests {
             let preview = memory_params(json!({"action":"vault_consolidate","dryRun":true}));
             let result = server.flock_memory(ctx, Parameters(preview)).await;
             if role == AuthRole::Admin {
-                result.unwrap();
+                assert_module_required(result.unwrap_err(), "memory");
             } else {
                 denied(result.unwrap_err());
             }
@@ -4851,274 +5117,257 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn vault_round_trips_all_scopes_and_types_under_flock_home() {
-        let home = tempfile::tempdir().unwrap();
-        let dir = home.path();
-        let index = dir.join("custom-index.db");
-        let state = vault_test_state(dir, &index);
-        let root = dir.join("memory");
-        assert_eq!(VaultStore::from_state(&state).root(), root);
-        let indexed = || {
-            let db = rusqlite::Connection::open_with_flags(
-                &index,
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-            )
-            .unwrap();
-            db.query_row(
-                "SELECT count(*) FROM memory_notes WHERE id GLOB 'vault:v1:*'",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
+    async fn list_tools_filters_disabled_modules_and_keeps_sessiongraph() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = vault_test_state(dir.path(), &dir.path().join("sg.db"));
+        let server = FlockMcpServer::new(Arc::clone(&state));
+        let ctx = test_context(&server).await;
+
+        let names: BTreeSet<String> = server
+            .list_tools(None, ctx.clone())
+            .await
             .unwrap()
-        };
-        let server = FlockMcpServer::new(state);
-        let content = "标题 🐦\n---\nid: body\nscope: body\n  ";
-        for (scope, kind, subdir) in [
-            ("global", "user", "global"),
-            ("workspace", "project", "workspaces/demo"),
-            ("agent", "feedback", "agents/editor"),
-            ("shared", "reference", "shared"),
-        ] {
-            let args = json!({"action":"vault_save","scope":scope,"type":kind,"id":"brief",
-                "workspace":(scope=="workspace").then_some("demo"),"agent":(scope=="agent").then_some("editor"),
-                "title":"Notes: \"one\"\nnext", "body":content, "tags":["z","a","z"]});
-            let saved = memory(&server, args).await;
-            for field in [
-                "note",
-                "etag",
-                "indexLines",
-                "indexBytes",
-                "memory_md",
-                "warnings",
-            ] {
-                assert!(saved.get(field).is_some(), "{field}");
+            .tools
+            .into_iter()
+            .map(|t| t.name.to_string())
+            .collect();
+        assert!(names.contains("flock_sessiongraph"));
+        assert!(!names.contains("flock_worktree"));
+        assert!(!names.contains("flock_memory"));
+
+        // Direct calls return structured module_required errors with install hint.
+        let wt_err = server
+            .flock_worktree(
+                ctx.clone(),
+                Parameters(serde_json::from_value(json!({"operation":"list"})).unwrap()),
+            )
+            .await
+            .unwrap_err();
+        assert_module_required(wt_err, "worktree");
+
+        let mem_err = server
+            .flock_memory(
+                ctx.clone(),
+                Parameters(memory_params(json!({"action":"vault_list"}))),
+            )
+            .await
+            .unwrap_err();
+        assert_module_required(mem_err, "memory");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let bin_dir = dir.path().join("bin");
+            std::fs::create_dir_all(&bin_dir).unwrap();
+            for module in [ModuleId::Worktree, ModuleId::Memory] {
+                let bin = bin_dir.join(module.binary_filename());
+                let py = format!(
+                    r#"#!/usr/bin/env python3
+import http.server, json, sys, threading
+if "--version" in sys.argv:
+    print("mock 0.4.0-beta.7")
+    sys.exit(0)
+token = sys.argv[sys.argv.index("--token") + 1]
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/health" and self.headers.get("Authorization") == f"Bearer {{token}}":
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{{"ok":true,"module":"{}","version":"0.4.0-beta.7"}}')
+        else:
+            self.send_response(401)
+            self.end_headers()
+    def log_message(self, *a): pass
+srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+print(json.dumps({{"type": "ready", "port": srv.server_address[1], "version": "0.4.0-beta.7"}}), flush=True)
+sys.stdin.read()
+srv.shutdown()
+"#,
+                    module.as_str()
+                );
+                std::fs::write(&bin, py).unwrap();
+                std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+                state.modules.enable_module(&state, module).await.unwrap();
             }
-            let path = root.join(subdir).join(kind).join("brief.md");
-            let text = fs::read_to_string(&path).unwrap();
-            assert!(text.starts_with("---\nid: \"brief\"\n"));
-            assert!(text.contains(&format!("memory_type: \"{kind}\"\n")));
-            assert!(text.contains("tags: [\"a\",\"z\"]\n"));
-            let note = VaultNote::parse(&text, now_unix_ms()).unwrap();
-            assert_eq!(text, note.render().unwrap());
-            assert_eq!(note.content, content);
-            assert_eq!(saved["note"], json!(note));
-            assert_eq!(
-                saved["memory_md"],
-                fs::read_to_string(root.join("MEMORY.md")).unwrap()
-            );
+
+            let names: BTreeSet<String> = server
+                .list_tools(None, ctx)
+                .await
+                .unwrap()
+                .tools
+                .into_iter()
+                .map(|t| t.name.to_string())
+                .collect();
+            assert!(names.contains("flock_sessiongraph"));
+            assert!(names.contains("flock_worktree"));
+            assert!(names.contains("flock_memory"));
+
+            state.modules.shutdown_all(&state).await;
         }
-        let snapshot = memory(&server, json!({"action":"vault_list"})).await;
-        for field in [
-            "notes",
-            "total",
-            "etag",
-            "indexLines",
-            "indexBytes",
-            "staleness_days",
-            "stale",
-            "memory_md",
-            "warnings",
-        ] {
-            assert!(snapshot.get(field).is_some(), "{field}");
-        }
-        assert_eq!(snapshot["total"], 4);
-        assert_eq!(indexed(), 4);
-        assert_eq!(snapshot["indexLines"], 4);
-        assert_eq!(snapshot["warnings"], json!([]));
-        let preview = memory(
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mcp_memory_proxies_vault_actions_etag_and_sync_warning() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let mock_bin = bin_dir.join(ModuleId::Memory.binary_filename());
+        let py = r##"#!/usr/bin/env python3
+import http.server, json, sys, threading
+if "--version" in sys.argv:
+    print("flock-memory 0.4.0-beta.7")
+    sys.exit(0)
+token = sys.argv[sys.argv.index("--token") + 1]
+class H(http.server.BaseHTTPRequestHandler):
+    def _auth(self):
+        return self.headers.get("Authorization") == f"Bearer {token}"
+    def _reply(self, status, body, headers=None):
+        data = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        if headers:
+            for k, v in headers.items():
+                self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(data)
+    def do_GET(self):
+        if not self._auth():
+            return self._reply(401, {"status": 401, "error": "unauthorized"})
+        if self.path == "/health":
+            return self._reply(200, {"ok": True, "module": "memory", "version": "0.4.0-beta.7"})
+        if self.path.startswith("/api/v1/sessiongraph/vault"):
+            return self._reply(200, {
+                "notes": [{
+                    "id": "n1", "scope": "global", "type": "user", "title": "Pref",
+                    "content": "Prefer concise diffs", "workspace": None, "agent": None,
+                    "tags": ["style"], "draft": False, "updated_at": 1700000000000,
+                    "staleness_days": 30, "stale": False, "etag": "note-etag-1"
+                }],
+                "total": 1, "etag": "snap-etag-1", "indexLines": 1, "indexBytes": 24,
+                "stalenessDays": 30, "stale": False, "memoryMd": "# Mem\n", "warnings": [],
+            }, {"ETag": '"snap-etag-1"'})
+        self._reply(404, {"status": 404, "error": "not found"})
+    def do_POST(self):
+        if not self._auth():
+            return self._reply(401, {"status": 401, "error": "unauthorized"})
+        length = int(self.headers.get("Content-Length", "0"))
+        body = json.loads(self.rfile.read(length) or b"{}")
+        if self.path == "/api/v1/sessiongraph/vault":
+            if self.headers.get("If-Match") == "stale":
+                return self._reply(412, {"status": 412, "error": "ETag mismatch"})
+            return self._reply(200, {
+                "note": {
+                    "id": body["id"], "scope": body["scope"], "type": body["type"],
+                    "title": body.get("title", ""), "content": body["content"],
+                    "workspace": body.get("workspace"), "agent": body.get("agent"),
+                    "tags": body.get("tags", []), "draft": body.get("draft", False),
+                    "updated_at": 1700000000000, "staleness_days": 30, "stale": False,
+                    "etag": "note-etag-2"
+                },
+                "etag": "snap-etag-2", "indexLines": 1, "indexBytes": 24,
+                "memory_md": "# Mem\n", "warnings": [],
+            }, {"ETag": '"snap-etag-2"'})
+        if self.path == "/api/v1/sessiongraph/vault/consolidate":
+            return self._reply(200, {
+                "etag": "snap-etag-3", "memory_md": "# Mem\n", "would_remove": [],
+                "dry_run": body.get("dry_run", False), "scanned": 1, "duplicates": 0,
+                "merged": 0, "removed": 0, "stale_removed": 0,
+                "index_lines": 1, "index_bytes": 6, "warnings": [],
+            })
+        self._reply(404, {"status": 404, "error": "not found"})
+    def do_DELETE(self):
+        if not self._auth():
+            return self._reply(401, {"status": 401, "error": "unauthorized"})
+        if self.path.startswith("/api/v1/sessiongraph/vault/"):
+            return self._reply(200, {"deleted": True, "id": "n1", "etag": "snap-etag-4"},
+                               {"ETag": '"snap-etag-4"', "x-flock-memory-sync": "pending"})
+        self._reply(404, {"status": 404, "error": "not found"})
+    def log_message(self, *a): pass
+srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+print(json.dumps({"type": "ready", "port": srv.server_address[1], "version": "0.4.0-beta.7"}), flush=True)
+sys.stdin.read()
+srv.shutdown()
+"##;
+        std::fs::write(&mock_bin, py).unwrap();
+        std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let state = vault_test_state(dir.path(), &dir.path().join("sg.db"));
+        state
+            .modules
+            .enable_module(&state, ModuleId::Memory)
+            .await
+            .unwrap();
+        let server = FlockMcpServer::new(Arc::clone(&state));
+
+        let list = memory(&server, json!({"action":"vault_list"})).await;
+        assert_eq!(list["total"], 1);
+        assert_eq!(list["hasMore"], false);
+
+        let ctx = memory(&server, json!({"action":"context"})).await;
+        assert!(ctx["context"].as_str().unwrap().contains("Prefer concise diffs"));
+
+        let saved = memory(
+            &server,
+            json!({"action":"vault_save","id":"n1","type":"user","content":"updated"}),
+        )
+        .await;
+        assert_eq!(saved["etag"], "snap-etag-2");
+
+        let mismatch = server
+            .flock_memory(
+                admin_context(&server).await,
+                Parameters(memory_params(
+                    json!({"action":"vault_save","id":"n1","type":"user","content":"x","if_match":"stale"}),
+                )),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(mismatch.code, ErrorCode(-32010));
+        assert_eq!(mismatch.data.unwrap()["code"], "MEMORY_ETAG_MISMATCH");
+
+        let consolidated = memory(
             &server,
             json!({"action":"vault_consolidate","dry_run":true}),
         )
         .await;
-        assert_eq!(preview["duplicates"], 0);
-        let context = memory(
-            &server,
-            json!({"action":"context","scope":"workspace","workspace":"demo"}),
-        )
-        .await;
-        assert!(context["context"].as_str().unwrap().contains("标题 🐦"));
-        let deleted = memory(
-            &server,
-            json!({"action":"vault_delete","scope":"agent","agent":"editor","id":"brief"}),
-        )
-        .await;
+        assert_eq!(consolidated["indexLines"], 1);
+        assert_eq!(consolidated["indexBytes"], 6);
+
+        let deleted = memory(&server, json!({"action":"vault_delete","id":"n1"})).await;
         assert_eq!(deleted["deleted"], true);
-        assert!(!root.join("agents/editor/feedback/brief.md").exists());
-        assert!(root.join("global/user/brief.md").is_file());
-        assert_eq!(deleted["indexLines"], 3);
-        assert_eq!(indexed(), 3);
-        assert!(!dir.join("sessiongraph.db").exists());
-    }
+        assert_eq!(deleted["warnings"], json!([memory_v2::SYNC_PENDING]));
 
-    #[test]
-    fn conditional_writes_use_the_whole_snapshot_or_target_note_etag() {
-        let home = tempfile::tempdir().unwrap();
-        let root = home.path();
-        let first = vault(
-            root,
-            json!({"action":"vault_save","id":"one","type":"user","content":"first"}),
-        )
-        .unwrap();
-        let second = vault(
-            root,
-            json!({"action":"vault_save","id":"two","type":"user","content":"second",
-            "if_match":first["etag"]}),
-        )
-        .unwrap();
-        let filtered = vault(root, json!({"action":"vault_list","limit":1,"offset":1})).unwrap();
-        assert_eq!(filtered["etag"], second["etag"]);
-        let update = vault(
-            root,
-            json!({"action":"vault_save","id":"one","type":"user","content":"changed",
-            "If-Match":first["note"]["etag"].to_string()}),
-        )
-        .unwrap();
-        let before = fs::read(root.join("global/user/one.md")).unwrap();
-        for args in [
-            json!({"action":"vault_save","id":"one","type":"user","content":"oops","ifMatch":filtered["etag"]}),
-            json!({"action":"vault_delete","id":"one","if_match":first["note"]["etag"]}),
-            json!({"action":"vault_consolidate","if_match":first["etag"]}),
-            json!({"action":"vault_save","id":"missing","type":"user","content":"oops","if_match":"*"}),
-        ] {
-            let err = vault(root, args).unwrap_err();
-            assert_eq!(err.code, ErrorCode(-32010));
-            assert_eq!(err.data.unwrap()["code"], "MEMORY_ETAG_MISMATCH");
-        }
-        assert_eq!(before, fs::read(root.join("global/user/one.md")).unwrap());
-        let deleted = vault(
-            root,
-            json!({"action":"vault_delete","id":"one","if_match":update["etag"]}),
-        )
-        .unwrap();
-        assert_eq!(deleted["indexLines"], 1);
-        assert_eq!(
-            deleted["etag"],
-            vault(root, json!({"action":"vault_list"})).unwrap()["etag"]
-        );
-        assert_eq!(
-            vault(root, json!({"action":"vault_delete","id":"one"}))
-                .unwrap_err()
-                .code,
-            ErrorCode(-32004)
-        );
-    }
-
-    #[test]
-    fn dry_run_does_not_create_or_modify_files_and_previews_stale_drafts() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = &dir.path().join("memory");
-        let preview_args = json!({"action":"vault_consolidate","dry_run":true,"prune_stale":true});
-        vault(root, preview_args.clone()).unwrap();
-        assert!(!root.exists());
-        for id in ["alpha", "beta", "draft"] {
-            vault(root,json!({"action":"vault_save","id":id,"type":"project","content":"same","draft":id=="draft"})).unwrap();
-        }
-        let path = root.join("global/project/draft.md");
-        let mut draft =
-            VaultNote::parse(&fs::read_to_string(&path).unwrap(), now_unix_ms()).unwrap();
-        draft.updated_at = now_unix_ms() - 2 * 86_400_000;
-        fs::write(&path, draft.render().unwrap()).unwrap();
-        fs::write(root.join("global/other.md"), "no header").unwrap();
-        let list = vault(
-            root,
-            json!({"action":"vault_list","staleness_days":1,"staleOnly":true}),
-        )
-        .unwrap();
-        assert_eq!(list["total"], 1);
-        assert_eq!(list["notes"][0]["id"], "draft");
-        assert_eq!(list["stale"], true);
-        assert_eq!(list["warnings"].as_array().unwrap().len(), 1);
-        assert_eq!(
-            vault(root, preview_args.clone()).unwrap()["would_remove"]
-                .as_array()
-                .unwrap()
-                .len(),
-            1
-        );
-        let index = root.join("MEMORY.md");
-        let previous = fs::read(&index).unwrap();
-        let mut args = preview_args;
-        args["staleness_days"] = json!(1);
-        let preview = vault(root, args.clone()).unwrap();
-        assert_eq!(preview["would_remove"].as_array().unwrap().len(), 2);
-        assert_eq!(preview["duplicates"], 1);
-        assert_eq!(preview["removed"], 0);
-        assert_eq!(preview["stale_removed"], 0);
-        assert_eq!(
-            preview["indexLines"],
-            preview["memory_md"].as_str().unwrap().lines().count()
-        );
-        assert_eq!(
-            preview["memory_md"]
-                .as_str()
-                .unwrap()
-                .matches(".md>")
-                .count(),
-            1
-        );
-        assert_eq!(fs::read(&index).unwrap(), previous);
-        assert!(path.exists());
-        assert_eq!(
-            fs::read_dir(root.join("global/project")).unwrap().count(),
-            3
-        );
-        args["dry_run"] = json!(false);
-        args["if_match"] = preview["etag"].clone();
-        let result = vault(root, args).unwrap();
-        assert_eq!(result["removed"], 2);
-        assert_eq!(result["stale_removed"], 1);
-        assert!(!path.exists());
-        assert_eq!(fs::read_to_string(index).unwrap(), preview["memory_md"]);
-        assert!(root.join("global/other.md").is_file());
-    }
-
-    #[test]
-    fn memory_index_caps_complete_lines_and_utf8_bytes_independently() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        vault(
-            root,
-            json!({"action":"vault_save","id":"base","type":"reference","content":"note"}),
-        )
-        .unwrap();
-        let store = VaultStore::new(root);
-        let mut base = store
-            .snapshot(&VaultListQuery::default())
-            .unwrap()
-            .notes
-            .pop()
-            .unwrap();
-        for title in ["short".to_owned(), "中文📚".repeat(80)] {
-            for i in 0..240 {
-                base.id = format!("item{i}");
-                base.title = format!("{title}{i}");
-                fs::write(
-                    root.join(format!("global/reference/item{i}.md")),
-                    base.render().unwrap(),
-                )
-                .unwrap();
-            }
-            let result = vault(root, json!({"action":"vault_consolidate"})).unwrap();
-            let text = fs::read_to_string(root.join("MEMORY.md")).unwrap();
-            assert_eq!(result["memory_md"], text);
-            assert!(text.len() <= memory_v2::MEMORY_MAX_BYTES);
-            assert!(text.lines().count() <= memory_v2::MEMORY_MAX_LINES);
-            assert!(text.ends_with('\n'));
-        }
+        state.modules.shutdown_all(&state).await;
     }
 
     #[test]
     fn context_counts_the_pretty_mcp_payload_including_escapes_and_multibyte_text() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
         let body = "中文📚🐦\n\"escaped\"\\ ".repeat(500);
-        vault(
-            root,
-            json!({"action":"vault_save","id":"summary","type":"feedback","content":body}),
-        )
-        .unwrap();
+        let note = VaultNote {
+            id: "summary".into(),
+            scope: "global".into(),
+            kind: "feedback".into(),
+            title: String::new(),
+            content: body,
+            workspace: None,
+            agent: None,
+            tags: vec![],
+            draft: false,
+            updated_at: now_unix_ms(),
+            staleness_days: 30,
+            stale: false,
+            etag: "test-etag".into(),
+        };
+        let notes = [&note];
         for limit in [None, Some(1000), Some(323), Some(160)] {
-            let response = vault(root, json!({"action":"context","max_tokens":limit})).unwrap();
+            let response =
+                memory_context_response(&notes, false, limit.unwrap_or(1000)).unwrap();
             let result = json_result(response.clone()).unwrap();
             let actual = &result.content[0].as_text().unwrap().text;
             assert!(actual.len() <= limit.unwrap_or(1000));
@@ -5126,21 +5375,16 @@ mod tests {
             assert_eq!(response["truncated"], true);
             let text = response["context"].as_str().unwrap();
             assert!(text.contains("中文📚"));
-            assert!(text.ends_with('…') && !text.contains('�'));
+            assert!(text.ends_with('…') && !text.contains('\u{fffd}'));
         }
         for budget in [2, 20, 50, 64, 90] {
-            let value = vault(root, json!({"action":"context","max_tokens":budget})).unwrap();
+            let value = memory_context_response(&notes, false, budget).unwrap();
             assert!(serde_json::to_vec_pretty(&value).unwrap().len() <= budget);
-        }
-        for invalid in [0, 1, 1001] {
-            assert!(vault(root, json!({"action":"context","max_tokens":invalid})).is_err());
         }
     }
 
     #[test]
     fn invalid_note_components_and_missing_fields_never_write() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = &dir.path().join("memory");
         for id in [
             "..",
             "../outside",
@@ -5152,10 +5396,9 @@ mod tests {
             "a:b",
         ] {
             assert!(
-                vault(
-                    root,
+                validate_memory_params(&memory_params(
                     json!({"action":"vault_save","id":id,"type":"project","content":"text"})
-                )
+                ))
                 .is_err()
             );
         }
@@ -5166,44 +5409,12 @@ mod tests {
             json!({"action":"vault_save","type":"invalid","content":"text"}),
             json!({"action":"vault_save","type":"feedback"}),
             json!({"action":"vault_delete"}),
+            json!({"action":"context","max_tokens":0}),
+            json!({"action":"context","max_tokens":1}),
+            json!({"action":"context","max_tokens":1001}),
         ] {
-            assert!(vault(root, input).is_err());
+            assert!(validate_memory_params(&memory_params(input)).is_err());
         }
-        assert!(!root.exists());
-    }
-
-    #[test]
-    fn concurrent_writers_cannot_both_replace_the_same_version() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        let original = vault(
-            root,
-            json!({"action":"vault_save","type":"user","id":"shared-id","content":"original"}),
-        )
-        .unwrap();
-        let barrier = std::sync::Barrier::new(2);
-        let save = |content| {
-            barrier.wait();
-            vault(
-                root,
-                json!({"action":"vault_save","type":"user","id":"shared-id","content":content,
-                "if_match":original["etag"]}),
-            )
-        };
-        let (a, b) = std::thread::scope(|scope| {
-            let a = scope.spawn(|| save("first writer"));
-            let b = scope.spawn(|| save("second writer"));
-            (a.join().unwrap(), b.join().unwrap())
-        });
-        let (winner, conflict) = match (a, b) {
-            (Ok(saved), Err(error)) | (Err(error), Ok(saved)) => (saved, error),
-            _ => panic!("expected one save and one conflict"),
-        };
-        assert_eq!(conflict.code, ErrorCode(-32010));
-        let state = vault(root, json!({"action":"vault_list"})).unwrap();
-        assert_eq!(state["notes"][0], winner["note"]);
-        assert_eq!(state["etag"], winner["etag"]);
-        assert_eq!(fs::read_dir(root.join("global/user")).unwrap().count(), 1);
     }
 
     fn send_test_server() -> FlockMcpServer {
