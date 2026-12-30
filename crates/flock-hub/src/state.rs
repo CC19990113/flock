@@ -192,6 +192,7 @@ pub struct HubState {
     pub daemon_log_path: PathBuf,
     pub command_log_last_seq: Arc<AtomicI64>,
     pub federation: Arc<FederationManager>,
+    pub modules: Arc<crate::modules::ModuleManager>,
     pub web_ui_sessions: Arc<crate::web_ui::WebUiSessionStore>,
     pub webhooks: Arc<crate::webhook::WebhookRuntime>,
     pub approval_broker: Arc<crate::approvals::ApprovalBroker>,
@@ -1179,6 +1180,11 @@ impl HubState {
         let mcp_hub = McpHubRuntime::new(asset_paths.clone(), http_client.clone());
         let federation =
             FederationManager::new(asset_paths.installer.flock_home.join("federation.json"));
+        let modules = Arc::new(crate::modules::ModuleManager::new(
+            asset_paths.installer.flock_home.clone(),
+            sessiongraph.config().index_path.clone(),
+            http_client.clone(),
+        ));
         let initial_idle_sleep_minutes = store
             .get_idle_sleep_minutes()
             .unwrap_or(DEFAULT_IDLE_SLEEP_MINUTES);
@@ -1226,6 +1232,7 @@ impl HubState {
             daemon_log_path,
             command_log_last_seq: Arc::new(AtomicI64::new(0)),
             federation,
+            modules,
             web_ui_sessions: Arc::new(crate::web_ui::WebUiSessionStore::new()),
             webhooks,
             approval_broker,

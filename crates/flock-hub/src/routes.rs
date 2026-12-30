@@ -3084,3 +3084,73 @@ mod tests {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Optional module management routes (/api/v1/modules*)
+// ---------------------------------------------------------------------------
+
+fn parse_module_action_body(bytes: &[u8]) -> flock_core::Result<flock_core::ModuleActionRequest> {
+    if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(flock_core::ModuleActionRequest::default());
+    }
+    serde_json::from_slice::<flock_core::ModuleActionRequest>(bytes)
+        .map_err(|e| FlockError::InvalidRequest(format!("invalid module action JSON: {e}")))
+}
+
+pub async fn list_modules_route(
+    State(state): State<Arc<HubState>>,
+) -> ApiResult<Vec<flock_core::ModuleStatusSnapshot>> {
+    Ok(Json(state.modules.list_statuses(&state).await))
+}
+
+pub async fn get_module_route(
+    Path(id): Path<String>,
+    State(state): State<Arc<HubState>>,
+) -> ApiResult<flock_core::ModuleStatusSnapshot> {
+    let module_id: flock_core::ModuleId = id.parse()?;
+    Ok(Json(state.modules.status(&state, module_id).await))
+}
+
+pub async fn install_module_route(
+    Path(id): Path<String>,
+    State(state): State<Arc<HubState>>,
+    body: axum::body::Bytes,
+) -> ApiResult<flock_core::ModuleActionResponse> {
+    let module_id: flock_core::ModuleId = id.parse()?;
+    let req = parse_module_action_body(&body)?;
+    Ok(Json(state.modules.install_module(&state, module_id, req).await?))
+}
+
+pub async fn uninstall_module_route(
+    Path(id): Path<String>,
+    State(state): State<Arc<HubState>>,
+) -> ApiResult<flock_core::ModuleActionResponse> {
+    let module_id: flock_core::ModuleId = id.parse()?;
+    Ok(Json(state.modules.uninstall_module(&state, module_id).await?))
+}
+
+pub async fn update_module_route(
+    Path(id): Path<String>,
+    State(state): State<Arc<HubState>>,
+    body: axum::body::Bytes,
+) -> ApiResult<flock_core::ModuleActionResponse> {
+    let module_id: flock_core::ModuleId = id.parse()?;
+    let req = parse_module_action_body(&body)?;
+    Ok(Json(state.modules.update_module(&state, module_id, req).await?))
+}
+
+pub async fn enable_module_route(
+    Path(id): Path<String>,
+    State(state): State<Arc<HubState>>,
+) -> ApiResult<flock_core::ModuleStatusSnapshot> {
+    let module_id: flock_core::ModuleId = id.parse()?;
+    Ok(Json(state.modules.enable_module(&state, module_id).await?))
+}
+
+pub async fn disable_module_route(
+    Path(id): Path<String>,
+    State(state): State<Arc<HubState>>,
+) -> ApiResult<flock_core::ModuleStatusSnapshot> {
+    let module_id: flock_core::ModuleId = id.parse()?;
+    Ok(Json(state.modules.disable_module(&state, module_id).await?))
+}

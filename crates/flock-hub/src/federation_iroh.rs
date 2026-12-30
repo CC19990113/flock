@@ -320,13 +320,24 @@ impl IrohGateway {
         self.flock_home.join("bin").join(gateway_binary_filename())
     }
 
+    /// Standard Flock-managed npm binary location.
+    pub fn npm_managed_binary_path(&self) -> PathBuf {
+        crate::modules::installer::npm_bin_path(&self.flock_home, "flock-iroh-gateway")
+    }
+
     /// Resolves the active `flock-iroh-gateway` executable if installed.
     pub fn resolve_binary_path(&self) -> Option<PathBuf> {
-        if let Ok(override_path) = std::env::var("FLOCK_IROH_GATEWAY_BIN") {
-            let p = PathBuf::from(override_path.trim());
-            if p.is_file() {
-                return Some(p);
+        for env_key in ["FLOCK_MODULE_IROH_BIN", "FLOCK_IROH_GATEWAY_BIN"] {
+            if let Ok(override_path) = std::env::var(env_key) {
+                let p = PathBuf::from(override_path.trim());
+                if p.is_file() {
+                    return Some(p);
+                }
             }
+        }
+        let npm_managed = self.npm_managed_binary_path();
+        if npm_managed.is_file() {
+            return Some(npm_managed);
         }
         let managed = self.managed_binary_path();
         if managed.is_file() {
@@ -353,7 +364,31 @@ impl IrohGateway {
         None
     }
 
-    async fn probe_binary_version(&self, path: &Path) -> Option<String> {
+    pub async fn clear_cached_version(&self) {
+        *self.cached_version.write().await = None;
+    }
+
+    pub async fn clear_last_error(&self) {
+        *self.last_error.write().await = None;
+    }
+
+    pub async fn last_error_snapshot(&self) -> Option<String> {
+        self.last_error.read().await.clone()
+    }
+
+    pub async fn is_running(&self) -> bool {
+        self.live_runtime()
+            .await
+            .map(|guard| guard.is_some())
+            .unwrap_or(false)
+    }
+
+    pub async fn shutdown_for_module_manager(&self, state: &Arc<HubState>) {
+        let _guard = self.reconcile_lock.lock().await;
+        self.shutdown_locked(state).await;
+    }
+
+    pub(crate) async fn probe_binary_version(&self, path: &Path) -> Option<String> {
         let (mtime, len) = match tokio::fs::metadata(path).await {
             Ok(m) => (m.modified().ok(), Some(m.len())),
             Err(_) => (None, None),
@@ -1829,7 +1864,7 @@ async fn handle_inbound_iroh_pairing(
     let _ = stream.shutdown().await;
 }
 
-fn gateway_binary_filename() -> &'static str {
+pub(crate) fn gateway_binary_filename() -> &'static str {
     if cfg!(windows) {
         "flock-iroh-gateway.exe"
     } else {
@@ -1993,7 +2028,7 @@ where
 
 /// Atomically replaces `target` with `part`, keeping `target.bak` for rollback if the final
 /// rename fails. On success the backup is removed.
-async fn swap_binary_atomically(target: &Path, part: &Path) -> Result<()> {
+pub(crate) async fn swap_binary_atomically(target: &Path, part: &Path) -> Result<()> {
     swap_binary_with(target, part, |from, to| std::fs::rename(from, to)).await
 }
 
@@ -2115,7 +2150,7 @@ async fn resolve_github_release_asset(
     )))
 }
 
-fn valid_release_component(name: &str) -> bool {
+pub(crate) fn valid_release_component(name: &str) -> bool {
     !name.is_empty()
         && !matches!(name, "." | "..")
         && name
@@ -2158,7 +2193,7 @@ fn extract_asset_pair(
     Ok(Some((download, sums)))
 }
 
-async fn fetch_expected_sha256(
+pub(crate) async fn fetch_expected_sha256(
     client: &reqwest::Client,
     sums_url: &str,
     asset_name: &str,
@@ -2193,7 +2228,7 @@ async fn fetch_expected_sha256(
     parse_expected_sha256(text, asset_name)
 }
 
-fn parse_expected_sha256(text: &str, asset_name: &str) -> Result<String> {
+pub(crate) fn parse_expected_sha256(text: &str, asset_name: &str) -> Result<String> {
     let mut digest = None;
     for (index, line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
         let line = line.trim();
