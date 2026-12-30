@@ -664,6 +664,21 @@ pub(super) async fn install_with_fallback_using(
     version: Option<&str>,
     progress_cb: impl Fn(u8) + Send + Sync,
 ) -> Result<(PathBuf, ModuleInstallSource)> {
+    let release = install_via_github_release(client, flock_home, id, version, &progress_cb);
+    install_from_sources(npm, release, flock_home, id, source, version, &progress_cb).await
+}
+
+// Keep the verified release request lazy: an explicitly selected npm install
+// must never start a download, even when strict postinstall fails.
+async fn install_from_sources(
+    npm: &str,
+    release: impl Future<Output = Result<PathBuf>>,
+    flock_home: &Path,
+    id: ModuleId,
+    source: Option<ModuleInstallSource>,
+    version: Option<&str>,
+    progress_cb: impl Fn(u8) + Send + Sync,
+) -> Result<(PathBuf, ModuleInstallSource)> {
     let desc = id.descriptor();
     match source {
         Some(ModuleInstallSource::Npm) => {
@@ -680,8 +695,7 @@ pub(super) async fn install_with_fallback_using(
             Ok((bin, ModuleInstallSource::Npm))
         }
         Some(ModuleInstallSource::Release) => {
-            let bin =
-                install_via_github_release(client, flock_home, id, version, progress_cb).await?;
+            let bin = release.await?;
             Ok((bin, ModuleInstallSource::Release))
         }
         Some(ModuleInstallSource::Path | ModuleInstallSource::Custom) => {
@@ -712,9 +726,7 @@ pub(super) async fn install_with_fallback_using(
                         "npm install failed; falling back to GitHub Release download"
                     );
                     progress_cb(20);
-                    let bin =
-                        install_via_github_release(client, flock_home, id, version, progress_cb)
-                            .await
+                    let bin = release.await
                             .map_err(|rel_err| {
                                 FlockError::Internal(format!(
                                     "npm install failed ({npm_err}); GitHub Release fallback failed ({rel_err})"
@@ -936,6 +948,73 @@ rmdir in-use
         .unwrap();
         assert_eq!(found.path, rel_bin);
         assert_eq!(found.source, ModuleInstallSource::Release);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn strict_postinstall_failure_falls_back_only_for_automatic_source() {
+        use std::os::unix::fs::PermissionsExt;
+        let id = ModuleId::Worktree;
+        let Some(asset) = module_release_asset_name(id) else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let npm = dir.path().join("npm");
+        std::fs::write(
+            &npm,
+            r#"#!/bin/sh
+if [ "$FLOCK_STRICT_POSTINSTALL" = 1 ]; then
+    echo 'strict postinstall failed' >&2
+    exit 1
+fi
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&npm, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let payload = "#!/bin/sh\necho flock-worktree 1.2.3\n";
+        let hash: String = Sha256::digest(payload.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let app = Router::new()
+            .route(
+                &format!("/download/v1.2.3/{asset}"),
+                get(move || async move { payload }),
+            )
+            .route(
+                "/download/v1.2.3/SHA256SUMS.txt",
+                get(move || async move { format!("{hash}  {asset}\n") }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let install = |source| {
+            let release = install_via_release_from_base(
+                &client,
+                &base,
+                dir.path(),
+                id,
+                Some("1.2.3"),
+                |_| {},
+            );
+            install_from_sources(
+                npm.to_str().unwrap(),
+                release,
+                dir.path(),
+                id,
+                source,
+                Some("1.2.3"),
+                |_| {},
+            )
+        };
+        let err = install(Some(ModuleInstallSource::Npm)).await.unwrap_err();
+        assert!(err.to_string().contains("strict postinstall failed"));
+        assert!(!release_bin_path(dir.path(), id).exists());
+        let (path, source) = install(None).await.unwrap();
+        assert_eq!(source, ModuleInstallSource::Release);
+        assert_eq!(path, release_bin_path(dir.path(), id));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), payload);
     }
 
     #[tokio::test]
