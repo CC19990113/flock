@@ -13,6 +13,33 @@ import type { ModuleStatusSnapshot } from "../../../../src/types";
 // Keep the real forms and their submit handlers. Replace portal/focus primitives
 // that require a browser with plain controls for the in-process keyboard host.
 vi.mock("@/app/SettingsCenter", () => ({ useSettingsCenter: () => ({ openSettings: vi.fn() }) }));
+vi.mock("@heroui/react", () => ({
+  Button: ({
+    children,
+    isDisabled,
+    onPress,
+    variant: _variant,
+    size: _size,
+    type = "button",
+    className,
+  }: {
+    children?: ReactNode;
+    isDisabled?: boolean;
+    onPress?: () => void;
+    variant?: string;
+    size?: string;
+    type?: "button" | "submit" | "reset";
+    className?: string;
+  }) => (
+    <button type={type} disabled={isDisabled} onClick={onPress} className={className}>
+      {children}
+    </button>
+  ),
+  Chip: Object.assign(
+    ({ children }: { children?: ReactNode }) => <span>{children}</span>,
+    { Label: ({ children }: { children?: ReactNode }) => <span>{children}</span> },
+  ),
+}));
 vi.mock("@/components/ui/Dialog", () => ({
   DialogRoot: ({ children }: { children: ReactNode }) => <div>{children}</div>,
   DialogContent: "div", DialogHeader: "div", DialogTitle: "div",
