@@ -84,6 +84,8 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
   const [modelsLoading, setModelsLoading] = useState(false);
   const [roomUsage, setRoomUsage] = useState<RoomTokenUsageSummary | null>(null);
   const requestedModelsRef = useRef<Set<string>>(new Set());
+  const inFlightModelsRef = useRef<Set<string>>(new Set());
+  const unmountedRef = useRef(false);
   const workspaceCacheRef = useRef<Map<string, string[]>>(new Map());
   const [scheduleRoom, setScheduleRoom] = useState<Room | null>(null);
 
@@ -168,6 +170,15 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
     return paths;
   }, []);
 
+  // Track component unmount (StrictMode-safe) so async peer model loads never update unmounted state
+  // or get aborted mid-flight by unrelated peer/member updates.
+  useEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+    };
+  }, []);
+
   // Load real discovered models from each local peer in the active room (or peer roster).
   useEffect(() => {
     if (!canInteract) return;
@@ -180,34 +191,36 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
       if (peer.id && peer.id.toLowerCase() !== "human") targetIds.add(peer.id);
     }
     const missing = [...targetIds].filter((id) => !requestedModelsRef.current.has(id));
-    if (missing.length === 0) return;
-    for (const id of missing) requestedModelsRef.current.add(id);
+    if (missing.length === 0) {
+      if (inFlightModelsRef.current.size === 0) {
+        setModelsLoading(false);
+      }
+      return;
+    }
 
-    const controller = new AbortController();
+    for (const id of missing) {
+      requestedModelsRef.current.add(id);
+      inFlightModelsRef.current.add(id);
+    }
     setModelsLoading(true);
-    void Promise.all(
-      missing.map(async (peerId) => {
-        try {
-          const resp = await api.getPeerModels(peerId, { signal: controller.signal });
-          return [peerId, resp] as const;
-        } catch {
+
+    for (const peerId of missing) {
+      void api
+        .getPeerModels(peerId)
+        .then((resp) => {
+          if (unmountedRef.current || !resp) return;
+          setPeerModelsById((prev) => ({ ...prev, [peerId]: resp }));
+        })
+        .catch(() => {
           requestedModelsRef.current.delete(peerId);
-          return [peerId, undefined] as const;
-        }
-      }),
-    ).then((results) => {
-      if (controller.signal.aborted) return;
-      setPeerModelsById((prev) => {
-        const next = { ...prev };
-        for (const [peerId, resp] of results) {
-          if (resp) next[peerId] = resp;
-        }
-        return next;
-      });
-    }).finally(() => {
-      if (!controller.signal.aborted) setModelsLoading(false);
-    });
-    return () => controller.abort();
+        })
+        .finally(() => {
+          inFlightModelsRef.current.delete(peerId);
+          if (!unmountedRef.current && inFlightModelsRef.current.size === 0) {
+            setModelsLoading(false);
+          }
+        });
+    }
   }, [canInteract, currentRoom?.members, peers]);
 
   // Load aggregated room token usage whenever the active room or message count changes.

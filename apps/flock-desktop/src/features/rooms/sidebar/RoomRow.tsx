@@ -164,8 +164,19 @@ export const RoomRow = memo(function RoomRow({
         </div>
       </button>
 
+      {/* Soft left-edge fade behind hover capsule so truncated titles glide instead of hard-clipping */}
+      <span
+        aria-hidden="true"
+        className="pointer-events-none absolute right-0 top-0 h-8 w-28 rounded-tr-lg opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100"
+        style={{
+          background: active
+            ? "linear-gradient(to left, color-mix(in srgb, var(--primary) 11%, var(--sidebar)) 66%, transparent 100%)"
+            : "linear-gradient(to left, color-mix(in srgb, var(--default) 70%, var(--sidebar)) 66%, transparent 100%)",
+        }}
+      />
+
       {/* Zero-reflow GPU-only hover action capsule (Pin | Archive | Delete) — native title/aria-label, zero Radix Tooltip trees */}
-      <div className="pointer-events-none absolute right-1.5 top-1.5 flex scale-95 items-center gap-0.5 rounded-lg bg-popover/95 px-0.5 py-0.5 opacity-0 shadow-xs ring-1 ring-border/60 transition-[opacity,transform] duration-150 ease-[var(--m3-spring-spatial-fast)] group-hover:pointer-events-auto group-hover:scale-100 group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:scale-100 group-focus-within:opacity-100">
+      <div className="pointer-events-none absolute right-1.5 top-1.5 flex scale-95 items-center gap-0.5 rounded-lg bg-popover px-0.5 py-0.5 opacity-0 shadow-xs ring-1 ring-border/60 transition-[opacity,transform] duration-150 ease-[var(--m3-spring-spatial-fast)] group-hover:pointer-events-auto group-hover:scale-100 group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:scale-100 group-focus-within:opacity-100">
         <button
           type="button"
           data-room-action="pin"

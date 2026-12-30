@@ -46,11 +46,11 @@ export function ConversationContent({
     <StickToBottom.Content
       data-slot="ai-conversation-content"
       scrollClassName={cn(
-        "min-h-0 flex-1 overflow-y-auto outline-none",
+        "min-h-0 flex-1 overflow-y-auto px-4 outline-none",
         scrollClassName,
       )}
       className={cn(
-        "mx-auto flex w-full max-w-[800px] flex-col gap-3.5 px-4 pb-12 pt-3",
+        "mx-auto flex w-full max-w-[800px] flex-col gap-3.5 px-0 pb-12 pt-3",
         className,
       )}
       {...props}
@@ -92,7 +92,7 @@ export function ConversationScrollButton({
           onPress?.();
           void scrollToBottom();
         }}
-        className="pointer-events-auto h-8 gap-1.5 rounded-full border border-border/80 bg-popover/95 px-3.5 text-xs font-medium text-foreground shadow-md backdrop-blur-md"
+        className="pointer-events-auto h-8 gap-1.5 rounded-full border border-border/80 bg-popover px-3.5 text-xs font-medium text-foreground shadow-md"
       >
         <ArrowDown className="h-3.5 w-3.5 text-primary" aria-hidden="true" />
         <span>{label}</span>

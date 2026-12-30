@@ -330,7 +330,7 @@ export function TimelineV2({
           (loading && items.length === 0) ||
           needHistory) && (
           <div className="pointer-events-none absolute inset-x-0 top-2 z-20 flex justify-center px-4">
-            <div className="pointer-events-auto flex w-full max-w-[800px] items-center justify-between gap-2 rounded-xl border border-border/70 bg-card/92 px-3 py-1.5 text-xs shadow-sm backdrop-blur-md">
+            <div className="pointer-events-auto flex w-full max-w-[800px] items-center justify-between gap-2 rounded-xl border border-border/80 bg-card px-3 py-1.5 text-xs shadow-sm">
               {error ? (
                 <>
                   <span role="alert" className="min-w-0 flex-1 truncate text-destructive">
@@ -402,7 +402,10 @@ export function TimelineV2({
             onRemember={scroll.remember}
             stopStickRef={stopStickRef}
           />
-          <ConversationContent className="max-w-[800px] gap-3.5 px-4 pb-12 pt-3">
+          <ConversationContent
+            scrollClassName="px-4"
+            className="max-w-[800px] gap-3.5 px-0 pb-12 pt-3"
+          >
             {items.map((item, index) => {
               const currentTs =
                 item.kind === "message"
