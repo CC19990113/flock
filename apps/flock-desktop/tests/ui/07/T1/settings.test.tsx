@@ -125,3 +125,15 @@ test("legacy settings entry stays inside the shell landmark", () => {
   expect(html).toContain("overflow-y-auto");
   expect(renderPage()).not.toMatch(/<main\b/);
 });
+
+test("both settings pages expose the same localized style editor", () => {
+  for (const [locale, title] of [["en", "Custom styles"], ["zh-CN", "自定义样式"]]) {
+    vi.stubGlobal("window", {
+      localStorage: { getItem: (key: string) => key === PREFERENCES_STORAGE_KEY ? JSON.stringify({ locale }) : null },
+    });
+    for (const html of [renderPage(), renderToStaticMarkup(<PreferencesProvider><SettingsView /></PreferencesProvider>)]) {
+      expect(html.includes(title)).toBe(true);
+      expect(html.includes("JSON")).toBe(true);
+    }
+  }
+});
