@@ -1575,8 +1575,8 @@ pub fn flock_base_url() -> String {
     }
 }
 
-pub fn db_path() -> PathBuf {
-    flock_home().join("flock.db")
+pub fn db_path() -> Result<PathBuf> {
+    crate::database_path_for_home(&flock_home())
 }
 
 pub fn peers_toml_path() -> PathBuf {

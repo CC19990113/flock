@@ -6,6 +6,7 @@ license-file.workspace = true
 authors.workspace = true
 
 [dependencies]
+flock-core = { path = "../flock-core" }
 rayon = { workspace = true }
 rusqlite = { workspace = true }
 serde = { workspace = true }

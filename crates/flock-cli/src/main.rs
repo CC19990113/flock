@@ -42,6 +42,7 @@ use tracing_subscriber::fmt::writer::MakeWriterExt;
 use uuid::Uuid;
 
 mod cloud_bridge;
+mod database;
 mod modules;
 mod schedules;
 mod webhook;
@@ -210,6 +211,11 @@ impl From<CliTarget> for HarnessTarget {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Inspect or change this user's local flock.db location.
+    Database {
+        #[command(subcommand)]
+        action: database::Action,
+    },
     /// Connect a CloudPull peer to a cloud AI using FLOCK_CLOUD_TOKEN.
     CloudBridge(cloud_bridge::BridgeArgs),
     /// Run a standalone, authenticated blind WSS relay (no local daemon or database)
@@ -1640,6 +1646,7 @@ fn infer_hook_event_label(event_flag: Option<&str>, raw_stdin: &str) -> String {
 
 fn command_label(cmd: &Commands) -> String {
     match cmd {
+        Commands::Database { .. } => "database".to_string(),
         Commands::CloudBridge(_) => "cloud-bridge".to_string(),
         Commands::Relay { .. } => "relay".to_string(),
         Commands::Daemon { .. } => "daemon".to_string(),
@@ -1844,6 +1851,11 @@ async fn main() -> Result<()> {
     let pid = std::process::id();
 
     let cli = Cli::parse();
+    // Location settings must remain available even if the daemon cannot boot.
+    if let Commands::Database { action } = cli.command {
+        anyhow::ensure!(cli.url.is_none(), "Database settings are local. Omit --url.");
+        return database::run(action, cli.json);
+    }
     // Keep the relay isolated from daemon credentials and command logs.
     if let Commands::Relay { bind, cert, key, token_file } = cli.command {
         let listener = TcpListener::bind(bind).await.context("bind WSS relay")?;
@@ -2067,6 +2079,7 @@ async fn execute_command(
     base_url: &str,
 ) -> Result<()> {
     match command {
+        Commands::Database { .. } => unreachable!("handled locally in main"),
         Commands::CloudBridge(_) | Commands::Relay { .. } | Commands::Daemon { .. } => unreachable!("handled in main"),
         Commands::Service { action } => run_service(action, client, base_url, json_out).await,
         Commands::Init {

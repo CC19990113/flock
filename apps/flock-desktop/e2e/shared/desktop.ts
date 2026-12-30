@@ -51,6 +51,10 @@ const reads: Record<string, unknown> = {
 };
 
 const nativeDefaults: Record<string, unknown> = {
+  database_location: {
+    path: "/demo/flock.db", defaultPath: "/demo/flock.db", pendingPath: null, source: "home",
+    initialized: true, fallbackReason: null, migrationError: null, unavailable: null,
+  },
   get_daemon_urls: {
     httpUrl: origin, wsUrl: "ws://flock.test/ws/ui", authToken: "fixture", isAdminToken: true,
   },

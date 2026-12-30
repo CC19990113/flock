@@ -43,6 +43,7 @@ import {
   updateMessages,
 } from "../features/settings/messages";
 import { useUpdateActions } from "../features/settings/useUpdateActions";
+import { DatabaseSection } from "../features/settings/DatabaseSection";
 import { fmt } from "../i18n";
 import { cn } from "@/lib/utils";
 import { usePreferences } from "../PreferencesContext";
@@ -766,6 +767,8 @@ export const SettingsView: React.FC<SettingsPageProps> = (props) => {
             )}
           </SettingsRow>
         </SettingsGroup>
+
+        <DatabaseSection inDesktop={desktop} />
 
         {/* Version & Updates */}
         <SettingsGroup
