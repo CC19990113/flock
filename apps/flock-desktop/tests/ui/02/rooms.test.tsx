@@ -63,12 +63,19 @@ it("routes only the requested room view and shares the controller's stream and l
         messages: [message], peers: [peer], deliveries: [delivery], roomRead: { ...model.roomRead, status: "ready" } }} />
     </PreferencesProvider>);
     expect(markup).toContain("data-rooms-workspace");
-    expect(markup.match(/Ready for review/g)).toHaveLength(1);
-    expect(markup.match(/just completed/g)).toHaveLength(1);
+    // AI cards default to collapsed headers showing status chips without dumping body walls.
+    expect(markup).toContain(`data-message-id="${message.id}"`);
+    expect(markup).toContain('data-message-id="final"');
+    expect(markup).toContain('data-ai-card-toggle=""');
+    expect(markup).toContain('aria-expanded="false"');
+    expect(markup).toContain("Failed");
+    expect(markup).toContain("Completed");
+    expect(markup).toContain("Running");
+    expect(markup).not.toContain("Ready for review");
+    expect(markup).not.toContain("just completed");
     expect(markup).not.toContain("last fragment");
-    expect(markup).toContain("live");
     expect(markup).not.toContain("elsewhere");
-    expect(markup).toMatch(/aria-busy="true"|disabled=""/);
+    expect(markup).toMatch(/data-streaming="true"|disabled=""/);
   } finally {
     release();
     await pending;
