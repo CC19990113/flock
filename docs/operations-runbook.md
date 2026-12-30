@@ -22,9 +22,20 @@
 | macOS / Linux 默认目录 | `~/.config/flock` |
 | Windows 默认目录 | `%USERPROFILE%\.config\flock` |
 | 独立 CLI 安装脚本默认目录 | Unix `~/.local/bin`，Windows `%LOCALAPPDATA%\Flock\bin`。可用 `FLOCK_INSTALL_DIR` 覆盖 |
-| 数据根目录下的文件 | `flock.db`、`sessiongraph.db`、`sessiongraph.json`、`federation.json` 和 `memory/` |
+| 数据根目录下的文件 | `database.json`、`peers.toml`、`sessiongraph.db`、`sessiongraph.json`、`federation.json` 和 `memory/` |
+| 聊天数据库 | 运行 `flock database status` 查看当前 `flock.db`、默认位置和待迁移路径 |
 | 数据根目录下的日志 | `logs/update-sync.log`、`logs/logs.db`，macOS 服务另查 `logs/launchd.log` |
 | 更新助手独立日志 | 系统临时目录中的 `flock-update-helper-*.log`，通常在 `$TMPDIR` 或 `%TEMP%`。重启提示不显示路径，按时间和 Desktop PID 定位 |
+
+### 单独迁移 flock.db
+
+首次启动时，已有库或显式设置的 `FLOCK_HOME` 优先。Windows 桌面版新安装会读取 NSIS 登记的实际安装目录，尝试使用 `<安装目录>\data\<用户 SID>\flock.db`。无法建立用户专属的可写目录时，首次启动会使用 `<flock_home>/flock.db` 并记录原因。其他平台默认使用后者。首次启动成功后位置固定在 `<flock_home>/database.json`，更新或重装不会自动切换。
+
+1. 在桌面 **设置 → 数据库位置** 选择已有的本地目录并确认，或运行 `flock database set "D:\Flock Data"`。选择有足够空间、仅自己能访问的目录。修改只影响当前用户的本机配置。
+2. 运行 `flock database status` 查看待迁移路径。可用 `flock database cancel` 撤销。完全退出并重开桌面应用。若使用独立后台服务，请重启该服务，确保其他实例均已关闭。
+3. 守护进程在启动时复制包含已提交 WAL 数据的 SQLite 快照，校验后切换。原库留在原处作为备份。运行 `flock database status --json` 核对生效路径，再检查最近的消息。配置、日志、会话索引和记忆库保持原位。
+
+运行 `flock database reset` 可安排迁回最初的默认位置。任何迁移都不会覆盖目标同名文件。如果原目录仍有备份，先停掉所有实例，完整归档旧备份及其同名 `-wal`、`-shm`、`-journal` 文件，再安排迁回。不要删除配置文件或单独复制运行中的主库。迁移失败时先查看状态，排除空间、权限或文件冲突后重新安排。当前库不可访问时，请重新连接磁盘或把完整备份恢复到显示的路径，随后重启。
 
 ## macOS 安装与更新
 
@@ -259,9 +270,20 @@ For `v0.4.0-beta.6`, record Desktop, CLI and Hub versions, failure time, phase a
 | macOS / Linux default | `~/.config/flock` |
 | Windows default | `%USERPROFILE%\.config\flock` |
 | Standalone installer defaults | Unix `~/.local/bin`, Windows `%LOCALAPPDATA%\Flock\bin`. Override with `FLOCK_INSTALL_DIR` |
-| Files under the data root | `flock.db`, `sessiongraph.db`, `sessiongraph.json`, `federation.json` and `memory/` |
+| Files under the data root | `database.json`, `peers.toml`, `sessiongraph.db`, `sessiongraph.json`, `federation.json` and `memory/` |
+| Chat database | Run `flock database status` for the active, default and pending paths to `flock.db` |
 | Logs under the data root | `logs/update-sync.log`, `logs/logs.db` and, for the macOS service, `logs/launchd.log` |
 | Independent helper log | `flock-update-helper-*.log` in the system temporary directory, usually `$TMPDIR` or `%TEMP%`. The restart message omits the path. Match the timestamp and Desktop PID |
+
+#### Moving flock.db separately
+
+An existing home database or an explicit `FLOCK_HOME` takes priority on first launch. A new Windows desktop installation uses the directory registered by NSIS and tries `<install>\data\<user SID>\flock.db`. If a private writable directory cannot be prepared, the first launch records why it chose `<flock_home>/flock.db`. Other platforms default to the home database. After initialization, `<flock_home>/database.json` pins the location across upgrades and reinstalls.
+
+1. Choose an existing private local folder with enough space in **Settings → Database location**, or run `flock database set "D:\Flock Data"`. Changes apply to this local profile.
+2. Check `flock database status` or undo with `flock database cancel`. Fully quit and reopen Desktop. Restart any separate background service and close other instances.
+3. On cold start the daemon copies a SQLite snapshot including committed WAL data, verifies it and switches paths. The original stays in place as a backup. Verify the path with `flock database status --json` and check recent messages. Settings, logs, the session index and memory stay in the data root.
+
+Use `flock database reset` to schedule a move to the original default. Existing files are never overwritten. If the original backup occupies the destination, stop all instances and archive that backup together with any matching `-wal`, `-shm` and `-journal` files before scheduling the return. Keep the configuration file intact. Never copy just the main file from a live database. If a move fails, check status, resolve the space, permissions or file conflict and schedule again. If the active database is offline, reconnect the drive or restore a complete backup to the displayed path before restarting.
 
 ### macOS installation and updates
 
