@@ -1,3 +1,4 @@
+pub mod approvals;
 pub mod auth;
 pub mod error;
 pub mod federation;
@@ -9,6 +10,8 @@ pub mod inbox;
 pub mod mcp;
 pub mod mcp_hub;
 pub mod memory_v2;
+pub mod models;
+pub mod modules;
 pub mod queue;
 pub mod relay;
 pub mod routes;
@@ -16,6 +19,7 @@ pub mod schedules;
 pub mod state;
 pub mod stdio_cmd;
 pub mod web_ui;
+pub mod webhook;
 pub mod workspace_sync;
 pub mod worktrees;
 pub mod ws;
@@ -380,6 +384,10 @@ pub fn build_router(state: Arc<HubState>) -> Router {
             patch(routes::update_room).delete(routes::delete_room),
         )
         .route(
+            "/api/v1/approvals/{id}/resolve",
+            post(routes::resolve_approval),
+        )
+        .route(
             "/api/v1/deliveries/{id}/cancel",
             post(routes::cancel_delivery),
         )
@@ -460,6 +468,26 @@ pub fn build_router(state: Arc<HubState>) -> Router {
             post(federation::update_iroh_module_route),
         )
         .route(
+            "/api/v1/modules/{id}/install",
+            post(routes::install_module_route),
+        )
+        .route(
+            "/api/v1/modules/{id}/uninstall",
+            post(routes::uninstall_module_route),
+        )
+        .route(
+            "/api/v1/modules/{id}/update",
+            post(routes::update_module_route),
+        )
+        .route(
+            "/api/v1/modules/{id}/enable",
+            post(routes::enable_module_route),
+        )
+        .route(
+            "/api/v1/modules/{id}/disable",
+            post(routes::disable_module_route),
+        )
+        .route(
             "/api/v1/federation/tokens",
             post(federation::create_federation_token_route),
         )
@@ -534,6 +562,44 @@ pub fn build_router(state: Arc<HubState>) -> Router {
             post(workspace_sync::admin_gc_route),
         )
         .route("/ws/ui", get(ws::ws_ui_handler))
+        .route(
+            "/api/webhooks/outbound",
+            get(webhook::list_outbound_webhooks).post(webhook::create_outbound_webhook),
+        )
+        .route(
+            "/api/webhooks/outbound/{id}",
+            get(webhook::get_outbound_webhook)
+                .put(webhook::update_outbound_webhook)
+                .patch(webhook::update_outbound_webhook)
+                .delete(webhook::delete_outbound_webhook),
+        )
+        .route(
+            "/api/webhooks/outbound/{id}/test",
+            post(webhook::test_outbound_webhook),
+        )
+        .route(
+            "/api/webhooks/outbound/{id}/deliveries",
+            get(webhook::list_outbound_deliveries),
+        )
+        .route(
+            "/api/webhooks/deliveries",
+            get(webhook::list_all_deliveries),
+        )
+        .route(
+            "/api/webhooks/inbound",
+            get(webhook::list_inbound_webhooks).post(webhook::create_inbound_webhook),
+        )
+        .route(
+            "/api/webhooks/inbound/{id}",
+            get(webhook::get_inbound_webhook)
+                .put(webhook::update_inbound_webhook)
+                .patch(webhook::update_inbound_webhook)
+                .delete(webhook::delete_inbound_webhook),
+        )
+        .route(
+            "/api/webhooks/inbound/{id}/rotate-token",
+            post(webhook::rotate_inbound_webhook_token),
+        )
         .merge(memory_v2::memory_v2_write_router())
         .route_layer(middleware::from_fn(auth::require_admin_middleware))
         .with_state(Arc::clone(&state));
@@ -547,12 +613,23 @@ pub fn build_router(state: Arc<HubState>) -> Router {
             "/api/v1/ui/exchange",
             post(web_ui::exchange_ui_session_route),
         )
+        .route("/webhooks/in/{id}", post(webhook::trigger_inbound_webhook))
         .route("/healthz", get(routes::healthz))
         .route("/api/v1/status", get(routes::status))
+        .route("/api/v1/modules", get(routes::list_modules_route))
+        .route("/api/v1/modules/{id}", get(routes::get_module_route))
         .route("/api/v1/peers", get(routes::list_peers))
         .route(
             "/api/v1/peers/{id}/sessions",
             get(routes::list_peer_sessions),
+        )
+        .route(
+            "/api/v1/peers/{id}/models",
+            get(routes::list_peer_models),
+        )
+        .route(
+            "/api/v1/peers/{id}/workspaces",
+            get(routes::list_peer_workspaces),
         )
         .route(
             "/api/v1/rooms",
@@ -564,6 +641,7 @@ pub fn build_router(state: Arc<HubState>) -> Router {
             "/api/v1/rooms/{id}/messages",
             get(routes::get_room_messages).post(routes::post_room_message),
         )
+        .route("/api/v1/rooms/{id}/usage", get(routes::get_room_usage))
         .route("/api/v1/rooms/{id}/wait", get(routes::wait_room_messages))
         .route(
             "/api/v1/rooms/{id}/messages/{message_id}/work-record",
@@ -571,6 +649,19 @@ pub fn build_router(state: Arc<HubState>) -> Router {
         )
         .route("/api/v1/messages", post(routes::post_message))
         .route("/api/v1/messages/search", get(routes::search_messages))
+        .route("/api/v1/approvals", get(routes::list_approvals))
+        .route(
+            "/api/v1/rooms/{id}/approvals",
+            get(routes::list_room_approvals),
+        )
+        .route(
+            "/api/v1/rooms/{id}/attachments",
+            post(routes::upload_room_attachment),
+        )
+        .route(
+            "/api/v1/attachments/{room_id}/{filename}",
+            get(routes::get_room_attachment),
+        )
         .route("/api/v1/deliveries", get(routes::list_deliveries))
         .route(
             "/api/v1/sessiongraph/query",
@@ -978,6 +1069,12 @@ async fn init_and_spawn_workers(state: &Arc<HubState>) {
         Arc::clone(&state.sleep_wake_notify),
     );
     federation::spawn_federation_workers(Arc::clone(state));
+    {
+        let st = Arc::clone(state);
+        tokio::spawn(async move {
+            st.modules.reconcile_enabled(&st).await;
+        });
+    }
     // The CLI can already have queued the initial scan. Both paths debounce
     // through the same five-second timer, including embedded Hub servers.
     if state.sessiongraph_snapshot().run_seq == 0 {

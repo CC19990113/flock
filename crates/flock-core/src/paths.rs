@@ -1666,6 +1666,22 @@ pub fn federation_config_path() -> PathBuf {
     flock_home().join("federation.json")
 }
 
+pub fn modules_config_path() -> PathBuf {
+    flock_home().join("modules.toml")
+}
+
+pub fn modules_dir() -> PathBuf {
+    flock_home().join("modules")
+}
+
+pub fn modules_npm_dir() -> PathBuf {
+    modules_dir().join("npm")
+}
+
+pub fn modules_bin_dir() -> PathBuf {
+    flock_home().join("bin")
+}
+
 pub fn launchd_plist_path() -> PathBuf {
     user_home_dir()
         .join("Library")

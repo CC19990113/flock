@@ -144,6 +144,23 @@ impl From<FlockError> for HubHttpError {
 
 impl IntoResponse for HubHttpError {
     fn into_response(self) -> Response {
+        if let FlockError::ModuleRequired {
+            module,
+            message,
+            install_hint,
+        } = self.0
+        {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(flock_core::ModuleRequiredPayload {
+                    error: "module_required".to_string(),
+                    module,
+                    message,
+                    install_hint,
+                }),
+            )
+                .into_response();
+        }
         if let FlockError::Internal(message) = &self.0
             && let Some((code, _)) = message.split_once(':')
             && let Some((status, _, retryable)) = graph_status(code)
@@ -157,6 +174,7 @@ impl IntoResponse for HubHttpError {
             FlockError::NotFound(_) => StatusCode::NOT_FOUND,
             FlockError::InvalidRequest(_) | FlockError::Serde(_) => StatusCode::BAD_REQUEST,
             FlockError::HopLimitExceeded { .. } => StatusCode::TOO_MANY_REQUESTS,
+            FlockError::ModuleRequired { .. } => StatusCode::SERVICE_UNAVAILABLE,
             FlockError::Storage(_) | FlockError::Io(_) | FlockError::Internal(_) => {
                 StatusCode::INTERNAL_SERVER_ERROR
             }

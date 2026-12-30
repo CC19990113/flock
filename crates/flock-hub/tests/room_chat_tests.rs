@@ -5,17 +5,18 @@ use axum::{
     response::IntoResponse,
 };
 use flock_core::{
-    CreateRoomRequest, CreateWorktreeRequest, DispatchPreference, FlockError, HarnessKind,
-    PeerEndpoint, PeerPermissions, PeerProfile, Room, SendMessageRequest, SessionStrategy,
-    TargetRoute, UpdateRoomRequest, WorktreeArtifactMode, WsUiEvent,
+    ChatMessage, CreateRoomRequest, CreateWorktreeRequest, DispatchPreference, FlockError,
+    HarnessKind, PeerEndpoint, PeerPermissions, PeerProfile, Room, SendMessageRequest,
+    SessionStrategy, TargetRoute, TokenUsage, UpdateRoomRequest, WorktreeArtifactMode, WsUiEvent,
+    strip_windows_verbatim_prefix,
 };
 use flock_hub::{
     HubState,
     auth::AuthRole,
     queue::validate_and_enqueue,
     routes::{
-        create_room, mcp_tools_call, mcp_tools_list, mcp_tools_schema, post_message,
-        post_room_message, update_room,
+        create_room, get_room_usage, mcp_tools_call, mcp_tools_list, mcp_tools_schema,
+        post_message, post_room_message, update_room,
     },
 };
 use flock_store::FlockStore;
@@ -52,6 +53,7 @@ fn room_request(members: &[&str]) -> CreateRoomRequest {
         default_cwd: None,
         worktree_id: None,
         create_worktree: None,
+        peer_models: std::collections::HashMap::new(),
     }
 }
 
@@ -75,6 +77,7 @@ fn existing(peer: &str, session: &str) -> TargetRoute {
             session_id: session.into(),
             fallback_to_new: false,
         },
+        model: None,
     }
 }
 
@@ -219,7 +222,7 @@ async fn create_validates_first_then_links_a_real_worktree_and_defaults_the_cwd(
     assert_eq!(record.room_id.as_deref(), Some(room.id.as_str()));
     assert_eq!(
         record.path,
-        path.canonicalize().unwrap().display().to_string()
+        strip_windows_verbatim_prefix(&path.canonicalize().unwrap().to_string_lossy())
     );
     assert_eq!(room.default_cwd.as_deref(), Some(record.path.as_str()));
     assert_eq!(record.ttl_secs, Some(3600));
@@ -665,4 +668,228 @@ async fn broadcast_checks_every_member_before_enqueue_and_honors_cloud_opt_in() 
         .await
         .unwrap();
     assert_eq!(sent.deliveries.len(), 2);
+}
+
+#[tokio::test]
+async fn admin_post_message_honors_x_flock_peer_and_rejects_federation_role() {
+    let state = hub();
+    let room = state
+        .store
+        .create_room(None, &["alpha".into(), "beta".into()], None, None)
+        .unwrap();
+
+    // Admin with x-flock-peer header and omitted from_peer must NOT default to human.
+    let mut req = message(&room.id);
+    req.from_peer = None;
+    let Json(sent) = post_message(
+        State(state.clone()),
+        Extension(AuthRole::Admin),
+        peer_headers(" @ALPHA-alias "),
+        Json(req.clone()),
+    )
+    .await
+    .map_err(|e| e.0)
+    .unwrap();
+    let stored = state.store.get_message(&sent.message_id).unwrap().unwrap();
+    assert_eq!(stored.from_peer, "alpha");
+
+    // Admin with explicit scoped room endpoint and x-flock-peer header also resolves sender.
+    let mut scoped_req = req.clone();
+    scoped_req.content = "Scoped planning update".into();
+    let Json(scoped) = post_room_message(
+        Path(room.id.clone()),
+        State(state.clone()),
+        Extension(AuthRole::Admin),
+        peer_headers("beta"),
+        Json(scoped_req),
+    )
+    .await
+    .map_err(|e| e.0)
+    .unwrap();
+    let stored_scoped = state.store.get_message(&scoped.message_id).unwrap().unwrap();
+    assert_eq!(stored_scoped.from_peer, "beta");
+
+    // Federation role is rejected outright.
+    let err = post_message(
+        State(state),
+        Extension(AuthRole::Federation),
+        HeaderMap::new(),
+        Json(req),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err.0, FlockError::PermissionDenied(_)));
+    assert_eq!(err.into_response().status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn room_peer_models_validate_normalize_and_persist_across_create_and_update() {
+    let state = hub();
+    state
+        .store
+        .upsert_peer(&PeerProfile {
+            id: "pi".into(),
+            display_name: "Pi".into(),
+            aliases: vec!["pi-alias".into()],
+            harness_kind: HarnessKind::Pi,
+            capabilities: vec![],
+            description: String::new(),
+            endpoint: PeerEndpoint::Local,
+            permissions: PeerPermissions::default(),
+        })
+        .unwrap();
+    state
+        .store
+        .upsert_peer(&PeerProfile {
+            id: "zcode".into(),
+            display_name: "ZCode".into(),
+            aliases: vec![],
+            harness_kind: HarnessKind::ZCode,
+            capabilities: vec![],
+            description: String::new(),
+            endpoint: PeerEndpoint::Local,
+            permissions: PeerPermissions::default(),
+        })
+        .unwrap();
+
+    // Unsupported harness (DshDesktop = alpha) rejected with 400.
+    let mut dsh_req = room_request(&["alpha", "pi"]);
+    dsh_req
+        .peer_models
+        .insert("alpha".into(), "some-model".into());
+    let err = create_room(State(state.clone()), Json(dsh_req))
+        .await
+        .unwrap_err();
+    assert_eq!(err.into_response().status(), StatusCode::BAD_REQUEST);
+
+    // Unsupported harness (ZCode) rejected with 400.
+    let mut zcode_req = room_request(&["zcode", "pi"]);
+    zcode_req
+        .peer_models
+        .insert("zcode".into(), "some-model".into());
+    let err = create_room(State(state.clone()), Json(zcode_req))
+        .await
+        .unwrap_err();
+    assert_eq!(err.into_response().status(), StatusCode::BAD_REQUEST);
+
+    // Flag-like model rejected with 400.
+    let mut bad_flag_req = room_request(&["pi"]);
+    bad_flag_req.peer_models.insert("pi".into(), "--bad".into());
+    let err = create_room(State(state.clone()), Json(bad_flag_req))
+        .await
+        .unwrap_err();
+    assert_eq!(err.into_response().status(), StatusCode::BAD_REQUEST);
+
+    // Valid model normalized via alias and trimmed; whitespace entries dropped (even for alpha).
+    let mut ok_req = room_request(&["pi", "alpha"]);
+    ok_req
+        .peer_models
+        .insert("@pi-alias".into(), "  openai/gpt-5  ".into());
+    ok_req.peer_models.insert("alpha".into(), "   ".into());
+    let Json(created) = create_room(State(state.clone()), Json(ok_req))
+        .await
+        .map_err(|e| e.0)
+        .unwrap();
+    assert_eq!(
+        created.peer_models.get("pi").map(String::as_str),
+        Some("openai/gpt-5")
+    );
+    assert!(!created.peer_models.contains_key("alpha"));
+
+    // Update room rejects unsupported harness without mutating stored models.
+    let mut bad_update = UpdateRoomRequest::default();
+    bad_update.peer_models = Some(
+        [("zcode".to_string(), "model-x".to_string())]
+            .into_iter()
+            .collect(),
+    );
+    let err = update_room(Path(created.id.clone()), State(state.clone()), Json(bad_update))
+        .await
+        .unwrap_err();
+    assert_eq!(err.into_response().status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        state
+            .store
+            .get_room(&created.id)
+            .unwrap()
+            .unwrap()
+            .peer_models
+            .get("pi")
+            .map(String::as_str),
+        Some("openai/gpt-5")
+    );
+
+    // Update room can clear peer_models with empty map.
+    let mut clear_update = UpdateRoomRequest::default();
+    clear_update.peer_models = Some(std::collections::HashMap::new());
+    let Json(cleared) =
+        update_room(Path(created.id.clone()), State(state.clone()), Json(clear_update))
+            .await
+            .map_err(|e| e.0)
+            .unwrap();
+    assert!(cleared.peer_models.is_empty());
+}
+
+#[tokio::test]
+async fn room_usage_endpoint_aggregates_and_checks_existence() {
+    let state = hub();
+    let room = state
+        .store
+        .create_room(Some("Usage"), &["alpha".into(), "beta".into()], None, None)
+        .unwrap();
+    let exact = TokenUsage {
+        input_tokens: 40,
+        output_tokens: 10,
+        cache_read_tokens: 5,
+        cache_write_tokens: 2,
+        total_tokens: 57,
+        estimated: false,
+    };
+    let estimated = TokenUsage::estimate_from_text("hello!", "world!!");
+    state
+        .store
+        .insert_message(&ChatMessage {
+            id: "u-1".into(),
+            room_id: room.id.clone(),
+            from_peer: "alpha".into(),
+            from_session: None,
+            content: "exact".into(),
+            reply_to: None,
+            hop_count: 1,
+            attachments: vec![],
+            created_at: 10,
+            token_usage: Some(exact),
+        })
+        .unwrap();
+    state
+        .store
+        .insert_message(&ChatMessage {
+            id: "u-2".into(),
+            room_id: room.id.clone(),
+            from_peer: "beta".into(),
+            from_session: None,
+            content: "estimated".into(),
+            reply_to: None,
+            hop_count: 1,
+            attachments: vec![],
+            created_at: 20,
+            token_usage: Some(estimated.clone()),
+        })
+        .unwrap();
+
+    let Json(summary) = get_room_usage(Path(room.id.clone()), State(state.clone()))
+        .await
+        .map_err(|e| e.0)
+        .unwrap();
+    assert_eq!(summary.room_id, room.id);
+    assert_eq!(summary.message_count, 2);
+    assert_eq!(summary.estimated_count, 1);
+    assert_eq!(summary.total_tokens, 57 + estimated.total_tokens);
+    assert_eq!(summary.by_peer["alpha"].total_tokens, 57);
+    assert_eq!(summary.by_peer["beta"].total_tokens, estimated.total_tokens);
+
+    let err = get_room_usage(Path("room-missing".into()), State(state))
+        .await
+        .unwrap_err();
+    assert_eq!(err.into_response().status(), StatusCode::NOT_FOUND);
 }

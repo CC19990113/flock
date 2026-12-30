@@ -2,6 +2,8 @@ import { useState, useSyncExternalStore } from "react";
 import { Ban, RefreshCw, RotateCcw } from "lucide-react";
 import { Popover } from "radix-ui";
 import { toast } from "sonner";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { fmt } from "../i18n";
 import { usePreferences } from "../PreferencesContext";
 import type { ShellProps } from "./routes";
@@ -22,7 +24,7 @@ export function Queue({ model }: ShellProps) {
       <Popover.Trigger asChild>
         <button
           type="button"
-          className="metric-pill metric-pill-btn"
+          className="inline-flex h-6 cursor-pointer items-center rounded-full bg-secondary px-2.5 text-[11px] font-medium text-secondary-foreground transition-colors hover:bg-secondary/80"
           title={t.app.queueTooltip}
         >
           {fmt(t.app.queuedCount, { count: pendingDeliveriesCount })}
@@ -31,25 +33,27 @@ export function Queue({ model }: ShellProps) {
       <Popover.Portal>
         <Popover.Content
           aria-label={shellMessages[resolvedLocale].queue}
-          className={`queue-popover ${styles.queue}`}
+          className={`z-[1100] w-[360px] max-w-[calc(100vw-24px)] overflow-hidden rounded-xl border border-border bg-popover text-popover-foreground shadow-xl ${styles.queue}`}
           sideOffset={8}
           align="end"
         >
-          <div className="queue-popover-head">
+          <div className="flex items-center justify-between border-b border-border px-3.5 py-2.5 text-xs font-semibold">
             <span>{t.app.queuePopoverTitle}</span>
-            <button
+            <Button
               type="button"
-              className="btn btn-sm"
+              variant="ghost"
+              size="sm"
+              className="h-7 gap-1 px-2 text-xs"
               onClick={() => void refreshAll()}
             >
               <RefreshCw size={11} />
               {t.app.queueRefresh}
-            </button>
+            </Button>
           </div>
           {queueAttentionDeliveries.length === 0 ? (
-            <div className="queue-popover-empty">{t.app.queueEmpty}</div>
+            <div className="px-4 py-8 text-center text-xs text-muted-foreground">{t.app.queueEmpty}</div>
           ) : (
-            <div className="queue-popover-list">
+            <div className="max-h-80 divide-y divide-border overflow-y-auto">
               {queueAttentionDeliveries.map((d) => {
                 const canCancel =
                   d.status === "queued" ||
@@ -60,58 +64,59 @@ export function Queue({ model }: ShellProps) {
                   d.status === "failed" || d.status === "cancelled";
                 const busy = !online || sleeping || pending.has(d.id);
                 return (
-                  <div key={d.id} className="queue-popover-row">
-                    <div className="queue-popover-row-top">
-                      <span className={`mono ${styles.queueRoute}`}>
+                  <div key={d.id} className="space-y-2 px-3.5 py-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className={`font-mono text-xs text-foreground ${styles.queueRoute}`}>
                         @{d.from_peer} → @{d.target_peer}
                       </span>
-                      <span
-                        className={`pill ${
-                          d.status === "failed"
-                            ? "red"
-                            : d.status === "cancelled"
-                              ? "slate"
-                              : "blue"
-                        }`}
+                      <Badge
+                        variant={d.status === "failed" ? "destructive" : "secondary"}
+                        className="text-[10px]"
                       >
                         {t.rooms.deliveryStatus[d.status] ?? d.status}
-                      </span>
+                      </Badge>
                     </div>
                     {d.last_error && (
-                      <div className="queue-popover-err">{d.last_error}</div>
+                      <div className="break-words rounded-md bg-destructive/10 px-2 py-1 text-[11px] text-destructive">{d.last_error}</div>
                     )}
-                    <div className="queue-popover-actions">
-                      <button
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Button
                         type="button"
-                        className="btn btn-sm"
+                        variant="outline"
+                        size="sm"
+                        className="h-6 px-2 text-[11px]"
                         onClick={() => {
                           navigate({ tab: "rooms", roomId: d.room_id, messageId: d.message_id });
                           setQueuePopoverOpen(false);
                         }}
                       >
                         {t.app.queueOpenRoom}
-                      </button>
+                      </Button>
                       {canCancel && (
-                        <button
+                        <Button
                           type="button"
-                          className="btn btn-danger btn-sm"
+                          variant="destructive"
+                          size="sm"
+                          className="h-6 gap-1 px-2 text-[11px]"
                           disabled={busy}
                           onClick={() => run(d.id, handleCancelDelivery)}
                         >
                           <Ban size={11} />
                           {t.app.queueCancel}
-                        </button>
+                        </Button>
                       )}
                       {canRetry && (
-                        <button
+                        <Button
                           type="button"
-                          className="btn btn-sm"
+                          variant="outline"
+                          size="sm"
+                          className="h-6 gap-1 px-2 text-[11px]"
                           disabled={busy}
                           onClick={() => run(d.id, handleRetryDelivery)}
                         >
                           <RotateCcw size={11} />
                           {t.app.queueRetry}
-                        </button>
+                        </Button>
                       )}
                     </div>
                   </div>

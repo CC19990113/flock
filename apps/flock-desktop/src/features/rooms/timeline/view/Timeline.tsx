@@ -145,7 +145,7 @@ export function Timeline({
           {!items.length && !loading && !error && !needHistory &&
             <p className={styles.empty}>{t.rooms.emptyTitle}</p>}
         </div>
-        {scroll.reading && <Button className={styles.follow} onClick={scroll.follow}>
+        {scroll.reading && <Button className={styles.follow} onClick={() => scroll.follow(true)}>
           <ArrowDown size={15} aria-hidden />{t.rooms.scrollToBottom}
         </Button>}
       </div>

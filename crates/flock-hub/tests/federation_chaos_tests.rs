@@ -778,6 +778,7 @@ fn rooms(token: FederationInboundToken) -> Node {
                 hop_count: 0,
                 attachments: vec![],
                 created_at: now_unix_ms(),
+                token_usage: None,
             })
             .unwrap();
         if let Some(owner) = owner {

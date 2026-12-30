@@ -1169,6 +1169,7 @@ mod tests {
             hop_count: 0,
             attachments: Vec::new(),
             created_at,
+            token_usage: None,
         }
     }
 

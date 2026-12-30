@@ -251,8 +251,13 @@ describe("room schedule prefill", () => {
   });
 
   it("disables the redesigned quick action while offline", () => {
-    const html = renderRoomsPage({ rooms: [room], selectedRoomId: room.id }, () => {}, { online: false });
-    expect(html).toMatch(/<button[^>]*title="Room changes are unavailable while the hub is offline or asleep\."[^>]*disabled=""[^>]*>.*Schedule from room/s);
+    vi.stubGlobal("navigator", { language: "en-US" });
+    try {
+      const html = renderRoomsPage({ rooms: [room], selectedRoomId: room.id }, () => {}, { online: false });
+      expect(html).toMatch(/<button[^>]*title="Room changes are unavailable while the hub is offline or asleep\."[^>]*disabled=""[^>]*>.*Schedule from room/s);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("closes the legacy schedule dialog when the selected room changes", async () => {

@@ -56,6 +56,33 @@ fn clear_partial_directory(dst: &Path) -> io::Result<()> {
     }
 }
 
+pub(crate) fn is_link_or_junction(meta: &Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(windows)]
+fn strip_verbatim(path: &Path) -> std::borrow::Cow<'_, Path> {
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        return std::borrow::Cow::Owned(std::path::PathBuf::from(format!(r"\\{rest}")));
+    }
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        return std::borrow::Cow::Owned(std::path::PathBuf::from(rest));
+    }
+    std::borrow::Cow::Borrowed(path)
+}
+
 #[cfg(unix)]
 pub(crate) fn link(target: &Path, dst: &Path, _: bool) -> io::Result<()> {
     std::os::unix::fs::symlink(target, dst)
@@ -64,10 +91,46 @@ pub(crate) fn link(target: &Path, dst: &Path, _: bool) -> io::Result<()> {
 #[cfg(windows)]
 pub(crate) fn link(target: &Path, dst: &Path, dir: bool) -> io::Result<()> {
     use std::os::windows::fs::{symlink_dir, symlink_file};
-    if dir {
-        symlink_dir(target, dst)
-    } else {
-        symlink_file(target, dst)
+    if !dir {
+        return symlink_file(target, dst);
+    }
+    match symlink_dir(target, dst) {
+        Ok(()) => Ok(()),
+        Err(err)
+            if err.kind() == ErrorKind::PermissionDenied
+                || matches!(err.raw_os_error(), Some(1314)) =>
+        {
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let clean_dst = strip_verbatim(dst);
+            let clean_target = strip_verbatim(target);
+            let output = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(clean_dst.as_ref())
+                .arg(clean_target.as_ref())
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()?;
+            if output.status.success() {
+                Ok(())
+            } else {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                Err(io::Error::new(
+                    err.kind(),
+                    format!(
+                        "symlink_dir failed ({err}) and mklink /J {} -> {} failed: {} {}",
+                        clean_dst.display(),
+                        clean_target.display(),
+                        stdout.trim(),
+                        stderr.trim()
+                    ),
+                ))
+            }
+        }
+        Err(err) => Err(err),
     }
 }
 
@@ -129,9 +192,10 @@ pub(crate) fn combine(first: Option<Backend>, next: Option<Backend>) -> Option<B
 }
 
 fn clone_entry(src: &Path, dst: &Path, meta: Metadata) -> io::Result<Option<Backend>> {
-    if meta.is_symlink() {
+    if is_link_or_junction(&meta) {
         #[cfg(windows)]
-        let dir = std::os::windows::fs::FileTypeExt::is_symlink_dir(&meta.file_type());
+        let dir = meta.is_dir()
+            || std::os::windows::fs::FileTypeExt::is_symlink_dir(&meta.file_type());
         #[cfg(not(windows))]
         let dir = false;
         link(&fs::read_link(src)?, dst, dir)?;
@@ -202,7 +266,7 @@ fn copy_file(input: &mut File, output: &mut File) -> io::Result<Backend> {
 pub fn disk_usage(path: &Path) -> io::Result<WorktreeDiskUsage> {
     let meta = fs::symlink_metadata(path)?;
     let mut sum = WorktreeDiskUsage::default();
-    if meta.is_dir() {
+    if meta.is_dir() && !is_link_or_junction(&meta) {
         for item in fs::read_dir(path)? {
             let child = disk_usage(&item?.path())?;
             sum.logical_bytes = sum.logical_bytes.saturating_add(child.logical_bytes);

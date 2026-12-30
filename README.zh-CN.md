@@ -82,7 +82,7 @@ flowchart LR
 <details>
 <summary>展开查看 Hub 的 15 个 MCP 工具</summary>
 
-下表列出 15 个 Hub 工具。可用工具及预授权范围取决于安装版本和接入端。下文提到的 11 项默认预授权清单不含 `flock_memory` 和 `flock_workspace`。
+下表列出 16 个 Hub 工具。可用工具及预授权范围取决于安装版本和接入端。下文提到的 11 项默认预授权清单不含 `flock_memory` 和 `flock_workspace`。
 
 | 工具名 | 作用 |
 | --- | --- |
@@ -101,6 +101,7 @@ flowchart LR
 | `flock_mcp_call` | 经统一网关代理调用下游 MCP 工具 |
 | `flock_worktree` | 创建、检查、合并和清理 Git 工作区 |
 | `flock_schedule` | 定时发送房间消息、立即执行任务和查询运行记录 |
+| `flock_request_approval` | 在 Flock 房间内发起人工审批并等待批准/拒绝或超时结果 |
 
 </details>
 

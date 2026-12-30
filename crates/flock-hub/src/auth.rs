@@ -332,7 +332,8 @@ pub async fn host_origin_middleware(
         let allowed = (method == Method::GET && path == "/healthz")
             || is_federation_protocol_route(path)
             || is_public_lan_pairing_route(method, path)
-            || is_public_invite_redeem_route(method, path);
+            || is_public_invite_redeem_route(method, path)
+            || is_inbound_webhook_route(method, path);
         if !allowed {
             return forbidden("non-loopback access is restricted to federation endpoints");
         }
@@ -359,6 +360,13 @@ fn is_public_lan_pairing_route(method: &Method, path: &str) -> bool {
 
 fn is_public_invite_redeem_route(method: &Method, path: &str) -> bool {
     method == Method::POST && path == "/api/v1/federation/invites/redeem"
+}
+
+fn is_inbound_webhook_route(method: &Method, path: &str) -> bool {
+    method == Method::POST
+        && path
+            .strip_prefix("/webhooks/in/")
+            .is_some_and(|id| !id.is_empty() && !id.contains('/') && !id.contains(".."))
 }
 
 fn is_loopback_web_ui_route(method: &Method, path: &str) -> bool {
@@ -487,6 +495,10 @@ pub async fn bearer_auth_middleware(
             return next.run(req).await;
         }
         return forbidden("federation is disabled on this node");
+    }
+
+    if is_inbound_webhook_route(&method, &path) {
+        return next.run(req).await;
     }
 
     if is_loopback_web_ui_route(&method, &path) {

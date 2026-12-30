@@ -28,11 +28,11 @@ function storage(raw: string | null = null) {
   };
 }
 
-test("v1 restores old fields and defaults only missing or invalid entries", () => {
+test("v1 restores old fields and silently converges legacy uiStyle to the single skin", () => {
   const old = { uiStyle: "ledger", theme: "dark", locale: "zh-CN", fontSize: "lg" };
   vi.stubGlobal("window", { localStorage: storage(JSON.stringify(old)) });
   expect(loadPreferences()).toEqual({
-    ...DEFAULT_PREFERENCES, ...old, density: "comfortable", motion: "system",
+    ...DEFAULT_PREFERENCES, ...old, uiStyle: "graphite", density: "comfortable", motion: "system",
   });
 
   const next = { ...loadPreferences(), density: "compact", motion: "reduce" } as const;
@@ -54,7 +54,7 @@ test("unreadable or unavailable storage keeps defaults usable", () => {
   expect(() => savePreferences(DEFAULT_PREFERENCES)).not.toThrow();
 });
 
-test("initializes root attributes and font size for all 24 combinations", () => {
+test("initializes root attributes and font size for all combinations with unified skin", () => {
   const style = { setProperty: vi.fn() };
   const root = { dataset: {}, style };
   vi.stubGlobal("document", { documentElement: root });
@@ -62,7 +62,7 @@ test("initializes root attributes and font size for all 24 combinations", () => 
     for (const theme of ["light", "dark"] as const) {
       for (const fontSize of Object.keys(FONT_SIZE_PX) as FontSizeId[]) {
         applyPreferencesToDocument({ ...DEFAULT_PREFERENCES, uiStyle, fontSize }, theme);
-        expect(root.dataset).toEqual({ uiStyle, theme, density: "comfortable", motion: "system" });
+        expect(root.dataset).toEqual({ uiStyle: "flock", theme, density: "comfortable", motion: "system" });
         expect(style.setProperty).toHaveBeenLastCalledWith("--font-size-base", FONT_SIZE_PX[fontSize] + "px");
       }
     }
@@ -116,7 +116,7 @@ test("only native theme mode and effective locale changes sync after mount", asy
     });
     expect(prefs.reducedMotion).toBe(false);
     await act(() => prefs.updatePreferences({
-      fontSize: "xl", uiStyle: "instrument", density: "compact", motion: "reduce",
+      fontSize: "xl", density: "compact", motion: "reduce",
     }));
     expect(html.dataset).toMatchObject({ density: "compact", motion: "reduce" });
     expect(prefs.reducedMotion).toBe(true);

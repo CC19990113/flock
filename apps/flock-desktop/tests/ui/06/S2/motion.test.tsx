@@ -15,7 +15,13 @@ vi.mock("../../../../src/PreferencesContext", async () => {
 vi.mock("../../../../src/assets/flock-logo.png", () => ({ default: "logo" }));
 vi.mock("../../../../src/app/Queue", () => ({ Queue: () => null }));
 vi.mock("../../../../src/app/Sidebar", () => ({ LegacyBarNav: () => null }));
-vi.mock("../../../../src/components/ui/Tooltip", () => ({ UiTooltip: ({ children }: { children: ReactNode }) => children }));
+vi.mock("../../../../src/components/ui/Tooltip", () => ({
+  UiTooltip: ({ children }: { children: ReactNode }) => children,
+  Tooltip: ({ children }: { children: ReactNode }) => children,
+  TooltipContent: ({ children }: { children: ReactNode }) => children,
+  TooltipProvider: ({ children }: { children: ReactNode }) => children,
+  TooltipTrigger: ({ children }: { children: ReactNode }) => children,
+}));
 
 it("halts only the title pulse on blur, hidden or reduced motion, then detaches all listeners", async () => {
   const { win, doc, container, render } = createHost();

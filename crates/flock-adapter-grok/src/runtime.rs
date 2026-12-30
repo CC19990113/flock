@@ -676,6 +676,7 @@ impl HarnessRuntimeAdapter for GrokRuntimeAdapter {
                         .to_string(),
                 ),
                 direct_reply: None,
+                token_usage: None,
             });
         }
 
@@ -689,6 +690,7 @@ impl HarnessRuntimeAdapter for GrokRuntimeAdapter {
                         .to_string(),
                 ),
                 direct_reply: None,
+                token_usage: None,
             });
         };
 
@@ -708,6 +710,7 @@ impl HarnessRuntimeAdapter for GrokRuntimeAdapter {
                     req.session_key
                 )),
                 direct_reply: None,
+                token_usage: None,
             });
         };
 
@@ -739,6 +742,7 @@ impl HarnessRuntimeAdapter for GrokRuntimeAdapter {
             .timeout_secs
             .map(Duration::from_secs)
             .unwrap_or(self.cli_timeout);
+        let model = flock_core::validate_model_override(req.model.as_deref())?;
         let outcome = run_grok_cli(
             &grok_bin,
             &search_dirs,
@@ -752,6 +756,7 @@ impl HarnessRuntimeAdapter for GrokRuntimeAdapter {
             Some(&on_session_discovered),
             effective_timeout,
             req.peer.permissions.skip_permissions,
+            model.as_deref(),
         )
         .await?;
 
@@ -784,6 +789,7 @@ impl HarnessRuntimeAdapter for GrokRuntimeAdapter {
             delivered: true,
             defer_reason: None,
             direct_reply,
+            token_usage: None,
         })
     }
 
@@ -1049,10 +1055,12 @@ mod tests {
                 hop_count: 1,
                 attachments: Vec::new(),
                 created_at: 1,
+                token_usage: None,
             }],
             caller_workspace: None,
             is_new_session: false,
             timeout_secs: None,
+            model: None,
         });
 
         assert!(prompt.contains("From antigravity (session=sender-sid, msg_id=msg-1):"));

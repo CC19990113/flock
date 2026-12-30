@@ -192,11 +192,16 @@ pub struct HubState {
     pub daemon_log_path: PathBuf,
     pub command_log_last_seq: Arc<AtomicI64>,
     pub federation: Arc<FederationManager>,
+    pub modules: Arc<crate::modules::ModuleManager>,
     pub web_ui_sessions: Arc<crate::web_ui::WebUiSessionStore>,
+    pub webhooks: Arc<crate::webhook::WebhookRuntime>,
+    pub approval_broker: Arc<crate::approvals::ApprovalBroker>,
     /// Cached `sessiongraph.db` timeline rows per source keyed by `(db, wal)` stamp.
     sg_timeline_cache: std::sync::Mutex<HashMap<String, (SessionGraphDbStamp, Vec<SessionRef>)>>,
     /// Short-TTL cache for remote federation `list_sessions` responses keyed by canonical `peer_id`.
     remote_sessions_cache: RwLock<HashMap<String, (Instant, Vec<SessionRef>)>>,
+    /// 60s TTL cache for discovered harness models keyed by canonical `peer_id`.
+    model_cache: RwLock<HashMap<String, (Instant, flock_core::PeerModelsResponse)>>,
     /// Single-flight map coalescing concurrent `list_sessions` calls for the same `peer_id`.
     sessions_inflight: Mutex<HashMap<String, SessionListSender>>,
     /// Deep-sleep state flags & coordination.
@@ -1038,12 +1043,18 @@ impl HubState {
             .with_ui_tx(ui_tx.clone())
             .with_queue_notify(Arc::clone(&queue_notify)),
         );
+        let approval_broker = Arc::new(crate::approvals::ApprovalBroker::new());
         let codex_layout = CodexLayout::from_installer_paths(&asset_paths.installer);
         let mut codex_builder = CodexRuntimeAdapter::new()
             .with_layout(codex_layout)
             .with_store(store.clone())
             .with_ui_tx(ui_tx.clone())
-            .with_queue_notify(Arc::clone(&queue_notify));
+            .with_queue_notify(Arc::clone(&queue_notify))
+            .with_interactive_approval(crate::approvals::build_codex_interactive_callback(
+                Arc::clone(&approval_broker),
+                store.clone(),
+                ui_tx.clone(),
+            ));
         if asset_paths.installer.path_env.is_none() {
             codex_builder = codex_builder.with_binary_override(None, false);
         }
@@ -1169,9 +1180,15 @@ impl HubState {
         let mcp_hub = McpHubRuntime::new(asset_paths.clone(), http_client.clone());
         let federation =
             FederationManager::new(asset_paths.installer.flock_home.join("federation.json"));
+        let modules = Arc::new(crate::modules::ModuleManager::new(
+            asset_paths.installer.flock_home.clone(),
+            sessiongraph.config().index_path.clone(),
+            http_client.clone(),
+        ));
         let initial_idle_sleep_minutes = store
             .get_idle_sleep_minutes()
             .unwrap_or(DEFAULT_IDLE_SLEEP_MINUTES);
+        let webhooks = Arc::new(crate::webhook::WebhookRuntime::from_store(&store));
         Arc::new(Self {
             store,
             started_at: Instant::now(),
@@ -1215,9 +1232,13 @@ impl HubState {
             daemon_log_path,
             command_log_last_seq: Arc::new(AtomicI64::new(0)),
             federation,
+            modules,
             web_ui_sessions: Arc::new(crate::web_ui::WebUiSessionStore::new()),
+            webhooks,
+            approval_broker,
             sg_timeline_cache: std::sync::Mutex::new(HashMap::new()),
             remote_sessions_cache: RwLock::new(HashMap::new()),
+            model_cache: RwLock::new(HashMap::new()),
             sessions_inflight: Mutex::new(HashMap::new()),
             sleeping: Arc::new(AtomicBool::new(false)),
             last_activity_ms: AtomicI64::new(now_unix_ms()),
@@ -1262,6 +1283,7 @@ impl HubState {
                     reply.source_hop_count,
                     reply.dispatch_started_at,
                     &reply.content,
+                    None,
                 )
                 .await
                 {
@@ -1777,6 +1799,8 @@ impl HubState {
         {
             self.record_active_room_peer_session(rid, &delta.peer_id, &delta.session_id);
         }
+        self.webhooks
+            .dispatch_ui_event(&self.store, &self.http_client, &event);
         let _ = self.ui_tx.send(event);
     }
 
@@ -2359,6 +2383,35 @@ impl HubState {
                 .then_with(|| a.session_id.cmp(&b.session_id))
         });
         merged
+    }
+
+    pub async fn list_models_for_peer(
+        &self,
+        peer_id: &str,
+        refresh: bool,
+    ) -> flock_core::PeerModelsResponse {
+        let kind = self
+            .store
+            .get_peer(peer_id)
+            .ok()
+            .flatten()
+            .map(|p| p.harness_kind)
+            .unwrap_or(HarnessKind::Remote);
+        if !refresh {
+            let guard = self.model_cache.read().await;
+            if let Some((cached_at, resp)) = guard.get(peer_id)
+                && cached_at.elapsed() < crate::models::MODEL_CACHE_TTL
+                && resp.harness_kind == kind
+            {
+                return resp.clone();
+            }
+        }
+        let discovered = crate::models::discover_peer_models(peer_id, kind).await;
+        if !discovered.models.is_empty() || !discovered.supports_model_override {
+            let mut guard = self.model_cache.write().await;
+            guard.insert(peer_id.to_string(), (Instant::now(), discovered.clone()));
+        }
+        discovered
     }
 
     /// Lists known non-scratch workspaces for `peer_id` by combining `sessions` and

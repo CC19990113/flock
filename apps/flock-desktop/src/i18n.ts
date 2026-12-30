@@ -26,6 +26,7 @@ export interface Messages {
       roster: { nav: string; title: string; subtitle: string };
       federation: { nav: string; title: string; subtitle: string };
       harnesses: { nav: string; title: string; subtitle: string };
+      webhooks: { nav: string; title: string; subtitle: string };
       mcp: { nav: string; title: string; subtitle: string };
       skills: { nav: string; title: string; subtitle: string };
       logs: { nav: string; title: string; subtitle: string };
@@ -130,6 +131,56 @@ export interface Messages {
     cloudOptInBadge: string;
     cloudOptInSavedToast: string;
     cloudOptInFailedToast: string;
+    unknownSender: string;
+    systemSender: string;
+    filterRoomsPlaceholder: string;
+    clearRoomFilter: string;
+    sortRoomsLabel: string;
+    sortRecent: string;
+    sortTitle: string;
+    sortMembers: string;
+    filterAll: string;
+    filterActive: string;
+    filterArchived: string;
+    roomSearchNoMatches: string;
+    toggleInspector: string;
+    inspectorTitle: string;
+    inspectorOverview: string;
+    inspectorWorkspace: string;
+    inspectorParticipants: string;
+    inspectorNoMembers: string;
+    inspectorAddPeer: string;
+    inspectorRemovePeer: string;
+    inspectorDangerZone: string;
+    inspectorNoCwd: string;
+    inspectorNoWorktree: string;
+    inspectorOnline: string;
+    inspectorBusy: string;
+    inspectorOffline: string;
+    inspectorRemote: string;
+    inspectorCloud: string;
+    toggleMessageSearch: string;
+    copyMessage: string;
+    copiedMessageToast: string;
+    expandMessage: string;
+    collapseMessage: string;
+    longMessageHint: string;
+    newMessagesCount: string;
+    todayLabel: string;
+    yesterdayLabel: string;
+    unreadBadge: string;
+    queuedDeliveriesBar: string;
+    queuedDeliveriesCount: string;
+    emptySelectRoom: string;
+    emptySelectRoomHint: string;
+    emptyTimelineHint: string;
+    jumpToQuoted: string;
+    membersCount: string;
+    modelOverrideLabel: string;
+    modelOverridePlaceholder: string;
+    kpiMessages: string;
+    kpiPeers: string;
+    kpiQueued: string;
     workRecord: {
       toggle: string;
       liveLabel: string;
@@ -1451,6 +1502,225 @@ export interface Messages {
       }
     ];
   };
+  webhooks: {
+    tabOutbound: string;
+    tabInbound: string;
+    addOutbound: string;
+    addInbound: string;
+    editTitle: string;
+    save: string;
+    cancel: string;
+    delete: string;
+    testSend: string;
+    testing: string;
+    rotateToken: string;
+    copyUrl: string;
+    copyToken: string;
+    copied: string;
+    enabled: string;
+    disabled: string;
+    nameLabel: string;
+    urlLabel: string;
+    secretLabel: string;
+    secretKeepHint: string;
+    eventsLabel: string;
+    allEventsHint: string;
+    headersLabel: string;
+    headersHint: string;
+    retryLabel: string;
+    maxRetries: string;
+    backoffMs: string;
+    timeoutMs: string;
+    actionLabel: string;
+    actionSendMessage: string;
+    actionCreateGoal: string;
+    defaultPeerLabel: string;
+    defaultRoomLabel: string;
+    defaultCwdLabel: string;
+    defaultModelLabel: string;
+    allowModelOverrideLabel: string;
+    deliveriesHeading: string;
+    deliveriesFilterAll: string;
+    deliveriesEmpty: string;
+    emptyOutbound: string;
+    emptyInbound: string;
+    tokenOnceTitle: string;
+    tokenOnceDesc: string;
+    dismiss: string;
+    refresh: string;
+    hmacBadge: string;
+    noHmacBadge: string;
+    modelOverrideBadge: string;
+    neverTriggered: string;
+    lastTriggered: string;
+    attempts: string;
+  };
+  roomStatus: {
+    approval: string;
+    error: string;
+    running: string;
+    idle: string;
+    approvalTooltip: string;
+    errorTooltip: string;
+    runningTooltip: string;
+    idleTooltip: string;
+  };
+  workspaceSidebar: {
+    workspacesHeading: string;
+    generalGroup: string;
+    generalGroupUnbound: string;
+    newChatInWorkspace: string;
+    newChatInWorkspaceLabel: string;
+    expandGroup: string;
+    collapseGroup: string;
+    pinRoom: string;
+    unpinRoom: string;
+    pinnedGroup: string;
+    archivedGroup: string;
+    roomCount: string;
+    roomCountSingular: string;
+    settingsEntry: string;
+    settingsTooltip: string;
+    moreAgents: string;
+    emptyGroup: string;
+  };
+  roomApprovals: {
+    pendingBadge: string;
+    approvedBadge: string;
+    deniedBadge: string;
+    expiredBadge: string;
+    sourceLabel: string;
+    sources: {
+      codex_rpc: string;
+      mcp: string;
+      goal: string;
+      adapter_blocked: string;
+    };
+    kindLabel: string;
+    kinds: {
+      command: string;
+      file_change: string;
+      permission: string;
+      permissions: string;
+      question: string;
+      elicitation: string;
+      custom: string;
+    };
+    approveOnce: string;
+    approveSession: string;
+    deny: string;
+    noteLabel: string;
+    notePlaceholder: string;
+    detailsToggleShow: string;
+    detailsToggleHide: string;
+    resolvedBy: string;
+    fromAgent: string;
+    submitting: string;
+    submitFailed: string;
+  };
+  attachments: {
+    uploadFile: string;
+    pasteImage: string;
+    dropHint: string;
+    uploading: string;
+    uploadFailed: string;
+    retryUpload: string;
+    removeAttachment: string;
+    viewFullImage: string;
+    closePreview: string;
+    imageAlt: string;
+    fileFallbackName: string;
+    downloadFile: string;
+  };
+  mentions: {
+    pickerTitle: string;
+    pickerPlaceholder: string;
+    noMatches: string;
+    keyboardHint: string;
+  };
+  roomOverview: {
+    pinOverview: string;
+    unpinOverview: string;
+    title: string;
+    workspaceReadOnly: string;
+    copyRoomId: string;
+    copiedRoomId: string;
+    statusSummary: string;
+    participants: string;
+    linkedGoals: string;
+    noLinkedGoals: string;
+    noWorkspace: string;
+    close: string;
+  };
+  settingsCenter: {
+    title: string;
+    searchPlaceholder: string;
+    noMatches: string;
+    clearSearch: string;
+    backToChat: string;
+    groups: {
+      preferences: string;
+      work: string;
+      connections: string;
+      extensions: string;
+    };
+    appearance: {
+      label: string;
+      light: string;
+      dark: string;
+      system: string;
+    };
+  };
+  modules: {
+    title: string;
+    description: string;
+    refresh: string;
+    offline: string;
+    loading: string;
+    empty: string;
+    summary: string;
+    installed: string;
+    notInstalled: string;
+    running: string;
+    stopped: string;
+    enabled: string;
+    disabled: string;
+    standalone: string;
+    updateAvailable: string;
+    installing: string;
+    install: string;
+    installRelease: string;
+    update: string;
+    uninstall: string;
+    uninstallConfirmTitle: string;
+    uninstallConfirmDesc: string;
+    cancel: string;
+    dependencies: string;
+    mcpTools: string;
+    cliAliases: string;
+    source: string;
+    version: string;
+    port: string;
+    binaryPath: string;
+    existingDataTitle: string;
+    existingDataDesc: string;
+    installNow: string;
+    cliHint: string;
+    gatingWorktreeHint: string;
+    gatingMemoryHint: string;
+    openModulesSettings: string;
+    installSuccess: string;
+    updateSuccess: string;
+    uninstallSuccess: string;
+    toggleSuccess: string;
+    actionError: string;
+    worktreeBlocked: string;
+    externallyManaged: string;
+    actionAccepted: string;
+    actionTimeout: string;
+    actionUnconfirmed: string;
+    uninstallChanged: string;
+  };
 }
 
 const EN_MESSAGES: Messages = {
@@ -1493,6 +1763,11 @@ const EN_MESSAGES: Messages = {
         nav: "Harnesses",
         title: "Harnesses",
         subtitle: "Zero-interference plugin detection, config preview & uninstall",
+      },
+      webhooks: {
+        nav: "Webhooks",
+        title: "Bidirectional Webhooks",
+        subtitle: "Outbound event push with HMAC-SHA256 & retries, plus inbound token-authenticated triggers",
       },
       mcp: {
         nav: "MCP",
@@ -1541,7 +1816,7 @@ const EN_MESSAGES: Messages = {
     authSyncDesc: "flockd is online, refreshing desktop admin.token for live updates and human approvals.",
     webUnlockTitle: "Unlock Local Web Console",
     webUnlockDesc: "Run `flock web` in your terminal to open with a one-time link, or paste your local admin token below.",
-    webUnlockPlaceholder: "Paste token from ~/.config/flock/admin.token",
+    webUnlockPlaceholder: "Paste local admin.token",
     webUnlockBtn: "Unlock Console",
     webUnlockHint: "Stored only in this browser tab's sessionStorage and restricted to localhost.",
     retry: "Retry",
@@ -1626,6 +1901,56 @@ const EN_MESSAGES: Messages = {
     cloudOptInBadge: "Cloud {count}",
     cloudOptInSavedToast: "Updated cloud opt-in for this room.",
     cloudOptInFailedToast: "Failed to update cloud opt-in: {error}",
+    unknownSender: "Unknown sender",
+    systemSender: "System",
+    filterRoomsPlaceholder: "Filter rooms...",
+    clearRoomFilter: "Clear filter",
+    sortRoomsLabel: "Sort rooms",
+    sortRecent: "Recent",
+    sortTitle: "Title",
+    sortMembers: "Members",
+    filterAll: "All",
+    filterActive: "Active",
+    filterArchived: "Archived",
+    roomSearchNoMatches: "No rooms match \"{query}\".",
+    toggleInspector: "Room details",
+    inspectorTitle: "Room Inspector",
+    inspectorOverview: "Overview",
+    inspectorWorkspace: "Workspace",
+    inspectorParticipants: "Participants ({count})",
+    inspectorNoMembers: "No members assigned yet.",
+    inspectorAddPeer: "Add peer",
+    inspectorRemovePeer: "Remove {peer}",
+    inspectorDangerZone: "Room Actions",
+    inspectorNoCwd: "No default workspace path",
+    inspectorNoWorktree: "Shared workspace (no worktree)",
+    inspectorOnline: "Online",
+    inspectorBusy: "Busy",
+    inspectorOffline: "Offline",
+    inspectorRemote: "Remote",
+    inspectorCloud: "Cloud",
+    toggleMessageSearch: "Search messages",
+    copyMessage: "Copy",
+    copiedMessageToast: "Copied message to clipboard",
+    expandMessage: "Show full message ({lines} lines)",
+    collapseMessage: "Collapse message",
+    longMessageHint: "Long output folded",
+    newMessagesCount: "{count} new",
+    todayLabel: "Today",
+    yesterdayLabel: "Yesterday",
+    unreadBadge: "{count} unread",
+    queuedDeliveriesBar: "Deliveries in flight",
+    queuedDeliveriesCount: "{count} active",
+    emptySelectRoom: "Select a collaboration room",
+    emptySelectRoomHint: "Choose a room on the left or start a new multi-agent chat.",
+    emptyTimelineHint: "Mention @peer below or write to all room members to start collaborating.",
+    jumpToQuoted: "Jump to quoted message",
+    membersCount: "{count} members",
+    modelOverrideLabel: "Model override",
+    modelOverridePlaceholder: "Optional model ID",
+    kpiMessages: "Messages",
+    kpiPeers: "Peers",
+    kpiQueued: "Queued",
     workRecord: {
       toggle: "Work log",
       liveLabel: "Working trace",
@@ -3319,6 +3644,225 @@ const EN_MESSAGES: Messages = {
       },
     ],
   },
+  webhooks: {
+    tabOutbound: "Outbound",
+    tabInbound: "Inbound",
+    addOutbound: "New Outbound",
+    addInbound: "New Inbound",
+    editTitle: "Edit Webhook",
+    save: "Save",
+    cancel: "Cancel",
+    delete: "Delete",
+    testSend: "Test Send",
+    testing: "Sending...",
+    rotateToken: "Rotate Token",
+    copyUrl: "Copy URL",
+    copyToken: "Copy Token",
+    copied: "Copied",
+    enabled: "Enabled",
+    disabled: "Disabled",
+    nameLabel: "Name",
+    urlLabel: "Target URL",
+    secretLabel: "Signing Secret (HMAC-SHA256, optional)",
+    secretKeepHint: "Leave blank to keep existing secret",
+    eventsLabel: "Subscribed Events",
+    allEventsHint: "Leave all unchecked to receive every event",
+    headersLabel: "Custom Headers (one Key=Value per line)",
+    headersHint: "X-Custom-Source=flock",
+    retryLabel: "Retry Policy",
+    maxRetries: "Max Retries",
+    backoffMs: "Initial Backoff (ms)",
+    timeoutMs: "Timeout (ms)",
+    actionLabel: "Action",
+    actionSendMessage: "Send Message",
+    actionCreateGoal: "Create Goal",
+    defaultPeerLabel: "Default Peer ID",
+    defaultRoomLabel: "Default Room ID",
+    defaultCwdLabel: "Default Working Directory",
+    defaultModelLabel: "Default Model",
+    allowModelOverrideLabel: "Allow caller payload to override model",
+    deliveriesHeading: "Recent Deliveries",
+    deliveriesFilterAll: "All Webhooks",
+    deliveriesEmpty: "No delivery attempts recorded yet.",
+    emptyOutbound: "No outbound webhooks configured.",
+    emptyInbound: "No inbound webhooks configured.",
+    tokenOnceTitle: "Copy your inbound token now",
+    tokenOnceDesc: "Flock only stores a SHA-256 hash. This plaintext token will not be shown again.",
+    dismiss: "Dismiss",
+    refresh: "Refresh",
+    hmacBadge: "HMAC-SHA256",
+    noHmacBadge: "Unsigned",
+    modelOverrideBadge: "Model override",
+    neverTriggered: "Never triggered",
+    lastTriggered: "Last triggered",
+    attempts: "attempts",
+  },
+  roomStatus: {
+    approval: "Approval needed",
+    error: "Error",
+    running: "Running",
+    idle: "Completed",
+    approvalTooltip: "Action waiting for your approval",
+    errorTooltip: "Last turn failed or needs attention",
+    runningTooltip: "Agents are currently running",
+    idleTooltip: "Ready — last run completed",
+  },
+  workspaceSidebar: {
+    workspacesHeading: "Workspaces",
+    generalGroup: "General",
+    generalGroupUnbound: "General (unbound)",
+    newChatInWorkspace: "New chat in this workspace",
+    newChatInWorkspaceLabel: "New chat in {name}",
+    expandGroup: "Expand group",
+    collapseGroup: "Collapse group",
+    pinRoom: "Pin",
+    unpinRoom: "Unpin",
+    pinnedGroup: "Pinned",
+    archivedGroup: "Archived",
+    roomCount: "{count} rooms",
+    roomCountSingular: "{count} room",
+    settingsEntry: "Settings",
+    settingsTooltip: "Open settings center",
+    moreAgents: "+{count}",
+    emptyGroup: "No conversations in this workspace",
+  },
+  roomApprovals: {
+    pendingBadge: "Pending approval",
+    approvedBadge: "Approved",
+    deniedBadge: "Denied",
+    expiredBadge: "Expired",
+    sourceLabel: "Source",
+    sources: {
+      codex_rpc: "Codex Live Approval",
+      mcp: "MCP",
+      goal: "Goal",
+      adapter_blocked: "Blocked",
+    },
+    kindLabel: "Type",
+    kinds: {
+      command: "Command",
+      file_change: "File change",
+      permission: "Permission",
+      permissions: "Permissions",
+      question: "Question",
+      elicitation: "Question",
+      custom: "Custom",
+    },
+    approveOnce: "Approve once",
+    approveSession: "Allow for session",
+    deny: "Deny",
+    noteLabel: "Approval note",
+    notePlaceholder: "Optional note for this decision...",
+    detailsToggleShow: "Show details",
+    detailsToggleHide: "Hide details",
+    resolvedBy: "Resolved by {actor}",
+    fromAgent: "From {agent}",
+    submitting: "Submitting...",
+    submitFailed: "Failed to submit approval decision",
+  },
+  attachments: {
+    uploadFile: "Upload file",
+    pasteImage: "Paste image",
+    dropHint: "Drop files here to upload",
+    uploading: "Uploading...",
+    uploadFailed: "Upload failed",
+    retryUpload: "Retry upload",
+    removeAttachment: "Remove attachment",
+    viewFullImage: "Click to view full image",
+    closePreview: "Close preview",
+    imageAlt: "Image attachment",
+    fileFallbackName: "Attachment",
+    downloadFile: "Download file",
+  },
+  mentions: {
+    pickerTitle: "Mention an agent",
+    pickerPlaceholder: "Filter agents...",
+    noMatches: "No matching agents",
+    keyboardHint: "Enter to select · Esc to close",
+  },
+  roomOverview: {
+    pinOverview: "Pin overview panel",
+    unpinOverview: "Unpin overview panel",
+    title: "Room Overview",
+    workspaceReadOnly: "Workspace (read-only)",
+    copyRoomId: "Copy room ID",
+    copiedRoomId: "Room ID copied",
+    statusSummary: "Status",
+    participants: "Participants",
+    linkedGoals: "Linked Goals",
+    noLinkedGoals: "No linked goals",
+    noWorkspace: "Not bound to a workspace",
+    close: "Close overview",
+  },
+  settingsCenter: {
+    title: "Settings",
+    searchPlaceholder: "Search settings...",
+    noMatches: "No matching settings",
+    clearSearch: "Clear search",
+    backToChat: "Back to chat",
+    groups: {
+      preferences: "Preferences",
+      work: "Work & Collaboration",
+      connections: "Connections & Nodes",
+      extensions: "Extensions",
+    },
+    appearance: {
+      label: "Appearance",
+      light: "Light",
+      dark: "Dark",
+      system: "System",
+    },
+  },
+  modules: {
+    title: "Modules",
+    description: "Install, update, and toggle optional standalone Flock modules.",
+    refresh: "Refresh",
+    offline: "Connect to flockd to manage optional modules.",
+    loading: "Loading modules...",
+    empty: "No optional modules reported by this hub.",
+    summary: "{installed} / {total} installed · {running} running",
+    installed: "Installed",
+    notInstalled: "Not installed",
+    running: "Running",
+    stopped: "Stopped",
+    enabled: "Enabled",
+    disabled: "Disabled",
+    standalone: "Standalone",
+    updateAvailable: "Update {version}",
+    installing: "Installing ({progress}%)",
+    install: "Install (npm)",
+    installRelease: "Release",
+    update: "Update",
+    uninstall: "Uninstall",
+    uninstallConfirmTitle: "Uninstall {name}?",
+    uninstallConfirmDesc: "This removes the managed binary for {name}. Existing local data is kept intact.",
+    cancel: "Cancel",
+    dependencies: "Dependencies",
+    mcpTools: "MCP tools",
+    cliAliases: "CLI aliases",
+    source: "Source",
+    version: "Version",
+    port: "Port",
+    binaryPath: "Binary",
+    existingDataTitle: "Existing data detected ({count})",
+    existingDataDesc: "Install {name} to access and manage your existing local data.",
+    installNow: "Install",
+    cliHint: "CLI: flock module install {id}",
+    gatingWorktreeHint: "Git Worktree module is not installed or enabled.",
+    gatingMemoryHint: "Memory v2 module (Vault & Auto-Dream) is not installed or enabled. SessionGraph search remains active.",
+    openModulesSettings: "Manage modules",
+    installSuccess: "Installed {name}.",
+    updateSuccess: "Updated {name}.",
+    uninstallSuccess: "Uninstalled {name}.",
+    toggleSuccess: "Updated {name} state.",
+    actionError: "Module action failed: {error}",
+    worktreeBlocked: "Worktree isolation is unavailable. Wait for the module to recover or turn off isolation before creating the room.",
+    externallyManaged: "Externally managed",
+    actionAccepted: "{name}: request accepted; checking status…",
+    actionTimeout: "{name}: timed out waiting for completion. Refresh to check.",
+    actionUnconfirmed: "{name}: could not confirm completion. Refresh to check.",
+    uninstallChanged: "Module status changed. Refresh before uninstalling.",
+  },
 };
 
 const ZH_MESSAGES: Messages = {
@@ -3361,6 +3905,11 @@ const ZH_MESSAGES: Messages = {
         nav: "接入管理",
         title: "Harness 接入",
         subtitle: "零侵入插件检测、配置预览与一键卸载",
+      },
+      webhooks: {
+        nav: "Webhooks",
+        title: "双向 Webhook",
+        subtitle: "带 HMAC-SHA256 与退避重试的出站事件推送，以及令牌鉴权的入站触发端点",
       },
       mcp: {
         nav: "MCP",
@@ -3409,7 +3958,7 @@ const ZH_MESSAGES: Messages = {
     authSyncDesc: "flockd 守护进程已在线，正在重新加载桌面端 admin.token 以恢复实时连接与人类审批权限。",
     webUnlockTitle: "解锁本地 Web 控制台",
     webUnlockDesc: "请在终端运行 `flock web` 用一次性链接自动登录，或在下方粘贴本机 admin.token 解锁。",
-    webUnlockPlaceholder: "粘贴 ~/.config/flock/admin.token 中的令牌",
+    webUnlockPlaceholder: "粘贴本机 admin.token 令牌",
     webUnlockBtn: "解锁控制台",
     webUnlockHint: "仅保存在当前浏览器标签页的 sessionStorage 中，且仅允许本机环回访问。",
     retry: "重试",
@@ -3492,6 +4041,56 @@ const ZH_MESSAGES: Messages = {
     cloudOptInBadge: "云端 {count}",
     cloudOptInSavedToast: "已更新当前房间的云端授权。",
     cloudOptInFailedToast: "更新云端授权失败：{error}",
+    unknownSender: "未知发信人",
+    systemSender: "系统",
+    filterRoomsPlaceholder: "筛选房间...",
+    clearRoomFilter: "清空筛选",
+    sortRoomsLabel: "房间排序",
+    sortRecent: "最近活跃",
+    sortTitle: "名称",
+    sortMembers: "成员数",
+    filterAll: "全部",
+    filterActive: "活跃",
+    filterArchived: "已归档",
+    roomSearchNoMatches: "未找到匹配「{query}」的房间。",
+    toggleInspector: "房间详情",
+    inspectorTitle: "房间信息",
+    inspectorOverview: "概览",
+    inspectorWorkspace: "工作区",
+    inspectorParticipants: "参与者 ({count})",
+    inspectorNoMembers: "暂未指定成员。",
+    inspectorAddPeer: "添加成员",
+    inspectorRemovePeer: "移除 {peer}",
+    inspectorDangerZone: "房间操作",
+    inspectorNoCwd: "未设置默认工作区路径",
+    inspectorNoWorktree: "共享工作区（未绑定 Worktree）",
+    inspectorOnline: "在线",
+    inspectorBusy: "忙碌",
+    inspectorOffline: "离线",
+    inspectorRemote: "远程",
+    inspectorCloud: "云端",
+    toggleMessageSearch: "搜索消息",
+    copyMessage: "复制",
+    copiedMessageToast: "已复制消息内容",
+    expandMessage: "展开完整内容（共 {lines} 行）",
+    collapseMessage: "收起内容",
+    longMessageHint: "长内容已折叠",
+    newMessagesCount: "{count} 条新消息",
+    todayLabel: "今天",
+    yesterdayLabel: "昨天",
+    unreadBadge: "{count} 未读",
+    queuedDeliveriesBar: "投递队列处理中",
+    queuedDeliveriesCount: "{count} 进行中",
+    emptySelectRoom: "选择一个协作房间",
+    emptySelectRoomHint: "从左侧选择房间，或点击「新建聊天」发起多 Agent 协作。",
+    emptyTimelineHint: "在下方输入消息或使用 @成员 即可开始协作对话。",
+    jumpToQuoted: "跳转到引用消息",
+    membersCount: "{count} 位成员",
+    modelOverrideLabel: "模型覆写",
+    modelOverridePlaceholder: "可选 model ID",
+    kpiMessages: "消息",
+    kpiPeers: "成员",
+    kpiQueued: "队列",
     workRecord: {
       toggle: "工作记录",
       liveLabel: "执行轨迹",
@@ -5177,6 +5776,225 @@ const ZH_MESSAGES: Messages = {
         quickJumpFederation: "前往跨机互联",
       },
     ],
+  },
+  webhooks: {
+    tabOutbound: "出站推送",
+    tabInbound: "入站触发",
+    addOutbound: "新建出站 Webhook",
+    addInbound: "新建入站 Webhook",
+    editTitle: "编辑 Webhook",
+    save: "保存",
+    cancel: "取消",
+    delete: "删除",
+    testSend: "测试发送",
+    testing: "发送中...",
+    rotateToken: "轮换令牌",
+    copyUrl: "复制 URL",
+    copyToken: "复制令牌",
+    copied: "已复制",
+    enabled: "已启用",
+    disabled: "已禁用",
+    nameLabel: "名称",
+    urlLabel: "目标 URL",
+    secretLabel: "签名密钥 (HMAC-SHA256，可选)",
+    secretKeepHint: "留空则保留现有密钥",
+    eventsLabel: "订阅事件",
+    allEventsHint: "全部不选表示订阅所有事件",
+    headersLabel: "自定义请求头（每行一个 Key=Value）",
+    headersHint: "X-Custom-Source=flock",
+    retryLabel: "重试策略",
+    maxRetries: "最大重试次数",
+    backoffMs: "初始退避 (ms)",
+    timeoutMs: "超时 (ms)",
+    actionLabel: "触发动作",
+    actionSendMessage: "发送消息",
+    actionCreateGoal: "创建 Goal",
+    defaultPeerLabel: "默认目标 Peer ID",
+    defaultRoomLabel: "默认 Room ID",
+    defaultCwdLabel: "默认工作目录",
+    defaultModelLabel: "默认模型",
+    allowModelOverrideLabel: "允许入站请求覆写 model",
+    deliveriesHeading: "最近投递记录",
+    deliveriesFilterAll: "全部 Webhook",
+    deliveriesEmpty: "暂无投递记录。",
+    emptyOutbound: "尚未配置出站 Webhook。",
+    emptyInbound: "尚未配置入站 Webhook。",
+    tokenOnceTitle: "请立即复制入站令牌",
+    tokenOnceDesc: "Flock 仅在数据库保存 SHA-256 哈希，此明文令牌仅显示一次。",
+    dismiss: "我知道了",
+    refresh: "刷新",
+    hmacBadge: "HMAC-SHA256",
+    noHmacBadge: "未签名",
+    modelOverrideBadge: "允许覆写 model",
+    neverTriggered: "从未触发",
+    lastTriggered: "最近触发",
+    attempts: "次尝试",
+  },
+  roomStatus: {
+    approval: "需批准",
+    error: "报错",
+    running: "运行中",
+    idle: "运行结束",
+    approvalTooltip: "有操作等待你的批准",
+    errorTooltip: "最近一轮报错或需要处理",
+    runningTooltip: "智能体正在运行",
+    idleTooltip: "就绪 · 运行已结束",
+  },
+  workspaceSidebar: {
+    workspacesHeading: "工作区目录",
+    generalGroup: "通用",
+    generalGroupUnbound: "通用（未绑定）",
+    newChatInWorkspace: "在此工作区新建对话",
+    newChatInWorkspaceLabel: "在 {name} 新建对话",
+    expandGroup: "展开分组",
+    collapseGroup: "折叠分组",
+    pinRoom: "置顶",
+    unpinRoom: "取消置顶",
+    pinnedGroup: "已置顶",
+    archivedGroup: "已归档",
+    roomCount: "{count} 个对话",
+    roomCountSingular: "{count} 个对话",
+    settingsEntry: "设置",
+    settingsTooltip: "打开设置中心",
+    moreAgents: "+{count}",
+    emptyGroup: "该工作区暂无对话",
+  },
+  roomApprovals: {
+    pendingBadge: "待批准",
+    approvedBadge: "已批准",
+    deniedBadge: "已拒绝",
+    expiredBadge: "已过期",
+    sourceLabel: "来源",
+    sources: {
+      codex_rpc: "Codex 实时审批",
+      mcp: "MCP",
+      goal: "Goal",
+      adapter_blocked: "被拦截",
+    },
+    kindLabel: "类型",
+    kinds: {
+      command: "命令",
+      file_change: "修改文件",
+      permission: "权限",
+      permissions: "权限",
+      question: "询问",
+      elicitation: "询问",
+      custom: "自定义",
+    },
+    approveOnce: "批准本次",
+    approveSession: "本会话放行",
+    deny: "拒绝",
+    noteLabel: "审批备注",
+    notePlaceholder: "可选：填写审批备注...",
+    detailsToggleShow: "展开详情",
+    detailsToggleHide: "收起详情",
+    resolvedBy: "由 {actor} 处理",
+    fromAgent: "来自 {agent}",
+    submitting: "提交中...",
+    submitFailed: "提交审批结果失败",
+  },
+  attachments: {
+    uploadFile: "上传文件",
+    pasteImage: "粘贴图片",
+    dropHint: "拖拽文件到此上传",
+    uploading: "上传中...",
+    uploadFailed: "上传失败",
+    retryUpload: "重新上传",
+    removeAttachment: "移除附件",
+    viewFullImage: "点击查看大图",
+    closePreview: "关闭预览",
+    imageAlt: "图片附件",
+    fileFallbackName: "附件",
+    downloadFile: "下载文件",
+  },
+  mentions: {
+    pickerTitle: "选择 Agent 提及",
+    pickerPlaceholder: "筛选 Agent...",
+    noMatches: "无匹配 Agent",
+    keyboardHint: "回车选择 · Esc 关闭",
+  },
+  roomOverview: {
+    pinOverview: "固钉概览面板",
+    unpinOverview: "取消固钉概览面板",
+    title: "房间概览",
+    workspaceReadOnly: "工作区（只读）",
+    copyRoomId: "复制房间 ID",
+    copiedRoomId: "已复制房间 ID",
+    statusSummary: "状态",
+    participants: "参与者",
+    linkedGoals: "关联 Goal",
+    noLinkedGoals: "暂无关联 Goal",
+    noWorkspace: "未绑定工作区",
+    close: "关闭概览",
+  },
+  settingsCenter: {
+    title: "设置",
+    searchPlaceholder: "搜索设置...",
+    noMatches: "无匹配设置项",
+    clearSearch: "清空搜索",
+    backToChat: "返回对话",
+    groups: {
+      preferences: "偏好设置",
+      work: "工作与协作",
+      connections: "连接与节点",
+      extensions: "能力扩展",
+    },
+    appearance: {
+      label: "外观",
+      light: "浅色",
+      dark: "深色",
+      system: "跟随系统",
+    },
+  },
+  modules: {
+    title: "可选模块",
+    description: "安装、更新与启停 Flock 可选独立模块。",
+    refresh: "刷新",
+    offline: "请先连接 flockd 以管理可选模块。",
+    loading: "正在加载模块状态...",
+    empty: "当前 Hub 未上报可选模块。",
+    summary: "已安装 {installed} / {total} · 运行中 {running}",
+    installed: "已安装",
+    notInstalled: "未安装",
+    running: "运行中",
+    stopped: "已停止",
+    enabled: "已启用",
+    disabled: "已禁用",
+    standalone: "可独立运行",
+    updateAvailable: "可更新 {version}",
+    installing: "安装中 ({progress}%)",
+    install: "安装 (npm)",
+    installRelease: "Release 安装",
+    update: "更新",
+    uninstall: "卸载",
+    uninstallConfirmTitle: "卸载 {name}？",
+    uninstallConfirmDesc: "将移除由 Flock 托管的 {name} 可执行文件，现有本地数据不会被删除。",
+    cancel: "取消",
+    dependencies: "依赖",
+    mcpTools: "MCP 工具",
+    cliAliases: "CLI 别名",
+    source: "来源",
+    version: "版本",
+    port: "端口",
+    binaryPath: "路径",
+    existingDataTitle: "检测到现有数据（{count} 条）",
+    existingDataDesc: "安装 {name} 模块即可继续访问和管理现有本地数据。",
+    installNow: "一键安装",
+    cliHint: "CLI：flock module install {id}",
+    gatingWorktreeHint: "Git Worktree 模块未安装或未启用。",
+    gatingMemoryHint: "Memory v2 模块（Vault 与 Auto-Dream）未安装或未启用，SessionGraph 历史检索仍可正常使用。",
+    openModulesSettings: "前往模块管理",
+    installSuccess: "已安装 {name}。",
+    updateSuccess: "已更新 {name}。",
+    uninstallSuccess: "已卸载 {name}。",
+    toggleSuccess: "已更新 {name} 状态。",
+    actionError: "模块操作失败：{error}",
+    worktreeBlocked: "工作树隔离暂不可用。请等待模块恢复，或取消隔离后再创建房间。",
+    externallyManaged: "外部管理",
+    actionAccepted: "{name}：请求已受理，正在检查状态…",
+    actionTimeout: "{name}：等待操作完成超时，请刷新查看状态。",
+    actionUnconfirmed: "{name}：无法确认操作已完成，请刷新查看状态。",
+    uninstallChanged: "模块状态已变化，请刷新后再卸载。",
   },
 };
 

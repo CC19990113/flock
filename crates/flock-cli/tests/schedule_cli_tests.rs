@@ -271,6 +271,7 @@ async fn create_preserves_route_order_strategies_and_cwd() {
     let route = |peer: &str, session_strategy| TargetRoute {
         peer_id: peer.into(),
         session_strategy,
+        model: None,
     };
     let targets = [
         route("chatgpt", SessionStrategy::Auto),

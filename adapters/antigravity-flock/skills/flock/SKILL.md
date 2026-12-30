@@ -55,6 +55,10 @@ For a scheduled prompt, skip the immediate `flock_send` above. Use `flock_schedu
 
 Keep one `targets` entry per selection. Two `existing` routes with different `session_id` values on `chatgpt` plus one `kimi` route produce one room message and three deliveries when all succeed. Only room membership is deduplicated by `peer_id`. For `new` routes, an empty `cwd` inherits the task's `default_cwd`. See [docs/schedules.md](../../../../docs/schedules.md#english) for examples and partial failures.
 
+### In-room approvals (`flock_request_approval`)
+
+Use `flock_request_approval` to pause for explicit human approval inside a Flock room before running sensitive actions. It returns `id`, `status`, `decision`, `note`, `scope`, and `expired`.
+
 ## Step 3: Wait for Replies Natively (`flock_wait_inbox`)
 
 Use `flock_wait_inbox` for **both** normal chats and Goal DAGs:

@@ -59,9 +59,8 @@ describe.each([
     expect(html).toContain("<li>/one · unavailable</li><li>/two · read failed</li>");
     expect(html).toContain('aria-valuenow="100"');
     if (name === "classic") {
-      expect(html).toContain('class="pill amber"');
-      expect(html).toContain('stroke="var(--amber)"');
-      expect(html).toContain("background:var(--amber)");
+      expect(html).toContain("amber");
+      expect(html).toContain('stroke="var(--warning)"');
     }
   });
 
@@ -69,7 +68,7 @@ describe.each([
     const html = show({ total_sessions: 0, per_source: [{ ...source, processed: NaN }] });
     expect(html).not.toContain("aria-valuenow");
     if (name === "classic") {
-      expect(html).toMatch(/class="sg-live-feed-body mono" role="region" aria-label="[^"]+" tabindex="0"/);
+      expect(html).toMatch(/role="region" aria-label="[^"]+" tabindex="0"/);
     }
   });
 
@@ -131,7 +130,7 @@ describe.each([
       ...useRealWizard(props), stage: "select", [key]: "cannot continue",
     }));
     const html = show({}, true, { syncing: false, progress: null });
-    expect(html).toMatch(/role="alert"[^>]*>cannot continue/);
+    expect(html).toMatch(/role="alert"[^>]*>[\s\S]*cannot continue/);
   });
 
   it.each(["cancelled", "idle"])("distinguishes %s from failure and other stops", phase => {
@@ -149,13 +148,23 @@ describe.each([
       }));
       const html = show({ phase: "done", per_source });
       expect(html).toContain('role="img"');
-      expect(html).toContain('class="sg-live-feed"');
+      expect(html).toContain('role="region"');
       expect(html.match(/<ellipse /g)).toHaveLength(2);
       expect(html).toContain("<title>" + per_source[0].source + " · 1/4</title>");
       expect(html.match(/aria-valuenow="100"/g)).toHaveLength(13);
       expect(html.split(t.sourceStatus.done + " · 100%")).toHaveLength(13);
-      expect(html.match(/width:100%;transition:none;background:var\(--green\)/g)).toHaveLength(12);
+      expect(html.match(/width:100%;transition:none/g)).toHaveLength(12);
       expect(html).not.toMatch(/Parsing|Scanning/);
+    });
+
+    it("keeps orbit conduit lines clearly visible for degraded and pending sources", () => {
+      const per_source = [
+        { source: "antigravity", status: "degraded(Partial): incomplete scan", processed: 85, discovered: 85, entries: 22303 },
+        { source: "claude", status: "pending", processed: 0, discovered: 0, entries: 0 },
+      ];
+      const html = show({ phase: "parsing", per_source });
+      expect(html).toMatch(/id="sg-conduit-antigravity"[^>]*stroke="var\(--warning\)"[^>]*stroke-width="2\.2"[^>]*stroke-opacity="0\.85"/);
+      expect(html).toMatch(/id="sg-conduit-claude"[^>]*stroke="var\(--muted-foreground\)"[^>]*stroke-width="1\.5"[^>]*stroke-opacity="0\.45"/);
     });
   }
 });

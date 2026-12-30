@@ -1,6 +1,9 @@
 import { useEffect, useId, useMemo, useRef, useState, type ChangeEvent, type KeyboardEvent, type SyntheticEvent } from "react";
 import { X } from "lucide-react";
 import { Button, IconButton } from "../../../components/ui";
+import { getMessages } from "../../../i18n";
+import { useSettingsCenter } from "../../../app/SettingsCenter";
+import { useModuleActive } from "../../modules";
 import { getComposerMessages, type ComposerLocale } from "./messages";
 import {
   buildTargetRoutes,
@@ -80,11 +83,15 @@ export function RoomComposer({
   error,
 }: RoomComposerProps) {
   const messages = getComposerMessages(locale);
+  const modMsg = getMessages(locale === "zh" ? "zh-CN" : "en").modules;
+  const { openSettings } = useSettingsCenter();
+  const worktreeModuleActive = useModuleActive("worktree");
   const instanceId = safeIdPart(useId());
   const controlled = value !== undefined;
   const [internalDraft, setInternalDraft] = useState(defaultValue);
   const [cursorOffset, setCursorOffset] = useState(controlled ? value.length : defaultValue.length);
   const [overrides, setOverrides] = useState<Record<string, SessionStrategy>>({});
+  const [modelOverrides, setModelOverrides] = useState<Record<string, string>>({});
   const [autocompleteOpen, setAutocompleteOpen] = useState(false);
   const [highlightedIndex, setHighlightedIndex] = useState(0);
   const [sending, setSending] = useState(false);
@@ -131,6 +138,7 @@ export function RoomComposer({
 
   useEffect(() => {
     setOverrides({});
+    setModelOverrides({});
     setActionError(null);
     setAutocompleteOpen(false);
     setHighlightedIndex(0);
@@ -181,17 +189,30 @@ export function RoomComposer({
 
   async function send() {
     if (!canSend || creatingWorktreeRef.current) return;
+    // Validate optional per-target model overrides before sending (match backend contract).
+    for (const peerId of targetPeerIds) {
+      const rawModel = (modelOverrides[peerId] ?? "").trim();
+      if (rawModel && (rawModel.startsWith("-") || /[\u0000-\u001f\u007f]/.test(rawModel))) {
+        setActionError(
+          locale === "zh"
+            ? `模型 ID 不能以 "-" 开头或包含控制字符（@${peerId}）。`
+            : `Model ID cannot start with "-" or contain control characters (@${peerId}).`,
+        );
+        return;
+      }
+    }
     setSending(true);
     setActionError(null);
     try {
       await onSend({
         content: draft,
-        targets: buildTargetRoutes(targetPeerIds, room, overrides),
+        targets: buildTargetRoutes(targetPeerIds, room, overrides, modelOverrides),
         ...(replyTo?.id ? { reply_to: replyTo.id } : {}),
       });
       setDraft("");
       setCursorOffset(0);
       setOverrides({});
+      setModelOverrides({});
       setAutocompleteOpen(false);
       if (replyTo && onCancelReply) onCancelReply();
     } catch (sendError) {
@@ -344,7 +365,7 @@ export function RoomComposer({
           aria-controls={autocompleteOpen ? autocompleteId : undefined}
           aria-activedescendant={autocompleteOpen ? highlightedOptionId : undefined}
           disabled={disabled || actionBusy}
-          rows={4}
+          rows={2}
         />
         {autocompleteOpen && token && (
           <div id={autocompleteId} className={styles.autocomplete} role="listbox" aria-label={messages.autocomplete}>
@@ -369,7 +390,14 @@ export function RoomComposer({
       </div>
 
       {targetPeerIds.length > 0 && (
-        <div className={styles.advancedList} aria-label={messages.advanced}>
+        <details className={styles.advancedGroup} aria-label={messages.advanced}>
+          <summary className={styles.optionsToggle}>
+            <span>{messages.advanced}</span>
+            <span className={styles.strategySummary}>
+              {targetPeerIds.length} · {locale === "zh" ? "配置" : "Configure"}
+            </span>
+          </summary>
+          <div className={styles.advancedList}>
           {targetPeerIds.map(peerId => {
             const strategy = currentStrategy(peerId);
             const peerSessions = sessions.filter(session => session.peer_id === peerId);
@@ -416,6 +444,22 @@ export function RoomComposer({
                     <option value="new">{messages.strategyNew}</option>
                   </select>
 
+                  <label className={styles.fieldLabel} htmlFor={`${instanceId}-model-${safeIdPart(peerId)}`}>
+                    {locale === "zh" ? "模型覆写（可选）" : "Model override (optional)"}
+                  </label>
+                  <input
+                    id={`${instanceId}-model-${safeIdPart(peerId)}`}
+                    className={styles.control}
+                    value={modelOverrides[peerId] ?? ""}
+                    placeholder={locale === "zh" ? "留空则使用默认模型" : "Leave blank for default model"}
+                    disabled={disabled || actionBusy}
+                    onChange={event => {
+                      const nextModel = event.currentTarget.value;
+                      setModelOverrides(current => ({ ...current, [peerId]: nextModel }));
+                      setActionError(null);
+                    }}
+                  />
+
                   {strategy.kind === "existing" && (
                     <select
                       className={styles.control}
@@ -458,15 +502,28 @@ export function RoomComposer({
                         })}
                       />
                       {onCreateWorktree && (
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          onClick={() => void createWorktree(peerId, strategy)}
-                          busy={creatingWorktree === peerId}
-                          disabled={disabled || actionBusy}
-                        >
-                          {messages.createWorktree}
-                        </Button>
+                        worktreeModuleActive ? (
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            onClick={() => void createWorktree(peerId, strategy)}
+                            busy={creatingWorktree === peerId}
+                            disabled={disabled || actionBusy}
+                          >
+                            {messages.createWorktree}
+                          </Button>
+                        ) : (
+                          <div className={styles.fieldHint}>
+                            <span>{modMsg.gatingWorktreeHint} </span>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              onClick={() => openSettings("modules")}
+                            >
+                              {modMsg.openModulesSettings}
+                            </Button>
+                          </div>
+                        )
                       )}
                     </>
                   )}
@@ -474,7 +531,8 @@ export function RoomComposer({
               </details>
             );
           })}
-        </div>
+          </div>
+        </details>
       )}
 
       <datalist id={workspaceListId}>

@@ -198,6 +198,7 @@ fn parse_target_spec(spec: &str) -> Result<TargetRoute, String> {
     Ok(TargetRoute {
         peer_id: peer.into(),
         session_strategy,
+        model: None,
     })
 }
 
@@ -671,6 +672,7 @@ mod tests {
             TargetRoute {
                 peer_id: "win:chatgpt".into(),
                 session_strategy: SessionStrategy::Auto,
+                model: None,
             }
         );
         assert_eq!(
@@ -681,6 +683,7 @@ mod tests {
                     title: None,
                     cwd: None,
                 },
+                model: None,
             }
         );
         assert_eq!(
@@ -691,6 +694,7 @@ mod tests {
                     title: None,
                     cwd: Some(r"C:\repo".into()),
                 },
+                model: None,
             }
         );
         assert_eq!(
@@ -701,6 +705,7 @@ mod tests {
                     session_id: "org:sid".into(),
                     fallback_to_new: true,
                 },
+                model: None,
             }
         );
         assert_eq!(

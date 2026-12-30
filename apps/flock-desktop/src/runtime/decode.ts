@@ -17,17 +17,27 @@ const room = (v: unknown) => strings("id", "title")(v) &&
   (v.members === undefined || list(v.members, isString)) &&
   (v.default_cwd === undefined || isString(v.default_cwd)) &&
   (v.worktree_id === undefined || isString(v.worktree_id)) &&
-  (v.peer_sessions === undefined || (record(v.peer_sessions) && Object.values(v.peer_sessions).every(isString)));
+  (v.peer_sessions === undefined || (record(v.peer_sessions) && Object.values(v.peer_sessions).every(isString))) &&
+  (v.peer_models === undefined || (record(v.peer_models) && Object.values(v.peer_models).every(isString)));
 const worktree = (v: unknown) => record(v) && strings("id", "path")(v.record);
 const session = strings("peer_id", "session_id", "run_state");
 const optionalString = (value: unknown) => value == null || typeof value === "string";
+const tokenUsage = (value: unknown) => value == null || record(value);
 const message = (v: unknown) => strings("id", "room_id", "from_peer", "content")(v) &&
-  optionalString(v.from_session) && optionalString(v.reply_to) && list(v.attachments, strings("name"));
+  optionalString(v.from_session) && optionalString(v.reply_to) && list(v.attachments, strings("name")) &&
+  tokenUsage(v.token_usage);
 const delivery = strings("id", "message_id", "room_id", "from_peer", "target_peer", "status");
 const goal = (v: unknown) => record(v) && strings("id", "status")(v.goal) &&
   list(v.tasks, strings("id", "status")) && list(v.recent_events, record);
 const node = strings("node_id");
 const pair = strings("request_id", "from_name", "verification_code");
+const roomApproval = (v: unknown) =>
+  strings("id", "room_id", "peer_id", "source", "kind", "title", "detail", "status")(v) &&
+  optionalString(v.session_id) &&
+  optionalString(v.payload_json) &&
+  optionalString(v.decision_note) &&
+  optionalString(v.scope) &&
+  Number.isFinite(v.created_at);
 
 const count = (v: unknown) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
 const runStatus = (v: unknown) =>
@@ -65,6 +75,7 @@ export function decodeList<T>(value: unknown, key: string, valid: Guard = identi
 
 export const rows = {
   peer, room, worktree, session, message, delivery, goal, schedule, scheduleRun, node,
+  approval: roomApproval,
   invite: strings("invite_id"),
   source: strings("source"),
   hit: (v: unknown) => strings("snippet")(v) && message(v.message),
@@ -103,6 +114,8 @@ const payloads: Record<WsUiEvent["type"], Guard> = {
   stream_delta: (v) => strings("peer_id", "session_id", "delta")(v) &&
     optionalString(v.room_id) && optionalString(v.message_id),
   approval_blocked: strings("peer_id", "session_id", "reason"),
+  approval_requested: roomApproval,
+  approval_resolved: roomApproval,
   pause_changed: (v) => record(v) && typeof v.paused === "boolean",
   sleep_changed: (v) => record(v) && typeof v.sleeping === "boolean" &&
     Number.isFinite(v.idle_sleep_minutes),

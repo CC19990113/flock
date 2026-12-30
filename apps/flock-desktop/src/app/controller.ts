@@ -13,6 +13,8 @@ import { createCommandLogQueue } from "../runtime/commandLogs";
 import { useHubEvents } from "./useHubEvents";
 import { createDeliveryLock, createRoomStore } from "../features/rooms";
 import { mergeRuns, sortSchedules } from "../features/schedules/model";
+import { getModulesSnapshot, setModuleBusy, setModulesSnapshot } from "../features/modules/store";
+import { createModuleRequests, type ModuleAction } from "../features/modules/requests";
 import { selectPairQueue } from "../features/federation";
 import { useNotifications } from "../runtime/notifications";
 import { useUpdates } from "../runtime/updates";
@@ -23,7 +25,8 @@ import type {
   CreateRoomRequest, CreateWorktreeRequest, GoalControlRequest, GoalDetail,
   CreateScheduleRequest, ScheduledTask, ScheduleRunRecord, UpdateScheduleRequest,
   HarnessDetection, HarnessKind, HealthResponse, PeerProfile, PeerStatusSummary,
-  Room, SendMessageRequest, SendMessageResponse, SessionGraphSetupResponse,
+  ModuleActionRequest, ModuleActionResponse, ModuleId, ModuleStatusSnapshot,
+  ResolveRoomApprovalRequest, Room, RoomApproval, SendMessageRequest, SendMessageResponse, SessionGraphSetupResponse,
   SessionRef, SleepStatusPayload, UpdateRoomRequest, WorktreeStatusView, WsUiEvent,
 } from "../types";
 import type { ReadKey } from "./messages";
@@ -80,6 +83,8 @@ export function useDesktopController(scopeId: number) {
   const [route, setRoute] = useState<RouteTarget>({ tab: "rooms" });
   const activeTab = route.tab;
   const [online, setOnline] = useState(false);
+  const onlineRef = useRef(online);
+  useLayoutEffect(() => { onlineRef.current = online; }, [online]);
   const [reconnecting, setReconnecting] = useState(true);
   const [authSyncing, setAuthSyncing] = useState(false);
   const [webUnlockReady, setWebUnlockReady] = useState(() => isTauriEnv());
@@ -118,7 +123,7 @@ export function useDesktopController(scopeId: number) {
   }, [scopeId, retire]);
   // HTTP reads may finish after a newer WS snapshot, push or explicit refresh.
   const revision = useRef({
-    peers: 0, sessions: 0, deliveries: 0, goals: 0, schedules: 0,
+    peers: 0, sessions: 0, deliveries: 0, goals: 0, schedules: 0, approvals: 0,
     harnesses: 0, pause: 0, sleep: 0,
   });
   const [failedReads, setFailedReads] = useState<ReadKey[]>([]);
@@ -182,10 +187,16 @@ export function useDesktopController(scopeId: number) {
   const [selectedScheduleId, setSelectedScheduleId] = useState("");
   const [scheduleRunsById, setScheduleRunsById] = useState<Record<string, ScheduleRunRecord[]>>({});
   const [federationStatus, setFederationStatus] = useState<FederationStatusResponse | null>(null);
+  const [modules, setModules] = useState<ModuleStatusSnapshot[] | null>(null);
+  const [modulesLoading, setModulesLoading] = useState(false);
+  const [modulesError, setModulesError] = useState<string | null>(null);
+  const [moduleActionErrors, setModuleActionErrors] = useState<Partial<Record<ModuleId, string>>>({});
+  const [moduleBusyById, setModuleBusyById] = useState<Partial<Record<ModuleId, string>>>({});
   const [selectedGoalId, setSelectedGoalId] = useState<string>("");
   const [commandLogs] = useState(() => createCommandLogQueue(scopeId));
   useEffect(() => subscribeScope(commandLogs.dispose), [commandLogs]);
   const [approvalAlerts, setApprovalAlerts] = useState<ApprovalBlockedPayload[]>([]);
+  const [approvals, setApprovals] = useState<RoomApproval[]>([]);
   const replaceRooms = useCallback((next: Room[], deletedId?: string) => {
     const present = new Set(next.map(room => room.id));
     const removed = new Set<string>();
@@ -333,6 +344,109 @@ export function useDesktopController(scopeId: number) {
     [applyHarnessesSnapshot, markRead, scopeId]
   );
 
+  const moduleRequests = useMemo(() => createModuleRequests({
+    inScope: () => scopeId === getScopeId(),
+    list: controller => readWithDeadline(controller, signal => api.listModules({ signal })),
+    legacy: error => error instanceof ApiError && (error.status === 404 || error.status === 405),
+    onLoading: setModulesLoading,
+    onRead(result) {
+      setModulesError(result.status === "error" ? result.message : null);
+      if (result.status === "ready") {
+        setModules(result.modules);
+        setModulesSnapshot(result.modules);
+      } else {
+        setModules(null);
+        setModulesSnapshot(null, result.status);
+      }
+    },
+    onBusy(id, kind) {
+      setModuleBusy(id, !!kind);
+      if (kind) setModuleActionErrors(prev => ({ ...prev, [id]: undefined }));
+      setModuleBusyById(prev => ({ ...prev, [id]: kind }));
+    },
+  }), [scopeId]);
+
+  useLayoutEffect(() => {
+    const stop = () => {
+      moduleRequests.reset();
+      setModulesSnapshot(null);
+    };
+    const detach = subscribeScope(stop);
+    return () => { detach(); stop(); };
+  }, [moduleRequests]);
+
+  const refreshModules = useCallback(async () => {
+    // The coordinator publishes the read error independently of action errors.
+    await moduleRequests.refresh();
+  }, [moduleRequests]);
+
+  const runModuleAction = useCallback((
+    id: ModuleId,
+    kind: ModuleAction,
+    post: (signal: AbortSignal) => Promise<ModuleActionResponse | ModuleStatusSnapshot>,
+  ) => {
+    const row = getModulesSnapshot()?.find(item => item.id === id);
+    if (!onlineRef.current || !row || row.installing) return Promise.resolve();
+    const name = row.descriptor.display_name;
+    const m: typeof t.modules & {
+      actionAccepted?: string; actionTimeout?: string; actionUnconfirmed?: string;
+    } = t.modules;
+    return moduleRequests.run(id, kind, controller => readWithDeadline(controller, post), result => {
+      if (result.status === "accepted") {
+        toast.info(fmt(m.actionAccepted ?? "{name}: request accepted; checking status…", { name }));
+      } else if (result.status === "complete") {
+        const template = kind === "install" ? m.installSuccess
+          : kind === "update" ? m.updateSuccess
+          : kind === "uninstall" ? m.uninstallSuccess : m.toggleSuccess;
+        toast.success(fmt(template, { name }));
+      } else {
+        const message = result.status === "error" ? result.message : fmt(
+          result.status === "timeout"
+            ? m.actionTimeout ?? "{name}: timed out waiting for completion."
+            : m.actionUnconfirmed ?? "{name}: could not confirm completion. Refresh to check.",
+          { name },
+        );
+        setModuleActionErrors(prev => ({ ...prev, [id]: message }));
+        toast.error(fmt(m.actionError, { error: message }));
+      }
+    });
+  }, [moduleRequests, t.modules]);
+
+  const handleInstallModule = useCallback(
+    (id: ModuleId, body?: ModuleActionRequest) =>
+      runModuleAction(id, "install", signal => api.installModule(id, body, signal)),
+    [runModuleAction],
+  );
+
+  const handleUpdateModule = useCallback(
+    (id: ModuleId, body?: ModuleActionRequest) =>
+      runModuleAction(id, "update", signal => api.updateModule(id, body, signal)),
+    [runModuleAction],
+  );
+
+  const handleUninstallModule = useCallback(
+    (id: ModuleId) => runModuleAction(id, "uninstall", async signal => {
+      const expected = modules?.find(item => item.id === id);
+      const current = await api.getModule(id, { signal });
+      if (signal.aborted || scopeId !== getScopeId() || !onlineRef.current || !expected || current.id !== id ||
+          !current.installed || current.installing || current.install_source !== expected.install_source ||
+          (current.install_source !== "npm" && current.install_source !== "release")) {
+        const m: typeof t.modules & { uninstallChanged?: string } = t.modules;
+        throw new Error(m.uninstallChanged ?? "Module status changed. Refresh before uninstalling.");
+      }
+      return api.uninstallModule(id, signal);
+    }),
+    [runModuleAction, scopeId, modules, t.modules],
+  );
+
+  const handleToggleModuleEnabled = useCallback(
+    (id: ModuleId, enabled: boolean) =>
+      runModuleAction(id, enabled ? "enable" : "disable", signal =>
+        enabled ? api.enableModule(id, signal) : api.disableModule(id, signal),
+      ),
+    [runModuleAction],
+  );
+
   const refreshFederation = useCallback(async (opts?: { checkUpdate?: boolean }) => {
     if (scopeId !== getScopeId()) return;
     federationRequest.current?.controller.abort();
@@ -416,13 +530,15 @@ export function useDesktopController(scopeId: number) {
           setRoomRead(prev => ({ ...prev, refreshing: prev.status !== "loading" }));
           void refreshFederation();
           void refreshSchedules();
+          void refreshModules();
         }
-        const [h, st, roomResult, delivs, gls] = await readWithDeadline(request, signal => Promise.all([
+        const [h, st, roomResult, delivs, gls, pendingApprovals] = await readWithDeadline(request, signal => Promise.all([
           api.healthz({ signal }),
           api.status({ passive, signal }),
           skipLists ? null : api.listRooms({ signal }).catch((e: unknown) => e instanceof Error ? e : new Error(String(e))),
           skipLists ? null : api.listDeliveries({ signal }).catch(() => null),
           skipLists ? null : api.listGoals(undefined, { signal }).catch(() => null),
+          skipLists ? null : api.listPendingApprovals({ signal }).catch(() => null),
         ]));
         if (retired()) return;
         const rms = Array.isArray(roomResult) ? mergeRoomList(roomResult, roomsRef.current, changes) : null;
@@ -452,6 +568,7 @@ export function useDesktopController(scopeId: number) {
         if (rms) replaceRooms(rms);
         if (delivs && current("deliveries")) setDeliveries(delivs);
         if (gls && current("goals")) setGoals(goalSync.snapshot(gls));
+        if (pendingApprovals && current("approvals")) setApprovals(pendingApprovals);
         setOnline(true);
         setReconnecting(false);
         setAuthSyncing(false);
@@ -511,7 +628,7 @@ export function useDesktopController(scopeId: number) {
         }
       }
     },
-    [markRead, replaceRooms, scopeId, refreshFederation, refreshSchedules, goalSync]
+    [markRead, replaceRooms, scopeId, refreshFederation, refreshSchedules, refreshModules, goalSync]
   );
 
   // An initial WS snapshot can retire the bootstrap poll before it supplied
@@ -784,6 +901,25 @@ export function useDesktopController(scopeId: number) {
         setApprovalAlerts((prev) => [...prev.slice(-4), parsed.payload]);
         break;
       }
+      case "approval_requested": {
+        revision.current.approvals++;
+        const next = parsed.payload;
+        setApprovals((prev) => {
+          if (next.status !== "pending") return prev.filter((a) => a.id !== next.id);
+          const idx = prev.findIndex((a) => a.id === next.id);
+          if (idx === -1) return [next, ...prev];
+          const copy = [...prev];
+          copy[idx] = next;
+          return copy;
+        });
+        break;
+      }
+      case "approval_resolved": {
+        revision.current.approvals++;
+        const resolved = parsed.payload;
+        setApprovals((prev) => prev.filter((a) => a.id !== resolved.id));
+        break;
+      }
       case "pause_changed": {
         revision.current.pause++;
         setPaused(parsed.payload.paused);
@@ -857,6 +993,8 @@ export function useDesktopController(scopeId: number) {
       federationRequest.current = null;
       setRoomRead(prev => prev.refreshing ? { ...prev, refreshing: false } : prev);
     },
+    pollModules: online && modules?.some(row => row.installing && !moduleBusyById[row.id])
+      ? refreshModules : undefined,
     scopeId, sleeping, receive, refreshAll, setOnline, setReconnecting, setAuthSyncing, setWebUnlockReady,
   });
   const updates = useUpdates({ online, t, navigate, refreshHarnesses, refreshFederation });
@@ -1042,9 +1180,10 @@ export function useDesktopController(scopeId: number) {
 
   const handleCreateSchedule = async (body: CreateScheduleRequest) => {
     const task = await api.createSchedule(body);
-    if (scopeId !== getScopeId()) return;
+    if (scopeId !== getScopeId()) return task;
     changeSchedule(task.id, task);
     setSelectedScheduleId(task.id);
+    return task;
   };
 
   const handleUpdateSchedule = async (id: string, body: UpdateScheduleRequest) => {
@@ -1135,6 +1274,18 @@ export function useDesktopController(scopeId: number) {
   }
   const handleCancelDelivery = (id: string) => changeDelivery(id, api.cancelDelivery);
   const handleRetryDelivery = (id: string) => changeDelivery(id, api.retryDelivery);
+
+  const handleResolveApproval = async (
+    id: string,
+    body: ResolveRoomApprovalRequest,
+  ): Promise<RoomApproval> => {
+    const resolved = await api.resolveApproval(id, body);
+    if (scopeId === getScopeId()) {
+      revision.current.approvals++;
+      setApprovals((prev) => prev.filter((a) => a.id !== id));
+    }
+    return resolved;
+  };
 
   const handleSavePeer = async (peer: PeerProfile) => {
     await api.updatePeer(peer.id, peer);
@@ -1274,10 +1425,13 @@ export function useDesktopController(scopeId: number) {
     onSleepDaemon: () => changePower(() => api.sleepDaemon(false)),
     onWakeDaemon: () => changePower(api.wakeDaemon, true),
     refreshAll, refreshHarnesses, refreshFederation, applyHarnessesSnapshot,
+    modules, modulesLoading, modulesError, moduleActionErrors, moduleBusyById, refreshModules,
+    handleInstallModule, handleUpdateModule, handleUninstallModule, handleToggleModuleEnabled,
     peers, peersLoading, peersError, visiblePeers, peersOnlineCount, peerAvatars, harnesses, sessions, federationStatus,
-    rooms, selectedRoomId, messages, deliveries, currentRoomGoal, roomStore, approvalAlerts,
+    rooms, selectedRoomId, messages, deliveries, currentRoomGoal, roomStore, approvalAlerts, approvals,
     roomRead: { ...roomRead, retry: refreshAll }, messageReads,
     handleUpdateRoom, handleDeleteRoom, handleCreateRoom, handleSendRoomMessage,
+    handleResolveApproval,
     handleCreateWorktree, handleSavePeer, handleDeletePeer,
     goals, selectedGoalId, handleControlGoal, handleDeleteGoal,
     schedules, schedulesLoading, schedulesError, selectedScheduleId, scheduleRunsById, enabledSchedulesCount,

@@ -1222,6 +1222,7 @@ mod queue_inbox {
             hop_count: 0,
             attachments: Vec::new(),
             created_at: 1000,
+            token_usage: None,
         }
     }
 

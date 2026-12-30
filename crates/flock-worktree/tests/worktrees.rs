@@ -30,7 +30,25 @@ struct Repo {
 impl Repo {
     fn new() -> Self {
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().canonicalize().unwrap().join("repo");
+        let canon = tmp.path().canonicalize().unwrap();
+        let canon = {
+            #[cfg(windows)]
+            {
+                let s = canon.to_string_lossy();
+                if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+                    PathBuf::from(format!(r"\\{unc}"))
+                } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+                    PathBuf::from(rest)
+                } else {
+                    canon
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                canon
+            }
+        };
+        let root = canon.join("repo");
         fs::create_dir(&root).unwrap();
         git(&root, &["init", "-b", "main"]);
         for (key, value) in [
@@ -166,9 +184,15 @@ fn artifacts_are_independent_and_follow_the_config() {
         fs::write(wt.path.join(rel), "changed").unwrap();
         assert_eq!(fs::read(root.join(rel)).unwrap(), b"original");
     }
+    let normalize_link = |p: &Path| {
+        let s = p.to_string_lossy().replace('\\', "/");
+        let s = s.strip_prefix("//?/").unwrap_or(&s);
+        let s = s.strip_prefix("Global/").unwrap_or(s);
+        s.to_string()
+    };
     assert_eq!(
-        fs::read_link(wt.path.join("node_modules")).unwrap(),
-        root.join("node_modules")
+        normalize_link(&fs::read_link(wt.path.join("node_modules")).unwrap()),
+        normalize_link(&root.join("node_modules"))
     );
     for rel in ["dist", "out"] {
         assert!(!wt.path.join(rel).exists());
@@ -577,4 +601,23 @@ fn merge_conflict_on_inactive_target_cleans_up_scratch_checkout() {
         git(&repo.root, &["rev-parse", "release"]),
         git(&repo.root, &["rev-parse", "HEAD"])
     );
+}
+
+#[test]
+fn gc_does_not_collect_a_different_repository_at_a_stale_path() {
+    let first = Repo::new();
+    let second = Repo::new();
+    let old = create_worktree(first.request("shared")).unwrap();
+    fs::remove_dir_all(&old.path).unwrap();
+    let mut req = second.request("shared");
+    req.path = Some(old.path.clone());
+    let replacement = create_worktree(req).unwrap();
+    for dry_run in [true, false] {
+        let gc = gc_worktrees(Some(&first.root), dry_run, Some(0), false).unwrap();
+        assert!(
+            gc.would_remove.is_empty() && gc.removed.is_empty(),
+            "{gc:?}"
+        );
+        assert!(replacement.path.exists());
+    }
 }

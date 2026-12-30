@@ -62,6 +62,7 @@ fn msg(room: &str) -> ChatMessage {
         hop_count: 1,
         attachments: Vec::new(),
         created_at: now_unix_ms(),
+        token_usage: None,
     }
 }
 
@@ -79,6 +80,7 @@ fn new_req(room: &str, ws: &Path) -> AdapterDispatchRequest {
         caller_workspace: Some(ws.display().to_string()),
         is_new_session: true,
         timeout_secs: None,
+        model: None,
     }
 }
 
@@ -97,6 +99,7 @@ fn existing_req(room: &str, sid: &str, ws: &Path) -> AdapterDispatchRequest {
         caller_workspace: Some(ws.display().to_string()),
         is_new_session: false,
         timeout_secs: None,
+        model: None,
     }
 }
 

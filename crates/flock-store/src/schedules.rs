@@ -411,6 +411,7 @@ mod tests {
                     title: Some("Review".into()),
                     cwd: None,
                 },
+                model: None,
             }],
             room_mode: ScheduleRoomMode::ReuseBoundRoom,
             room_id: Some("  room-1  ".into()),
@@ -637,6 +638,7 @@ mod tests {
             targets: Some(vec![TargetRoute {
                 peer_id: "other".into(),
                 session_strategy: SessionStrategy::Auto,
+                model: None,
             }]),
             trigger: Some(task.trigger.clone()),
             enabled: Some(true),

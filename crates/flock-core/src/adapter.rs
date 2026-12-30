@@ -1,5 +1,5 @@
 use crate::types::{
-    ChatMessage, HarnessKind, PeerProfile, SessionFilter, SessionRef, SessionStrategy,
+    ChatMessage, HarnessKind, PeerProfile, SessionFilter, SessionRef, SessionStrategy, TokenUsage,
 };
 use crate::wire::WsAdapterMessage;
 use crate::Result;
@@ -80,6 +80,10 @@ pub struct AdapterDispatchRequest {
     /// Optional per-dispatch CLI idle timeout override in seconds (e.g. Goal `lease_timeout_secs`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
+    /// Optional per-invocation model override passed to the harness CLI/RPC without
+    /// modifying any local config file. `None` keeps the harness default behavior.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 /// Resolves the default headless CLI idle timeout from `FLOCK_CLI_TIMEOUT_SECS` (clamped `60..=86_400`),
@@ -123,6 +127,8 @@ pub struct AdapterDispatchOutcome {
     pub defer_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub direct_reply: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_usage: Option<TokenUsage>,
 }
 
 /// Clean runtime boundary between Flock Hub Core and a harness-specific runtime adapter.
@@ -230,6 +236,7 @@ mod tests {
             delivered: true,
             defer_reason: None,
             direct_reply: None,
+            token_usage: None,
         };
         let encoded_out = serde_json::to_string(&outcome).unwrap();
         let decoded_out: AdapterDispatchOutcome = serde_json::from_str(&encoded_out).unwrap();

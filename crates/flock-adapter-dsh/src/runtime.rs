@@ -509,6 +509,12 @@ impl HarnessRuntimeAdapter for DshRuntimeAdapter {
     }
 
     async fn dispatch(&self, req: AdapterDispatchRequest) -> Result<AdapterDispatchOutcome> {
+        if flock_core::validate_model_override(req.model.as_deref())?.is_some() {
+            return Err(FlockError::InvalidRequest(
+                "dsh_desktop does not support per-invocation model override via Flock WS RPC (selectModel is not exposed); omit `model` to keep the session default"
+                    .to_string(),
+            ));
+        }
         if req.peer.permissions.dispatch_preference == DispatchPreference::CliOnly {
             return Ok(AdapterDispatchOutcome {
                 actual_session_id: req.session_key,
@@ -519,6 +525,7 @@ impl HarnessRuntimeAdapter for DshRuntimeAdapter {
                         .to_string(),
                 ),
                 direct_reply: None,
+                token_usage: None,
             });
         }
 
@@ -532,6 +539,7 @@ impl HarnessRuntimeAdapter for DshRuntimeAdapter {
                     req.peer.id
                 )),
                 direct_reply: None,
+                token_usage: None,
             });
         }
 
@@ -678,6 +686,7 @@ impl HarnessRuntimeAdapter for DshRuntimeAdapter {
             delivered: true,
             defer_reason: None,
             direct_reply: None,
+            token_usage: None,
         })
     }
 
@@ -812,6 +821,7 @@ impl HarnessRuntimeAdapter for DshRuntimeAdapter {
                                 hop_count: active.hop_count.saturating_add(1),
                                 attachments: Vec::new(),
                                 created_at: now_unix_ms(),
+                                token_usage: None,
                             };
                             store.insert_message(&reply_msg)?;
                             self.broadcast_ui(WsUiEvent::MessageCreated(reply_msg));
@@ -833,6 +843,7 @@ fn dispatch_busy(session_id: String) -> AdapterDispatchOutcome {
         delivered: false,
         defer_reason: Some("dispatch already in flight".to_string()),
         direct_reply: None,
+        token_usage: None,
     }
 }
 
@@ -1105,5 +1116,34 @@ mod tests {
         guard.disarm();
         adapter.publish_busy(&guard, session);
         assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn dispatch_rejects_explicit_model_override() {
+        let adapter = DshRuntimeAdapter::new(DshLayout::from_dsh_home("unused"), Arc::new(MockWs));
+        let err = adapter
+            .dispatch(AdapterDispatchRequest {
+                peer: PeerProfile {
+                    id: "dsh".to_string(),
+                    display_name: "DSH".to_string(),
+                    aliases: vec![],
+                    harness_kind: HarnessKind::DshDesktop,
+                    capabilities: vec![],
+                    description: String::new(),
+                    endpoint: flock_core::PeerEndpoint::Local,
+                    permissions: flock_core::PeerPermissions::default(),
+                },
+                room_id: "room-1".to_string(),
+                session_key: "sess-1".to_string(),
+                strategy: SessionStrategy::Auto,
+                messages: vec![],
+                caller_workspace: None,
+                is_new_session: false,
+                timeout_secs: None,
+                model: Some("my-model-1".to_string()),
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FlockError::InvalidRequest(_)));
     }
 }

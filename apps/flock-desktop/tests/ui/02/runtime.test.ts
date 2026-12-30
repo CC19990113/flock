@@ -40,7 +40,7 @@ it.each([
 
 it("routes the eleven tabs and optional deep links", () => {
   expect(NAV_TABS).toEqual(["rooms", "goals", "schedules", "sessiongraph", "roster", "federation",
-    "harnesses", "mcp", "skills", "logs", "settings"]);
+    "harnesses", "webhooks", "mcp", "skills", "logs", "settings"]);
   const handler = vi.fn();
   const unbind = bindNavigation(handler);
   const targets: RouteTarget[] = [
@@ -66,7 +66,12 @@ it("validates nested locale keys and parameter sets independently of order and r
 it("rejects damaged and unknown frames before dispatch, including partial snapshots", () => {
   const payload = { rooms: [room], sessions: [], peers: [peer], goals: [goal], paused: false, deliveries: [] };
   const event = { type: "snapshot", payload };
-  expect(WS_EVENT_TYPES).toHaveLength(24);
+  expect(WS_EVENT_TYPES).toHaveLength(26);
+  expect(WS_EVENT_TYPES).toContain("approval_requested");
+  expect(WS_EVENT_TYPES).toContain("approval_resolved");
+  expect(WS_EVENT_TYPES).toContain("schedule_updated");
+  expect(WS_EVENT_TYPES).toContain("schedule_deleted");
+  expect(WS_EVENT_TYPES).toContain("schedule_run_recorded");
   expect(decodeWsEvent(event)).toEqual(event);
   const withSchedules = { ...event, payload: { ...payload, schedules: [] } };
   expect(decodeWsEvent(withSchedules)).toEqual(withSchedules);

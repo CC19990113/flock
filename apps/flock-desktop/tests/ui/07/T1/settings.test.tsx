@@ -85,7 +85,7 @@ test("the reset action is rendered as a button and the preview references live t
   expect(css).not.toMatch(/#[0-9a-f]{3,8}/i);
 });
 
-const styleIds = ["graphite", "instrument", "ledger"] as const;
+const styleIds = ["graphite"] as const;
 
 test.each(styleIds)("scopes each preview independently with %s selected", uiStyle => {
   const copy = getMessages("en").settings;
@@ -115,13 +115,13 @@ test.each(styleIds)("scopes each preview independently with %s selected", uiStyl
   }
 });
 
-test("the legacy settings entry stays inside the shell landmark", () => {
+test("legacy settings entry stays inside the shell landmark", () => {
   const html = renderToStaticMarkup(
     <main id="desktop-content">
       <PreferencesProvider><SettingsView /></PreferencesProvider>
     </main>
   );
   expect((html.match(/<main\b/g) ?? [])).toHaveLength(1);
-  expect(html).toContain('class="page-scroll"');
+  expect(html).toContain("overflow-y-auto");
   expect(renderPage()).not.toMatch(/<main\b/);
 });

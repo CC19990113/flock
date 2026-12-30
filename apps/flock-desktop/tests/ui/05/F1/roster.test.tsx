@@ -85,7 +85,7 @@ describe("roster selection and unsaved changes", () => {
     expect(renderToStaticMarkup(<RosterView {...input} />)).toContain(peer.display_name);
     const fallback = renderToStaticMarkup(<RosterView {...input} peerId={second.id} />);
     expect(fallback).toContain('value="remote-2"');
-    expect(fallback).toMatch(/class="list-row active"[^>]*>[\s\S]*?Remote remote-2/);
+    expect(fallback).toMatch(/aria-current="true"[^>]*>[\s\S]*?Remote remote-2/);
     expect(fallback).not.toContain('value="remote-1"');
     expect(input.onSavePeer).not.toHaveBeenCalled();
     expect(input.onOpenHub).not.toHaveBeenCalled();

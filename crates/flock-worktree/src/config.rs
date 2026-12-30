@@ -81,7 +81,7 @@ pub(crate) fn real_dir(root: &Path, rel: &Path) -> Result<bool> {
     for part in rel {
         path.push(part);
         match path.symlink_metadata() {
-            Ok(meta) if meta.is_dir() => {}
+            Ok(meta) if meta.is_dir() && !crate::cow::is_link_or_junction(&meta) => {}
             Ok(_) => return Ok(false),
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
             Err(e) => return Err(e.into()),

@@ -5,6 +5,7 @@ import { api } from "../../api";
 import type { Controller } from "../../app/controller";
 import { routes } from "../../app/routes";
 import * as ui from "../../components/ui";
+import * as shadcnButton from "@/components/ui/button";
 import { decodeWsEvent } from "../../runtime/decode";
 import { assertMessageParity } from "../../runtime/locale";
 import type { ScheduledTask, ScheduleRunRecord, SessionRef } from "../../types";
@@ -294,7 +295,7 @@ describe("schedules page", () => {
 
   it("jumps to the latest room for a per-run task even when it still carries an old binding", () => {
     const onOpenRoom = vi.fn();
-    const buttons = vi.spyOn(ui, "Button");
+    const buttons = vi.spyOn(shadcnButton, "Button");
     renderPage({ schedules: [{ ...schedule, room_mode: "new_room_per_run", last_room_id: "latest" }],
       onOpenRoom, scheduleRunsById: {} });
     const open = buttons.mock.calls.find(([props]) => /打开房间|Open room/.test(String(props.children)));
@@ -303,7 +304,7 @@ describe("schedules page", () => {
   });
 
   it("wires the selected task and both room jumps through the registered route", () => {
-    const buttons = vi.spyOn(ui, "Button");
+    const buttons = vi.spyOn(shadcnButton, "Button");
     const navigate = vi.fn();
     const handleRunScheduleNow = vi.fn().mockResolvedValue(undefined);
     const model = { ...pageProps(), navigate, handleRunScheduleNow } as unknown as Controller;

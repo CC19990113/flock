@@ -1,54 +1,179 @@
 import React, { useMemo, useState } from "react";
-import { AlertTriangle, FileCode2, FolderSearch, Link2, Lock, RotateCcw, Search, Sparkles, Trash2 } from "lucide-react";
-import { formatDateTime } from "../api";
-import { getHarnessMeta } from "../harnesses";
-import { fmt } from "../i18n";
-import { usePreferences } from "../PreferencesContext";
-import type { ManagedSkill } from "../types";
 import {
-  formatSourceHarnessLabel, isExternalSourceHarness, PeerToggleMatrix, selectAssetRows,
+  AlertTriangle,
+  FileCode2,
+  FolderSearch,
+  Link2,
+  Lock,
+  RotateCcw,
+  Search,
+  Sparkles,
+  Trash2,
+  X,
+} from "lucide-react";
+import { formatDateTime } from "../api";
+import {
+  formatSourceHarnessLabel,
+  isExternalSourceHarness,
+  selectAssetRows,
 } from "../features/assets/catalog/view";
-import { SkillsWorkspace, type SkillCatalogProps } from "../features/skills/SkillsWorkspace";
-import { adoptSkill, editSkill, switchPeer } from "../features/skills/model/changes";
-import { PeerAvatar, UiTooltip } from "./ui";
+import { catalogMessages } from "../features/assets/catalog/view/messages";
+import {
+  SkillsWorkspace,
+  type SkillCatalogProps,
+} from "../features/skills/SkillsWorkspace";
+import {
+  adoptSkill,
+  editSkill,
+  switchPeer,
+} from "../features/skills/model/changes";
+import { getHarnessMeta, getHarnessShortLabel } from "../harnesses";
+import { fmt, type Messages } from "../i18n";
+import { cn } from "@/lib/utils";
+import { usePreferences } from "../PreferencesContext";
+import { ASSET_PEERS, type ManagedSkill } from "../types";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  Card,
+  CardContent,
+  CardFooter,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
+import { Separator } from "@/components/ui/separator";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from "@/components/ui/Tooltip";
+import { PeerAvatar } from "./ui/PeerIdentity";
 
 interface SkillsViewProps {
   online: boolean;
   peerAvatars?: Record<string, string>;
 }
 
+type FilterMode = "all" | "managed" | "unmanaged";
+
 function shortHash(hash: string): string {
   if (!hash) return "—";
   return hash.length > 10 ? hash.slice(0, 10) : hash;
 }
 
-// Keep the original card and ledger renderers available until operations retires.
-// Reads, editor drafts and guarded writes are shared with the new page.
-export const SkillsView: React.FC<SkillsViewProps> = props => (
-  <SkillsWorkspace {...props} className="page-scroll" Catalog={LegacyLibrary} />
+export const SkillsView: React.FC<SkillsViewProps> = (props) => (
+  <SkillsWorkspace
+    {...props}
+    className="mx-auto flex w-full max-w-5xl flex-1 flex-col gap-5 px-5 py-5 sm:px-6"
+    Catalog={SkillsCatalogView}
+  />
 );
 
-function LegacyLibrary({ overview, disabled, open, peerAvatars }: SkillCatalogProps) {
-  const { preferences, resolvedLocale: locale, t } = usePreferences();
-  const uiStyle = preferences.uiStyle;
+/**
+ * Authorization pill matrix for Skills.
+ * Active pills are strictly distinguished by primary highlight + aria-pressed="true"
+ * (never a checkmark icon). Inactive pills stay in a low-saturation ghost style.
+ */
+function SkillPeerMatrix({
+  t,
+  enabledPeers,
+  peerAvatars,
+  disabled,
+  onToggle,
+}: {
+  t: Messages;
+  enabledPeers: string[];
+  peerAvatars?: Record<string, string>;
+  disabled: boolean;
+  onToggle: (peerId: string) => void;
+}) {
+  return (
+    <div
+      className="flex flex-wrap gap-1.5"
+      role="group"
+      aria-label={t.skills.peerAccessLabel}
+    >
+      {ASSET_PEERS.map((peerId) => {
+        const meta = getHarnessMeta(peerId);
+        const label = getHarnessShortLabel(t, peerId);
+        const active = enabledPeers.includes(peerId);
+        const avatarUrl = peerAvatars?.[peerId] ?? peerAvatars?.[meta.target];
+        return (
+          <button
+            key={peerId}
+            type="button"
+            disabled={disabled}
+            aria-pressed={active}
+            onClick={() => onToggle(peerId)}
+            className={cn(
+              "inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium transition-colors outline-none select-none cursor-pointer",
+              "focus-visible:ring-2 focus-visible:ring-ring/50",
+              "disabled:cursor-not-allowed disabled:opacity-50",
+              active
+                ? "border-primary/80 bg-primary text-primary-foreground shadow-xs hover:bg-primary-hover"
+                : "border-border bg-transparent text-muted-foreground hover:border-primary/35 hover:bg-secondary/70 hover:text-foreground"
+            )}
+          >
+            <span
+              className="inline-flex shrink-0 items-center justify-center overflow-hidden rounded-full"
+              aria-hidden="true"
+            >
+              <PeerAvatar
+                peerId={peerId}
+                harnessKind={meta.kind}
+                avatarUrl={avatarUrl}
+                size={15}
+              />
+            </span>
+            <span className="truncate">{label}</span>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+function SkillsCatalogView({
+  overview,
+  disabled,
+  open,
+  peerAvatars,
+}: SkillCatalogProps) {
+  const { resolvedLocale: locale, t } = usePreferences();
+  const zh = locale === "zh-CN";
+  const cm = catalogMessages[locale];
   const { managed, discovered } = overview;
   const [query, setQuery] = useState("");
-  const [filterMode, setFilterMode] = useState<"all" | "managed" | "unmanaged">("all");
-  const rows = selectAssetRows({ kind: "skill", overview }, { query, status: filterMode });
-  const filteredManaged = rows.flatMap(row => row.kind === "skill" && row.managed ? [row.data] : []);
-  const filteredDiscovered = rows.flatMap(row => row.kind === "skill" && !row.managed ? [row.data] : []);
+  const [filterMode, setFilterMode] = useState<FilterMode>("all");
+
+  const rows = useMemo(
+    () => selectAssetRows({ kind: "skill", overview }, { query, status: filterMode }),
+    [overview, query, filterMode]
+  );
+  const filteredManaged = useMemo(
+    () =>
+      rows.flatMap((row) =>
+        row.kind === "skill" && row.managed ? [row.data] : []
+      ),
+    [rows]
+  );
+  const filteredDiscovered = useMemo(
+    () =>
+      rows.flatMap((row) =>
+        row.kind === "skill" && !row.managed ? [row.data] : []
+      ),
+    [rows]
+  );
+
   const showManagedSection = filterMode !== "unmanaged";
   const showDiscoveredSection = filterMode !== "managed";
+  const hasActiveFilter = query.trim().length > 0 || filterMode !== "all";
 
-  const totalDistributedLinks = useMemo(
-    () => managed.reduce((sum, sk) => sum + sk.enabled_peers.length, 0),
-    [managed]
-  );
-
-  const conflictCount = useMemo(
-    () => discovered.filter((g) => g.has_conflict).length,
-    [discovered]
-  );
+  const clearFilters = () => {
+    setQuery("");
+    setFilterMode("all");
+  };
 
   const renderManagedBadges = (sk: ManagedSkill) => {
     const fileLabel =
@@ -56,252 +181,210 @@ function LegacyLibrary({ overview, disabled, open, peerAvatars }: SkillCatalogPr
         ? fmt(t.skills.fileCountSingular, { count: sk.file_count })
         : fmt(t.skills.fileCount, { count: sk.file_count });
     return (
-      <div className="harness-badges">
-        <span className="pill blue">{fileLabel}</span>
+      <div className="flex flex-wrap items-center gap-1.5">
+        <Badge
+          variant="outline"
+          className="border-primary/25 bg-primary/10 text-primary dark:text-indigo-300"
+        >
+          {fileLabel}
+        </Badge>
         {sk.stashed_harnesses.length > 0 && (
-          <span className="pill slate">
+          <Badge variant="outline" className="text-muted-foreground">
             {fmt(t.skills.stashedBadge, { count: sk.stashed_harnesses.length })}
-          </span>
+          </Badge>
         )}
       </div>
     );
   };
 
-  const renderManagedActions = (sk: ManagedSkill) => (
-    <div className="asset-card-actions">
-      <button
-        type="button"
-        className="btn btn-sm"
-        disabled={disabled}
-        onClick={() => open(editSkill(sk))}
-      >
-        <FileCode2 size={12} />
-        {t.skills.editSkillMd}
-      </button>
-      {sk.stashed_harnesses.length > 0 && (
-        <button
-          type="button"
-          className="btn btn-sm"
-          disabled={disabled}
-          onClick={() => open({ kind: "rollback", id: sk.id })}
-        >
-          <RotateCcw size={12} />
-          {t.skills.rollback}
-        </button>
-      )}
-      <button
-        type="button"
-        className="btn btn-danger btn-sm"
-        disabled={disabled}
-        onClick={() => open({ kind: "delete", id: sk.id })}
-      >
-        <Trash2 size={12} />
-        {t.skills.deleteBtn}
-      </button>
-    </div>
-  );
-
   return (
-    <>
-      {/* Ledger KPI Strip */}
-      {uiStyle === "ledger" && (
-        <div className="ledger-kpi-strip">
-          <div className="ledger-kpi-cell">
-            <div className="ledger-kpi-num">{String(managed.length).padStart(2, "0")}</div>
-            <div className="ledger-kpi-label">{t.skills.kpiManaged}</div>
-          </div>
-          <div className="ledger-kpi-cell">
-            <div className="ledger-kpi-num is-live">
-              {String(totalDistributedLinks).padStart(2, "0")}
-            </div>
-            <div className="ledger-kpi-label">{t.skills.kpiDistributed}</div>
-          </div>
-          <div className="ledger-kpi-cell">
-            <div className="ledger-kpi-num">{String(discovered.length).padStart(2, "0")}</div>
-            <div className="ledger-kpi-label">{t.skills.kpiDiscovered}</div>
-          </div>
-          <div className="ledger-kpi-cell">
-            <div className="ledger-kpi-num">{String(conflictCount).padStart(2, "0")}</div>
-            <div className="ledger-kpi-label">{t.skills.kpiConflicts}</div>
-          </div>
+    <div className="space-y-6">
+      {/* Filter segments + Search */}
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div
+          className="inline-flex w-fit items-center gap-1 rounded-lg border border-border bg-secondary/50 p-1"
+          role="group"
+          aria-label={t.skills.headerTitle}
+        >
+          {(
+            [
+              ["all", t.skills.filterAll, managed.length + discovered.length],
+              ["managed", t.skills.filterManaged, managed.length],
+              ["unmanaged", t.skills.filterUnmanaged, discovered.length],
+            ] as const
+          ).map(([status, label, count]) => {
+            const active = filterMode === status;
+            return (
+              <button
+                key={status}
+                type="button"
+                aria-pressed={active}
+                onClick={() => setFilterMode(status)}
+                className={cn(
+                  "cursor-pointer rounded-md px-2.5 py-1 text-xs font-medium tabular-nums transition-colors outline-none",
+                  "focus-visible:ring-2 focus-visible:ring-ring/50",
+                  active
+                    ? "bg-card text-foreground shadow-xs"
+                    : "text-muted-foreground hover:text-foreground"
+                )}
+              >
+                {fmt(label, { count })}
+              </button>
+            );
+          })}
         </div>
-      )}
 
-      <div className="harness-toolbar-actions">
-        <div className="harness-segmented" role="group" aria-label={t.skills.headerTitle}>
-          {(["all", "managed", "unmanaged"] as const).map(status => (
-            <button key={status} type="button" className={`harness-seg-btn ${filterMode === status ? "active" : ""}`}
-              aria-pressed={filterMode === status} onClick={() => setFilterMode(status)}>
-              {status === "all" ? fmt(t.skills.filterAll, { count: managed.length + discovered.length })
-                : status === "managed" ? fmt(t.skills.filterManaged, { count: managed.length })
-                : fmt(t.skills.filterUnmanaged, { count: discovered.length })}
+        <div className="relative w-full sm:w-72">
+          <Search
+            className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground"
+            aria-hidden="true"
+          />
+          <Input
+            type="search"
+            value={query}
+            aria-label={t.skills.searchPlaceholder}
+            placeholder={t.skills.searchPlaceholder}
+            onChange={(event) => setQuery(event.target.value)}
+            className="h-8 bg-card pl-8 pr-8 text-xs"
+          />
+          {query && (
+            <button
+              type="button"
+              aria-label={cm.clear}
+              onClick={() => setQuery("")}
+              className="absolute top-1/2 right-2 -translate-y-1/2 cursor-pointer rounded p-0.5 text-muted-foreground hover:text-foreground"
+            >
+              <X className="size-3.5" aria-hidden="true" />
             </button>
-          ))}
-        </div>
-        <div className="asset-search-wrap">
-          <Search size={13} className="asset-search-icon" aria-hidden />
-          <input type="search" className="input asset-search-input" aria-label={t.skills.searchPlaceholder}
-            placeholder={t.skills.searchPlaceholder} value={query} onChange={event => setQuery(event.target.value)} />
+          )}
         </div>
       </div>
 
       {/* Section 1: Managed Skills Library */}
       {showManagedSection && (
-        <section className="asset-section">
-          <div className="asset-section-title">
-            <Sparkles size={15} />
-            <span>{fmt(t.skills.managedHeading, { count: filteredManaged.length })}</span>
+        <section className="space-y-3">
+          <div className="flex items-center gap-2 text-xs font-semibold text-foreground">
+            <Sparkles className="size-3.5 text-muted-foreground" aria-hidden="true" />
+            <span>
+              {fmt(t.skills.managedHeading, { count: filteredManaged.length })}
+            </span>
           </div>
 
           {filteredManaged.length === 0 ? (
-            <div className="card empty-state" style={{ padding: "28px 20px" }}>
-              <div style={{ fontWeight: 650, fontSize: "var(--text-md)", color: "var(--text-primary)" }}>
-                {t.skills.managedEmptyTitle}
-              </div>
-              <div style={{ fontSize: "var(--text-base)" }}>{t.skills.managedEmptyDesc}</div>
-            </div>
-          ) : uiStyle === "ledger" ? (
-            <div className="ledger-table">
-              <div className="asset-ledger-head">
-                <span>{t.skills.colSkill}</span>
-                <span>{t.skills.colMeta}</span>
-                <span>{t.skills.colPeersMatrix}</span>
-                <span style={{ textAlign: "right" }}>{t.skills.colActions}</span>
-              </div>
-              {filteredManaged.map((sk) => (
-                <div key={sk.id} className="asset-ledger-row">
-                  <div style={{ minWidth: 0 }}>
-                    <div style={{ fontWeight: 650, fontSize: "var(--text-md)" }}>
-                      {sk.name || sk.id}
-                    </div>
-                    {sk.name && sk.name !== sk.id && (
-                      <div className="mono" style={{ color: "var(--text-muted)" }}>
-                        {sk.id}
-                      </div>
-                    )}
-                  </div>
-
-                  <div style={{ display: "flex", flexDirection: "column", gap: 6, minWidth: 0 }}>
-                    {renderManagedBadges(sk)}
-                    {sk.source_origin && (
-                      <div className="mono" style={{ color: "var(--text-muted)", overflowWrap: "anywhere" }}>
-                        {fmt(t.skills.sourceOriginLabel, { origin: sk.source_origin })}
-                      </div>
-                    )}
-                    {sk.updated_at > 0 && (
-                      <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                        {formatDateTime(sk.updated_at, locale)}
-                      </div>
-                    )}
-                  </div>
-
-                  <div>
-                    <PeerToggleMatrix
-                      t={t}
-                      compact
-                      enabledPeers={sk.enabled_peers}
-                      peerAvatars={peerAvatars}
-                      disabled={disabled}
-                      onToggle={(peerId) =>
-                        open(switchPeer(sk, peerId))
-                      }
-                    />
-                  </div>
-
-                  <div className="asset-ledger-actions">{renderManagedActions(sk)}</div>
+            <Card className="border-dashed bg-card/60">
+              <CardContent className="flex flex-col items-center justify-center gap-2 py-10 text-center">
+                <Sparkles className="size-6 text-muted-foreground/60" aria-hidden="true" />
+                <div className="text-sm font-medium text-foreground">
+                  {hasActiveFilter ? cm.noMatch : t.skills.managedEmptyTitle}
                 </div>
-              ))}
-            </div>
-          ) : uiStyle === "instrument" ? (
-            <div className="harness-matrix-instrument">
+                <p className="max-w-md text-xs text-muted-foreground">
+                  {hasActiveFilter
+                    ? zh
+                      ? "没有匹配的已托管技能，试试调整关键词或清除筛选。"
+                      : "No managed skills match your current search or filter."
+                    : t.skills.managedEmptyDesc}
+                </p>
+                {hasActiveFilter && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={clearFilters}
+                    className="mt-1"
+                  >
+                    {cm.clear}
+                  </Button>
+                )}
+              </CardContent>
+            </Card>
+          ) : (
+            <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
               {filteredManaged.map((sk) => (
-                <article key={sk.id} className="inst-card">
-                  <div className="inst-head">
-                    <div style={{ minWidth: 0 }}>
-                      <div style={{ fontWeight: 650, fontSize: "var(--text-md)" }}>
-                        {sk.name || sk.id}
+                <Card key={sk.id} className="bg-card">
+                  <CardHeader className="gap-2 pb-3">
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div className="min-w-0 space-y-0.5">
+                        <CardTitle className="truncate text-sm">
+                          {sk.name || sk.id}
+                        </CardTitle>
+                        {sk.name && sk.name !== sk.id && (
+                          <code className="block truncate font-mono text-[11px] text-muted-foreground">
+                            {sk.id}
+                          </code>
+                        )}
                       </div>
-                      {sk.name && sk.name !== sk.id && (
-                        <div className="mono" style={{ color: "var(--text-muted)", marginTop: 2 }}>
-                          {sk.id}
-                        </div>
-                      )}
+                      {renderManagedBadges(sk)}
                     </div>
-                    {renderManagedBadges(sk)}
-                  </div>
+                  </CardHeader>
 
-                  <div className="kv-table">
-                    {sk.source_origin && (
-                      <div className="mono" style={{ color: "var(--text-muted)", overflowWrap: "anywhere" }}>
-                        {fmt(t.skills.sourceOriginLabel, { origin: sk.source_origin })}
+                  <CardContent className="flex flex-1 flex-col gap-3.5 pb-3">
+                    {(sk.source_origin || sk.updated_at > 0) && (
+                      <div className="space-y-1">
+                        {sk.source_origin && (
+                          <div className="rounded-lg bg-muted/60 px-3 py-2">
+                            <code className="block break-all font-mono text-[11px] text-muted-foreground">
+                              {fmt(t.skills.sourceOriginLabel, {
+                                origin: sk.source_origin,
+                              })}
+                            </code>
+                          </div>
+                        )}
+                        {sk.updated_at > 0 && (
+                          <div className="text-[11px] text-muted-foreground">
+                            {formatDateTime(sk.updated_at, locale)}
+                          </div>
+                        )}
                       </div>
                     )}
-                    <div className="asset-matrix-block">
-                      <span className="kv-key">{t.skills.peerAccessLabel}</span>
-                      <PeerToggleMatrix
+
+                    <Separator />
+
+                    <div className="space-y-2">
+                      <span className="block text-[11px] font-medium text-muted-foreground">
+                        {t.skills.peerAccessLabel}
+                      </span>
+                      <SkillPeerMatrix
                         t={t}
-                        compact
                         enabledPeers={sk.enabled_peers}
                         peerAvatars={peerAvatars}
                         disabled={disabled}
-                        onToggle={(peerId) =>
-                          open(switchPeer(sk, peerId))
-                        }
+                        onToggle={(peerId) => open(switchPeer(sk, peerId))}
                       />
                     </div>
-                  </div>
+                  </CardContent>
 
-                  <div className="inst-foot">{renderManagedActions(sk)}</div>
-                </article>
-              ))}
-            </div>
-          ) : (
-            <div className="harness-matrix-graphite">
-              {filteredManaged.map((sk) => (
-                <article key={sk.id} className="card graphite-card">
-                  <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 10 }}>
-                    <div style={{ minWidth: 0 }}>
-                      <div style={{ fontWeight: 650, fontSize: "var(--text-md)" }}>
-                        {sk.name || sk.id}
-                      </div>
-                      {sk.name && sk.name !== sk.id && (
-                        <div className="mono" style={{ color: "var(--text-muted)", marginTop: 2 }}>
-                          {sk.id}
-                        </div>
-                      )}
-                    </div>
-                    {renderManagedBadges(sk)}
-                  </div>
-
-                  {sk.source_origin && (
-                    <div className="path-well">
-                      <div
-                        className="mono"
-                        style={{
-                          color: "var(--text-muted)",
-                          overflowWrap: "anywhere",
-                        }}
-                      >
-                        {fmt(t.skills.sourceOriginLabel, { origin: sk.source_origin })}
-                      </div>
-                    </div>
-                  )}
-
-                  <div className="asset-matrix-block">
-                    <span className="field-label">{t.skills.peerAccessLabel}</span>
-                    <PeerToggleMatrix
-                      t={t}
-                      enabledPeers={sk.enabled_peers}
-                      peerAvatars={peerAvatars}
+                  <CardFooter className="mt-auto justify-end gap-2 py-2.5">
+                    <Button
+                      variant="outline"
+                      size="sm"
                       disabled={disabled}
-                      onToggle={(peerId) =>
-                        open(switchPeer(sk, peerId))
-                      }
-                    />
-                  </div>
-
-                  <div className="graphite-foot">{renderManagedActions(sk)}</div>
-                </article>
+                      onClick={() => open(editSkill(sk))}
+                    >
+                      <FileCode2 className="size-3.5" aria-hidden="true" />
+                      {t.skills.editSkillMd}
+                    </Button>
+                    {sk.stashed_harnesses.length > 0 && (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={disabled}
+                        onClick={() => open({ kind: "rollback", id: sk.id })}
+                      >
+                        <RotateCcw className="size-3.5" aria-hidden="true" />
+                        {t.skills.rollback}
+                      </Button>
+                    )}
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      disabled={disabled}
+                      onClick={() => open({ kind: "delete", id: sk.id })}
+                      className="text-destructive hover:bg-destructive/10 hover:text-destructive"
+                    >
+                      <Trash2 className="size-3.5" aria-hidden="true" />
+                      {t.skills.deleteBtn}
+                    </Button>
+                  </CardFooter>
+                </Card>
               ))}
             </div>
           )}
@@ -310,186 +393,222 @@ function LegacyLibrary({ overview, disabled, open, peerAvatars }: SkillCatalogPr
 
       {/* Section 2: Discovered Unmanaged Skills */}
       {showDiscoveredSection && (
-        <section className="asset-section">
-          <div className="asset-section-title">
-            <Search size={15} />
+        <section className="space-y-3">
+          <div className="flex items-center gap-2 text-xs font-semibold text-foreground">
+            <Search className="size-3.5 text-muted-foreground" aria-hidden="true" />
             <span>
-              {fmt(t.skills.discoveredHeading, { count: filteredDiscovered.length })}
+              {fmt(t.skills.discoveredHeading, {
+                count: filteredDiscovered.length,
+              })}
             </span>
           </div>
 
           {filteredDiscovered.length === 0 ? (
-            <div className="card empty-state" style={{ padding: "24px 20px" }}>
-              <div style={{ fontWeight: 650, fontSize: "var(--text-md)", color: "var(--text-primary)" }}>
-                {t.skills.discoveredEmptyTitle}
-              </div>
-              <div style={{ fontSize: "var(--text-base)" }}>{t.skills.discoveredEmptyDesc}</div>
-            </div>
+            <Card className="border-dashed bg-card/60">
+              <CardContent className="flex flex-col items-center justify-center gap-2 py-8 text-center">
+                <Search className="size-5 text-muted-foreground/60" aria-hidden="true" />
+                <div className="text-sm font-medium text-foreground">
+                  {hasActiveFilter ? cm.noMatch : t.skills.discoveredEmptyTitle}
+                </div>
+                <p className="max-w-md text-xs text-muted-foreground">
+                  {hasActiveFilter
+                    ? zh
+                      ? "没有匹配的待接管技能。"
+                      : "No discovered skills match your current search or filter."
+                    : t.skills.discoveredEmptyDesc}
+                </p>
+                {hasActiveFilter && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={clearFilters}
+                    className="mt-1"
+                  >
+                    {cm.clear}
+                  </Button>
+                )}
+              </CardContent>
+            </Card>
           ) : (
-            <div
-              className={
-                uiStyle === "instrument"
-                  ? "harness-matrix-instrument"
-                  : uiStyle === "graphite"
-                    ? "harness-matrix-graphite"
-                    : "asset-discovered-stack"
-              }
-            >
+            <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
               {filteredDiscovered.map((group) => (
-                <article
-                  key={group.id}
-                  className={
-                    uiStyle === "instrument" ? "inst-card" : "card graphite-card"
-                  }
-                >
-                  <div
-                    className={uiStyle === "instrument" ? "inst-head" : ""}
-                    style={
-                      uiStyle === "instrument"
-                        ? undefined
-                        : {
-                            display: "flex",
-                            alignItems: "flex-start",
-                            justifyContent: "space-between",
-                            gap: 10,
-                          }
-                    }
-                  >
-                    <div style={{ fontWeight: 650, fontSize: "var(--text-md)" }}>
-                      {group.id}
-                    </div>
-                    <div className="harness-badges">
-                      {group.has_conflict && (
-                        <span className="pill amber">
-                          <AlertTriangle size={11} />
-                          {t.skills.conflictBadge}
-                        </span>
-                      )}
-                      {group.locked && (
-                        <UiTooltip content={group.lock_reason ?? undefined} side="top">
-                          <span className="pill slate">
-                            <Lock size={11} />
-                            {t.skills.lockedBadge}
-                          </span>
-                        </UiTooltip>
-                      )}
-                    </div>
-                  </div>
-
-                  <div
-                    className={uiStyle === "instrument" ? "kv-table" : ""}
-                    style={{ display: "flex", flexDirection: "column", gap: 8, flex: 1 }}
-                  >
-                    {group.lock_reason && group.locked && (
-                      <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                        {group.lock_reason}
+                <Card key={group.id} className="bg-card">
+                  <CardHeader className="gap-2 pb-3">
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <CardTitle className="truncate font-mono text-sm">
+                        {group.id}
+                      </CardTitle>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {group.has_conflict && (
+                          <Badge variant="warning">
+                            <AlertTriangle className="size-3" aria-hidden="true" />
+                            {t.skills.conflictBadge}
+                          </Badge>
+                        )}
+                        {group.locked && (
+                          <Tooltip>
+                            <TooltipTrigger asChild>
+                              <Badge variant="outline" className="text-muted-foreground">
+                                <Lock className="size-3" aria-hidden="true" />
+                                {t.skills.lockedBadge}
+                              </Badge>
+                            </TooltipTrigger>
+                            {group.lock_reason && (
+                              <TooltipContent side="top">
+                                {group.lock_reason}
+                              </TooltipContent>
+                            )}
+                          </Tooltip>
+                        )}
                       </div>
+                    </div>
+                    {group.locked && group.lock_reason && (
+                      <p className="text-xs text-muted-foreground">
+                        {group.lock_reason}
+                      </p>
                     )}
+                  </CardHeader>
 
-                    <div className="asset-instance-list">
+                  <CardContent className="flex flex-1 flex-col gap-3 pb-3">
+                    <div className="divide-y divide-border rounded-lg bg-muted/45">
                       {group.instances.map((inst, idx) => {
                         const meta = getHarnessMeta(inst.harness);
                         const fileLabel =
                           inst.file_count === 1
-                            ? fmt(t.skills.fileCountSingular, { count: inst.file_count })
-                            : fmt(t.skills.fileCount, { count: inst.file_count });
+                            ? fmt(t.skills.fileCountSingular, {
+                                count: inst.file_count,
+                              })
+                            : fmt(t.skills.fileCount, {
+                                count: inst.file_count,
+                              });
                         return (
                           <div
                             key={`${inst.harness}-${inst.path}-${idx}`}
-                            className="asset-instance-item"
+                            className="space-y-1 px-3 py-2.5"
                           >
-                            <div className="asset-instance-top">
-                              <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0, flexWrap: "wrap" }}>
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                                 {isExternalSourceHarness(inst.harness) ? (
-                                  <FolderSearch size={16} style={{ flexShrink: 0, color: "var(--accent-primary)" }} />
-                                ) : (
-                                  <PeerAvatar
-                                    peerId={inst.harness}
-                                    harnessKind={meta.kind}
-                                    avatarUrl={peerAvatars?.[meta.defaultPeerId]}
-                                    size={18}
+                                  <FolderSearch
+                                    className="size-4 shrink-0 text-primary"
+                                    aria-hidden="true"
                                   />
+                                ) : (
+                                  <span
+                                    className="inline-flex shrink-0 items-center justify-center overflow-hidden rounded-full"
+                                    aria-hidden="true"
+                                  >
+                                    <PeerAvatar
+                                      peerId={inst.harness}
+                                      harnessKind={meta.kind}
+                                      avatarUrl={peerAvatars?.[meta.defaultPeerId]}
+                                      size={18}
+                                    />
+                                  </span>
                                 )}
-                                <span style={{ fontWeight: 600, fontSize: "var(--text-sm)" }}>
+                                <span className="text-xs font-medium text-foreground">
                                   {formatSourceHarnessLabel(t, inst.harness)}
                                 </span>
-                                <span className="pill blue">{fileLabel}</span>
-                                <span className="pill slate mono">
+                                <Badge
+                                  variant="outline"
+                                  className="border-primary/25 bg-primary/10 text-primary dark:text-indigo-300"
+                                >
+                                  {fileLabel}
+                                </Badge>
+                                <Badge variant="secondary" className="font-mono">
                                   {fmt(t.skills.hashLabel, {
                                     hash: shortHash(inst.content_hash),
                                   })}
-                                </span>
+                                </Badge>
                               </div>
-                              <div style={{ display: "flex", gap: 4, flexWrap: "wrap", maxWidth: "100%", minWidth: 0 }}>
+
+                              <div className="flex max-w-full flex-wrap items-center gap-1">
                                 {inst.is_symlink && inst.symlink_target && (
-                                  <UiTooltip content={inst.symlink_target} side="top">
-                                    <span className="pill teal mono asset-symlink-pill">
-                                      <Link2 size={10} />
-                                      <span className="asset-symlink-text">
-                                        {fmt(t.skills.symlinkBadge, {
-                                          target: inst.symlink_target,
-                                        })}
-                                      </span>
-                                    </span>
-                                  </UiTooltip>
+                                  <Tooltip>
+                                    <TooltipTrigger asChild>
+                                      <Badge
+                                        variant="outline"
+                                        className="max-w-[200px] truncate border-teal-500/25 bg-teal-500/10 font-mono text-teal-700 dark:text-teal-300"
+                                      >
+                                        <Link2 className="size-2.5 shrink-0" aria-hidden="true" />
+                                        <span className="truncate">
+                                          {fmt(t.skills.symlinkBadge, {
+                                            target: inst.symlink_target,
+                                          })}
+                                        </span>
+                                      </Badge>
+                                    </TooltipTrigger>
+                                    <TooltipContent side="top">
+                                      {inst.symlink_target}
+                                    </TooltipContent>
+                                  </Tooltip>
                                 )}
                                 {!inst.takeover_supported && (
-                                  <span className="pill slate">{t.skills.readOnlyBadge}</span>
+                                  <Badge variant="secondary">
+                                    {t.skills.readOnlyBadge}
+                                  </Badge>
                                 )}
                                 {inst.locked && (
-                                  <UiTooltip content={inst.lock_reason ?? undefined} side="top">
-                                    <span className="pill slate">
-                                      <Lock size={10} />
-                                      {t.skills.lockedBadge}
-                                    </span>
-                                  </UiTooltip>
+                                  <Tooltip>
+                                    <TooltipTrigger asChild>
+                                      <Badge variant="outline">
+                                        <Lock className="size-2.5" aria-hidden="true" />
+                                        {t.skills.lockedBadge}
+                                      </Badge>
+                                    </TooltipTrigger>
+                                    {inst.lock_reason && (
+                                      <TooltipContent side="top">
+                                        {inst.lock_reason}
+                                      </TooltipContent>
+                                    )}
+                                  </Tooltip>
                                 )}
                               </div>
                             </div>
-                            <div
-                              className="mono"
-                              style={{ color: "var(--text-muted)", marginTop: 3, overflowWrap: "anywhere" }}
-                            >
+                            <code className="block break-all font-mono text-[11px] text-muted-foreground">
                               {inst.path}
-                            </div>
+                            </code>
                           </div>
                         );
                       })}
                     </div>
 
                     {group.diff_summary.length > 0 && (
-                      <div className={`asset-diff-callout ${group.has_conflict ? "conflict" : ""}`}>
+                      <div
+                        className={cn(
+                          "space-y-0.5 rounded-lg px-3 py-2 font-mono text-[11px]",
+                          group.has_conflict
+                            ? "bg-amber-500/10 text-amber-800 dark:text-amber-300"
+                            : "bg-muted/60 text-muted-foreground"
+                        )}
+                      >
                         {group.diff_summary.map((line, i) => (
-                          <div key={i} className="mono">
+                          <div key={i} className="break-words">
                             {line}
                           </div>
                         ))}
                       </div>
                     )}
-                  </div>
+                  </CardContent>
 
-                  <div
-                    className={
-                      uiStyle === "instrument" ? "inst-foot" : "graphite-foot"
-                    }
-                    style={{ display: "flex", justifyContent: "flex-end" }}
-                  >
-                    <button
-                      type="button"
-                      className="btn btn-primary btn-sm"
-                      disabled={disabled || group.locked || !group.instances.length}
+                  <CardFooter className="mt-auto justify-end py-2.5">
+                    <Button
+                      size="sm"
+                      disabled={
+                        disabled || group.locked || !group.instances.length
+                      }
                       onClick={() => open(adoptSkill(group))}
                     >
-                      <Sparkles size={12} />
+                      <Sparkles className="size-3.5" aria-hidden="true" />
                       {t.skills.adoptBtn}
-                    </button>
-                  </div>
-                </article>
+                    </Button>
+                  </CardFooter>
+                </Card>
               ))}
             </div>
           )}
         </section>
       )}
-    </>
+    </div>
   );
 }

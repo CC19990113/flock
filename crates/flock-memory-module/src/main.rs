@@ -1,0 +1,444 @@
+//! Standalone CLI and HTTP sidecar entrypoint for `flock-memory`.
+
+use clap::{Parser, Subcommand};
+use flock_memory_module::MODULE_VERSION;
+use flock_memory_module::server::{ServeConfig, serve};
+use flock_memory_module::vault::{
+    ConsolidateRequest, ContextQuery, VaultListQuery, VaultStore, VaultUpsertRequest,
+};
+use std::io::{self, Read};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "flock-memory",
+    version = MODULE_VERSION,
+    about = "Flock Memory v2 Markdown Vault CLI and loopback HTTP sidecar"
+)]
+struct Cli {
+    /// Override the Markdown Vault root directory (defaults to $FLOCK_HOME/memory or ~/.config/flock/memory).
+    #[arg(long, global = true, env = "FLOCK_MEMORY_DIR")]
+    memory_dir: Option<PathBuf>,
+
+    /// Optional SessionGraph SQLite index path (standalone CLI syncs only when provided and existing).
+    #[arg(long, global = true, env = "FLOCK_SESSIONGRAPH_DB")]
+    sessiongraph_db: Option<PathBuf>,
+
+    /// Override Flock home directory (defaults to $FLOCK_HOME or ~/.config/flock).
+    #[arg(long, global = true, env = "FLOCK_HOME")]
+    flock_home: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// List notes in the Markdown Vault.
+    List {
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long)]
+        scope: Option<String>,
+        #[arg(long = "type")]
+        kind: Option<String>,
+        #[arg(long)]
+        workspace: Option<String>,
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long)]
+        query: Option<String>,
+        #[arg(long)]
+        stale_only: bool,
+        #[arg(long)]
+        staleness_days: Option<u64>,
+        #[arg(long)]
+        offset: Option<usize>,
+        #[arg(long)]
+        limit: Option<usize>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Save (create or update) a note in the Markdown Vault.
+    Save {
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long)]
+        scope: String,
+        #[arg(long = "type")]
+        kind: String,
+        #[arg(long, default_value = "")]
+        title: String,
+        #[arg(long, alias = "body", conflicts_with = "stdin")]
+        content: Option<String>,
+        /// Read note content from stdin.
+        #[arg(long)]
+        stdin: bool,
+        #[arg(long)]
+        workspace: Option<String>,
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+        #[arg(long)]
+        draft: bool,
+        #[arg(long)]
+        staleness_days: Option<u64>,
+        #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Delete a note from the Markdown Vault.
+    Delete {
+        id: String,
+        #[arg(long)]
+        scope: Option<String>,
+        #[arg(long)]
+        workspace: Option<String>,
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Consolidate duplicate notes and compact MEMORY.md derived indexes.
+    Consolidate {
+        #[arg(long)]
+        scope: Option<String>,
+        #[arg(long = "type")]
+        kind: Option<String>,
+        #[arg(long)]
+        workspace: Option<String>,
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long)]
+        query: Option<String>,
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long)]
+        stale_only: bool,
+        #[arg(long)]
+        staleness_days: Option<u64>,
+        #[arg(long)]
+        prune_stale: bool,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Build bounded startup context from non-draft Vault notes.
+    Context {
+        #[arg(long)]
+        workspace: Option<String>,
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long)]
+        query: Option<String>,
+        #[arg(long)]
+        limit: Option<usize>,
+        #[arg(long)]
+        max_tokens: Option<usize>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run as a loopback-only authenticated HTTP sidecar managed by stdin EOF.
+    Serve {
+        /// Loopback port to bind (`0` chooses an ephemeral free port).
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+        /// Bearer token required on every request (or set FLOCK_MODULE_TOKEN).
+        #[arg(long, env = "FLOCK_MODULE_TOKEN")]
+        token: Option<String>,
+    },
+}
+
+fn default_flock_home() -> PathBuf {
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        return PathBuf::from(home).join(".config").join("flock");
+    }
+    PathBuf::from(".config").join("flock")
+}
+
+fn resolve_home(cli: &Cli) -> PathBuf {
+    cli.flock_home.clone().unwrap_or_else(default_flock_home)
+}
+
+fn resolve_memory_dir(cli: &Cli, home: &std::path::Path) -> PathBuf {
+    cli.memory_dir
+        .clone()
+        .unwrap_or_else(|| home.join("memory"))
+}
+
+fn cli_store(memory_dir: PathBuf, sessiongraph_db: Option<PathBuf>) -> VaultStore {
+    let sync_db = sessiongraph_db.filter(|p| p.exists());
+    VaultStore::with_root_and_index(memory_dir, sync_db)
+}
+
+fn print_json<T: serde::Serialize>(value: &T) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
+    println!("{text}");
+    Ok(())
+}
+
+fn run(cli: Cli) -> Result<(), String> {
+    let home = resolve_home(&cli);
+    let memory_dir = resolve_memory_dir(&cli, &home);
+    let sessiongraph_db = cli.sessiongraph_db;
+
+    match cli.command {
+        Commands::List {
+            id,
+            scope,
+            kind,
+            workspace,
+            agent,
+            query,
+            stale_only,
+            staleness_days,
+            offset,
+            limit,
+            json,
+        } => {
+            let store = cli_store(memory_dir, None);
+            let snap = store
+                .snapshot(&VaultListQuery {
+                    id,
+                    offset,
+                    scope,
+                    kind,
+                    workspace,
+                    agent,
+                    query,
+                    stale_only,
+                    staleness_days,
+                    limit,
+                })
+                .map_err(|e| e.to_string())?;
+            if json {
+                print_json(&snap)?;
+            } else if snap.notes.is_empty() {
+                println!("No vault notes found.");
+            } else {
+                for n in &snap.notes {
+                    let scope_label = match (&n.workspace, &n.agent) {
+                        (Some(ws), _) => format!("{}:{ws}", n.scope),
+                        (_, Some(ag)) => format!("{}:{ag}", n.scope),
+                        _ => n.scope.clone(),
+                    };
+                    let draft_flag = if n.draft { " [draft]" } else { "" };
+                    let stale_flag = if n.stale { " [stale]" } else { "" };
+                    let title = if n.title.is_empty() { &n.id } else { &n.title };
+                    println!(
+                        "{}\t{}\t{}\t{}{}{}",
+                        n.id, scope_label, n.kind, title, draft_flag, stale_flag
+                    );
+                }
+            }
+            Ok(())
+        }
+        Commands::Save {
+            id,
+            scope,
+            kind,
+            title,
+            content,
+            stdin,
+            workspace,
+            agent,
+            tags,
+            draft,
+            staleness_days,
+            if_match,
+            json,
+        } => {
+            let body = if stdin {
+                let mut buf = String::new();
+                io::stdin()
+                    .read_to_string(&mut buf)
+                    .map_err(|e| format!("failed to read stdin: {e}"))?;
+                buf
+            } else {
+                content.unwrap_or_default()
+            };
+            let req = VaultUpsertRequest {
+                id: id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+                scope,
+                kind,
+                title,
+                content: body,
+                workspace,
+                agent,
+                tags,
+                draft,
+                staleness_days,
+            };
+            let store = cli_store(memory_dir, sessiongraph_db);
+            let saved = store
+                .upsert_with_snapshot(req, if_match.as_deref())
+                .map_err(|e| e.to_string())?;
+            if json {
+                print_json(&saved)?;
+            } else {
+                println!("Saved {} (etag: {})", saved.note.id, saved.etag);
+                for w in &saved.warnings {
+                    eprintln!("warning: {w}");
+                }
+            }
+            Ok(())
+        }
+        Commands::Delete {
+            id,
+            scope,
+            workspace,
+            agent,
+            if_match,
+            json,
+        } => {
+            let selector = match (scope.as_deref(), workspace.as_deref(), agent.as_deref()) {
+                (None | Some("workspace"), Some(name), None) => Some(("workspace", Some(name))),
+                (None | Some("agent"), None, Some(name)) => Some(("agent", Some(name))),
+                (s, None, None) => s.map(|v| (v, None)),
+                _ => return Err("inconsistent vault scope selector".to_owned()),
+            };
+            let store = cli_store(memory_dir, sessiongraph_db);
+            let saved = store
+                .delete_with_snapshot(&id, selector, if_match.as_deref())
+                .map_err(|e| e.to_string())?;
+            if json {
+                print_json(&serde_json::json!({
+                    "deleted": true,
+                    "id": saved.note.id,
+                    "etag": saved.etag,
+                    "warnings": saved.warnings,
+                }))?;
+            } else {
+                println!("Deleted {} (etag: {})", saved.note.id, saved.etag);
+                for w in &saved.warnings {
+                    eprintln!("warning: {w}");
+                }
+            }
+            Ok(())
+        }
+        Commands::Consolidate {
+            scope,
+            kind,
+            workspace,
+            agent,
+            query,
+            id,
+            stale_only,
+            staleness_days,
+            prune_stale,
+            dry_run,
+            if_match,
+            json,
+        } => {
+            let req = ConsolidateRequest {
+                scope,
+                kind,
+                workspace,
+                agent,
+                query,
+                id,
+                stale_only,
+                staleness_days,
+                dry_run,
+                prune_stale,
+            };
+            let store = cli_store(memory_dir, sessiongraph_db);
+            let report = store
+                .consolidate_if_match(&req, if_match.as_deref())
+                .map_err(|e| e.to_string())?
+                .for_response();
+            if json {
+                print_json(&report)?;
+            } else {
+                let mode = if report.dry_run { "Dry run" } else { "Applied" };
+                println!(
+                    "{mode}: scanned={}, duplicates={}, removed={}, stale_removed={}, index={} lines/{} bytes",
+                    report.scanned,
+                    report.duplicates,
+                    report.removed,
+                    report.stale_removed,
+                    report.index_lines,
+                    report.index_bytes
+                );
+                for w in &report.warnings {
+                    eprintln!("warning: {w}");
+                }
+            }
+            Ok(())
+        }
+        Commands::Context {
+            workspace,
+            agent,
+            query,
+            limit,
+            max_tokens,
+            json,
+        } => {
+            let store = cli_store(memory_dir, None);
+            let ctx = store
+                .context(&ContextQuery {
+                    workspace,
+                    agent,
+                    query,
+                    limit,
+                    max_tokens,
+                })
+                .map_err(|e| e.to_string())?;
+            if json {
+                print_json(&ctx)?;
+            } else {
+                print!("{}", ctx.context);
+            }
+            Ok(())
+        }
+        Commands::Serve { port, token } => {
+            let token = token.unwrap_or_default();
+            if token.trim().is_empty() {
+                return Err(
+                    "missing bearer token: pass --token <token> or set FLOCK_MODULE_TOKEN"
+                        .to_owned(),
+                );
+            }
+            let db_path = sessiongraph_db.unwrap_or_else(|| home.join("sessiongraph.db"));
+            let cfg = ServeConfig {
+                port,
+                token,
+                flock_home: home,
+                memory_dir,
+                sessiongraph_db: db_path,
+            };
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| format!("failed to start tokio runtime: {e}"))?;
+            rt.block_on(serve(cfg))
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    tracing_subscriber::fmt()
+        .with_writer(io::stderr)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+        )
+        .init();
+
+    let cli = Cli::parse();
+    match run(cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("flock-memory: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
