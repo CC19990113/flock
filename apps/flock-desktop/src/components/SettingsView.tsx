@@ -43,8 +43,10 @@ import {
   updateMessages,
 } from "../features/settings/messages";
 import { useUpdateActions } from "../features/settings/useUpdateActions";
+import { DatabaseSection } from "../features/settings/DatabaseSection";
 import { fmt } from "../i18n";
 import { cn } from "@/lib/utils";
+import { StyleEditor } from "../features/settings/StyleEditor";
 import { usePreferences } from "../PreferencesContext";
 import {
   FONT_FAMILY_STACKS,
@@ -222,13 +224,16 @@ const MiniThemeCanvas: React.FC<{ variant: "light" | "dark" }> = ({
   return (
     <div
       className="flex h-full w-full overflow-hidden"
-      style={{ backgroundColor: p.bg }}
+      data-style-preview=""
+      data-ui-style="flock"
+      data-theme={variant}
+      style={{ backgroundColor: `var(--preview-canvas, ${p.bg})` }}
       aria-hidden="true"
     >
       <div
         className="flex w-[32%] flex-col gap-1.5 p-2"
         style={{
-          backgroundColor: p.sidebar,
+          backgroundColor: `var(--preview-sidebar, ${p.sidebar})`,
           borderRight: `1px solid ${p.lineSoft}`,
         }}
       >
@@ -263,7 +268,7 @@ const MiniThemeCanvas: React.FC<{ variant: "light" | "dark" }> = ({
         <div
           className="mt-0.5 rounded-md p-1.5"
           style={{
-            backgroundColor: p.card,
+            backgroundColor: `var(--preview-card, ${p.card})`,
             border: `1px solid ${p.lineSoft}`,
           }}
         >
@@ -283,13 +288,13 @@ const MiniThemeCanvas: React.FC<{ variant: "light" | "dark" }> = ({
         <div
           className="mt-auto flex items-center justify-end rounded-md px-1.5 py-1"
           style={{
-            backgroundColor: p.card,
+            backgroundColor: `var(--preview-card, ${p.card})`,
             border: `1px solid ${p.lineSoft}`,
           }}
         >
           <span
             className="h-2 w-5 rounded-sm"
-            style={{ backgroundColor: p.accent }}
+            style={{ backgroundColor: `var(--preview-accent, ${p.accent})` }}
           />
         </div>
       </div>
@@ -571,6 +576,8 @@ export const SettingsView: React.FC<SettingsPageProps> = (props) => {
           </div>
         </section>
 
+        <StyleEditor />
+
         {/* General */}
         <SettingsGroup title={copy.groupGeneral}>
           <SettingsRow
@@ -766,6 +773,8 @@ export const SettingsView: React.FC<SettingsPageProps> = (props) => {
             )}
           </SettingsRow>
         </SettingsGroup>
+
+        <DatabaseSection inDesktop={desktop} />
 
         {/* Version & Updates */}
         <SettingsGroup

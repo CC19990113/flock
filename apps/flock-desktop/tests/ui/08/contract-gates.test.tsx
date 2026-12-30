@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
 import { expect, test } from "vitest";
+import { expandDefaults } from "../../../styleDefaults";
 import { fmt, getMessages } from "../../../src/i18n";
 import { PreferencesProvider } from "../../../src/PreferencesContext";
 import { shellMessages } from "../../../src/app/shellMessages";
@@ -36,9 +37,9 @@ test("the public roster entry renders identities from the supplied local snapsho
 
 test("theme layers expose the shared semantic CSS variables", () => {
   const root = resolve("src");
-  const tokens = readFileSync(resolve(root, "styles/tokens.css"), "utf8");
-  const themes = readFileSync(resolve(root, "styles/themes.css"), "utf8");
-  const shadcn = readFileSync(resolve(root, "styles/shadcn.css"), "utf8");
+  const tokens = expandDefaults(readFileSync(resolve(root, "styles/tokens.css"), "utf8"));
+  const themes = expandDefaults(readFileSync(resolve(root, "styles/themes.css"), "utf8"));
+  const shadcn = expandDefaults(readFileSync(resolve(root, "styles/shadcn.css"), "utf8"));
   const entry = readFileSync(resolve(root, "styles.css"), "utf8");
   expect(entry).toContain("@layer theme, tokens, themes, base, primitives, components, utilities;");
   expect(entry).not.toContain("legacy.css");
@@ -168,7 +169,7 @@ test.each(["en", "zh-CN"] as const)("retrieval, sharing and sync feedback stay a
 });
 
 test("dual-theme shadcn.css replaces legacy.css and memory.css with clean tokens and scrollbars", () => {
-  const shadcn = readFileSync(resolve("src/styles/shadcn.css"), "utf8");
+  const shadcn = expandDefaults(readFileSync(resolve("src/styles/shadcn.css"), "utf8"));
   const base = readFileSync(resolve("src/styles/base.css"), "utf8");
   expect(shadcn).toContain("scrollbar-width: thin");
   expect(shadcn).toContain(".modal-backdrop");

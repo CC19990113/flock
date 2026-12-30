@@ -17,6 +17,7 @@ use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent, Wry};
 use tauri_plugin_notification::NotificationExt;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
+mod database;
 mod diagnostics;
 mod updater;
 
@@ -3328,6 +3329,14 @@ fn daemon_command(bin: &Path, addr: SocketAddr, home: &Path) -> Command {
         .env("FLOCK_ADDR", addr.to_string())
         .env("FLOCK_HOME", home)
         .stdin(Stdio::null());
+    // Preserve the distinction between a user override and the profile
+    // default on first Windows boot. The CLI resolves the same profile path.
+    #[cfg(windows)]
+    if std::env::var_os("FLOCK_HOME").is_none_or(|s| s.to_string_lossy().trim().is_empty())
+        && user_home_dir_fallback().is_some_and(|p| p.join(".config").join("flock") == home)
+    {
+        cmd.env_remove("FLOCK_HOME");
+    }
     cmd
 }
 
@@ -3871,6 +3880,8 @@ pub fn run() {
         .manage(DaemonChild::default())
         .invoke_handler(main_only(tauri::generate_handler![
             get_daemon_urls,
+            database::database_location,
+            database::choose_database_directory,
             diagnostics::local_timeline,
             diagnostics::clear_local_diagnostics,
             diagnostics::report_frontend,

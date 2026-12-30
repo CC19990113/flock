@@ -1,15 +1,17 @@
 ---
-title: Built-in MCP Tools Overview (14)
-description: "Categorized index of all 14 MCP tools exposed to connected harnesses, with release availability and permission gates."
+title: Built-in MCP Tools (16)
+description: "Find the right tool among the 16 declared by the v0.4.0 Hub. Check schedules, human approvals, module availability and permissions."
 ---
 
-Flock exposes communication, orchestration, memory, workspace isolation, and gateway proxying as standard MCP tools across every connected harness.
+Check online peers with `flock_roster` and pick a session with `flock_list_sessions`. Use `flock_send` for a message now, `flock_schedule` for later, and `flock_goal` for tasks with dependencies.
 
-<Aside type="note" title="14 Built-in Tools">
-  Stable release **`v0.4.0`** ships all **14** MCP tools, including **`flock_worktree`** for copy-on-write Git worktrees.
+<Aside title="Why does my client show fewer tools?">
+  The v0.4.0 Hub declares 16 tools. Its `tools/list` response includes `flock_memory` and `flock_worktree` only when their respective modules are enabled and ready. The Hub always lists `flock_sessiongraph`. Refresh the client’s tool list and check the permissions below before calling a tool.
 </Aside>
 
 ## Tool Index
+
+<div className="dp-tool-index">
 
 | Category | Tool | Gate / Mode | Purpose |
 | --- | --- | --- | --- |
@@ -19,17 +21,22 @@ Flock exposes communication, orchestration, memory, workspace isolation, and gat
 | **Messaging** | `flock_send` | Permission & hop gated | Non-blocking send to one or more peers (or `human`) |
 | **Messaging** | `flock_wait_inbox` | Long-poll 1–1800s | Unified wait for `goal_id`, `room_id` replies, or native `session_id` wakeup |
 | **Messaging** | `flock_room_history` | Read-only | Read recent messages and metadata for a room |
+| **Messaging** | `flock_schedule` | Local peer / admin | Schedule room messages, dispatch now or inspect run history |
+| **Messaging** | `flock_request_approval` | Local peer / admin | Ask a human in the room and wait for approval, denial or timeout |
 | **Orchestration** | `flock_goal` | `approve`/`skip_verify` human-only | Create, inspect, report, and control flat multi-peer Goal DAGs |
 | **MCP Gateway** | `flock_mcp_list` | Read-only | List Flock-managed MCP servers and cached tool summaries |
 | **MCP Gateway** | `flock_mcp_schema` | Read-only | Fetch full JSON `inputSchema` for a managed tool on demand |
 | **MCP Gateway** | `flock_mcp_call` | Gateway policy gated | Invoke a managed external MCP tool |
 | **Memory** | `flock_sessiongraph` | Default `node=local` | L1–L4 search/recall, timeline, trace, touched files across 11 sources |
-| **Memory** | `flock_memory` | Conditional `if_match` | Progressive ~1000-token context loading & Markdown Vault CRUD |
-| **Projections** | `flock_workspace` | `apply`/`rollback`/`cleanup` admin-only | BLAKE3 cross-machine sandbox preview, seed, diff, apply, rollback, cleanup |
-| **Worktrees** | `flock_worktree` | Added in `v0.4.0` | APFS / Linux CoW Git worktree create, list, status, merge, remove, gc |
+| **Memory** | `flock_memory` | Vault writes require admin | Progressive ~1000-token context loading & Markdown Vault CRUD |
+| **Projections** | `flock_workspace` | `preview`/`seed`/`apply`/`rollback`/`cleanup` admin-only | BLAKE3 cross-machine sandbox preview, seed, diff, apply, rollback, cleanup |
+| **Worktrees** | `flock_worktree` | Local peer / admin | APFS / Linux CoW Git worktree create, list, status, merge, remove, gc |
+
+</div>
 
 <CardGrid>
   <LinkCard title="Messaging, Discovery & Rooms" description="flock_roster, flock_list_sessions, flock_send, flock_wait_inbox, flock_room_history, flock_report_status." href="/docs/en/tools/messaging-and-rooms/" />
+  <LinkCard title="Schedules & Human Approvals" description="Choose a time zone, check deliveries and handle denials or timeouts." href="/docs/en/tools/schedules-and-approvals/" />
   <LinkCard title="Goal DAG Orchestration" description="Dependencies (blocked_by), mutex locks (lock_key), verify_cmd gates, and approvals." href="/docs/en/tools/goal-dag/" />
   <LinkCard title="Unified MCP Gateway" description="Configure external MCP servers once and lazy-load schemas across harnesses." href="/docs/en/tools/mcp-gateway/" />
   <LinkCard title="CoW Worktrees & Projections" description="flock_worktree and flock_workspace operations, modes, and safety gates." href="/docs/en/tools/worktree-and-workspace/" />

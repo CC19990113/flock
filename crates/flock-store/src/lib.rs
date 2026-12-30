@@ -1,4 +1,5 @@
 pub mod command_log;
+pub mod database;
 mod diagnostics;
 mod diagnostic_sink;
 mod federation;
@@ -23,7 +24,7 @@ use flock_core::{
 };
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, params_from_iter};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
@@ -118,30 +119,18 @@ fn normalize_optional_room_text(value: Option<&str>) -> Option<String> {
 pub struct FlockStore {
     conn: Arc<Mutex<Connection>>,
     peers_toml_path: Option<PathBuf>,
+    // Dropped after the last clone's connection has closed.
+    _database_lease: Option<Arc<std::fs::File>>,
 }
 
 impl FlockStore {
-    /// Opens (and initializes) the SQLite store under `flock_home` (`flock.db` + `peers.toml`).
-    pub fn open(flock_home: &Path) -> Result<Self> {
-        std::fs::create_dir_all(flock_home)?;
-        let db_file = flock_home.join("flock.db");
-        let peers_file = flock_home.join("peers.toml");
-        let conn = Connection::open(&db_file).map_err(|e| FlockError::Storage(e.to_string()))?;
-        let store = Self {
-            conn: Arc::new(Mutex::new(conn)),
-            peers_toml_path: Some(peers_file),
-        };
-        store.init_schema()?;
-        store.sync_peers_on_boot()?;
-        Ok(store)
-    }
-
     /// Opens an in-memory SQLite store (useful for unit tests).
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory().map_err(|e| FlockError::Storage(e.to_string()))?;
         let store = Self {
             conn: Arc::new(Mutex::new(conn)),
             peers_toml_path: None,
+            _database_lease: None,
         };
         store.init_schema()?;
         store.seed_missing_default_peers()?;

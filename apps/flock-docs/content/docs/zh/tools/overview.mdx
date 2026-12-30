@@ -1,15 +1,17 @@
 ---
-title: 内置 MCP 工具总览（14 个）
-description: "按职责分类速查 Flock 暴露给所有原生 Harness 的 14 个内置 MCP 工具及其版本可用性与权限门禁。"
+title: 内置 MCP 工具总览（16 个）
+description: "按任务查找 v0.4.0 Hub 声明的 16 个工具，了解定时消息、人工审批、模块状态和调用权限。"
 ---
 
-Flock 通过标准 MCP（Model Context Protocol）把通信、编排、记忆、工作区与网关能力统一暴露给所有已接入的 Harness。
+先用 `flock_roster` 确认节点在线，再用 `flock_list_sessions` 选择会话。临时派发用 `flock_send`，定时派发用 `flock_schedule`。有依赖的任务交给 `flock_goal`。
 
-<Aside type="note" title="14 个内置工具说明">
-  稳定版 **`v0.4.0`** 内置全部 **14 个** MCP 工具，包含新增的 **`flock_worktree`**（写时复制 Git 工作区管理）。
+<Aside title="为什么客户端显示的工具更少？">
+  v0.4.0 Hub 声明 16 个工具。`tools/list` 只在对应模块已启用且就绪时列出 `flock_memory` 和 `flock_worktree`。`flock_sessiongraph` 始终由 Hub 提供。请在客户端刷新工具列表，并按下表确认调用权限。
 </Aside>
 
 ## 分类速查表
+
+<div className="dp-tool-index">
 
 | 分类 | 工具名称 | 权限 / 门禁 | 核心职责 |
 | --- | --- | --- | --- |
@@ -19,19 +21,24 @@ Flock 通过标准 MCP（Model Context Protocol）把通信、编排、记忆、
 | **消息与房间** | `flock_send` | 受 `can_be_called` / 跳数限制 | 非阻塞发送消息给一个或多个 Peer（或 `human`） |
 | **消息与房间** | `flock_wait_inbox` | 长轮询 1–1800s | 统一等待 `goal_id`、`room_id` 回复或原生 `session_id` 收件箱唤醒 |
 | **消息与房间** | `flock_room_history` | 只读 | 读取指定 Flock 房间的最近消息历史与元数据 |
+| **消息与房间** | `flock_schedule` | 本地 Peer / 管理员 | 定时发送房间消息、立即派发或检查运行记录 |
+| **消息与房间** | `flock_request_approval` | 本地 Peer / 管理员 | 在房间请求人工审批，等待批准、拒绝或超时 |
 | **任务编排** | `flock_goal` | `approve`/`skip_verify` 仅限人类 | 创建、查询、上报与控制扁平多端 Goal DAG |
 | **MCP 网关** | `flock_mcp_list` | 只读 | 列出 Flock 统一托管并授权给当前端的 MCP Server 与工具摘要 |
 | **MCP 网关** | `flock_mcp_schema` | 只读 | 获取某个托管工具的完整 JSON `inputSchema` |
 | **MCP 网关** | `flock_mcp_call` | 受网关授权限制 | 代理调用 Flock 托管的外部 MCP 工具 |
 | **记忆与检索** | `flock_sessiongraph` | 节点路由默认 `local` | 跨 11 大源执行 L1–L4 搜索/回溯、时间线、文件追踪与索引刷新 |
-| **记忆与检索** | `flock_memory` | 条件写 `if_match` | 千 token 内渐进加载上下文，管理 Markdown Vault 笔记 |
-| **跨机工作区** | `flock_workspace` | `apply`/`rollback`/`cleanup` 仅人类/管理员 | BLAKE3 跨机沙盒预览、同步、差异、应用、回滚与清理 |
-| **CoW 工作区** | `flock_worktree` | `v0.4.0` 新增 | APFS / Linux 写时复制 Git worktree 创建、合并、移除与 GC |
+| **记忆与检索** | `flock_memory` | Vault 写入仅管理员 | 千 token 内渐进加载上下文，管理 Markdown Vault 笔记 |
+| **跨机工作区** | `flock_workspace` | `preview`/`seed`/`apply`/`rollback`/`cleanup` 仅人类/管理员 | BLAKE3 跨机沙盒预览、同步、差异、应用、回滚与清理 |
+| **CoW 工作区** | `flock_worktree` | 本地 Peer / 管理员 | APFS / Linux 写时复制 Git worktree 创建、合并、移除与 GC |
+
+</div>
 
 ## 专题文档
 
 <CardGrid>
   <LinkCard title="消息、发现与房间工具" description="flock_roster、flock_list_sessions、flock_send、flock_wait_inbox、flock_room_history 与 flock_report_status。" href="/docs/tools/messaging-and-rooms/" />
+  <LinkCard title="定时消息与人工审批" description="设置时区、核对投递结果，处理审批拒绝和超时。" href="/docs/tools/schedules-and-approvals/" />
   <LinkCard title="Goal DAG 多端编排" description="blocked_by 依赖、lock_key 互斥、verify_cmd 验证门禁与审批流程。" href="/docs/tools/goal-dag/" />
   <LinkCard title="统一 MCP 网关" description="一次配置外部 MCP Server，按需延迟加载 Schema 给多个 Harness。" href="/docs/tools/mcp-gateway/" />
   <LinkCard title="CoW Worktree 与跨机投影" description="flock_worktree 与 flock_workspace 的参数、模式与磁盘统计口径。" href="/docs/tools/worktree-and-workspace/" />

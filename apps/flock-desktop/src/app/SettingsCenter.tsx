@@ -41,6 +41,7 @@ import { cn } from "@/lib/utils";
 import { Button as HeroButton, Chip } from "@heroui/react";
 import { Switch } from "@/components/ui/Switch";
 import { Separator } from "@/components/ui/separator";
+import { StyleEditor } from "../features/settings/StyleEditor";
 import { usePreferences } from "../PreferencesContext";
 import {
   FONT_FAMILY_STACKS,
@@ -126,7 +127,7 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionMeta[] = [
     },
     keywords: [
       "appearance", "theme", "dark", "light", "system", "density", "compact",
-      "comfortable", "motion", "animation", "color", "midnight", "cloud",
+      "comfortable", "motion", "animation", "color", "midnight", "cloud", "css", "json", "custom styles", "自定义样式",
       "外观", "主题", "深色", "浅色", "跟随系统", "密度", "紧凑", "舒适", "动效",
     ],
   },
@@ -663,9 +664,12 @@ function ThemeCardPreview({ mode }: { mode: "light" | "dark" }) {
   const dark = mode === "dark";
   return (
     <div
+      data-style-preview=""
+      data-ui-style="flock"
+      data-theme={mode}
       className="flex h-20 w-full overflow-hidden rounded-lg border"
       style={{
-        background: dark ? "#090b14" : "#f6f7fb",
+        background: `var(--preview-canvas, ${dark ? "#090b14" : "#f6f7fb"})`,
         borderColor: dark ? "rgba(148,163,255,0.16)" : "rgba(30,41,90,0.10)",
       }}
       aria-hidden="true"
@@ -673,7 +677,7 @@ function ThemeCardPreview({ mode }: { mode: "light" | "dark" }) {
       <div
         className="flex w-[32%] flex-col gap-1.5 border-r p-2"
         style={{
-          background: dark ? "#0f1324" : "#eef0f8",
+          background: `var(--preview-sidebar, ${dark ? "#0f1324" : "#eef0f8"})`,
           borderColor: dark ? "rgba(148,163,255,0.12)" : "rgba(30,41,90,0.08)",
         }}
       >
@@ -683,7 +687,7 @@ function ThemeCardPreview({ mode }: { mode: "light" | "dark" }) {
         />
         <div
           className="h-2.5 w-full rounded"
-          style={{ background: dark ? "#4f5ee8" : "#4353dd", opacity: 0.85 }}
+          style={{ background: `var(--preview-accent, ${dark ? "#4f5ee8" : "#4353dd"})`, opacity: 0.85 }}
         />
         <div
           className="h-2 w-10 rounded-full"
@@ -698,13 +702,13 @@ function ThemeCardPreview({ mode }: { mode: "light" | "dark" }) {
           />
           <div
             className="size-2 rounded-full"
-            style={{ background: dark ? "#6c7bff" : "#4353dd" }}
+            style={{ background: `var(--preview-accent, ${dark ? "#6c7bff" : "#4353dd"})` }}
           />
         </div>
         <div
           className="flex-1 rounded-md border p-1.5"
           style={{
-            background: dark ? "#151a30" : "#ffffff",
+            background: `var(--preview-card, ${dark ? "#151a30" : "#ffffff"})`,
             borderColor: dark ? "rgba(148,163,255,0.12)" : "rgba(30,41,90,0.08)",
           }}
         >
@@ -714,7 +718,7 @@ function ThemeCardPreview({ mode }: { mode: "light" | "dark" }) {
           />
           <div
             className="mt-1 h-1.5 w-3/5 rounded-full"
-            style={{ background: dark ? "#4f5ee8" : "#4353dd", opacity: 0.45 }}
+            style={{ background: `var(--preview-accent, ${dark ? "#4f5ee8" : "#4353dd"})`, opacity: 0.45 }}
           />
         </div>
       </div>
@@ -868,10 +872,12 @@ function AppearancePanel() {
         />
       </SettingGroup>
 
+      <StyleEditor />
+
       <SettingGroup title={zh ? "色彩令牌预览" : "Palette Swatches"}>
         <div className="grid grid-cols-2 gap-3 p-4 sm:grid-cols-4">
           {[
-            { name: "Primary", bg: "bg-primary", meta: "WCAG AA ≥ 5.1:1" },
+            { name: "Primary", bg: "bg-primary", meta: zh ? "强调色" : "Accent" },
             { name: "Background", bg: "bg-background border border-border", meta: "Canvas" },
             { name: "Card", bg: "bg-card border border-border", meta: "Elevated" },
             { name: "Secondary", bg: "bg-secondary", meta: "Surface" },

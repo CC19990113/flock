@@ -1,0 +1,67 @@
+---
+title: 定时消息与人工审批
+description: "用 flock_schedule 定时发送房间消息并核对投递，用 flock_request_approval 在改动前等待人工决定。"
+---
+
+这两个工具都接受本地 Peer 和管理员调用，拒绝联邦调用方。下面每段 JSON 是一次 MCP 调用的参数。
+
+## 每个工作日发送构建检查
+
+<ToolBadge name="flock_schedule" badge="房间消息" />
+
+先用 [`flock_roster` 和 `flock_list_sessions`](/docs/tools/messaging-and-rooms/) 确认节点和工作目录。把示例中的 `kimi` 和路径换成自己的值。创建后，Hub 会在周一到周五早上 9 点（UTC+8）向新会话发消息，默认复用同一个房间。
+
+```json
+{
+  "operation": "create",
+  "name": "工作日构建检查",
+  "trigger": {
+    "kind": "cron",
+    "expr": "0 9 * * 1-5",
+    "timezone": "+08:00"
+  },
+  "prompt": "汇总最近一次构建失败的原因，回复到本房间。",
+  "targets": [
+    {
+      "peer_id": "kimi",
+      "session_strategy": { "kind": "new", "cwd": "/projects/app" }
+    }
+  ]
+}
+```
+
+- `cron` 从分钟开始写五个字段。省略时区或填 `local` 时使用 **Hub 机器**的时区。`UTC` 和 `+08:00` 等固定偏移不随夏令时变化。
+- 只发一次用 `once` 和 Unix 毫秒时间戳 `run_at_ms`。定期轮询用 `interval` 和 `every_secs`，最短 10 秒。
+- 要接着原会话讨论，用 `existing` 并提供 `session_id`。需要每次单独建房时设置 `room_mode` 为 `new_room_per_run`。
+
+## 核对投递结果
+
+用 `{"operation":"list"}` 找到任务 ID，再替换下面的 `<id>`。`get` 可查看下一次运行时间。`run_now` 会立即发出真实消息，保留原定时间。
+
+```json
+{"operation": "runs", "id": "<id>", "limit": 5}
+```
+
+`succeeded` 表示全部投递成功，工作结果请看 `room_id` 对应的房间回复。遇到 `partial` 或 `failed`，先比对 `target_count`、`dispatched_count` 与 `error`，避免重发给已收到消息的目标。`skipped_paused` 表示全局暂停跳过了本次派发。一次性任务即使跳过也会停用。
+
+用 `update` 设置 `enabled: false` 可停用任务并保留历史。`delete` 会同时删除运行记录。命令行也可用 `flock schedule list --json` 和 `flock schedule runs '<id>'`。
+
+## 修改文件前请求审批
+
+<ToolBadge name="flock_request_approval" badge="默认等待 300 秒" />
+
+将 `<room_id>` 换成当前房间 ID。说明要改什么以及影响范围，让房间里的人能据此决定。
+
+```json
+{
+  "room_id": "<room_id>",
+  "kind": "file_change",
+  "title": "更新构建排查手册？",
+  "detail": "仅在 docs/build.md 追加失败原因和复现步骤。",
+  "timeout_secs": 300
+}
+```
+
+只有收到 `decision: "approve"` 后，调用方才应在批准范围内继续。收到 `deny` 时停止并查看 `note`。等待超时会返回 `status: "expired"`、`decision: "deny"` 和 `expired: true`。`timeout_secs` 限制在 1 到 3600 秒。
+
+工具只返回决定，后续操作由调用方执行。[Goal 任务审批](/docs/tools/goal-dag/) 仍需人类单独确认。

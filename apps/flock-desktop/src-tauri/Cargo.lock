@@ -1086,12 +1086,15 @@ version = "0.4.0"
 dependencies = [
  "chrono",
  "flock-core",
+ "libc",
  "rusqlite",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "toml 0.8.23",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

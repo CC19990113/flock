@@ -1,19 +1,19 @@
 ---
 title: Goal DAG 多端任务编排
-description: "使用 flock_goal 创建带依赖、互斥锁、验证命令门禁与审批节点的扁平任务 DAG。"
+description: "用 flock_goal 创建带依赖的任务 DAG，设置多轮交接、验收命令和人工审批。"
 ---
 
 <ToolBadge name="flock_goal" badge="Unix ms 时间戳" gate="approve / skip_verify 仅限人类" />
 
 当一个大任务需要跨多个 Agent 按顺序或并行协作时，直接用 `flock_goal` 编排成**扁平有向无环图（DAG）**，由 `flockd` 负责调度、依赖解锁、互斥锁与超时告警。
 
-## 四大核心操作 (`operation`)
+## 核心操作 (`operation`)
 
 | `operation` | 作用 | 调用权限 |
 | --- | --- | --- |
 | `create` | 提交扁平任务 DAG，返回 `goal_id` 与 `wait_cursor` | 任意获授权节点 / 人类 |
 | `get` / `list` | 按 `goal_id` / `room_id` 查详情（支持 `compact=true`）或列摘要 | 只读 |
-| `report` | 被指派的 Worker 上报 `done` / `needs_input` / `failed`，返回精简回执 | 被指派 Worker |
+| `report` | 被指派的 Worker 上报 `done` / `continue` / `needs_input` / `failed`，返回精简回执 | 被指派 Worker |
 | `control` | 执行 `approve`、`skip_verify`、`answer`、`retry`、`pause`、`resume`、`cancel`、`renew_lease` | 按动作严格分层 |
 
 ## 控制动作权限矩阵
@@ -24,37 +24,56 @@ description: "使用 flock_goal 创建带依赖、互斥锁、验证命令门禁
 
 ## 创建示例
 
+把路径和节点换成本机的值。这里由 DSH 修复导入问题，验收完成后再把改动交给 Claude 复核。
+
 ```json
 {
   "operation": "create",
-  "title": "重构支付模块并完成发版前审查",
+  "title": "修复空文件导入",
+  "description": "导入空文件时给出可读提示，保留现有接口。",
   "workspace_path": "/projects/app",
   "tasks": [
     {
-      "key": "unit-tests",
+      "key": "import",
       "assignee_peer": "dsh",
+      "instruction": "补回归测试并修复导入逻辑。",
       "lock_key": "cargo-target",
-      "verify_cmd": "cargo test --workspace"
+      "verify_cmd": "cargo test --offline import_empty_file",
+      "loop": {
+        "enabled": true,
+        "max_rounds": 4,
+        "max_duration_secs": 1800,
+        "fresh_session": true
+      }
     },
     {
-      "key": "security-review",
+      "key": "review",
       "assignee_peer": "claude",
-      "blocked_by": ["unit-tests"]
-    },
-    {
-      "key": "win-smoke",
-      "assignee_peer": "win:codex",
-      "workspace_path": "C:\\projects\\app",
-      "blocked_by": ["unit-tests"]
+      "instruction": "只读复核边界条件并报告结果。",
+      "blocked_by": [
+        "import"
+      ]
     }
   ]
 }
 ```
 
-## 关键字段说明
+## 同一任务需要多轮交接时
 
-- `blocked_by`：前置任务 `key` 数组，全部完成后才会自动派发当前任务。
-- `lock_key`：互斥锁标识，避免两个并行任务同时争用同一构建锁或数据库。
-- `verify_cmd`：验证命令；涉及风险命令时需由人类在控制台或 `flock goal approve` 批准后才执行。
-- `parent_goal_id` / `parent_task_id`：支持把子任务挂到父 Goal 下追踪谱系。
-- 完成后可用 `flock_wait_inbox({ goal_id, after_message_id: wait_cursor })` 挂起等待终端完成或注意力请求。
+1. 在一个任务上开启 `loop`。Peer 提交的多轮任务即使没有 `verify_cmd` 也需要人工审批。核对目录、命令、轮数和时长。示例至多 4 轮，从首次派发起计时 30 分钟，每轮新开会话。
+2. 每轮用派发消息中的完整 `task_id`（含后缀）上报一次。需要接力时用 `continue`，在 `handoff` 里写清进展和下一步。收到回执后停止编辑，Hub 等当前会话退出或空闲后才交接。
+
+```json
+{
+  "operation": "report",
+  "task_id": "<task_id>",
+  "status": "continue",
+  "handoff": "已复现空文件错误。下一轮请补空行用例。"
+}
+```
+
+**验收与停止**
+
+完成时上报 `done`。Hub 执行 `verify_cmd`，正常非零退出时把输出尾部带入下一轮。达到预算或检测到停滞时进入 `needs_review`。用 `flock goal get '<goal_id>'` 查看原因。
+
+`blocked_by` 等待整个前置节点完成。给争用同一资源的任务设置相同的 `lock_key` 可以避免并发写入。需要隔离构建目录时，参阅[本机工作区](/docs/tools/worktree-and-workspace/)。

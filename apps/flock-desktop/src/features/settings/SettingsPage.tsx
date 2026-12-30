@@ -12,7 +12,9 @@ import {
   Type,
 } from "lucide-react";
 import { UpdateSection } from "./UpdateSection";
+import { DatabaseSection } from "./DatabaseSection";
 import { DocsLink } from "./DocsLink";
+import { StyleEditor } from "./StyleEditor";
 import { usePreferences } from "../../PreferencesContext";
 import { Badge, Button, ConfirmDialog } from "../../components/ui";
 import {
@@ -150,6 +152,7 @@ export function SettingsPage(props: SettingsPageProps) {
   return (
     <div className={`page-scroll ${styles.page}`}>
       <UpdateSection {...props} />
+      <DatabaseSection inDesktop={props.inDesktop} />
 
       <section className={styles.card} aria-labelledby="settings-appearance-title">
         <div className={styles.sectionHeader}>
@@ -225,6 +228,8 @@ export function SettingsPage(props: SettingsPageProps) {
           </div>
         </div>
       </section>
+
+      <StyleEditor />
 
       <section className={styles.card} aria-labelledby="settings-typography-title">
         <div>

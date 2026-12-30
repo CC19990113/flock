@@ -5,3 +5,4 @@
 @import "./styles/base.css" layer(base);
 @import "./styles/primitives.css" layer(primitives);
 @import "./styles/shadcn.css";
+@source "../node_modules/streamdown/dist/*.js";

@@ -6694,6 +6694,7 @@ mod tests {
             dsh_sessions_root: None,
             antigravity_root: Some(brain),
             flock_db_path: None,
+            memory_root: None,
             num_threads: 1,
             max_entry_chars: 4_000,
             tool_call_chars: 2_000,
