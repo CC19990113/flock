@@ -37,6 +37,9 @@ export interface TimelineV2Labels {
   board: {
     canvasAria: string;
     stepCount: string;
+    nodeCount: string;
+    turnCount: string;
+    sessionTag: string;
     emptyTitle: string;
     emptyHint: string;
     statusSent: string;
@@ -137,6 +140,9 @@ export const timelineV2Labels: Record<"en" | "zh-CN", TimelineV2Labels> = {
     board: {
       canvasAria: "Conversation flow graph",
       stepCount: "{count} steps",
+      nodeCount: "{count} nodes",
+      turnCount: "{count} msgs",
+      sessionTag: "Session #{index}",
       emptyTitle: "No flow steps yet",
       emptyHint: "Send a message below to visualize the multi-agent flow.",
       statusSent: "Sent",
@@ -235,6 +241,9 @@ export const timelineV2Labels: Record<"en" | "zh-CN", TimelineV2Labels> = {
     board: {
       canvasAria: "对话流程图",
       stepCount: "共 {count} 步",
+      nodeCount: "共 {count} 个节点",
+      turnCount: "{count} 条",
+      sessionTag: "新会话 #{index}",
       emptyTitle: "暂无协作流程",
       emptyHint: "在下方 @Agent 发起对话，即可实时生成步骤流程图。",
       statusSent: "已发送",

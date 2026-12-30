@@ -63,16 +63,13 @@ it("routes only the requested room view and shares the controller's stream and l
         messages: [message], peers: [peer], deliveries: [delivery], roomRead: { ...model.roomRead, status: "ready" } }} />
     </PreferencesProvider>);
     expect(markup).toContain("data-rooms-workspace");
-    // Room opens on Flow Board by default with top-left Board/Chat switcher.
+    // Room opens on cyclic session-collapsed Flow Board by default with top-left Board/Chat switcher.
     expect(markup).toContain('data-room-flow-board=""');
     expect(markup).toContain('data-timeline-view-switch=""');
     expect(markup).toContain("data-flow-node-id=");
-    expect(markup).toContain(`data-message-id="${message.id}"`);
-    expect(markup).toContain('data-message-id="final"');
+    expect(markup).toContain(`data-message-ids="final,${message.id}"`);
     expect(markup).toContain("Failed");
-    expect(markup).toContain("Completed");
     expect(markup).toContain("Running");
-    expect(markup).toContain("Ready for review");
     expect(markup).not.toContain("elsewhere");
     expect(markup).toContain('data-streaming="true"');
   } finally {

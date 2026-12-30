@@ -31,6 +31,7 @@ import {
   FLOW_NODE_HEIGHT,
   FLOW_NODE_WIDTH,
   traceFlowGraph,
+  type FlowEdge,
   type FlowNode,
   type FlowNodeStatus,
   type RoomFlowGraph,
@@ -96,13 +97,17 @@ export function RoomFlowBoard({
   peerAvatars,
   locale,
   labels,
-  t,
   viewSwitcher,
   approvalsNode,
   onSelectNode,
   className,
 }: RoomFlowBoardProps) {
-  const arrowId = useId();
+  const markerPrefix = useId().replace(/[^A-Za-z0-9_-]/g, "");
+  const arrowDefault = `${markerPrefix}-arrow-default`;
+  const arrowPrimary = `${markerPrefix}-arrow-primary`;
+  const arrowViolet = `${markerPrefix}-arrow-violet`;
+  const arrowDanger = `${markerPrefix}-arrow-danger`;
+
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const buttonRefs = useRef(new Map<string, HTMLButtonElement>());
   const dragRef = useRef<{
@@ -144,13 +149,12 @@ export function RoomFlowBoard({
       if (el.offsetWidth <= 2 || el.offsetHeight <= 2) return;
       const nextFit = Math.min(
         1,
-        (el.offsetWidth - 16) / width,
-        (el.offsetHeight - 16) / height,
+        (el.offsetWidth - 24) / width,
+        (el.offsetHeight - 24) / height,
       );
       setFit(Math.max(0.35, nextFit));
       if (!initializedRef.current) {
         initializedRef.current = true;
-        // For very tall vertical flows that exceed viewport at auto-fit, start at the newest bottom frontier.
         const effectiveScale = Math.max(0.58, Math.min(1, Math.max(0.35, nextFit)));
         if (height * effectiveScale > el.clientHeight) {
           el.scrollTop = Math.max(0, height * effectiveScale - el.clientHeight);
@@ -228,25 +232,29 @@ export function RoomFlowBoard({
     }
   }
 
-  function edgeStroke(from: number, to: number): string {
-    if (!activeTrace || hoverIndex === null) return "var(--muted-foreground)";
-    if (to === hoverIndex || activeTrace.upstream.has(to)) return "var(--primary)";
-    if (from === hoverIndex || activeTrace.downstream.has(from)) return "#8b5cf6";
-    return "var(--muted-foreground)";
-  }
-
-  function edgeOpacity(from: number, to: number): number {
-    if (!activeTrace || hoverIndex === null) return 0.52;
-    if (to === hoverIndex || from === hoverIndex) return 1;
-    if (activeTrace.upstream.has(to) || activeTrace.downstream.has(from)) return 0.78;
-    return 0.14;
-  }
-
-  function edgeWidth(from: number, to: number): number {
-    if (activeTrace && hoverIndex !== null && (to === hoverIndex || from === hoverIndex)) {
-      return 2.4;
+  function edgeStyle(edge: FlowEdge) {
+    if (hoverIndex !== null && activeTrace) {
+      if (edge.from === hoverIndex) {
+        return { stroke: "#8b5cf6", marker: arrowViolet, opacity: 1, width: 2.3 };
+      }
+      if (edge.to === hoverIndex) {
+        return { stroke: "var(--primary)", marker: arrowPrimary, opacity: 1, width: 2.3 };
+      }
+      if (activeTrace.downstream.has(edge.from) && activeTrace.downstream.has(edge.to)) {
+        return { stroke: "#8b5cf6", marker: arrowViolet, opacity: 0.72, width: 1.8 };
+      }
+      if (activeTrace.upstream.has(edge.from) && activeTrace.upstream.has(edge.to)) {
+        return { stroke: "var(--primary)", marker: arrowPrimary, opacity: 0.72, width: 1.8 };
+      }
+      return { stroke: "var(--muted-foreground)", marker: arrowDefault, opacity: 0.14, width: 1.5 };
     }
-    return 1.5;
+    if (edge.failed) {
+      return { stroke: "var(--destructive)", marker: arrowDanger, opacity: 0.9, width: 1.8 };
+    }
+    if (edge.active) {
+      return { stroke: "var(--primary)", marker: arrowPrimary, opacity: 0.9, width: 1.8 };
+    }
+    return { stroke: "var(--muted-foreground)", marker: arrowDefault, opacity: 0.65, width: 1.6 };
   }
 
   function nodeRelation(idx: number): "active" | "upstream" | "downstream" | "dim" | "none" {
@@ -278,13 +286,13 @@ export function RoomFlowBoard({
       data-room-flow-board=""
       className={cn("relative flex min-h-0 flex-1 flex-col", className)}
     >
-      {/* Top toolbar: pinned left [面板 | 对话] switcher, status pills, right zoom controls */}
+      {/* Top toolbar: pinned left [面板 | 对话] switcher, node count, status pills, zoom controls */}
       <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border/50 bg-card px-4 py-2">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
           {viewSwitcher}
           {nodes.length > 0 && (
             <span className="whitespace-nowrap text-[11px] font-medium tabular-nums text-muted-foreground">
-              {fmt(labels.board.stepCount, { count: nodes.length })}
+              {fmt(labels.board.nodeCount, { count: nodes.length })}
             </span>
           )}
           {visibleStatuses.length > 0 && (
@@ -432,31 +440,66 @@ export function RoomFlowBoard({
                 className="pointer-events-none block"
               >
                 <defs>
-                  <marker
-                    id={arrowId}
-                    markerWidth="8"
-                    markerHeight="7"
-                    refX="4"
-                    refY="7"
-                    markerUnits="userSpaceOnUse"
-                  >
-                    <path d="M0 0L8 0L4 7Z" fill="var(--muted-foreground)" />
-                  </marker>
+                  {[
+                    [arrowDefault, "var(--muted-foreground)"],
+                    [arrowPrimary, "var(--primary)"],
+                    [arrowViolet, "#8b5cf6"],
+                    [arrowDanger, "var(--destructive)"],
+                  ].map(([id, color]) => (
+                    <marker
+                      key={id}
+                      id={id}
+                      markerWidth="8"
+                      markerHeight="8"
+                      refX="7"
+                      refY="4"
+                      orient="auto"
+                      markerUnits="userSpaceOnUse"
+                    >
+                      <path d="M0 0.5L7.5 4L0 7.5Z" fill={color} />
+                    </marker>
+                  ))}
                 </defs>
-                {edges.map(({ from, to, path }) => (
-                  <path
-                    key={`${from}-${to}`}
-                    d={path}
-                    fill="none"
-                    stroke={edgeStroke(from, to)}
-                    strokeWidth={edgeWidth(from, to)}
-                    strokeLinecap="round"
-                    opacity={edgeOpacity(from, to)}
-                    markerEnd={`url(#${arrowId})`}
-                    className="transition-[opacity,stroke-width] duration-150"
-                  />
-                ))}
+                {edges.map((edge) => {
+                  const style = edgeStyle(edge);
+                  return (
+                    <g key={`${edge.from}-${edge.to}`} data-edge-key={`${edge.from}->${edge.to}`}>
+                      <path
+                        d={edge.path}
+                        fill="none"
+                        stroke={style.stroke}
+                        strokeWidth={style.width}
+                        strokeLinecap="round"
+                        strokeDasharray={edge.active ? "6 4" : undefined}
+                        opacity={style.opacity}
+                        markerEnd={`url(#${style.marker})`}
+                        className="transition-[opacity,stroke-width] duration-150"
+                      />
+                    </g>
+                  );
+                })}
               </svg>
+
+              {/* Edge count pill badges (shown when count > 1) */}
+              {edges.map((edge) => {
+                if (edge.count <= 1) return null;
+                const style = edgeStyle(edge);
+                return (
+                  <span
+                    key={`badge-${edge.from}-${edge.to}`}
+                    aria-hidden="true"
+                    data-edge-count={`${edge.from}->${edge.to}`}
+                    style={{
+                      left: edge.labelX,
+                      top: edge.labelY,
+                      opacity: style.opacity < 0.3 ? 0.25 : 1,
+                    }}
+                    className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 rounded-full border border-border/70 bg-card px-1.5 py-px font-mono text-[10px] font-semibold tabular-nums leading-none text-foreground/80 shadow-xs"
+                  >
+                    ×{edge.count}
+                  </span>
+                );
+              })}
 
               {order.map((idx) => {
                 const node = nodes[idx];
@@ -471,10 +514,14 @@ export function RoomFlowBoard({
                   node.timestamp > 0 ? formatTimestamp(node.timestamp, locale) : "";
                 const statusText = statusLabel(node.status);
                 const ariaLabel = [
-                  `#${node.stepIndex}`,
                   node.sender.label,
+                  node.peerSessionCount > 1
+                    ? fmt(labels.board.sessionTag, { index: node.sessionIndex })
+                    : "",
+                  node.turnCount > 1
+                    ? fmt(labels.board.turnCount, { count: node.turnCount })
+                    : "",
                   statusText,
-                  node.hopCount > 0 ? fmt(t.rooms.hopBadge, { count: node.hopCount }) : "",
                   node.snippet,
                   labels.board.jumpHint,
                 ]
@@ -487,8 +534,10 @@ export function RoomFlowBoard({
                     type="button"
                     data-flow-node-id={node.id}
                     data-message-id={node.messageId}
+                    data-message-ids={node.messageIds.join(",")}
+                    data-turn-count={node.turnCount}
                     data-status={node.status}
-                    data-streaming={node.kind === "stream" ? "true" : undefined}
+                    data-streaming={node.hasStreaming ? "true" : undefined}
                     data-node-index={idx}
                     ref={(el) => {
                       if (el) buttonRefs.current.set(node.id, el);
@@ -525,12 +574,9 @@ export function RoomFlowBoard({
                         "outline-2 outline-offset-1 outline-primary shadow-[var(--overlay-shadow)]",
                     )}
                   >
-                    {/* Row 1: Step badge + avatar + sender + hop + time */}
+                    {/* Row 1: avatar + sender + optional session/turn badge + latest time */}
                     <div className="flex w-full min-w-0 items-center justify-between gap-1.5">
                       <div className="flex min-w-0 items-center gap-1.5">
-                        <span className="shrink-0 rounded bg-muted px-1 py-px font-mono text-[10px] font-medium tabular-nums text-muted-foreground">
-                          #{node.stepIndex}
-                        </span>
                         {node.sender.isHuman ? (
                           <span
                             aria-hidden="true"
@@ -556,25 +602,32 @@ export function RoomFlowBoard({
                         <span className="truncate text-[12px] font-semibold text-foreground">
                           {node.sender.label}
                         </span>
+                        {node.peerSessionCount > 1 && (
+                          <span className="shrink-0 rounded bg-violet-500/12 px-1 py-px font-mono text-[9px] font-medium text-violet-700 dark:text-violet-300">
+                            {fmt(labels.board.sessionTag, { index: node.sessionIndex })}
+                          </span>
+                        )}
                       </div>
-                      <span className="shrink-0 text-[10px] tabular-nums text-muted-foreground/75">
-                        {formattedTime}
-                      </span>
+                      <div className="flex shrink-0 items-center gap-1">
+                        {node.turnCount > 1 && (
+                          <span className="rounded-full bg-muted px-1.5 py-px text-[9px] font-medium tabular-nums text-muted-foreground">
+                            {fmt(labels.board.turnCount, { count: node.turnCount })}
+                          </span>
+                        )}
+                        <span className="text-[10px] tabular-nums text-muted-foreground/75">
+                          {formattedTime}
+                        </span>
+                      </div>
                     </div>
 
-                    {/* Row 2: Single-line content preview */}
+                    {/* Row 2: Latest single-line content preview */}
                     <div className="flex min-w-0 items-center gap-1.5">
                       <p className="min-w-0 flex-1 truncate text-[12px] leading-snug text-foreground/80">
                         {node.snippet || (node.model ? node.model : "…")}
                       </p>
-                      {node.hopCount > 0 && (
-                        <span className="shrink-0 rounded-full bg-primary/10 px-1.5 py-px text-[9px] font-medium text-primary">
-                          {fmt(t.rooms.hopBadge, { count: node.hopCount })}
-                        </span>
-                      )}
                     </div>
 
-                    {/* Row 3: Status pill + compact tokens */}
+                    {/* Row 3: Status pill + total tokens */}
                     <div className="flex w-full min-w-0 items-center justify-between gap-2 text-[11px]">
                       <span
                         className={cn(

@@ -47,16 +47,16 @@ function msgItem(
   from_peer: string,
   content: string,
   created_at: number,
-  reply_to?: string,
-  hop_count = 0,
+  opts?: { reply_to?: string; from_session?: string; hop_count?: number },
 ): RoomItem {
   const message: ChatMessage = {
     id,
     room_id: "r1",
     from_peer,
+    from_session: opts?.from_session,
     content,
-    reply_to,
-    hop_count,
+    reply_to: opts?.reply_to,
+    hop_count: opts?.hop_count ?? 0,
     attachments: [],
     created_at,
   };
@@ -69,7 +69,7 @@ function delivery(
   from_peer: string,
   target_peer: string,
   status: DeliveryRecord["status"] = "delivered",
-  last_error?: string,
+  opts?: { last_error?: string; target_session?: string; session_strategy?: DeliveryRecord["session_strategy"] },
 ): DeliveryRecord {
   return {
     id,
@@ -77,10 +77,11 @@ function delivery(
     message_id,
     from_peer,
     target_peer,
-    session_strategy: { kind: "auto" },
+    target_session: opts?.target_session,
+    session_strategy: opts?.session_strategy ?? { kind: "auto" },
     status,
     attempts: 1,
-    last_error,
+    last_error: opts?.last_error,
     created_at: 100,
     updated_at: 100,
   };
@@ -97,7 +98,7 @@ describe("cleanSnippet", () => {
   });
 });
 
-describe("buildRoomFlowGraph", () => {
+describe("buildRoomFlowGraph (cyclic session-collapsed)", () => {
   it("returns empty graph for no items", () => {
     const graph = buildRoomFlowGraph([], [], peers, labels, "You");
     expect(graph.nodes).toEqual([]);
@@ -106,101 +107,93 @@ describe("buildRoomFlowGraph", () => {
     expect(graph.height).toBe(0);
   });
 
-  it("lays out a linear A -> B -> A chain across ranks 0, 1, 2", () => {
+  it("collapses A -> B -> A -> B -> A in same sessions into 2 nodes with 2 opposing arrows", () => {
     const items = [
-      msgItem("m1", "agent-a", "Step A1", 10),
-      msgItem("m2", "agent-b", "Step B1", 20, "m1"),
-      msgItem("m3", "agent-a", "Step A2", 30, "m2"),
+      msgItem("a1", "agent-a", "Round 1", 10, { from_session: "sa-1" }),
+      msgItem("b1", "agent-b", "Reply 1", 20, { from_session: "sb-1", reply_to: "a1" }),
+      msgItem("a2", "agent-a", "Round 2", 30, { from_session: "sa-1", reply_to: "b1" }),
+      msgItem("b2", "agent-b", "Reply 2", 40, { from_session: "sb-1", reply_to: "a2" }),
+      msgItem("a3", "agent-a", "Done", 50, { from_session: "sa-1", reply_to: "b2" }),
     ];
     const graph = buildRoomFlowGraph(items, [], peers, labels, "You");
-    expect(graph.nodes.map((n) => n.rank)).toEqual([0, 1, 2]);
+    expect(graph.nodes).toHaveLength(2);
+    expect(graph.nodes[0].turnCount).toBe(3);
+    expect(graph.nodes[0].messageIds).toEqual(["a1", "a2", "a3"]);
+    expect(graph.nodes[0].jumpKey).toBe("a3");
+    expect(graph.nodes[0].snippet).toBe("Done");
+    expect(graph.nodes[1].turnCount).toBe(2);
+    expect(graph.nodes[1].messageIds).toEqual(["b1", "b2"]);
+
+    // 2 opposing edges: A -> B (×2) and B -> A (×2)
     expect(graph.edges).toHaveLength(2);
-    expect(graph.nodes[1].parents).toEqual([0]);
-    expect(graph.nodes[2].parents).toEqual([1]);
-    expect(graph.counts.completed).toBe(3);
+    const ab = graph.edges.find((e) => e.from === 0 && e.to === 1)!;
+    const ba = graph.edges.find((e) => e.from === 1 && e.to === 0)!;
+    expect(ab.bidirectional).toBe(true);
+    expect(ba.bidirectional).toBe(true);
+    expect(ab.count).toBe(2);
+    expect(ba.count).toBe(2);
+    expect(ab.path).not.toBe(ba.path);
   });
 
-  it("supports explicit reply_to fork A -> C/D and diamond merge C/D -> A", () => {
+  it("splits into a separate node only when a peer starts a distinct new session", () => {
     const items = [
-      msgItem("a1", "agent-a", "Fan out", 10),
-      msgItem("c1", "agent-c", "Branch C", 20, "a1"),
-      msgItem("d1", "agent-d", "Branch D", 21, "a1"),
-      msgItem("a2", "agent-a", "Merge", 30, "c1"),
+      msgItem("a1", "agent-a", "Start", 10, { from_session: "sa-1" }),
+      msgItem("b1", "agent-b", "Old session", 20, { from_session: "sb-1", reply_to: "a1" }),
+      msgItem("b2", "agent-b", "Brand new session", 30, { from_session: "sb-2", reply_to: "a1" }),
     ];
     const graph = buildRoomFlowGraph(items, [], peers, labels, "You");
-    expect(graph.nodes[1].rank).toBe(1);
-    expect(graph.nodes[2].rank).toBe(1);
-    expect(graph.nodes[1].y).toBe(graph.nodes[2].y);
-    expect(graph.nodes[1].x).not.toBe(graph.nodes[2].x);
-    expect(graph.nodes[0].y).toBeLessThan(graph.nodes[1].y);
-    expect(graph.nodes[3].parents.sort()).toEqual([1, 2]);
-    expect(graph.nodes[3].rank).toBe(2);
-    expect(graph.nodes[3].y).toBeGreaterThan(graph.nodes[1].y);
+    expect(graph.nodes).toHaveLength(3);
+    const bNodes = graph.nodes.filter((n) => n.rawPeerId === "agent-b");
+    expect(bNodes).toHaveLength(2);
+    expect(bNodes.map((n) => n.sessionIndex)).toEqual([1, 2]);
+    expect(bNodes.every((n) => n.peerSessionCount === 2)).toBe(true);
   });
 
-  it("infers parallel fork and diamond merge from deliveries without reply_to", () => {
+  it("renders user sketch topology (a <-> b, a -> d -> c, a <-> c) cleanly with no overlaps", () => {
     const items = [
-      msgItem("a1", "agent-a", "Start both", 10),
-      msgItem("c1", "agent-c", "C done", 20),
-      msgItem("d1", "agent-d", "D done", 21),
-      msgItem("a2", "agent-a", "Synthesized", 30),
+      msgItem("a1", "agent-a", "Ask B", 10, { from_session: "sa" }),
+      msgItem("b1", "agent-b", "Reply from B", 20, { from_session: "sb", reply_to: "a1" }),
+      msgItem("a2", "agent-a", "Ask D and C", 30, { from_session: "sa", reply_to: "b1" }),
+      msgItem("d1", "agent-d", "D forwards to C", 40, { from_session: "sd", reply_to: "a2" }),
+      msgItem("c1", "agent-c", "C replies to A", 50, { from_session: "sc", reply_to: "d1" }),
+      msgItem("a3", "agent-a", "A replies to C", 60, { from_session: "sa", reply_to: "c1" }),
+      msgItem("c2", "agent-c", "C wraps up", 70, { from_session: "sc", reply_to: "a3" }),
     ];
     const deliveries = [
-      delivery("del-1", "a1", "agent-a", "agent-c"),
-      delivery("del-2", "a1", "agent-a", "agent-d"),
-      delivery("del-3", "c1", "agent-c", "agent-a"),
-      delivery("del-4", "d1", "agent-d", "agent-a"),
+      delivery("d-a2-c", "a2", "agent-a", "agent-c", "delivered", { target_session: "sc" }),
+      delivery("d-a2-d", "a2", "agent-a", "agent-d", "delivered", { target_session: "sd" }),
     ];
     const graph = buildRoomFlowGraph(items, deliveries, peers, labels, "You");
-    expect(graph.nodes[1].parents).toEqual([0]);
-    expect(graph.nodes[2].parents).toEqual([0]);
-    expect(graph.nodes[1].rank).toBe(1);
-    expect(graph.nodes[2].rank).toBe(1);
-    expect(graph.nodes[3].parents.sort()).toEqual([1, 2]);
-    expect(graph.nodes[3].rank).toBe(2);
-  });
+    expect(graph.nodes).toHaveLength(4);
+    const nodeA = graph.nodes.find((n) => n.rawPeerId === "agent-a")!;
+    const nodeB = graph.nodes.find((n) => n.rawPeerId === "agent-b")!;
+    const nodeD = graph.nodes.find((n) => n.rawPeerId === "agent-d")!;
+    const nodeC = graph.nodes.find((n) => n.rawPeerId === "agent-c")!;
 
-  it("lays out A -> B -> A -> C/D -> B/A with zero overlaps and clean trace", () => {
-    const items = [
-      msgItem("a1", "agent-a", "Kickoff", 10),
-      msgItem("b1", "agent-b", "Plan", 20),
-      msgItem("a2", "agent-a", "Dispatch C and D", 30),
-      msgItem("c1", "agent-c", "C work", 40),
-      msgItem("d1", "agent-d", "D work", 41),
-      msgItem("b2", "agent-b", "B review", 50),
-      msgItem("a3", "agent-a", "A summary", 51),
-    ];
-    const deliveries = [
-      delivery("d-a1-b", "a1", "agent-a", "agent-b"),
-      delivery("d-b1-a", "b1", "agent-b", "agent-a"),
-      delivery("d-a2-c", "a2", "agent-a", "agent-c"),
-      delivery("d-a2-d", "a2", "agent-a", "agent-d"),
-      delivery("d-c1-b", "c1", "agent-c", "agent-b"),
-      delivery("d-d1-b", "d1", "agent-d", "agent-b"),
-      delivery("d-c1-a", "c1", "agent-c", "agent-a"),
-      delivery("d-d1-a", "d1", "agent-d", "agent-a"),
-    ];
-    const graph = buildRoomFlowGraph(items, deliveries, peers, labels, "You");
-    expect(graph.nodes).toHaveLength(7);
-    expect(graph.nodes[0].rank).toBe(0);
-    expect(graph.nodes[1].rank).toBe(1);
-    expect(graph.nodes[2].rank).toBe(2);
-    // C/D parallel side-by-side (same row y, distinct x)
-    expect(graph.nodes[3].rank).toBe(3);
-    expect(graph.nodes[4].rank).toBe(3);
-    expect(graph.nodes[3].y).toBe(graph.nodes[4].y);
-    expect(graph.nodes[3].x).not.toBe(graph.nodes[4].x);
-    // B/A parallel downstream below C/D
-    expect(graph.nodes[5].rank).toBe(4);
-    expect(graph.nodes[6].rank).toBe(4);
-    expect(graph.nodes[5].y).toBe(graph.nodes[6].y);
-    expect(graph.nodes[5].x).not.toBe(graph.nodes[6].x);
-    expect(graph.nodes[0].y).toBeLessThan(graph.nodes[1].y);
-    expect(graph.nodes[1].y).toBeLessThan(graph.nodes[2].y);
-    expect(graph.nodes[2].y).toBeLessThan(graph.nodes[3].y);
-    expect(graph.nodes[3].y).toBeLessThan(graph.nodes[5].y);
+    // a sits at top rank 0; b, d, c sit on rank 1 with d left of c
+    expect(nodeA.rank).toBe(0);
+    expect(nodeB.rank).toBe(1);
+    expect(nodeD.rank).toBe(1);
+    expect(nodeC.rank).toBe(1);
+    expect(nodeA.y).toBeLessThan(nodeB.y);
+    expect(nodeB.y).toBe(nodeD.y);
+    expect(nodeD.y).toBe(nodeC.y);
+    expect(nodeD.x).toBeLessThan(nodeC.x);
 
-    // Zero bounding-box overlap between any pair of nodes
+    // Bidirectional opposing arrows: a<->b and a<->c
+    const aIdx = graph.nodes.indexOf(nodeA);
+    const bIdx = graph.nodes.indexOf(nodeB);
+    const dIdx = graph.nodes.indexOf(nodeD);
+    const cIdx = graph.nodes.indexOf(nodeC);
+    const hasEdge = (f: number, t: number) => graph.edges.find((e) => e.from === f && e.to === t);
+    expect(hasEdge(aIdx, bIdx)?.bidirectional).toBe(true);
+    expect(hasEdge(bIdx, aIdx)?.bidirectional).toBe(true);
+    expect(hasEdge(aIdx, cIdx)?.bidirectional).toBe(true);
+    expect(hasEdge(cIdx, aIdx)?.bidirectional).toBe(true);
+    expect(hasEdge(aIdx, dIdx)).toBeTruthy();
+    expect(hasEdge(dIdx, cIdx)).toBeTruthy();
+
+    // Zero node bounding-box overlap
     for (let i = 0; i < graph.nodes.length; i++) {
       for (let j = i + 1; j < graph.nodes.length; j++) {
         const a = graph.nodes[i];
@@ -211,22 +204,18 @@ describe("buildRoomFlowGraph", () => {
       }
     }
 
-    // All edge paths are valid downward SVG Bézier curves ending with V segment
-    for (const edge of graph.edges) {
-      expect(edge.path.startsWith("M")).toBe(true);
-      expect(edge.path).toContain("C");
-      expect(edge.path).toMatch(/V[\d.-]+$/);
-    }
-
-    // Trace upstream & downstream from C (index 3)
-    const trace = traceFlowGraph(graph.nodes, 3);
-    expect([...trace.upstream].sort()).toEqual([0, 1, 2]);
-    expect([...trace.downstream].sort()).toEqual([5, 6]);
+    // traceFlowGraph terminates cleanly on cyclic graph
+    const trace = traceFlowGraph(graph.nodes, aIdx);
+    expect(trace.upstream.size).toBeGreaterThan(0);
+    expect(trace.downstream.size).toBeGreaterThan(0);
+    expect(trace.upstream.has(aIdx)).toBe(false);
+    expect(trace.downstream.has(aIdx)).toBe(false);
   });
 
-  it("attaches synthetic delivery frontier nodes and live streaming nodes", () => {
+  it("merges live stream into existing session node and creates delivery targets without replies", () => {
     const items: RoomItem[] = [
       msgItem("h1", "human", "Please check", 10),
+      msgItem("b1", "agent-b", "Checking", 15, { from_session: "sb-1", reply_to: "h1" }),
       {
         kind: "stream",
         key: "stream-b",
@@ -234,7 +223,7 @@ describe("buildRoomFlowGraph", () => {
           key: "stream-b",
           room_id: "r1",
           peer_id: "agent-b",
-          session_id: "s1",
+          session_id: "sb-1",
           text: "Running now",
           updated_at: 20,
           steps: [],
@@ -244,26 +233,22 @@ describe("buildRoomFlowGraph", () => {
     ];
     const deliveries: DeliveryRecord[] = [
       delivery("del-b", "h1", "human", "agent-b", "dispatched"),
-      delivery("del-c", "h1", "human", "agent-c", "failed", "timeout"),
+      delivery("del-c", "h1", "human", "agent-c", "failed", { last_error: "timeout" }),
       delivery("del-d", "h1", "human", "agent-d", "queued"),
     ];
     const graph = buildRoomFlowGraph(items, deliveries, peers, labels, "You");
-    // h1 + live stream B + synthetic failed C + synthetic delivering D
+    // human + merged B (b1 + stream) + failed C + queued D = 4 nodes
     expect(graph.nodes).toHaveLength(4);
-    const streamNode = graph.nodes.find((n) => n.kind === "stream");
-    expect(streamNode?.status).toBe("running");
-    expect(streamNode?.parents).toEqual([0]);
+    const bNode = graph.nodes.find((n) => n.rawPeerId === "agent-b")!;
+    expect(bNode.hasStreaming).toBe(true);
+    expect(bNode.status).toBe("running");
 
-    const deliveryNodes = graph.nodes.filter((n) => n.kind === "delivery");
-    expect(deliveryNodes).toHaveLength(2);
-    const failedNode = deliveryNodes.find((n) => n.rawPeerId === "agent-c");
-    expect(failedNode?.status).toBe("failed");
-    expect(failedNode?.snippet).toBe("timeout");
-    expect(failedNode?.jumpKey).toBe("h1");
-    const waitingNode = deliveryNodes.find((n) => n.rawPeerId === "agent-d");
-    expect(waitingNode?.status).toBe("delivering");
+    const cNode = graph.nodes.find((n) => n.rawPeerId === "agent-c")!;
+    expect(cNode.status).toBe("failed");
+    expect(cNode.snippet).toBe("timeout");
+    expect(cNode.jumpKey).toBe("h1");
 
-    // Source message h1 reflects highest-priority failure status
-    expect(graph.nodes[0].status).toBe("failed");
+    const dNode = graph.nodes.find((n) => n.rawPeerId === "agent-d")!;
+    expect(dNode.status).toBe("delivering");
   });
 });
