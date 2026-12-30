@@ -115,7 +115,7 @@ export function TitleBar({
       data-slot="titlebar"
       data-tauri-drag-region={drag}
       className={cn(
-        "relative z-20 flex h-[46px] shrink-0 items-center gap-3 border-b border-border bg-sidebar/90 pr-3 backdrop-blur-xl select-none",
+        "relative z-20 flex h-[46px] shrink-0 items-center gap-3 border-b border-border bg-sidebar pr-3 select-none",
         isMacTauri ? "pl-[82px]" : "pl-3.5"
       )}
     >
@@ -212,7 +212,7 @@ export function TitleBar({
                 type="button"
                 aria-label={resolvedLocale === "zh-CN" ? `命令面板 (${cmdK})` : `Command palette (${cmdK})`}
                 onClick={onOpenCommand}
-                className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md border border-border/80 bg-secondary/60 px-1.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-lg border border-[var(--separator)] bg-[var(--default-soft)] px-1.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-[var(--default-hover)] hover:text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
               >
                 {isApple ? (
                   <>
@@ -238,10 +238,10 @@ export function TitleBar({
               disabled={!online || togglingPause}
               onClick={() => void handleTogglePause()}
               className={cn(
-                "inline-flex size-7 cursor-pointer items-center justify-center rounded-md transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-45",
+                "inline-flex size-7 cursor-pointer items-center justify-center rounded-lg transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-45",
                 paused
                   ? "text-amber-500 hover:bg-amber-500/15"
-                  : "text-muted-foreground hover:bg-secondary hover:text-foreground"
+                  : "text-muted-foreground hover:bg-[var(--default-hover)] hover:text-foreground"
               )}
             >
               {paused ? (
@@ -262,7 +262,7 @@ export function TitleBar({
               type="button"
               aria-label={themeLabel}
               onClick={handleToggleTheme}
-              className="inline-flex size-7 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              className="inline-flex size-7 cursor-pointer items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-[var(--default-hover)] hover:text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
               {isDark ? (
                 <Sun className="size-3.5" />

@@ -38,8 +38,7 @@ import flockLogoUrl from "../assets/flock-logo.png";
 import { formatUptime } from "../api";
 import { fmt } from "../i18n";
 import { cn } from "@/lib/utils";
-import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
+import { Button as HeroButton, Chip } from "@heroui/react";
 import { Switch } from "@/components/ui/Switch";
 import { Separator } from "@/components/ui/separator";
 import { usePreferences } from "../PreferencesContext";
@@ -314,7 +313,7 @@ function SettingGroup({
       <h2 className="text-[13px] font-semibold tracking-tight text-foreground">
         {title}
       </h2>
-      <div className="divide-y divide-border overflow-hidden rounded-xl border border-border bg-card">
+      <div className="divide-y divide-[var(--separator)] overflow-hidden rounded-2xl border border-[var(--separator)] bg-[var(--surface)] shadow-[var(--surface-shadow)]">
         {children}
       </div>
     </section>
@@ -360,7 +359,7 @@ function SegmentedPills<T extends string>({
     <div
       role="radiogroup"
       aria-label={ariaLabel}
-      className="inline-flex items-center rounded-full border border-border bg-secondary/80 p-0.5 dark:bg-background/80"
+      className="inline-flex items-center rounded-full border border-[var(--separator)] bg-[var(--fill)] p-0.5"
     >
       {options.map((opt) => {
         const active = value === opt.value;
@@ -374,7 +373,7 @@ function SegmentedPills<T extends string>({
             className={cn(
               "cursor-pointer rounded-full px-3 py-1 text-xs font-medium transition-all outline-none focus-visible:ring-2 focus-visible:ring-ring",
               active
-                ? "bg-card text-foreground shadow-xs dark:bg-secondary dark:ring-1 dark:ring-white/10"
+                ? "bg-[var(--segment)] text-[var(--segment-foreground)] shadow-xs"
                 : "text-muted-foreground hover:text-foreground"
             )}
           >
@@ -549,24 +548,25 @@ function GeneralPanel({ model }: ShellProps) {
           }
           control={
             model.sleeping ? (
-              <Button
+              <HeroButton
+                variant="primary"
                 size="sm"
-                disabled={model.sleepBusy}
-                onClick={() => void model.onWakeDaemon?.()}
+                isDisabled={model.sleepBusy}
+                onPress={() => void model.onWakeDaemon?.()}
               >
                 <Sun className="size-3.5" />
                 {zh ? "立即唤醒" : "Wake"}
-              </Button>
+              </HeroButton>
             ) : (
-              <Button
+              <HeroButton
                 variant="outline"
                 size="sm"
-                disabled={!model.online || model.sleepBusy}
-                onClick={() => void model.onSleepDaemon?.()}
+                isDisabled={!model.online || model.sleepBusy}
+                onPress={() => void model.onSleepDaemon?.()}
               >
                 <Moon className="size-3.5" />
                 {zh ? "进入休眠" : "Sleep"}
-              </Button>
+              </HeroButton>
             )
           }
         />
@@ -579,18 +579,18 @@ function GeneralPanel({ model }: ShellProps) {
           }
           control={
             <div className="flex items-center gap-2">
-              <Button
+              <HeroButton
                 variant="outline"
                 size="sm"
-                onClick={() => model.setOnboardingOpen(true)}
+                onPress={() => model.setOnboardingOpen(true)}
               >
                 <Compass className="size-3.5" />
                 {zh ? "新手引导" : "Onboarding"}
-              </Button>
-              <Button variant="ghost" size="sm" onClick={resetPreferences}>
+              </HeroButton>
+              <HeroButton variant="ghost" size="sm" onPress={resetPreferences}>
                 <RotateCcw className="size-3.5" />
                 {zh ? "恢复默认" : "Reset"}
-              </Button>
+              </HeroButton>
             </div>
           }
         />
@@ -601,13 +601,15 @@ function GeneralPanel({ model }: ShellProps) {
           title={
             <div className="flex items-center gap-2">
               <span>Flock Desktop</span>
-              <Badge variant="secondary" className="font-mono">
-                v{currentVersion}
-              </Badge>
+              <Chip variant="soft" color="default" size="sm" className="font-mono">
+                <Chip.Label>v{currentVersion}</Chip.Label>
+              </Chip>
               {model.updateInfo?.hasUpdate && (
-                <Badge variant="default" className="font-mono">
-                  {zh ? "可更新至" : "Update"} v{model.updateInfo.latestVersion}
-                </Badge>
+                <Chip variant="soft" color="accent" size="sm" className="font-mono">
+                  <Chip.Label>
+                    {zh ? "可更新至" : "Update"} v{model.updateInfo.latestVersion}
+                  </Chip.Label>
+                </Chip>
               )}
             </div>
           }
@@ -624,22 +626,23 @@ function GeneralPanel({ model }: ShellProps) {
           }
           control={
             model.updateInfo?.hasUpdate ? (
-              <Button
+              <HeroButton
+                variant="primary"
                 size="sm"
-                disabled={model.installingUpdate}
-                onClick={() => void model.handleInstallUpdate()}
+                isDisabled={model.installingUpdate}
+                onPress={() => void model.handleInstallUpdate()}
               >
                 <Download className="size-3.5" />
                 {model.installingUpdate
                   ? zh ? "安装中..." : "Installing..."
                   : zh ? "立即更新" : "Install update"}
-              </Button>
+              </HeroButton>
             ) : (
-              <Button
+              <HeroButton
                 variant="outline"
                 size="sm"
-                disabled={model.checkingUpdate}
-                onClick={() => void model.handleCheckUpdate(false)}
+                isDisabled={model.checkingUpdate}
+                onPress={() => void model.handleCheckUpdate(false)}
               >
                 <RefreshCw
                   className={cn("size-3.5", model.checkingUpdate && "animate-spin")}
@@ -647,7 +650,7 @@ function GeneralPanel({ model }: ShellProps) {
                 {model.checkingUpdate
                   ? zh ? "检查中..." : "Checking..."
                   : zh ? "检查更新" : "Check updates"}
-              </Button>
+              </HeroButton>
             )
           }
         />
@@ -1103,19 +1106,23 @@ export function SettingsCenter({
             </div>
           </div>
 
-          <Button
+          <HeroButton
             variant="ghost"
-            size="icon-sm"
+            size="sm"
+            isIconOnly
             aria-label={
               resolvedTheme === "dark"
                 ? zh ? "切换到浅色模式" : "Switch to light mode"
                 : zh ? "切换到深色模式" : "Switch to dark mode"
             }
-            onClick={(event) => {
-              const rect = event.currentTarget.getBoundingClientRect();
+            onPress={(event) => {
+              const target = event.target as HTMLElement | null;
+              const rect = target?.getBoundingClientRect?.();
               setThemeWithTransition(
                 resolvedTheme === "dark" ? "light" : "dark",
-                { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }
+                rect
+                  ? { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }
+                  : undefined
               );
             }}
           >
@@ -1124,7 +1131,7 @@ export function SettingsCenter({
             ) : (
               <Moon className="size-4" />
             )}
-          </Button>
+          </HeroButton>
         </div>
       </aside>
 

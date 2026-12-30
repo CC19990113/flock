@@ -49,7 +49,7 @@ export function AttachmentTray({
                 )}
               />
               {isUploading && (
-                <div className="absolute inset-0 flex flex-col items-center justify-center bg-background/55 backdrop-blur-[1px]">
+                <div className="absolute inset-0 flex flex-col items-center justify-center bg-background/75">
                   <Loader2 className="h-3.5 w-3.5 animate-spin text-primary" aria-hidden="true" />
                   <span className="mt-0.5 text-[9px] font-medium text-foreground">
                     {item.progress > 0 ? `${Math.round(item.progress)}%` : "…"}

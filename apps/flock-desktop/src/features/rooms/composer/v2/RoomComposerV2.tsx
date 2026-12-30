@@ -12,6 +12,7 @@ import {
   type SyntheticEvent,
 } from "react";
 import { ArrowUp, AtSign, Check, Loader2, Paperclip, Users, X } from "lucide-react";
+import { Button as HeroButton, Chip } from "@heroui/react";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -778,23 +779,25 @@ export function RoomComposerV2({
                   {targetPeerIds.map((peerId) => {
                     const isPinnedOnly = pinnedTargetIds.includes(peerId) && !mentionedPeerIds.includes(peerId);
                     return (
-                      <Badge
+                      <Chip
                         key={peerId}
-                        variant="secondary"
-                        className="h-6 gap-1 rounded-md bg-primary/10 px-1.5 text-[11px] font-medium text-primary hover:bg-primary/15"
+                        color="accent"
+                        variant="soft"
+                        size="sm"
+                        className="h-6 gap-1 rounded-md px-1.5 text-[11px] font-medium"
                       >
-                        <span>@{peerLabel(peerMap.get(peerId), peerId)}</span>
+                        <Chip.Label>@{peerLabel(peerMap.get(peerId), peerId)}</Chip.Label>
                         {isPinnedOnly && (
                           <button
                             type="button"
                             onClick={() => removePinnedTarget(peerId)}
                             aria-label={`${messages.clearTargets}: ${peerId}`}
-                            className="rounded-sm hover:text-foreground"
+                            className="cursor-pointer rounded-sm opacity-75 transition-opacity hover:opacity-100"
                           >
                             <X className="h-2.5 w-2.5" aria-hidden="true" />
                           </button>
                         )}
-                      </Badge>
+                      </Chip>
                     );
                   })}
                   <button
@@ -824,14 +827,15 @@ export function RoomComposerV2({
 
             {/* Right controls: embedded blue-purple send button */}
             <div className="ml-auto flex items-center gap-1.5">
-              <Button
+              <HeroButton
                 type="button"
                 size="sm"
-                disabled={!canSend}
+                isIconOnly
+                isDisabled={!canSend}
                 aria-label={sendingNow ? messages.sending : messages.send}
-                onClick={() => void send()}
+                onPress={() => void send()}
                 className={cn(
-                  "h-8 w-8 rounded-xl p-0 text-white shadow-sm transition-all",
+                  "h-8 w-8 min-w-8 rounded-xl p-0 text-white shadow-sm transition-all",
                   "bg-gradient-to-br from-[#4f5ee8] to-[#7c5cf2] hover:brightness-110",
                   "disabled:opacity-35 disabled:shadow-none",
                 )}
@@ -841,13 +845,13 @@ export function RoomComposerV2({
                 ) : (
                   <ArrowUp className="h-4 w-4" aria-hidden="true" />
                 )}
-              </Button>
+              </HeroButton>
             </div>
           </div>
 
           {/* Drag-and-drop soft overlay */}
           {draggingOver && (
-            <div className="pointer-events-none absolute inset-0 flex items-center justify-center rounded-2xl bg-card/90 backdrop-blur-[2px]">
+            <div className="pointer-events-none absolute inset-0 flex items-center justify-center rounded-2xl bg-card/95">
               <div className="flex items-center gap-2 rounded-xl bg-primary/10 px-4 py-2 text-xs font-medium text-primary ring-1 ring-primary/30">
                 <Paperclip className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>{messages.dropToUpload}</span>

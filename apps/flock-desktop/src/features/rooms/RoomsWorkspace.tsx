@@ -480,7 +480,7 @@ export function RoomsWorkspace({
         <main className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
           {/* Compact inline header only when no external TitleBar center slot is mounted */}
           {!usingExternalTitleBar && (
-            <header className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-border/50 bg-background/85 px-4 backdrop-blur-md">
+            <header className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-border/70 bg-background px-4">
               <div className="w-[72px] shrink-0" aria-hidden="true" />
               <div className="flex min-w-0 flex-1 items-center justify-center">
                 {centralTitleNode}
@@ -491,7 +491,7 @@ export function RoomsWorkspace({
             </header>
           )}
           {usingExternalTitleBar && !resolvedRightSlot && rightHeaderActions && (
-            <div className="pointer-events-auto absolute right-3 top-2 z-20 flex items-center gap-1 rounded-lg bg-background/80 p-0.5 backdrop-blur-md">
+            <div className="pointer-events-auto absolute right-3 top-2 z-20 flex items-center gap-1 rounded-lg border border-border/60 bg-background p-0.5 shadow-xs">
               {rightHeaderActions}
             </div>
           )}
@@ -507,7 +507,7 @@ export function RoomsWorkspace({
           >
             {/* Optional collapsible search strip (default hidden) */}
             {searchOpen && renderSearchBar && (
-              <div className="shrink-0 border-b border-border/50 bg-background/95 px-4 py-2 backdrop-blur-sm">
+              <div className="shrink-0 border-b border-border/60 bg-background px-4 py-2">
                 <div className="mx-auto w-full max-w-[800px]">
                   {renderSearchBar(slotContext)}
                 </div>
@@ -532,7 +532,7 @@ export function RoomsWorkspace({
             <div
               aria-hidden="true"
               onClick={() => setOverviewPinned(false)}
-              className="fixed inset-0 z-30 bg-background/30 backdrop-blur-[1px] lg:hidden"
+              className="fixed inset-0 z-30 bg-[var(--backdrop)] lg:hidden"
             />
           )}
 

@@ -13,6 +13,7 @@ import {
   UserMinus,
   X,
 } from "lucide-react";
+import { Button as HeroButton, Chip } from "@heroui/react";
 import { cn } from "@/lib/utils";
 import {
   AlertDialog,
@@ -302,9 +303,8 @@ export function RoomOverviewCard({
         aria-label={labels.overviewTitle}
         data-room-overview=""
         className={cn(
-          "flex flex-col overflow-hidden rounded-2xl border border-border/80 bg-popover/95 text-popover-foreground backdrop-blur-xl",
-          "shadow-[0_18px_48px_-12px_rgba(15,23,42,0.28),0_0_0_1px_hsl(var(--primary)/0.06)]",
-          "dark:shadow-[0_22px_56px_-12px_rgba(0,0,0,0.58),0_0_0_1px_hsl(var(--primary)/0.14)]",
+          "flex flex-col overflow-hidden rounded-2xl border border-border/80 bg-popover text-popover-foreground",
+          "shadow-[var(--overlay-shadow)]",
           className,
         )}
       >
@@ -395,28 +395,32 @@ export function RoomOverviewCard({
                 {labels.statusSummary}
               </span>
               <div className="flex flex-wrap items-center gap-1.5">
-                <Badge variant="secondary" className="gap-1.5 rounded-full text-[11px] font-medium">
+                <Chip variant="soft" color="default" size="sm" className="gap-1.5 rounded-full text-[11px] font-medium">
                   <RoomStatusDot tone={tone} labels={statusLabels} showTooltip={false} />
-                  {getStatusLabel(tone, statusLabels)}
-                </Badge>
+                  <Chip.Label>{getStatusLabel(tone, statusLabels)}</Chip.Label>
+                </Chip>
                 <Badge variant="outline" className="rounded-full text-[11px] font-normal tabular-nums text-muted-foreground">
                   {labels.messagesCount.replace("{count}", String(messageCount))}
                 </Badge>
                 {(statusInfo?.pendingApprovalCount ?? 0) > 0 && (
-                  <Badge className="rounded-full bg-sky-500/15 text-[11px] font-medium tabular-nums text-sky-600 hover:bg-sky-500/20 dark:text-sky-400">
-                    {labels.pendingApprovalsCount.replace(
-                      "{count}",
-                      String(statusInfo?.pendingApprovalCount ?? 0),
-                    )}
-                  </Badge>
+                  <Chip variant="soft" color="accent" size="sm" className="rounded-full text-[11px] font-medium tabular-nums">
+                    <Chip.Label>
+                      {labels.pendingApprovalsCount.replace(
+                        "{count}",
+                        String(statusInfo?.pendingApprovalCount ?? 0),
+                      )}
+                    </Chip.Label>
+                  </Chip>
                 )}
                 {(statusInfo?.activeDeliveryCount ?? 0) > 0 && (
-                  <Badge className="rounded-full bg-amber-500/15 text-[11px] font-medium tabular-nums text-amber-600 hover:bg-amber-500/20 dark:text-amber-400">
-                    {labels.activeDeliveriesCount.replace(
-                      "{count}",
-                      String(statusInfo?.activeDeliveryCount ?? 0),
-                    )}
-                  </Badge>
+                  <Chip variant="soft" color="warning" size="sm" className="rounded-full text-[11px] font-medium tabular-nums">
+                    <Chip.Label>
+                      {labels.activeDeliveriesCount.replace(
+                        "{count}",
+                        String(statusInfo?.activeDeliveryCount ?? 0),
+                      )}
+                    </Chip.Label>
+                  </Chip>
                 )}
               </div>
             </section>
@@ -447,7 +451,7 @@ export function RoomOverviewCard({
                       </span>
                     )}
                   </div>
-                  <div className="flex min-w-0 flex-col gap-2 rounded-xl border border-border/55 bg-muted/35 px-3 py-2.5">
+                  <div className="flex min-w-0 flex-col gap-2 rounded-xl border border-[var(--separator)] bg-[var(--surface-secondary)] px-3 py-2.5">
                     <div className="flex items-baseline justify-between gap-2">
                       <span className="text-[11px] text-muted-foreground">
                         {labels.usageTotalLabel}
@@ -488,7 +492,7 @@ export function RoomOverviewCard({
                   </div>
                 </>
               ) : (
-                <div className="flex min-w-0 items-center justify-between gap-2 rounded-xl border border-border/55 bg-muted/35 px-3 py-2">
+                <div className="flex min-w-0 items-center justify-between gap-2 rounded-xl border border-[var(--separator)] bg-[var(--surface-secondary)] px-3 py-2">
                   <div className="flex min-w-0 items-center gap-1.5">
                     <Database className="h-3.5 w-3.5 shrink-0 text-primary/80" aria-hidden="true" />
                     <span className="truncate text-[11px] font-medium text-muted-foreground">
@@ -565,25 +569,27 @@ export function RoomOverviewCard({
                   <span className="truncate text-[11px] font-medium text-muted-foreground">
                     {labels.participantsTitle}
                   </span>
-                  <Badge
-                    variant="secondary"
+                  <Chip
+                    variant="soft"
+                    color="default"
+                    size="sm"
                     className="h-4 min-w-[18px] shrink-0 justify-center rounded-full px-1.5 text-[10px] font-medium tabular-nums"
                   >
-                    {members.length}
-                  </Badge>
+                    <Chip.Label>{members.length}</Chip.Label>
+                  </Chip>
                 </div>
-                <Button
+                <HeroButton
                   type="button"
                   size="sm"
                   variant="secondary"
-                  disabled={disabled || busy}
+                  isDisabled={disabled || busy}
                   data-participants-add-btn=""
-                  onClick={() => setParticipantsDialogOpen(true)}
-                  className="h-6 shrink-0 gap-1 rounded-md border border-border/60 px-2 text-[11px]"
+                  onPress={() => setParticipantsDialogOpen(true)}
+                  className="h-6 shrink-0 gap-1 rounded-lg border border-[var(--separator)] px-2 text-[11px] font-medium"
                 >
                   <Plus className="h-3 w-3" aria-hidden="true" />
                   {labels.addParticipant}
-                </Button>
+                </HeroButton>
               </div>
 
               {members.length === 0 ? (
@@ -626,17 +632,17 @@ export function RoomOverviewCard({
                               onClick={() => setParticipantsDialogOpen(true)}
                               className="inline-flex max-w-[116px] shrink-0 items-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60"
                             >
-                              <Badge
-                                variant={assignedModel ? "secondary" : "outline"}
+                              <Chip
+                                variant={assignedModel ? "soft" : "tertiary"}
+                                color={assignedModel ? "accent" : "default"}
+                                size="sm"
                                 className={cn(
                                   "max-w-full cursor-pointer truncate rounded-full px-1.5 py-0 text-[9.5px] font-normal transition-colors",
-                                  assignedModel
-                                    ? "bg-primary/10 text-primary hover:bg-primary/18"
-                                    : "text-muted-foreground hover:bg-muted hover:text-foreground",
+                                  !assignedModel && "text-muted-foreground hover:text-foreground",
                                 )}
                               >
-                                <span className="truncate">{modelLabel}</span>
-                              </Badge>
+                                <Chip.Label className="truncate">{modelLabel}</Chip.Label>
+                              </Chip>
                             </button>
                           </div>
                         </div>
@@ -794,15 +800,16 @@ export function RoomOverviewCard({
                         .replace("{total}", String(goal.tasks.length))}
                     </span>
                     {onOpenGoal && (
-                      <Button
+                      <HeroButton
                         type="button"
                         variant="secondary"
                         size="sm"
-                        onClick={() => onOpenGoal(goal.goal.id)}
-                        className="h-7 w-full rounded-lg text-xs"
+                        fullWidth
+                        onPress={() => onOpenGoal(goal.goal.id)}
+                        className="h-7 rounded-lg text-xs"
                       >
                         {labels.viewGoal}
-                      </Button>
+                      </HeroButton>
                     )}
                   </div>
                 </section>
@@ -816,17 +823,18 @@ export function RoomOverviewCard({
           <>
             <Separator className="opacity-60" />
             <footer className="p-3">
-              <Button
+              <HeroButton
                 type="button"
                 variant="outline"
                 size="sm"
-                disabled={disabled || busy}
-                onClick={() => onScheduleFromRoom(room)}
-                className="h-8 w-full gap-1.5 rounded-lg text-xs"
+                fullWidth
+                isDisabled={disabled || busy}
+                onPress={() => onScheduleFromRoom(room)}
+                className="h-8 gap-1.5 rounded-lg text-xs"
               >
                 <CalendarClock className="h-3.5 w-3.5 text-primary" aria-hidden="true" />
                 {locale === "zh-CN" ? "创建定时任务" : "Schedule from room"}
-              </Button>
+              </HeroButton>
             </footer>
           </>
         )}

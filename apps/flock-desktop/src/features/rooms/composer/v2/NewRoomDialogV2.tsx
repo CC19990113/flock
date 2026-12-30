@@ -1,8 +1,7 @@
 import { useEffect, useId, useMemo, useState } from "react";
 import { Check, Folder, GitBranch, Search } from "lucide-react";
+import { Button as HeroButton, Chip } from "@heroui/react";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
-import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
 import {
   DialogRoot,
   DialogContent,
@@ -241,7 +240,7 @@ export function NewRoomDialogV2({
         onOpenChange(next);
       }}
     >
-      <DialogContent className="max-w-lg rounded-2xl p-6 shadow-xl">
+      <DialogContent className="max-w-lg rounded-2xl border border-[var(--separator)] bg-[var(--overlay)] p-6 shadow-[var(--overlay-shadow)]">
         <DialogHeader>
           <DialogTitle className="text-base font-semibold">{messages.newRoom}</DialogTitle>
           <DialogDescription className="text-xs text-muted-foreground">
@@ -336,9 +335,9 @@ export function NewRoomDialogV2({
                           </span>
                           <span className="truncate text-[10px] text-muted-foreground">@{peer.id}</span>
                         </span>
-                        <Badge variant="secondary" className="shrink-0 rounded px-1.5 py-0 text-[10px] text-muted-foreground">
-                          {shortHarnessBadge(peer.harness_kind ?? peer.id)}
-                        </Badge>
+                        <Chip variant="soft" color="default" size="sm" className="shrink-0 rounded-md px-1.5 py-0 text-[10px] text-muted-foreground">
+                          <Chip.Label>{shortHarnessBadge(peer.harness_kind ?? peer.id)}</Chip.Label>
+                        </Chip>
                         <span
                           className={cn(
                             "flex h-4 w-4 shrink-0 items-center justify-center rounded border",
@@ -515,18 +514,18 @@ export function NewRoomDialogV2({
                 <GitBranch className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                 <span>{modMsg.gatingWorktreeHint}</span>
               </span>
-              <Button
+              <HeroButton
                 type="button"
                 variant="outline"
                 size="sm"
-                className="h-6 px-2 text-[11px]"
-                onClick={() => {
+                className="h-6 rounded-lg px-2 text-[11px]"
+                onPress={() => {
                   onOpenChange(false);
                   openSettings("modules");
                 }}
               >
                 {modMsg.openModulesSettings}
-              </Button>
+              </HeroButton>
             </div>
           )}
 
@@ -554,22 +553,23 @@ export function NewRoomDialogV2({
         </div>
 
         <DialogFooter className="gap-2">
-          <Button
+          <HeroButton
             type="button"
             variant="ghost"
-            onClick={() => onOpenChange(false)}
-            disabled={submittingNow}
+            onPress={() => onOpenChange(false)}
+            isDisabled={submittingNow}
           >
             {messages.cancel}
-          </Button>
-          <Button
+          </HeroButton>
+          <HeroButton
             type="button"
-            disabled={!canCreate}
-            onClick={() => void submit()}
+            variant="primary"
+            isDisabled={!canCreate}
+            onPress={() => void submit()}
             className="bg-gradient-to-br from-[#4f5ee8] to-[#7c5cf2] text-white hover:brightness-110 disabled:opacity-40"
           >
             {messages.createRoom}
-          </Button>
+          </HeroButton>
         </DialogFooter>
       </DialogContent>
     </DialogRoot>

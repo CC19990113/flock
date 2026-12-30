@@ -257,4 +257,22 @@ describe("RoomOverviewCard", () => {
     const withoutScheduleHtml = renderCard({ onScheduleFromRoom: undefined });
     expect(withoutScheduleHtml).not.toContain("<footer");
   });
+
+  it("drops heavy backdrop-blur utilities in favor of solid elevated HeroUI surfaces", () => {
+    const cardHtml = renderCard();
+    expect(cardHtml).not.toContain("backdrop-blur");
+    expect(cardHtml).toContain("bg-popover");
+
+    const workspaceHtml = renderToStaticMarkup(
+      <RoomsWorkspace
+        rooms={[baseRoom]}
+        selectedRoomId={baseRoom.id}
+        peers={[peerAlice, peerBob]}
+        onSelectRoom={vi.fn()}
+        onUpdateRoom={vi.fn(async () => {})}
+        onDeleteRoom={vi.fn(async () => {})}
+      />,
+    );
+    expect(workspaceHtml).not.toContain("backdrop-blur");
+  });
 });

@@ -1,9 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Check, Loader2, Search } from "lucide-react";
+import { Button as HeroButton, Chip } from "@heroui/react";
 import { cn } from "@/lib/utils";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
-import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
 import {
   DialogContent,
   DialogDescription,
@@ -268,7 +267,7 @@ export function RoomParticipantsDialog({
       }}
     >
       <DialogContent
-        className="flex max-h-[82vh] max-w-[520px] flex-col gap-0 overflow-hidden p-0"
+        className="flex max-h-[82vh] max-w-[520px] flex-col gap-0 overflow-hidden rounded-2xl border border-[var(--separator)] bg-[var(--overlay)] p-0 shadow-[var(--overlay-shadow)]"
         data-participants-dialog=""
       >
         <DialogHeader className="border-b border-border/70 px-5 pb-3.5 pt-5">
@@ -296,15 +295,19 @@ export function RoomParticipantsDialog({
             />
           </div>
           <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
-            <Badge
-              variant="secondary"
+            <Chip
+              variant="soft"
+              color="accent"
+              size="sm"
               className="rounded-full px-2 py-0.5 text-[10px] font-medium tabular-nums"
             >
-              {labels.participantsSelectedCount.replace(
-                "{count}",
-                String(draftMembers.length),
-              )}
-            </Badge>
+              <Chip.Label>
+                {labels.participantsSelectedCount.replace(
+                  "{count}",
+                  String(draftMembers.length),
+                )}
+              </Chip.Label>
+            </Chip>
             {draftMembers.length <= 1 && (
               <span className="truncate text-[10px]">
                 {labels.lastMemberHint}
@@ -349,8 +352,8 @@ export function RoomParticipantsDialog({
                     className={cn(
                       "flex flex-col gap-2 rounded-xl border px-3 py-2.5 transition-colors",
                       isSelected
-                        ? "border-primary/35 bg-primary/[0.04]"
-                        : "border-transparent bg-transparent hover:bg-muted/50",
+                        ? "border-primary/35 bg-[var(--accent-soft)]"
+                        : "border-transparent bg-transparent hover:bg-[var(--fill-hover)]",
                     )}
                   >
                     <div className="flex items-center gap-2.5">
@@ -404,12 +407,14 @@ export function RoomParticipantsDialog({
                               {peer.displayName}
                             </span>
                             {!peer.online && (
-                              <Badge
-                                variant="outline"
+                              <Chip
+                                variant="tertiary"
+                                color="default"
+                                size="sm"
                                 className="rounded-full px-1.5 py-0 text-[9px] font-normal text-muted-foreground"
                               >
-                                {labels.participantsOfflineBadge}
-                              </Badge>
+                                <Chip.Label>{labels.participantsOfflineBadge}</Chip.Label>
+                              </Chip>
                             )}
                           </div>
                           <div className="truncate text-[10px] text-muted-foreground">
@@ -489,27 +494,28 @@ export function RoomParticipantsDialog({
           </div>
         )}
 
-        <DialogFooter className="border-t border-border/70 px-5 py-3.5">
-          <Button
+        <DialogFooter className="border-t border-[var(--separator)] px-5 py-3.5">
+          <HeroButton
             type="button"
             variant="ghost"
             size="sm"
-            disabled={saving}
-            onClick={() => onOpenChange(false)}
+            isDisabled={saving}
+            onPress={() => onOpenChange(false)}
             className="h-8 rounded-lg text-xs"
           >
             {labels.cancel}
-          </Button>
-          <Button
+          </HeroButton>
+          <HeroButton
             type="button"
+            variant="primary"
             size="sm"
-            disabled={disabled || saving || draftMembers.length === 0}
-            onClick={() => void handleSave()}
+            isDisabled={disabled || saving || draftMembers.length === 0}
+            onPress={() => void handleSave()}
             className="h-8 gap-1.5 rounded-lg px-4 text-xs"
           >
             {saving && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
             {saving ? labels.participantsSaving : labels.participantsSave}
-          </Button>
+          </HeroButton>
         </DialogFooter>
       </DialogContent>
     </DialogRoot>
