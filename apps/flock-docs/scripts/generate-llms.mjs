@@ -1,14 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { docMarkdown, toAbs } from '../src/lib/doc-markdown.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(__dirname, '..');
 const docsRoot = path.join(root, 'content/docs');
 const publicDir = path.join(root, 'public');
-const SITE_URL = (process.env.SITE_URL || 'https://cc19990113.github.io/flock').replace(/\/+$/, '');
-const toAbs = (p) => (p.startsWith('/') ? `${SITE_URL}${p}` : p);
-
 const MODULES = [
   { id: 'getting-started', zhTitle: '快速开始', enTitle: 'Getting Started' },
   { id: 'harnesses', zhTitle: '支持的客户端与模型生态', enTitle: 'Supported Harnesses & Models' },
@@ -18,13 +16,11 @@ const MODULES = [
   { id: 'federation', zhTitle: '跨机联邦与安全', enTitle: 'Federation & Security' },
 ];
 
-function parseMdx(filePath) {
+function parseMdx(filePath, locale) {
   const raw = fs.readFileSync(filePath, 'utf8');
-  const match = raw.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n([\s\S]*)$/);
+  const match = raw.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n/);
   const fm = {};
-  let body = raw;
   if (match) {
-    body = match[2];
     for (const line of match[1].split(/\r?\n/)) {
       const m = line.match(/^(\w+):\s*(.+)$/);
       if (m) {
@@ -32,19 +28,7 @@ function parseMdx(filePath) {
       }
     }
   }
-  const cleanBody = body
-    .replace(/<HarnessMatrix[^>]*\/>/g, '_(See the 9-harness matrix on the web docs: Antigravity, DSH Desktop, ChatGPT/Codex, Claude, Grok Build/Cursor, CodeBuddy CN, ZCode, Qoder, Kimi Code.)_')
-    .replace(/<ToolBadge\s+name="([^"]+)"[^>]*\/>/g, '### `$1`')
-    .replace(/<Badge\s+text="([^"]+)"[^>]*\/>/g, '`[$1]`')
-    .replace(/<LinkCard\s+title="([^"]+)"\s+description="([^"]+)"\s+href="([^"]+)"\s*\/>/g, '- [$1]($3): $2')
-    .replace(/<Card\s+title="([^"]+)">([\s\S]*?)<\/Card>/g, '- **$1**: $2')
-    .replace(/<TabItem\s+label="([^"]+)">/g, '\n#### $1\n')
-    .replace(/<Aside[^>]*title="([^"]+)"[^>]*>/g, '\n> **$1**\n')
-    .replace(/<\/?(?:CardGrid|Steps|Tabs|TabItem|Aside|ol|li|strong)[^>]*>/g, '')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
-
-  return { title: fm.title || path.basename(filePath, '.mdx'), description: fm.description || '', body: cleanBody };
+  return { title: fm.title || path.basename(filePath, '.mdx'), description: fm.description || '', body: docMarkdown(raw, locale) };
 }
 
 function collectLocale(locale) {
@@ -56,7 +40,7 @@ function collectLocale(locale) {
   if (fs.existsSync(rootIndex)) {
     sections.push({
       heading: locale === 'zh' ? '总览' : 'Overview',
-      pages: [{ url: `${urlBase}/`, ...parseMdx(rootIndex) }],
+      pages: [{ url: `${urlBase}/`, ...parseMdx(rootIndex, locale) }],
     });
   }
 
@@ -69,7 +53,7 @@ function collectLocale(locale) {
     for (const slug of meta.pages || []) {
       const fp = path.join(modDir, `${slug}.mdx`);
       if (fs.existsSync(fp)) {
-        pages.push({ url: `${urlBase}/${mod.id}/${slug}/`, ...parseMdx(fp) });
+        pages.push({ url: `${urlBase}/${mod.id}/${slug}/`, ...parseMdx(fp, locale) });
       }
     }
     sections.push({
@@ -91,7 +75,7 @@ const indexLines = [
   '',
   '> Local-first, zero-interference collaboration bus for coding agents (stable release v0.4.0).',
   '',
-  'Flock connects 9 coding harnesses (Antigravity, DSH Desktop, ChatGPT/Codex, Claude, Grok Build/Cursor, CodeBuddy CN, ZCode, Qoder, Kimi Code) over a local bus without modifying models, providers, proxies, presets, or API keys.',
+  'Flock connects 10 coding harnesses (Antigravity, DSH Desktop, ChatGPT/Codex, Claude, Grok Build/Cursor, CodeBuddy CN, ZCode, Qoder, Kimi Code, Pi) over a local bus without modifying models, providers, proxies, presets, or API keys.',
   '',
   '- Repository: https://github.com/CC19990113/flock',
   `- Full Markdown Bundle: ${toAbs('/llms-full.txt')}`,
@@ -132,7 +116,7 @@ for (const [label, sections] of [
   fullLines.push(`# ${label}`, '');
   for (const sec of sections) {
     for (const p of sec.pages) {
-      fullLines.push(`---\n\n## ${p.title} (${p.url})\n`, p.description ? `> ${p.description}\n` : '', p.body, '');
+      fullLines.push(`---\n\n## ${p.title} (${toAbs(p.url)})\n`, p.description ? `> ${p.description}\n` : '', p.body, '');
     }
   }
 }

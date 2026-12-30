@@ -1,6 +1,6 @@
 ---
 title: Goal DAG Orchestration
-description: "Use flock_goal to run flat multi-peer task DAGs with blocked_by dependencies, lock_key mutexes, verify_cmd gates, and human approvals."
+description: "Use flock_goal to manage dependencies, multi-round handoffs, verification commands and human approvals."
 ---
 
 <ToolBadge name="flock_goal" badge="Unix ms timestamps" gate="approve / skip_verify human-only" />
@@ -13,7 +13,7 @@ Coordinate multi-step, multi-peer engineering workflows as a **flat DAG** manage
 | --- | --- | --- |
 | `create` | Submit DAG tasks; returns `goal_id` and `wait_cursor` | Authorized peer / human |
 | `get` / `list` | Inspect by `goal_id` / `room_id` (`compact=true` supported) or list summaries | Read-only |
-| `report` | Assigned worker reports `done` / `needs_input` / `failed` | Assigned worker |
+| `report` | Assigned worker reports `done` / `continue` / `needs_input` / `failed` | Assigned worker |
 | `control` | `approve`, `skip_verify`, `answer`, `retry`, `pause`, `resume`, `cancel`, `renew_lease` | Role-gated |
 
 ## Control Gates
@@ -24,29 +24,56 @@ Coordinate multi-step, multi-peer engineering workflows as a **flat DAG** manage
 
 ## Example
 
+Replace the path and peers with your own. DSH fixes the importer first. The review starts once that task passes verification.
+
 ```json
 {
   "operation": "create",
-  "title": "Refactor billing and run pre-release audit",
+  "title": "Fix empty file imports",
+  "description": "Show a clear message for empty files and preserve the existing API.",
   "workspace_path": "/projects/app",
   "tasks": [
     {
-      "key": "unit-tests",
+      "key": "import",
       "assignee_peer": "dsh",
+      "instruction": "Add a regression test and fix the importer.",
       "lock_key": "cargo-target",
-      "verify_cmd": "cargo test --workspace"
+      "verify_cmd": "cargo test --offline import_empty_file",
+      "loop": {
+        "enabled": true,
+        "max_rounds": 4,
+        "max_duration_secs": 1800,
+        "fresh_session": true
+      }
     },
     {
-      "key": "security-review",
+      "key": "review",
       "assignee_peer": "claude",
-      "blocked_by": ["unit-tests"]
-    },
-    {
-      "key": "win-smoke",
-      "assignee_peer": "win:codex",
-      "workspace_path": "C:\\projects\\app",
-      "blocked_by": ["unit-tests"]
+      "instruction": "Review edge cases without editing and report findings.",
+      "blocked_by": [
+        "import"
+      ]
     }
   ]
 }
 ```
+
+## Hand off work across rounds
+
+1. Enable `loop` on one task. A loop submitted by a peer requires human approval even without `verify_cmd`. Check the path, command and limits. This example allows four rounds within 30 minutes of the first dispatch, each in a fresh session.
+2. Report once per round using the **full** `task_id` from the dispatch, including its suffix. For another round, send `continue` with progress and next steps in `handoff`. Stop editing after the receipt. The Hub waits for the current worker to exit or become idle.
+
+```json
+{
+  "operation": "report",
+  "task_id": "<task_id>",
+  "status": "continue",
+  "handoff": "Reproduced the empty file failure. Test blank lines next."
+}
+```
+
+**Verification and stopping**
+
+Report `done` when ready. The Hub runs `verify_cmd`. A normal nonzero exit carries the tail of the output into another round. Exhausted budgets or stalled progress trigger `needs_review`. Inspect the reason with `flock goal get '<goal_id>'`.
+
+`blocked_by` waits for the entire upstream node to finish. Assign the same `lock_key` to tasks that must take turns writing to a resource. For independent build directories, see [local worktrees](/docs/en/tools/worktree-and-workspace/).

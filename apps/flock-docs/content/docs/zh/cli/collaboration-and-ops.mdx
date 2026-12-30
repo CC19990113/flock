@@ -1,6 +1,6 @@
 ---
 title: 协作、工作区与运维命令
-description: "速查 peers、rooms、deliveries、send、wait-inbox、search、sessiongraph、goal、mcp、skill、worktree、workspace 与休眠开关。"
+description: "速查 peers、rooms、deliveries、send、wait-inbox、search、sessiongraph、schedule、goal、mcp、skill、worktree、workspace 与休眠开关。"
 ---
 
 日常排障、批量编排或写 CI 脚本时，这一页是你的随手速查手册。
@@ -21,6 +21,7 @@ description: "速查 peers、rooms、deliveries、send、wait-inbox、search、s
 
 | 命令 | 用途 |
 | --- | --- |
+| `flock schedule` | [定时发送房间消息并查看运行记录](/docs/tools/schedules-and-approvals/) |
 | `flock goal` | 查看与控制多端 Goal DAG（`list`、`get`、`approve`、`answer` 等） |
 | `flock mcp` | 管理 Flock 统一 MCP 网关 Server 与授权工具 |
 | `flock skill` | 管理 Flock 规范技能与各 Harness 软链同步 |
@@ -30,13 +31,13 @@ description: "速查 peers、rooms、deliveries、send、wait-inbox、search、s
 
 ```bash
 # 本机 CoW Git worktree
-flock worktree create --repo-root /projects/app --name fix-bug --artifact-mode cow
-flock worktree list
-flock worktree status <id>
-flock worktree gc --dry-run --merged-only --ttl-hours 24
+flock worktree create --repo /projects/app --name fix-bug --artifact-mode cow
+flock worktree list --repo /projects/app
+flock worktree status fix-bug --repo /projects/app
+flock worktree gc --repo /projects/app --dry-run --merged-only --ttl-hours 24
 
 # 跨机隔离投影（配合联邦）
-flock workspace preview /projects/app   # 预览文件、拒绝清单与脱敏密钥扫描，不传输
+flock workspace preview --workspace /projects/app   # 预览文件、拒绝清单与脱敏密钥扫描，不传输
 ```
 
 `flock workspace` 完整子命令涵盖预览、增量同步、列表、差异、应用、回滚、磁盘统计与清理（具体参数运行 `flock workspace --help`）。

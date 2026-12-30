@@ -4,7 +4,8 @@ import { notFound } from 'next/navigation';
 import defaultMdxComponents from 'fumadocs-ui/mdx';
 import type { ComponentProps, ComponentType } from 'react';
 import { CopyPageBtn } from '@/components/CopyPageBtn';
-import { withBase } from '@/lib/data';
+import { HARNESSES, withBase } from '@/lib/data';
+import { docMarkdown } from '@/lib/doc-markdown.mjs';
 import {
   Card,
   CardGrid,
@@ -50,12 +51,14 @@ export default async function Page(props: { params: Promise<{ slug?: string[] }>
   if (!page) notFound();
 
   const MDX = page.data.body;
+  const body = docMarkdown(await page.data.getText('raw'), isEn ? 'en' : 'zh', HARNESSES);
+  const markdown = [`# ${page.data.title}`, page.data.description, body].filter(Boolean).join('\n\n');
 
   return (
     <DocsPage toc={page.data.toc}>
       <DocsTitle>{page.data.title}</DocsTitle>
       <DocsDescription>{page.data.description}</DocsDescription>
-      <CopyPageBtn title={page.data.title} isEn={isEn} />
+      <CopyPageBtn key={page.url} markdown={markdown} isEn={isEn} />
       <DocsBody>
         <MDX components={mdxComponents} />
       </DocsBody>

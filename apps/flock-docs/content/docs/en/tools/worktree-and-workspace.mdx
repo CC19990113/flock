@@ -7,7 +7,7 @@ Isolate parallel agents locally with **`flock_worktree`** and across paired mach
 
 ## 1. Local CoW Git Worktrees: `flock_worktree`
 
-<ToolBadge name="flock_worktree" badge="Added on master" />
+<ToolBadge name="flock_worktree" badge="Worktree module" />
 
 Build artifacts can be cloned via **macOS APFS `clonefile(2)`** or **Linux `FICLONE` reflink**. Unsupported volumes can fall back to full copies. To avoid Cargo lock contention, each build must use its own target directory. A shared `CARGO_TARGET_DIR` still shares a lock.
 
@@ -23,6 +23,20 @@ Build artifacts can be cloned via **macOS APFS `clonefile(2)`** or **Linux `FICL
 A bound worktree takes priority over the room’s `default_cwd`. Pass `room_id` and a canonical `peer_id` when creating a checkout for one member. List views show a disk snapshot from creation. Use `status` for a fresh measurement.
 
 Preview with `repo_root` and `dry_run`. Merged worktrees have a 24-hour default retention period. An explicit TTL overrides it. An unmerged checkout needs an explicit expired TTL and `merged_only=false`. Its branch survives. Active rooms, running tasks and busy sessions can block collection.
+
+### Isolate parallel builds
+
+Enable the Worktree module and check that it is ready. Replace `/projects/app` with the repository root. Run the build in the new checkout, check its status and preview eligible merged worktrees in this repository.
+
+```bash
+flock worktree create --repo /projects/app --name build-check --artifact-mode cow
+flock worktree status build-check --repo /projects/app
+flock worktree gc --repo /projects/app --merged-only --dry-run
+```
+
+In Room Chat, choose either `create_worktree` for a new checkout or `worktree_id` to bind an existing one. Open a fresh session after switching worktrees. Existing sessions keep their previous directory.
+
+Merge includes committed changes only. Back up local artifacts before removal because Git-ignored files may be deleted too. The `--keep-branch` option retains the branch only. Save any uncommitted work separately.
 
 ### Repository Config `.flock-worktree.toml`
 
@@ -44,6 +58,6 @@ Modes: `cow` (default), `symlink`, `shared`, `skip`. Auto-discovers `target`, `n
 
 ## 2. Remote Workspace Projections: `flock_workspace`
 
-<ToolBadge name="flock_workspace" badge="BLAKE3" gate="apply / rollback / cleanup admin-only" />
+<ToolBadge name="flock_workspace" badge="BLAKE3" gate="preview / seed / apply / rollback / cleanup admin-only" />
 
 Syncs local workspaces to isolated sandboxes on paired remote hubs with a hard secret deny-list, BLAKE3 content-addressed manifests, pre-apply backups, and whole-batch abort on conflict. Operations: `preview`, `seed`, `status`, `diff`, `apply`, `rollback`, `storage`, `cleanup`.

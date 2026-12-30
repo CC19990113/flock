@@ -5,6 +5,8 @@
   "packageManager": "pnpm@10.33.0",
   "type": "module",
   "scripts": {
+    "test": "node --test scripts/*.test.mjs",
+    "test:mobile": "node scripts/check-mobile.mjs",
     "llms": "node scripts/generate-llms.mjs",
     "dev": "node scripts/generate-llms.mjs && next dev",
     "build": "node scripts/generate-llms.mjs && next build",
