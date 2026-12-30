@@ -13,9 +13,15 @@ import {
   Terminal,
   X,
 } from "lucide-react";
+import { Button, Chip } from "@heroui/react";
 import { formatTimestamp, isTauriEnv } from "@/api";
-import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
+import {
+  Message,
+  MessageContent,
+  MessageFooter,
+  MessageHeader,
+  MessageResponse,
+} from "@/components/ai-elements";
 import { PeerAvatar } from "@/components/ui/PeerIdentity";
 import { getHarnessShortLabel } from "@/harnesses";
 import { fmt } from "@/i18n";
@@ -35,7 +41,6 @@ import type { DeliveryActions } from "../view/DeliveryGroup";
 import { copyToClipboard, openSession } from "../view/session";
 import { AttachmentsBar } from "./AttachmentsBar";
 import { getTimelineV2Labels } from "./labels";
-import { MarkdownContent } from "./MarkdownContent";
 import { resolveAvatarUrl, resolveStrictSender } from "./sender";
 import {
   formatCompactTokens,
@@ -49,20 +54,18 @@ import { WorkRecordPill } from "./WorkRecordPill";
 const LONG_MESSAGE_CHARS = 1400;
 const LONG_MESSAGE_LINES = 28;
 
-const DELIVERY_BADGE_CLASS: Record<DeliveryStatus, string> = {
-  queued: "bg-muted text-muted-foreground border-border",
-  waiting_idle:
-    "bg-amber-500/12 text-amber-700 dark:text-amber-300 border-amber-500/25",
-  debouncing: "bg-muted text-muted-foreground border-border",
-  dispatched:
-    "bg-blue-500/12 text-blue-600 dark:text-blue-400 border-blue-500/25",
-  remote_waiting:
-    "bg-amber-500/12 text-amber-700 dark:text-amber-300 border-amber-500/25",
-  delivered:
-    "bg-emerald-500/12 text-emerald-700 dark:text-emerald-400 border-emerald-500/25",
-  failed:
-    "bg-rose-500/12 text-rose-700 dark:text-rose-400 border-rose-500/25",
-  cancelled: "bg-muted text-muted-foreground border-border",
+const DELIVERY_CHIP_COLOR: Record<
+  DeliveryStatus,
+  "default" | "accent" | "success" | "warning" | "danger"
+> = {
+  queued: "default",
+  waiting_idle: "warning",
+  debouncing: "default",
+  dispatched: "accent",
+  remote_waiting: "warning",
+  delivered: "success",
+  failed: "danger",
+  cancelled: "default",
 };
 
 export interface MessageV2Props {
@@ -249,49 +252,53 @@ export const MessageV2 = memo(function MessageV2({
 
   const actionButtons = (
     <>
-      <Button
-        type="button"
-        variant="ghost"
-        size="sm"
-        aria-label={labels.copyMessage}
-        title={labels.copyMessage}
-        onClick={() => void handleCopyMessage()}
-        className="h-6 w-6 rounded-md p-0 text-muted-foreground/80 hover:bg-muted/70 hover:text-foreground"
-      >
-        {copiedMsg ? (
-          <Check className="h-3.5 w-3.5 text-emerald-500" aria-hidden="true" />
-        ) : (
-          <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-        )}
-      </Button>
-      {canOpenLocal && (
+      <span title={labels.copyMessage} className="inline-flex">
         <Button
           type="button"
           variant="ghost"
           size="sm"
-          disabled={opening}
-          aria-label={labels.openInApp}
-          title={labels.openInApp}
-          onClick={() => void handleOpen()}
-          className="h-6 gap-1 rounded-md px-1.5 text-[11px] text-muted-foreground/80 hover:bg-muted/70 hover:text-foreground"
+          isIconOnly
+          aria-label={labels.copyMessage}
+          onPress={() => void handleCopyMessage()}
+          className="h-6 w-6 min-w-6 rounded-md p-0 text-muted-foreground/80 hover:bg-muted/70 hover:text-foreground"
         >
-          <ExternalLink className="h-3 w-3" aria-hidden="true" />
-          <span className="hidden sm:inline">{labels.openInApp}</span>
+          {copiedMsg ? (
+            <Check className="h-3.5 w-3.5 text-emerald-500" aria-hidden="true" />
+          ) : (
+            <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+          )}
         </Button>
+      </span>
+      {canOpenLocal && (
+        <span title={labels.openInApp} className="inline-flex">
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            isDisabled={opening}
+            aria-label={labels.openInApp}
+            onPress={() => void handleOpen()}
+            className="h-6 gap-1 rounded-md px-1.5 text-[11px] text-muted-foreground/80 hover:bg-muted/70 hover:text-foreground"
+          >
+            <ExternalLink className="h-3 w-3" aria-hidden="true" />
+            <span className="hidden sm:inline">{labels.openInApp}</span>
+          </Button>
+        </span>
       )}
       {message && onReply && (
-        <Button
-          type="button"
-          variant="ghost"
-          size="sm"
-          aria-label={`${labels.reply} ${sender.label}`}
-          title={labels.reply}
-          onClick={() => onReply(message)}
-          className="h-6 gap-1 rounded-md px-1.5 text-[11px] text-muted-foreground/80 hover:bg-muted/70 hover:text-foreground"
-        >
-          <Reply className="h-3 w-3" aria-hidden="true" />
-          <span className="hidden sm:inline">{labels.reply}</span>
-        </Button>
+        <span title={labels.reply} className="inline-flex">
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            aria-label={`${labels.reply} ${sender.label}`}
+            onPress={() => onReply(message)}
+            className="h-6 gap-1 rounded-md px-1.5 text-[11px] text-muted-foreground/80 hover:bg-muted/70 hover:text-foreground"
+          >
+            <Reply className="h-3 w-3" aria-hidden="true" />
+            <span className="hidden sm:inline">{labels.reply}</span>
+          </Button>
+        </span>
       )}
     </>
   );
@@ -316,26 +323,24 @@ export const MessageV2 = memo(function MessageV2({
   // Right-aligned soft indigo-violet rounded bubble for human messages (no heavy border)
   if (sender.isHuman) {
     return (
-      <article
+      <Message
+        role="user"
         data-row-key={item.key}
         data-message-id={message?.id}
         data-sender-kind="human"
         data-highlighted={highlighted || undefined}
         tabIndex={-1}
         className={cn(
-          "group/msg flex w-full min-w-0 flex-col items-end gap-1 rounded-2xl px-1 py-1 transition-all outline-none",
-          highlighted && "ring-2 ring-primary/45 bg-primary/5",
+          "group/msg gap-1 rounded-2xl px-1 py-1 transition-all outline-none",
+          highlighted && "bg-primary/5 ring-2 ring-primary/45",
         )}
       >
         <div className="flex max-w-[82%] min-w-0 flex-col items-end">
           {replyQuote}
-          <div className="min-w-0 max-w-full rounded-2xl rounded-tr-md bg-gradient-to-br from-[#4f5ee8]/12 to-[#a855f7]/10 px-4 py-2.5 text-foreground shadow-[0_1px_2px_rgba(15,23,42,0.04)] dark:from-[#4f5ee8]/22 dark:to-[#a855f7]/18">
-            <MarkdownContent
-              text={displayedText}
-              copyLabel={labels.copyMessage}
-              copiedLabel={labels.copied}
-              className="text-[14.5px] leading-[1.6]"
-            />
+          <MessageContent className="rounded-2xl rounded-tr-md bg-gradient-to-br from-[#4f5ee8]/12 to-[#a855f7]/10 px-4 py-2.5 text-[14.5px] leading-[1.6] text-foreground shadow-[0_1px_2px_rgba(15,23,42,0.04)] dark:from-[#4f5ee8]/22 dark:to-[#a855f7]/18">
+            <MessageResponse className="text-[14.5px] leading-[1.6]">
+              {displayedText}
+            </MessageResponse>
             {foldable && (
               <button
                 type="button"
@@ -356,7 +361,7 @@ export const MessageV2 = memo(function MessageV2({
               </button>
             )}
             <AttachmentsBar attachments={attachments} labels={labels} />
-          </div>
+          </MessageContent>
           <div className="mt-1 flex items-center gap-2 px-1">
             <div
               data-message-actions="human"
@@ -385,22 +390,23 @@ export const MessageV2 = memo(function MessageV2({
             ))}
           </div>
         )}
-      </article>
+      </Message>
     );
   }
 
   // Card-separated AI replies (and subtle muted cards for system/unknown notices)
   return (
-    <article
+    <Message
+      role={isAiReply ? "assistant" : "system"}
+      isStreaming={Boolean(stream)}
       data-row-key={item.key}
       data-message-id={message?.id}
       data-sender-kind={sender.kind}
       data-ai-card={isAiReply ? "true" : undefined}
-      data-streaming={Boolean(stream) || undefined}
       data-highlighted={highlighted || undefined}
       tabIndex={-1}
       className={cn(
-        "group/msg relative min-w-0 max-w-full rounded-2xl transition-all duration-150 outline-none",
+        "group/msg relative min-w-0 max-w-full gap-0 rounded-2xl transition-all duration-150 outline-none",
         isAiReply
           ? "border border-border/70 bg-card/95 px-4 py-3.5 shadow-[0_1px_3px_rgba(15,23,42,0.05)] hover:border-border dark:border-border/75 dark:bg-card/90 dark:shadow-[0_2px_8px_rgba(0,0,0,0.22)]"
           : "border border-border/55 bg-muted/40 px-4 py-3",
@@ -409,7 +415,7 @@ export const MessageV2 = memo(function MessageV2({
       )}
     >
       {/* Single-line identity signature header */}
-      <header className="mb-2.5 flex min-w-0 flex-wrap items-center justify-between gap-2 border-b border-border/40 pb-2">
+      <MessageHeader className="mb-2.5 flex-wrap justify-between border-b border-border/40 pb-2">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
           {sender.isUnknown ? (
             <span
@@ -446,69 +452,63 @@ export const MessageV2 = memo(function MessageV2({
           </span>
 
           {sender.isUnknown && (
-            <Badge variant="outline" className="h-5 rounded-md px-1.5 text-[10px]">
-              {labels.unknownSender}
-            </Badge>
+            <Chip size="sm" variant="secondary" color="default" className="h-5 px-1.5">
+              <Chip.Label className="text-[10px]">{labels.unknownSender}</Chip.Label>
+            </Chip>
           )}
           {sender.isSystem && (
-            <Badge variant="secondary" className="h-5 rounded-md px-1.5 text-[10px]">
-              {labels.systemSender}
-            </Badge>
+            <Chip size="sm" variant="soft" color="default" className="h-5 px-1.5">
+              <Chip.Label className="text-[10px]">{labels.systemSender}</Chip.Label>
+            </Chip>
           )}
           {sender.harnessKind &&
             sender.harnessKind !== "remote" &&
             !sender.isSystem &&
             !sender.isUnknown && (
-              <Badge
-                variant="secondary"
-                className="h-5 rounded-md px-1.5 text-[10px] font-medium"
-              >
-                {getHarnessShortLabel(t, sender.harnessKind)}
-              </Badge>
+              <Chip size="sm" variant="soft" color="default" className="h-5 px-1.5">
+                <Chip.Label className="text-[10px] font-medium">
+                  {getHarnessShortLabel(t, sender.harnessKind)}
+                </Chip.Label>
+              </Chip>
             )}
           {sender.isRemote && (
-            <Badge
-              variant="outline"
-              className="h-5 rounded-md border-teal-500/30 bg-teal-500/10 px-1.5 text-[10px] text-teal-700 dark:text-teal-300"
-            >
-              {t.roster.remoteBadge}
-            </Badge>
+            <Chip size="sm" variant="soft" color="success" className="h-5 px-1.5">
+              <Chip.Label className="text-[10px]">
+                {t.roster.remoteBadge}
+              </Chip.Label>
+            </Chip>
           )}
           {stream && (
-            <Badge
-              variant="outline"
-              className="h-5 gap-1 rounded-full border-blue-500/30 bg-blue-500/10 px-2 text-[10px] text-blue-600 dark:text-blue-400"
-            >
+            <Chip size="sm" variant="soft" color="accent" className="h-5 gap-1 px-2">
               <span
                 aria-hidden="true"
                 className="h-1.5 w-1.5 rounded-full bg-blue-500 animate-pulse"
               />
-              {t.rooms.streaming}
-            </Badge>
+              <Chip.Label className="text-[10px]">{t.rooms.streaming}</Chip.Label>
+            </Chip>
           )}
           {!!message?.hop_count && (
-            <Badge
-              variant="outline"
-              className="h-5 rounded-md border-primary/30 bg-primary/8 px-1.5 text-[10px] text-primary"
-            >
-              {fmt(t.rooms.hopBadge, { count: message.hop_count })}
-            </Badge>
+            <Chip size="sm" variant="soft" color="accent" className="h-5 px-1.5">
+              <Chip.Label className="text-[10px]">
+                {fmt(t.rooms.hopBadge, { count: message.hop_count })}
+              </Chip.Label>
+            </Chip>
           )}
           {sessionId && (
             <button
               type="button"
               onClick={() => void handleCopySession()}
               title={`${labels.copySession} · ${sessionId}`}
-              className="hidden sm:inline-flex h-5 items-center gap-1 rounded-md bg-muted/60 px-1.5 font-mono text-[10px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+              className="hidden h-5 items-center gap-1 rounded-md bg-muted/60 px-1.5 font-mono text-[10px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground sm:inline-flex"
             >
               {sessionId.slice(0, 10)}
             </button>
           )}
         </div>
-      </header>
+      </MessageHeader>
 
       {/* Content aligned symmetrically with card header and Composer text column */}
-      <div className="min-w-0 max-w-full">
+      <MessageContent>
         {notice && (
           <div role="status" className="mb-1 text-[11px] text-muted-foreground">
             {notice}
@@ -528,11 +528,9 @@ export const MessageV2 = memo(function MessageV2({
 
         {replyQuote}
 
-        <MarkdownContent
-          text={displayedText}
-          copyLabel={labels.copyMessage}
-          copiedLabel={labels.copied}
-        />
+        <MessageResponse isStreaming={Boolean(stream)}>
+          {displayedText}
+        </MessageResponse>
 
         {foldable && (
           <button
@@ -556,16 +554,16 @@ export const MessageV2 = memo(function MessageV2({
 
         <AttachmentsBar attachments={attachments} labels={labels} />
 
-        <footer
+        <MessageFooter
           data-message-footer=""
-          className="mt-3 flex flex-wrap items-center gap-x-2.5 gap-y-1 border-t border-border/40 pt-2 text-[11px] text-muted-foreground/80 transition-colors hover:text-muted-foreground"
+          className="mt-3 gap-x-2.5 gap-y-1 border-t border-border/40 pt-2 text-[11px] text-muted-foreground/80 transition-colors hover:text-muted-foreground"
         >
           <div className="flex items-center gap-0.5">{actionButtons}</div>
           {usageBadge}
           <span className="tabular-nums text-muted-foreground/75">
             {formatTimestamp(timestamp, resolvedLocale)}
           </span>
-        </footer>
+        </MessageFooter>
 
         {!!deliveries?.length && (
           <div className="mt-2.5 flex flex-wrap gap-1.5">
@@ -578,8 +576,8 @@ export const MessageV2 = memo(function MessageV2({
             ))}
           </div>
         )}
-      </div>
-    </article>
+      </MessageContent>
+    </Message>
   );
 });
 
@@ -631,12 +629,11 @@ function DeliveryPill({
 
   return (
     <div data-delivery-id={record.id} className="inline-flex flex-col gap-0.5">
-      <Badge
-        variant="outline"
-        className={cn(
-          "h-5 gap-1.5 rounded-full px-2 text-[10px] font-medium",
-          DELIVERY_BADGE_CLASS[record.status],
-        )}
+      <Chip
+        size="sm"
+        variant="soft"
+        color={DELIVERY_CHIP_COLOR[record.status]}
+        className="h-5 gap-1.5 px-2"
         title={
           record.last_error
             ? fmt(t.rooms.deliveryTooltipError, { error: record.last_error })
@@ -647,10 +644,10 @@ function DeliveryPill({
                 })
         }
       >
-        <span>
+        <Chip.Label className="text-[10px] font-medium">
           @{record.target_peer} · {t.rooms.deliveryStatus[record.status]}
           {record.model ? ` · ${record.model}` : ""}
-        </span>
+        </Chip.Label>
         {handler && (
           <button
             type="button"
@@ -670,7 +667,7 @@ function DeliveryPill({
             )}
           </button>
         )}
-      </Badge>
+      </Chip>
       {failure && (
         <span role="alert" className="px-1 text-[10px] text-destructive">
           {failure}

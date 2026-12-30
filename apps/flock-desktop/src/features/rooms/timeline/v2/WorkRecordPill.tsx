@@ -1,14 +1,13 @@
 import { useId, useMemo, useState } from "react";
 import {
-  Brain,
   ChevronDown,
   ChevronRight,
   ListChecks,
   Loader2,
   MessageSquareText,
-  Terminal,
 } from "lucide-react";
-import { Badge } from "@/components/ui/badge";
+import { Chip } from "@heroui/react";
+import { Reasoning, Tool, type ToolStatus } from "@/components/ai-elements";
 import { cn } from "@/lib/utils";
 import { usePreferences } from "@/PreferencesContext";
 import { useDesktop } from "@/runtime";
@@ -23,7 +22,6 @@ import { useRecordHeight } from "../../record/view/height";
 import { InvalidRecord, useHistory } from "../../record/view/history";
 import type { WorkRecordHeightChange } from "../../record/view/WorkRecord";
 import { getTimelineV2Labels, type TimelineV2Labels } from "./labels";
-import { CodeBlockV2 } from "./MarkdownContent";
 
 export interface WorkRecordPillProps {
   roomId: string;
@@ -36,7 +34,7 @@ export interface WorkRecordPillProps {
 
 /**
  * Ultra-slim collapsible "Work record" capsule (~32px height).
- * Expands to show full thinking trace, tool input/output, and diffs.
+ * Expands to show AI Elements `Reasoning` & `Tool` trace rows.
  */
 export function WorkRecordPill(props: WorkRecordPillProps) {
   const { scopeId } = useDesktop();
@@ -92,7 +90,7 @@ function RecordPillInner({
   const Chevron = expanded ? ChevronDown : ChevronRight;
 
   return (
-    <div ref={root} data-live={streaming} className="min-w-0 max-w-full my-1.5">
+    <div ref={root} data-live={streaming} className="my-1.5 min-w-0 max-w-full">
       <button
         type="button"
         aria-expanded={expanded}
@@ -112,12 +110,11 @@ function RecordPillInner({
         )}
         <span className="truncate">{streaming ? wr.liveLabel : wr.pillLabel}</span>
         {stepSummary && (
-          <Badge
-            variant="secondary"
-            className="h-5 rounded-full px-1.5 text-[10px] font-medium tabular-nums"
-          >
-            {stepSummary}
-          </Badge>
+          <Chip size="sm" variant="soft" color="default" className="h-5 px-1.5">
+            <Chip.Label className="text-[10px] font-medium tabular-nums">
+              {stepSummary}
+            </Chip.Label>
+          </Chip>
         )}
         <Chevron className="h-3.5 w-3.5 shrink-0 opacity-70" aria-hidden="true" />
       </button>
@@ -192,7 +189,7 @@ function StepList({
   onToggle: (step: NormalizedStep) => void;
 }) {
   return (
-    <ol className="flex min-w-0 flex-col gap-1.5">
+    <ol className="flex min-w-0 flex-col gap-1.5 border-l border-border/60 pl-2.5">
       {rows.map((step) => (
         <StepRow
           key={step.key}
@@ -207,19 +204,15 @@ function StepList({
   );
 }
 
-function detectCodeLang(text: string): string {
-  const trimmed = text.trimStart();
-  if (
-    trimmed.startsWith("diff --git") ||
-    trimmed.startsWith("--- ") ||
-    trimmed.startsWith("@@ ")
-  ) {
-    return "diff";
-  }
-  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
-    return "json";
-  }
-  return "text";
+function resolveToolStatus(
+  step: NormalizedStep,
+  hasOutput: boolean,
+  streaming: boolean,
+): ToolStatus {
+  if (step.is_error) return "error";
+  if (hasOutput) return "completed";
+  if (streaming) return "running";
+  return "pending";
 }
 
 function StepRow({
@@ -236,7 +229,6 @@ function StepRow({
   onToggle: () => void;
 }) {
   const wr = labels.workRecord;
-  const id = useId();
 
   if (step.kind === "text") {
     return (
@@ -252,135 +244,47 @@ function StepRow({
     );
   }
 
-  const thinking = step.kind === "thinking";
-  const hasOutput = step.tool_output != null || step.kind === "tool_result";
-  const hasDetails = thinking
-    ? Boolean(step.text)
-    : step.tool_input != null || hasOutput;
-  const title = thinking
-    ? step.defaultOpen
-      ? wr.streamingThinking
-      : wr.thinking
-    : step.tool_name || (step.kind === "tool_result" ? wr.toolResult : wr.toolCall);
-  const Icon = thinking ? Brain : Terminal;
-  const Chevron = open ? ChevronDown : ChevronRight;
-
-  const badge = !thinking && (
-    step.is_error ? (
-      <Badge
-        variant="outline"
-        className="h-4 border-rose-500/30 bg-rose-500/10 px-1.5 text-[10px] text-rose-600 dark:text-rose-400"
-      >
-        {wr.failed}
-      </Badge>
-    ) : hasOutput ? (
-      <Badge
-        variant="outline"
-        className="h-4 border-emerald-500/30 bg-emerald-500/10 px-1.5 text-[10px] text-emerald-700 dark:text-emerald-400"
-      >
-        {wr.complete}
-      </Badge>
-    ) : streaming ? (
-      <Badge
-        variant="outline"
-        className="h-4 border-blue-500/30 bg-blue-500/10 px-1.5 text-[10px] text-blue-600 dark:text-blue-400"
-      >
-        {wr.running}
-      </Badge>
-    ) : (
-      <Badge variant="secondary" className="h-4 px-1.5 text-[10px]">
-        {wr.noResult}
-      </Badge>
-    )
-  );
-
-  const heading = (
-    <>
-      <Icon className="h-3.5 w-3.5 shrink-0 opacity-75" aria-hidden="true" />
-      <span
-        className={cn(
-          "min-w-0 truncate text-xs",
-          thinking ? "font-medium" : "font-mono font-medium",
-        )}
-      >
-        {title}
-      </span>
-      {thinking && !open && step.text && (
-        <span
-          aria-hidden="true"
-          className="min-w-0 flex-1 truncate text-[11px] font-normal text-muted-foreground/80"
-        >
-          {step.text.slice(0, 120)}
-        </span>
-      )}
-      {badge && <span className="ml-auto shrink-0">{badge}</span>}
-      {hasDetails && (
-        <Chevron
-          className={cn("h-3.5 w-3.5 shrink-0 opacity-60", !badge && "ml-auto")}
-          aria-hidden="true"
-        />
-      )}
-    </>
-  );
-
-  if (!hasDetails) {
+  if (step.kind === "thinking") {
+    const title = step.defaultOpen ? wr.streamingThinking : wr.thinking;
     return (
-      <li className="flex h-7 min-w-0 items-center gap-2 rounded-lg px-2 text-muted-foreground">
-        {heading}
+      <li className="min-w-0">
+        <Reasoning
+          title={title}
+          isStreaming={step.defaultOpen && streaming}
+          expanded={open}
+          onExpandedChange={() => onToggle()}
+        >
+          {step.text ? (
+            <p className="min-w-0 max-w-full whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
+              {step.text}
+            </p>
+          ) : (
+            <span className="text-muted-foreground/70">{wr.emptyValue}</span>
+          )}
+        </Reasoning>
       </li>
     );
   }
 
+  const hasOutput = step.tool_output != null || step.kind === "tool_result";
+  const status = resolveToolStatus(step, hasOutput, streaming);
+  const name =
+    step.tool_name || (step.kind === "tool_result" ? wr.toolResult : wr.toolCall);
+  const errorText = step.is_error ? step.tool_output || wr.failed : undefined;
+  const outputValue =
+    !step.is_error && hasOutput ? step.tool_output || wr.emptyValue : undefined;
+
   return (
     <li className="min-w-0">
-      <button
-        type="button"
-        aria-expanded={open}
-        aria-controls={id}
-        onClick={onToggle}
-        className="flex h-7 w-full min-w-0 items-center gap-2 rounded-lg px-2 text-left text-foreground/85 transition-colors hover:bg-muted/70 hover:text-foreground"
-      >
-        {heading}
-      </button>
-      <div id={id} hidden={!open} className="mt-1 min-w-0 pl-2">
-        {open &&
-          (thinking ? (
-            <p className="min-w-0 max-w-full rounded-lg bg-background/60 px-3 py-2 text-xs leading-relaxed text-muted-foreground whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
-              {step.text}
-            </p>
-          ) : (
-            <div className="flex min-w-0 flex-col gap-2">
-              {step.tool_input != null && (
-                <div className="min-w-0">
-                  <span className="mb-1 block text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
-                    {wr.input}
-                  </span>
-                  <CodeBlockV2
-                    className="my-0"
-                    lang={detectCodeLang(step.tool_input)}
-                    content={step.tool_input || wr.emptyValue}
-                    copyLabel={labels.copyMessage}
-                    copiedLabel={labels.copied}
-                  />
-                </div>
-              )}
-              {hasOutput && (
-                <div className="min-w-0">
-                  <span className="mb-1 block text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
-                    {wr.output}
-                  </span>
-                  <CodeBlockV2
-                    className="my-0"
-                    lang={detectCodeLang(step.tool_output ?? "")}
-                    content={step.tool_output || wr.emptyValue}
-                    copyLabel={labels.copyMessage}
-                    copiedLabel={labels.copied}
-                  />
-                </div>
-              )}
-            </div>
-          ))}
-      </div>
+      <Tool
+        name={name}
+        status={status}
+        input={step.tool_input != null ? step.tool_input || wr.emptyValue : undefined}
+        output={outputValue}
+        error={errorText}
+        expanded={open}
+        onExpandedChange={() => onToggle()}
+      />
     </li>
   );
 }

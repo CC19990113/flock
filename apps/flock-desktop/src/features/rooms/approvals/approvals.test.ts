@@ -68,6 +68,7 @@ describe("RoomApprovalCard", () => {
 
     expect(html).toContain('data-approval-status="pending"');
     expect(html).toContain('data-approval-source="codex_rpc"');
+    expect(html).toContain('data-slot="ai-confirmation"');
     expect(html).toContain("bg-blue-500");
     expect(html).toContain("@chatgpt");
     expect(html).toContain("Codex 实时审批");

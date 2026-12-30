@@ -278,6 +278,38 @@ describe("WorkRecordPill", () => {
     expect(collapsed).toContain('aria-expanded="false"');
     expect(collapsed).toContain("Work record");
     expect(collapsed).toContain("2 steps");
+
+    const liveExpanded = renderToStaticMarkup(
+      createElement(WorkRecordPill, {
+        roomId: room.id,
+        recordKey: "live-1",
+        streaming: true,
+        steps: [
+          { seq: 1, time: 1, kind: "thinking", text: "Planning patch" },
+          {
+            seq: 2,
+            time: 2,
+            kind: "tool_call",
+            tool_name: "edit_file",
+            tool_input: '{"path":"a.ts"}',
+            call_id: "c1",
+          },
+          {
+            seq: 3,
+            time: 3,
+            kind: "tool_result",
+            tool_name: "edit_file",
+            tool_output: "ok",
+            call_id: "c1",
+          },
+        ],
+      }),
+    );
+    expect(liveExpanded).toContain('data-slot="ai-reasoning"');
+    expect(liveExpanded).toContain('data-slot="ai-tool"');
+    expect(liveExpanded).toContain("Planning patch");
+    expect(liveExpanded).toContain("edit_file");
+    expect(liveExpanded).not.toContain("backdrop-blur");
   });
 });
 
@@ -345,13 +377,54 @@ describe("TimelineV2", () => {
       }),
     );
 
+    expect(html).toContain('data-slot="ai-conversation"');
+    expect(html).toContain('data-slot="ai-conversation-content"');
     expect(html).toContain("max-w-[800px]");
     expect(html).toContain("remote");
     expect(html).toContain("Hop 2");
     expect(html).toContain("Initial analysis");
     expect(html).toContain("[overflow-wrap:anywhere]");
+    expect(html).toContain('data-slot="ai-message"');
+    expect(html).toContain('data-slot="ai-message-response"');
+    expect(html).toContain('data-slot="ai-confirmation"');
     expect(html).toContain("data-room-approvals=");
     expect(html).toContain("Run tests");
+    const scrollContentStart = html.indexOf('data-slot="ai-conversation-content"');
+    expect(scrollContentStart).toBeGreaterThan(-1);
+    expect(html.slice(scrollContentStart)).not.toContain("backdrop-blur");
+  });
+
+  it("does not flash the overlay notice strip during silent background refresh", () => {
+    const messages: ChatMessage[] = [
+      {
+        id: "m1",
+        room_id: room.id,
+        from_peer: "chatgpt",
+        content: "Existing message",
+        hop_count: 0,
+        attachments: [],
+        created_at: 1_700_000_000,
+      },
+    ];
+    const html = renderToStaticMarkup(
+      createElement(TimelineV2, {
+        store: {} as never,
+        room,
+        messages,
+        messageRead: {
+          status: "ready",
+          refreshing: true,
+          error: null,
+          retry: vi.fn(),
+        },
+        deliveries: [],
+        peers,
+        sessions: [],
+        actions,
+      }),
+    );
+    expect(html).toContain("Existing message");
+    expect(html).not.toContain("Refreshing…");
   });
 });
 
@@ -499,6 +572,9 @@ describe("MessageV2 bottom footer and token usage", () => {
     expect(html).toContain('data-ai-card="true"');
     expect(html).toContain("bg-card/95");
     expect(html).toContain("border-border/70");
+    expect(html).toContain("px-4");
+    expect(html).not.toContain("pl-8");
+    expect(html).not.toContain("backdrop-blur");
     expect(html).toContain('data-estimated="false"');
     expect(html).toContain("Usage 1.5K tok");
     expect(html).toContain("Input: 1,000 tok");
@@ -530,6 +606,35 @@ describe("MessageV2 bottom footer and token usage", () => {
     expect(html).toContain('data-estimated="true"');
     expect(html).toContain("~20 tok");
     expect(html).toContain("Estimated");
+  });
+
+  it("applies streaming glow border and sanitizes unsafe links via Streamdown", () => {
+    const html = renderToStaticMarkup(
+      createElement(MessageV2, {
+        item: {
+          kind: "stream",
+          key: "stream-1",
+          stream: {
+            key: "stream-1",
+            room_id: room.id,
+            peer_id: "chatgpt",
+            session_id: "sess-live",
+            text: "See [safe](https://example.com) and [bad](javascript:alert(1))",
+            updated_at: 1_700_000_005,
+            steps: [],
+          },
+          steps: [],
+        },
+        peers,
+        sessions: [],
+        actions,
+      }),
+    );
+
+    expect(html).toContain('data-streaming="true"');
+    expect(html).toContain("border-primary/35");
+    expect(html).toMatch(/href="https:\/\/example\.com\/?"/);
+    expect(html).not.toContain('href="javascript:');
   });
 
   it("keeps human actions in a subtle row below the bubble without a token usage badge", () => {

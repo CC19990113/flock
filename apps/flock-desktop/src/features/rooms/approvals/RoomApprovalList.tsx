@@ -1,4 +1,5 @@
 import { useMemo } from "react";
+import { Chip } from "@heroui/react";
 import { cn } from "@/lib/utils";
 import { usePreferences } from "@/PreferencesContext";
 import type { PeerStatusSummary } from "@/types";
@@ -59,14 +60,16 @@ export function RoomApprovalList({
       className={cn("flex w-full flex-col gap-2.5", className)}
     >
       {pendingCount > 0 && (
-        <div className="flex items-center gap-2 px-1 text-xs font-medium text-blue-600 dark:text-blue-400">
-          <span
-            aria-hidden="true"
-            className="h-2 w-2 rounded-full bg-blue-500 shadow-[0_0_0_3px_rgba(59,130,246,0.2)]"
-          />
-          <span>
-            {labels.pendingCount.replace("{count}", String(pendingCount))}
-          </span>
+        <div className="flex items-center px-1">
+          <Chip size="sm" variant="soft" color="accent" className="gap-1.5 px-2.5">
+            <span
+              aria-hidden="true"
+              className="h-2 w-2 rounded-full bg-blue-500 shadow-[0_0_0_3px_rgba(59,130,246,0.2)]"
+            />
+            <Chip.Label className="text-xs font-medium text-blue-600 dark:text-blue-400">
+              {labels.pendingCount.replace("{count}", String(pendingCount))}
+            </Chip.Label>
+          </Chip>
         </div>
       )}
       {visible.map((approval) => (

@@ -6,12 +6,19 @@ import {
   useMemo,
   useRef,
   useState,
+  type MutableRefObject,
   type ReactNode,
 } from "react";
-import { ArrowDown, Loader2, Sparkles, X } from "lucide-react";
+import { Loader2, Sparkles, X } from "lucide-react";
+import { Button } from "@heroui/react";
 import { api } from "@/api";
+import {
+  Conversation,
+  ConversationContent,
+  ConversationScrollButton,
+  useStickToBottomContext,
+} from "@/components/ai-elements";
 import { formatDateDivider, getDateBucketKey } from "@/components/rooms/utils";
-import { Button } from "@/components/ui/button";
 import {
   DialogRoot,
   DialogContent,
@@ -115,6 +122,7 @@ export function TimelineV2({
 
   const scroll = useReadingPosition(roomId, expanded !== null);
   const { restore, jump } = scroll;
+  const stopStickRef = useRef<(() => void) | null>(null);
 
   const routeTarget =
     route.tab === "rooms" && (!route.roomId || route.roomId === roomId)
@@ -223,11 +231,13 @@ export function TimelineV2({
   useLayoutEffect(() => {
     if (selectedKey && locatedRef.current !== route) {
       locatedRef.current = route;
+      stopStickRef.current?.();
       jump(selectedKey, Boolean(expanded));
-    } else {
+    } else if (scroll.reading) {
+      stopStickRef.current?.();
       restore();
     }
-  }, [route, selectedKey, expanded, jump, restore, items]);
+  }, [route, selectedKey, expanded, jump, restore, items, scroll.reading]);
 
   useEffect(() => () => clearTimeout(highlightTimer.current), []);
 
@@ -235,6 +245,7 @@ export function TimelineV2({
     (messageId: string) => {
       const key = itemKeyByMessageId.get(messageId);
       if (!key) return;
+      stopStickRef.current?.();
       jump(key, Boolean(expanded));
       setLocalHighlight(key);
       clearTimeout(highlightTimer.current);
@@ -245,7 +256,7 @@ export function TimelineV2({
 
   const handleFollow = useCallback(() => {
     setNewMessageCount(0);
-    scroll.follow(true);
+    scroll.follow(false);
   }, [scroll]);
 
   const handleSearchHit = useCallback(
@@ -312,7 +323,7 @@ export function TimelineV2({
         </div>
       )}
 
-      {/* Scrollable Hermes narrative canvas with zero-height overlay status pill */}
+      {/* Scrollable AI Elements Conversation with zero-height overlay status pill */}
       <div className="relative flex min-h-0 flex-1 flex-col">
         {(routeTarget ||
           error ||
@@ -329,8 +340,8 @@ export function TimelineV2({
                     type="button"
                     size="sm"
                     variant="outline"
-                    disabled={!canInteract}
-                    onClick={() => {
+                    isDisabled={!canInteract}
+                    onPress={() => {
                       if (failure && needHistory) setFailedRead(null);
                       else void messageRead?.retry();
                     }}
@@ -365,9 +376,10 @@ export function TimelineV2({
                   type="button"
                   variant="ghost"
                   size="sm"
+                  isIconOnly
                   aria-label={labels.closeHit}
-                  onClick={onClearHit}
-                  className="h-6 w-6 p-0 text-muted-foreground hover:text-foreground"
+                  onPress={onClearHit}
+                  className="h-6 w-6 min-w-6 p-0 text-muted-foreground hover:text-foreground"
                 >
                   <X className="h-3.5 w-3.5" aria-hidden="true" />
                 </Button>
@@ -376,24 +388,21 @@ export function TimelineV2({
           </div>
         )}
 
-        <div
-          ref={scroll.panel}
-          data-room-timeline=""
-          role="region"
-          aria-label={labels.messages}
-          tabIndex={0}
-          onScroll={scroll.onScroll}
-          onClickCapture={(event) => {
-            if ((event.target as Element).closest("button[aria-expanded],summary")) {
-              scroll.remember();
-            }
-          }}
-          className="min-h-0 flex-1 overflow-y-auto px-4 pb-12 pt-3 outline-none"
+        <Conversation
+          initial="instant"
+          resize="instant"
+          className="min-h-0 flex-1"
         >
-          <div
-            ref={scroll.list}
-            className="mx-auto flex w-full max-w-[800px] flex-col gap-3.5"
-          >
+          <ConversationReadingBridge
+            panelRef={scroll.panel}
+            listRef={scroll.list}
+            ariaLabel={labels.messages}
+            reading={scroll.reading}
+            onScroll={scroll.onScroll}
+            onRemember={scroll.remember}
+            stopStickRef={stopStickRef}
+          />
+          <ConversationContent className="max-w-[800px] gap-3.5 px-4 pb-12 pt-3">
             {items.map((item, index) => {
               const currentTs =
                 item.kind === "message"
@@ -469,47 +478,33 @@ export function TimelineV2({
                 className="pt-2"
               />
             )}
-          </div>
 
-          {/* Empty state */}
-          {items.length === 0 &&
-            !hasRoomApprovals &&
-            !loading &&
-            !error &&
-            !needHistory && (
-              <div className="mx-auto flex h-full min-h-[260px] max-w-[800px] flex-col items-center justify-center gap-2 text-center">
-                <span className="flex h-11 w-11 items-center justify-center rounded-2xl bg-gradient-to-br from-[#4f5ee8]/15 to-[#a855f7]/15 text-primary">
-                  <Sparkles className="h-5 w-5" aria-hidden="true" />
-                </span>
-                <p className="text-sm font-medium text-foreground">
-                  {labels.emptyTitle}
-                </p>
-                <p className="max-w-sm text-xs text-muted-foreground">
-                  {labels.emptyHint}
-                </p>
-              </div>
-            )}
-        </div>
-
-        {/* Floating scroll-to-bottom capsule with unread/new count */}
-        {scroll.reading && (
-          <div className="m3-capsule-enter pointer-events-none absolute inset-x-0 bottom-3 z-10 flex justify-center">
-            <Button
-              type="button"
-              size="sm"
-              onClick={handleFollow}
-              className="pointer-events-auto h-8 gap-1.5 rounded-full border border-border/80 bg-popover/95 px-3.5 text-xs font-medium text-foreground shadow-md backdrop-blur-md hover:bg-muted"
-            >
-              <ArrowDown className="h-3.5 w-3.5 text-primary" aria-hidden="true" />
-              <span>{labels.scrollToBottom}</span>
-              {newMessageCount > 0 && (
-                <span className="ml-0.5 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-gradient-to-r from-[#4f5ee8] to-[#7c3aed] px-1 text-[10px] font-semibold tabular-nums text-white">
-                  {newMessageCount}
-                </span>
+            {/* Empty state */}
+            {items.length === 0 &&
+              !hasRoomApprovals &&
+              !loading &&
+              !error &&
+              !needHistory && (
+                <div className="mx-auto flex h-full min-h-[260px] max-w-[800px] flex-col items-center justify-center gap-2 text-center">
+                  <span className="flex h-11 w-11 items-center justify-center rounded-2xl bg-gradient-to-br from-[#4f5ee8]/15 to-[#a855f7]/15 text-primary">
+                    <Sparkles className="h-5 w-5" aria-hidden="true" />
+                  </span>
+                  <p className="text-sm font-medium text-foreground">
+                    {labels.emptyTitle}
+                  </p>
+                  <p className="max-w-sm text-xs text-muted-foreground">
+                    {labels.emptyHint}
+                  </p>
+                </div>
               )}
-            </Button>
-          </div>
-        )}
+          </ConversationContent>
+
+          <ConversationScrollButton
+            label={labels.scrollToBottom}
+            unreadCount={newMessageCount}
+            onPress={handleFollow}
+          />
+        </Conversation>
       </div>
 
       {/* Composer dock strictly aligned to max-w-[800px] */}
@@ -559,7 +554,7 @@ export function TimelineV2({
             />
           )}
           <DialogFooter>
-            <Button type="button" onClick={onClearHit}>
+            <Button type="button" variant="primary" onPress={onClearHit}>
               {labels.closeHit}
             </Button>
           </DialogFooter>
@@ -567,4 +562,76 @@ export function TimelineV2({
       </DialogRoot>
     </div>
   );
+}
+
+/**
+ * Bridges `use-stick-to-bottom` scroll/content refs into `useReadingPosition`
+ * and marks the actual scrollable viewport with `data-room-timeline=""`.
+ */
+function ConversationReadingBridge({
+  panelRef,
+  listRef,
+  ariaLabel,
+  reading,
+  onScroll,
+  onRemember,
+  stopStickRef,
+}: {
+  panelRef: MutableRefObject<HTMLDivElement | null>;
+  listRef: MutableRefObject<HTMLDivElement | null>;
+  ariaLabel: string;
+  reading: boolean;
+  onScroll: () => void;
+  onRemember: () => void;
+  stopStickRef: MutableRefObject<(() => void) | null>;
+}) {
+  const { scrollRef, contentRef, stopScroll } = useStickToBottomContext();
+
+  useLayoutEffect(() => {
+    stopStickRef.current = stopScroll;
+    return () => {
+      if (stopStickRef.current === stopScroll) {
+        stopStickRef.current = null;
+      }
+    };
+  }, [stopScroll, stopStickRef]);
+
+  useLayoutEffect(() => {
+    if (reading) stopScroll();
+  }, [reading, stopScroll]);
+
+  useLayoutEffect(() => {
+    const scrollEl = scrollRef.current as HTMLDivElement | null;
+    const contentEl = contentRef.current as HTMLDivElement | null;
+    panelRef.current = scrollEl;
+    listRef.current = contentEl;
+    if (!scrollEl) return;
+
+    scrollEl.setAttribute("data-room-timeline", "");
+    scrollEl.setAttribute("role", "region");
+    scrollEl.setAttribute("aria-label", ariaLabel);
+    scrollEl.tabIndex = 0;
+
+    const handleScroll = () => onScroll();
+    const handleClickCapture = (event: MouseEvent) => {
+      const target = event.target as Element | null;
+      if (target?.closest("button[aria-expanded],summary")) {
+        onRemember();
+      }
+    };
+
+    scrollEl.addEventListener("scroll", handleScroll, { passive: true });
+    scrollEl.addEventListener("click", handleClickCapture, true);
+    return () => {
+      scrollEl.removeEventListener("scroll", handleScroll);
+      scrollEl.removeEventListener("click", handleClickCapture, true);
+      scrollEl.removeAttribute("data-room-timeline");
+      scrollEl.removeAttribute("role");
+      scrollEl.removeAttribute("aria-label");
+      if (panelRef.current === scrollEl) panelRef.current = null;
+      if (listRef.current === contentEl) listRef.current = null;
+    };
+  }, [scrollRef, contentRef, panelRef, listRef, ariaLabel, onScroll, onRemember]);
+
+  return null;
 }
