@@ -525,6 +525,11 @@
   scroll-behavior: smooth;
   overscroll-behavior: contain;
   -webkit-overflow-scrolling: touch;
+}
+
+/* Keep classic scrollbar styling off [data-room-timeline] so macOS overlay scrollbars don't shift centered cards vs the Composer dock. */
+[data-slot="scroll-area-viewport"],
+[data-participants-scroll] {
   scrollbar-width: thin;
   scrollbar-color: color-mix(in srgb, var(--border) 95%, transparent) transparent;
 }

@@ -597,7 +597,7 @@ export function RoomComposerV2({
           />
 
           {/* Editor textarea */}
-          <div className="px-3.5 pt-2.5 pb-1.5">
+          <div className="px-4 pt-2.5 pb-1.5">
             <Textarea
               ref={textareaRef}
               value={draft}
@@ -632,7 +632,7 @@ export function RoomComposerV2({
           )}
 
           {/* Bottom inline controls + embedded primary send button */}
-          <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 pb-2.5 pt-1">
+          <div className="flex flex-wrap items-center justify-between gap-2 px-3 pb-2.5 pt-1">
             {/* Left controls: upload, @ recipients, session strategy (no workspace controls) */}
             <div className="flex min-w-0 flex-wrap items-center gap-1">
               <input

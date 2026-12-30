@@ -507,8 +507,8 @@ export const MessageV2 = memo(function MessageV2({
         </div>
       </header>
 
-      {/* Content indented subtly to sit cleanly beneath the narrative header */}
-      <div className="min-w-0 max-w-full pl-0 sm:pl-8">
+      {/* Content aligned symmetrically with card header and Composer text column */}
+      <div className="min-w-0 max-w-full">
         {notice && (
           <div role="status" className="mb-1 text-[11px] text-muted-foreground">
             {notice}
