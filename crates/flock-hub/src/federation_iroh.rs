@@ -327,41 +327,13 @@ impl IrohGateway {
 
     /// Resolves the active `flock-iroh-gateway` executable if installed.
     pub fn resolve_binary_path(&self) -> Option<PathBuf> {
-        for env_key in ["FLOCK_MODULE_IROH_BIN", "FLOCK_IROH_GATEWAY_BIN"] {
-            if let Ok(override_path) = std::env::var(env_key) {
-                let p = PathBuf::from(override_path.trim());
-                if p.is_file() {
-                    return Some(p);
-                }
-            }
-        }
-        let npm_managed = self.npm_managed_binary_path();
-        if npm_managed.is_file() {
-            return Some(npm_managed);
-        }
-        let managed = self.managed_binary_path();
-        if managed.is_file() {
-            return Some(managed);
-        }
-        let bin_name = gateway_binary_filename();
-        if let Ok(exe) = std::env::current_exe()
-            && let Some(dir) = exe.parent()
-        {
-            let sibling = dir.join(bin_name);
-            if sibling.is_file() {
-                return Some(sibling);
-            }
-            // Support `cargo test` binaries sitting in `target/debug/deps/`.
-            if dir.file_name().and_then(|n| n.to_str()) == Some("deps")
-                && let Some(parent) = dir.parent()
-            {
-                let dev_bin = parent.join(bin_name);
-                if dev_bin.is_file() {
-                    return Some(dev_bin);
-                }
-            }
-        }
-        None
+        let config = flock_core::load_modules_config(&self.flock_home.join("modules.toml")).ok()?;
+        crate::modules::discover_binary(
+            flock_core::ModuleId::Iroh,
+            &self.flock_home,
+            &config.modules.iroh,
+        )
+        .map(|binary| binary.path)
     }
 
     pub async fn clear_cached_version(&self) {
@@ -522,76 +494,38 @@ impl IrohGateway {
 
     /// Installs the optional gateway. GitHub releases require a matching SHA-256 digest.
     pub async fn start_install_module(&self, state: &Arc<HubState>) -> Result<IrohModuleActionResponse> {
-        if let Some(existing) = self.resolve_binary_path() {
-            let version = self.probe_binary_version(&existing).await;
-            self.notify_reconcile();
-            return Ok(IrohModuleActionResponse {
-                installed: true,
-                downloading: false,
-                path: Some(existing.to_string_lossy().to_string()),
-                version,
-                message: "Iroh gateway module is already installed".to_string(),
-            });
-        }
+        let action = state.modules.install_iroh_release(state, false).await?;
+        Ok(Self::module_response(action))
+    }
 
-        {
-            let mut dl = self.download_state.write().await;
-            if dl.downloading {
-                return Ok(IrohModuleActionResponse {
-                    installed: false,
-                    downloading: true,
-                    path: None,
-                    version: None,
-                    message: "Iroh gateway module download is already in progress".to_string(),
-                });
-            }
-            dl.downloading = true;
-            dl.progress = Some(0);
-            dl.error = None;
+    fn module_response(action: flock_core::ModuleActionResponse) -> IrohModuleActionResponse {
+        IrohModuleActionResponse {
+            installed: action.installed,
+            downloading: action.installing,
+            path: action.binary_path,
+            version: action.version,
+            message: action.message,
         }
+    }
+
+    pub(crate) fn module_progress(&self, pct: u8) {
+        if let Ok(mut dl) = self.download_state.try_write() {
+            dl.progress = Some(pct.min(99));
+        }
+    }
+
+    pub(crate) async fn finish_module_action(
+        &self,
+        state: &HubState,
+        progress: Option<u8>,
+        error: Option<String>,
+    ) {
+        *self.download_state.write().await = DownloadState {
+            downloading: false,
+            progress,
+            error,
+        };
         state.broadcast_ui(WsUiEvent::FederationUpdated);
-
-        let st = Arc::clone(state);
-        tokio::spawn(async move {
-            let res = st.federation.iroh.download_and_install_inner(&st).await;
-            match res {
-                Ok(installed_path) => {
-                    tracing::info!(
-                        path = %installed_path.display(),
-                        "installed optional flock-iroh-gateway module"
-                    );
-                    *st.federation.iroh.cached_version.write().await = None;
-                    {
-                        let mut dl = st.federation.iroh.download_state.write().await;
-                        dl.downloading = false;
-                        dl.progress = Some(100);
-                        dl.error = None;
-                    }
-                    *st.federation.iroh.last_error.write().await = None;
-                    st.federation.notify_supervisor();
-                    st.broadcast_ui(WsUiEvent::FederationUpdated);
-                }
-                Err(err) => {
-                    let msg = err.to_string();
-                    tracing::warn!("flock-iroh-gateway download failed: {msg}");
-                    {
-                        let mut dl = st.federation.iroh.download_state.write().await;
-                        dl.downloading = false;
-                        dl.progress = None;
-                        dl.error = Some(msg);
-                    }
-                    st.broadcast_ui(WsUiEvent::FederationUpdated);
-                }
-            }
-        });
-
-        Ok(IrohModuleActionResponse {
-            installed: false,
-            downloading: true,
-            path: None,
-            version: None,
-            message: "Started downloading optional Iroh gateway module".to_string(),
-        })
     }
 
     /// Records the resolved latest release version, broadcasting a UI refresh when it changed.
@@ -680,7 +614,7 @@ impl IrohGateway {
         }
     }
 
-    async fn begin_update(&self) -> Result<Option<String>> {
+    pub(crate) async fn begin_update(&self) -> Result<Option<String>> {
         let preferred_tag = self
             .cached_latest_release
             .read()
@@ -729,61 +663,21 @@ impl IrohGateway {
             }
         }
 
-        if !managed.is_file() {
-            if let Some(other) = self.resolve_binary_path() {
-                return Err(FlockError::InvalidRequest(format!(
-                    "Iroh gateway at {} is not the managed copy; it cannot be updated in place",
-                    other.display()
-                )));
-            }
-            // Nothing installed yet: an update degenerates into a fresh install.
-            return self.start_install_module(state).await;
+        let action = state.modules.install_iroh_release(state, true).await?;
+        Ok(Self::module_response(action))
+    }
+
+    pub(crate) async fn install_release(
+        &self,
+        state: &Arc<HubState>,
+        installed: bool,
+        preferred_tag: Option<&str>,
+    ) -> Result<PathBuf> {
+        if installed {
+            self.download_and_swap_inner(state, preferred_tag).await
+        } else {
+            self.download_and_install_inner(state).await
         }
-
-        let current_version = self.probe_binary_version(&managed).await;
-        let preferred_tag = self.begin_update().await?;
-        state.broadcast_ui(WsUiEvent::FederationUpdated);
-
-        let st = Arc::clone(state);
-        tokio::spawn(async move {
-            let gw = &st.federation.iroh;
-            let res = gw
-                .download_and_swap_inner(&st, preferred_tag.as_deref())
-                .await;
-            match res {
-                Ok(path) => {
-                    tracing::info!(
-                        path = %path.display(),
-                        "updated optional flock-iroh-gateway module"
-                    );
-                    {
-                        let mut dl = gw.download_state.write().await;
-                        dl.downloading = false;
-                        dl.progress = Some(100);
-                        dl.error = None;
-                    }
-                    *gw.last_error.write().await = None;
-                }
-                Err(err) => {
-                    let msg = err.to_string();
-                    tracing::warn!("flock-iroh-gateway update failed: {msg}");
-                    let mut dl = gw.download_state.write().await;
-                    dl.downloading = false;
-                    dl.progress = None;
-                    dl.error = Some(msg);
-                }
-            }
-            st.federation.notify_supervisor();
-            st.broadcast_ui(WsUiEvent::FederationUpdated);
-        });
-
-        Ok(IrohModuleActionResponse {
-            installed: true,
-            downloading: true,
-            path: Some(managed.to_string_lossy().to_string()),
-            version: current_version,
-            message: "Started updating Iroh gateway module".to_string(),
-        })
     }
 
     async fn download_and_swap_inner(
@@ -802,43 +696,8 @@ impl IrohGateway {
 
     /// Stops any running sidecar and deletes the managed `$FLOCK_HOME/bin/flock-iroh-gateway[.exe]`.
     pub async fn uninstall_module(&self, state: &Arc<HubState>) -> Result<IrohModuleActionResponse> {
-        {
-            let dl = self.download_state.read().await;
-            if dl.downloading {
-                return Err(FlockError::InvalidRequest(
-                    "cannot uninstall while Iroh module download is in progress".to_string(),
-                ));
-            }
-        }
-        let _guard = self.reconcile_lock.lock().await;
-        self.shutdown_locked(state).await;
-
-        let managed = self.managed_binary_path();
-        if managed.is_file() {
-            std::fs::remove_file(&managed).map_err(|e| {
-                FlockError::Internal(format!(
-                    "failed to remove Iroh module at {}: {e}",
-                    managed.display()
-                ))
-            })?;
-        }
-        *self.cached_version.write().await = None;
-        *self.last_error.write().await = None;
-        {
-            let mut dl = self.download_state.write().await;
-            dl.progress = None;
-            dl.error = None;
-        }
-        state.broadcast_ui(WsUiEvent::FederationUpdated);
-
-        let still_present = self.resolve_binary_path();
-        Ok(IrohModuleActionResponse {
-            installed: still_present.is_some(),
-            downloading: false,
-            path: still_present.map(|p| p.to_string_lossy().to_string()),
-            version: None,
-            message: "Uninstalled managed Iroh gateway module".to_string(),
-        })
+        let action = state.modules.uninstall_module(state, flock_core::ModuleId::Iroh).await?;
+        Ok(Self::module_response(action))
     }
 
     async fn download_and_install_inner(&self, state: &Arc<HubState>) -> Result<PathBuf> {
@@ -1020,9 +879,13 @@ impl IrohGateway {
 
     /// Reconciles the sidecar process with current federation config, remote hubs, and installation.
     pub async fn reconcile(&self, state: &Arc<HubState>) {
+        let _operation = state.modules.iroh_operation(state).await;
         let _guard = self.reconcile_lock.lock().await;
-        if state.is_sleeping() {
+        if state.is_sleeping() || !state.modules.iroh_allowed() {
             self.shutdown_locked(state).await;
+            return;
+        }
+        if self.download_state.read().await.downloading {
             return;
         }
         let cfg = state.federation.config_snapshot().await;
@@ -1104,15 +967,21 @@ impl IrohGateway {
     }
 
     async fn ensure_running(&self, state: &Arc<HubState>) -> Result<(u16, String)> {
-        if let Some(endpoint) = self.control_endpoint(state).await? {
-            return Ok(endpoint);
-        }
-
+        let _operation = state.modules.iroh_operation(state).await;
         let _guard = self.reconcile_lock.lock().await;
+        if !state.modules.iroh_allowed() {
+            self.shutdown_locked(state).await;
+            return Err(FlockError::InvalidRequest("Iroh module is disabled".into()));
+        }
         if let Some(endpoint) = self.control_endpoint(state).await? {
             return Ok(endpoint);
         }
 
+        if self.download_state.read().await.downloading {
+            return Err(FlockError::InvalidRequest(
+                "Iroh module installation in progress".into(),
+            ));
+        }
         let Some(binary_path) = self.resolve_binary_path() else {
             return Err(FlockError::InvalidRequest(
                 "Iroh NAT traversal module is not installed; download it in Federation settings or run 'flock federation iroh install'".to_string(),
@@ -1873,13 +1742,7 @@ pub(crate) fn gateway_binary_filename() -> &'static str {
 }
 
 pub fn release_asset_name() -> Option<&'static str> {
-    match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("macos", "aarch64") => Some("flock-iroh-gateway-aarch64-apple-darwin"),
-        ("macos", "x86_64") => Some("flock-iroh-gateway-x86_64-apple-darwin"),
-        ("windows", "x86_64") => Some("flock-iroh-gateway-x86_64-pc-windows-msvc.exe"),
-        ("linux", "x86_64") => Some("flock-iroh-gateway-x86_64-unknown-linux-gnu"),
-        _ => None,
-    }
+    crate::modules::module_release_asset_name(flock_core::ModuleId::Iroh)
 }
 
 fn env_flag(name: &str) -> bool {
@@ -2536,6 +2399,11 @@ mod tests {
         let mut state = HubState::new(store);
         let hub = Arc::get_mut(&mut state).unwrap();
         hub.http_client = reqwest::Client::builder().no_proxy().build().unwrap();
+        hub.modules = Arc::new(crate::modules::ModuleManager::new(
+            dir.path().to_path_buf(),
+            dir.path().join("sg.db"),
+            hub.http_client.clone(),
+        ));
         let mut gateway = IrohGateway::new(&dir.path().join("federation.json"));
         gateway.releases = releases;
         Arc::get_mut(&mut hub.federation).unwrap().iroh = Arc::new(gateway);
@@ -2603,10 +2471,10 @@ mod tests {
     // Independent SHA-256 fixtures for these two simulated gateway payloads.
     const FIRST: &[u8] = &[b'A'; 2048];
     const FIRST_SHA: &str = "3a34c8dc4aec1554c04e0d0e61179d08362b329029db4632f5f086c37be74caa";
-    const NEXT: &[u8] = &[b'B'; 4096];
     const NEXT_SHA: &str = "725bcd6c66d02acf6ebeab9c92410e010ea22e336876256aaf05a211f4ce1902";
 
-    fn release_files(path: &str, body: &'static [u8], status: StatusCode, sums: Vec<u8>) -> Router {
+    fn release_files(path: &str, body: &[u8], status: StatusCode, sums: Vec<u8>) -> Router {
+        let body = body.to_vec();
         let name = release_asset_name().unwrap();
         Router::new()
             .route(&format!("{path}/{name}"), get(move || async move { body }))
@@ -2681,7 +2549,17 @@ mod tests {
             return;
         };
         let path = format!("/releases/download/v{}", env!("CARGO_PKG_VERSION"));
-        let package = |path: &str, body: &'static [u8], hash: &str| {
+        // The module completion hook probes the installed gateway before publishing success.
+        let next = format!(
+            "#!/bin/sh\necho flock-iroh-gateway 9.8.7\n# {}\n",
+            "x".repeat(2048)
+        )
+        .into_bytes();
+        let digest: String = Sha256::digest(&next)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let package = |path: &str, body: &[u8], hash: &str| {
             let hash = hash.to_ascii_uppercase();
             let sums = format!("\u{feff}# release\r\n{hash}  flock.exe\r\n{hash} *./{name}\r\n");
             release_files(path, body, StatusCode::OK, sums.into_bytes())
@@ -2689,8 +2567,8 @@ mod tests {
         let (_dir, state) = mock_release_state(|_| {
             package(&path, FIRST, FIRST_SHA).merge(package(
                 "/releases/download/v9.8.7",
-                NEXT,
-                NEXT_SHA,
+                &next,
+                &digest,
             ))
         })
         .await;
@@ -2701,14 +2579,29 @@ mod tests {
             .await;
         assert!(gw.start_update_module(&state).await.unwrap().downloading);
         let dl = wait_for_download(gw).await;
-        assert_eq!(dl.error, None);
-        assert_eq!(dl.progress, Some(100));
-        assert_eq!(std::fs::read(&target).unwrap(), NEXT);
+        #[cfg(unix)]
+        {
+            assert_eq!(dl.error, None);
+            assert_eq!(dl.progress, Some(100));
+            let snap = state
+                .modules
+                .status(&state, flock_core::ModuleId::Iroh)
+                .await;
+            assert_eq!(snap.version.as_deref(), Some("9.8.7"));
+            assert!(!snap.enabled);
+        }
+        #[cfg(not(unix))]
+        assert!(
+            dl.error
+                .as_deref()
+                .is_some_and(|err| err.contains("cannot verify"))
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), next);
         assert!(!backup_path(&target).exists());
 
         // A racing fresh install must not unlink or overwrite a newer managed copy.
         assert!(gw.download_and_install_inner(&state).await.is_err());
-        assert_eq!(std::fs::read(&target).unwrap(), NEXT);
+        assert_eq!(std::fs::read(&target).unwrap(), next);
         assert_eq!(
             std::fs::read_dir(target.parent().unwrap()).unwrap().count(),
             1
@@ -3079,6 +2972,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn explicit_module_disable_blocks_iroh_pairing_and_reconcile() {
+        let _env = ENV_LOCK.lock().await;
+        clear_iroh_env();
+        let (dir, state) = test_state();
+        let gw = &state.federation.iroh;
+        let mut config = flock_core::ModulesConfig::default();
+        let custom = dir.path().join("custom-gateway");
+        std::fs::write(&custom, b"disabled").unwrap();
+        config.modules.iroh.binary_path = Some(custom.to_string_lossy().into_owned());
+        flock_core::save_modules_config(state.modules.config_path(), &config).unwrap();
+        state.modules.reload_config().await.unwrap();
+        let err = gw.ensure_ready(&state).await.unwrap_err();
+        assert!(err.to_string().contains("disabled"), "{err}");
+        assert_eq!(gw.resolve_binary_path(), Some(custom));
+        gw.reconcile(&state).await;
+        assert!(!gw.is_running().await);
+        assert!(gw.last_error_snapshot().await.is_none());
+    }
+
+    #[tokio::test]
     async fn update_rejects_gateway_bin_override() {
         let _env = ENV_LOCK.lock().await;
         clear_iroh_env();
@@ -3201,7 +3114,14 @@ mod tests {
 
         let dl = wait_for_download(gw).await;
         clear_iroh_env();
+        #[cfg(unix)]
         assert_eq!(dl.error, None);
+        #[cfg(not(unix))]
+        assert!(
+            dl.error
+                .as_deref()
+                .is_some_and(|err| err.contains("cannot verify"))
+        );
         assert_eq!(std::fs::read(&managed).unwrap(), new_body);
         assert!(!backup_path(&managed).exists());
         #[cfg(unix)]
@@ -3222,9 +3142,21 @@ mod tests {
         let base = spawn_mock_http(vec![], Vec::new()).await;
         set_env("FLOCK_IROH_DOWNLOAD_URL", &format!("{base}/missing"));
         gw.start_update_module(&state).await.unwrap();
+        assert!(
+            state
+                .modules
+                .uninstall_module(&state, flock_core::ModuleId::Iroh)
+                .await
+                .is_err()
+        );
         let dl = wait_for_download(gw).await;
         clear_iroh_env();
         assert!(dl.error.is_some());
+        let snap = state
+            .modules
+            .status(&state, flock_core::ModuleId::Iroh)
+            .await;
+        assert_eq!(snap.last_error, dl.error);
         assert_eq!(std::fs::read(&managed).unwrap(), b"old-binary");
     }
 

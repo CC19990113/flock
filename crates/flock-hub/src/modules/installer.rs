@@ -1,4 +1,4 @@
-use crate::federation_iroh::{fetch_expected_sha256, swap_binary_atomically, valid_release_component};
+use crate::federation_iroh::{fetch_expected_sha256, valid_release_component};
 use flock_core::{
     FlockError, ModuleEntryConfig, ModuleId, ModuleInstallSource, Result, extra_cli_bin_dirs,
     user_home_dir,
@@ -43,6 +43,18 @@ pub fn npm_bin_path(flock_home: &Path, bin_name: &str) -> PathBuf {
     bin_dir.join(bin_name)
 }
 
+// All optional packages share one npm dependency tree and package-lock per hub.
+// Keep install, postinstall verification and uninstall mutually exclusive.
+static NPM_WRITE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn npm_native_path(home: &Path, pkg: &str, name: &str) -> PathBuf {
+    npm_prefix_dir(home)
+        .join("node_modules")
+        .join(pkg)
+        .join("vendor")
+        .join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
+}
+
 /// Flock-managed GitHub Release binary path: `$FLOCK_HOME/bin/<bin>[.exe]`.
 pub fn release_bin_path(flock_home: &Path, id: ModuleId) -> PathBuf {
     flock_home.join("bin").join(id.binary_filename())
@@ -50,7 +62,11 @@ pub fn release_bin_path(flock_home: &Path, id: ModuleId) -> PathBuf {
 
 /// Platform-specific release asset name published to GitHub Releases.
 pub fn module_release_asset_name(id: ModuleId) -> Option<&'static str> {
-    let triple = match (std::env::consts::OS, std::env::consts::ARCH) {
+    asset_for_platform(id, std::env::consts::OS, std::env::consts::ARCH)
+}
+
+fn asset_for_platform(id: ModuleId, os: &str, arch: &str) -> Option<&'static str> {
+    let triple = match (os, arch) {
         ("macos", "aarch64") => "aarch64-apple-darwin",
         ("macos", "x86_64") => "x86_64-apple-darwin",
         ("windows", "x86_64") => "x86_64-pc-windows-msvc.exe",
@@ -64,7 +80,9 @@ pub fn module_release_asset_name(id: ModuleId) -> Option<&'static str> {
         (ModuleId::Worktree, "x86_64-pc-windows-msvc.exe") => {
             "flock-worktree-x86_64-pc-windows-msvc.exe"
         }
-        (ModuleId::Worktree, "x86_64-unknown-linux-gnu") => "flock-worktree-x86_64-unknown-linux-gnu",
+        (ModuleId::Worktree, "x86_64-unknown-linux-gnu") => {
+            "flock-worktree-x86_64-unknown-linux-gnu"
+        }
         (ModuleId::Worktree, "aarch64-unknown-linux-gnu") => {
             "flock-worktree-aarch64-unknown-linux-gnu"
         }
@@ -83,13 +101,28 @@ pub fn module_release_asset_name(id: ModuleId) -> Option<&'static str> {
         (ModuleId::Iroh, "x86_64-unknown-linux-gnu") => {
             "flock-iroh-gateway-x86_64-unknown-linux-gnu"
         }
+        (ModuleId::Iroh, "aarch64-unknown-linux-gnu") => {
+            "flock-iroh-gateway-aarch64-unknown-linux-gnu"
+        }
         _ => return None,
     })
 }
 
+pub(super) fn binary_override(id: ModuleId) -> Option<String> {
+    [
+        Some(id.env_override_var()),
+        (id == ModuleId::Iroh).then_some("FLOCK_IROH_GATEWAY_BIN"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|key| std::env::var(key).ok())
+    .find(|path| !path.trim().is_empty())
+}
+
 /// Discovers a module binary using the required priority order:
 /// (a) explicit `binary_path` in `modules.toml` / env override (`FLOCK_MODULE_<ID>_BIN`)
-/// (b) `$FLOCK_HOME/modules/npm/node_modules/.bin/<bin>` (Flock-managed npm install)
+/// A saved release takes precedence over the following default search order.
+/// (b) native vendor executable from the Flock-managed npm package
 /// (c) global npm / `PATH` binary
 /// (d) `$FLOCK_HOME/bin/<bin>[.exe]` (GitHub Release managed binary)
 pub fn discover_binary(
@@ -97,15 +130,21 @@ pub fn discover_binary(
     flock_home: &Path,
     cfg: &ModuleEntryConfig,
 ) -> Option<DiscoveredBinary> {
-    let env_override = std::env::var(id.env_override_var())
-        .ok()
-        .or_else(|| {
-            (id == ModuleId::Iroh)
-                .then(|| std::env::var("FLOCK_IROH_GATEWAY_BIN").ok())
-                .flatten()
-        });
+    let env_override = binary_override(id);
     let path_env = std::env::var_os("PATH");
-    let extra_dirs = extra_cli_bin_dirs(&user_home_dir());
+    let mut extra_dirs = extra_cli_bin_dirs(&user_home_dir());
+    if id == ModuleId::Iroh
+        && let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        // Existing federation bundles can place the gateway next to the hub.
+        extra_dirs.push(dir.to_owned());
+        if dir.ends_with("deps")
+            && let Some(parent) = dir.parent()
+        {
+            extra_dirs.push(parent.to_owned());
+        }
+    }
     discover_binary_with_env(
         id,
         flock_home,
@@ -152,8 +191,16 @@ pub fn discover_binary_with_env(
         }
     }
 
+    let managed_release = release_bin_path(flock_home, id);
+    if cfg.install_source == Some(ModuleInstallSource::Release) && managed_release.is_file() {
+        return Some(DiscoveredBinary {
+            path: managed_release,
+            source: ModuleInstallSource::Release,
+        });
+    }
+
     // (b) Flock-managed npm prefix.
-    let managed_npm = npm_bin_path(flock_home, &desc.binary_name);
+    let managed_npm = npm_native_path(flock_home, &desc.npm_package, &desc.binary_name);
     if managed_npm.is_file() {
         return Some(DiscoveredBinary {
             path: managed_npm,
@@ -170,7 +217,6 @@ pub fn discover_binary_with_env(
     }
 
     // (d) Flock-managed GitHub Release binary.
-    let managed_release = release_bin_path(flock_home, id);
     if managed_release.is_file() {
         return Some(DiscoveredBinary {
             path: managed_release,
@@ -263,7 +309,7 @@ pub async fn probe_binary_version(path: &Path, bin_name: &str) -> Option<String>
     (!stripped.is_empty()).then(|| stripped.to_string())
 }
 
-fn npm_executable() -> String {
+pub(super) fn npm_executable() -> String {
     if let Ok(over) = std::env::var("FLOCK_NPM_BIN") {
         let trimmed = over.trim();
         if !trimmed.is_empty() {
@@ -284,6 +330,17 @@ pub async fn install_via_npm(
     version: Option<&str>,
     bin_name: &str,
 ) -> Result<PathBuf> {
+    install_via_npm_with(&npm_executable(), flock_home, pkg, version, bin_name).await
+}
+
+async fn install_via_npm_with(
+    npm: &str,
+    flock_home: &Path,
+    pkg: &str,
+    version: Option<&str>,
+    bin_name: &str,
+) -> Result<PathBuf> {
+    let _write = NPM_WRITE.lock().await;
     let prefix = npm_prefix_dir(flock_home);
     std::fs::create_dir_all(&prefix).map_err(|e| {
         FlockError::Internal(format!(
@@ -295,9 +352,9 @@ pub async fn install_via_npm(
         Some(v) => format!("{pkg}@{}", v.trim_start_matches(['v', 'V'])),
         None => format!("{pkg}@latest"),
     };
-    let npm = npm_executable();
-    let mut cmd = Command::new(&npm);
-    cmd.arg("install")
+    let mut cmd = Command::new(npm);
+    cmd.env("FLOCK_STRICT_POSTINSTALL", "1")
+        .arg("install")
         .arg("--prefix")
         .arg(&prefix)
         .arg("--no-audit")
@@ -327,24 +384,70 @@ pub async fn install_via_npm(
             output.status
         )));
     }
-    let bin = npm_bin_path(flock_home, bin_name);
+    // Never probe the JS shim: it can lazily download a missing binary.
+    let bin = npm_native_path(flock_home, pkg, bin_name);
     if !bin.is_file() {
         return Err(FlockError::Internal(format!(
             "npm install {spec} succeeded but binary not found at {}",
             bin.display()
         )));
     }
+    verify_version(&bin, bin_name, version).await?;
     Ok(bin)
+}
+
+pub(super) async fn verify_version(
+    path: &Path,
+    name: &str,
+    requested: Option<&str>,
+) -> Result<String> {
+    let actual = probe_binary_version(path, name).await.ok_or_else(|| {
+        FlockError::Internal(format!(
+            "cannot verify {name} --version at {}",
+            path.display()
+        ))
+    })?;
+    // A successful process can still be a launcher printing a diagnostic.
+    let version = actual.trim_start_matches(['v', 'V']);
+    let mut core = version
+        .split(['-', '+'])
+        .next()
+        .unwrap_or_default()
+        .split('.');
+    if !(0..3).all(|_| core.next().is_some_and(|part| part.parse::<u64>().is_ok()))
+        || core.next().is_some()
+    {
+        return Err(FlockError::Internal(format!(
+            "invalid {name} --version output at {}",
+            path.display()
+        )));
+    }
+    if let Some(expected) = requested
+        .map(str::trim)
+        .map(|s| s.trim_start_matches(['v', 'V']))
+        .filter(|s| !s.is_empty() && *s != "latest")
+        && version != expected
+    {
+        return Err(FlockError::Internal(format!(
+            "{name} version mismatch at {}: expected {expected}, got {actual}",
+            path.display()
+        )));
+    }
+    Ok(version.to_owned())
 }
 
 /// Uninstalls `<pkg>` from `$FLOCK_HOME/modules/npm` if present.
 pub async fn uninstall_via_npm(flock_home: &Path, pkg: &str) -> Result<()> {
+    uninstall_via_npm_with(&npm_executable(), flock_home, pkg).await
+}
+
+pub(super) async fn uninstall_via_npm_with(npm: &str, flock_home: &Path, pkg: &str) -> Result<()> {
+    let _write = NPM_WRITE.lock().await;
     let prefix = npm_prefix_dir(flock_home);
     if !prefix.is_dir() {
         return Ok(());
     }
-    let npm = npm_executable();
-    let mut cmd = Command::new(&npm);
+    let mut cmd = Command::new(npm);
     cmd.arg("uninstall")
         .arg("--prefix")
         .arg(&prefix)
@@ -444,7 +547,11 @@ pub(crate) async fn install_via_release_from_base(
                     resp.status()
                 )));
             }
-            Err(_) => continue,
+            Err(e) => {
+                return Err(FlockError::Internal(format!(
+                    "download request to {dl_url} failed: {e}"
+                )));
+            }
         }
     }
     let (mut resp, sums_url) = selected.ok_or_else(|| {
@@ -457,9 +564,8 @@ pub(crate) async fn install_via_release_from_base(
 
     let target = release_bin_path(flock_home, id);
     let parent = target.parent().expect("module release binary under bin/");
-    std::fs::create_dir_all(parent).map_err(|e| {
-        FlockError::Internal(format!("create {} failed: {e}", parent.display()))
-    })?;
+    std::fs::create_dir_all(parent)
+        .map_err(|e| FlockError::Internal(format!("create {} failed: {e}", parent.display())))?;
     let (file, tmp_path) = tempfile::Builder::new()
         .prefix(&format!(".flock-{}-", id.as_str()))
         .suffix(".part")
@@ -512,12 +618,17 @@ pub(crate) async fn install_via_release_from_base(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o755)).map_err(
-            |e| FlockError::Internal(format!("set module executable mode failed: {e}")),
-        )?;
+        std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| FlockError::Internal(format!("set module executable mode failed: {e}")))?;
     }
 
-    swap_binary_atomically(&target, &tmp_path).await?;
+    // Same-directory atomic replacement leaves the previous executable intact on failure.
+    tmp_path.persist(&target).map_err(|e| {
+        FlockError::Internal(format!(
+            "replace module binary at {} failed: {e}",
+            target.display()
+        ))
+    })?;
     progress_cb(100);
     Ok(target)
 }
@@ -532,12 +643,39 @@ pub async fn install_with_fallback(
     version: Option<&str>,
     progress_cb: impl Fn(u8) + Send + Sync,
 ) -> Result<(PathBuf, ModuleInstallSource)> {
+    install_with_fallback_using(
+        &npm_executable(),
+        client,
+        flock_home,
+        id,
+        source,
+        version,
+        progress_cb,
+    )
+    .await
+}
+
+pub(super) async fn install_with_fallback_using(
+    npm: &str,
+    client: &reqwest::Client,
+    flock_home: &Path,
+    id: ModuleId,
+    source: Option<ModuleInstallSource>,
+    version: Option<&str>,
+    progress_cb: impl Fn(u8) + Send + Sync,
+) -> Result<(PathBuf, ModuleInstallSource)> {
     let desc = id.descriptor();
     match source {
         Some(ModuleInstallSource::Npm) => {
             progress_cb(10);
-            let bin = install_via_npm(flock_home, &desc.npm_package, version, &desc.binary_name)
-                .await?;
+            let bin = install_via_npm_with(
+                npm,
+                flock_home,
+                &desc.npm_package,
+                version,
+                &desc.binary_name,
+            )
+            .await?;
             progress_cb(100);
             Ok((bin, ModuleInstallSource::Npm))
         }
@@ -554,7 +692,15 @@ pub async fn install_with_fallback(
         }
         None => {
             progress_cb(10);
-            match install_via_npm(flock_home, &desc.npm_package, version, &desc.binary_name).await {
+            match install_via_npm_with(
+                npm,
+                flock_home,
+                &desc.npm_package,
+                version,
+                &desc.binary_name,
+            )
+            .await
+            {
                 Ok(bin) => {
                     progress_cb(100);
                     Ok((bin, ModuleInstallSource::Npm))
@@ -587,6 +733,100 @@ mod tests {
     use axum::{Router, routing::get};
     use tokio::net::TcpListener;
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn managed_npm_requires_strict_postinstall_and_a_working_native_binary() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("npm");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+set -eu
+mkdir -p "$3/node_modules/.bin"
+touch "$3/node_modules/.bin/flock-memory"
+echo "$FLOCK_STRICT_POSTINSTALL" > "$3/strict"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let prefix = npm_prefix_dir(dir.path());
+        let install = || {
+            install_via_npm_with(
+                script.to_str().unwrap(),
+                dir.path(),
+                "@flock-hub/memory",
+                Some("1.2.3"),
+                "flock-memory",
+            )
+        };
+        assert!(install().await.is_err());
+        assert_eq!(
+            std::fs::read_to_string(prefix.join("strict"))
+                .unwrap()
+                .trim(),
+            "1"
+        );
+        let native = prefix.join("node_modules/@flock-hub/memory/vendor/flock-memory");
+        std::fs::create_dir_all(native.parent().unwrap()).unwrap();
+        std::fs::write(&native, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&native, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(install().await.is_err());
+        std::fs::write(&native, "#!/bin/sh\necho flock-memory 1.2.2\n").unwrap();
+        assert!(install().await.is_err());
+        std::fs::write(&native, "#!/bin/sh\necho broken\n").unwrap();
+        assert!(
+            install_via_npm_with(
+                script.to_str().unwrap(),
+                dir.path(),
+                "@flock-hub/memory",
+                None,
+                "flock-memory"
+            )
+            .await
+            .is_err()
+        );
+        std::fs::write(&native, "#!/bin/sh\necho flock-memory 1.2.3\n").unwrap();
+        assert_eq!(install().await.unwrap(), native);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shared_npm_prefix_serializes_install_and_uninstall() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("npm");
+        std::fs::write(&script, r#"#!/bin/sh
+set -eu
+cd "$3"
+mkdir in-use
+sleep 0.1
+if [ "$1" = install ]; then
+    mkdir -p node_modules/@flock-hub/memory/vendor
+    printf '#!/bin/sh\necho flock-memory 1.2.3\n' > node_modules/@flock-hub/memory/vendor/flock-memory
+    chmod +x node_modules/@flock-hub/memory/vendor/flock-memory
+fi
+rmdir in-use
+"#).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let npm = script.to_str().unwrap();
+        std::fs::create_dir_all(npm_prefix_dir(dir.path())).unwrap();
+        let (install, uninstall) = tokio::join!(
+            install_via_npm_with(npm, dir.path(), "@flock-hub/memory", None, "flock-memory"),
+            uninstall_via_npm_with(npm, dir.path(), "@flock-hub/worktree"),
+        );
+        install.unwrap();
+        uninstall.unwrap();
+    }
+
+    #[test]
+    fn linux_arm64_iroh_asset() {
+        assert_eq!(
+            asset_for_platform(ModuleId::Iroh, "linux", "aarch64"),
+            Some("flock-iroh-gateway-aarch64-unknown-linux-gnu")
+        );
+    }
+
     #[test]
     fn discovery_priority_order() {
         let dir = tempfile::tempdir().unwrap();
@@ -595,7 +835,7 @@ mod tests {
         let env_bin = dir.path().join("env-wt");
         let path_dir = dir.path().join("global-bin");
         let path_bin = path_dir.join(ModuleId::Worktree.binary_filename());
-        let npm_bin = npm_bin_path(&flock_home, "flock-worktree");
+        let npm_bin = npm_native_path(&flock_home, "@flock-hub/worktree", "flock-worktree");
         let rel_bin = release_bin_path(&flock_home, ModuleId::Worktree);
 
         for p in [&custom, &env_bin, &path_bin, &npm_bin, &rel_bin] {
@@ -634,6 +874,27 @@ mod tests {
         .unwrap();
         assert_eq!(found.path, env_bin);
         assert_eq!(found.source, ModuleInstallSource::Path);
+
+        // A saved release selection must beat both an old npm copy and PATH.
+        cfg.install_source = Some(ModuleInstallSource::Release);
+        let selected = discover_binary_with_env(
+            ModuleId::Worktree,
+            &flock_home,
+            &cfg,
+            None,
+            Some(&path_env),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(selected.path, rel_bin);
+        cfg.binary_path = Some(custom.to_string_lossy().to_string());
+        assert_eq!(
+            discover_binary_with_env(ModuleId::Worktree, &flock_home, &cfg, None, None, &[],)
+                .unwrap()
+                .path,
+            custom
+        );
+        cfg = ModuleEntryConfig::default();
 
         // (b) managed npm beats PATH
         let found = discover_binary_with_env(
@@ -675,6 +936,27 @@ mod tests {
         .unwrap();
         assert_eq!(found.path, rel_bin);
         assert_eq!(found.source, ModuleInstallSource::Release);
+    }
+
+    #[tokio::test]
+    async fn release_transport_failure_is_not_a_missing_asset() {
+        if module_release_asset_name(ModuleId::Memory).is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let result = install_via_release_from_base(
+            &reqwest::Client::builder().no_proxy().build().unwrap(),
+            &base,
+            dir.path(),
+            ModuleId::Memory,
+            Some("1.0.0"),
+            |_| {},
+        )
+        .await;
+        assert!(matches!(result, Err(FlockError::Internal(_))), "{result:?}");
     }
 
     #[tokio::test]
@@ -741,6 +1023,10 @@ mod tests {
         assert!(bad_res.is_err());
         assert!(!release_bin_path(dir.path(), ModuleId::Worktree).exists());
 
+        let target = release_bin_path(dir.path(), ModuleId::Worktree);
+        std::fs::write(&target, b"previous").unwrap();
+        let backup = target.with_added_extension("bak");
+        std::fs::write(&backup, b"unrelated").unwrap();
         let ok_path = install_via_release_from_base(
             &client,
             &format!("http://{addr}/good"),
@@ -753,5 +1039,6 @@ mod tests {
         .unwrap();
         assert_eq!(ok_path, release_bin_path(dir.path(), ModuleId::Worktree));
         assert_eq!(std::fs::read(&ok_path).unwrap(), payload);
+        assert_eq!(std::fs::read(backup).unwrap(), b"unrelated");
     }
 }
