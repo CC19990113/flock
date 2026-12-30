@@ -23,7 +23,6 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/comp
 import { cn } from "@/lib/utils";
 import type { DeliveryRecord, PeerModelsResponse, SessionStrategy } from "../../../../types";
 import { AttachmentTray } from "./AttachmentTray";
-import { DeliveryStrip } from "./DeliveryStrip";
 import { MentionPopover } from "./MentionPopover";
 import { getComposerV2Messages, type ComposerV2Locale } from "./messages";
 import {
@@ -105,7 +104,6 @@ export function RoomComposerV2({
   peers,
   room,
   sessions = [],
-  deliveries = [],
   onSend,
   onUploadAttachment,
   replyTo,
@@ -141,10 +139,6 @@ export function RoomComposerV2({
   const objectUrlsRef = useRef<Set<string>>(new Set());
 
   const draft = value ?? internalDraft;
-  const roomDeliveries = useMemo(
-    () => deliveries.filter((d) => !d.room_id || d.room_id === room.id),
-    [deliveries, room.id],
-  );
   const autocompleteId = `${instanceId}-mention-listbox`;
   const peerMap = useMemo(() => new Map(peers.map((peer) => [peer.id, peer])), [peers]);
   const roomMembers = room.members ?? peers.map((peer) => peer.id);
@@ -535,10 +529,10 @@ export function RoomComposerV2({
           onDragLeave={onDragLeave}
           onDrop={onDrop}
           className={cn(
-            "flock-composer-u-border relative rounded-3xl bg-card text-card-foreground",
+            "relative rounded-3xl bg-card text-card-foreground",
             "shadow-[var(--surface-shadow)]",
-            "transition-shadow duration-200 focus-within:ring-2 focus-within:ring-[#4f5ee8]/20 focus-within:shadow-[var(--overlay-shadow)]",
-            draggingOver && "ring-2 ring-[#4f5ee8]/70",
+            "transition-shadow duration-200 focus-within:ring-2 focus-within:ring-primary/20 focus-within:shadow-[var(--overlay-shadow)]",
+            draggingOver && "ring-2 ring-primary/60",
           )}
         >
           {/* Floating @ mention popover */}
@@ -555,15 +549,6 @@ export function RoomComposerV2({
               safeIdPart={safeIdPart}
             />
           )}
-
-          {/* Hairline top shimmer delivery progress & expandable queue */}
-          <DeliveryStrip
-            roomId={room.id}
-            deliveries={roomDeliveries}
-            peers={peers}
-            sending={sendingNow}
-            messages={messages}
-          />
 
           {/* Compact reply strip */}
           {replyTo && (

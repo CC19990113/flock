@@ -398,8 +398,17 @@ describe("TimelineV2", () => {
     expect(html).toContain('data-slot="ai-conversation"');
     expect(html).toContain('data-slot="ai-conversation-content"');
     expect(html).toContain("max-w-[800px]");
+    expect(html).toContain('data-expand-all-floating=""');
     expect(html).toContain("data-expand-all-toggle=");
     expect(html).toContain("Expand all");
+    const floatingToggleIndex = html.indexOf('data-expand-all-floating=""');
+    const scrollContentStart = html.indexOf('data-slot="ai-conversation-content"');
+    expect(scrollContentStart).toBeGreaterThan(-1);
+    expect(floatingToggleIndex).toBeGreaterThan(scrollContentStart);
+    const floatingTag = html.slice(floatingToggleIndex, html.indexOf(">", floatingToggleIndex));
+    expect(floatingTag).toContain("absolute");
+    expect(floatingTag).toContain("right-0");
+    expect(floatingTag).not.toContain("backdrop-blur");
     expect(html).toContain('data-ai-card-toggle=""');
     expect(html).toContain('aria-expanded="false"');
     expect(html).toContain('data-status-chip="completed"');
@@ -415,8 +424,6 @@ describe("TimelineV2", () => {
     expect(html).toContain("pl-4 pb-4 pt-1.5");
     expect(html).toContain("padding-right:calc(1rem + var(--timeline-scrollbar-w, 0px))");
     expect(html).toContain("data-mock-composer=");
-    const scrollContentStart = html.indexOf('data-slot="ai-conversation-content"');
-    expect(scrollContentStart).toBeGreaterThan(-1);
     expect(html.slice(scrollContentStart)).not.toContain("backdrop-blur");
   });
 
@@ -614,10 +621,28 @@ describe("MessageV2 collapsible cards, status chips, footer, and token usage", (
     expect(html).toContain("data-header-token-usage=");
     expect(html).toContain("1.5K tok");
     expect(html).toContain("10:24");
+    expect(html).toContain('data-ai-card-header=""');
+    expect(html).not.toContain("sticky top-0");
     expect(html).not.toContain("Hidden body content until expanded.");
     expect(html).not.toContain("data-message-footer");
     expect(html).not.toContain('data-slot="ai-message-response"');
     expect(html).not.toContain("backdrop-blur");
+
+    const expandedHtml = renderToStaticMarkup(
+      createElement(MessageV2, {
+        item: { kind: "message", key: msg.id, message: msg },
+        peers,
+        sessions: [],
+        actions,
+        onReply: vi.fn(),
+        defaultExpanded: true,
+      }),
+    );
+    expect(expandedHtml).toContain('aria-expanded="true"');
+    expect(expandedHtml).toContain("sticky top-0");
+    expect(expandedHtml).toContain("border-b border-border/50");
+    expect(expandedHtml).toContain("Hidden body content until expanded.");
+    expect(expandedHtml).not.toContain("overflow-hidden");
   });
 
   it("derives Running, Failed, Delivering, and Completed status chips in priority order", () => {
@@ -826,7 +851,8 @@ describe("MessageV2 collapsible cards, status chips, footer, and token usage", (
     expect(html.slice(footerIndex)).not.toContain("opacity-0");
     expect(html).toContain('aria-expanded="true"');
     expect(html).toContain("rotate-180");
-    expect(html).toContain("border-t border-border/50");
+    expect(html).toContain("sticky top-0");
+    expect(html).toContain("border-b border-border/50");
     expect(html).toContain('data-ai-card="true"');
     expect(html).toContain("bg-card");
     expect(html).toContain("shadow-[var(--surface-shadow)]");

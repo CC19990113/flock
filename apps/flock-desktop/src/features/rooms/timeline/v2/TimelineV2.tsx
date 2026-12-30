@@ -326,6 +326,10 @@ export function TimelineV2({
     [approvals, roomId],
   );
 
+  const hasBanner = Boolean(
+    routeTarget || error || (loading && items.length === 0) || needHistory,
+  );
+
   return (
     <div
       ref={rootRef}
@@ -353,10 +357,7 @@ export function TimelineV2({
 
       {/* Scrollable AI Elements Conversation with zero-height overlay status pill */}
       <div className="relative flex min-h-0 flex-1 flex-col">
-        {(routeTarget ||
-          error ||
-          (loading && items.length === 0) ||
-          needHistory) && (
+        {hasBanner && (
           <div className="pointer-events-none absolute inset-x-0 top-2 z-20 flex justify-center px-4">
             <div className="pointer-events-auto flex w-full max-w-[800px] items-center justify-between gap-2 rounded-xl border border-border/80 bg-card px-3 py-1.5 text-xs shadow-sm">
               {error ? (
@@ -434,23 +435,11 @@ export function TimelineV2({
           />
           <ConversationContent
             scrollClassName="px-4"
-            className="max-w-[800px] gap-3.5 px-0 pb-12 pt-3"
-          >
-            {hasNonHumanItems && (
-              <div className="flex w-full justify-end">
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="secondary"
-                  data-expand-all-toggle=""
-                  onPress={handleToggleExpandAll}
-                  className="h-7 gap-1.5 rounded-full bg-secondary/70 px-3 text-[11px] font-medium text-muted-foreground shadow-none hover:bg-secondary hover:text-foreground"
-                >
-                  <ChevronsUpDown className="h-3 w-3" aria-hidden="true" />
-                  <span>{allExpanded ? labels.collapseAll : labels.expandAll}</span>
-                </Button>
-              </div>
+            className={cn(
+              "max-w-[800px] gap-3.5 px-0 pb-12",
+              hasNonHumanItems ? "pt-11" : "pt-3",
             )}
+          >
             {items.map((item, index) => {
               const currentTs =
                 item.kind === "message"
@@ -554,6 +543,31 @@ export function TimelineV2({
             onPress={handleFollow}
           />
         </Conversation>
+
+        {hasNonHumanItems && (
+          <div
+            data-expand-all-floating=""
+            className={cn(
+              "pointer-events-none absolute right-0 z-20 flex justify-end",
+              hasBanner ? "top-12" : "top-2.5",
+            )}
+            style={{
+              paddingRight: "calc(1rem + var(--timeline-scrollbar-w, 0px))",
+            }}
+          >
+            <Button
+              type="button"
+              size="sm"
+              variant="secondary"
+              data-expand-all-toggle=""
+              onPress={handleToggleExpandAll}
+              className="pointer-events-auto h-7 gap-1.5 rounded-full border border-border/60 bg-card px-3 text-[11px] font-medium text-muted-foreground shadow-[var(--surface-shadow)] hover:bg-secondary hover:text-foreground"
+            >
+              <ChevronsUpDown className="h-3 w-3" aria-hidden="true" />
+              <span>{allExpanded ? labels.collapseAll : labels.expandAll}</span>
+            </Button>
+          </div>
+        )}
       </div>
 
       {/* Composer dock strictly aligned to max-w-[800px] compensating for viewport scrollbar width */}

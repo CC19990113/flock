@@ -1,4 +1,11 @@
-import { memo, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import {
+  memo,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type MouseEvent,
+} from "react";
 import {
   Check,
   ChevronDown,
@@ -476,6 +483,24 @@ export const MessageV2 = memo(function MessageV2({
   const cardStatus = deriveCardStatus(Boolean(stream), deliveries, labels);
   const formattedTime = formatTimestamp(timestamp, resolvedLocale);
 
+  function handleToggleCard(event: MouseEvent<HTMLButtonElement>) {
+    const wasOpen = cardOpen;
+    const articleEl = event.currentTarget.closest("article");
+    setCardOpen((prev) => !prev);
+    if (wasOpen && articleEl && typeof window !== "undefined") {
+      window.requestAnimationFrame(() => {
+        const scroller = articleEl.closest("[data-room-timeline]");
+        if (!scroller) return;
+        if (
+          articleEl.getBoundingClientRect().top <
+          scroller.getBoundingClientRect().top
+        ) {
+          articleEl.scrollIntoView?.({ block: "nearest" });
+        }
+      });
+    }
+  }
+
   return (
     <Message
       role={isAiReply ? "assistant" : "system"}
@@ -487,7 +512,7 @@ export const MessageV2 = memo(function MessageV2({
       data-highlighted={highlighted || undefined}
       tabIndex={-1}
       className={cn(
-        "group/msg relative min-w-0 max-w-full gap-0 rounded-[20px] px-5 transition-all duration-150 outline-none",
+        "group/msg relative min-w-0 max-w-full gap-0 rounded-[20px] px-0 transition-all duration-150 outline-none",
         isAiReply
           ? "bg-card shadow-[var(--surface-shadow)]"
           : "bg-secondary/50 shadow-[var(--surface-shadow)]",
@@ -495,15 +520,24 @@ export const MessageV2 = memo(function MessageV2({
         highlighted && "ring-2 ring-primary/45",
       )}
     >
-      {/* Airy clickable header bar (collapsed by default) */}
-      <MessageHeader className="w-full gap-0 p-0">
+      {/* Airy clickable header bar (collapsed by default; sticky top while open) */}
+      <MessageHeader
+        data-ai-card-header=""
+        className={cn(
+          "w-full gap-0 p-0",
+          cardOpen && [
+            "sticky top-0 z-10 rounded-t-[20px] border-b border-border/50",
+            isAiReply ? "bg-card" : "bg-secondary",
+          ],
+        )}
+      >
         <button
           type="button"
           data-ai-card-toggle=""
           aria-expanded={cardOpen}
           title={cardOpen ? labels.collapseCard : labels.expandCard}
-          onClick={() => setCardOpen((prev) => !prev)}
-          className="flex w-full min-w-0 cursor-pointer items-center justify-between gap-3 rounded-[16px] py-3.5 text-left outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
+          onClick={handleToggleCard}
+          className="flex w-full min-w-0 cursor-pointer items-center justify-between gap-3 rounded-[20px] px-5 py-3.5 text-left outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
         >
           <div className="flex min-w-0 flex-wrap items-center gap-2">
             {sender.isUnknown ? (
@@ -626,7 +660,7 @@ export const MessageV2 = memo(function MessageV2({
 
       {/* Expanded content (omitted entirely while collapsed for crisp scannability & speed) */}
       {cardOpen && (
-        <MessageContent className="border-t border-border/50 pb-4 pt-3.5">
+        <MessageContent className="px-5 pb-4 pt-3.5">
           {notice && (
             <div role="status" className="mb-1 text-[11px] text-muted-foreground">
               {notice}
