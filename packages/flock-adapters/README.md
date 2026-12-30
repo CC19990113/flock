@@ -39,7 +39,7 @@ target/debug/flock adapters list
 
 ## 兼容清单
 
-包名前缀统一为 `@flock-hub/adapter-`。每项提供安装检测、运行时、MCP 与技能资产、SessionGraph 接口。十个包均在 macOS arm64 和 Rosetta x86_64 通过离线安装、身份握手和注册检查。两种架构各通过 9 项本地验收，含真实 Pi 离线用例。能力来自各工作进程声明，GUI 支持不代表可以直接向 GUI 注入消息。
+包名前缀统一为 `@flock-hub/adapter-`。每项提供安装检测、运行时、MCP 与技能资产、SessionGraph 接口。十个包均在 macOS arm64 和 Rosetta x86_64 通过离线安装、身份握手和注册检查。两种架构均验证了仓库外默认目录安装、损坏包隔离，以及真实 Pi 离线接收消息和取消任务。能力来自各工作进程声明，GUI 支持不代表可以直接向 GUI 注入消息。
 
 | 包后缀 | Peer | 历史来源 | GUI | CLI | 额外验证 |
 | --- | --- | --- | --- | --- | --- |
@@ -84,4 +84,4 @@ node packages/flock-adapters/test.mjs
 CARGO_BUILD_TARGET=x86_64-apple-darwin node packages/flock-adapters/test.mjs
 ```
 
-测试在临时 HOME 中离线安装，使用本机回环连接，无需真实账号。Unix 上默认 8 项，设置 `FLOCK_TEST_PI` 后共 9 项。Pi 1.12.0 通过临时输入扩展处理测试消息，跳过模型推理。`optional_adapters` 中标为忽略的 5 项由 Node 在装好对应包后单独执行。Windows 和 Linux 已验证归档文件布局，尚未实机运行。Windows 跳过依赖 Unix 脚本的用例。
+测试在临时 HOME 中离线安装，使用本机回环连接，无需真实账号。Unix 上默认用脚本模拟 Pi，设置 `FLOCK_TEST_PI` 后会额外运行真实 Pi CLI 的离线用例。Pi 1.12.0 通过临时输入扩展处理测试消息，跳过模型推理。`optional_adapters` 中标为忽略的用例由 Node 在装好对应包后单独执行。Windows 和 Linux 已验证归档文件布局，尚未实机运行。Windows 跳过依赖 Unix 脚本的用例。
