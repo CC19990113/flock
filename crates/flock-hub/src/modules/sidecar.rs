@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 const SIDECAR_READY_TIMEOUT: Duration = Duration::from_secs(10);
 const SIDECAR_HEALTH_TIMEOUT: Duration = Duration::from_secs(3);
+const HEALTH_REQUEST_TIMEOUT: Duration = Duration::from_millis(750);
 const SIDECAR_STOP_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Connection details for a running loopback HTTP module sidecar.
@@ -107,10 +108,9 @@ pub async fn spawn_sidecar(
         ))
     })?;
 
-    let stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| FlockError::Internal(format!("{} sidecar stdin unavailable", id.as_str())))?;
+    let stdin = child.stdin.take().ok_or_else(|| {
+        FlockError::Internal(format!("{} sidecar stdin unavailable", id.as_str()))
+    })?;
     let stdout = child.stdout.take().ok_or_else(|| {
         FlockError::Internal(format!("{} sidecar stdout unavailable", id.as_str()))
     })?;
@@ -170,8 +170,13 @@ pub async fn spawn_sidecar(
         }
     };
 
-    let base_url = format!("http://127.0.0.1:{}", ready.port);
-    if let Err(err) = wait_for_health(client, &base_url, &token).await {
+    let endpoint = SidecarEndpoint {
+        base_url: format!("http://127.0.0.1:{}", ready.port),
+        token,
+        port: ready.port,
+        version: ready.version,
+    };
+    if let Err(err) = wait_for_health(client, &endpoint).await {
         stderr_abort.abort();
         drop(stdin);
         let _ = child.start_kill();
@@ -185,41 +190,52 @@ pub async fn spawn_sidecar(
     Ok(SidecarProcess {
         id,
         binary_path: binary_path.to_path_buf(),
-        endpoint: SidecarEndpoint {
-            base_url,
-            token,
-            port: ready.port,
-            version: ready.version,
-        },
+        endpoint,
         stdin: Some(stdin),
         child,
         stderr_abort,
     })
 }
 
-async fn wait_for_health(
-    client: &reqwest::Client,
-    base_url: &str,
-    token: &str,
-) -> Result<()> {
-    let url = format!("{base_url}/health");
+impl SidecarEndpoint {
+    /// Check the read-only health endpoint, including the response body.
+    pub(super) async fn check_health(&self, client: &reqwest::Client) -> Result<()> {
+        #[derive(Deserialize)]
+        struct Health {
+            ok: bool,
+        }
+
+        let health = async {
+            client
+                .get(format!("{}/health", self.base_url))
+                .bearer_auth(&self.token)
+                .timeout(HEALTH_REQUEST_TIMEOUT)
+                .send()
+                .await?
+                .error_for_status()?
+                .json::<Health>()
+                .await
+        }
+        .await
+        .map_err(|e| FlockError::Internal(format!("sidecar health check failed: {e}")))?;
+        if !health.ok {
+            return Err(FlockError::Internal("sidecar reported unhealthy".into()));
+        }
+        Ok(())
+    }
+}
+
+async fn wait_for_health(client: &reqwest::Client, endpoint: &SidecarEndpoint) -> Result<()> {
     let deadline = tokio::time::Instant::now() + SIDECAR_HEALTH_TIMEOUT;
-    let mut last_err = String::from("no response");
-    while tokio::time::Instant::now() < deadline {
-        match client
-            .get(&url)
-            .bearer_auth(token)
-            .timeout(Duration::from_millis(500))
-            .send()
+    loop {
+        let result = tokio::time::timeout_at(deadline, endpoint.check_health(client))
             .await
-        {
-            Ok(resp) if resp.status().is_success() => return Ok(()),
-            Ok(resp) => last_err = format!("HTTP {}", resp.status()),
-            Err(e) => last_err = e.to_string(),
+            .map_err(|_| FlockError::Internal("sidecar health check timed out".into()))?;
+        if result.is_ok() || tokio::time::Instant::now() >= deadline {
+            return result;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    Err(FlockError::Internal(last_err))
 }
 
 #[cfg(all(test, unix))]

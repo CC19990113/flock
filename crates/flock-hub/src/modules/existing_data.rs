@@ -10,7 +10,7 @@ pub struct ExistingDataInfo {
 }
 
 /// Detects existing local data that would benefit from installing/enabling `id`:
-/// - `Memory`: Markdown notes under `$FLOCK_HOME/memory/` (excluding derived root `MEMORY.md`).
+/// - `Memory`: Markdown notes under `$FLOCK_HOME/memory/` (excluding every derived `MEMORY.md`).
 /// - `Worktree`: rows in `flock.db` `worktrees` table.
 /// - `Iroh`: paired remote hubs referencing `iroh://` URLs.
 pub fn detect_existing_data(
@@ -67,7 +67,7 @@ fn count_memory_notes(memory_root: &Path) -> u64 {
             if ft.is_dir() {
                 stack.push((path, depth + 1));
             } else if ft.is_file() {
-                if depth == 0 && name_str.eq_ignore_ascii_case("MEMORY.md") {
+                if name_str.eq_ignore_ascii_case("MEMORY.md") {
                     continue;
                 }
                 if path
@@ -89,13 +89,14 @@ mod tests {
     use flock_core::{RemoteHubRecord, WorktreeRecord};
 
     #[test]
-    fn detects_memory_notes_excluding_root_index_and_hidden_dirs() {
+    fn detects_memory_notes_excluding_nested_indexes_and_hidden_dirs() {
         let dir = tempfile::tempdir().unwrap();
         let store = FlockStore::open_in_memory().unwrap();
         let mem = dir.path().join("memory");
         std::fs::create_dir_all(mem.join("global")).unwrap();
         std::fs::create_dir_all(mem.join(".hidden")).unwrap();
         std::fs::write(mem.join("MEMORY.md"), "# index\n").unwrap();
+        std::fs::write(mem.join("global/MEMORY.md"), "# derived\n").unwrap();
         assert!(!detect_existing_data(ModuleId::Memory, dir.path(), &store).detected);
 
         std::fs::write(mem.join("global").join("pref.md"), "prefer concise\n").unwrap();
