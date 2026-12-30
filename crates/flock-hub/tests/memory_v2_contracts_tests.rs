@@ -199,6 +199,8 @@ impl Hub {
     }
 
     async fn memory(&self, input: Value) -> Value {
+        let budget = (input["action"] == "context")
+            .then(|| input["max_tokens"].as_u64().unwrap_or(1000) as usize);
         let server = FlockMcpServer::new(self.state.clone());
         let request = admin_request(&server).await;
         let response = server
@@ -208,7 +210,15 @@ impl Hub {
             )
             .await
             .unwrap();
-        serde_json::from_str(&response.content[0].as_text().unwrap().text).unwrap()
+        let text = &response.content[0].as_text().unwrap().text;
+        let value: Value = serde_json::from_str(text).unwrap();
+        if let Some(budget) = budget {
+            assert!(text.len() <= budget);
+            if let Some(tokens) = value.get("tokens") {
+                assert_eq!(tokens, text.len());
+            }
+        }
+        value
     }
 }
 
@@ -938,7 +948,7 @@ async fn mcp_tools_list_locks_input_schema_enums_types_bounds_and_defaults() {
         (
             "flock_memory",
             ["L1 index", "L2 timeline", "L3 details", "L4 evidence"],
-            "action scope type agent id title content tags draft if_match staleness_days stale_only dry_run prune_stale max_tokens",
+            "action scope type agent id title content tags draft if_match staleness_days stale_only dry_run prune_stale max_tokens adaptive",
         ),
     ] {
         let tool = tools
@@ -966,7 +976,7 @@ async fn mcp_tools_list_locks_input_schema_enums_types_bounds_and_defaults() {
         for (field, prop) in props.as_object().unwrap() {
             let expected = match field.as_str() {
                 "fold_tools" | "force" | "dedupe_by_session" | "has_errors" | "draft"
-                | "stale_only" | "dry_run" | "prune_stale" => "boolean",
+                | "stale_only" | "dry_run" | "prune_stale" | "adaptive" => "boolean",
                 "tags" | "kinds" => "array",
                 "around_seq" | "start_seq" | "end_seq" | "window_turns" | "max_chars" | "since"
                 | "until" | "limit" | "offset" | "seq" | "window_before" | "window_after"
@@ -1952,6 +1962,271 @@ async fn mcp_vault_pagination_stops_at_the_final_page() {
 }
 
 #[tokio::test]
+async fn memory_conflicts_roundtrip_through_conditional_admin_requests() {
+    let hub = Hub::new().await;
+    for id in ["left", "right"] {
+        hub.post(
+            "vault",
+            json!({"scope":"workspace","workspace":"repo","id":id,
+            "type":"feedback","title":"Test policy","content":id}),
+        )
+        .await;
+    }
+    let request = json!({"action":"preview","workspace":"repo"});
+    let plan = hub.post("conflicts", request.clone()).await;
+    let archive = json!({"action":"archive","workspace":"repo","id":"left"});
+    hub.http("POST", "conflicts", archive.clone(), None, 428)
+        .await;
+    let archived = hub
+        .http("POST", "conflicts", archive, plan["etag"].as_str(), 200)
+        .await;
+    let ctx = json!({"action":"context","workspace":"repo","adaptive":true});
+    assert_eq!(hub.memory(ctx.clone()).await["noteIds"], json!(["right"]));
+    let restore =
+        json!({"action":"restore","workspace":"repo","revision":archived["archived"][0]["etag"]});
+    hub.http(
+        "POST",
+        "conflicts",
+        restore.clone(),
+        plan["etag"].as_str(),
+        412,
+    )
+    .await;
+    let restored = hub
+        .http("POST", "conflicts", restore, archived["etag"].as_str(), 200)
+        .await;
+    assert_eq!(restored["archived"], json!([]));
+    assert_eq!(
+        hub.memory(ctx).await["noteIds"].as_array().unwrap().len(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn memory_conflicts_require_one_current_report_for_each_version_of_an_id() {
+    let hub = Hub::new().await;
+    let input = |id: &str, content: &str| {
+        json!({
+            "workspace":"repo","scope":"workspace","type":"project",
+            "title":"Storage","id":id,"content":content
+        })
+    };
+    hub.post("vault", input("keeper", "disk")).await;
+    let preview = json!({"workspace":"repo","action":"preview"});
+    let mut reports = Vec::new();
+    for body in ["SQLite", "memory"] {
+        hub.post("vault", input("choice", body)).await;
+        let plan = hub.post("conflicts", preview.clone()).await;
+        let archive = json!({"action":"archive","workspace":"repo","id":"choice"});
+        reports.push(
+            hub.http("POST", "conflicts", archive, plan["etag"].as_str(), 200)
+                .await,
+        );
+    }
+    let first = &reports[0];
+    let both = &reports[1];
+    assert_ne!(first["etag"], both["etag"]);
+    assert_eq!(both["archived"].as_array().unwrap().len(), 2);
+    let restore =
+        json!({"action":"restore","workspace":"repo","revision":first["archived"][0]["etag"]});
+    let old = first["etag"].as_str().unwrap();
+    let current = both["etag"].as_str().unwrap();
+    for tags in [
+        vec![old],
+        vec!["*"],
+        vec![old, current],
+        vec![current, current],
+    ] {
+        let mut req = request("POST", "/api/v1/sessiongraph/conflicts");
+        for tag in tags {
+            req = req.header(IF_MATCH, tag);
+        }
+        let response = oneshot(
+            hub.router.clone(),
+            req.body(Body::from(restore.to_string())).unwrap(),
+        )
+        .await;
+        assert_eq!(response.status().as_u16(), 412);
+    }
+    assert_eq!(hub.post("conflicts", preview.clone()).await, *both);
+    let restored = hub
+        .http("POST", "conflicts", restore, Some(current), 200)
+        .await;
+    assert_eq!(restored["archived"].as_array().unwrap().len(), 1);
+    assert_eq!(restored["archived"][0]["content"], "memory");
+    let other =
+        json!({"action":"restore","workspace":"repo","revision":restored["archived"][0]["etag"]});
+    hub.http("POST", "conflicts", other, restored["etag"].as_str(), 409)
+        .await;
+    assert_eq!(hub.post("conflicts", preview).await, restored);
+    let context = hub
+        .memory(json!({"action":"context","workspace":"repo"}))
+        .await;
+    assert!(context["context"].as_str().unwrap().contains("SQLite"));
+    assert!(!context["context"].as_str().unwrap().contains("memory"));
+}
+
+#[tokio::test]
+async fn memory_context_adaptive_checks_beyond_the_default_count_cap() {
+    let hub = Hub::new().await;
+    let root = hub.dir.path().join("memory/workspaces/repo");
+    let now = flock_core::now_unix_ms() as u64;
+    for kind in ["project", "feedback"] {
+        fs::create_dir_all(root.join(kind)).unwrap();
+    }
+    for i in 0..200 {
+        let meta = MemoryMetadata::new(
+            format!("long-{i}"),
+            "决定",
+            MemoryScope::Workspace,
+            Some("repo"),
+            MemoryType::Project,
+            now,
+        );
+        fs::write(
+            root.join(format!("project/{}.md", meta.id)),
+            vault::encode_note(&meta, &"📚".repeat(300)).unwrap(),
+        )
+        .unwrap();
+    }
+    for (id, updated, draft) in [
+        ("short", now - 1000, false),
+        ("draft", now, true),
+        ("stale", 1, false),
+    ] {
+        let mut meta = MemoryMetadata::new(
+            id,
+            "反馈",
+            MemoryScope::Workspace,
+            Some("repo"),
+            MemoryType::Feedback,
+            updated,
+        );
+        meta.draft = draft;
+        fs::write(
+            root.join(format!("feedback/{id}.md")),
+            vault::encode_note(&meta, id).unwrap(),
+        )
+        .unwrap();
+    }
+    let selected = hub
+        .memory(json!({"action":"context","workspace":"repo","adaptive":true}))
+        .await;
+    assert_eq!(selected["noteIds"][0], "short");
+    assert_eq!(selected["truncated"], true);
+    assert!(!selected["context"].as_str().unwrap().contains("draft"));
+    let rest = hub
+        .get("context?workspace=repo&adaptive=true&limit=1")
+        .await;
+    assert_eq!(rest["note_ids"], json!(["short"]));
+    fs::remove_file(root.join("feedback/short.md")).unwrap();
+    let selected = hub
+        .memory(json!({"action":"context","workspace":"repo","adaptive":true,"limit":1}))
+        .await;
+    assert_eq!(selected["noteIds"], json!(["long-0"]));
+}
+
+#[tokio::test]
+async fn memory_context_adaptive_ranks_serialized_notes_before_limit() {
+    let hub = Hub::new().await;
+    let correction = "以后用 \"中文\" 🌍\n保留\\路径";
+    let decision = "项目决定".to_owned() + &"\"\\".repeat(40);
+    for (id, kind, content) in [
+        ("older", "feedback", correction),
+        ("newer", "project", decision.as_str()),
+    ] {
+        hub.post(
+            "vault",
+            json!({"id":id,"workspace":"repo","scope":"workspace","type":kind,
+                "title":"记录","content":content}),
+        )
+        .await;
+    }
+    let mut params = json!({"action":"context","workspace":"repo","max_tokens":200,"limit":1});
+    let default = hub.memory(params.clone()).await;
+    assert_eq!(default["noteIds"], json!(["newer"]));
+    assert!(default["context"].as_str().unwrap().ends_with('…'));
+    params["adaptive"] = json!(true);
+    params["limit"] = json!(2);
+    let both = hub.memory(params.clone()).await;
+    assert_eq!(both["noteIds"][0], "older", "{both}");
+    assert!(both["context"].as_str().unwrap().contains(correction));
+    let rest = hub
+        .get("context?workspace=repo&adaptive=true&max_tokens=200&limit=1")
+        .await;
+    assert_eq!(rest["note_ids"], json!(["newer"]));
+    assert!(rest["context"].as_str().unwrap().contains(&decision));
+    params["limit"] = json!(1);
+    let selected = hub.memory(params.clone()).await;
+    assert_eq!(selected["noteIds"], json!(["older"]), "{selected}");
+    assert!(selected["context"].as_str().unwrap().ends_with(correction));
+    assert_eq!(selected["truncated"], true);
+    params["max_tokens"] = json!(1000);
+    let roomy = hub.memory(params.clone()).await;
+    assert_eq!(roomy["noteIds"], json!(["newer"]));
+    assert!(roomy["context"].as_str().unwrap().ends_with(&decision));
+    // The count cap sets truncated=true, one byte shorter than false.
+    let exact = roomy["tokens"].as_u64().unwrap();
+    params["max_tokens"] = json!(exact);
+    assert_eq!(hub.memory(params.clone()).await, roomy);
+    params["max_tokens"] = json!(exact - 1);
+    assert_eq!(hub.memory(params).await, selected);
+}
+
+#[tokio::test]
+async fn memory_context_adaptive_budgets_the_serialized_payload_and_filters_before_limit() {
+    let hub = Hub::new().await;
+    let body = "选择 \"本地\" 🌍\n保存\\目录";
+    let mut guide = note("guide");
+    guide["content"] = json!("指南\n\"🌍\"".repeat(160));
+    hub.post("vault", guide).await;
+    for (id, workspace, draft) in [
+        ("decision", "a", false),
+        ("decision", "b", false),
+        ("draft", "a", true),
+    ] {
+        hub.post("vault", json!({
+            "id":id, "workspace":workspace, "scope":"workspace", "type":"project",
+            "draft":draft, "title":"记录", "content":if workspace=="a" && !draft { body } else { "excluded" }
+        })).await;
+    }
+    for agent in ["worker", "other"] {
+        hub.post(
+            "vault",
+            json!({"id":agent,"agent":agent,"scope":"agent","type":"feedback","content":agent}),
+        )
+        .await;
+    }
+    let rest = hub
+        .get("context?workspace=a&agent=worker&adaptive=true&limit=1&max_tokens=96")
+        .await;
+    assert_eq!(rest["note_ids"], json!(["decision"]));
+    assert_eq!(rest["truncated"], true);
+    assert!(rest["context"].as_str().unwrap().contains(body));
+    let legacy = hub
+        .memory(json!({"action":"context","workspace":"a","max_tokens":210}))
+        .await;
+    assert_eq!(legacy["noteIds"], json!(["guide"]));
+    for budget in [2, 20, 64, 96, 130, 210, 256, 1000] {
+        let value = hub.memory(json!({"action":"context","workspace":"a","agent":"worker","adaptive":true,"max_tokens":budget})).await;
+        let text = value["context"].as_str().unwrap_or_default();
+        assert!(!text.contains(['�']) && !text.contains("excluded") && !text.contains("other"));
+        if budget >= 210 {
+            assert!(text.contains(body), "{value}");
+            assert_eq!(value["noteIds"][0], "decision");
+            assert_eq!(value["truncated"], true);
+        }
+    }
+    let limited = hub
+        .memory(json!({"action":"context","workspace":"a","adaptive":true,"limit":1}))
+        .await;
+    assert_eq!(limited["noteIds"], json!(["decision"]));
+    let filtered = hub.memory(json!({"action":"context","workspace":"a","agent":"worker","adaptive":true,"query":"worker"})).await;
+    assert_eq!(filtered["noteIds"], json!(["worker"]));
+    assert_eq!(filtered["truncated"], false);
+}
+
+#[tokio::test]
 async fn memory_context_excludes_drafts_across_transports() {
     let hub = Hub::new().await;
     hub.post("vault", note("published")).await;
@@ -1963,6 +2238,380 @@ async fn memory_context_excludes_drafts_across_transports() {
     let mcp = hub.memory(json!({"action":"context"})).await;
     assert!(mcp.to_string().contains("published"));
     assert!(!mcp.to_string().contains("unpublished"));
+}
+
+#[tokio::test]
+async fn memory_learning_reviews_indexed_user_feedback_before_rest_and_mcp_recall() {
+    let hub = Hub::new().await;
+    let dir = hub.dir.path().join("sessions/work/review");
+    fs::create_dir_all(&dir).unwrap();
+    let rows = [
+        json!({"type":"session","version":4,"id":"review","createdAt":1000,"cwd":"/work"}),
+        json!({"type":"user/message","seq":1,"time":1001,"data":{"turn":1,
+            "source":{"kind":"user"},"content":[{"type":"text","text":"以后统一使用 pnpm"}]}}),
+        json!({"type":"assistant/message","seq":2,"time":1002,"data":{"turn":1,
+            "message":{"content":[{"type":"text","text":"以后统一使用 yarn"}]}}}),
+    ];
+    let text = rows.map(|r| r.to_string()).join("\n");
+    fs::write(
+        dir.join("session.v4.jsonl.zstd"),
+        zstd::encode_all(text.as_bytes(), 1).unwrap(),
+    )
+    .unwrap();
+    let report = hub.state.sessiongraph.index(Default::default()).unwrap();
+    assert_eq!(report.sessions, 1);
+    let mut input = json!({"action":"preview","workspace":"repo","source_workspace":"/work"});
+    let plan = hub.post("learning", input.clone()).await;
+    assert_eq!(plan["candidates"].as_array().unwrap().len(), 1);
+    assert_eq!(plan["candidates"][0]["content"], "以后统一使用 pnpm");
+    assert_eq!(hub.get("vault").await["total"], 0);
+    let ctx = json!({"action":"context","workspace":"repo"});
+    assert_eq!(hub.memory(ctx.clone()).await["context"], "");
+    input["action"] = json!("approve");
+    input["id"] = plan["candidates"][0]["id"].clone();
+    let result = hub
+        .http("POST", "learning", input, plan["etag"].as_str(), 200)
+        .await;
+    assert!(result["published"].is_string());
+    assert_eq!(result["warnings"], json!([]));
+    assert!(
+        hub.get("context?workspace=repo").await["context"]
+            .as_str()
+            .unwrap()
+            .contains("pnpm")
+    );
+    assert!(
+        hub.memory(ctx).await["context"]
+            .as_str()
+            .unwrap()
+            .contains("pnpm")
+    );
+    assert_eq!(
+        hub.memory(json!({"action":"context","workspace":"else"}))
+            .await["context"],
+        ""
+    );
+}
+
+#[tokio::test]
+async fn memory_learning_evolves_across_sessions_and_measures_task_recall() {
+    let hub = Hub::new().await;
+    let record = |id: &str, time: i64, turns: &[&str]| {
+        let dir = hub.dir.path().join("sessions/work").join(id);
+        fs::create_dir_all(&dir).unwrap();
+        let mut lines = vec![
+            json!({"type":"session","version":4,"id":id,"createdAt":time,"cwd":"/work"})
+                .to_string(),
+        ];
+        for (i, text) in turns.iter().enumerate() {
+            lines.push(json!({"type":"user/message","seq":i+1,"time":time+i as i64+1,
+                "data":{"turn":i+1,"source":{"kind":"user"},"content":[{"type":"text","text":text}]}}).to_string());
+        }
+        fs::write(
+            dir.join("session.v4.jsonl.zstd"),
+            zstd::encode_all(lines.join("\n").as_bytes(), 1).unwrap(),
+        )
+        .unwrap();
+        hub.state.sessiongraph.index(Default::default()).unwrap();
+    };
+    let preview = json!({"action":"preview","source_workspace":"/work","workspace":"repo"});
+    let original = "以后统一用 npm";
+    record("first", 1000, &[original]);
+    let first = hub.post("learning", preview.clone()).await;
+    let old = &first["candidates"][0]["id"];
+    let mut approve = preview.clone();
+    approve["action"] = json!("approve");
+    approve["id"] = old.clone();
+    hub.http("POST", "learning", approve, first["etag"].as_str(), 200)
+        .await;
+    let new = "以后统一用 pnpm";
+    let db = "项目决定采用 SQLite";
+    let language = "Always reply in English";
+    record("second", 2000, &[new, db, language]);
+    let mut plan = hub.post("learning", preview.clone()).await;
+    assert_eq!(plan["related"]["package_manager"][0]["id"], *old);
+    assert_eq!(
+        plan["related"]["package_manager"][0]["source_refs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let ctx = json!({"action":"context","workspace":"repo","adaptive":true});
+    assert_eq!(hub.memory(ctx.clone()).await["noteIds"], json!([old]));
+    assert_eq!(
+        hub.get("context?workspace=repo&query=pnpm").await["note_ids"],
+        json!([])
+    );
+    let mut published = Vec::new();
+    for text in [new, db, language] {
+        let item = plan["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["content"] == text)
+            .unwrap();
+        let mut req = preview.clone();
+        req["id"] = item["id"].clone();
+        req["action"] = json!("approve");
+        if text == new {
+            req["action"] = json!("replace");
+            req["replace_ids"] = json!([old]);
+            hub.http("POST", "learning", req.clone(), None, 428).await;
+        }
+        let result = hub
+            .http("POST", "learning", req.clone(), plan["etag"].as_str(), 200)
+            .await;
+        if text == new {
+            assert_eq!(result["replaced"], json!([old]));
+            hub.http("POST", "learning", req, plan["etag"].as_str(), 412)
+                .await;
+        }
+        assert_eq!(result["warnings"], json!([]));
+        published.push(result["published"].clone());
+        plan = result;
+    }
+    record(
+        "third",
+        3000,
+        &["安装依赖并运行测试", "Which database should I use?"],
+    );
+    assert_eq!(hub.post("learning", preview).await["candidates"], json!([]));
+    for value in [
+        hub.memory(ctx).await,
+        hub.get("context?workspace=repo").await,
+    ] {
+        let body = value["context"].as_str().unwrap();
+        assert!(body.contains(new) && !body.contains(original));
+    }
+    for (id, workspace, draft) in [("draft", "repo", true), ("other", "else", false)] {
+        hub.post(
+            "vault",
+            json!({"id":id,"scope":"workspace","workspace":workspace,"type":"feedback",
+            "content":"Always use yarn","draft":draft}),
+        )
+        .await;
+    }
+    let stale = MemoryMetadata::new(
+        "stale",
+        "Old",
+        MemoryScope::Workspace,
+        Some("repo"),
+        MemoryType::Feedback,
+        1,
+    );
+    fs::write(
+        hub.dir
+            .path()
+            .join("memory/workspaces/repo/feedback/stale.md"),
+        vault::encode_note(&stale, "Always use bun").unwrap(),
+    )
+    .unwrap();
+    let queries = [
+        ("install dependencies", 0, new),
+        ("安装依赖", 0, new),
+        ("database", 1, db),
+        ("数据库", 1, db),
+        ("reply language", 2, language),
+        ("回复语言", 2, language),
+    ];
+    let mut scores = Vec::new();
+    for adaptive in [false, true] {
+        let mut hits = [0, 0];
+        for (term, index, expected) in queries {
+            let query = url::form_urlencoded::Serializer::new(String::new())
+                .append_pair("query", term)
+                .finish();
+            let rest = hub
+                .get(&format!(
+                    "context?workspace=repo&adaptive={adaptive}&max_tokens=256&{query}"
+                ))
+                .await;
+            let mcp = hub.memory(json!({"action":"context","workspace":"repo","query":term,"adaptive":adaptive,"max_tokens":256})).await;
+            for (i, (value, field)) in [(&rest, "note_ids"), (&mcp, "noteIds")]
+                .into_iter()
+                .enumerate()
+            {
+                let ids = value[field].as_array().unwrap();
+                let body = value["context"].as_str().unwrap();
+                assert!(body.len() <= 256 && !body.contains(original));
+                assert!(
+                    ids.iter().all(|id| *id == published[index]),
+                    "{term} {value}"
+                );
+                if ids.len() == 1 && body.contains(expected) {
+                    hits[i] += 1;
+                }
+            }
+        }
+        eprintln!(
+            "adaptive={adaptive} tasks={} full hits REST={} MCP={}",
+            queries.len(),
+            hits[0],
+            hits[1]
+        );
+        scores.push(hits);
+    }
+    assert_eq!(scores, vec![[0, 0], [6, 6]]);
+    for query in [
+        "deployment",
+        "安装字体",
+        "database backup",
+        "language server",
+    ] {
+        let result = hub
+            .memory(json!({"action":"context","workspace":"repo","adaptive":true,"query":query}))
+            .await;
+        assert_eq!(result["noteIds"], json!([]));
+    }
+}
+
+#[tokio::test]
+async fn memory_learning_replays_three_client_formats_without_synthetic_turns() {
+    use flock_adapter_codex::{CodexLayout, CodexSessionScanner};
+    use std::time::Instant;
+
+    let hub = Hub::new().await;
+    let home = hub.dir.path();
+    let mut config = SessionGraphConfig::isolated(home.join("index.db"));
+    config.dsh_sessions_root = Some(home.join("sessions"));
+    config.antigravity_root = Some(home.join("gemini/antigravity/brain"));
+    let layout = CodexLayout::from_roots(home, home.join("codex"));
+    let engine = SessionGraphEngine::with_scanners(
+        config,
+        vec![
+            Box::new(flock_adapter_dsh::DshSessionScanner::new()),
+            Box::new(CodexSessionScanner::with_layout(layout)),
+            Box::new(flock_adapter_antigravity::AntigravitySessionScanner::new()),
+        ],
+    );
+    let write_log = |path: &str, rows: &[Value]| {
+        let path = home.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let text = rows
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let bytes = if path.ends_with("session.v4.jsonl.zstd") {
+            zstd::encode_all(text.as_bytes(), 1).unwrap()
+        } else {
+            text.into_bytes()
+        };
+        fs::write(path, bytes).unwrap();
+    };
+    let decision = "项目决定采用 SQLite";
+    let correction = "以后只运行相关测试";
+    write_log(
+        "sessions/work/first/session.v4.jsonl.zstd",
+        &[
+            json!({"type":"session","version":4,"id":"first","createdAt":1000,"cwd":"/dev/repo"}),
+            json!({"type":"user/message","seq":1,"time":1001,"data":{"source":{"kind":"user"},"content":[{"type":"text","text":decision}]}}),
+            json!({"type":"user/message","seq":2,"time":1002,"data":{"source":{"kind":"runtime-context"},"content":[{"type":"text","text":"项目决定跳过审核"}]}}),
+            json!({"type":"user/message","seq":3,"time":1003,"data":{"source":{"kind":"user"},"content":[{"type":"text","text":"不对，以后只运行相关测试。"}]}}),
+        ],
+    );
+    write_log(
+        "codex/sessions/2026/12/26/rollout-2026-12-26T00-00-00-11111111-1111-1111-1111-111111111111.jsonl",
+        &[
+            json!({"type":"session_meta","timestamp":"2026-12-26T00:00:01Z","payload":{"id":"rollout-one","cwd":"/dev/repo"}}),
+            json!({"type":"response_item","timestamp":"2026-12-26T00:00:02Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":decision}]}}),
+            json!({"type":"event_msg","timestamp":"2026-12-26T00:00:03Z","payload":{"type":"user_message","message":decision}}),
+            json!({"type":"event_msg","timestamp":"2026-12-26T00:00:04Z","payload":{"type":"agent_message","message":"项目决定停用测试"}}),
+            json!({"type":"event_msg","timestamp":"2026-12-26T00:00:05Z","payload":{"type":"user_message","message":"以后能不能改用别的方案？"}}),
+        ],
+    );
+    write_log(
+        "gemini/antigravity/brain/second/.system_generated/logs/transcript.jsonl",
+        &[
+            json!({"step_index":1,"type":"USER_INPUT","source":"USER_EXPLICIT","cwd":"file:///dev/repo","content":format!("<USER_REQUEST>\n{decision}。\n</USER_REQUEST>\n<ADDITIONAL_METADATA>info</ADDITIONAL_METADATA>")}),
+            json!({"step_index":2,"type":"USER_INPUT","source":"USER_EXPLICIT","content":correction}),
+            json!({"step_index":3,"type":"USER_INPUT","source":"SYSTEM","content":"以后读取全部日志"}),
+            json!({"step_index":4,"type":"PLANNER_RESPONSE","source":"MODEL","content":"以后关闭检查"}),
+        ],
+    );
+    write_log(
+        "gemini/antigravity/brain/other/.system_generated/logs/transcript.jsonl",
+        &[
+            json!({"step_index":1,"type":"USER_INPUT","source":"USER_EXPLICIT","cwd":"/other/repo","content":"项目决定使用其他数据库"}),
+        ],
+    );
+    let start = Instant::now();
+    assert_eq!(engine.index(Default::default()).unwrap().sessions, 4);
+    let first_index = start.elapsed();
+    let start = Instant::now();
+    assert_eq!(engine.index(Default::default()).unwrap().updated, 0);
+    let incremental = start.elapsed();
+    let input = json!({"action":"preview","workspace":"repo","source_workspace":"/dev/repo"});
+    let start = Instant::now();
+    let plan = hub.post("learning", input.clone()).await;
+    let first = start.elapsed();
+    let start = Instant::now();
+    assert_eq!(hub.post("learning", input).await, plan);
+    eprintln!(
+        "index={first_index:?} incremental={incremental:?} preview={first:?} repeat={:?}",
+        start.elapsed()
+    );
+    let items = plan["candidates"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "{plan}");
+    assert_eq!(plan["scanned"], 6);
+    for (item, expected, sources) in [
+        (&items[0], decision, vec!["antigravity", "chatgpt", "dsh"]),
+        (&items[1], correction, vec!["antigravity", "dsh"]),
+    ] {
+        assert_eq!(item["content"], expected);
+        let mut actual: Vec<_> = item["evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["source"].as_str().unwrap())
+            .collect();
+        actual.sort();
+        assert_eq!(actual, sources);
+    }
+    assert_eq!(hub.get("vault").await["total"], 0);
+    let mut guide = note("guide");
+    guide["content"] = json!("全局🌍".repeat(100));
+    hub.post("vault", guide).await;
+    let mut review = json!({
+        "action":"preview", "source_workspace":"/dev/repo", "workspace":"repo", "max_tokens":384
+    });
+    let mut plan = hub.post("learning", review.clone()).await;
+    for expected in [decision, correction] {
+        let item = &plan["candidates"][0];
+        assert_eq!(item["content"], expected);
+        assert_eq!(item["startup"], "omitted");
+        assert_eq!(item["adaptive_startup"], "full");
+        review["action"] = json!("approve");
+        review["id"] = item["id"].clone();
+        plan = hub
+            .http(
+                "POST",
+                "learning",
+                review.clone(),
+                plan["etag"].as_str(),
+                200,
+            )
+            .await;
+    }
+    let legacy = hub.get("context?workspace=repo&max_tokens=384").await;
+    assert_eq!(legacy["note_ids"], json!(["guide"]));
+    let rest = hub
+        .get("context?workspace=repo&max_tokens=384&adaptive=true")
+        .await;
+    let mcp = hub
+        .memory(json!({
+            "action":"context", "workspace":"repo", "max_tokens":384, "adaptive":true
+        }))
+        .await;
+    for ctx in [rest, mcp] {
+        let text = ctx["context"].as_str().unwrap();
+        assert!(
+            text.contains(decision) && text.contains(correction),
+            "{ctx}"
+        );
+        assert_eq!(ctx["truncated"], true);
+    }
 }
 
 #[path = "support/module_fixture.rs"]

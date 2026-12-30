@@ -409,7 +409,7 @@ pub fn parse_antigravity_bytes(
         let source = string_field(&record, "source").unwrap_or("");
 
         match kind {
-            "USER_INPUT" => {
+            "USER_INPUT" if source == "USER_EXPLICIT" || record.get("source").is_none() => {
                 if let Some(content) = string_field(&record, "content") {
                     let clean = clean_user_input(content);
                     if !clean.is_empty() {
@@ -845,6 +845,27 @@ mod tests {
             &LIMITS,
         );
         assert_eq!(parsed.cwd, "C:/path/b");
+    }
+
+    #[test]
+    fn user_input_excludes_synthetic_sources_but_keeps_legacy_records() {
+        let log = [
+            r#"{"type":"USER_INPUT","source":"SYSTEM","content":"injected"}"#,
+            r#"{"type":"USER_INPUT","source":"MODEL","content":"generated"}"#,
+            r#"{"type":"USER_INPUT","content":"legacy"}"#,
+        ]
+        .join("\n");
+        let parsed = parse_antigravity_lines(&log, "source", None, &LIMITS);
+        assert_eq!(parsed.turns, 1);
+        assert_eq!(
+            parsed
+                .entries
+                .iter()
+                .find(|e| e.kind == "user")
+                .unwrap()
+                .text,
+            "legacy"
+        );
     }
 
     #[test]

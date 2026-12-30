@@ -440,6 +440,18 @@ impl SessionSourceScanner for AntigravitySessionScanner {
             .as_ref()
             .and_then(|s| s.primary_workspace.clone())
             .or(parsed.explicit_cwd)
+            .map(|cwd| {
+                // Match the built-in scanner's local path for file URIs. Keep
+                // opaque workspace labels and other schemes unchanged.
+                if cwd
+                    .get(..5)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("file:"))
+                    && let Some(path) = flock_sessiongraph::path_identity::PathIdentity::parse(&cwd)
+                {
+                    return path.to_string();
+                }
+                cwd
+            })
             .or_else(|| infer_workspace_from_paths(&parsed.inferred_paths))
             .unwrap_or_else(|| "antigravity".to_owned());
 

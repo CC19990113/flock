@@ -253,6 +253,58 @@ pub(crate) fn open_index(index_path: &Path) -> QResult<Connection> {
     Ok(connection)
 }
 
+/// A local, indexed user turn. No raw transcript reads or federated queries.
+pub struct LearningInput {
+    pub source: String,
+    pub session_id: String,
+    pub seq: i64,
+    /// Includes clipped and very short turns, so an undo cannot skip over them.
+    pub next_user_seq: Option<i64>,
+    pub text: String,
+}
+
+/// Bound both traversal and result size, including for large tool-heavy sessions.
+pub fn recent_learning_inputs(index_path: &Path, workspace: &str) -> QResult<Vec<LearningInput>> {
+    if workspace.trim().is_empty() {
+        return Err(invalid("learning requires an exact workspace"));
+    }
+    let db = open_index(index_path)?;
+    let sql_error = |e| corrupt(format!("learning inputs: {e}"));
+    let mut stmt = db
+        .prepare(
+            "WITH recent AS (
+           SELECT id, source, last_at FROM session
+           WHERE workspace = ?1 AND source <> 'flock_rooms'
+             AND coalesce(parent_session, '') = ''
+             AND lower(coalesce(origin, '')) NOT IN ('subagent', 'plugin', 'synthetic')
+           ORDER BY last_at DESC, id LIMIT 100
+         )
+         SELECT s.source, s.id, e.seq, e.text,
+           (SELECT later.seq FROM entry later
+            WHERE later.session_id = s.id AND later.kind = 'user' AND later.seq > e.seq
+            ORDER BY later.seq LIMIT 1)
+         FROM recent s
+         JOIN entry e ON e.id IN (
+           SELECT id FROM entry WHERE session_id = s.id ORDER BY seq DESC LIMIT 256
+         )
+         WHERE e.kind = 'user' AND e.clipped = 0 AND length(e.text) BETWEEN 4 AND 320
+         ORDER BY s.last_at DESC, s.id, e.seq DESC LIMIT 501",
+        )
+        .map_err(sql_error)?;
+    stmt.query_map([workspace], |row| {
+        Ok(LearningInput {
+            source: row.get(0)?,
+            session_id: row.get(1)?,
+            seq: row.get(2)?,
+            text: row.get(3)?,
+            next_user_seq: row.get(4)?,
+        })
+    })
+    .map_err(sql_error)?
+    .collect::<rusqlite::Result<_>>()
+    .map_err(sql_error)
+}
+
 // ---------------------------------------------------------------------------------------------
 // search
 // ---------------------------------------------------------------------------------------------
@@ -6061,10 +6113,7 @@ mod tests {
         )
         .unwrap();
         add_entry(&db, 1, 1, &marker);
-        let tool_text = format!(
-            "[run status=ok]\n/tmp/{marker}\n{}",
-            "detail\n".repeat(5)
-        );
+        let tool_text = format!("[run status=ok]\n/tmp/{marker}\n{}", "detail\n".repeat(5));
         db.execute(
             "INSERT INTO entry(id, session_id, seq, time, turn, kind, text, raw_seq)
              VALUES (2, 's', 2, 20, 1, 'tool_result', ?1, 2)",
@@ -6088,15 +6137,24 @@ mod tests {
             },
         )
         .unwrap();
-        for field in ["source", "title", "workspace", "parentSession", "origin", "agentPreset"] {
+        for field in [
+            "source",
+            "title",
+            "workspace",
+            "parentSession",
+            "origin",
+            "agentPreset",
+        ] {
             assert_eq!(range["session"][field], expected_marker, "{field}");
         }
         assert_eq!(range["entries"][0]["text"], expected_marker);
         assert_eq!(range["entries"][1]["toolSummary"]["toolName"], "run");
-        assert!(!range["entries"][1]["toolSummary"]["path"]
-            .as_str()
-            .unwrap_or("")
-            .contains("redaction-marker"));
+        assert!(
+            !range["entries"][1]["toolSummary"]["path"]
+                .as_str()
+                .unwrap_or("")
+                .contains("redaction-marker")
+        );
         assert_eq!(range["entries"][1]["toolSummary"]["status"], "ok");
         assert!(!range.to_string().contains(marker));
 

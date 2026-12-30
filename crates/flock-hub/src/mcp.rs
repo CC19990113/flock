@@ -19,7 +19,7 @@ use flock_core::{
     SessionRef, SessionStrategy, TargetRoute, WorktreeArtifactMode, WsUiEvent, now_unix_ms,
     now_unix_secs, truncate_utf8_bytes,
 };
-use flock_sessiongraph::{SessionGraphError, SessionGraphQuery};
+use flock_sessiongraph::{SessionGraphError, SessionGraphQuery, vault::McpContextNote};
 #[cfg(test)]
 use flock_store::FlockStore;
 use rmcp::{
@@ -937,10 +937,16 @@ pub struct FlockMemoryParams {
     #[serde(alias = "maxTokens")]
     #[schemars(range(min = 2, max = 1_000))]
     pub max_tokens: Option<usize>,
+    /// For context, also match workspace task labels (install dependencies, package manager,
+    /// database, reply language) and prioritize workspace decisions and feedback under pressure.
+    pub adaptive: Option<bool>,
 }
 
 impl FlockMemoryParams {
     fn graph_params(&self) -> Result<Option<SessionGraphParams>, ErrorData> {
+        if self.adaptive.is_some() && self.action != MemoryAction::Context {
+            return Err(sg_invalid("adaptive is only supported for context"));
+        }
         let operation = match self.action {
             MemoryAction::Index => match self.mode.as_deref().unwrap_or("cards") {
                 "search" => "search",
@@ -1431,6 +1437,12 @@ fn map_memory_error(error: MemoryError) -> ErrorData {
 
 fn build_vault_list_query(params: &FlockMemoryParams) -> String {
     let mut ser = url::form_urlencoded::Serializer::new(String::new());
+    if params.adaptive == Some(true) {
+        ser.append_pair("adaptive", "true");
+        if let Some(budget) = params.max_tokens {
+            ser.append_pair("max_tokens", &budget.to_string());
+        }
+    }
     if let Some(v) = &params.id {
         ser.append_pair("id", v);
     }
@@ -1527,15 +1539,29 @@ async fn run_vault_action(
                     notes: Vec<VaultNote>,
                     more: bool,
                 }
-                let selected: ContextNotes =
+                let mut selected: ContextNotes =
                     serde_json::from_slice(&proxied.body).map_err(|e| {
                         ErrorData::internal_error(format!("invalid context: {e}"), None)
                     })?;
-                return memory_context_response(
-                    &selected.notes,
-                    selected.more,
-                    params.max_tokens.unwrap_or(MEMORY_CONTEXT_MAX_TOKENS),
-                );
+                let budget = params.max_tokens.unwrap_or(MEMORY_CONTEXT_MAX_TOKENS);
+                let default = memory_context_response(&selected.notes, selected.more, budget)?;
+                if params.adaptive != Some(true)
+                    || default["truncated"] != true
+                    || !default["noteIds"].is_array()
+                {
+                    return Ok(default);
+                }
+                // A note that fits the raw text allowance can overflow once
+                // escaped. Use the same renderer for ranking and final output.
+                selected.notes.sort_by_cached_key(|note| {
+                    flock_sessiongraph::vault::adaptive_context_rank(
+                        &note.scope,
+                        &note.kind,
+                        note.stale,
+                        || mcp_context_note(note).fits(budget, selected.more),
+                    )
+                });
+                return memory_context_response(&selected.notes, selected.more, budget);
             }
             let snapshot: MemoryVaultSnapshot =
                 serde_json::from_slice(&proxied.body).map_err(|e| {
@@ -1688,6 +1714,16 @@ async fn run_vault_action(
     }
 }
 
+fn mcp_context_note(note: &VaultNote) -> McpContextNote<'_> {
+    McpContextNote {
+        id: &note.id,
+        scope: &note.scope,
+        kind: &note.kind,
+        title: &note.title,
+        content: &note.content,
+    }
+}
+
 // Include escaped text, note IDs, whitespace and the counters in the exact MCP payload.
 fn memory_context_response(
     notes: &[VaultNote],
@@ -1696,15 +1732,8 @@ fn memory_context_response(
 ) -> Result<Value, ErrorData> {
     let mut response = json!({"context": "", "noteIds": [], "tokens": 0, "truncated": more});
     let measure = |value: &mut Value| -> Result<usize, ErrorData> {
-        loop {
-            let bytes = serde_json::to_vec_pretty(value)
-                .map_err(|e| ErrorData::internal_error(e.to_string(), None))?
-                .len();
-            if value["tokens"] == bytes {
-                return Ok(bytes);
-            }
-            value["tokens"] = json!(bytes);
-        }
+        flock_sessiongraph::vault::measure_mcp_context(value)
+            .map_err(|e| ErrorData::internal_error(e.to_string(), None))
     };
     if measure(&mut response)? > max_tokens {
         // Drop optional metadata before giving up the entire context envelope.
@@ -1726,17 +1755,12 @@ fn memory_context_response(
     let mut context = String::new();
     let mut ids = Vec::new();
     for note in notes {
-        let start = context.len();
         ids.push(&note.id);
         if !context.is_empty() {
             context.push('\n');
         }
-        context.push_str(&format!("[{}/{}] ", note.scope, note.kind));
-        if !note.title.is_empty() {
-            context.extend(note.title.chars().take(max_tokens));
-            context.push_str(": ");
-        }
-        context.extend(note.content.chars().take(max_tokens + 1));
+        let start = context.len();
+        mcp_context_note(note).append_to(&mut context, max_tokens);
         let mut candidate =
             json!({"context": context, "noteIds": ids, "tokens": 0, "truncated": more});
         if measure(&mut candidate)? <= max_tokens {
@@ -1750,7 +1774,8 @@ fn memory_context_response(
             .char_indices()
             .map(|(i, _)| start + i)
             .collect();
-        let (mut lo, mut hi) = (0, ends.len());
+        // The separator or a bare ellipsis isn't evidence of another note.
+        let (mut lo, mut hi) = (1, ends.len());
         candidate["truncated"] = json!(true);
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
@@ -5337,6 +5362,25 @@ srv.shutdown()
         for budget in [2, 20, 50, 64, 90] {
             let value = memory_context_response(&notes, false, budget).unwrap();
             assert!(serde_json::to_vec_pretty(&value).unwrap().len() <= budget);
+        }
+        let mut pair = [notes[0].clone(), notes[0].clone()];
+        pair[0].content = "中文".into();
+        pair[1].id = "second".into();
+        for budget in 2..=256 {
+            let value = memory_context_response(&pair, false, budget).unwrap();
+            let bytes = serde_json::to_vec_pretty(&value).unwrap().len();
+            assert!(bytes <= budget);
+            if let Some(tokens) = value.get("tokens") {
+                assert_eq!(tokens, bytes);
+            }
+            let text = value["context"].as_str().unwrap_or_default();
+            if let Some(ids) = value["noteIds"].as_array() {
+                assert_eq!(
+                    ids.len(),
+                    text.matches('[').count(),
+                    "budget={budget} {value}"
+                );
+            }
         }
     }
 

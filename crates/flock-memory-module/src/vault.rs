@@ -1,6 +1,6 @@
 //! SessionGraph Memory v2. Merge the read routes with ordinary Hub routes
 //! and the write routes before the admin middleware. The combined router is
-//! available to callers applying the same policy to all six endpoints.
+//! available to callers applying the same policy to all endpoints.
 //!
 //! The configured memory directory contains global/, shared/, workspaces/<name>/
 //! and agents/<name>/. Each note is <type>/<id>.md with YAML frontmatter. MEMORY.md
@@ -10,6 +10,9 @@
 //! a global memory_notes.id. A projection needs an explicit Vault identity
 //! and a mapping to scoped IDs before it can reconcile updates and deletes.
 //! The session indexer has no configured Vault root or ownership metadata.
+
+pub mod conflicts;
+pub mod learning;
 
 /// Runtime paths backing the standalone Memory v2 HTTP routes.
 #[derive(Debug, Clone)]
@@ -245,6 +248,19 @@ pub struct ContextQuery {
     pub max_tokens: Option<usize>,
 }
 
+// Separate extractor keeps the public ContextQuery literals source-compatible.
+#[derive(Default, Deserialize)]
+pub struct ContextOptions {
+    #[serde(default)]
+    pub adaptive: bool,
+}
+
+fn context_budget(requested: Option<usize>) -> usize {
+    requested
+        .unwrap_or(CONTEXT_TOKEN_LIMIT)
+        .min(CONTEXT_TOKEN_LIMIT)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContextResponse {
     pub context: String,
@@ -439,6 +455,27 @@ impl VaultNote {
     fn age(&self, now: i64) -> u64 {
         now.saturating_sub(self.updated_at).max(0) as u64
     }
+    fn context_rank(&self) -> (Option<usize>, bool, std::cmp::Reverse<i64>) {
+        (
+            SCOPES.iter().position(|s| *s == self.scope),
+            self.stale,
+            std::cmp::Reverse(self.updated_at),
+        )
+    }
+
+    fn context_parts(&self) -> [&str; 7] {
+        let title = if self.title.is_empty() {
+            &self.id
+        } else {
+            &self.title
+        };
+        ["[", &self.scope, "] ", title, "\n", &self.content, "\n"]
+    }
+
+    fn context_size(&self) -> usize {
+        self.context_parts().iter().map(|part| part.len()).sum()
+    }
+
     fn matches(&self, term: &str) -> bool {
         term.is_empty()
             || [&self.id, &self.title, &self.content]
@@ -572,6 +609,81 @@ fn read_vault_file(root: &FsPath, path: &FsPath) -> Result<Vec<u8>> {
 }
 
 type Notes = BTreeMap<String, VaultNote>;
+
+fn context_notes_for<'a>(notes: &'a Notes, q: &ContextQuery, adaptive: bool) -> Vec<&'a VaultNote> {
+    let term = q.query.as_deref().unwrap_or_default().to_lowercase();
+    // Only expand whole task labels for fresh, published workspace rules.
+    // Vault search and the default context keep literal substring semantics.
+    let topic = match (adaptive, term.trim()) {
+        (true, "install dependencies" | "安装依赖" | "package manager" | "包管理器") => {
+            Some("package_manager")
+        }
+        (true, "database" | "数据库") => Some("database"),
+        (true, "reply language" | "回复语言") => Some("reply_language"),
+        _ => None,
+    };
+    let mut selected: Vec<_> = notes
+        .values()
+        .filter(|n| {
+            !n.draft
+                && (n.workspace.is_none() || n.workspace == q.workspace)
+                && (n.agent.is_none() || n.agent == q.agent)
+                && (n.matches(&term)
+                    || (!n.stale
+                        && topic
+                            .zip(q.workspace.as_deref())
+                            .is_some_and(|(topic, workspace)| {
+                                conflicts::published_topic(n, workspace).as_deref() == Some(topic)
+                            })))
+        })
+        .collect();
+    // Stable sort retains the scoped key order for equal timestamps.
+    selected.sort_by_key(|n| n.context_rank());
+    selected
+}
+
+#[derive(Clone, Copy)]
+enum ContextBudget {
+    Text(usize),
+    Mcp(usize),
+}
+
+impl ContextBudget {
+    fn rank(self, n: &VaultNote) -> u8 {
+        vault::adaptive_context_rank(&n.scope, &n.kind, n.stale, || match self {
+            Self::Text(bytes) => n.context_size() <= bytes,
+            // MCP ranks here only when more notes exist than the count cap.
+            // The Hub handles byte-only pressure and the final truncation.
+            Self::Mcp(bytes) => vault::McpContextNote {
+                id: &n.id,
+                scope: &n.scope,
+                kind: &n.kind,
+                title: &n.title,
+                content: &n.content,
+            }
+            .fits(bytes, true),
+        })
+    }
+}
+
+fn select_context(
+    notes: &mut Vec<&VaultNote>,
+    limit: usize,
+    budget: ContextBudget,
+    adaptive: bool,
+) -> bool {
+    let more = notes.len() > limit;
+    if adaptive
+        && (more
+            || matches!(budget, ContextBudget::Text(bytes)
+                if notes.iter().map(|n| n.context_size()).sum::<usize>() > bytes))
+    {
+        notes.sort_by_cached_key(|n| budget.rank(n));
+    }
+    notes.truncate(limit);
+    more
+}
+
 type Indexes = BTreeMap<PathBuf, String>;
 
 #[derive(Default)]
@@ -911,6 +1023,10 @@ fn apply_file(
 ) -> vault::Result<()> {
     vault::publish_change(root, path, expected, || {
         let Some(file) = staged.take() else {
+            #[cfg(test)]
+            if tests::conflicts::fail_delete(path) {
+                return Err(io::Error::other("injected final deletion failure"));
+            }
             return fs::remove_file(path);
         };
         match file.persist(path) {
@@ -1165,6 +1281,7 @@ impl VaultStore {
         next: &Notes,
         indexes: Indexes,
         survivors: impl IntoIterator<Item = &'a VaultNote>,
+        history: &[conflicts::Revision<'_>],
     ) -> Result<()> {
         let mut changes = Vec::new();
         let mut add = |path: PathBuf, expected: Option<&str>, data: Option<String>| -> Result<()> {
@@ -1198,16 +1315,38 @@ impl VaultStore {
             });
             Ok(())
         };
+        let mut restored = None;
+        for revision in history {
+            match revision {
+                conflicts::Revision::Archive(note) => {
+                    let raw = read_vault_file(&self.root, &note.path(&self.root))?;
+                    if vault::etag_for_bytes(&raw) != note.etag {
+                        return Err(MemoryError::conflict("note changed before archiving"));
+                    }
+                    let data = String::from_utf8(raw)
+                        .map_err(|_| MemoryError::conflict("invalid archive text"))?;
+                    add(conflicts::path(&self.root, note), None, Some(data))?;
+                }
+                conflicts::Revision::Restore(note, raw) => {
+                    add(conflicts::path(&self.root, note), Some(&note.etag), None)?;
+                    restored = Some((&note.etag, raw));
+                }
+            }
+        }
         for (key, n) in next {
             let before = old
                 .notes
                 .get(key)
                 .filter(|p| p.path(&self.root) == n.path(&self.root));
             if before.is_none_or(|p| p.etag != n.etag) {
+                let data = match restored {
+                    Some((etag, raw)) if etag == &n.etag => raw.to_string(),
+                    _ => n.render()?,
+                };
                 add(
                     n.path(&self.root),
                     before.map(|p| p.etag.as_str()),
-                    Some(n.render()?),
+                    Some(data),
                 )?;
             }
         }
@@ -1371,7 +1510,7 @@ impl VaultStore {
             }
             next.insert(key, n.clone());
             old.check_aliases(&next)?;
-            self.commit_note(&old, next, n)
+            self.commit_note(&old, next, n, &[])
         })?;
         self.sync_after_publish(&mut saved.warnings);
         Ok(saved)
@@ -1383,6 +1522,7 @@ impl VaultStore {
         old: &Image,
         notes: Notes,
         note: VaultNote,
+        history: &[conflicts::Revision<'_>],
     ) -> Result<MemoryVaultSaveResponse> {
         let indexes = self.indexes(old, &notes, false)?;
         let image = Image {
@@ -1405,7 +1545,7 @@ impl VaultStore {
                 .collect(),
             memory_md,
         };
-        self.save(old, &image.notes, image.indexes, [])?;
+        self.save(old, &image.notes, image.indexes, [], history)?;
         Ok(result)
     }
 
@@ -1463,7 +1603,7 @@ impl VaultStore {
             }
             old.check_match(&self.root, Some(note), condition)?;
             next.remove(&note.key());
-            self.commit_note(&old, next, note.clone())
+            self.commit_note(&old, next, note.clone(), &[])
         })?;
         self.sync_after_publish(&mut saved.warnings);
         Ok(saved)
@@ -1507,6 +1647,7 @@ impl VaultStore {
         let mut next = Notes::new();
         let mut groups = BTreeMap::new();
         let mut survivors = BTreeSet::new();
+        let mut history = Vec::new();
         for n in sorted(&old.notes) {
             let stale = req.staleness_days.map_or(n.stale, |days| {
                 n.age(old.scanned_at) > days.saturating_mul(DAY_MS)
@@ -1546,6 +1687,9 @@ impl VaultStore {
             );
             let winner = groups.entry(key).or_insert_with(|| n.key());
             if let Some(kept) = next.get_mut(winner) {
+                if n.workspace.is_some() && !n.draft && n.content != kept.content {
+                    history.push(conflicts::Revision::Archive(n));
+                }
                 survivors.insert(winner.clone());
                 report.duplicates += 1;
                 let tags: BTreeSet<_> = kept.tags.iter().chain(&n.tags).cloned().collect();
@@ -1590,6 +1734,14 @@ impl VaultStore {
             .into_iter()
             .chain(old.warnings.iter().cloned())
             .collect();
+        if !history.is_empty() {
+            let count = history.len();
+            report.warnings.push(if req.dry_run {
+                format!("Will archive {count} divergent workspace revisions. Review conflicts before applying.")
+            } else {
+                format!("Saved {count} workspace revisions in the local archive.")
+            });
+        }
         report.memory_md = index.clone();
         report.etag = if req.dry_run {
             old.etag(&self.root)
@@ -1605,6 +1757,7 @@ impl VaultStore {
                 &image.notes,
                 image.indexes,
                 survivors.iter().map(|key| &old.notes[key]),
+                &history,
             )?;
             etag
         };
@@ -1614,67 +1767,58 @@ impl VaultStore {
     fn with_context_notes<T>(
         &self,
         q: &ContextQuery,
+        adaptive: bool,
+        budget: ContextBudget,
         render: impl FnOnce(Vec<&VaultNote>, bool) -> Result<T>,
     ) -> Result<T> {
         validate(None, None, q.workspace.as_deref(), q.agent.as_deref())?;
         let limit = checked_limit(q.limit)?;
-        let term = q.query.as_deref().unwrap_or_default().to_lowercase();
         self.with_image(false, |image| {
-            let mut notes = sorted(&image.notes);
-            notes.retain(|n| {
-                !n.draft
-                    && n.matches(&term)
-                    && n.workspace
-                        .as_ref()
-                        .is_none_or(|_| n.workspace == q.workspace)
-                    && n.agent.as_ref().is_none_or(|_| n.agent == q.agent)
-            });
-            notes.sort_by_key(|n| (SCOPES.iter().position(|s| *s == n.scope), n.stale));
-
-            let more = notes.len() > limit;
-            notes.truncate(limit);
+            let mut notes = context_notes_for(&image.notes, q, adaptive);
+            let more = select_context(&mut notes, limit, budget, adaptive);
             render(notes, more)
         })
     }
 
     pub fn context(&self, q: &ContextQuery) -> Result<ContextResponse> {
+        self.context_with_budget(q, false)
+    }
+
+    pub fn context_with_budget(&self, q: &ContextQuery, adaptive: bool) -> Result<ContextResponse> {
         // A conservative upper bound of one token per UTF-8 byte avoids
         // assuming a particular model or an English chars/token ratio.
-        let budget = q
-            .max_tokens
-            .unwrap_or(CONTEXT_TOKEN_LIMIT)
-            .min(CONTEXT_TOKEN_LIMIT);
-        self.with_context_notes(q, |notes, mut truncated| {
-            let mut context = String::new();
-            let mut note_ids = Vec::new();
-            'notes: for note in notes {
-                if context.len() == budget {
-                    truncated = true;
-                    break;
-                }
-                note_ids.push(note.id.clone());
-                let title = if note.title.is_empty() {
-                    &note.id
-                } else {
-                    &note.title
-                };
-                for part in ["[", &note.scope, "] ", title, "\n", &note.content, "\n"] {
-                    let remaining = budget - context.len();
-                    let end = part.floor_char_boundary(remaining.min(part.len()));
-                    context.push_str(&part[..end]);
-                    if end < part.len() {
+        let budget = context_budget(q.max_tokens);
+        self.with_context_notes(
+            q,
+            adaptive,
+            ContextBudget::Text(budget),
+            |notes, mut truncated| {
+                let mut context = String::new();
+                let mut note_ids = Vec::new();
+                'notes: for note in notes {
+                    if context.len() == budget {
                         truncated = true;
-                        break 'notes;
+                        break;
+                    }
+                    note_ids.push(note.id.clone());
+                    for part in note.context_parts() {
+                        let remaining = budget - context.len();
+                        let end = part.floor_char_boundary(remaining.min(part.len()));
+                        context.push_str(&part[..end]);
+                        if end < part.len() {
+                            truncated = true;
+                            break 'notes;
+                        }
                     }
                 }
-            }
-            Ok(ContextResponse {
-                tokens: context.len(),
-                context,
-                note_ids,
-                truncated,
-            })
-        })
+                Ok(ContextResponse {
+                    tokens: context.len(),
+                    context,
+                    note_ids,
+                    truncated,
+                })
+            },
+        )
     }
 
     // days is the minimum age for normal pruning. A size target permits
@@ -1711,7 +1855,7 @@ impl VaultStore {
             if count > 0 {
                 let indexes = self.indexes(&old, &next, false)?;
                 if !req.dry_run {
-                    self.save(&old, &next, indexes, [])?;
+                    self.save(&old, &next, indexes, [], &[])?;
                 }
             }
             Ok((count, bytes, cap.is_some_and(|max| bytes > max)))
@@ -1882,6 +2026,8 @@ pub fn memory_v2_read_router() -> Router<Arc<MemoryState>> {
 /// Merge before applying require_admin_middleware, including for dry runs.
 pub fn memory_v2_write_router() -> Router<Arc<MemoryState>> {
     Router::new()
+        .route("/api/v1/sessiongraph/learning", post(learning::handler))
+        .route("/api/v1/sessiongraph/conflicts", post(conflicts::handler))
         .route("/api/v1/sessiongraph/vault", post(vault_upsert))
         .route("/api/v1/sessiongraph/vault/{id}", delete(vault_delete))
         .route(
@@ -2015,11 +2161,14 @@ pub async fn vault_consolidate(
 async fn context_notes(
     State(state): State<Arc<MemoryState>>,
     query: Params<ContextQuery>,
+    options: Params<ContextOptions>,
 ) -> Result<Json<serde_json::Value>> {
     let Query(q) = query.map_err(invalid_query)?;
+    let Query(options) = options.map_err(invalid_query)?;
     let store = VaultStore::from_state(&state);
     blocking(move || {
-        store.with_context_notes(&q, |notes, more| {
+        let budget = ContextBudget::Mcp(context_budget(q.max_tokens));
+        store.with_context_notes(&q, options.adaptive, budget, |notes, more| {
             Ok(Json(json!({"notes": notes, "more": more})))
         })
     })
@@ -2029,10 +2178,14 @@ async fn context_notes(
 pub async fn context_get(
     State(state): State<Arc<MemoryState>>,
     query: Params<ContextQuery>,
+    options: Params<ContextOptions>,
 ) -> Result<Json<ContextResponse>> {
     let Query(q) = query.map_err(invalid_query)?;
+    let Query(options) = options.map_err(invalid_query)?;
     let store = VaultStore::from_state(&state);
-    blocking(move || store.context(&q)).await.map(Json)
+    blocking(move || store.context_with_budget(&q, options.adaptive))
+        .await
+        .map(Json)
 }
 pub async fn maintenance(
     State(state): State<Arc<MemoryState>>,
@@ -2049,6 +2202,8 @@ pub async fn maintenance(
 #[cfg(test)]
 mod tests {
     use super::*;
+    pub(super) mod conflicts;
+    mod learning;
     use axum::{
         body::{Body, to_bytes},
         http::Request,
@@ -3262,10 +3417,12 @@ mod tests {
         for (method, path, status) in [
             ("GET", "vault", 200),
             ("GET", "context", 200),
+            ("POST", "conflicts", 403),
             ("POST", "vault", 403),
             ("DELETE", "vault/one", 403),
             ("POST", "vault/consolidate", 403),
             ("POST", "maintenance", 403),
+            ("POST", "learning", 403),
         ] {
             let req = Request::builder()
                 .method(method)

@@ -104,6 +104,8 @@ import type {
   ModuleActionResponse,
   ModuleId,
   ModuleStatusSnapshot,
+  LearningRequest, LearningReport,
+  WorkspaceReviewRequest, WorkspaceReviewReport,
   MemoryVaultScope, MemoryVaultSnapshot, MemoryVaultListQuery, MemoryVaultDeleteResponse,
   MemoryVaultSaveRequest, MemoryVaultSaveResponse,
   MemoryVaultConsolidateRequest, MemoryVaultConsolidateResponse,
@@ -371,6 +373,20 @@ async function requestOnce<T>(path: string, init?: RequestInit): Promise<T> {
 
 export function createVaultApi(send: <T>(path: string, init: RequestInit) => Promise<T>) {
   return {
+    vaultConflicts: (body: WorkspaceReviewRequest, opts: { ifMatch?: string; signal: AbortSignal }) =>
+      send<WorkspaceReviewReport>("/api/v1/sessiongraph/conflicts", {
+        method: "POST",
+        headers: opts.ifMatch ? { "If-Match": opts.ifMatch } : {},
+        body: JSON.stringify(body),
+        signal: opts.signal,
+      }),
+    vaultLearn: (body: LearningRequest, opts: { ifMatch?: string; signal: AbortSignal }) =>
+      send<LearningReport>("/api/v1/sessiongraph/learning", {
+        method: "POST",
+        headers: opts.ifMatch ? { "If-Match": opts.ifMatch } : {},
+        body: JSON.stringify(body),
+        signal: opts.signal,
+      }),
     vaultList: (
       params?: MemoryVaultListQuery,
       opts?: { signal?: AbortSignal }
@@ -795,6 +811,7 @@ export const api = {
     if (params?.limit && Number.isSafeInteger(params.limit) && params.limit > 0) {
       query.set("limit", String(params.limit));
     }
+    if (params?.adaptive === true) query.set("adaptive", "true");
     if (params?.max_tokens !== undefined) {
       const value = Number.isFinite(params.max_tokens)
         ? Math.floor(params.max_tokens)

@@ -1872,6 +1872,60 @@ export interface ProjectionGcResult {
 export type MemoryVaultScope = "global" | "workspace" | "agent" | "shared";
 export type MemoryVaultKind = "user" | "feedback" | "project" | "reference";
 
+export type WorkspaceReviewRequest = { workspace: string } & (
+  { action: "preview" } | { action: "archive"; id: string } | { action: "restore"; revision: string }
+);
+
+export interface WorkspaceRevision {
+  id: string;
+  etag: string;
+  updated_at?: number;
+  workspace: string;
+  scope: "workspace";
+  draft: false;
+  type: MemoryVaultKind;
+  title: string;
+  content: string;
+}
+
+export interface WorkspaceReviewReport {
+  etag: string;
+  conflicts: WorkspaceRevision[][];
+  archived: WorkspaceRevision[];
+  warnings: string[];
+}
+
+export type LearningRequest = {
+  source_workspace: string;
+  workspace: string;
+  max_tokens?: number;
+} & ({ action: "preview" } | { action: "approve" | "dismiss"; id: string }
+  | { action: "replace"; id: string; replace_ids: string[] });
+
+export interface RelatedRule extends WorkspaceRevision {
+  stale: boolean;
+  source_refs: string[];
+}
+
+export interface LearningReport {
+  etag: string;
+  scanned: number;
+  truncated: boolean;
+  published: string | null;
+  replaced?: string[];
+  related?: Record<string, RelatedRule[]>;
+  warnings: string[];
+  candidates: {
+    id: string;
+    topic?: string;
+    type: "feedback" | "project" | "user";
+    startup: "full" | "partial" | "omitted";
+    adaptive_startup?: "full" | "partial" | "omitted";
+    content: string;
+    evidence: { source: string; session_id: string; seq: number }[];
+  }[];
+}
+
 // Hubs serialize the note kind as either "type" or "kind". Older notes can
 // identify themselves by path or slug and store the Markdown in "body".
 export interface MemoryVaultNote {
@@ -2002,6 +2056,7 @@ export interface MemoryVaultMaintenanceResponse {
 }
 
 export interface MemoryVaultContextQuery {
+  adaptive?: boolean;
   workspace?: string;
   agent?: string;
   query?: string;

@@ -3,6 +3,8 @@
 use clap::{Parser, Subcommand};
 use flock_memory_module::MODULE_VERSION;
 use flock_memory_module::server::{ServeConfig, serve};
+use flock_memory_module::vault::conflicts::{Action as ReviewAction, ReviewRequest};
+use flock_memory_module::vault::learning::{Action, LearningRequest};
 use flock_memory_module::vault::{
     ConsolidateRequest, ContextQuery, VaultListQuery, VaultStore, VaultUpsertRequest,
 };
@@ -35,6 +37,40 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Compare workspace notes and archived versions. Preview unless a revision is selected.
+    Conflicts {
+        #[arg(long)]
+        workspace: String,
+        /// Archive a conflicting published note by ID.
+        #[arg(long, requires = "if_match", conflicts_with = "restore")]
+        archive: Option<String>,
+        /// Restore an archived note by its revision ETag.
+        #[arg(long, requires = "if_match")]
+        restore: Option<String>,
+        #[arg(long)]
+        if_match: Option<String>,
+    },
+    /// Preview local suggestions as JSON. Approve or dismiss one with the preview ETag.
+    Learn {
+        /// Exact workspace string from the local SessionGraph index.
+        #[arg(long)]
+        source_workspace: String,
+        /// Destination workspace name in the Markdown Vault.
+        #[arg(long)]
+        workspace: String,
+        /// Compare default and adaptive REST/CLI startup at this byte budget.
+        #[arg(long)]
+        max_tokens: Option<usize>,
+        #[arg(long, requires = "if_match", conflicts_with = "dismiss")]
+        approve: Option<String>,
+        /// Archive a related published note with this approval. Repeat for multiple IDs.
+        #[arg(long = "replace", requires = "approve")]
+        replace_ids: Option<Vec<String>>,
+        #[arg(long, requires = "if_match")]
+        dismiss: Option<String>,
+        #[arg(long)]
+        if_match: Option<String>,
+    },
     /// List notes in the Markdown Vault.
     List {
         #[arg(long)]
@@ -143,6 +179,9 @@ enum Commands {
         limit: Option<usize>,
         #[arg(long)]
         max_tokens: Option<usize>,
+        /// Match workspace task labels and prioritize decisions and corrections under pressure.
+        #[arg(long)]
+        adaptive: bool,
         #[arg(long)]
         json: bool,
     },
@@ -191,6 +230,62 @@ fn run(cli: Cli) -> Result<(), String> {
     let sessiongraph_db = cli.sessiongraph_db;
 
     match cli.command {
+        Commands::Conflicts {
+            workspace,
+            archive,
+            restore,
+            if_match,
+        } => {
+            let action = if archive.is_some() {
+                ReviewAction::Archive
+            } else if restore.is_some() {
+                ReviewAction::Restore
+            } else {
+                ReviewAction::Preview
+            };
+            let req = ReviewRequest {
+                workspace,
+                action,
+                id: archive,
+                revision: restore,
+            };
+            let db = sessiongraph_db.unwrap_or_else(|| home.join("sessiongraph.db"));
+            let report = cli_store(memory_dir, Some(db))
+                .review_conflicts(req, if_match.as_deref())
+                .map_err(|e| e.to_string())?;
+            print_json(&report)
+        }
+        Commands::Learn {
+            source_workspace,
+            workspace,
+            max_tokens,
+            approve,
+            replace_ids,
+            dismiss,
+            if_match,
+        } => {
+            let (action, id) = match (approve, dismiss) {
+                (Some(id), None) if replace_ids.is_some() => (Action::Replace, Some(id)),
+                (Some(id), None) => (Action::Approve, Some(id)),
+                (None, Some(id)) => (Action::Dismiss, Some(id)),
+                (None, None) if if_match.is_none() => (Action::Preview, None),
+                _ => return Err("use --if-match with exactly one review action".into()),
+            };
+            let db = sessiongraph_db.unwrap_or_else(|| home.join("sessiongraph.db"));
+            let store = VaultStore::with_root_and_index(memory_dir, Some(db));
+            let req = LearningRequest {
+                source_workspace,
+                workspace,
+                max_tokens,
+                replace_ids,
+                action,
+                id,
+            };
+            let result = store
+                .learn(req, if_match.as_deref())
+                .map_err(|e| e.to_string())?;
+            print_json(&result)
+        }
         Commands::List {
             id,
             scope,
@@ -380,17 +475,21 @@ fn run(cli: Cli) -> Result<(), String> {
             query,
             limit,
             max_tokens,
+            adaptive,
             json,
         } => {
             let store = cli_store(memory_dir, None);
             let ctx = store
-                .context(&ContextQuery {
-                    workspace,
-                    agent,
-                    query,
-                    limit,
-                    max_tokens,
-                })
+                .context_with_budget(
+                    &ContextQuery {
+                        workspace,
+                        agent,
+                        query,
+                        limit,
+                        max_tokens,
+                    },
+                    adaptive,
+                )
                 .map_err(|e| e.to_string())?;
             if json {
                 print_json(&ctx)?;

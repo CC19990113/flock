@@ -1261,6 +1261,7 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
       {vaultVisited && (
         <div className="min-h-0 flex-1 overflow-hidden" hidden={!vaultVisible}>
           <MemoryVaultPanel online={online && memoryModuleActive} lang={resolvedLocale === "zh-CN" ? "zh" : "en"}
+            localWorkspaces={nodeFilter === "local" ? workspaces.map(ws => ws.workspace) : []}
             fallbackCards={feed?.cards.length ? feed.cards : recentErrors} />
         </div>
       )}

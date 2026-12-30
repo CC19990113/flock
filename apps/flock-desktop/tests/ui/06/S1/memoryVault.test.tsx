@@ -37,6 +37,233 @@ async function mount(client = mockClient(), props: MemoryVaultPanelProps = {}) {
 }
 
 describe("Memory vault", () => {
+  it("rejects cross-workspace comparisons and discards a stale replacement", async () => {
+    const ui = await mount();
+    await ui.click("Learn from history");
+    await ui.change("Indexed workspace", "/dev/repo");
+    await ui.change("Vault workspace", "repo");
+    const plan = (workspace: string) => ({
+      etag: "before", scanned: 1, truncated: false, warnings: [], published: null,
+      related: { database: [{ workspace, id: "old", title: "DB", content: "Use SQLite", type: "project",
+        scope: "workspace", draft: false, stale: false, etag: "prior", source_refs: [] }] },
+      candidates: [{ id: "new", type: "project", content: "We decided to use MySQL", topic: "database",
+        startup: "full", evidence: [{ source: "codex", session_id: "new", seq: 2 }] }],
+    });
+    ui.client.mockResolvedValueOnce(Response.json(plan("else")));
+    await ui.click("Preview suggestions");
+    expect(ui.text()).not.toContain("Use SQLite");
+    expect(ui.text()).not.toContain("Keep existing and publish");
+    ui.client.mockResolvedValueOnce(Response.json(plan("repo")));
+    await ui.click("Preview suggestions");
+    await ui.click("Select old");
+    await ui.click("Review replacement (1)");
+    ui.client.mockResolvedValueOnce(Response.json({ error: "changed" }, { status: 412 }));
+    await ui.click("Confirm replacement");
+    expect(ui.text()).toContain("Preview again");
+    expect(ui.text()).not.toContain("Confirm replacement");
+    ui.client.mockResolvedValueOnce(Response.json(plan("repo")));
+    await ui.click("Preview suggestions");
+    expect(ui.text()).toContain("Select old");
+    ui.client.mockResolvedValueOnce(Response.json({ ...plan("repo"), candidates: [], published: "new" }));
+    await ui.click("Keep existing and publish");
+    expect(JSON.parse(String(ui.client.mock.calls[5][1].body))).toEqual({
+      action: "approve", source_workspace: "/dev/repo", workspace: "repo", id: "new",
+    });
+  });
+
+  it("reviews evidence, resets selection and only replaces explicitly confirmed rules", async () => {
+    const ui = await mount();
+    await ui.click("Learn from history");
+    await ui.change("Indexed workspace", "/dev/repo");
+    await ui.change("Vault workspace", "repo");
+    const plan = {
+      etag: "before", scanned: 2, truncated: false, warnings: [], published: null,
+      related: { package_manager: ["npm", "yarn"].map(id => ({
+        id, type: "project", title: "Manager", content: "Use " + id, etag: id + "-revision",
+        workspace: "repo", scope: "workspace", draft: false, stale: id === "yarn", source_refs: ["dsh:previous#7"],
+      })) },
+      candidates: ["pnpm", "bun"].map(id => ({
+        id, content: "Always use " + id, topic: "package_manager", type: "feedback", startup: "full",
+        evidence: [{ source: "codex", session_id: "new", seq: 2 }],
+      })),
+    };
+    ui.client.mockResolvedValueOnce(Response.json(plan));
+    await ui.click("Preview suggestions");
+    expect(ui.text()).toContain("Use npm");
+    expect(ui.text()).toContain("dsh:previous#7");
+    expect(ui.text()).toContain("Stale");
+    expect(ui.text()).toContain("Keep existing and publish");
+    await ui.click("Select npm");
+    await ui.click("Review replacement (1)");
+    expect(ui.text()).toContain("Confirm replacement");
+    await ui.click("Next suggestion");
+    expect(ui.text()).not.toContain("Confirm replacement");
+    await ui.click("Select yarn");
+    await ui.click("Review replacement (1)");
+    expect(ui.client).toHaveBeenCalledTimes(2);
+    ui.client.mockResolvedValueOnce(Response.json({ ...plan, candidates: [], related: {}, published: "bun", replaced: ["yarn"] }));
+    await ui.click("Confirm replacement");
+    const init = ui.client.mock.calls[2][1];
+    expect(new Headers(init.headers).get("If-Match")).toEqual('"before"');
+    expect(JSON.parse(String(init.body))).toEqual({
+      action: "replace", source_workspace: "/dev/repo", workspace: "repo", id: "bun", replace_ids: ["yarn"],
+    });
+    expect(ui.client.mock.calls[3][0]).toBe(url);
+    expect(ui.text()).toContain("Archived 1");
+    expect(ui.text()).not.toContain("Use yarn");
+  });
+
+  it("pages local archives and binds restore to the selected version of a reused ID", async () => {
+    const ui = await mount();
+    const archived = Array.from({ length: 11 }, (_, i) => ({
+      id: "choice", workspace: "repo", scope: "workspace", type: "project",
+      title: "Storage", content: "Decision " + (100 + i), draft: false,
+      updated_at: 1700000000000 - i, etag: "sha256:revision-" + (100 + i),
+    }));
+    const plan = { etag: "both", warnings: [], conflicts: [], archived };
+    await ui.click("Review conflicts and archives");
+    await ui.change("Workspace to review", "repo");
+    ui.client.mockResolvedValueOnce(Response.json(plan));
+    await ui.click("Compare revisions");
+    expect(ui.text()).not.toContain("Decision 110");
+    await ui.click("Restore choice · revision-100");
+    await ui.click("Next archive page");
+    expect(ui.text()).not.toContain("Confirm restore");
+    expect(ui.text()).not.toContain("Decision 100");
+    expect(ui.text()).toContain("Decision 110");
+    expect(ui.client).toHaveBeenCalledTimes(2);
+    await ui.click("Restore choice · revision-110");
+    ui.client.mockResolvedValueOnce(Response.json({ ...plan, etag: "restored", archived: archived.slice(0, 10) }));
+    await ui.click("Confirm restore");
+    const init = ui.client.mock.calls[2][1];
+    expect(new Headers(init.headers).get("If-Match")).toBe('"both"');
+    expect(JSON.parse(String(init.body))).toEqual({
+      workspace: "repo", action: "restore", revision: "sha256:revision-110",
+    });
+    expect(ui.text()).toContain("Decision 100");
+    expect(ui.text()).not.toContain("Decision 110");
+  });
+
+  it("compares workspace revisions and requires confirmation before archiving or restoring", async () => {
+    const ui = await mount();
+    const note = (id: string) => ({ id, workspace: "repo", scope: "workspace", type: "project",
+      title: "Storage", content: "use " + id, draft: false, etag: id + "-revision" });
+    const plan = { etag: "preview", warnings: [], conflicts: [[note("SQLite"), note("files")]], archived: [] };
+    await ui.click("Review conflicts and archives");
+    await ui.change("Workspace to review", "repo");
+    ui.client.mockResolvedValueOnce(Response.json(plan));
+    await ui.click("Compare revisions");
+    expect(ui.client.mock.calls[1][0]).toBe("/api/v1/sessiongraph/conflicts");
+    expect(ui.text()).toContain("use SQLite");
+    expect(ui.text()).toContain("use files");
+    await ui.click("Archive files");
+    expect(ui.client).toHaveBeenCalledTimes(2);
+    ui.client.mockResolvedValueOnce(Response.json({ ...plan, etag: "next", conflicts: [], archived: [note("files")] }));
+    await ui.click("Confirm archive");
+    const init = ui.client.mock.calls[2][1];
+    expect(new Headers(init.headers).get("If-Match")).toBe('"preview"');
+    expect(JSON.parse(String(init.body))).toEqual({ workspace: "repo", action: "archive", id: "files" });
+    await ui.click("Restore files");
+    ui.client.mockResolvedValueOnce(Response.json({error:"changed"}, { status: 412 }));
+    await ui.click("Confirm restore");
+    const last = ui.client.mock.calls.at(-1)![1];
+    expect(new Headers(last.headers).get("If-Match")).toBe('"next"');
+    expect(JSON.parse(String(last.body))).toEqual({ workspace: "repo", action: "restore", revision: "files-revision" });
+    expect(ui.text()).not.toContain("use files");
+    expect(ui.text()).toContain("Compare again");
+  });
+
+  it("compares startup policies at the reviewed byte budget and clears stale forecasts", async () => {
+    const ui = await mount();
+    await ui.click("Learn from history");
+    await ui.change("Indexed workspace", "/dev/repo");
+    await ui.change("Vault workspace", "repo");
+    const label = "Startup budget (UTF-8 bytes)";
+    await ui.change(label, "128");
+    const plan = {
+      etag: "review", scanned: 1, truncated: false, warnings: [], published: null,
+      candidates: [{ id: "choice", type: "project", content: "We decided to use SQLite",
+        startup: "omitted", adaptive_startup: "full",
+        evidence: [{ source: "chatgpt", session_id: "one", seq: 2 }] }],
+    };
+    ui.client.mockResolvedValueOnce(Response.json(plan));
+    await ui.click("Preview suggestions");
+    expect(JSON.parse(String(ui.client.mock.calls[1][1].body)).max_tokens).toBe(128);
+    expect(ui.text()).toContain("No space for this note");
+    expect(ui.text()).toContain("Adaptive · Full note");
+    await ui.change(label, "256");
+    expect(ui.text()).not.toContain("We decided to use SQLite");
+    ui.client.mockResolvedValueOnce(Response.json(plan));
+    await ui.click("Preview suggestions");
+    ui.client.mockResolvedValueOnce(Response.json({ ...plan, candidates: [], published: "choice" }));
+    await ui.click("Publish to repo");
+    expect(JSON.parse(String(ui.client.mock.calls[3][1].body))).toMatchObject({ max_tokens: 256, action: "approve" });
+  });
+
+  it("lets reviewers skip an item without dismissing it and invalidates stale previews", async () => {
+    const client = mockClient();
+    const ui = await mount(client);
+    await ui.click("Learn from history");
+    await ui.change("Indexed workspace", "/a");
+    await ui.change("Vault workspace", "a");
+    const plan = {
+      etag: "before", scanned: 2, truncated: false, warnings: [], published: null,
+      candidates: ["first", "second"].map(id => ({
+        id, content: id + " suggestion", type: "feedback", startup: "omitted",
+        evidence: [{ source: "dsh", session_id: id, seq: 2 }],
+      })),
+    };
+    client.mockResolvedValueOnce(Response.json(plan));
+    await ui.click("Preview suggestions");
+    expect(ui.text()).toContain("No space for this note");
+    await ui.click("Next suggestion");
+    expect(ui.text()).toContain("second suggestion");
+    expect(client).toHaveBeenCalledTimes(2);
+    client.mockResolvedValueOnce(Response.json({ error: "review changed" }, { status: 412 }));
+    await ui.click("Dismiss suggestion");
+    expect(JSON.parse(String(client.mock.calls[2][1].body))).toMatchObject({ id: "second", action: "dismiss" });
+    expect(ui.text()).toContain("Preview again");
+    expect(ui.text()).not.toContain("second suggestion");
+    client.mockResolvedValueOnce(Response.json(plan));
+    await ui.click("Preview suggestions");
+    await ui.change("Vault workspace", "b");
+    expect(ui.text()).not.toContain("first suggestion");
+    expect(ui.text()).not.toContain("second suggestion");
+  });
+
+  it("learns only from a reviewed workspace preview and refreshes after publishing", async () => {
+    const client = mockClient();
+    const plan = {
+      etag: "revision", scanned: 3, truncated: false, warnings: [], published: null,
+      candidates: [{
+        id: "suggestion", type: "feedback", startup: "full", content: "Always use pnpm", evidence: [
+          { source: "dsh", session_id: "one", seq: 7 },
+          { source: "codex", session_id: "two", seq: 8 },
+        ],
+      }],
+    };
+    const ui = await mount(client);
+    await ui.click("Learn from history");
+    expect(client).toHaveBeenCalledTimes(1);
+    await ui.change("Indexed workspace", "/dev/repo");
+    await ui.change("Vault workspace", "repo");
+    client.mockResolvedValueOnce(Response.json(plan));
+    await ui.click("Preview suggestions");
+    const [path, init] = client.mock.calls[1];
+    const pair = { source_workspace: "/dev/repo", workspace: "repo" };
+    expect(path).toBe("/api/v1/sessiongraph/learning");
+    expect(JSON.parse(String(init.body))).toEqual({ ...pair, action: "preview" });
+    expect(ui.text()).toContain("Always use pnpm");
+    expect(ui.text()).toContain("two");
+    client.mockResolvedValueOnce(Response.json({ ...plan, candidates: [], published: "suggestion" }));
+    await ui.click("Publish to repo");
+    const decision = client.mock.calls[2][1];
+    expect(JSON.parse(String(decision.body))).toEqual({ ...pair, action: "approve", id: "suggestion" });
+    expect(new Headers(decision.headers).get("If-Match")).toEqual('"revision"');
+    expect(client.mock.calls[3][0]).toBe(url);
+    expect(ui.text()).not.toContain("Always use pnpm");
+  });
+
   it("roves between notes and keeps modified or composing navigation inside the current control", async () => {
     const ui = await mount(mockClient(snapshot({ notes: [sample, { ...sample, id: "next", title: "Next" }] })));
     const rows = ui.nodes("button").filter(row => row.attrs.has("aria-pressed"));

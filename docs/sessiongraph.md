@@ -244,6 +244,54 @@ Markdown 先提交，SQLite 同步失败不会撤销已发布的修改。检查 
 
 **先显式传 `dry_run=true`**。省略即执行。预演只在内存中生成计划，不创建目录、锁文件、临时文件或索引。检查 `would_remove`，特别是相同作用域、作用域键、类型及草稿状态下同标题但正文不同的笔记。整理保留最新正文并合并标签，无标题时要求正文完全相同。`prune_stale=true` 另清过期草稿。确认后用预演返回的快照版本作为 `If-Match`，以相同筛选条件传 `dry_run=false`。
 
+### 从本机历史学习
+
+在桌面端打开 **Markdown 记忆库 → 从历史会话学习**。选择 SessionGraph 索引中的完整工作区路径，再填写接收笔记的 Vault 分区名。两者需要分别指定，避免同名目录自动合并。发布后，使用这个分区名请求启动上下文。
+
+预览按需在本机运行。它从完全匹配该路径的最近 100 个符合条件的会话中，每个取最后 256 条索引记录，最多检查 500 条未截断的短用户消息。排除房间、带父会话标识的记录和标记为子代理、插件或合成的会话。只识别明确的中英文表达，例如「我偏好简洁的中文回复」「项目决定采用 SQLite」「以后统一用 pnpm」。会漏掉改写和隐含语义，请逐条核对。相同建议在同一会话只计一次，优先显示支持会话多的建议。候选只在内存中生成，不写草稿或检索表。
+
+预览会跳过可识别的引用、临时要求和含糊的推迟语句。有具体触发条件的长期要求仍可入选，例如「以后如果修改接口，必须同步文档」。单独发送「撤回上一条」或 `Scratch that.` 只撤回同一会话紧邻的上一条用户证据，不能删除已发布的笔记。
+
+遇到同一分区可能相关的已发布规则时，先核对原文、来源和过期状态。复核提示覆盖部分包管理器、数据库、回复语言选择和措辞相同的正反指令，限 320 字以内的单行规则，排除草稿和参考资料。提示可能有误，也可能漏掉其他措辞。你可以选择以下操作。
+
+- **下一条建议** 暂时跳过。**忽略这条建议** 保留旧规则，只在 Vault 根目录的隐藏文件 `.dismissed-*.json` 保存去重指纹。新会话提供相同证据时会重新提示。
+- **保留旧规则并发布** 新增工作区笔记，两条规则都可被召回。每次发布都会在 Markdown 的 `source_refs` 留下来源、会话 ID 和序号。
+- 选择一条或多条旧规则，核对后 **确认替换**。系统在同一次条件写入中发布新规则并将选中原文归档到本机，保留未选中的笔记。要撤销替换，先在 **复核冲突与归档** 恢复原文，再确认是否归档新规则。恢复本身会保留新规则。
+
+独立 CLI 默认预览并返回 JSON。以下以 `/dev/repo` 和分区 `repo` 为例。
+
+```sh
+flock-memory learn --source-workspace /dev/repo --workspace repo
+```
+
+审核后，在相同命令后追加 `--approve <候选ID> --if-match <预览etag>` 或 `--dismiss <候选ID> --if-match <预览etag>`。替换时在审批命令后追加 `--replace <旧笔记ID>`，多条可重复传入。每次操作后使用最新响应的版本。若收到 412，请重新预览。
+
+本机管理员接口为 `POST /api/v1/sessiongraph/learning`。请求字段为 `source_workspace`、`workspace` 和 `action`（`preview`、`approve`、`dismiss`、`replace`）。除预览外还要求候选 `id` 和单个预览 `If-Match`，缺失版本返回 428。仅 `replace` 需要 `replace_ids`，数组非空且不得重复，所有 ID 都须来自该候选的 `related[topic]`，不相关的目标返回 409。响应含 `etag, scanned, truncated, candidates, related, published, replaced, warnings`。可用候选的可选 `topic` 查找旧笔记及 `source_refs`。没有对应组时没有匹配的旧规则。`replaced` 列出此次归档的 ID。
+
+候选的 `startup` 估算该条单独新增后，无关键词、无 Agent 的默认策略 REST/CLI 工作区上下文会完整显示（`full`）、截断（`partial`）或省略（`omitted`）。预测时仍保留旧笔记。MCP 另计 JSON 开销。学习操作仅提供给管理员和独立 CLI，MCP 仍只提供原有动作。
+
+### 小预算启动与冲突复核
+
+默认查询仍按字面子串匹配。工作区上下文开启 `adaptive=true` 后，完整查询词「安装依赖」或「包管理器」、「数据库」、「回复语言」及对应英文 `install dependencies`、`package manager`、`database`、`reply language` 也能找到同分区未过期的对应规则。例如 `flock-memory context --workspace repo --adaptive --query 安装依赖 --json` 可找到「以后统一用 pnpm」。过期笔记仍沿用原有字面匹配行为。返回正文只证明该条进入了上下文，模型是否遵循需要另行验证。
+
+默认按全局、工作区、Agent、共享的顺序选取笔记。显式传 `adaptive=true` 或 CLI 的 `--adaptive` 后，只有篇数或字节预算不足时才调整顺序。先筛掉草稿、其他分区和不匹配的笔记，再优先选择本工作区未过期的项目决定与纠偏。单篇可完整容纳的优先，同一优先级保留原顺序。MCP 在限制篇数前按格式化 JSON 检查单篇能否装下，计入转义、ID、计数器和截断标志。例如 `limit=1` 时，如果新决定放不下而旧纠偏能完整显示，自适应模式会选纠偏。仅因篇数限制略过其他笔记也会返回 `truncated=true`。极小预算仍可能截断或省略正文。
+
+```sh
+flock-memory learn --source-workspace /dev/repo --workspace repo --max-tokens 256
+flock-memory context --workspace repo --max-tokens 256 --adaptive --json
+flock sessiongraph context --workspace repo --budget-tokens 256 --adaptive
+```
+
+学习请求的 `max_tokens` 可选，默认和上限为 1,000。桌面预览和接口的 `startup`、`adaptive_startup` 分别模拟单条发布后在该预算下的默认和自适应 REST/CLI 结果。审批或忽略时沿用预览预算和最新版本。预览不会改变下次启动的策略。
+
+学习预览为两种顺序各计算一次累计字节数。每次预览都会逐文件重读当前分区的归档。进程内最多保留上次扫描的 2,048 项指纹，只有路径、分区和原文都未变的文件才能复用解析结果。预览不写缓存文件。MCP 的 JSON 开销可能使实际召回结果与 REST/CLI 预测不同。
+
+桌面端打开 **复核冲突与归档** 或运行 `flock-memory conflicts --workspace repo`。比对同一分区内同类型、同非空标题的异文，以及上述可能相关的已发布规则。核对后追加 `--archive <笔记ID> --if-match <报告etag>` 归档一条，或 `--restore <归档条目的etag> --if-match <报告etag>` 恢复。管理员接口 `POST /api/v1/sessiongraph/conflicts` 接收 `workspace` 和 `action`。预览用 `preview`，归档用 `archive` 和 `id`，恢复用 `restore` 和 `revision`。写入必须带单个最新报告的 `If-Match`，缺失返回 428，过期返回 412，ID 被占用返回 409。
+
+本机归档在 Vault 的 `.archive/` 下保留原文，未加密，按笔记同等保护。归档不进入启动上下文、Markdown 索引和全文检索。恢复成功后移出归档。原有整理命令仍保留最新正文，执行时会备份被合并的已发布工作区异文。归档不涵盖普通删除、清理草稿和其他作用域。
+
+桌面按每页 10 条显示归档，翻页会清除待确认的选择。复用同一 ID 的多个版本可按更新时间、正文和版本摘要区分。恢复只移出所选版本，其余版本保留。两次写入之间须使用上次响应或重新比对得到的报告版本。复核接口拒绝通配符和版本列表。普通笔记写入的条件语义不变。
+
 ## HTTP、CLI 与 MCP
 
 | 本机 HTTP 接口 | 作用 | 对应的 `flock sessiongraph` 子命令 |
@@ -272,7 +320,7 @@ ConsolidateReport { etag, memory_md, would_remove, dry_run, scanned, duplicates,
 | `POST /vault` | 必填 `scope, type, content`，别名 `kind, body`。可传 `id, title, workspace, agent, tags, draft, staleness_days`。命名作用域仅传对应名称。无 `id` 时自动生成。返回 `MemoryVaultSaveResponse`。 |
 | `DELETE /vault/{id}` | 同名时传 `scope` 及对应的 `workspace` 或 `agent`。返回 `{deleted, id, etag}`。上述三个端点的 HTTP ETag 和顶层 `etag` 都表示响应时的快照。 |
 | `POST /vault/consolidate` | 支持 `id, scope, kind`（或 `type`）、`workspace, agent, query, stale_only, staleness_days, dry_run, prune_stale`。返回 `ConsolidateReport`，响应头 `ETag` 和响应体 `etag` 均携带快照版本。预演时 `removed`、`stale_removed` 均为 0，计划见 `would_remove`。 |
-| `GET /context` | `workspace, agent, query, limit, max_tokens`。选择非草稿的全局、共享及匹配名称的笔记。默认及最大 200 篇，文本预算最多 1,000 UTF-8 字节。返回 `{context, note_ids, tokens, truncated}`。 |
+| `GET /context` | `workspace, agent, query, limit, max_tokens, adaptive`。选择非草稿的全局、共享及匹配名称的笔记。默认及最大 200 篇，文本预算最多 1,000 UTF-8 字节。返回 `{context, note_ids, tokens, truncated}`。 |
 | `POST /maintenance` | 必填 `action`，可传 `days, max_mb, dry_run`。返回 `{ok, status, details, warnings, action, days, max_mb, dry_run}`。即使 HTTP 200 也要检查 `ok`。 |
 
 `quick_check`、`vacuum`、`prune` 的数据库预演仅检查文件及 SQLite 文件头，不打开 SQLite。`prune` 默认保留 30 天，保留 Vault 和源文件。只有独立的 `prune_drafts` 按年龄或 `max_mb` 目标删除草稿。`dry_run` 默认 `false`。
@@ -291,7 +339,7 @@ Vault 的 `MemoryError` 返回 `{status, error}`。400 表示参数、路径、�
 | `timeline` | 调 `timeline`，可按时间和来源筛选。 |
 | `details` | 调 `session`。传 `session_id`，`around_seq` 优先于 `seq`。支持 `start_seq, end_seq, before_seq, window_turns, fold_tools, max_chars`。 |
 | `evidence` | 调 `event`。传 `session_id, seq`，可加 `window_before, window_after`。 |
-| `context` | 先按列表条件分页再去掉草稿。`max_tokens` 为 2–1,000，含格式化 JSON 的字节开销。通常返回 `context, noteIds, tokens, truncated`，极小预算可能只剩 `{}`。 |
+| `context` | 先排除草稿并应用作用域和检索条件，再限制篇数。可选 `adaptive`。`max_tokens` 为 2–1,000，含格式化 JSON 的字节开销。通常返回 `context, noteIds, tokens, truncated`，极小预算可能只剩 `{}`。 |
 | `vault_list` | 使用列表筛选和分页参数，增加 `hasMore, nextOffset`。 |
 | `vault_save` | 必填 `type` 和非空 `content`，其他笔记参数同 HTTP。 |
 | `vault_delete` | 必填 `id`。与保存一样默认 `scope=global`，命名作用域必须提供对应名称。 |
@@ -549,6 +597,39 @@ Root and scoped `MEMORY.md` indexes each allow **200 lines and 25,000 UTF-8 byte
 
 **Set `dry_run=true` explicitly. Omission applies the changes.** A preview creates no directory, lock file, temporary file or index. Inspect `would_remove`. Within the same scope, scope key, type and draft state, matching titles can have different bodies. Consolidation keeps the newest body and merges tags. Untitled notes must have identical bodies. `prune_stale=true` also drops stale drafts. Apply a reviewed plan with the same filters, `dry_run=false` and the preview's snapshot ETag in `If-Match`.
 
+#### Learn from local history
+
+Open **Markdown Memory Vault → Learn from history**. Choose the exact local SessionGraph workspace path and a separate Vault workspace name. The standalone command `flock-memory learn --source-workspace /dev/repo --workspace repo` previews suggestions as JSON. After review, append `--approve <id> --if-match <etag>` or `--dismiss <id> --if-match <etag>`. Use the latest response version for each decision. A 412 requires a fresh preview.
+
+The on-demand scan takes the last 256 entries per session from up to 100 recent eligible local sessions and checks up to 500 short, unclipped user turns. It recognizes explicit English and Chinese preferences, corrections and project decisions using text patterns. It counts each supporting session once. Suggestions remain in memory until review. Skipping leaves a suggestion pending. Dismissal stores only fingerprints in a hidden `.dismissed-*.json` file and allows new supporting sessions to reopen the suggestion. Approval creates a workspace note with evidence in `source_refs`. Review contradictory notes manually.
+
+The scan skips recognizable quotes, temporary instructions and vague deferrals. A concrete conditional rule such as “If you change the API, always update the docs” can still qualify. A separate “Scratch that.” or “撤回上一条” withdraws only the immediately preceding user turn in that session. It cannot remove a published note.
+
+Check related rules, their sources and stale flags before publishing. The comparison covers some package manager, database and reply language choices, plus similar positive and negative instructions. It checks single-line workspace rules up to 320 characters and excludes drafts and references. These text patterns can miss matches or suggest unrelated notes.
+
+- **Keep existing and publish** allows both versions into context. **Dismiss suggestion** leaves the old rules active.
+- Select the old rules to archive and **Confirm replacement**, or append `--replace <old-id>` to the CLI approval command once per selected ID. Publication and archiving share one conditional write. Unselected rules stay active. To undo, restore the old revision in **Review conflicts and archives**, then review whether to archive the new rule. Restoration keeps the new rule active.
+
+The local admin endpoint `POST /api/v1/sessiongraph/learning` takes `source_workspace`, `workspace` and `action` (`preview`, `approve`, `dismiss`, `replace`). Decisions also require the candidate `id` and a single preview ETag in `If-Match` (428 if missing). The response includes `etag, scanned, truncated, candidates, related, published, replaced, warnings`. Look up the candidate's optional `topic` in `related` to see any prior rules and their `source_refs`. Only `replace` takes `replace_ids`, a required nonempty array of distinct IDs from that group. Unrelated targets return 409. The response lists archived IDs in `replaced`.
+
+Each candidate's `startup` predicts `full`, `partial` or `omitted` for the default unfiltered REST/CLI workspace context without an agent, assuming one addition with existing rules retained. MCP budgets its JSON envelope separately and exposes no learning actions.
+
+#### Small startup budgets and conflict review
+
+Default queries still use literal substrings. For workspace context with `adaptive=true`, the whole query labels `install dependencies` / `安装依赖`, `package manager` / `包管理器`, `database` / `数据库` and `reply language` / `回复语言` can also match fresh workspace rules on that topic. For example, `flock-memory context --workspace repo --adaptive --query "install dependencies" --json` can retrieve “以后统一用 pnpm”. Stale notes retain the original literal matching behavior. Seeing the rule in context confirms recall. Model adherence requires separate evaluation.
+
+Use `flock-memory context --workspace repo --max-tokens 256 --adaptive`, `flock sessiongraph context --workspace repo --budget-tokens 256 --adaptive`, or set `adaptive=true` for REST or MCP context. The default order remains global, workspace, agent, shared. After filtering, a count or byte shortage gives priority to fresh workspace project and feedback notes, favoring individually fitting notes and preserving order within each priority. Before applying the count limit, MCP checks each note against the formatted JSON budget including escapes, IDs, counters and the truncation flag. With `limit=1`, adaptive mode can select a complete older correction if the newer decision would be cut short. Skipping other notes due to the count limit alone sets `truncated=true`. Tiny budgets can still omit text.
+
+Learning accepts optional `max_tokens` (default and maximum 1,000) or `--max-tokens`. The desktop preview and the fields `startup` and `adaptive_startup` compare the two REST/CLI policies for one approval at that budget. Keep the same budget and the latest ETag for each decision. Previewing does not change startup settings.
+
+Learning computes cumulative byte counts once per order. Every preview rereads the workspace archive one file at a time. The process keeps up to 2,048 fingerprint entries from the previous scan and reuses a match only when the path, workspace and contents are unchanged. Previews write no cache files. MCP's JSON overhead can produce different results from the REST/CLI forecast.
+
+Open **Review conflicts and archives** or run `flock-memory conflicts --workspace repo` to compare published workspace notes with different bodies. Groups include notes sharing a type and nonempty trimmed title, plus possibly related rules as described above. Append `--archive <note-id> --if-match <report-etag>` or `--restore <archived-note-etag> --if-match <report-etag>` after review. Local administrators can POST `workspace` and `action` to `/api/v1/sessiongraph/conflicts`. Use `preview`, `archive` with `id`, or `restore` with `revision`. Both writes require a single current report ETag in `If-Match`. Missing and stale versions return 428 and 412. An occupied ID returns 409.
+
+Protect the local `.archive/` directory like the Vault itself. It stores the original bytes in plaintext outside startup, Markdown and full-text indexes. Successful restoration consumes the archived revision. Existing consolidation still retains the newest body and now backs up divergent published workspace notes it merges away. Ordinary deletion, draft pruning and other scopes are outside this archive.
+
+Desktop shows ten archived revisions per page and clears pending confirmations when you change pages. For reused IDs, compare update times, text and revision digests. Restoring one revision leaves the others in the archive. Use the latest report ETag from the response or a new preview for the next write. Review endpoints reject wildcard and multiple ETags. Ordinary note writes retain their existing precondition rules.
+
 ### HTTP, CLI and MCP
 
 | Local HTTP endpoint | Purpose | Subcommand after `flock sessiongraph` |
@@ -577,7 +658,7 @@ ConsolidateReport { etag, memory_md, would_remove, dry_run, scanned, duplicates,
 | `POST /vault` | Requires `scope, type, content`. Aliases include `kind, body`. Optional `id, title, workspace, agent, tags, draft, staleness_days`. Supply the matching name only for a named scope. Omitting `id` generates one. Returns `MemoryVaultSaveResponse`. |
 | `DELETE /vault/{id}` | Disambiguate with `scope` and the corresponding `workspace` or `agent`. Returns `{deleted, id, etag}`. These three endpoints return the resulting snapshot version in both the HTTP ETag and top-level `etag`. |
 | `POST /vault/consolidate` | Accepts `id, scope, kind` (or `type`), `workspace, agent, query, stale_only, staleness_days, dry_run, prune_stale`. Returns `ConsolidateReport` with the snapshot version in the `ETag` header and `etag` field. Previews report zero for `removed` and `stale_removed`. Inspect `would_remove` for the plan. |
-| `GET /context` | `workspace, agent, query, limit, max_tokens`. Includes published global, shared and matching named notes. Defaults to at most 200 notes and 1,000 UTF-8 bytes of text, both hard caps. Returns `{context, note_ids, tokens, truncated}`. |
+| `GET /context` | `workspace, agent, query, limit, max_tokens, adaptive`. Includes published global, shared and matching named notes. Defaults to at most 200 notes and 1,000 UTF-8 bytes of text, both hard caps. Returns `{context, note_ids, tokens, truncated}`. |
 | `POST /maintenance` | Requires `action`. Optional `days, max_mb, dry_run`. Returns `{ok, status, details, warnings, action, days, max_mb, dry_run}`. Inspect `ok` even on HTTP 200. |
 
 Database previews for `quick_check`, `vacuum` and `prune` check files and the SQLite header without opening SQLite. `prune` defaults to 30 days and preserves Vault and source files. Only `prune_drafts` removes drafts by age or `max_mb`. The default for `dry_run` is `false`.
@@ -596,7 +677,7 @@ After `flock sessiongraph`, use `vault list --type project`, `vault consolidate 
 | `timeline` | Calls `timeline` with optional time and source filters. |
 | `details` | Calls `session` with `session_id`. `around_seq` takes priority over `seq`. Supports `start_seq, end_seq, before_seq, window_turns, fold_tools, max_chars`. |
 | `evidence` | Calls `event` with `session_id, seq` and optional `window_before, window_after`. |
-| `context` | Pages the filtered list before excluding drafts. The `max_tokens` range is 2–1,000 bytes including pretty JSON. Normally returns `context, noteIds, tokens, truncated`. Very small budgets can yield `{}`. |
+| `context` | Filters drafts, scopes and query before limiting the count. Supports optional `adaptive`. The `max_tokens` range is 2–1,000 bytes including pretty JSON. Normally returns `context, noteIds, tokens, truncated`. Very small budgets can yield `{}`. |
 | `vault_list` | List filters and pagination, plus `hasMore, nextOffset` on output. |
 | `vault_save` | Requires `type` and nonempty `content`. Other note fields follow HTTP. |
 | `vault_delete` | Requires `id`. Both save and delete default to `scope=global` and require the matching name for named scopes. |

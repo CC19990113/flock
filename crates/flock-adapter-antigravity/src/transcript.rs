@@ -198,7 +198,9 @@ fn record_to_event(step_index: i64, record: &Value) -> TranscriptEvent {
 
     let kind = if source == "SYSTEM" && ev_type == "SYSTEM_MESSAGE" {
         TranscriptEventKind::Ignored
-    } else if ev_type == "USER_INPUT" || source == "USER_EXPLICIT" {
+    } else if source == "USER_EXPLICIT"
+        || (ev_type == "USER_INPUT" && record.get("source").is_none())
+    {
         let text = string_field(record, "content")
             .map(clean_user_input)
             .unwrap_or_default();
