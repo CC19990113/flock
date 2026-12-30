@@ -25,8 +25,7 @@ use flock_core::{
     ResolveRoomApprovalRequest, Room, RoomApproval, RoomApprovalStatus, RoomDeletedPayload,
     RoomTokenUsageSummary, RunState, SendMessageRequest, SendMessageResponse, SessionFilter, SessionGraphSetupResponse,
     SessionGraphSourceDiscovery, SessionGraphSyncRequest, SleepStatusPayload, StatusResponse,
-    UpdateRoomRequest, WorkRecordStep, WorkStepKind, WorktreeArtifactMode,
-    WorktreeArtifactRecord, WorktreeCowBackend, WorktreeRecord, WsUiEvent, now_unix_ms,
+    UpdateRoomRequest, WorkRecordStep, WorkStepKind, WorktreeRecord, WsUiEvent,
     read_daemon_log_tail_at,
 };
 use flock_sessiongraph::{
@@ -34,10 +33,8 @@ use flock_sessiongraph::{
     WorkStepKind as SgWorkStepKind,
 };
 use flock_store::CommandLogFilter;
-use flock_worktree::WorktreeError;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -362,76 +359,8 @@ async fn create_worktree_inline(
     state: &Arc<HubState>,
     req: flock_core::CreateWorktreeRequest,
 ) -> flock_core::Result<WorktreeRecord> {
-    let request = flock_worktree::CreateWorktreeRequest {
-        repo_root: PathBuf::from(req.repo_root),
-        name: req.name,
-        branch: req.branch,
-        base_ref: req.base_ref,
-        path: req.path.map(PathBuf::from),
-        sparse_paths: req.sparse_paths,
-        artifact_mode: req.artifact_mode.map(|mode| match mode {
-            WorktreeArtifactMode::Cow => flock_worktree::WorktreeArtifactMode::Cow,
-            WorktreeArtifactMode::Symlink => flock_worktree::WorktreeArtifactMode::Symlink,
-            WorktreeArtifactMode::Shared => flock_worktree::WorktreeArtifactMode::Shared,
-            WorktreeArtifactMode::Skip => flock_worktree::WorktreeArtifactMode::Skip,
-        }),
-        no_artifacts: req.no_artifacts,
-        ttl_secs: req.ttl_secs,
-        room_id: req.room_id,
-        goal_id: req.goal_id,
-        session_id: req.session_id,
-    };
-    let info = tokio::task::spawn_blocking(move || flock_worktree::create_worktree(request))
-        .await
-        .map_err(|error| FlockError::Internal(format!("worktree task failed: {error}")))?
-        .map_err(|error| match error {
-            WorktreeError::InvalidName(_)
-            | WorktreeError::InvalidPath(_)
-            | WorktreeError::InvalidRef(_)
-            | WorktreeError::Config(_)
-            | WorktreeError::Dirty(_)
-            | WorktreeError::Unmerged(_)
-            | WorktreeError::NotLinked(_) => FlockError::InvalidRequest(error.to_string()),
-            WorktreeError::Io(_)
-            | WorktreeError::Git { .. }
-            | WorktreeError::Cleanup { .. }
-            | WorktreeError::Metadata(_) => FlockError::Internal(error.to_string()),
-        })?;
-    let record = WorktreeRecord {
-        id: format!("wt-{}", uuid::Uuid::new_v4()),
-        repo_root: info.repo_root.to_string_lossy().into_owned(),
-        name: info.name,
-        path: info.path.to_string_lossy().into_owned(),
-        branch: info.branch,
-        base_ref: info.base_ref,
-        cow_backend: match info.cow_backend {
-            flock_worktree::WorktreeCowBackend::ApfsClonefile => WorktreeCowBackend::ApfsClonefile,
-            flock_worktree::WorktreeCowBackend::LinuxReflink => WorktreeCowBackend::LinuxReflink,
-            flock_worktree::WorktreeCowBackend::FallbackCopy => WorktreeCowBackend::FallbackCopy,
-        },
-        sparse_paths: info.sparse_paths,
-        artifacts: info
-            .artifacts
-            .into_iter()
-            .map(|artifact| WorktreeArtifactRecord {
-                rel_path: artifact.rel_path,
-                mode: match artifact.mode {
-                    flock_worktree::WorktreeArtifactMode::Cow => WorktreeArtifactMode::Cow,
-                    flock_worktree::WorktreeArtifactMode::Symlink => WorktreeArtifactMode::Symlink,
-                    flock_worktree::WorktreeArtifactMode::Shared => WorktreeArtifactMode::Shared,
-                    flock_worktree::WorktreeArtifactMode::Skip => WorktreeArtifactMode::Skip,
-                },
-                logical_bytes: artifact.logical_bytes,
-                physical_bytes: artifact.physical_bytes,
-            })
-            .collect(),
-        room_id: info.room_id,
-        goal_id: info.goal_id,
-        session_id: info.session_id,
-        ttl_secs: info.ttl_secs,
-        created_at: info.created_at.min(i64::MAX as u64) as i64,
-        last_used_at: now_unix_ms(),
-    };
+    let info = crate::worktrees::sidecar_create_worktree(state, &req).await?;
+    let record = crate::worktrees::record_from_sidecar_info(info);
     state.store.upsert_worktree(&record)?;
     Ok(record)
 }
@@ -2964,7 +2893,7 @@ mod tests {
             status: RoomApprovalStatus::Pending,
             decision_note: None,
             scope: None,
-            created_at: now_unix_ms(),
+            created_at: flock_core::now_unix_ms(),
             resolved_at: None,
         };
         let (_, waiter) = state
