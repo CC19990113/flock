@@ -13,7 +13,8 @@ import { createCommandLogQueue } from "../runtime/commandLogs";
 import { useHubEvents } from "./useHubEvents";
 import { createDeliveryLock, createRoomStore } from "../features/rooms";
 import { mergeRuns, sortSchedules } from "../features/schedules/model";
-import { setModulesSnapshot } from "../features/modules";
+import { getModulesSnapshot, setModuleBusy, setModulesSnapshot } from "../features/modules/store";
+import { createModuleRequests, type ModuleAction } from "../features/modules/requests";
 import { selectPairQueue } from "../features/federation";
 import { useNotifications } from "../runtime/notifications";
 import { useUpdates } from "../runtime/updates";
@@ -24,7 +25,7 @@ import type {
   CreateRoomRequest, CreateWorktreeRequest, GoalControlRequest, GoalDetail,
   CreateScheduleRequest, ScheduledTask, ScheduleRunRecord, UpdateScheduleRequest,
   HarnessDetection, HarnessKind, HealthResponse, PeerProfile, PeerStatusSummary,
-  ModuleActionRequest, ModuleId, ModuleStatusSnapshot,
+  ModuleActionRequest, ModuleActionResponse, ModuleId, ModuleStatusSnapshot,
   ResolveRoomApprovalRequest, Room, RoomApproval, SendMessageRequest, SendMessageResponse, SessionGraphSetupResponse,
   SessionRef, SleepStatusPayload, UpdateRoomRequest, WorktreeStatusView, WsUiEvent,
 } from "../types";
@@ -82,6 +83,8 @@ export function useDesktopController(scopeId: number) {
   const [route, setRoute] = useState<RouteTarget>({ tab: "rooms" });
   const activeTab = route.tab;
   const [online, setOnline] = useState(false);
+  const onlineRef = useRef(online);
+  useLayoutEffect(() => { onlineRef.current = online; }, [online]);
   const [reconnecting, setReconnecting] = useState(true);
   const [authSyncing, setAuthSyncing] = useState(false);
   const [webUnlockReady, setWebUnlockReady] = useState(() => isTauriEnv());
@@ -103,7 +106,6 @@ export function useDesktopController(scopeId: number) {
     controller: AbortController;
     lan?: FederationStatusResponse["discovered_lan_nodes"];
   } | null>(null);
-  const modulesRequest = useRef<AbortController | null>(null);
   const retire = useCallback(() => {
     refreshInFlightRef.current?.controller.abort();
     refreshInFlightRef.current = null;
@@ -115,9 +117,6 @@ export function useDesktopController(scopeId: number) {
       scheduleRequest.current = null;
       federationRequest.current?.controller.abort();
       federationRequest.current = null;
-      modulesRequest.current?.abort();
-      modulesRequest.current = null;
-      setModulesSnapshot(null);
     };
     const detach = subscribeScope(stop);
     return () => { detach(); stop(); };
@@ -191,6 +190,7 @@ export function useDesktopController(scopeId: number) {
   const [modules, setModules] = useState<ModuleStatusSnapshot[] | null>(null);
   const [modulesLoading, setModulesLoading] = useState(false);
   const [modulesError, setModulesError] = useState<string | null>(null);
+  const [moduleActionErrors, setModuleActionErrors] = useState<Partial<Record<ModuleId, string>>>({});
   const [moduleBusyById, setModuleBusyById] = useState<Partial<Record<ModuleId, string>>>({});
   const [selectedGoalId, setSelectedGoalId] = useState<string>("");
   const [commandLogs] = useState(() => createCommandLogQueue(scopeId));
@@ -344,101 +344,105 @@ export function useDesktopController(scopeId: number) {
     [applyHarnessesSnapshot, markRead, scopeId]
   );
 
-  const refreshModules = useCallback(async () => {
-    if (scopeId !== getScopeId()) return;
-    modulesRequest.current?.abort();
-    const controller = new AbortController();
-    modulesRequest.current = controller;
-    const current = () => modulesRequest.current === controller && scopeId === getScopeId();
-    setModulesLoading(true);
-    try {
-      const list = await readWithDeadline(controller, signal => api.listModules({ signal }));
-      if (!current()) return;
-      if (Array.isArray(list)) {
-        setModules(list);
-        setModulesSnapshot(list);
-        setModulesError(null);
-      }
-    } catch (error) {
-      if (!current()) return;
-      if (error instanceof ApiError && (error.status === 404 || error.status === 405)) {
-        setModules(null);
-        setModulesSnapshot(null);
-        setModulesError(null);
+  const moduleRequests = useMemo(() => createModuleRequests({
+    inScope: () => scopeId === getScopeId(),
+    list: controller => readWithDeadline(controller, signal => api.listModules({ signal })),
+    legacy: error => error instanceof ApiError && (error.status === 404 || error.status === 405),
+    onLoading: setModulesLoading,
+    onRead(result) {
+      setModulesError(result.status === "error" ? result.message : null);
+      if (result.status === "ready") {
+        setModules(result.modules);
+        setModulesSnapshot(result.modules);
       } else {
-        setModulesError(error instanceof Error ? error.message : String(error));
-      }
-    } finally {
-      if (current()) {
-        modulesRequest.current = null;
-        setModulesLoading(false);
-      }
-    }
-  }, [scopeId]);
-
-  const runModuleAction = useCallback(
-    async (
-      id: ModuleId,
-      kind: "install" | "update" | "uninstall" | "enable" | "disable",
-      fn: () => Promise<unknown>,
-    ) => {
-      setModuleBusyById(prev => ({ ...prev, [id]: kind }));
-      setModulesError(null);
-      try {
-        await fn();
-        if (scopeId !== getScopeId()) return;
-        await refreshModules();
-        const modName = modules?.find(item => item.id === id)?.descriptor.display_name ?? id;
-        const msgTemplate =
-          kind === "install"
-            ? t.modules.installSuccess
-            : kind === "update"
-              ? t.modules.updateSuccess
-              : kind === "uninstall"
-                ? t.modules.uninstallSuccess
-                : t.modules.toggleSuccess;
-        toast.success(fmt(msgTemplate, { name: modName }));
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        if (scopeId === getScopeId()) {
-          setModulesError(message);
-          toast.error(fmt(t.modules.actionError, { error: message }));
-        }
-      } finally {
-        if (scopeId === getScopeId()) {
-          setModuleBusyById(prev => {
-            const next = { ...prev };
-            delete next[id];
-            return next;
-          });
-        }
+        setModules(null);
+        setModulesSnapshot(null, result.status);
       }
     },
-    [scopeId, refreshModules, modules, t.modules],
-  );
+    onBusy(id, kind) {
+      setModuleBusy(id, !!kind);
+      if (kind) setModuleActionErrors(prev => ({ ...prev, [id]: undefined }));
+      setModuleBusyById(prev => ({ ...prev, [id]: kind }));
+    },
+  }), [scopeId]);
+
+  useLayoutEffect(() => {
+    const stop = () => {
+      moduleRequests.reset();
+      setModulesSnapshot(null);
+    };
+    const detach = subscribeScope(stop);
+    return () => { detach(); stop(); };
+  }, [moduleRequests]);
+
+  const refreshModules = useCallback(async () => {
+    // The coordinator publishes the read error independently of action errors.
+    await moduleRequests.refresh();
+  }, [moduleRequests]);
+
+  const runModuleAction = useCallback((
+    id: ModuleId,
+    kind: ModuleAction,
+    post: (signal: AbortSignal) => Promise<ModuleActionResponse | ModuleStatusSnapshot>,
+  ) => {
+    const row = getModulesSnapshot()?.find(item => item.id === id);
+    if (!onlineRef.current || !row || row.installing) return Promise.resolve();
+    const name = row.descriptor.display_name;
+    const m: typeof t.modules & {
+      actionAccepted?: string; actionTimeout?: string; actionUnconfirmed?: string;
+    } = t.modules;
+    return moduleRequests.run(id, kind, controller => readWithDeadline(controller, post), result => {
+      if (result.status === "accepted") {
+        toast.info(fmt(m.actionAccepted ?? "{name}: request accepted; checking status…", { name }));
+      } else if (result.status === "complete") {
+        const template = kind === "install" ? m.installSuccess
+          : kind === "update" ? m.updateSuccess
+          : kind === "uninstall" ? m.uninstallSuccess : m.toggleSuccess;
+        toast.success(fmt(template, { name }));
+      } else {
+        const message = result.status === "error" ? result.message : fmt(
+          result.status === "timeout"
+            ? m.actionTimeout ?? "{name}: timed out waiting for completion."
+            : m.actionUnconfirmed ?? "{name}: could not confirm completion. Refresh to check.",
+          { name },
+        );
+        setModuleActionErrors(prev => ({ ...prev, [id]: message }));
+        toast.error(fmt(m.actionError, { error: message }));
+      }
+    });
+  }, [moduleRequests, t.modules]);
 
   const handleInstallModule = useCallback(
     (id: ModuleId, body?: ModuleActionRequest) =>
-      runModuleAction(id, "install", () => api.installModule(id, body)),
+      runModuleAction(id, "install", signal => api.installModule(id, body, signal)),
     [runModuleAction],
   );
 
   const handleUpdateModule = useCallback(
     (id: ModuleId, body?: ModuleActionRequest) =>
-      runModuleAction(id, "update", () => api.updateModule(id, body)),
+      runModuleAction(id, "update", signal => api.updateModule(id, body, signal)),
     [runModuleAction],
   );
 
   const handleUninstallModule = useCallback(
-    (id: ModuleId) =>
-      runModuleAction(id, "uninstall", () => api.uninstallModule(id)),
-    [runModuleAction],
+    (id: ModuleId) => runModuleAction(id, "uninstall", async signal => {
+      const expected = modules?.find(item => item.id === id);
+      const current = await api.getModule(id, { signal });
+      if (signal.aborted || scopeId !== getScopeId() || !onlineRef.current || !expected || current.id !== id ||
+          !current.installed || current.installing || current.install_source !== expected.install_source ||
+          (current.install_source !== "npm" && current.install_source !== "release")) {
+        const m: typeof t.modules & { uninstallChanged?: string } = t.modules;
+        throw new Error(m.uninstallChanged ?? "Module status changed. Refresh before uninstalling.");
+      }
+      return api.uninstallModule(id, signal);
+    }),
+    [runModuleAction, scopeId, modules, t.modules],
   );
 
   const handleToggleModuleEnabled = useCallback(
     (id: ModuleId, enabled: boolean) =>
-      runModuleAction(id, enabled ? "enable" : "disable", () =>
-        enabled ? api.enableModule(id) : api.disableModule(id),
+      runModuleAction(id, enabled ? "enable" : "disable", signal =>
+        enabled ? api.enableModule(id, signal) : api.disableModule(id, signal),
       ),
     [runModuleAction],
   );
@@ -624,7 +628,7 @@ export function useDesktopController(scopeId: number) {
         }
       }
     },
-    [markRead, replaceRooms, scopeId, refreshFederation, refreshSchedules, goalSync]
+    [markRead, replaceRooms, scopeId, refreshFederation, refreshSchedules, refreshModules, goalSync]
   );
 
   // An initial WS snapshot can retire the bootstrap poll before it supplied
@@ -989,6 +993,8 @@ export function useDesktopController(scopeId: number) {
       federationRequest.current = null;
       setRoomRead(prev => prev.refreshing ? { ...prev, refreshing: false } : prev);
     },
+    pollModules: online && modules?.some(row => row.installing && !moduleBusyById[row.id])
+      ? refreshModules : undefined,
     scopeId, sleeping, receive, refreshAll, setOnline, setReconnecting, setAuthSyncing, setWebUnlockReady,
   });
   const updates = useUpdates({ online, t, navigate, refreshHarnesses, refreshFederation });
@@ -1419,7 +1425,7 @@ export function useDesktopController(scopeId: number) {
     onSleepDaemon: () => changePower(() => api.sleepDaemon(false)),
     onWakeDaemon: () => changePower(api.wakeDaemon, true),
     refreshAll, refreshHarnesses, refreshFederation, applyHarnessesSnapshot,
-    modules, modulesLoading, modulesError, moduleBusyById, refreshModules,
+    modules, modulesLoading, modulesError, moduleActionErrors, moduleBusyById, refreshModules,
     handleInstallModule, handleUpdateModule, handleUninstallModule, handleToggleModuleEnabled,
     peers, peersLoading, peersError, visiblePeers, peersOnlineCount, peerAvatars, harnesses, sessions, federationStatus,
     rooms, selectedRoomId, messages, deliveries, currentRoomGoal, roomStore, approvalAlerts, approvals,

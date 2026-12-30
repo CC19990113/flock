@@ -11,6 +11,14 @@ cargo_target_dir() {
   esac
 }
 
+require_developer_identity() {
+  local team="${APPLE_TEAM_ID:-}" identity="${MACOS_SIGNING_IDENTITY:-}"
+  if [[ ! "$team" =~ ^[A-Z0-9]{10}$ || "$identity" != "Developer ID Application: "?*" ($team)" ]]; then
+    echo "Expected a Developer ID Application identity matching APPLE_TEAM_ID" >&2
+    return 1
+  fi
+}
+
 check_macho() {
   local file="$1" arch="$2" slices
   if [[ -L "$file" || ! -f "$file" || ! -s "$file" || ! -x "$file" ]]; then
@@ -53,7 +61,9 @@ publish_gateway() (
       local identity=- keychain=""
       sign "$file" ai.flock.gateway
       ;;
-    developer) bash "$root/scripts/sign-macos.sh" gateway "$file" ;;
+    developer)
+      FLOCK_MODULE_SIGN_MODE=developer bash "$root/scripts/sign-macos.sh" gateway "$file" || exit 1
+      ;;
     direct)
       sign "$file" ai.flock.gateway
       if [[ -n "$profile" ]]; then notarize "$file" gateway; fi
@@ -97,7 +107,9 @@ publish_module() (
       local identity=- keychain=""
       sign "$file" "$identifier"
       ;;
-    developer) bash "$root/scripts/sign-macos.sh" "$kind" "$file" ;;
+    developer)
+      FLOCK_MODULE_SIGN_MODE=developer bash "$root/scripts/sign-macos.sh" "$kind" "$file" || exit 1
+      ;;
     direct)
       sign "$file" "$identifier"
       if [[ -n "$profile" ]]; then notarize "$file" "$kind"; fi
@@ -261,15 +273,14 @@ case "$kind" in
   *) echo "Unknown signing target: $kind" >&2; exit 1 ;;
 esac
 
-if [[ "$identity" == - ]]; then
+if [[ "${FLOCK_MODULE_SIGN_MODE:-}" == developer || "$identity" != - ]]; then
+  require_developer_identity
+else
   if [[ "${CI:-}" == true || -n "$team$profile${APPLE_DEVELOPER_CERTIFICATE_BASE64:-}" ]]; then
     echo "Refusing ad-hoc release. Set MACOS_SIGNING_IDENTITY." >&2
     exit 1
   fi
   echo "Local ad-hoc build only. Do not distribute." >&2
-elif [[ ! "$team" =~ ^[A-Z0-9]{10}$ || "$identity" != "Developer ID Application: "*" ($team)" ]]; then
-  echo "Expected a Developer ID Application identity matching APPLE_TEAM_ID" >&2
-  exit 1
 fi
 
 case "$kind" in

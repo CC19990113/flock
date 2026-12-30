@@ -22,7 +22,8 @@ MODULE_FILTER="${2:-all}"
 SIGN_MODE="${FLOCK_MODULE_SIGN_MODE:-adhoc}"
 
 case "${SIGN_MODE}" in
-  stage|adhoc|developer) ;;
+  stage|adhoc) ;;
+  developer) require_developer_identity ;;
   *)
     echo "Invalid FLOCK_MODULE_SIGN_MODE: ${SIGN_MODE} (expected stage, adhoc, or developer)" >&2
     exit 1

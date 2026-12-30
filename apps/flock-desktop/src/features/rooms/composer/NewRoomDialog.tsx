@@ -2,7 +2,7 @@ import { useId, useMemo, useState } from "react";
 import { Button, Dialog, Field, MultiSelectDropdown, UiSwitch } from "../../../components/ui";
 import { getMessages } from "../../../i18n";
 import { useSettingsCenter } from "../../../app/SettingsCenter";
-import { useModuleActive } from "../../modules";
+import { canSubmitWorktree, useModuleActive } from "../../modules";
 import { getComposerMessages, type ComposerLocale } from "./messages";
 import {
   collectWorkspaceCandidates,
@@ -66,11 +66,14 @@ export function NewRoomDialog({
       description: peer.id,
     })), [peers]);
   const submittingNow = submitting || busy;
-  const worktreeInvalid = worktreeModuleActive && worktreeEnabled && !worktreeName.trim();
-  const canCreate = selectedPeers.length > 0 && !worktreeInvalid && !submittingNow;
-  const displayError = localError ?? error;
+  const worktreeInvalid = worktreeEnabled && !worktreeName.trim();
+  const blocked = !canSubmitWorktree(worktreeEnabled, worktreeModuleActive);
+  const canCreate = selectedPeers.length > 0 && !blocked && !worktreeInvalid && !submittingNow;
+  const blockedHint = (modMsg as typeof modMsg & { worktreeBlocked?: string }).worktreeBlocked;
+  const displayError = blocked ? blockedHint ?? modMsg.gatingWorktreeHint : localError ?? error;
 
   async function submit() {
+    if (submittingNow || blocked || !canSubmitWorktree(worktreeEnabled)) return;
     if (!canCreate) {
       setLocalError(selectedPeers.length ? messages.validationWorktreeName : messages.validationPeer);
       return;
@@ -83,7 +86,7 @@ export function NewRoomDialog({
         ...(title.trim() ? { title: title.trim() } : {}),
         ...(firstMessage.trim() ? { first_message: firstMessage } : {}),
         ...(cwd.trim() ? { cwd: cwd.trim() } : {}),
-        ...(worktreeModuleActive && worktreeEnabled ? {
+        ...(worktreeEnabled ? {
           worktree: {
             name: worktreeName.trim(),
             ...(branch.trim() ? { branch: branch.trim() } : {}),
@@ -178,7 +181,7 @@ export function NewRoomDialog({
           />
         </Field>
 
-        {worktreeModuleActive ? (
+        {worktreeModuleActive || worktreeEnabled ? (
           <>
             <div className={styles.switchRow}>
               <UiSwitch

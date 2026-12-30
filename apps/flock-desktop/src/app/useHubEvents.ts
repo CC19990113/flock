@@ -9,6 +9,7 @@ interface Connection {
   sleeping: boolean;
   receive: (event: WsUiEvent) => void;
   refreshAll: (options: { includeSessions: boolean; passive: boolean }) => Promise<void>;
+  pollModules?: () => Promise<void>;
   retireReads: () => void;
   setOnline: (online: boolean) => void;
   setReconnecting: (reconnecting: boolean) => void;
@@ -25,7 +26,16 @@ function envelopeSequence(frame: Record<string, unknown>) {
 }
 
 export function useHubEvents(options: Connection) {
-  const { scopeId } = options;
+  const { scopeId, pollModules } = options;
+  // Installs started by another client (or still running after a local timeout)
+  // need progress updates, but shouldn't force a full desktop refresh.
+  useLayoutEffect(() => {
+    if (!pollModules) return;
+    const poll = setInterval(() => {
+      if (scopeId === getScopeId()) void pollModules();
+    }, 2000);
+    return () => clearInterval(poll);
+  }, [pollModules, scopeId]);
   const latest = useRef(options);
   useLayoutEffect(() => { latest.current = options; });
 

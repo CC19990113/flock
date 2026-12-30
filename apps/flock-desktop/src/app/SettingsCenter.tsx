@@ -269,7 +269,7 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionMeta[] = [
       "可选模块", "模块", "工作树", "记忆库", "插件", "扩展",
     ],
     badge: (c) => {
-      const updates = c.modules?.filter((m) => m.update_available).length ?? 0;
+      const updates = c.modules?.filter((m) => m.update_available && m.install_source !== "path" && m.install_source !== "custom").length ?? 0;
       return updates > 0 ? updates : null;
     },
   },
@@ -1168,6 +1168,7 @@ export function SettingsCenter({
                   modules={model.modules}
                   loading={model.modulesLoading}
                   error={model.modulesError}
+                  actionErrors={model.moduleActionErrors}
                   busyById={model.moduleBusyById}
                   onRefresh={model.refreshModules}
                   onInstall={model.handleInstallModule}

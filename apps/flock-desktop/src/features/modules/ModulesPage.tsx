@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   AlertTriangle,
   Brain,
@@ -38,6 +38,7 @@ export interface ModulesPageProps {
   modules: ModuleStatusSnapshot[] | null;
   loading: boolean;
   error: string | null;
+  actionErrors?: Partial<Record<ModuleId, string>>;
   busyById: Partial<Record<ModuleId, string>>;
   onRefresh: () => Promise<void> | void;
   onInstall: (id: ModuleId, body?: ModuleActionRequest) => Promise<void>;
@@ -51,6 +52,7 @@ export function ModulesPage({
   modules,
   loading,
   error,
+  actionErrors = {},
   busyById,
   onRefresh,
   onInstall,
@@ -59,11 +61,19 @@ export function ModulesPage({
   onToggleEnabled,
 }: ModulesPageProps) {
   const { t } = usePreferences();
-  const m = t.modules;
+  const m: typeof t.modules & { externallyManaged?: string } = t.modules;
   const [confirmUninstall, setConfirmUninstall] =
     useState<ModuleStatusSnapshot | null>(null);
 
   const list = modules ?? [];
+  const selected = list.find(item => item.id === confirmUninstall?.id);
+  const canUninstall = online && !error && selected?.installed &&
+    !selected.installing && !busyById[selected.id] &&
+    selected.install_source === confirmUninstall?.install_source &&
+    (selected.install_source === "npm" || selected.install_source === "release");
+  useEffect(() => {
+    if (!canUninstall) setConfirmUninstall(null);
+  }, [canUninstall]);
   const installedCount = list.filter((item) => item.installed).length;
   const runningCount = list.filter((item) => item.running).length;
 
@@ -116,6 +126,12 @@ export function ModulesPage({
         </div>
       )}
 
+      {Object.entries(actionErrors).map(([id, message]) => message && (
+        <div key={id} role="alert" className="break-words text-xs text-destructive">
+          {id}: {fmt(m.actionError, { error: message })}
+        </div>
+      ))}
+
       {online && loading && list.length === 0 && (
         <div
           role="status"
@@ -138,6 +154,7 @@ export function ModulesPage({
           const busyAction = busyById[mod.id];
           const isBusy = Boolean(busyAction) || mod.installing;
           const progress = mod.install_progress ?? 0;
+          const external = mod.install_source === "path" || mod.install_source === "custom";
 
           return (
             <section
@@ -181,7 +198,8 @@ export function ModulesPage({
                           v{mod.version}
                         </Badge>
                       )}
-                      {mod.update_available && (
+                      {external && <Badge variant="outline">{m.externallyManaged ?? "Externally managed"}</Badge>}
+                      {!external && mod.update_available && (
                         <Badge variant="warning" className="font-mono">
                           {fmt(m.updateAvailable, {
                             version: mod.latest_version ?? "latest",
@@ -259,7 +277,7 @@ export function ModulesPage({
               </div>
 
               {/* Existing Data Banner */}
-              {mod.existing_data_detected && !mod.installed && (
+              {!external && mod.existing_data_detected && !mod.installed && (
                 <div
                   role="status"
                   className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-900 dark:text-amber-200"
@@ -330,7 +348,7 @@ export function ModulesPage({
                   {fmt(m.cliHint, { id: mod.id })}
                 </code>
                 <div className="flex flex-wrap items-center gap-2">
-                  {!mod.installed ? (
+                  {external ? null : !mod.installed ? (
                     <>
                       <Button
                         type="button"
@@ -395,7 +413,8 @@ export function ModulesPage({
                         size="sm"
                         variant="ghost"
                         className="text-destructive hover:bg-destructive/10 hover:text-destructive"
-                        disabled={!online || isBusy}
+                        disabled={!online || isBusy || loading || !!error ||
+                          (mod.install_source !== "npm" && mod.install_source !== "release")}
                         onClick={() => setConfirmUninstall(mod)}
                       >
                         {busyAction === "uninstall" ? (
@@ -418,7 +437,7 @@ export function ModulesPage({
       </div>
 
       <ConfirmDialog
-        open={confirmUninstall !== null}
+        open={!!canUninstall}
         onOpenChange={(open) => {
           if (!open) setConfirmUninstall(null);
         }}
@@ -439,8 +458,8 @@ export function ModulesPage({
         confirmLabel={m.uninstall}
         cancelLabel={m.cancel}
         onConfirm={async () => {
-          if (!confirmUninstall) return;
-          const id = confirmUninstall.id;
+          if (!canUninstall || !selected) return;
+          const id = selected.id;
           setConfirmUninstall(null);
           await onUninstall(id);
         }}

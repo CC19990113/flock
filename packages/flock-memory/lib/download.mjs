@@ -53,6 +53,7 @@ export function candidateAssetNames(version, platform = process.platform, arch =
 
 export function checksumFilesForPlatform(platform = process.platform) {
   const files = ["SHA256SUMS.txt", "SHA256SUMS-memory.txt"];
+  if (platform === "linux") files.push("SHA256SUMS-linux.txt");
   if (platform === "darwin") files.push("SHA256SUMS-macos.txt");
   if (platform === "win32") files.push("SHA256SUMS-windows.txt");
   return files;
@@ -151,8 +152,10 @@ export async function downloadBinary({
     ? [baseUrl.trim().replace(/\/+$/, "")]
     : [
         `https://github.com/${REPO}/releases/download/v${ver}`,
-        `https://github.com/${REPO}/releases/latest/download`,
       ];
+  if (!baseUrl.trim() && process.env.FLOCK_ALLOW_LATEST_FALLBACK === "1") {
+    candidateBases.push(`https://github.com/${REPO}/releases/latest/download`);
+  }
 
   let assetBuf = null;
   let usedBase = null;

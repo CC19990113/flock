@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { test } from "node:test";
+import { testModuleInstall } from "../../tests/module-install.mjs";
 import { fileURLToPath } from "node:url";
 import {
   archiveNameFor,
@@ -17,6 +18,8 @@ import {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BIN_SHIM = path.resolve(__dirname, "../bin/flock-memory.js");
+
+testModuleInstall(BIN_SHIM, "FLOCK_MEMORY_BINARY_PATH", downloadBinary, rawBinaryNameFor);
 
 test("resolvePlatformTarget and asset naming cover all 5 release targets", () => {
   assert.equal(resolvePlatformTarget("darwin", "arm64").target, "aarch64-apple-darwin");
