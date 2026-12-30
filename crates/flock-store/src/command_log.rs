@@ -86,7 +86,7 @@ impl CommandLogStore {
         Ok(())
     }
 
-    fn open_connection(&self, busy_timeout_ms: u64) -> Result<Connection> {
+    pub(crate) fn open_connection(&self, busy_timeout_ms: u64) -> Result<Connection> {
         self.ensure_parent_dir()?;
         let conn = Connection::open(&self.path).map_err(sql_err)?;
         conn.busy_timeout(Duration::from_millis(busy_timeout_ms))
@@ -101,7 +101,7 @@ impl CommandLogStore {
         Ok(conn)
     }
 
-    fn ensure_schema(&self, conn: &Connection) -> Result<()> {
+    pub(crate) fn ensure_schema(&self, conn: &Connection) -> Result<()> {
         if self.schema_ready.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -418,7 +418,7 @@ fn escape_like(input: &str) -> String {
 }
 
 #[cfg(unix)]
-fn tighten_log_permissions(db_path: &Path) {
+pub(crate) fn tighten_log_permissions(db_path: &Path) {
     use std::os::unix::fs::PermissionsExt;
     if let Some(parent) = db_path.parent() {
         let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
@@ -433,7 +433,7 @@ fn tighten_log_permissions(db_path: &Path) {
 }
 
 #[cfg(not(unix))]
-fn tighten_log_permissions(_db_path: &Path) {}
+pub(crate) fn tighten_log_permissions(_db_path: &Path) {}
 
 fn init_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(
@@ -552,7 +552,7 @@ fn total_db_bytes(db_path: &Path) -> u64 {
     base + wal
 }
 
-fn sql_err(err: rusqlite::Error) -> FlockError {
+pub(crate) fn sql_err(err: rusqlite::Error) -> FlockError {
     FlockError::Storage(err.to_string())
 }
 

@@ -27,6 +27,7 @@ import {
 } from "../model";
 import { VirtualLogList, type LogReadingAnchor } from "./VirtualLogList";
 import styles from "./logs.module.css";
+import { TimelinePanel } from "./TimelinePanel";
 
 export interface CommandLogQuery {
   limit?: number;
@@ -50,7 +51,7 @@ export interface LogsPageProps {
   dataSource: LogsDataSource;
 }
 
-type LogsSubTab = "commands" | "daemon";
+type LogsSubTab = "commands" | "daemon" | "timeline";
 type CommandSource = "cli" | "mcp" | "hook" | "worker";
 type CommandFilterOption = "all" | CommandSource | boolean;
 type DaemonLevel = "INFO" | "WARN" | "ERROR" | "DEBUG" | "RAW";
@@ -209,7 +210,7 @@ function logReducer(state: typeof initialLogPageState, action: LogPageAction) {
 }
 
 function nextTab(current: LogsSubTab, key: string): LogsSubTab | null {
-  const tabs: LogsSubTab[] = ["commands", "daemon"];
+  const tabs: LogsSubTab[] = ["commands", "daemon", "timeline"];
   const index = tabs.indexOf(current);
   if (key === "Home") return tabs[0];
   if (key === "End") return tabs[tabs.length - 1];
@@ -252,7 +253,7 @@ export function LogsPage({
   // A signal already present on mount predates this page's first read.
   const lastClearSignalRef = useRef(clearSignal);
   const readingAnchorRef = useRef<LogReadingAnchor | null>(null);
-  const tabRefs = useRef<Record<LogsSubTab, HTMLButtonElement | null>>({ commands: null, daemon: null });
+  const tabRefs = useRef<Record<LogsSubTab, HTMLButtonElement | null>>({ commands: null, daemon: null, timeline: null });
 
   useEffect(() => {
     const timer = window.setTimeout(() => setDebouncedQuery(searchQuery), 300);
@@ -477,7 +478,7 @@ export function LogsPage({
     <div className={styles.page}>
       <div className={styles.header}>
         <div className={styles.tabList} role="tablist" aria-label={t.app.tabs.logs.title}>
-          {(["commands", "daemon"] as const).map(tab => (
+          {(["commands", "daemon", "timeline"] as const).map(tab => (
             <button
               key={tab}
               ref={element => { tabRefs.current[tab] = element; }}
@@ -490,7 +491,8 @@ export function LogsPage({
               onKeyDown={handleTabKeyDown}
             >
               {tab === "commands" && <Terminal size={13} aria-hidden="true" />}
-              {tab === "commands" ? t.logs.tabCommands : t.logs.tabDaemon}
+              {tab === "commands" ? t.logs.tabCommands : tab === "daemon" ? t.logs.tabDaemon
+                : resolvedLocale === "zh-CN" ? "时间线" : "Timeline"}
             </button>
           ))}
         </div>
@@ -515,7 +517,8 @@ export function LogsPage({
         )}
       </div>
 
-      {subTab === "commands" ? (
+      <TimelinePanel active={subTab === "timeline"} online={online} clearSignal={clearSignal} />
+      {subTab === "timeline" ? null : subTab === "commands" ? (
         <>
           <div className={styles.toolbar}>
             <label className={styles.search}>

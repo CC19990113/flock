@@ -27,6 +27,7 @@ import { Input } from "@/components/ui/input";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
 import { api, formatBytes } from "../api";
+import { TimelinePanel } from "../features/logs/view/TimelinePanel";
 import { fmt } from "../i18n";
 import { usePreferences } from "../PreferencesContext";
 import type {
@@ -44,7 +45,7 @@ interface LogsViewProps {
   clearSignal: number;
 }
 
-type LogsSubTab = "commands" | "daemon";
+type LogsSubTab = "commands" | "daemon" | "timeline";
 type CommandFilterKind =
   | "all"
   | "cli"
@@ -453,6 +454,9 @@ export const LogsView: React.FC<LogsViewProps> = ({
 
   useEffect(() => {
     if (clearSignal === 0) return;
+    cmdReqSeqRef.current++;
+    setLoadingCommands(false);
+    setLoadingMore(false);
     setSelectedId("");
     setCommandLogs((prev) =>
       prev
@@ -555,6 +559,9 @@ export const LogsView: React.FC<LogsViewProps> = ({
   }, [daemonNewestFirst, daemonData]);
 
   const handleClearLogs = async () => {
+    cmdReqSeqRef.current++;
+    setLoadingCommands(false);
+    setLoadingMore(false);
     try {
       await api.clearCommandLogs();
       setConfirmClear(false);
@@ -603,6 +610,9 @@ export const LogsView: React.FC<LogsViewProps> = ({
             <TabsTrigger value="daemon" className="h-7 px-3 text-xs">
               {t.logs.tabDaemon}
             </TabsTrigger>
+            <TabsTrigger value="timeline" className="h-7 px-3 text-xs">
+              {resolvedLocale === "zh-CN" ? "时间线" : "Timeline"}
+            </TabsTrigger>
           </TabsList>
 
           {subTab === "commands" && (
@@ -630,6 +640,13 @@ export const LogsView: React.FC<LogsViewProps> = ({
             </div>
           )}
         </header>
+
+        <TabsContent value="timeline" forceMount hidden={subTab !== "timeline"}
+          className="min-h-0 flex-1 data-[state=inactive]:hidden">
+          <div className="flex h-full min-h-0 flex-col gap-3 p-4">
+            <TimelinePanel active={subTab === "timeline"} online={online} clearSignal={clearSignal} />
+          </div>
+        </TabsContent>
 
         {/* Commands Tab */}
         <TabsContent
