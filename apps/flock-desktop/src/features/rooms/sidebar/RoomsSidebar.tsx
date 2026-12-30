@@ -6,6 +6,8 @@ import {
   useRef,
   useState,
 } from "react";
+import { Button, Chip, SearchField } from "@heroui/react";
+import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   Archive,
   ChevronRight,
@@ -14,9 +16,7 @@ import {
   Layers,
   MessageSquarePlus,
   Pin,
-  Search,
   Settings,
-  X,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import {
@@ -29,20 +29,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
-import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
-import {
-  CollapsibleRoot as Collapsible,
-  CollapsibleContent,
-  CollapsibleTrigger,
-} from "@/components/ui/Collapsible";
-import { Input } from "@/components/ui/input";
 import { Separator } from "@/components/ui/separator";
-import {
-  Tooltip,
-  TooltipContent,
-  TooltipTrigger,
-} from "@/components/ui/Tooltip";
 import type {
   ApprovalBlockedPayload,
   DeliveryRecord,
@@ -90,6 +77,43 @@ export interface RoomsSidebarProps {
   onOpenSettings?: () => void;
   className?: string;
 }
+
+type SidebarListItem =
+  | {
+      kind: "group-header";
+      key: string;
+      groupKey: string;
+      variant: "pinned" | "workspace" | "archived";
+      label: string;
+      cwd: string;
+      count: number;
+      expanded: boolean;
+      isGeneral?: boolean;
+      spaced?: boolean;
+    }
+  | {
+      kind: "room";
+      key: string;
+      room: Room;
+      groupKey: string;
+      indented: boolean;
+    }
+  | {
+      kind: "divider";
+      key: string;
+    }
+  | {
+      kind: "empty";
+      key: string;
+      message: string;
+    };
+
+const ESTIMATED_HEADER_HEIGHT = 32;
+const ESTIMATED_SPACED_HEADER_HEIGHT = 36;
+const ESTIMATED_ROOM_HEIGHT = 58;
+const ESTIMATED_DIVIDER_HEIGHT = 17;
+const ESTIMATED_EMPTY_HEIGHT = 84;
+const SIDEBAR_INITIAL_RECT = { width: 264, height: 600 };
 
 export function RoomsSidebar({
   rooms,
@@ -144,6 +168,7 @@ export function RoomsSidebar({
   const scrollViewportRef = useRef<HTMLDivElement | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const lastAutoExpandedRoomRef = useRef<string>("");
+  const pendingScrollRoomIdRef = useRef<string | null>(null);
 
   const peerLookup = useMemo(() => {
     const map = new Map<string, PeerStatusSummary>();
@@ -203,43 +228,185 @@ export function RoomsSidebar({
     });
   }, []);
 
-  // Auto-expand the target group & scroll into view whenever a room is selected/created.
+  const isGroupExpanded = useCallback(
+    (key: string): boolean => {
+      // Expand matching groups automatically while filtering.
+      if (isSearching) return true;
+      return !collapsedKeys.has(key);
+    },
+    [isSearching, collapsedKeys],
+  );
+
+  const { flatItems, roomIndexById } = useMemo(() => {
+    const items: SidebarListItem[] = [];
+    const indexById = new Map<string, number>();
+
+    const pushRoom = (room: Room, groupKey: string, indented: boolean) => {
+      indexById.set(room.id, items.length);
+      items.push({
+        kind: "room",
+        key: `room:${groupKey}:${room.id}`,
+        room,
+        groupKey,
+        indented,
+      });
+    };
+
+    if (grouped.pinnedRooms.length > 0) {
+      const expanded = isGroupExpanded(PINNED_GROUP_KEY);
+      items.push({
+        kind: "group-header",
+        key: `hdr:${PINNED_GROUP_KEY}`,
+        groupKey: PINNED_GROUP_KEY,
+        variant: "pinned",
+        label: labels.pinnedGroup,
+        cwd: "",
+        count: grouped.pinnedRooms.length,
+        expanded,
+      });
+      if (expanded) {
+        for (const room of grouped.pinnedRooms) {
+          pushRoom(room, PINNED_GROUP_KEY, false);
+        }
+      }
+    }
+
+    for (const group of grouped.workspaceGroups) {
+      const expanded = isGroupExpanded(group.key);
+      items.push({
+        kind: "group-header",
+        key: `hdr:ws:${group.key || "__general__"}`,
+        groupKey: group.key,
+        variant: "workspace",
+        label: group.label,
+        cwd: group.cwd,
+        count: group.rooms.length,
+        expanded,
+        isGeneral: group.isGeneral,
+        spaced: items.length > 0,
+      });
+      if (expanded) {
+        for (const room of group.rooms) {
+          pushRoom(room, group.key, true);
+        }
+      }
+    }
+
+    if (!loading && grouped.totalMatchedCount === 0) {
+      items.push({
+        kind: "empty",
+        key: isSearching ? "empty:search" : "empty:active",
+        message: isSearching ? labels.emptySearch : labels.emptyActive,
+      });
+    }
+
+    if (grouped.archivedRooms.length > 0) {
+      if (items.length > 0) {
+        items.push({ kind: "divider", key: "divider:archived" });
+      }
+      const expanded = isGroupExpanded(ARCHIVED_GROUP_KEY);
+      items.push({
+        kind: "group-header",
+        key: `hdr:${ARCHIVED_GROUP_KEY}`,
+        groupKey: ARCHIVED_GROUP_KEY,
+        variant: "archived",
+        label: labels.archivedGroup,
+        cwd: "",
+        count: grouped.archivedRooms.length,
+        expanded,
+      });
+      if (expanded) {
+        for (const room of grouped.archivedRooms) {
+          pushRoom(room, ARCHIVED_GROUP_KEY, true);
+        }
+      }
+    }
+
+    return { flatItems: items, roomIndexById: indexById };
+  }, [
+    grouped,
+    isGroupExpanded,
+    isSearching,
+    loading,
+    labels.archivedGroup,
+    labels.emptyActive,
+    labels.emptySearch,
+    labels.pinnedGroup,
+  ]);
+
+  const virtualizer = useVirtualizer({
+    count: flatItems.length,
+    getScrollElement: () => scrollViewportRef.current,
+    getItemKey: (index) => flatItems[index]?.key ?? index,
+    estimateSize: (index) => {
+      const item = flatItems[index];
+      if (!item) return ESTIMATED_ROOM_HEIGHT;
+      switch (item.kind) {
+        case "group-header":
+          return item.spaced ? ESTIMATED_SPACED_HEADER_HEIGHT : ESTIMATED_HEADER_HEIGHT;
+        case "room":
+          return ESTIMATED_ROOM_HEIGHT;
+        case "divider":
+          return ESTIMATED_DIVIDER_HEIGHT;
+        case "empty":
+          return ESTIMATED_EMPTY_HEIGHT;
+      }
+    },
+    overscan: 8,
+    initialRect: SIDEBAR_INITIAL_RECT,
+  });
+
+  // Auto-expand the target group & scroll into view via virtualizer whenever a room is selected/created.
   useEffect(() => {
     const targetId = highlightedRoomId || selectedRoomId;
-    if (!targetId || targetId === lastAutoExpandedRoomRef.current) return;
-    const targetRoom = rooms.find((room) => room.id === targetId);
-    if (!targetRoom) return;
-    lastAutoExpandedRoomRef.current = targetId;
+    if (!targetId) return;
 
-    const groupKey = targetRoom.archived
-      ? ARCHIVED_GROUP_KEY
-      : pinnedIds.has(targetRoom.id)
-        ? PINNED_GROUP_KEY
-        : extractWorkspaceKey(targetRoom);
+    if (targetId !== lastAutoExpandedRoomRef.current) {
+      const targetRoom = rooms.find((room) => room.id === targetId);
+      if (!targetRoom) return;
+      lastAutoExpandedRoomRef.current = targetId;
+      pendingScrollRoomIdRef.current = targetId;
 
-    setCollapsedKeys((prev) => {
-      if (!prev.has(groupKey)) return prev;
-      const next = new Set(prev);
-      next.delete(groupKey);
-      saveStringSetToStorage(COLLAPSED_GROUPS_STORAGE_KEY, next);
-      return next;
-    });
+      if (!isSearching) {
+        const groupKey = targetRoom.archived
+          ? ARCHIVED_GROUP_KEY
+          : pinnedIds.has(targetRoom.id)
+            ? PINNED_GROUP_KEY
+            : extractWorkspaceKey(targetRoom);
+
+        if (collapsedKeys.has(groupKey)) {
+          setCollapsedKeys((prev) => {
+            if (!prev.has(groupKey)) return prev;
+            const next = new Set(prev);
+            next.delete(groupKey);
+            saveStringSetToStorage(COLLAPSED_GROUPS_STORAGE_KEY, next);
+            return next;
+          });
+          return;
+        }
+      }
+    }
+
+    const pendingId = pendingScrollRoomIdRef.current;
+    if (!pendingId) return;
+    const targetIndex = roomIndexById.get(pendingId);
+    if (targetIndex === undefined) return;
 
     const raf = requestAnimationFrame(() => {
-      const container = scrollContainerRef.current;
-      const row = container?.querySelector<HTMLElement>(
-        `[data-room-id="${CSS.escape(targetId)}"]`,
-      );
-      row?.scrollIntoView?.({ block: "nearest", behavior: "smooth" });
+      pendingScrollRoomIdRef.current = null;
+      virtualizer.scrollToIndex(targetIndex, { align: "auto" });
     });
     return () => cancelAnimationFrame(raf);
-  }, [highlightedRoomId, selectedRoomId, rooms, pinnedIds]);
-
-  const isGroupExpanded = (key: string): boolean => {
-    // Expand matching groups automatically while filtering.
-    if (isSearching) return true;
-    return !collapsedKeys.has(key);
-  };
+  }, [
+    highlightedRoomId,
+    selectedRoomId,
+    rooms,
+    pinnedIds,
+    collapsedKeys,
+    isSearching,
+    roomIndexById,
+    virtualizer,
+  ]);
 
   const handleToggleArchive = useCallback(
     (roomId: string, archived: boolean) => {
@@ -270,37 +437,18 @@ export function RoomsSidebar({
     }
   }, [pendingDeleteRoom, onDeleteRoom, busyRoomId]);
 
-  const renderRow = (room: Room) => {
-    const status = statusIndex.get(room.id);
-    return (
-      <RoomRow
-        key={room.id}
-        room={room}
-        active={room.id === selectedRoomId}
-        pinned={pinnedIds.has(room.id)}
-        highlighted={room.id === highlightedRoomId}
-        canEdit={canCreate}
-        busy={busyRoomId === room.id}
-        statusTone={status?.tone ?? "idle"}
-        locale={locale}
-        labels={labels}
-        peerLookup={peerLookup}
-        peerAvatars={peerAvatars}
-        onSelect={onSelectRoom}
-        onTogglePin={togglePin}
-        onToggleArchive={onArchiveRoom ? handleToggleArchive : undefined}
-        onRequestDelete={onDeleteRoom ? setPendingDeleteRoom : undefined}
-      />
-    );
-  };
+  const handleCreateInWorkspace = useCallback(
+    (cwd: string) => {
+      if (onCreateRoomInWorkspace) {
+        onCreateRoomInWorkspace(cwd);
+      } else if (onCreateRoom) {
+        onCreateRoom();
+      }
+    },
+    [onCreateRoomInWorkspace, onCreateRoom],
+  );
 
-  const handleCreateInWorkspace = (cwd: string) => {
-    if (onCreateRoomInWorkspace) {
-      onCreateRoomInWorkspace(cwd);
-    } else if (onCreateRoom) {
-      onCreateRoom();
-    }
-  };
+  const virtualItems = virtualizer.getVirtualItems();
 
   return (
     <aside
@@ -315,64 +463,53 @@ export function RoomsSidebar({
       {/* Top action & search header */}
       <div className="flex flex-col gap-2 px-3 pb-2 pt-3">
         {(onCreateRoom || onCreateRoomInWorkspace) && (
-          <Button
-            type="button"
-            variant="secondary"
-            size="sm"
-            disabled={!canCreate}
-            title={canCreate ? undefined : labels.offlineTooltip}
-            onClick={() => (onCreateRoom ? onCreateRoom() : onCreateRoomInWorkspace?.(""))}
-            className={cn(
-              "h-8 w-full justify-center gap-2 rounded-lg font-medium",
-              "bg-primary/[0.1] text-foreground hover:bg-primary/[0.16]",
-              "border border-primary/15 shadow-none",
-            )}
-          >
-            <MessageSquarePlus className="h-3.5 w-3.5 text-primary" aria-hidden="true" />
-            <span className="truncate">{labels.newRoom}</span>
-          </Button>
+          <div className="w-full" title={canCreate ? undefined : labels.offlineTooltip}>
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              fullWidth
+              isDisabled={!canCreate}
+              onPress={() => (onCreateRoom ? onCreateRoom() : onCreateRoomInWorkspace?.(""))}
+              className={cn(
+                "h-8 w-full justify-center gap-2 rounded-lg border border-primary/15 px-3 text-xs font-medium shadow-none",
+                "bg-primary/[0.1] text-foreground hover:bg-primary/[0.16]",
+              )}
+            >
+              <MessageSquarePlus className="h-3.5 w-3.5 shrink-0 text-primary" aria-hidden="true" />
+              <span className="truncate">{labels.newRoom}</span>
+            </Button>
+          </div>
         )}
 
-        <div className="relative">
-          <Search
-            className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground"
-            aria-hidden="true"
-          />
-          <Input
-            type="search"
-            value={rawQuery}
-            onChange={(event) => setRawQuery(event.target.value)}
-            placeholder={labels.searchPlaceholder}
-            aria-label={labels.searchPlaceholder}
-            className={cn(
-              "h-8 rounded-lg border-transparent bg-muted/65 pl-8 pr-7 text-xs",
-              "placeholder:text-muted-foreground/75 focus-visible:border-primary/40 focus-visible:bg-background",
-            )}
-          />
-          {rawQuery && (
-            <button
-              type="button"
+        <SearchField
+          value={rawQuery}
+          onChange={setRawQuery}
+          variant="secondary"
+          fullWidth
+          aria-label={labels.searchPlaceholder}
+        >
+          <SearchField.Group className="h-8 rounded-lg border-transparent bg-muted/65 focus-within:border-primary/40 focus-within:bg-background">
+            <SearchField.SearchIcon className="h-3.5 w-3.5 text-muted-foreground" />
+            <SearchField.Input
+              placeholder={labels.searchPlaceholder}
+              className="text-xs placeholder:text-muted-foreground/75"
+            />
+            <SearchField.ClearButton
               aria-label={labels.searchClear}
-              onClick={() => setRawQuery("")}
-              className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-muted-foreground hover:text-foreground"
-            >
-              <X className="h-3 w-3" aria-hidden="true" />
-            </button>
-          )}
-        </div>
+              className="h-5 w-5 text-muted-foreground hover:text-foreground"
+            />
+          </SearchField.Group>
+        </SearchField>
       </div>
 
-      {/* Scrollable workspace-grouped room list (native overflow container avoids Radix ScrollArea compositing flicker on macOS WKWebView) */}
+      {/* Virtualized native overflow container (zero Radix ScrollArea flicker, zero content-visibility: auto) */}
       <div
         ref={scrollViewportRef}
         data-sidebar-scroll=""
         className="min-h-0 flex-1 overflow-y-auto"
       >
-        <div
-          ref={scrollContainerRef}
-          aria-label={labels.roomsListAriaLabel}
-          className="flex w-full min-w-0 flex-col gap-1 px-2 pb-3"
-        >
+        <div className="w-full min-w-0 px-2 pb-3">
           {error && (
             <div
               role="alert"
@@ -389,9 +526,9 @@ export function RoomsSidebar({
                   type="button"
                   variant="ghost"
                   size="sm"
-                  disabled={refreshing}
-                  onClick={onRetry}
-                  className="h-6 w-fit px-2 text-xs"
+                  isDisabled={refreshing}
+                  onPress={onRetry}
+                  className="h-6 w-fit rounded-md px-2 text-xs"
                 >
                   {labels.retry}
                 </Button>
@@ -405,196 +542,258 @@ export function RoomsSidebar({
             </p>
           )}
 
-          {/* Pinned conversations */}
-          {grouped.pinnedRooms.length > 0 && (
-            <Collapsible
-              open={isGroupExpanded(PINNED_GROUP_KEY)}
-              onOpenChange={(open) => setGroupOpen(PINNED_GROUP_KEY, open)}
-              className="mb-1"
-            >
-              <div className="flex items-center px-1.5 py-1">
-                <CollapsibleTrigger asChild>
-                  <button
-                    type="button"
-                    className="flex min-w-0 flex-1 items-center gap-1.5 rounded-md px-1 py-0.5 text-left text-[11px] font-semibold uppercase tracking-[0.04em] text-muted-foreground hover:text-foreground"
+          <div
+            ref={scrollContainerRef}
+            aria-label={labels.roomsListAriaLabel}
+            className="relative w-full min-w-0"
+            style={{ height: `${virtualizer.getTotalSize()}px` }}
+          >
+            {virtualItems.map((virtualItem) => {
+              const item = flatItems[virtualItem.index];
+              if (!item) return null;
+
+              const style = {
+                position: "absolute" as const,
+                top: 0,
+                left: 0,
+                width: "100%",
+                transform: `translateY(${virtualItem.start}px)`,
+              };
+
+              if (item.kind === "divider") {
+                return (
+                  <div
+                    key={item.key}
+                    data-index={virtualItem.index}
+                    ref={virtualizer.measureElement}
+                    style={style}
+                    className="py-2"
                   >
-                    <ChevronRight
-                      className={cn(
-                        "h-3 w-3 shrink-0 transition-transform duration-150",
-                        isGroupExpanded(PINNED_GROUP_KEY) && "rotate-90",
-                      )}
-                      aria-hidden="true"
-                    />
-                    <Pin className="h-3 w-3 shrink-0 text-primary/80" aria-hidden="true" />
-                    <span className="truncate">{labels.pinnedGroup}</span>
-                    <Badge
-                      variant="secondary"
-                      className="ml-auto h-4 min-w-[18px] justify-center rounded-full px-1.5 text-[10px] font-medium tabular-nums"
+                    <Separator className="opacity-60" />
+                  </div>
+                );
+              }
+
+              if (item.kind === "empty") {
+                return (
+                  <div
+                    key={item.key}
+                    data-index={virtualItem.index}
+                    ref={virtualizer.measureElement}
+                    style={style}
+                    className="px-3 py-8 text-center text-xs text-muted-foreground"
+                  >
+                    {item.message}
+                  </div>
+                );
+              }
+
+              if (item.kind === "group-header") {
+                const toggleLabel = (
+                  item.expanded ? labels.collapseGroup : labels.expandGroup
+                ).replace("{name}", item.label);
+
+                if (item.variant === "pinned") {
+                  return (
+                    <div
+                      key={item.key}
+                      data-index={virtualItem.index}
+                      ref={virtualizer.measureElement}
+                      style={style}
+                      data-workspace-group="pinned"
+                      className="flex items-center px-1.5 py-1"
                     >
-                      {grouped.pinnedRooms.length}
-                    </Badge>
-                  </button>
-                </CollapsibleTrigger>
-              </div>
-              <CollapsibleContent className="flex flex-col gap-0.5">
-                {grouped.pinnedRooms.map(renderRow)}
-              </CollapsibleContent>
-            </Collapsible>
-          )}
+                      <button
+                        type="button"
+                        aria-expanded={item.expanded}
+                        aria-label={toggleLabel}
+                        onClick={() => setGroupOpen(item.groupKey, !item.expanded)}
+                        className="flex min-w-0 flex-1 items-center gap-1.5 rounded-md px-1 py-0.5 text-left text-[11px] font-semibold uppercase tracking-[0.04em] text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
+                      >
+                        <ChevronRight
+                          className={cn(
+                            "h-3 w-3 shrink-0 transition-transform duration-150",
+                            item.expanded && "rotate-90",
+                          )}
+                          aria-hidden="true"
+                        />
+                        <Pin className="h-3 w-3 shrink-0 text-primary/80" aria-hidden="true" />
+                        <span className="truncate">{item.label}</span>
+                        <Chip
+                          size="sm"
+                          variant="soft"
+                          color="default"
+                          className="ml-auto h-4 min-w-[18px] justify-center px-1.5 py-0 text-[10px] font-medium leading-none tabular-nums"
+                        >
+                          <Chip.Label className="px-0">{item.count}</Chip.Label>
+                        </Chip>
+                      </button>
+                    </div>
+                  );
+                }
 
-          {/* Workspace directory groups */}
-          {grouped.workspaceGroups.map((group) => {
-            const expanded = isGroupExpanded(group.key);
-            const createLabel = labels.newRoomInWorkspace.replace("{name}", group.label);
-            const GroupIcon = group.isGeneral
-              ? Layers
-              : expanded
-                ? FolderOpen
-                : Folder;
+                if (item.variant === "archived") {
+                  return (
+                    <div
+                      key={item.key}
+                      data-index={virtualItem.index}
+                      ref={virtualizer.measureElement}
+                      style={style}
+                      data-workspace-group="archived"
+                      className="flex items-center px-1.5 py-1"
+                    >
+                      <button
+                        type="button"
+                        aria-expanded={item.expanded}
+                        aria-label={toggleLabel}
+                        onClick={() => setGroupOpen(item.groupKey, !item.expanded)}
+                        className="flex min-w-0 flex-1 items-center gap-1.5 rounded-md px-1 py-0.5 text-left text-[11px] font-medium text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
+                      >
+                        <ChevronRight
+                          className={cn(
+                            "h-3 w-3 shrink-0 transition-transform duration-150",
+                            item.expanded && "rotate-90",
+                          )}
+                          aria-hidden="true"
+                        />
+                        <Archive className="h-3 w-3 shrink-0" aria-hidden="true" />
+                        <span className="truncate">{item.label}</span>
+                        <Chip
+                          size="sm"
+                          variant="soft"
+                          color="default"
+                          className="ml-auto h-4 min-w-[18px] justify-center px-1.5 py-0 text-[10px] font-medium leading-none tabular-nums"
+                        >
+                          <Chip.Label className="px-0">{item.count}</Chip.Label>
+                        </Chip>
+                      </button>
+                    </div>
+                  );
+                }
 
-            return (
-              <Collapsible
-                key={group.key || "__general__"}
-                open={expanded}
-                onOpenChange={(open) => setGroupOpen(group.key, open)}
-                className="mb-1"
-                data-workspace-group={group.key || "general"}
-              >
-                <div className="group/ws relative flex items-center px-1.5 py-1">
-                  <CollapsibleTrigger asChild>
+                const createLabel = labels.newRoomInWorkspace.replace("{name}", item.label);
+                const GroupIcon = item.isGeneral
+                  ? Layers
+                  : item.expanded
+                    ? FolderOpen
+                    : Folder;
+
+                return (
+                  <div
+                    key={item.key}
+                    data-index={virtualItem.index}
+                    ref={virtualizer.measureElement}
+                    style={style}
+                    data-workspace-group={item.groupKey || "general"}
+                    className={cn("group/ws relative flex items-center px-1.5 pb-1", item.spaced ? "pt-2" : "pt-1")}
+                  >
                     <button
                       type="button"
-                      title={group.cwd || group.label}
-                      aria-label={(expanded ? labels.collapseGroup : labels.expandGroup).replace(
-                        "{name}",
-                        group.label,
-                      )}
-                      className="flex min-w-0 flex-1 items-center gap-1.5 rounded-md px-1 py-0.5 text-left text-[12px] font-medium text-muted-foreground transition-colors hover:text-foreground"
+                      title={item.cwd || item.label}
+                      aria-expanded={item.expanded}
+                      aria-label={toggleLabel}
+                      onClick={() => setGroupOpen(item.groupKey, !item.expanded)}
+                      className="flex min-w-0 flex-1 items-center gap-1.5 rounded-md px-1 py-0.5 text-left text-[12px] font-medium text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
                     >
                       <ChevronRight
                         className={cn(
                           "h-3 w-3 shrink-0 transition-transform duration-150",
-                          expanded && "rotate-90",
+                          item.expanded && "rotate-90",
                         )}
                         aria-hidden="true"
                       />
                       <GroupIcon
                         className={cn(
                           "h-3.5 w-3.5 shrink-0",
-                          group.isGeneral ? "text-muted-foreground/80" : "text-primary/75",
+                          item.isGeneral ? "text-muted-foreground/80" : "text-primary/75",
                         )}
                         aria-hidden="true"
                       />
-                      <span className="truncate">{group.label}</span>
-                      <span className="ml-auto shrink-0 rounded-full bg-muted px-1.5 py-0.5 text-[10px] font-medium leading-none tabular-nums text-muted-foreground group-hover/ws:opacity-0">
-                        {group.rooms.length}
-                      </span>
+                      <span className="truncate">{item.label}</span>
+                      <Chip
+                        size="sm"
+                        variant="soft"
+                        color="default"
+                        className="ml-auto h-4 min-w-[18px] justify-center px-1.5 py-0 text-[10px] font-medium leading-none tabular-nums text-muted-foreground transition-opacity duration-100 group-hover/ws:opacity-0 group-focus-within/ws:opacity-0"
+                      >
+                        <Chip.Label className="px-0">{item.count}</Chip.Label>
+                      </Chip>
                     </button>
-                  </CollapsibleTrigger>
 
-                  {(onCreateRoomInWorkspace || onCreateRoom) && (
-                    <Tooltip>
-                      <TooltipTrigger asChild>
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="icon"
-                          disabled={!canCreate}
-                          aria-label={createLabel}
-                          onClick={(event) => {
-                            event.stopPropagation();
-                            handleCreateInWorkspace(group.cwd);
-                          }}
-                          className={cn(
-                            "absolute right-1.5 top-1/2 h-5 w-5 -translate-y-1/2 shrink-0 rounded-md text-muted-foreground",
-                            "opacity-0 transition-opacity duration-100 hover:bg-primary/10 hover:text-primary",
-                            "focus-visible:opacity-100 group-hover/ws:opacity-100",
-                          )}
-                        >
-                          <MessageSquarePlus className="h-3.5 w-3.5" aria-hidden="true" />
-                        </Button>
-                      </TooltipTrigger>
-                      <TooltipContent side="right" className="text-xs">
-                        {createLabel}
-                      </TooltipContent>
-                    </Tooltip>
-                  )}
+                    {(onCreateRoomInWorkspace || onCreateRoom) && (
+                      <button
+                        type="button"
+                        disabled={!canCreate}
+                        title={createLabel}
+                        aria-label={createLabel}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          handleCreateInWorkspace(item.cwd);
+                        }}
+                        className={cn(
+                          "absolute right-1.5 top-1/2 inline-flex h-5 w-5 -translate-y-1/2 shrink-0 items-center justify-center rounded-md text-muted-foreground",
+                          "opacity-0 transition-opacity duration-100 hover:bg-primary/10 hover:text-primary",
+                          "focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50",
+                          "disabled:pointer-events-none disabled:opacity-40 group-hover/ws:opacity-100",
+                        )}
+                      >
+                        <MessageSquarePlus className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                    )}
+                  </div>
+                );
+              }
+
+              const { room, indented } = item;
+              const status = statusIndex.get(room.id);
+              return (
+                <div
+                  key={item.key}
+                  data-index={virtualItem.index}
+                  ref={virtualizer.measureElement}
+                  style={style}
+                  className={cn("pb-0.5", indented && "pl-1")}
+                >
+                  <RoomRow
+                    room={room}
+                    active={room.id === selectedRoomId}
+                    pinned={pinnedIds.has(room.id)}
+                    highlighted={room.id === highlightedRoomId}
+                    canEdit={canCreate}
+                    busy={busyRoomId === room.id}
+                    statusTone={status?.tone ?? "idle"}
+                    locale={locale}
+                    labels={labels}
+                    peerLookup={peerLookup}
+                    peerAvatars={peerAvatars}
+                    onSelect={onSelectRoom}
+                    onTogglePin={togglePin}
+                    onToggleArchive={onArchiveRoom ? handleToggleArchive : undefined}
+                    onRequestDelete={onDeleteRoom ? setPendingDeleteRoom : undefined}
+                  />
                 </div>
-
-                <CollapsibleContent className="flex flex-col gap-0.5 pl-1">
-                  {group.rooms.map(renderRow)}
-                </CollapsibleContent>
-              </Collapsible>
-            );
-          })}
-
-          {/* Empty states */}
-          {!loading && grouped.totalMatchedCount === 0 && (
-            <div className="px-3 py-8 text-center text-xs text-muted-foreground">
-              {isSearching ? labels.emptySearch : labels.emptyActive}
-            </div>
-          )}
-
-          {/* Archived group — collapsed by default */}
-          {grouped.archivedRooms.length > 0 && (
-            <Collapsible
-              open={isGroupExpanded(ARCHIVED_GROUP_KEY)}
-              onOpenChange={(open) => setGroupOpen(ARCHIVED_GROUP_KEY, open)}
-              className="mt-2"
-              data-workspace-group="archived"
-            >
-              <Separator className="mb-2 opacity-60" />
-              <div className="flex items-center px-1.5 py-1">
-                <CollapsibleTrigger asChild>
-                  <button
-                    type="button"
-                    className="flex min-w-0 flex-1 items-center gap-1.5 rounded-md px-1 py-0.5 text-left text-[11px] font-medium text-muted-foreground hover:text-foreground"
-                  >
-                    <ChevronRight
-                      className={cn(
-                        "h-3 w-3 shrink-0 transition-transform duration-150",
-                        isGroupExpanded(ARCHIVED_GROUP_KEY) && "rotate-90",
-                      )}
-                      aria-hidden="true"
-                    />
-                    <Archive className="h-3 w-3 shrink-0" aria-hidden="true" />
-                    <span className="truncate">{labels.archivedGroup}</span>
-                    <span className="ml-auto rounded-full bg-muted px-1.5 py-0.5 text-[10px] font-medium leading-none tabular-nums">
-                      {grouped.archivedRooms.length}
-                    </span>
-                  </button>
-                </CollapsibleTrigger>
-              </div>
-              <CollapsibleContent className="flex flex-col gap-0.5 pl-1">
-                {grouped.archivedRooms.map(renderRow)}
-              </CollapsibleContent>
-            </Collapsible>
-          )}
+              );
+            })}
+          </div>
         </div>
       </div>
 
       {/* Bottom-pinned Settings gear entry */}
       {onOpenSettings && (
-        <div className="border-t border-border/60 p-2">
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                aria-label={labels.settingsTitle}
-                data-open-settings=""
-                onClick={onOpenSettings}
-                className="h-8 w-full justify-start gap-2 rounded-lg px-2.5 text-xs font-medium text-muted-foreground hover:bg-muted/80 hover:text-foreground"
-              >
-                <Settings className="h-4 w-4 shrink-0" aria-hidden="true" />
-                <span className="truncate">{labels.settings}</span>
-              </Button>
-            </TooltipTrigger>
-            <TooltipContent side="right" className="text-xs">
-              {labels.settingsTitle}
-            </TooltipContent>
-          </Tooltip>
+        <div className="border-t border-border/60 p-2" title={labels.settingsTitle}>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            fullWidth
+            aria-label={labels.settingsTitle}
+            data-open-settings=""
+            onPress={onOpenSettings}
+            className="h-8 w-full justify-start gap-2 rounded-lg px-2.5 text-xs font-medium text-muted-foreground hover:bg-muted/80 hover:text-foreground"
+          >
+            <Settings className="h-4 w-4 shrink-0" aria-hidden="true" />
+            <span className="truncate">{labels.settings}</span>
+          </Button>
         </div>
       )}
 

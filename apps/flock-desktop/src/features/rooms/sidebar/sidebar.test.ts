@@ -1,7 +1,6 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { TooltipProvider } from "@/components/ui/Tooltip";
 import type {
   ApprovalBlockedPayload,
   DeliveryRecord,
@@ -240,25 +239,60 @@ describe("sidebar/model", () => {
 });
 
 describe("sidebar components (SSR)", () => {
-  it("centers the top New Conversation button icon and label in RoomsSidebar", () => {
+  it("centers the top New Conversation button icon and label in RoomsSidebar without TooltipProvider", () => {
     const html = renderToStaticMarkup(
-      createElement(
-        TooltipProvider,
-        null,
-        createElement(RoomsSidebar, {
-          rooms: [],
-          selectedRoomId: "",
-          peers: [],
-          locale: "zh-CN",
-          onSelectRoom: () => undefined,
-          onCreateRoom: () => undefined,
-        }),
-      ),
+      createElement(RoomsSidebar, {
+        rooms: [],
+        selectedRoomId: "",
+        peers: [],
+        locale: "zh-CN",
+        onSelectRoom: () => undefined,
+        onCreateRoom: () => undefined,
+        onOpenSettings: () => undefined,
+      }),
     );
     const newRoomBtnMatch = html.match(/<button[^>]*>[\s\S]*?新建对话[\s\S]*?<\/button>/);
     expect(newRoomBtnMatch).not.toBeNull();
     expect(newRoomBtnMatch![0]).toContain("justify-center");
     expect(newRoomBtnMatch![0]).not.toContain("justify-start");
+    expect(html).toContain('data-slot="search-field"');
+    expect(html).toContain('data-open-settings=""');
+    expect(html).toContain('data-sidebar-scroll=""');
+  });
+
+  it("virtualizes 250 rooms to a bounded window with HeroUI chips and zero tooltips or content-visibility", () => {
+    const rooms: Room[] = Array.from({ length: 250 }, (_, i) =>
+      makeRoom({
+        id: `room-${i}`,
+        title: `Conversation #${i}`,
+        default_cwd: i % 10 === 0 ? undefined : `/repos/project-${i % 8}`,
+        updated_at: 1_000_000 + i,
+        archived: i % 25 === 0,
+      }),
+    );
+    const html = renderToStaticMarkup(
+      createElement(RoomsSidebar, {
+        rooms,
+        selectedRoomId: "room-1",
+        peers: [],
+        locale: "zh-CN",
+        onSelectRoom: () => undefined,
+        onCreateRoom: () => undefined,
+        onCreateRoomInWorkspace: () => undefined,
+        onArchiveRoom: () => undefined,
+        onDeleteRoom: () => undefined,
+        onOpenSettings: () => undefined,
+      }),
+    );
+    const mountedRows = (html.match(/data-room-row=""/g) ?? []).length;
+    expect(mountedRows).toBeGreaterThan(0);
+    expect(mountedRows).toBeLessThanOrEqual(30);
+    expect(html).toContain("data-workspace-group=");
+    expect(html).toContain('data-slot="chip"');
+    expect(html).not.toContain("content-visibility");
+    expect(html).not.toContain("backdrop-blur");
+    expect(html).not.toContain("data-radix-popper");
+    expect(html).not.toContain('data-slot="tooltip');
   });
 
   it("renders only stacked agent avatars (max 5 + +N) in RoomRow row 2 with accessible full list", () => {
@@ -279,21 +313,17 @@ describe("sidebar components (SSR)", () => {
       members: ["human", "chatgpt", "claude", "gemini", "kimi", "grok", "qoder"],
     });
     const html6 = renderToStaticMarkup(
-      createElement(
-        TooltipProvider,
-        null,
-        createElement(RoomRow, {
-          room: sixAgentRoom,
-          active: false,
-          pinned: false,
-          statusTone: "idle",
-          locale: "zh-CN",
-          labels,
-          peerLookup,
-          onSelect: () => undefined,
-          onTogglePin: () => undefined,
-        }),
-      ),
+      createElement(RoomRow, {
+        room: sixAgentRoom,
+        active: false,
+        pinned: false,
+        statusTone: "idle",
+        locale: "zh-CN",
+        labels,
+        peerLookup,
+        onSelect: () => undefined,
+        onTogglePin: () => undefined,
+      }),
     );
 
     const expectedFull = "ChatGPT, Claude, Gemini, Kimi, Grok, Qoder";
@@ -316,28 +346,24 @@ describe("sidebar components (SSR)", () => {
       members: ["chatgpt", "claude", "gemini", "kimi", "grok"],
     });
     const html5 = renderToStaticMarkup(
-      createElement(
-        TooltipProvider,
-        null,
-        createElement(RoomRow, {
-          room: fiveAgentRoom,
-          active: false,
-          pinned: false,
-          statusTone: "idle",
-          locale: "zh-CN",
-          labels,
-          peerLookup,
-          onSelect: () => undefined,
-          onTogglePin: () => undefined,
-        }),
-      ),
+      createElement(RoomRow, {
+        room: fiveAgentRoom,
+        active: false,
+        pinned: false,
+        statusTone: "idle",
+        locale: "zh-CN",
+        labels,
+        peerLookup,
+        onSelect: () => undefined,
+        onTogglePin: () => undefined,
+      }),
     );
     expect(html5).toContain('aria-label="ChatGPT, Claude, Gemini, Kimi, Grok"');
     expect(html5).not.toContain("+1");
     expect(html5).not.toContain("ChatGPT, Claude +3");
   });
 
-  it("renders hover pin, archive, and delete actions while truncating long room titles", () => {
+  it("renders hover pin, archive, and delete actions with native titles while truncating long room titles", () => {
     const labels = getSidebarMessages("zh-CN");
     const longRoom = makeRoom({
       id: "r-long",
@@ -345,30 +371,30 @@ describe("sidebar components (SSR)", () => {
       members: ["chatgpt"],
     });
     const html = renderToStaticMarkup(
-      createElement(
-        TooltipProvider,
-        null,
-        createElement(RoomRow, {
-          room: longRoom,
-          active: false,
-          pinned: false,
-          statusTone: "idle",
-          locale: "zh-CN",
-          labels,
-          peerLookup: new Map(),
-          onSelect: () => undefined,
-          onTogglePin: () => undefined,
-          onToggleArchive: () => undefined,
-          onRequestDelete: () => undefined,
-        }),
-      ),
+      createElement(RoomRow, {
+        room: longRoom,
+        active: false,
+        pinned: false,
+        statusTone: "idle",
+        locale: "zh-CN",
+        labels,
+        peerLookup: new Map(),
+        onSelect: () => undefined,
+        onTogglePin: () => undefined,
+        onToggleArchive: () => undefined,
+        onRequestDelete: () => undefined,
+      }),
     );
     expect(html).toContain("truncate");
     expect(html).toContain('data-room-action="pin"');
     expect(html).toContain('data-room-action="archive"');
     expect(html).toContain('data-room-action="delete"');
+    expect(html).toContain(`title="${labels.pinRoom}"`);
+    expect(html).toContain(`title="${labels.archiveRoom}"`);
+    expect(html).toContain(`title="${labels.deleteRoom}"`);
     expect(html).toContain("group-hover:opacity-100");
     expect(html).not.toContain("content-visibility");
+    expect(html).not.toContain("backdrop-blur");
     expect(html).not.toContain("group-hover:pr-[74px]");
   });
 });
