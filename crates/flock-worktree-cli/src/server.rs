@@ -47,6 +47,8 @@ struct ErrorResponse {
 
 #[derive(Debug, Deserialize)]
 struct InspectPayload {
+    #[serde(default)]
+    summary: bool,
     path: PathBuf,
     #[serde(flatten)]
     guard: CheckoutGuard,
@@ -56,9 +58,13 @@ struct InspectPayload {
 
 #[derive(Debug, Deserialize)]
 struct MergePayload {
+    #[serde(flatten)]
+    guard: CheckoutGuard,
     path: PathBuf,
     #[serde(default)]
     target_branch: Option<String>,
+    #[serde(default)]
+    use_default_target: bool,
     #[serde(default)]
     strategy: Option<String>,
 }
@@ -166,14 +172,25 @@ async fn health() -> impl IntoResponse {
     })
 }
 
-async fn handle_create(Json(req): Json<CreateWorktreeRequest>) -> Response {
+#[derive(Deserialize)]
+struct CreatePayload {
+    #[serde(flatten)]
+    request: CreateWorktreeRequest,
+    managed_id: Option<String>,
+}
+
+async fn handle_create(Json(payload): Json<CreatePayload>) -> Response {
     #[derive(Serialize)]
     struct Created {
         #[serde(flatten)]
         info: flock_worktree::WorktreeInfo,
         head_oid: String,
     }
-    match tokio::task::spawn_blocking(move || git::create_with_head(&req)).await {
+    match tokio::task::spawn_blocking(move || {
+        git::create_managed(&payload.request, payload.managed_id)
+    })
+    .await
+    {
         Ok(Ok((info, head_oid))) => Json(Created { info, head_oid }).into_response(),
         Ok(Err(err)) => worktree_error_response(err),
         Err(err) => internal_error_response(err.into()),
@@ -185,8 +202,14 @@ async fn handle_inspect(Json(payload): Json<InspectPayload>) -> Response {
         if payload.guard.expected_repo_root.is_some()
             || payload.guard.expected_branch.is_some()
             || payload.guard.expected_head_oid.is_some()
+            || payload.guard.expected_managed_id.is_some()
         {
-            git::inspect_registered(&payload.path, payload.base_ref.as_deref(), &payload.guard)
+            git::inspect_registered_mode(
+                &payload.path,
+                payload.base_ref.as_deref(),
+                &payload.guard,
+                payload.summary,
+            )
         } else {
             flock_worktree::inspect_worktree(&payload.path, payload.base_ref.as_deref())
         }
@@ -200,25 +223,18 @@ async fn handle_inspect(Json(payload): Json<InspectPayload>) -> Response {
 }
 
 async fn handle_merge(Json(payload): Json<MergePayload>) -> Response {
-    let target = payload
-        .target_branch
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let Some(target_branch) = target else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(ErrorResponse {
-                error: "target_branch is required".to_string(),
-                kind: "invalid_ref",
-            }),
-        )
-            .into_response();
-    };
     let strategy = payload.strategy.unwrap_or_else(|| "merge".to_string());
     match tokio::task::spawn_blocking(move || {
-        merge_with_strategy(&payload.path, &target_branch, &strategy)
+        merge_with_strategy(
+            &payload.path,
+            if payload.use_default_target {
+                None
+            } else {
+                Some(payload.target_branch.as_deref().unwrap_or_default())
+            },
+            &strategy,
+            &payload.guard,
+        )
     })
     .await
     {

@@ -2,7 +2,7 @@ mod merge;
 mod registry;
 mod server;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use flock_worktree::{
     CreateWorktreeRequest, WorktreeArtifactMode, WorktreeRemoveResult,
@@ -274,17 +274,17 @@ async fn main() -> Result<()> {
         } => {
             let reg_path = registry_path()?;
             let reg = Registry::load_from(&reg_path)?;
-            let (wt_path, default_target) = match reg.resolve(&target_worktree, repo.as_deref()) {
-                Ok(entry) => (entry.info.path.clone(), Some(entry.info.base_ref.clone())),
+            let (wt_path, guard) = match reg.resolve(&target_worktree, repo.as_deref()) {
+                Ok(entry) => (
+                    entry.info.path.clone(),
+                    CheckoutGuard::registered(&entry.info, None),
+                ),
                 Err(_) if PathBuf::from(&target_worktree).exists() => {
-                    (PathBuf::from(&target_worktree), None)
+                    (PathBuf::from(&target_worktree), CheckoutGuard::default())
                 }
                 Err(err) => return Err(err),
             };
-            let into_branch = target
-                .or(default_target)
-                .context("specify --target <branch> when worktree has no recorded base_ref")?;
-            let res = merge_with_strategy(&wt_path, &into_branch, strategy.as_str())?;
+            let res = merge_with_strategy(&wt_path, target.as_deref(), strategy.as_str(), &guard)?;
             if json {
                 print_json(&res)?;
             } else {

@@ -7,6 +7,7 @@ import { useModuleActive } from "../../modules";
 import { getComposerMessages, type ComposerLocale } from "./messages";
 import {
   buildTargetRoutes,
+  suggestedWorktreeName,
   clearAtMentions,
   collectWorkspaceCandidates,
   getAtAutocompleteTokenAtCursor,
@@ -285,7 +286,7 @@ export function RoomComposer({
     setActionError(null);
     try {
       const result = await onCreateWorktree({
-        name: strategy.title?.trim() || `${room.title}-${peerId}`,
+        name: suggestedWorktreeName(strategy.title?.trim() || room.title, peerId, room.id),
         room_id: room.id,
         peer_id: peerId,
         cwd: strategy.cwd?.trim() || undefined,

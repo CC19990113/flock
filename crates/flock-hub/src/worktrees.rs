@@ -227,69 +227,17 @@ where
     })
 }
 
-pub(crate) async fn sidecar_create_worktree(
-    state: &Arc<HubState>,
-    req: &CreateWorktreeRequest,
-) -> Result<SidecarWorktreeInfo> {
-    sidecar_post_raw(state, "/worktrees/create", req)
-        .await
-        .map_err(SidecarCallError::into_flock)
-}
-
-pub(crate) async fn sidecar_inspect_worktree(
-    state: &Arc<HubState>,
-    path: &str,
-    base_ref: Option<&str>,
-) -> Result<SidecarWorktreeInspect> {
-    #[derive(Serialize)]
-    struct InspectPayload<'a> {
-        path: &'a str,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        base_ref: Option<&'a str>,
-    }
-    sidecar_post_raw(
-        state,
-        "/worktrees/inspect",
-        &InspectPayload { path, base_ref },
-    )
-    .await
-    .map_err(SidecarCallError::into_flock)
-}
-
-pub(crate) async fn sidecar_merge_worktree(
-    state: &Arc<HubState>,
-    path: &str,
-    into_branch: &str,
-    ff_only: bool,
-) -> Result<SidecarWorktreeMergeResult> {
-    #[derive(Serialize)]
-    struct MergePayload<'a> {
-        path: &'a str,
-        target_branch: &'a str,
-        strategy: &'a str,
-    }
-    sidecar_post_raw(
-        state,
-        "/worktrees/merge",
-        &MergePayload {
-            path,
-            target_branch: into_branch,
-            strategy: if ff_only { "ff" } else { "merge" },
-        },
-    )
-    .await
-    .map_err(SidecarCallError::into_flock)
-}
-
-async fn inspect_for_removal(
+async fn inspect_checkout(
     state: &Arc<HubState>,
     record: &WorktreeRecord,
+    summary: bool,
 ) -> std::result::Result<SidecarWorktreeInspect, SidecarCallError> {
     let inspect: SidecarWorktreeInspect = sidecar_post_raw(
         state,
         "/worktrees/inspect",
         &json!({
             "path":record.path, "base_ref":record.base_ref,
+            "summary":summary, "expected_managed_id":record.id,
             "expected_repo_root":record.repo_root, "expected_branch":record.branch,
         }),
     )
@@ -318,6 +266,7 @@ async fn remove_at_head(
         &json!({
             "path":record.path, "expected_repo_root":record.repo_root,
             "expected_branch":record.branch, "expected_head_oid":head,
+            "expected_managed_id":record.id,
             "force":force, "keep_branch":keep_branch,
         }),
     )
@@ -333,10 +282,10 @@ async fn remove_at_head(
     Ok(result)
 }
 
-pub(crate) fn record_from_sidecar_info(info: SidecarWorktreeInfo) -> WorktreeRecord {
+fn record_from_sidecar_info(id: String, info: SidecarWorktreeInfo) -> WorktreeRecord {
     let trim_opt = |s: Option<String>| s.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
     WorktreeRecord {
-        id: format!("wt-{}", uuid::Uuid::new_v4()),
+        id,
         repo_root: info.repo_root,
         name: info.name,
         path: info.path,
@@ -426,6 +375,34 @@ pub async fn create_worktree_for_repo(
     state: &Arc<HubState>,
     req: CreateWorktreeRequest,
 ) -> Result<WorktreeStatusView> {
+    create_for_member(state, req, None).await
+}
+
+pub(crate) async fn create_for_member(
+    state: &Arc<HubState>,
+    req: CreateWorktreeRequest,
+    peer_id: Option<String>,
+) -> Result<WorktreeStatusView> {
+    let _member_guard = if peer_id.is_some() {
+        Some(state.worktree_gate.read().await)
+    } else {
+        None
+    };
+    if let Some(peer) = &peer_id {
+        let room = req
+            .room_id
+            .as_deref()
+            .ok_or_else(|| FlockError::InvalidRequest("room_id required with peer_id".into()))?;
+        if !state
+            .store
+            .get_room(room)?
+            .is_some_and(|r| r.members.contains(peer))
+        {
+            return Err(FlockError::InvalidRequest(
+                "peer_id must identify a member of room_id".into(),
+            ));
+        }
+    }
     let root = normalize_repo_filter(Some(&req.repo_root))?.expect("required repo_root");
     if state
         .store
@@ -437,11 +414,20 @@ pub async fn create_worktree_for_repo(
             req.name
         )));
     }
-    let info = sidecar_create_worktree(state, &req).await?;
+    let id = format!("wt-{}", uuid::Uuid::new_v4());
+    let mut payload =
+        serde_json::to_value(&req).map_err(|err| FlockError::Internal(err.to_string()))?;
+    payload["managed_id"] = json!(id);
+    let info: SidecarWorktreeInfo = sidecar_post_raw(state, "/worktrees/create", &payload)
+        .await
+        .map_err(SidecarCallError::into_flock)?;
     let mut head = info.head_oid.clone();
-    let record = record_from_sidecar_info(info);
+    let record = record_from_sidecar_info(id, info);
     let registered = async {
-        let view = inspect_record_status(state, record.clone()).await?;
+        let inspect = inspect_checkout(state, &record, true)
+            .await
+            .map_err(SidecarCallError::into_flock)?;
+        let view = status_view(record.clone(), inspect);
         if !view.exists
             || view.current_branch.as_ref() != Some(&record.branch)
             || view.head_oid.is_none()
@@ -454,7 +440,9 @@ pub async fn create_worktree_for_repo(
             ));
         }
         head = view.head_oid.clone();
-        state.store.upsert_worktree(&record)?;
+        state
+            .store
+            .upsert_worktree_for_peer(&record, peer_id.as_deref())?;
         Ok(view)
     }
     .await;
@@ -477,7 +465,33 @@ pub async fn create_worktree_for_repo(
     }
 }
 
-fn normalize_repo_filter(raw: Option<&str>) -> Result<Option<String>> {
+pub(crate) async fn rollback_creation(
+    state: &Arc<HubState>,
+    record: &WorktreeRecord,
+    original_head: &str,
+) -> Result<()> {
+    remove_at_head(state, record, original_head, false, false)
+        .await
+        .map_err(SidecarCallError::into_flock)?;
+    state.store.delete_worktree(&record.id)?;
+    Ok(())
+}
+
+pub(crate) async fn linked_record(state: &Arc<HubState>, id: &str) -> Result<WorktreeRecord> {
+    let record = state
+        .store
+        .get_worktree(id)?
+        .ok_or_else(|| FlockError::NotFound(format!("unknown worktree '{id}'")))?;
+    let view = inspect_checkout(state, &record, true)
+        .await
+        .map_err(SidecarCallError::into_flock)?;
+    if !view.exists {
+        return Err(FlockError::NotFound(format!("missing worktree '{id}'")));
+    }
+    Ok(record)
+}
+
+pub(crate) fn normalize_repo_filter(raw: Option<&str>) -> Result<Option<String>> {
     let Some(raw) = raw else {
         return Ok(None);
     };
@@ -520,10 +534,20 @@ pub async fn list_worktrees_route(
     Ok(Json(json!({ "worktrees": views })))
 }
 
+#[derive(Deserialize)]
+pub struct CreateWorktreeBody {
+    #[serde(flatten)]
+    pub request: CreateWorktreeRequest,
+    pub peer_id: Option<String>,
+}
+
 pub async fn create_worktree_route(
     State(state): State<Arc<HubState>>,
     Extension(role): Extension<AuthRole>,
-    Json(req): Json<CreateWorktreeRequest>,
+    Json(CreateWorktreeBody {
+        request: req,
+        peer_id,
+    }): Json<CreateWorktreeBody>,
 ) -> ApiResult<WorktreeStatusView> {
     require_local_worktree_role(role)?;
     if req.repo_root.trim().is_empty() {
@@ -531,7 +555,7 @@ pub async fn create_worktree_route(
             "repo_root cannot be empty".to_string(),
         )));
     }
-    Ok(Json(create_worktree_for_repo(&state, req).await?))
+    Ok(Json(create_for_member(&state, req, peer_id).await?))
 }
 
 pub async fn get_worktree_route(
@@ -561,21 +585,47 @@ pub async fn merge_worktree_route(
     require_local_worktree_role(role)?;
     state.modules.require_endpoint(ModuleId::Worktree).await?;
     let record = resolve_worktree_record(&state, &id_or_name, q.repo_root.as_deref()).await?;
-    let into_branch = req.into_branch.unwrap_or(record.base_ref);
-    if into_branch.trim().is_empty() {
-        return Err(HubHttpError(FlockError::InvalidRequest(
-            "merge target cannot be empty".to_string(),
-        )));
+    Ok(Json(merge_record(&state, record, req).await?))
+}
+
+pub(crate) async fn merge_record(
+    state: &Arc<HubState>,
+    record: WorktreeRecord,
+    req: WorktreeMergeRequest,
+) -> Result<WorktreeMergeResult> {
+    let _guard = state.worktree_gate.write().await;
+    if req
+        .into_branch
+        .as_deref()
+        .is_some_and(|name| name.trim().is_empty())
+    {
+        return Err(FlockError::InvalidRequest(
+            "merge target cannot be empty".into(),
+        ));
     }
-    let merged = sidecar_merge_worktree(&state, &record.path, &into_branch, req.ff_only).await?;
+    let merged: SidecarWorktreeMergeResult = sidecar_post_raw(
+        state,
+        "/worktrees/merge",
+        &json!({
+            "path": record.path, "expected_repo_root": record.repo_root,
+            "expected_branch": record.branch, "expected_managed_id": record.id,
+            // Older sidecars require a target string. New ones can resolve the
+            // recorded local merge target independently of the starting ref.
+            "use_default_target": req.into_branch.is_none(),
+            "target_branch": req.into_branch.as_deref().unwrap_or(&record.base_ref),
+            "strategy": if req.ff_only { "ff" } else { "merge" },
+        }),
+    )
+    .await
+    .map_err(SidecarCallError::into_flock)?;
     state.store.touch_worktree(&record.id, now_unix_ms())?;
-    Ok(Json(WorktreeMergeResult {
+    Ok(WorktreeMergeResult {
         id: record.id,
         merged: merged.merged,
         into_branch: merged.into_branch,
         head_oid: merged.head_oid,
         message: merged.message,
-    }))
+    })
 }
 
 pub async fn delete_worktree_route(
@@ -614,49 +664,36 @@ pub async fn delete_worktree_route(
     }
 }
 
-// A deleted repository leaves no Git metadata to inspect. Only explicit
-// force may remove a checkout whose gitfile still points to that repository.
-fn remove_orphan(path: &FsPath, root: &FsPath) -> std::io::Result<()> {
-    let marker = path.join(".git");
-    let admin = root.join(".git/worktrees");
-    if !parent_repo_missing(root)
-        || !path.symlink_metadata()?.is_dir()
-        || FsPath::new(&strip_windows_verbatim_prefix(
-            &std::fs::canonicalize(path)?.to_string_lossy(),
-        )) != path
-        || !marker.symlink_metadata()?.is_file()
-        || !std::fs::read_to_string(&marker)?
-            .trim_end()
-            .strip_prefix("gitdir: ")
-            .is_some_and(|p| FsPath::new(p).parent() == Some(&admin))
-    {
-        return Err(std::io::Error::other(
-            "orphaned checkout no longer matches registration",
-        ));
-    }
-    std::fs::remove_dir_all(path)
-}
-
 pub(crate) async fn remove_registered(
     state: &Arc<HubState>,
     record: &WorktreeRecord,
     force: bool,
     keep_branch: bool,
 ) -> std::result::Result<Value, SidecarCallError> {
+    let _guard = state.worktree_gate.write().await;
+    if !force
+        && let Some(reason) = state
+            .store
+            .worktree_in_use(record)
+            .map_err(SidecarCallError::Flock)?
+    {
+        return Err(SidecarCallError::Flock(FlockError::InvalidRequest(
+            format!("worktree in use: {reason}"),
+        )));
+    }
     let root = PathBuf::from(&record.repo_root);
-    let inspect = match inspect_for_removal(state, record).await {
-        Ok(inspect) => inspect,
-        Err(SidecarCallError::Changed(_)) if force && parent_repo_missing(&root) => {
-            let path = PathBuf::from(&record.path);
-            let repo = root.clone();
-            tokio::task::spawn_blocking(move || remove_orphan(&path, &repo))
-                .await
-                .map_err(|e| SidecarCallError::Flock(FlockError::Internal(e.to_string())))?
-                .map_err(|e| SidecarCallError::Changed(e.to_string()))?;
-            SidecarWorktreeInspect::default()
-        }
-        Err(err) => return Err(err),
-    };
+    if force && parent_repo_missing(&root) && FsPath::new(&record.path).symlink_metadata().is_ok() {
+        // A gitfile alone cannot establish ownership after losing the parent.
+        state
+            .store
+            .delete_worktree(&record.id)
+            .map_err(SidecarCallError::Flock)?;
+        return Ok(json!({
+            "removed":false, "record_removed":true, "id":record.id, "path":record.path,
+            "branch":record.branch, "branch_deleted":false,
+        }));
+    }
+    let inspect = inspect_checkout(state, record, true).await?;
     let branch_deleted = if inspect.exists {
         remove_at_head(
             state,
@@ -715,8 +752,20 @@ pub(crate) async fn gc_registered(
     };
     let mut repos_to_prune = BTreeSet::new();
 
-    for record in records {
-        let view = match inspect_for_removal(state, &record).await {
+    for candidate in records {
+        let _guard = state.worktree_gate.write().await;
+        let Some(record) = state.store.get_worktree(&candidate.id)? else {
+            continue;
+        };
+        if let Some(reason) = state.store.worktree_in_use(&record)? {
+            result.skipped.push(WorktreeGcSkipped {
+                id: record.id,
+                path: record.path,
+                reason: reason.into(),
+            });
+            continue;
+        }
+        let view = match inspect_checkout(state, &record, true).await {
             Ok(view) => view,
             Err(err) => {
                 result.skipped.push(WorktreeGcSkipped {
@@ -728,18 +777,17 @@ pub(crate) async fn gc_registered(
             }
         };
         let ttl = req.ttl_secs.or(record.ttl_secs);
-        let expired = ttl.is_some_and(|seconds| {
-            now >= record.created_at && now.saturating_sub(record.created_at) as u64 >= seconds
-        });
+        let expired = now >= record.created_at
+            && now.saturating_sub(record.created_at) as u64 >= ttl.unwrap_or(24 * 3600);
         let reason = if !view.exists {
             None
         } else if view.dirty {
             Some("dirty")
-        } else if !view.is_merged && req.merged_only {
+        } else if !view.is_merged && (req.merged_only || ttl.is_none()) {
             Some("unmerged")
         } else if !view.is_merged && !expired {
             Some("unmerged and not expired")
-        } else if req.merged_only && ttl.is_some() && !expired {
+        } else if !expired {
             Some("ttl not expired")
         } else {
             None
@@ -776,9 +824,11 @@ pub(crate) async fn gc_registered(
             }
         }
         result.removed.push(record.id);
-        result.freed_estimated_bytes = result
-            .freed_estimated_bytes
-            .saturating_add(view.disk.physical_bytes);
+        if matches!(record.cow_backend, WorktreeCowBackend::FallbackCopy) {
+            result.freed_estimated_bytes = result
+                .freed_estimated_bytes
+                .saturating_add(view.disk.physical_bytes);
+        }
     }
 
     for repo_root in repos_to_prune {
@@ -800,7 +850,7 @@ fn stale_missing_status_view(record: WorktreeRecord) -> WorktreeStatusView {
     status_view(record, SidecarWorktreeInspect::default())
 }
 
-async fn inspect_record_status(
+pub(crate) async fn inspect_record_status(
     state: &Arc<HubState>,
     record: WorktreeRecord,
 ) -> Result<WorktreeStatusView> {
@@ -815,34 +865,31 @@ async fn inspect_record_status(
     if !repo_exists {
         return Ok(stale_missing_status_view(record));
     }
-    match sidecar_inspect_worktree(state, &record.path, Some(record.base_ref.as_str())).await {
+    match inspect_checkout(state, &record, false).await {
         Ok(inspect) => Ok(status_view(record, inspect)),
         Err(_) if parent_repo_missing(&repo_root) => Ok(stale_missing_status_view(record)),
-        Err(err) => Err(err),
+        Err(err) => Err(err.into_flock()),
     }
 }
 
-async fn inspect_records(
+pub(crate) async fn inspect_records(
     state: &Arc<HubState>,
     records: Vec<WorktreeRecord>,
 ) -> Result<Vec<WorktreeStatusView>> {
     let mut views = Vec::with_capacity(records.len());
     for record in records {
-        let view =
-            match sidecar_inspect_worktree(state, &record.path, Some(record.base_ref.as_str()))
-                .await
-            {
-                Ok(inspect) => status_view(record, inspect),
-                Err(err) => {
-                    tracing::warn!(
-                        worktree_id = %record.id,
-                        path = %record.path,
-                        error = %err,
-                        "failed to inspect worktree, treating it as missing"
-                    );
-                    stale_missing_status_view(record)
-                }
-            };
+        let view = match inspect_checkout(state, &record, true).await {
+            Ok(inspect) => status_view(record, inspect),
+            Err(err) => {
+                tracing::warn!(
+                    worktree_id = %record.id,
+                    path = %record.path,
+                    error = %err.into_flock(),
+                    "failed to inspect worktree, treating it as missing"
+                );
+                stale_missing_status_view(record)
+            }
+        };
         views.push(view);
     }
     Ok(views)
@@ -926,19 +973,22 @@ mod tests {
         let err = create_worktree_route(
             State(Arc::clone(&state)),
             Extension(AuthRole::Admin),
-            Json(CreateWorktreeRequest {
-                repo_root: dir.path().to_string_lossy().into_owned(),
-                name: "demo".into(),
-                branch: None,
-                base_ref: None,
-                path: None,
-                sparse_paths: vec![],
-                artifact_mode: None,
-                no_artifacts: false,
-                ttl_secs: None,
-                room_id: None,
-                goal_id: None,
-                session_id: None,
+            Json(CreateWorktreeBody {
+                peer_id: None,
+                request: CreateWorktreeRequest {
+                    repo_root: dir.path().to_string_lossy().into_owned(),
+                    name: "demo".into(),
+                    branch: None,
+                    base_ref: None,
+                    path: None,
+                    sparse_paths: vec![],
+                    artifact_mode: None,
+                    no_artifacts: false,
+                    ttl_secs: None,
+                    room_id: None,
+                    goal_id: None,
+                    session_id: None,
+                },
             }),
         )
         .await
@@ -970,6 +1020,7 @@ mod tests {
         let wt_path = dir.path().join("wt-demo");
         std::fs::create_dir_all(&bin_dir).unwrap();
         std::fs::create_dir_all(&wt_path).unwrap();
+        std::fs::create_dir(dir.path().join(".git")).unwrap();
 
         let mock_bin = bin_dir.join(ModuleId::Worktree.binary_filename());
         let py = r#"#!/usr/bin/env python3
@@ -1072,19 +1123,22 @@ srv.shutdown()
         let Json(created) = create_worktree_route(
             State(Arc::clone(&state)),
             Extension(AuthRole::Admin),
-            Json(CreateWorktreeRequest {
-                repo_root: dir.path().to_string_lossy().into_owned(),
-                name: "demo".into(),
-                branch: Some("feat/demo".into()),
-                base_ref: Some("main".into()),
-                path: Some(wt_path.to_string_lossy().into_owned()),
-                sparse_paths: vec![],
-                artifact_mode: None,
-                no_artifacts: true,
-                ttl_secs: None,
-                room_id: None,
-                goal_id: None,
-                session_id: None,
+            Json(CreateWorktreeBody {
+                peer_id: None,
+                request: CreateWorktreeRequest {
+                    repo_root: dir.path().to_string_lossy().into_owned(),
+                    name: "demo".into(),
+                    branch: Some("feat/demo".into()),
+                    base_ref: Some("main".into()),
+                    path: Some(wt_path.to_string_lossy().into_owned()),
+                    sparse_paths: vec![],
+                    artifact_mode: None,
+                    no_artifacts: true,
+                    ttl_secs: None,
+                    room_id: None,
+                    goal_id: None,
+                    session_id: None,
+                },
             }),
         )
         .await

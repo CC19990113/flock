@@ -40,6 +40,7 @@ export type RoomsPageProps = Omit<LegacyPageProps["rooms"], "liveStreams" | "rec
     name: string;
     branch?: string;
     room_id?: string;
+    peer_id?: string;
   }) => Promise<{ id: string; path: string } | void>;
   onCreateSchedule?: (body: CreateScheduleRequest) => Promise<ScheduledTask | void>;
 };

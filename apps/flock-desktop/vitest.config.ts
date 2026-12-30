@@ -24,6 +24,8 @@ export default defineConfig({
       "src/features/rooms/timeline/v2/timelineV2.test.ts",
       "src/features/schedules/schedules.test.tsx",
       "src/components/RoomsView.schedule.test.tsx",
+      "src/components/RoomsView.chat.test.tsx",
+      "src/features/rooms/composer/composer.test.ts",
     ],
     environment: "node",
     setupFiles: ["./tests/ui/shared/isolate.ts"],

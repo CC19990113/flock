@@ -97,7 +97,7 @@ function roomProps(model: Controller): RoomRouteProps {
     const req: CreateRoomRequest = {
       ...(payload.title?.trim() ? { title: payload.title.trim() } : {}),
       members: payload.members,
-      ...(cwd ? { default_cwd: cwd } : {}),
+      ...(!wt && cwd ? { default_cwd: cwd } : {}),
       ...(wt
         ? {
             create_worktree: {

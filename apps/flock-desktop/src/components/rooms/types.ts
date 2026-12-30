@@ -41,6 +41,7 @@ export type ChatSendRoomMessageRequest = {
 };
 
 export type ChatCreateWorktreeRequest = {
+  peer_id?: string;
   repo_root: string;
   name: string;
   branch?: string;

@@ -691,13 +691,13 @@ flock mcp --help
 
 > 详解 flock_worktree（写时复制 Git 工作区）与 flock_workspace（BLAKE3 跨机隔离沙盒）的用法、配置与安全门禁。
 
-多 Agent 并行改动同一仓库时，Flock 提供两种隔离机制：**本机用 `flock_worktree` 零成本克隆构建产物**，**跨机用 `flock_workspace` 同步带密钥拦截的隔离沙盒**。
+多 Agent 并行改动同一仓库时，Flock 提供两种隔离机制：**本机用 `flock_worktree` 按文件系统能力克隆构建产物**，**跨机用 `flock_workspace` 同步带密钥拦截的隔离沙盒**。
 
 ## 1. 本机写时复制工作区：`flock_worktree`
 
 ### `flock_worktree`
 
-当多个 Agent 并行构建同一个 Rust / Node 项目时，共享 `target` 会争用 Cargo 锁，完整复制又太占磁盘。`flock_worktree` 自动创建关联 Git worktree，并使用 **macOS APFS `clonefile(2)`** 或 **Linux `FICLONE` reflink** 对已有产物做写时复制（不支持时安全回退普通复制）。
+构建产物优先用 **macOS APFS `clonefile(2)`** 或 **Linux `FICLONE`** 克隆，不支持时可能回退为完整复制。要避免 Cargo 构建锁竞争，每个工作区都需要独立的构建目录。若 `CARGO_TARGET_DIR` 指向同一个位置，仍会共享锁。
 
 | 操作 (`operation`) | CLI 等价命令 | 用途 |
 | --- | --- | --- |
@@ -706,7 +706,11 @@ flock mcp --help
 | `status` | `flock worktree status` | 查看改动状态、合并状态与磁盘占用口径 |
 | `merge` | `flock worktree merge` | 将已提交改动合入目标分支（支持 `ff_only`） |
 | `remove` | `flock worktree remove` | 移除工作区（`keep_branch` / `force`） |
-| `gc` | `flock worktree gc` | 预览（`dry_run=true`）或批量清理过期/已合并工作区 |
+| `gc` | `flock worktree gc` | 预览（`dry_run=true`）或批量回收符合条件的工作区 |
+
+创建房间工作区时，绑定的路径优先于 `default_cwd`。单独创建工作区时，传入 `room_id` 和正式 `peer_id` 可为某个成员指定独立目录。`list` 展示创建时的磁盘快照，`status` 重新计量。
+
+清理前请先指定 `repo_root` 并启用 `dry_run`。默认保留已合并的工作区至少 24 小时，显式 TTL 会覆盖这个时长。未合并的工作区仅在显式 TTL 到期且未设置 `merged_only` 时回收，分支仍会保留。活跃房间、运行中的任务与忙碌会话等会阻止回收。
 
 ### 仓库级配置文件 `.flock-worktree.toml`
 
@@ -1698,7 +1702,7 @@ Isolate parallel agents locally with **`flock_worktree`** and across paired mach
 
 ### `flock_worktree`
 
-Clones build artifacts via **macOS APFS `clonefile(2)`** or **Linux `FICLONE` reflink** (safely falling back to copy when unsupported) so parallel agents never contend on Cargo/build locks.
+Build artifacts can be cloned via **macOS APFS `clonefile(2)`** or **Linux `FICLONE` reflink**. Unsupported volumes can fall back to full copies. To avoid Cargo lock contention, each build must use its own target directory. A shared `CARGO_TARGET_DIR` still shares a lock.
 
 | `operation` | CLI equivalent | Purpose |
 | --- | --- | --- |
@@ -1708,6 +1712,10 @@ Clones build artifacts via **macOS APFS `clonefile(2)`** or **Linux `FICLONE` re
 | `merge` | `flock worktree merge` | Merge committed changes (supports `ff_only`) |
 | `remove` | `flock worktree remove` | Remove worktree (`keep_branch` / `force`) |
 | `gc` | `flock worktree gc` | Preview (`dry_run=true`) or bulk-prune expired worktrees |
+
+A bound worktree takes priority over the room’s `default_cwd`. Pass `room_id` and a canonical `peer_id` when creating a checkout for one member. List views show a disk snapshot from creation. Use `status` for a fresh measurement.
+
+Preview with `repo_root` and `dry_run`. Merged worktrees have a 24-hour default retention period. An explicit TTL overrides it. An unmerged checkout needs an explicit expired TTL and `merged_only=false`. Its branch survives. Active rooms, running tasks and busy sessions can block collection.
 
 ### Repository Config `.flock-worktree.toml`
 

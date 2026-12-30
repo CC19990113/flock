@@ -173,13 +173,15 @@ fn cli_lifecycle_create_list_status_merge_rm_and_gc() {
     assert_eq!(merged["into_branch"], "main");
     assert!(repo.join("a.txt").exists());
 
-    // gc dry-run should detect clean merged worktree
+    // Explicit zero retention makes a just-merged checkout eligible.
     let (code, stdout, stderr) = run_cli(
         &wt_home,
         &[
             "gc",
             "--repo",
             repo.to_str().unwrap(),
+            "--ttl-secs",
+            "0",
             "--dry-run",
             "--json",
         ],
@@ -545,7 +547,7 @@ fn gc_only_collects_registered_checkouts_and_repairs_missing_entries() {
     let (code, _, err) = run_cli(&home, &["gc", "--json"]);
     assert_eq!(code, 0, "{err}");
     assert!(tmp.path().join("other").exists());
-    assert!(!tmp.path().join("recent").exists());
+    assert!(tmp.path().join("recent").exists());
     assert!(!tmp.path().join("ahead").exists());
     assert!(
         Command::new("git")
@@ -555,6 +557,13 @@ fn gc_only_collects_registered_checkouts_and_repairs_missing_entries() {
             .unwrap()
             .success()
     );
+    let (_, out, _) = run_cli(&home, &["list", "--json"]);
+    let remaining: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(remaining.as_array().unwrap().len(), 1);
+    assert!(out.contains("recent"));
+    let (code, _, err) = run_cli(&home, &["gc", "--ttl-secs", "0", "--json"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(!tmp.path().join("recent").exists());
     let (_, out, _) = run_cli(&home, &["list", "--json"]);
     assert_eq!(serde_json::from_str::<Value>(&out).unwrap(), json!([]));
 }

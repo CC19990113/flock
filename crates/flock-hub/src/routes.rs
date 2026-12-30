@@ -25,7 +25,7 @@ use flock_core::{
     ResolveRoomApprovalRequest, Room, RoomApproval, RoomApprovalStatus, RoomDeletedPayload,
     RoomTokenUsageSummary, RunState, SendMessageRequest, SendMessageResponse, SessionFilter, SessionGraphSetupResponse,
     SessionGraphSourceDiscovery, SessionGraphSyncRequest, SleepStatusPayload, StatusResponse,
-    UpdateRoomRequest, WorkRecordStep, WorkStepKind, WorktreeRecord, WsUiEvent,
+    UpdateRoomRequest, WorkRecordStep, WorkStepKind, WsUiEvent,
     read_daemon_log_tail_at,
 };
 use flock_sessiongraph::{
@@ -355,16 +355,6 @@ fn canonicalize_room_peer_models(
     Ok(normalized)
 }
 
-async fn create_worktree_inline(
-    state: &Arc<HubState>,
-    req: flock_core::CreateWorktreeRequest,
-) -> flock_core::Result<WorktreeRecord> {
-    let info = crate::worktrees::sidecar_create_worktree(state, &req).await?;
-    let record = crate::worktrees::record_from_sidecar_info(info);
-    state.store.upsert_worktree(&record)?;
-    Ok(record)
-}
-
 pub async fn create_room(
     State(state): State<Arc<HubState>>,
     Json(req): Json<CreateRoomRequest>,
@@ -377,58 +367,51 @@ pub async fn create_room(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_string);
-    let mut inline_worktree = if let Some(worktree_req) = req.create_worktree {
-        Some(create_worktree_inline(&state, worktree_req).await?)
+    if req.create_worktree.is_some() && requested_worktree_id.is_some() {
+        return Err(
+            FlockError::InvalidRequest("choose create_worktree or worktree_id".into()).into(),
+        );
+    }
+    // Clones may run concurrently. Prevent a collection between publication and binding.
+    let _guard = if req.create_worktree.is_some() || requested_worktree_id.is_some() {
+        Some(state.worktree_gate.read().await)
     } else {
         None
     };
-    let linked_worktree = if inline_worktree.is_none() {
-        requested_worktree_id
-            .as_deref()
-            .map(|id| {
-                state
-                    .store
-                    .get_worktree(id)?
-                    .ok_or_else(|| FlockError::NotFound(format!("unknown worktree '{id}'")))
-            })
-            .transpose()?
+    let mut original_head = None;
+    let workspace = if let Some(request) = req.create_worktree {
+        let view = crate::worktrees::create_worktree_for_repo(&state, request).await?;
+        original_head = view.head_oid;
+        Some(view.record)
+    } else if let Some(id) = requested_worktree_id {
+        Some(crate::worktrees::linked_record(&state, &id).await?)
     } else {
         None
     };
-    let worktree_id = inline_worktree
+    let worktree_id = workspace.as_ref().map(|record| record.id.as_str());
+    let default_cwd = workspace
         .as_ref()
-        .map(|record| record.id.clone())
-        .or(requested_worktree_id);
-    let default_cwd = req
-        .default_cwd
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
-        .or_else(|| inline_worktree.as_ref().map(|record| record.path.clone()));
-    let mut room = state.store.create_room(
-        req.title.as_deref(),
-        &members,
-        default_cwd.as_deref(),
-        worktree_id.as_deref(),
-    )?;
+        .map(|record| record.path.as_str())
+        .or(req.default_cwd.as_deref());
+    let mut room =
+        match state
+            .store
+            .create_room(req.title.as_deref(), &members, default_cwd, worktree_id)
+        {
+            Ok(room) => room,
+            Err(err) => {
+                if let (Some(head), Some(record)) = (original_head, workspace) {
+                    crate::worktrees::rollback_creation(&state, &record, &head).await?;
+                }
+                return Err(err.into());
+            }
+        };
     if !peer_models.is_empty() {
         room = state
             .store
             .set_room_peer_models(&room.id, &peer_models)?
             .ok_or_else(|| FlockError::NotFound(format!("unknown room '{}'", room.id)))?;
     }
-    if let Some(record) = inline_worktree.as_mut() {
-        record.room_id = Some(room.id.clone());
-        state.store.upsert_worktree(record)?;
-    } else if let Some(mut record) = linked_worktree {
-        record.room_id = Some(room.id.clone());
-        state.store.upsert_worktree(&record)?;
-    }
-    room = state
-        .store
-        .get_room(&room.id)?
-        .ok_or_else(|| FlockError::NotFound(format!("unknown room '{}'", room.id)))?;
     state.broadcast_ui(WsUiEvent::RoomUpdated(room.clone()));
     Ok(Json(room))
 }
@@ -438,6 +421,7 @@ pub async fn update_room(
     State(state): State<Arc<HubState>>,
     Json(req): Json<UpdateRoomRequest>,
 ) -> ApiResult<Room> {
+    let _guard = state.worktree_gate.write().await;
     let existing_room = state
         .store
         .get_room(&id)?
@@ -473,13 +457,25 @@ pub async fn update_room(
     } else {
         None
     };
-    let next_default_cwd = match &req.default_cwd {
-        Some(value) => Some(value.trim()).filter(|v| !v.is_empty()),
-        None => existing_room.default_cwd.as_deref(),
-    };
     let next_worktree_id = match &req.worktree_id {
         Some(value) => Some(value.trim()).filter(|v| !v.is_empty()),
         None => existing_room.worktree_id.as_deref(),
+    };
+    let binding_changed = next_worktree_id != existing_room.worktree_id.as_deref();
+    let linked = if let Some(id) = next_worktree_id {
+        if binding_changed || req.worktree_id.is_some() {
+            Some(crate::worktrees::linked_record(&state, id).await?)
+        } else {
+            state.store.get_worktree(id)?
+        }
+    } else {
+        None
+    };
+    let next_default_cwd = match (&linked, &req.default_cwd) {
+        (Some(record), _) => Some(record.path.as_str()),
+        (_, Some(value)) => Some(value.trim()).filter(|v| !v.is_empty()),
+        _ if binding_changed => None,
+        _ => existing_room.default_cwd.as_deref(),
     };
     state
         .store
@@ -519,6 +515,7 @@ pub async fn delete_room(
     Path(id): Path<String>,
     State(state): State<Arc<HubState>>,
 ) -> ApiResult<Value> {
+    let _guard = state.worktree_gate.write().await;
     let deleted = state.store.delete_room(&id)?;
     if !deleted {
         return Err(FlockError::NotFound(format!("unknown room '{id}'")).into());

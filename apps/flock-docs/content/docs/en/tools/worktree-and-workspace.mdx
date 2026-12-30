@@ -9,7 +9,7 @@ Isolate parallel agents locally with **`flock_worktree`** and across paired mach
 
 <ToolBadge name="flock_worktree" badge="Added on master" />
 
-Clones build artifacts via **macOS APFS `clonefile(2)`** or **Linux `FICLONE` reflink** (safely falling back to copy when unsupported) so parallel agents never contend on Cargo/build locks.
+Build artifacts can be cloned via **macOS APFS `clonefile(2)`** or **Linux `FICLONE` reflink**. Unsupported volumes can fall back to full copies. To avoid Cargo lock contention, each build must use its own target directory. A shared `CARGO_TARGET_DIR` still shares a lock.
 
 | `operation` | CLI equivalent | Purpose |
 | --- | --- | --- |
@@ -19,6 +19,10 @@ Clones build artifacts via **macOS APFS `clonefile(2)`** or **Linux `FICLONE` re
 | `merge` | `flock worktree merge` | Merge committed changes (supports `ff_only`) |
 | `remove` | `flock worktree remove` | Remove worktree (`keep_branch` / `force`) |
 | `gc` | `flock worktree gc` | Preview (`dry_run=true`) or bulk-prune expired worktrees |
+
+A bound worktree takes priority over the room’s `default_cwd`. Pass `room_id` and a canonical `peer_id` when creating a checkout for one member. List views show a disk snapshot from creation. Use `status` for a fresh measurement.
+
+Preview with `repo_root` and `dry_run`. Merged worktrees have a 24-hour default retention period. An explicit TTL overrides it. An unmerged checkout needs an explicit expired TTL and `merged_only=false`. Its branch survives. Active rooms, running tasks and busy sessions can block collection.
 
 ### Repository Config `.flock-worktree.toml`
 

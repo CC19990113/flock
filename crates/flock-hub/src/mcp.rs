@@ -9,9 +9,8 @@ use crate::memory_v2::{
 use crate::queue::validate_and_enqueue;
 use crate::state::HubState;
 use axum::http;
-use flock_core::types::{
-    WorktreeGcRequest, WorktreeMergeResult, WorktreeRecord, WorktreeStatusView,
-};
+#[cfg(test)]
+use flock_core::WorktreeMergeResult;
 use flock_core::{
     Attachment, COMMAND_LOG_MAX_OUTPUT_BYTES, CommandLogEntry, CreateGoalRequest,
     CreateWorktreeRequest, GoalCallbackMode, GoalControlRequest, GoalStatus, GoalTaskInput,
@@ -21,6 +20,7 @@ use flock_core::{
     now_unix_secs, truncate_utf8_bytes,
 };
 use flock_sessiongraph::{SessionGraphError, SessionGraphQuery};
+#[cfg(test)]
 use flock_store::FlockStore;
 use rmcp::{
     ErrorData, RoleServer,
@@ -39,7 +39,9 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 #[cfg(test)]
 use std::fs;
-use std::{path::Path, sync::Arc};
+#[cfg(test)]
+use std::path::Path;
+use std::sync::Arc;
 
 const SESSIONGRAPH_OPERATIONS: [&str; 10] = [
     "search",
@@ -1853,6 +1855,8 @@ pub struct FlockWorktreeParams {
     pub id: Option<String>,
     /// Repository root required for create. Scopes list, gc, and name lookups.
     pub repo_root: Option<String>,
+    /// With room_id, bind the new checkout to one canonical room member.
+    pub peer_id: Option<String>,
     /// New worktree name, required for create.
     pub name: Option<String>,
     pub branch: Option<String>,
@@ -1896,54 +1900,6 @@ fn worktree_required<'a>(value: Option<&'a str>, field: &str) -> Result<&'a str,
         .ok_or_else(|| worktree_invalid(format!("A non-empty {field} is required")))
 }
 
-fn worktree_repo(root: Option<&str>) -> Result<Option<String>, ErrorData> {
-    let Some(raw) = root else {
-        return Ok(None);
-    };
-    let root = raw.trim();
-    if root.is_empty() {
-        return Err(worktree_invalid("repo_root cannot be empty"));
-    }
-    match Path::new(root).canonicalize() {
-        Ok(path) => Ok(Some(path.to_string_lossy().into_owned())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Some(root.to_owned())),
-        Err(e) => Err(map_flock_err(flock_core::FlockError::Io(e))),
-    }
-}
-
-fn resolve_worktree(
-    store: &FlockStore,
-    params: &FlockWorktreeParams,
-) -> Result<WorktreeRecord, ErrorData> {
-    let id = worktree_required(params.id.as_deref(), "id")?;
-    if let Some(record) = store.get_worktree(id).map_err(map_flock_err)? {
-        return Ok(record);
-    }
-    let record = if let Some(root) = worktree_repo(params.repo_root.as_deref())? {
-        store
-            .get_worktree_by_repo_and_name(&root, id)
-            .map_err(map_flock_err)?
-    } else {
-        let mut matches = store
-            .list_worktrees(None, None, None)
-            .map_err(map_flock_err)?
-            .into_iter()
-            .filter(|r| r.name == id);
-        let first = matches.next();
-        if matches.next().is_some() {
-            return Err(worktree_invalid(format!(
-                "Ambiguous worktree name '{id}'. Supply the worktree id or specify repo_root."
-            )));
-        }
-        first
-    };
-    record.ok_or_else(|| {
-        map_flock_err(flock_core::FlockError::NotFound(format!(
-            "Worktree '{id}' not found"
-        )))
-    })
-}
-
 fn worktree_request(params: FlockWorktreeParams) -> Result<CreateWorktreeRequest, ErrorData> {
     let repo_root = worktree_required(params.repo_root.as_deref(), "repo_root")?;
     let name = worktree_required(params.name.as_deref(), "name")?;
@@ -1976,129 +1932,104 @@ fn worktree_request(params: FlockWorktreeParams) -> Result<CreateWorktreeRequest
     })
 }
 
-fn worktree_json(value: impl serde::Serialize) -> Result<Value, ErrorData> {
-    serde_json::to_value(value).map_err(|e| ErrorData::internal_error(e.to_string(), None))
-}
-
-async fn worktree_status(
-    state: &Arc<HubState>,
-    record: WorktreeRecord,
-) -> Result<Value, ErrorData> {
-    let inspect =
-        crate::worktrees::sidecar_inspect_worktree(state, &record.path, Some(&record.base_ref))
-            .await
-            .map_err(map_flock_err)?;
-    worktree_json(crate::worktrees::status_view(record, inspect))
-}
-
 async fn run_worktree(
     state: &Arc<HubState>,
     params: FlockWorktreeParams,
 ) -> Result<Value, ErrorData> {
-    let store = &state.store;
+    use crate::worktrees as service;
     let operation = params.operation.trim().to_ascii_lowercase();
-    if matches!(operation.as_str(), "status" | "remove" | "merge") {
-        worktree_required(params.id.as_deref(), "id")?;
-        require_mcp_module(state, ModuleId::Worktree).await?;
-    }
+    let root = params.repo_root.as_deref();
     match operation.as_str() {
         "create" => {
+            let peer = opt_trimmed(params.peer_id.clone());
             let request = worktree_request(params)?;
             require_mcp_module(state, ModuleId::Worktree).await?;
-            worktree_json(
-                crate::worktrees::create_worktree_for_repo(state, request)
+            Ok(json!(
+                service::create_for_member(state, request, peer)
                     .await
-                    .map_err(map_flock_err)?,
-            )
+                    .map_err(map_flock_err)?
+            ))
         }
         "list" => {
             require_mcp_module(state, ModuleId::Worktree).await?;
-            let root = worktree_repo(params.repo_root.as_deref())?;
-            let room_id = opt_trimmed(params.room_id);
-            let goal_id = opt_trimmed(params.goal_id);
-            let records = store
-                .list_worktrees(root.as_deref(), room_id.as_deref(), goal_id.as_deref())
-                .map_err(map_flock_err)?;
-            let mut views: Vec<WorktreeStatusView> = Vec::with_capacity(records.len());
-            for record in records {
-                let inspect = crate::worktrees::sidecar_inspect_worktree(
-                    state,
-                    &record.path,
-                    Some(&record.base_ref),
+            let root = service::normalize_repo_filter(root).map_err(map_flock_err)?;
+            let records = state
+                .store
+                .list_worktrees(
+                    root.as_deref(),
+                    opt_trimmed(params.room_id).as_deref(),
+                    opt_trimmed(params.goal_id).as_deref(),
                 )
+                .map_err(map_flock_err)?;
+            let views = service::inspect_records(state, records)
                 .await
-                .unwrap_or_default();
-                views.push(crate::worktrees::status_view(record, inspect));
-            }
-            Ok(json!({"worktrees": views}))
-        }
-        "status" => {
-            let record = resolve_worktree(store, &params)?;
-            worktree_status(state, record).await
-        }
-        "merge" => {
-            let record = resolve_worktree(store, &params)?;
-            let into_branch =
-                opt_trimmed(params.into_branch).unwrap_or_else(|| record.base_ref.clone());
-            let result = crate::worktrees::sidecar_merge_worktree(
-                state,
-                &record.path,
-                &into_branch,
-                params.ff_only.unwrap_or(false),
-            )
-            .await
-            .map_err(map_flock_err)?;
-            let _ = store.touch_worktree(&record.id, now_unix_ms());
-            worktree_json(WorktreeMergeResult {
-                id: record.id,
-                merged: result.merged,
-                into_branch: result.into_branch,
-                head_oid: result.head_oid,
-                message: result.message,
-            })
-        }
-        "remove" => {
-            let record = resolve_worktree(store, &params)?;
-            crate::worktrees::remove_registered(
-                state,
-                &record,
-                params.force.unwrap_or(false),
-                params.keep_branch.unwrap_or(false),
-            )
-            .await
-            .map_err(|err| match err {
-                crate::worktrees::SidecarCallError::Dirty(msg) => ErrorData::invalid_params(
-                    format!(
-                        "{msg}; has uncommitted changes or untracked files; re-run with force=true (--force) to remove it"
-                    ),
-                    Some(json!({ "code": "dirty" })),
-                ),
-                crate::worktrees::SidecarCallError::Unmerged(msg) => ErrorData::invalid_params(
-                    format!(
-                        "{msg}; has unmerged commits; re-run with force=true (--force) to remove it"
-                    ),
-                    Some(json!({ "code": "unmerged" })),
-                ),
-                crate::worktrees::SidecarCallError::Changed(msg) => ErrorData::invalid_params(
-                    msg, Some(json!({ "code": "conflict" })),
-                ),
-                crate::worktrees::SidecarCallError::Flock(err) => map_flock_err(err),
-            })
+                .map_err(map_flock_err)?;
+            Ok(json!({"worktrees":views}))
         }
         "gc" => {
-            let repo_root = worktree_repo(params.repo_root.as_deref())?;
+            let repo_root = service::normalize_repo_filter(root).map_err(map_flock_err)?;
             require_mcp_module(state, ModuleId::Worktree).await?;
-            let request = WorktreeGcRequest {
+            let req = flock_core::WorktreeGcRequest {
                 repo_root,
                 dry_run: params.dry_run.unwrap_or(false),
-                ttl_secs: params.ttl_secs,
                 merged_only: params.merged_only.unwrap_or(false),
+                ttl_secs: params.ttl_secs,
             };
-            worktree_json(
-                crate::worktrees::gc_registered(state, request)
+            Ok(json!(
+                service::gc_registered(state, req)
                     .await
-                    .map_err(map_flock_err)?,
-            )
+                    .map_err(map_flock_err)?
+            ))
+        }
+        "status" | "merge" | "remove" => {
+            let id = worktree_required(params.id.as_deref(), "id")?;
+            require_mcp_module(state, ModuleId::Worktree).await?;
+            let record = service::resolve_worktree_record(state, id, root)
+                .await
+                .map_err(map_flock_err)?;
+            match operation.as_str() {
+                "status" => Ok(json!(
+                    service::inspect_record_status(state, record)
+                        .await
+                        .map_err(map_flock_err)?
+                )),
+                "merge" => {
+                    let req = flock_core::WorktreeMergeRequest {
+                        into_branch: opt_trimmed(params.into_branch),
+                        ff_only: params.ff_only.unwrap_or(false),
+                    };
+                    Ok(json!(
+                        service::merge_record(state, record, req)
+                            .await
+                            .map_err(map_flock_err)?
+                    ))
+                }
+                _ => service::remove_registered(
+                    state,
+                    &record,
+                    params.force.unwrap_or(false),
+                    params.keep_branch.unwrap_or(false),
+                )
+                .await
+                .map_err(|e| match e {
+                    service::SidecarCallError::Dirty(msg) => ErrorData::invalid_params(
+                        format!(
+                            "{msg}; has uncommitted changes or untracked files; re-run with force=true (--force) to remove it"
+                        ),
+                        Some(json!({ "code": "dirty" })),
+                    ),
+                    service::SidecarCallError::Unmerged(msg) => ErrorData::invalid_params(
+                        format!(
+                            "{msg}; has unmerged commits; re-run with force=true (--force) to remove it"
+                        ),
+                        Some(json!({ "code": "unmerged" })),
+                    ),
+                    service::SidecarCallError::Changed(msg) => ErrorData::invalid_params(
+                        msg, Some(json!({ "code": "conflict" })),
+                    ),
+                    service::SidecarCallError::Flock(err) => map_flock_err(err),
+                }),
+            }
         }
         _ => Err(worktree_invalid(format!(
             "Unknown worktree operation '{}'; expected create, list, status, remove, gc, or merge",
@@ -4379,11 +4310,11 @@ srv.shutdown()
         let root = worktree_repo_fixture(dir.path(), "repo");
         let server = mock_git_worktree_server(&dir.path().join("flock")).await;
         let outside_server = mock_git_worktree_server(&dir.path().join("outside-flock")).await;
-        let clean = create_test_worktree(&server, &root, "clean", 86400).await;
+        let clean = create_test_worktree(&server, &root, "clean", 0).await;
         let outside = create_test_worktree(&outside_server, &root, "outside", 0).await;
         let merged = worktree(
             &server,
-            json!({"operation":"gc","repo_root":root,"merged_only":true,"dry_run":true}),
+            json!({"operation":"gc","repo_root":root,"merged_only":true,"ttl_secs":86400,"dry_run":true}),
         )
         .await
         .unwrap();
@@ -4417,10 +4348,14 @@ srv.shutdown()
             assert_eq!(gc["dry_run"], dry_run);
             assert_eq!(gc["pruned_git_entries"], !dry_run);
             assert_eq!(gc["removed"], json!([clean["id"]]));
-            assert_eq!(
-                gc["freed_estimated_bytes"],
-                status["disk"]["physical_bytes"]
-            );
+            if clean["cow_backend"] == "fallback_copy" {
+                assert_eq!(
+                    gc["freed_estimated_bytes"],
+                    status["disk"]["physical_bytes"]
+                );
+            } else {
+                assert_eq!(gc["freed_estimated_bytes"], 0);
+            }
             let skipped = gc["skipped"].as_array().unwrap();
             assert_eq!(skipped.len(), 2);
             for (r, reason) in [(&dirty, "dirty"), (&ahead, "unmerged and not expired")] {
@@ -4472,13 +4407,11 @@ srv.shutdown()
         // Expiration removes the clean checkout, preserving unmerged commits.
         let live = worktree(
             &server,
-            json!({
-                "operation":"gc", "repo_root":root, "ttl_secs":0
-            }),
+            json!({"operation":"gc", "repo_root":root, "ttl_secs":0}),
         )
         .await
         .unwrap();
-        assert_eq!(live["removed"], json!([ahead["id"]]));
+        assert_eq!(live["removed"], preview["removed"]);
         assert!(!path(&ahead).exists());
         worktree_git(&root, &["show-ref", "--verify", "refs/heads/flock/ahead"]);
         let missing = worktree(&server, json!({"operation":"status","id":ahead["id"]}))

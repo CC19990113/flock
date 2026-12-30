@@ -303,6 +303,7 @@ export interface WorktreeStatusView {
 }
 
 export interface CreateWorktreeRequest {
+  peer_id?: string;
   repo_root: string;
   name: string;
   branch?: string;

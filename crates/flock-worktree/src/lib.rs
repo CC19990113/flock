@@ -112,6 +112,13 @@ pub struct WorktreeInfo {
     pub branch: String,
     /// HEAD is resolved to the original branch (or detached commit) at creation.
     pub base_ref: String,
+    /// Immutable source commit and optional local integration branch.
+    #[serde(default)]
+    pub base_oid: Option<String>,
+    #[serde(default)]
+    pub merge_target: Option<String>,
+    #[serde(default)]
+    pub managed_id: Option<String>,
     /// The least efficient backend used by the clones. A pure Git checkout
     /// without filesystem clones reports FallbackCopy.
     pub cow_backend: WorktreeCowBackend,

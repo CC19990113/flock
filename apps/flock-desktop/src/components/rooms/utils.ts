@@ -95,6 +95,7 @@ export function mapCreateWorktreePayload(
   return {
     repo_root: repoRoot,
     name: payload.name,
+    ...(payload.peer_id ? { peer_id: payload.peer_id } : {}),
     ...(payload.branch ? { branch: payload.branch } : {}),
     room_id: roomId,
   };

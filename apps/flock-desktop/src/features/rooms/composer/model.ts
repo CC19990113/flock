@@ -258,6 +258,14 @@ function storedSessionId(
   return normalized((value as Pick<SessionRef, "session_id">).session_id);
 }
 
+export function suggestedWorktreeName(title: string, peerId: string, roomId: string): string {
+  const slug = (value: string) => value.replace(/[^a-zA-Z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+  const label = slug(title).slice(0, 36) || "task";
+  const peer = slug(peerId).slice(0, 24) || "peer";
+  const suffix = slug(roomId).slice(-16) || "room";
+  return `${label}-${peer}-${suffix}`;
+}
+
 export function buildTargetRoutes(
   targetPeerIds: readonly string[],
   room: Room,
