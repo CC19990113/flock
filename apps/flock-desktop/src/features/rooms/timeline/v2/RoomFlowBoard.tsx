@@ -30,7 +30,6 @@ import type { Messages } from "@/i18n";
 import {
   FLOW_NODE_HEIGHT,
   FLOW_NODE_WIDTH,
-  traceFlowGraph,
   type FlowEdge,
   type FlowNode,
   type FlowNodeStatus,
@@ -68,12 +67,12 @@ const STATUS_ICON = {
   sent: Send,
 } satisfies Record<FlowNodeStatus, typeof CircleCheck>;
 
-const STATUS_BAR_CLASS: Record<FlowNodeStatus, string> = {
-  running: "border-l-primary",
-  delivering: "border-l-amber-500",
-  failed: "border-l-destructive",
-  completed: "border-l-emerald-500",
-  sent: "border-l-[#6366f1]",
+const STATUS_PILL_BG: Record<FlowNodeStatus, string> = {
+  running: "bg-primary",
+  delivering: "bg-amber-500",
+  failed: "bg-destructive",
+  completed: "bg-emerald-500",
+  sent: "bg-[#6366f1]",
 };
 
 const STATUS_TINT_CLASS: Record<FlowNodeStatus, string> = {
@@ -212,10 +211,13 @@ export function RoomFlowBoard({
     el.scrollTop = Math.max(0, anchor.contentY * scale - anchor.cursorY);
   }, [scale]);
 
-  const activeTrace = useMemo(
-    () => (hoverIndex !== null ? traceFlowGraph(nodes, hoverIndex) : null),
-    [nodes, hoverIndex],
-  );
+  const directNeighbors = useMemo(() => {
+    if (hoverIndex === null || !nodes[hoverIndex]) return null;
+    return {
+      parents: new Set(nodes[hoverIndex].parents),
+      children: new Set(nodes[hoverIndex].children),
+    };
+  }, [nodes, hoverIndex]);
 
   function statusLabel(status: FlowNodeStatus): string {
     switch (status) {
@@ -233,20 +235,14 @@ export function RoomFlowBoard({
   }
 
   function edgeStyle(edge: FlowEdge) {
-    if (hoverIndex !== null && activeTrace) {
+    if (hoverIndex !== null) {
       if (edge.from === hoverIndex) {
         return { stroke: "#8b5cf6", marker: arrowViolet, opacity: 1, width: 2.3 };
       }
       if (edge.to === hoverIndex) {
         return { stroke: "var(--primary)", marker: arrowPrimary, opacity: 1, width: 2.3 };
       }
-      if (activeTrace.downstream.has(edge.from) && activeTrace.downstream.has(edge.to)) {
-        return { stroke: "#8b5cf6", marker: arrowViolet, opacity: 0.72, width: 1.8 };
-      }
-      if (activeTrace.upstream.has(edge.from) && activeTrace.upstream.has(edge.to)) {
-        return { stroke: "var(--primary)", marker: arrowPrimary, opacity: 0.72, width: 1.8 };
-      }
-      return { stroke: "var(--muted-foreground)", marker: arrowDefault, opacity: 0.14, width: 1.5 };
+      return { stroke: "var(--muted-foreground)", marker: arrowDefault, opacity: 0.14, width: 1.4 };
     }
     if (edge.failed) {
       return { stroke: "var(--destructive)", marker: arrowDanger, opacity: 0.9, width: 1.8 };
@@ -257,11 +253,12 @@ export function RoomFlowBoard({
     return { stroke: "var(--muted-foreground)", marker: arrowDefault, opacity: 0.65, width: 1.6 };
   }
 
-  function nodeRelation(idx: number): "active" | "upstream" | "downstream" | "dim" | "none" {
-    if (!activeTrace || hoverIndex === null) return "none";
+  function nodeRelation(idx: number): "active" | "neighbor" | "dim" | "none" {
+    if (!directNeighbors || hoverIndex === null) return "none";
     if (idx === hoverIndex) return "active";
-    if (activeTrace.upstream.has(idx)) return "upstream";
-    if (activeTrace.downstream.has(idx)) return "downstream";
+    if (directNeighbors.parents.has(idx) || directNeighbors.children.has(idx)) {
+      return "neighbor";
+    }
     return "dim";
   }
 
@@ -563,17 +560,25 @@ export function RoomFlowBoard({
                       onSelectNode(node);
                     }}
                     className={cn(
-                      "absolute flex cursor-pointer flex-col justify-between rounded-2xl border-l-[3px] bg-card px-3 py-2 text-left text-foreground shadow-[var(--surface-shadow)] transition-[box-shadow,opacity,transform] duration-150 hover:shadow-[var(--overlay-shadow)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary",
-                      STATUS_BAR_CLASS[node.status],
+                      "absolute flex cursor-pointer flex-col justify-between rounded-2xl bg-card py-2 pl-4 pr-3 text-left text-foreground shadow-[var(--surface-shadow)] transition-[box-shadow,opacity] duration-150 hover:shadow-[var(--overlay-shadow)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary",
                       STATUS_TINT_CLASS[node.status],
-                      node.kind === "delivery" && "border-dashed",
-                      relation === "dim" && "opacity-45",
-                      relation === "upstream" && "outline-1 outline-primary/70",
-                      relation === "downstream" && "outline-1 outline-violet-500/70",
+                      node.kind === "delivery" &&
+                        (node.status === "failed"
+                          ? "border border-dashed border-destructive/45"
+                          : "border border-dashed border-amber-500/45"),
+                      relation === "dim" && "opacity-40",
+                      relation === "neighbor" && "ring-1 ring-border/80",
                       relation === "active" &&
-                        "outline-2 outline-offset-1 outline-primary shadow-[var(--overlay-shadow)]",
+                        "ring-2 ring-primary shadow-[var(--overlay-shadow)]",
                     )}
                   >
+                    <span
+                      aria-hidden="true"
+                      className={cn(
+                        "pointer-events-none absolute top-3 bottom-3 left-1.5 w-[3px] rounded-full",
+                        STATUS_PILL_BG[node.status],
+                      )}
+                    />
                     {/* Row 1: avatar + sender + optional session/turn badge + latest time */}
                     <div className="flex w-full min-w-0 items-center justify-between gap-1.5">
                       <div className="flex min-w-0 items-center gap-1.5">
@@ -673,15 +678,15 @@ export function RoomFlowBoard({
 
       {/* Subtle bottom trace & hint bar */}
       <div className="flex shrink-0 items-center justify-between gap-3 border-t border-border/40 bg-card px-4 py-1.5 text-[11px] text-muted-foreground">
-        {activeTrace && hoverIndex !== null ? (
+        {directNeighbors && hoverIndex !== null ? (
           <div className="flex flex-wrap items-center gap-3">
             <span className="inline-flex items-center gap-1 font-medium text-primary">
               <ArrowRight className="h-3 w-3" aria-hidden="true" />
-              {labels.board.upstream} {activeTrace.upstream.size}
+              {labels.board.upstream} {directNeighbors.parents.size}
             </span>
             <span className="inline-flex items-center gap-1 font-medium text-violet-600 dark:text-violet-400">
               <ArrowRight className="h-3 w-3" aria-hidden="true" />
-              {labels.board.downstream} {activeTrace.downstream.size}
+              {labels.board.downstream} {directNeighbors.children.size}
             </span>
             <span className="text-muted-foreground/80">{labels.board.jumpHint}</span>
           </div>
