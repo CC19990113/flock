@@ -1,4 +1,6 @@
 @import "tailwindcss";
+@import "@heroui/styles";
+@source "../../node_modules/streamdown/dist/*.js";
 
 @custom-variant dark (&:where(.dark, .dark *, [data-theme="dark"], [data-theme="dark"] *));
 
@@ -156,6 +158,55 @@
     --radius-card: 14px;
     --radius-btn: 10px;
     --radius-nav: 10px;
+
+    /* HeroUI v3 semantic token alignment (Cloud White) */
+    --surface: var(--card);
+    --surface-foreground: var(--card-foreground);
+    --surface-secondary: #eef0f8;
+    --surface-secondary-foreground: #1e2645;
+    --surface-tertiary: #e7eaf5;
+    --surface-tertiary-foreground: #1e2645;
+    --surface-hover: #f2f4fa;
+    --overlay: var(--popover);
+    --overlay-foreground: var(--popover-foreground);
+    --accent-foreground: var(--primary-foreground);
+    --accent-soft-foreground: #3645c8;
+    --accent-soft-hover: rgba(67, 83, 221, 0.16);
+    --default: #e7eaf5;
+    --default-foreground: #1e2645;
+    --default-hover: #dce0f0;
+    --default-soft: rgba(30, 41, 90, 0.06);
+    --default-soft-foreground: #2c3556;
+    --default-soft-hover: rgba(30, 41, 90, 0.10);
+    --field-background: #ffffff;
+    --field-foreground: #11162a;
+    --field-placeholder: var(--muted-foreground);
+    --field-border: var(--input);
+    --field-border-width: 1px;
+    --field-radius: 0.625rem;
+    --separator: var(--border);
+    --focus: var(--ring);
+    --link: var(--primary);
+    --danger: var(--destructive);
+    --danger-foreground: var(--destructive-foreground);
+    --danger-hover: #b91c1c;
+    --danger-soft: rgba(220, 38, 38, 0.10);
+    --danger-soft-foreground: #b91c1c;
+    --danger-soft-hover: rgba(220, 38, 38, 0.16);
+    --success-foreground: #ffffff;
+    --success-soft: rgba(5, 150, 105, 0.11);
+    --success-soft-foreground: #047857;
+    --warning-foreground: #11162a;
+    --warning-soft: rgba(217, 119, 6, 0.12);
+    --warning-soft-foreground: #92400e;
+    --segment: #ffffff;
+    --segment-foreground: #11162a;
+    --fill: rgba(30, 41, 90, 0.05);
+    --fill-hover: rgba(30, 41, 90, 0.08);
+    --backdrop: rgba(5, 8, 20, 0.45);
+    --surface-shadow: 0 1px 2px rgba(17, 22, 42, 0.04), 0 0 0 1px var(--border);
+    --overlay-shadow: 0 12px 32px rgba(17, 22, 42, 0.12), 0 2px 6px rgba(17, 22, 42, 0.06), 0 0 0 1px var(--border);
+    --field-shadow: 0 1px 2px rgba(17, 22, 42, 0.03);
   }
 
   :root[data-theme="dark"],
@@ -247,6 +298,55 @@
     --radius-card: 14px;
     --radius-btn: 10px;
     --radius-nav: 10px;
+
+    /* HeroUI v3 semantic token alignment (Midnight Indigo) */
+    --surface: var(--card);
+    --surface-foreground: var(--card-foreground);
+    --surface-secondary: #1a213b;
+    --surface-secondary-foreground: #e6ebff;
+    --surface-tertiary: #1d2442;
+    --surface-tertiary-foreground: #e6ebff;
+    --surface-hover: #1d2442;
+    --overlay: #181e36;
+    --overlay-foreground: #f1f4ff;
+    --accent-foreground: var(--primary-foreground);
+    --accent-soft-foreground: #a5b0ff;
+    --accent-soft-hover: rgba(79, 94, 232, 0.26);
+    --default: #1d2442;
+    --default-foreground: #e6ebff;
+    --default-hover: #273056;
+    --default-soft: rgba(148, 163, 255, 0.12);
+    --default-soft-foreground: #cfd6f4;
+    --default-soft-hover: rgba(148, 163, 255, 0.18);
+    --field-background: #12172b;
+    --field-foreground: #f1f4ff;
+    --field-placeholder: var(--muted-foreground);
+    --field-border: var(--input);
+    --field-border-width: 1px;
+    --field-radius: 0.625rem;
+    --separator: var(--border);
+    --focus: var(--ring);
+    --link: #8f9bff;
+    --danger: var(--destructive);
+    --danger-foreground: var(--destructive-foreground);
+    --danger-hover: #f2555a;
+    --danger-soft: rgba(229, 72, 77, 0.16);
+    --danger-soft-foreground: #ff8a8e;
+    --danger-soft-hover: rgba(229, 72, 77, 0.24);
+    --success-foreground: #052e16;
+    --success-soft: rgba(52, 211, 153, 0.14);
+    --success-soft-foreground: #6ee7b7;
+    --warning-foreground: #11162a;
+    --warning-soft: rgba(251, 191, 36, 0.14);
+    --warning-soft-foreground: #fcd34d;
+    --segment: #232b4d;
+    --segment-foreground: #f1f4ff;
+    --fill: rgba(148, 163, 255, 0.08);
+    --fill-hover: rgba(148, 163, 255, 0.13);
+    --backdrop: rgba(3, 5, 14, 0.64);
+    --surface-shadow: 0 0 0 1px var(--border), 0 4px 16px rgba(3, 5, 14, 0.35);
+    --overlay-shadow: 0 0 0 1px rgba(148, 163, 255, 0.18), 0 20px 50px rgba(3, 5, 14, 0.62);
+    --field-shadow: 0 0 0 1px var(--border), 0 1px 2px rgba(3, 5, 14, 0.35);
   }
 
   @media (prefers-color-scheme: dark) {
@@ -307,6 +407,55 @@
       --btn-primary-bg: var(--primary);
       --btn-primary-text: var(--primary-foreground);
       --btn-primary-hover: var(--primary-hover);
+
+      /* HeroUI v3 semantic token alignment (Midnight Indigo, system dark) */
+      --surface: var(--card);
+      --surface-foreground: var(--card-foreground);
+      --surface-secondary: #1a213b;
+      --surface-secondary-foreground: #e6ebff;
+      --surface-tertiary: #1d2442;
+      --surface-tertiary-foreground: #e6ebff;
+      --surface-hover: #1d2442;
+      --overlay: #181e36;
+      --overlay-foreground: #f1f4ff;
+      --accent-foreground: var(--primary-foreground);
+      --accent-soft-foreground: #a5b0ff;
+      --accent-soft-hover: rgba(79, 94, 232, 0.26);
+      --default: #1d2442;
+      --default-foreground: #e6ebff;
+      --default-hover: #273056;
+      --default-soft: rgba(148, 163, 255, 0.12);
+      --default-soft-foreground: #cfd6f4;
+      --default-soft-hover: rgba(148, 163, 255, 0.18);
+      --field-background: #12172b;
+      --field-foreground: #f1f4ff;
+      --field-placeholder: var(--muted-foreground);
+      --field-border: var(--input);
+      --field-border-width: 1px;
+      --field-radius: 0.625rem;
+      --separator: var(--border);
+      --focus: var(--ring);
+      --link: #8f9bff;
+      --danger: var(--destructive);
+      --danger-foreground: var(--destructive-foreground);
+      --danger-hover: #f2555a;
+      --danger-soft: rgba(229, 72, 77, 0.16);
+      --danger-soft-foreground: #ff8a8e;
+      --danger-soft-hover: rgba(229, 72, 77, 0.24);
+      --success-foreground: #052e16;
+      --success-soft: rgba(52, 211, 153, 0.14);
+      --success-soft-foreground: #6ee7b7;
+      --warning-foreground: #11162a;
+      --warning-soft: rgba(251, 191, 36, 0.14);
+      --warning-soft-foreground: #fcd34d;
+      --segment: #232b4d;
+      --segment-foreground: #f1f4ff;
+      --fill: rgba(148, 163, 255, 0.08);
+      --fill-hover: rgba(148, 163, 255, 0.13);
+      --backdrop: rgba(3, 5, 14, 0.64);
+      --surface-shadow: 0 0 0 1px var(--border), 0 4px 16px rgba(3, 5, 14, 0.35);
+      --overlay-shadow: 0 0 0 1px rgba(148, 163, 255, 0.18), 0 20px 50px rgba(3, 5, 14, 0.62);
+      --field-shadow: 0 0 0 1px var(--border), 0 1px 2px rgba(3, 5, 14, 0.35);
     }
   }
 }
@@ -610,6 +759,87 @@
   opacity: 1;
 }
 
+/*
+ * Compatibility bridge between HeroUI v3 and shadcn/ui tokens:
+ * 1. shadcn defines `--muted` as a surface color, while HeroUI v3 compiles
+ *    `text-muted` onto component descriptions/labels expecting a foreground color.
+ *    Override HeroUI's muted text slots directly to `var(--muted-foreground)`
+ *    without altering `--muted` / `bg-muted` used by existing shadcn components.
+ * 2. Flock's dark theme keeps legacy `--accent: #7f8dff` for text/border accents,
+ *    while primary filled surfaces require `--primary: #4f5ee8` for WCAG AA contrast.
+ */
+@layer components {
+  .accordion__body-inner,
+  .accordion__indicator,
+  .alert-dialog__body,
+  .alert__description,
+  .autocomplete__clear-button,
+  .breadcrumbs__link,
+  .breadcrumbs__separator,
+  .calendar__header-cell,
+  .calendar__cell[data-outside-month="true"],
+  .card__description,
+  .checkbox > [data-slot="field-error"],
+  .close-button--default,
+  .date-input-group__segment[data-type="literal"],
+  .description,
+  .drawer__body,
+  .empty-state,
+  .header,
+  .kbd,
+  .menu-item__indicator,
+  .menu-item__indicator--submenu,
+  .modal__body,
+  .pagination__summary,
+  .pagination__ellipsis,
+  .radio > [data-slot="field-error"],
+  .range-calendar__header-cell,
+  .range-calendar__cell[data-outside-month="true"],
+  .select__clear-button,
+  .sheet__close-trigger,
+  .slider__mark,
+  .switch > [data-slot="field-error"],
+  .table__column,
+  .tabs__tab,
+  .toast__description,
+  .typography-prose blockquote,
+  .typography--color-muted {
+    color: var(--muted-foreground);
+  }
+
+  .button--primary {
+    --button-bg: var(--primary);
+    --button-bg-hover: var(--primary-hover);
+    --button-bg-pressed: var(--primary-hover);
+    --button-fg: var(--primary-foreground);
+  }
+
+  .chip--primary.chip--accent {
+    --chip-bg: var(--primary);
+    --chip-fg: var(--primary-foreground);
+  }
+
+  .badge--primary.badge--accent {
+    --badge-bg: var(--primary);
+    --badge-fg: var(--primary-foreground);
+  }
+
+  .tabs__indicator {
+    background-color: var(--primary);
+  }
+
+  .slider__fill,
+  .slider__thumb,
+  .calendar__cell-button[data-selected="true"],
+  .range-calendar__cell-button[data-selected="true"],
+  .calendar-year-picker__item[aria-selected="true"],
+  .radio:has(input:checked) .radio__indicator,
+  .checkbox[data-selected="true"] .checkbox__control::before {
+    background-color: var(--primary);
+    color: var(--primary-foreground);
+  }
+}
+
 /* Override Radix ScrollArea viewport's inline `display: table; min-width: 100%` wrapper so flex/truncate children constrain cleanly to the scroll area's width. */
 [data-slot="scroll-area-viewport"] > div {
   display: block !important;
@@ -617,7 +847,7 @@
   width: 100% !important;
 }
 
-/* Natural macOS momentum scrolling on primary timeline & sidebar containers; discrete mouse-wheel ticks are smoothed by useSmoothWheelScroll. */
+/* Native macOS momentum scrolling on primary timeline & sidebar containers (zero passive:false wheel blockers). */
 [data-room-timeline],
 [data-sidebar-scroll] {
   -webkit-overflow-scrolling: touch;

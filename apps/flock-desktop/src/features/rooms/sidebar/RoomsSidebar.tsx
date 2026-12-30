@@ -38,7 +38,6 @@ import {
 } from "@/components/ui/Collapsible";
 import { Input } from "@/components/ui/input";
 import { Separator } from "@/components/ui/separator";
-import { useSmoothWheelScroll } from "@/lib/useSmoothWheelScroll";
 import {
   Tooltip,
   TooltipContent,
@@ -145,7 +144,6 @@ export function RoomsSidebar({
   const scrollViewportRef = useRef<HTMLDivElement | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const lastAutoExpandedRoomRef = useRef<string>("");
-  useSmoothWheelScroll(scrollViewportRef);
 
   const peerLookup = useMemo(() => {
     const map = new Map<string, PeerStatusSummary>();

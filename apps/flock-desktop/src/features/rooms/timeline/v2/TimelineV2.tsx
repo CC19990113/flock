@@ -20,7 +20,6 @@ import {
   DialogTitle,
 } from "@/components/ui/Dialog";
 import { cn } from "@/lib/utils";
-import { useSmoothWheelScroll } from "@/lib/useSmoothWheelScroll";
 import { usePreferences } from "@/PreferencesContext";
 import { useDesktop, type Resource, type RouteTarget } from "@/runtime";
 import type {
@@ -116,7 +115,6 @@ export function TimelineV2({
 
   const scroll = useReadingPosition(roomId, expanded !== null);
   const { restore, jump } = scroll;
-  useSmoothWheelScroll(scroll.panel);
 
   const routeTarget =
     route.tab === "rooms" && (!route.roomId || route.roomId === roomId)
