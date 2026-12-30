@@ -389,6 +389,9 @@ export interface Messages {
     reindexing: string;
     statsIndexed: string;
     statsNotIndexed: string;
+    rebuildRequired: string;
+    rebuildHint: string;
+    rebuildRemoteHint: string;
     reindexDone: string;
     resultsHeading: string;
     truncatedNote: string;
@@ -2270,6 +2273,9 @@ const EN_MESSAGES: Messages = {
     reindexing: "Indexing...",
     statsIndexed: "{sessions} sessions · {entries} entries · {workspaces} workspaces · {size}",
     statsNotIndexed: "Index not built yet — click Re-index to scan local sessions.",
+    rebuildRequired: "This index was built by an older version of Flock",
+    rebuildHint: "Rebuild from the selected session sources to search your history. Check that the original files are available first.",
+    rebuildRemoteHint: "Open Flock on the computer that owns this index to rebuild it.",
     reindexDone: "Indexed {discovered} files ({added} added, {updated} updated, {skipped} skipped) in {elapsed}ms.",
     resultsHeading: "{count} results (total {total})",
     truncatedNote: "Showing top matches",
@@ -4426,6 +4432,9 @@ const ZH_MESSAGES: Messages = {
     reindexing: "索引中...",
     statsIndexed: "{sessions} 个会话 · {entries} 条记录 · {workspaces} 个工作区 · {size}",
     statsNotIndexed: "索引尚未建立 — 点击「重建索引」扫描本机会话。",
+    rebuildRequired: "此索引由旧版 Flock 创建",
+    rebuildHint: "请先确认原始会话文件仍可访问，再从已选来源重建索引，恢复历史检索。",
+    rebuildRemoteHint: "请在索引所在的电脑上打开 Flock 并重建索引。",
     reindexDone: "已索引 {discovered} 个文件（新增 {added}，更新 {updated}，跳过 {skipped}），耗时 {elapsed}ms。",
     resultsHeading: "展示 {count} 条结果（共 {total} 条）",
     truncatedNote: "仅显示前排匹配结果",

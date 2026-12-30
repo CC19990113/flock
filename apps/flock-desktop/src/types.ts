@@ -1132,6 +1132,7 @@ export interface SessionGraphSourceStat {
 export interface SessionGraphStatusResponse extends SessionGraphWarnings {
   operation: "status";
   indexed: boolean;
+  needsRebuild?: boolean;
   indexPath: string;
   schemaVersion?: number;
   sessions: number;

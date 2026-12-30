@@ -3429,7 +3429,7 @@ mod tests {
         assert_eq!(snapshot.schema_version, SCHEMA_VERSION);
         assert!(snapshot.sessions.is_empty());
 
-        for bad_ver in ["3", "bad"] {
+        for bad_ver in ["0", "1", "2", "bad"] {
             let bad_path = tmp.path().join(format!("bad-{bad_ver}.db"));
             create_v4_db(&bad_path, "s1", "dsh", "/ws", "/tmp/x", 1, 1);
             let conn = Connection::open(&bad_path).unwrap();
@@ -3442,6 +3442,15 @@ mod tests {
 
             assert!(write::read_index_state(&bad_path).is_none());
             let engine = SessionGraphEngine::new(SessionGraphConfig::isolated(&bad_path));
+            let original = std::fs::read(&bad_path).unwrap();
+            let err = engine
+                .index(IndexRequest {
+                    force: true,
+                    ..Default::default()
+                })
+                .unwrap_err();
+            assert_eq!(err.code(), "SESSIONGRAPH_CORRUPT");
+            assert_eq!(std::fs::read(&bad_path).unwrap(), original);
             let err = engine
                 .query(SessionGraphQuery {
                     operation: Some("status".to_owned()),

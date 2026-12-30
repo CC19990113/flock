@@ -161,9 +161,9 @@ export const MemoryDashboard: React.FC<MemoryDashboardProps> = ({
           className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-destructive/12 px-3 py-2 text-xs text-destructive dark:bg-destructive/18 dark:text-red-200"
           role="alert"
         >
-          <span className="inline-flex items-center gap-2">
-            <AlertTriangle size={15} aria-hidden="true" />
-            <span>{errorMsg}</span>
+            <span className="inline-flex min-w-0 max-w-full items-center gap-2">
+              <AlertTriangle size={15} className="shrink-0" aria-hidden="true" />
+              <span className="min-w-0 wrap-anywhere">{errorMsg}</span>
           </span>
           <Button type="button" variant="outline" size="sm" disabled={busy} onClick={onRetry} className="h-7 px-2.5 text-xs">
             {t.app.retry}

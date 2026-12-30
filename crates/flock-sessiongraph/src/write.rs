@@ -25,6 +25,8 @@ use crate::vault::{MemoryNote, MemoryVault, sha256_hex};
 pub const SCHEMA_VERSION: i64 = 7;
 /// Oldest schema version supported for read-only queries. All writes require v7.
 pub const MIN_READABLE_SCHEMA_VERSION: i64 = 4;
+/// v3 has the session metadata needed for migration, but cannot serve queries.
+pub(crate) const REBUILD_ONLY_SCHEMA_VERSION: i64 = 3;
 
 pub(crate) fn is_supported_schema_version(version: i64) -> bool {
     matches!(version, MIN_READABLE_SCHEMA_VERSION..=SCHEMA_VERSION)
@@ -423,7 +425,7 @@ fn load_snapshot(
     connection: &Connection,
     schema_version: i64,
 ) -> Result<IndexSnapshot, IndexState> {
-    if !is_supported_schema_version(schema_version) {
+    if schema_version != REBUILD_ONLY_SCHEMA_VERSION && !is_supported_schema_version(schema_version) {
         return Err(IndexState::Corrupt(format!(
             "unsupported schema version {schema_version}"
         )));
