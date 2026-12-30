@@ -106,7 +106,10 @@ fn version_flags_report_expected_version() {
         let out = Command::new(bin()).arg(flag).output().unwrap();
         assert!(out.status.success(), "{flag} failed");
         let stdout = String::from_utf8(out.stdout).unwrap();
-        assert_eq!(stdout.trim(), "flock-memory 0.4.0-beta.7");
+        assert_eq!(
+            stdout.trim(),
+            format!("flock-memory {}", env!("CARGO_PKG_VERSION"))
+        );
     }
 }
 
@@ -266,7 +269,7 @@ fn sidecar_ready_auth_etag_roundtrip_and_stdin_eof_shutdown() {
 
     let ready = read_ready_line(&mut child);
     assert_eq!(ready["type"], "ready");
-    assert_eq!(ready["version"], "0.4.0-beta.7");
+    assert_eq!(ready["version"], env!("CARGO_PKG_VERSION"));
     let port = ready["port"].as_u64().expect("bound port") as u16;
     assert!(port > 0);
 
@@ -290,7 +293,7 @@ fn sidecar_ready_auth_etag_roundtrip_and_stdin_eof_shutdown() {
     let health_json: Value = serde_json::from_str(&health.body).unwrap();
     assert_eq!(
         health_json,
-        json!({"ok": true, "module": "memory", "version": "0.4.0-beta.7"})
+        json!({"ok": true, "module": "memory", "version": env!("CARGO_PKG_VERSION")})
     );
 
     // 3. Create note via POST

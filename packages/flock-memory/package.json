@@ -1,6 +1,6 @@
 {
   "name": "@flock-hub/memory",
-  "version": "0.4.0-beta.7",
+  "version": "0.4.0",
   "description": "Standalone Flock Memory v2 CLI & sidecar — Markdown Vault (global/shared/workspaces/agents), MEMORY.md index, ETag/If-Match concurrency, and consolidation.",
   "type": "module",
   "license": "LicenseRef-MITNC-1.0",

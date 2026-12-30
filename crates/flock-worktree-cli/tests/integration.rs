@@ -107,7 +107,10 @@ fn cli_version_matches_freeze() {
     let tmp = tempfile::tempdir().unwrap();
     let (code, stdout, stderr) = run_cli(tmp.path(), &["--version"]);
     assert_eq!(code, 0, "stderr: {stderr}");
-    assert_eq!(stdout.trim(), "flock-worktree 0.4.0-beta.7");
+    assert_eq!(
+        stdout.trim(),
+        format!("flock-worktree {}", env!("CARGO_PKG_VERSION"))
+    );
 }
 
 #[test]
@@ -281,7 +284,7 @@ fn sidecar_auth_routes_and_stdin_eof_shutdown() {
     reader.read_line(&mut ready_line).expect("read ready line");
     let ready: Value = serde_json::from_str(ready_line.trim()).expect("ready JSON");
     assert_eq!(ready["type"], "ready");
-    assert_eq!(ready["version"], "0.4.0-beta.7");
+    assert_eq!(ready["version"], env!("CARGO_PKG_VERSION"));
     let port = ready["port"].as_u64().expect("port") as u16;
     assert!(port > 0);
 
@@ -301,7 +304,7 @@ fn sidecar_auth_routes_and_stdin_eof_shutdown() {
     let health: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(health["ok"], true);
     assert_eq!(health["module"], "worktree");
-    assert_eq!(health["version"], "0.4.0-beta.7");
+    assert_eq!(health["version"], env!("CARGO_PKG_VERSION"));
 
     // POST /worktrees/create
     let create_req = json!({

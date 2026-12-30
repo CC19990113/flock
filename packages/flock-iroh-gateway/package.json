@@ -1,6 +1,6 @@
 {
   "name": "@flock-hub/iroh-gateway",
-  "version": "0.4.0-beta.7",
+  "version": "0.4.0",
   "description": "Optional standalone Iroh P2P federation gateway sidecar binary for Flock.",
   "type": "module",
   "license": "LicenseRef-MITNC-1.0",

@@ -1,6 +1,6 @@
 {
   "name": "@flock-hub/worktree",
-  "version": "0.4.0-beta.7",
+  "version": "0.4.0",
   "description": "Standalone Git worktree CLI with copy-on-write artifacts and loopback HTTP sidecar mode for Flock.",
   "type": "module",
   "license": "LicenseRef-MITNC-1.0",
