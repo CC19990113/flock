@@ -334,6 +334,7 @@ fn apply_artifacts(
     dir: &Path,
     modes: BTreeMap<String, WorktreeArtifactMode>,
     backend: &mut Option<Backend>,
+    disk: &mut WorktreeDiskUsage,
 ) -> Result<Vec<WorktreeArtifactRecord>> {
     use WorktreeArtifactMode::*;
     if modes.is_empty() {
@@ -381,10 +382,13 @@ fn apply_artifacts(
         let usage = match mode {
             Cow => {
                 *backend = cow::combine(*backend, Some(cow::clone_path(&src, &dest)?));
-                cow::disk_usage(&dest)?
+                let usage = cow::disk_usage(&dest)?;
+                disk.include(usage);
+                usage
             }
             Symlink => {
                 cow::link(&src, &dest, true)?;
+                disk.include(cow::disk_usage(&dest)?);
                 cow::disk_usage(&src)?
             }
             Shared => cow::disk_usage(&src)?,
@@ -482,7 +486,11 @@ pub fn create_managed(
             sparse_checkout(&path, &req.sparse_paths)?;
             None
         };
-        let artifacts = apply_artifacts(&root, &path, modes, &mut backend)?;
+        // Artifacts create new, disjoint entries. Count the checkout first,
+        // then add only the copies and links installed in it. Parent directory
+        // metadata is excluded from disk_usage.
+        let mut disk = cow::disk_usage(&path)?;
+        let artifacts = apply_artifacts(&root, &path, modes, &mut backend, &mut disk)?;
         let info = WorktreeInfo {
             repo_root: root.clone(),
             name: req.name.clone(),
@@ -495,7 +503,7 @@ pub fn create_managed(
             cow_backend: backend.unwrap_or(Backend::FallbackCopy),
             sparse_paths: req.sparse_paths.clone(),
             artifacts,
-            disk: cow::disk_usage(&path)?,
+            disk,
             created_at: now(),
             ttl_secs: req.ttl_secs,
             room_id: req.room_id.clone(),
@@ -576,17 +584,19 @@ fn dirty(dir: &Path) -> Result<bool> {
             return Ok(true);
         }
     }
-    Ok(!bytes(
-        dir,
-        &[
+    // A normal status may take index.lock to refresh cached stat data.
+    // Another reader would mistake our own optional lock for an active edit.
+    let status = command(dir)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .args([
             "status",
             "--porcelain=v1",
             "-z",
             "--untracked-files=normal",
             "--ignore-submodules=none",
-        ],
-    )?
-    .is_empty())
+        ])
+        .output()?;
+    Ok(!checked(dir, "status", status)?.is_empty())
 }
 
 fn is_ancestor(dir: &Path, oid: &str, base: &str) -> Result<bool> {
@@ -601,8 +611,16 @@ fn is_ancestor(dir: &Path, oid: &str, base: &str) -> Result<bool> {
 }
 
 fn merged(dir: &Path, oid: &str, base: Option<&str>) -> Result<bool> {
-    let recorded = metadata(dir)?;
-    let name = match (&recorded, base) {
+    merged_with_metadata(dir, oid, base, metadata(dir)?.as_ref())
+}
+
+fn merged_with_metadata(
+    dir: &Path,
+    oid: &str,
+    base: Option<&str>,
+    recorded: Option<&WorktreeInfo>,
+) -> Result<bool> {
+    let name = match (recorded, base) {
         (Some(info), requested)
             if requested.is_none()
                 || requested == Some("HEAD")
@@ -639,29 +657,41 @@ pub fn inspect_worktree<'a>(
     worktree_path: impl AsRef<Path>,
     base_ref: impl Into<Option<&'a str>>,
 ) -> Result<WorktreeInspect> {
-    inspect_impl(worktree_path.as_ref(), base_ref.into(), false)
+    inspect_impl(worktree_path.as_ref(), base_ref.into(), false, None)
 }
 
 /// Listing refreshes Git state but uses the persisted creation-time byte counts.
 pub fn inspect_summary(path: &Path, base_ref: &str) -> Result<WorktreeInspect> {
-    inspect_impl(path, Some(base_ref), true)
+    inspect_impl(path, Some(base_ref), true, None)
 }
 
-fn inspect_impl(path: &Path, base_ref: Option<&str>, snapshot: bool) -> Result<WorktreeInspect> {
+fn inspect_impl(
+    path: &Path,
+    base_ref: Option<&str>,
+    snapshot: bool,
+    registered: Option<WorktreeInfo>,
+) -> Result<WorktreeInspect> {
     if !path.try_exists()? {
         return Ok(WorktreeInspect::default());
     }
     let dir = repo_root(path)?;
     let branch = git(&dir, &["branch", "--show-current"])?;
     let oid = commit_id(&dir, "HEAD")?;
+    let dirty = dirty(&dir)?;
+    // Use one metadata snapshot for the merge target and creation totals.
+    // Registered inspections already loaded it while checking identity.
+    let recorded = match registered {
+        Some(info) => Some(info),
+        None => metadata(&dir)?,
+    };
     Ok(WorktreeInspect {
         exists: true,
-        dirty: dirty(&dir)?,
+        dirty,
         current_branch: (!branch.is_empty()).then_some(branch),
-        is_merged: merged(&dir, &oid, base_ref)?,
+        is_merged: merged_with_metadata(&dir, &oid, base_ref, recorded.as_ref())?,
         head_oid: Some(oid),
         disk: if snapshot {
-            metadata(&dir)?.map(|info| info.disk).unwrap_or_default()
+            recorded.map(|info| info.disk).unwrap_or_default()
         } else {
             cow::disk_usage(&dir)?
         },
@@ -1062,8 +1092,8 @@ pub fn inspect_registered_mode(
     {
         return Ok(WorktreeInspect::default());
     }
-    let (_, entry, _) = linked_checkout(path, guard)?;
-    let inspect = inspect_impl(path, base_ref, snapshot)?;
+    let (_, entry, info) = linked_checkout(path, guard)?;
+    let inspect = inspect_impl(path, base_ref, snapshot, Some(info))?;
     if inspect.current_branch != entry.branch || inspect.head_oid.as_ref() != Some(&entry.head_oid)
     {
         return Err(Error::Changed(path.into()));
@@ -1252,6 +1282,25 @@ mod tests {
         }
         git(&root, &["commit", "--allow-empty", "-m", "initial"]).unwrap();
         (tmp, root)
+    }
+
+    #[test]
+    fn creation_measures_each_copied_directory_once() {
+        let (_tmp, root) = repo();
+        fs::create_dir_all(root.join("target/debug")).unwrap();
+        fs::write(root.join("target/debug/app"), b"payload").unwrap();
+        cow::MEASURED_DIRS.take();
+        let info = create_worktree(CreateWorktreeRequest {
+            repo_root: root,
+            name: "measure".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let visits = cow::MEASURED_DIRS.take();
+        for rel in ["target", "target/debug"] {
+            let dest = info.path.join(rel);
+            assert_eq!(visits.iter().filter(|p| **p == dest).count(), 1, "{rel}");
+        }
     }
 
     #[test]
