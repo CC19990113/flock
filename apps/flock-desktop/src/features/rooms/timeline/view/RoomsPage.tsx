@@ -8,6 +8,7 @@ import { useDesktop, useViewState, type LegacyPageProps, type Resource } from ".
 import type { ChatMessage, CreateScheduleRequest, MessageSearchHit, Room, ScheduledTask } from "../../../../types";
 import { getComposerMessages, NewRoomDialog, type ComposerRoom, type CreateRoomPayload } from "../../composer";
 import type { RoomStore } from "../../stream/view";
+import { FirstMessageError, useFirstMessage } from "../../useFirstMessage";
 import { createDeliveryLock } from "../model";
 import { buildRoomSchedulePrefill } from "../../schedulePrefill";
 import { ScheduleDialog } from "../../../schedules/ScheduleDialog";
@@ -65,6 +66,7 @@ function Workspace(props: RoomsPageProps) {
   const canChat = online && !sleeping;
   const [showArchived, setArchived] = useViewState("rooms", "showArchived", false);
   const [directory, setDirectory] = useState(!id);
+  const { sendFirst, failedText } = useFirstMessage(id, onSendRoomMessage);
   const [creating, setCreating] = useState(false);
   const [replies, setReplies] = useState(() => new Map<string, ChatMessage>());
   const replyTo = replies.get(id);
@@ -229,6 +231,8 @@ function Workspace(props: RoomsPageProps) {
         <Badge tone="warning">{t.rooms.approvalBlocked}</Badge>
         @{alert.peer_id} · {alert.session_id} · {alert.reason}
       </div>)}
+      <FirstMessageError text={failedText} zh={composerLocale === "zh"} disabled={!canChat}
+        retry={() => void sendFirst(id, failedText)} />
     </header>
     {room ? <Timeline key={id} store={store} room={room}
       onSendRoomMessage={onSendRoomMessage} onCreateWorktree={onCreateWorktree}
@@ -251,7 +255,11 @@ function Workspace(props: RoomsPageProps) {
       onCreateRoom={async payload => {
         if (!canChat) throw new Error(labels.offline);
         const createdRoomId = await onCreateRoom(payload);
-        if (typeof createdRoomId === "string" && createdRoomId) select(createdRoomId);
+        if (typeof createdRoomId === "string" && createdRoomId) {
+          setCreating(false);
+          select(createdRoomId);
+          void sendFirst(createdRoomId, payload.first_message);
+        }
       }} />}
     {room && details === id && <RoomDetails key={id} room={room} peers={peers}
       onUpdateRoom={props.onUpdateRoom} onDeleteRoom={props.onDeleteRoom}

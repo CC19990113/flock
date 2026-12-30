@@ -18,7 +18,7 @@ const IGNORED: &[&str] = &[
 ];
 
 async fn git(root: &Path, args: &[&str], stop: Option<&str>) -> Option<Vec<u8>> {
-    let mut cmd = Command::new("git");
+    let mut cmd = Command::from(flock_core::subprocess::background_command("git"));
     cmd.current_dir(root)
         .args(args)
         .args(["--", "."])

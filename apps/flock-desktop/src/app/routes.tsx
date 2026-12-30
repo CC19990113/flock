@@ -111,15 +111,6 @@ function roomProps(model: Controller): RoomRouteProps {
         : {}),
     };
     const room = await handleCreateRoom(req);
-    const firstMessage = payload.first_message?.trim();
-    if (firstMessage) {
-      await handleSendRoomMessage(room.id, {
-        from_peer: "human",
-        room_id: room.id,
-        targets: [],
-        content: firstMessage,
-      });
-    }
     return room.id;
   };
   const onSendRoomMessage: NonNullable<RoomsPageProps["onSendRoomMessage"]> = async (roomId, body) => {

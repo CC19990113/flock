@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   AlertCircle,
@@ -162,6 +162,13 @@ export function WebhooksView({ online, peers, rooms }: WebhooksViewProps) {
   const [outboundForm, setOutboundForm] = useState<OutboundFormState | null>(null);
   const [inboundForm, setInboundForm] = useState<InboundFormState | null>(null);
   const [saving, setSaving] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
+  const requestId = useRef(0);
+  const filter = useRef({ online, deliveryFilter });
+
+  useEffect(() => {
+    if (!outboundForm && !inboundForm) setFormError(null);
+  }, [outboundForm, inboundForm]);
 
   const [revealedToken, setRevealedToken] = useState<{
     name: string;
@@ -173,7 +180,9 @@ export function WebhooksView({ online, peers, rooms }: WebhooksViewProps) {
   const baseUrl = useMemo(() => getHttpUrl().replace(/\/+$/, ""), []);
 
   const loadAll = useCallback(async () => {
+    const { online, deliveryFilter } = filter.current;
     if (!online) return;
+    const id = ++requestId.current;
     setLoading(true);
     setError(null);
     try {
@@ -184,19 +193,23 @@ export function WebhooksView({ online, peers, rooms }: WebhooksViewProps) {
           ? api.listAllWebhookDeliveries(50)
           : api.listOutboundDeliveries(deliveryFilter, 50),
       ]);
+      if (id !== requestId.current) return;
       setOutbound(outList);
       setInbound(inList);
       setDeliveries(logList);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (id === requestId.current) setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setLoading(false);
+      if (id === requestId.current) setLoading(false);
     }
-  }, [online, deliveryFilter]);
+  }, []);
 
-  useEffect(() => {
-    void loadAll();
-  }, [loadAll]);
+  useLayoutEffect(() => {
+    filter.current = { online, deliveryFilter };
+    if (online) void loadAll();
+    else setLoading(false);
+    return () => { requestId.current++; };
+  }, [loadAll, online, deliveryFilter]);
 
   const copyText = async (key: string, value: string) => {
     try {
@@ -210,9 +223,9 @@ export function WebhooksView({ online, peers, rooms }: WebhooksViewProps) {
 
   const handleSaveOutbound = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!outboundForm) return;
+    if (saving || !outboundForm) return;
     setSaving(true);
-    setError(null);
+    setFormError(null);
     try {
       const payload = {
         name: outboundForm.name.trim(),
@@ -237,7 +250,7 @@ export function WebhooksView({ online, peers, rooms }: WebhooksViewProps) {
       setOutboundForm(null);
       await loadAll();
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setFormError(err instanceof Error ? err.message : String(err));
     } finally {
       setSaving(false);
     }
@@ -284,9 +297,9 @@ export function WebhooksView({ online, peers, rooms }: WebhooksViewProps) {
 
   const handleSaveInbound = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!inboundForm) return;
+    if (saving || !inboundForm) return;
     setSaving(true);
-    setError(null);
+    setFormError(null);
     try {
       const payload = {
         name: inboundForm.name.trim(),
@@ -314,7 +327,7 @@ export function WebhooksView({ online, peers, rooms }: WebhooksViewProps) {
       setInboundForm(null);
       await loadAll();
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setFormError(err instanceof Error ? err.message : String(err));
     } finally {
       setSaving(false);
     }
@@ -866,7 +879,7 @@ export function WebhooksView({ online, peers, rooms }: WebhooksViewProps) {
         <DialogRoot
           open={outboundForm !== null}
           onOpenChange={(open) => {
-            if (!open) setOutboundForm(null);
+            if (!open && !saving) setOutboundForm(null);
           }}
         >
           <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-xl">
@@ -1009,6 +1022,7 @@ export function WebhooksView({ online, peers, rooms }: WebhooksViewProps) {
                   />
                 </label>
 
+                {formError && <p role="alert" className="text-sm text-destructive">{formError}</p>}
                 <DialogFooter className="flex-row items-center justify-between gap-3 border-t border-border/60 pt-4 sm:justify-between">
                   <div className="flex items-center gap-2 text-xs">
                     <Switch
@@ -1026,6 +1040,8 @@ export function WebhooksView({ online, peers, rooms }: WebhooksViewProps) {
                     <Button
                       variant="ghost"
                       size="sm"
+                      type="button"
+                      disabled={saving}
                       onClick={() => setOutboundForm(null)}
                     >
                       {w.cancel}
@@ -1050,7 +1066,7 @@ export function WebhooksView({ online, peers, rooms }: WebhooksViewProps) {
         <DialogRoot
           open={inboundForm !== null}
           onOpenChange={(open) => {
-            if (!open) setInboundForm(null);
+            if (!open && !saving) setInboundForm(null);
           }}
         >
           <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-xl">
@@ -1201,10 +1217,13 @@ export function WebhooksView({ online, peers, rooms }: WebhooksViewProps) {
                   </div>
                 </div>
 
+                {formError && <p role="alert" className="text-sm text-destructive">{formError}</p>}
                 <DialogFooter className="gap-2 border-t border-border/60 pt-4">
                   <Button
                     variant="ghost"
                     size="sm"
+                    type="button"
+                    disabled={saving}
                     onClick={() => setInboundForm(null)}
                   >
                     {w.cancel}

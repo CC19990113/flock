@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { isTauriEnv } from "../api";
+import { installTarget } from "../features/settings/model/update";
+import { openExternalUrl } from "../lib/externalUrl";
 import { reportFailure } from "./diagnostics";
 import { fmt, type Messages } from "../i18n";
 import type { Navigate } from "../contracts/desktop";
@@ -23,15 +25,16 @@ export function useUpdates({ t, online, navigate, refreshHarnesses, refreshFeder
   const [updateProgress, setUpdateProgress] = useState<UpdateProgressPayload | null>(null);
   const [updateError, setUpdateError] = useState<string | null>(null);
   const notifiedUpdateVersionRef = useRef<string | null>(null);
-  const postUpdateSyncTriggeredRef = useRef(false);
+  const syncRequest = useRef<Promise<PostUpdateSyncResult> | null>(null);
+  const syncDone = useRef(false);
   const updateInfoRef = useRef<UpdateCheckResult | null>(null);
   updateInfoRef.current = updateInfo;
   const installingUpdateRef = useRef(false);
 
-  const handleInstallUpdate = useCallback(async (overrideInfo?: UpdateCheckResult) => {
+  const handleInstallUpdate = useCallback(async () => {
     if (installingUpdateRef.current) return;
-    const target = overrideInfo ?? updateInfoRef.current;
-    if (!isTauriEnv() || !target?.downloadUrl || !target?.assetName) return;
+    const target = updateInfoRef.current;
+    if (!isTauriEnv() || !target || !installTarget(target)) return;
     installingUpdateRef.current = true;
     setInstallingUpdate(true);
     setUpdateError(null);
@@ -82,21 +85,13 @@ export function useUpdates({ t, online, navigate, refreshHarnesses, refreshFeder
           !silent || notifiedUpdateVersionRef.current !== res.latestVersion;
         if (shouldNotify) {
           notifiedUpdateVersionRef.current = res.latestVersion;
-          const canOneClick = Boolean(res.canInstallInApp && res.downloadUrl && res.assetName);
           toast.info(
             fmt(tRef.current.settings.update.availableToast, { version: res.latestVersion }),
             {
               duration: 12000,
               action: {
-                label: canOneClick
-                  ? tRef.current.settings.update.updateNowAction
-                  : tRef.current.settings.update.viewUpdateAction,
-                onClick: () => {
-                  navigate({ tab: "settings" });
-                  if (canOneClick) {
-                    void handleInstallUpdate(res);
-                  }
-                },
+                label: tRef.current.settings.update.viewUpdateAction,
+                onClick: () => navigate({ tab: "settings" }),
               },
             }
           );
@@ -118,21 +113,16 @@ export function useUpdates({ t, online, navigate, refreshHarnesses, refreshFeder
     } finally {
       setCheckingUpdate(false);
     }
-  }, [handleInstallUpdate, navigate]);
+  }, [navigate]);
 
   const handleOpenExternalUrl = useCallback(async (url: string) => {
     if (!url) return;
-    if (isTauriEnv()) {
-      try {
-        const { invoke } = await import("@tauri-apps/api/core");
-        await invoke("open_external_url", { url });
-        return;
-      } catch (err) {
-        reportFailure("invoke", err);
-        // fallback below
-      }
+    try {
+      await openExternalUrl(url);
+    } catch (err) {
+      reportFailure("invoke", err);
+      toast.error("Unable to open external link.");
     }
-    window.open(url, "_blank", "noopener,noreferrer");
   }, []);
 
   useEffect(() => {
@@ -171,15 +161,18 @@ export function useUpdates({ t, online, navigate, refreshHarnesses, refreshFeder
   useEffect(() => {
     if (!online) return;
 
-    if (!isTauriEnv() || postUpdateSyncTriggeredRef.current) return;
-    postUpdateSyncTriggeredRef.current = true;
+    if (!isTauriEnv() || syncDone.current) return;
 
     let cancelled = false;
-    void (async () => {
+    const sync = async (retryAfterReconnect: boolean) => {
+      // Reattach to an in-flight request instead of starting a second sync.
+      const request = syncRequest.current ??= import("@tauri-apps/api/core")
+        .then(({ invoke }) => invoke<PostUpdateSyncResult>("run_post_update_sync"));
       try {
-        const { invoke } = await import("@tauri-apps/api/core");
-        const res = await invoke<PostUpdateSyncResult>("run_post_update_sync");
-        if (cancelled || !res?.ran) return;
+        const res = await request;
+        if (cancelled) return;
+        syncDone.current = true;
+        if (!res?.ran) return;
         void refreshHarnesses(false);
         if (!res.applyOk) {
           toast.error(
@@ -223,12 +216,14 @@ export function useUpdates({ t, online, navigate, refreshHarnesses, refreshFeder
           void refreshFederation();
         }
       } catch (err) {
-        reportFailure("invoke", err);
-        if (!cancelled) {
-          postUpdateSyncTriggeredRef.current = false;
+        if (syncRequest.current === request) {
+          syncRequest.current = null;
+          reportFailure("invoke", err);
         }
+        if (!cancelled && retryAfterReconnect) void sync(false);
       }
-    })();
+    };
+    void sync(syncRequest.current !== null);
 
     return () => {
       cancelled = true;

@@ -569,7 +569,6 @@ pub async fn run_kimi_cli(
     cmd.env("KIMI_CODE_HOME", &layout.kimi_home);
 
     cmd.stdin(Stdio::null())
-        .env_remove("FLOCK_ADMIN_TOKEN")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -588,6 +587,9 @@ pub async fn run_kimi_cli(
         }
     }
 
+    flock_core::subprocess::scrub_flock_internal_env(cmd.as_std_mut());
+    #[cfg(windows)]
+    flock_core::subprocess::validate_windows_batch_args(cmd.as_std())?;
     let mut child = cmd.spawn().map_err(|e| {
         FlockError::Internal(format!(
             "failed to spawn kimi CLI ({}): {e}",

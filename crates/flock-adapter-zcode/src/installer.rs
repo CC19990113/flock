@@ -806,7 +806,7 @@ fn snapshot_processes() -> Vec<String> {
     }
     #[cfg(windows)]
     {
-        let Ok(out) = std::process::Command::new("tasklist")
+        let Ok(out) = flock_core::subprocess::background_command("tasklist")
             .args(["/FO", "CSV", "/NH"])
             .output()
         else {

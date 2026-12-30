@@ -70,13 +70,12 @@ it.each([
   expect(window.open).not.toHaveBeenCalled();
 });
 
-it("falls back to a secure new window when the Tauri command fails", async () => {
+it("respects a native refusal without opening a browser", async () => {
   vi.mocked(invoke).mockRejectedValueOnce(new Error("failed to open URL"));
 
-  await openExternalUrl(href);
-
+  await expect(openExternalUrl(href)).rejects.toThrow("failed to open URL");
   expect(invoke).toHaveBeenCalledExactlyOnceWith("open_external_url", { url: href });
-  expect(window.open).toHaveBeenCalledExactlyOnceWith(href, "_blank", "noopener,noreferrer");
+  expect(window.open).not.toHaveBeenCalled();
 });
 
 it("opens directly in the browser when called without a click", async () => {
@@ -86,4 +85,10 @@ it("opens directly in the browser when called without a click", async () => {
 
   expect(invoke).not.toHaveBeenCalled();
   expect(window.open).toHaveBeenCalledExactlyOnceWith(href, "_blank", "noopener,noreferrer");
+});
+
+it.each(["http://example.com", "https:///docs", "https://example.com:0", "https://example.com/a b", "https://example.com\\docs"])("rejects invalid browser addresses (%s)", async (url) => {
+  vi.mocked(isTauriEnv).mockReturnValue(false);
+  await expect(openExternalUrl(url)).rejects.toThrow();
+  expect(window.open).not.toHaveBeenCalled();
 });

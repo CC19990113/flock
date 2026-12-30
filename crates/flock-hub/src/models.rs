@@ -68,7 +68,7 @@ fn home_dir() -> Option<PathBuf> {
 
 async fn run_cli_capture(program: &str, args: &[&str]) -> Option<String> {
     let mut cmd = if cfg!(windows) {
-        let mut c = Command::new("cmd");
+        let mut c = Command::from(flock_core::subprocess::background_command("cmd"));
         c.arg("/C").arg(program).args(args);
         c
     } else {

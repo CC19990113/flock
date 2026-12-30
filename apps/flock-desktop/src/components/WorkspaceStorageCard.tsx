@@ -331,6 +331,10 @@ function StoragePanelInner({
     }
   }, [online, busy]);
 
+  useLayoutEffect(() => {
+    setPreview(null);
+  }, [scopeId]);
+
   function closeDiff() {
     setPreview(null);
   }
@@ -338,14 +342,15 @@ function StoragePanelInner({
   async function showDiff(id: string) {
     if (!state.rows.some((row) => row.item.projection_id === id && row.canDiff)) return;
     const base = { scopeId, projectionId: id, refreshing: false };
-    setPreview({ ...base, status: "loading", data: null, error: null });
+    const loading = { ...base, status: "loading" as const, data: null, error: null };
+    setPreview(loading);
     try {
       const data = checkDiff(await api.getWorkspaceProjectionDiff(id, true), id, m.badData);
       await storage.retry();
-      setPreview({ ...base, status: "ready", data, error: null });
+      setPreview(current => current === loading ? { ...base, status: "ready", data, error: null } : current);
     } catch (reason) {
       const error = reason instanceof Error ? reason : new Error(String(reason));
-      setPreview({ ...base, status: "error", data: null, error });
+      setPreview(current => current === loading ? { ...base, status: "error", data: null, error } : current);
     }
   }
 

@@ -1,4 +1,4 @@
-use flock_core::paths::DEFAULT_FLOCK_ADDR;
+use flock_core::paths::flock_base_url;
 use flock_core::HarnessTarget;
 
 /// Declarative description of how Flock integrates with a given AI harness.
@@ -141,10 +141,7 @@ impl HarnessDescriptor {
     }
 
     /// Builds the Flock Hub Streamable HTTP MCP URL for this peer with auth token wired in.
-    pub fn mcp_url(&self, token: &str) -> String {
-        format!(
-            "http://{DEFAULT_FLOCK_ADDR}/mcp?peer={}&token={token}",
-            self.peer_id
-        )
-    }
+    pub fn mcp_url(&self, _: &str) -> String {
+         format!("{}/mcp?peer={}", flock_base_url(), self.peer_id)
+     }
 }

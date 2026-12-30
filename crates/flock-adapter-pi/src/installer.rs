@@ -9,7 +9,7 @@
 //!   and project-local `.pi/mcp.json` 100% untouched.
 //! - Writes canonical Pi MCP schema with CRITICAL `"exposure": "direct"` so `mcp__flock__*`
 //!   tools are exposed directly instead of hidden behind codemode:
-//!   `{"url": "http://127.0.0.1:47200/mcp?peer=pi", "headers": {"Authorization": "Bearer <token>"}, "exposure": "direct"}`.
+//! The local MCP endpoint follows the configured hub address.
 //! - Strict anti-false-positive `detect()` (`installed = true` ONLY when `pi` binary or
 //!   `<agent_dir>` exists), with drift detection for `url`, `token`, `exposure`, and disabled state.
 //! - Lossless `apply` & `rollback` via `StashState.adapters["pi"]`.
@@ -18,7 +18,7 @@ use crate::layout::{
     PI_CLI_BINARY, PI_CLI_BINARY_ALIASES, PI_DISPLAY_NAME, PI_HARNESS_ID, PI_PEER_ID, PiLayout,
 };
 use flock_core::fs_util::atomic_write_bytes;
-use flock_core::paths::{DEFAULT_FLOCK_ADDR, load_or_create_auth_token, read_auth_token};
+use flock_core::paths::{flock_base_url, load_or_create_auth_token, read_auth_token};
 use flock_core::{
     ApplyResult, DoctorCheck, FlockError, HarnessDetection, HarnessTarget, Result, now_unix_secs,
 };
@@ -77,11 +77,11 @@ impl PiInstallerAdapter {
     }
 }
 
-/// Builds the Flock Hub Streamable HTTP MCP URL for Pi (`http://127.0.0.1:47200/mcp?peer=pi`).
+/// Builds the MCP endpoint for the configured hub.
 ///
 /// Auth token is sent via the `Authorization: Bearer <token>` HTTP header inside `mcp.json`.
 pub fn pi_mcp_url() -> String {
-    format!("http://{DEFAULT_FLOCK_ADDR}/mcp?peer={PI_PEER_ID}")
+    format!("{}/mcp?peer={PI_PEER_ID}", flock_base_url())
 }
 
 /// Builds the canonical Pi MCP server object with `"exposure": "direct"`:
@@ -761,7 +761,7 @@ fn snapshot_processes() -> Vec<String> {
     }
     #[cfg(windows)]
     {
-        let Ok(out) = std::process::Command::new("tasklist")
+        let Ok(out) = flock_core::subprocess::background_command("tasklist")
             .args(["/FO", "CSV", "/NH"])
             .output()
         else {

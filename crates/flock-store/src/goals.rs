@@ -1022,7 +1022,6 @@ impl FlockStore {
         if !matches!(goal.status, GoalStatus::Active | GoalStatus::NeedsAttention) {
             return Ok(None);
         }
-        ensure_ancestors_enabled(&tx, &goal)?;
         let (status, source) = match run.stop_reason.as_deref() {
             Some("verified_done") => (GoalTaskStatus::Done, Some("verified")),
             Some("reported_done") => (GoalTaskStatus::Done, Some("reported")),
@@ -1030,6 +1029,10 @@ impl FlockStore {
             None => (GoalTaskStatus::Running, None),
         };
         let advance = status == GoalTaskStatus::Running;
+        // A disabled ancestor blocks the next round, never cleanup of this one.
+        if advance {
+            ensure_ancestors_enabled(&tx, &goal)?;
+        }
         let slot = run.slot().filter(|_| advance);
         let peer = slot.map_or(observed.assignee_peer.as_str(), |s| &s.peer);
         let model = slot.map_or(observed.model.as_deref(), |s| s.model.as_deref());
@@ -2283,6 +2286,33 @@ mod tests {
             created_at: now,
         };
         (room, goal, tasks, ev)
+    }
+
+    #[test]
+    fn paused_ancestor_blocks_advancing_but_not_interrupting_a_loop() {
+        let store = FlockStore::open_in_memory().unwrap();
+        let (room, parent, tasks, event) = sample_goal_and_tasks("parent", "p", "/p", vec![]);
+        store.create_goal_with_tasks(&room, &parent, &tasks, &event).unwrap();
+        let (room, mut child, mut tasks, event) =
+            sample_goal_and_tasks("child", "c", "/c", vec![("job", "dsh", vec![], None)]);
+        child.parent_goal_id = Some(parent.id.clone());
+        let mut run = flock_core::GoalLoopState::default();
+        run.config.enabled = true;
+        tasks[0].loop_state = Some(run);
+        store.create_goal_with_tasks(&room, &child, &tasks, &event).unwrap();
+        let now = now_unix_ms();
+        let (_, task, _) = store.claim_next_ready_tasks(now, 1).unwrap().pop().unwrap();
+        // Model a running child whose ancestor is already disabled.
+        store.lock_conn().unwrap()
+            .execute("UPDATE goals SET status='paused' WHERE id=?1", [&parent.id])
+            .unwrap();
+        let run = task.loop_state.as_ref().unwrap();
+        assert!(store.finish_loop_round(&task, run, None, None, now).is_err());
+        let stopped = store.interrupt_loop(&task, "budget_duration", "expired", now)
+            .unwrap().unwrap();
+        assert_eq!(stopped.tasks[0].status, GoalTaskStatus::NeedsReview);
+        assert_eq!(stopped.tasks[0].attempt, task.attempt);
+        assert!(store.find_held_lock_by_task(&task.id).unwrap().is_some());
     }
 
     #[test]

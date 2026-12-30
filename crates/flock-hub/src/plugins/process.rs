@@ -259,7 +259,7 @@ async fn connection(
     handshake_timeout: Duration,
 ) -> Result<()> {
     let spec = package.spec;
-    let mut child = Command::new(package.binary())
+    let mut child = Command::from(flock_core::subprocess::background_command(package.binary()))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

@@ -113,3 +113,33 @@ test("downloadBinary verifies SHA-256, extracts binary, and rejects tampering", 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("keeps pinned downloads on the requested release unless fallback is enabled", async (t) => {
+  const previous = process.env.FLOCK_ALLOW_LATEST_FALLBACK;
+  t.after(() => {
+    if (previous === undefined) delete process.env.FLOCK_ALLOW_LATEST_FALLBACK;
+    else process.env.FLOCK_ALLOW_LATEST_FALLBACK = previous;
+  });
+
+  const paths = [];
+  t.mock.method(globalThis, "fetch", async (url) => {
+    paths.push(new URL(url).pathname);
+    return new Response(null, { status: 404 });
+  });
+  const options = { version: "1.2.3", platform: "linux", arch: "x64", baseUrl: "" };
+  delete process.env.FLOCK_ALLOW_LATEST_FALLBACK;
+  await assert.rejects(downloadBinary(options), { status: 404 });
+  assert.equal(paths.length, 1);
+  assert.match(paths[0], /\/download\/v1\.2\.3\//);
+
+  process.env.FLOCK_ALLOW_LATEST_FALLBACK = "1";
+  paths.length = 0;
+  await assert.rejects(downloadBinary(options), { status: 404 });
+  assert.equal(paths.length, 2);
+  assert.match(paths[1], /\/latest\/download\//);
+
+  paths.length = 0;
+  await assert.rejects(downloadBinary({ ...options, baseUrl: "https://example.invalid/mirror" }), { status: 404 });
+  assert.equal(paths.length, 1);
+  assert.match(paths[0], /^\/mirror\//);
+});

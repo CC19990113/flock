@@ -482,7 +482,6 @@ pub async fn run_grok_cli(
         } else {
             Stdio::null()
         })
-        .env_remove("FLOCK_ADMIN_TOKEN")
         .env("FLOCK_WORKER_PEER", "grok")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -501,6 +500,7 @@ pub async fn run_grok_cli(
         }
     }
 
+    flock_core::subprocess::scrub_flock_internal_env(cmd.as_std_mut());
     let mut child = cmd.spawn().map_err(|e| {
         FlockError::Internal(format!(
             "failed to spawn grok CLI ({}): {e}",

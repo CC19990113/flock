@@ -951,58 +951,57 @@ async fn mcp_schedule_lifecycle_for_peer_and_admin_rejects_federation() {
         .json(&tool_call(1, list.clone()));
     expect_status(denied, StatusCode::FORBIDDEN).await;
 
-    for post in [
-        hub.peer(Method::POST, "/mcp"),
-        hub.admin(Method::POST, "/mcp"),
-    ] {
-        let mut mcp = Mcp::connect(post).await;
-        // The hub maps schedule validation failures to JSON-RPC InvalidParams.
-        let invalid = mcp
-            .call_result(task(json!({
-                "operation":"create","trigger":{"kind":"interval","every_secs":1}
-            })))
-            .await
-            .unwrap_err();
-        assert_eq!(invalid["code"], -32602);
-        assert_eq!(invalid["data"]["code"], "invalid_request");
-        assert_eq!(
-            invalid["message"],
-            "schedule interval must be at least 10 seconds"
-        );
-        assert_eq!(mcp.call(list.clone()).await, json!({"schedules":[]}));
-        let created = mcp.call(task(json!({"operation":"create"}))).await;
-        let id = created["id"].as_str().unwrap();
-        assert_eq!(mcp.call(list.clone()).await, json!({"schedules":[created]}));
-        let updated = mcp
-            .call(json!({
-                "operation":"update","id":id,"prompt":"MCP progress","enabled":false
-            }))
-            .await;
-        assert_eq!(updated["prompt"], "MCP progress");
-        assert_eq!(updated["enabled"], false);
-        let result = mcp.call(json!({"operation":"run_now","id":id})).await;
-        let run = &result["run"];
-        assert_eq!(run["schedule_id"], id);
-        assert_eq!(run["status"], "succeeded");
-        assert_eq!(run["manual"], true);
-        assert_eq!(run["dispatched_count"], 1);
-        assert_eq!(result["schedule"]["enabled"], false);
-        assert_eq!(result["schedule"]["run_count"], 1);
-        let detail = mcp.call(json!({"operation":"get","id":id})).await;
-        assert_eq!(
-            detail,
-            json!({"schedule":result["schedule"],"recent_runs":[run]})
-        );
-        let runs = mcp
-            .call(json!({"operation":"runs","id":id,"limit":1}))
-            .await;
-        assert_eq!(runs, json!({"runs":[run]}));
-        let rest = hub.detail(id).await;
-        assert_eq!(json!(rest.schedule), result["schedule"]);
-        assert_eq!(json!(rest.recent_runs), runs["runs"]);
-        let deleted = mcp.call(json!({"operation":"delete","id":id})).await;
-        assert_eq!(deleted, json!({"deleted":true,"id":id}));
-        assert_eq!(mcp.call(list.clone()).await, json!({"schedules":[]}));
-    }
-    assert_eq!(hub.deliveries().await.len(), 2);
+    let mut peer = Mcp::connect(hub.peer(Method::POST, "/mcp")).await;
+    let mut mcp = Mcp::connect(hub.admin(Method::POST, "/mcp")).await;
+    // The hub maps schedule validation failures to JSON-RPC InvalidParams.
+    let invalid = mcp
+        .call_result(task(json!({
+            "operation":"create","trigger":{"kind":"interval","every_secs":1}
+        })))
+        .await
+        .unwrap_err();
+    assert_eq!(invalid["code"], -32602);
+    assert_eq!(invalid["data"]["code"], "invalid_request");
+    assert_eq!(
+        invalid["message"],
+        "schedule interval must be at least 10 seconds"
+    );
+    assert_eq!(mcp.call(list.clone()).await, json!({"schedules":[]}));
+    let created = mcp.call(task(json!({"operation":"create"}))).await;
+    let id = created["id"].as_str().unwrap();
+    assert_eq!(mcp.call(list.clone()).await, json!({"schedules":[created]}));
+    let updated = mcp
+        .call(json!({
+            "operation":"update","id":id,"prompt":"MCP progress","enabled":false
+        }))
+        .await;
+    assert_eq!(updated["prompt"], "MCP progress");
+    assert_eq!(updated["enabled"], false);
+    let result = mcp.call(json!({"operation":"run_now","id":id})).await;
+    let run = &result["run"];
+    assert_eq!(run["schedule_id"], id);
+    assert_eq!(run["status"], "succeeded");
+    assert_eq!(run["manual"], true);
+    assert_eq!(run["dispatched_count"], 1);
+    assert_eq!(result["schedule"]["enabled"], false);
+    assert_eq!(result["schedule"]["run_count"], 1);
+    let detail = mcp.call(json!({"operation":"get","id":id})).await;
+    assert_eq!(
+        detail,
+        json!({"schedule":result["schedule"],"recent_runs":[run]})
+    );
+    let runs = mcp
+        .call(json!({"operation":"runs","id":id,"limit":1}))
+        .await;
+    assert_eq!(runs, json!({"runs":[run]}));
+    assert_eq!(peer.call(list.clone()).await, json!({"schedules":[result["schedule"]]}));
+    assert_eq!(peer.call(json!({"operation":"get","id":id})).await, detail);
+    assert_eq!(peer.call(json!({"operation":"runs","id":id})).await, runs);
+    let rest = hub.detail(id).await;
+    assert_eq!(json!(rest.schedule), result["schedule"]);
+    assert_eq!(json!(rest.recent_runs), runs["runs"]);
+    let deleted = mcp.call(json!({"operation":"delete","id":id})).await;
+    assert_eq!(deleted, json!({"deleted":true,"id":id}));
+    assert_eq!(mcp.call(list.clone()).await, json!({"schedules":[]}));
+    assert_eq!(hub.deliveries().await.len(), 1);
 }

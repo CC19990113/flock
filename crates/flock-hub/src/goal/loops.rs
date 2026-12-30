@@ -258,51 +258,58 @@ pub(super) async fn preflight(state: &Arc<HubState>, goal: &Goal, task: &GoalTas
 
 pub(super) async fn sweep(state: &Arc<HubState>) -> Result<()> {
     for task in state.store.running_loop_tasks()? {
-        let Some(run) = &task.loop_state else {
-            continue;
-        };
-        let Some(detail) = state.store.get_goal_detail(&task.goal_id)? else {
-            continue;
-        };
-        let mut reason = stop_reason(&detail.goal, run);
-        if reason.is_none() && run.phase == GoalLoopPhase::Settling {
-            let elapsed = now_unix_ms().saturating_sub(run.reported_at.unwrap_or_default());
-            if elapsed < 10_000 {
-                continue;
-            }
-            if elapsed < 15_000 {
-                // Do not abort the CLI future. Its return is the only reliable exit receipt.
-                // A successful cancel request by itself never advances a round.
-                let _permit = state.hub_inbox.goal_operations.enter(&task.id).await;
-                if let Some(sid) = concrete(task.worker_session_id.as_deref())
-                    && let Some(peer) = state.store.resolve_peer(&task.assignee_peer)?
-                    && matches!(peer.endpoint, PeerEndpoint::Local)
-                    && let Some(adapter) = state.runtime_adapter(peer.harness_kind)
-                    && state.store.get_goal_task(&task.id)?.is_some_and(|t| {
-                        t.status == GoalTaskStatus::Running
-                            && t.attempt == task.attempt
-                            && t.loop_state == task.loop_state
-                    })
-                {
-                    let _ = tokio::time::timeout(
-                        Duration::from_secs(2),
-                        adapter.cancel_session(&peer, sid),
-                    )
-                    .await;
-                }
-                continue;
-            }
-            reason = Some("shutdown_unconfirmed");
+        if let Err(error) = sweep_task(state, &task).await {
+            tracing::warn!(task_id = %task.id, %error, "loop watchdog failed for task");
         }
-        let Some(reason) = reason else { continue };
-        let msg = stop_message(run, reason);
-        if let Some(detail) = state
-            .store
-            .interrupt_loop(&task, reason, &msg, now_unix_ms())?
-        {
-            let _ = stop_and_release_task(state, &task, None).await?;
-            emit_goal_attention(state, &detail, Some(&task), "needs_review", &msg).await;
+    }
+    Ok(())
+}
+
+async fn sweep_task(state: &Arc<HubState>, task: &GoalTask) -> Result<()> {
+    let Some(run) = &task.loop_state else {
+        return Ok(());
+    };
+    let Some(detail) = state.store.get_goal_detail(&task.goal_id)? else {
+        return Ok(());
+    };
+    let mut reason = stop_reason(&detail.goal, run);
+    if reason.is_none() && run.phase == GoalLoopPhase::Settling {
+        let elapsed = now_unix_ms().saturating_sub(run.reported_at.unwrap_or_default());
+        if elapsed < 10_000 {
+            return Ok(());
         }
+        if elapsed < 15_000 {
+            // Do not abort the CLI future. Its return is the only reliable exit receipt.
+            // A successful cancel request by itself never advances a round.
+            let _permit = state.hub_inbox.goal_operations.enter(&task.id).await;
+            if let Some(sid) = concrete(task.worker_session_id.as_deref())
+                && let Some(peer) = state.store.resolve_peer(&task.assignee_peer)?
+                && matches!(peer.endpoint, PeerEndpoint::Local)
+                && let Some(adapter) = state.runtime_adapter(peer.harness_kind)
+                && state.store.get_goal_task(&task.id)?.is_some_and(|t| {
+                    t.status == GoalTaskStatus::Running
+                        && t.attempt == task.attempt
+                        && t.loop_state == task.loop_state
+                })
+            {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    adapter.cancel_session(&peer, sid),
+                )
+                .await;
+            }
+            return Ok(());
+        }
+        reason = Some("shutdown_unconfirmed");
+    }
+    let Some(reason) = reason else { return Ok(()) };
+    let msg = stop_message(run, reason);
+    if let Some(detail) = state
+        .store
+        .interrupt_loop(task, reason, &msg, now_unix_ms())?
+    {
+        let _ = stop_and_release_task(state, task, None).await?;
+        emit_goal_attention(state, &detail, Some(task), "needs_review", &msg).await;
     }
     Ok(())
 }

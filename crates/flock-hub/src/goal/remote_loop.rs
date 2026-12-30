@@ -142,6 +142,34 @@ pub(crate) async fn report(
     Ok(())
 }
 
+// No candidate can be promoted on these paths. Release the local writer even
+// if the origin is offline. A turn failure is valid after a report was accepted.
+async fn finish_without_candidate(
+    state: &Arc<HubState>,
+    inbound: &FederationInboundTask,
+    sid: Option<&str>,
+    error: Option<&str>,
+) -> Result<()> {
+    state
+        .store
+        .release_projection_locks_by_holder(&inbound.task_id)?;
+    state
+        .federation
+        .push_event_to_node(
+            state,
+            &inbound.origin_node_id,
+            inbound.origin_callback_url.as_deref(),
+            inbound.origin_callback_token.as_deref(),
+            FederationPushEvent::GoalTaskTurnFinished {
+                task_id: inbound.task_id.clone(),
+                session_id: sid.map(str::to_owned),
+                output_text: None,
+                error_text: error.map(str::to_owned),
+            },
+        )
+        .await
+}
+
 // Called by the CLI exit / debounced GUI completion path, never by the reporting tool.
 pub(crate) async fn finish(
     state: &Arc<HubState>,
@@ -165,52 +193,36 @@ pub(crate) async fn finish(
         .store
         .inbound_loop_report(&inbound.task_id, inbound.created_at)?
     else {
-        state
-            .federation
-            .push_event_to_node(
-                state,
-                &inbound.origin_node_id,
-                inbound.origin_callback_url.as_deref(),
-                inbound.origin_callback_token.as_deref(),
-                FederationPushEvent::GoalTaskTurnFinished {
-                    task_id: inbound.task_id.clone(),
-                    session_id: sid.map(str::to_owned),
-                    output_text: None,
-                    error_text: None,
-                },
-            )
-            .await?;
-        state
-            .store
-            .release_projection_locks_by_holder(&inbound.task_id)?;
-        return Ok(());
+        return finish_without_candidate(state, inbound, sid, None).await;
     };
-    // Origin acknowledges the receipt before it pulls the candidate. Only its
-    // matching promotion ACK may release an active projection writer early.
-    state
+    let Some(ws) = inbound.workspace_path.as_deref().filter(|p| std::path::Path::new(p).is_dir())
+    else {
+        return finish_without_candidate(state, inbound, sid, Some("worker workspace unavailable"))
+            .await;
+    };
+    let verify = inbound.verify_cmd.as_deref().filter(|_| req.status == GoalTaskStatus::Done);
+    if verify.is_some() && !state.federation.config_snapshot().await.allow_remote_verify_cmd {
+        return finish_without_candidate(state, inbound, sid, Some("remote verification disabled"))
+            .await;
+    }
+
+    // Only enter the ACK window once we can produce a candidate. A lost reply
+    // to Finished may mean the origin is already pulling it, so retain that lock.
+    if let Err(error) = state
         .store
-        .hold_loop_projection_for_ack(&inbound.task_id, now_unix_ms())?;
-    send(state, inbound, req.status, sid, Packet::Exited).await?;
-    let ws = inbound
-        .workspace_path
-        .as_deref()
-        .ok_or_else(|| FlockError::InvalidRequest("no worker workspace".into()))?;
-    let verification =
-        if let (GoalTaskStatus::Done, Some(cmd)) = (req.status, inbound.verify_cmd.as_deref()) {
-            if !state
-                .federation
-                .config_snapshot()
-                .await
-                .allow_remote_verify_cmd
-            {
-                return Err(FlockError::PermissionDenied(
-                    "remote verification disabled".into(),
-                ));
-            }
-            Some(run_verify_cmd(ws, cmd, DEFAULT_VERIFY_TIMEOUT_SECS).await)
-        } else {
-            None
-        };
+        .hold_loop_projection_for_ack(&inbound.task_id, now_unix_ms())
+    {
+        finish_without_candidate(state, inbound, sid, Some("worker projection unavailable")).await?;
+        return Err(error);
+    }
+    if let Err(error) = send(state, inbound, req.status, sid, Packet::Exited).await {
+        finish_without_candidate(state, inbound, sid, Some("worker exit delivery failed")).await?;
+        return Err(error);
+    }
+    let verification = match verify {
+        Some(cmd) => Some(run_verify_cmd(ws, cmd, DEFAULT_VERIFY_TIMEOUT_SECS).await),
+        None => None,
+    };
     let fingerprint = evidence::fingerprint(
         ws,
         None,
@@ -397,4 +409,56 @@ pub(super) async fn sync_projection(
     )
     .await?;
     Ok(result.revision)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn rejected_completion_releases_the_writer_even_when_origin_is_offline() {
+        let state = HubState::new(flock_store::FlockStore::open_in_memory().unwrap());
+        let store = &state.store;
+        let dir = tempfile::tempdir().unwrap();
+        let now = now_unix_ms();
+        store
+            .upsert_workspace_projection(
+                &serde_json::from_value(json!({
+                    "id":"project", "role":"worker", "origin_node_id":"origin",
+                    "status":"ready", "created_at":now, "updated_at":now
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        let workspace = dir.path().to_str().unwrap();
+        for (attempt, path, cmd) in [
+            (1, None, None),
+            (2, Some(workspace), Some("unused")),
+            (3, Some(workspace), None),
+        ] {
+            let inbound = FederationInboundTask {
+                task_id: format!("work-attempt-{attempt}-loop"),
+                origin_node_id: "origin".into(),
+                origin_goal_id: "goal".into(),
+                origin_room_id: "room".into(),
+                origin_callback_url: None,
+                origin_callback_token: None,
+                remote_peer_id: "worker".into(),
+                local_room_id: "local".into(),
+                worker_session_id: None,
+                workspace_path: path.map(str::to_owned),
+                verify_cmd: cmd.map(str::to_owned),
+                awaiting_input: false,
+                created_at: now,
+            };
+            let id = &inbound.task_id;
+            store.upsert_federation_inbound_task(&inbound).unwrap();
+            let report = serde_json::from_value(json!({"status":"done"})).unwrap();
+            store.save_inbound_loop_report(id, now, &report).unwrap();
+            store.try_acquire_projection_lock("project", id, 60_000).unwrap().unwrap();
+            assert!(finish(&state, &inbound, None).await.is_err());
+            assert_eq!(store.renew_projection_locks_by_holder(id, 60_000).unwrap(), 0);
+        }
+    }
 }

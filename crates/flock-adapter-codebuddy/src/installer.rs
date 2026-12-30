@@ -24,7 +24,7 @@ use crate::layout::{
     CodeBuddyCliCapability, CodeBuddyLayout, CodeBuddyVariant, probe_cli_capability_with_dirs,
 };
 use flock_core::fs_util::atomic_write_bytes;
-use flock_core::paths::{DEFAULT_FLOCK_ADDR, load_or_create_auth_token, read_auth_token};
+use flock_core::paths::{flock_base_url, load_or_create_auth_token, read_auth_token};
 use flock_core::{
     ApplyResult, DoctorCheck, FlockError, HarnessDetection, Result, now_unix_secs,
 };
@@ -269,7 +269,7 @@ impl HarnessInstallerAdapter for CodeBuddyInstallerAdapter {
         // This ensures `flock apply all` (which visits `codebuddy` last) never overwrites
         // CN identity with international `codebuddy` when CN is applied.
         let effective_url_peer = choose_effective_mcp_peer(self.variant, prior_stash.as_ref());
-        let mcp_entry = build_codebuddy_mcp_entry(&codebuddy_mcp_url(effective_url_peer, &token));
+        let mcp_entry = configured_mcp_entry(effective_url_peer, &token);
 
         let mcp_plan = prepare_json_object_patch(
             &mcp_json_path,
@@ -483,7 +483,7 @@ impl HarnessInstallerAdapter for CodeBuddyInstallerAdapter {
                         &mcp_json_path,
                         "mcp.json",
                         &CODEBUDDY_MCP_KEY_PATH,
-                        build_codebuddy_mcp_entry(&codebuddy_mcp_url(next_peer, tok)),
+                        configured_mcp_entry(next_peer, tok),
                     )?;
                     if plan.changed {
                         verify_json_zero_interference(
@@ -792,18 +792,44 @@ fn pick_preferred_sibling(peers: &[String]) -> Option<CodeBuddyVariant> {
         .min_by_key(|p| mcp_peer_priority(*p))
 }
 
-pub fn codebuddy_mcp_url(variant: CodeBuddyVariant, token: &str) -> String {
-    format!(
-        "http://{DEFAULT_FLOCK_ADDR}/mcp?peer={}&token={token}",
-        variant.peer_id()
-    )
-}
+pub fn codebuddy_mcp_url(variant: CodeBuddyVariant, _: &str) -> String {
+     format!("{}/mcp?peer={}", flock_base_url(), variant.peer_id())
+ }
 
 pub fn build_codebuddy_mcp_entry(mcp_url: &str) -> JsonValue {
     let mut map = Map::new();
     map.insert("type".to_string(), JsonValue::String("http".to_string()));
     map.insert("url".to_string(), JsonValue::String(mcp_url.to_string()));
     JsonValue::Object(map)
+}
+
+pub(crate) fn configured_mcp_entry(variant: CodeBuddyVariant, token: &str) -> JsonValue {
+     let url = codebuddy_mcp_url(variant, token);
+     let mut entry = build_codebuddy_mcp_entry(&url);
+     if let JsonValue::Object(map) = &mut entry {
+         let mut headers = Map::new();
+        headers.insert(
+            "Authorization".to_string(),
+            JsonValue::String(format!("Bearer {token}")),
+        );
+        map.insert("headers".to_string(), JsonValue::Object(headers));
+     }
+     entry
+ }
+
+fn extract_bearer_header_token(obj: &Map<String, JsonValue>) -> Option<&str> {
+    let headers = obj.get("headers")?.as_object()?;
+    let raw = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+        .and_then(|(_, v)| v.as_str())?
+        .trim();
+    let (scheme, rest) = raw.split_at_checked(7)?;
+    if !scheme.eq_ignore_ascii_case("bearer ") {
+        return None;
+    }
+    let token = rest.trim();
+    (!token.is_empty()).then_some(token)
 }
 
 // ============================================================================
@@ -881,7 +907,10 @@ fn inspect_codebuddy_mcp_bytes(bytes: &[u8], expected_token: Option<&str>) -> Co
         .as_deref()
         .is_some_and(|p| normalize_legacy_codebuddy_variant(p).is_some());
     let token_synced = match expected_token {
-        Some(expected) => extract_query_param(url, "token").is_some_and(|tok| tok == expected),
+        Some(expected) => match extract_bearer_header_token(obj) {
+             Some(value) => value == expected,
+             None => extract_query_param(url, "token").is_some_and(|tok| tok == expected),
+         },
         None => false,
     };
 

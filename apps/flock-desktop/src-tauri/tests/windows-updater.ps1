@@ -433,6 +433,34 @@ $script:address = '127.0.0.1'
 # Verification-only mode must never stop a process, even on legacy health data.
 $readOnly = [scriptblock]::Create("& {`n$env:FLOCK_TEST_STOP_DAEMON`n} -CheckOnly")
 if ((& $readOnly) -ne 101 -or $script:stops -ne 0) { throw 'Identity check changed the daemon' }
+foreach ($row in @(
+    @('127.0.0.1', '0.0.0.0', 101, $true),
+    @('::1', '::', 101, $true),
+    @('::1', '::1', 101, $true),
+    @('127.0.0.1', '::', 101, $false),
+    @('::1', '0.0.0.0', 101, $false),
+    @('127.0.0.1', '0.0.0.0', 102, $false),
+    @('::1', '::', 102, $false)
+)) {
+    $env:FLOCK_DAEMON_IP, $script:address, $script:owner, $allowed = $row
+    $matched = $false
+    try { $matched = (& $readOnly) -eq 101 } catch {
+        if ($_.Exception.Message -notmatch 'listener does not match') { throw }
+    }
+    if ($matched -ne $allowed -or $script:stops -ne 0) {
+        throw "Wildcard owner check failed for $row"
+    }
+}
+$env:FLOCK_DAEMON_IP = '127.0.0.1'
+$script:owner = 101
+$script:address = '0.0.0.0'
+$script:target.Handle = 0
+foreach ($check in @($readOnly, $stopDaemon)) {
+    $rejected = $false
+    try { & $check } catch { $rejected = $_.Exception.Message -match 'Cannot inspect daemon' }
+    if (-not $rejected -or $script:stops -ne 0) { throw 'Inaccessible process not rejected' }
+}
+$script:target.Handle = 1
 $env:FLOCK_DAEMON_PID = $null
 if ((& $readOnly) -ne 101 -or $script:stops -ne 0) { throw 'Legacy identity check failed' }
 $rejected = $false
@@ -441,4 +469,4 @@ if (-not $rejected -or $script:stops -ne 0) { throw 'Missing PID authorized a st
 $env:FLOCK_DAEMON_PID = '101'
 & $stopDaemon
 if ($script:stops -ne 1) { throw 'Matching daemon was not stopped' }
-Write-Host "Windows update and daemon checks passed ($($cases.Count) update cases, 7 daemon cases)"
+Write-Host "Windows update and daemon checks passed ($($cases.Count) update cases, 16 daemon cases)"

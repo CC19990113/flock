@@ -3110,7 +3110,7 @@ impl FlockMcpServer {
     }
 
     #[tool(
-        description = "Manage room schedules. Use create with name, trigger, prompt and targets, list, or get/update/delete/run_now/runs with an id. Manual runs preserve the next scheduled time. Use limit for run history."
+        description = "Manage room schedules. Only admins can create, update, delete or run schedules. Use create with name, trigger, prompt and targets, list, or get/update/delete/run_now/runs with an id. Manual runs preserve the next scheduled time. Use limit for run history."
     )]
     pub async fn flock_schedule(
         &self,
@@ -3118,7 +3118,13 @@ impl FlockMcpServer {
         Parameters(params): Parameters<FlockScheduleParams>,
     ) -> Result<CallToolResult, ErrorData> {
         match auth_role_from_ctx(&ctx) {
-            AuthRole::Admin | AuthRole::Peer => {}
+            AuthRole::Admin => {}
+            AuthRole::Peer if matches!(params.operation.as_str(), "list" | "get" | "runs") => {}
+            AuthRole::Peer => {
+                return Err(map_flock_err(flock_core::FlockError::PermissionDenied(
+                    "Changing or running schedules requires admin privileges".into(),
+                )));
+            }
             AuthRole::Federation => {
                 return Err(map_flock_err(flock_core::FlockError::PermissionDenied(
                     "flock_schedule does not allow federation callers".into(),
@@ -3983,6 +3989,20 @@ mod tests {
                 .await
                 .unwrap_err(),
         );
+    }
+
+    #[tokio::test]
+    async fn schedule_mutations_require_an_admin_on_each_request() {
+        let server = worktree_server();
+        let base = test_context(&server).await;
+        for role in [None, Some(AuthRole::Peer), Some(AuthRole::Federation)] {
+            for operation in ["create", "update", "delete", "run_now"] {
+                let params = serde_json::from_value(json!({"operation":operation})).unwrap();
+                let ctx = context_with_request(&base, role, None);
+                let err = server.flock_schedule(ctx, Parameters(params)).await.unwrap_err();
+                assert_permission_denied(err);
+            }
+        }
     }
 
     #[tokio::test]

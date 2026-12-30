@@ -38,16 +38,14 @@ export function resolveAttachmentUrl(
     "";
   if (!candidate) return null;
 
-  if (
-    candidate.startsWith("data:") ||
-    candidate.startsWith("blob:") ||
-    candidate.startsWith("http://") ||
-    candidate.startsWith("https://")
-  ) {
+  if (isImageAttachment(attachment) && /^(?:data:image\/|blob:)/i.test(candidate)) {
     return candidate;
   }
-
-  return api.attachmentUrl(candidate);
+  if (/^[a-z][a-z\d+.-]*:/i.test(candidate) && !/^[a-z]:[\\/]/i.test(candidate)) {
+    return isValidSafeHref(candidate) ? candidate : null;
+  }
+  const resolved = api.attachmentUrl(candidate);
+  return isValidSafeHref(resolved) ? resolved : null;
 }
 
 export function formatFileSize(bytes?: number | null): string | null {

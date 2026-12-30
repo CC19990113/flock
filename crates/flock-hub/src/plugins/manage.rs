@@ -13,7 +13,6 @@ use serde_json::{Value, json};
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::Command,
 };
 use uuid::Uuid;
 
@@ -101,7 +100,8 @@ pub fn change(target: HarnessTarget, change: Change) -> Result<Value> {
             let stage = tempfile::Builder::new()
                 .prefix("install-")
                 .tempdir_in(parent)?;
-            let mut npm = Command::new(if cfg!(windows) { "npm.cmd" } else { "npm" });
+            let program = if cfg!(windows) { "npm.cmd" } else { "npm" };
+            let mut npm = flock_core::subprocess::background_command(program);
             npm.args([
                 "install",
                 "--no-audit",

@@ -740,7 +740,7 @@ export const api = {
         }
       }
     }
-    if (!relPath) return trimmed;
+    if (!relPath) return "";
     const base = `${baseHttpUrl}${relPath}`;
     if (!authToken) return base;
     const sep = base.includes("?") ? "&" : "?";

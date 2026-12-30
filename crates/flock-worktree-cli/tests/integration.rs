@@ -156,6 +156,21 @@ fn cli_lifecycle_create_list_status_merge_rm_and_gc() {
     assert_eq!(status["exists"], true);
     assert_eq!(status["dirty"], false);
 
+    // The stored path and lookup key can have different spellings of the same checkout.
+    let registry = wt_home.join("registry.json");
+    let mut saved: Value = serde_json::from_slice(&std::fs::read(&registry).unwrap()).unwrap();
+    let original = saved["entries"][0]["path"].take();
+    let path = Path::new(&wt_path);
+    let alias = path.join("..").join(path.file_name().unwrap());
+    saved["entries"][0]["path"] = json!(alias);
+    std::fs::write(&registry, serde_json::to_vec(&saved).unwrap()).unwrap();
+    let (code, stdout, stderr) = run_cli(&wt_home, &["status", &wt_path, "--json"]);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let by_path: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(by_path["id"], created["id"]);
+    saved["entries"][0]["path"] = original;
+    std::fs::write(&registry, serde_json::to_vec(&saved).unwrap()).unwrap();
+
     // commit in worktree and merge (ff)
     commit_file(Path::new(&wt_path), "a.txt", "alpha\n", "add a");
     let (code, stdout, stderr) = run_cli(
