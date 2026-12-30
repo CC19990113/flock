@@ -20,6 +20,7 @@ import {
   DialogTitle,
 } from "@/components/ui/Dialog";
 import { cn } from "@/lib/utils";
+import { useSmoothWheelScroll } from "@/lib/useSmoothWheelScroll";
 import { usePreferences } from "@/PreferencesContext";
 import { useDesktop, type Resource, type RouteTarget } from "@/runtime";
 import type {
@@ -115,6 +116,7 @@ export function TimelineV2({
 
   const scroll = useReadingPosition(roomId, expanded !== null);
   const { restore, jump } = scroll;
+  useSmoothWheelScroll(scroll.panel);
 
   const routeTarget =
     route.tab === "rooms" && (!route.roomId || route.roomId === roomId)
@@ -312,72 +314,70 @@ export function TimelineV2({
         </div>
       )}
 
-      {/* Status / error notice strip */}
-      {(routeTarget ||
-        error ||
-        loading ||
-        needHistory ||
-        messageRead?.refreshing) && (
-        <div className="mx-auto mt-1 flex w-full max-w-[800px] items-center justify-between gap-2 px-4">
-          <div className="flex min-w-0 flex-1 items-center gap-2 rounded-xl border border-border/70 bg-card/90 px-3 py-1.5 text-xs shadow-sm backdrop-blur-sm">
-            {error ? (
-              <>
-                <span role="alert" className="min-w-0 flex-1 truncate text-destructive">
-                  {error.message} {items.length > 0 && labels.stale}
+      {/* Scrollable Hermes narrative canvas with zero-height overlay status pill */}
+      <div className="relative flex min-h-0 flex-1 flex-col">
+        {(routeTarget ||
+          error ||
+          (loading && items.length === 0) ||
+          needHistory) && (
+          <div className="pointer-events-none absolute inset-x-0 top-2 z-20 flex justify-center px-4">
+            <div className="pointer-events-auto flex w-full max-w-[800px] items-center justify-between gap-2 rounded-xl border border-border/70 bg-card/92 px-3 py-1.5 text-xs shadow-sm backdrop-blur-md">
+              {error ? (
+                <>
+                  <span role="alert" className="min-w-0 flex-1 truncate text-destructive">
+                    {error.message} {items.length > 0 && labels.stale}
+                  </span>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={!canInteract}
+                    onClick={() => {
+                      if (failure && needHistory) setFailedRead(null);
+                      else void messageRead?.retry();
+                    }}
+                    className="h-6 px-2 text-[11px]"
+                  >
+                    {labels.retry}
+                  </Button>
+                </>
+              ) : (
+                <span
+                  role="status"
+                  className="flex min-w-0 flex-1 items-center gap-1.5 text-muted-foreground"
+                >
+                  {(loading || needHistory) && canInteract && (
+                    <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                  )}
+                  <span className="truncate">
+                    {loading || needHistory
+                      ? canInteract
+                        ? labels.loading
+                        : labels.offline
+                      : routeTarget && !selected && expanded
+                        ? labels.missing
+                        : selected
+                          ? labels.located
+                          : labels.refreshing}
+                  </span>
                 </span>
+              )}
+              {routeTarget && onClearHit && (
                 <Button
                   type="button"
+                  variant="ghost"
                   size="sm"
-                  variant="outline"
-                  disabled={!canInteract}
-                  onClick={() => {
-                    if (failure && needHistory) setFailedRead(null);
-                    else void messageRead?.retry();
-                  }}
-                  className="h-6 px-2 text-[11px]"
+                  aria-label={labels.closeHit}
+                  onClick={onClearHit}
+                  className="h-6 w-6 p-0 text-muted-foreground hover:text-foreground"
                 >
-                  {labels.retry}
+                  <X className="h-3.5 w-3.5" aria-hidden="true" />
                 </Button>
-              </>
-            ) : (
-              <span
-                role="status"
-                className="flex min-w-0 flex-1 items-center gap-1.5 text-muted-foreground"
-              >
-                {(loading || needHistory) && canInteract && (
-                  <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
-                )}
-                <span className="truncate">
-                  {loading || needHistory
-                    ? canInteract
-                      ? labels.loading
-                      : labels.offline
-                    : routeTarget && !selected && expanded
-                      ? labels.missing
-                      : selected
-                        ? labels.located
-                        : labels.refreshing}
-                </span>
-              </span>
-            )}
-            {routeTarget && onClearHit && (
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                aria-label={labels.closeHit}
-                onClick={onClearHit}
-                className="h-6 w-6 p-0 text-muted-foreground hover:text-foreground"
-              >
-                <X className="h-3.5 w-3.5" aria-hidden="true" />
-              </Button>
-            )}
+              )}
+            </div>
           </div>
-        </div>
-      )}
+        )}
 
-      {/* Scrollable Hermes narrative canvas */}
-      <div className="relative flex min-h-0 flex-1 flex-col">
         <div
           ref={scroll.panel}
           data-room-timeline=""
@@ -390,7 +390,7 @@ export function TimelineV2({
               scroll.remember();
             }
           }}
-          className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pb-12 pt-3 outline-none"
+          className="min-h-0 flex-1 overflow-y-auto px-4 pb-12 pt-3 outline-none"
         >
           <div
             ref={scroll.list}
@@ -495,7 +495,7 @@ export function TimelineV2({
 
         {/* Floating scroll-to-bottom capsule with unread/new count */}
         {scroll.reading && (
-          <div className="pointer-events-none absolute inset-x-0 bottom-3 z-10 flex justify-center">
+          <div className="m3-capsule-enter pointer-events-none absolute inset-x-0 bottom-3 z-10 flex justify-center">
             <Button
               type="button"
               size="sm"

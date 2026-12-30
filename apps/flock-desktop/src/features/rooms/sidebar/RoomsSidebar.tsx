@@ -37,8 +37,8 @@ import {
   CollapsibleTrigger,
 } from "@/components/ui/Collapsible";
 import { Input } from "@/components/ui/input";
-import { ScrollArea } from "@/components/ui/scroll-area";
 import { Separator } from "@/components/ui/separator";
+import { useSmoothWheelScroll } from "@/lib/useSmoothWheelScroll";
 import {
   Tooltip,
   TooltipContent,
@@ -142,8 +142,10 @@ export function RoomsSidebar({
     return stored;
   });
 
+  const scrollViewportRef = useRef<HTMLDivElement | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const lastAutoExpandedRoomRef = useRef<string>("");
+  useSmoothWheelScroll(scrollViewportRef);
 
   const peerLookup = useMemo(() => {
     const map = new Map<string, PeerStatusSummary>();
@@ -362,8 +364,12 @@ export function RoomsSidebar({
         </div>
       </div>
 
-      {/* Scrollable workspace-grouped room list */}
-      <ScrollArea className="min-h-0 flex-1">
+      {/* Scrollable workspace-grouped room list (native overflow container avoids Radix ScrollArea compositing flicker on macOS WKWebView) */}
+      <div
+        ref={scrollViewportRef}
+        data-sidebar-scroll=""
+        className="min-h-0 flex-1 overflow-y-auto"
+      >
         <div
           ref={scrollContainerRef}
           aria-label={labels.roomsListAriaLabel}
@@ -567,7 +573,7 @@ export function RoomsSidebar({
             </Collapsible>
           )}
         </div>
-      </ScrollArea>
+      </div>
 
       {/* Bottom-pinned Settings gear entry */}
       {onOpenSettings && (

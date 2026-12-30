@@ -501,7 +501,7 @@ export function RoomsWorkspace({
             data-overview-shift-container=""
             className={cn(
               "relative flex min-h-0 flex-1 flex-col overflow-hidden",
-              "transition-[padding-right] duration-200 ease-out",
+              "transition-[padding-right] duration-300 ease-[var(--m3-spring-spatial-default)]",
               overviewPinned && currentRoom && "lg:pr-[332px]",
             )}
           >
@@ -540,7 +540,7 @@ export function RoomsWorkspace({
           {overviewPinned && currentRoom && (
             <div
               className={cn(
-                "pointer-events-none fixed bottom-4 right-4 z-40 flex w-[308px] max-w-[calc(100vw-2rem)] flex-col lg:absolute lg:bottom-3 lg:right-3",
+                "m3-panel-enter pointer-events-none fixed bottom-4 right-4 z-40 flex w-[308px] max-w-[calc(100vw-2rem)] flex-col lg:absolute lg:bottom-3 lg:right-3",
                 usingExternalTitleBar ? "top-[58px] lg:top-3" : "top-[56px] lg:top-[56px]",
               )}
             >

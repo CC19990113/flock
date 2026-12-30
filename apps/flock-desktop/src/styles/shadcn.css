@@ -424,6 +424,13 @@
   }
 }
 
+:root {
+  --m3-spring-spatial-fast: cubic-bezier(0.38, 1.21, 0.22, 1);
+  --m3-spring-spatial-default: cubic-bezier(0.34, 1.16, 0.24, 1);
+  --m3-spring-effects-fast: cubic-bezier(0.2, 0, 0, 1);
+  --m3-spring-effects-default: cubic-bezier(0.2, 0, 0, 1);
+}
+
 @keyframes flock-settings-section-enter {
   from {
     opacity: 0;
@@ -435,22 +442,114 @@
   }
 }
 
+@keyframes m3-panel-enter {
+  from {
+    opacity: 0;
+    transform: translateX(14px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes m3-capsule-enter {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.94);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes m3-dialog-in {
+  from {
+    opacity: 0;
+    transform: translate(-50%, calc(-50% + 8px)) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, -50%) scale(1);
+  }
+}
+
+@keyframes m3-overlay-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes m3-pop-in {
+  from {
+    opacity: 0;
+    transform: scale(0.96) translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
 .flock-settings-enter {
-  animation: flock-settings-enter 200ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  animation: flock-settings-enter 320ms var(--m3-spring-spatial-default) both;
 }
 
 .flock-settings-section-enter {
-  animation: flock-settings-section-enter 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  animation: flock-settings-section-enter 240ms var(--m3-spring-spatial-fast) both;
+}
+
+.m3-panel-enter {
+  animation: m3-panel-enter 360ms var(--m3-spring-spatial-default) both;
+}
+
+.m3-capsule-enter {
+  animation: m3-capsule-enter 280ms var(--m3-spring-spatial-fast) both;
+}
+
+[data-slot="dialog-content"][data-state="open"],
+[data-slot="alert-dialog-content"][data-state="open"] {
+  animation: m3-dialog-in 280ms var(--m3-spring-spatial-fast) both;
+}
+
+[data-slot="dialog-overlay"][data-state="open"],
+[data-slot="alert-dialog-overlay"][data-state="open"] {
+  animation: m3-overlay-in 180ms var(--m3-spring-effects-fast) both;
+}
+
+[data-slot="popover-content"][data-state="open"],
+[data-slot="select-content"][data-state="open"] {
+  animation: m3-pop-in 220ms var(--m3-spring-spatial-fast) both;
 }
 
 :root[data-motion="reduce"] .flock-settings-enter,
-:root[data-motion="reduce"] .flock-settings-section-enter {
+:root[data-motion="reduce"] .flock-settings-section-enter,
+:root[data-motion="reduce"] .m3-panel-enter,
+:root[data-motion="reduce"] .m3-capsule-enter,
+:root[data-motion="reduce"] [data-slot="dialog-content"][data-state="open"],
+:root[data-motion="reduce"] [data-slot="alert-dialog-content"][data-state="open"],
+:root[data-motion="reduce"] [data-slot="dialog-overlay"][data-state="open"],
+:root[data-motion="reduce"] [data-slot="alert-dialog-overlay"][data-state="open"],
+:root[data-motion="reduce"] [data-slot="popover-content"][data-state="open"],
+:root[data-motion="reduce"] [data-slot="select-content"][data-state="open"] {
   animation: none;
 }
 
 @media (prefers-reduced-motion: reduce) {
   .flock-settings-enter,
-  .flock-settings-section-enter {
+  .flock-settings-section-enter,
+  .m3-panel-enter,
+  .m3-capsule-enter,
+  [data-slot="dialog-content"][data-state="open"],
+  [data-slot="alert-dialog-content"][data-state="open"],
+  [data-slot="dialog-overlay"][data-state="open"],
+  [data-slot="alert-dialog-overlay"][data-state="open"],
+  [data-slot="popover-content"][data-state="open"],
+  [data-slot="select-content"][data-state="open"] {
     animation: none;
   }
 }
@@ -518,18 +617,16 @@
   width: 100% !important;
 }
 
-/* Smooth scrolling & subtle thin scrollbars across primary scroll regions. */
-[data-slot="scroll-area-viewport"],
+/* Natural macOS momentum scrolling on primary timeline & sidebar containers; discrete mouse-wheel ticks are smoothed by useSmoothWheelScroll. */
 [data-room-timeline],
-[data-participants-scroll] {
-  scroll-behavior: smooth;
-  overscroll-behavior: contain;
+[data-sidebar-scroll] {
   -webkit-overflow-scrolling: touch;
 }
 
-/* Keep classic scrollbar styling off [data-room-timeline] so macOS overlay scrollbars don't shift centered cards vs the Composer dock. */
+/* Clean thin scrollbars on secondary popover/dialog scroll regions without shifting the centered timeline column. */
 [data-slot="scroll-area-viewport"],
 [data-participants-scroll] {
+  -webkit-overflow-scrolling: touch;
   scrollbar-width: thin;
   scrollbar-color: color-mix(in srgb, var(--border) 95%, transparent) transparent;
 }
@@ -537,6 +634,7 @@
 @media (prefers-reduced-motion: reduce) {
   [data-slot="scroll-area-viewport"],
   [data-room-timeline],
+  [data-sidebar-scroll],
   [data-participants-scroll] {
     scroll-behavior: auto !important;
   }

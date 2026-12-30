@@ -60,26 +60,17 @@ export const RoomRow = memo(function RoomRow({
     .join(", ");
   const pinLabel = pinned ? labels.unpinRoom : labels.pinRoom;
   const archiveLabel = room.archived ? labels.unarchiveRoom : labels.archiveRoom;
-  const actionCount = 1 + (onToggleArchive ? 1 : 0) + (onRequestDelete ? 1 : 0);
-  const hoverPaddingClass =
-    actionCount >= 3
-      ? "group-hover:pr-[74px] group-focus-within:pr-[74px]"
-      : actionCount === 2
-        ? "group-hover:pr-[50px] group-focus-within:pr-[50px]"
-        : "group-hover:pr-[26px] group-focus-within:pr-[26px]";
 
   return (
     <div
       className={cn(
         "group relative flex w-full min-w-0 items-center rounded-lg transition-colors duration-150",
-        "content-visibility-auto",
         active
           ? "bg-primary/[0.11] text-foreground shadow-[inset_0_0_0_1px_hsl(var(--primary)/0.22)]"
           : "text-foreground/90 hover:bg-muted/70",
         highlighted &&
           "ring-2 ring-primary/60 ring-offset-1 ring-offset-sidebar animate-[pulse_1.2s_ease-in-out_2]",
       )}
-      style={{ contentVisibility: "auto", containIntrinsicSize: "0 52px" }}
     >
       <button
         type="button"
@@ -93,12 +84,7 @@ export const RoomRow = memo(function RoomRow({
         )}
       >
         {/* Row 1: 4-color status dot + bold truncated title + compact timestamp */}
-        <div
-          className={cn(
-            "flex w-full min-w-0 items-center gap-2 transition-[padding-right] duration-100",
-            hoverPaddingClass,
-          )}
-        >
+        <div className="flex w-full min-w-0 items-center gap-2">
           <RoomStatusDot tone={statusTone} labels={labels} />
           <span
             className={cn(
@@ -113,14 +99,14 @@ export const RoomRow = memo(function RoomRow({
           {pinned && (
             <Pin
               aria-hidden="true"
-              className="h-3 w-3 shrink-0 text-primary/75 group-hover:hidden group-focus-within:hidden"
+              className="h-3 w-3 shrink-0 text-primary/75 transition-opacity duration-150 group-hover:opacity-0 group-focus-within:opacity-0"
             />
           )}
           {compactTime && (
             <time
               dateTime={new Date(room.updated_at).toISOString()}
               title={new Date(room.updated_at).toLocaleString(locale)}
-              className="shrink-0 text-[11px] leading-none tabular-nums text-muted-foreground group-hover:hidden group-focus-within:hidden"
+              className="shrink-0 text-[11px] leading-none tabular-nums text-muted-foreground transition-opacity duration-150 group-hover:opacity-0 group-focus-within:opacity-0"
             >
               {compactTime}
             </time>
@@ -174,8 +160,8 @@ export const RoomRow = memo(function RoomRow({
         </div>
       </button>
 
-      {/* Hover action bar (Pin | Archive | Delete) aligned over timestamp slot */}
-      <div className="pointer-events-none absolute right-1.5 top-1.5 flex items-center gap-0.5 rounded-md opacity-0 transition-opacity duration-100 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100">
+      {/* Zero-reflow GPU-only hover action capsule (Pin | Archive | Delete) */}
+      <div className="pointer-events-none absolute right-1.5 top-1.5 flex scale-95 items-center gap-0.5 rounded-lg bg-popover/95 px-0.5 py-0.5 opacity-0 shadow-xs ring-1 ring-border/60 transition-[opacity,transform] duration-150 ease-[var(--m3-spring-spatial-fast)] group-hover:pointer-events-auto group-hover:scale-100 group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:scale-100 group-focus-within:opacity-100">
         <Tooltip>
           <TooltipTrigger asChild>
             <Button

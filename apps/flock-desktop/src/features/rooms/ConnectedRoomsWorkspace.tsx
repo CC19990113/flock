@@ -393,6 +393,7 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
         renderTimeline={({ searchOpen, setSearchOpen }) =>
           currentRoom ? (
             <TimelineV2
+              key={currentRoom.id}
               store={roomStore}
               room={currentRoom}
               rooms={rooms}

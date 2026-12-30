@@ -367,6 +367,8 @@ describe("sidebar components (SSR)", () => {
     expect(html).toContain('data-room-action="pin"');
     expect(html).toContain('data-room-action="archive"');
     expect(html).toContain('data-room-action="delete"');
-    expect(html).toContain("group-hover:pr-[74px]");
+    expect(html).toContain("group-hover:opacity-100");
+    expect(html).not.toContain("content-visibility");
+    expect(html).not.toContain("group-hover:pr-[74px]");
   });
 });
