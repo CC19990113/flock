@@ -1,5 +1,5 @@
 {
   "title": "Built-in MCP Tools",
   "defaultOpen": true,
-  "pages": ["overview", "messaging-and-rooms", "goal-dag", "mcp-gateway", "worktree-and-workspace"]
+  "pages": ["overview", "messaging-and-rooms", "schedules-and-approvals", "goal-dag", "mcp-gateway", "worktree-and-workspace"]
 }

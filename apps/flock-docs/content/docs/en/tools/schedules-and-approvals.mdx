@@ -1,0 +1,67 @@
+---
+title: Schedules & Human Approvals
+description: "Use flock_schedule to send room messages and check deliveries. Ask a human before making changes with flock_request_approval."
+---
+
+Both tools accept local peers and admins. The Hub rejects federation callers. Each JSON block below contains the arguments for one MCP call.
+
+## Schedule a weekday build check
+
+<ToolBadge name="flock_schedule" badge="Room messages" />
+
+Check the peer and working directory with [`flock_roster` and `flock_list_sessions`](/docs/en/tools/messaging-and-rooms/). Replace `kimi` and the path below. At 09:00 UTC+8 every Monday through Friday, the Hub sends the prompt to a new session. It reuses the same room by default.
+
+```json
+{
+  "operation": "create",
+  "name": "Weekday build check",
+  "trigger": {
+    "kind": "cron",
+    "expr": "0 9 * * 1-5",
+    "timezone": "+08:00"
+  },
+  "prompt": "Summarize the last build failure and reply in this room.",
+  "targets": [
+    {
+      "peer_id": "kimi",
+      "session_strategy": { "kind": "new", "cwd": "/projects/app" }
+    }
+  ]
+}
+```
+
+- A `cron` expression has five fields starting with minutes. Omitting the time zone or using `local` selects the **Hub machine’s** time zone. `UTC` and fixed offsets such as `+08:00` stay constant through daylight saving changes.
+- For a single message, use `once` with `run_at_ms` in Unix milliseconds. For polling, use `interval` with `every_secs` of at least 10 seconds.
+- To continue a conversation, use `existing` with its `session_id`. To create a separate room for each run, set `room_mode` to `new_room_per_run`.
+
+## Check deliveries
+
+Find the task ID with `{"operation":"list"}` and substitute it for `<id>`. Use `get` to check the next run time. Calling `run_now` sends a real message immediately and preserves the next scheduled time.
+
+```json
+{"operation": "runs", "id": "<id>", "limit": 5}
+```
+
+`succeeded` means the Hub dispatched to all targets. Open the room identified by `room_id` to check the actual work. For `partial` or `failed`, compare `target_count`, `dispatched_count` and `error` before resending to avoid duplicates. A global pause produces `skipped_paused`. A one-time task disables itself even when skipped.
+
+Use `update` with `enabled: false` to pause the task and keep its history. Calling `delete` removes the history too. The CLI equivalents for inspection are `flock schedule list --json` and `flock schedule runs '<id>'`.
+
+## Request approval before editing files
+
+<ToolBadge name="flock_request_approval" badge="300 seconds by default" />
+
+Replace `<room_id>` with the current room ID. Describe the intended change and its scope so a human can decide.
+
+```json
+{
+  "room_id": "<room_id>",
+  "kind": "file_change",
+  "title": "Update the build guide?",
+  "detail": "Append only the cause and reproduction steps to docs/build.md.",
+  "timeout_secs": 300
+}
+```
+
+Proceed only on `decision: "approve"` and stay within the approved scope. On `deny`, stop and read `note`. A timeout returns `status: "expired"`, `decision: "deny"` and `expired: true`. The Hub clamps `timeout_secs` to 1–3600 seconds.
+
+The tool returns a decision. The caller performs the action. [Goal approvals](/docs/en/tools/goal-dag/) still need separate human confirmation.

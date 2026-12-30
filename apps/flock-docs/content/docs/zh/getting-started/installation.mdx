@@ -3,49 +3,53 @@ title: 安装与版本校验
 description: "通过桌面客户端（macOS / Windows）、独立 CLI、或 npm flock-hub 安装 Flock，并使用 SHA256SUMS.txt 校验完整性。"
 ---
 
-Flock 提供三种安装路径：桌面客户端（内嵌本地控制台与后台守护进程）、独立 Rust CLI 二进制，以及 npm 包装包 `flock-hub`。
+要使用本指南中的 **v0.4.0** 功能，请从[下载页](/download/)选择与电脑系统和处理器匹配的安装包。桌面端适合用图形界面管理房间，CLI 适合终端、服务器和 CI。
 
-<Aside type="note" title="当前稳定版：v0.4.0">
-  - **稳定版 `v0.4.0`**：包含 SessionGraph v7、Memory v2、权限门禁、CoW Worktree，以及独立按需模块（`flock-iroh-gateway`、`flock-worktree`、`flock-memory`）。macOS DMG/CLI 为 ad-hoc 签名（未公证）；Windows NSIS 与 MSI 为未签名安装包。
+<Aside type="note" title="确认版本">
+  GitHub 与 npm 分别发布。使用 CLI 时运行 `flock --version`，核对输出后再按本指南操作。macOS 的包采用 ad-hoc 签名，未经公证。Windows 安装包未签名。
 </Aside>
 
 <Tabs>
-  <TabItem label="npm CLI（推荐快速体验）">
-    全局安装 `flock-hub` 并检查环境：
-
-    ```bash
-    npm install -g flock-hub
-    flock --version
-    flock doctor
-    ```
-
-    如需升级独立二进制版，可运行 `flock self-update --check` 检查 GitHub Releases 新版本。
-  </TabItem>
   <TabItem label="macOS 桌面端 / CLI">
     前往 [下载页](/download/) 获取对应架构资产：
 
     - **Apple Silicon (arm64)**：`Flock_0.4.0_arm64.dmg` 或 `flock-v0.4.0-aarch64-apple-darwin.tar.gz`
     - **Intel (x64)**：`Flock_0.4.0_x86_64.dmg` 或 `flock-v0.4.0-x86_64-apple-darwin.tar.gz`
 
-    因安装包未经过 Apple 公证，首次打开如遇 Gatekeeper 提示，请在确认 SHA-256 校验通过后按系统安全设置放行。
+    在「关于本机」中查看芯片类型。校验通过后，打开 DMG 将 Flock 拖入「应用程序」，或解压 CLI 并把 `flock` 放到 `PATH` 中。
   </TabItem>
   <TabItem label="Windows / Linux">
     - **Windows (x64)**：桌面安装 `Flock_0.4.0_x64-setup.exe`（NSIS）或 `Flock_0.4.0_x64_en-US.msi`（MSI），命令行使用 `flock-v0.4.0-x86_64-pc-windows-msvc.zip`。
     - **Linux (x64 / arm64)**：适合无头服务器、WSL 或 CI 节点，下载对应 `flock-v0.4.0-*-unknown-linux-gnu.tar.gz`。
+
+    校验后运行 Windows 安装程序，或解压 CLI 并将可执行文件所在目录加入 `PATH`。Linux 若已安装系统同名命令，可在解压目录运行 `./flock --version` 并在后续命令中使用 `./flock`。
+  </TabItem>
+  <TabItem label="npm CLI">
+    先运行 `npm view flock-hub version`。若包版本符合需求，再安装并核对实际运行的版本。
+
+    ```bash
+    npm install -g flock-hub
+    flock-hub --version
+    ```
+
+    npm 同时提供 `flock` 和 `flock-hub`。如果 `flock` 指向 Linux 系统命令，请用 `flock-hub`。
   </TabItem>
 </Tabs>
 
-## SHA-256 完整性校验
+## 校验下载文件
 
-从 GitHub Releases 下载后，务必使用同目录的 `SHA256SUMS.txt` 核验哈希：
+在下载目录中获取[同版本校验清单](https://github.com/CC19990113/flock/releases/download/v0.4.0/SHA256SUMS.txt)。按系统选择一行，将文件名换成实际下载的文件名。
 
 ```bash
-curl -fsSLO https://github.com/CC19990113/flock/releases/download/v0.4.0/SHA256SUMS.txt
 # macOS
-shasum -a 256 -c SHA256SUMS.txt --ignore-missing
+shasum -a 256 Flock_0.4.0_arm64.dmg
 # Linux
-sha256sum -c SHA256SUMS.txt --ignore-missing
+sha256sum flock-v0.4.0-x86_64-unknown-linux-gnu.tar.gz
+# Windows PowerShell
+Get-FileHash .\Flock_0.4.0_x64-setup.exe -Algorithm SHA256
 ```
+
+逐位对照清单中**同名文件**的 SHA-256，字母大小写不影响结果。找不到对应条目或值不一致时，停止安装并核对来源和版本。
 
 ## 下一步
 

@@ -13,7 +13,8 @@ import {
   Terminal,
   Wrench,
 } from 'lucide-react';
-import { FLOCK_TAG, STABLE_VERSION, PRE_RELEASE_URL, GITHUB_URL, HARNESSES, withBase } from '@/lib/data';
+import { FLOCK_TAG, RELEASE_URL, GITHUB_URL, HARNESSES } from '@/lib/data';
+import { CommandBar } from './CommandBar';
 import { LiquidSlider } from './LiquidSlider';
 import { BusDiagram } from './BusDiagram';
 import { FlywheelDiagram } from './FlywheelDiagram';
@@ -30,9 +31,9 @@ export function FlockHome({ locale }: { locale: 'zh' | 'en' }) {
     ? [
         {
           id: 'cli',
-          label: 'One-Command Setup',
-          cmd: 'npm install -g flock-hub && flock init --dry-run && flock doctor',
-          note: `npm latest tracks stable v${STABLE_VERSION}. For ${FLOCK_TAG} desktop clients & CLI tarballs, visit Download.`,
+          label: 'CLI preview',
+          cmd: 'flock --version\nflock init --dry-run',
+          note: `Install the ${FLOCK_TAG} CLI first. Review detected clients, run flock init, then check flock doctor.`,
         },
         {
           id: 'mcp',
@@ -43,22 +44,22 @@ export function FlockHome({ locale }: { locale: 'zh' | 'en' }) {
         {
           id: 'goal',
           label: 'Goal DAG',
-          cmd: 'flock_goal({ operation: "create", title: "Release audit", workspace_path: "/repo", tasks: [{ key: "tests", assignee_peer: "dsh" }, { key: "review", assignee_peer: "claude", blocked_by: ["tests"] }] })',
+          cmd: 'flock_goal({ operation: "create", title: "Release audit", description: "Check tests before release", workspace_path: "/repo", tasks: [{ key: "tests", assignee_peer: "dsh", instruction: "Run tests and summarize failures" }] })',
           note: 'Flat DAG with blocked_by dependencies, lock_key mutexes, verify_cmd gates, and async wakeup.',
         },
         {
           id: 'worktree',
           label: 'CoW Worktree',
-          cmd: 'flock worktree create --repo-root /projects/app --name fix-api --artifact-mode cow',
-          note: 'Instant copy-on-write cloning via APFS clonefile / Linux FICLONE so parallel agents never contend on Cargo locks.',
+          cmd: 'flock worktree create --repo /projects/app --name fix-api --artifact-mode cow',
+          note: 'Give each build a separate target directory. The Worktree module uses copy-on-write where supported.',
         },
       ]
     : [
         {
           id: 'cli',
-          label: 'CLI 一键接入',
-          cmd: 'npm install -g flock-hub && flock init --dry-run && flock doctor',
-          note: `npm latest 指向稳定版 v${STABLE_VERSION}；${FLOCK_TAG} 预发布桌面端与 CLI 请前往下载页。`,
+          label: '接入预览',
+          cmd: 'flock --version\nflock init --dry-run',
+          note: `先下载 ${FLOCK_TAG} CLI。核对预览中的客户端后，运行 flock init 接入，再用 flock doctor 自检。`,
         },
         {
           id: 'mcp',
@@ -69,14 +70,14 @@ export function FlockHome({ locale }: { locale: 'zh' | 'en' }) {
         {
           id: 'goal',
           label: 'Goal DAG 编排',
-          cmd: 'flock_goal({ operation: "create", title: "发版审计", workspace_path: "/repo", tasks: [{ key: "tests", assignee_peer: "dsh" }, { key: "review", assignee_peer: "claude", blocked_by: ["tests"] }] })',
+          cmd: 'flock_goal({ operation: "create", title: "发版审计", description: "发版前检查测试", workspace_path: "/repo", tasks: [{ key: "tests", assignee_peer: "dsh", instruction: "运行测试并汇总失败原因" }] })',
           note: '扁平 DAG 编排支持依赖 blocked_by、互斥锁 lock_key、验证命令与审批门禁。',
         },
         {
           id: 'worktree',
           label: 'CoW Worktree',
-          cmd: 'flock worktree create --repo-root /projects/app --name fix-api --artifact-mode cow',
-          note: '基于 APFS clonefile / Linux FICLONE 写时复制克隆构建产物，多 Agent 并行构建不抢锁。',
+          cmd: 'flock worktree create --repo /projects/app --name fix-api --artifact-mode cow',
+          note: '启用 Worktree 模块后，为各个构建使用独立的产物目录。支持的文件系统可用写时复制。',
         },
       ];
 
@@ -84,7 +85,7 @@ export function FlockHome({ locale }: { locale: 'zh' | 'en' }) {
     ? [
         { icon: Rocket, tag: '01 · 4 pages', title: 'Getting Started', desc: 'Install via Desktop DMG / npm, 5-minute plain-English handoff, architecture, and beginner FAQ.', href: `${base}/getting-started/quickstart/` },
         { icon: Cpu, tag: '02 · 4 pages', title: 'Harnesses & Models', desc: 'All 10 native harnesses, zero-interference model policy, desktop vs CLI adapters, and session etiquette.', href: `${base}/harnesses/overview/` },
-        { icon: Wrench, tag: '03 · 5 pages', title: 'Built-in MCP Tools', desc: 'Reference for all 14 MCP tools: rooms, messaging, Goal DAG, MCP gateway, worktrees, and projections.', href: `${base}/tools/overview/` },
+        { icon: Wrench, tag: '03 · 6 pages', title: 'Built-in MCP Tools', desc: 'Browse 16 Hub tools by task, including scheduled messages, human approvals, Goal DAGs and worktrees.', href: `${base}/tools/overview/` },
         { icon: Brain, tag: '04 · 2 pages', title: 'Memory & Retrieval', desc: 'SessionGraph v7 across 11 sources, L1–L4 progressive disclosure, and bidirectional Markdown Vault sync.', href: `${base}/memory/sessiongraph-v7/` },
         { icon: Terminal, tag: '05 · 3 pages', title: 'CLI Reference', desc: 'Global flags, flock init/daemon/service/web/doctor, goal, mcp, skill, worktree, and workspace commands.', href: `${base}/cli/overview/` },
         { icon: ShieldCheck, tag: '06 · 2 pages', title: 'Federation & Security', desc: 'Iroh P2P NAT traversal, standalone blind WSS relay, CloudPull bridge, and release-signing trust boundaries.', href: `${base}/federation/iroh-and-relay/` },
@@ -92,23 +93,14 @@ export function FlockHome({ locale }: { locale: 'zh' | 'en' }) {
     : [
         { icon: Rocket, tag: '01 · 4 篇', title: '快速开始（含小白 FAQ）', desc: '桌面端 / npm 安装、大白话 5 分钟首次接力、架构总览、名词速懂与高频排障。', href: `${base}/getting-started/quickstart/` },
         { icon: Cpu, tag: '02 · 4 篇', title: '客户端与模型生态', desc: '10 大原生 Harness 接入矩阵、零干扰模型原则、桌面/CLI 适配与会话礼仪规范。', href: `${base}/harnesses/overview/` },
-        { icon: Wrench, tag: '03 · 5 篇', title: '内置 MCP 工具', desc: '完整覆盖 14 个内置工具：消息与房间、Goal DAG 编排、MCP 网关、CoW Worktree 与跨机投影。', href: `${base}/tools/overview/` },
+        { icon: Wrench, tag: '03 · 6 篇', title: '内置 MCP 工具', desc: '按任务查阅 Hub 声明的 16 个工具，查看定时消息、人工审批、Goal DAG、工作区等示例。', href: `${base}/tools/overview/` },
         { icon: Brain, tag: '04 · 2 篇', title: '记忆与跨端检索', desc: 'SessionGraph v7 十一大源联合索引、L1–L4 渐进披露与 Markdown Vault 双向同步。', href: `${base}/memory/sessiongraph-v7/` },
         { icon: Terminal, tag: '05 · 3 篇', title: 'CLI 命令手册', desc: '全局参数、init/daemon/service/web/doctor 初始化与 goal、worktree、mcp、skill 运维命令。', href: `${base}/cli/overview/` },
         { icon: ShieldCheck, tag: '06 · 2 篇', title: '跨机联邦与安全', desc: 'Iroh P2P 打洞、独立盲 WSS 中继、CloudPull 云桥接以及发布签名信任边界。', href: `${base}/federation/iroh-and-relay/` },
       ];
 
   const [tabId, setTabId] = useState('cli');
-  const [copied, setCopied] = useState(false);
   const currentTab = quickTabs.find((t) => t.id === tabId) || quickTabs[0];
-
-  const copy = async (text: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
-    } catch {}
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 1600);
-  };
 
   return (
     <div className="fb-page">
@@ -121,8 +113,8 @@ export function FlockHome({ locale }: { locale: 'zh' | 'en' }) {
               <span className="fb-live-dot" />
               {isEn ? `Local-First Bus · ${FLOCK_TAG}` : `本地优先协作总线 · ${FLOCK_TAG}`}
             </span>
-            <a className="fb-season-pill" href={PRE_RELEASE_URL} target="_blank" rel="noreferrer">
-              {isEn ? 'GitHub Pre-Release →' : '查看预发布 →'}
+            <a className="fb-season-pill" href={RELEASE_URL} target="_blank" rel="noreferrer">
+              {isEn ? 'Release notes →' : '更新日志 →'}
             </a>
           </div>
           <h1 className="fb-h1">
@@ -134,8 +126,8 @@ export function FlockHome({ locale }: { locale: 'zh' | 'en' }) {
           </h1>
           <p className="fb-sub">
             {isEn
-              ? 'Zero-interference routing, 14 built-in MCP tools, SessionGraph v7 memory, and CoW worktrees — keeping every model, provider, and API key completely untouched.'
-              : '零干扰消息路由、14 个内置 MCP 工具、SessionGraph v7 长期记忆与 CoW 独立工作区——绝不改动任何客户端的模型、Provider 与 API Key。'}
+              ? 'Send work between coding tools, schedule checks and review changes in one room. Each client keeps its model and provider settings.'
+              : '让不同的编码工具在同一个房间里交接任务、定时检查构建、复核改动。每个客户端都保留自己的模型和服务商配置。'}
           </p>
         </div>
 
@@ -147,8 +139,8 @@ export function FlockHome({ locale }: { locale: 'zh' | 'en' }) {
 
         <div className="fb-cta-row">
           <Link className="fb-btn fb-btn-primary" href={dlHref}>{isEn ? 'Download Flock' : '下载客户端'}</Link>
-          <Link className="fb-btn" href={docsHref}>{isEn ? 'Explore Docs' : '阅读文档'}</Link>
-          <a className="fb-btn" href={withBase('/llms.txt')} style={{ fontFamily: 'var(--mono)', fontSize: 12.5 }}>llms.txt ↗</a>
+          <Link className="fb-btn" href={`${base}/getting-started/installation/`}>{isEn ? 'Install guide' : '安装指南'}</Link>
+          <Link className="fb-btn" href={`${base}/tools/overview/`}>{isEn ? 'MCP tools' : '工具总览'}</Link>
           <a className="fb-btn" href={GITHUB_URL} target="_blank" rel="noreferrer">GitHub ↗</a>
         </div>
       </section>
@@ -180,7 +172,7 @@ export function FlockHome({ locale }: { locale: 'zh' | 'en' }) {
 
           <Link className="fb-card fb-bento-card" href={`${base}/tools/goal-dag/`}>
             <div className="fb-bento-head">
-              <span className="fb-eyebrow">FIG 0.2 · 14 MCP TOOLS & GOAL DAG</span>
+              <span className="fb-eyebrow">FIG 0.2 · GOAL DAG & APPROVALS</span>
               <ArrowRight className="size-4 fb-bento-arrow" />
             </div>
             <h3 className="fb-bento-title">{isEn ? 'Structured orchestration with gates' : '可依赖、可互斥、可审批的任务 DAG'}</h3>
@@ -243,31 +235,26 @@ export function FlockHome({ locale }: { locale: 'zh' | 'en' }) {
           <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'flex-end', gap: 14, marginBottom: 16 }}>
             <div>
               <p className="fb-eyebrow">{isEn ? 'QUICKSTART PLAYGROUND' : '快速开始实验室'}</p>
-              <h2 className="fb-h2">{isEn ? 'One install, four native workflows' : '一行命令，四种原生协作流'}</h2>
+              <h2 className="fb-h2">{isEn ? 'Try a Flock workflow' : '从接入预览到任务派发'}</h2>
             </div>
             <div className="fb-tabs">
               {quickTabs.map((t) => (
-                <button key={t.id} type="button" className={`fb-tab ${t.id === tabId ? 'is-active' : ''}`} onClick={() => setTabId(t.id)}>
+                <button key={t.id} type="button" aria-pressed={t.id === tabId} className={`fb-tab ${t.id === tabId ? 'is-active' : ''}`} onClick={() => setTabId(t.id)}>
                   {t.label}
                 </button>
               ))}
             </div>
           </div>
-          <div className="fb-code-bar">
-            <pre><code>{currentTab.cmd}</code></pre>
-            <button type="button" className="fb-copy-btn" onClick={() => copy(currentTab.cmd)}>
-              {copied ? (isEn ? 'Copied!' : '已复制') : (isEn ? 'Copy' : '复制')}
-            </button>
-          </div>
+          <CommandBar key={tabId} command={currentTab.cmd} isEn={isEn} />
           <p style={{ margin: '10px 2px 0', fontSize: 13, color: 'var(--ink-3)' }}>{currentTab.note}</p>
           <div style={{ marginTop: 14, paddingTop: 12, borderTop: '1px solid var(--line)', display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 10, fontSize: 13, color: 'var(--ink-2)' }}>
             <span>
               {isEn
-                ? <>Safe for first-time users: <code>--dry-run</code> changes nothing, <code>flock rollback all</code> undoes every edit, and you can talk in plain English without writing JSON.</>
-                : <>小白定心丸：<code>--dry-run</code> 零修改，随时可 <code>flock rollback all</code> 一键还原；连 JSON 都不用写，直接用大白话吩咐 AI 就行。</>}
+                ? <>After setup, ask your client to list online peers with <code>flock_roster</code>.</>
+                : <>接入后，在客户端里说「请用 <code>flock_roster</code> 列出在线节点」。</>}
             </span>
-            <Link href={`${base}/getting-started/faq/`} style={{ fontWeight: 600, color: 'var(--accent)', textDecoration: 'none', whiteSpace: 'nowrap' }}>
-              {isEn ? 'FAQ & Glossary →' : '小白词典与 FAQ →'}
+            <Link href={`${base}/getting-started/quickstart/`} style={{ fontWeight: 600, color: 'var(--accent)', textDecoration: 'none', whiteSpace: 'nowrap' }}>
+              {isEn ? 'First handoff →' : '首次协作 →'}
             </Link>
           </div>
         </div>
@@ -281,7 +268,7 @@ export function FlockHome({ locale }: { locale: 'zh' | 'en' }) {
       <section className="fb-wrap fb-section">
         <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'flex-end', gap: 12, marginBottom: 20 }}>
           <div>
-            <p className="fb-eyebrow">{isEn ? 'MODULAR DOCUMENTATION · 21 PAGES × 2 LOCALES' : '模块化文档中心 · 6 大模块 42 页'}</p>
+            <p className="fb-eyebrow">{isEn ? 'MODULAR DOCUMENTATION · 22 PAGES × 2 LOCALES' : '模块化文档中心 · 6 大模块 44 页'}</p>
             <h2 className="fb-h2">{isEn ? 'Jump straight to the module you need' : '按模块查阅，每一页都对准源码'}</h2>
           </div>
           <Link className="fb-btn" href={docsHref}>{isEn ? 'Open Docs Portal →' : '进入文档总览 →'}</Link>
@@ -317,10 +304,10 @@ export function FlockHome({ locale }: { locale: 'zh' | 'en' }) {
           {HARNESSES.map((h) => (
             <div key={h.id} className="fb-card" style={{ padding: 20 }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 10 }}>
-                <img src={h.avatar} width={42} height={42} alt={h.name} style={{ borderRadius: 11, boxShadow: '0 6px 16px rgba(0,0,0,0.14)' }} />
+                <img src={h.avatar} width={42} height={42} alt={h.name} style={{ flexShrink: 0, borderRadius: 11, boxShadow: '0 6px 16px rgba(0,0,0,0.14)' }} />
                 <div>
                   <div style={{ fontWeight: 700, fontSize: 15 }}>{h.name}</div>
-                  <div style={{ font: '500 11.5px/1.3 var(--mono)', color: 'var(--ink-3)' }}>
+                  <div style={{ font: '500 11.5px/1.5 var(--mono)', color: 'var(--ink-3)' }}>
                     {h.peerId}{h.alias ? ` · ${h.alias}` : ''}
                   </div>
                 </div>
@@ -330,7 +317,7 @@ export function FlockHome({ locale }: { locale: 'zh' | 'en' }) {
               </p>
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
                 <span className="bus-tag">{h.inboundMode}</span>
-                <span style={{ font: '500 11px/1 var(--mono)', color: 'var(--ink-3)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                <span style={{ font: '500 11px/1.45 var(--mono)', color: 'var(--ink-3)', minWidth: 0 }}>
                   {h.configPath}
                 </span>
               </div>

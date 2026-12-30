@@ -52,14 +52,13 @@ function GitHubIcon() {
 interface RspressHeaderProps {
   locale?: 'zh' | 'en';
   docsControls?: ReactNode;
-  isDocs?: boolean;
 }
 
 type ViewTransitionDoc = Document & {
   startViewTransition?: (cb: () => void) => { ready: Promise<void> };
 };
 
-function HeaderInner({ locale, docsControls, isDocs }: RspressHeaderProps) {
+function HeaderInner({ locale, docsControls }: RspressHeaderProps) {
   const pathname = usePathname() || '/';
   const { setOpenSearch } = useSearchContext();
   const { resolvedTheme, setTheme } = useTheme();
@@ -74,9 +73,11 @@ function HeaderInner({ locale, docsControls, isDocs }: RspressHeaderProps) {
       ? locale === 'en'
       : pathname.startsWith('/en') || pathname.startsWith('/docs/en');
 
+  useEffect(() => {
+    document.documentElement.lang = isEn ? 'en' : 'zh-CN';
+  }, [isEn]);
+
   const homeHref = isEn ? '/en/' : '/';
-  const docsHref = isEn ? '/docs/en/' : '/docs/';
-  const dlHref = isEn ? '/en/download/' : '/download/';
   const langHref = getToggleLocaleHref(pathname, isEn);
 
   const navLinks = isEn
@@ -141,7 +142,7 @@ function HeaderInner({ locale, docsControls, isDocs }: RspressHeaderProps) {
   return (
     <div className="rp-header-inner">
       <div className="rp-header-left">
-        <Link href={homeHref} className="rp-brand">
+        <Link href={homeHref} className="rp-brand" aria-label={isEn ? 'Flock home' : 'Flock 首页'}>
           <img src={withBase('/assets/logo.png')} width={28} height={28} alt="" className="rp-brand-logo" />
           <span className="rp-brand-name">Flock</span>
           <span className="rp-brand-tag">{FLOCK_TAG}</span>
@@ -165,6 +166,7 @@ function HeaderInner({ locale, docsControls, isDocs }: RspressHeaderProps) {
             <Link
               key={item.href}
               href={item.href}
+              aria-current={isLinkActive(item.href, pathname) ? 'page' : undefined}
               className={`rp-nav-link${isLinkActive(item.href, pathname) ? ' is-active' : ''}`}
             >
               {item.label}
@@ -174,17 +176,6 @@ function HeaderInner({ locale, docsControls, isDocs }: RspressHeaderProps) {
             llms.txt
           </a>
         </nav>
-
-        {!isDocs && (
-          <nav className="rp-nav-mobile" aria-label={isEn ? 'Quick links' : '快捷导航'}>
-            <Link href={docsHref} className={`rp-nav-link${isLinkActive(docsHref, pathname) ? ' is-active' : ''}`}>
-              {isEn ? 'Docs' : '文档'}
-            </Link>
-            <Link href={dlHref} className={`rp-nav-link${isLinkActive(dlHref, pathname) ? ' is-active' : ''}`}>
-              {isEn ? 'DL' : '下载'}
-            </Link>
-          </nav>
-        )}
 
         <span className="rp-divider" aria-hidden="true" />
 
@@ -236,6 +227,7 @@ export function RspressHeader(props: RspressHeaderProps) {
 }
 
 export function DocsRspressHeader(props: ComponentProps<'header'>) {
+  const isEn = usePathname().startsWith('/docs/en');
   const { slots, props: layoutProps } = useNotebookLayout();
   const sidebarCollapsible = layoutProps.sidebar?.collapsible ?? true;
 
@@ -243,16 +235,14 @@ export function DocsRspressHeader(props: ComponentProps<'header'>) {
     <>
       <slots.sidebar.trigger
         className="rp-icon-btn rp-docs-mobile-trigger"
-        aria-label="Toggle sidebar"
-        title="Sidebar"
+        aria-label={isEn ? 'Toggle docs menu' : '开关文档目录'}
       >
         <PanelLeft className="size-4" />
       </slots.sidebar.trigger>
       {sidebarCollapsible && (
         <slots.sidebar.collapseTrigger
           className="rp-icon-btn rp-docs-collapse-trigger"
-          aria-label="Collapse sidebar"
-          title="Collapse sidebar"
+          aria-label={isEn ? 'Toggle sidebar' : '开关侧边栏'}
         >
           <PanelLeft className="size-4" />
         </slots.sidebar.collapseTrigger>
@@ -266,7 +256,7 @@ export function DocsRspressHeader(props: ComponentProps<'header'>) {
       {...props}
       className={`rp-header rp-header-docs${props.className ? ` ${props.className}` : ''}`}
     >
-      <HeaderInner isDocs docsControls={docsControls} />
+      <HeaderInner docsControls={docsControls} />
     </header>
   );
 }

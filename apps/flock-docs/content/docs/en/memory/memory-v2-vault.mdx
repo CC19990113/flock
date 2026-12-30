@@ -5,6 +5,8 @@ description: "Load session context within ~1,000 tokens and persist durable pref
 
 <ToolBadge name="flock_memory" badge="~1,000 token budget" gate="if_match conditional writes" />
 
+Enable the Memory module and refresh the tool list once it is ready. Local peers can use `context` and `vault_list`. Saving, deleting and consolidating notes, including consolidation previews, require admin access.
+
 ## Progressive Context Loading
 
 Loads new-session background across L1 index → L2 timeline → L3 folded details → L4 evidence without blowing up your prompt window.
@@ -13,7 +15,7 @@ Loads new-session background across L1 index → L2 timeline → L3 folded detai
 
 All notes live as human-readable `.md` files under `<flock_home>/memory/` — open them anytime in VS Code or Obsidian.
 
-| `operation` | Purpose | Safety note |
+| `action` | Purpose | Safety note |
 | --- | --- | --- |
 | `vault_list` | List stored Markdown notes | Read-only |
 | `vault_save` | Create or update a note | Pass `if_match` to prevent concurrent overwrites |

@@ -15,9 +15,9 @@ Flock **never hosts, proxies, or overrides your models**. Its core contract is *
 
 ## Canonical IDs & Aliases
 
-Use either canonical `peer_id` or alias in `flock apply <target>`, `flock_send`, and `flock_list_sessions`:
+Use the canonical `peer_id` for `flock_send` and `flock_list_sessions`. Check active aliases with `flock_roster`. The [CLI targets](/docs/en/cli/setup-and-daemon/) accepted by `flock apply` may differ.
 
-Pi's canonical Harness ID and Peer ID are `pi`; its SessionGraph source is also `pi`.
+Pi uses `pi` for its harness ID, peer ID and SessionGraph source. Preview with `flock apply pi --dry-run`, then run `flock apply pi`. Reopen Pi. If tools are missing, check `exposure` in the [global MCP configuration](/docs/en/harnesses/cli-and-custom/).
 
 | Canonical `peer_id` | Alias | Adapter Crate |
 | --- | --- | --- |
@@ -30,4 +30,4 @@ Pi's canonical Harness ID and Peer ID are `pi`; its SessionGraph source is also 
 | `zcode` | `zc` | `crates/flock-adapter-zcode` |
 | `qoder` | `qodercli` | `crates/flock-adapter-qoder` |
 | `kimi` | `kimi-code` | `crates/flock-adapter-kimi` |
-| `pi` | `pi` / `pi-code` / `pi_code` / `pi-agent` / `pi_agent` / `pi-coding-agent` / `pi_coding_agent` | `crates/flock-adapter-pi` |
+| `pi` | `pi-code` / `pi_code` / `pi-agent` / `pi_agent` / `pi-coding-agent` / `pi_coding_agent` | `crates/flock-adapter-pi` |

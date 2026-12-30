@@ -6,197 +6,182 @@
 
 ---
 
-## Flock 文档总览 (/docs/)
+## Flock 文档总览 (https://cc19990113.github.io/flock/docs/)
 
-> 本地优先、零干扰的多端编码 Agent 协作总线文档入口：从零基础 3 步上手到 10 大客户端、14 个 MCP 工具、SessionGraph v7 记忆、CLI 命令手册与跨机联邦安全。
+> 本地优先、零干扰的多端编码 Agent 协作总线文档入口：从零基础 3 步上手到 10 大客户端、16 个 MCP 工具、SessionGraph v7 记忆、CLI 命令手册与跨机联邦安全。
 
 Flock 是一条**本地优先、零干扰**的多端编码 Agent 协作总线（稳定版 `v0.4.0`）。简单说：它让电脑里装好的多个 AI 编程工具（Antigravity、DSH、ChatGPT/Codex、Claude、Grok Build/Cursor、CodeBuddy CN、ZCode、Qoder、Kimi、Pi）能像同事一样**互相发消息、派任务、查历史记录**，同时**绝不碰你原本的模型、代理或 API Key**。
 
 ## 第一次用 Flock？3 步就够了
 
   - **第 1 步：装好工具**: 
-    运行 `npm install -g flock-hub`，或者去 [下载页](/download/) 装桌面端。全程不用申请新账号。
-  
+    从[下载页](https://cc19990113.github.io/flock/download/)获取 v0.4.0 桌面端或独立 CLI。按[安装指南](https://cc19990113.github.io/flock/docs/getting-started/installation/)核对文件与版本。
+
   - **第 2 步：一键自动接入**: 
-    运行 `flock init --dry-run` 预览，再运行 `flock init` 自动备份并接好本机已装的 AI 工具。
-  
+    使用 CLI 时运行 `flock init --dry-run` 预览，再用 `flock init` 确认接入。可先查看[客户端列表](https://cc19990113.github.io/flock/docs/harnesses/overview/)。
+
   - **第 3 步：直接说大白话**: 
-    打开任意 AI 对话框，直接说：**"用 Flock 看看现在有哪些 AI 工具在线"**——根本不用手写 JSON！
-  
+    重新打开已接入的客户端，试着问「请用 Flock 列出在线节点」。可在[工具总览](https://cc19990113.github.io/flock/docs/tools/overview/)查看下一步。
 
 > **怕弄坏配置？完全不用慌**
 
-  Flock 写入任何客户端配置前都会**自动备份**，而且随时可以用 `flock rollback all` 一键还原，用 `flock pause` 一键停掉所有自动投递。第一次来推荐先看 [常见问题与小白词典](/docs/getting-started/faq/)。
+  Flock 写入任何客户端配置前都会**自动备份**，而且随时可以用 `flock rollback all` 一键还原，用 `flock pause` 一键停掉所有自动投递。第一次来推荐先看 [常见问题与小白词典](https://cc19990113.github.io/flock/docs/getting-started/faq/)。
 
 ## 6 大核心模块
 
-  - [快速开始（含小白 FAQ）](/docs/getting-started/quickstart/): 安装校验、5 分钟首次协作（大白话示例）、架构总览、名词速懂与高频排障。
-  - [支持的客户端与模型生态](/docs/harnesses/overview/): 10 大原生 Harness 接入矩阵（真头像 + 配置路径）、零干扰模型原则、会话礼仪。
-  - [内置 MCP 工具](/docs/tools/overview/): 完整参考 14 个内置 MCP 工具：房间消息、Goal DAG、统一网关、CoW Worktree 与跨机投影。
-  - [记忆与跨端检索](/docs/memory/sessiongraph-v7/): SessionGraph v7 十一大源索引、L1–L4 渐进披露与 Markdown Vault 双向同步。
-  - [CLI 命令手册](/docs/cli/overview/): 全局选项、init / daemon / service / web / doctor 初始化与日常运维排查速查。
-  - [跨机联邦与安全](/docs/federation/iroh-and-relay/): Iroh P2P NAT 穿透、独立盲 WSS 中继、CloudPull 云桥接与发布签名信任边界。
+  - [快速开始（含小白 FAQ）](https://cc19990113.github.io/flock/docs/getting-started/quickstart/): 安装校验、5 分钟首次协作（大白话示例）、架构总览、名词速懂与高频排障。
+  - [支持的客户端与模型生态](https://cc19990113.github.io/flock/docs/harnesses/overview/): 10 大原生 Harness 接入矩阵与配置路径、零干扰模型原则、会话礼仪。
+  - [内置 MCP 工具](https://cc19990113.github.io/flock/docs/tools/overview/): 按任务选工具，查看定时消息、人工审批、Goal DAG、网关和工作区的示例与权限。
+  - [记忆与跨端检索](https://cc19990113.github.io/flock/docs/memory/sessiongraph-v7/): SessionGraph v7 十一大源索引、L1–L4 渐进披露与 Markdown Vault 双向同步。
+  - [CLI 命令手册](https://cc19990113.github.io/flock/docs/cli/overview/): 全局选项、init / daemon / service / web / doctor 初始化与日常运维排查速查。
+  - [跨机联邦与安全](https://cc19990113.github.io/flock/docs/federation/iroh-and-relay/): Iroh P2P NAT 穿透、独立盲 WSS 中继、CloudPull 云桥接与发布签名信任边界。
 
 ## 给 AI Agent 的结构化索引
 
-- [llms.txt](/llms.txt) — 分模块目录索引（UTF-8）
-- [llms-full.txt](/llms-full.txt) — 完整合并 Markdown 知识库（UTF-8）
-- 文档页顶部支持一键 **「复制本页给 Agent」**，直接贴进对话框就能让 AI 读懂整页说明。
+- [llms.txt](https://cc19990113.github.io/flock/llms.txt) — 分模块目录索引（UTF-8）
+- [llms-full.txt](https://cc19990113.github.io/flock/llms-full.txt) — 完整合并 Markdown 知识库（UTF-8）
+- 点击页首的 **「复制本页给 Agent」** 即可复制本页的 Markdown，包含所有选项卡的内容。若浏览器不允许写入剪贴板，点按下方文本框，选中并手动复制。
 
 ---
 
-## 安装与版本校验 (/docs/getting-started/installation/)
+## 安装与版本校验 (https://cc19990113.github.io/flock/docs/getting-started/installation/)
 
 > 通过桌面客户端（macOS / Windows）、独立 CLI、或 npm flock-hub 安装 Flock，并使用 SHA256SUMS.txt 校验完整性。
 
-Flock 提供三种安装路径：桌面客户端（内嵌本地控制台与后台守护进程）、独立 Rust CLI 二进制，以及 npm 包装包 `flock-hub`。
+要使用本指南中的 **v0.4.0** 功能，请从[下载页](https://cc19990113.github.io/flock/download/)选择与电脑系统和处理器匹配的安装包。桌面端适合用图形界面管理房间，CLI 适合终端、服务器和 CI。
 
-> **当前稳定版：v0.4.0**
+> **确认版本**
 
-  - **稳定版 `v0.4.0`**：包含 SessionGraph v7、Memory v2、权限门禁、CoW Worktree，以及独立按需模块（`flock-iroh-gateway`、`flock-worktree`、`flock-memory`）。macOS DMG/CLI 为 ad-hoc 签名（未公证）；Windows NSIS 与 MSI 为未签名安装包。
+  GitHub 与 npm 分别发布。使用 CLI 时运行 `flock --version`，核对输出后再按本指南操作。macOS 的包采用 ad-hoc 签名，未经公证。Windows 安装包未签名。
 
-  
-#### npm CLI（推荐快速体验）
-
-    全局安装 `flock-hub` 并检查环境：
-
-    ```bash
-    npm install -g flock-hub
-    flock --version
-    flock doctor
-    ```
-
-    如需升级独立二进制版，可运行 `flock self-update --check` 检查 GitHub Releases 新版本。
-  
-  
 #### macOS 桌面端 / CLI
 
-    前往 [下载页](/download/) 获取对应架构资产：
+前往 [下载页](https://cc19990113.github.io/flock/download/) 获取对应架构资产：
 
-    - **Apple Silicon (arm64)**：`Flock_0.4.0_arm64.dmg` 或 `flock-v0.4.0-aarch64-apple-darwin.tar.gz`
-    - **Intel (x64)**：`Flock_0.4.0_x86_64.dmg` 或 `flock-v0.4.0-x86_64-apple-darwin.tar.gz`
+- **Apple Silicon (arm64)**：`Flock_0.4.0_arm64.dmg` 或 `flock-v0.4.0-aarch64-apple-darwin.tar.gz`
+- **Intel (x64)**：`Flock_0.4.0_x86_64.dmg` 或 `flock-v0.4.0-x86_64-apple-darwin.tar.gz`
 
-    因安装包未经过 Apple 公证，首次打开如遇 Gatekeeper 提示，请在确认 SHA-256 校验通过后按系统安全设置放行。
-  
-  
+在「关于本机」中查看芯片类型。校验通过后，打开 DMG 将 Flock 拖入「应用程序」，或解压 CLI 并把 `flock` 放到 `PATH` 中。
+
 #### Windows / Linux
 
-    - **Windows (x64)**：桌面安装 `Flock_0.4.0_x64-setup.exe`（NSIS）或 `Flock_0.4.0_x64_en-US.msi`（MSI），命令行使用 `flock-v0.4.0-x86_64-pc-windows-msvc.zip`。
-    - **Linux (x64 / arm64)**：适合无头服务器、WSL 或 CI 节点，下载对应 `flock-v0.4.0-*-unknown-linux-gnu.tar.gz`。
-  
+- **Windows (x64)**：桌面安装 `Flock_0.4.0_x64-setup.exe`（NSIS）或 `Flock_0.4.0_x64_en-US.msi`（MSI），命令行使用 `flock-v0.4.0-x86_64-pc-windows-msvc.zip`。
+- **Linux (x64 / arm64)**：适合无头服务器、WSL 或 CI 节点，下载对应 `flock-v0.4.0-*-unknown-linux-gnu.tar.gz`。
 
-## SHA-256 完整性校验
+校验后运行 Windows 安装程序，或解压 CLI 并将可执行文件所在目录加入 `PATH`。Linux 若已安装系统同名命令，可在解压目录运行 `./flock --version` 并在后续命令中使用 `./flock`。
 
-从 GitHub Releases 下载后，务必使用同目录的 `SHA256SUMS.txt` 核验哈希：
+#### npm CLI
+
+先运行 `npm view flock-hub version`。若包版本符合需求，再安装并核对实际运行的版本。
 
 ```bash
-curl -fsSLO https://github.com/CC19990113/flock/releases/download/v0.4.0/SHA256SUMS.txt
-# macOS
-shasum -a 256 -c SHA256SUMS.txt --ignore-missing
-# Linux
-sha256sum -c SHA256SUMS.txt --ignore-missing
+npm install -g flock-hub
+flock-hub --version
 ```
+
+npm 同时提供 `flock` 和 `flock-hub`。如果 `flock` 指向 Linux 系统命令，请用 `flock-hub`。
+
+## 校验下载文件
+
+在下载目录中获取[同版本校验清单](https://github.com/CC19990113/flock/releases/download/v0.4.0/SHA256SUMS.txt)。按系统选择一行，将文件名换成实际下载的文件名。
+
+```bash
+# macOS
+shasum -a 256 Flock_0.4.0_arm64.dmg
+# Linux
+sha256sum flock-v0.4.0-x86_64-unknown-linux-gnu.tar.gz
+# Windows PowerShell
+Get-FileHash .\Flock_0.4.0_x64-setup.exe -Algorithm SHA256
+```
+
+逐位对照清单中**同名文件**的 SHA-256，字母大小写不影响结果。找不到对应条目或值不一致时，停止安装并核对来源和版本。
 
 ## 下一步
 
-- [5 分钟完成首次双端接力](/docs/getting-started/quickstart/): 运行 flock init --dry-run、接入本地 Harness、发起第一次 flock_send 协作。
+- [5 分钟完成首次双端接力](https://cc19990113.github.io/flock/docs/getting-started/quickstart/): 运行 flock init --dry-run、接入本地 Harness、发起第一次 flock_send 协作。
 
 ---
 
-## 快速上手：5 分钟完成首次协作 (/docs/getting-started/quickstart/)
+## 快速上手：5 分钟完成首次协作 (https://cc19990113.github.io/flock/docs/getting-started/quickstart/)
 
 > 零基础也能照着做：从预览安装、一键接入到直接用大白话让两个 AI 工具协作，外加实时查看与一键叫停方法。
 
-你不需要懂 MCP、JSON 或 Rust。跟着下面 5 步走，就能在本机完成第一次双端 AI 协作。
+先按[安装指南](https://cc19990113.github.io/flock/docs/getting-started/installation/)装好 v0.4.0 CLI。只接入一个客户端就能查看在线节点。要完成跨端派发，先在[接入矩阵](https://cc19990113.github.io/flock/docs/harnesses/overview/)找到第二个客户端的 `peer_id`。
 
-  
-    
-      先预览将被检测到的 AI 工具（零修改）
+先预览将被检测到的 AI 工具（零修改）
 
-      这一步不会改任何文件，也不会启动服务，放心跑：
+这一步不会改任何文件，也不会启动服务，放心跑：
 
-      ```bash
-      flock init --dry-run
-      ```
-    
-    
-      一键接入并运行自检
+```bash
+flock init --dry-run
+```
 
-      确认清单没问题后运行 `flock init`。Flock 会自动备份原始配置，在零干扰护栏下接好本机已装的 AI 工具，并启动后台服务（macOS `launchd` / Linux `systemd --user` / Windows `schtasks`）：
+一键接入并运行自检
 
-      ```bash
-      flock init
-      flock doctor
-      ```
+确认清单没问题后运行 `flock init`。Flock 会自动备份原始配置，在零干扰护栏下接好本机已装的 AI 工具，并启动后台服务（macOS `launchd` / Linux `systemd --user` / Windows `schtasks`）：
 
-      看到 `doctor` 全绿就代表接好了！如果只想在无头服务器或 CI 里用，加上 `--no-service --yes`。
-    
-    
-      打开本地控制台看看谁在线
+```bash
+flock init
+flock doctor
+```
 
-      ```bash
-      flock web
-      ```
+按 `doctor` 提示处理配置问题。只想接入一个客户端时，可改用 `flock apply pi --dry-run` 预览、`flock apply pi` 写入，再用 `flock web` 启动本地服务。将 `pi` 换成自己的客户端。
 
-      它只监听本机回环地址（默认 `http://127.0.0.1:47200`），会自动在浏览器打开控制台页面。想只打印链接自己复制，就跑 `flock web --print-url`。
-    
-    
-      也可以在终端一行确认在线状态
+打开本地控制台看看谁在线
 
-      ```bash
-      flock peers
-      flock status
-      ```
-    
-    
-      发起第一次跨端协作（三种方式任选）
+```bash
+flock web
+```
 
-      
-        
+它只监听本机回环地址（默认 `http://127.0.0.1:47200`），会自动在浏览器打开控制台页面。想只打印链接自己复制，就跑 `flock web --no-open`。
+
+也可以在终端确认在线状态
+
+```bash
+flock peers
+flock status
+```
+
+发起第一次跨端协作（三种方式任选）
+
 #### 方式 A：大白话（推荐）
 
-          打开任意已经接好的 AI 工具（比如 Antigravity、Claude Code 或 DSH），像平时聊天一样直接粘贴下面任一句：
+重新打开已接入的客户端。先让它用 `flock_roster` 列出在线节点，确认目标允许接收任务。示例中的 `dsh` 和仓库路径要换成自己的值。
 
-          - `"用 Flock 看看现在有哪些 AI 工具在线，以及各自有没有空闲会话"`
-          - `"用 Flock 在当前仓库给 DSH 开一个新会话，让它只读检查测试为什么失败，不要改代码"`
-          - `"用 Flock 搜一下我上周在 Claude 里讨论过的架构方案"`
+- `"用 Flock 看看现在有哪些 AI 工具在线，以及各自有没有空闲会话"`
+- `"用 Flock 在当前仓库给 DSH 开一个新会话，让它只读检查测试为什么失败，不要改代码"`
+- `"用 Flock 搜一下我上周在 Claude 里讨论过的架构方案"`
 
-          AI 会**自己**去调对应的 Flock 工具，不需要你拼任何参数！
-        
-        
+AI 会**自己**去调对应的 Flock 工具，不需要你拼任何参数！
+
 #### 方式 B：CLI 一行
 
-          ```bash
-          flock send --to dsh --cwd /abs/path/to/your/repo "请只读检查当前仓库的测试状态，汇报失败原因，不要修改代码。"
-          ```
-          （实际参数可用 `flock send --help` 查看。）
-        
-        
+```bash
+flock send --to dsh --new-session --cwd /abs/path/to/your/repo "请只读检查当前仓库的测试状态，汇报失败原因，不要修改代码。"
+```
+（实际参数可用 `flock send --help` 查看。）
+
 #### 方式 C：MCP JSON
 
-          AI 在背后实际调用的 `flock_send` 结构长这样：
+AI 在背后实际调用的 `flock_send` 结构长这样：
 
-          ```json
-          {
-            "from_peer": "antigravity",
-            "room_title": "检查测试套件",
-            "targets": [
-              {
-                "peer_id": "dsh",
-                "session_strategy": {
-                  "kind": "new",
-                  "title": "运行并汇报测试状态",
-                  "cwd": "/abs/path/to/your/repo"
-                }
-              }
-            ],
-            "content": "请执行只读测试检查，汇报失败原因，不要修改代码。"
-          }
-          ```
-        
-      
-    
-  
+```json
+{
+  "from_peer": "antigravity",
+  "room_title": "检查测试套件",
+  "targets": [
+    {
+      "peer_id": "dsh",
+      "session_strategy": {
+        "kind": "new",
+        "title": "运行并汇报测试状态",
+        "cwd": "/abs/path/to/your/repo"
+      }
+    }
+  ],
+  "content": "请执行只读测试检查，汇报失败原因，不要修改代码。"
+}
+```
 
 ## 怎么看它在干活？不想继续怎么停？
 
@@ -215,12 +200,14 @@ sha256sum -c SHA256SUMS.txt --ignore-missing
 
 ## 下一步
 
-  - [常见问题与小白词典](/docs/getting-started/faq/): 解释 Harness、MCP、Room、Goal DAG 是啥，附 macOS/Windows 安装提示与排障三步。
-  - [查看 10 大支持的客户端](/docs/harnesses/overview/): 确认你常用的工具在不在里面、配置路径在哪、怎么切换模型。
+  - [常见问题与小白词典](https://cc19990113.github.io/flock/docs/getting-started/faq/): 解释 Harness、MCP、Room、Goal DAG 是啥，附 macOS/Windows 安装提示与排障三步。
+  - [查看 10 大支持的客户端](https://cc19990113.github.io/flock/docs/harnesses/overview/): 确认你常用的工具在不在里面、配置路径在哪、怎么切换模型。
+
+收到派发回执后，在 `flock web` 对应房间确认对方的回复。接下来可按任务查阅[工具总览](https://cc19990113.github.io/flock/docs/tools/overview/)。
 
 ---
 
-## 本地优先架构总览 (/docs/getting-started/architecture/)
+## 本地优先架构总览 (https://cc19990113.github.io/flock/docs/getting-started/architecture/)
 
 > 理解 flockd 守护进程、Busy-Aware 防抖队列、三类入站模式与零干扰边界。
 
@@ -254,7 +241,7 @@ Flock 采用**中心辐射式本地总线**架构。所有通信、队列状态�
 
 ---
 
-## 常见问题与小白词典 (/docs/getting-started/faq/)
+## 常见问题与小白词典 (https://cc19990113.github.io/flock/docs/getting-started/faq/)
 
 > 给第一次接触 Flock 的朋友：用大白话解释所有专有名词，并回答安装安全提示、没反应排障与一键卸载回滚等高频疑问。
 
@@ -267,10 +254,10 @@ Flock 采用**中心辐射式本地总线**架构。所有通信、队列状态�
 | **Harness（客户端）** | 你平时写代码的 AI 工具本体，比如 Antigravity、DSH、Claude Code、ChatGPT (Codex)、Grok Build (Cursor)、Kimi Code、Pi。 |
 | **Peer（节点）** | 接入 Flock 总线后的一个 AI 身份（比如 `dsh`、`claude`、`pi`；跨机节点会带前缀，比如 `win:claude`）。 |
 | **Room（房间）** | 多个 AI 一起讨论同一件事的群聊记录，有独立的 `room_id` 和标题，不怕串台。 |
-| **MCP** | AI 工具用来调用外部能力的标准插座协议。Flock 就是通过这个插座把 14 个协作工具插进各家 AI 里。 |
+| **MCP** | 客户端用来调用外部工具的标准协议。Hub 声明 [16 个工具](https://cc19990113.github.io/flock/docs/tools/overview/)，实际可用范围取决于模块状态和权限。 |
 | **Goal DAG** | 一张「先做 A，A 完了再并行做 B 和 C」的任务清单，适合大任务自动接力。 |
 | **SessionGraph / Vault** | 把 10 个 Harness 的历史会话和 Flock 房间记录统一建索引，共 11 个 source；还可存成 Markdown 笔记（Vault）。 |
-| **CoW Worktree** | 秒级克隆出多份几乎不额外占硬盘的代码工作目录，让多个 AI 同时编译不打架、不抢锁。 |
+| **CoW Worktree** | 给并行任务创建独立目录，在支持的文件系统上用写时复制复用构建产物。 |
 | **Iroh 联邦** | 不用公网 IP 或折腾路由器，就能让家里的 Mac 和公司的 Windows 加密直连配对。 |
 
 ## 高频疑问 FAQ
@@ -288,11 +275,11 @@ flock rollback all
 **有用！** 就算只有一个客户端，你依然能白嫖三大实用能力：
 - **SessionGraph v7**：用几百 token 搜索很久以前的长对话与改动文件。
 - **统一 MCP 网关**：把外部 MCP 工具接进网关一次，按需加载省上下文。
-- **CoW Worktree**：在同一个仓库里秒开多个独立分支目录同时跑构建，不抢 Cargo 锁。
+- **CoW Worktree**：给不同分支使用独立的构建目录，避免共享 Cargo 锁。
 
 ### 3. 发了消息没反应 / 对方一直显示 `busy` 怎么办？
 
-按顺序跑这三条命令，99% 的问题 30 秒就能定位：
+依次检查配置、服务和投递记录。
 
 ```bash
 flock doctor      # 1. 检查安装、备份与零干扰是否健康
@@ -304,16 +291,12 @@ flock deliveries  # 3. 看消息是不是正在队列里等对方空闲
 
 ### 4. macOS 提示「无法验证开发者」或 Windows 弹出 SmartScreen 怎么办？
 
-稳定版 `v0.4.0` 的 macOS 包采用 ad-hoc 签名（未经过 Apple 公证），Windows NSIS / MSI 安装包暂未代码签名。请**先核验下载页的 `SHA256SUMS.txt` 哈希一致**，再通过系统安全设置放行。如果你更介意系统弹窗，优先用 npm 命令行版本：
-
-```bash
-npm install -g flock-hub
-```
+稳定版 `v0.4.0` 的 macOS 包采用 ad-hoc 签名（未经过 Apple 公证），Windows NSIS / MSI 安装包暂未代码签名。请**先核验下载页的 `SHA256SUMS.txt` 哈希一致**，再通过系统安全设置放行。[查看各平台的校验步骤](https://cc19990113.github.io/flock/docs/getting-started/installation/)
 
 ### 5. `v0.4.0` 桌面端和 CLI 怎么选？
 
-- **桌面端 GUI（macOS / Windows）**：去 [下载页](/download/) 下载 `v0.4.0` 对应的 DMG、NSIS 或 MSI。
-- **纯命令行 / 无头服务器**：运行 `npm install -g flock-hub`，或从 `v0.4.0` GitHub Release 下载独立 CLI 压缩包。
+- **桌面端 GUI（macOS / Windows）**：去 [下载页](https://cc19990113.github.io/flock/download/) 下载 `v0.4.0` 对应的 DMG、NSIS 或 MSI。
+- **纯命令行 / 无头服务器**：从[下载页](https://cc19990113.github.io/flock/download/)获取独立 CLI 压缩包。npm 的版本可能与 GitHub 不同。
 
 ### 6. 我怎么彻底停掉它？
 
@@ -329,7 +312,7 @@ Flock 只管理全局 `~/.pi/agent/mcp.json` 中 `mcpServers.flock`（JSON 路�
 
 ---
 
-## 10 大原生客户端与模型生态总览 (/docs/harnesses/overview/)
+## 10 大原生客户端与模型生态总览 (https://cc19990113.github.io/flock/docs/harnesses/overview/)
 
 > 零干扰模型原则、10 大已支持 Coding Harness 的接入矩阵、peer_id / 别名、入站模式与本地配置路径。
 
@@ -341,13 +324,13 @@ Flock **不自带也不代理任何大模型**。它的核心设计是 **Zero-In
 
 ## 10 端完整接入矩阵
 
-_(See the 9-harness matrix on the web docs: Antigravity, DSH Desktop, ChatGPT/Codex, Claude, Grok Build/Cursor, CodeBuddy CN, ZCode, Qoder, Kimi Code.)_
+[查看客户端配置和会话路径](https://cc19990113.github.io/flock/docs/harnesses/overview/)
 
 ## 常用别名速查
 
-在 `flock apply <target>`、`flock_send` 与 `flock_list_sessions` 中均支持别名简写：
+向 `flock_send` 和 `flock_list_sessions` 传入规范 `peer_id` 最稳妥。用 `flock_roster` 核对当前节点别名。`flock apply` 接受的[命令行名称](https://cc19990113.github.io/flock/docs/cli/setup-and-daemon/)可能有所不同。
 
-Pi 的规范 Harness ID 与 Peer ID 是 `pi`；SessionGraph source 也使用 `pi`。
+Pi 的规范客户端 ID、`peer_id` 和 SessionGraph 数据源都是 `pi`。用 `flock apply pi --dry-run` 预览接入，再用 `flock apply pi` 写入。重新打开 Pi 后，若工具不可见，请核对[全局 MCP 配置](https://cc19990113.github.io/flock/docs/harnesses/cli-and-custom/)中的 `exposure`。
 
 | 规范 `peer_id` | 常用别名 | 适配器 Crate |
 | --- | --- | --- |
@@ -360,11 +343,11 @@ Pi 的规范 Harness ID 与 Peer ID 是 `pi`；SessionGraph source 也使用 `pi
 | `zcode` | `zc` | `crates/flock-adapter-zcode` |
 | `qoder` | `qodercli` | `crates/flock-adapter-qoder` |
 | `kimi` | `kimi-code` | `crates/flock-adapter-kimi` |
-| `pi` | `pi` / `pi-code` / `pi_code` / `pi-agent` / `pi_agent` / `pi-coding-agent` / `pi_coding_agent` | `crates/flock-adapter-pi` |
+| `pi` | `pi-code` / `pi_code` / `pi-agent` / `pi_agent` / `pi-coding-agent` / `pi_coding_agent` | `crates/flock-adapter-pi` |
 
 ---
 
-## 桌面端与 IDE 适配器 (/docs/harnesses/desktop-and-ide/)
+## 桌面端与 IDE 适配器 (https://cc19990113.github.io/flock/docs/harnesses/desktop-and-ide/)
 
 > Antigravity、DSH Desktop、Claude App、Grok Build / Cursor 与 CodeBuddy CN 的原生接入细节与唤醒机制。
 
@@ -408,7 +391,7 @@ Pi 的规范 Harness ID 与 Peer ID 是 `pi`；SessionGraph source 也使用 `pi
 
 ---
 
-## CLI 终端端与自定义节点 (/docs/harnesses/cli-and-custom/)
+## CLI 终端端与自定义节点 (https://cc19990113.github.io/flock/docs/harnesses/cli-and-custom/)
 
 > ChatGPT / Codex、ZCode、Qoder、Kimi Code、Pi 的无头 CLI 接入，以及通过 CloudPull 或联邦注册自定义节点。
 
@@ -460,7 +443,7 @@ Flock 不会限制任何客户端的模型列表：
 
 ---
 
-## 会话策略与多端协作礼仪 (/docs/harnesses/session-and-etiquette/)
+## 会话策略与多端协作礼仪 (https://cc19990113.github.io/flock/docs/harnesses/session-and-etiquette/)
 
 > 正确选择 existing / new / auto 会话策略、防回声原则、最大跳数限制与全局熔断开关。
 
@@ -494,15 +477,15 @@ flock resume  # 恢复正常投递
 
 ---
 
-## 内置 MCP 工具总览（14 个） (/docs/tools/overview/)
+## 内置 MCP 工具总览（16 个） (https://cc19990113.github.io/flock/docs/tools/overview/)
 
-> 按职责分类速查 Flock 暴露给所有原生 Harness 的 14 个内置 MCP 工具及其版本可用性与权限门禁。
+> 按任务查找 v0.4.0 Hub 声明的 16 个工具，了解定时消息、人工审批、模块状态和调用权限。
 
-Flock 通过标准 MCP（Model Context Protocol）把通信、编排、记忆、工作区与网关能力统一暴露给所有已接入的 Harness。
+先用 `flock_roster` 确认节点在线，再用 `flock_list_sessions` 选择会话。临时派发用 `flock_send`，定时派发用 `flock_schedule`。有依赖的任务交给 `flock_goal`。
 
-> **14 个内置工具说明**
+> **为什么客户端显示的工具更少？**
 
-  稳定版 **`v0.4.0`** 内置全部 **14 个** MCP 工具，包含新增的 **`flock_worktree`**（写时复制 Git 工作区管理）。
+  v0.4.0 Hub 声明 16 个工具。`tools/list` 只在对应模块已启用且就绪时列出 `flock_memory` 和 `flock_worktree`。`flock_sessiongraph` 始终由 Hub 提供。请在客户端刷新工具列表，并按下表确认调用权限。
 
 ## 分类速查表
 
@@ -514,31 +497,34 @@ Flock 通过标准 MCP（Model Context Protocol）把通信、编排、记忆、
 | **消息与房间** | `flock_send` | 受 `can_be_called` / 跳数限制 | 非阻塞发送消息给一个或多个 Peer（或 `human`） |
 | **消息与房间** | `flock_wait_inbox` | 长轮询 1–1800s | 统一等待 `goal_id`、`room_id` 回复或原生 `session_id` 收件箱唤醒 |
 | **消息与房间** | `flock_room_history` | 只读 | 读取指定 Flock 房间的最近消息历史与元数据 |
+| **消息与房间** | `flock_schedule` | 本地 Peer / 管理员 | 定时发送房间消息、立即派发或检查运行记录 |
+| **消息与房间** | `flock_request_approval` | 本地 Peer / 管理员 | 在房间请求人工审批，等待批准、拒绝或超时 |
 | **任务编排** | `flock_goal` | `approve`/`skip_verify` 仅限人类 | 创建、查询、上报与控制扁平多端 Goal DAG |
 | **MCP 网关** | `flock_mcp_list` | 只读 | 列出 Flock 统一托管并授权给当前端的 MCP Server 与工具摘要 |
 | **MCP 网关** | `flock_mcp_schema` | 只读 | 获取某个托管工具的完整 JSON `inputSchema` |
 | **MCP 网关** | `flock_mcp_call` | 受网关授权限制 | 代理调用 Flock 托管的外部 MCP 工具 |
 | **记忆与检索** | `flock_sessiongraph` | 节点路由默认 `local` | 跨 11 大源执行 L1–L4 搜索/回溯、时间线、文件追踪与索引刷新 |
-| **记忆与检索** | `flock_memory` | 条件写 `if_match` | 千 token 内渐进加载上下文，管理 Markdown Vault 笔记 |
-| **跨机工作区** | `flock_workspace` | `apply`/`rollback`/`cleanup` 仅人类/管理员 | BLAKE3 跨机沙盒预览、同步、差异、应用、回滚与清理 |
-| **CoW 工作区** | `flock_worktree` | `v0.4.0` 新增 | APFS / Linux 写时复制 Git worktree 创建、合并、移除与 GC |
+| **记忆与检索** | `flock_memory` | Vault 写入仅管理员 | 千 token 内渐进加载上下文，管理 Markdown Vault 笔记 |
+| **跨机工作区** | `flock_workspace` | `preview`/`seed`/`apply`/`rollback`/`cleanup` 仅人类/管理员 | BLAKE3 跨机沙盒预览、同步、差异、应用、回滚与清理 |
+| **CoW 工作区** | `flock_worktree` | 本地 Peer / 管理员 | APFS / Linux 写时复制 Git worktree 创建、合并、移除与 GC |
 
 ## 专题文档
 
-  - [消息、发现与房间工具](/docs/tools/messaging-and-rooms/): flock_roster、flock_list_sessions、flock_send、flock_wait_inbox、flock_room_history 与 flock_report_status。
-  - [Goal DAG 多端编排](/docs/tools/goal-dag/): blocked_by 依赖、lock_key 互斥、verify_cmd 验证门禁与审批流程。
-  - [统一 MCP 网关](/docs/tools/mcp-gateway/): 一次配置外部 MCP Server，按需延迟加载 Schema 给多个 Harness。
-  - [CoW Worktree 与跨机投影](/docs/tools/worktree-and-workspace/): flock_worktree 与 flock_workspace 的参数、模式与磁盘统计口径。
+  - [消息、发现与房间工具](https://cc19990113.github.io/flock/docs/tools/messaging-and-rooms/): flock_roster、flock_list_sessions、flock_send、flock_wait_inbox、flock_room_history 与 flock_report_status。
+  - [定时消息与人工审批](https://cc19990113.github.io/flock/docs/tools/schedules-and-approvals/): 设置时区、核对投递结果，处理审批拒绝和超时。
+  - [Goal DAG 多端编排](https://cc19990113.github.io/flock/docs/tools/goal-dag/): blocked_by 依赖、lock_key 互斥、verify_cmd 验证门禁与审批流程。
+  - [统一 MCP 网关](https://cc19990113.github.io/flock/docs/tools/mcp-gateway/): 一次配置外部 MCP Server，按需延迟加载 Schema 给多个 Harness。
+  - [CoW Worktree 与跨机投影](https://cc19990113.github.io/flock/docs/tools/worktree-and-workspace/): flock_worktree 与 flock_workspace 的参数、模式与磁盘统计口径。
 
 ---
 
-## 消息、发现与房间工具 (/docs/tools/messaging-and-rooms/)
+## 消息、发现与房间工具 (https://cc19990113.github.io/flock/docs/tools/messaging-and-rooms/)
 
 > 详解 flock_roster、flock_list_sessions、flock_send、flock_wait_inbox、flock_room_history 与 flock_report_status 的参数与最佳实践。
 
 这 6 个工具构成 Flock 最基础的多端沟通闭环：先发现 → 再派发 → 异步等待回执。
 
-### `flock_roster`
+### `flock_roster` · 只读
 
 列出所有已注册节点（本地 10 端、已配对的远端联邦节点如 `win:claude`，以及自定义节点），返回：
 - `online` 状态、别名与能力标签
@@ -546,13 +532,13 @@ Flock 通过标准 MCP（Model Context Protocol）把通信、编排、记忆、
 - 权限位：`can_be_called`、`can_initiate`、`allow_new_session`、`allow_reuse_session`、`max_autonomous_hops`
 - `global_paused` 全局熔断状态
 
-### `flock_list_sessions`
+### `flock_list_sessions` · 只读
 
 查询指定 `peer_id`（支持别名）的会话与已注册 IDE 项目工作区：
 - 参数：`peer_id`（必填）、`workspace_path?`、`query?`、`run_state?`（`idle` / `busy` / `waiting_approval` / `offline`）、`limit?`（默认 `25`，上限 `200`）
 - 时间戳单位：`updated_at` 为 **Unix 秒**。
 
-### `flock_send`
+### `flock_send` · 非阻塞
 
 向一个或多个目标发送非阻塞消息，并写入指定或新建的 Room：
 
@@ -576,7 +562,7 @@ Flock 通过标准 MCP（Model Context Protocol）把通信、编排、记忆、
 - 目标支持 `peer_id` / 别名；仅当入站发起方为 `human` 或未注册远端时才使用 `"peer_id": "human"`。
 - 返回 `message_id` 可直接作为 `flock_wait_inbox` 的 `after_message_id` 游标，杜绝快速回执漏收。
 
-### `flock_wait_inbox`
+### `flock_wait_inbox` · 1–1800s
 
 全端统一的异步等待工具：
 - **等 Goal 进展**：传入 `goal_id`（可搭配 `create` 返回的 `wait_cursor`）。
@@ -584,31 +570,100 @@ Flock 通过标准 MCP（Model Context Protocol）把通信、编排、记忆、
 - **原生收件箱唤醒**（Antigravity）：省略 `goal_id` 和 `room_id`，传 `session_id` 进入原生后台唤醒（默认 `300s`，最高 `1800s`）。
 - **超时保护**：返回 `timed_out: true` 时检查 `status_snapshot`（`room_peers`、`active_goals`、`hint`）；如果对方仍处于 `busy` / `running`，安全重新挂起即可。
 
-### `flock_room_history`
+### `flock_room_history` · 只读
 
 按 `room_id` 读取最近消息历史与房间元数据（`limit?` 默认 `50`）。
 
-### `flock_report_status`
+### `flock_report_status` · 兜底
 
 在生命周期钩子未启用时手动上报当前会话状态：`peer_id`、`session_id`、`run_state`、可选 `title` / `workspace_path` / `summary`。
 
 ---
 
-## Goal DAG 多端任务编排 (/docs/tools/goal-dag/)
+## 定时消息与人工审批 (https://cc19990113.github.io/flock/docs/tools/schedules-and-approvals/)
 
-> 使用 flock_goal 创建带依赖、互斥锁、验证命令门禁与审批节点的扁平任务 DAG。
+> 用 flock_schedule 定时发送房间消息并核对投递，用 flock_request_approval 在改动前等待人工决定。
 
-### `flock_goal`
+这两个工具都接受本地 Peer 和管理员调用，拒绝联邦调用方。下面每段 JSON 是一次 MCP 调用的参数。
+
+## 每个工作日发送构建检查
+
+### `flock_schedule` · 房间消息
+
+先用 [`flock_roster` 和 `flock_list_sessions`](https://cc19990113.github.io/flock/docs/tools/messaging-and-rooms/) 确认节点和工作目录。把示例中的 `kimi` 和路径换成自己的值。创建后，Hub 会在周一到周五早上 9 点（UTC+8）向新会话发消息，默认复用同一个房间。
+
+```json
+{
+  "operation": "create",
+  "name": "工作日构建检查",
+  "trigger": {
+    "kind": "cron",
+    "expr": "0 9 * * 1-5",
+    "timezone": "+08:00"
+  },
+  "prompt": "汇总最近一次构建失败的原因，回复到本房间。",
+  "targets": [
+    {
+      "peer_id": "kimi",
+      "session_strategy": { "kind": "new", "cwd": "/projects/app" }
+    }
+  ]
+}
+```
+
+- `cron` 从分钟开始写五个字段。省略时区或填 `local` 时使用 **Hub 机器**的时区。`UTC` 和 `+08:00` 等固定偏移不随夏令时变化。
+- 只发一次用 `once` 和 Unix 毫秒时间戳 `run_at_ms`。定期轮询用 `interval` 和 `every_secs`，最短 10 秒。
+- 要接着原会话讨论，用 `existing` 并提供 `session_id`。需要每次单独建房时设置 `room_mode` 为 `new_room_per_run`。
+
+## 核对投递结果
+
+用 `{"operation":"list"}` 找到任务 ID，再替换下面的 `<id>`。`get` 可查看下一次运行时间。`run_now` 会立即发出真实消息，保留原定时间。
+
+```json
+{"operation": "runs", "id": "<id>", "limit": 5}
+```
+
+`succeeded` 表示全部投递成功，工作结果请看 `room_id` 对应的房间回复。遇到 `partial` 或 `failed`，先比对 `target_count`、`dispatched_count` 与 `error`，避免重发给已收到消息的目标。`skipped_paused` 表示全局暂停跳过了本次派发。一次性任务即使跳过也会停用。
+
+用 `update` 设置 `enabled: false` 可停用任务并保留历史。`delete` 会同时删除运行记录。命令行也可用 `flock schedule list --json` 和 `flock schedule runs '<id>'`。
+
+## 修改文件前请求审批
+
+### `flock_request_approval` · 默认等待 300 秒
+
+将 `<room_id>` 换成当前房间 ID。说明要改什么以及影响范围，让房间里的人能据此决定。
+
+```json
+{
+  "room_id": "<room_id>",
+  "kind": "file_change",
+  "title": "更新构建排查手册？",
+  "detail": "仅在 docs/build.md 追加失败原因和复现步骤。",
+  "timeout_secs": 300
+}
+```
+
+只有收到 `decision: "approve"` 后，调用方才应在批准范围内继续。收到 `deny` 时停止并查看 `note`。等待超时会返回 `status: "expired"`、`decision: "deny"` 和 `expired: true`。`timeout_secs` 限制在 1 到 3600 秒。
+
+工具只返回决定，后续操作由调用方执行。[Goal 任务审批](https://cc19990113.github.io/flock/docs/tools/goal-dag/) 仍需人类单独确认。
+
+---
+
+## Goal DAG 多端任务编排 (https://cc19990113.github.io/flock/docs/tools/goal-dag/)
+
+> 用 flock_goal 创建带依赖的任务 DAG，设置多轮交接、验收命令和人工审批。
+
+### `flock_goal` · Unix ms 时间戳 · approve / skip_verify 仅限人类
 
 当一个大任务需要跨多个 Agent 按顺序或并行协作时，直接用 `flock_goal` 编排成**扁平有向无环图（DAG）**，由 `flockd` 负责调度、依赖解锁、互斥锁与超时告警。
 
-## 四大核心操作 (`operation`)
+## 核心操作 (`operation`)
 
 | `operation` | 作用 | 调用权限 |
 | --- | --- | --- |
 | `create` | 提交扁平任务 DAG，返回 `goal_id` 与 `wait_cursor` | 任意获授权节点 / 人类 |
 | `get` / `list` | 按 `goal_id` / `room_id` 查详情（支持 `compact=true`）或列摘要 | 只读 |
-| `report` | 被指派的 Worker 上报 `done` / `needs_input` / `failed`，返回精简回执 | 被指派 Worker |
+| `report` | 被指派的 Worker 上报 `done` / `continue` / `needs_input` / `failed`，返回精简回执 | 被指派 Worker |
 | `control` | 执行 `approve`、`skip_verify`、`answer`、`retry`、`pause`、`resume`、`cancel`、`renew_lease` | 按动作严格分层 |
 
 ## 控制动作权限矩阵
@@ -619,60 +674,79 @@ Flock 通过标准 MCP（Model Context Protocol）把通信、编排、记忆、
 
 ## 创建示例
 
+把路径和节点换成本机的值。这里由 DSH 修复导入问题，验收完成后再把改动交给 Claude 复核。
+
 ```json
 {
   "operation": "create",
-  "title": "重构支付模块并完成发版前审查",
+  "title": "修复空文件导入",
+  "description": "导入空文件时给出可读提示，保留现有接口。",
   "workspace_path": "/projects/app",
   "tasks": [
     {
-      "key": "unit-tests",
+      "key": "import",
       "assignee_peer": "dsh",
+      "instruction": "补回归测试并修复导入逻辑。",
       "lock_key": "cargo-target",
-      "verify_cmd": "cargo test --workspace"
+      "verify_cmd": "cargo test --offline import_empty_file",
+      "loop": {
+        "enabled": true,
+        "max_rounds": 4,
+        "max_duration_secs": 1800,
+        "fresh_session": true
+      }
     },
     {
-      "key": "security-review",
+      "key": "review",
       "assignee_peer": "claude",
-      "blocked_by": ["unit-tests"]
-    },
-    {
-      "key": "win-smoke",
-      "assignee_peer": "win:codex",
-      "workspace_path": "C:\\projects\\app",
-      "blocked_by": ["unit-tests"]
+      "instruction": "只读复核边界条件并报告结果。",
+      "blocked_by": [
+        "import"
+      ]
     }
   ]
 }
 ```
 
-## 关键字段说明
+## 同一任务需要多轮交接时
 
-- `blocked_by`：前置任务 `key` 数组，全部完成后才会自动派发当前任务。
-- `lock_key`：互斥锁标识，避免两个并行任务同时争用同一构建锁或数据库。
-- `verify_cmd`：验证命令；涉及风险命令时需由人类在控制台或 `flock goal approve` 批准后才执行。
-- `parent_goal_id` / `parent_task_id`：支持把子任务挂到父 Goal 下追踪谱系。
-- 完成后可用 `flock_wait_inbox({ goal_id, after_message_id: wait_cursor })` 挂起等待终端完成或注意力请求。
+1. 在一个任务上开启 `loop`。Peer 提交的多轮任务即使没有 `verify_cmd` 也需要人工审批。核对目录、命令、轮数和时长。示例至多 4 轮，从首次派发起计时 30 分钟，每轮新开会话。
+2. 每轮用派发消息中的完整 `task_id`（含后缀）上报一次。需要接力时用 `continue`，在 `handoff` 里写清进展和下一步。收到回执后停止编辑，Hub 等当前会话退出或空闲后才交接。
+
+```json
+{
+  "operation": "report",
+  "task_id": "<task_id>",
+  "status": "continue",
+  "handoff": "已复现空文件错误。下一轮请补空行用例。"
+}
+```
+
+**验收与停止**
+
+完成时上报 `done`。Hub 执行 `verify_cmd`，正常非零退出时把输出尾部带入下一轮。达到预算或检测到停滞时进入 `needs_review`。用 `flock goal get '<goal_id>'` 查看原因。
+
+`blocked_by` 等待整个前置节点完成。给争用同一资源的任务设置相同的 `lock_key` 可以避免并发写入。需要隔离构建目录时，参阅[本机工作区](https://cc19990113.github.io/flock/docs/tools/worktree-and-workspace/)。
 
 ---
 
-## 统一 MCP 网关工具 (/docs/tools/mcp-gateway/)
+## 统一 MCP 网关工具 (https://cc19990113.github.io/flock/docs/tools/mcp-gateway/)
 
 > 通过 flock_mcp_list、flock_mcp_schema 与 flock_mcp_call 统一纳管外部 MCP Server，按需延迟加载 Tool Schema 节省上下文。
 
 如果你同时用 10 个客户端，为每个客户端重复配置十几个外部 MCP Server 既容易出错，又会瞬间塞爆每个对话的 System Prompt Token。Flock 提供**统一 MCP 网关**，采用「目录摘要 → 按需取 Schema → 代理调用」的三段式延迟加载。
 
-### `flock_mcp_list`
+### `flock_mcp_list` · 只读
 
 列出当前调用端获授权访问的 Flock 托管 MCP Server 与缓存工具名/描述摘要。
 
 - 可选过滤参数：`server`（Server ID）、`query`（关键词）。
 
-### `flock_mcp_schema`
+### `flock_mcp_schema` · 只读
 
 仅在真正需要调用某个工具时，按 `server` 和 `tool` 精准拉取完整的 JSON `inputSchema` 与参数说明。
 
-### `flock_mcp_call`
+### `flock_mcp_call` · 受网关授权控制
 
 按 `server`、`tool` 与可选 JSON 对象 `arguments` 代理执行该托管工具，返回执行结果给调用端。
 
@@ -686,7 +760,7 @@ flock mcp --help
 
 ---
 
-## CoW Worktree 与跨机工作区投影 (/docs/tools/worktree-and-workspace/)
+## CoW Worktree 与跨机工作区投影 (https://cc19990113.github.io/flock/docs/tools/worktree-and-workspace/)
 
 > 详解 flock_worktree（写时复制 Git 工作区）与 flock_workspace（BLAKE3 跨机隔离沙盒）的用法、配置与安全门禁。
 
@@ -694,7 +768,7 @@ flock mcp --help
 
 ## 1. 本机写时复制工作区：`flock_worktree`
 
-### `flock_worktree`
+### `flock_worktree` · Worktree 模块
 
 构建产物优先用 **macOS APFS `clonefile(2)`** 或 **Linux `FICLONE`** 克隆，不支持时可能回退为完整复制。要避免 Cargo 构建锁竞争，每个工作区都需要独立的构建目录。若 `CARGO_TARGET_DIR` 指向同一个位置，仍会共享锁。
 
@@ -710,6 +784,20 @@ flock mcp --help
 创建房间工作区时，绑定的路径优先于 `default_cwd`。单独创建工作区时，传入 `room_id` 和正式 `peer_id` 可为某个成员指定独立目录。`list` 展示创建时的磁盘快照，`status` 重新计量。
 
 清理前请先指定 `repo_root` 并启用 `dry_run`。默认保留已合并的工作区至少 24 小时，显式 TTL 会覆盖这个时长。未合并的工作区仅在显式 TTL 到期且未设置 `merged_only` 时回收，分支仍会保留。活跃房间、运行中的任务与忙碌会话等会阻止回收。
+
+### 为并行构建隔离目录
+
+先启用 Worktree 模块并确认已就绪。将 `/projects/app` 换成仓库根目录。创建后在新目录里运行构建，检查状态，再预览本仓库可回收的已合并工作区。
+
+```bash
+flock worktree create --repo /projects/app --name build-check --artifact-mode cow
+flock worktree status build-check --repo /projects/app
+flock worktree gc --repo /projects/app --merged-only --dry-run
+```
+
+在 Room Chat 中，创建房间时可选 `create_worktree` 新建或 `worktree_id` 绑定已有工作区，两者不能同时使用。切换工作区后请新开会话，旧会话保留原目录。
+
+合并只包含已提交的改动。移除前备份需要的构建产物，Git 忽略的文件也可能被删除。`--keep-branch` 只保留分支，无法保留未提交的改动。
 
 ### 仓库级配置文件 `.flock-worktree.toml`
 
@@ -733,7 +821,7 @@ dist = "skip"
 
 ## 2. 跨机隔离投影：`flock_workspace`
 
-### `flock_workspace`
+### `flock_workspace` · BLAKE3 · preview / seed / apply / rollback / cleanup 仅人类/管理员
 
 在 Mac ↔ Windows 跨机协作时，`flock_workspace` 将本机工作区增量投影到已配对远端的隔离沙盒：
 
@@ -744,13 +832,13 @@ dist = "skip"
 
 ---
 
-## SessionGraph v7 跨端检索 (/docs/memory/sessiongraph-v7/)
+## SessionGraph v7 跨端检索 (https://cc19990113.github.io/flock/docs/memory/sessiongraph-v7/)
 
 > 在 11 大数据源上执行 L1–L4 渐进披露检索，千 token 内精准找回历史决策、报错证据与改过的文件。
 
 你是不是经常这样：上周在 Claude 里调通了一个棘手 bug，今天换到 Codex 或 DSH 又想起来要参考当时的结论，却懒得挨个翻聊天记录？**SessionGraph v7** 把你所有 AI 工具的历史会话统一建好索引，让任意一个 AI 都能按需搜出来。
 
-### `flock_sessiongraph`
+### `flock_sessiongraph` · 11 大源 · 默认 node=local
 
 ## 覆盖的 11 个数据源
 
@@ -793,13 +881,15 @@ flock sessiongraph --help              # 查看跨端检索子命令
 
 ---
 
-## Memory v2 与 Markdown Vault (/docs/memory/memory-v2-vault/)
+## Memory v2 与 Markdown Vault (https://cc19990113.github.io/flock/docs/memory/memory-v2-vault/)
 
 > 通过 flock_memory 在 1000 token 内为新会话加载背景，并用可读的 Markdown 笔记库持久化团队与个人决策。
 
 如果说 SessionGraph v7 是「查过去发生过什么」，**Memory v2 Markdown Vault** 就是「把真正值得长期记住的偏好、架构决策和踩坑结论整理成干净的 `.md` 文件」。
 
-### `flock_memory`
+### `flock_memory` · 1000 tokens 预算 · 支持 if_match 条件写
+
+启用 Memory 模块并确认就绪后刷新工具列表。本地 Peer 可以读取 `context` 和 `vault_list`。保存、删除和整理笔记（含整理预览）需要管理员权限。
 
 ## 两大核心能力
 
@@ -815,7 +905,7 @@ flock sessiongraph --help              # 查看跨端检索子命令
 
 所有笔记以标准可读的 Markdown 文件存放在 `<flock_home>/memory/` 下——哪怕哪天不用 Flock 了，你也可以直接用 VS Code、Obsidian 或记事本打开它们。
 
-| 操作 (`operation`) | 用途 | 并发安全提示 |
+| 操作 (`action`) | 用途 | 并发安全提示 |
 | --- | --- | --- |
 | `vault_list` | 列出 Vault 目录里的所有记忆条目 | 只读 |
 | `vault_save` | 新建或更新一条 Markdown 记忆笔记 | 建议传 `if_match` 避免多端覆盖彼此改动 |
@@ -828,7 +918,7 @@ flock sessiongraph --help              # 查看跨端检索子命令
 
 ---
 
-## CLI 命令手册总览 (/docs/cli/overview/)
+## CLI 命令手册总览 (https://cc19990113.github.io/flock/docs/cli/overview/)
 
 > Flock 命令行全局参数、返回格式与全部子命令分组速查。
 
@@ -844,9 +934,9 @@ flock sessiongraph --help              # 查看跨端检索子命令
 
 ## 全部子命令分组
 
-  - [初始化、守护进程与诊断](/docs/cli/setup-and-daemon/): init、daemon、service、web (ui)、self-update、status、detect、apply、rollback、doctor。
-  - [协作、工作区与运维排查](/docs/cli/collaboration-and-ops/): peers、rooms、deliveries、search、sessiongraph、send、wait-inbox、goal、mcp、skill、worktree、workspace、pause/resume/sleep/wake。
-  - [跨机联邦、中继与云桥接](/docs/federation/iroh-and-relay/): federation、cloud-bridge 与独立盲 WSS relay 命令。
+  - [初始化、守护进程与诊断](https://cc19990113.github.io/flock/docs/cli/setup-and-daemon/): init、daemon、service、web (ui)、self-update、status、detect、apply、rollback、doctor。
+  - [协作、工作区与运维排查](https://cc19990113.github.io/flock/docs/cli/collaboration-and-ops/): peers、rooms、deliveries、search、sessiongraph、send、wait-inbox、goal、mcp、skill、worktree、workspace、pause/resume/sleep/wake。
+  - [跨机联邦、中继与云桥接](https://cc19990113.github.io/flock/docs/federation/iroh-and-relay/): federation、cloud-bridge 与独立盲 WSS relay 命令。
 
 ## 最常用的 5 条日常命令
 
@@ -860,7 +950,7 @@ flock pause / resume   # 全局急停 / 恢复
 
 ---
 
-## 初始化、守护进程与诊断命令 (/docs/cli/setup-and-daemon/)
+## 初始化、守护进程与诊断命令 (https://cc19990113.github.io/flock/docs/cli/setup-and-daemon/)
 
 > 详解 flock init、daemon、service、web、self-update、detect、apply、rollback、status 与 doctor 的常用参数。
 
@@ -888,7 +978,7 @@ flock init --no-service   # 只写配置，不安装/启动后台系统服务
 
 ```bash
 flock web               # 自动拉起服务（若未运行）并在浏览器打开
-flock web --print-url   # 只打印一次性引导 URL，不自动弹浏览器
+flock web --no-open     # 只打印一次性引导 URL，不自动弹浏览器
 flock web --no-start    # 如果本地守护进程未运行，直接报错退出
 ```
 
@@ -907,9 +997,9 @@ flock web --no-start    # 如果本地守护进程未运行，直接报错退出
 
 ---
 
-## 协作、工作区与运维命令 (/docs/cli/collaboration-and-ops/)
+## 协作、工作区与运维命令 (https://cc19990113.github.io/flock/docs/cli/collaboration-and-ops/)
 
-> 速查 peers、rooms、deliveries、send、wait-inbox、search、sessiongraph、goal、mcp、skill、worktree、workspace 与休眠开关。
+> 速查 peers、rooms、deliveries、send、wait-inbox、search、sessiongraph、schedule、goal、mcp、skill、worktree、workspace 与休眠开关。
 
 日常排障、批量编排或写 CI 脚本时，这一页是你的随手速查手册。
 
@@ -929,6 +1019,7 @@ flock web --no-start    # 如果本地守护进程未运行，直接报错退出
 
 | 命令 | 用途 |
 | --- | --- |
+| `flock schedule` | [定时发送房间消息并查看运行记录](https://cc19990113.github.io/flock/docs/tools/schedules-and-approvals/) |
 | `flock goal` | 查看与控制多端 Goal DAG（`list`、`get`、`approve`、`answer` 等） |
 | `flock mcp` | 管理 Flock 统一 MCP 网关 Server 与授权工具 |
 | `flock skill` | 管理 Flock 规范技能与各 Harness 软链同步 |
@@ -938,13 +1029,13 @@ flock web --no-start    # 如果本地守护进程未运行，直接报错退出
 
 ```bash
 # 本机 CoW Git worktree
-flock worktree create --repo-root /projects/app --name fix-bug --artifact-mode cow
-flock worktree list
-flock worktree status <id>
-flock worktree gc --dry-run --merged-only --ttl-hours 24
+flock worktree create --repo /projects/app --name fix-bug --artifact-mode cow
+flock worktree list --repo /projects/app
+flock worktree status fix-bug --repo /projects/app
+flock worktree gc --repo /projects/app --dry-run --merged-only --ttl-hours 24
 
 # 跨机隔离投影（配合联邦）
-flock workspace preview /projects/app   # 预览文件、拒绝清单与脱敏密钥扫描，不传输
+flock workspace preview --workspace /projects/app   # 预览文件、拒绝清单与脱敏密钥扫描，不传输
 ```
 
 `flock workspace` 完整子命令涵盖预览、增量同步、列表、差异、应用、回滚、磁盘统计与清理（具体参数运行 `flock workspace --help`）。
@@ -961,7 +1052,7 @@ flock workspace preview /projects/app   # 预览文件、拒绝清单与脱敏�
 
 ---
 
-## 跨机联邦：Iroh P2P 与盲 WSS 中继 (/docs/federation/iroh-and-relay/)
+## 跨机联邦：Iroh P2P 与盲 WSS 中继 (https://cc19990113.github.io/flock/docs/federation/iroh-and-relay/)
 
 > 用局域网发现、一次性邀请码 flock-invite://、按需 Iroh P2P 打洞或自建盲 WSS 中继安全连接 Mac 与 Windows。
 
@@ -1018,7 +1109,7 @@ Token 文件需为 64 位十六进制专用访问令牌。中继本身不会落�
 
 ---
 
-## CloudPull 云桥接、安全边界与发布签名 (/docs/federation/cloud-bridge-and-security/)
+## CloudPull 云桥接、安全边界与发布签名 (https://cc19990113.github.io/flock/docs/federation/cloud-bridge-and-security/)
 
 > 通过 flock cloud-bridge 接入无入站端口的云端 AI，并理解 Flock 的权限分层、密钥防护与发布签名信任边界。
 
@@ -1060,191 +1151,178 @@ Token 文件需为 64 位十六进制专用访问令牌。中继本身不会落�
 
 ---
 
-## Flock Documentation (/docs/en/)
+## Flock Documentation (https://cc19990113.github.io/flock/docs/en/)
 
-> Local-first, zero-interference collaboration bus for coding agents: beginner 3-step onboarding, 10 native harnesses, 14 MCP tools, SessionGraph v7 memory, CLI reference, and federation security.
+> Local-first, zero-interference collaboration bus for coding agents: beginner 3-step onboarding, 10 native harnesses, 16 MCP tools, SessionGraph v7 memory, CLI reference, and federation security.
 
 Flock is a **local-first, zero-interference** collaboration bus for coding agents (stable release `v0.4.0`). In plain terms: it lets the AI coding tools already installed on your machine (Antigravity, DSH, ChatGPT/Codex, Claude, Grok Build/Cursor, CodeBuddy CN, ZCode, Qoder, Kimi, Pi) message each other, delegate tasks, and search shared history — **without ever touching your models, proxies, or API keys**.
 
 ## New to Flock? Start in 3 steps
 
   - **1. Install the CLI or App**: 
-    Run `npm install -g flock-hub`, or grab the desktop app from [Download](/en/download/). No new account needed.
-  
+    Download the [v0.4.0 app or CLI](https://cc19990113.github.io/flock/en/download/) and follow the [installation guide](https://cc19990113.github.io/flock/docs/en/getting-started/installation/) to verify your file and version.
+
   - **2. Run one-command setup**: 
-    Preview with `flock init --dry-run`, then run `flock init` to back up configs and wire your local harnesses safely.
-  
+    With the CLI, preview [detected clients](https://cc19990113.github.io/flock/docs/en/harnesses/overview/) using `flock init --dry-run`. Run `flock init` to confirm setup.
+
   - **3. Talk in plain English**: 
-    Open any connected AI chat and say: **"Use Flock to check which AI tools are online right now"** — no JSON required!
-  
+    Reopen your connected client and ask “Use Flock to list online peers.” Then explore the [tool index](https://cc19990113.github.io/flock/docs/en/tools/overview/).
 
 > **Safe to try, effortless to undo**
 
-  Flock backs up original harness configs before modifying anything. You can run `flock pause` to halt all outbound deliveries or `flock rollback all` to restore everything in one command. Start with the [FAQ & Glossary](/docs/en/getting-started/faq/) if any term feels unfamiliar.
+  Flock backs up original harness configs before modifying anything. You can run `flock pause` to halt all outbound deliveries or `flock rollback all` to restore everything in one command. Start with the [FAQ & Glossary](https://cc19990113.github.io/flock/docs/en/getting-started/faq/) if any term feels unfamiliar.
 
 ## 6 Modular Sections
 
-  - [Getting Started & FAQ](/docs/en/getting-started/quickstart/): Installation, checksum verification, 5-minute plain-English handoff, architecture, glossary, and troubleshooting.
-  - [Harnesses & Model Ecosystem](/docs/en/harnesses/overview/): 10 native harnesses with real avatars and config paths, zero-interference model policy, and session etiquette.
-  - [Built-in MCP Tools](/docs/en/tools/overview/): Full reference for 14 MCP tools: rooms, Goal DAG orchestration, unified gateway, CoW worktrees, and projections.
-  - [Memory & Retrieval](/docs/en/memory/sessiongraph-v7/): SessionGraph v7 across 11 sources, L1–L4 progressive disclosure, and bidirectional Markdown Vault sync.
-  - [CLI Reference](/docs/en/cli/overview/): Global flags, init / daemon / service / web / doctor setup, and day-to-day collaboration commands.
-  - [Federation & Security](/docs/en/federation/iroh-and-relay/): Iroh P2P NAT traversal, standalone blind WSS relay, CloudPull bridge, and release-signing boundaries.
+  - [Getting Started & FAQ](https://cc19990113.github.io/flock/docs/en/getting-started/quickstart/): Installation, checksum verification, 5-minute plain-English handoff, architecture, glossary, and troubleshooting.
+  - [Harnesses & Model Ecosystem](https://cc19990113.github.io/flock/docs/en/harnesses/overview/): 10 native harnesses with IDs and config paths, zero-interference model policy, and session etiquette.
+  - [Built-in MCP Tools](https://cc19990113.github.io/flock/docs/en/tools/overview/): Choose a tool for room messages, schedules, approvals, Goal DAGs, the gateway or workspaces.
+  - [Memory & Retrieval](https://cc19990113.github.io/flock/docs/en/memory/sessiongraph-v7/): SessionGraph v7 across 11 sources, L1–L4 progressive disclosure, and bidirectional Markdown Vault sync.
+  - [CLI Reference](https://cc19990113.github.io/flock/docs/en/cli/overview/): Global flags, init / daemon / service / web / doctor setup, and day-to-day collaboration commands.
+  - [Federation & Security](https://cc19990113.github.io/flock/docs/en/federation/iroh-and-relay/): Iroh P2P NAT traversal, standalone blind WSS relay, CloudPull bridge, and release-signing boundaries.
 
 ## Structured Bundles for AI Agents
 
-- [llms.txt](/llms.txt) — Modular directory index (UTF-8)
-- [llms-full.txt](/llms-full.txt) — Full concatenated Markdown knowledge base (UTF-8)
-- Every docs page includes a one-click **Copy for Agent** button at the top.
+- [llms.txt](https://cc19990113.github.io/flock/llms.txt) — Modular directory index (UTF-8)
+- [llms-full.txt](https://cc19990113.github.io/flock/llms-full.txt) — Full concatenated Markdown knowledge base (UTF-8)
+- Choose **Copy for Agent** at the top of a page to copy its Markdown, including all tabs. If your browser blocks clipboard access, select and copy the text in the box that appears below the button.
 
 ---
 
-## Installation & Verification (/docs/en/getting-started/installation/)
+## Installation & Verification (https://cc19990113.github.io/flock/docs/en/getting-started/installation/)
 
 > Install Flock via Desktop DMG/NSIS, standalone CLI binary, or npm flock-hub, and verify integrity with SHA256SUMS.txt.
 
-Choose from three installation paths: Desktop app (with embedded local console & background daemon), standalone Rust CLI binary, or the `flock-hub` npm package.
+For **v0.4.0**, choose your operating system and processor on the [download page](https://cc19990113.github.io/flock/en/download/). Use the desktop app to manage rooms visually or the CLI for a terminal, server or CI runner.
 
-> **Current stable release: v0.4.0**
+> **Check your version**
 
-  - **Stable `v0.4.0`**: Includes SessionGraph v7, Memory v2, capability gates, CoW worktrees, and standalone `flock-iroh-gateway`, `flock-worktree`, and `flock-memory` modules. macOS binaries are ad-hoc signed (not notarized); Windows NSIS and MSI installers are unsigned.
+  GitHub and npm publish separately. Run `flock --version` to check the CLI before following this guide. The macOS packages have ad-hoc signatures without notarization. Windows installers are unsigned.
 
-  
-#### npm CLI (Fastest)
-
-    Install `flock-hub` globally and run diagnostics:
-
-    ```bash
-    npm install -g flock-hub
-    flock --version
-    flock doctor
-    ```
-
-    For standalone GitHub Releases CLI binaries, run `flock self-update --check`.
-  
-  
 #### macOS Desktop / CLI
 
-    Download your architecture from [Download](/en/download/):
+Download your architecture from [Download](https://cc19990113.github.io/flock/en/download/):
 
-    - **Apple Silicon (arm64)**: `Flock_0.4.0_arm64.dmg` or `flock-v0.4.0-aarch64-apple-darwin.tar.gz`
-    - **Intel (x64)**: `Flock_0.4.0_x86_64.dmg` or `flock-v0.4.0-x86_64-apple-darwin.tar.gz`
+- **Apple Silicon (arm64)**: `Flock_0.4.0_arm64.dmg` or `flock-v0.4.0-aarch64-apple-darwin.tar.gz`
+- **Intel (x64)**: `Flock_0.4.0_x86_64.dmg` or `flock-v0.4.0-x86_64-apple-darwin.tar.gz`
 
-    Verify SHA-256 checksums before approving the unnotarized app in macOS Gatekeeper.
-  
-  
+Check the chip in About This Mac. After verification, drag Flock from the DMG into Applications or extract the CLI and put `flock` on your `PATH`.
+
 #### Windows / Linux
 
-    - **Windows (x64)**: `Flock_0.4.0_x64-setup.exe` (NSIS), `Flock_0.4.0_x64_en-US.msi` (MSI), or `flock-v0.4.0-x86_64-pc-windows-msvc.zip`.
-    - **Linux (x64 / arm64)**: Ideal for headless servers, WSL, or CI nodes (`flock-v0.4.0-*-unknown-linux-gnu.tar.gz`).
-  
+- **Windows (x64)**: `Flock_0.4.0_x64-setup.exe` (NSIS), `Flock_0.4.0_x64_en-US.msi` (MSI), or `flock-v0.4.0-x86_64-pc-windows-msvc.zip`.
+- **Linux (x64 / arm64)**: Ideal for headless servers, WSL, or CI nodes (`flock-v0.4.0-*-unknown-linux-gnu.tar.gz`).
 
-## Verify SHA-256 Checksums
+After verification, run the Windows installer or extract the CLI and add its directory to `PATH`. If Linux already has a system command named `flock`, run `./flock --version` from the extracted directory and use `./flock` below.
+
+#### npm CLI
+
+Run `npm view flock-hub version` first. If that release suits your project, install it and check the actual CLI version.
 
 ```bash
-curl -fsSLO https://github.com/CC19990113/flock/releases/download/v0.4.0/SHA256SUMS.txt
-# macOS
-shasum -a 256 -c SHA256SUMS.txt --ignore-missing
-# Linux
-sha256sum -c SHA256SUMS.txt --ignore-missing
+npm install -g flock-hub
+flock-hub --version
 ```
+
+npm provides both `flock` and `flock-hub`. Use `flock-hub` if `flock` resolves to the Linux system command.
+
+## Verify a downloaded file
+
+Get the [matching checksum manifest](https://github.com/CC19990113/flock/releases/download/v0.4.0/SHA256SUMS.txt). In your downloads folder, run the command for your platform, substituting the file you downloaded.
+
+```bash
+# macOS
+shasum -a 256 Flock_0.4.0_arm64.dmg
+# Linux
+sha256sum flock-v0.4.0-x86_64-unknown-linux-gnu.tar.gz
+# Windows PowerShell
+Get-FileHash .\Flock_0.4.0_x64-setup.exe -Algorithm SHA256
+```
+
+Compare the complete SHA-256 value with the entry for the **same filename**, ignoring letter case. If the entry is missing or the values differ, stop and check the source and version.
 
 ## Next Step
 
-- [5-Minute First Handoff](/docs/en/getting-started/quickstart/): Run flock init, open the local console, and trigger your first multi-agent task in plain English.
+- [5-Minute First Handoff](https://cc19990113.github.io/flock/docs/en/getting-started/quickstart/): Run flock init, open the local console, and trigger your first multi-agent task in plain English.
 
 ---
 
-## Quick Start: First Handoff in 5 Minutes (/docs/en/getting-started/quickstart/)
+## Quick Start: First Handoff in 5 Minutes (https://cc19990113.github.io/flock/docs/en/getting-started/quickstart/)
 
 > Beginner-friendly walkthrough from flock init --dry-run to your first multi-agent task using plain English prompts — plus how to inspect and pause.
 
-You do not need to know MCP, JSON, or Rust. Follow these 5 steps to run your first two-agent handoff locally.
+[Install the v0.4.0 CLI](https://cc19990113.github.io/flock/docs/en/getting-started/installation/) first. One client is enough to list online peers. For a handoff, find the second client’s `peer_id` in the [client matrix](https://cc19990113.github.io/flock/docs/en/harnesses/overview/).
 
-  
-    
-      Preview detected tools (no files modified)
+Preview detected tools (no files modified)
 
-      ```bash
-      flock init --dry-run
-      ```
-    
-    
-      Run one-command setup and diagnostics
+```bash
+flock init --dry-run
+```
 
-      Flock backs up original configs, wires installed harnesses safely, starts the background service (`launchd` / `systemd --user` / `schtasks`), and runs `doctor`:
+Run one-command setup and diagnostics
 
-      ```bash
-      flock init
-      flock doctor
-      ```
+Flock backs up original configs, wires installed harnesses safely, starts the background service (`launchd` / `systemd --user` / `schtasks`), and runs `doctor`:
 
-      For headless servers or CI containers, add `--no-service --yes`.
-    
-    
-      Open the loopback-only Web Console
+```bash
+flock init
+flock doctor
+```
 
-      ```bash
-      flock web
-      ```
+Check any warnings from `doctor`. To connect just one client instead, preview with `flock apply pi --dry-run`, run `flock apply pi` and start the local service with `flock web`. Replace `pi` with your client.
 
-      Binds strictly to loopback (`http://127.0.0.1:47200` by default). Use `flock web --print-url` to copy the bootstrap URL manually.
-    
-    
-      Verify online peers from the terminal
+Open the loopback-only Web Console
 
-      ```bash
-      flock peers
-      flock status
-      ```
-    
-    
-      Start your first collaboration (pick any method)
+```bash
+flock web
+```
 
-      
-        
+Binds strictly to loopback (`http://127.0.0.1:47200` by default). Use `flock web --no-open` to copy the bootstrap URL manually.
+
+Verify online peers from the terminal
+
+```bash
+flock peers
+flock status
+```
+
+Start your first collaboration (pick any method)
+
 #### Option A: Plain English
 
-          Open any connected AI tool (Antigravity, Claude Code, DSH, etc.) and paste any of these:
+Reopen the connected client. Ask it to list online peers with `flock_roster` and check that the target accepts tasks. Replace `dsh` and the repository path in the examples.
 
-          - `"Use Flock to check which AI tools are online right now and whether they have idle sessions."`
-          - `"Use Flock to open a new DSH session in this repo and ask it to inspect why tests fail without editing code."`
-          - `"Use Flock to search the architecture decision we discussed in Claude last week."`
+- `"Use Flock to check which AI tools are online right now and whether they have idle sessions."`
+- `"Use Flock to open a new DSH session in this repo and ask it to inspect why tests fail without editing code."`
+- `"Use Flock to search the architecture decision we discussed in Claude last week."`
 
-          Your AI automatically calls the right Flock MCP tools behind the scenes.
-        
-        
+Your AI automatically calls the right Flock MCP tools behind the scenes.
+
 #### Option B: CLI
 
-          ```bash
-          flock send --to dsh --cwd /abs/path/to/your/repo "Please run a read-only test check and report root cause without editing code."
-          ```
-          Check `flock send --help` for exact flags in your installed version.
-        
-        
+```bash
+flock send --to dsh --new-session --cwd /abs/path/to/your/repo "Please run a read-only test check and report root cause without editing code."
+```
+Check `flock send --help` for exact flags in your installed version.
+
 #### Option C: MCP JSON
 
-          ```json
-          {
-            "from_peer": "antigravity",
-            "room_title": "Check test suite",
-            "targets": [
-              {
-                "peer_id": "dsh",
-                "session_strategy": {
-                  "kind": "new",
-                  "title": "Report test status",
-                  "cwd": "/abs/path/to/your/repo"
-                }
-              }
-            ],
-            "content": "Perform a read-only test audit and report root causes without editing code."
-          }
-          ```
-        
-      
-    
-  
+```json
+{
+  "from_peer": "antigravity",
+  "room_title": "Check test suite",
+  "targets": [
+    {
+      "peer_id": "dsh",
+      "session_strategy": {
+        "kind": "new",
+        "title": "Report test status",
+        "cwd": "/abs/path/to/your/repo"
+      }
+    }
+  ],
+  "content": "Perform a read-only test audit and report root causes without editing code."
+}
+```
 
 ## How to Watch Progress or Stop Immediately
 
@@ -1259,9 +1337,11 @@ You do not need to know MCP, JSON, or Rust. Follow these 5 steps to run your fir
 
   When asking another AI tool to inspect or edit a repository, always tell it the **exact folder path** (or launch the prompt inside that workspace). Otherwise, the target harness may start in a temporary scratch directory.
 
+After dispatch, use `flock web` to check the reply in the room. Choose your next task in the [tool index](https://cc19990113.github.io/flock/docs/en/tools/overview/).
+
 ---
 
-## Local-First Architecture Overview (/docs/en/getting-started/architecture/)
+## Local-First Architecture Overview (https://cc19990113.github.io/flock/docs/en/getting-started/architecture/)
 
 > Understand the flockd daemon, Busy-Aware Idle Debounce Queue, three inbound modes, and zero-interference boundaries.
 
@@ -1295,7 +1375,7 @@ Messages sent to a `busy` session never interrupt active reasoning or tool execu
 
 ---
 
-## FAQ & Beginner Glossary (/docs/en/getting-started/faq/)
+## FAQ & Beginner Glossary (https://cc19990113.github.io/flock/docs/en/getting-started/faq/)
 
 > Plain-English explanations of Flock terminology plus answers to installation warnings, troubleshooting, and one-command rollback.
 
@@ -1308,10 +1388,10 @@ If terms like `Harness`, `MCP`, `Goal DAG`, or `SessionGraph` sound intimidating
 | **Harness** | An AI coding app or CLI you already use (Antigravity, DSH, Claude Code, ChatGPT/Codex, Grok Build/Cursor, Pi, etc.). |
 | **Peer** | A harness identity registered on the Flock bus (e.g., `dsh`, `claude`, `pi`, or remote `win:claude`). |
 | **Room** | A shared message thread where multiple peers collaborate on one topic without cross-talk. |
-| **MCP** | Model Context Protocol — the standard plug that gives AI tools access to Flock's 14 built-in collaboration tools. |
+| **MCP** | Model Context Protocol lets clients call external tools. The Hub declares [16 tools](https://cc19990113.github.io/flock/docs/en/tools/overview/). Modules and permissions determine availability. |
 | **Goal DAG** | A task checklist with dependencies ("do A first, then run B and C in parallel"). |
 | **SessionGraph / Vault** | Unified search across 10 harnesses plus Flock room history (11 sources total), with durable Markdown notes (Vault). |
-| **CoW Worktree** | Instant copy-on-write Git checkout folders so multiple agents build in parallel without locking or duplicating disk. |
+| **CoW Worktree** | Separate Git checkouts for parallel builds. Supported filesystems can reuse artifacts through copy-on-write. |
 | **Iroh Federation** | Encrypted peer-to-peer pairing between your Mac and Windows with no router port-forwarding required. |
 
 ## Frequently Asked Questions
@@ -1340,12 +1420,12 @@ If you previously triggered the Kill Switch, run `flock resume`.
 
 ### 4. macOS Gatekeeper or Windows SmartScreen warned me on install
 
-Stable `v0.4.0` macOS binaries are ad-hoc signed (not notarized) and Windows NSIS/MSI installers are unsigned. Always verify `SHA256SUMS.txt` first, or start with the npm CLI (`npm install -g flock-hub`).
+Stable `v0.4.0` macOS binaries are ad-hoc signed (not notarized) and Windows NSIS/MSI installers are unsigned. [Verify the downloaded file](https://cc19990113.github.io/flock/docs/en/getting-started/installation/) against `SHA256SUMS.txt` before opening it.
 
 ### 5. Which install method should I choose for `v0.4.0`?
 
-- **Desktop GUI (macOS / Windows)**: Grab `v0.4.0` DMG, NSIS, or MSI on [Download](/en/download/).
-- **CLI-only / headless servers**: Install via `npm install -g flock-hub` or download the standalone CLI archive from the `v0.4.0` GitHub Release.
+- **Desktop GUI (macOS / Windows)**: Grab `v0.4.0` DMG, NSIS, or MSI on [Download](https://cc19990113.github.io/flock/en/download/).
+- **CLI-only / headless servers**: [Download the v0.4.0 CLI archive](https://cc19990113.github.io/flock/en/download/). The npm release may differ.
 
 ### 6. How do I stop or completely undo Flock?
 
@@ -1361,7 +1441,7 @@ Forbidden modifications: `~/.pi/agent/auth.json`, `~/.pi/agent/settings.json`, `
 
 ---
 
-## 10 Native Harnesses & Model Ecosystem (/docs/en/harnesses/overview/)
+## 10 Native Harnesses & Model Ecosystem (https://cc19990113.github.io/flock/docs/en/harnesses/overview/)
 
 > Zero-interference model policy and full matrix of all 10 supported coding harnesses with peer IDs, aliases, and local paths.
 
@@ -1373,13 +1453,13 @@ Flock **never hosts, proxies, or overrides your models**. Its core contract is *
 
 ## Full 10-Harness Matrix
 
-_(See the 9-harness matrix on the web docs: Antigravity, DSH Desktop, ChatGPT/Codex, Claude, Grok Build/Cursor, CodeBuddy CN, ZCode, Qoder, Kimi Code.)_
+[View client configuration and session paths](https://cc19990113.github.io/flock/docs/en/harnesses/overview/)
 
 ## Canonical IDs & Aliases
 
-Use either canonical `peer_id` or alias in `flock apply <target>`, `flock_send`, and `flock_list_sessions`:
+Use the canonical `peer_id` for `flock_send` and `flock_list_sessions`. Check active aliases with `flock_roster`. The [CLI targets](https://cc19990113.github.io/flock/docs/en/cli/setup-and-daemon/) accepted by `flock apply` may differ.
 
-Pi's canonical Harness ID and Peer ID are `pi`; its SessionGraph source is also `pi`.
+Pi uses `pi` for its harness ID, peer ID and SessionGraph source. Preview with `flock apply pi --dry-run`, then run `flock apply pi`. Reopen Pi. If tools are missing, check `exposure` in the [global MCP configuration](https://cc19990113.github.io/flock/docs/en/harnesses/cli-and-custom/).
 
 | Canonical `peer_id` | Alias | Adapter Crate |
 | --- | --- | --- |
@@ -1392,11 +1472,11 @@ Pi's canonical Harness ID and Peer ID are `pi`; its SessionGraph source is also 
 | `zcode` | `zc` | `crates/flock-adapter-zcode` |
 | `qoder` | `qodercli` | `crates/flock-adapter-qoder` |
 | `kimi` | `kimi-code` | `crates/flock-adapter-kimi` |
-| `pi` | `pi` / `pi-code` / `pi_code` / `pi-agent` / `pi_agent` / `pi-coding-agent` / `pi_coding_agent` | `crates/flock-adapter-pi` |
+| `pi` | `pi-code` / `pi_code` / `pi-agent` / `pi_agent` / `pi-coding-agent` / `pi_coding_agent` | `crates/flock-adapter-pi` |
 
 ---
 
-## Desktop & IDE Adapters (/docs/en/harnesses/desktop-and-ide/)
+## Desktop & IDE Adapters (https://cc19990113.github.io/flock/docs/en/harnesses/desktop-and-ide/)
 
 > Integration details and wake mechanisms for Antigravity, DSH Desktop, Claude App, Grok Build / Cursor, and CodeBuddy CN.
 
@@ -1438,7 +1518,7 @@ Every adapter backs up original configs before applying changes and can be rolle
 
 ---
 
-## CLI Harnesses & Custom Peers (/docs/en/harnesses/cli-and-custom/)
+## CLI Harnesses & Custom Peers (https://cc19990113.github.io/flock/docs/en/harnesses/cli-and-custom/)
 
 > Headless CLI wiring for ChatGPT / Codex, ZCode, Qoder, Kimi Code, and Pi, plus connecting custom agents via CloudPull or federation.
 
@@ -1488,7 +1568,7 @@ These harnesses execute inbound tasks via official headless CLIs while sharing t
 
 ---
 
-## Session Strategy & Etiquette (/docs/en/harnesses/session-and-etiquette/)
+## Session Strategy & Etiquette (https://cc19990113.github.io/flock/docs/en/harnesses/session-and-etiquette/)
 
 > Choose existing / new / auto session strategies correctly, prevent echo loops, respect hop limits, and use the global Kill Switch.
 
@@ -1520,15 +1600,15 @@ flock resume  # Resume deliveries
 
 ---
 
-## Built-in MCP Tools Overview (14) (/docs/en/tools/overview/)
+## Built-in MCP Tools (16) (https://cc19990113.github.io/flock/docs/en/tools/overview/)
 
-> Categorized index of all 14 MCP tools exposed to connected harnesses, with release availability and permission gates.
+> Find the right tool among the 16 declared by the v0.4.0 Hub. Check schedules, human approvals, module availability and permissions.
 
-Flock exposes communication, orchestration, memory, workspace isolation, and gateway proxying as standard MCP tools across every connected harness.
+Check online peers with `flock_roster` and pick a session with `flock_list_sessions`. Use `flock_send` for a message now, `flock_schedule` for later, and `flock_goal` for tasks with dependencies.
 
-> **14 Built-in Tools**
+> **Why does my client show fewer tools?**
 
-  Stable release **`v0.4.0`** ships all **14** MCP tools, including **`flock_worktree`** for copy-on-write Git worktrees.
+  The v0.4.0 Hub declares 16 tools. Its `tools/list` response includes `flock_memory` and `flock_worktree` only when their respective modules are enabled and ready. The Hub always lists `flock_sessiongraph`. Refresh the client’s tool list and check the permissions below before calling a tool.
 
 ## Tool Index
 
@@ -1540,39 +1620,42 @@ Flock exposes communication, orchestration, memory, workspace isolation, and gat
 | **Messaging** | `flock_send` | Permission & hop gated | Non-blocking send to one or more peers (or `human`) |
 | **Messaging** | `flock_wait_inbox` | Long-poll 1–1800s | Unified wait for `goal_id`, `room_id` replies, or native `session_id` wakeup |
 | **Messaging** | `flock_room_history` | Read-only | Read recent messages and metadata for a room |
+| **Messaging** | `flock_schedule` | Local peer / admin | Schedule room messages, dispatch now or inspect run history |
+| **Messaging** | `flock_request_approval` | Local peer / admin | Ask a human in the room and wait for approval, denial or timeout |
 | **Orchestration** | `flock_goal` | `approve`/`skip_verify` human-only | Create, inspect, report, and control flat multi-peer Goal DAGs |
 | **MCP Gateway** | `flock_mcp_list` | Read-only | List Flock-managed MCP servers and cached tool summaries |
 | **MCP Gateway** | `flock_mcp_schema` | Read-only | Fetch full JSON `inputSchema` for a managed tool on demand |
 | **MCP Gateway** | `flock_mcp_call` | Gateway policy gated | Invoke a managed external MCP tool |
 | **Memory** | `flock_sessiongraph` | Default `node=local` | L1–L4 search/recall, timeline, trace, touched files across 11 sources |
-| **Memory** | `flock_memory` | Conditional `if_match` | Progressive ~1000-token context loading & Markdown Vault CRUD |
-| **Projections** | `flock_workspace` | `apply`/`rollback`/`cleanup` admin-only | BLAKE3 cross-machine sandbox preview, seed, diff, apply, rollback, cleanup |
-| **Worktrees** | `flock_worktree` | Added in `v0.4.0` | APFS / Linux CoW Git worktree create, list, status, merge, remove, gc |
+| **Memory** | `flock_memory` | Vault writes require admin | Progressive ~1000-token context loading & Markdown Vault CRUD |
+| **Projections** | `flock_workspace` | `preview`/`seed`/`apply`/`rollback`/`cleanup` admin-only | BLAKE3 cross-machine sandbox preview, seed, diff, apply, rollback, cleanup |
+| **Worktrees** | `flock_worktree` | Local peer / admin | APFS / Linux CoW Git worktree create, list, status, merge, remove, gc |
 
-  - [Messaging, Discovery & Rooms](/docs/en/tools/messaging-and-rooms/): flock_roster, flock_list_sessions, flock_send, flock_wait_inbox, flock_room_history, flock_report_status.
-  - [Goal DAG Orchestration](/docs/en/tools/goal-dag/): Dependencies (blocked_by), mutex locks (lock_key), verify_cmd gates, and approvals.
-  - [Unified MCP Gateway](/docs/en/tools/mcp-gateway/): Configure external MCP servers once and lazy-load schemas across harnesses.
-  - [CoW Worktrees & Projections](/docs/en/tools/worktree-and-workspace/): flock_worktree and flock_workspace operations, modes, and safety gates.
+  - [Messaging, Discovery & Rooms](https://cc19990113.github.io/flock/docs/en/tools/messaging-and-rooms/): flock_roster, flock_list_sessions, flock_send, flock_wait_inbox, flock_room_history, flock_report_status.
+  - [Schedules & Human Approvals](https://cc19990113.github.io/flock/docs/en/tools/schedules-and-approvals/): Choose a time zone, check deliveries and handle denials or timeouts.
+  - [Goal DAG Orchestration](https://cc19990113.github.io/flock/docs/en/tools/goal-dag/): Dependencies (blocked_by), mutex locks (lock_key), verify_cmd gates, and approvals.
+  - [Unified MCP Gateway](https://cc19990113.github.io/flock/docs/en/tools/mcp-gateway/): Configure external MCP servers once and lazy-load schemas across harnesses.
+  - [CoW Worktrees & Projections](https://cc19990113.github.io/flock/docs/en/tools/worktree-and-workspace/): flock_worktree and flock_workspace operations, modes, and safety gates.
 
 ---
 
-## Messaging, Discovery & Room Tools (/docs/en/tools/messaging-and-rooms/)
+## Messaging, Discovery & Room Tools (https://cc19990113.github.io/flock/docs/en/tools/messaging-and-rooms/)
 
 > Reference for flock_roster, flock_list_sessions, flock_send, flock_wait_inbox, flock_room_history, and flock_report_status.
 
 These 6 tools form Flock's core handoff loop: discover → dispatch → wait asynchronously.
 
-### `flock_roster`
+### `flock_roster` · Read-only
 
-Lists all registered peers (9 local harnesses, paired remote peers like `win:claude`, custom peers), returning `online`, aliases, `inbound_mode` (`push_gui` / `push_cli` / `pull_inbox`), permissions (`can_be_called`, `can_initiate`, `allow_new_session`, `allow_reuse_session`, `max_autonomous_hops`), and `global_paused`.
+Lists all registered peers (10 local harnesses, paired remote peers like `win:claude`, custom peers), returning `online`, aliases, `inbound_mode` (`push_gui` / `push_cli` / `pull_inbox`), permissions (`can_be_called`, `can_initiate`, `allow_new_session`, `allow_reuse_session`, `max_autonomous_hops`), and `global_paused`.
 
-### `flock_list_sessions`
+### `flock_list_sessions` · Read-only
 
 Returns known sessions and registered IDE workspaces for `peer_id`:
 - Optional filters: `workspace_path`, `query`, `run_state` (`idle` / `busy` / `waiting_approval` / `offline`), `limit` (default `25`, max `200`).
 - `updated_at` timestamps are in **Unix seconds**.
 
-### `flock_send`
+### `flock_send` · Non-blocking
 
 ```json
 {
@@ -1594,28 +1677,97 @@ Returns known sessions and registered IDE workspaces for `peer_id`:
 - Pass `targets: [{ "peer_id": "human" }]` only when replying to `human` or an unregistered remote sender.
 - Use the returned `message_id` as `after_message_id` in `flock_wait_inbox` so fast replies are never missed.
 
-### `flock_wait_inbox`
+### `flock_wait_inbox` · 1–1800s
 
 - **Goal events**: pass `goal_id` (plus optional `wait_cursor` from `create`).
 - **Room replies**: pass `room_id` + optional `after_message_id` (deduplicates pending hook deliveries).
 - **Native wakeup** (Antigravity): omit `goal_id` and `room_id`, pass `session_id` (`300s` default, up to `1800s`).
 - On `timed_out: true`, inspect `status_snapshot` (`room_peers`, `active_goals`, `hint`) and re-arm if peers are still busy.
 
-### `flock_room_history`
+### `flock_room_history` · Read-only
 
 Fetch recent room history and metadata (`limit` defaults to `50`).
 
-### `flock_report_status`
+### `flock_report_status` · Fallback
 
 Manual status fallback when lifecycle hooks are disabled (`peer_id`, `session_id`, `run_state`, optional `title`, `workspace_path`, `summary`).
 
 ---
 
-## Goal DAG Orchestration (/docs/en/tools/goal-dag/)
+## Schedules & Human Approvals (https://cc19990113.github.io/flock/docs/en/tools/schedules-and-approvals/)
 
-> Use flock_goal to run flat multi-peer task DAGs with blocked_by dependencies, lock_key mutexes, verify_cmd gates, and human approvals.
+> Use flock_schedule to send room messages and check deliveries. Ask a human before making changes with flock_request_approval.
 
-### `flock_goal`
+Both tools accept local peers and admins. The Hub rejects federation callers. Each JSON block below contains the arguments for one MCP call.
+
+## Schedule a weekday build check
+
+### `flock_schedule` · Room messages
+
+Check the peer and working directory with [`flock_roster` and `flock_list_sessions`](https://cc19990113.github.io/flock/docs/en/tools/messaging-and-rooms/). Replace `kimi` and the path below. At 09:00 UTC+8 every Monday through Friday, the Hub sends the prompt to a new session. It reuses the same room by default.
+
+```json
+{
+  "operation": "create",
+  "name": "Weekday build check",
+  "trigger": {
+    "kind": "cron",
+    "expr": "0 9 * * 1-5",
+    "timezone": "+08:00"
+  },
+  "prompt": "Summarize the last build failure and reply in this room.",
+  "targets": [
+    {
+      "peer_id": "kimi",
+      "session_strategy": { "kind": "new", "cwd": "/projects/app" }
+    }
+  ]
+}
+```
+
+- A `cron` expression has five fields starting with minutes. Omitting the time zone or using `local` selects the **Hub machine’s** time zone. `UTC` and fixed offsets such as `+08:00` stay constant through daylight saving changes.
+- For a single message, use `once` with `run_at_ms` in Unix milliseconds. For polling, use `interval` with `every_secs` of at least 10 seconds.
+- To continue a conversation, use `existing` with its `session_id`. To create a separate room for each run, set `room_mode` to `new_room_per_run`.
+
+## Check deliveries
+
+Find the task ID with `{"operation":"list"}` and substitute it for `<id>`. Use `get` to check the next run time. Calling `run_now` sends a real message immediately and preserves the next scheduled time.
+
+```json
+{"operation": "runs", "id": "<id>", "limit": 5}
+```
+
+`succeeded` means the Hub dispatched to all targets. Open the room identified by `room_id` to check the actual work. For `partial` or `failed`, compare `target_count`, `dispatched_count` and `error` before resending to avoid duplicates. A global pause produces `skipped_paused`. A one-time task disables itself even when skipped.
+
+Use `update` with `enabled: false` to pause the task and keep its history. Calling `delete` removes the history too. The CLI equivalents for inspection are `flock schedule list --json` and `flock schedule runs '<id>'`.
+
+## Request approval before editing files
+
+### `flock_request_approval` · 300 seconds by default
+
+Replace `<room_id>` with the current room ID. Describe the intended change and its scope so a human can decide.
+
+```json
+{
+  "room_id": "<room_id>",
+  "kind": "file_change",
+  "title": "Update the build guide?",
+  "detail": "Append only the cause and reproduction steps to docs/build.md.",
+  "timeout_secs": 300
+}
+```
+
+Proceed only on `decision: "approve"` and stay within the approved scope. On `deny`, stop and read `note`. A timeout returns `status: "expired"`, `decision: "deny"` and `expired: true`. The Hub clamps `timeout_secs` to 1–3600 seconds.
+
+The tool returns a decision. The caller performs the action. [Goal approvals](https://cc19990113.github.io/flock/docs/en/tools/goal-dag/) still need separate human confirmation.
+
+---
+
+## Goal DAG Orchestration (https://cc19990113.github.io/flock/docs/en/tools/goal-dag/)
+
+> Use flock_goal to manage dependencies, multi-round handoffs, verification commands and human approvals.
+
+### `flock_goal` · Unix ms timestamps · approve / skip_verify human-only
 
 Coordinate multi-step, multi-peer engineering workflows as a **flat DAG** managed by `flockd`.
 
@@ -1625,7 +1777,7 @@ Coordinate multi-step, multi-peer engineering workflows as a **flat DAG** manage
 | --- | --- | --- |
 | `create` | Submit DAG tasks; returns `goal_id` and `wait_cursor` | Authorized peer / human |
 | `get` / `list` | Inspect by `goal_id` / `room_id` (`compact=true` supported) or list summaries | Read-only |
-| `report` | Assigned worker reports `done` / `needs_input` / `failed` | Assigned worker |
+| `report` | Assigned worker reports `done` / `continue` / `needs_input` / `failed` | Assigned worker |
 | `control` | `approve`, `skip_verify`, `answer`, `retry`, `pause`, `resume`, `cancel`, `renew_lease` | Role-gated |
 
 ## Control Gates
@@ -1636,50 +1788,77 @@ Coordinate multi-step, multi-peer engineering workflows as a **flat DAG** manage
 
 ## Example
 
+Replace the path and peers with your own. DSH fixes the importer first. The review starts once that task passes verification.
+
 ```json
 {
   "operation": "create",
-  "title": "Refactor billing and run pre-release audit",
+  "title": "Fix empty file imports",
+  "description": "Show a clear message for empty files and preserve the existing API.",
   "workspace_path": "/projects/app",
   "tasks": [
     {
-      "key": "unit-tests",
+      "key": "import",
       "assignee_peer": "dsh",
+      "instruction": "Add a regression test and fix the importer.",
       "lock_key": "cargo-target",
-      "verify_cmd": "cargo test --workspace"
+      "verify_cmd": "cargo test --offline import_empty_file",
+      "loop": {
+        "enabled": true,
+        "max_rounds": 4,
+        "max_duration_secs": 1800,
+        "fresh_session": true
+      }
     },
     {
-      "key": "security-review",
+      "key": "review",
       "assignee_peer": "claude",
-      "blocked_by": ["unit-tests"]
-    },
-    {
-      "key": "win-smoke",
-      "assignee_peer": "win:codex",
-      "workspace_path": "C:\\projects\\app",
-      "blocked_by": ["unit-tests"]
+      "instruction": "Review edge cases without editing and report findings.",
+      "blocked_by": [
+        "import"
+      ]
     }
   ]
 }
 ```
 
+## Hand off work across rounds
+
+1. Enable `loop` on one task. A loop submitted by a peer requires human approval even without `verify_cmd`. Check the path, command and limits. This example allows four rounds within 30 minutes of the first dispatch, each in a fresh session.
+2. Report once per round using the **full** `task_id` from the dispatch, including its suffix. For another round, send `continue` with progress and next steps in `handoff`. Stop editing after the receipt. The Hub waits for the current worker to exit or become idle.
+
+```json
+{
+  "operation": "report",
+  "task_id": "<task_id>",
+  "status": "continue",
+  "handoff": "Reproduced the empty file failure. Test blank lines next."
+}
+```
+
+**Verification and stopping**
+
+Report `done` when ready. The Hub runs `verify_cmd`. A normal nonzero exit carries the tail of the output into another round. Exhausted budgets or stalled progress trigger `needs_review`. Inspect the reason with `flock goal get '<goal_id>'`.
+
+`blocked_by` waits for the entire upstream node to finish. Assign the same `lock_key` to tasks that must take turns writing to a resource. For independent build directories, see [local worktrees](https://cc19990113.github.io/flock/docs/en/tools/worktree-and-workspace/).
+
 ---
 
-## Unified MCP Gateway Tools (/docs/en/tools/mcp-gateway/)
+## Unified MCP Gateway Tools (https://cc19990113.github.io/flock/docs/en/tools/mcp-gateway/)
 
 > Manage external MCP servers centrally with lazy schema loading via flock_mcp_list, flock_mcp_schema, and flock_mcp_call.
 
-Avoid duplicating external MCP server configs and bloating system prompts across 9 harnesses. Flock uses a three-step lazy proxy: list → fetch schema → call.
+Avoid duplicating external MCP server configs and bloating system prompts across harnesses. Flock uses a three-step lazy proxy: list → fetch schema → call.
 
-### `flock_mcp_list`
+### `flock_mcp_list` · Read-only
 
 Lists Flock-managed MCP servers and cached tool names/descriptions enabled for the caller. Supports optional `server` and `query` filters.
 
-### `flock_mcp_schema`
+### `flock_mcp_schema` · Read-only
 
 Fetches the full JSON `inputSchema` and description for a single `server` + `tool` only when needed.
 
-### `flock_mcp_call`
+### `flock_mcp_call` · Policy gated
 
 Proxies invocation of `server`, `tool`, and optional JSON `arguments`.
 
@@ -1689,7 +1868,7 @@ flock mcp --help
 
 ---
 
-## CoW Worktrees & Remote Projections (/docs/en/tools/worktree-and-workspace/)
+## CoW Worktrees & Remote Projections (https://cc19990113.github.io/flock/docs/en/tools/worktree-and-workspace/)
 
 > Parallel isolation with flock_worktree (APFS/Linux copy-on-write Git worktrees) and flock_workspace (BLAKE3 remote sandboxes).
 
@@ -1697,7 +1876,7 @@ Isolate parallel agents locally with **`flock_worktree`** and across paired mach
 
 ## 1. Local CoW Git Worktrees: `flock_worktree`
 
-### `flock_worktree`
+### `flock_worktree` · Worktree module
 
 Build artifacts can be cloned via **macOS APFS `clonefile(2)`** or **Linux `FICLONE` reflink**. Unsupported volumes can fall back to full copies. To avoid Cargo lock contention, each build must use its own target directory. A shared `CARGO_TARGET_DIR` still shares a lock.
 
@@ -1713,6 +1892,20 @@ Build artifacts can be cloned via **macOS APFS `clonefile(2)`** or **Linux `FICL
 A bound worktree takes priority over the room’s `default_cwd`. Pass `room_id` and a canonical `peer_id` when creating a checkout for one member. List views show a disk snapshot from creation. Use `status` for a fresh measurement.
 
 Preview with `repo_root` and `dry_run`. Merged worktrees have a 24-hour default retention period. An explicit TTL overrides it. An unmerged checkout needs an explicit expired TTL and `merged_only=false`. Its branch survives. Active rooms, running tasks and busy sessions can block collection.
+
+### Isolate parallel builds
+
+Enable the Worktree module and check that it is ready. Replace `/projects/app` with the repository root. Run the build in the new checkout, check its status and preview eligible merged worktrees in this repository.
+
+```bash
+flock worktree create --repo /projects/app --name build-check --artifact-mode cow
+flock worktree status build-check --repo /projects/app
+flock worktree gc --repo /projects/app --merged-only --dry-run
+```
+
+In Room Chat, choose either `create_worktree` for a new checkout or `worktree_id` to bind an existing one. Open a fresh session after switching worktrees. Existing sessions keep their previous directory.
+
+Merge includes committed changes only. Back up local artifacts before removal because Git-ignored files may be deleted too. The `--keep-branch` option retains the branch only. Save any uncommitted work separately.
 
 ### Repository Config `.flock-worktree.toml`
 
@@ -1734,17 +1927,17 @@ Modes: `cow` (default), `symlink`, `shared`, `skip`. Auto-discovers `target`, `n
 
 ## 2. Remote Workspace Projections: `flock_workspace`
 
-### `flock_workspace`
+### `flock_workspace` · BLAKE3 · preview / seed / apply / rollback / cleanup admin-only
 
 Syncs local workspaces to isolated sandboxes on paired remote hubs with a hard secret deny-list, BLAKE3 content-addressed manifests, pre-apply backups, and whole-batch abort on conflict. Operations: `preview`, `seed`, `status`, `diff`, `apply`, `rollback`, `storage`, `cleanup`.
 
 ---
 
-## SessionGraph v7 Cross-Harness Search (/docs/en/memory/sessiongraph-v7/)
+## SessionGraph v7 Cross-Harness Search (https://cc19990113.github.io/flock/docs/en/memory/sessiongraph-v7/)
 
 > L1–L4 progressive disclosure search across 11 sources so any agent recalls prior decisions, errors, and modified files within a tight token budget.
 
-### `flock_sessiongraph`
+### `flock_sessiongraph` · 11 sources · default node=local
 
 Search historical sessions across `dsh`, `antigravity`, `chatgpt`, `claude`, `grok`, `codebuddy`, `kimi`, `qoder`, `zcode`, `pi`, and `flock_rooms`: 10 harness sources plus Flock room history, 11 sources total. Pi's canonical Harness ID, Peer ID, and source are all `pi`.
 
@@ -1773,11 +1966,13 @@ flock sessiongraph --help
 
 ---
 
-## Memory v2 & Markdown Vault (/docs/en/memory/memory-v2-vault/)
+## Memory v2 & Markdown Vault (https://cc19990113.github.io/flock/docs/en/memory/memory-v2-vault/)
 
 > Load session context within ~1,000 tokens and persist durable preferences and decisions as readable Markdown files under <flock_home>/memory/.
 
-### `flock_memory`
+### `flock_memory` · ~1,000 token budget · if_match conditional writes
+
+Enable the Memory module and refresh the tool list once it is ready. Local peers can use `context` and `vault_list`. Saving, deleting and consolidating notes, including consolidation previews, require admin access.
 
 ## Progressive Context Loading
 
@@ -1787,7 +1982,7 @@ Loads new-session background across L1 index → L2 timeline → L3 folded detai
 
 All notes live as human-readable `.md` files under `<flock_home>/memory/` — open them anytime in VS Code or Obsidian.
 
-| `operation` | Purpose | Safety note |
+| `action` | Purpose | Safety note |
 | --- | --- | --- |
 | `vault_list` | List stored Markdown notes | Read-only |
 | `vault_save` | Create or update a note | Pass `if_match` to prevent concurrent overwrites |
@@ -1800,7 +1995,7 @@ All notes live as human-readable `.md` files under `<flock_home>/memory/` — op
 
 ---
 
-## CLI Reference Overview (/docs/en/cli/overview/)
+## CLI Reference Overview (https://cc19990113.github.io/flock/docs/en/cli/overview/)
 
 > Global flags, output formats, and complete command group index for the flock CLI.
 
@@ -1814,9 +2009,9 @@ All notes live as human-readable `.md` files under `<flock_home>/memory/` — op
 
 ## Command Groups
 
-  - [Setup, Daemon & Diagnostics](/docs/en/cli/setup-and-daemon/): init, daemon, service, web (ui), self-update, status, detect, apply, rollback, doctor.
-  - [Collaboration & Operations](/docs/en/cli/collaboration-and-ops/): peers, rooms, deliveries, search, sessiongraph, send, wait-inbox, goal, mcp, skill, worktree, workspace, pause/resume/sleep/wake.
-  - [Federation, Relay & Cloud Bridge](/docs/en/federation/iroh-and-relay/): federation, cloud-bridge, and standalone blind WSS relay.
+  - [Setup, Daemon & Diagnostics](https://cc19990113.github.io/flock/docs/en/cli/setup-and-daemon/): init, daemon, service, web (ui), self-update, status, detect, apply, rollback, doctor.
+  - [Collaboration & Operations](https://cc19990113.github.io/flock/docs/en/cli/collaboration-and-ops/): peers, rooms, deliveries, search, sessiongraph, send, wait-inbox, goal, mcp, skill, worktree, workspace, pause/resume/sleep/wake.
+  - [Federation, Relay & Cloud Bridge](https://cc19990113.github.io/flock/docs/en/federation/iroh-and-relay/): federation, cloud-bridge, and standalone blind WSS relay.
 
 ```bash
 flock init --dry-run
@@ -1828,7 +2023,7 @@ flock pause / resume
 
 ---
 
-## Setup, Daemon & Diagnostic Commands (/docs/en/cli/setup-and-daemon/)
+## Setup, Daemon & Diagnostic Commands (https://cc19990113.github.io/flock/docs/en/cli/setup-and-daemon/)
 
 > Reference for flock init, daemon, service, web, self-update, detect, apply, rollback, status, and doctor.
 
@@ -1850,7 +2045,7 @@ flock init --no-service   # Skip installing/starting background service
 
 ```bash
 flock web               # Launch loopback-only embedded Web Console
-flock web --print-url   # Print one-time bootstrap URL instead of opening browser
+flock web --no-open     # Print one-time bootstrap URL instead of opening browser
 flock web --no-start    # Fail if daemon is not running
 ```
 
@@ -1869,9 +2064,9 @@ Targets: `all`, `antigravity`, `dsh` / `dsh-desktop`, `chatgpt` / `codex`, `clau
 
 ---
 
-## Collaboration, Worktree & Ops Commands (/docs/en/cli/collaboration-and-ops/)
+## Collaboration, Worktree & Ops Commands (https://cc19990113.github.io/flock/docs/en/cli/collaboration-and-ops/)
 
-> Quick reference for peers, rooms, deliveries, send, wait-inbox, search, sessiongraph, goal, mcp, skill, worktree, workspace, and sleep controls.
+> Quick reference for peers, rooms, deliveries, send, wait-inbox, search, sessiongraph, schedule, goal, mcp, skill, worktree, workspace, and sleep controls.
 
 ## Messaging & Retrieval
 
@@ -1889,6 +2084,7 @@ Targets: `all`, `antigravity`, `dsh` / `dsh-desktop`, `chatgpt` / `codex`, `clau
 
 | Command | Purpose |
 | --- | --- |
+| `flock schedule` | [Schedule messages and inspect runs](https://cc19990113.github.io/flock/docs/en/tools/schedules-and-approvals/) |
 | `flock goal` | Inspect and control multi-peer Goal DAGs |
 | `flock mcp` | Manage unified MCP gateway servers and tools |
 | `flock skill` | Manage canonical skills and harness symlinks |
@@ -1897,10 +2093,10 @@ Targets: `all`, `antigravity`, `dsh` / `dsh-desktop`, `chatgpt` / `codex`, `clau
 ## Worktrees & Projections
 
 ```bash
-flock worktree create --repo-root /projects/app --name fix-bug --artifact-mode cow
-flock worktree list
-flock worktree gc --dry-run --merged-only --ttl-hours 24
-flock workspace preview /projects/app
+flock worktree create --repo /projects/app --name fix-bug --artifact-mode cow
+flock worktree list --repo /projects/app
+flock worktree gc --repo /projects/app --dry-run --merged-only --ttl-hours 24
+flock workspace preview --workspace /projects/app
 ```
 
 ## Kill Switch & Deep Sleep
@@ -1913,7 +2109,7 @@ flock workspace preview /projects/app
 
 ---
 
-## Federation: Iroh P2P & Blind WSS Relay (/docs/en/federation/iroh-and-relay/)
+## Federation: Iroh P2P & Blind WSS Relay (https://cc19990113.github.io/flock/docs/en/federation/iroh-and-relay/)
 
 > Pair Mac and Windows via LAN discovery, one-time flock-invite:// codes, on-demand Iroh P2P NAT traversal, or a standalone blind WSS relay.
 
@@ -1959,7 +2155,7 @@ The token file must hold a dedicated 64-hex-character access token.
 
 ---
 
-## CloudPull Bridge, Security & Signing (/docs/en/federation/cloud-bridge-and-security/)
+## CloudPull Bridge, Security & Signing (https://cc19990113.github.io/flock/docs/en/federation/cloud-bridge-and-security/)
 
 > Connect cloud agents via flock cloud-bridge and review Flock's capability gates, secret protections, and release-signing boundaries.
 

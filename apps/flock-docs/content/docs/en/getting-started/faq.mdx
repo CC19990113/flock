@@ -12,10 +12,10 @@ If terms like `Harness`, `MCP`, `Goal DAG`, or `SessionGraph` sound intimidating
 | **Harness** | An AI coding app or CLI you already use (Antigravity, DSH, Claude Code, ChatGPT/Codex, Grok Build/Cursor, Pi, etc.). |
 | **Peer** | A harness identity registered on the Flock bus (e.g., `dsh`, `claude`, `pi`, or remote `win:claude`). |
 | **Room** | A shared message thread where multiple peers collaborate on one topic without cross-talk. |
-| **MCP** | Model Context Protocol — the standard plug that gives AI tools access to Flock's 14 built-in collaboration tools. |
+| **MCP** | Model Context Protocol lets clients call external tools. The Hub declares [16 tools](/docs/en/tools/overview/). Modules and permissions determine availability. |
 | **Goal DAG** | A task checklist with dependencies ("do A first, then run B and C in parallel"). |
 | **SessionGraph / Vault** | Unified search across 10 harnesses plus Flock room history (11 sources total), with durable Markdown notes (Vault). |
-| **CoW Worktree** | Instant copy-on-write Git checkout folders so multiple agents build in parallel without locking or duplicating disk. |
+| **CoW Worktree** | Separate Git checkouts for parallel builds. Supported filesystems can reuse artifacts through copy-on-write. |
 | **Iroh Federation** | Encrypted peer-to-peer pairing between your Mac and Windows with no router port-forwarding required. |
 
 ## Frequently Asked Questions
@@ -44,12 +44,12 @@ If you previously triggered the Kill Switch, run `flock resume`.
 
 ### 4. macOS Gatekeeper or Windows SmartScreen warned me on install
 
-Stable `v0.4.0` macOS binaries are ad-hoc signed (not notarized) and Windows NSIS/MSI installers are unsigned. Always verify `SHA256SUMS.txt` first, or start with the npm CLI (`npm install -g flock-hub`).
+Stable `v0.4.0` macOS binaries are ad-hoc signed (not notarized) and Windows NSIS/MSI installers are unsigned. [Verify the downloaded file](/docs/en/getting-started/installation/) against `SHA256SUMS.txt` before opening it.
 
 ### 5. Which install method should I choose for `v0.4.0`?
 
 - **Desktop GUI (macOS / Windows)**: Grab `v0.4.0` DMG, NSIS, or MSI on [Download](/en/download/).
-- **CLI-only / headless servers**: Install via `npm install -g flock-hub` or download the standalone CLI archive from the `v0.4.0` GitHub Release.
+- **CLI-only / headless servers**: [Download the v0.4.0 CLI archive](/en/download/). The npm release may differ.
 
 ### 6. How do I stop or completely undo Flock?
 

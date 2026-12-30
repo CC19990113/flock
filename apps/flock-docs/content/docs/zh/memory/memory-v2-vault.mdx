@@ -7,6 +7,8 @@ description: "通过 flock_memory 在 1000 token 内为新会话加载背景，�
 
 <ToolBadge name="flock_memory" badge="1000 tokens 预算" gate="支持 if_match 条件写" />
 
+启用 Memory 模块并确认就绪后刷新工具列表。本地 Peer 可以读取 `context` 和 `vault_list`。保存、删除和整理笔记（含整理预览）需要管理员权限。
+
 ## 两大核心能力
 
 ### 1. 千 Token 级渐进式上下文加载
@@ -21,7 +23,7 @@ description: "通过 flock_memory 在 1000 token 内为新会话加载背景，�
 
 所有笔记以标准可读的 Markdown 文件存放在 `<flock_home>/memory/` 下——哪怕哪天不用 Flock 了，你也可以直接用 VS Code、Obsidian 或记事本打开它们。
 
-| 操作 (`operation`) | 用途 | 并发安全提示 |
+| 操作 (`action`) | 用途 | 并发安全提示 |
 | --- | --- | --- |
 | `vault_list` | 列出 Vault 目录里的所有记忆条目 | 只读 |
 | `vault_save` | 新建或更新一条 Markdown 记忆笔记 | 建议传 `if_match` 避免多端覆盖彼此改动 |
