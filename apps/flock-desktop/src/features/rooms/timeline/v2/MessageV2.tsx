@@ -1,4 +1,11 @@
-import { memo, useState, useSyncExternalStore } from "react";
+import {
+  memo,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type MouseEvent,
+} from "react";
 import {
   Check,
   ChevronDown,
@@ -68,6 +75,11 @@ const DELIVERY_CHIP_COLOR: Record<
   cancelled: "default",
 };
 
+export interface MessageExpandSignal {
+  expanded: boolean;
+  seq: number;
+}
+
 export interface MessageV2Props {
   item: RoomItem;
   peers: PeerStatusSummary[];
@@ -75,11 +87,65 @@ export interface MessageV2Props {
   peerAvatars?: Record<string, string>;
   replyTarget?: ChatMessage;
   highlighted?: boolean;
+  /** Whether a non-human card starts expanded (defaults to false). */
+  defaultExpanded?: boolean;
+  /** Thread-level expand/collapse-all signal; increments seq on every trigger. */
+  expandSignal?: MessageExpandSignal | null;
   deliveries?: readonly DeliveryRecord[];
   actions: DeliveryActions;
   onReply?: (message: ChatMessage) => void;
   onJumpToMessage?: (messageId: string) => void;
   onHeightChange?: (change: WorkRecordHeightChange) => void;
+}
+
+const DELIVERING_STATUSES = new Set<DeliveryStatus>([
+  "queued",
+  "waiting_idle",
+  "debouncing",
+  "dispatched",
+  "remote_waiting",
+]);
+
+function deriveCardStatus(
+  isStreaming: boolean,
+  deliveries: readonly DeliveryRecord[] | undefined,
+  labels: ReturnType<typeof getTimelineV2Labels>,
+): {
+  key: "running" | "failed" | "delivering" | "completed";
+  label: string;
+  color: "accent" | "danger" | "warning" | "success";
+  pulse: boolean;
+} {
+  if (isStreaming) {
+    return {
+      key: "running",
+      label: labels.statusRunning,
+      color: "accent",
+      pulse: true,
+    };
+  }
+  if (deliveries?.some((d) => d.status === "failed")) {
+    return {
+      key: "failed",
+      label: labels.statusFailed,
+      color: "danger",
+      pulse: false,
+    };
+  }
+  if (deliveries?.some((d) => DELIVERING_STATUSES.has(d.status))) {
+    return {
+      key: "delivering",
+      label: labels.statusDelivering,
+      color: "warning",
+      pulse: false,
+    };
+  }
+  return {
+    key: "completed",
+    label: labels.statusCompleted,
+    color: "success",
+    pulse: false,
+  };
 }
 
 function quoteSnippet(content: string) {
@@ -109,6 +175,8 @@ export const MessageV2 = memo(function MessageV2({
   peerAvatars,
   replyTarget,
   highlighted = false,
+  defaultExpanded = false,
+  expandSignal = null,
   deliveries,
   actions,
   onReply,
@@ -121,6 +189,23 @@ export const MessageV2 = memo(function MessageV2({
   const [copiedMsg, setCopiedMsg] = useState(false);
   const [opening, setOpening] = useState(false);
   const [expanded, setExpanded] = useState(false);
+  const [cardOpen, setCardOpen] = useState(
+    Boolean(defaultExpanded || highlighted || expandSignal?.expanded),
+  );
+  const lastExpandSeqRef = useRef<number | null>(expandSignal?.seq ?? null);
+
+  useEffect(() => {
+    if (highlighted) {
+      setCardOpen(true);
+    }
+  }, [highlighted]);
+
+  useEffect(() => {
+    if (!expandSignal) return;
+    if (lastExpandSeqRef.current === expandSignal.seq) return;
+    lastExpandSeqRef.current = expandSignal.seq;
+    setCardOpen(expandSignal.expanded);
+  }, [expandSignal]);
 
   const message = item.kind === "message" ? item.message : undefined;
   const stream = item.kind === "stream" ? item.stream : undefined;
@@ -337,7 +422,7 @@ export const MessageV2 = memo(function MessageV2({
       >
         <div className="flex max-w-[82%] min-w-0 flex-col items-end">
           {replyQuote}
-          <MessageContent className="rounded-2xl rounded-tr-md bg-gradient-to-br from-[#4f5ee8]/12 to-[#a855f7]/10 px-4 py-2.5 text-[14.5px] leading-[1.6] text-foreground shadow-[0_1px_2px_rgba(15,23,42,0.04)] dark:from-[#4f5ee8]/22 dark:to-[#a855f7]/18">
+          <MessageContent className="rounded-[20px] rounded-tr-md bg-gradient-to-br from-[#4f5ee8]/12 to-[#a855f7]/10 px-4 py-2.5 text-[14.5px] leading-[1.6] text-foreground shadow-[0_1px_2px_rgba(15,23,42,0.04)] dark:from-[#4f5ee8]/22 dark:to-[#a855f7]/18">
             <MessageResponse className="text-[14.5px] leading-[1.6]">
               {displayedText}
             </MessageResponse>
@@ -394,7 +479,28 @@ export const MessageV2 = memo(function MessageV2({
     );
   }
 
-  // Card-separated AI replies (and subtle muted cards for system/unknown notices)
+  // Card-separated, default-collapsed AI replies (and subtle muted cards for system/unknown notices)
+  const cardStatus = deriveCardStatus(Boolean(stream), deliveries, labels);
+  const formattedTime = formatTimestamp(timestamp, resolvedLocale);
+
+  function handleToggleCard(event: MouseEvent<HTMLButtonElement>) {
+    const wasOpen = cardOpen;
+    const articleEl = event.currentTarget.closest("article");
+    setCardOpen((prev) => !prev);
+    if (wasOpen && articleEl && typeof window !== "undefined") {
+      window.requestAnimationFrame(() => {
+        const scroller = articleEl.closest("[data-room-timeline]");
+        if (!scroller) return;
+        if (
+          articleEl.getBoundingClientRect().top <
+          scroller.getBoundingClientRect().top
+        ) {
+          articleEl.scrollIntoView?.({ block: "nearest" });
+        }
+      });
+    }
+  }
+
   return (
     <Message
       role={isAiReply ? "assistant" : "system"}
@@ -406,177 +512,234 @@ export const MessageV2 = memo(function MessageV2({
       data-highlighted={highlighted || undefined}
       tabIndex={-1}
       className={cn(
-        "group/msg relative min-w-0 max-w-full gap-0 rounded-2xl transition-all duration-150 outline-none",
+        "group/msg relative min-w-0 max-w-full gap-0 rounded-[20px] px-0 transition-all duration-150 outline-none",
         isAiReply
-          ? "border border-border/70 bg-card/95 px-4 py-3.5 shadow-[0_1px_3px_rgba(15,23,42,0.05)] hover:border-border dark:border-border/75 dark:bg-card/90 dark:shadow-[0_2px_8px_rgba(0,0,0,0.22)]"
-          : "border border-border/55 bg-muted/40 px-4 py-3",
-        stream && "border-primary/35 shadow-[0_2px_12px_rgba(79,94,232,0.10)]",
-        highlighted && "border-primary/45 ring-2 ring-primary/45",
+          ? "bg-card shadow-[var(--surface-shadow)]"
+          : "bg-secondary/50 shadow-[var(--surface-shadow)]",
+        stream && "ring-1 ring-primary/35",
+        highlighted && "ring-2 ring-primary/45",
       )}
     >
-      {/* Single-line identity signature header */}
-      <MessageHeader className="mb-2.5 flex-wrap justify-between border-b border-border/40 pb-2">
-        <div className="flex min-w-0 flex-wrap items-center gap-2">
-          {sender.isUnknown ? (
-            <span
-              aria-hidden="true"
-              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-muted text-muted-foreground"
-            >
-              <HelpCircle className="h-3.5 w-3.5" />
-            </span>
-          ) : sender.isSystem ? (
-            <span
-              aria-hidden="true"
-              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-muted text-muted-foreground"
-            >
-              <Terminal className="h-3.5 w-3.5" />
-            </span>
-          ) : (
-            <PeerAvatar
-              peerId={sender.rawId}
-              harnessKind={sender.harnessKind}
-              avatarUrl={avatarUrl}
-              size={24}
-            />
-          )}
-
-          <span
-            className={cn(
-              "truncate text-[13px] font-semibold",
-              sender.isUnknown || sender.isSystem
-                ? "text-muted-foreground"
-                : "text-foreground",
+      {/* Airy clickable header bar (collapsed by default; sticky top while open) */}
+      <MessageHeader
+        data-ai-card-header=""
+        className={cn(
+          "w-full gap-0 p-0",
+          cardOpen && [
+            "sticky top-0 z-10 rounded-t-[20px] border-b border-border/50",
+            isAiReply ? "bg-card" : "bg-secondary",
+          ],
+        )}
+      >
+        <button
+          type="button"
+          data-ai-card-toggle=""
+          aria-expanded={cardOpen}
+          title={cardOpen ? labels.collapseCard : labels.expandCard}
+          onClick={handleToggleCard}
+          className="flex w-full min-w-0 cursor-pointer items-center justify-between gap-3 rounded-[20px] px-5 py-3.5 text-left outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
+        >
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            {sender.isUnknown ? (
+              <span
+                aria-hidden="true"
+                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-muted text-muted-foreground"
+              >
+                <HelpCircle className="h-3.5 w-3.5" />
+              </span>
+            ) : sender.isSystem ? (
+              <span
+                aria-hidden="true"
+                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-muted text-muted-foreground"
+              >
+                <Terminal className="h-3.5 w-3.5" />
+              </span>
+            ) : (
+              <PeerAvatar
+                peerId={sender.rawId}
+                harnessKind={sender.harnessKind}
+                avatarUrl={avatarUrl}
+                size={24}
+              />
             )}
-          >
-            {sender.label}
-          </span>
 
-          {sender.isUnknown && (
-            <Chip size="sm" variant="secondary" color="default" className="h-5 px-1.5">
-              <Chip.Label className="text-[10px]">{labels.unknownSender}</Chip.Label>
-            </Chip>
-          )}
-          {sender.isSystem && (
-            <Chip size="sm" variant="soft" color="default" className="h-5 px-1.5">
-              <Chip.Label className="text-[10px]">{labels.systemSender}</Chip.Label>
-            </Chip>
-          )}
-          {sender.harnessKind &&
-            sender.harnessKind !== "remote" &&
-            !sender.isSystem &&
-            !sender.isUnknown && (
+            <span
+              className={cn(
+                "truncate text-[13px] font-semibold",
+                sender.isUnknown || sender.isSystem
+                  ? "text-muted-foreground"
+                  : "text-foreground",
+              )}
+            >
+              {sender.label}
+            </span>
+
+            {sender.isUnknown && (
+              <Chip size="sm" variant="secondary" color="default" className="h-5 px-1.5">
+                <Chip.Label className="text-[10px]">{labels.unknownSender}</Chip.Label>
+              </Chip>
+            )}
+            {sender.isSystem && (
               <Chip size="sm" variant="soft" color="default" className="h-5 px-1.5">
-                <Chip.Label className="text-[10px] font-medium">
-                  {getHarnessShortLabel(t, sender.harnessKind)}
+                <Chip.Label className="text-[10px]">{labels.systemSender}</Chip.Label>
+              </Chip>
+            )}
+            {sender.harnessKind &&
+              sender.harnessKind !== "remote" &&
+              !sender.isSystem &&
+              !sender.isUnknown && (
+                <Chip size="sm" variant="soft" color="default" className="h-5 px-1.5">
+                  <Chip.Label className="text-[10px] font-medium">
+                    {getHarnessShortLabel(t, sender.harnessKind)}
+                  </Chip.Label>
+                </Chip>
+              )}
+            {sender.isRemote && (
+              <Chip size="sm" variant="soft" color="success" className="h-5 px-1.5">
+                <Chip.Label className="text-[10px]">
+                  {t.roster.remoteBadge}
                 </Chip.Label>
               </Chip>
             )}
-          {sender.isRemote && (
-            <Chip size="sm" variant="soft" color="success" className="h-5 px-1.5">
-              <Chip.Label className="text-[10px]">
-                {t.roster.remoteBadge}
-              </Chip.Label>
-            </Chip>
-          )}
-          {stream && (
-            <Chip size="sm" variant="soft" color="accent" className="h-5 gap-1 px-2">
-              <span
-                aria-hidden="true"
-                className="h-1.5 w-1.5 rounded-full bg-blue-500 animate-pulse"
-              />
-              <Chip.Label className="text-[10px]">{t.rooms.streaming}</Chip.Label>
-            </Chip>
-          )}
-          {!!message?.hop_count && (
-            <Chip size="sm" variant="soft" color="accent" className="h-5 px-1.5">
-              <Chip.Label className="text-[10px]">
-                {fmt(t.rooms.hopBadge, { count: message.hop_count })}
-              </Chip.Label>
-            </Chip>
-          )}
-          {sessionId && (
-            <button
-              type="button"
-              onClick={() => void handleCopySession()}
-              title={`${labels.copySession} · ${sessionId}`}
-              className="hidden h-5 items-center gap-1 rounded-md bg-muted/60 px-1.5 font-mono text-[10px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground sm:inline-flex"
+
+            <Chip
+              size="sm"
+              variant="soft"
+              color={cardStatus.color}
+              data-status-chip={cardStatus.key}
+              className="h-5 gap-1 px-2"
             >
-              {sessionId.slice(0, 10)}
-            </button>
-          )}
-        </div>
+              {cardStatus.pulse && (
+                <span
+                  aria-hidden="true"
+                  className="h-1.5 w-1.5 rounded-full bg-current animate-pulse"
+                />
+              )}
+              <Chip.Label className="text-[10px] font-medium">
+                {cardStatus.label}
+              </Chip.Label>
+            </Chip>
+
+            {!!message?.hop_count && (
+              <Chip size="sm" variant="soft" color="accent" className="h-5 px-1.5">
+                <Chip.Label className="text-[10px]">
+                  {fmt(t.rooms.hopBadge, { count: message.hop_count })}
+                </Chip.Label>
+              </Chip>
+            )}
+          </div>
+
+          <div className="flex shrink-0 items-center gap-2">
+            {usage && usageTotal > 0 && (
+              <span
+                data-header-token-usage=""
+                title={formatUsageTooltip(usage, resolvedLocale.startsWith("zh"))}
+                className="hidden items-center gap-1 rounded-md bg-muted/60 px-1.5 py-0.5 text-[11px] tabular-nums text-muted-foreground/85 sm:inline-flex"
+              >
+                <Database className="h-3 w-3 shrink-0 opacity-75" aria-hidden="true" />
+                <span>
+                  {usage.estimated
+                    ? `${labels.usageEstimatedPrefix}${formatCompactTokens(usageTotal)} ${labels.usageUnit}`
+                    : `${formatCompactTokens(usageTotal)} ${labels.usageUnit}`}
+                </span>
+              </span>
+            )}
+            <span className="text-[11px] tabular-nums text-muted-foreground/75">
+              {formattedTime}
+            </span>
+            <ChevronDown
+              className={cn(
+                "h-4 w-4 shrink-0 text-muted-foreground/75 transition-transform duration-150",
+                cardOpen && "rotate-180",
+              )}
+              aria-hidden="true"
+            />
+          </div>
+        </button>
       </MessageHeader>
 
-      {/* Content aligned symmetrically with card header and Composer text column */}
-      <MessageContent>
-        {notice && (
-          <div role="status" className="mb-1 text-[11px] text-muted-foreground">
-            {notice}
-          </div>
-        )}
+      {/* Expanded content (omitted entirely while collapsed for crisp scannability & speed) */}
+      {cardOpen && (
+        <MessageContent className="px-5 pb-4 pt-3.5">
+          {notice && (
+            <div role="status" className="mb-1 text-[11px] text-muted-foreground">
+              {notice}
+            </div>
+          )}
 
-        {canShowWorkRecord && (
-          <WorkRecordPill
-            roomId={roomId}
-            recordKey={item.key}
-            streaming={Boolean(stream)}
-            messageId={message?.id}
-            steps={item.steps}
-            onHeightChange={onHeightChange}
-          />
-        )}
+          {canShowWorkRecord && (
+            <WorkRecordPill
+              roomId={roomId}
+              recordKey={item.key}
+              streaming={Boolean(stream)}
+              messageId={message?.id}
+              steps={item.steps}
+              onHeightChange={onHeightChange}
+            />
+          )}
 
-        {replyQuote}
+          {replyQuote}
 
-        <MessageResponse isStreaming={Boolean(stream)}>
-          {displayedText}
-        </MessageResponse>
+          <MessageResponse isStreaming={Boolean(stream)}>
+            {displayedText}
+          </MessageResponse>
 
-        {foldable && (
-          <button
-            type="button"
-            onClick={() => setExpanded((prev) => !prev)}
-            className="mt-2 inline-flex items-center gap-1 rounded-full bg-muted/60 px-2.5 py-1 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+          {foldable && (
+            <button
+              type="button"
+              onClick={() => setExpanded((prev) => !prev)}
+              className="mt-2 inline-flex items-center gap-1 rounded-full bg-muted/60 px-2.5 py-1 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+            >
+              {expanded ? (
+                <>
+                  <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
+                  {labels.collapseMessage}
+                </>
+              ) : (
+                <>
+                  <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+                  {labels.expandMessage.replace("{lines}", String(lines))}
+                </>
+              )}
+            </button>
+          )}
+
+          <AttachmentsBar attachments={attachments} labels={labels} />
+
+          <MessageFooter
+            data-message-footer=""
+            className="mt-3 gap-x-2.5 gap-y-1 border-t border-border/40 pt-2.5 text-[11px] text-muted-foreground/80 transition-colors hover:text-muted-foreground"
           >
-            {expanded ? (
-              <>
-                <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
-                {labels.collapseMessage}
-              </>
-            ) : (
-              <>
-                <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
-                {labels.expandMessage.replace("{lines}", String(lines))}
-              </>
+            <div className="flex items-center gap-0.5">{actionButtons}</div>
+            {sessionId && (
+              <button
+                type="button"
+                onClick={() => void handleCopySession()}
+                title={`${labels.copySession} · ${sessionId}`}
+                className="hidden h-5 items-center gap-1 rounded-md bg-muted/60 px-1.5 font-mono text-[10px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground sm:inline-flex"
+              >
+                {sessionId.slice(0, 10)}
+              </button>
             )}
-          </button>
-        )}
+            {usageBadge}
+            <span className="tabular-nums text-muted-foreground/75">
+              {formattedTime}
+            </span>
+          </MessageFooter>
 
-        <AttachmentsBar attachments={attachments} labels={labels} />
-
-        <MessageFooter
-          data-message-footer=""
-          className="mt-3 gap-x-2.5 gap-y-1 border-t border-border/40 pt-2 text-[11px] text-muted-foreground/80 transition-colors hover:text-muted-foreground"
-        >
-          <div className="flex items-center gap-0.5">{actionButtons}</div>
-          {usageBadge}
-          <span className="tabular-nums text-muted-foreground/75">
-            {formatTimestamp(timestamp, resolvedLocale)}
-          </span>
-        </MessageFooter>
-
-        {!!deliveries?.length && (
-          <div className="mt-2.5 flex flex-wrap gap-1.5">
-            {deliveries.map((record) => (
-              <DeliveryPill
-                key={record.id}
-                record={record}
-                actions={actions}
-              />
-            ))}
-          </div>
-        )}
-      </MessageContent>
+          {!!deliveries?.length && (
+            <div className="mt-2.5 flex flex-wrap gap-1.5">
+              {deliveries.map((record) => (
+                <DeliveryPill
+                  key={record.id}
+                  record={record}
+                  actions={actions}
+                />
+              ))}
+            </div>
+          )}
+        </MessageContent>
+      )}
     </Message>
   );
 });

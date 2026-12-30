@@ -169,7 +169,7 @@ describe("strict sender semantics", () => {
         attachments: [],
         created_at: 1_700_000_000,
       };
-      const html = renderToStaticMarkup(
+      const collapsedHtml = renderToStaticMarkup(
         createElement(MessageV2, {
           item: { kind: "message", key: msg.id, message: msg },
           peers,
@@ -177,8 +177,23 @@ describe("strict sender semantics", () => {
           actions,
         }),
       );
-      expect(html).not.toContain('data-sender-kind="human"');
-      expect(html).toContain("Automated update");
+      expect(collapsedHtml).not.toContain('data-sender-kind="human"');
+      expect(collapsedHtml).toContain("bg-secondary/50");
+      expect(collapsedHtml).toContain('aria-expanded="false"');
+      expect(collapsedHtml).not.toContain("Automated update");
+
+      const expandedHtml = renderToStaticMarkup(
+        createElement(MessageV2, {
+          item: { kind: "message", key: msg.id, message: msg },
+          peers,
+          sessions: [],
+          actions,
+          defaultExpanded: true,
+        }),
+      );
+      expect(expandedHtml).not.toContain('data-sender-kind="human"');
+      expect(expandedHtml).toContain('aria-expanded="true"');
+      expect(expandedHtml).toContain("Automated update");
     }
   });
 
@@ -203,6 +218,8 @@ describe("strict sender semantics", () => {
     expect(html).toContain('data-sender-kind="human"');
     expect(html).toContain("items-end");
     expect(html).toContain("max-w-[82%]");
+    expect(html).toContain("rounded-[20px] rounded-tr-md");
+    expect(html).not.toContain("data-ai-card");
   });
 });
 
@@ -329,7 +346,55 @@ describe("SearchOverlay", () => {
 });
 
 describe("TimelineV2", () => {
-  it("centers content at max-w-[800px], shows peer badges, reply quote, and inline approvals", () => {
+  it("defaults to Flow Board view with top-left switcher, SVG edges, nodes, and composer dock", () => {
+    const messages: ChatMessage[] = [
+      {
+        id: "m1",
+        room_id: room.id,
+        from_peer: "remote-node",
+        content: "Kickoff task",
+        hop_count: 1,
+        attachments: [],
+        created_at: 1_700_000_000,
+      },
+      {
+        id: "m2",
+        room_id: room.id,
+        from_peer: "chatgpt",
+        content: "Working on branch",
+        reply_to: "m1",
+        hop_count: 0,
+        attachments: [],
+        created_at: 1_700_000_010,
+      },
+    ];
+    const html = renderToStaticMarkup(
+      createElement(TimelineV2, {
+        store: {} as never,
+        room,
+        messages,
+        deliveries: [],
+        peers,
+        sessions: [],
+        actions,
+        composer: createElement("div", { "data-mock-composer": "" }, "Composer"),
+      }),
+    );
+
+    expect(html).toContain('data-room-flow-board=""');
+    expect(html).toContain('data-timeline-view-switch=""');
+    expect(html).toMatch(/data-view-mode="board"[^>]*aria-pressed="true"/);
+    expect(html).toMatch(/data-view-mode="chat"[^>]*aria-pressed="false"/);
+    expect(html).toContain("data-flow-node-id=");
+    expect(html).toContain("<svg");
+    expect(html).toContain("<path");
+    expect(html).toContain("data-mock-composer=");
+    const boardStart = html.indexOf('data-room-flow-board=""');
+    expect(boardStart).toBeGreaterThan(-1);
+    expect(html.slice(boardStart)).not.toContain("backdrop-blur");
+  });
+
+  it("centers content at max-w-[800px], collapses AI cards by default with expand-all toggle, and shows inline approvals in chat mode", () => {
     const messages: ChatMessage[] = [
       {
         id: "m1",
@@ -360,6 +425,8 @@ describe("TimelineV2", () => {
         peers,
         sessions: [],
         actions,
+        defaultViewMode: "chat",
+        composer: createElement("div", { "data-mock-composer": "" }, "Composer"),
         approvals: [
           {
             id: "apr-1",
@@ -377,21 +444,67 @@ describe("TimelineV2", () => {
       }),
     );
 
+    expect(html).toContain('data-timeline-view-switch=""');
+    expect(html).toMatch(/data-view-mode="chat"[^>]*aria-pressed="true"/);
+
     expect(html).toContain('data-slot="ai-conversation"');
     expect(html).toContain('data-slot="ai-conversation-content"');
     expect(html).toContain("max-w-[800px]");
+    expect(html).toContain('data-expand-all-floating=""');
+    expect(html).toContain("data-expand-all-toggle=");
+    expect(html).toContain("Expand all");
+    const floatingToggleIndex = html.indexOf('data-expand-all-floating=""');
+    const scrollContentStart = html.indexOf('data-slot="ai-conversation-content"');
+    expect(scrollContentStart).toBeGreaterThan(-1);
+    expect(floatingToggleIndex).toBeGreaterThan(scrollContentStart);
+    const floatingTag = html.slice(floatingToggleIndex, html.indexOf(">", floatingToggleIndex));
+    expect(floatingTag).toContain("absolute");
+    expect(floatingTag).toContain("right-0");
+    expect(floatingTag).not.toContain("backdrop-blur");
+    expect(html).toContain('data-ai-card-toggle=""');
+    expect(html).toContain('aria-expanded="false"');
+    expect(html).toContain('data-status-chip="completed"');
+    expect(html).toContain("Completed");
     expect(html).toContain("remote");
     expect(html).toContain("Hop 2");
-    expect(html).toContain("Initial analysis");
-    expect(html).toContain("[overflow-wrap:anywhere]");
+    expect(html).not.toContain("Initial analysis");
     expect(html).toContain('data-slot="ai-message"');
-    expect(html).toContain('data-slot="ai-message-response"');
+    expect(html).not.toContain('data-slot="ai-message-response"');
     expect(html).toContain('data-slot="ai-confirmation"');
     expect(html).toContain("data-room-approvals=");
     expect(html).toContain("Run tests");
-    const scrollContentStart = html.indexOf('data-slot="ai-conversation-content"');
-    expect(scrollContentStart).toBeGreaterThan(-1);
+    expect(html).toContain("pl-4 pb-4 pt-1.5");
+    expect(html).toContain("padding-right:calc(1rem + var(--timeline-scrollbar-w, 0px))");
+    expect(html).toContain("data-mock-composer=");
     expect(html.slice(scrollContentStart)).not.toContain("backdrop-blur");
+  });
+
+  it("hides expand-all toggle when timeline only has human messages", () => {
+    const messages: ChatMessage[] = [
+      {
+        id: "m-human-only",
+        room_id: room.id,
+        from_peer: "human",
+        content: "Just me here",
+        hop_count: 0,
+        attachments: [],
+        created_at: 1_700_000_000,
+      },
+    ];
+    const html = renderToStaticMarkup(
+      createElement(TimelineV2, {
+        store: {} as never,
+        room,
+        messages,
+        deliveries: [],
+        peers,
+        sessions: [],
+        actions,
+        defaultViewMode: "chat",
+      }),
+    );
+    expect(html).toContain("Just me here");
+    expect(html).not.toContain("data-expand-all-toggle=");
   });
 
   it("does not flash the overlay notice strip during silent background refresh", () => {
@@ -421,9 +534,11 @@ describe("TimelineV2", () => {
         peers,
         sessions: [],
         actions,
+        defaultViewMode: "chat",
       }),
     );
-    expect(html).toContain("Existing message");
+    expect(html).toContain("@chatgpt");
+    expect(html).toContain('data-ai-card-toggle=""');
     expect(html).not.toContain("Refreshing…");
   });
 });
@@ -518,8 +633,226 @@ describe("tokenUsage helpers", () => {
   });
 });
 
-describe("MessageV2 bottom footer and token usage", () => {
-  it("places AI actions, real token usage badge, and timestamp in a persistent bottom footer", () => {
+describe("MessageV2 collapsible cards, status chips, footer, and token usage", () => {
+  it("renders AI cards collapsed by default with status chip and hides body/footer", () => {
+    const msg = {
+      id: "m-ai-collapsed",
+      room_id: room.id,
+      from_peer: "chatgpt",
+      from_session: "sess-1234567890",
+      content: "Hidden body content until expanded.",
+      hop_count: 0,
+      attachments: [],
+      created_at: 1_700_000_000,
+      token_usage: {
+        input_tokens: 1000,
+        output_tokens: 500,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        total_tokens: 1500,
+      } satisfies MessageTokenUsage,
+    } as ChatMessage;
+
+    const html = renderToStaticMarkup(
+      createElement(MessageV2, {
+        item: { kind: "message", key: msg.id, message: msg },
+        peers,
+        sessions: [],
+        actions,
+        onReply: vi.fn(),
+      }),
+    );
+
+    expect(html).toContain('data-ai-card="true"');
+    expect(html).toContain("rounded-[20px]");
+    expect(html).toContain("bg-card");
+    expect(html).toContain("shadow-[var(--surface-shadow)]");
+    expect(html).toContain("px-5");
+    expect(html).toContain('data-ai-card-toggle=""');
+    expect(html).toContain('aria-expanded="false"');
+    expect(html).toContain('data-status-chip="completed"');
+    expect(html).toContain("Completed");
+    expect(html).toContain("data-header-token-usage=");
+    expect(html).toContain("1.5K tok");
+    expect(html).toContain("10:24");
+    expect(html).toContain('data-ai-card-header=""');
+    expect(html).not.toContain("sticky top-0");
+    expect(html).not.toContain("Hidden body content until expanded.");
+    expect(html).not.toContain("data-message-footer");
+    expect(html).not.toContain('data-slot="ai-message-response"');
+    expect(html).not.toContain("backdrop-blur");
+
+    const expandedHtml = renderToStaticMarkup(
+      createElement(MessageV2, {
+        item: { kind: "message", key: msg.id, message: msg },
+        peers,
+        sessions: [],
+        actions,
+        onReply: vi.fn(),
+        defaultExpanded: true,
+      }),
+    );
+    expect(expandedHtml).toContain('aria-expanded="true"');
+    expect(expandedHtml).toContain("sticky top-0");
+    expect(expandedHtml).toContain("border-b border-border/50");
+    expect(expandedHtml).toContain("Hidden body content until expanded.");
+    expect(expandedHtml).not.toContain("overflow-hidden");
+  });
+
+  it("derives Running, Failed, Delivering, and Completed status chips in priority order", () => {
+    const baseMsg: ChatMessage = {
+      id: "m-status",
+      room_id: room.id,
+      from_peer: "chatgpt",
+      content: "Status check",
+      hop_count: 0,
+      attachments: [],
+      created_at: 1_700_000_000,
+    };
+
+    const failedHtml = renderToStaticMarkup(
+      createElement(MessageV2, {
+        item: { kind: "message", key: baseMsg.id, message: baseMsg },
+        peers,
+        sessions: [],
+        actions,
+        deliveries: [
+          {
+            id: "d1",
+            room_id: room.id,
+            message_id: baseMsg.id,
+            from_peer: "chatgpt",
+            target_peer: "claude",
+            session_strategy: { kind: "auto" },
+            status: "failed",
+            attempts: 1,
+            created_at: 1_700_000_001,
+            updated_at: 1_700_000_002,
+          },
+          {
+            id: "d2",
+            room_id: room.id,
+            message_id: baseMsg.id,
+            from_peer: "chatgpt",
+            target_peer: "chatgpt",
+            session_strategy: { kind: "auto" },
+            status: "queued",
+            attempts: 0,
+            created_at: 1_700_000_001,
+            updated_at: 1_700_000_002,
+          },
+        ],
+      }),
+    );
+    expect(failedHtml).toContain('data-status-chip="failed"');
+    expect(failedHtml).toContain("Failed");
+
+    const deliveringHtml = renderToStaticMarkup(
+      createElement(MessageV2, {
+        item: { kind: "message", key: baseMsg.id, message: baseMsg },
+        peers,
+        sessions: [],
+        actions,
+        deliveries: [
+          {
+            id: "d3",
+            room_id: room.id,
+            message_id: baseMsg.id,
+            from_peer: "chatgpt",
+            target_peer: "claude",
+            session_strategy: { kind: "auto" },
+            status: "remote_waiting",
+            attempts: 1,
+            created_at: 1_700_000_001,
+            updated_at: 1_700_000_002,
+          },
+        ],
+      }),
+    );
+    expect(deliveringHtml).toContain('data-status-chip="delivering"');
+    expect(deliveringHtml).toContain("Delivering");
+
+    const streamingHtml = renderToStaticMarkup(
+      createElement(MessageV2, {
+        item: {
+          kind: "stream",
+          key: "stream-status",
+          stream: {
+            key: "stream-status",
+            room_id: room.id,
+            peer_id: "chatgpt",
+            session_id: "sess-live",
+            text: "Working on it",
+            updated_at: 1_700_000_005,
+            steps: [],
+          },
+          steps: [],
+        },
+        peers,
+        sessions: [],
+        actions,
+        deliveries: [
+          {
+            id: "d4",
+            room_id: room.id,
+            message_id: baseMsg.id,
+            from_peer: "chatgpt",
+            target_peer: "claude",
+            session_strategy: { kind: "auto" },
+            status: "failed",
+            attempts: 1,
+            created_at: 1_700_000_001,
+            updated_at: 1_700_000_002,
+          },
+        ],
+      }),
+    );
+    expect(streamingHtml).toContain('data-status-chip="running"');
+    expect(streamingHtml).toContain("Running");
+    expect(streamingHtml).toContain("ring-1 ring-primary/35");
+    expect(streamingHtml).toContain("animate-pulse");
+    expect(streamingHtml).toContain('aria-expanded="false"');
+    expect(streamingHtml).not.toContain("Working on it");
+  });
+
+  it("auto-expands when highlighted or expandSignal is expanded", () => {
+    const msg: ChatMessage = {
+      id: "m-highlight",
+      room_id: room.id,
+      from_peer: "chatgpt",
+      content: "Highlighted match content",
+      hop_count: 0,
+      attachments: [],
+      created_at: 1_700_000_000,
+    };
+
+    const highlightedHtml = renderToStaticMarkup(
+      createElement(MessageV2, {
+        item: { kind: "message", key: msg.id, message: msg },
+        peers,
+        sessions: [],
+        actions,
+        highlighted: true,
+      }),
+    );
+    expect(highlightedHtml).toContain('aria-expanded="true"');
+    expect(highlightedHtml).toContain("ring-2 ring-primary/45");
+    expect(highlightedHtml).toContain("Highlighted match content");
+
+    const signaledHtml = renderToStaticMarkup(
+      createElement(MessageV2, {
+        item: { kind: "message", key: msg.id, message: msg },
+        peers,
+        sessions: [],
+        actions,
+        expandSignal: { expanded: true, seq: 1 },
+      }),
+    );
+    expect(signaledHtml).toContain('aria-expanded="true"');
+    expect(signaledHtml).toContain("Highlighted match content");
+  });
+
+  it("places AI actions, real token usage badge, and timestamp in a persistent bottom footer when expanded", () => {
     const msg = {
       id: "m-ai-real",
       room_id: room.id,
@@ -544,6 +877,7 @@ describe("MessageV2 bottom footer and token usage", () => {
         peers,
         sessions: [],
         actions,
+        defaultExpanded: true,
         onReply: vi.fn(),
       }),
     );
@@ -569,10 +903,14 @@ describe("MessageV2 bottom footer and token usage", () => {
     expect(html.slice(0, headerEnd)).not.toContain('aria-label="Open in app"');
     expect(html.slice(0, headerEnd)).not.toContain('aria-label="Reply @chatgpt"');
     expect(html.slice(footerIndex)).not.toContain("opacity-0");
+    expect(html).toContain('aria-expanded="true"');
+    expect(html).toContain("rotate-180");
+    expect(html).toContain("sticky top-0");
+    expect(html).toContain("border-b border-border/50");
     expect(html).toContain('data-ai-card="true"');
-    expect(html).toContain("bg-card/95");
-    expect(html).toContain("border-border/70");
-    expect(html).toContain("px-4");
+    expect(html).toContain("bg-card");
+    expect(html).toContain("shadow-[var(--surface-shadow)]");
+    expect(html).toContain("px-5");
     expect(html).not.toContain("pl-8");
     expect(html).not.toContain("backdrop-blur");
     expect(html).toContain('data-estimated="false"');
@@ -600,6 +938,7 @@ describe("MessageV2 bottom footer and token usage", () => {
         peers,
         sessions: [],
         actions,
+        defaultExpanded: true,
       }),
     );
 
@@ -608,7 +947,7 @@ describe("MessageV2 bottom footer and token usage", () => {
     expect(html).toContain("Estimated");
   });
 
-  it("applies streaming glow border and sanitizes unsafe links via Streamdown", () => {
+  it("applies streaming accent ring and sanitizes unsafe links via Streamdown when expanded", () => {
     const html = renderToStaticMarkup(
       createElement(MessageV2, {
         item: {
@@ -628,13 +967,36 @@ describe("MessageV2 bottom footer and token usage", () => {
         peers,
         sessions: [],
         actions,
+        defaultExpanded: true,
       }),
     );
 
     expect(html).toContain('data-streaming="true"');
-    expect(html).toContain("border-primary/35");
+    expect(html).toContain("ring-1 ring-primary/35");
     expect(html).toMatch(/href="https:\/\/example\.com\/?"/);
     expect(html).not.toContain('href="javascript:');
+  });
+
+  it("provides bilingual status and collapse/expand labels", () => {
+    const zh = getTimelineV2Labels("zh-CN");
+    expect(zh.statusRunning).toBe("运行中");
+    expect(zh.statusCompleted).toBe("已完成");
+    expect(zh.statusFailed).toBe("报错");
+    expect(zh.statusDelivering).toBe("投递中");
+    expect(zh.expandCard).toBe("展开");
+    expect(zh.collapseCard).toBe("收起");
+    expect(zh.expandAll).toBe("全部展开");
+    expect(zh.collapseAll).toBe("全部收起");
+
+    const en = getTimelineV2Labels("en");
+    expect(en.statusRunning).toBe("Running");
+    expect(en.statusCompleted).toBe("Completed");
+    expect(en.statusFailed).toBe("Failed");
+    expect(en.statusDelivering).toBe("Delivering");
+    expect(en.expandCard).toBe("Expand");
+    expect(en.collapseCard).toBe("Collapse");
+    expect(en.expandAll).toBe("Expand all");
+    expect(en.collapseAll).toBe("Collapse all");
   });
 
   it("keeps human actions in a subtle row below the bubble without a token usage badge", () => {

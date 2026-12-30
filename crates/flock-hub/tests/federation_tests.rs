@@ -757,6 +757,7 @@ async fn manual_hub_ws_messaging_streaming_sessions_and_sessiongraph() {
             room_id: None,
             room_title: Some("Cross-Machine Render Debug".into()),
             targets: vec![TargetRoute {
+                model: None,
                 peer_id: "win:dsh".into(),
                 session_strategy: SessionStrategy::Existing {
                     session_id: "win-sess-1".into(),
@@ -3229,6 +3230,7 @@ async fn federated_reply_infers_missing_from_session_for_peer_reply_and_local_st
             room_id: None,
             room_title: Some("Infer CLI Session Test".into()),
             targets: vec![TargetRoute {
+                model: None,
                 peer_id: "win:dsh".into(),
                 session_strategy: SessionStrategy::Existing {
                     session_id: "win-reply-sess-77".into(),
@@ -4512,6 +4514,7 @@ async fn federated_dispatch_no_double_wrap_and_origin_room_id_flock_send_mirrors
             room_id: Some("room-mac-1".into()),
             room_title: Some("Mac Room".into()),
             targets: vec![TargetRoute {
+                model: None,
                 peer_id: "win:dsh".into(),
                 session_strategy: SessionStrategy::Existing {
                     session_id: "win-dsh-sess-1".into(),
@@ -8872,6 +8875,7 @@ async fn cross_machine_existing_waiting_idle_syncs_and_legacy_hub_stays_delivere
             room_id: None,
             room_title: Some("Remote waiting test".to_string()),
             targets: vec![TargetRoute {
+                model: None,
                 peer_id: target_peer.to_string(),
                 session_strategy: SessionStrategy::Existing {
                     session_id: "sess-busy-target".to_string(),

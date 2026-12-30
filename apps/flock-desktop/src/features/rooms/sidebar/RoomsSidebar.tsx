@@ -108,9 +108,9 @@ type SidebarListItem =
       message: string;
     };
 
-const ESTIMATED_HEADER_HEIGHT = 32;
-const ESTIMATED_SPACED_HEADER_HEIGHT = 36;
-const ESTIMATED_ROOM_HEIGHT = 58;
+const ESTIMATED_HEADER_HEIGHT = 34;
+const ESTIMATED_SPACED_HEADER_HEIGHT = 40;
+const ESTIMATED_ROOM_HEIGHT = 62;
 const ESTIMATED_DIVIDER_HEIGHT = 17;
 const ESTIMATED_EMPTY_HEIGHT = 84;
 const SIDEBAR_INITIAL_RECT = { width: 264, height: 600 };
@@ -461,7 +461,7 @@ export function RoomsSidebar({
       )}
     >
       {/* Top action & search header */}
-      <div className="flex flex-col gap-2 px-3 pb-2 pt-3">
+      <div className="flex flex-col gap-2.5 px-3 pt-3.5 pb-2.5">
         {(onCreateRoom || onCreateRoomInWorkspace) && (
           <div className="w-full" title={canCreate ? undefined : labels.offlineTooltip}>
             <Button
@@ -472,11 +472,11 @@ export function RoomsSidebar({
               isDisabled={!canCreate}
               onPress={() => (onCreateRoom ? onCreateRoom() : onCreateRoomInWorkspace?.(""))}
               className={cn(
-                "h-8 w-full justify-center gap-2 rounded-lg border border-primary/15 px-3 text-xs font-medium shadow-none",
-                "bg-primary/[0.1] text-foreground hover:bg-primary/[0.16]",
+                "h-9 w-full justify-center gap-2 rounded-xl px-3 text-[13px] font-medium",
+                "bg-card text-foreground shadow-[var(--surface-shadow)] hover:bg-[var(--surface-hover)]",
               )}
             >
-              <MessageSquarePlus className="h-3.5 w-3.5 shrink-0 text-primary" aria-hidden="true" />
+              <MessageSquarePlus className="h-4 w-4 shrink-0 text-primary" aria-hidden="true" />
               <span className="truncate">{labels.newRoom}</span>
             </Button>
           </div>
@@ -489,11 +489,11 @@ export function RoomsSidebar({
           fullWidth
           aria-label={labels.searchPlaceholder}
         >
-          <SearchField.Group className="h-8 rounded-lg border-transparent bg-muted/65 focus-within:border-primary/40 focus-within:bg-background">
+          <SearchField.Group className="h-9 rounded-xl border border-transparent bg-[var(--default-soft)] shadow-none transition-colors focus-within:border-primary/35 focus-within:bg-card focus-within:shadow-[var(--field-shadow)]">
             <SearchField.SearchIcon className="h-3.5 w-3.5 text-muted-foreground" />
             <SearchField.Input
               placeholder={labels.searchPlaceholder}
-              className="text-xs placeholder:text-muted-foreground/75"
+              className="text-xs placeholder:text-muted-foreground/80"
             />
             <SearchField.ClearButton
               aria-label={labels.searchClear}
@@ -509,7 +509,7 @@ export function RoomsSidebar({
         data-sidebar-scroll=""
         className="min-h-0 flex-1 overflow-y-auto"
       >
-        <div className="w-full min-w-0 px-2 pb-3">
+        <div className="w-full min-w-0 px-2.5 pb-3">
           {error && (
             <div
               role="alert"
@@ -752,7 +752,7 @@ export function RoomsSidebar({
                   data-index={virtualItem.index}
                   ref={virtualizer.measureElement}
                   style={style}
-                  className={cn("pb-0.5", indented && "pl-1")}
+                  className={cn("pb-1", indented && "pl-1")}
                 >
                   <RoomRow
                     room={room}
@@ -780,7 +780,7 @@ export function RoomsSidebar({
 
       {/* Bottom-pinned Settings gear entry */}
       {onOpenSettings && (
-        <div className="border-t border-border/60 p-2" title={labels.settingsTitle}>
+        <div className="border-t border-border/70 p-2.5" title={labels.settingsTitle}>
           <Button
             type="button"
             variant="ghost"
@@ -789,7 +789,7 @@ export function RoomsSidebar({
             aria-label={labels.settingsTitle}
             data-open-settings=""
             onPress={onOpenSettings}
-            className="h-8 w-full justify-start gap-2 rounded-lg px-2.5 text-xs font-medium text-muted-foreground hover:bg-muted/80 hover:text-foreground"
+            className="h-9 w-full justify-start gap-2 rounded-xl px-2.5 text-xs font-medium text-muted-foreground hover:bg-[var(--default-hover)] hover:text-foreground"
           >
             <Settings className="h-4 w-4 shrink-0" aria-hidden="true" />
             <span className="truncate">{labels.settings}</span>

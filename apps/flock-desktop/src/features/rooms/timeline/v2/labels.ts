@@ -23,6 +23,36 @@ export interface TimelineV2Labels {
   usageUnit: string;
   expandMessage: string;
   collapseMessage: string;
+  statusRunning: string;
+  statusCompleted: string;
+  statusFailed: string;
+  statusDelivering: string;
+  expandCard: string;
+  collapseCard: string;
+  expandAll: string;
+  collapseAll: string;
+  viewSwitchAria: string;
+  viewBoard: string;
+  viewChat: string;
+  board: {
+    canvasAria: string;
+    stepCount: string;
+    nodeCount: string;
+    turnCount: string;
+    sessionTag: string;
+    emptyTitle: string;
+    emptyHint: string;
+    statusSent: string;
+    zoomIn: string;
+    zoomOut: string;
+    zoomReset: string;
+    zoomFit: string;
+    hint: string;
+    upstream: string;
+    downstream: string;
+    jumpHint: string;
+    deliveryPending: string;
+  };
   scrollToBottom: string;
   newMessages: string;
   attachments: string;
@@ -96,6 +126,36 @@ export const timelineV2Labels: Record<"en" | "zh-CN", TimelineV2Labels> = {
     usageUnit: "tok",
     expandMessage: "Show all {lines} lines",
     collapseMessage: "Collapse",
+    statusRunning: "Running",
+    statusCompleted: "Completed",
+    statusFailed: "Failed",
+    statusDelivering: "Delivering",
+    expandCard: "Expand",
+    collapseCard: "Collapse",
+    expandAll: "Expand all",
+    collapseAll: "Collapse all",
+    viewSwitchAria: "Switch room view",
+    viewBoard: "Board",
+    viewChat: "Chat",
+    board: {
+      canvasAria: "Conversation flow graph",
+      stepCount: "{count} steps",
+      nodeCount: "{count} nodes",
+      turnCount: "{count} msgs",
+      sessionTag: "Session #{index}",
+      emptyTitle: "No flow steps yet",
+      emptyHint: "Send a message below to visualize the multi-agent flow.",
+      statusSent: "Sent",
+      zoomIn: "Zoom in",
+      zoomOut: "Zoom out",
+      zoomReset: "Reset zoom",
+      zoomFit: "Fit to view",
+      hint: "Drag to pan · Scroll wheel to zoom · Click any step to open in chat",
+      upstream: "Upstream",
+      downstream: "Downstream",
+      jumpHint: "Click to open in chat",
+      deliveryPending: "Waiting for reply…",
+    },
     scrollToBottom: "Jump to latest",
     newMessages: "{count} new",
     attachments: "Attachments",
@@ -167,6 +227,36 @@ export const timelineV2Labels: Record<"en" | "zh-CN", TimelineV2Labels> = {
     usageUnit: "tok",
     expandMessage: "展开全部 {lines} 行",
     collapseMessage: "收起",
+    statusRunning: "运行中",
+    statusCompleted: "已完成",
+    statusFailed: "报错",
+    statusDelivering: "投递中",
+    expandCard: "展开",
+    collapseCard: "收起",
+    expandAll: "全部展开",
+    collapseAll: "全部收起",
+    viewSwitchAria: "切换房间视图",
+    viewBoard: "面板",
+    viewChat: "对话",
+    board: {
+      canvasAria: "对话流程图",
+      stepCount: "共 {count} 步",
+      nodeCount: "共 {count} 个节点",
+      turnCount: "{count} 条",
+      sessionTag: "新会话 #{index}",
+      emptyTitle: "暂无协作流程",
+      emptyHint: "在下方 @Agent 发起对话，即可实时生成步骤流程图。",
+      statusSent: "已发送",
+      zoomIn: "放大",
+      zoomOut: "缩小",
+      zoomReset: "重置缩放",
+      zoomFit: "自适应画布",
+      hint: "拖动平移 · 滚轮缩放 · 点击节点跳转到对应对话",
+      upstream: "上游",
+      downstream: "下游",
+      jumpHint: "点击跳转对话",
+      deliveryPending: "等待回复…",
+    },
     scrollToBottom: "回到底部",
     newMessages: "{count} 条新消息",
     attachments: "附件",

@@ -1,0 +1,254 @@
+import { describe, expect, it } from "vitest";
+import type { ChatMessage, DeliveryRecord, PeerStatusSummary } from "@/types";
+import type { RoomItem } from "../../stream/view";
+import {
+  buildRoomFlowGraph,
+  cleanSnippet,
+  FLOW_NODE_HEIGHT,
+  FLOW_NODE_WIDTH,
+  traceFlowGraph,
+} from "./flowGraph";
+import { getTimelineV2Labels } from "./labels";
+
+const labels = getTimelineV2Labels("en");
+
+function makePeer(id: string, displayName: string): PeerStatusSummary {
+  return {
+    id,
+    display_name: displayName,
+    harness_kind: "chatgpt",
+    capabilities: [],
+    description: "",
+    endpoint: { kind: "local" },
+    permissions: {
+      can_be_called: true,
+      can_initiate: true,
+      allow_new_session: true,
+      allow_reuse_session: true,
+      allowed_callers: null,
+      max_autonomous_hops: 5,
+      debounce_ms: 0,
+    },
+    online: true,
+    active_sessions: 1,
+    queued_deliveries: 0,
+  };
+}
+
+const peers: PeerStatusSummary[] = [
+  makePeer("agent-a", "Agent A"),
+  makePeer("agent-b", "Agent B"),
+  makePeer("agent-c", "Agent C"),
+  makePeer("agent-d", "Agent D"),
+];
+
+function msgItem(
+  id: string,
+  from_peer: string,
+  content: string,
+  created_at: number,
+  opts?: { reply_to?: string; from_session?: string; hop_count?: number },
+): RoomItem {
+  const message: ChatMessage = {
+    id,
+    room_id: "r1",
+    from_peer,
+    from_session: opts?.from_session,
+    content,
+    reply_to: opts?.reply_to,
+    hop_count: opts?.hop_count ?? 0,
+    attachments: [],
+    created_at,
+  };
+  return { kind: "message", key: id, message };
+}
+
+function delivery(
+  id: string,
+  message_id: string,
+  from_peer: string,
+  target_peer: string,
+  status: DeliveryRecord["status"] = "delivered",
+  opts?: { last_error?: string; target_session?: string; session_strategy?: DeliveryRecord["session_strategy"] },
+): DeliveryRecord {
+  return {
+    id,
+    room_id: "r1",
+    message_id,
+    from_peer,
+    target_peer,
+    target_session: opts?.target_session,
+    session_strategy: opts?.session_strategy ?? { kind: "auto" },
+    status,
+    attempts: 1,
+    last_error: opts?.last_error,
+    created_at: 100,
+    updated_at: 100,
+  };
+}
+
+describe("cleanSnippet", () => {
+  it("strips markdown noise and truncates long lines", () => {
+    expect(cleanSnippet("### Heading\n\n**Bold** `code` [link](https://x.test)")).toBe(
+      "Heading Bold code link",
+    );
+    expect(cleanSnippet("```ts\nconst a = 1;\n``` done")).toBe("[code] done");
+    expect(cleanSnippet("x".repeat(80), 20).endsWith("…")).toBe(true);
+    expect(cleanSnippet("x".repeat(80), 20).length).toBeLessThanOrEqual(20);
+  });
+});
+
+describe("buildRoomFlowGraph (cyclic session-collapsed)", () => {
+  it("returns empty graph for no items", () => {
+    const graph = buildRoomFlowGraph([], [], peers, labels, "You");
+    expect(graph.nodes).toEqual([]);
+    expect(graph.edges).toEqual([]);
+    expect(graph.width).toBe(0);
+    expect(graph.height).toBe(0);
+  });
+
+  it("collapses A -> B -> A -> B -> A in same sessions into 2 nodes with 2 opposing arrows", () => {
+    const items = [
+      msgItem("a1", "agent-a", "Round 1", 10, { from_session: "sa-1" }),
+      msgItem("b1", "agent-b", "Reply 1", 20, { from_session: "sb-1", reply_to: "a1" }),
+      msgItem("a2", "agent-a", "Round 2", 30, { from_session: "sa-1", reply_to: "b1" }),
+      msgItem("b2", "agent-b", "Reply 2", 40, { from_session: "sb-1", reply_to: "a2" }),
+      msgItem("a3", "agent-a", "Done", 50, { from_session: "sa-1", reply_to: "b2" }),
+    ];
+    const graph = buildRoomFlowGraph(items, [], peers, labels, "You");
+    expect(graph.nodes).toHaveLength(2);
+    expect(graph.nodes[0].turnCount).toBe(3);
+    expect(graph.nodes[0].messageIds).toEqual(["a1", "a2", "a3"]);
+    expect(graph.nodes[0].jumpKey).toBe("a3");
+    expect(graph.nodes[0].snippet).toBe("Done");
+    expect(graph.nodes[1].turnCount).toBe(2);
+    expect(graph.nodes[1].messageIds).toEqual(["b1", "b2"]);
+
+    // 2 opposing edges: A -> B (×2) and B -> A (×2)
+    expect(graph.edges).toHaveLength(2);
+    const ab = graph.edges.find((e) => e.from === 0 && e.to === 1)!;
+    const ba = graph.edges.find((e) => e.from === 1 && e.to === 0)!;
+    expect(ab.bidirectional).toBe(true);
+    expect(ba.bidirectional).toBe(true);
+    expect(ab.count).toBe(2);
+    expect(ba.count).toBe(2);
+    expect(ab.path).not.toBe(ba.path);
+  });
+
+  it("splits into a separate node only when a peer starts a distinct new session", () => {
+    const items = [
+      msgItem("a1", "agent-a", "Start", 10, { from_session: "sa-1" }),
+      msgItem("b1", "agent-b", "Old session", 20, { from_session: "sb-1", reply_to: "a1" }),
+      msgItem("b2", "agent-b", "Brand new session", 30, { from_session: "sb-2", reply_to: "a1" }),
+    ];
+    const graph = buildRoomFlowGraph(items, [], peers, labels, "You");
+    expect(graph.nodes).toHaveLength(3);
+    const bNodes = graph.nodes.filter((n) => n.rawPeerId === "agent-b");
+    expect(bNodes).toHaveLength(2);
+    expect(bNodes.map((n) => n.sessionIndex)).toEqual([1, 2]);
+    expect(bNodes.every((n) => n.peerSessionCount === 2)).toBe(true);
+  });
+
+  it("renders user sketch topology (a <-> b, a -> d -> c, a <-> c) cleanly with no overlaps", () => {
+    const items = [
+      msgItem("a1", "agent-a", "Ask B", 10, { from_session: "sa" }),
+      msgItem("b1", "agent-b", "Reply from B", 20, { from_session: "sb", reply_to: "a1" }),
+      msgItem("a2", "agent-a", "Ask D and C", 30, { from_session: "sa", reply_to: "b1" }),
+      msgItem("d1", "agent-d", "D forwards to C", 40, { from_session: "sd", reply_to: "a2" }),
+      msgItem("c1", "agent-c", "C replies to A", 50, { from_session: "sc", reply_to: "d1" }),
+      msgItem("a3", "agent-a", "A replies to C", 60, { from_session: "sa", reply_to: "c1" }),
+      msgItem("c2", "agent-c", "C wraps up", 70, { from_session: "sc", reply_to: "a3" }),
+    ];
+    const deliveries = [
+      delivery("d-a2-c", "a2", "agent-a", "agent-c", "delivered", { target_session: "sc" }),
+      delivery("d-a2-d", "a2", "agent-a", "agent-d", "delivered", { target_session: "sd" }),
+    ];
+    const graph = buildRoomFlowGraph(items, deliveries, peers, labels, "You");
+    expect(graph.nodes).toHaveLength(4);
+    const nodeA = graph.nodes.find((n) => n.rawPeerId === "agent-a")!;
+    const nodeB = graph.nodes.find((n) => n.rawPeerId === "agent-b")!;
+    const nodeD = graph.nodes.find((n) => n.rawPeerId === "agent-d")!;
+    const nodeC = graph.nodes.find((n) => n.rawPeerId === "agent-c")!;
+
+    // a sits at top rank 0; b, d, c sit on rank 1 with d left of c
+    expect(nodeA.rank).toBe(0);
+    expect(nodeB.rank).toBe(1);
+    expect(nodeD.rank).toBe(1);
+    expect(nodeC.rank).toBe(1);
+    expect(nodeA.y).toBeLessThan(nodeB.y);
+    expect(nodeB.y).toBe(nodeD.y);
+    expect(nodeD.y).toBe(nodeC.y);
+    expect(nodeD.x).toBeLessThan(nodeC.x);
+
+    // Bidirectional opposing arrows: a<->b and a<->c
+    const aIdx = graph.nodes.indexOf(nodeA);
+    const bIdx = graph.nodes.indexOf(nodeB);
+    const dIdx = graph.nodes.indexOf(nodeD);
+    const cIdx = graph.nodes.indexOf(nodeC);
+    const hasEdge = (f: number, t: number) => graph.edges.find((e) => e.from === f && e.to === t);
+    expect(hasEdge(aIdx, bIdx)?.bidirectional).toBe(true);
+    expect(hasEdge(bIdx, aIdx)?.bidirectional).toBe(true);
+    expect(hasEdge(aIdx, cIdx)?.bidirectional).toBe(true);
+    expect(hasEdge(cIdx, aIdx)?.bidirectional).toBe(true);
+    expect(hasEdge(aIdx, dIdx)).toBeTruthy();
+    expect(hasEdge(dIdx, cIdx)).toBeTruthy();
+
+    // Zero node bounding-box overlap
+    for (let i = 0; i < graph.nodes.length; i++) {
+      for (let j = i + 1; j < graph.nodes.length; j++) {
+        const a = graph.nodes[i];
+        const b = graph.nodes[j];
+        const overlapX = a.x < b.x + FLOW_NODE_WIDTH && a.x + FLOW_NODE_WIDTH > b.x;
+        const overlapY = a.y < b.y + FLOW_NODE_HEIGHT && a.y + FLOW_NODE_HEIGHT > b.y;
+        expect(overlapX && overlapY).toBe(false);
+      }
+    }
+
+    // traceFlowGraph terminates cleanly on cyclic graph
+    const trace = traceFlowGraph(graph.nodes, aIdx);
+    expect(trace.upstream.size).toBeGreaterThan(0);
+    expect(trace.downstream.size).toBeGreaterThan(0);
+    expect(trace.upstream.has(aIdx)).toBe(false);
+    expect(trace.downstream.has(aIdx)).toBe(false);
+  });
+
+  it("merges live stream into existing session node and creates delivery targets without replies", () => {
+    const items: RoomItem[] = [
+      msgItem("h1", "human", "Please check", 10),
+      msgItem("b1", "agent-b", "Checking", 15, { from_session: "sb-1", reply_to: "h1" }),
+      {
+        kind: "stream",
+        key: "stream-b",
+        stream: {
+          key: "stream-b",
+          room_id: "r1",
+          peer_id: "agent-b",
+          session_id: "sb-1",
+          text: "Running now",
+          updated_at: 20,
+          steps: [],
+        },
+        steps: [],
+      },
+    ];
+    const deliveries: DeliveryRecord[] = [
+      delivery("del-b", "h1", "human", "agent-b", "dispatched"),
+      delivery("del-c", "h1", "human", "agent-c", "failed", { last_error: "timeout" }),
+      delivery("del-d", "h1", "human", "agent-d", "queued"),
+    ];
+    const graph = buildRoomFlowGraph(items, deliveries, peers, labels, "You");
+    // human + merged B (b1 + stream) + failed C + queued D = 4 nodes
+    expect(graph.nodes).toHaveLength(4);
+    const bNode = graph.nodes.find((n) => n.rawPeerId === "agent-b")!;
+    expect(bNode.hasStreaming).toBe(true);
+    expect(bNode.status).toBe("running");
+
+    const cNode = graph.nodes.find((n) => n.rawPeerId === "agent-c")!;
+    expect(cNode.status).toBe("failed");
+    expect(cNode.snippet).toBe("timeout");
+    expect(cNode.jumpKey).toBe("h1");
+
+    const dNode = graph.nodes.find((n) => n.rawPeerId === "agent-d")!;
+    expect(dNode.status).toBe("delivering");
+  });
+});

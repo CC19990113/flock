@@ -269,7 +269,7 @@ describe("composer v2 model", () => {
 });
 
 describe("composer v2 components (SSR)", () => {
-  it("renders floating island composer with max-w-[800px], U-border, embedded send button, no model selector, and zero cwd controls", () => {
+  it("renders clean floating island composer with max-w-[800px], no gradient border, no delivery strip, embedded send button, no model selector, and zero cwd controls", () => {
     const html = renderToStaticMarkup(createElement(RoomComposerV2, {
       peers,
       room,
@@ -278,13 +278,13 @@ describe("composer v2 components (SSR)", () => {
       locale: "zh",
     }));
     expect(html).toContain("max-w-[800px]");
-    expect(html).toContain("flock-composer-u-border");
+    expect(html).not.toContain("flock-composer-u-border");
+    expect(html).toContain("shadow-[var(--surface-shadow)]");
     expect(html).not.toContain("inset-x-4 bottom-0");
     expect(html).not.toContain('aria-label="模型"');
-    expect(html).toContain("#4f5ee8");
     expect(html).toContain("bg-card");
-    expect(html).toContain("aria-label=\"发送\"");
-    expect(html).toContain("投递中");
+    expect(html).toContain('aria-label="发送"');
+    expect(html).not.toContain("投递中");
     // Must NOT include workspace mutation or worktree controls inside existing room composer
     expect(html).not.toContain("工作区路径");
     expect(html).not.toContain("Create lightweight Worktree");

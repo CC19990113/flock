@@ -11,6 +11,9 @@ use crate::jsonl::{LineBuffer, MAX_LINE_BYTES};
 use crate::layout::{is_windows_batch_file, unwrap_windows_cmd_shim};
 use crate::message::{assistant_blocks, is_noise_event, is_noise_text, nonempty_field};
 use crate::tool_result;
+use flock_core::subprocess::{
+    ProcessGroupGuard, configure_isolated_process_group, scrub_flock_internal_env,
+};
 use flock_core::{FlockError, Result, StreamDeltaKind, StreamDeltaPayload, WsUiEvent};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -18,8 +21,49 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::Command;
+use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::broadcast;
+
+/// Close stdin when the protocol permits it. A reaped leader may still have
+/// workers holding pipes open, so keep the group guard until shutdown finishes.
+async fn terminate_process_tree(
+    child: &mut Child,
+    group: ProcessGroupGuard,
+    stdin: Option<ChildStdin>,
+    grace: Duration,
+) {
+    if let Some(mut stdin) = stdin {
+        let _ = stdin.shutdown().await;
+        drop(stdin);
+        let _ = tokio::time::timeout(grace, child.wait()).await;
+    }
+    #[cfg(unix)]
+    if child.id().is_some() || group.is_alive() {
+        group.terminate();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        let _ = tokio::time::timeout_at(deadline, child.wait()).await;
+        if child.id().is_some() || group.is_alive() {
+            tokio::time::sleep_until(deadline).await;
+            group.kill();
+        }
+    }
+    group.disarm();
+
+    if child.id().is_some() {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
+}
+
+async fn wait_for_exit(
+    child: &mut Child,
+    group: ProcessGroupGuard,
+    budget: Duration,
+) -> std::io::Result<std::process::ExitStatus> {
+    let result = tokio::time::timeout(budget, child.wait()).await;
+    terminate_process_tree(child, group, None, Duration::ZERO).await;
+    result.unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
+}
 
 /// Default headless `claude` CLI execution timeout (5 minutes).
 pub const DEFAULT_CLAUDE_CLI_TIMEOUT: Duration = Duration::from_secs(300);
@@ -559,11 +603,12 @@ pub async fn run_claude_cli(
         } else {
             Stdio::null()
         })
-        .env_remove("FLOCK_ADMIN_TOKEN")
         .env("FLOCK_WORKER_PEER", "claude")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    scrub_flock_internal_env(cmd.as_std_mut());
+    configure_isolated_process_group(cmd.as_std_mut());
 
     #[cfg(windows)]
     {
@@ -585,6 +630,7 @@ pub async fn run_claude_cli(
         ))
     })?;
 
+    let group = ProcessGroupGuard::new(child.id());
     if use_stdin && let Some(mut child_stdin) = child.stdin.take() {
         let payload = prompt.to_string();
         tokio::spawn(async move {
@@ -594,10 +640,12 @@ pub async fn run_claude_cli(
         });
     }
 
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| FlockError::Internal("claude stdout pipe unavailable".to_string()))?;
+    let Some(stdout) = child.stdout.take() else {
+        terminate_process_tree(&mut child, group, None, Duration::ZERO).await;
+        return Err(FlockError::Internal(
+            "claude stdout pipe unavailable".into(),
+        ));
+    };
     let stderr = child.stderr.take();
 
     // Drain stderr concurrently (bounded to 256 KiB) so pipe buffers never deadlock.
@@ -669,14 +717,14 @@ pub async fn run_claude_cli(
             }
             Ok(Ok(None)) => break,
             Ok(Err(e)) => {
-                let _ = child.kill().await;
+                terminate_process_tree(&mut child, group, None, Duration::ZERO).await;
                 stderr_task.abort();
                 return Err(FlockError::Internal(format!(
                     "claude process wait error: {e}"
                 )));
             }
             Err(_) => {
-                let _ = child.kill().await;
+                terminate_process_tree(&mut child, group, None, Duration::ZERO).await;
                 stderr_task.abort();
                 let now = tokio::time::Instant::now();
                 if now >= overall_deadline {
@@ -694,24 +742,19 @@ pub async fn run_claude_cli(
     }
 
     let wait_budget = timeout.min(Duration::from_secs(30));
-    let status = match tokio::time::timeout(wait_budget, child.wait()).await {
-        Ok(Ok(status)) => status,
-        Ok(Err(e)) => {
-            let _ = child.kill().await;
+    let status = wait_for_exit(&mut child, group, wait_budget)
+        .await
+        .map_err(|e| {
             stderr_task.abort();
-            return Err(FlockError::Internal(format!(
-                "claude process wait error: {e}"
-            )));
-        }
-        Err(_) => {
-            let _ = child.kill().await;
-            stderr_task.abort();
-            return Err(FlockError::Internal(format!(
-                "claude CLI timed out after {}s waiting for exit",
-                wait_budget.as_secs()
-            )));
-        }
-    };
+            if e.kind() == std::io::ErrorKind::TimedOut {
+                FlockError::Internal(format!(
+                    "claude CLI timed out after {}s waiting for exit",
+                    wait_budget.as_secs()
+                ))
+            } else {
+                FlockError::Internal(format!("claude process wait error: {e}"))
+            }
+        })?;
 
     let stderr_text = finish_stderr(stderr_task).await;
 
@@ -858,6 +901,51 @@ async fn finish_stderr(mut task: tokio::task::JoinHandle<String>) -> String {
 mod pipe_tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn timeout_terminates_the_worker_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("cli");
+        std::fs::write(&script, "#!/bin/sh\nsleep 30 & echo $! > worker\nwait\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mode = ClaudeCliMode::New {
+            cwd: Some(dir.path().display().to_string()),
+            title: None,
+        };
+        let err = run_claude_cli(
+            &script,
+            &[],
+            &mode,
+            "hi",
+            "p",
+            "new",
+            None,
+            None,
+            None,
+            None,
+            Duration::from_secs(4),
+            false,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err}");
+        let worker = std::fs::read_to_string(dir.path().join("worker")).unwrap();
+        let pid: u32 = worker.trim().parse().unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while std::process::Command::new("/bin/kill")
+                .args(["-0", &pid.to_string()])
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("worker survived timeout");
+    }
 
     #[tokio::test]
     async fn inherited_stderr_does_not_block_after_exit() {
