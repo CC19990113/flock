@@ -89,14 +89,14 @@ export function RosterPage(props: RosterPageProps) {
   const {
     activeTab, tabCounts, filteredPeers, selectedId, selectedPeer, selectedRecord, current, isNew,
     showDetail, setShowDetail, newAlias, setNewAlias, newCapability, setNewCapability,
-    updateCurrent, updatePermission, writing, busy, submit, deleteOpen, setDeleteOpen, confirmDelete,
+    updateCurrent, updatePermission, codexPermission, writing, busy, submit, deleteOpen, setDeleteOpen, confirmDelete,
     requestLeave, leaveDialog,
   } = useRosterEditor(props);
 
   const hubId = current?.endpoint.kind === "remote" ? current.endpoint.remote_hub_id : undefined;
   const supportsElicitation = current !== null && getHarnessMeta(current.harness_kind).kind === "chatgpt";
   const supportsSkipPermissions = current !== null && [
-    "antigravity", "chatgpt", "claude", "grok", "codebuddy_cn", "zcode", "qoder",
+    "antigravity", "claude", "grok", "codebuddy_cn", "zcode", "qoder",
   ].includes(getHarnessMeta(current.harness_kind).kind);
   const supportsDualMode = current !== null && (() => {
     const detection = harnesses.find(item => getHarnessMeta(item.id).kind === current.harness_kind);
@@ -444,6 +444,18 @@ export function RosterPage(props: RosterPageProps) {
             </div>
           )}
         </div>
+        {codexPermission && (
+          <Field label={codexPermission.label} htmlFor="roster-codex-permission-mode" hint={codexPermission.selected.description}>
+            <SelectDropdown
+              id="roster-codex-permission-mode"
+              value={codexPermission.selected.value}
+              options={codexPermission.options}
+              onChange={codexPermission.onChange}
+              disabled={writing}
+              ariaLabel={codexPermission.label}
+            />
+          </Field>
+        )}
         <div className={styles.fieldGrid}>
           <Field label={t.roster.maxHopsLabel} htmlFor="roster-max-hops">
             <input id="roster-max-hops" className={styles.input} type="number" min={1} max={64} value={current.permissions.max_autonomous_hops} onChange={event => updateCurrent({ permissions: { max_autonomous_hops: Number(event.target.value) } })} />

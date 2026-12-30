@@ -30,7 +30,10 @@ import { fmt } from "../i18n";
 import { handleExternalLinkClick } from "../lib/externalUrl";
 import { cn } from "@/lib/utils";
 import { PeerAvatar } from "./PeerAvatar";
-import type { ImmediatePermissionKey as BooleanPermissionKey } from "../features/roster/model";
+import {
+  effectiveCodexPermissionMode,
+  type ImmediatePermissionKey as BooleanPermissionKey,
+} from "../features/roster/model";
 import { useRosterEditor } from "../features/roster/view/useRosterEditor";
 import {
   getRosterDocsOverviewUrl,
@@ -479,6 +482,7 @@ export const RosterView: React.FC<RosterViewProps> = ({
     setNewCapability: setNewCap,
     updateCurrent,
     updatePermission,
+    codexPermission,
     busy,
     writing: saving,
     submit: handleSave,
@@ -545,7 +549,6 @@ export const RosterView: React.FC<RosterViewProps> = ({
     draft !== null &&
     [
       "antigravity",
-      "chatgpt",
       "claude",
       "grok",
       "codebuddy_cn",
@@ -794,6 +797,9 @@ export const RosterView: React.FC<RosterViewProps> = ({
                 const inboundMode = peer.inbound_mode;
                 const inboundLabel = inboundMode ? rm.inboundMode[inboundMode] : undefined;
                 const isActive = !isNew && selectedId === peer.id;
+                const skipsPermissions = peer.harness_kind === "chatgpt"
+                  ? effectiveCodexPermissionMode(peer.permissions) === "dangerously_bypass"
+                  : peer.permissions.skip_permissions;
 
                 return (
                   <button
@@ -852,7 +858,7 @@ export const RosterView: React.FC<RosterViewProps> = ({
                     </div>
 
                     {(inboundLabel ||
-                      peer.permissions.skip_permissions ||
+                      skipsPermissions ||
                       peer.endpoint.kind === "remote" ||
                       isCloudPeer ||
                       (peer.stalled_sessions ?? 0) > 0 ||
@@ -868,7 +874,7 @@ export const RosterView: React.FC<RosterViewProps> = ({
                             {inboundLabel}
                           </Badge>
                         )}
-                        {peer.permissions.skip_permissions && (
+                        {skipsPermissions && (
                           <Badge variant="warning" className="px-1.5 py-0 text-[10px]">
                             {t.roster.skipPermissionsBadge}
                           </Badge>
@@ -1470,6 +1476,40 @@ export const RosterView: React.FC<RosterViewProps> = ({
                 </div>
 
                 <div className="grid grid-cols-1 gap-4 border-t border-border/70 p-5 sm:grid-cols-2">
+                  {codexPermission && (
+                    <div className="flex flex-col gap-1.5 sm:col-span-2">
+                      <label htmlFor="roster-codex-permission-mode" className="text-xs font-medium text-foreground">
+                        {codexPermission.label}
+                      </label>
+                      <Select
+                        value={codexPermission.selected.value}
+                        onValueChange={codexPermission.onChange}
+                        disabled={saving}
+                      >
+                        <SelectTrigger
+                          id="roster-codex-permission-mode"
+                          aria-describedby="roster-codex-permission-hint"
+                          className="h-auto min-h-9 w-full text-left whitespace-normal"
+                        >
+                          <SelectValue>{codexPermission.selected.label}</SelectValue>
+                        </SelectTrigger>
+                        <SelectContent>
+                          {codexPermission.options.map(({ value, label, description }) => (
+                            <SelectItem key={value} value={value} textValue={label}>
+                              <span className={value === "dangerously_bypass" ? "text-destructive" : undefined}>
+                                {label}
+                              </span>
+                              <span className="block text-[11px] text-muted-foreground">{description}</span>
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                      <span id="roster-codex-permission-hint" className="text-[11px] text-muted-foreground">
+                        {codexPermission.selected.description}
+                      </span>
+                    </div>
+                  )}
+
                   <div className="flex flex-col gap-1.5">
                     <label htmlFor="roster-max-hops" className="text-xs font-medium text-foreground">
                       {t.roster.maxHopsLabel}

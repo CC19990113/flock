@@ -183,6 +183,76 @@ describe("roster selection and unsaved changes", () => {
   });
 });
 
+describe("Codex permission mode", () => {
+  it("replaces the skip switch only for Codex in both roster views", () => {
+    const input = { ...props(), peerId: peer.id };
+    const other: PeerStatusSummary = { ...peer, harness_kind: "grok" };
+    for (const View of [RosterPage, RosterView]) {
+      const codex = renderToStaticMarkup(<View {...input} />);
+      expect(codex).toContain('id="roster-codex-permission-mode"');
+      expect(codex.match(/role="switch"/g)).toHaveLength(4);
+      const legacy = renderToStaticMarkup(<View {...input} peers={[other]} />);
+      expect(legacy).not.toContain('id="roster-codex-permission-mode"');
+      expect(legacy.match(/role="switch"/g)).toHaveLength(5);
+    }
+  });
+
+  it.each([
+    [undefined, false, "default"],
+    [null, true, "dangerously_bypass"],
+    ["never", true, "never"],
+    ["dangerously_bypass", false, "dangerously_bypass"],
+  ] as const)("resolves mode %s with skip_permissions=%s without writing", async (mode, skip, expected) => {
+    const permissions = { ...peer.permissions, codex_permission_mode: mode, skip_permissions: skip };
+    const input = { ...props(), peers: [{ ...peer, permissions }] };
+    await render(input);
+    expect(editor.codexPermission?.selected.value).toBe(expected);
+    expect(input.onSavePeer).not.toHaveBeenCalled();
+  });
+
+  it("restores legacy bypass on discard after a failed change to a sandboxed mode", async () => {
+    const legacy = { codex_permission_mode: null, skip_permissions: true };
+    const input = { ...props(), peers: [{ ...peer, permissions: { ...peer.permissions, ...legacy } }] };
+    input.onSavePeer.mockRejectedValueOnce(new Error("offline"));
+    await render(input);
+    await act(async () => editor.codexPermission!.onChange("never"));
+    await act(async () => editor.submit(submitEvent));
+    const changed = { codex_permission_mode: "never", skip_permissions: false };
+    expect(input.onSavePeer.mock.calls[0][0].permissions).toMatchObject(changed);
+    expect(editor.current?.permissions).toMatchObject(changed);
+    expect(editor.selectedRecord?.permission.confirmed).toMatchObject(legacy);
+    await act(async () => editor.requestLeave(hub));
+    await act(async () => editor.leaveDialog.discard());
+    expect(editor.current?.permissions).toMatchObject(legacy);
+    expect(editor.codexPermission?.selected.value).toBe("dangerously_bypass");
+    expect(input.onSavePeer).toHaveBeenCalledTimes(1);
+  });
+
+  it("saves the mode and legacy flag together without leaking staged changes into switch writes", async () => {
+    const input = props();
+    await render(input);
+    expect(editor.codexPermission?.options.map(option => option.value)).toEqual([
+      "default", "never", "approve_for_me", "dangerously_bypass",
+    ]);
+    await act(async () => editor.codexPermission!.onChange("dangerously_bypass"));
+    await render({ ...input, peers: [...peers] });
+    await act(async () => editor.updatePermission("can_initiate", false));
+    expect(input.onSavePeer).toHaveBeenCalledTimes(1);
+    expect(input.onSavePeer.mock.calls[0][0].permissions.codex_permission_mode).toBeUndefined();
+    expect(input.onSavePeer.mock.calls[0][0].permissions.skip_permissions).toBeFalsy();
+    for (const mode of ["dangerously_bypass", "approve_for_me", "never", "default"]) {
+      if (mode !== "dangerously_bypass") await act(async () => editor.codexPermission!.onChange(mode));
+      const expected = { codex_permission_mode: mode, skip_permissions: mode === "dangerously_bypass", can_initiate: false };
+      expect(editor.current?.permissions).toMatchObject(expected);
+      await act(async () => editor.submit(submitEvent));
+      expect(input.onSavePeer.mock.calls.at(-1)?.[0].permissions).toMatchObject(expected);
+      expect(editor.current?.permissions).toMatchObject(expected);
+      expect(editor.selectedRecord?.permission.confirmed).toMatchObject(expected);
+    }
+    expect(input.onSavePeer).toHaveBeenCalledTimes(5);
+  });
+});
+
 describe("shared legacy and workspace writer", () => {
   it("does not leave for the Hub or submit a stale profile while permission writes are queued", async () => {
     const input = { ...props(), peerId: second.id };

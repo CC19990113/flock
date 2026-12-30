@@ -30,6 +30,8 @@ export type PeerEndpoint =
 
 export type DispatchPreference = "app_first" | "app_only" | "cli_only";
 
+export type CodexPermissionMode = "default" | "never" | "approve_for_me" | "dangerously_bypass";
+
 export type ElicitationPolicy =
   | "approve_computer_use"
   | "approve_all"
@@ -50,6 +52,7 @@ export interface PeerPermissions {
   dispatch_preference?: DispatchPreference;
   elicitation_policy?: ElicitationPolicy;
   skip_permissions?: boolean;
+  codex_permission_mode?: CodexPermissionMode | null;
 }
 
 export interface PeerProfile {
