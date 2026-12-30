@@ -42,6 +42,8 @@ import { UiTooltipProvider } from "./ui/Tooltip";
 import { memoryError } from "./memory/memoryMessages";
 import { MemoryInspector } from "./memory/MemoryInspector";
 import { MemoryVaultPanel } from "./memory/MemoryVaultPanel";
+import { useModuleActive } from "../features/modules";
+import { useSettingsCenter } from "../app/SettingsCenter";
 import {
   decodeInspectorEventResponse, decodeInspectorSessionResponse, validSourceStats, validTrace, validWorkspaces,
 } from "./memory/inspectorDecoder";
@@ -106,8 +108,15 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
   onNavigateToRoom,
 }) => {
   const { t, resolvedLocale } = usePreferences();
+  const { openSettings } = useSettingsCenter();
+  const memoryModuleActive = useModuleActive("memory");
   const [vaultOpen, setVaultOpen] = useState(false);
   const [vaultVisited, setVaultVisited] = useState(false);
+  useEffect(() => {
+    if (!memoryModuleActive && vaultOpen) {
+      setVaultOpen(false);
+    }
+  }, [memoryModuleActive, vaultOpen]);
 
   const [query, setQuery] = useState("");
   const [activeQuery, setActiveQuery] = useState("");
@@ -1197,11 +1206,11 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
         nodeOptions={nodeOptions}
         status={status}
         statusError={!!metaError}
-        vaultOpen={vaultOpen}
-        onToggleVault={() => {
+        vaultOpen={memoryModuleActive && vaultOpen}
+        onToggleVault={memoryModuleActive ? () => {
           setVaultVisited(true);
           setVaultOpen(open => !open);
-        }}
+        } : undefined}
         searching={searching}
         reindexing={reindexing}
         syncing={syncing}
@@ -1230,7 +1239,24 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
         entryKindLabel={entryKindLabel}
       />
 
-      {vaultVisited && (
+      {!memoryModuleActive && (
+        <div
+          role="status"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-secondary/40 px-3.5 py-2 text-xs text-muted-foreground"
+        >
+          <span>{t.modules.gatingMemoryHint}</span>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="h-7 px-2.5 text-xs"
+            onClick={() => openSettings("modules")}
+          >
+            {t.modules.openModulesSettings}
+          </Button>
+        </div>
+      )}
+      {memoryModuleActive && vaultVisited && (
         <div className="min-h-0 flex-1 overflow-hidden" hidden={!vaultOpen}>
           <MemoryVaultPanel online={online} lang={resolvedLocale === "zh-CN" ? "zh" : "en"}
             fallbackCards={feed?.cards.length ? feed.cards : recentErrors} />

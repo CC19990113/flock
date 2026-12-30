@@ -98,6 +98,10 @@ import type {
   UpdateOutboundWebhookRequest,
   WebhookDeliveryLog,
   WebhookTestResponse,
+  ModuleActionRequest,
+  ModuleActionResponse,
+  ModuleId,
+  ModuleStatusSnapshot,
   MemoryVaultScope, MemoryVaultSnapshot, MemoryVaultListQuery, MemoryVaultDeleteResponse,
   MemoryVaultSaveRequest, MemoryVaultSaveResponse,
   MemoryVaultConsolidateRequest, MemoryVaultConsolidateResponse,
@@ -1180,6 +1184,43 @@ export const api = {
   rotateInboundWebhookToken: (id: string) =>
     request<InboundWebhookSecretResponse>(
       `/api/webhooks/inbound/${encodeURIComponent(id)}/rotate-token`,
+      { method: "POST" }
+    ),
+  listModules: (opts?: { signal?: AbortSignal }) =>
+    request<ModuleStatusSnapshot[]>("/api/v1/modules", { signal: opts?.signal }),
+  getModule: (id: ModuleId, opts?: { signal?: AbortSignal }) =>
+    request<ModuleStatusSnapshot>(`/api/v1/modules/${encodeURIComponent(id)}`, {
+      signal: opts?.signal,
+    }),
+  installModule: (id: ModuleId, body?: ModuleActionRequest) =>
+    request<ModuleActionResponse>(
+      `/api/v1/modules/${encodeURIComponent(id)}/install`,
+      {
+        method: "POST",
+        body: JSON.stringify(body ?? {}),
+      }
+    ),
+  uninstallModule: (id: ModuleId) =>
+    request<ModuleActionResponse>(
+      `/api/v1/modules/${encodeURIComponent(id)}/uninstall`,
+      { method: "POST" }
+    ),
+  updateModule: (id: ModuleId, body?: ModuleActionRequest) =>
+    request<ModuleActionResponse>(
+      `/api/v1/modules/${encodeURIComponent(id)}/update`,
+      {
+        method: "POST",
+        body: JSON.stringify(body ?? {}),
+      }
+    ),
+  enableModule: (id: ModuleId) =>
+    request<ModuleStatusSnapshot>(
+      `/api/v1/modules/${encodeURIComponent(id)}/enable`,
+      { method: "POST" }
+    ),
+  disableModule: (id: ModuleId) =>
+    request<ModuleStatusSnapshot>(
+      `/api/v1/modules/${encodeURIComponent(id)}/disable`,
       { method: "POST" }
     ),
 };

@@ -17,6 +17,7 @@ import {
   Globe,
   Monitor,
   Moon,
+  Package,
   Palette,
   Plug,
   RefreshCw,
@@ -53,6 +54,7 @@ import {
   type ThemeMode,
 } from "../preferences";
 import { routes, type ShellProps } from "./routes";
+import { ModulesPage } from "../features/modules";
 import type { Controller } from "./controller";
 import type { NavTab } from "../contracts/desktop";
 
@@ -74,7 +76,8 @@ export type SettingsSectionId =
   | "harnesses"
   | "webhooks"
   | "mcp"
-  | "skills";
+  | "skills"
+  | "modules";
 
 export interface SettingsSectionMeta {
   id: SettingsSectionId;
@@ -251,6 +254,24 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionMeta[] = [
       en: "Manage reusable agent skills and distribute them across harnesses.",
     },
     keywords: ["skills", "prompts", "workflows", "技能管理", "技能"],
+  },
+  {
+    id: "modules",
+    group: "capabilities",
+    icon: Package,
+    label: { "zh-CN": "可选模块", en: "Modules" },
+    description: {
+      "zh-CN": "安装、更新与启停 Git Worktree、Memory v2 与 Iroh 独立模块。",
+      en: "Install, update, and toggle optional Git Worktree, Memory v2, and Iroh modules.",
+    },
+    keywords: [
+      "modules", "module", "worktree", "wt", "memory", "vault", "iroh", "plugin", "extension",
+      "可选模块", "模块", "工作树", "记忆库", "插件", "扩展",
+    ],
+    badge: (c) => {
+      const updates = c.modules?.filter((m) => m.update_available).length ?? 0;
+      return updates > 0 ? updates : null;
+    },
   },
 ];
 
@@ -936,7 +957,10 @@ export function SettingsCenter({
 
   const activeMeta =
     SETTINGS_SECTIONS.find((s) => s.id === section) ?? SETTINGS_SECTIONS[0];
-  const isBuiltIn = activeMeta.id === "general" || activeMeta.id === "appearance";
+  const isBuiltIn =
+    activeMeta.id === "general" ||
+    activeMeta.id === "appearance" ||
+    activeMeta.id === "modules";
   const customRenderer = registry?.[activeMeta.id];
   const RoutePage = activeMeta.routeTab ? routes[activeMeta.routeTab].Page : null;
 
@@ -1123,16 +1147,48 @@ export function SettingsCenter({
             {customRenderer(model)}
           </div>
         ) : isBuiltIn ? (
-          <div
-            key={activeMeta.id}
-            className="flock-settings-section-enter min-h-0 flex-1 overflow-y-auto px-8 pt-10 pr-14 pb-6"
-          >
-            {activeMeta.id === "general" ? (
-              <GeneralPanel model={model} />
-            ) : (
-              <AppearancePanel />
-            )}
-          </div>
+          activeMeta.id === "modules" ? (
+            <div
+              key={activeMeta.id}
+              className="flock-settings-section-enter flex min-h-0 flex-1 flex-col"
+            >
+              <div className="flex shrink-0 items-center justify-between border-b border-border px-6 py-3.5 pr-14">
+                <div className="min-w-0">
+                  <h1 className="text-[16px] font-semibold tracking-tight text-foreground">
+                    {activeMeta.label[resolvedLocale]}
+                  </h1>
+                  <p className="truncate text-xs text-muted-foreground">
+                    {activeMeta.description[resolvedLocale]}
+                  </p>
+                </div>
+              </div>
+              <div className="min-h-0 flex-1 overflow-y-auto">
+                <ModulesPage
+                  online={model.online}
+                  modules={model.modules}
+                  loading={model.modulesLoading}
+                  error={model.modulesError}
+                  busyById={model.moduleBusyById}
+                  onRefresh={model.refreshModules}
+                  onInstall={model.handleInstallModule}
+                  onUpdate={model.handleUpdateModule}
+                  onUninstall={model.handleUninstallModule}
+                  onToggleEnabled={model.handleToggleModuleEnabled}
+                />
+              </div>
+            </div>
+          ) : (
+            <div
+              key={activeMeta.id}
+              className="flock-settings-section-enter min-h-0 flex-1 overflow-y-auto px-8 pt-10 pr-14 pb-6"
+            >
+              {activeMeta.id === "general" ? (
+                <GeneralPanel model={model} />
+              ) : (
+                <AppearancePanel />
+              )}
+            </div>
+          )
         ) : (
           <div
             key={activeMeta.id}

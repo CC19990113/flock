@@ -42,6 +42,7 @@ use tracing_subscriber::fmt::writer::MakeWriterExt;
 use uuid::Uuid;
 
 mod cloud_bridge;
+mod modules;
 mod schedules;
 mod webhook;
 mod worktree;
@@ -370,6 +371,11 @@ enum Commands {
     Worktree {
         #[command(subcommand)]
         action: worktree::WorktreeAction,
+    },
+    /// Manage optional standalone modules (worktree, memory, iroh)
+    Module {
+        #[command(subcommand)]
+        action: modules::ModuleAction,
     },
     /// Manage outbound and inbound webhooks
     Webhook {
@@ -1748,6 +1754,7 @@ fn command_label(cmd: &Commands) -> String {
             worktree::WorktreeAction::Remove { .. } => "worktree remove".to_string(),
             worktree::WorktreeAction::Gc { .. } => "worktree gc".to_string(),
         },
+        Commands::Module { action } => modules::command_label(action),
         Commands::Webhook { action } => webhook::command_label(action),
         Commands::Schedule { action } => match action {
             schedules::ScheduleAction::List => "schedule list".to_string(),
@@ -2746,6 +2753,10 @@ async fn execute_command(
         Commands::Worktree { action } => {
             let token = resolve_cli_auth_token();
             worktree::handle_worktree_command(action, base_url, token.as_deref(), json_out).await
+        }
+        Commands::Module { action } => {
+            let token = resolve_cli_auth_token();
+            modules::handle_module_command(action, base_url, token.as_deref(), json_out).await
         }
         Commands::Webhook { action } => {
             let token = resolve_cli_auth_token();

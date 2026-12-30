@@ -1,5 +1,8 @@
 import { useId, useMemo, useState } from "react";
 import { Button, Dialog, Field, MultiSelectDropdown, UiSwitch } from "../../../components/ui";
+import { getMessages } from "../../../i18n";
+import { useSettingsCenter } from "../../../app/SettingsCenter";
+import { useModuleActive } from "../../modules";
 import { getComposerMessages, type ComposerLocale } from "./messages";
 import {
   collectWorkspaceCandidates,
@@ -39,6 +42,9 @@ export function NewRoomDialog({
   busy = false,
 }: NewRoomDialogProps) {
   const messages = getComposerMessages(locale);
+  const modMsg = getMessages(locale === "zh" ? "zh-CN" : "en").modules;
+  const { openSettings } = useSettingsCenter();
+  const worktreeModuleActive = useModuleActive("worktree");
   const instanceId = safeIdPart(useId());
   const fieldId = (suffix: string) => `${instanceId}-${suffix}`;
   const [selectedPeers, setSelectedPeers] = useState<string[]>([]);
@@ -60,7 +66,7 @@ export function NewRoomDialog({
       description: peer.id,
     })), [peers]);
   const submittingNow = submitting || busy;
-  const worktreeInvalid = worktreeEnabled && !worktreeName.trim();
+  const worktreeInvalid = worktreeModuleActive && worktreeEnabled && !worktreeName.trim();
   const canCreate = selectedPeers.length > 0 && !worktreeInvalid && !submittingNow;
   const displayError = localError ?? error;
 
@@ -77,7 +83,7 @@ export function NewRoomDialog({
         ...(title.trim() ? { title: title.trim() } : {}),
         ...(firstMessage.trim() ? { first_message: firstMessage } : {}),
         ...(cwd.trim() ? { cwd: cwd.trim() } : {}),
-        ...(worktreeEnabled ? {
+        ...(worktreeModuleActive && worktreeEnabled ? {
           worktree: {
             name: worktreeName.trim(),
             ...(branch.trim() ? { branch: branch.trim() } : {}),
@@ -172,51 +178,71 @@ export function NewRoomDialog({
           />
         </Field>
 
-        <div className={styles.switchRow}>
-          <UiSwitch
-            id={fieldId("worktree")}
-            checked={worktreeEnabled}
-            onCheckedChange={setWorktreeEnabled}
-            disabled={submittingNow}
-            ariaLabel={messages.worktreeIsolation}
-          />
-          <div>
-            <label htmlFor={fieldId("worktree")}>{messages.worktreeIsolation}</label>
-            <div className={styles.fieldHint}>{messages.worktreeHint}</div>
-          </div>
-        </div>
+        {worktreeModuleActive ? (
+          <>
+            <div className={styles.switchRow}>
+              <UiSwitch
+                id={fieldId("worktree")}
+                checked={worktreeEnabled}
+                onCheckedChange={setWorktreeEnabled}
+                disabled={submittingNow}
+                ariaLabel={messages.worktreeIsolation}
+              />
+              <div>
+                <label htmlFor={fieldId("worktree")}>{messages.worktreeIsolation}</label>
+                <div className={styles.fieldHint}>{messages.worktreeHint}</div>
+              </div>
+            </div>
 
-        {worktreeEnabled && (
-          <div className={styles.worktreeFields}>
-            <Field label={messages.worktreeName} htmlFor={fieldId("worktree-name")} error={worktreeInvalid ? messages.validationWorktreeName : undefined}>
-              <input
-                id={fieldId("worktree-name")}
-                className={styles.control}
-                value={worktreeName}
-                onChange={event => setWorktreeName(event.currentTarget.value)}
-                disabled={submittingNow}
-                aria-invalid={worktreeInvalid || undefined}
-              />
-            </Field>
-            <Field label={messages.branch} htmlFor={fieldId("branch")}>
-              <input
-                id={fieldId("branch")}
-                className={styles.control}
-                value={branch}
-                onChange={event => setBranch(event.currentTarget.value)}
-                disabled={submittingNow}
-              />
-            </Field>
-            <Field label={messages.repoRoot} htmlFor={fieldId("repo-root")}>
-              <input
-                id={fieldId("repo-root")}
-                className={styles.control}
-                value={repoRoot}
-                onChange={event => setRepoRoot(event.currentTarget.value)}
-                list={fieldId("workspaces")}
-                disabled={submittingNow}
-              />
-            </Field>
+            {worktreeEnabled && (
+              <div className={styles.worktreeFields}>
+                <Field label={messages.worktreeName} htmlFor={fieldId("worktree-name")} error={worktreeInvalid ? messages.validationWorktreeName : undefined}>
+                  <input
+                    id={fieldId("worktree-name")}
+                    className={styles.control}
+                    value={worktreeName}
+                    onChange={event => setWorktreeName(event.currentTarget.value)}
+                    disabled={submittingNow}
+                    aria-invalid={worktreeInvalid || undefined}
+                  />
+                </Field>
+                <Field label={messages.branch} htmlFor={fieldId("branch")}>
+                  <input
+                    id={fieldId("branch")}
+                    className={styles.control}
+                    value={branch}
+                    onChange={event => setBranch(event.currentTarget.value)}
+                    disabled={submittingNow}
+                  />
+                </Field>
+                <Field label={messages.repoRoot} htmlFor={fieldId("repo-root")}>
+                  <input
+                    id={fieldId("repo-root")}
+                    className={styles.control}
+                    value={repoRoot}
+                    onChange={event => setRepoRoot(event.currentTarget.value)}
+                    list={fieldId("workspaces")}
+                    disabled={submittingNow}
+                  />
+                </Field>
+              </div>
+            )}
+          </>
+        ) : (
+          <div className={styles.switchRow}>
+            <div className={styles.fieldHint}>
+              <span>{modMsg.gatingWorktreeHint} </span>
+              <Button
+                type="button"
+                variant="ghost"
+                onClick={() => {
+                  onOpenChange(false);
+                  openSettings("modules");
+                }}
+              >
+                {modMsg.openModulesSettings}
+              </Button>
+            </div>
           </div>
         )}
 

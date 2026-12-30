@@ -1671,6 +1671,50 @@ export interface Messages {
       system: string;
     };
   };
+  modules: {
+    title: string;
+    description: string;
+    refresh: string;
+    offline: string;
+    loading: string;
+    empty: string;
+    summary: string;
+    installed: string;
+    notInstalled: string;
+    running: string;
+    stopped: string;
+    enabled: string;
+    disabled: string;
+    standalone: string;
+    updateAvailable: string;
+    installing: string;
+    install: string;
+    installRelease: string;
+    update: string;
+    uninstall: string;
+    uninstallConfirmTitle: string;
+    uninstallConfirmDesc: string;
+    cancel: string;
+    dependencies: string;
+    mcpTools: string;
+    cliAliases: string;
+    source: string;
+    version: string;
+    port: string;
+    binaryPath: string;
+    existingDataTitle: string;
+    existingDataDesc: string;
+    installNow: string;
+    cliHint: string;
+    gatingWorktreeHint: string;
+    gatingMemoryHint: string;
+    openModulesSettings: string;
+    installSuccess: string;
+    updateSuccess: string;
+    uninstallSuccess: string;
+    toggleSuccess: string;
+    actionError: string;
+  };
 }
 
 const EN_MESSAGES: Messages = {
@@ -3763,6 +3807,50 @@ const EN_MESSAGES: Messages = {
       system: "System",
     },
   },
+  modules: {
+    title: "Modules",
+    description: "Install, update, and toggle optional standalone Flock modules.",
+    refresh: "Refresh",
+    offline: "Connect to flockd to manage optional modules.",
+    loading: "Loading modules...",
+    empty: "No optional modules reported by this hub.",
+    summary: "{installed} / {total} installed · {running} running",
+    installed: "Installed",
+    notInstalled: "Not installed",
+    running: "Running",
+    stopped: "Stopped",
+    enabled: "Enabled",
+    disabled: "Disabled",
+    standalone: "Standalone",
+    updateAvailable: "Update {version}",
+    installing: "Installing ({progress}%)",
+    install: "Install (npm)",
+    installRelease: "Release",
+    update: "Update",
+    uninstall: "Uninstall",
+    uninstallConfirmTitle: "Uninstall {name}?",
+    uninstallConfirmDesc: "This removes the managed binary for {name}. Existing local data is kept intact.",
+    cancel: "Cancel",
+    dependencies: "Dependencies",
+    mcpTools: "MCP tools",
+    cliAliases: "CLI aliases",
+    source: "Source",
+    version: "Version",
+    port: "Port",
+    binaryPath: "Binary",
+    existingDataTitle: "Existing data detected ({count})",
+    existingDataDesc: "Install {name} to access and manage your existing local data.",
+    installNow: "Install",
+    cliHint: "CLI: flock module install {id}",
+    gatingWorktreeHint: "Git Worktree module is not installed or enabled.",
+    gatingMemoryHint: "Memory v2 module (Vault & Auto-Dream) is not installed or enabled. SessionGraph search remains active.",
+    openModulesSettings: "Manage modules",
+    installSuccess: "Installed {name}.",
+    updateSuccess: "Updated {name}.",
+    uninstallSuccess: "Uninstalled {name}.",
+    toggleSuccess: "Updated {name} state.",
+    actionError: "Module action failed: {error}",
+  },
 };
 
 const ZH_MESSAGES: Messages = {
@@ -5845,6 +5933,50 @@ const ZH_MESSAGES: Messages = {
       dark: "深色",
       system: "跟随系统",
     },
+  },
+  modules: {
+    title: "可选模块",
+    description: "安装、更新与启停 Flock 可选独立模块。",
+    refresh: "刷新",
+    offline: "请先连接 flockd 以管理可选模块。",
+    loading: "正在加载模块状态...",
+    empty: "当前 Hub 未上报可选模块。",
+    summary: "已安装 {installed} / {total} · 运行中 {running}",
+    installed: "已安装",
+    notInstalled: "未安装",
+    running: "运行中",
+    stopped: "已停止",
+    enabled: "已启用",
+    disabled: "已禁用",
+    standalone: "可独立运行",
+    updateAvailable: "可更新 {version}",
+    installing: "安装中 ({progress}%)",
+    install: "安装 (npm)",
+    installRelease: "Release 安装",
+    update: "更新",
+    uninstall: "卸载",
+    uninstallConfirmTitle: "卸载 {name}？",
+    uninstallConfirmDesc: "将移除由 Flock 托管的 {name} 可执行文件，现有本地数据不会被删除。",
+    cancel: "取消",
+    dependencies: "依赖",
+    mcpTools: "MCP 工具",
+    cliAliases: "CLI 别名",
+    source: "来源",
+    version: "版本",
+    port: "端口",
+    binaryPath: "路径",
+    existingDataTitle: "检测到现有数据（{count} 条）",
+    existingDataDesc: "安装 {name} 模块即可继续访问和管理现有本地数据。",
+    installNow: "一键安装",
+    cliHint: "CLI：flock module install {id}",
+    gatingWorktreeHint: "Git Worktree 模块未安装或未启用。",
+    gatingMemoryHint: "Memory v2 模块（Vault 与 Auto-Dream）未安装或未启用，SessionGraph 历史检索仍可正常使用。",
+    openModulesSettings: "前往模块管理",
+    installSuccess: "已安装 {name}。",
+    updateSuccess: "已更新 {name}。",
+    uninstallSuccess: "已卸载 {name}。",
+    toggleSuccess: "已更新 {name} 状态。",
+    actionError: "模块操作失败：{error}",
   },
 };
 

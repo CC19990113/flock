@@ -2113,3 +2113,62 @@ export interface UpdateInboundWebhookRequest {
 export interface WebhookTestResponse {
   delivery: WebhookDeliveryLog;
 }
+
+export type ModuleId = "worktree" | "memory" | "iroh";
+
+export type ModuleInstallSource = "npm" | "release" | "path" | "custom";
+
+export interface ModuleDescriptor {
+  id: ModuleId;
+  display_name: string;
+  description: string;
+  npm_package: string;
+  binary_name: string;
+  cli_aliases: string[];
+  standalone_capable: boolean;
+  dependencies: string[];
+  mcp_tools: string[];
+}
+
+export interface ModuleStatusSnapshot {
+  id: ModuleId;
+  descriptor: ModuleDescriptor;
+  installed: boolean;
+  enabled: boolean;
+  running: boolean;
+  install_source?: ModuleInstallSource | null;
+  binary_path?: string | null;
+  version?: string | null;
+  latest_version?: string | null;
+  update_available: boolean;
+  installing: boolean;
+  install_progress?: number | null;
+  last_error?: string | null;
+  existing_data_detected: boolean;
+  existing_data_count?: number | null;
+  port?: number | null;
+}
+
+export interface ModuleActionRequest {
+  source?: Exclude<ModuleInstallSource, "path" | "custom">;
+  version?: string;
+}
+
+export interface ModuleActionResponse {
+  id: ModuleId;
+  installed: boolean;
+  enabled: boolean;
+  running: boolean;
+  installing: boolean;
+  install_source?: ModuleInstallSource | null;
+  binary_path?: string | null;
+  version?: string | null;
+  message: string;
+}
+
+export interface ModuleRequiredPayload {
+  error: "module_required";
+  module: string;
+  message: string;
+  install_hint: string;
+}

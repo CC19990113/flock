@@ -1,6 +1,9 @@
 import { useEffect, useId, useMemo, useRef, useState, type ChangeEvent, type KeyboardEvent, type SyntheticEvent } from "react";
 import { X } from "lucide-react";
 import { Button, IconButton } from "../../../components/ui";
+import { getMessages } from "../../../i18n";
+import { useSettingsCenter } from "../../../app/SettingsCenter";
+import { useModuleActive } from "../../modules";
 import { getComposerMessages, type ComposerLocale } from "./messages";
 import {
   buildTargetRoutes,
@@ -80,6 +83,9 @@ export function RoomComposer({
   error,
 }: RoomComposerProps) {
   const messages = getComposerMessages(locale);
+  const modMsg = getMessages(locale === "zh" ? "zh-CN" : "en").modules;
+  const { openSettings } = useSettingsCenter();
+  const worktreeModuleActive = useModuleActive("worktree");
   const instanceId = safeIdPart(useId());
   const controlled = value !== undefined;
   const [internalDraft, setInternalDraft] = useState(defaultValue);
@@ -496,15 +502,28 @@ export function RoomComposer({
                         })}
                       />
                       {onCreateWorktree && (
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          onClick={() => void createWorktree(peerId, strategy)}
-                          busy={creatingWorktree === peerId}
-                          disabled={disabled || actionBusy}
-                        >
-                          {messages.createWorktree}
-                        </Button>
+                        worktreeModuleActive ? (
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            onClick={() => void createWorktree(peerId, strategy)}
+                            busy={creatingWorktree === peerId}
+                            disabled={disabled || actionBusy}
+                          >
+                            {messages.createWorktree}
+                          </Button>
+                        ) : (
+                          <div className={styles.fieldHint}>
+                            <span>{modMsg.gatingWorktreeHint} </span>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              onClick={() => openSettings("modules")}
+                            >
+                              {modMsg.openModulesSettings}
+                            </Button>
+                          </div>
+                        )
                       )}
                     </>
                   )}

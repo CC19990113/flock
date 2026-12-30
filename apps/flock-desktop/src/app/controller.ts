@@ -13,6 +13,7 @@ import { createCommandLogQueue } from "../runtime/commandLogs";
 import { useHubEvents } from "./useHubEvents";
 import { createDeliveryLock, createRoomStore } from "../features/rooms";
 import { mergeRuns, sortSchedules } from "../features/schedules/model";
+import { setModulesSnapshot } from "../features/modules";
 import { selectPairQueue } from "../features/federation";
 import { useNotifications } from "../runtime/notifications";
 import { useUpdates } from "../runtime/updates";
@@ -23,6 +24,7 @@ import type {
   CreateRoomRequest, CreateWorktreeRequest, GoalControlRequest, GoalDetail,
   CreateScheduleRequest, ScheduledTask, ScheduleRunRecord, UpdateScheduleRequest,
   HarnessDetection, HarnessKind, HealthResponse, PeerProfile, PeerStatusSummary,
+  ModuleActionRequest, ModuleId, ModuleStatusSnapshot,
   ResolveRoomApprovalRequest, Room, RoomApproval, SendMessageRequest, SendMessageResponse, SessionGraphSetupResponse,
   SessionRef, SleepStatusPayload, UpdateRoomRequest, WorktreeStatusView, WsUiEvent,
 } from "../types";
@@ -101,6 +103,7 @@ export function useDesktopController(scopeId: number) {
     controller: AbortController;
     lan?: FederationStatusResponse["discovered_lan_nodes"];
   } | null>(null);
+  const modulesRequest = useRef<AbortController | null>(null);
   const retire = useCallback(() => {
     refreshInFlightRef.current?.controller.abort();
     refreshInFlightRef.current = null;
@@ -112,6 +115,9 @@ export function useDesktopController(scopeId: number) {
       scheduleRequest.current = null;
       federationRequest.current?.controller.abort();
       federationRequest.current = null;
+      modulesRequest.current?.abort();
+      modulesRequest.current = null;
+      setModulesSnapshot(null);
     };
     const detach = subscribeScope(stop);
     return () => { detach(); stop(); };
@@ -182,6 +188,10 @@ export function useDesktopController(scopeId: number) {
   const [selectedScheduleId, setSelectedScheduleId] = useState("");
   const [scheduleRunsById, setScheduleRunsById] = useState<Record<string, ScheduleRunRecord[]>>({});
   const [federationStatus, setFederationStatus] = useState<FederationStatusResponse | null>(null);
+  const [modules, setModules] = useState<ModuleStatusSnapshot[] | null>(null);
+  const [modulesLoading, setModulesLoading] = useState(false);
+  const [modulesError, setModulesError] = useState<string | null>(null);
+  const [moduleBusyById, setModuleBusyById] = useState<Partial<Record<ModuleId, string>>>({});
   const [selectedGoalId, setSelectedGoalId] = useState<string>("");
   const [commandLogs] = useState(() => createCommandLogQueue(scopeId));
   useEffect(() => subscribeScope(commandLogs.dispose), [commandLogs]);
@@ -334,6 +344,105 @@ export function useDesktopController(scopeId: number) {
     [applyHarnessesSnapshot, markRead, scopeId]
   );
 
+  const refreshModules = useCallback(async () => {
+    if (scopeId !== getScopeId()) return;
+    modulesRequest.current?.abort();
+    const controller = new AbortController();
+    modulesRequest.current = controller;
+    const current = () => modulesRequest.current === controller && scopeId === getScopeId();
+    setModulesLoading(true);
+    try {
+      const list = await readWithDeadline(controller, signal => api.listModules({ signal }));
+      if (!current()) return;
+      if (Array.isArray(list)) {
+        setModules(list);
+        setModulesSnapshot(list);
+        setModulesError(null);
+      }
+    } catch (error) {
+      if (!current()) return;
+      if (error instanceof ApiError && (error.status === 404 || error.status === 405)) {
+        setModules(null);
+        setModulesSnapshot(null);
+        setModulesError(null);
+      } else {
+        setModulesError(error instanceof Error ? error.message : String(error));
+      }
+    } finally {
+      if (current()) {
+        modulesRequest.current = null;
+        setModulesLoading(false);
+      }
+    }
+  }, [scopeId]);
+
+  const runModuleAction = useCallback(
+    async (
+      id: ModuleId,
+      kind: "install" | "update" | "uninstall" | "enable" | "disable",
+      fn: () => Promise<unknown>,
+    ) => {
+      setModuleBusyById(prev => ({ ...prev, [id]: kind }));
+      setModulesError(null);
+      try {
+        await fn();
+        if (scopeId !== getScopeId()) return;
+        await refreshModules();
+        const modName = modules?.find(item => item.id === id)?.descriptor.display_name ?? id;
+        const msgTemplate =
+          kind === "install"
+            ? t.modules.installSuccess
+            : kind === "update"
+              ? t.modules.updateSuccess
+              : kind === "uninstall"
+                ? t.modules.uninstallSuccess
+                : t.modules.toggleSuccess;
+        toast.success(fmt(msgTemplate, { name: modName }));
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (scopeId === getScopeId()) {
+          setModulesError(message);
+          toast.error(fmt(t.modules.actionError, { error: message }));
+        }
+      } finally {
+        if (scopeId === getScopeId()) {
+          setModuleBusyById(prev => {
+            const next = { ...prev };
+            delete next[id];
+            return next;
+          });
+        }
+      }
+    },
+    [scopeId, refreshModules, modules, t.modules],
+  );
+
+  const handleInstallModule = useCallback(
+    (id: ModuleId, body?: ModuleActionRequest) =>
+      runModuleAction(id, "install", () => api.installModule(id, body)),
+    [runModuleAction],
+  );
+
+  const handleUpdateModule = useCallback(
+    (id: ModuleId, body?: ModuleActionRequest) =>
+      runModuleAction(id, "update", () => api.updateModule(id, body)),
+    [runModuleAction],
+  );
+
+  const handleUninstallModule = useCallback(
+    (id: ModuleId) =>
+      runModuleAction(id, "uninstall", () => api.uninstallModule(id)),
+    [runModuleAction],
+  );
+
+  const handleToggleModuleEnabled = useCallback(
+    (id: ModuleId, enabled: boolean) =>
+      runModuleAction(id, enabled ? "enable" : "disable", () =>
+        enabled ? api.enableModule(id) : api.disableModule(id),
+      ),
+    [runModuleAction],
+  );
+
   const refreshFederation = useCallback(async (opts?: { checkUpdate?: boolean }) => {
     if (scopeId !== getScopeId()) return;
     federationRequest.current?.controller.abort();
@@ -417,6 +526,7 @@ export function useDesktopController(scopeId: number) {
           setRoomRead(prev => ({ ...prev, refreshing: prev.status !== "loading" }));
           void refreshFederation();
           void refreshSchedules();
+          void refreshModules();
         }
         const [h, st, roomResult, delivs, gls, pendingApprovals] = await readWithDeadline(request, signal => Promise.all([
           api.healthz({ signal }),
@@ -1309,6 +1419,8 @@ export function useDesktopController(scopeId: number) {
     onSleepDaemon: () => changePower(() => api.sleepDaemon(false)),
     onWakeDaemon: () => changePower(api.wakeDaemon, true),
     refreshAll, refreshHarnesses, refreshFederation, applyHarnessesSnapshot,
+    modules, modulesLoading, modulesError, moduleBusyById, refreshModules,
+    handleInstallModule, handleUpdateModule, handleUninstallModule, handleToggleModuleEnabled,
     peers, peersLoading, peersError, visiblePeers, peersOnlineCount, peerAvatars, harnesses, sessions, federationStatus,
     rooms, selectedRoomId, messages, deliveries, currentRoomGoal, roomStore, approvalAlerts, approvals,
     roomRead: { ...roomRead, retry: refreshAll }, messageReads,

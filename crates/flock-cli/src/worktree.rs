@@ -613,6 +613,31 @@ fn error_detail(body: &str) -> String {
 
 impl View {
     fn http_error(&self, status: StatusCode, body: &str) -> anyhow::Error {
+        if status == StatusCode::SERVICE_UNAVAILABLE
+            && let Ok(payload) = serde_json::from_str::<flock_core::ModuleRequiredPayload>(body.trim())
+            && payload.error == "module_required"
+        {
+            let module = if payload.module.trim().is_empty() {
+                "worktree"
+            } else {
+                payload.module.trim()
+            };
+            let hint = if payload.install_hint.trim().is_empty() {
+                format!(
+                    "flock module install {module} (or npm i -g @flock-hub/{module})"
+                )
+            } else {
+                payload.install_hint.trim().to_owned()
+            };
+            let detail = if payload.message.trim().is_empty() {
+                format!("Optional module '{module}' is not installed or enabled.")
+            } else {
+                payload.message.trim().to_owned()
+            };
+            return anyhow::anyhow!(
+                "Hub worktree API returned HTTP {status} (module_required: {module})\n{detail}\nInstall hint: {hint}"
+            );
+        }
         let mut message = format!("Hub worktree API returned HTTP {status}");
         let detail = error_detail(body);
         if !detail.is_empty() {
@@ -624,6 +649,9 @@ impl View {
             }
             StatusCode::NOT_FOUND => {
                 "Check the worktree ID or name and --repo, or run `flock worktree list`."
+            }
+            StatusCode::SERVICE_UNAVAILABLE => {
+                "If the worktree module is not installed or enabled, run `flock module install worktree` or `npm i -g @flock-hub/worktree`."
             }
             StatusCode::CONFLICT | StatusCode::UNPROCESSABLE_ENTITY => match self {
                 Self::Remove { force: false } => {
@@ -1344,5 +1372,34 @@ mod tests {
             let expected = serde_json::to_string_pretty(&value).unwrap();
             assert_eq!(View::List.render(value, true).unwrap(), expected);
         }
+    }
+
+    #[test]
+    fn http_503_module_required_surfaces_install_hints() {
+        let payload = json!({
+            "error": "module_required",
+            "module": "worktree",
+            "message": "worktree module is disabled",
+            "install_hint": "flock module install worktree (or npm i -g @flock-hub/worktree)"
+        });
+        let err = View::List.http_error(StatusCode::SERVICE_UNAVAILABLE, &payload.to_string());
+        let text = err.to_string();
+        assert!(text.contains("HTTP 503"), "missing 503: {text}");
+        assert!(text.contains("module_required"), "missing code: {text}");
+        assert!(text.contains("worktree module is disabled"), "missing msg: {text}");
+        assert!(text.contains("flock module install worktree"), "missing cli hint: {text}");
+        assert!(text.contains("npm i -g @flock-hub/worktree"), "missing npm hint: {text}");
+
+        let fallback = json!({
+            "error": "module_required",
+            "module": "worktree",
+            "message": "",
+            "install_hint": ""
+        });
+        let fallback_text = View::Status
+            .http_error(StatusCode::SERVICE_UNAVAILABLE, &fallback.to_string())
+            .to_string();
+        assert!(fallback_text.contains("flock module install worktree"));
+        assert!(fallback_text.contains("npm i -g @flock-hub/worktree"));
     }
 }

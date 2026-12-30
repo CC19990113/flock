@@ -16,6 +16,9 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { Switch } from "@/components/ui/Switch";
 import { Textarea } from "@/components/ui/textarea";
 import { cn } from "@/lib/utils";
+import { getMessages } from "@/i18n";
+import { useSettingsCenter } from "@/app/SettingsCenter";
+import { useModuleActive } from "@/features/modules";
 import { getComposerV2Messages, type ComposerV2Locale } from "./messages";
 import {
   collectWorkspaceCandidates,
@@ -65,6 +68,9 @@ export function NewRoomDialogV2({
   busy = false,
 }: NewRoomDialogV2Props) {
   const messages = getComposerV2Messages(locale);
+  const modMsg = getMessages(locale === "zh" ? "zh-CN" : "en").modules;
+  const { openSettings } = useSettingsCenter();
+  const worktreeModuleActive = useModuleActive("worktree");
   const instanceId = safeIdPart(useId());
   const fieldId = (suffix: string) => `${instanceId}-${suffix}`;
 
@@ -159,7 +165,7 @@ export function NewRoomDialogV2({
   }, [peerQuery, peers]);
 
   const submittingNow = submitting || busy;
-  const worktreeInvalid = worktreeEnabled && !worktreeName.trim();
+  const worktreeInvalid = worktreeModuleActive && worktreeEnabled && !worktreeName.trim();
   const canCreate = selectedPeers.length > 0 && !worktreeInvalid && !submittingNow;
   const displayError = localError ?? error;
 
@@ -207,7 +213,7 @@ export function NewRoomDialogV2({
         ...(title.trim() ? { title: title.trim() } : {}),
         ...(firstMessage.trim() ? { first_message: firstMessage } : {}),
         ...(cwd.trim() ? { cwd: cwd.trim() } : {}),
-        ...(worktreeEnabled
+        ...(worktreeModuleActive && worktreeEnabled
           ? {
               worktree: {
                 name: worktreeName.trim(),
@@ -418,86 +424,109 @@ export function NewRoomDialogV2({
           </div>
 
           {/* Optional Worktree Creation */}
-          <div className="flex items-start justify-between gap-3 rounded-xl bg-secondary/40 px-3 py-2.5">
-            <div className="flex min-w-0 flex-col gap-0.5">
-              <label
-                htmlFor={fieldId("worktree")}
-                className="flex items-center gap-1.5 text-xs font-medium text-foreground"
-              >
-                <GitBranch className="h-3.5 w-3.5 text-muted-foreground" aria-hidden="true" />
-                <span>{messages.worktreeToggle}</span>
-              </label>
-              <span className="text-[11px] text-muted-foreground">{messages.worktreeHint}</span>
-            </div>
-            <Switch
-              id={fieldId("worktree")}
-              checked={worktreeEnabled}
-              onCheckedChange={setWorktreeEnabled}
-              disabled={submittingNow}
-            />
-          </div>
-
-          {worktreeEnabled && (
-            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-              <div className="flex flex-col gap-1 sm:col-span-2">
-                <label htmlFor={fieldId("worktree-name")} className="text-xs font-medium text-foreground">
-                  {messages.worktreeName}
-                </label>
-                <Input
-                  id={fieldId("worktree-name")}
-                  value={worktreeName}
-                  onChange={(event) => {
-                    setWorktreeName(event.currentTarget.value);
-                    setLocalError(null);
-                  }}
-                  disabled={submittingNow}
-                  aria-invalid={worktreeInvalid || undefined}
-                  className="h-8 text-xs"
-                />
-              </div>
-              <div className="flex flex-col gap-1">
-                <label htmlFor={fieldId("branch")} className="text-xs font-medium text-foreground">
-                  {messages.worktreeBranch}
-                </label>
-                <Input
-                  id={fieldId("branch")}
-                  value={branch}
-                  onChange={(event) => setBranch(event.currentTarget.value)}
-                  disabled={submittingNow}
-                  className="h-8 font-mono text-xs"
-                />
-              </div>
-              <div className="flex flex-col gap-1">
-                <label htmlFor={fieldId("repo-root")} className="text-xs font-medium text-foreground">
-                  {messages.worktreeRepoRoot}
-                </label>
-                <Input
-                  id={fieldId("repo-root")}
-                  value={repoRoot}
-                  onChange={(event) => setRepoRoot(event.currentTarget.value)}
-                  list={fieldId("workspaces")}
-                  disabled={submittingNow}
-                  className="h-8 font-mono text-xs"
-                />
-              </div>
-              <div className="flex items-start justify-between gap-3 rounded-lg bg-secondary/30 px-2.5 py-2 sm:col-span-2">
+          {worktreeModuleActive ? (
+            <>
+              <div className="flex items-start justify-between gap-3 rounded-xl bg-secondary/40 px-3 py-2.5">
                 <div className="flex min-w-0 flex-col gap-0.5">
-                  <label htmlFor={fieldId("reuse-artifacts")} className="text-xs font-medium text-foreground">
-                    {messages.worktreeReuseArtifacts}
+                  <label
+                    htmlFor={fieldId("worktree")}
+                    className="flex items-center gap-1.5 text-xs font-medium text-foreground"
+                  >
+                    <GitBranch className="h-3.5 w-3.5 text-muted-foreground" aria-hidden="true" />
+                    <span>{messages.worktreeToggle}</span>
                   </label>
-                  <span className="text-[11px] text-muted-foreground">
-                    {defaultReuseWorktreeArtifacts()
-                      ? messages.worktreeReuseArtifactsHintUnix
-                      : messages.worktreeReuseArtifactsHintWindows}
-                  </span>
+                  <span className="text-[11px] text-muted-foreground">{messages.worktreeHint}</span>
                 </div>
                 <Switch
-                  id={fieldId("reuse-artifacts")}
-                  checked={reuseArtifacts}
-                  onCheckedChange={setReuseArtifacts}
+                  id={fieldId("worktree")}
+                  checked={worktreeEnabled}
+                  onCheckedChange={setWorktreeEnabled}
                   disabled={submittingNow}
                 />
               </div>
+
+              {worktreeEnabled && (
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  <div className="flex flex-col gap-1 sm:col-span-2">
+                    <label htmlFor={fieldId("worktree-name")} className="text-xs font-medium text-foreground">
+                      {messages.worktreeName}
+                    </label>
+                    <Input
+                      id={fieldId("worktree-name")}
+                      value={worktreeName}
+                      onChange={(event) => {
+                        setWorktreeName(event.currentTarget.value);
+                        setLocalError(null);
+                      }}
+                      disabled={submittingNow}
+                      aria-invalid={worktreeInvalid || undefined}
+                      className="h-8 text-xs"
+                    />
+                  </div>
+                  <div className="flex flex-col gap-1">
+                    <label htmlFor={fieldId("branch")} className="text-xs font-medium text-foreground">
+                      {messages.worktreeBranch}
+                    </label>
+                    <Input
+                      id={fieldId("branch")}
+                      value={branch}
+                      onChange={(event) => setBranch(event.currentTarget.value)}
+                      disabled={submittingNow}
+                      className="h-8 font-mono text-xs"
+                    />
+                  </div>
+                  <div className="flex flex-col gap-1">
+                    <label htmlFor={fieldId("repo-root")} className="text-xs font-medium text-foreground">
+                      {messages.worktreeRepoRoot}
+                    </label>
+                    <Input
+                      id={fieldId("repo-root")}
+                      value={repoRoot}
+                      onChange={(event) => setRepoRoot(event.currentTarget.value)}
+                      list={fieldId("workspaces")}
+                      disabled={submittingNow}
+                      className="h-8 font-mono text-xs"
+                    />
+                  </div>
+                  <div className="flex items-start justify-between gap-3 rounded-lg bg-secondary/30 px-2.5 py-2 sm:col-span-2">
+                    <div className="flex min-w-0 flex-col gap-0.5">
+                      <label htmlFor={fieldId("reuse-artifacts")} className="text-xs font-medium text-foreground">
+                        {messages.worktreeReuseArtifacts}
+                      </label>
+                      <span className="text-[11px] text-muted-foreground">
+                        {defaultReuseWorktreeArtifacts()
+                          ? messages.worktreeReuseArtifactsHintUnix
+                          : messages.worktreeReuseArtifactsHintWindows}
+                      </span>
+                    </div>
+                    <Switch
+                      id={fieldId("reuse-artifacts")}
+                      checked={reuseArtifacts}
+                      onCheckedChange={setReuseArtifacts}
+                      disabled={submittingNow}
+                    />
+                  </div>
+                </div>
+              )}
+            </>
+          ) : (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border/70 bg-secondary/30 px-3 py-2 text-[11px] text-muted-foreground">
+              <span className="inline-flex items-center gap-1.5">
+                <GitBranch className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>{modMsg.gatingWorktreeHint}</span>
+              </span>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-6 px-2 text-[11px]"
+                onClick={() => {
+                  onOpenChange(false);
+                  openSettings("modules");
+                }}
+              >
+                {modMsg.openModulesSettings}
+              </Button>
             </div>
           )}
 
