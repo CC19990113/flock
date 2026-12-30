@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { test } from "node:test";
+import { testModuleInstall } from "../../tests/module-install.mjs";
 import { fileURLToPath } from "node:url";
 import {
   archiveNameFor,
@@ -17,6 +18,8 @@ import {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BIN_SHIM = path.resolve(__dirname, "../bin/wt.js");
+
+testModuleInstall(BIN_SHIM, "FLOCK_WORKTREE_BINARY_PATH", downloadBinary, assetNameFor);
 
 test("resolvePlatformTarget, assetNameFor, and archiveNameFor cover all 5 targets", () => {
   assert.equal(resolvePlatformTarget("darwin", "arm64").target, "aarch64-apple-darwin");

@@ -21,11 +21,11 @@ async function main() {
     windowsHide: false,
   });
 
-  for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) {
-    process.on(sig, () => {
-      if (!child.killed) child.kill(sig);
-    });
-  }
+  const forward = (sig) => {
+    if (!child.killed) child.kill(sig);
+  };
+  const signals = ["SIGINT", "SIGTERM", "SIGHUP"];
+  for (const sig of signals) process.on(sig, forward);
 
   child.on("error", (err) => {
     console.error(`[flock-iroh-gateway] Failed to execute ${binPath}: ${err.message}`);
@@ -33,6 +33,7 @@ async function main() {
   });
 
   child.on("exit", (code, signal) => {
+    for (const sig of signals) process.off(sig, forward);
     if (signal) {
       process.kill(process.pid, signal);
     } else {

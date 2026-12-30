@@ -1,54 +1,66 @@
 import { useSyncExternalStore } from "react";
 import type { ModuleId, ModuleStatusSnapshot } from "../../types";
 
-let currentModules: ModuleStatusSnapshot[] | null = null;
+export type ModuleState =
+  | { status: "unloaded" | "error" | "legacy" }
+  | { status: "ready"; modules: ModuleStatusSnapshot[] };
+
+let state: ModuleState = { status: "unloaded" };
+const busy = new Set<ModuleId>();
 const listeners = new Set<() => void>();
 
-function emit() {
-  for (const listener of listeners) listener();
+export function getModuleState(): ModuleState {
+  return state;
 }
 
 export function getModulesSnapshot(): ModuleStatusSnapshot[] | null {
-  return currentModules;
+  return state.status === "ready" ? state.modules : null;
 }
 
-export function setModulesSnapshot(modules: ModuleStatusSnapshot[] | null): void {
-  currentModules = modules;
-  emit();
+export function setModulesSnapshot(
+  modules: ModuleStatusSnapshot[] | null,
+  unavailable: "unloaded" | "error" | "legacy" = "unloaded",
+): void {
+  if (!modules && unavailable === "unloaded") busy.clear();
+  state = modules ? { status: "ready", modules } : { status: unavailable };
+  for (const listener of listeners) listener();
+}
+
+export function setModuleBusy(id: ModuleId, pending: boolean) {
+  if (pending) busy.add(id);
+  else busy.delete(id);
+  for (const listener of listeners) listener();
 }
 
 export function subscribeModules(listener: () => void): () => void {
   listeners.add(listener);
-  return () => {
-    listeners.delete(listener);
-  };
+  return () => { listeners.delete(listener); };
 }
 
 export function useModulesSnapshot(): ModuleStatusSnapshot[] | null {
-  return useSyncExternalStore(
-    subscribeModules,
-    getModulesSnapshot,
-    getModulesSnapshot
-  );
+  return useSyncExternalStore(subscribeModules, getModulesSnapshot, getModulesSnapshot);
 }
 
-/**
- * Returns `true` when the module is installed & enabled, or when the module list
- * has not been loaded from the hub yet (preserving graceful fallback for older
- * hubs and standalone unit tests). Returns `false` strictly when the hub reported
- * this module as not installed or disabled.
- */
 export function isModuleAvailable(
   modules: readonly ModuleStatusSnapshot[] | null | undefined,
-  id: ModuleId
+  id: ModuleId,
 ): boolean {
-  if (!modules) return true;
-  const entry = modules.find((item) => item.id === id);
-  if (!entry) return true;
-  return entry.installed && entry.enabled;
+  const entry = modules?.find(item => item.id === id);
+  return !!entry?.installed && entry.enabled && !entry.installing && (id === "iroh" || entry.running);
+}
+
+function active(snapshot: ModuleState, id: ModuleId): boolean {
+  // Only a confirmed unsupported list endpoint (404/405) gets legacy behavior.
+  return !busy.has(id) && (snapshot.status === "legacy" ||
+    (snapshot.status === "ready" && isModuleAvailable(snapshot.modules, id)));
 }
 
 export function useModuleActive(id: ModuleId): boolean {
-  const modules = useModulesSnapshot();
-  return isModuleAvailable(modules, id);
+  const snapshot = () => active(state, id);
+  return useSyncExternalStore(subscribeModules, snapshot, snapshot);
+}
+
+// Re-read the store at submit time: a new snapshot can precede React's render.
+export function canSubmitWorktree(selected: boolean, available = active(state, "worktree")): boolean {
+  return !selected || available;
 }

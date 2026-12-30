@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = "SHA256SUMS.txt"
 WAKE_PATH = Path("antigravity-flock/sidecars/flock-wake")
 WAKE_SCRIPT = "flock-sidecar.mjs"
+MODULES = ("flock-iroh-gateway", "flock-worktree", "flock-memory")
 
 
 def require_directory(path: Path) -> None:
@@ -81,6 +82,10 @@ def release_version(root: Path) -> str:
     tauri = json.loads((desktop / "tauri.conf.json").read_text(encoding="utf-8"))
     if not version == desktop_version == tauri["version"]:
         raise ValueError("Workspace, desktop Cargo and Tauri versions must match")
+    for module in MODULES:
+        package = root / "packages" / module / "package.json"
+        if json.loads(package.read_text(encoding="utf-8"))["version"] != version:
+            raise ValueError(f"{module} npm version must match workspace version {version}")
     return version
 
 
@@ -88,9 +93,8 @@ def release_files(version: str, *, skip_macos: bool = False) -> dict[str, set[st
     if not isinstance(version, str) or not re.fullmatch(r"[0-9][a-zA-Z0-9.+-]*", version):
         raise ValueError("Invalid release version")
     darwin = {"aarch64-apple-darwin", "x86_64-apple-darwin"}
-    unix = {"x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"}
-    if not skip_macos:
-        unix |= darwin
+    linux = {"x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"}
+    unix = linux if skip_macos else linux | darwin
     windows = {
         "flock.exe",
         "flock-iroh-gateway-x86_64-pc-windows-msvc.exe",
@@ -102,6 +106,9 @@ def release_files(version: str, *, skip_macos: bool = False) -> dict[str, set[st
         windows.add(f"Flock_{version}_x64_en-US.msi")
     groups = {
         "SHA256SUMS-windows.txt": windows,
+        "SHA256SUMS-linux.txt": {
+            f"{binary}-{target}" for binary in MODULES for target in linux
+        },
         "SHA256SUMS-cli.txt": {f"flock-v{version}-{target}.tar.gz" for target in unix}
         | {f"flock-v{version}-x86_64-pc-windows-msvc.zip"},
     }
@@ -111,7 +118,7 @@ def release_files(version: str, *, skip_macos: bool = False) -> dict[str, set[st
             f"Flock_{version}_x86_64.dmg",
         } | {
             f"{binary}-{target}"
-            for binary in ("flock-iroh-gateway", "flock-worktree", "flock-memory")
+            for binary in MODULES
             for target in darwin
         }
     return groups

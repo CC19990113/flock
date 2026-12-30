@@ -16,6 +16,7 @@ export default defineConfig({
   test: {
     include: [
       "tests/ui/**/*.{spec,test}.{ts,tsx,js,mjs}",
+      "src/features/modules/modules.test.ts",
       "src/features/rooms/sidebar/sidebar.test.ts",
       "src/features/rooms/composer/v2/composerV2.test.ts",
       "src/features/rooms/approvals/approvals.test.ts",

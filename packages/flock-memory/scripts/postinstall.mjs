@@ -17,6 +17,10 @@ if (fs.existsSync(dest)) {
 try {
   await ensureBinary({ destPath: dest });
 } catch (err) {
+  if (process.env.FLOCK_STRICT_POSTINSTALL === "1") {
+    console.error(`[flock-memory] Binary download failed: ${err?.message || err}`);
+    process.exit(1);
+  }
   console.warn(
     `[flock-memory] Binary download skipped during install (${err?.message || err}). ` +
       `It will retry automatically on first run of \`flock-memory\`.`

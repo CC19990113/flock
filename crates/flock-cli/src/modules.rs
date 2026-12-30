@@ -43,7 +43,7 @@ pub enum ModuleAction {
         #[arg(long, value_enum)]
         source: Option<ModuleSourceArg>,
         /// Specific version to install (optional)
-        #[arg(long)]
+        #[arg(long, value_parser = parse_version)]
         version: Option<String>,
     },
     /// Uninstall a managed optional module
@@ -61,15 +61,15 @@ pub enum ModuleAction {
         /// Module ID: worktree (wt), memory, or iroh
         id: String,
     },
-    /// Update one installed module, or all installed modules when omitted
+    /// Update one installed module, or enabled installed modules when omitted
     Update {
-        /// Module ID: worktree (wt), memory, or iroh (omit to update all installed)
+        /// Module ID: worktree (wt), memory, or iroh (omit to update enabled modules)
         id: Option<String>,
         /// Preferred update source (npm or release)
         #[arg(long, value_enum)]
         source: Option<ModuleSourceArg>,
         /// Specific version to update to (optional)
-        #[arg(long)]
+        #[arg(long, value_parser = parse_version)]
         version: Option<String>,
     },
 }
@@ -90,18 +90,18 @@ fn parse_module_id(raw: &str) -> Result<ModuleId> {
     raw.parse::<ModuleId>().map_err(|err| anyhow::anyhow!("{err}"))
 }
 
+fn parse_version(raw: &str) -> Result<String, String> {
+    let version = raw.trim();
+    if version.is_empty() {
+        return Err("--version cannot be blank".into());
+    }
+    Ok(version.to_owned())
+}
+
 fn action_body(source: Option<ModuleSourceArg>, version: Option<String>) -> ModuleActionRequest {
-    let cleaned_version = version.and_then(|v| {
-        let trimmed = v.trim();
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed.to_string())
-        }
-    });
     ModuleActionRequest {
         source: source.map(Into::into),
-        version: cleaned_version,
+        version,
     }
 }
 
@@ -455,6 +455,34 @@ fn render_action(payload: Value, json_out: bool) -> Result<String> {
     }
 }
 
+// Preserve successful Hub payloads in the JSON array, even on partial failure.
+async fn update_enabled<F, Fut>(
+    modules: Vec<ModuleStatusSnapshot>,
+    mut update: F,
+) -> (Vec<Value>, usize)
+where
+    F: FnMut(ModuleId) -> Fut,
+    Fut: std::future::Future<Output = Result<Value>>,
+{
+    let mut results = Vec::new();
+    let mut failures = 0;
+    for module in modules {
+        let id = module.id;
+        if module.installing {
+            results.push(serde_json::json!({"id": id, "skipped": "installing"}));
+        } else if module.installed && module.enabled {
+            match update(id).await {
+                Ok(payload) => results.push(payload),
+                Err(err) => {
+                    failures += 1;
+                    results.push(serde_json::json!({"id": id, "error": format!("{err:#}")}));
+                }
+            }
+        }
+    }
+    (results, failures)
+}
+
 pub async fn handle_module_command(
     action: ModuleAction,
     base_url: &str,
@@ -480,43 +508,43 @@ pub async fn handle_module_command(
             let list_payload = read_json_response(resp).await?;
             let modules: Vec<ModuleStatusSnapshot> =
                 serde_json::from_value(list_payload).context("invalid module list payload")?;
-            let installed: Vec<ModuleId> = modules
-                .into_iter()
-                .filter(|m| m.installed)
-                .map(|m| m.id)
-                .collect();
-            if installed.is_empty() {
-                if json_out {
-                    "[]".to_string()
-                } else {
-                    "No installed modules to update.".to_string()
-                }
-            } else {
-                let mut results = Vec::with_capacity(installed.len());
-                for module_id in installed {
-                    let single_action = ModuleAction::Update {
-                        id: Some(module_id.as_str().to_string()),
-                        source: *source,
-                        version: version.clone(),
-                    };
-                    let req = build_request(&client, base_url, token, &single_action)?;
+            let (results, failures) = update_enabled(modules, |id| {
+                let single_action = ModuleAction::Update {
+                    id: Some(id.as_str().to_string()),
+                    source: *source,
+                    version: version.clone(),
+                };
+                let client = &client;
+                async move {
+                    let req = build_request(client, base_url, token, &single_action)?;
                     let resp = client
                         .execute(req)
                         .await
                         .map_err(|err| transport_error(base_url, err))?;
-                    let payload = read_json_response(resp).await?;
-                    results.push(payload);
+                    read_json_response(resp).await
                 }
-                if json_out {
-                    serde_json::to_string_pretty(&Value::Array(results))?
-                } else {
-                    results
-                        .into_iter()
-                        .map(|p| render_action(p, false))
-                        .collect::<Result<Vec<_>>>()?
-                        .join("\n")
+            })
+            .await;
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&results)?);
+            } else if results.is_empty() {
+                println!("No enabled modules to update.");
+            } else {
+                for item in results {
+                    if let Some(reason) = item["skipped"].as_str() {
+                        println!(
+                            "module={} skipped={reason}",
+                            item["id"].as_str().unwrap_or("-")
+                        );
+                    } else if let Some(error) = item["error"].as_str() {
+                        println!("module={} error={error}", item["id"].as_str().unwrap_or("-"));
+                    } else {
+                        println!("{}", render_action(item, false)?);
+                    }
                 }
             }
+            ensure!(failures == 0, "{failures} module update request(s) failed");
+            return Ok(());
         }
         ModuleAction::List => {
             let req = build_request(&client, base_url, token, &action)?;
@@ -598,6 +626,45 @@ mod tests {
             existing_data_count: (!installed && id == ModuleId::Memory).then_some(12),
             port: (installed && enabled).then_some(48123),
         }
+    }
+
+    #[tokio::test]
+    async fn batch_update_reports_failures_skips_busy_and_continues() {
+        let mut busy = sample_snapshot(ModuleId::Iroh, true, true);
+        busy.installing = true;
+        let modules = vec![
+            sample_snapshot(ModuleId::Worktree, true, true),
+            busy,
+            sample_snapshot(ModuleId::Memory, true, true),
+        ];
+        let (results, failures) = update_enabled(modules, |id| async move {
+            ensure!(id != ModuleId::Worktree, "rejected");
+            Ok(json!({"id": id, "installing": true}))
+        })
+        .await;
+        assert_eq!(failures, 1);
+        assert_eq!(
+            results,
+            vec![
+                json!({"id": "worktree", "error": "rejected"}),
+                json!({"id": "iroh", "skipped": "installing"}),
+                json!({"id": "memory", "installing": true}),
+            ]
+        );
+        let inactive = vec![
+            sample_snapshot(ModuleId::Worktree, true, false),
+            sample_snapshot(ModuleId::Memory, false, false),
+        ];
+        let (results, _) = update_enabled(inactive, |_| async { panic!("inactive") }).await;
+        assert!(results.is_empty());
+    }
+
+    #[test]
+    fn rejects_explicit_blank_version() {
+        for action in ["install", "update"] {
+            assert!(TestCli::try_parse_from(["module", action, "wt", "--version", " \t"]).is_err());
+        }
+        assert!(TestCli::try_parse_from(["module", "update", "--version", " "]).is_err());
     }
 
     #[test]

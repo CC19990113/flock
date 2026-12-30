@@ -27,5 +27,7 @@ wt gc --dry-run
 
 - `FLOCK_WORKTREE_HOME` — Registry directory (defaults to `~/.config/flock-worktree`).
 - `FLOCK_WORKTREE_DOWNLOAD_BASE_URL` / `FLOCK_DOWNLOAD_BASE_URL` — Custom mirror URL for release assets and `SHA256SUMS*.txt`.
+- `FLOCK_ALLOW_LATEST_FALLBACK=1` — Explicitly allow a different GitHub release if the package tag is unavailable. Off by default; does not affect custom mirrors.
+- `FLOCK_STRICT_POSTINSTALL=1` — Fail installation on download errors instead of retrying on first run.
 - `FLOCK_SKIP_DOWNLOAD=1` — Skip binary download during `npm install`.
 - `FLOCK_WORKTREE_BINARY_PATH` — Run a specific local `flock-worktree` binary instead of downloading.

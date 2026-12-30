@@ -1192,36 +1192,36 @@ export const api = {
     request<ModuleStatusSnapshot>(`/api/v1/modules/${encodeURIComponent(id)}`, {
       signal: opts?.signal,
     }),
-  installModule: (id: ModuleId, body?: ModuleActionRequest) =>
+  installModule: (id: ModuleId, body?: ModuleActionRequest, signal?: AbortSignal) =>
     request<ModuleActionResponse>(
       `/api/v1/modules/${encodeURIComponent(id)}/install`,
       {
-        method: "POST",
+        method: "POST", signal,
         body: JSON.stringify(body ?? {}),
       }
     ),
-  uninstallModule: (id: ModuleId) =>
+  uninstallModule: (id: ModuleId, signal?: AbortSignal) =>
     request<ModuleActionResponse>(
       `/api/v1/modules/${encodeURIComponent(id)}/uninstall`,
-      { method: "POST" }
+      { method: "POST", signal }
     ),
-  updateModule: (id: ModuleId, body?: ModuleActionRequest) =>
+  updateModule: (id: ModuleId, body?: ModuleActionRequest, signal?: AbortSignal) =>
     request<ModuleActionResponse>(
       `/api/v1/modules/${encodeURIComponent(id)}/update`,
       {
-        method: "POST",
+        method: "POST", signal,
         body: JSON.stringify(body ?? {}),
       }
     ),
-  enableModule: (id: ModuleId) =>
+  enableModule: (id: ModuleId, signal?: AbortSignal) =>
     request<ModuleStatusSnapshot>(
       `/api/v1/modules/${encodeURIComponent(id)}/enable`,
-      { method: "POST" }
+      { method: "POST", signal }
     ),
-  disableModule: (id: ModuleId) =>
+  disableModule: (id: ModuleId, signal?: AbortSignal) =>
     request<ModuleStatusSnapshot>(
       `/api/v1/modules/${encodeURIComponent(id)}/disable`,
-      { method: "POST" }
+      { method: "POST", signal }
     ),
 };
 

@@ -17,7 +17,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { cn } from "@/lib/utils";
 import { getMessages } from "@/i18n";
 import { useSettingsCenter } from "@/app/SettingsCenter";
-import { useModuleActive } from "@/features/modules";
+import { canSubmitWorktree, useModuleActive } from "@/features/modules";
 import { getComposerV2Messages, type ComposerV2Locale } from "./messages";
 import {
   collectWorkspaceCandidates,
@@ -164,9 +164,11 @@ export function NewRoomDialogV2({
   }, [peerQuery, peers]);
 
   const submittingNow = submitting || busy;
-  const worktreeInvalid = worktreeModuleActive && worktreeEnabled && !worktreeName.trim();
-  const canCreate = selectedPeers.length > 0 && !worktreeInvalid && !submittingNow;
-  const displayError = localError ?? error;
+  const worktreeInvalid = worktreeEnabled && !worktreeName.trim();
+  const blocked = !canSubmitWorktree(worktreeEnabled, worktreeModuleActive);
+  const canCreate = selectedPeers.length > 0 && !blocked && !worktreeInvalid && !submittingNow;
+  const blockedHint = (modMsg as typeof modMsg & { worktreeBlocked?: string }).worktreeBlocked;
+  const displayError = blocked ? blockedHint ?? modMsg.gatingWorktreeHint : localError ?? error;
 
   function togglePeer(peerId: string) {
     setLocalError(null);
@@ -196,6 +198,7 @@ export function NewRoomDialogV2({
   }
 
   async function submit() {
+    if (submittingNow || blocked || !canSubmitWorktree(worktreeEnabled)) return;
     if (selectedPeers.length === 0) {
       setLocalError(messages.membersRequired);
       return;
@@ -212,7 +215,7 @@ export function NewRoomDialogV2({
         ...(title.trim() ? { title: title.trim() } : {}),
         ...(firstMessage.trim() ? { first_message: firstMessage } : {}),
         ...(cwd.trim() ? { cwd: cwd.trim() } : {}),
-        ...(worktreeModuleActive && worktreeEnabled
+        ...(worktreeEnabled
           ? {
               worktree: {
                 name: worktreeName.trim(),
@@ -423,7 +426,7 @@ export function NewRoomDialogV2({
           </div>
 
           {/* Optional Worktree Creation */}
-          {worktreeModuleActive ? (
+          {worktreeModuleActive || worktreeEnabled ? (
             <>
               <div className="flex items-start justify-between gap-3 rounded-xl bg-secondary/40 px-3 py-2.5">
                 <div className="flex min-w-0 flex-col gap-0.5">

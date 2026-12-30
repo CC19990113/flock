@@ -13,6 +13,10 @@ if (fs.existsSync(dest)) {
 try {
   await ensureBinary({ destPath: dest });
 } catch (err) {
+  if (process.env.FLOCK_STRICT_POSTINSTALL === "1") {
+    console.error(`[flock-worktree] Binary download failed: ${err?.message || err}`);
+    process.exit(1);
+  }
   console.warn(
     `[flock-worktree] Binary download skipped during install (${err?.message || err}). ` +
       `It will retry automatically on first run of \`wt\` / \`flock-worktree\`.`

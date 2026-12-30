@@ -112,6 +112,7 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
   const memoryModuleActive = useModuleActive("memory");
   const [vaultOpen, setVaultOpen] = useState(false);
   const [vaultVisited, setVaultVisited] = useState(false);
+  const vaultVisible = memoryModuleActive && vaultOpen;
   useEffect(() => {
     if (!memoryModuleActive && vaultOpen) {
       setVaultOpen(false);
@@ -816,7 +817,7 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
   // Keyboard shortcuts: Cmd/Ctrl+K focus, Up/Down navigate cards, Esc close/clear
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (sharePayload || vaultOpen || document.querySelector('dialog[open], [aria-modal="true"]')) return;
+      if (sharePayload || vaultVisible || document.querySelector('dialog[open], [aria-modal="true"]')) return;
       const row = e.target instanceof HTMLElement && e.target.hasAttribute("data-memory-row") ? e.target : null;
       if (row && !e.defaultPrevented && !e.isComposing && e.keyCode !== 229 && !e.repeat &&
           !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
@@ -870,7 +871,7 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
     errorsOnly, feed, handleCloseInspector, handleSelectHit, handleSelectRecallCard,
-    handleSelectRecent, online, query, runSearch, searching, searchMode, selected, sharePayload, vaultOpen,
+    handleSelectRecent, online, query, runSearch, searching, searchMode, selected, sharePayload, vaultVisible,
   ]);
 
   const handleSubmit = (e: React.FormEvent) => {
@@ -1206,7 +1207,7 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
         nodeOptions={nodeOptions}
         status={status}
         statusError={!!metaError}
-        vaultOpen={memoryModuleActive && vaultOpen}
+        vaultOpen={vaultVisible}
         onToggleVault={memoryModuleActive ? () => {
           setVaultVisited(true);
           setVaultOpen(open => !open);
@@ -1256,9 +1257,10 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
           </Button>
         </div>
       )}
-      {memoryModuleActive && vaultVisited && (
-        <div className="min-h-0 flex-1 overflow-hidden" hidden={!vaultOpen}>
-          <MemoryVaultPanel online={online} lang={resolvedLocale === "zh-CN" ? "zh" : "en"}
+      {/* Keep the editor mounted within this connection scope; offline aborts Vault requests. */}
+      {vaultVisited && (
+        <div className="min-h-0 flex-1 overflow-hidden" hidden={!vaultVisible}>
+          <MemoryVaultPanel online={online && memoryModuleActive} lang={resolvedLocale === "zh-CN" ? "zh" : "en"}
             fallbackCards={feed?.cards.length ? feed.cards : recentErrors} />
         </div>
       )}
@@ -1268,7 +1270,7 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
           "lg:grid-cols-[minmax(0,1fr)_minmax(380px,46%)]"
         )}
         ref={workbenchRef}
-        hidden={vaultOpen}
+        hidden={vaultVisible}
       >
         <div className={cn("min-h-0 flex flex-col overflow-hidden rounded-xl border border-border bg-card shadow-xs", selected && "hidden lg:flex")}>
           <MemoryFeed
