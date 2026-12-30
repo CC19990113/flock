@@ -9,7 +9,7 @@ import {
   type MutableRefObject,
   type ReactNode,
 } from "react";
-import { Loader2, Sparkles, X } from "lucide-react";
+import { ChevronsUpDown, Loader2, Sparkles, X } from "lucide-react";
 import { Button } from "@heroui/react";
 import { api } from "@/api";
 import {
@@ -48,8 +48,9 @@ import { groupDeliveries, type DeliveryActions } from "../view/DeliveryGroup";
 import { useReadingPosition } from "../view/reading";
 import { openSession } from "../view/session";
 import { getTimelineV2Labels } from "./labels";
-import { MessageV2 } from "./MessageV2";
+import { MessageV2, type MessageExpandSignal } from "./MessageV2";
 import { SearchOverlay } from "./SearchOverlay";
+import { resolveStrictSender } from "./sender";
 
 type ReadStatus = Pick<Resource<unknown>, "status" | "refreshing" | "error" | "retry">;
 
@@ -120,6 +121,11 @@ export function TimelineV2({
   );
   const [newMessageCount, setNewMessageCount] = useState(0);
 
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const [expandSignal, setExpandSignal] = useState<MessageExpandSignal | null>(
+    null,
+  );
+  const allExpanded = expandSignal?.expanded ?? false;
   const scroll = useReadingPosition(roomId, expanded !== null);
   const { restore, jump } = scroll;
   const stopStickRef = useRef<(() => void) | null>(null);
@@ -294,6 +300,27 @@ export function TimelineV2({
     !selected && resolution?.kind === "standalone" ? resolution.hit : null;
   const allRooms = rooms ?? [room];
 
+  const hasNonHumanItems = useMemo(
+    () =>
+      items.some((item) => {
+        if (item.kind === "stream") return true;
+        return !resolveStrictSender(
+          item.message.from_peer,
+          peers,
+          labels,
+          t.rooms.humanSender,
+        ).isHuman;
+      }),
+    [items, peers, labels, t.rooms.humanSender],
+  );
+
+  const handleToggleExpandAll = useCallback(() => {
+    setExpandSignal((prev) => ({
+      expanded: !(prev?.expanded ?? false),
+      seq: (prev?.seq ?? 0) + 1,
+    }));
+  }, []);
+
   const hasRoomApprovals = useMemo(
     () => approvals.some((a) => a.room_id === roomId),
     [approvals, roomId],
@@ -301,6 +328,7 @@ export function TimelineV2({
 
   return (
     <div
+      ref={rootRef}
       data-timeline-v2=""
       className={cn(
         "relative flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background",
@@ -394,10 +422,12 @@ export function TimelineV2({
           className="min-h-0 flex-1"
         >
           <ConversationReadingBridge
+            rootRef={rootRef}
             panelRef={scroll.panel}
             listRef={scroll.list}
             ariaLabel={labels.messages}
             reading={scroll.reading}
+            itemCount={items.length}
             onScroll={scroll.onScroll}
             onRemember={scroll.remember}
             stopStickRef={stopStickRef}
@@ -406,6 +436,21 @@ export function TimelineV2({
             scrollClassName="px-4"
             className="max-w-[800px] gap-3.5 px-0 pb-12 pt-3"
           >
+            {hasNonHumanItems && (
+              <div className="flex w-full justify-end">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="secondary"
+                  data-expand-all-toggle=""
+                  onPress={handleToggleExpandAll}
+                  className="h-7 gap-1.5 rounded-full bg-secondary/70 px-3 text-[11px] font-medium text-muted-foreground shadow-none hover:bg-secondary hover:text-foreground"
+                >
+                  <ChevronsUpDown className="h-3 w-3" aria-hidden="true" />
+                  <span>{allExpanded ? labels.collapseAll : labels.expandAll}</span>
+                </Button>
+              </div>
+            )}
             {items.map((item, index) => {
               const currentTs =
                 item.kind === "message"
@@ -451,6 +496,7 @@ export function TimelineV2({
                     highlighted={
                       item.key === selectedKey || item.key === localHighlight
                     }
+                    expandSignal={expandSignal}
                     replyTarget={
                       replyToId ? messagesById.get(replyToId) : undefined
                     }
@@ -510,9 +556,12 @@ export function TimelineV2({
         </Conversation>
       </div>
 
-      {/* Composer dock strictly aligned to max-w-[800px] */}
+      {/* Composer dock strictly aligned to max-w-[800px] compensating for viewport scrollbar width */}
       {composer && (
-        <div className="w-full shrink-0 px-4 pb-4 pt-1">
+        <div
+          className="w-full shrink-0 pl-4 pb-4 pt-1.5"
+          style={{ paddingRight: "calc(1rem + var(--timeline-scrollbar-w, 0px))" }}
+        >
           <div className="mx-auto w-full max-w-[800px]">{composer}</div>
         </div>
       )}
@@ -539,6 +588,7 @@ export function TimelineV2({
               peers={peers}
               sessions={sessions}
               peerAvatars={peerAvatars}
+              defaultExpanded
               replyTarget={
                 standalone.message.reply_to?.trim()
                   ? messagesById.get(standalone.message.reply_to.trim())
@@ -572,23 +622,35 @@ export function TimelineV2({
  * and marks the actual scrollable viewport with `data-room-timeline=""`.
  */
 function ConversationReadingBridge({
+  rootRef,
   panelRef,
   listRef,
   ariaLabel,
   reading,
+  itemCount,
   onScroll,
   onRemember,
   stopStickRef,
 }: {
+  rootRef: MutableRefObject<HTMLDivElement | null>;
   panelRef: MutableRefObject<HTMLDivElement | null>;
   listRef: MutableRefObject<HTMLDivElement | null>;
   ariaLabel: string;
   reading: boolean;
+  itemCount: number;
   onScroll: () => void;
   onRemember: () => void;
   stopStickRef: MutableRefObject<(() => void) | null>;
 }) {
   const { scrollRef, contentRef, stopScroll } = useStickToBottomContext();
+
+  const measureScrollbar = useCallback(() => {
+    const scrollEl = scrollRef.current as HTMLDivElement | null;
+    const rootEl = rootRef.current;
+    if (!scrollEl || !rootEl) return;
+    const scrollbarW = Math.max(0, scrollEl.offsetWidth - scrollEl.clientWidth);
+    rootEl.style.setProperty("--timeline-scrollbar-w", `${scrollbarW}px`);
+  }, [scrollRef, rootRef]);
 
   useLayoutEffect(() => {
     stopStickRef.current = stopScroll;
@@ -604,6 +666,10 @@ function ConversationReadingBridge({
   }, [reading, stopScroll]);
 
   useLayoutEffect(() => {
+    measureScrollbar();
+  }, [measureScrollbar, itemCount]);
+
+  useLayoutEffect(() => {
     const scrollEl = scrollRef.current as HTMLDivElement | null;
     const contentEl = contentRef.current as HTMLDivElement | null;
     panelRef.current = scrollEl;
@@ -614,6 +680,19 @@ function ConversationReadingBridge({
     scrollEl.setAttribute("role", "region");
     scrollEl.setAttribute("aria-label", ariaLabel);
     scrollEl.tabIndex = 0;
+
+    measureScrollbar();
+
+    let resizeObserver: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      resizeObserver = new ResizeObserver(() => {
+        measureScrollbar();
+      });
+      resizeObserver.observe(scrollEl);
+      if (contentEl) {
+        resizeObserver.observe(contentEl);
+      }
+    }
 
     const handleScroll = () => onScroll();
     const handleClickCapture = (event: MouseEvent) => {
@@ -626,15 +705,27 @@ function ConversationReadingBridge({
     scrollEl.addEventListener("scroll", handleScroll, { passive: true });
     scrollEl.addEventListener("click", handleClickCapture, true);
     return () => {
+      resizeObserver?.disconnect();
       scrollEl.removeEventListener("scroll", handleScroll);
       scrollEl.removeEventListener("click", handleClickCapture, true);
       scrollEl.removeAttribute("data-room-timeline");
       scrollEl.removeAttribute("role");
       scrollEl.removeAttribute("aria-label");
+      rootRef.current?.style.removeProperty("--timeline-scrollbar-w");
       if (panelRef.current === scrollEl) panelRef.current = null;
       if (listRef.current === contentEl) listRef.current = null;
     };
-  }, [scrollRef, contentRef, panelRef, listRef, ariaLabel, onScroll, onRemember]);
+  }, [
+    scrollRef,
+    contentRef,
+    panelRef,
+    listRef,
+    rootRef,
+    ariaLabel,
+    onScroll,
+    onRemember,
+    measureScrollbar,
+  ]);
 
   return null;
 }

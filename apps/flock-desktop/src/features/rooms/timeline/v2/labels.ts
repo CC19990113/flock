@@ -23,6 +23,14 @@ export interface TimelineV2Labels {
   usageUnit: string;
   expandMessage: string;
   collapseMessage: string;
+  statusRunning: string;
+  statusCompleted: string;
+  statusFailed: string;
+  statusDelivering: string;
+  expandCard: string;
+  collapseCard: string;
+  expandAll: string;
+  collapseAll: string;
   scrollToBottom: string;
   newMessages: string;
   attachments: string;
@@ -96,6 +104,14 @@ export const timelineV2Labels: Record<"en" | "zh-CN", TimelineV2Labels> = {
     usageUnit: "tok",
     expandMessage: "Show all {lines} lines",
     collapseMessage: "Collapse",
+    statusRunning: "Running",
+    statusCompleted: "Completed",
+    statusFailed: "Failed",
+    statusDelivering: "Delivering",
+    expandCard: "Expand",
+    collapseCard: "Collapse",
+    expandAll: "Expand all",
+    collapseAll: "Collapse all",
     scrollToBottom: "Jump to latest",
     newMessages: "{count} new",
     attachments: "Attachments",
@@ -167,6 +183,14 @@ export const timelineV2Labels: Record<"en" | "zh-CN", TimelineV2Labels> = {
     usageUnit: "tok",
     expandMessage: "展开全部 {lines} 行",
     collapseMessage: "收起",
+    statusRunning: "运行中",
+    statusCompleted: "已完成",
+    statusFailed: "报错",
+    statusDelivering: "投递中",
+    expandCard: "展开",
+    collapseCard: "收起",
+    expandAll: "全部展开",
+    collapseAll: "全部收起",
     scrollToBottom: "回到底部",
     newMessages: "{count} 条新消息",
     attachments: "附件",
