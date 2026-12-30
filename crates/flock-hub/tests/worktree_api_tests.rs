@@ -284,6 +284,49 @@ async fn create_list_get_and_filter_worktrees_over_http() {
 }
 
 #[tokio::test]
+async fn list_keeps_filtered_store_order_when_one_checkout_changes_branch() {
+    let repo = repo();
+    let checkouts = tempfile::tempdir().unwrap();
+    let state = HubState::new(FlockStore::open_in_memory().unwrap());
+    let server = server(state.clone()).await;
+    for name in ["dirty", "switched", "clean", "excluded"] {
+        let room = (name != "excluded").then_some("selected");
+        let mut request = create_request(repo.path(), name, room);
+        request["path"] = json!(checkouts.path().join(name));
+        let (status, _) = post_json(&server, "/worktrees", vec![], request).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    fs::write(checkouts.path().join("dirty/README.md"), "local edits").unwrap();
+    git(
+        &checkouts.path().join("switched"),
+        &["switch", "-c", "other"],
+    );
+    let expected = state
+        .store
+        .list_worktrees(None, Some("selected"), None)
+        .unwrap();
+    let refresh = || get(&server, "/worktrees", vec![("room_id", "selected".into())]);
+    let (first, second) = tokio::join!(refresh(), refresh());
+    for (status, body) in [first, second] {
+        assert_eq!(status, StatusCode::OK);
+        let views = body["worktrees"].as_array().unwrap();
+        assert_eq!(views.len(), 3);
+        assert_eq!(views.len(), expected.len());
+        for (view, record) in views.iter().zip(&expected) {
+            assert_eq!(view["record"]["id"], record.id);
+            assert_ne!(record.name, "excluded");
+            assert_eq!(view["exists"], record.name != "switched");
+            assert_eq!(view["dirty"], record.name == "dirty");
+        }
+    }
+    fs::write(checkouts.path().join("clean/new.txt"), "new").unwrap();
+    let (status, body) = refresh().await;
+    assert_eq!(status, StatusCode::OK);
+    let clean = expected.iter().position(|r| r.name == "clean").unwrap();
+    assert_eq!(body["worktrees"][clean]["dirty"], true);
+}
+
+#[tokio::test]
 async fn federation_worktree_routes_are_rejected() {
     let repo = repo();
     let state = HubState::new(FlockStore::open_in_memory().unwrap());

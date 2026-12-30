@@ -300,15 +300,31 @@ fn copy_file(input: &mut File, output: &mut File) -> io::Result<Backend> {
     Ok(Backend::FallbackCopy)
 }
 
+impl WorktreeDiskUsage {
+    pub(crate) fn include(&mut self, child: Self) {
+        self.logical_bytes = self.logical_bytes.saturating_add(child.logical_bytes);
+        self.physical_bytes = self.physical_bytes.saturating_add(child.physical_bytes);
+        // Sparse savings are computed on totals, never summed across children.
+        self.estimated_saved_bytes = self.logical_bytes.saturating_sub(self.physical_bytes);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static MEASURED_DIRS: std::cell::RefCell<Vec<std::path::PathBuf>> = const {
+        std::cell::RefCell::new(Vec::new())
+    };
+}
+
 /// Measure the tree without descending through links or reading their targets.
 pub fn disk_usage(path: &Path) -> io::Result<WorktreeDiskUsage> {
     let meta = fs::symlink_metadata(path)?;
     let mut sum = WorktreeDiskUsage::default();
     if meta.is_dir() && !is_link_or_junction(&meta) {
+        #[cfg(test)]
+        MEASURED_DIRS.with_borrow_mut(|dirs| dirs.push(path.to_owned()));
         for item in fs::read_dir(path)? {
-            let child = disk_usage(&item?.path())?;
-            sum.logical_bytes = sum.logical_bytes.saturating_add(child.logical_bytes);
-            sum.physical_bytes = sum.physical_bytes.saturating_add(child.physical_bytes);
+            sum.include(disk_usage(&item?.path())?);
         }
     } else {
         sum.logical_bytes = meta.len();
@@ -321,8 +337,8 @@ pub fn disk_usage(path: &Path) -> io::Result<WorktreeDiskUsage> {
         {
             sum.physical_bytes = meta.len();
         }
+        sum.estimated_saved_bytes = sum.logical_bytes.saturating_sub(sum.physical_bytes);
     }
-    sum.estimated_saved_bytes = sum.logical_bytes.saturating_sub(sum.physical_bytes);
     Ok(sum)
 }
 
