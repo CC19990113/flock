@@ -847,8 +847,13 @@
   width: 100% !important;
 }
 
-/* Native macOS momentum scrolling on primary timeline & sidebar containers (zero passive:false wheel blockers). */
-[data-room-timeline],
+/* Native macOS momentum scrolling on primary timeline & sidebar containers (zero passive:false wheel blockers).
+ * Override use-stick-to-bottom's inline `scrollbar-gutter: stable both-edges` so AI cards stay 0px flush with Composer. */
+[data-room-timeline] {
+  -webkit-overflow-scrolling: touch;
+  scrollbar-gutter: auto !important;
+}
+
 [data-sidebar-scroll] {
   -webkit-overflow-scrolling: touch;
 }
