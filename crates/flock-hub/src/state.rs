@@ -1,44 +1,25 @@
 use crate::federation::FederationManager;
 use crate::inbox::HubInbox;
 use crate::mcp_hub::McpHubRuntime;
+#[cfg(not(feature = "bundled-adapters"))]
+pub use crate::plugins::antigravity::AntigravityRuntimeAdapter;
 pub use crate::ws::{AdapterHandle, RpcResult, WsAdapterBus};
+#[cfg(feature = "bundled-adapters")]
+pub use flock_adapter_antigravity::AntigravityRuntimeAdapter;
+#[cfg(feature = "bundled-adapters")]
 use flock_adapter_antigravity::{
     AntigravityAssetProvider, AntigravityInstallerAdapter, AntigravityLayout,
-    AntigravityRuntimeAdapter, AntigravitySessionScanner,
+    AntigravitySessionScanner,
 };
-use flock_adapter_claude::{
-    ClaudeAssetProvider, ClaudeInstallerAdapter, ClaudeLayout, ClaudeRuntimeAdapter,
-    ClaudeSessionScanner,
-};
-use flock_adapter_codebuddy::{
-    CodeBuddyAssetProvider, CodeBuddyInstallerAdapter, CodeBuddyLayout, CodeBuddyRuntimeAdapter,
-    CodeBuddySessionScanner, CodeBuddyVariant,
-};
-use flock_adapter_codex::{
-    CodexAssetProvider, CodexInstallerAdapter, CodexLayout, CodexRuntimeAdapter,
-    CodexSessionScanner,
-};
-use flock_adapter_dsh::{
-    DshAssetProvider, DshInstallerAdapter, DshLayout, DshRuntimeAdapter, DshSessionScanner,
-};
-use flock_adapter_grok::{
-    GrokAssetProvider, GrokInstallerAdapter, GrokLayout, GrokRuntimeAdapter, GrokSessionScanner,
-};
-use flock_adapter_kimi::{
-    KimiAssetProvider, KimiInstallerAdapter, KimiLayout, KimiRuntimeAdapter, KimiSessionScanner,
-};
-use flock_adapter_pi::{
-    PiAssetProvider, PiInstallerAdapter, PiLayout, PiRuntimeAdapter, PiSessionScanner,
-};
-use flock_adapter_qoder::{
-    QoderAssetProvider, QoderInstallerAdapter, QoderLayout, QoderRuntimeAdapter,
-    QoderSessionScanner,
-};
-use flock_adapter_zcode::{
-    ZCodeAssetProvider, ZCodeInstallerAdapter, ZCodeLayout, ZCodeRuntimeAdapter,
-    ZCodeSessionScanner,
-};
-use flock_assets::{AssetPaths, HarnessAssetProvider};
+use flock_assets::AssetPaths;
+#[cfg(feature = "bundled-adapters")]
+mod bundled;
+#[cfg(not(feature = "bundled-adapters"))]
+pub use crate::plugins::{default_installer_registry, new_sessiongraph_engine};
+#[cfg(feature = "bundled-adapters")]
+use bundled::isolated_test_sessiongraph;
+#[cfg(feature = "bundled-adapters")]
+pub use bundled::{default_installer_registry, new_sessiongraph_engine};
 use flock_core::{
     ApplyResult, CommandLogEntry, DEFAULT_IDLE_SLEEP_MINUTES, DispatchPreference, DoctorReport,
     FlockError, HarnessDetection, HarnessKind, HarnessRuntimeAdapter, HarnessTarget, InboundMode,
@@ -48,11 +29,13 @@ use flock_core::{
     command_log_db_path, daemon_log_path, now_unix_ms, now_unix_secs, sessiongraph_config_path,
     sessiongraph_db_path,
 };
-use flock_installer::{InstallerAdapterRegistry, InstallerPaths};
+#[cfg(feature = "bundled-adapters")]
+use flock_installer::InstallerAdapterRegistry;
+use flock_installer::InstallerPaths;
 use flock_sessiongraph::{
     DiscoveredSession, DiscoveredWorkspace, IndexProgress, IndexReport, IndexRequest,
-    LocalEmbedder, ParseLimits, ParsedSession, SessionGraphConfig, SessionGraphEngine,
-    ScanOutcome, SessionGraphQuery, SessionSourceScanner,
+    LocalEmbedder, ParseLimits, ParsedSession, ScanOutcome, SessionGraphConfig, SessionGraphEngine,
+    SessionGraphQuery, SessionSourceScanner,
 };
 use flock_store::{CommandLogStore, FlockStore};
 use serde_json::Value;
@@ -88,26 +71,6 @@ pub trait HarnessManager: Send + Sync {
     fn apply(&self, target: HarnessTarget, dry_run: bool) -> Result<ApplyResult>;
     fn rollback(&self, target: HarnessTarget, dry_run: bool) -> Result<ApplyResult>;
     fn doctor(&self) -> Result<DoctorReport>;
-}
-
-/// Builds the default [`InstallerAdapterRegistry`] with built-in adapters plus the
-/// first-class Antigravity, DSH, Codex, Claude, Grok Build, CodeBuddy CN, ZCode, Qoder,
-/// Kimi Code, and Pi installer adapters.
-pub fn default_installer_registry() -> InstallerAdapterRegistry {
-    let mut registry = InstallerAdapterRegistry::with_builtins();
-    registry.register(Box::new(AntigravityInstallerAdapter::new()));
-    registry.register(Box::new(DshInstallerAdapter::new()));
-    registry.register(Box::new(CodexInstallerAdapter::new()));
-    registry.register(Box::new(ClaudeInstallerAdapter::new()));
-    registry.register(Box::new(GrokInstallerAdapter::new()));
-    for adapter in CodeBuddyInstallerAdapter::all() {
-        registry.register(Box::new(adapter));
-    }
-    registry.register(Box::new(ZCodeInstallerAdapter::new()));
-    registry.register(Box::new(QoderInstallerAdapter::new()));
-    registry.register(Box::new(KimiInstallerAdapter::new()));
-    registry.register(Box::new(PiInstallerAdapter::new()));
-    registry
 }
 
 pub struct LiveHarnessManager;
@@ -164,15 +127,8 @@ pub struct HubState {
     pub ws_bus: Arc<WsAdapterBus>,
     pub runtime_adapters: HashMap<HarnessKind, Arc<dyn HarnessRuntimeAdapter>>,
     antigravity_adapter: Arc<AntigravityRuntimeAdapter>,
-    dsh_adapter: Arc<DshRuntimeAdapter>,
-    codex_adapter: Arc<CodexRuntimeAdapter>,
-    claude_adapter: Arc<ClaudeRuntimeAdapter>,
-    grok_adapter: Arc<GrokRuntimeAdapter>,
-    codebuddy_adapters: HashMap<CodeBuddyVariant, Arc<CodeBuddyRuntimeAdapter>>,
-    zcode_adapter: Arc<ZCodeRuntimeAdapter>,
-    qoder_adapter: Arc<QoderRuntimeAdapter>,
-    kimi_adapter: Arc<KimiRuntimeAdapter>,
-    pi_adapter: Arc<PiRuntimeAdapter>,
+    #[cfg(feature = "bundled-adapters")]
+    bundled: bundled::Bundled,
     pub queue_notify: Arc<Notify>,
     delivery_updates: Mutex<()>,
     pub goal_notify: Arc<Notify>,
@@ -218,188 +174,41 @@ pub struct HubState {
     pub ui_sub_notify: Arc<Notify>,
     sleep_transition_lock: tokio::sync::Mutex<()>,
     agy_reply_rx: std::sync::Mutex<
-        Option<
-            tokio::sync::mpsc::UnboundedReceiver<flock_adapter_antigravity::AntigravityTurnReply>,
-        >,
+        Option<tokio::sync::mpsc::UnboundedReceiver<flock_core::antigravity::AntigravityTurnReply>>,
     >,
 }
 
-/// Builds a [`SessionGraphEngine`] with first-class Antigravity, DSH, Codex, Claude, Grok Build,
-/// CodeBuddy CN, ZCode, Qoder, Kimi Code, and Pi scanners registered.
-///
-/// When `cfg` has any built-in source disabled (e.g. `SessionGraphConfig::isolated`), external
-/// adapter scanners are sandboxed to `<index_dir>/.{codex,claude,cursor,codebuddy,zcode,qoder,kimi-code,pi/agent}`
-/// so hermetic tests never scan the host's real home directories.
-pub fn new_sessiongraph_engine(cfg: SessionGraphConfig) -> Arc<SessionGraphEngine> {
-    let is_full_env_cfg = cfg.dsh_sessions_root.is_some()
-        && cfg.antigravity_root.is_some()
-        && cfg.flock_db_path.is_some();
-    let (
-        codex_scanner,
-        claude_scanner,
-        grok_scanner,
-        codebuddy_scanner,
-        zcode_scanner,
-        qoder_scanner,
-        kimi_scanner,
-        pi_scanner,
-    ) = if is_full_env_cfg {
-        (
-            CodexSessionScanner::new(),
-            ClaudeSessionScanner::new(),
-            GrokSessionScanner::new(),
-            CodeBuddySessionScanner::new(),
-            ZCodeSessionScanner::new(),
-            QoderSessionScanner::new(),
-            KimiSessionScanner::new(),
-            PiSessionScanner::new(),
-        )
-    } else {
-        let sandbox_root = cfg
-            .index_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| std::path::Path::new("."))
-            .to_path_buf();
-        (
-            CodexSessionScanner::with_layout(CodexLayout::from_roots(
-                sandbox_root.clone(),
-                sandbox_root.join(".codex"),
-            )),
-            ClaudeSessionScanner::with_layout(ClaudeLayout::from_roots(
-                sandbox_root.clone(),
-                sandbox_root.join(".claude"),
-            )),
-            GrokSessionScanner::with_layout(GrokLayout::from_roots(
-                sandbox_root.clone(),
-                sandbox_root.join(".cursor"),
-            )),
-            CodeBuddySessionScanner::with_layout(CodeBuddyLayout::from_roots(
-                sandbox_root.clone(),
-                sandbox_root.join(".codebuddy"),
-                sandbox_root.join(".codebuddycn"),
-            )),
-            ZCodeSessionScanner::with_layout(ZCodeLayout::from_roots(
-                sandbox_root.clone(),
-                sandbox_root.join(".zcode"),
-            )),
-            QoderSessionScanner::with_layout(QoderLayout::from_roots(
-                sandbox_root.clone(),
-                sandbox_root.join(".qoder"),
-            )),
-            KimiSessionScanner::with_layout(KimiLayout::from_roots(
-                sandbox_root.clone(),
-                sandbox_root.join(".kimi-code"),
-            )),
-            PiSessionScanner::with_layout(PiLayout::from_roots(
-                sandbox_root.clone(),
-                sandbox_root.join(".pi").join("agent"),
-            )),
-        )
-    };
-    let mut engine = SessionGraphEngine::new(cfg);
-    engine.replace_scanner(Box::new(AntigravitySessionScanner::new()));
-    engine.replace_scanner(Box::new(DshSessionScanner::new()));
-    engine.replace_scanner(Box::new(codex_scanner));
-    engine.replace_scanner(Box::new(claude_scanner));
-    engine.replace_scanner(Box::new(grok_scanner));
-    engine.replace_scanner(Box::new(codebuddy_scanner));
-    engine.replace_scanner(Box::new(zcode_scanner));
-    engine.replace_scanner(Box::new(qoder_scanner));
-    engine.replace_scanner(Box::new(kimi_scanner));
-    engine.replace_scanner(Box::new(pi_scanner));
-    Arc::new(engine)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn new_sessiongraph_engine_with_layouts(
-    cfg: SessionGraphConfig,
-    dsh_layout: DshLayout,
-    codex_layout: CodexLayout,
-    claude_layout: ClaudeLayout,
-    grok_layout: GrokLayout,
-    codebuddy_layout: CodeBuddyLayout,
-    zcode_layout: ZCodeLayout,
-    qoder_layout: QoderLayout,
-    kimi_layout: KimiLayout,
-    pi_layout: PiLayout,
-) -> Arc<SessionGraphEngine> {
-    let mut engine = SessionGraphEngine::new(cfg);
-    engine.replace_scanner(Box::new(AntigravitySessionScanner::new()));
-    engine.replace_scanner(Box::new(DshSessionScanner::with_layout(dsh_layout)));
-    engine.replace_scanner(Box::new(CodexSessionScanner::with_layout(codex_layout)));
-    engine.replace_scanner(Box::new(ClaudeSessionScanner::with_layout(claude_layout)));
-    engine.replace_scanner(Box::new(GrokSessionScanner::with_layout(grok_layout)));
-    engine.replace_scanner(Box::new(CodeBuddySessionScanner::with_layout(
-        codebuddy_layout,
-    )));
-    engine.replace_scanner(Box::new(ZCodeSessionScanner::with_layout(zcode_layout)));
-    engine.replace_scanner(Box::new(QoderSessionScanner::with_layout(qoder_layout)));
-    engine.replace_scanner(Box::new(KimiSessionScanner::with_layout(kimi_layout)));
-    engine.replace_scanner(Box::new(PiSessionScanner::with_layout(pi_layout)));
-    Arc::new(engine)
-}
-
+#[cfg(not(feature = "bundled-adapters"))]
 fn isolated_test_sessiongraph() -> Arc<SessionGraphEngine> {
-    let id = Uuid::new_v4();
-    let path = std::env::temp_dir().join(format!("flock-sg-test-{id}.db"));
-    let sandbox_home = std::env::temp_dir().join(format!("flock-sg-home-{id}"));
-    let dsh_layout = DshLayout::from_roots(sandbox_home.clone(), sandbox_home.join(".dsh"));
-    let codex_layout = CodexLayout::from_roots(sandbox_home.clone(), sandbox_home.join(".codex"));
-    let claude_layout =
-        ClaudeLayout::from_roots(sandbox_home.clone(), sandbox_home.join(".claude"));
-    let grok_layout = GrokLayout::from_roots(sandbox_home.clone(), sandbox_home.join(".cursor"));
-    let codebuddy_layout = CodeBuddyLayout::from_roots(
-        sandbox_home.clone(),
-        sandbox_home.join(".codebuddy"),
-        sandbox_home.join(".codebuddycn"),
-    );
-    let zcode_layout = ZCodeLayout::from_roots(sandbox_home.clone(), sandbox_home.join(".zcode"));
-    let qoder_layout = QoderLayout::from_roots(sandbox_home.clone(), sandbox_home.join(".qoder"));
-    let kimi_layout = KimiLayout::from_roots(sandbox_home.clone(), sandbox_home.join(".kimi-code"));
-    let pi_layout =
-        PiLayout::from_roots(sandbox_home.clone(), sandbox_home.join(".pi").join("agent"));
-    new_sessiongraph_engine_with_layouts(
-        SessionGraphConfig::isolated(path),
-        dsh_layout,
-        codex_layout,
-        claude_layout,
-        grok_layout,
-        codebuddy_layout,
-        zcode_layout,
-        qoder_layout,
-        kimi_layout,
-        pi_layout,
-    )
+    let path = std::env::temp_dir().join(format!("flock-sg-test-{}.db", Uuid::new_v4()));
+    new_sessiongraph_engine(SessionGraphConfig::isolated(path))
 }
 
 fn isolated_test_sg_config_path() -> PathBuf {
     std::env::temp_dir().join(format!("flock-sg-cfg-test-{}.json", Uuid::new_v4()))
 }
 
+/// Isolated test fixture with system executable discovery disabled.
+pub fn isolated_antigravity(_paths: &AssetPaths) -> AntigravityRuntimeAdapter {
+    #[cfg(feature = "bundled-adapters")]
+    return AntigravityRuntimeAdapter::with_layout(AntigravityLayout::from_installer_paths(
+        &_paths.installer,
+    ))
+    .without_system_agy_probe();
+    #[cfg(not(feature = "bundled-adapters"))]
+    AntigravityRuntimeAdapter::default()
+}
+
 fn isolated_test_asset_paths() -> AssetPaths {
     let root = std::env::temp_dir().join(format!("flock-assets-test-{}", Uuid::new_v4()));
     let home = root.join("home");
-    let mut paths = AssetPaths::for_sandbox(
+    AssetPaths::for_sandbox(
         home.clone(),
         home.join(".config").join("flock"),
         home.join(".dsh"),
         home.join(".gemini"),
         root.join("repo"),
     )
-    .with_provider(Arc::new(AntigravityAssetProvider::new()))
-    .with_provider(Arc::new(DshAssetProvider::new()))
-    .with_provider(Arc::new(CodexAssetProvider::new()))
-    .with_provider(Arc::new(ClaudeAssetProvider::new()))
-    .with_provider(Arc::new(GrokAssetProvider::new()))
-    .with_provider(Arc::new(ZCodeAssetProvider::new()))
-    .with_provider(Arc::new(QoderAssetProvider::new()))
-    .with_provider(Arc::new(KimiAssetProvider::new()))
-    .with_provider(Arc::new(PiAssetProvider::new()));
-    for provider in CodeBuddyAssetProvider::all() {
-        paths.register_provider(Arc::new(provider));
-    }
-    paths
 }
 
 /// Keep direct federation/MCP writers serialized with cancellable Hub jobs.
@@ -778,9 +587,7 @@ impl HubState {
         admin_token: Option<String>,
     ) -> Arc<Self> {
         let asset_paths = isolated_test_asset_paths();
-        let agy_layout = AntigravityLayout::from_installer_paths(&asset_paths.installer);
-        let agy_adapter =
-            AntigravityRuntimeAdapter::with_layout(agy_layout).without_system_agy_probe();
+        let agy_adapter = isolated_antigravity(&asset_paths);
         Self::with_all_options_and_tokens(
             store,
             auth_token,
@@ -833,49 +640,17 @@ impl HubState {
     ) -> Arc<Self> {
         let mut cfg = SessionGraphConfig::with_index_path(sessiongraph_db_path());
         cfg.num_threads = 2;
-        let dsh_layout = DshLayout::from_env();
-        let codex_layout = CodexLayout::from_env();
-        let claude_layout = ClaudeLayout::from_env();
-        let grok_layout = GrokLayout::from_env();
-        let codebuddy_layout = CodeBuddyLayout::from_env();
-        let zcode_layout = ZCodeLayout::from_env();
-        let qoder_layout = QoderLayout::from_env();
-        let kimi_layout = KimiLayout::from_env();
-        let pi_layout = PiLayout::from_env();
-        let mut asset_paths = AssetPaths::from_env()
-            .with_provider(Arc::new(AntigravityAssetProvider::new()))
-            .with_provider(Arc::new(DshAssetProvider::new()))
-            .with_provider(Arc::new(CodexAssetProvider::new()))
-            .with_provider(Arc::new(ClaudeAssetProvider::new()))
-            .with_provider(Arc::new(GrokAssetProvider::new()))
-            .with_provider(Arc::new(ZCodeAssetProvider::new()))
-            .with_provider(Arc::new(QoderAssetProvider::new()))
-            .with_provider(Arc::new(KimiAssetProvider::new()))
-            .with_provider(Arc::new(PiAssetProvider::new()));
-        for provider in CodeBuddyAssetProvider::all() {
-            asset_paths.register_provider(Arc::new(provider));
-        }
+        let asset_paths = AssetPaths::from_env();
         Self::with_all_options_internal(
             store,
             auth_token,
             admin_token,
             3_000,
-            new_sessiongraph_engine_with_layouts(
-                cfg,
-                dsh_layout,
-                codex_layout,
-                claude_layout,
-                grok_layout,
-                codebuddy_layout,
-                zcode_layout,
-                qoder_layout,
-                kimi_layout,
-                pi_layout,
-            ),
+            new_sessiongraph_engine(cfg),
             sessiongraph_config_path(),
             Arc::new(LiveHarnessManager),
             asset_paths,
-            AntigravityRuntimeAdapter::new(),
+            AntigravityRuntimeAdapter::default(),
             CommandLogStore::open_at_lazy(command_log_db_path()),
             daemon_log_path(),
         )
@@ -906,9 +681,7 @@ impl HubState {
         harness_manager: Arc<dyn HarnessManager>,
         asset_paths: AssetPaths,
     ) -> Arc<Self> {
-        let agy_layout = AntigravityLayout::from_installer_paths(&asset_paths.installer);
-        let agy_adapter =
-            AntigravityRuntimeAdapter::with_layout(agy_layout).without_system_agy_probe();
+        let agy_adapter = isolated_antigravity(&asset_paths);
         Self::with_all_options_and_adapter(
             store,
             auth_token,
@@ -986,38 +759,10 @@ impl HubState {
         command_log_store: CommandLogStore,
         daemon_log_path: PathBuf,
     ) -> Arc<Self> {
-        if asset_paths.provider_for("antigravity").is_none() {
-            asset_paths.register_provider(Arc::new(AntigravityAssetProvider::new()));
-        }
-        if asset_paths.provider_for("dsh").is_none() {
-            asset_paths.register_provider(Arc::new(DshAssetProvider::new()));
-        }
-        if asset_paths.provider_for("chatgpt").is_none() {
-            asset_paths.register_provider(Arc::new(CodexAssetProvider::new()));
-        }
-        if asset_paths.provider_for("claude").is_none() {
-            asset_paths.register_provider(Arc::new(ClaudeAssetProvider::new()));
-        }
-        if asset_paths.provider_for("grok").is_none() {
-            asset_paths.register_provider(Arc::new(GrokAssetProvider::new()));
-        }
-        if asset_paths.provider_for("zcode").is_none() {
-            asset_paths.register_provider(Arc::new(ZCodeAssetProvider::new()));
-        }
-        if asset_paths.provider_for("qoder").is_none() {
-            asset_paths.register_provider(Arc::new(QoderAssetProvider::new()));
-        }
-        if asset_paths.provider_for("kimi").is_none() {
-            asset_paths.register_provider(Arc::new(KimiAssetProvider::new()));
-        }
-        if asset_paths.provider_for("pi").is_none() {
-            asset_paths.register_provider(Arc::new(PiAssetProvider::new()));
-        }
-        for provider in CodeBuddyAssetProvider::all() {
-            if asset_paths.provider_for(provider.peer_id()).is_none() {
-                asset_paths.register_provider(Arc::new(provider));
-            }
-        }
+        #[cfg(feature = "bundled-adapters")]
+        bundled::assets(&mut asset_paths);
+        #[cfg(not(feature = "bundled-adapters"))]
+        asset_paths.use_registered_providers_only();
         let (ui_tx, _) = broadcast::channel(512);
         let http_client = reqwest::Client::new();
         let queue_notify = Arc::new(Notify::new());
@@ -1025,161 +770,53 @@ impl HubState {
         let hub_inbox = Arc::new(HubInbox::new());
         let ws_bus = Arc::new(WsAdapterBus::new());
         let (agy_reply_tx, agy_reply_rx) = tokio::sync::mpsc::unbounded_channel();
+        #[cfg(feature = "bundled-adapters")]
         let antigravity_adapter = Arc::new(
             agy_adapter
                 .with_store(store.clone())
                 .with_ui_tx(ui_tx.clone())
-                .with_turn_reply_tx(agy_reply_tx)
+                .with_turn_reply_tx(agy_reply_tx.clone())
                 .with_queue_notify(Arc::clone(&queue_notify))
                 .with_http_client(http_client.clone()),
         );
-        let dsh_layout = DshLayout::from_roots(
-            asset_paths.installer.home_dir.clone(),
-            asset_paths.installer.dsh_home.clone(),
-        );
-        let dsh_adapter = Arc::new(
-            DshRuntimeAdapter::new(
-                dsh_layout,
-                Arc::clone(&ws_bus) as Arc<dyn WsAdapterTransport>,
-            )
-            .with_store(store.clone())
-            .with_ui_tx(ui_tx.clone())
-            .with_queue_notify(Arc::clone(&queue_notify)),
-        );
         let approval_broker = Arc::new(crate::approvals::ApprovalBroker::new());
-        let codex_layout = CodexLayout::from_installer_paths(&asset_paths.installer);
-        let mut codex_builder = CodexRuntimeAdapter::new()
-            .with_layout(codex_layout)
-            .with_store(store.clone())
-            .with_ui_tx(ui_tx.clone())
-            .with_queue_notify(Arc::clone(&queue_notify))
-            .with_interactive_approval(crate::approvals::build_codex_interactive_callback(
-                Arc::clone(&approval_broker),
-                store.clone(),
-                ui_tx.clone(),
-            ));
-        if asset_paths.installer.path_env.is_none() {
-            codex_builder = codex_builder.with_binary_override(None, false);
-        }
-        let codex_adapter = Arc::new(codex_builder);
-        let claude_layout = ClaudeLayout::from_installer_paths(&asset_paths.installer);
-        let mut claude_builder = ClaudeRuntimeAdapter::new()
-            .with_layout(claude_layout)
-            .with_store(store.clone())
-            .with_ui_tx(ui_tx.clone())
-            .with_queue_notify(Arc::clone(&queue_notify));
-        if asset_paths.installer.path_env.is_none() {
-            claude_builder = claude_builder.with_binary_override(None, false);
-        }
-        let claude_adapter = Arc::new(claude_builder);
-        let grok_layout = GrokLayout::from_installer_paths(&asset_paths.installer);
-        let mut grok_builder = GrokRuntimeAdapter::new()
-            .with_layout(grok_layout)
-            .with_store(store.clone())
-            .with_ui_tx(ui_tx.clone())
-            .with_queue_notify(Arc::clone(&queue_notify));
-        if asset_paths.installer.path_env.is_none() {
-            grok_builder = grok_builder.with_binary_override(None, false);
-        }
-        let grok_adapter = Arc::new(grok_builder);
         let mut runtime_adapters: HashMap<HarnessKind, Arc<dyn HarnessRuntimeAdapter>> =
             HashMap::new();
+        #[cfg(feature = "bundled-adapters")]
         runtime_adapters.insert(
             antigravity_adapter.kind(),
             Arc::clone(&antigravity_adapter) as Arc<dyn HarnessRuntimeAdapter>,
         );
-        runtime_adapters.insert(
-            dsh_adapter.kind(),
-            Arc::clone(&dsh_adapter) as Arc<dyn HarnessRuntimeAdapter>,
+        #[cfg(feature = "bundled-adapters")]
+        let bundled = bundled::runtimes(
+            &asset_paths,
+            &store,
+            &ws_bus,
+            &ui_tx,
+            &queue_notify,
+            &approval_broker,
+            &mut runtime_adapters,
         );
-        runtime_adapters.insert(
-            codex_adapter.kind(),
-            Arc::clone(&codex_adapter) as Arc<dyn HarnessRuntimeAdapter>,
-        );
-        runtime_adapters.insert(
-            claude_adapter.kind(),
-            Arc::clone(&claude_adapter) as Arc<dyn HarnessRuntimeAdapter>,
-        );
-        runtime_adapters.insert(
-            grok_adapter.kind(),
-            Arc::clone(&grok_adapter) as Arc<dyn HarnessRuntimeAdapter>,
-        );
-        let mut codebuddy_adapters: HashMap<CodeBuddyVariant, Arc<CodeBuddyRuntimeAdapter>> =
-            HashMap::new();
-        for variant in CodeBuddyVariant::ALL {
-            let cb_layout = CodeBuddyLayout::from_installer_paths(&asset_paths.installer);
-            let mut cb_builder = CodeBuddyRuntimeAdapter::new(variant)
-                .with_layout(cb_layout)
-                .with_flock_home(asset_paths.installer.flock_home.clone())
-                .with_store(store.clone())
-                .with_ui_tx(ui_tx.clone())
-                .with_queue_notify(Arc::clone(&queue_notify));
-            if asset_paths.installer.path_env.is_none() {
-                cb_builder = cb_builder.with_binary_override(None, false);
-            }
-            let cb_adapter = Arc::new(cb_builder);
-            runtime_adapters.insert(
-                cb_adapter.kind(),
-                Arc::clone(&cb_adapter) as Arc<dyn HarnessRuntimeAdapter>,
-            );
-            codebuddy_adapters.insert(variant, cb_adapter);
-        }
-        let zcode_layout = ZCodeLayout::from_installer_paths(&asset_paths.installer);
-        let mut zcode_builder = ZCodeRuntimeAdapter::new()
-            .with_layout(zcode_layout)
-            .with_store(store.clone())
-            .with_ui_tx(ui_tx.clone())
-            .with_queue_notify(Arc::clone(&queue_notify));
-        if asset_paths.installer.path_env.is_none() {
-            zcode_builder = zcode_builder.with_binary_override(None, false);
-        }
-        let zcode_adapter = Arc::new(zcode_builder);
-        runtime_adapters.insert(
-            zcode_adapter.kind(),
-            Arc::clone(&zcode_adapter) as Arc<dyn HarnessRuntimeAdapter>,
-        );
-        let qoder_layout = QoderLayout::from_installer_paths(&asset_paths.installer);
-        let mut qoder_builder = QoderRuntimeAdapter::new()
-            .with_layout(qoder_layout)
-            .with_store(store.clone())
-            .with_ui_tx(ui_tx.clone())
-            .with_queue_notify(Arc::clone(&queue_notify));
-        if asset_paths.installer.path_env.is_none() {
-            qoder_builder = qoder_builder.with_binary_override(None, false);
-        }
-        let qoder_adapter = Arc::new(qoder_builder);
-        runtime_adapters.insert(
-            qoder_adapter.kind(),
-            Arc::clone(&qoder_adapter) as Arc<dyn HarnessRuntimeAdapter>,
-        );
-        let kimi_layout = KimiLayout::from_installer_paths(&asset_paths.installer);
-        let mut kimi_builder = KimiRuntimeAdapter::new()
-            .with_layout(kimi_layout)
-            .with_store(store.clone())
-            .with_ui_tx(ui_tx.clone())
-            .with_queue_notify(Arc::clone(&queue_notify));
-        if asset_paths.installer.path_env.is_none() {
-            kimi_builder = kimi_builder.with_binary_override(None, false);
-        }
-        let kimi_adapter = Arc::new(kimi_builder);
-        runtime_adapters.insert(
-            kimi_adapter.kind(),
-            Arc::clone(&kimi_adapter) as Arc<dyn HarnessRuntimeAdapter>,
-        );
-        let pi_layout = PiLayout::from_installer_paths(&asset_paths.installer);
-        let mut pi_builder = PiRuntimeAdapter::new()
-            .with_layout(pi_layout)
-            .with_store(store.clone())
-            .with_ui_tx(ui_tx.clone())
-            .with_queue_notify(Arc::clone(&queue_notify));
-        if asset_paths.installer.path_env.is_none() {
-            pi_builder = pi_builder.with_binary_override(None, false);
-        }
-        let pi_adapter = Arc::new(pi_builder);
-        runtime_adapters.insert(
-            pi_adapter.kind(),
-            Arc::clone(&pi_adapter) as Arc<dyn HarnessRuntimeAdapter>,
-        );
+        #[cfg(not(feature = "bundled-adapters"))]
+        let antigravity_adapter = Arc::new(if asset_paths.installer.path_env.is_some() {
+            crate::plugins::load(
+                &mut asset_paths,
+                crate::plugins::Hooks {
+                    ws: ws_bus.clone(),
+                    approval: crate::approvals::build_codex_interactive_callback(
+                        approval_broker.clone(),
+                        store.clone(),
+                        ui_tx.clone(),
+                    ),
+                    events: ui_tx.clone(),
+                    notify: queue_notify.clone(),
+                    turns: agy_reply_tx,
+                },
+                &mut runtime_adapters,
+            )
+        } else {
+            agy_adapter
+        });
         let mcp_hub = McpHubRuntime::new(asset_paths.clone(), http_client.clone());
         let federation =
             FederationManager::new(asset_paths.installer.flock_home.join("federation.json"));
@@ -1202,15 +839,8 @@ impl HubState {
             ws_bus,
             runtime_adapters,
             antigravity_adapter,
-            dsh_adapter,
-            codex_adapter,
-            claude_adapter,
-            grok_adapter,
-            codebuddy_adapters,
-            zcode_adapter,
-            qoder_adapter,
-            kimi_adapter,
-            pi_adapter,
+            #[cfg(feature = "bundled-adapters")]
+            bundled,
             queue_notify,
             delivery_updates: Mutex::new(()),
             goal_notify,
@@ -1346,54 +976,6 @@ impl HubState {
     /// Direct accessor for the daemon-wide pull-inbox & room long-poll [`HubInbox`].
     pub fn hub_inbox(&self) -> Arc<HubInbox> {
         Arc::clone(&self.hub_inbox)
-    }
-
-    /// Direct accessor for the registered [`DshRuntimeAdapter`].
-    pub fn dsh_adapter(&self) -> Arc<DshRuntimeAdapter> {
-        Arc::clone(&self.dsh_adapter)
-    }
-
-    /// Direct accessor for the registered [`CodexRuntimeAdapter`].
-    pub fn codex_adapter(&self) -> Arc<CodexRuntimeAdapter> {
-        Arc::clone(&self.codex_adapter)
-    }
-
-    /// Direct accessor for the registered [`ClaudeRuntimeAdapter`].
-    pub fn claude_adapter(&self) -> Arc<ClaudeRuntimeAdapter> {
-        Arc::clone(&self.claude_adapter)
-    }
-
-    /// Direct accessor for the registered [`GrokRuntimeAdapter`].
-    pub fn grok_adapter(&self) -> Arc<GrokRuntimeAdapter> {
-        Arc::clone(&self.grok_adapter)
-    }
-
-    /// Direct accessor for a registered [`CodeBuddyRuntimeAdapter`] variant.
-    pub fn codebuddy_adapter(
-        &self,
-        variant: CodeBuddyVariant,
-    ) -> Option<Arc<CodeBuddyRuntimeAdapter>> {
-        self.codebuddy_adapters.get(&variant).cloned()
-    }
-
-    /// Direct accessor for the registered [`ZCodeRuntimeAdapter`].
-    pub fn zcode_adapter(&self) -> Arc<ZCodeRuntimeAdapter> {
-        Arc::clone(&self.zcode_adapter)
-    }
-
-    /// Direct accessor for the registered [`QoderRuntimeAdapter`].
-    pub fn qoder_adapter(&self) -> Arc<QoderRuntimeAdapter> {
-        Arc::clone(&self.qoder_adapter)
-    }
-
-    /// Direct accessor for the registered [`KimiRuntimeAdapter`].
-    pub fn kimi_adapter(&self) -> Arc<KimiRuntimeAdapter> {
-        Arc::clone(&self.kimi_adapter)
-    }
-
-    /// Direct accessor for the registered [`PiRuntimeAdapter`].
-    pub fn pi_adapter(&self) -> Arc<PiRuntimeAdapter> {
-        Arc::clone(&self.pi_adapter)
     }
 
     fn registered_sessiongraph_sources(&self) -> HashSet<&'static str> {
@@ -1864,6 +1446,10 @@ impl HubState {
         } else if peer.harness_kind == HarnessKind::DshDesktop {
             InboundMode::PushGui
         } else if peer.harness_kind == HarnessKind::Antigravity {
+            #[cfg(not(feature = "bundled-adapters"))]
+            let gui_live = peer.permissions.dispatch_preference == DispatchPreference::AppOnly
+                || self.antigravity_adapter.gui_live().await;
+            #[cfg(feature = "bundled-adapters")]
             let gui_live = peer.permissions.dispatch_preference == DispatchPreference::AppOnly
                 || self.antigravity_adapter.registry().has_ls_entry().await
                 || self
@@ -2731,10 +2317,18 @@ pub(crate) mod sessiongraph_tests {
         assert_eq!(indexed.issues[0].path, root.join("locked"));
 
         // Only the second real run has a prior snapshot.
-        assert!(engine.index(IndexRequest::default()).unwrap().failed.is_empty());
+        assert!(
+            engine
+                .index(IndexRequest::default())
+                .unwrap()
+                .failed
+                .is_empty()
+        );
         let progress = Mutex::new(Vec::new());
         engine
-            .index_with_progress(IndexRequest::default(), |p| progress.lock().unwrap().push(p))
+            .index_with_progress(IndexRequest::default(), |p| {
+                progress.lock().unwrap().push(p)
+            })
             .unwrap();
         let events = progress.into_inner().unwrap();
         let last = events.last().unwrap();

@@ -25,7 +25,7 @@ const MAX_TOOL_FIELD_CHARS: usize = 256;
 const DEFAULT_MAX_WORK_STEPS: usize = 100;
 const TIME_MATCH_WINDOW_MS: i64 = 10 * 60 * 1_000;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct WorkRecordRequest {
     pub source: Option<String>,
     pub session_id: String,

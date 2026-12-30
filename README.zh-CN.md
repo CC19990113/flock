@@ -118,7 +118,7 @@ flowchart LR
 
 ---
 
-## 支持的接入端（9 端 / 10 源）
+## 支持的接入端（10 端 / 11 源）
 
 | 接入端 | `peer_id` / 默认别名 | 运行形态与原端跳转 | SessionGraph 源 |
 | --- | --- | --- | --- |
@@ -131,6 +131,7 @@ flowchart LR
 | **ZCode** | `zcode` / `zc` | `ZCode.app` + 无头 `zcode` / 内置 `glm/zcode.cjs`（`zcode://`） | `zcode`（只读 `db.sqlite`，过滤内部消息） |
 | **Qoder** | `qoder` / `qodercli` | `Qoder.app` / `QoderCN.app` + 无头 `qoder -p`（`qoder://`） | `qoder`（`projects/*/sessions/*.jsonl`） |
 | **Kimi Code** | `kimi` / `kimi-code` | 无头 `kimi --prompt` 流式入站 + `Kimi Code.app` 唤起 | `kimi`（`wire.jsonl`，过滤 `<system-reminder>`） |
+| **Pi** | `pi` | 无头 `pi -p --mode json` 流式入站 | `pi`（JSONL v3） |
 
 > **能力边界说明**：
 > - `ChatGPT.app`、`Claude.app`、`Grok Build.app` 与 `ZCode.app` 未开放外部 GUI 提示词提交协议：**App 内直接外呼**、**打开原端优先深链跳回 App**、**入站协作统一走共享会话目录的无头 CLI**（设为 `仅 App` 时明确提示不支持窗口注入）。
@@ -200,6 +201,8 @@ flock self-update                            # 原地升级独立 CLI
 ---
 
 ## CLI 快速上手
+
+本分支的源码构建支持按需安装。先安装需要的适配器，运行 `flock adapters list` 检查状态，再执行 `flock init`。当前仅提供本地预览包，详见 [单独安装 Pi、升级和回退](./packages/flock-adapters/README.md)。
 
 ```bash
 # 1. 一键初始化（扫描接入并启动服务）、打开 Web 控制台与跨平台服务管理

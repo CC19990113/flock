@@ -4347,3 +4347,24 @@ mod tests {
         assert_eq!(write::read_schema_version(&conn), Some(4));
     }
 }
+
+
+// Validated labels refer to local constants, never to the input buffer.
+type ScannerLabel = &'static str;
+fn wire_kind<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<&'static str, D::Error> {
+    let value = String::deserialize(d)?;
+    ["user", "assistant", "tool", "tool_result", "title", "thinking", "system", "tool_call"]
+        .into_iter()
+        .find(|item| *item == value)
+        .ok_or_else(|| serde::de::Error::custom("unknown scanner kind"))
+}
+
+
+// Keep the scanner's static vocabulary bounded when reading plugin results.
+fn wire_source<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<&'static str, D::Error> {
+    let value = String::deserialize(d)?;
+    ["antigravity", "dsh", "chatgpt", "claude", "codebuddy", "grok", "zcode", "qoder", "kimi", "pi", "flock_rooms"]
+        .into_iter()
+        .find(|item| *item == value)
+        .ok_or_else(|| serde::de::Error::custom("unknown scanner source"))
+}

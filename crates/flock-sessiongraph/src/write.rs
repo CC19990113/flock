@@ -284,7 +284,7 @@ pub const SCHEMA_STATEMENTS: &[&str] = &[
 ];
 
 /// Metadata for one source, keyed by its normalized identity.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ExistingSession {
     pub id: String,
     pub source: String,

@@ -73,10 +73,7 @@ impl Node {
             ..Default::default()
         };
         flock_core::save_federation_config(&home.join("federation.json"), &cfg).unwrap();
-        let layout =
-            flock_adapter_antigravity::AntigravityLayout::from_installer_paths(&paths.installer);
-        let adapter = flock_adapter_antigravity::AntigravityRuntimeAdapter::with_layout(layout)
-            .without_system_agy_probe();
+        let adapter = flock_hub::state::isolated_antigravity(&paths);
         let mut config = SessionGraphConfig::isolated(root.join("graph.db"));
         config.flock_db_path = Some(home.join("flock.db"));
         config.num_threads = 1;

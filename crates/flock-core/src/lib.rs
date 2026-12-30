@@ -1,3 +1,4 @@
+pub mod antigravity;
 pub mod adapter;
 pub mod command_log;
 mod database;

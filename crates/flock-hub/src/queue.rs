@@ -290,7 +290,7 @@ async fn validate_and_enqueue_inner(
         })?;
         if target_peer.harness_kind == flock_core::HarnessKind::Antigravity
             && let SessionStrategy::Existing { session_id, .. } = &target.session_strategy
-            && !flock_adapter_antigravity::validate_session_id(session_id)
+            && !flock_core::antigravity::validate_session_id(session_id)
         {
             return Err(FlockError::InvalidRequest(
                 "Invalid Antigravity session ID".into(),
@@ -1491,6 +1491,10 @@ pub(crate) async fn describe_wait_reason(
         return format!("session_busy: target session on '{}' is not idle", peer.id);
     }
     if !state.ws_bus.is_connected(&peer.id).await {
+        #[cfg(not(feature = "bundled-adapters"))]
+        if let Some(hint) = crate::plugins::missing_hint(peer.harness_kind) {
+            return hint;
+        }
         return format!(
             "peer_offline: adapter WebSocket for '{}' is disconnected",
             peer.id
@@ -2648,7 +2652,11 @@ fn can_retry_dispatch(error: &FlockError) -> bool {
     };
     // A lost acknowledgement after pickup is not a failed send. Reissuing it
     // with a fresh command ID could submit the same prompt twice.
-    if reason == flock_adapter_antigravity::runtime::SIDECAR_DELIVERY_UNCERTAIN {
+    if reason == flock_core::antigravity::SIDECAR_DELIVERY_UNCERTAIN {
+        return false;
+    }
+    #[cfg(not(feature = "bundled-adapters"))]
+    if reason == crate::plugins::DISPATCH_UNCERTAIN {
         return false;
     }
     // The adapter appends its tag after the upstream message. Only read fields
@@ -2934,7 +2942,7 @@ mod tests {
 
     #[test]
     fn sidecar_unknown_status_is_terminal_for_automatic_retries() {
-        let reason = flock_adapter_antigravity::runtime::SIDECAR_DELIVERY_UNCERTAIN;
+        let reason = flock_core::antigravity::SIDECAR_DELIVERY_UNCERTAIN;
         assert!(!can_retry_dispatch(&FlockError::Internal(reason.into())));
         assert!(can_retry_dispatch(&FlockError::Internal(
             "before pickup".into()

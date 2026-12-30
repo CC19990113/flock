@@ -3525,8 +3525,12 @@ fn format_wait_messages(messages: &[flock_core::ChatMessage]) -> Vec<Value> {
 
 async fn resolve_latest_antigravity_session(
     state: &HubState,
-    adapter: &flock_adapter_antigravity::AntigravityRuntimeAdapter,
+    adapter: &crate::state::AntigravityRuntimeAdapter,
 ) -> Option<String> {
+    #[cfg(not(feature = "bundled-adapters"))]
+    if let Some(id) = adapter.latest().await { return Some(id); }
+    #[cfg(feature = "bundled-adapters")]
+    {
     let mut live = adapter.registry().all_live_sessions().await;
     if !live.is_empty() {
         live.sort_by(|a, b| {
@@ -3538,6 +3542,7 @@ async fn resolve_latest_antigravity_session(
     }
     if let Some(entry) = adapter.registry().any_ls_entry().await {
         return Some(entry.conversation_id);
+    }
     }
     if let Ok(mut stored) = state.store.list_sessions(Some("antigravity"))
         && !stored.is_empty()
@@ -4934,9 +4939,7 @@ srv.shutdown()
             dir.join("gemini"),
             dir.join("repo"),
         );
-        let agy_layout = flock_adapter_antigravity::AntigravityLayout::from_installer_paths(
-            &asset_paths.installer,
-        );
+        let agy_adapter = crate::state::isolated_antigravity(&asset_paths);
         HubState::with_all_options_and_adapter(
             flock_store::FlockStore::open_in_memory().unwrap(),
             None,
@@ -4944,8 +4947,7 @@ srv.shutdown()
             dir.join("sessiongraph.json"),
             Arc::new(crate::LiveHarnessManager),
             asset_paths,
-            flock_adapter_antigravity::AntigravityRuntimeAdapter::with_layout(agy_layout)
-                .without_system_agy_probe(),
+            agy_adapter,
         )
     }
 

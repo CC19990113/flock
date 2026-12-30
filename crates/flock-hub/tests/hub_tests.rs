@@ -1,5 +1,6 @@
+#[cfg(feature = "bundled-adapters")]
+use axum::extract::State as AxumState;
 use axum::{
-    extract::State as AxumState,
     routing::post,
     Json, Router,
 };
@@ -760,6 +761,7 @@ async fn test_mcp_streamable_http_five_tools() {
 }
 
 #[tokio::test]
+#[cfg(feature = "bundled-adapters")]
 async fn test_antigravity_register_env_wait_inbox_and_zero_interference_ls() {
     let (addr, state, dir) = start_test_hub().await;
     let mut agy = state.store.get_peer("antigravity").unwrap().unwrap();
@@ -3153,6 +3155,7 @@ async fn test_multi_round_4_agent_hop_count_progression() {
 }
 
 #[tokio::test]
+#[cfg(feature = "bundled-adapters")]
 async fn test_dispatch_preference_app_first_fallback_app_only_and_cli_only() {
     let dir = tempfile::tempdir().unwrap();
     let store = FlockStore::open(dir.path()).unwrap();
@@ -3697,6 +3700,7 @@ async fn test_skills_rest_crud_and_peer_toggles() {
 }
 
 #[tokio::test]
+#[cfg(feature = "bundled-adapters")]
 async fn test_antigravity_hook_lifecycle_session_list_and_stop_continue() {
     let (addr, state, _dir) = start_test_hub().await;
     let mut agy = state.store.get_peer("antigravity").unwrap().unwrap();
@@ -3883,6 +3887,7 @@ async fn test_antigravity_hook_lifecycle_session_list_and_stop_continue() {
 }
 
 #[tokio::test]
+#[cfg(feature = "bundled-adapters")]
 async fn test_mcp_flock_wait_inbox_wakes_and_returns_formatted_payload() {
     let (addr, state, _dir) = start_test_hub().await;
     let mut agy = state.store.get_peer("antigravity").unwrap().unwrap();
@@ -4057,6 +4062,7 @@ async fn test_mcp_flock_wait_inbox_wakes_and_returns_formatted_payload() {
 }
 
 #[tokio::test]
+#[cfg(feature = "bundled-adapters")]
 async fn test_antigravity_existing_unlistened_does_not_falsely_mark_delivered() {
     let (addr, state, _dir) = start_test_hub().await;
     let mut agy = state.store.get_peer("antigravity").unwrap().unwrap();
@@ -4137,6 +4143,7 @@ async fn test_antigravity_existing_unlistened_does_not_falsely_mark_delivered() 
 }
 
 #[tokio::test]
+#[cfg(feature = "bundled-adapters")]
 async fn test_stop_hook_bridge_skips_when_waiter_active_and_respects_permissions() {
     // Start router without background queue worker so we test the Stop hook bridge deterministically.
     let dir = tempfile::tempdir().unwrap();
@@ -4985,6 +4992,7 @@ async fn test_dsh_turn_completed_fallback_reply_persists_once_and_skips_when_alr
 }
 
 #[tokio::test]
+#[cfg(feature = "bundled-adapters")]
 async fn test_dsh_work_record_and_session_enrichment_use_dsh_session_scanner() {
     use flock_sessiongraph::SessionGraphConfig;
 
@@ -5309,6 +5317,7 @@ async fn test_mcp_list_tools_auto_warms_all_uncached_servers_without_filter() {
 }
 
 #[tokio::test]
+#[cfg(feature = "bundled-adapters")]
 async fn hub_wires_chatgpt_across_installer_sessiongraph_assets_and_runtime() {
     let store = FlockStore::open_in_memory().unwrap();
     let state = HubState::new(store);
@@ -5359,6 +5368,7 @@ async fn hub_wires_chatgpt_across_installer_sessiongraph_assets_and_runtime() {
 }
 
 #[tokio::test]
+#[cfg(feature = "bundled-adapters")]
 async fn hub_wires_claude_across_installer_sessiongraph_assets_and_runtime() {
     let store = FlockStore::open_in_memory().unwrap();
     let state = HubState::new(store);
@@ -5410,6 +5420,7 @@ async fn hub_wires_claude_across_installer_sessiongraph_assets_and_runtime() {
 }
 
 #[tokio::test]
+#[cfg(feature = "bundled-adapters")]
 async fn test_claude_work_record_and_session_enrichment_use_claude_session_scanner() {
     use flock_sessiongraph::SessionGraphConfig;
 
@@ -5505,6 +5516,7 @@ async fn test_claude_work_record_and_session_enrichment_use_claude_session_scann
 }
 
 #[tokio::test]
+#[cfg(feature = "bundled-adapters")]
 async fn hub_wires_grok_across_installer_sessiongraph_assets_and_runtime() {
     let store = FlockStore::open_in_memory().unwrap();
     let state = HubState::new(store);
@@ -5622,6 +5634,7 @@ async fn hub_wires_grok_across_installer_sessiongraph_assets_and_runtime() {
 }
 
 #[tokio::test]
+#[cfg(feature = "bundled-adapters")]
 async fn test_grok_work_record_and_session_enrichment_use_grok_session_scanner() {
     use flock_sessiongraph::SessionGraphConfig;
 
@@ -5721,6 +5734,7 @@ async fn test_grok_work_record_and_session_enrichment_use_grok_session_scanner()
 }
 
 #[tokio::test]
+#[cfg(feature = "bundled-adapters")]
 async fn hub_wires_all_7_peers_and_8_sessiongraph_sources() {
     use flock_adapter_codebuddy::CodeBuddyVariant;
 
@@ -5906,6 +5920,7 @@ async fn hub_wires_all_7_peers_and_8_sessiongraph_sources() {
 }
 
 #[tokio::test]
+#[cfg(feature = "bundled-adapters")]
 async fn test_codebuddy_cn_work_records_and_session_enrichment() {
     use flock_sessiongraph::SessionGraphConfig;
 
@@ -6421,6 +6436,7 @@ async fn hub_resolves_peer_aliases_across_http_and_queue_and_rejects_conflicts()
 }
 
 #[tokio::test]
+#[cfg(feature = "bundled-adapters")]
 async fn hub_wires_zcode_across_installer_sessiongraph_assets_and_runtime() {
     let store = FlockStore::open_in_memory().unwrap();
     let state = HubState::new(store);
@@ -6462,6 +6478,7 @@ async fn hub_wires_zcode_across_installer_sessiongraph_assets_and_runtime() {
 }
 
 #[tokio::test]
+#[cfg(feature = "bundled-adapters")]
 async fn test_zcode_work_record_and_session_enrichment() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
@@ -6718,6 +6735,7 @@ async fn test_mcp_service_disables_idle_kill_and_streams_sse() {
 }
 
 #[tokio::test]
+#[cfg(feature = "bundled-adapters")]
 async fn test_mcp_wait_inbox_room_acks_delivery_and_prevents_stop_hook_replay() {
     let (addr, state, _dir) = start_test_hub().await;
     let http = reqwest::Client::new();
@@ -6887,6 +6905,7 @@ async fn test_mcp_wait_inbox_room_acks_delivery_and_prevents_stop_hook_replay() 
 }
 
 #[tokio::test]
+#[cfg(feature = "bundled-adapters")]
 async fn test_mcp_wait_inbox_timeout_includes_status_snapshot() {
     let (addr, state, _dir) = start_test_hub().await;
     let http = reqwest::Client::new();
@@ -7040,6 +7059,7 @@ async fn test_mcp_wait_inbox_timeout_includes_status_snapshot() {
 }
 
 #[tokio::test]
+#[cfg(feature = "bundled-adapters")]
 async fn hub_wires_qoder_and_kimi_across_installer_sessiongraph_assets_and_runtime() {
     let store = FlockStore::open_in_memory().unwrap();
     let state = HubState::new(store);
@@ -7598,6 +7618,7 @@ async fn status_and_deliveries_routes_expose_wait_reason_remote_waiting_and_stal
 }
 
 #[tokio::test]
+#[cfg(feature = "bundled-adapters")]
 async fn test_antigravity_existing_idle_app_only_session_woken_by_real_sidecar_e2e() {
     use rusqlite::Connection;
     use std::process::Stdio;
@@ -7881,6 +7902,7 @@ await fetch(base + '/api/v1/adapters/antigravity/hook', {{
 }
 
 #[tokio::test]
+#[cfg(feature = "bundled-adapters")]
 async fn test_antigravity_pre_invocation_hook_bridge_delivers_waiting_idle_without_sidecar() {
     let (addr, state, _dir) = start_test_hub().await;
     let mut agy = state.store.get_peer("antigravity").unwrap().unwrap();

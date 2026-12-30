@@ -873,10 +873,7 @@ async fn start_node_with_empty_scope_token(name: &str) -> Node {
     };
     flock_core::save_federation_config(&dir.path().join("flock").join("federation.json"), &cfg)
         .unwrap();
-    let agy_layout =
-        flock_adapter_antigravity::AntigravityLayout::from_installer_paths(&asset_paths.installer);
-    let agy_adapter = flock_adapter_antigravity::AntigravityRuntimeAdapter::with_layout(agy_layout)
-        .without_system_agy_probe();
+    let agy_adapter = flock_hub::state::isolated_antigravity(&asset_paths);
     let peer_token = format!("peer-token-{name}");
     let state = HubState::with_all_options_and_tokens(
         store,
@@ -1498,6 +1495,7 @@ async fn step5_fallback_does_not_hijack_unrelated_idle_session() {
 }
 
 #[tokio::test]
+#[cfg(feature = "bundled-adapters")]
 async fn antigravity_stop_fallback_wakes_muse_poller_and_dedupes_flock_send() {
     let node = start_node("agy-stop-fallback").await;
     let (_tok_id, token) = mint_token(&node, "muse", Some("node-a")).await;

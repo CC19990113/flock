@@ -485,14 +485,7 @@ pub fn is_forbidden_path(path: &Path) -> bool {
 
 /// Check the original ID before routing or using it as a CLI argument or path.
 /// Keep the existing path traversal guard in addition to the ASCII allowlist.
-pub fn validate_session_id(id: &str) -> bool {
-    (1..=128).contains(&id.len())
-        && id != "."
-        && !id.contains("..")
-        && id
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b':' | b'-'))
-}
+pub use flock_core::antigravity::validate_session_id;
 
 fn find_executable_in_dirs(bin_name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
     #[cfg(windows)]

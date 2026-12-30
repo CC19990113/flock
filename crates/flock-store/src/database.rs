@@ -147,16 +147,37 @@ fn existing(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
+fn database_lease(home: &Path) -> Result<File> {
+    Ok(File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(home.join("database-use.lock"))?)
+}
+
 impl FlockStore {
+    /// Join the active database without migrating it or re-seeding peers.
+    pub fn attach_adapter(home: &Path) -> Result<Self> {
+        let _guard = config_lock(home)?;
+        let state = initialized_location(home)?;
+        let lease = database_lease(home)?;
+        lease.lock_shared()?;
+        let conn = existing(&state.path)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .and_then(|_| conn.execute_batch("PRAGMA foreign_keys = ON;"))
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+            peers_toml_path: None,
+            _database_lease: Some(Arc::new(lease)),
+        })
+    }
+
     /// Open the active database without moving peers.toml or any other home files.
     pub fn open(home: &Path) -> Result<Self> {
         let _guard = config_lock(home)?;
-        let lease = File::options()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(home.join("database-use.lock"))?;
+        let lease = database_lease(home)?;
         let saved = DatabaseLocation::load(home)?;
         let fresh = saved.is_none();
         let mut state = match saved {

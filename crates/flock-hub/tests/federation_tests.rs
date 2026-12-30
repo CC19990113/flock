@@ -47,10 +47,7 @@ async fn start_federated_node(
             dir.path().join("gemini"),
             dir.path().join("repo"),
         );
-        let agy_layout =
-            flock_adapter_antigravity::AntigravityLayout::from_installer_paths(&asset_paths.installer);
-        let agy_adapter = flock_adapter_antigravity::AntigravityRuntimeAdapter::with_layout(agy_layout)
-            .without_system_agy_probe();
+        let agy_adapter = flock_hub::state::isolated_antigravity(&asset_paths);
         HubState::with_all_options_and_tokens(
             store,
             Some(peer_token.clone()),
@@ -2731,11 +2728,7 @@ async fn listener_hot_rebind_toggles_between_loopback_and_lan_and_reports_pinned
     };
     flock_core::save_federation_config(&dir3.path().join("flock").join("federation.json"), &pre_cfg)
         .unwrap();
-    let agy_layout3 =
-        flock_adapter_antigravity::AntigravityLayout::from_installer_paths(&asset_paths3.installer);
-    let agy_adapter3 =
-        flock_adapter_antigravity::AntigravityRuntimeAdapter::with_layout(agy_layout3)
-            .without_system_agy_probe();
+    let agy_adapter3 = flock_hub::state::isolated_antigravity(&asset_paths3);
     let state3 = HubState::with_all_options_and_tokens(
         store3,
         Some("p3".into()),

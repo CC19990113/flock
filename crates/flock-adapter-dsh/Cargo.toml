@@ -7,6 +7,7 @@ authors.workspace = true
 description = "Self-contained DeepSeek Harness (DSH) Desktop adapter for Flock (layout, unified zstd session log parser, SessionGraph scanner, installer, assets, WebSocket runtime)"
 
 [dependencies]
+flock-plugin = { path = "../flock-plugin" }
 flock-assets = { path = "../flock-assets" }
 flock-core = { path = "../flock-core" }
 flock-installer = { path = "../flock-installer" }

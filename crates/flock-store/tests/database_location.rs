@@ -209,3 +209,31 @@ fn concurrent_cold_starts_publish_once_and_route_both_writers_to_the_same_databa
     assert_eq!(status.location.path, disk.path().join("flock.db"));
     assert!(status.location.migration_error.is_none());
 }
+
+#[test]
+fn adapter_uses_active_database_and_holds_its_lease_without_applying_moves() {
+    let home = tempdir().unwrap();
+    let first = tempdir().unwrap();
+    let second = tempdir().unwrap();
+    let store = FlockStore::open(home.path()).unwrap();
+    database::schedule(home.path(), Some(first.path())).unwrap();
+    drop(store);
+    let store = FlockStore::open(home.path()).unwrap();
+    store.set_paused(true).unwrap();
+    database::schedule(home.path(), Some(second.path())).unwrap();
+    drop(store);
+
+    let adapter = FlockStore::attach_adapter(home.path()).unwrap();
+    assert!(adapter.is_paused().unwrap());
+    assert!(!second.path().join("flock.db").exists());
+    drop(FlockStore::open(home.path()).unwrap());
+    assert!(!second.path().join("flock.db").exists());
+    adapter.set_paused(false).unwrap();
+    drop(adapter);
+
+    assert!(!FlockStore::open(home.path()).unwrap().is_paused().unwrap());
+    assert_eq!(
+        database_path_for_home(home.path()).unwrap(),
+        second.path().join("flock.db")
+    );
+}

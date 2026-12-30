@@ -14,7 +14,7 @@ use crate::work_record::{WorkRecordRequest, WorkRecordResult};
 use crate::{Result as SessionGraphResult, SessionGraphConfig};
 
 /// Health classification for a source scan.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum ScanHealth {
     Ok,
     Healthy,
@@ -37,7 +37,7 @@ impl ScanHealth {
 }
 
 /// A non-fatal or fatal issue observed while scanning.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ScanIssue {
     pub path: PathBuf,
     pub health: ScanHealth,
@@ -45,7 +45,7 @@ pub struct ScanIssue {
 }
 
 /// Scan results with a single collection shared by generic and session callers.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ScanOutcome<T> {
     pub items: Vec<T>,
     pub health: ScanHealth,
@@ -262,7 +262,7 @@ pub(crate) fn scan_entries(
 }
 
 /// Payload carried by a discovered session so parsing can run in parallel.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum DiscoveredPayload {
     /// File on disk read during `parse`.
     File(PathBuf),
@@ -276,10 +276,11 @@ pub enum DiscoveredPayload {
 }
 
 /// One discovered session candidate from any [`SessionSourceScanner`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct DiscoveredSession {
     /// Source identifier (`"dsh"`, `"antigravity"`, `"flock_rooms"`).
-    pub source: &'static str,
+    #[serde(deserialize_with = "crate::wire_source")]
+    pub source: crate::ScannerLabel,
     /// Stable source key used for incremental change detection and removal.
     pub source_path: String,
     /// Directory containing the session log (or parent dir for DB-backed sources).
@@ -299,9 +300,10 @@ pub struct DiscoveredSession {
 }
 
 /// One registered/known workspace discovered by a [`SessionSourceScanner`] (even before any session exists).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DiscoveredWorkspace {
-    pub source: &'static str,
+    #[serde(deserialize_with = "crate::wire_source")]
+    pub source: crate::ScannerLabel,
     pub workspace: String,
     pub name: Option<String>,
     pub updated_at: i64,

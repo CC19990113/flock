@@ -1,18 +1,9 @@
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use flock_adapter_antigravity::{
+use flock_core::antigravity::{
     AntigravityHookLsEnv, AntigravityHookPayload, AntigravityHookRequest, AntigravityHookResponse,
-    AntigravityInstallerAdapter, RegisterAntigravityEnvRequest, WaitInboxResponse,
+    RegisterAntigravityEnvRequest, WaitInboxResponse,
 };
-use flock_adapter_claude::ClaudeInstallerAdapter;
-use flock_adapter_codebuddy::CodeBuddyInstallerAdapter;
-use flock_adapter_codex::CodexInstallerAdapter;
-use flock_adapter_dsh::DshInstallerAdapter;
-use flock_adapter_grok::GrokInstallerAdapter;
-use flock_adapter_kimi::KimiInstallerAdapter;
-use flock_adapter_pi::PiInstallerAdapter;
-use flock_adapter_qoder::QoderInstallerAdapter;
-use flock_adapter_zcode::ZCodeInstallerAdapter;
 #[cfg(target_os = "macos")]
 use flock_core::launchd_plist_path;
 use flock_core::{
@@ -87,6 +78,9 @@ macro_rules! println {
     }};
 }
 
+#[cfg(not(feature = "bundled-adapters"))]
+mod adapters;
+
 const LOG_MAX_BYTES: u64 = 10 * 1024 * 1024;
 const LOG_MAX_BACKUPS: usize = 3;
 #[cfg(any(target_os = "macos", test))]
@@ -136,6 +130,7 @@ enum CliTarget {
     #[value(
         name = "codebuddy-cn",
         alias = "codebuddy_cn",
+        alias = "codebuddy",
         alias = "code_buddy_cn",
         alias = "code-buddy-cn",
         alias = "codebuddycn",
@@ -212,6 +207,9 @@ impl From<CliTarget> for HarnessTarget {
 
 #[derive(Subcommand)]
 enum Commands {
+    #[cfg(not(feature = "bundled-adapters"))]
+    /// Manage optional npm adapter packages
+    Adapters { #[command(subcommand)] action: adapters::Action },
     /// Inspect or change this user's local flock.db location.
     Database {
         #[command(subcommand)]
@@ -1410,20 +1408,7 @@ fn build_http_client() -> Result<reqwest::Client> {
 }
 
 fn build_installer_registry() -> InstallerAdapterRegistry {
-    let mut registry = InstallerAdapterRegistry::with_builtins();
-    registry.register(Box::new(AntigravityInstallerAdapter::new()));
-    registry.register(Box::new(DshInstallerAdapter::new()));
-    registry.register(Box::new(CodexInstallerAdapter::new()));
-    registry.register(Box::new(ClaudeInstallerAdapter::new()));
-    registry.register(Box::new(GrokInstallerAdapter::new()));
-    for adapter in CodeBuddyInstallerAdapter::all() {
-        registry.register(Box::new(adapter));
-    }
-    registry.register(Box::new(ZCodeInstallerAdapter::new()));
-    registry.register(Box::new(QoderInstallerAdapter::new()));
-    registry.register(Box::new(KimiInstallerAdapter::new()));
-    registry.register(Box::new(PiInstallerAdapter::new()));
-    registry
+    flock_hub::default_installer_registry()
 }
 
 fn build_hook_request(
@@ -1622,6 +1607,8 @@ fn command_label(cmd: &Commands) -> String {
         Commands::SelfUpdate { .. } => "self-update".to_string(),
         Commands::Status => "status".to_string(),
         Commands::Deliveries(_) => "deliveries".to_string(),
+        #[cfg(not(feature = "bundled-adapters"))]
+        Commands::Adapters { .. } => "adapters".to_string(),
         Commands::Detect => "detect".to_string(),
         Commands::Apply { .. } => "apply".to_string(),
         Commands::Rollback { .. } => "rollback".to_string(),
@@ -2206,6 +2193,8 @@ async fn execute_command(
             });
             Ok(())
         }
+        #[cfg(not(feature = "bundled-adapters"))]
+        Commands::Adapters { action } => adapters::run(action, json_out),
         Commands::Detect => {
             let detections = build_installer_registry().detect_all(&InstallerPaths::from_env())?;
             let v = serde_json::to_value(&detections)?;
@@ -7409,6 +7398,7 @@ mod tests {
         .await;
         assert_eq!(out, "{}");
     }
+    #[cfg(feature = "bundled-adapters")]
 
     #[test]
     fn installer_registry_uses_all_10_first_class_adapters() {

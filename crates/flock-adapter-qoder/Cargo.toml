@@ -7,6 +7,7 @@ authors.workspace = true
 description = "Self-contained Qoder (Qoder Desktop & qoder/qodercli CLI) adapter crate for Flock (layout, JSON zero-interference installer, project JSONL SessionGraph scanner, assets, headless stream-json CLI & runtime)"
 
 [dependencies]
+flock-plugin = { path = "../flock-plugin" }
 flock-assets = { path = "../flock-assets" }
 flock-core = { path = "../flock-core" }
 flock-installer = { path = "../flock-installer" }

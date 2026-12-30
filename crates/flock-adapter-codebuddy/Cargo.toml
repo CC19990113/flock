@@ -7,6 +7,7 @@ authors.workspace = true
 description = "Self-contained CodeBuddy (CodeBuddy CN + CodeBuddy International dual-mode Desktop & CLI) adapter crate for Flock (layout, shared 2-peer JSON zero-interference installer, read-only codebuddy.db & Tencent JSONL SessionGraph scanner, assets, headless --cli stream & runtime)"
 
 [dependencies]
+flock-plugin = { path = "../flock-plugin" }
 flock-assets = { path = "../flock-assets" }
 flock-core = { path = "../flock-core" }
 flock-installer = { path = "../flock-installer" }
