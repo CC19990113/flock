@@ -2,10 +2,11 @@ import { useLayoutEffect, useMemo, useRef, useState, type FormEvent } from "reac
 import { toast } from "sonner";
 import { usePreferences } from "../../../PreferencesContext";
 import { fmt, type Messages } from "../../../i18n";
-import type { HarnessKind, PeerEndpoint, PeerProfile, PeerStatusSummary } from "../../../types";
+import type { CodexPermissionMode, HarnessKind, PeerEndpoint, PeerProfile, PeerStatusSummary } from "../../../types";
 import {
   applyPatch,
   createPeerDraftState,
+  effectiveCodexPermissionMode,
   explicitDirtyFields,
   getPeerDraft,
   reducePeerDraft,
@@ -161,11 +162,53 @@ function errorMessage(error: unknown) {
   return error instanceof Error ? error.message : String(error);
 }
 
+function codexPermissionField(
+  mode: CodexPermissionMode,
+  roster: Messages["roster"] & {
+    codexPermissionModeLabel?: string;
+    codexPermissionModes?: Partial<Record<CodexPermissionMode, { label: string; desc: string }>>;
+  },
+  zh: boolean,
+  select: (mode: CodexPermissionMode) => void
+) {
+  const fallback = {
+    default: {
+      label: zh ? "跟随 Codex 配置" : "Use Codex settings",
+      desc: zh ? "沿用 ~/.codex/config.toml，不覆盖任何设置。" : "Use ~/.codex/config.toml without overrides.",
+    },
+    never: {
+      label: zh ? "不询问审批" : "Never ask for approval",
+      desc: zh ? "不弹出审批提示，保留原生沙箱。" : "Skip approval prompts but keep the native sandbox.",
+    },
+    approve_for_me: {
+      label: zh ? "自动审查" : "Automatic review",
+      desc: zh ? "使用 on-request + auto_review + workspace-write。" : "Use on-request + auto_review + workspace-write.",
+    },
+    dangerously_bypass: {
+      label: zh ? "危险：跳过审批与沙箱" : "Danger: bypass approvals and sandbox",
+      desc: zh ? "Codex 可直接执行命令，无需审批且不受沙箱限制。" : "Codex can run commands without approval or sandbox restrictions.",
+    },
+  } satisfies Record<CodexPermissionMode, { label: string; desc: string }>;
+  const options = (Object.keys(fallback) as CodexPermissionMode[]).map(value => {
+    const copy = roster.codexPermissionModes?.[value] ?? fallback[value];
+    return { value, label: copy.label, description: copy.desc };
+  });
+  return {
+    label: roster.codexPermissionModeLabel ?? (zh ? "Codex 权限模式" : "Codex permission mode"),
+    options,
+    selected: options.find(option => option.value === mode) ?? options[0],
+    onChange(value: string) {
+      const option = options.find(item => item.value === value);
+      if (option) select(option.value);
+    },
+  };
+}
+
 /** Both entries must use the same writer and the same unsaved-changes guard. */
 export function useRosterEditor({
   peers, peerId, onSavePeer, onDeletePeer, onOpenHub,
 }: RosterPageProps) {
-  const { t } = usePreferences();
+  const { t, resolvedLocale } = usePreferences();
   const routedPeer = peerId ? peers.find(peer => peer.id === peerId) : undefined;
   const [activeTab, setActiveTab] = useState<RosterTab>(() => routedPeer ? classifyPeer(routedPeer) : "local");
   const [selectedId, setSelectedId] = useState(() =>
@@ -238,6 +281,15 @@ export function useRosterEditor({
       dispatch({ type: "edit", peerId: selectedId, patch });
     }
   }
+
+  const codexPermission = current?.harness_kind === "chatgpt"
+    ? codexPermissionField(
+        effectiveCodexPermissionMode(current.permissions),
+        t.roster,
+        resolvedLocale.toLowerCase().startsWith("zh"),
+        mode => updateCurrent({ permissions: { codex_permission_mode: mode } })
+      )
+    : null;
 
   async function updatePermission(key: ImmediatePermissionKey, value: boolean) {
     if (writeLock.current || pendingLeave || deleteOpen) return;
@@ -414,7 +466,7 @@ export function useRosterEditor({
   return {
     activeTab, tabCounts, filteredPeers, selectedId, selectedPeer, selectedRecord, current, isNew,
     showDetail, setShowDetail, newAlias, setNewAlias, newCapability, setNewCapability,
-    updateCurrent, updatePermission, writing, busy, submit, deleteOpen, setDeleteOpen, confirmDelete,
+    updateCurrent, updatePermission, codexPermission, writing, busy, submit, deleteOpen, setDeleteOpen, confirmDelete,
     requestLeave,
     leaveDialog: {
       open: pendingLeave !== null,

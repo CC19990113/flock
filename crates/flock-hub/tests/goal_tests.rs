@@ -37,6 +37,7 @@ fn task_in(
         workspace_path: None,
         lock_key: lock_key.map(str::to_string),
         verify_cmd: verify_cmd.map(str::to_string),
+        model: None,
         projection: None,
     }
 }
@@ -361,7 +362,11 @@ async fn verify_cmd_rce_gate_and_lock_free_execution() {
     assert!(matches!(override_err, FlockError::PermissionDenied(_)));
 
     // Direct run_verify_cmd timeout test (clamped min 5s)
-    let timed_out = run_verify_cmd(&ws, "sleep 7", 5).await;
+    #[cfg(windows)]
+    let sleep_cmd = "ping -n 9 127.0.0.1 >nul";
+    #[cfg(not(windows))]
+    let sleep_cmd = "sleep 7";
+    let timed_out = run_verify_cmd(&ws, sleep_cmd, 5).await;
     assert!(!timed_out.passed);
     assert!(timed_out.timed_out);
 }
@@ -572,8 +577,16 @@ async fn mcp_tools_list_exposes_flock_goal() {
         .unwrap();
     let list_resp = parse_mcp_json_or_sse(list_http_resp).await;
     let tools = list_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 13);
+    assert_eq!(tools.len(), 16);
     assert!(tools.iter().any(|t| t["name"] == "flock_memory"));
+    assert!(
+        tools.iter().any(|t| t["name"] == "flock_request_approval"),
+        "flock_request_approval must be exposed in MCP tools/list"
+    );
+    assert!(
+        tools.iter().any(|t| t["name"] == "flock_schedule"),
+        "flock_schedule must be exposed in MCP tools/list"
+    );
     assert!(
         tools.iter().any(|t| t["name"] == "flock_goal"),
         "flock_goal must be exposed in MCP tools/list"
@@ -1176,9 +1189,16 @@ async fn push_gui_settle_window_cancel_aborts_worker_and_verify_renews_lease() {
     assert!(!decode_process_output(&[0xb2, 0xe2, 0xca, 0xd4]).is_empty());
 
     // 4. Quoted verify_cmd actually evaluates quoted expression and fails when expected
-    let quote_fail = run_verify_cmd(&ws, "test \"a\" = \"b\"", 5).await;
+    #[cfg(windows)]
+    let (fail_cmd, ok_cmd) = (
+        "if \"a\"==\"b\" (exit /b 0) else (exit /b 1)",
+        "if \"a\"==\"a\" (exit /b 0) else (exit /b 1)",
+    );
+    #[cfg(not(windows))]
+    let (fail_cmd, ok_cmd) = ("test \"a\" = \"b\"", "test \"a\" = \"a\"");
+    let quote_fail = run_verify_cmd(&ws, fail_cmd, 5).await;
     assert!(!quote_fail.passed);
-    let quote_ok = run_verify_cmd(&ws, "test \"a\" = \"a\"", 5).await;
+    let quote_ok = run_verify_cmd(&ws, ok_cmd, 5).await;
     assert!(quote_ok.passed);
 }
 
@@ -1209,6 +1229,7 @@ async fn test_late_worker_report_recovers_premature_turn_end_needs_review() {
                 workspace_path: None,
                 lock_key: None,
                 verify_cmd: None,
+                model: None,
                 projection: None,
             }],
         },
@@ -2061,6 +2082,7 @@ async fn local_goal_answer_slow_turn1_exit_does_not_fail_or_clobber_turn2() {
                         req.session_key
                     )),
                     direct_reply: None,
+                    token_usage: None,
                 });
             };
 
@@ -2152,6 +2174,7 @@ async fn local_goal_answer_slow_turn1_exit_does_not_fail_or_clobber_turn2() {
                     delivered: true,
                     defer_reason: None,
                     direct_reply: Some("Turn 1 exiting".into()),
+                    token_usage: None,
                 });
             }
 
@@ -2178,6 +2201,7 @@ async fn local_goal_answer_slow_turn1_exit_does_not_fail_or_clobber_turn2() {
                 delivered: true,
                 defer_reason: None,
                 direct_reply: Some("Local turn 2 done".into()),
+                token_usage: None,
             })
         }
     }
@@ -2609,6 +2633,7 @@ async fn retry_validates_before_aborting_live_dispatch_and_cross_goal_task() {
                 delivered: true,
                 defer_reason: None,
                 direct_reply: Some("Finished cleanly".into()),
+                token_usage: None,
             })
         }
     }

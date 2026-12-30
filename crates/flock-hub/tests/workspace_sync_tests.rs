@@ -456,6 +456,7 @@ async fn workspace_projection_mixed_conflict_halts_batch_and_goal_verify_runs_on
         peer_sessions: std::collections::HashMap::new(),
         created_at: now,
         updated_at: now,
+        peer_models: std::collections::HashMap::new(),
     };
     let goal = flock_core::Goal {
         id: "goal-proj-1".into(),
@@ -493,6 +494,7 @@ async fn workspace_projection_mixed_conflict_halts_batch_and_goal_verify_runs_on
         lock_key: None,
         blocked_by_lock_holder: None,
         verify_cmd: Some("grep -q 'remote-alpha' alpha.txt && grep -q 'remote-beta' beta.txt".into()),
+        model: None,
         status: flock_core::GoalTaskStatus::Running,
         completion_source: None,
         approved_by: Some("human".into()),
@@ -650,6 +652,7 @@ async fn needs_review_approve_applies_verifies_and_remote_verify_fail_pulls_diff
         peer_sessions: std::collections::HashMap::new(),
         created_at: now,
         updated_at: now,
+        peer_models: std::collections::HashMap::new(),
     };
     let goal = flock_core::Goal {
         id: "goal-nr-1".into(),
@@ -687,6 +690,7 @@ async fn needs_review_approve_applies_verifies_and_remote_verify_fail_pulls_diff
         lock_key: None,
         blocked_by_lock_holder: None,
         verify_cmd: Some("grep -q 'updated-by-worker' out.txt".into()),
+        model: None,
         status: flock_core::GoalTaskStatus::Running,
         completion_source: None,
         approved_by: Some("human".into()),

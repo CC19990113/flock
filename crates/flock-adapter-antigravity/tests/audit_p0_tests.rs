@@ -51,10 +51,12 @@ fn request() -> AdapterDispatchRequest {
             hop_count: 0,
             attachments: vec![],
             created_at: 1,
+            token_usage: None,
         }],
         caller_workspace: None,
         is_new_session: false,
         timeout_secs: None,
+        model: None,
     }
 }
 

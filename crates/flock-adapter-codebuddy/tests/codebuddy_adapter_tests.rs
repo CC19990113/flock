@@ -1108,6 +1108,7 @@ async fn runtime_app_refusal_legacy_buddy_error_stream_busy_guard_and_anti_echo(
                 caller_workspace: Some(sb.home.to_string_lossy().into_owned()),
                 is_new_session: true,
                 timeout_secs: Some(15),
+                model: None,
             })
             .await
             .unwrap();
@@ -1211,10 +1212,12 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
                 attachments: vec![],
                 reply_to: None,
                 created_at: now_unix_ms(),
+                token_usage: None,
             }],
             caller_workspace: Some(sb.home.to_string_lossy().into_owned()),
             is_new_session: true,
             timeout_secs: Some(15),
+            model: None,
         };
 
         let rt_bg = Arc::clone(&rt);
@@ -1252,6 +1255,7 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
                 caller_workspace: Some(sb.home.to_string_lossy().into_owned()),
                 is_new_session: false,
                 timeout_secs: Some(15),
+                model: None,
             })
             .await
             .unwrap();
@@ -1297,6 +1301,7 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
                     attachments: vec![],
                     reply_to: None,
                     created_at: now_unix_ms() + 10_000,
+                    token_usage: None,
                 },
             )
             .await;
@@ -1314,6 +1319,7 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
                 caller_workspace: Some(sb.home.to_string_lossy().into_owned()),
                 is_new_session: false,
                 timeout_secs: Some(15),
+                model: None,
             })
             .await
             .unwrap();
@@ -1489,6 +1495,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"d
             caller_workspace: None,
             is_new_session: true,
             timeout_secs: Some(15),
+            model: None,
         };
 
         let rt_bg = Arc::clone(&rt);
@@ -1627,6 +1634,7 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
                 caller_workspace: Some(sb.home.to_string_lossy().into_owned()),
                 is_new_session: true,
                 timeout_secs: Some(15),
+                model: None,
             })
             .await
             .unwrap();
@@ -1703,6 +1711,7 @@ printf '%s\n' '{{"type":"result","subtype":"error_during_execution","is_error":t
                 caller_workspace: Some(sb.home.to_string_lossy().into_owned()),
                 is_new_session: true,
                 timeout_secs: Some(15),
+                model: None,
             })
             .await
             .unwrap_err();
@@ -1758,6 +1767,7 @@ exit 1
                 caller_workspace: Some(sb.home.to_string_lossy().into_owned()),
                 is_new_session: true,
                 timeout_secs: Some(15),
+                model: None,
             })
             .await
             .unwrap_err();

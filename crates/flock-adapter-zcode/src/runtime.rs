@@ -601,6 +601,12 @@ impl HarnessRuntimeAdapter for ZCodeRuntimeAdapter {
     }
 
     async fn dispatch(&self, req: AdapterDispatchRequest) -> Result<AdapterDispatchOutcome> {
+        if flock_core::validate_model_override(req.model.as_deref())?.is_some() {
+            return Err(flock_core::FlockError::InvalidRequest(
+                "zcode does not support per-invocation --model override (CLI 0.18.4 has no --model flag); omit `model` to keep the configured default"
+                    .to_string(),
+            ));
+        }
         if req.peer.permissions.dispatch_preference == DispatchPreference::AppOnly {
             return Ok(AdapterDispatchOutcome {
                 actual_session_id: req.session_key,
@@ -611,6 +617,7 @@ impl HarnessRuntimeAdapter for ZCodeRuntimeAdapter {
                         .to_string(),
                 ),
                 direct_reply: None,
+                token_usage: None,
             });
         }
 
@@ -623,6 +630,7 @@ impl HarnessRuntimeAdapter for ZCodeRuntimeAdapter {
                     "ZCode CLI (`zcode` or bundled `ZCode.app` `zcode.cjs`) not found".to_string(),
                 ),
                 direct_reply: None,
+                token_usage: None,
             });
         };
 
@@ -642,6 +650,7 @@ impl HarnessRuntimeAdapter for ZCodeRuntimeAdapter {
                     req.session_key
                 )),
                 direct_reply: None,
+                token_usage: None,
             });
         };
 
@@ -716,6 +725,7 @@ impl HarnessRuntimeAdapter for ZCodeRuntimeAdapter {
             delivered: true,
             defer_reason: None,
             direct_reply,
+            token_usage: None,
         })
     }
 
@@ -960,10 +970,12 @@ mod busy_tests {
                 hop_count: 1,
                 attachments: Vec::new(),
                 created_at: 1,
+                token_usage: None,
             }],
             caller_workspace: None,
             is_new_session: false,
             timeout_secs: None,
+            model: None,
         });
 
         assert!(prompt.contains("From antigravity (session=sender-sid, msg_id=msg-1):"));
@@ -1056,5 +1068,34 @@ mod busy_tests {
             assert_eq!(session.run_state, state);
         }
         assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn dispatch_rejects_explicit_model_override() {
+        let adapter = ZCodeRuntimeAdapter::new();
+        let err = adapter
+            .dispatch(AdapterDispatchRequest {
+                peer: PeerProfile {
+                    id: "zcode".to_string(),
+                    display_name: "ZCode".to_string(),
+                    aliases: vec![],
+                    harness_kind: HarnessKind::ZCode,
+                    capabilities: vec![],
+                    description: String::new(),
+                    endpoint: flock_core::PeerEndpoint::Local,
+                    permissions: flock_core::PeerPermissions::default(),
+                },
+                room_id: "room-1".to_string(),
+                session_key: "sess-1".to_string(),
+                strategy: SessionStrategy::Auto,
+                messages: vec![],
+                caller_workspace: None,
+                is_new_session: false,
+                timeout_secs: None,
+                model: Some("my-model-1".to_string()),
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, flock_core::FlockError::InvalidRequest(_)));
     }
 }

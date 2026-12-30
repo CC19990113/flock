@@ -1,8 +1,16 @@
 import { Moon, RefreshCw, ShieldAlert, Sun, WifiOff } from "lucide-react";
 import { getHttpUrl, initDaemonUrls } from "../api";
+import { Button } from "@/components/ui/button";
 import { usePreferences } from "../PreferencesContext";
 import { readMessages } from "./messages";
 import type { ShellProps } from "./routes";
+
+const BANNER_BASE =
+  "flex shrink-0 flex-wrap items-center justify-between gap-2 border-b px-4 py-2 text-xs";
+const BANNER_OFFLINE =
+  "border-red-500/25 bg-red-500/10 text-red-700 dark:text-red-200";
+const BANNER_PAUSED =
+  "border-amber-500/25 bg-amber-500/10 text-amber-800 dark:text-amber-200";
 
 export function StatusBanners({ model }: ShellProps) {
   const { t, resolvedLocale } = usePreferences();
@@ -12,9 +20,9 @@ export function StatusBanners({ model }: ShellProps) {
   return (
     <>
       {!online && (
-        <div className={`banner ${authSyncing ? "paused" : "offline"}`} role="status">
-          <div className="banner-left">
-            {authSyncing ? <ShieldAlert size={15} /> : <WifiOff size={15} />}
+        <div className={`${BANNER_BASE} ${authSyncing ? BANNER_PAUSED : BANNER_OFFLINE}`} role="status">
+          <div className="flex min-w-0 items-center gap-2">
+            {authSyncing ? <ShieldAlert size={15} className="shrink-0" /> : <WifiOff size={15} className="shrink-0" />}
             {authSyncing ? (
               <span>
                 <strong>{t.app.authSyncTitle}</strong> — {t.app.authSyncDesc}
@@ -25,30 +33,34 @@ export function StatusBanners({ model }: ShellProps) {
                   {reconnecting ? t.app.connectingTitle : t.app.offlineTitle}
                 </strong>{" "}
                 — {t.app.offlineDescBefore}{" "}
-                <span className="mono">{getHttpUrl()}</span>.{" "}
+                <span className="font-mono">{getHttpUrl()}</span>.{" "}
                 {t.app.offlineDescMiddle}{" "}
-                <span className="mono">flock daemon</span>{" "}
+                <span className="font-mono">flock daemon</span>{" "}
                 {t.app.offlineDescAfter}
               </span>
             )}
           </div>
-          <button
+          <Button
             type="button"
-            className="btn btn-sm"
+            variant="outline"
+            size="sm"
+            className="h-7 gap-1.5 text-xs"
             onClick={() => void initDaemonUrls().then(() => refreshAll())}
           >
             <RefreshCw size={12} />
             {t.app.retry}
-          </button>
+          </Button>
         </div>
       )}
 
       {online && failedReads.length > 0 && (
-        <div className="banner offline" role="status">
+        <div className={`${BANNER_BASE} ${BANNER_OFFLINE}`} role="status">
           <span>{readLabels.stale} {failedReads.map((key) => readLabels[key]).join(" · ")}</span>
-          <button
+          <Button
             type="button"
-            className="btn btn-sm"
+            variant="outline"
+            size="sm"
+            className="h-7 gap-1.5 text-xs"
             onClick={() => {
               if (failedReads.includes("harnesses")) void refreshHarnesses(false);
               void refreshAll();
@@ -56,44 +68,48 @@ export function StatusBanners({ model }: ShellProps) {
           >
             <RefreshCw size={12} />
             {t.app.retry}
-          </button>
+          </Button>
         </div>
       )}
 
       {online && sleeping && (
-        <div className="banner paused" role="status">
-          <div className="banner-left">
-            <Moon size={15} />
+        <div className={`${BANNER_BASE} ${BANNER_PAUSED}`} role="status">
+          <div className="flex min-w-0 items-center gap-2">
+            <Moon size={15} className="shrink-0" />
             <span>{t.settings.powerBannerText}</span>
           </div>
-          <button
+          <Button
             type="button"
-            className="btn btn-sm btn-primary"
+            size="sm"
+            className="h-7 gap-1.5 text-xs"
             disabled={sleepBusy}
-              onClick={model.onWakeDaemon}
+            onClick={model.onWakeDaemon}
           >
             <Sun size={12} />
             {t.settings.powerWakeNow}
-          </button>
+          </Button>
         </div>
       )}
 
       {online && paused && (
-        <div className="banner paused" role="status">
-          <div className="banner-left">
-            <ShieldAlert size={15} />
+        <div className={`${BANNER_BASE} ${BANNER_PAUSED}`} role="status">
+          <div className="flex min-w-0 items-center gap-2">
+            <ShieldAlert size={15} className="shrink-0" />
             <span>
               <strong>{t.app.killSwitchBannerTitle}</strong>{" "}
               {t.app.killSwitchBannerDesc}
             </span>
           </div>
-          <button
+          <Button
             type="button"
-            className="btn btn-sm"
-            disabled={togglingPause} onClick={() => void handleTogglePause()}
+            variant="outline"
+            size="sm"
+            className="h-7 text-xs"
+            disabled={togglingPause}
+            onClick={() => void handleTogglePause()}
           >
             {t.app.resumeNow}
-          </button>
+          </Button>
         </div>
       )}
     </>

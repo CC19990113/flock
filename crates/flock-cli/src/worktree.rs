@@ -141,16 +141,21 @@ fn ttl_secs(hours: Option<u64>) -> Result<Option<u64>> {
 }
 
 fn absolute_repo(repo: &str) -> Result<String> {
-    ensure!(!repo.is_empty(), "--repo cannot be empty");
-    if Path::new(repo).is_absolute() {
-        return Ok(repo.to_owned());
+    absolute_path(repo, "--repo")
+}
+
+fn absolute_path(value: &str, flag: &str) -> Result<String> {
+    ensure!(!value.is_empty(), "{flag} cannot be empty");
+    if Path::new(value).is_absolute() {
+        return Ok(value.to_owned());
     }
     // Resolve in the CLI process. The Hub may have a different working directory.
-    let cwd = std::env::current_dir().context("cannot resolve --repo from current directory")?;
-    let path = std::path::absolute(cwd.join(repo))?;
+    let cwd = std::env::current_dir()
+        .with_context(|| format!("cannot resolve {flag} from current directory"))?;
+    let path = std::path::absolute(cwd.join(value))?;
     path.to_str()
         .map(str::to_owned)
-        .context("non-UTF-8 repository path")
+        .with_context(|| format!("non-UTF-8 {flag} path"))
 }
 
 fn absolute_optional_repo(repo: Option<String>) -> Result<Option<String>> {
@@ -216,7 +221,10 @@ fn prepare(
                 name,
                 branch,
                 base_ref: base,
-                path,
+                path: path
+                    .as_deref()
+                    .map(|p| absolute_path(p, "--path"))
+                    .transpose()?,
                 sparse_paths: sparse,
                 artifact_mode: if no_artifacts {
                     Some(WorktreeArtifactMode::Skip)
@@ -613,6 +621,31 @@ fn error_detail(body: &str) -> String {
 
 impl View {
     fn http_error(&self, status: StatusCode, body: &str) -> anyhow::Error {
+        if status == StatusCode::SERVICE_UNAVAILABLE
+            && let Ok(payload) = serde_json::from_str::<flock_core::ModuleRequiredPayload>(body.trim())
+            && payload.error == "module_required"
+        {
+            let module = if payload.module.trim().is_empty() {
+                "worktree"
+            } else {
+                payload.module.trim()
+            };
+            let hint = if payload.install_hint.trim().is_empty() {
+                format!(
+                    "flock module install {module} (or npm i -g @flock-hub/{module})"
+                )
+            } else {
+                payload.install_hint.trim().to_owned()
+            };
+            let detail = if payload.message.trim().is_empty() {
+                format!("Optional module '{module}' is not installed or enabled.")
+            } else {
+                payload.message.trim().to_owned()
+            };
+            return anyhow::anyhow!(
+                "Hub worktree API returned HTTP {status} (module_required: {module})\n{detail}\nInstall hint: {hint}"
+            );
+        }
         let mut message = format!("Hub worktree API returned HTTP {status}");
         let detail = error_detail(body);
         if !detail.is_empty() {
@@ -624,6 +657,9 @@ impl View {
             }
             StatusCode::NOT_FOUND => {
                 "Check the worktree ID or name and --repo, or run `flock worktree list`."
+            }
+            StatusCode::SERVICE_UNAVAILABLE => {
+                "If the worktree module is not installed or enabled, run `flock module install worktree` or `npm i -g @flock-hub/worktree`."
             }
             StatusCode::CONFLICT | StatusCode::UNPROCESSABLE_ENTITY => match self {
                 Self::Remove { force: false } => {
@@ -975,7 +1011,7 @@ mod tests {
             body(&request),
             json!({
                 "repo_root": std::env::current_dir().unwrap(), "name": "topic", "branch": "feature/topic", "base_ref": "main",
-                "path": "../topic", "sparse_paths": ["src", "docs"], "artifact_mode": "skip",
+                "path": std::path::absolute("../topic").unwrap(), "sparse_paths": ["src", "docs"], "artifact_mode": "skip",
                 "no_artifacts": true, "ttl_secs": 7200, "room_id": "room", "goal_id": "goal",
                 "session_id": "session"
             })
@@ -1344,5 +1380,34 @@ mod tests {
             let expected = serde_json::to_string_pretty(&value).unwrap();
             assert_eq!(View::List.render(value, true).unwrap(), expected);
         }
+    }
+
+    #[test]
+    fn http_503_module_required_surfaces_install_hints() {
+        let payload = json!({
+            "error": "module_required",
+            "module": "worktree",
+            "message": "worktree module is disabled",
+            "install_hint": "flock module install worktree (or npm i -g @flock-hub/worktree)"
+        });
+        let err = View::List.http_error(StatusCode::SERVICE_UNAVAILABLE, &payload.to_string());
+        let text = err.to_string();
+        assert!(text.contains("HTTP 503"), "missing 503: {text}");
+        assert!(text.contains("module_required"), "missing code: {text}");
+        assert!(text.contains("worktree module is disabled"), "missing msg: {text}");
+        assert!(text.contains("flock module install worktree"), "missing cli hint: {text}");
+        assert!(text.contains("npm i -g @flock-hub/worktree"), "missing npm hint: {text}");
+
+        let fallback = json!({
+            "error": "module_required",
+            "module": "worktree",
+            "message": "",
+            "install_hint": ""
+        });
+        let fallback_text = View::Status
+            .http_error(StatusCode::SERVICE_UNAVAILABLE, &fallback.to_string())
+            .to_string();
+        assert!(fallback_text.contains("flock module install worktree"));
+        assert!(fallback_text.contains("npm i -g @flock-hub/worktree"));
     }
 }

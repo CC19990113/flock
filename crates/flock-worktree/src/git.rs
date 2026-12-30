@@ -63,14 +63,32 @@ fn path_from_bytes(raw: &[u8]) -> Result<&Path> {
     }
 }
 
+fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let s = path.to_string_lossy();
+        if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{unc}"));
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path
+}
+
+fn canonical_path(path: &Path) -> std::io::Result<PathBuf> {
+    Ok(strip_windows_verbatim(path.canonicalize()?))
+}
+
 fn text_path(path: &Path) -> Result<&str> {
     path.to_str().ok_or_else(|| Error::InvalidPath(path.into()))
 }
 
 fn repo_root(dir: &Path) -> Result<PathBuf> {
-    let root = dir.canonicalize()?;
+    let root = canonical_path(dir)?;
     let actual = git(&root, &["rev-parse", "--show-toplevel"])?;
-    if Path::new(&actual).canonicalize()? != root {
+    if canonical_path(Path::new(&actual))? != root {
         return Err(Error::InvalidPath(root));
     }
     Ok(root)
@@ -100,13 +118,11 @@ fn destination(root: &Path, req: &CreateWorktreeRequest) -> Result<PathBuf> {
         .ancestors()
         .find(|p| p.exists())
         .ok_or_else(|| Error::InvalidPath(path.clone()))?;
-    if existing.canonicalize()?.starts_with(root) {
+    if canonical_path(existing)?.starts_with(root) {
         return Err(Error::InvalidPath(path));
     }
     fs::create_dir_all(parent)?;
-    Ok(parent
-        .canonicalize()?
-        .join(path.file_name().unwrap_or_default()))
+    Ok(canonical_path(parent)?.join(path.file_name().unwrap_or_default()))
 }
 
 fn commit_id(dir: &Path, reference: &str) -> Result<String> {
@@ -385,14 +401,13 @@ fn apply_artifacts(
 }
 
 fn discard(root: &Path, dir: &Path, branch: &str, oid: &str) -> Result<()> {
-    git(
-        root,
-        &["worktree", "remove", "--force", "--", text_path(dir)?],
-    )?;
-    git(
-        root,
-        &["update-ref", "-d", &format!("refs/heads/{branch}"), oid],
-    )?;
+    let entry = Entry {
+        path: dir.into(),
+        branch: Some(branch.into()),
+        head_oid: oid.into(),
+        locked: false,
+    };
+    remove_linked(root, &entry, oid, true, false)?;
     Ok(())
 }
 
@@ -402,13 +417,18 @@ fn discard(root: &Path, dir: &Path, branch: &str, oid: &str) -> Result<()> {
 pub fn create_worktree(
     request: impl Borrow<CreateWorktreeRequest>,
 ) -> Result<CreateWorktreeResult> {
-    create_managed(request.borrow(), None)
+    create_with_head(request.borrow()).map(|(info, _)| info)
+}
+
+/// Keep the original commit for conditional rollback if registration fails.
+pub fn create_with_head(req: &CreateWorktreeRequest) -> Result<(WorktreeInfo, String)> {
+    create_managed(req, None)
 }
 
 pub fn create_managed(
     req: &CreateWorktreeRequest,
     managed_id: Option<String>,
-) -> Result<WorktreeInfo> {
+) -> Result<(WorktreeInfo, String)> {
     validate_name(&req.name)?;
     for path in &req.sparse_paths {
         config::validate_sparse_path(path.trim_end_matches('/'))?;
@@ -487,18 +507,20 @@ pub fn create_managed(
         fs::write(metadata_path(&path)?, serde_json::to_vec(&info)?)?;
         Ok(info)
     };
-    setup().map_err(|cause| match discard(&root, &path, &branch, &oid) {
+    let info = setup().map_err(|cause| match discard(&root, &path, &branch, &oid) {
         Ok(()) => cause,
         Err(cleanup) => Error::Cleanup {
             cause: Box::new(cause),
             cleanup: Box::new(cleanup),
         },
-    })
+    })?;
+    Ok((info, oid))
 }
 
 #[derive(Default)]
 struct Entry {
     path: PathBuf,
+    head_oid: String,
     branch: Option<String>,
     locked: bool,
 }
@@ -514,7 +536,9 @@ fn worktrees(dir: &Path) -> Result<Vec<Entry>> {
                 ..Entry::default()
             });
         } else if let Some(entry) = entries.last_mut() {
-            if let Some(raw) = field.strip_prefix(b"branch refs/heads/") {
+            if let Some(raw) = field.strip_prefix(b"HEAD ") {
+                entry.head_oid = String::from_utf8_lossy(raw).into_owned();
+            } else if let Some(raw) = field.strip_prefix(b"branch refs/heads/") {
                 entry.branch = Some(String::from_utf8_lossy(raw).into_owned());
             } else if field == b"locked" || field.starts_with(b"locked ") {
                 entry.locked = true;
@@ -644,7 +668,52 @@ fn inspect_impl(path: &Path, base_ref: Option<&str>, snapshot: bool) -> Result<W
     })
 }
 
-fn merge_at(target: &Path, source: &str, into: &str, ff_only: bool) -> Result<WorktreeMergeResult> {
+#[derive(Clone, Copy)]
+pub enum MergeStrategy {
+    Merge,
+    FastForward,
+    Squash,
+}
+
+fn squash_at(target: &Path, source: &str, into: &str) -> Result<String> {
+    let original = commit_id(target, "HEAD")?;
+    let check_target = || {
+        if git(target, &["branch", "--show-current"])? != into
+            || commit_id(target, "HEAD")? != original
+        {
+            return Err(Error::InvalidRef(into.into()));
+        }
+        Ok(())
+    };
+    let apply = || {
+        let message = git(target, &["merge", "--squash", "--", source])?;
+        if bytes(target, &["diff", "--cached", "--name-only", "-z"])?.is_empty() {
+            return Ok(message);
+        }
+        check_target()?;
+        let branch = source.strip_prefix("refs/heads/").unwrap_or(source);
+        let subject = format!("Squash merge branch '{branch}' into {into}");
+        git(target, &["commit", "-m", &subject])
+    };
+    // The target was clean on entry. Never reset a different checkout or
+    // rewind a moved HEAD. --merge also refuses to overwrite unstaged edits.
+    apply().map_err(|cause| {
+        match check_target().and_then(|_| git(target, &["reset", "--merge", &original])) {
+            Ok(_) => cause,
+            Err(cleanup) => Error::Cleanup {
+                cause: Box::new(cause),
+                cleanup: Box::new(cleanup),
+            },
+        }
+    })
+}
+
+fn merge_at(
+    target: &Path,
+    source: &str,
+    into: &str,
+    strategy: MergeStrategy,
+) -> Result<WorktreeMergeResult> {
     let pending =
         PathBuf::from(git(target, &["rev-parse", "--absolute-git-dir"])?).join("MERGE_HEAD");
     if dirty(target)? || pending.try_exists()? {
@@ -653,7 +722,19 @@ fn merge_at(target: &Path, source: &str, into: &str, ff_only: bool) -> Result<Wo
     if git(target, &["branch", "--show-current"])? != into {
         return Err(Error::InvalidRef(into.into()));
     }
-    let strategy = if ff_only { "--ff-only" } else { "--ff" };
+    let strategy = match strategy {
+        MergeStrategy::Merge => "--ff",
+        MergeStrategy::FastForward => "--ff-only",
+        MergeStrategy::Squash => {
+            let message = squash_at(target, source, into)?;
+            return Ok(WorktreeMergeResult {
+                merged: true,
+                into_branch: into.into(),
+                head_oid: commit_id(target, "HEAD")?,
+                message,
+            });
+        }
+    };
     let message = git(
         target,
         &["merge", strategy, "--commit", "--no-edit", "--", source],
@@ -702,60 +783,6 @@ fn cleanup_scratch(dir: &Path, scratch: &Path, added: bool) -> Result<()> {
     Ok(())
 }
 
-// Re-read Git state on each mutation. A path alone is not an identity.
-fn managed_checkout(path: &Path) -> Result<(PathBuf, Entry, WorktreeInfo)> {
-    let dir = repo_root(path)?;
-    if !same_checkout(path, &dir) {
-        return Err(Error::InvalidPath(path.into()));
-    }
-    let mut entries = worktrees(&dir)?.into_iter();
-    let primary = entries.next().expect("nonempty git worktree list").path;
-    let entry = entries
-        .find(|e| same_checkout(&e.path, &dir))
-        .ok_or_else(|| Error::NotLinked(dir.clone()))?;
-    let info = metadata(&dir)?.ok_or_else(|| Error::NotLinked(dir.clone()))?;
-    if !same_checkout(&info.path, &dir) || entry.branch.as_ref() != Some(&info.branch) {
-        return Err(Error::InvalidPath(dir));
-    }
-    Ok((primary, entry, info))
-}
-
-fn writable_checkout(path: &Path) -> Result<(PathBuf, Entry, WorktreeInfo)> {
-    let (primary, entry, info) = managed_checkout(path)?;
-    if entry.locked {
-        return Err(Error::Git {
-            command: "worktree".into(),
-            path: entry.path,
-            message: "locked".into(),
-        });
-    }
-    Ok((primary, entry, info))
-}
-
-/// Cross-check persistent Hub ownership against Git's per-checkout record.
-/// Old metadata has no Hub id. Its repository, path and branch must still match.
-pub fn verify_record(path: &Path, repo: &Path, branch: &str, id: &str) -> Result<WorktreeInfo> {
-    let (_, _, info) = managed_checkout(path)?;
-    let common = |dir: &Path| -> Result<PathBuf> {
-        Ok(PathBuf::from(git(
-            dir,
-            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-        )?)
-        .canonicalize()?)
-    };
-    if info.branch != branch
-        || info.repo_root != repo
-        || info
-            .managed_id
-            .as_deref()
-            .is_some_and(|current| current != id)
-        || common(repo)? != common(path)?
-    {
-        return Err(Error::InvalidPath(path.into()));
-    }
-    Ok(info)
-}
-
 pub fn default_merge_target(info: &WorktreeInfo) -> Result<String> {
     info.merge_target
         .clone()
@@ -788,14 +815,55 @@ pub fn merge_worktree(
     into_branch: &str,
     ff_only: bool,
 ) -> Result<WorktreeMergeResult> {
-    let (_, entry, info) = writable_checkout(worktree_path.as_ref())?;
+    let strategy = if ff_only {
+        MergeStrategy::FastForward
+    } else {
+        MergeStrategy::Merge
+    };
+    merge_checked(
+        worktree_path.as_ref(),
+        Some(into_branch),
+        strategy,
+        &CheckoutGuard::default(),
+    )
+}
+
+pub fn squash_merge_worktree(
+    worktree_path: &Path,
+    into_branch: &str,
+) -> Result<WorktreeMergeResult> {
+    merge_checked(
+        worktree_path,
+        Some(into_branch),
+        MergeStrategy::Squash,
+        &CheckoutGuard::default(),
+    )
+}
+
+/// Resolve the target only after the source checkout matches its registration.
+pub fn merge_checked(
+    worktree_path: &Path,
+    target: Option<&str>,
+    strategy: MergeStrategy,
+    guard: &CheckoutGuard,
+) -> Result<WorktreeMergeResult> {
+    let (_, entry, info) = linked_checkout(worktree_path, guard)?;
+    let default;
+    let into_branch = match target {
+        Some(target) => target.trim(),
+        None => {
+            default = default_merge_target(&info)?;
+            &default
+        }
+    };
     let dir = entry.path;
     branch_name(&dir, into_branch)?;
     let branch = info.branch.clone();
     if branch.is_empty() || branch == into_branch {
         return Err(Error::InvalidRef(branch));
     }
-    let source = format!("refs/heads/{branch}");
+    // Merge exactly the commit just checked, even if the branch moves.
+    let source = entry.head_oid;
     commit_id(&dir, &format!("refs/heads/{into_branch}"))?;
     if let Some(target) = worktrees(&dir)?
         .into_iter()
@@ -803,7 +871,7 @@ pub fn merge_worktree(
     {
         return record_merge(
             &info,
-            merge_at(&target.path, &source, into_branch, ff_only)?,
+            merge_at(&target.path, &source, into_branch, strategy)?,
         );
     }
     let stamp = SystemTime::now()
@@ -811,14 +879,13 @@ pub fn merge_worktree(
         .unwrap_or_default()
         .as_nanos();
     let seq = SCRATCH_SEQ.fetch_add(1, Ordering::Relaxed);
-    let scratch = std::env::temp_dir()
-        .canonicalize()?
+    let scratch = canonical_path(&std::env::temp_dir())?
         .join(format!("flock-merge-{}-{stamp}-{seq}", std::process::id()));
     let path = text_path(&scratch)?;
     fs::create_dir(&scratch)?;
     let add = git(&dir, &["worktree", "add", "--", path, into_branch]);
     let added = add.is_ok();
-    let result = add.and_then(|_| merge_at(&scratch, &source, into_branch, ff_only));
+    let result = add.and_then(|_| merge_at(&scratch, &source, into_branch, strategy));
     let cleanup = cleanup_scratch(&dir, &scratch, added);
     match (result, cleanup) {
         (Err(cause), Err(cleanup)) => Err(Error::Cleanup {
@@ -837,11 +904,17 @@ fn remove_linked(
     force: bool,
     keep_branch: bool,
 ) -> Result<WorktreeRemoveResult> {
-    if git(&entry.path, &["branch", "--show-current"])?
-        != entry.branch.as_deref().unwrap_or_default()
-        || commit_id(&entry.path, "HEAD")? != oid
+    // Status and ancestry checks may have taken time. Re-read Git's
+    // registration at the last possible point, even on a forced removal.
+    if !entry.path.symlink_metadata()?.is_dir()
+        || !worktrees(primary)?.iter().skip(1).any(|live| {
+            live.path == entry.path
+                && !live.locked
+                && live.branch == entry.branch
+                && live.head_oid == oid
+        })
     {
-        return Err(Error::InvalidPath(entry.path.clone()));
+        return Err(Error::Changed(entry.path.clone()));
     }
     let mut args = vec!["worktree", "remove"];
     if force {
@@ -877,107 +950,256 @@ fn remove_linked(
 fn same_checkout(path: &Path, canonical: &Path) -> bool {
     path == canonical
         || (path.symlink_metadata().is_ok_and(|m| m.is_dir())
-            && path.canonicalize().is_ok_and(|p| p == canonical))
+            && canonical_path(path).is_ok_and(|p| p == canonical))
 }
 
-/// Remove a registered linked checkout. Force bypasses dirty and ancestry
-/// checks, but never removes the primary checkout or overrides a Git lock.
+/// Constraints supplied by a registry or by a preceding inspection. The
+/// checkout's own Git metadata is checked even for legacy path-only calls.
+#[derive(Debug, Default, Deserialize)]
+pub struct CheckoutGuard {
+    #[serde(alias = "repo_root")]
+    pub expected_repo_root: Option<PathBuf>,
+    #[serde(alias = "branch")]
+    pub expected_branch: Option<String>,
+    #[serde(alias = "head_oid")]
+    pub expected_head_oid: Option<String>,
+    pub expected_managed_id: Option<String>,
+}
+
+impl CheckoutGuard {
+    pub fn registered(info: &WorktreeInfo, head: Option<String>) -> Self {
+        Self {
+            expected_repo_root: Some(info.repo_root.clone()),
+            expected_branch: Some(info.branch.clone()),
+            expected_head_oid: head,
+            expected_managed_id: info.managed_id.clone(),
+        }
+    }
+}
+
+fn linked_checkout(path: &Path, guard: &CheckoutGuard) -> Result<(PathBuf, Entry, WorktreeInfo)> {
+    let changed = || Error::Changed(path.into());
+    if !path.symlink_metadata()?.is_dir() {
+        return Err(changed());
+    }
+    let registered = guard.expected_repo_root.is_some() || guard.expected_branch.is_some();
+    let dir = repo_root(path).map_err(|e| if registered { changed() } else { e })?;
+    let Some(info) = metadata(&dir)? else {
+        return Err(if registered {
+            changed()
+        } else {
+            Error::NotLinked(dir)
+        });
+    };
+    // An older checkout has no managed id. Still require repository and branch.
+    if !same_checkout(path, &dir)
+        || !same_checkout(&info.path, &dir)
+        || guard
+            .expected_managed_id
+            .as_ref()
+            .zip(info.managed_id.as_ref())
+            .is_some_and(|(expected, actual)| expected != actual)
+        || guard
+            .expected_branch
+            .as_ref()
+            .is_some_and(|branch| branch != &info.branch)
+        || guard
+            .expected_repo_root
+            .as_ref()
+            .is_some_and(|root| !same_checkout(root, &info.repo_root))
+    {
+        return Err(changed());
+    }
+    // Resolve the linked entry from its recorded repository, not from a
+    // replacement checkout at the same location.
+    let root = repo_root(&info.repo_root)?;
+    let common_dir = |at: &Path| -> Result<PathBuf> {
+        let common = git(at, &["rev-parse", "--git-common-dir"])?;
+        Ok(canonical_path(&at.join(common))?)
+    };
+    if common_dir(&root)? != common_dir(&dir)? {
+        return Err(changed());
+    }
+    let mut entries = worktrees(&root)?.into_iter();
+    let primary = entries.next().expect("worktrees returns a primary").path;
+    if same_checkout(&primary, &dir) {
+        return Err(Error::NotLinked(dir));
+    }
+    let entry = entries
+        .find(|e| same_checkout(&e.path, &dir))
+        .ok_or_else(changed)?;
+    if entry.locked
+        || entry.branch.as_ref() != Some(&info.branch)
+        || guard
+            .expected_head_oid
+            .as_ref()
+            .is_some_and(|oid| oid != &entry.head_oid)
+        || git(&dir, &["branch", "--show-current"])? != info.branch
+        || commit_id(&dir, "HEAD")? != entry.head_oid
+    {
+        return Err(changed());
+    }
+    Ok((primary, entry, info))
+}
+
+pub fn inspect_registered(
+    path: &Path,
+    base_ref: Option<&str>,
+    guard: &CheckoutGuard,
+) -> Result<WorktreeInspect> {
+    inspect_registered_mode(path, base_ref, guard, false)
+}
+
+pub fn inspect_registered_mode(
+    path: &Path,
+    base_ref: Option<&str>,
+    guard: &CheckoutGuard,
+    snapshot: bool,
+) -> Result<WorktreeInspect> {
+    if path
+        .symlink_metadata()
+        .is_err_and(|e| e.kind() == ErrorKind::NotFound)
+    {
+        return Ok(WorktreeInspect::default());
+    }
+    let (_, entry, _) = linked_checkout(path, guard)?;
+    let inspect = inspect_impl(path, base_ref, snapshot)?;
+    if inspect.current_branch != entry.branch || inspect.head_oid.as_ref() != Some(&entry.head_oid)
+    {
+        return Err(Error::Changed(path.into()));
+    }
+    Ok(inspect)
+}
+
+/// Force bypasses dirty and ancestry checks only. Keeping a branch makes
+/// ancestry immaterial, but Git still refuses uncommitted changes.
+pub fn remove_checked(
+    path: &Path,
+    guard: &CheckoutGuard,
+    force: bool,
+    keep_branch: bool,
+) -> Result<WorktreeRemoveResult> {
+    let (primary, entry, _) = linked_checkout(path, guard)?;
+    if !force && dirty(path)? {
+        return Err(Error::Dirty(path.into()));
+    }
+    if !force && !keep_branch && !merged(path, &entry.head_oid, None)? {
+        return Err(Error::Unmerged(path.into()));
+    }
+    remove_linked(&primary, &entry, &entry.head_oid, force, keep_branch)
+}
+
 pub fn remove_worktree(
     worktree_path: impl AsRef<Path>,
     force: bool,
     keep_branch: bool,
 ) -> Result<WorktreeRemoveResult> {
-    let (primary, entry, _) = writable_checkout(worktree_path.as_ref())?;
-    let dir = entry.path.clone();
-    if !force && dirty(&dir)? {
-        return Err(Error::Dirty(dir));
-    }
-    let oid = commit_id(&dir, "HEAD")?;
-    if !force && !merged(&dir, &oid, None)? {
-        return Err(Error::Unmerged(dir));
-    }
-    remove_linked(&primary, &entry, &oid, force, keep_branch)
+    remove_checked(
+        worktree_path.as_ref(),
+        &CheckoutGuard::default(),
+        force,
+        keep_branch,
+    )
 }
 
-enum GcAction {
-    Skip(&'static str),
-    Remove { oid: String, keep_branch: bool },
+enum GcSource<'a> {
+    Registry(&'a WorktreeInfo),
+    Git { primary: &'a Path, entry: &'a Entry },
 }
 
-fn gc_action(
-    entry: &Entry,
-    primary: &Path,
+fn collect_checkout(
+    path: &Path,
+    source: GcSource<'_>,
     ttl_secs: Option<u64>,
     merged_only: bool,
-) -> Result<GcAction> {
-    let dir = &entry.path;
-    if entry.locked {
-        return Ok(GcAction::Skip("locked"));
+    dry_run: bool,
+) -> Result<Option<&'static str>> {
+    if path
+        .symlink_metadata()
+        .is_err_and(|e| e.kind() == ErrorKind::NotFound)
+    {
+        // Only an explicit registry owns a stale record to forget.
+        return Ok(matches!(source, GcSource::Git { .. }).then_some("missing"));
     }
-    if !dir.try_exists()? {
-        return Ok(GcAction::Skip("missing"));
-    }
-    let canonical = repo_root(dir)?;
-    if !same_checkout(dir, &canonical) || same_checkout(primary, &canonical) {
-        return Ok(GcAction::Skip("path changed"));
-    }
-    let Some(info) = metadata(dir)? else {
-        return Ok(GcAction::Skip("unmanaged"));
+    let guard = match source {
+        GcSource::Registry(info) => CheckoutGuard::registered(info, None),
+        GcSource::Git { entry, .. } => CheckoutGuard {
+            expected_branch: entry.branch.clone(),
+            expected_head_oid: Some(entry.head_oid.clone()),
+            ..Default::default()
+        },
     };
-    if !same_checkout(&info.path, &canonical) || Some(&info.branch) != entry.branch.as_ref() {
-        return Ok(GcAction::Skip("path or branch changed"));
+    let (primary, entry, stored) = linked_checkout(path, &guard)?;
+    let info = match source {
+        GcSource::Registry(info) => info,
+        GcSource::Git {
+            primary: expected, ..
+        } if expected == primary => &stored,
+        GcSource::Git { .. } => return Err(Error::Changed(path.into())),
+    };
+    if dirty(path)? {
+        return Ok(Some("dirty"));
     }
-    if dirty(dir)? {
-        return Ok(GcAction::Skip("dirty"));
-    }
-    let oid = commit_id(dir, "HEAD")?;
-    let is_merged = merged(dir, &oid, Some(&info.base_ref))?;
+    let is_merged = merged(path, &entry.head_oid, Some(&info.base_ref))?;
     let ttl = ttl_secs.or(info.ttl_secs);
     if !is_merged && (merged_only || ttl.is_none()) {
-        return Ok(GcAction::Skip("unmerged"));
+        return Ok(Some("unmerged"));
     }
-    if now().saturating_sub(info.created_at) < ttl.unwrap_or(24 * 3600) {
-        return Ok(GcAction::Skip(if is_merged {
+    let age = now().checked_sub(info.created_at);
+    if age.is_none_or(|age| age < ttl.unwrap_or(24 * 3600)) {
+        return Ok(Some(if is_merged {
             "ttl not expired"
         } else {
             "unmerged and not expired"
         }));
     }
-    Ok(GcAction::Remove {
-        oid,
-        keep_branch: !is_merged,
-    })
+    if !dry_run {
+        remove_linked(&primary, &entry, &entry.head_oid, false, !is_merged)?;
+    }
+    Ok(None)
 }
 
-/// Use the same decision for previews, Hub/MCP and repository collection.
-/// A successful None means selected. Expiry never deletes an unmerged branch.
-fn collect_entry(
-    entry: &Entry,
-    primary: &Path,
+fn record_collection(result: &mut WorktreeGcResult, path: PathBuf, outcome: Result<Option<&str>>) {
+    let reason = match outcome {
+        Ok(None) if result.dry_run => return result.would_remove.push(path),
+        Ok(None) => return result.removed.push(path),
+        Ok(Some(reason)) => reason.to_owned(),
+        Err(err) => err.to_string(),
+    };
+    result.skipped.push(WorktreeGcSkipped { path, reason });
+}
+
+/// Collect only the specified registry entries, potentially across repositories.
+pub fn gc_registered<'a>(
+    entries: impl IntoIterator<Item = &'a WorktreeInfo>,
     dry_run: bool,
-    ttl: Option<u64>,
+    ttl_secs: Option<u64>,
     merged_only: bool,
-) -> Result<Option<&'static str>> {
-    match gc_action(entry, primary, ttl, merged_only)? {
-        GcAction::Skip(reason) => Ok(Some(reason)),
-        GcAction::Remove { oid, keep_branch } => {
-            if !dry_run {
-                remove_linked(primary, entry, &oid, false, keep_branch)?;
-            }
-            Ok(None)
+) -> WorktreeGcResult {
+    let mut result = WorktreeGcResult {
+        dry_run,
+        ..Default::default()
+    };
+    let mut prune = HashSet::new();
+    for info in entries {
+        let outcome = collect_checkout(
+            &info.path,
+            GcSource::Registry(info),
+            ttl_secs,
+            merged_only,
+            dry_run,
+        );
+        if !dry_run && matches!(outcome, Ok(None)) {
+            prune.insert(&info.repo_root);
+        }
+        record_collection(&mut result, info.path.clone(), outcome);
+    }
+    for root in prune {
+        if root.join(".git").exists() {
+            result.pruned |= git(root, &["worktree", "prune"]).is_ok();
         }
     }
-}
-
-/// Only collect the specified checkout, never other trees owned by another Hub.
-pub fn collect_managed(
-    path: &Path,
-    dry_run: bool,
-    ttl: Option<u64>,
-    merged_only: bool,
-) -> Result<Option<&'static str>> {
-    let (primary, entry, _) = managed_checkout(path)?;
-    collect_entry(&entry, &primary, dry_run, ttl, merged_only)
+    result
 }
 
 /// Without an explicit TTL, keep unmerged work and give merged work 24 hours.
@@ -995,20 +1217,14 @@ pub fn gc_worktrees(
         ..Default::default()
     };
     for entry in &entries[1..] {
-        let path = entry.path.clone();
-        let reason = match collect_entry(entry, primary, dry_run, ttl_secs, merged_only) {
-            Ok(Some(reason)) => reason.to_owned(),
-            Err(e) => e.to_string(),
-            Ok(None) => {
-                if dry_run {
-                    result.would_remove.push(path);
-                } else {
-                    result.removed.push(path);
-                }
-                continue;
-            }
-        };
-        result.skipped.push(WorktreeGcSkipped { path, reason });
+        let outcome = collect_checkout(
+            &entry.path,
+            GcSource::Git { primary, entry },
+            ttl_secs,
+            merged_only,
+            dry_run,
+        );
+        record_collection(&mut result, entry.path.clone(), outcome);
     }
     if !dry_run {
         git(primary, &["worktree", "prune"])?;
@@ -1023,7 +1239,7 @@ mod tests {
 
     fn repo() -> (tempfile::TempDir, PathBuf) {
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().canonicalize().unwrap().join("repo");
+        let root = canonical_path(tmp.path()).unwrap().join("repo");
         fs::create_dir(&root).unwrap();
         git(&root, &["init", "-b", "main"]).unwrap();
         for (key, value) in [

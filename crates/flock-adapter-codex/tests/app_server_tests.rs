@@ -541,9 +541,11 @@ async fn run_fake(
         on_handshake_complete: None,
         on_session_discovered: Some(&on_disc),
         elicitation_handler: handler.as_deref(),
+        interactive_approval: None,
         timeout,
         handshake_timeout,
         skip_permissions: false,
+        model: None,
     })
     .await;
     let elapsed = started.elapsed();
@@ -771,9 +773,11 @@ async fn app_server_reports_handshake_then_session_once_before_turn_starts() {
             on_handshake_complete: Some(&on_handshake),
             on_session_discovered: Some(&on_disc),
             elicitation_handler: None,
+            interactive_approval: None,
             timeout: T,
             handshake_timeout: HS,
             skip_permissions: false,
+            model: None,
         })
         .await
     });
@@ -981,9 +985,11 @@ async fn app_server_cancellation_kills_child() {
             on_handshake_complete: None,
             on_session_discovered: None,
             elicitation_handler: None,
+            interactive_approval: None,
             timeout: T,
             handshake_timeout: HS,
             skip_permissions: false,
+            model: None,
         })
         .await
     });

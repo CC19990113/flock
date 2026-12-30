@@ -118,6 +118,7 @@ fn sample_msg(id: &str, room_id: &str, from_peer: &str, content: &str) -> ChatMe
         hop_count: 0,
         attachments: Vec::new(),
         created_at: now_unix_ms(),
+        token_usage: None,
     }
 }
 
@@ -360,6 +361,7 @@ async fn runtime_inflight_guard_blocks_double_dispatch_and_releases_on_cancel() 
         caller_workspace: Some("/repo/alpha".to_string()),
         is_new_session: false,
         timeout_secs: None,
+        model: None,
     };
     let req2 = req1.clone();
 
@@ -426,6 +428,7 @@ async fn runtime_create_session_inject_prompt_and_echo_safe_turn_completed() {
             caller_workspace: Some("/repo/alpha".to_string()),
             is_new_session: true,
             timeout_secs: None,
+            model: None,
         })
         .await
         .unwrap();
@@ -508,6 +511,7 @@ async fn runtime_create_session_inject_prompt_and_echo_safe_turn_completed() {
             caller_workspace: Some("/repo/alpha".to_string()),
             is_new_session: false,
             timeout_secs: None,
+            model: None,
         })
         .await
         .unwrap();
@@ -523,6 +527,7 @@ async fn runtime_create_session_inject_prompt_and_echo_safe_turn_completed() {
         hop_count: 1,
         attachments: Vec::new(),
         created_at: now_unix_ms(),
+        token_usage: None,
     };
     store.insert_message(&outbound_via_flock_send).unwrap();
     adapter
@@ -571,6 +576,7 @@ async fn runtime_new_session_inflight_guard_blocks_duplicate_session_spawn() {
         caller_workspace: None,
         is_new_session: true,
         timeout_secs: None,
+        model: None,
     };
 
     let bg = Arc::clone(&adapter);
@@ -659,6 +665,7 @@ async fn runtime_turn_completed_ignores_human_initiated_turns_and_clears_stale_d
             caller_workspace: None,
             is_new_session: false,
             timeout_secs: None,
+            model: None,
         })
         .await
         .unwrap();
@@ -712,6 +719,7 @@ async fn runtime_turn_completed_ignores_human_initiated_turns_and_clears_stale_d
             caller_workspace: None,
             is_new_session: false,
             timeout_secs: None,
+            model: None,
         })
         .await
         .unwrap();
@@ -751,6 +759,7 @@ async fn runtime_turn_completed_ignores_human_initiated_turns_and_clears_stale_d
             caller_workspace: None,
             is_new_session: false,
             timeout_secs: None,
+            model: None,
         })
         .await
     });

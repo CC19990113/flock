@@ -30,6 +30,8 @@ export type PeerEndpoint =
 
 export type DispatchPreference = "app_first" | "app_only" | "cli_only";
 
+export type CodexPermissionMode = "default" | "never" | "approve_for_me" | "dangerously_bypass";
+
 export type ElicitationPolicy =
   | "approve_computer_use"
   | "approve_all"
@@ -50,6 +52,7 @@ export interface PeerPermissions {
   dispatch_preference?: DispatchPreference;
   elicitation_policy?: ElicitationPolicy;
   skip_permissions?: boolean;
+  codex_permission_mode?: CodexPermissionMode | null;
 }
 
 export interface PeerProfile {
@@ -96,11 +99,91 @@ export interface SessionRef {
 export type SessionStrategy =
   | { kind: "auto" }
   | { kind: "new"; title?: string; cwd?: string }
-  | { kind: "existing"; session_id: string };
+  | { kind: "existing"; session_id: string; fallback_to_new?: boolean };
 
 export interface TargetRoute {
   peer_id: string;
   session_strategy: SessionStrategy;
+  model?: string | null;
+}
+
+export interface HarnessModelOption {
+  id: string;
+  label?: string | null;
+  provider?: string | null;
+}
+
+export interface PeerModelsResponse {
+  peer_id: string;
+  harness_kind: HarnessKind;
+  supports_model_override: boolean;
+  models: HarnessModelOption[];
+  default_model?: string | null;
+  source?: string | null;
+}
+
+export interface PeerWorkspaceOption {
+  workspace: string;
+  sessions?: number;
+  lastAt?: number;
+  registered?: boolean;
+}
+
+export type ScheduleTrigger =
+  | { kind: "once"; run_at_ms: number }
+  | { kind: "interval"; every_secs: number }
+  | { kind: "cron"; expr: string; timezone?: string | null };
+
+export type ScheduleRoomMode = "reuse_bound_room" | "new_room_per_run";
+export type ScheduleRunStatus = "succeeded" | "partial" | "failed" | "skipped_paused";
+
+export interface CreateScheduleRequest {
+  name: string;
+  enabled?: boolean;
+  trigger: ScheduleTrigger;
+  prompt: string;
+  targets: TargetRoute[];
+  room_mode?: ScheduleRoomMode;
+  room_id?: string | null;
+  default_cwd?: string | null;
+}
+
+export interface UpdateScheduleRequest extends Partial<CreateScheduleRequest> {
+  clear_room_id?: boolean;
+  clear_default_cwd?: boolean;
+}
+
+export interface ScheduledTask extends CreateScheduleRequest {
+  id: string;
+  enabled: boolean;
+  room_mode: ScheduleRoomMode;
+  next_run_at?: number | null;
+  last_run_at?: number | null;
+  last_run_status?: ScheduleRunStatus | null;
+  last_room_id?: string | null;
+  last_message_id?: string | null;
+  last_error?: string | null;
+  run_count: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface ScheduleRunRecord {
+  id: string;
+  schedule_id: string;
+  triggered_at: number;
+  manual: boolean;
+  status: ScheduleRunStatus;
+  room_id?: string | null;
+  message_id?: string | null;
+  target_count: number;
+  dispatched_count: number;
+  delivery_ids: string[];
+  error?: string | null;
+}
+
+export interface ScheduleDeletedPayload {
+  id: string;
 }
 
 export type DeliveryStatus =
@@ -120,6 +203,27 @@ export interface Attachment {
   text?: string | null;
 }
 
+export interface TokenUsage {
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  total_tokens: number;
+  estimated?: boolean;
+}
+
+export interface RoomTokenUsageSummary {
+  room_id: string;
+  message_count: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  total_tokens: number;
+  estimated_count: number;
+  by_peer: Record<string, TokenUsage>;
+}
+
 export interface Room {
   id: string;
   title: string;
@@ -132,6 +236,7 @@ export interface Room {
   default_cwd?: string;
   worktree_id?: string;
   peer_sessions?: Record<string, string>;
+  peer_models?: Record<string, string>;
 }
 
 export interface CreateRoomRequest {
@@ -140,6 +245,7 @@ export interface CreateRoomRequest {
   default_cwd?: string;
   worktree_id?: string;
   create_worktree?: CreateWorktreeRequest;
+  peer_models?: Record<string, string>;
 }
 
 export interface UpdateRoomRequest {
@@ -149,6 +255,7 @@ export interface UpdateRoomRequest {
   members?: string[];
   default_cwd?: string;
   worktree_id?: string;
+  peer_models?: Record<string, string>;
 }
 
 export type WorktreeCowBackend = "apfs_clonefile" | "linux_reflink" | "fallback_copy";
@@ -263,6 +370,7 @@ export interface ChatMessage {
   hop_count: number;
   attachments: Attachment[];
   created_at: number;
+  token_usage?: TokenUsage | null;
 }
 
 export interface MessageSearchHit {
@@ -290,6 +398,7 @@ export interface DeliveryRecord {
   remote_delivery_id?: string | null;
   remote_status?: DeliveryStatus | null;
   remote_wait_reason?: string | null;
+  model?: string | null;
 }
 
 export interface HealthResponse {
@@ -392,6 +501,7 @@ export interface UiSnapshotPayload {
   rooms: Room[];
   deliveries: DeliveryRecord[];
   goals?: GoalDetail[];
+  schedules?: ScheduledTask[];
   sleeping?: boolean;
   idle_sleep_minutes?: number;
   remote_waiting_deliveries?: number;
@@ -462,6 +572,46 @@ export interface ApprovalBlockedPayload {
   request_id?: string | null;
 }
 
+export type RoomApprovalStatus = "pending" | "approved" | "denied" | "expired";
+export type RoomApprovalSource = "mcp" | "codex_rpc" | "goal" | "adapter_blocked";
+export type RoomApprovalKind = "command" | "file_change" | "permissions" | "elicitation" | "custom";
+export type RoomApprovalDecision = "approve" | "deny";
+export type RoomApprovalScope = "once" | "session";
+
+export interface RoomApproval {
+  id: string;
+  room_id: string;
+  peer_id: string;
+  session_id?: string | null;
+  source: RoomApprovalSource;
+  kind: RoomApprovalKind;
+  title: string;
+  detail: string;
+  payload_json?: string | null;
+  status: RoomApprovalStatus;
+  decision_note?: string | null;
+  scope?: RoomApprovalScope | null;
+  created_at: number;
+  resolved_at?: number | null;
+}
+
+export interface ResolveRoomApprovalRequest {
+  decision: RoomApprovalDecision;
+  note?: string;
+  scope?: RoomApprovalScope;
+}
+
+export interface UploadRoomAttachmentRequest {
+  name: string;
+  mime_type?: string;
+  data_base64: string;
+}
+
+export interface UploadRoomAttachmentResponse extends Attachment {
+  preview_url: string;
+  size_bytes: number;
+}
+
 export interface SessionsBatchPayload {
   peer_id: string;
   sessions: SessionRef[];
@@ -529,6 +679,7 @@ export interface GoalTask {
   lock_key?: string | null;
   blocked_by_lock_holder?: string | null;
   verify_cmd?: string | null;
+  model?: string | null;
   status: GoalTaskStatus;
   completion_source?: string | null;
   approved_by?: string | null;
@@ -591,6 +742,7 @@ export interface GoalTaskInput {
   blocked_by?: string[];
   lock_key?: string | null;
   verify_cmd?: string | null;
+  model?: string | null;
 }
 
 export interface CreateGoalRequest {
@@ -699,12 +851,17 @@ export type WsUiEvent =
   | { type: "delivery_updated"; payload: DeliveryRecord }
   | { type: "stream_delta"; payload: StreamDeltaPayload }
   | { type: "approval_blocked"; payload: ApprovalBlockedPayload }
+  | { type: "approval_requested"; payload: RoomApproval }
+  | { type: "approval_resolved"; payload: RoomApproval }
   | { type: "pause_changed"; payload: PauseChangedPayload }
   | { type: "sleep_changed"; payload: SleepStatusPayload }
   | { type: "session_graph_progress"; payload: SessionGraphProgressPayload }
   | { type: "goal_updated"; payload: GoalDetail }
   | { type: "goal_attention"; payload: GoalAttentionPayload }
   | { type: "goal_deleted"; payload: { id: string } }
+  | { type: "schedule_updated"; payload: ScheduledTask }
+  | { type: "schedule_deleted"; payload: ScheduleDeletedPayload }
+  | { type: "schedule_run_recorded"; payload: ScheduleRunRecord }
   | { type: "command_logged"; payload: CommandLogEntry }
   | { type: "command_logs_cleared" }
   | { type: "federation_updated" }
@@ -1844,3 +2001,178 @@ export type MemoryMaintenanceRequest = MemoryVaultMaintenanceRequest;
 export type MemoryMaintenanceResponse = MemoryVaultMaintenanceResponse;
 export type MemoryContextParams = MemoryVaultContextQuery;
 export type MemoryContextResponse = MemoryVaultContextResponse;
+
+export type WebhookEventKind =
+  | "room.message.created"
+  | "goal.status.changed"
+  | "goal.attention_required"
+  | "peer.status.changed"
+  | "delivery.failed";
+
+export interface WebhookRetryPolicy {
+  max_retries: number;
+  initial_backoff_ms: number;
+  timeout_ms: number;
+}
+
+export interface OutboundWebhookView {
+  id: string;
+  name: string;
+  url: string;
+  enabled: boolean;
+  events: WebhookEventKind[];
+  has_signing_secret: boolean;
+  headers: Record<string, string>;
+  retry_policy: WebhookRetryPolicy;
+  created_at: number;
+  updated_at: number;
+}
+
+export type WebhookDeliveryStatus = "pending" | "delivered" | "failed";
+
+export interface WebhookDeliveryLog {
+  id: string;
+  webhook_id: string;
+  event: string;
+  status: WebhookDeliveryStatus;
+  http_status?: number | null;
+  duration_ms: number;
+  attempts: number;
+  error_summary?: string | null;
+  created_at: number;
+}
+
+export type InboundWebhookAction = "send_message" | "create_goal";
+
+export interface InboundWebhookView {
+  id: string;
+  name: string;
+  enabled: boolean;
+  token_prefix: string;
+  has_signing_secret: boolean;
+  action: InboundWebhookAction;
+  default_peer_id?: string | null;
+  default_room_id?: string | null;
+  default_cwd?: string | null;
+  default_session_strategy?: SessionStrategy | null;
+  default_model?: string | null;
+  allow_model_override: boolean;
+  endpoint_path: string;
+  created_at: number;
+  updated_at: number;
+  last_triggered_at?: number | null;
+}
+
+export interface InboundWebhookSecretResponse {
+  webhook: InboundWebhookView;
+  token: string;
+}
+
+export interface CreateOutboundWebhookRequest {
+  name: string;
+  url: string;
+  enabled?: boolean;
+  events?: WebhookEventKind[];
+  signing_secret?: string;
+  headers?: Record<string, string>;
+  retry_policy?: WebhookRetryPolicy;
+}
+
+export interface UpdateOutboundWebhookRequest {
+  name?: string;
+  url?: string;
+  enabled?: boolean;
+  events?: WebhookEventKind[];
+  signing_secret?: string;
+  headers?: Record<string, string>;
+  retry_policy?: WebhookRetryPolicy;
+}
+
+export interface CreateInboundWebhookRequest {
+  name: string;
+  enabled?: boolean;
+  signing_secret?: string;
+  action?: InboundWebhookAction;
+  default_peer_id?: string;
+  default_room_id?: string;
+  default_cwd?: string;
+  default_session_strategy?: SessionStrategy;
+  default_model?: string;
+  allow_model_override?: boolean;
+}
+
+export interface UpdateInboundWebhookRequest {
+  name?: string;
+  enabled?: boolean;
+  signing_secret?: string;
+  action?: InboundWebhookAction;
+  default_peer_id?: string;
+  default_room_id?: string;
+  default_cwd?: string;
+  default_session_strategy?: SessionStrategy;
+  default_model?: string;
+  allow_model_override?: boolean;
+}
+
+export interface WebhookTestResponse {
+  delivery: WebhookDeliveryLog;
+}
+
+export type ModuleId = "worktree" | "memory" | "iroh";
+
+export type ModuleInstallSource = "npm" | "release" | "path" | "custom";
+
+export interface ModuleDescriptor {
+  id: ModuleId;
+  display_name: string;
+  description: string;
+  npm_package: string;
+  binary_name: string;
+  cli_aliases: string[];
+  standalone_capable: boolean;
+  dependencies: string[];
+  mcp_tools: string[];
+}
+
+export interface ModuleStatusSnapshot {
+  id: ModuleId;
+  descriptor: ModuleDescriptor;
+  installed: boolean;
+  enabled: boolean;
+  running: boolean;
+  install_source?: ModuleInstallSource | null;
+  binary_path?: string | null;
+  version?: string | null;
+  latest_version?: string | null;
+  update_available: boolean;
+  installing: boolean;
+  install_progress?: number | null;
+  last_error?: string | null;
+  existing_data_detected: boolean;
+  existing_data_count?: number | null;
+  port?: number | null;
+}
+
+export interface ModuleActionRequest {
+  source?: Exclude<ModuleInstallSource, "path" | "custom">;
+  version?: string;
+}
+
+export interface ModuleActionResponse {
+  id: ModuleId;
+  installed: boolean;
+  enabled: boolean;
+  running: boolean;
+  installing: boolean;
+  install_source?: ModuleInstallSource | null;
+  binary_path?: string | null;
+  version?: string | null;
+  message: string;
+}
+
+export interface ModuleRequiredPayload {
+  error: "module_required";
+  module: string;
+  message: string;
+  install_hint: string;
+}

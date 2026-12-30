@@ -631,15 +631,21 @@ async fn process_adapter_message(
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
             if let Some(room_id) = valid_room {
-                state.broadcast_ui(WsUiEvent::ApprovalBlocked(
-                    flock_core::ApprovalBlockedPayload {
-                        peer_id: peer_id.to_string(),
-                        session_id: session_id.clone(),
-                        room_id: Some(room_id),
-                        reason: reason.clone(),
-                        request_id: request_id.clone(),
-                    },
-                ));
+                let blocked_payload = flock_core::ApprovalBlockedPayload {
+                    peer_id: peer_id.to_string(),
+                    session_id: session_id.clone(),
+                    room_id: Some(room_id),
+                    reason: reason.clone(),
+                    request_id: request_id.clone(),
+                };
+                if let Err(err) = state.approval_broker.record_adapter_blocked(
+                    &state.store,
+                    &state.ui_tx,
+                    &blocked_payload,
+                ) {
+                    tracing::warn!(%err, peer = %peer_id, "failed to record adapter_blocked room approval");
+                }
+                state.broadcast_ui(WsUiEvent::ApprovalBlocked(blocked_payload));
             }
             let pid = peer_id.to_string();
             let sid = session_id.clone();
@@ -831,6 +837,7 @@ async fn build_ui_snapshot(state: &Arc<HubState>) -> Result<UiSnapshotPayload> {
         peers,
         sessions,
         rooms: state.store.list_rooms()?,
+        schedules: state.store.list_schedules()?,
         deliveries: state.store.list_deliveries(None, 200)?,
         goals: state.store.list_goal_details(None)?,
         sleeping,

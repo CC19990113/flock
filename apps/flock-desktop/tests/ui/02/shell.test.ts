@@ -12,10 +12,11 @@ afterEach(() => vi.useRealTimers());
 
 it("registers one page per route and retains the update badge in either navigation", () => {
   expect(navigation.map(({ tab }) => tab)).toEqual(NAV_TABS);
-  expect(groups.map(group => navigation.filter(item => item.group === group).length)).toEqual([3, 3, 2, 2]);
-  expect(new Set(navigation.map(item => item.Page)).size).toBe(10);
-  const model = { updateInfo: { hasUpdate: true, latestVersion: "1.2.3" } } as Controller;
+  expect(groups.map(group => navigation.filter(item => item.group === group).length)).toEqual([4, 4, 2, 2]);
+  expect(new Set(navigation.map(item => item.Page)).size).toBe(12);
+  const model = { enabledSchedulesCount: 2, updateInfo: { hasUpdate: true, latestVersion: "1.2.3" } } as Controller;
   expect(navigation.find(item => item.tab === "settings")?.badge?.(model)).toBe("v1.2.3");
+  expect(navigation.find(item => item.tab === "schedules")?.badge?.(model)).toBe(2);
   assertMessageParity(shellMessages["zh-CN"], shellMessages.en);
 });
 

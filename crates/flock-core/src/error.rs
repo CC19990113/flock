@@ -20,6 +20,13 @@ pub enum FlockError {
     #[error("flock is globally paused")]
     GloballyPaused,
 
+    #[error("module '{module}' required: {message} (install: {install_hint})")]
+    ModuleRequired {
+        module: String,
+        message: String,
+        install_hint: String,
+    },
+
     #[error("storage error: {0}")]
     Storage(String),
 

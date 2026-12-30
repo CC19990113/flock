@@ -1199,6 +1199,7 @@ mod queue_inbox {
             room_id: Some(ROOM.into()),
             room_title: None,
             targets: vec![TargetRoute {
+                model: None,
                 peer_id: PEER.into(),
                 session_strategy: SessionStrategy::Existing {
                     session_id: session.into(),
@@ -1222,6 +1223,7 @@ mod queue_inbox {
             hop_count: 0,
             attachments: Vec::new(),
             created_at: 1000,
+            token_usage: None,
         }
     }
 

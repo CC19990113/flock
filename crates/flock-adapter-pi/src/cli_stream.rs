@@ -60,14 +60,29 @@ impl PiCliMode {
 ///
 /// Zero-Interference invariants:
 /// - `_skip_permissions` is intentionally ignored.
-/// - NEVER emits `--model`, `--provider`, `--api-key`, `--no-mcp`, `--no-session`, `--base-url`,
+/// - Per-invocation model override: only emits `--model <m>` when `model` is explicitly provided;
+///   never modifies local config files.
+/// - NEVER emits `--provider`, `--api-key`, `--no-mcp`, `--no-session`, `--base-url`,
 ///   `--proxy`, `--yolo`, `-y`, or `--auto`.
 /// - Working directory is passed exclusively via `Command::current_dir`.
 pub fn build_pi_args(mode: &PiCliMode, prompt: &str, _skip_permissions: bool) -> Vec<String> {
-    let mut args = Vec::with_capacity(11);
+    build_pi_args_with_model(mode, prompt, _skip_permissions, None)
+}
+
+pub fn build_pi_args_with_model(
+    mode: &PiCliMode,
+    prompt: &str,
+    _skip_permissions: bool,
+    model: Option<&str>,
+) -> Vec<String> {
+    let mut args = Vec::with_capacity(13);
     args.push("-p".to_string());
     args.push("--mode".to_string());
     args.push("json".to_string());
+    if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--model".to_string());
+        args.push(m.to_string());
+    }
 
     match mode {
         PiCliMode::New {
@@ -850,8 +865,9 @@ pub async fn run_pi_cli(
     on_session_discovered: Option<&(dyn Fn(&str) + Send + Sync)>,
     timeout: Duration,
     skip_permissions: bool,
+    model: Option<&str>,
 ) -> Result<PiCliRunOutcome> {
-    let raw_args = build_pi_args(mode, prompt, skip_permissions);
+    let raw_args = build_pi_args_with_model(mode, prompt, skip_permissions, model);
     let path_env = std::env::var_os("PATH");
     let unwrapped = if is_windows_batch_file(cli_bin) {
         let search_dirs = layout.shim_search_dirs(path_env.as_ref());
@@ -1201,6 +1217,7 @@ mod session_id_tests {
             Some(&|sid| assert_eq!(sid, "existing")),
             Duration::from_secs(10),
             false,
+            None,
         )
         .await;
         (outcome, rx)
@@ -1315,6 +1332,7 @@ mod stderr_tests {
             None,
             Duration::from_secs(5),
             false,
+            None,
         );
         let error = tokio::time::timeout(Duration::from_secs(6), run)
             .await
@@ -1348,11 +1366,27 @@ mod stderr_tests {
             None,
             Duration::from_secs(5),
             false,
+            None,
         );
         let outcome = tokio::time::timeout(Duration::from_secs(6), run)
             .await
             .expect("stderr inherited by a descendant blocked exit")
             .unwrap();
         assert_eq!(outcome.reply_text.as_deref(), Some("done"));
+    }
+
+    #[test]
+    fn pi_args_model_override_preserves_default_and_injects_when_set() {
+        let mode = PiCliMode::New {
+            cwd: None,
+            name: None,
+            append_system_prompt: None,
+        };
+        let base = build_pi_args(&mode, "hello", false);
+        assert_eq!(build_pi_args_with_model(&mode, "hello", false, None), base);
+        assert!(!base.iter().any(|a| a == "--model"));
+
+        let with_m = build_pi_args_with_model(&mode, "hello", false, Some("provider/model-1"));
+        assert!(with_m.windows(2).any(|w| w == ["--model", "provider/model-1"]));
     }
 }

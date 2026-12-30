@@ -1485,10 +1485,12 @@ async fn runtime_dispatches_cli_streams_deltas_rejects_apponly_and_enforces_anti
                 attachments: Vec::new(),
                 reply_to: None,
                 created_at: now_unix_ms(),
+                token_usage: None,
             }],
             caller_workspace: Some(ws_dir.display().to_string()),
             is_new_session: false,
             timeout_secs: None,
+            model: None,
         })
         .await
         .unwrap();
@@ -1520,10 +1522,12 @@ async fn runtime_dispatches_cli_streams_deltas_rejects_apponly_and_enforces_anti
                     attachments: Vec::new(),
                     reply_to: None,
                     created_at: now_unix_ms(),
+                    token_usage: None,
                 }],
                 caller_workspace: Some(ws_dir.display().to_string()),
                 is_new_session: true,
                 timeout_secs: None,
+                model: None,
             })
             .await
             .unwrap();
@@ -1593,6 +1597,7 @@ async fn runtime_dispatches_cli_streams_deltas_rejects_apponly_and_enforces_anti
                     attachments: Vec::new(),
                     reply_to: None,
                     created_at: now_unix_ms() + 60_000,
+                    token_usage: None,
                 },
             )
             .await;
@@ -1615,10 +1620,12 @@ async fn runtime_dispatches_cli_streams_deltas_rejects_apponly_and_enforces_anti
                     attachments: Vec::new(),
                     reply_to: None,
                     created_at: now_unix_ms(),
+                    token_usage: None,
                 }],
                 caller_workspace: Some(ws_dir.display().to_string()),
                 is_new_session: false,
                 timeout_secs: None,
+                model: None,
             })
             .await
             .unwrap();
@@ -1655,10 +1662,12 @@ async fn runtime_dispatches_cli_streams_deltas_rejects_apponly_and_enforces_anti
                     attachments: Vec::new(),
                     reply_to: None,
                     created_at: now_unix_ms(),
+                    token_usage: None,
                 }],
                 caller_workspace: Some(ws_dir.display().to_string()),
                 is_new_session: true,
                 timeout_secs: None,
+                model: None,
             })
             .await
             .unwrap();

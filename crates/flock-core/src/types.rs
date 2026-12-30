@@ -171,6 +171,50 @@ impl HarnessKind {
                 | Self::Qoder
         )
     }
+
+    /// Returns `true` when this harness supports explicit per-invocation `model` override
+    /// via CLI flag or RPC request parameter without modifying any local config files.
+    ///
+    /// Note:
+    /// - `HarnessKind::Antigravity` supports `--model` in CLI mode (`agy -p=... --model <m>`),
+    ///   but NOT via GUI LS RPC (`CreateConversation`).
+    /// - `HarnessKind::DshDesktop` returns `false`: WS plugin RPC intentionally omits `selectModel`.
+    /// - `HarnessKind::ZCode` returns `false`: `zcode 0.18.4` CLI has no `--model` flag.
+    pub fn supports_cli_model_override(self) -> bool {
+        matches!(
+            self,
+            Self::Antigravity
+                | Self::ChatGpt
+                | Self::Claude
+                | Self::Grok
+                | Self::CodeBuddyCn
+                | Self::Qoder
+                | Self::Kimi
+                | Self::Pi
+        )
+    }
+}
+
+/// Normalizes and validates an optional per-invocation `model` override.
+///
+/// - `None` or whitespace-only strings normalize to `Ok(None)` (keep harness default).
+/// - Values starting with `-` or containing control characters are rejected to prevent
+///   CLI flag injection or malformed argument passing.
+pub fn validate_model_override(raw: Option<&str>) -> crate::Result<Option<String>> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if trimmed.starts_with('-') {
+        return Err(crate::FlockError::InvalidRequest(format!(
+            "invalid model override '{trimmed}': model cannot start with '-'"
+        )));
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err(crate::FlockError::InvalidRequest(
+            "invalid model override: model cannot contain control characters".to_string(),
+        ));
+    }
+    Ok(Some(trimmed.to_string()))
 }
 
 impl fmt::Display for HarnessKind {
@@ -251,6 +295,32 @@ impl fmt::Display for ElicitationPolicy {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodexPermissionMode {
+    #[default]
+    Default,
+    Never,
+    #[serde(alias = "approve-for-me", alias = "ApproveForMe")]
+    ApproveForMe,
+    #[serde(
+        alias = "dangerously-bypass-approvals-and-sandbox",
+        alias = "dangerously_bypass_approvals_and_sandbox",
+        alias = "DangerouslyBypass"
+    )]
+    DangerouslyBypass,
+}
+
+impl From<bool> for CodexPermissionMode {
+    fn from(skip_permissions: bool) -> Self {
+        if skip_permissions {
+            Self::DangerouslyBypass
+        } else {
+            Self::Default
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerPermissions {
     #[serde(default = "default_true")]
@@ -277,6 +347,15 @@ pub struct PeerPermissions {
     pub elicitation_policy: ElicitationPolicy,
     #[serde(default)]
     pub skip_permissions: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_permission_mode: Option<CodexPermissionMode>,
+}
+
+impl PeerPermissions {
+    pub fn effective_codex_permission_mode(&self) -> CodexPermissionMode {
+        self.codex_permission_mode
+            .unwrap_or_else(|| self.skip_permissions.into())
+    }
 }
 
 impl Default for PeerPermissions {
@@ -294,6 +373,7 @@ impl Default for PeerPermissions {
             dispatch_preference: DispatchPreference::AppFirst,
             elicitation_policy: ElicitationPolicy::ApproveComputerUse,
             skip_permissions: false,
+            codex_permission_mode: None,
         }
     }
 }
@@ -761,6 +841,10 @@ pub struct TargetRoute {
     pub peer_id: String,
     #[serde(default)]
     pub session_strategy: SessionStrategy,
+    /// Optional per-invocation model override passed to the harness CLI/RPC without
+    /// modifying any local config file. `None` keeps the harness default behavior.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -821,6 +905,119 @@ pub struct Attachment {
     pub text: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenUsage {
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub cache_read_tokens: u64,
+    #[serde(default)]
+    pub cache_write_tokens: u64,
+    #[serde(default)]
+    pub total_tokens: u64,
+    #[serde(default)]
+    pub estimated: bool,
+}
+
+impl TokenUsage {
+    pub fn is_zero(&self) -> bool {
+        self.input_tokens == 0
+            && self.output_tokens == 0
+            && self.cache_read_tokens == 0
+            && self.cache_write_tokens == 0
+            && self.total_tokens == 0
+    }
+
+    pub fn from_provider_json(val: &serde_json::Value) -> Option<Self> {
+        let obj = val.as_object()?;
+        let read_u64 = |keys: &[&str]| -> u64 {
+            for key in keys {
+                if let Some(v) = obj.get(*key) {
+                    if let Some(n) = v.as_u64() {
+                        return n;
+                    }
+                    if let Some(f) = v.as_f64()
+                        && f.is_finite()
+                        && f >= 0.0
+                    {
+                        return f.round() as u64;
+                    }
+                }
+            }
+            0
+        };
+        let input_tokens = read_u64(&["input_tokens", "prompt_tokens", "input"]);
+        let output_tokens = read_u64(&["output_tokens", "completion_tokens", "output"]);
+        let cache_read_tokens = read_u64(&[
+            "cache_read_input_tokens",
+            "cache_read_tokens",
+            "cached_tokens",
+            "cacheRead",
+        ]);
+        let cache_write_tokens = read_u64(&[
+            "cache_creation_input_tokens",
+            "cache_write_tokens",
+            "cacheWrite",
+        ]);
+        let explicit_total = read_u64(&["total_tokens", "total"]);
+        let computed_total = input_tokens
+            .saturating_add(output_tokens)
+            .saturating_add(cache_read_tokens)
+            .saturating_add(cache_write_tokens);
+        let total_tokens = if explicit_total > 0 {
+            explicit_total
+        } else {
+            computed_total
+        };
+        let usage = Self {
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_write_tokens,
+            total_tokens,
+            estimated: false,
+        };
+        (!usage.is_zero()).then_some(usage)
+    }
+
+    pub fn estimate_from_text(input: &str, output: &str) -> Self {
+        let estimate_tokens = |text: &str| -> u64 {
+            let chars = text.chars().count() as u64;
+            if chars == 0 {
+                0
+            } else {
+                chars.div_ceil(4)
+            }
+        };
+        let input_tokens = estimate_tokens(input);
+        let output_tokens = estimate_tokens(output);
+        Self {
+            input_tokens,
+            output_tokens,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            total_tokens: input_tokens.saturating_add(output_tokens),
+            estimated: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomTokenUsageSummary {
+    pub room_id: String,
+    pub message_count: usize,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub total_tokens: u64,
+    pub estimated_count: usize,
+    #[serde(default)]
+    pub by_peer: std::collections::BTreeMap<String, TokenUsage>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Room {
     pub id: String,
@@ -841,6 +1038,8 @@ pub struct Room {
     pub worktree_id: Option<String>,
     #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
     pub peer_sessions: std::collections::HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub peer_models: std::collections::HashMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -855,6 +1054,8 @@ pub struct CreateRoomRequest {
     pub worktree_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub create_worktree: Option<CreateWorktreeRequest>,
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub peer_models: std::collections::HashMap<String, String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1015,6 +1216,8 @@ pub struct ChatMessage {
     #[serde(default)]
     pub attachments: Vec<Attachment>,
     pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_usage: Option<TokenUsage>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1057,6 +1260,8 @@ pub struct DeliveryRecord {
     pub remote_status: Option<DeliveryStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_wait_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 // --- Shared Harness / Installer Types ---
@@ -1447,6 +1652,8 @@ pub struct GoalTask {
     pub blocked_by_lock_holder: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verify_cmd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     pub status: GoalTaskStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completion_source: Option<String>,
@@ -1524,6 +1731,8 @@ pub struct GoalTaskInput {
     pub lock_key: Option<String>,
     #[serde(default)]
     pub verify_cmd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1572,10 +1781,302 @@ pub struct GoalTaskReportRequest {
     pub from_peer: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoomApprovalStatus {
+    #[default]
+    Pending,
+    Approved,
+    Denied,
+    Expired,
+}
+
+impl RoomApprovalStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Approved => "approved",
+            Self::Denied => "denied",
+            Self::Expired => "expired",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "pending" => Some(Self::Pending),
+            "approved" => Some(Self::Approved),
+            "denied" => Some(Self::Denied),
+            "expired" => Some(Self::Expired),
+            _ => None,
+        }
+    }
+
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Approved | Self::Denied | Self::Expired)
+    }
+}
+
+impl fmt::Display for RoomApprovalStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoomApprovalSource {
+    #[default]
+    Mcp,
+    CodexRpc,
+    Goal,
+    AdapterBlocked,
+}
+
+impl RoomApprovalSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Mcp => "mcp",
+            Self::CodexRpc => "codex_rpc",
+            Self::Goal => "goal",
+            Self::AdapterBlocked => "adapter_blocked",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "mcp" => Some(Self::Mcp),
+            "codex_rpc" => Some(Self::CodexRpc),
+            "goal" => Some(Self::Goal),
+            "adapter_blocked" => Some(Self::AdapterBlocked),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for RoomApprovalSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoomApprovalKind {
+    Command,
+    FileChange,
+    Permissions,
+    Elicitation,
+    #[default]
+    Custom,
+}
+
+impl RoomApprovalKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Command => "command",
+            Self::FileChange => "file_change",
+            Self::Permissions => "permissions",
+            Self::Elicitation => "elicitation",
+            Self::Custom => "custom",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "command" => Some(Self::Command),
+            "file_change" => Some(Self::FileChange),
+            "permissions" => Some(Self::Permissions),
+            "elicitation" => Some(Self::Elicitation),
+            "custom" => Some(Self::Custom),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for RoomApprovalKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoomApprovalDecision {
+    Approve,
+    Deny,
+}
+
+impl RoomApprovalDecision {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Approve => "approve",
+            Self::Deny => "deny",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "approve" => Some(Self::Approve),
+            "deny" => Some(Self::Deny),
+            _ => None,
+        }
+    }
+
+    pub fn to_status(self) -> RoomApprovalStatus {
+        match self {
+            Self::Approve => RoomApprovalStatus::Approved,
+            Self::Deny => RoomApprovalStatus::Denied,
+        }
+    }
+}
+
+impl fmt::Display for RoomApprovalDecision {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoomApprovalScope {
+    #[default]
+    Once,
+    Session,
+}
+
+impl RoomApprovalScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Once => "once",
+            Self::Session => "session",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "once" => Some(Self::Once),
+            "session" => Some(Self::Session),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for RoomApprovalScope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomApproval {
+    pub id: String,
+    pub room_id: String,
+    pub peer_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    pub source: RoomApprovalSource,
+    pub kind: RoomApprovalKind,
+    pub title: String,
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_json: Option<String>,
+    pub status: RoomApprovalStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<RoomApprovalScope>,
+    pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolveRoomApprovalRequest {
+    pub decision: RoomApprovalDecision,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<RoomApprovalScope>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::wire::{RoomDeletedPayload, SessionsBatchPayload, UpdateRoomRequest, WsUiEvent};
+
+    #[test]
+    fn room_approval_serde_roundtrip() {
+        let approval = RoomApproval {
+            id: "appr-1".to_string(),
+            room_id: "room-1".to_string(),
+            peer_id: "chatgpt".to_string(),
+            session_id: Some("sess-1".to_string()),
+            source: RoomApprovalSource::CodexRpc,
+            kind: RoomApprovalKind::Command,
+            title: "Run command".to_string(),
+            detail: "cargo test".to_string(),
+            payload_json: Some("{\"command\":\"cargo test\"}".to_string()),
+            status: RoomApprovalStatus::Pending,
+            decision_note: None,
+            scope: None,
+            created_at: 1000,
+            resolved_at: None,
+        };
+        let encoded = serde_json::to_string(&approval).unwrap();
+        let decoded: RoomApproval = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, approval);
+        assert_eq!(RoomApprovalStatus::parse_str("approved"), Some(RoomApprovalStatus::Approved));
+        assert_eq!(RoomApprovalSource::parse_str("adapter_blocked"), Some(RoomApprovalSource::AdapterBlocked));
+        assert_eq!(RoomApprovalKind::parse_str("file_change"), Some(RoomApprovalKind::FileChange));
+        assert_eq!(RoomApprovalDecision::Approve.to_status(), RoomApprovalStatus::Approved);
+        assert_eq!(RoomApprovalDecision::Deny.to_status(), RoomApprovalStatus::Denied);
+        assert_eq!(RoomApprovalScope::parse_str("session"), Some(RoomApprovalScope::Session));
+        assert!(!RoomApprovalStatus::Pending.is_terminal());
+        assert!(RoomApprovalStatus::Expired.is_terminal());
+    }
+
+    #[test]
+    fn codex_permission_mode_preserves_legacy_settings_and_explicit_overrides() {
+        use CodexPermissionMode::*;
+
+        let mut p: PeerPermissions = serde_json::from_str("{}").unwrap();
+        assert_eq!(p.effective_codex_permission_mode(), Default);
+        assert!(
+            serde_json::to_value(&p)
+                .unwrap()
+                .get("codex_permission_mode")
+                .is_none()
+        );
+        p.skip_permissions = true;
+        assert_eq!(p.effective_codex_permission_mode(), DangerouslyBypass);
+
+        for (name, mode, canonical) in [
+            ("default", Default, "default"),
+            ("never", Never, "never"),
+            ("approve-for-me", ApproveForMe, "approve_for_me"),
+            ("ApproveForMe", ApproveForMe, "approve_for_me"),
+            (
+                "dangerously-bypass-approvals-and-sandbox",
+                DangerouslyBypass,
+                "dangerously_bypass",
+            ),
+            (
+                "dangerously_bypass_approvals_and_sandbox",
+                DangerouslyBypass,
+                "dangerously_bypass",
+            ),
+            ("DangerouslyBypass", DangerouslyBypass, "dangerously_bypass"),
+        ] {
+            let p: PeerPermissions = toml::from_str(&format!(
+                "skip_permissions = true\ncodex_permission_mode = '{name}'"
+            ))
+            .unwrap();
+            assert_eq!(p.effective_codex_permission_mode(), mode);
+            let json = serde_json::to_value(&p).unwrap();
+            assert_eq!(json["codex_permission_mode"], canonical);
+            assert_eq!(serde_json::from_value::<PeerPermissions>(json).unwrap(), p);
+        }
+    }
 
     #[test]
     fn test_serde_defaults_and_new_types() {
@@ -2112,5 +2613,131 @@ elicitation_policy = "deny_all"
             serde_json::from_str(r#"{"peer_id":"antigravity","session_id":"s1"}"#).unwrap();
         assert!(!legacy_session.stalled);
         assert_eq!(legacy_session.busy_since, None);
+    }
+
+    #[test]
+    fn model_override_capability_matrix_and_validation() {
+        for kind in [
+            HarnessKind::Antigravity,
+            HarnessKind::ChatGpt,
+            HarnessKind::Claude,
+            HarnessKind::Grok,
+            HarnessKind::CodeBuddyCn,
+            HarnessKind::Qoder,
+            HarnessKind::Kimi,
+            HarnessKind::Pi,
+        ] {
+            assert!(
+                kind.supports_cli_model_override(),
+                "{kind} should support CLI model override"
+            );
+        }
+        for kind in [
+            HarnessKind::DshDesktop,
+            HarnessKind::ZCode,
+            HarnessKind::Remote,
+            HarnessKind::Cloud,
+        ] {
+            assert!(
+                !kind.supports_cli_model_override(),
+                "{kind} should not report CLI model override support"
+            );
+        }
+
+        assert_eq!(validate_model_override(None).unwrap(), None);
+        assert_eq!(validate_model_override(Some("")).unwrap(), None);
+        assert_eq!(validate_model_override(Some("   \t ")).unwrap(), None);
+        assert_eq!(
+            validate_model_override(Some("  openai/gpt-5  ")).unwrap(),
+            Some("openai/gpt-5".to_string())
+        );
+        assert!(validate_model_override(Some("-x")).is_err());
+        assert!(validate_model_override(Some("--bad")).is_err());
+        assert!(validate_model_override(Some("foo\nbar")).is_err());
+
+        let legacy_route: TargetRoute =
+            serde_json::from_str(r#"{"peer_id":"pi","session_strategy":"auto"}"#).unwrap();
+        assert_eq!(legacy_route.model, None);
+        assert!(!serde_json::to_string(&legacy_route).unwrap().contains("model"));
+
+        let route_with_model = TargetRoute {
+            peer_id: "pi".to_string(),
+            session_strategy: SessionStrategy::Auto,
+            model: Some("openai/gpt-5".to_string()),
+        };
+        let encoded = serde_json::to_string(&route_with_model).unwrap();
+        assert!(encoded.contains("\"model\":\"openai/gpt-5\""));
+        let decoded: TargetRoute = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, route_with_model);
+    }
+
+    #[test]
+    fn token_usage_provider_json_and_estimation() {
+        assert!(TokenUsage::default().is_zero());
+        assert_eq!(TokenUsage::from_provider_json(&serde_json::json!({})), None);
+        assert_eq!(
+            TokenUsage::from_provider_json(&serde_json::json!({ "input_tokens": 0, "output_tokens": 0 })),
+            None
+        );
+        assert_eq!(TokenUsage::from_provider_json(&serde_json::json!("bad")), None);
+
+        // Anthropic / Pi / standard snake_case keys
+        let u1 = TokenUsage::from_provider_json(&serde_json::json!({
+            "input_tokens": 120,
+            "output_tokens": 45,
+            "cache_read_input_tokens": 30,
+            "cache_creation_input_tokens": 15,
+        }))
+        .unwrap();
+        assert_eq!(u1.input_tokens, 120);
+        assert_eq!(u1.output_tokens, 45);
+        assert_eq!(u1.cache_read_tokens, 30);
+        assert_eq!(u1.cache_write_tokens, 15);
+        assert_eq!(u1.total_tokens, 210);
+        assert!(!u1.estimated);
+        assert!(!u1.is_zero());
+
+        // OpenAI / camelCase aliases with explicit total
+        let u2 = TokenUsage::from_provider_json(&serde_json::json!({
+            "prompt_tokens": 50,
+            "completion_tokens": 25,
+            "cached_tokens": 10,
+            "cacheWrite": 5,
+            "total": 99
+        }))
+        .unwrap();
+        assert_eq!(u2.input_tokens, 50);
+        assert_eq!(u2.output_tokens, 25);
+        assert_eq!(u2.cache_read_tokens, 10);
+        assert_eq!(u2.cache_write_tokens, 5);
+        assert_eq!(u2.total_tokens, 99);
+        assert!(!u2.estimated);
+
+        // Short aliases input/output/cacheRead/total_tokens
+        let u3 = TokenUsage::from_provider_json(&serde_json::json!({
+            "input": 10,
+            "output": 20,
+            "cacheRead": 5,
+            "total_tokens": 35
+        }))
+        .unwrap();
+        assert_eq!(u3.input_tokens, 10);
+        assert_eq!(u3.output_tokens, 20);
+        assert_eq!(u3.cache_read_tokens, 5);
+        assert_eq!(u3.cache_write_tokens, 0);
+        assert_eq!(u3.total_tokens, 35);
+
+        // Estimation from UTF-8 text (chars / 4 rounded up)
+        let est = TokenUsage::estimate_from_text("你好世界!", "abcd1234");
+        assert!(est.estimated);
+        assert_eq!(est.input_tokens, 2);
+        assert_eq!(est.output_tokens, 2);
+        assert_eq!(est.total_tokens, 4);
+        assert_eq!(est.cache_read_tokens, 0);
+        assert_eq!(est.cache_write_tokens, 0);
+
+        let empty_est = TokenUsage::estimate_from_text("", "");
+        assert!(empty_est.is_zero());
+        assert!(empty_est.estimated);
     }
 }

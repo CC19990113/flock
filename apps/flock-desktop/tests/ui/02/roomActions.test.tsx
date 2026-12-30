@@ -3,6 +3,7 @@ import type { Root } from "react-dom/client";
 import { afterEach, expect, it, vi } from "vitest";
 import { api, ApiError } from "../../../src/api";
 import { PreferencesProvider } from "../../../src/PreferencesContext";
+import { getMessages } from "../../../src/i18n";
 import { RoomsView } from "../../../src/components/RoomsView";
 import { SendMemoryDialog } from "../../../src/components/memory/SendMemoryDialog";
 import { WorkRecordPanel } from "../../../src/components/WorkRecordPanel";
@@ -121,7 +122,10 @@ async function dialog() {
     ui.render(<SendMemoryDialog open online rooms={[room, other]} peers={[peer, partner]}
       payload={{ ...payload }} onSent={onSent} onClose={onClose} {...props} />);
   await render();
-  const submit = () => ui.nodes("button").find(n => n.attrs.get("class") === "btn btn-primary")!;
+  const submit = () => ui.nodes("button").find(n =>
+    n.textContent.includes(getMessages("en").sessiongraph.sendSubmitBtn) ||
+    n.textContent.includes(getMessages("en").sessiongraph.sendingBtn)
+  )!;
   const note = () => ui.nodes("textarea")[0];
   await ui.fire(ui.button(other.id));
   await ui.fire(ui.nodes("button").find(n => n.textContent.includes(partner.display_name))!);
@@ -178,7 +182,9 @@ it("cannot route a draft through the previous peer's late existing-session looku
   const ui = await dialog();
   const toggle = (name: string) => ui.fire(ui.nodes("button").find(n => n.textContent.includes(name))!);
   await toggle(partner.display_name);
-  const strategies = ui.nodes("button").filter(n => n.attrs.get("class")?.split(" ").includes("gm-time-pill"));
+  const strategies = ui.nodes("button").filter(n =>
+    ["Auto", "New session", "Existing session"].includes(n.textContent.trim())
+  );
   await ui.fire(strategies[2]);
   await toggle(partner.display_name);
   await toggle(peer.display_name);
@@ -222,13 +228,16 @@ async function rooms() {
       recentWorkRecords={{}} peers={[{ ...peer, harness_kind: "cloud" }]} sessions={[]} approvalAlerts={[]}
       paused={false} onUpdateRoom={onUpdateRoom} onDeleteRoom={vi.fn()} onSelectRoom={onSelectRoom} />);
   await render();
-  return { ...ui, render, onUpdateRoom, onSelectRoom };
+  const clickHeader = (label: string) =>
+    ui.fire(ui.nodes("header")[0].all().find(n => n.attrs.get("aria-label") === label)!);
+  return { ...ui, render, onUpdateRoom, onSelectRoom, clickHeader };
 }
 
 it("removes only the pending cloud override on failure, revealing a concurrent server edit", async () => {
   const ui = await rooms();
   const update = Promise.withResolvers<void>();
   ui.onUpdateRoom.mockReturnValueOnce(update.promise);
+  await ui.clickHeader(getMessages("en").rooms.toggleInspector);
   const toggle = (id: string) => ui.nodes("button").find(n => n.attrs.get("id") === "room-cloud-optin-" + id + "-" + peer.id)!;
   await ui.fire(toggle(room.id));
   expect(toggle(room.id).attrs.get("aria-checked")).toBe("true");
@@ -256,12 +265,14 @@ it("does not navigate on late archive success after a round trip", async () => {
 
 it("aborts obsolete searches on filter and room change without clearing the current error", async () => {
   const ui = await rooms();
+  await ui.clickHeader(getMessages("en").rooms.toggleMessageSearch);
   const old = Promise.withResolvers<MessageSearchHit[]>();
   const scoped = Promise.withResolvers<MessageSearchHit[]>();
   const search = vi.spyOn(api, "searchMessages").mockReturnValueOnce(old.promise)
     .mockReturnValueOnce(scoped.promise).mockRejectedValueOnce(new Error("current failure"));
   const submit = () => ui.fire(ui.nodes("form")[0], "submit");
-  await ui.change(ui.nodes("input")[0], "review");
+  const searchInput = () => ui.nodes("form")[0].all().find(n => n.tagName === "INPUT")!;
+  await ui.change(searchInput(), "review");
   await submit();
   await ui.fire(ui.button("current"));
   expect(search.mock.calls[0][3]?.signal?.aborted).toBe(true);

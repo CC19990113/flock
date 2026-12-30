@@ -133,6 +133,8 @@ export const PreferencesProvider: React.FC<{ children: React.ReactNode }> = ({
         const transition = doc.startViewTransition(() => {
           flushSync(() => updatePreferences({ theme }));
           root.dataset.theme = nextResolved;
+          root.classList?.toggle?.("dark", nextResolved === "dark");
+          root.classList?.toggle?.("light", nextResolved === "light");
           root.style.colorScheme = nextResolved;
         });
 

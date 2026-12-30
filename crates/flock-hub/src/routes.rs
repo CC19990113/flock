@@ -17,13 +17,15 @@ use flock_assets::{
     scan_unmanaged_mcps, scan_unmanaged_skills, set_mcp_peers, set_skill_peers, upsert_managed_mcp,
 };
 use flock_core::{
-    ApplyResult, CommandLogsResponse, CreateGoalRequest, CreateRoomRequest, DaemonLogsResponse,
-    DeliveryRecord, DeliveryStatus, DoctorReport, FlockError, GoalControlRequest, GoalDetail,
-    GoalEventsPage, GoalStatus, GoalTaskReportRequest, HarnessActionRequest, HarnessDetection,
-    HealthResponse, MessageSearchHit, MessageWorkRecordResponse, PeerEndpoint, PeerProfile,
-    PeerStatusSummary, Room, RoomDeletedPayload, RunState, SendMessageRequest, SendMessageResponse,
-    SessionFilter, SessionGraphSetupResponse, SessionGraphSourceDiscovery, SessionGraphSyncRequest,
-    SleepStatusPayload, StatusResponse, UpdateRoomRequest, WorkRecordStep, WorkStepKind, WsUiEvent,
+    ApplyResult, Attachment, CommandLogsResponse, CreateGoalRequest, CreateRoomRequest,
+    DaemonLogsResponse, DeliveryRecord, DeliveryStatus, DoctorReport, FlockError,
+    GoalControlRequest, GoalDetail, GoalEventsPage, GoalStatus, GoalTaskReportRequest,
+    HarnessActionRequest, HarnessDetection, HealthResponse, MessageSearchHit,
+    MessageWorkRecordResponse, PeerEndpoint, PeerProfile, PeerStatusSummary,
+    ResolveRoomApprovalRequest, Room, RoomApproval, RoomApprovalStatus, RoomDeletedPayload,
+    RoomTokenUsageSummary, RunState, SendMessageRequest, SendMessageResponse, SessionFilter, SessionGraphSetupResponse,
+    SessionGraphSourceDiscovery, SessionGraphSyncRequest, SleepStatusPayload, StatusResponse,
+    UpdateRoomRequest, WorkRecordStep, WorkStepKind, WsUiEvent,
     read_daemon_log_tail_at,
 };
 use flock_sessiongraph::{
@@ -205,6 +207,54 @@ pub struct PeerSessionsQuery {
     pub offset: Option<usize>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct PeerModelsQuery {
+    #[serde(default)]
+    pub refresh: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PeerWorkspacesQuery {
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+pub async fn list_peer_models(
+    Path(id): Path<String>,
+    Query(q): Query<PeerModelsQuery>,
+    State(state): State<Arc<HubState>>,
+) -> ApiResult<flock_core::PeerModelsResponse> {
+    let canonical_id = state.store.resolve_peer(&id)?.map(|p| p.id).unwrap_or(id);
+    let resp = state
+        .list_models_for_peer(&canonical_id, q.refresh.unwrap_or(false))
+        .await;
+    Ok(Json(resp))
+}
+
+pub async fn list_peer_workspaces(
+    Path(id): Path<String>,
+    Query(q): Query<PeerWorkspacesQuery>,
+    State(state): State<Arc<HubState>>,
+) -> ApiResult<Value> {
+    let canonical_id = state.store.resolve_peer(&id)?.map(|p| p.id).unwrap_or(id);
+    let filter = SessionFilter {
+        limit: Some(50),
+        ..SessionFilter::default()
+    };
+    let sessions = state
+        .list_sessions_filtered_for_peer(&canonical_id, &filter)
+        .await
+        .unwrap_or_default();
+    let limit = q.limit.unwrap_or(50).clamp(1, 200);
+    let workspaces = state
+        .list_known_workspaces_for_peer(&canonical_id, &sessions, limit)
+        .await;
+    Ok(Json(json!({
+        "peer_id": canonical_id,
+        "workspaces": workspaces,
+    })))
+}
+
 pub async fn list_peer_sessions(
     Path(id): Path<String>,
     Query(q): Query<PeerSessionsQuery>,
@@ -221,9 +271,13 @@ pub async fn list_peer_sessions(
     let sessions = state
         .list_sessions_filtered_for_peer(&canonical_id, &filter)
         .await?;
+    let workspaces = state
+        .list_known_workspaces_for_peer(&canonical_id, &sessions, 25)
+        .await;
     Ok(Json(json!({
         "peer_id": canonical_id,
         "sessions": sessions,
+        "workspaces": workspaces,
     })))
 }
 
@@ -269,11 +323,44 @@ fn canonicalize_room_members(
     Ok(members)
 }
 
+fn canonicalize_room_peer_models(
+    state: &Arc<HubState>,
+    raw_models: &std::collections::HashMap<String, String>,
+) -> flock_core::Result<std::collections::HashMap<String, String>> {
+    let mut normalized = std::collections::HashMap::new();
+    for (raw_peer, raw_model) in raw_models {
+        let Some(model) = flock_core::validate_model_override(Some(raw_model))? else {
+            continue;
+        };
+        let peer_token = raw_peer.trim();
+        if peer_token.is_empty() {
+            return Err(FlockError::InvalidRequest(
+                "peer_models key cannot be empty".to_string(),
+            ));
+        }
+        let peer = state
+            .store
+            .resolve_peer(peer_token)?
+            .ok_or_else(|| FlockError::NotFound(format!("unknown peer '{raw_peer}'")))?;
+        if matches!(peer.endpoint, PeerEndpoint::Local)
+            && !peer.harness_kind.supports_cli_model_override()
+        {
+            return Err(FlockError::InvalidRequest(format!(
+                "peer '{}' ({}) does not support per-invocation model override",
+                peer.id, peer.harness_kind
+            )));
+        }
+        normalized.insert(peer.id, model);
+    }
+    Ok(normalized)
+}
+
 pub async fn create_room(
     State(state): State<Arc<HubState>>,
     Json(req): Json<CreateRoomRequest>,
 ) -> ApiResult<Room> {
     let members = canonicalize_room_members(&state, &req.members)?;
+    let peer_models = canonicalize_room_peer_models(&state, &req.peer_models)?;
     let requested_worktree_id = req
         .worktree_id
         .as_deref()
@@ -291,13 +378,11 @@ pub async fn create_room(
     } else {
         None
     };
-    let inline = req.create_worktree.is_some();
+    let mut original_head = None;
     let workspace = if let Some(request) = req.create_worktree {
-        Some(
-            crate::worktrees::create_worktree_for_repo(&state, request)
-                .await?
-                .record,
-        )
+        let view = crate::worktrees::create_worktree_for_repo(&state, request).await?;
+        original_head = view.head_oid;
+        Some(view.record)
     } else if let Some(id) = requested_worktree_id {
         Some(crate::worktrees::linked_record(&state, &id).await?)
     } else {
@@ -308,19 +393,25 @@ pub async fn create_room(
         .as_ref()
         .map(|record| record.path.as_str())
         .or(req.default_cwd.as_deref());
-    let room =
+    let mut room =
         match state
             .store
             .create_room(req.title.as_deref(), &members, default_cwd, worktree_id)
         {
             Ok(room) => room,
             Err(err) => {
-                if inline && let Some(record) = workspace {
-                    crate::worktrees::rollback_creation(&state, &record).await?;
+                if let (Some(head), Some(record)) = (original_head, workspace) {
+                    crate::worktrees::rollback_creation(&state, &record, &head).await?;
                 }
                 return Err(err.into());
             }
         };
+    if !peer_models.is_empty() {
+        room = state
+            .store
+            .set_room_peer_models(&room.id, &peer_models)?
+            .ok_or_else(|| FlockError::NotFound(format!("unknown room '{}'", room.id)))?;
+    }
     state.broadcast_ui(WsUiEvent::RoomUpdated(room.clone()));
     Ok(Json(room))
 }
@@ -339,6 +430,11 @@ pub async fn update_room(
         .members
         .as_deref()
         .map(|members| canonicalize_room_members(&state, members))
+        .transpose()?;
+    let canonical_peer_models = req
+        .peer_models
+        .as_ref()
+        .map(|models| canonicalize_room_peer_models(&state, models))
         .transpose()?;
     let canonical_opt_in = if let Some(ref peers) = req.cloud_opt_in_peers {
         let mut canonical = Vec::with_capacity(peers.len());
@@ -401,6 +497,12 @@ pub async fn update_room(
             .set_room_cloud_opt_in_peers(&id, &canonical)?
             .ok_or_else(|| FlockError::NotFound(format!("unknown room '{id}'")))?;
     }
+    if let Some(models) = canonical_peer_models {
+        state
+            .store
+            .set_room_peer_models(&id, &models)?
+            .ok_or_else(|| FlockError::NotFound(format!("unknown room '{id}'")))?;
+    }
     let room = state
         .store
         .get_room(&id)?
@@ -445,6 +547,18 @@ pub async fn get_room_messages(
         "room": room,
         "messages": messages,
     })))
+}
+
+pub async fn get_room_usage(
+    Path(id): Path<String>,
+    State(state): State<Arc<HubState>>,
+) -> ApiResult<RoomTokenUsageSummary> {
+    let _room = state
+        .store
+        .get_room(&id)?
+        .ok_or_else(|| FlockError::NotFound(format!("unknown room '{id}'")))?;
+    let summary = state.store.room_token_usage(&id)?;
+    Ok(Json(summary))
 }
 
 #[derive(Debug, Deserialize)]
@@ -854,20 +968,47 @@ pub async fn post_message(
     headers: HeaderMap,
     Json(mut req): Json<SendMessageRequest>,
 ) -> ApiResult<SendMessageResponse> {
-    if role == AuthRole::Peer {
-        let raw = peer_from_headers(&headers).ok_or_else(|| {
-            FlockError::PermissionDenied("a valid x-flock-peer header is required".into())
-        })?;
-        let caller = registered_message_peer(&state, raw)?;
-        if let Some(sender) = req.from_peer.as_deref()
-            && sender != caller
-            && registered_message_peer(&state, sender)? != caller
-        {
-            return Err(
-                FlockError::PermissionDenied("from_peer must match x-flock-peer".into()).into(),
-            );
+    match role {
+        AuthRole::Federation => {
+            return Err(FlockError::PermissionDenied(
+                "federation credentials must use /api/v1/federation/* endpoints".into(),
+            )
+            .into());
         }
-        req.from_peer = Some(caller);
+        AuthRole::Peer => {
+            let raw = peer_from_headers(&headers).ok_or_else(|| {
+                FlockError::PermissionDenied("a valid x-flock-peer header is required".into())
+            })?;
+            let caller = registered_message_peer(&state, raw)?;
+            if let Some(sender) = req.from_peer.as_deref()
+                && sender != caller
+                && registered_message_peer(&state, sender)? != caller
+            {
+                return Err(
+                    FlockError::PermissionDenied("from_peer must match x-flock-peer".into()).into(),
+                );
+            }
+            req.from_peer = Some(caller);
+        }
+        AuthRole::Admin => {
+            let missing_from_peer = req
+                .from_peer
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(str::is_empty);
+            if missing_from_peer && let Some(raw) = peer_from_headers(&headers) {
+                if flock_core::normalize_peer_alias(raw).as_deref() == Some("human") {
+                    req.from_peer = Some("human".to_string());
+                } else {
+                    let resolved = state
+                        .store
+                        .resolve_peer(raw)?
+                        .map(|p| p.id)
+                        .unwrap_or_else(|| raw.trim_start_matches('@').to_string());
+                    req.from_peer = Some(resolved);
+                }
+            }
+        }
     }
     let resp = validate_and_enqueue(&state, req).await?;
     Ok(Json(resp))
@@ -2194,6 +2335,273 @@ pub async fn get_daemon_logs(
     Ok(Json(resp))
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct ApprovalsQuery {
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub room_id: Option<String>,
+}
+
+fn parse_approval_status_filter(raw: Option<&str>) -> std::result::Result<Option<RoomApprovalStatus>, FlockError> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    RoomApprovalStatus::parse_str(s)
+        .map(Some)
+        .ok_or_else(|| {
+            FlockError::InvalidRequest(format!(
+                "invalid approval status '{s}'; expected pending|approved|denied|expired"
+            ))
+        })
+}
+
+pub async fn list_approvals(
+    State(state): State<Arc<HubState>>,
+    Query(q): Query<ApprovalsQuery>,
+) -> ApiResult<Vec<RoomApproval>> {
+    let status = parse_approval_status_filter(q.status.as_deref())?;
+    let approvals = state
+        .store
+        .list_approvals(q.room_id.as_deref(), status)?;
+    Ok(Json(approvals))
+}
+
+pub async fn list_room_approvals(
+    State(state): State<Arc<HubState>>,
+    Path(room_id): Path<String>,
+    Query(q): Query<ApprovalsQuery>,
+) -> ApiResult<Vec<RoomApproval>> {
+    let status = parse_approval_status_filter(q.status.as_deref())?;
+    let approvals = state.store.list_room_approvals(&room_id, status)?;
+    Ok(Json(approvals))
+}
+
+pub async fn resolve_approval(
+    State(state): State<Arc<HubState>>,
+    Path(id): Path<String>,
+    Json(body): Json<ResolveRoomApprovalRequest>,
+) -> ApiResult<RoomApproval> {
+    let updated = state.approval_broker.resolve(
+        &state.store,
+        &state.ui_tx,
+        &id,
+        body.decision,
+        body.note,
+        body.scope,
+    )?;
+    Ok(Json(updated))
+}
+
+const MAX_ROOM_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
+
+#[derive(Debug, Deserialize)]
+pub struct UploadRoomAttachmentRequest {
+    pub name: String,
+    #[serde(default)]
+    pub mime_type: Option<String>,
+    pub data_base64: String,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct UploadRoomAttachmentResponse {
+    #[serde(flatten)]
+    pub attachment: Attachment,
+    pub preview_url: String,
+    pub size_bytes: usize,
+}
+
+fn is_safe_path_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment != "."
+        && segment != ".."
+        && !segment.starts_with('.')
+        && !segment.contains(['/', '\\', '\0'])
+        && !segment.contains("..")
+}
+
+fn sanitize_attachment_filename(raw: &str) -> std::result::Result<String, FlockError> {
+    let base = raw
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if base.is_empty() || base == "." || base == ".." {
+        return Err(FlockError::InvalidRequest(
+            "attachment filename cannot be empty".to_string(),
+        ));
+    }
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('.').trim_matches('_');
+    let safe = if trimmed.is_empty() || trimmed.contains("..") {
+        "attachment".to_string()
+    } else if trimmed.len() > 120 {
+        // Preserve short extension when truncating long names.
+        if let Some((stem, ext)) = trimmed.rsplit_once('.')
+            && !ext.is_empty()
+            && ext.len() <= 16
+        {
+            let keep = 120usize.saturating_sub(ext.len() + 1);
+            format!("{}.{}", &stem[..stem.len().min(keep)], ext)
+        } else {
+            trimmed[..120].to_string()
+        }
+    } else {
+        trimmed.to_string()
+    };
+    if !is_safe_path_segment(&safe) {
+        return Err(FlockError::InvalidRequest(
+            "invalid attachment filename".to_string(),
+        ));
+    }
+    Ok(safe)
+}
+
+fn strip_data_url_prefix(raw: &str) -> (Option<String>, &str) {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("data:")
+        && let Some((meta, data)) = rest.split_once(',')
+        && meta.ends_with(";base64")
+    {
+        let mime = meta
+            .strip_suffix(";base64")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        return (mime, data);
+    }
+    (None, trimmed)
+}
+
+fn content_type_for_attachment(filename: &str) -> &'static str {
+    let ext = filename
+        .rsplit('.')
+        .next()
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "avif" => "image/avif",
+        "pdf" => "application/pdf",
+        "txt" | "log" | "md" | "markdown" | "csv" => "text/plain; charset=utf-8",
+        "json" => "application/json; charset=utf-8",
+        // Serve SVG / HTML as inert octet-stream (combined with X-Content-Type-Options: nosniff).
+        _ => "application/octet-stream",
+    }
+}
+
+pub async fn upload_room_attachment(
+    State(state): State<Arc<HubState>>,
+    Path(room_id): Path<String>,
+    Json(body): Json<UploadRoomAttachmentRequest>,
+) -> ApiResult<UploadRoomAttachmentResponse> {
+    if !is_safe_path_segment(&room_id) {
+        return Err(FlockError::InvalidRequest("invalid room_id".to_string()).into());
+    }
+    if state.store.get_room(&room_id)?.is_none() {
+        return Err(FlockError::NotFound(format!("room '{room_id}' not found")).into());
+    }
+    let safe_name = sanitize_attachment_filename(&body.name)?;
+    let (data_url_mime, b64_payload) = strip_data_url_prefix(&body.data_base64);
+    let max_b64_len = (MAX_ROOM_ATTACHMENT_BYTES / 3 + 2) * 4 + 4096;
+    if b64_payload.len() > max_b64_len {
+        return Err(FlockError::InvalidRequest(format!(
+            "attachment exceeds maximum size of {MAX_ROOM_ATTACHMENT_BYTES} bytes"
+        ))
+        .into());
+    }
+    let bytes = crate::workspace_sync::b64_decode(b64_payload)?;
+    if bytes.len() > MAX_ROOM_ATTACHMENT_BYTES {
+        return Err(FlockError::InvalidRequest(format!(
+            "attachment exceeds maximum size of {MAX_ROOM_ATTACHMENT_BYTES} bytes"
+        ))
+        .into());
+    }
+    let stored_filename = format!("{}-{}", uuid::Uuid::new_v4(), safe_name);
+    let room_dir = state
+        .asset_paths
+        .flock_home()
+        .join("attachments")
+        .join(&room_id);
+    std::fs::create_dir_all(&room_dir).map_err(FlockError::Io)?;
+    let file_path = room_dir.join(&stored_filename);
+    std::fs::write(&file_path, &bytes).map_err(FlockError::Io)?;
+
+    let mime_type = body
+        .mime_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or(data_url_mime)
+        .or_else(|| {
+            let inferred = content_type_for_attachment(&safe_name);
+            (inferred != "application/octet-stream").then(|| inferred.to_string())
+        });
+    let uri = file_path.to_string_lossy().to_string();
+    let preview_url = format!("/api/v1/attachments/{room_id}/{stored_filename}");
+    Ok(Json(UploadRoomAttachmentResponse {
+        attachment: Attachment {
+            name: body.name.trim().to_string(),
+            mime_type,
+            uri: Some(uri),
+            text: None,
+        },
+        preview_url,
+        size_bytes: bytes.len(),
+    }))
+}
+
+pub async fn get_room_attachment(
+    State(state): State<Arc<HubState>>,
+    Path((room_id, filename)): Path<(String, String)>,
+) -> std::result::Result<axum::response::Response, HubHttpError> {
+    use axum::http::header;
+    use axum::response::IntoResponse;
+
+    if !is_safe_path_segment(&room_id) || !is_safe_path_segment(&filename) {
+        return Err(FlockError::InvalidRequest("invalid attachment path".to_string()).into());
+    }
+    let base_dir = state
+        .asset_paths
+        .flock_home()
+        .join("attachments")
+        .join(&room_id);
+    let canonical_base = std::fs::canonicalize(&base_dir)
+        .map_err(|_| FlockError::NotFound("attachment not found".to_string()))?;
+    let target_path = base_dir.join(&filename);
+    let canonical_target = std::fs::canonicalize(&target_path)
+        .map_err(|_| FlockError::NotFound("attachment not found".to_string()))?;
+    if !canonical_target.starts_with(&canonical_base) || !canonical_target.is_file() {
+        return Err(FlockError::InvalidRequest("invalid attachment path".to_string()).into());
+    }
+    let bytes = std::fs::read(&canonical_target).map_err(FlockError::Io)?;
+    let content_type = content_type_for_attachment(&filename);
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static(content_type),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        axum::http::HeaderValue::from_static("nosniff"),
+    );
+    Ok((StatusCode::OK, headers, bytes).into_response())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2459,4 +2867,216 @@ mod tests {
         let status_empty: SessionGraphStatusQuery = serde_json::from_value(json!({})).unwrap();
         assert!(status_empty.node.is_none());
     }
+
+    #[tokio::test]
+    async fn room_approvals_http_list_and_resolve_roundtrip() {
+        let (_dir, state) = fixture(|| {});
+        let room = state
+            .store
+            .create_room(Some("appr-room"), &["chatgpt".into()], None, None)
+            .unwrap();
+        let addr = serve(crate::build_router(state.clone())).await;
+        let client = reqwest::Client::new();
+        let pending = RoomApproval {
+            id: "appr-http-1".into(),
+            room_id: room.id.clone(),
+            peer_id: "chatgpt".into(),
+            session_id: Some("s1".into()),
+            source: flock_core::RoomApprovalSource::Mcp,
+            kind: flock_core::RoomApprovalKind::Custom,
+            title: "Confirm action".into(),
+            detail: "Proceed?".into(),
+            payload_json: None,
+            status: RoomApprovalStatus::Pending,
+            decision_note: None,
+            scope: None,
+            created_at: flock_core::now_unix_ms(),
+            resolved_at: None,
+        };
+        let (_, waiter) = state
+            .approval_broker
+            .create_and_register(&state.store, &state.ui_tx, pending)
+            .unwrap();
+
+        let listed: Vec<RoomApproval> = client
+            .get(format!("http://{addr}/api/v1/approvals?status=pending&room_id={}", room.id))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "appr-http-1");
+
+        let by_room: Vec<RoomApproval> = client
+            .get(format!("http://{addr}/api/v1/rooms/{}/approvals", room.id))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(by_room.len(), 1);
+
+        let resolved: RoomApproval = client
+            .post(format!("http://{addr}/api/v1/approvals/appr-http-1/resolve"))
+            .json(&json!({ "decision": "approve", "note": "ship it", "scope": "session" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(resolved.status, RoomApprovalStatus::Approved);
+        assert_eq!(resolved.decision_note.as_deref(), Some("ship it"));
+        assert_eq!(resolved.scope, Some(flock_core::RoomApprovalScope::Session));
+
+        let decision = waiter.await.unwrap();
+        assert_eq!(decision.decision, flock_core::RoomApprovalDecision::Approve);
+        assert_eq!(decision.scope, flock_core::RoomApprovalScope::Session);
+
+        // Resolving again returns 400.
+        let dup_status = client
+            .post(format!("http://{addr}/api/v1/approvals/appr-http-1/resolve"))
+            .json(&json!({ "decision": "deny" }))
+            .send()
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(dup_status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn room_attachment_upload_preview_and_path_traversal_blocked() {
+        let (_dir, state) = fixture(|| {});
+        let room = state
+            .store
+            .create_room(Some("att-room"), &["chatgpt".into()], None, None)
+            .unwrap();
+        let addr = serve(crate::build_router(state.clone())).await;
+        let client = reqwest::Client::new();
+
+        // 1x1 PNG-like bytes encoded as base64 data URL.
+        let payload_b64 = "data:image/png;base64,iVBORw0KGgo=";
+        let resp = client
+            .post(format!("http://{addr}/api/v1/rooms/{}/attachments", room.id))
+            .json(&json!({
+                "name": "../../evil/shot.png",
+                "mime_type": "image/png",
+                "data_base64": payload_b64
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value = resp.json().await.unwrap();
+        let preview_url = body["preview_url"].as_str().unwrap().to_string();
+        assert!(preview_url.starts_with(&format!("/api/v1/attachments/{}/", room.id)));
+        assert!(!preview_url.contains(".."));
+        assert!(body["uri"].as_str().unwrap().ends_with("shot.png"));
+
+        let fetched = client
+            .get(format!("http://{addr}{preview_url}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(fetched.status(), StatusCode::OK);
+        assert_eq!(
+            fetched.headers().get("content-type").and_then(|v| v.to_str().ok()),
+            Some("image/png")
+        );
+        assert_eq!(
+            fetched
+                .headers()
+                .get("x-content-type-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+
+        // Path traversal must be rejected with 400.
+        for bad in [
+            format!("/api/v1/attachments/{}/..%2Fsecret.txt", room.id),
+            "/api/v1/attachments/..%2Fother/file.png".to_string(),
+            format!("/api/v1/attachments/{}/.hidden.png", room.id),
+        ] {
+            let status = client
+                .get(format!("http://{addr}{bad}"))
+                .send()
+                .await
+                .unwrap()
+                .status();
+            assert_eq!(status, StatusCode::BAD_REQUEST, "expected 400 for {bad}");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Optional module management routes (/api/v1/modules*)
+// ---------------------------------------------------------------------------
+
+fn parse_module_action_body(bytes: &[u8]) -> flock_core::Result<flock_core::ModuleActionRequest> {
+    if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(flock_core::ModuleActionRequest::default());
+    }
+    serde_json::from_slice::<flock_core::ModuleActionRequest>(bytes)
+        .map_err(|e| FlockError::InvalidRequest(format!("invalid module action JSON: {e}")))
+}
+
+pub async fn list_modules_route(
+    State(state): State<Arc<HubState>>,
+) -> ApiResult<Vec<flock_core::ModuleStatusSnapshot>> {
+    Ok(Json(state.modules.list_statuses(&state).await))
+}
+
+pub async fn get_module_route(
+    Path(id): Path<String>,
+    State(state): State<Arc<HubState>>,
+) -> ApiResult<flock_core::ModuleStatusSnapshot> {
+    let module_id: flock_core::ModuleId = id.parse()?;
+    Ok(Json(state.modules.status(&state, module_id).await))
+}
+
+pub async fn install_module_route(
+    Path(id): Path<String>,
+    State(state): State<Arc<HubState>>,
+    body: axum::body::Bytes,
+) -> ApiResult<flock_core::ModuleActionResponse> {
+    let module_id: flock_core::ModuleId = id.parse()?;
+    let req = parse_module_action_body(&body)?;
+    Ok(Json(state.modules.install_module(&state, module_id, req).await?))
+}
+
+pub async fn uninstall_module_route(
+    Path(id): Path<String>,
+    State(state): State<Arc<HubState>>,
+) -> ApiResult<flock_core::ModuleActionResponse> {
+    let module_id: flock_core::ModuleId = id.parse()?;
+    Ok(Json(state.modules.uninstall_module(&state, module_id).await?))
+}
+
+pub async fn update_module_route(
+    Path(id): Path<String>,
+    State(state): State<Arc<HubState>>,
+    body: axum::body::Bytes,
+) -> ApiResult<flock_core::ModuleActionResponse> {
+    let module_id: flock_core::ModuleId = id.parse()?;
+    let req = parse_module_action_body(&body)?;
+    Ok(Json(state.modules.update_module(&state, module_id, req).await?))
+}
+
+pub async fn enable_module_route(
+    Path(id): Path<String>,
+    State(state): State<Arc<HubState>>,
+) -> ApiResult<flock_core::ModuleStatusSnapshot> {
+    let module_id: flock_core::ModuleId = id.parse()?;
+    Ok(Json(state.modules.enable_module(&state, module_id).await?))
+}
+
+pub async fn disable_module_route(
+    Path(id): Path<String>,
+    State(state): State<Arc<HubState>>,
+) -> ApiResult<flock_core::ModuleStatusSnapshot> {
+    let module_id: flock_core::ModuleId = id.parse()?;
+    Ok(Json(state.modules.disable_module(&state, module_id).await?))
 }

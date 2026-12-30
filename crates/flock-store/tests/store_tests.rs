@@ -69,6 +69,7 @@ fn test_peers_sessions_rooms_fts_and_recovery() {
         hop_count: 1,
         attachments: vec![],
         created_at: now_unix_ms(),
+        token_usage: None,
     };
     store.insert_message(&msg).unwrap();
     let fts_hits = store.search_messages("handshake", None, 10).unwrap();
@@ -103,6 +104,7 @@ fn test_peers_sessions_rooms_fts_and_recovery() {
         remote_delivery_id: None,
         remote_status: None,
         remote_wait_reason: None,
+        model: None,
     };
     store.insert_delivery(&delivery).unwrap();
     let recovered = store.recover_deliveries_on_boot().unwrap();
@@ -302,6 +304,7 @@ fn test_update_delete_room_and_cjk_search() {
             hop_count: 0,
             attachments: vec![],
             created_at: 100,
+            token_usage: None,
         })
         .unwrap();
     store
@@ -315,6 +318,7 @@ fn test_update_delete_room_and_cjk_search() {
             hop_count: 0,
             attachments: vec![],
             created_at: 200,
+            token_usage: None,
         })
         .unwrap();
 
@@ -352,6 +356,7 @@ fn test_delivery_retry_scheduling_and_manual_retry() {
             hop_count: 0,
             attachments: vec![],
             created_at: 100,
+            token_usage: None,
         })
         .unwrap();
     store
@@ -377,6 +382,7 @@ fn test_delivery_retry_scheduling_and_manual_retry() {
             remote_delivery_id: None,
             remote_status: None,
             remote_wait_reason: None,
+            model: None,
         })
         .unwrap();
 
@@ -917,6 +923,7 @@ fn cloud_pull_opt_in_claim_lease_reclaim_boot_recovery_and_idempotent_ack() {
         hop_count: 1,
         attachments: Vec::new(),
         created_at: 1_000,
+        token_usage: None,
     };
     store.insert_message(&msg).unwrap();
     store
@@ -942,6 +949,7 @@ fn cloud_pull_opt_in_claim_lease_reclaim_boot_recovery_and_idempotent_ack() {
             remote_delivery_id: None,
             remote_status: None,
             remote_wait_reason: None,
+            model: None,
         })
         .unwrap();
 
@@ -1070,6 +1078,7 @@ fn delivery_wait_reason_remote_waiting_and_session_stalled_roundtrip() {
         hop_count: 1,
         attachments: Vec::new(),
         created_at: 1000,
+        token_usage: None,
     };
     store.insert_message(&msg).unwrap();
 
@@ -1115,6 +1124,7 @@ fn delivery_wait_reason_remote_waiting_and_session_stalled_roundtrip() {
         remote_delivery_id: None,
         remote_status: None,
         remote_wait_reason: None,
+        model: None,
     };
     store.insert_delivery(&del).unwrap();
     store

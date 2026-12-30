@@ -117,11 +117,24 @@ class ReleaseChecksumsTest(unittest.TestCase):
         self.assertEqual(release_files(version), {
             "SHA256SUMS-cli.txt": {f"flock-v1.0.0-{t}.tar.gz" for t in unix}
             | {"flock-v1.0.0-x86_64-pc-windows-msvc.zip"},
+            "SHA256SUMS-linux.txt": {
+                f"{binary}-{t}"
+                for binary in ("flock-iroh-gateway", "flock-worktree", "flock-memory")
+                for t in ("aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu")
+            },
             "SHA256SUMS-macos.txt": {"Flock_1.0.0_arm64.dmg", "Flock_1.0.0_x86_64.dmg"}
-            | {f"flock-iroh-gateway-{t}" for t in darwin},
+            | {
+                f"{binary}-{t}"
+                for binary in ("flock-iroh-gateway", "flock-worktree", "flock-memory")
+                for t in darwin
+            },
             "SHA256SUMS-windows.txt": {
-                "flock.exe", "flock-iroh-gateway-x86_64-pc-windows-msvc.exe",
-                "Flock_1.0.0_x64-setup.exe", "Flock_1.0.0_x64_en-US.msi",
+                "flock.exe",
+                "flock-iroh-gateway-x86_64-pc-windows-msvc.exe",
+                "flock-worktree-x86_64-pc-windows-msvc.exe",
+                "flock-memory-x86_64-pc-windows-msvc.exe",
+                "Flock_1.0.0_x64-setup.exe",
+                "Flock_1.0.0_x64_en-US.msi",
             },
         })
         self.fixtures(version)
@@ -132,6 +145,44 @@ class ReleaseChecksumsTest(unittest.TestCase):
         source.write_bytes(b"\n".join(d.upper() + b" *" + n for d, n in rows))
         assemble(self.directory, version)
         self.assertEqual(self.manifest.read_bytes(), original)
+
+    def test_module_matrix(self):
+        for version in ("1.0.0", "1.0.0-beta.1"):
+            for skip in (True, False):
+                with self.subTest(version=version, skip=skip):
+                    groups = release_files(version, skip_macos=skip)
+                    names = set().union(*groups.values())
+                    for binary in ("flock-worktree", "flock-memory", "flock-iroh-gateway"):
+                        expected = {f"{binary}-x86_64-pc-windows-msvc.exe"}
+                        for arch in ("x86_64", "aarch64"):
+                            expected.add(f"{binary}-{arch}-unknown-linux-gnu")
+                            if not skip:
+                                expected.add(f"{binary}-{arch}-apple-darwin")
+                        self.assertEqual({n for n in names if n.startswith(binary)}, expected)
+
+    def test_linux_manifest_and_binaries_are_required_without_macos(self):
+        self.fixtures("1.0.0", skip_macos=True)
+        source = self.directory / "SHA256SUMS-linux.txt"
+        lines = source.read_bytes().splitlines(keepends=True)
+        source.write_bytes(b"".join(lines[1:]))
+        with self.assertRaisesRegex(ValueError, "missing files"):
+            assemble(self.directory, "1.0.0", skip_macos=True)
+        source.write_bytes(b"".join(lines))
+        (self.directory / "flock-memory-aarch64-unknown-linux-gnu").write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+            assemble(self.directory, "1.0.0", skip_macos=True)
+
+    def test_rejects_mismatched_npm_version(self):
+        real_read = Path.read_text
+        for module in ("flock-worktree", "flock-memory", "flock-iroh-gateway"):
+            def read_text(path, **kwargs):
+                if path == ROOT / "packages" / module / "package.json":
+                    return '{"version":"0.0.0"}'
+                return real_read(path, **kwargs)
+
+            with self.subTest(module=module), mock.patch.object(Path, "read_text", read_text):
+                with self.assertRaisesRegex(ValueError, module):
+                    release_version(ROOT)
 
     def test_rejects_invalid_version(self):
         for version in (None, 1, [], "", "1.0/2", "1.0.0\n", "1.0 *"):
@@ -172,7 +223,7 @@ class ReleaseChecksumsTest(unittest.TestCase):
 
     def test_prerelease_has_no_msi(self):
         self.fixtures("1.0.0-beta.1")
-        self.assertEqual(assemble(self.directory, "1.0.0-beta.1"), 12)
+        self.assertEqual(assemble(self.directory, "1.0.0-beta.1"), 24)
         self.assertNotIn(b".msi", self.manifest.read_bytes())
         with self.assertRaisesRegex(ValueError, "missing files"):
             assemble(self.directory, "1.0.0-beta.2")
@@ -180,21 +231,23 @@ class ReleaseChecksumsTest(unittest.TestCase):
     def test_skip_macos_excludes_macos_assets_and_darwin_cli(self):
         version = "1.0.0-beta.1"
         groups = release_files(version, skip_macos=True)
-        self.assertEqual(set(groups), {"SHA256SUMS-windows.txt", "SHA256SUMS-cli.txt"})
+        self.assertEqual(set(groups), {"SHA256SUMS-windows.txt", "SHA256SUMS-linux.txt", "SHA256SUMS-cli.txt"})
         self.assertEqual(
             set().union(*groups.values()),
             {
                 "flock.exe",
                 "flock-iroh-gateway-x86_64-pc-windows-msvc.exe",
+                "flock-worktree-x86_64-pc-windows-msvc.exe",
+                "flock-memory-x86_64-pc-windows-msvc.exe",
                 f"Flock_{version}_x64-setup.exe",
                 f"flock-v{version}-aarch64-unknown-linux-gnu.tar.gz",
                 f"flock-v{version}-x86_64-unknown-linux-gnu.tar.gz",
                 f"flock-v{version}-x86_64-pc-windows-msvc.zip",
-            },
+            } | release_files(version)["SHA256SUMS-linux.txt"],
         )
         self.fixtures(version, skip_macos=True)
         count = assemble(self.directory, version, skip_macos=True)
-        self.assertEqual(count, 6)
+        self.assertEqual(count, 14)
         content = self.manifest.read_bytes()
         self.assertNotIn(b"darwin", content)
         self.assertNotIn(b".dmg", content)
@@ -212,7 +265,7 @@ class ReleaseChecksumsTest(unittest.TestCase):
 
     def test_stable_requires_msi_even_if_omitted_from_windows_list(self):
         self.fixtures("1.0.0")
-        self.assertEqual(assemble(self.directory, "1.0.0"), 13)
+        self.assertEqual(assemble(self.directory, "1.0.0"), 25)
         (self.directory / "Flock_1.0.0_x64_en-US.msi").unlink()
         with self.assertRaisesRegex(ValueError, "en-US.msi"):
             assemble(self.directory, "1.0.0")
@@ -252,7 +305,7 @@ class ReleaseChecksumsTest(unittest.TestCase):
     def test_skip_macos_still_checks_installer_and_rejects_extra_assets(self):
         version = "1.0.0+build-1"
         self.fixtures(version, skip_macos=True)
-        self.assertEqual(assemble(self.directory, version, skip_macos=True), 7)
+        self.assertEqual(assemble(self.directory, version, skip_macos=True), 15)
         extra = self.directory / "SHA256SUMS-macos.txt"
         extra.touch()
         with self.assertRaisesRegex(ValueError, "unexpected"):

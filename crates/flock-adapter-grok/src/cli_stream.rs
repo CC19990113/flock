@@ -44,7 +44,8 @@ impl GrokCliMode {
 
 /// Builds argv for headless Grok Build / Cursor Agent CLI invocation.
 ///
-/// Zero-Interference Invariant: NEVER emits `--model`, `--api-key`, `--endpoint`, `-e`,
+/// Per-invocation model override: only emits `--model <m>` when `model` is explicitly provided;
+/// never modifies local config files, and never emits `--api-key`, `--endpoint`, `-e`,
 /// or provider overrides.
 pub fn build_grok_args(
     mode: &GrokCliMode,
@@ -52,6 +53,24 @@ pub fn build_grok_args(
     use_wrapper_subcommand: bool,
     use_stdin: bool,
     skip_permissions: bool,
+) -> Vec<String> {
+    build_grok_args_with_model(
+        mode,
+        prompt,
+        use_wrapper_subcommand,
+        use_stdin,
+        skip_permissions,
+        None,
+    )
+}
+
+pub fn build_grok_args_with_model(
+    mode: &GrokCliMode,
+    prompt: &str,
+    use_wrapper_subcommand: bool,
+    use_stdin: bool,
+    skip_permissions: bool,
+    model: Option<&str>,
 ) -> Vec<String> {
     let mut args = Vec::new();
     if use_wrapper_subcommand {
@@ -65,6 +84,10 @@ pub fn build_grok_args(
         "--approve-mcps".to_string(),
         "--trust".to_string(),
     ]);
+    if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--model".to_string());
+        args.push(m.to_string());
+    }
     if skip_permissions {
         args.push("--force".to_string());
     }
@@ -421,6 +444,7 @@ pub async fn run_grok_cli(
     on_session_discovered: Option<&(dyn Fn(&str) + Send + Sync)>,
     timeout: Duration,
     skip_permissions: bool,
+    model: Option<&str>,
 ) -> Result<GrokCliRunOutcome> {
     let is_batch = is_windows_batch_file(grok_bin);
     let unwrapped = if is_batch {
@@ -435,7 +459,14 @@ pub async fn run_grok_cli(
         && (prompt.contains('\n') || prompt.contains('\r'));
 
     let use_wrapper_subcommand = is_app_wrapper_binary(grok_bin);
-    let raw_args = build_grok_args(mode, prompt, use_wrapper_subcommand, use_stdin, skip_permissions);
+    let raw_args = build_grok_args_with_model(
+        mode,
+        prompt,
+        use_wrapper_subcommand,
+        use_stdin,
+        skip_permissions,
+        model,
+    );
     let (program, spawn_args) = match unwrapped {
         Some((prog, mut prefix_args)) => {
             prefix_args.extend(raw_args);
@@ -863,11 +894,26 @@ mod stderr_tests {
             None,
             Duration::from_secs(1),
             false,
+            None,
         );
         let outcome = tokio::time::timeout(Duration::from_secs(2), run)
             .await
             .expect("stderr inherited by a descendant blocked exit")
             .unwrap();
         assert_eq!(outcome.reply_text.as_deref(), Some("done"));
+    }
+
+    #[test]
+    fn grok_args_model_override_preserves_default_and_injects_when_set() {
+        let mode = GrokCliMode::New { cwd: None };
+        let base = build_grok_args(&mode, "hello", false, false, false);
+        assert_eq!(
+            build_grok_args_with_model(&mode, "hello", false, false, false, None),
+            base
+        );
+        assert!(!base.iter().any(|a| a == "--model"));
+
+        let with_m = build_grok_args_with_model(&mode, "hello", false, false, false, Some("my-model-1"));
+        assert!(with_m.windows(2).any(|w| w == ["--model", "my-model-1"]));
     }
 }

@@ -1,8 +1,9 @@
 use crate::adapter::InboundMode;
 use crate::federation::{DiscoveredLanNode, FederationPairRequest};
+use crate::schedule::{ScheduleDeletedPayload, ScheduleRunRecord, ScheduledTask};
 use crate::types::{
-    Attachment, ChatMessage, DeliveryRecord, GoalDetail, HarnessTarget, PeerProfile, Room,
-    RunState, SessionRef, TargetRoute,
+    Attachment, ChatMessage, DeliveryRecord, GoalDetail, HarnessKind, HarnessTarget, PeerProfile,
+    Room, RoomApproval, RunState, SessionRef, TargetRoute,
 };
 use serde::{Deserialize, Serialize};
 
@@ -261,6 +262,8 @@ pub struct UiSnapshotPayload {
     #[serde(default)]
     pub goals: Vec<GoalDetail>,
     #[serde(default)]
+    pub schedules: Vec<ScheduledTask>,
+    #[serde(default)]
     pub sleeping: bool,
     #[serde(default)]
     pub idle_sleep_minutes: u32,
@@ -334,6 +337,8 @@ pub struct UpdateRoomRequest {
     pub default_cwd: Option<String>,
     #[serde(default)]
     pub worktree_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_models: Option<std::collections::HashMap<String, String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -490,17 +495,44 @@ pub enum WsUiEvent {
     DeliveryUpdated(DeliveryRecord),
     StreamDelta(StreamDeltaPayload),
     ApprovalBlocked(ApprovalBlockedPayload),
+    ApprovalRequested(RoomApproval),
+    ApprovalResolved(RoomApproval),
     PauseChanged(PauseChangedPayload),
     SleepChanged(SleepStatusPayload),
     SessionGraphProgress(SessionGraphProgressPayload),
     GoalUpdated(GoalDetail),
     GoalAttention(GoalAttentionPayload),
     GoalDeleted(GoalDeletedPayload),
+    ScheduleUpdated(ScheduledTask),
+    ScheduleDeleted(ScheduleDeletedPayload),
+    ScheduleRunRecorded(ScheduleRunRecord),
     CommandLogged(CommandLogEntry),
     CommandLogsCleared,
     FederationUpdated,
     FederationPairRequested(FederationPairRequest),
     FederationLanUpdated(Vec<DiscoveredLanNode>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessModelOption {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerModelsResponse {
+    pub peer_id: String,
+    pub harness_kind: HarnessKind,
+    pub supports_model_override: bool,
+    #[serde(default)]
+    pub models: Vec<HarnessModelOption>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 #[cfg(test)]
@@ -615,6 +647,41 @@ mod tests {
         let decoded_ev: WsUiEvent = serde_json::from_str(&ev_json).unwrap();
         match decoded_ev {
             WsUiEvent::GoalAttention(p) => assert_eq!(p, attn),
+            other => panic!("unexpected variant: {other:?}"),
+        }
+
+        let approval = RoomApproval {
+            id: "appr-wire-1".to_string(),
+            room_id: "room-1".to_string(),
+            peer_id: "chatgpt".to_string(),
+            session_id: Some("sess-1".to_string()),
+            source: crate::types::RoomApprovalSource::Mcp,
+            kind: crate::types::RoomApprovalKind::Custom,
+            title: "Approve deploy".to_string(),
+            detail: "Deploy staging?".to_string(),
+            payload_json: None,
+            status: crate::types::RoomApprovalStatus::Pending,
+            decision_note: None,
+            scope: None,
+            created_at: 42,
+            resolved_at: None,
+        };
+        let req_ev = WsUiEvent::ApprovalRequested(approval.clone());
+        let req_json = serde_json::to_string(&req_ev).unwrap();
+        assert!(req_json.contains("\"type\":\"approval_requested\""));
+        match serde_json::from_str::<WsUiEvent>(&req_json).unwrap() {
+            WsUiEvent::ApprovalRequested(p) => assert_eq!(p, approval),
+            other => panic!("unexpected variant: {other:?}"),
+        }
+        let mut resolved = approval.clone();
+        resolved.status = crate::types::RoomApprovalStatus::Approved;
+        resolved.scope = Some(crate::types::RoomApprovalScope::Once);
+        resolved.resolved_at = Some(99);
+        let res_ev = WsUiEvent::ApprovalResolved(resolved.clone());
+        let res_json = serde_json::to_string(&res_ev).unwrap();
+        assert!(res_json.contains("\"type\":\"approval_resolved\""));
+        match serde_json::from_str::<WsUiEvent>(&res_json).unwrap() {
+            WsUiEvent::ApprovalResolved(p) => assert_eq!(p, resolved),
             other => panic!("unexpected variant: {other:?}"),
         }
     }

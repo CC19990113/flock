@@ -17,17 +17,55 @@ const room = (v: unknown) => strings("id", "title")(v) &&
   (v.members === undefined || list(v.members, isString)) &&
   (v.default_cwd === undefined || isString(v.default_cwd)) &&
   (v.worktree_id === undefined || isString(v.worktree_id)) &&
-  (v.peer_sessions === undefined || (record(v.peer_sessions) && Object.values(v.peer_sessions).every(isString)));
+  (v.peer_sessions === undefined || (record(v.peer_sessions) && Object.values(v.peer_sessions).every(isString))) &&
+  (v.peer_models === undefined || (record(v.peer_models) && Object.values(v.peer_models).every(isString)));
 const worktree = (v: unknown) => record(v) && strings("id", "path")(v.record);
 const session = strings("peer_id", "session_id", "run_state");
 const optionalString = (value: unknown) => value == null || typeof value === "string";
+const tokenUsage = (value: unknown) => value == null || record(value);
 const message = (v: unknown) => strings("id", "room_id", "from_peer", "content")(v) &&
-  optionalString(v.from_session) && optionalString(v.reply_to) && list(v.attachments, strings("name"));
+  optionalString(v.from_session) && optionalString(v.reply_to) && list(v.attachments, strings("name")) &&
+  tokenUsage(v.token_usage);
 const delivery = strings("id", "message_id", "room_id", "from_peer", "target_peer", "status");
 const goal = (v: unknown) => record(v) && strings("id", "status")(v.goal) &&
   list(v.tasks, strings("id", "status")) && list(v.recent_events, record);
 const node = strings("node_id");
 const pair = strings("request_id", "from_name", "verification_code");
+const roomApproval = (v: unknown) =>
+  strings("id", "room_id", "peer_id", "source", "kind", "title", "detail", "status")(v) &&
+  optionalString(v.session_id) &&
+  optionalString(v.payload_json) &&
+  optionalString(v.decision_note) &&
+  optionalString(v.scope) &&
+  Number.isFinite(v.created_at);
+
+const count = (v: unknown) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+const runStatus = (v: unknown) =>
+  v === "succeeded" || v === "partial" || v === "failed" || v === "skipped_paused";
+const trigger = (v: unknown) => record(v) && (
+  (v.kind === "once" && Number.isSafeInteger(v.run_at_ms)) ||
+  (v.kind === "interval" && typeof v.every_secs === "number" && count(v.every_secs) && v.every_secs >= 10) ||
+  (v.kind === "cron" && isString(v.expr) && optionalString(v.timezone))
+);
+const target = (v: unknown) => {
+  if (!strings("peer_id")(v) || !record(v.session_strategy)) return false;
+  const s = v.session_strategy;
+  return s.kind === "auto" ||
+    (s.kind === "new" && optionalString(s.title) && optionalString(s.cwd)) ||
+    (s.kind === "existing" && isString(s.session_id) &&
+      (s.fallback_to_new === undefined || typeof s.fallback_to_new === "boolean"));
+};
+const schedule = (v: unknown) => strings("id", "name", "prompt")(v) && typeof v.enabled === "boolean" &&
+  trigger(v.trigger) && list(v.targets, target) &&
+  (v.room_mode === "reuse_bound_room" || v.room_mode === "new_room_per_run") &&
+  count(v.run_count) && Number.isSafeInteger(v.created_at) && Number.isSafeInteger(v.updated_at) &&
+  [v.room_id, v.default_cwd, v.last_room_id, v.last_message_id, v.last_error].every(optionalString) &&
+  [v.next_run_at, v.last_run_at].every(t => t == null || Number.isSafeInteger(t)) &&
+  (v.last_run_status == null || runStatus(v.last_run_status));
+const scheduleRun = (v: unknown) => strings("id", "schedule_id")(v) &&
+  Number.isSafeInteger(v.triggered_at) && typeof v.manual === "boolean" && runStatus(v.status) &&
+  count(v.target_count) && count(v.dispatched_count) && list(v.delivery_ids, isString) &&
+  [v.room_id, v.message_id, v.error].every(optionalString);
 
 export function decodeList<T>(value: unknown, key: string, valid: Guard = identified): T[] {
   const rows = record(value) ? value[key] : value;
@@ -36,7 +74,8 @@ export function decodeList<T>(value: unknown, key: string, valid: Guard = identi
 }
 
 export const rows = {
-  peer, room, worktree, session, message, delivery, goal, node,
+  peer, room, worktree, session, message, delivery, goal, schedule, scheduleRun, node,
+  approval: roomApproval,
   invite: strings("invite_id"),
   source: strings("source"),
   hit: (v: unknown) => strings("snippet")(v) && message(v.message),
@@ -62,7 +101,8 @@ export function decodeFederation<T>(value: T): T {
 const payloads: Record<WsUiEvent["type"], Guard> = {
   snapshot: (v) => record(v) && typeof v.paused === "boolean" &&
     list(v.peers, peer) && list(v.sessions, session) && list(v.rooms, room) &&
-    list(v.deliveries, delivery) && (v.goals === undefined || list(v.goals, goal)),
+    list(v.deliveries, delivery) && (v.goals === undefined || list(v.goals, goal)) &&
+    (v.schedules === undefined || list(v.schedules, schedule)),
   peer_updated: peer,
   session_updated: session,
   sessions_batch: (v) => strings("peer_id")(v) &&
@@ -74,6 +114,8 @@ const payloads: Record<WsUiEvent["type"], Guard> = {
   stream_delta: (v) => strings("peer_id", "session_id", "delta")(v) &&
     optionalString(v.room_id) && optionalString(v.message_id),
   approval_blocked: strings("peer_id", "session_id", "reason"),
+  approval_requested: roomApproval,
+  approval_resolved: roomApproval,
   pause_changed: (v) => record(v) && typeof v.paused === "boolean",
   sleep_changed: (v) => record(v) && typeof v.sleeping === "boolean" &&
     Number.isFinite(v.idle_sleep_minutes),
@@ -83,6 +125,9 @@ const payloads: Record<WsUiEvent["type"], Guard> = {
   goal_updated: goal,
   goal_attention: strings("goal_id", "goal_title", "kind", "message"),
   goal_deleted: identified,
+  schedule_updated: schedule,
+  schedule_deleted: identified,
+  schedule_run_recorded: scheduleRun,
   command_logged: (v) => strings("id", "command")(v) && Number.isFinite(v.seq),
   command_logs_cleared: () => true,
   federation_updated: () => true,

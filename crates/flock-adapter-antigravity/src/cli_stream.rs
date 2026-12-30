@@ -62,14 +62,29 @@ impl AgyCliMode {
 /// a following flag (such as `--output-format`) as the `-p` value and handles
 /// prompts starting with `-` without needing a `--` separator.
 ///
-/// Zero-Interference Invariant: never emits `--model`, `--settings`, or `--profile`, and only emits
+/// Per-invocation model override: only emits `--model <m>` when `model` is explicitly provided;
+/// never writes local config files, and never emits `--settings` or `--profile`. Only emits
 /// `--mode auto --dangerously-skip-permissions` when `skip_permissions` is explicitly `true`.
 pub fn build_agy_args(mode: &AgyCliMode, prompt: &str, skip_permissions: bool) -> Vec<String> {
+    build_agy_args_with_model(mode, prompt, skip_permissions, None)
+}
+
+pub fn build_agy_args_with_model(
+    mode: &AgyCliMode,
+    prompt: &str,
+    skip_permissions: bool,
+    model: Option<&str>,
+) -> Vec<String> {
     let mut args = vec![
         format!("-p={prompt}"),
         "--output-format".to_string(),
         "stream-json".to_string(),
     ];
+
+    if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--model".to_string());
+        args.push(m.to_string());
+    }
 
     if skip_permissions {
         args.push("--mode".to_string());
@@ -474,6 +489,7 @@ pub async fn run_agy_cli(
     ui_tx: Option<&broadcast::Sender<WsUiEvent>>,
     timeout: Duration,
     skip_permissions: bool,
+    model: Option<&str>,
 ) -> Result<AgyCliRunOutcome> {
     if let AgyCliMode::Resume { session_id, .. } = mode
         && !validate_session_id(session_id)
@@ -482,7 +498,7 @@ pub async fn run_agy_cli(
             "Invalid Antigravity session ID".into(),
         ));
     }
-    let mut args = build_agy_args(mode, prompt, skip_permissions);
+    let mut args = build_agy_args_with_model(mode, prompt, skip_permissions, model);
     if cfg!(windows)
         && agy_bin
             .extension()
@@ -633,4 +649,20 @@ fn json_to_opt_string(v: &Value) -> Option<String> {
         return (!s.is_empty()).then(|| s.to_string());
     }
     serde_json::to_string(v).ok()
+}
+
+#[cfg(test)]
+mod model_override_tests {
+    use super::*;
+
+    #[test]
+    fn agy_args_model_override_preserves_default_and_injects_when_set() {
+        let mode = AgyCliMode::New { cwd: None, project_id: None };
+        let base = build_agy_args(&mode, "hello", false);
+        assert_eq!(build_agy_args_with_model(&mode, "hello", false, None), base);
+        assert!(!base.iter().any(|a| a == "--model"));
+
+        let with_m = build_agy_args_with_model(&mode, "hello", false, Some("my-model-1"));
+        assert!(with_m.windows(2).any(|w| w == ["--model", "my-model-1"]));
+    }
 }

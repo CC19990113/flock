@@ -50,6 +50,7 @@ fn make_msg(id: &str, room_id: &str, from_peer: &str, content: &str) -> ChatMess
         hop_count: 0,
         attachments: Vec::new(),
         created_at: 1_765_188_000_000,
+        token_usage: None,
     }
 }
 
@@ -304,6 +305,7 @@ async fn hook_lifecycle_tracks_state_and_stop_hook_drains_queued_messages() {
             caller_workspace: Some("/Users/dev/flock".to_string()),
             is_new_session: false,
             timeout_secs: None,
+            model: None,
         })
         .await
         .unwrap();
@@ -494,6 +496,7 @@ async fn list_sessions_merges_all_sources_and_create_conversation_resolves_proje
             caller_workspace: Some("/Users/dev/flock".to_string()),
             is_new_session: false,
             timeout_secs: None,
+            model: None,
         })
         .await
         .unwrap();
@@ -514,6 +517,7 @@ async fn list_sessions_merges_all_sources_and_create_conversation_resolves_proje
             caller_workspace: None,
             is_new_session: true,
             timeout_secs: None,
+            model: None,
         })
         .await
         .unwrap();
@@ -578,6 +582,7 @@ echo '{"type":"result","conversation_id":"conv-cli-77","status":"success","respo
             caller_workspace: Some(tmp.path().display().to_string()),
             is_new_session: false,
             timeout_secs: None,
+            model: None,
         })
         .await
         .unwrap();
@@ -790,6 +795,7 @@ async fn http_routes_serve_register_env_wait_inbox_and_hook() {
             caller_workspace: Some("/Users/dev/flock".to_string()),
             is_new_session: false,
             timeout_secs: None,
+            model: None,
         })
         .await
         .unwrap();
@@ -840,6 +846,7 @@ async fn csrf_tokens_are_redacted_and_cli_only_preference_enforced(registration:
             caller_workspace: None,
             is_new_session: false,
             timeout_secs: None,
+            model: None,
         })
         .await
         .unwrap();
@@ -1080,6 +1087,7 @@ async fn app_only_session_parks_waiting_idle_and_never_falls_back_to_agy_resume(
             caller_workspace: None,
             is_new_session: false,
             timeout_secs: None,
+            model: None,
         })
         .await
         .unwrap();
@@ -1110,6 +1118,7 @@ async fn app_only_session_parks_waiting_idle_and_never_falls_back_to_agy_resume(
             caller_workspace: None,
             is_new_session: false,
             timeout_secs: None,
+            model: None,
         })
         .await
         .unwrap();
@@ -1135,6 +1144,7 @@ async fn app_only_session_parks_waiting_idle_and_never_falls_back_to_agy_resume(
             caller_workspace: None,
             is_new_session: false,
             timeout_secs: None,
+            model: None,
         })
         .await
         .unwrap();
@@ -1306,6 +1316,7 @@ async fn new_session_auto_discovers_live_daemon_hub_and_skips_stale_hubs(
             caller_workspace: None,
             is_new_session: true,
             timeout_secs: None,
+            model: None,
         })
         .await
         .unwrap();
@@ -1392,6 +1403,7 @@ async fn hook_without_ls_env_auto_discovers_daemon_hub_and_dispatch_self_heals_a
             caller_workspace: None,
             is_new_session: true,
             timeout_secs: None,
+            model: None,
         })
         .await
         .unwrap();
@@ -1807,6 +1819,7 @@ async fn existing_fallback_to_new_opens_conversation_on_idle_app_only_session() 
             caller_workspace: None,
             is_new_session: false,
             timeout_secs: None,
+            model: None,
         })
         .await
         .unwrap();
@@ -1826,6 +1839,7 @@ async fn existing_fallback_to_new_opens_conversation_on_idle_app_only_session() 
             caller_workspace: None,
             is_new_session: false,
             timeout_secs: None,
+            model: None,
         })
         .await
         .unwrap();
@@ -2016,6 +2030,7 @@ async fn sidecar_connected_wakes_idle_app_only_existing_session() {
             caller_workspace: None,
             is_new_session: false,
             timeout_secs: None,
+            model: None,
         })
         .await
         .unwrap();
@@ -2121,6 +2136,7 @@ async fn sidecar_error_respects_fallback_to_new_flag() {
             caller_workspace: None,
             is_new_session: false,
             timeout_secs: None,
+            model: None,
         })
         .await
         .unwrap();
@@ -2148,6 +2164,7 @@ async fn sidecar_error_respects_fallback_to_new_flag() {
             caller_workspace: None,
             is_new_session: false,
             timeout_secs: None,
+            model: None,
         })
         .await
         .unwrap();
@@ -2277,6 +2294,7 @@ async fn invalid_ids_are_rejected_before_queue_hook_or_cli_use() {
             caller_workspace: None,
             is_new_session: false,
             timeout_secs: None,
+            model: None,
         };
         assert!(matches!(
             adapter.dispatch(req).await,
@@ -2312,6 +2330,7 @@ async fn sidecar_uncertain_result_keeps_stop_reply_and_never_dispatches_again() 
         caller_workspace: None,
         is_new_session: false,
         timeout_secs: None,
+        model: None,
     };
     let worker = async {
         let cmd = adapter.poll_sidecar_command(2, true).await.command.unwrap();

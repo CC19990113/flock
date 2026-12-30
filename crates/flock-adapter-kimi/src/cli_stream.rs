@@ -61,14 +61,29 @@ impl KimiCliMode {
 /// - `_skip_permissions` is intentionally ignored: `--prompt` already auto-approves tool execution
 ///   in `kimi-code`, and combining `--prompt` with `--yolo` / `-y` / `--auto` / `--plan` causes
 ///   `kimi` to fail immediately.
-/// - NEVER emits `-w` (`--worktree`), `--print`, `--mcp-config-file`, `--model`, `--provider`,
+/// - NEVER emits `-w` (`--worktree`), `--print`, `--mcp-config-file`, `--provider`,
 ///   `--api-key`, or proxy flags. Working directory is passed exclusively via
 ///   `Command::current_dir`.
+/// - Per-invocation model override: only emits `--model <m>` when `model` is explicitly provided;
+///   never modifies local config files.
 pub fn build_kimi_args(mode: &KimiCliMode, prompt: &str, _skip_permissions: bool) -> Vec<String> {
-    let mut args = Vec::with_capacity(6);
+    build_kimi_args_with_model(mode, prompt, _skip_permissions, None)
+}
+
+pub fn build_kimi_args_with_model(
+    mode: &KimiCliMode,
+    prompt: &str,
+    _skip_permissions: bool,
+    model: Option<&str>,
+) -> Vec<String> {
+    let mut args = Vec::with_capacity(8);
     if let KimiCliMode::Resume { session_id, .. } = mode {
         args.push("--session".to_string());
         args.push(session_id.trim().to_string());
+    }
+    if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--model".to_string());
+        args.push(m.to_string());
     }
     args.push("--prompt".to_string());
     args.push(prompt.to_string());
@@ -532,8 +547,9 @@ pub async fn run_kimi_cli(
     on_session_discovered: Option<&(dyn Fn(&str) + Send + Sync)>,
     timeout: Duration,
     skip_permissions: bool,
+    model: Option<&str>,
 ) -> Result<KimiCliRunOutcome> {
-    let raw_args = build_kimi_args(mode, prompt, skip_permissions);
+    let raw_args = build_kimi_args_with_model(mode, prompt, skip_permissions, model);
     let path_env = std::env::var_os("PATH");
     let unwrapped = if is_windows_batch_file(cli_bin) {
         let search_dirs = layout.shim_search_dirs(path_env.as_ref());
@@ -857,6 +873,7 @@ mod session_id_tests {
             Some(&|sid| assert_eq!(sid, "existing")),
             Duration::from_secs(2),
             false,
+            None,
         )
         .await;
         (outcome, rx)
@@ -957,6 +974,7 @@ mod stderr_tests {
             None,
             Duration::from_secs(1),
             false,
+            None,
         );
         let error = tokio::time::timeout(Duration::from_secs(2), run)
             .await
@@ -986,11 +1004,23 @@ mod stderr_tests {
             None,
             Duration::from_secs(1),
             false,
+            None,
         );
         let outcome = tokio::time::timeout(Duration::from_secs(2), run)
             .await
             .expect("stderr inherited by a descendant blocked exit")
             .unwrap();
         assert_eq!(outcome.reply_text.as_deref(), Some("done"));
+    }
+
+    #[test]
+    fn kimi_args_model_override_preserves_default_and_injects_when_set() {
+        let mode = KimiCliMode::New { cwd: None };
+        let base = build_kimi_args(&mode, "hello", false);
+        assert_eq!(build_kimi_args_with_model(&mode, "hello", false, None), base);
+        assert!(!base.iter().any(|a| a == "--model"));
+
+        let with_m = build_kimi_args_with_model(&mode, "hello", false, Some("my-model-1"));
+        assert!(with_m.windows(2).any(|w| w == ["--model", "my-model-1"]));
     }
 }

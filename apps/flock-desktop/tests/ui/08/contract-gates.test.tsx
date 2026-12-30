@@ -38,23 +38,22 @@ test("theme layers expose the shared semantic CSS variables", () => {
   const root = resolve("src");
   const tokens = readFileSync(resolve(root, "styles/tokens.css"), "utf8");
   const themes = readFileSync(resolve(root, "styles/themes.css"), "utf8");
+  const shadcn = readFileSync(resolve(root, "styles/shadcn.css"), "utf8");
   const entry = readFileSync(resolve(root, "styles.css"), "utf8");
-  expect(entry).toContain("@layer tokens, themes, base, legacy, primitives;");
+  expect(entry).toContain("@layer theme, tokens, themes, base, primitives, components, utilities;");
+  expect(entry).not.toContain("legacy.css");
+  expect(entry).not.toContain("memory.css");
   for (const token of [
     "space-4", "space-8", "space-12", "space-16", "space-24",
     "control-height-compact", "control-height-comfortable", "focus-ring",
     "duration-fast", "duration-normal", "duration-reduced",
   ]) expect(tokens + themes).toMatch(new RegExp(`--${token}\\s*:`));
   for (const token of [
-    "bg-canvas", "bg-surface", "bg-elevated", "text-primary", "text-secondary",
-    "border-subtle", "accent", "accent-primary", "status-success-fg", "status-danger-bg",
-  ]) expect(themes).toMatch(new RegExp(`--${token}\\s*:`));
-  expect(themes).toContain(":root,");
-  for (const style of ["instrument", "ledger"]) {
-    for (const theme of ["light", "dark"]) {
-      expect(themes).toContain(`[data-ui-style="${style}"][data-theme="${theme}"]`);
-    }
-  }
+    "background", "foreground", "card", "popover", "primary", "secondary",
+    "muted-foreground", "border", "ring", "sidebar", "glow-start", "glow-end",
+  ]) expect(shadcn).toMatch(new RegExp(`--${token}\\s*:`));
+  expect(shadcn).toContain(':root[data-theme="light"]');
+  expect(shadcn).toContain(':root[data-theme="dark"]');
 });
 
 test("runtime states and common controls expose screen-reader semantics", () => {
@@ -168,61 +167,13 @@ test.each(["en", "zh-CN"] as const)("retrieval, sharing and sync feedback stay a
   expect(sync.complete).toContain("100%");
 });
 
-function memoryStyles() {
-  const legacy = readFileSync(resolve("src/styles/legacy.css"), "utf8");
-  const start = legacy.indexOf("/* Memory v2");
-  expect(start).toBeGreaterThan(0);
-  return legacy.slice(start);
-}
-
-test("Memory v2 styles expose distinct capacity, retrieval, delivery and sync states", () => {
-  const css = memoryStyles();
-  const states = {
-    neutral: ['.gm-rag-badge[data-mode="bm25"]', '.sg-sync-progress[data-state="cancelled"]'],
-    info: [
-      '.gm-vault-banner[data-status="404"]', '.gm-vault-banner[data-status="offline"]',
-      '.gm-send-status[data-state="queued"]', '.sg-sync-progress[data-state="running"]',
-    ],
-    warning: [
-      '.gm-vault-banner[data-status="412"]', '.gm-vault-banner[data-status="409"]',
-      '.gm-vault-capacity[data-state="warning"]', '.gm-vault-staleness[data-state="review"]',
-      '.gm-rag-badge[data-mode="degraded"]', '.gm-inspector-truncated', '.gm-send-status[data-state="timeout"]',
-      '.sg-sync-disclosure', '.sg-sync-progress[data-state="backoff"]',
-    ],
-    danger: [
-      '.gm-vault-banner[data-status="422"]', '.gm-vault-capacity[data-state="exceeded"]',
-      '.gm-vault-staleness[data-state="expired"]', '.gm-send-bytes[data-state="exceeded"]',
-      '.gm-send-status[data-state="error"]', '.sg-sync-progress[data-state="error"]',
-    ],
-    success: [
-      '.gm-rag-badge[data-mode="hybrid"]', '.gm-send-status[data-state="sent"]', '.sg-sync-progress[data-state="complete"]',
-    ],
-  };
-  const rules = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)];
-  for (const [tone, selectors] of Object.entries(states)) {
-    for (const selector of selectors) {
-      expect(rules.some(([, names, body]) =>
-        names.split(",").some(name => name.trim() === selector) &&
-        body.includes(`var(--status-${tone}-bg)`) && body.includes(`var(--status-${tone}-fg)`)
-      ), `${selector} should use the ${tone} colors`).toBe(true);
-    }
-  }
-});
-
-test("Memory v2 controls support narrow screens, keyboard focus and reduced motion", () => {
-  const css = memoryStyles();
-  for (const selector of [
-    ".gm-vault-filters", ".gm-vault-scope", ".gm-vault-type", ".gm-vault-note", ".gm-vault-editor textarea",
-    ".gm-vault-capacity progress", '.gm-vault-dream[data-mode="dry_run"]', ".gm-inspector-drawer",
-    '.gm-inspector-tabs [aria-selected="true"]', ".gm-inspector-raw > summary", ".gm-inspector-raw[open] pre",
-    ".gm-inspector-pager", ".gm-send-dialog", '.gm-send-strategy [aria-checked="true"]', ".gm-send-counts",
-    ".sg-sync-report", ".sg-sync-progress progress", ".gm-dropdown-trigger", ".gm-dropdown-menu",
-    '.gm-dropdown-option[aria-selected="true"]', ".gm-markdown-lite pre", ".gm-markdown-lite code",
-    ".gm-markdown-lite :is(ul, ol)", ".gm-markdown-lite table", ".gm-markdown-lite a",
-  ]) expect(css).toContain(selector);
-  expect(css).toMatch(/\.gm-inspector-drawer[^{}]*:focus-visible\s*\{[^}]*outline:\s*var\(--focus-ring\)/);
-  const narrow = css.match(/@media\s*\(max-width:[^)]+\)\s*\{([\s\S]*?)\n\}/)?.[1];
-  expect(narrow).toMatch(/\.gm-vault-body\s*\{[^}]*grid-template-columns:\s*minmax\(0, 1fr\)/);
-  expect(narrow).toMatch(/\.gm-send-strategy[^{}]*\{[^}]*flex-basis:\s*100%/);
-  expect(css).toMatch(/@media\s*\(prefers-reduced-motion: reduce\)\s*\{[^{}]*\.gm-inspector-tabs[^{}]*\{[^}]*transition:\s*none/);
+test("dual-theme shadcn.css replaces legacy.css and memory.css with clean tokens and scrollbars", () => {
+  const shadcn = readFileSync(resolve("src/styles/shadcn.css"), "utf8");
+  const base = readFileSync(resolve("src/styles/base.css"), "utf8");
+  expect(shadcn).toContain("scrollbar-width: thin");
+  expect(shadcn).toContain(".modal-backdrop");
+  expect(shadcn).toContain(".modal-panel");
+  expect(shadcn).toContain(".flock-glow-bg");
+  expect(base).toContain("prefers-reduced-motion: reduce");
+  expect(base).toContain('[data-motion="reduce"]');
 });

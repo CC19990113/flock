@@ -168,6 +168,7 @@ fn insert_goal_room_message(
         hop_count: 0,
         attachments: Vec::new(),
         created_at: now_unix_ms(),
+        token_usage: None,
     };
     state.store.insert_message(&msg)?;
     state.broadcast_ui(WsUiEvent::MessageCreated(msg.clone()));
@@ -307,10 +308,11 @@ pub async fn validate_and_create_goal(
         GoalCallbackMode::Notify
     };
 
-    // Pass 1: validate keys & assignees
+    // Pass 1: validate keys, assignees & optional per-invocation model overrides
     let mut keys_seen = HashSet::new();
     let mut key_to_idx = HashMap::new();
     let mut resolved_assignees = Vec::with_capacity(req.tasks.len());
+    let mut resolved_models = Vec::with_capacity(req.tasks.len());
     for (idx, t) in req.tasks.iter().enumerate() {
         let key = t.key.trim();
         if key.is_empty() {
@@ -335,8 +337,25 @@ pub async fn validate_and_create_goal(
                 assignee.id
             )));
         }
+        let model = flock_core::validate_model_override(t.model.as_deref())?;
+        if model.is_some() && matches!(assignee.endpoint, PeerEndpoint::Local) {
+            if !assignee.harness_kind.supports_cli_model_override() {
+                return Err(FlockError::InvalidRequest(format!(
+                    "task '{key}' assignee '{}' ({}) does not support per-invocation model override; supported harnesses: chatgpt, claude, pi, kimi, qoder, codebuddy_cn, grok, antigravity (CLI mode)",
+                    assignee.id, assignee.harness_kind
+                )));
+            }
+            if assignee.harness_kind == flock_core::HarnessKind::Antigravity
+                && assignee.permissions.dispatch_preference == DispatchPreference::AppOnly
+            {
+                return Err(FlockError::InvalidRequest(format!(
+                    "task '{key}' assignee antigravity is in app_only mode which does not support per-invocation model override; switch dispatch_preference to app_first or cli_only"
+                )));
+            }
+        }
         key_to_idx.insert(key.to_string(), idx);
         resolved_assignees.push(assignee.id.clone());
+        resolved_models.push(model);
     }
 
     // Pass 2: validate blocked_by references, deduplicate, and run Kahn cycle detection
@@ -503,6 +522,7 @@ pub async fn validate_and_create_goal(
         default_cwd: None,
         worktree_id: None,
         peer_sessions: std::collections::HashMap::new(),
+        peer_models: std::collections::HashMap::new(),
     };
 
     let goal = Goal {
@@ -612,6 +632,7 @@ pub async fn validate_and_create_goal(
             lock_key: Some(normalized_lock),
             blocked_by_lock_holder: None,
             verify_cmd,
+            model: resolved_models[idx].clone(),
             status: GoalTaskStatus::Pending,
             completion_source: None,
             approved_by: None,
@@ -1069,6 +1090,7 @@ async fn dispatch_claimed_task(
         remote_delivery_id: None,
         remote_status: None,
         remote_wait_reason: None,
+        model: task.model.clone(),
     };
 
     // A delivery ID is the shutdown path's evidence that submission may
@@ -1436,6 +1458,7 @@ pub async fn handle_task_report(
                     lock_key: None,
                     blocked_by_lock_holder: None,
                     verify_cmd: inbound.verify_cmd,
+                    model: None,
                     status: status_reported,
                     completion_source: Some("remote_reported".to_string()),
                     approved_by: None,
@@ -3158,6 +3181,7 @@ pub async fn emit_goal_attention(
             hop_count: 0,
             attachments: Vec::new(),
             created_at: now_unix_ms(),
+            token_usage: None,
         };
         state
             .antigravity_adapter()
@@ -3184,7 +3208,7 @@ pub async fn emit_goal_attention(
             .is_some_and(|s| s.run_state == RunState::Idle);
         if is_idle {
             let req = SendMessageRequest {
-                from_peer: Some("human".to_string()),
+                from_peer: Some(GOAL_SYSTEM_PEER.to_string()),
                 from_session: None,
                 room_id: Some(detail.goal.room_id.clone()),
                 room_title: None,
@@ -3195,6 +3219,7 @@ pub async fn emit_goal_attention(
                     
                         fallback_to_new: false,
                     },
+                    model: None,
                 }],
                 content: format!(
                     "[Goal Attention: {kind}] {} (goal_id={}, room_id={})\nUse `flock_goal(operation=\"get\", goal_id=\"{}\")` or `flock_goal(operation=\"control\", ...)` to respond.",
@@ -3978,6 +4003,7 @@ mod tests {
                 delivered,
                 defer_reason: (!delivered).then(|| "session is busy".into()),
                 direct_reply: None,
+                token_usage: None,
             })
         }
     }

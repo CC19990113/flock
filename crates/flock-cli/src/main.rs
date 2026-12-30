@@ -42,6 +42,9 @@ use tracing_subscriber::fmt::writer::MakeWriterExt;
 use uuid::Uuid;
 
 mod cloud_bridge;
+mod modules;
+mod schedules;
+mod webhook;
 mod worktree;
 
 static CLI_OUT_CAPTURE: OnceLock<Mutex<String>> = OnceLock::new();
@@ -368,6 +371,21 @@ enum Commands {
     Worktree {
         #[command(subcommand)]
         action: worktree::WorktreeAction,
+    },
+    /// Manage optional standalone modules (worktree, memory, iroh)
+    Module {
+        #[command(subcommand)]
+        action: modules::ModuleAction,
+    },
+    /// Manage outbound and inbound webhooks
+    Webhook {
+        #[command(subcommand)]
+        action: webhook::WebhookAction,
+    },
+    /// Manage scheduled tasks on the Hub
+    Schedule {
+        #[command(subcommand)]
+        action: schedules::ScheduleAction,
     },
 }
 
@@ -1047,6 +1065,9 @@ struct SendArgs {
     /// Working directory when --new-session is used
     #[arg(long)]
     cwd: Option<String>,
+    /// Optional per-invocation model override (never modifies local config files)
+    #[arg(long)]
+    model: Option<String>,
     /// Reply-to message ID
     #[arg(long)]
     reply_to: Option<String>,
@@ -1732,6 +1753,19 @@ fn command_label(cmd: &Commands) -> String {
             worktree::WorktreeAction::Merge { .. } => "worktree merge".to_string(),
             worktree::WorktreeAction::Remove { .. } => "worktree remove".to_string(),
             worktree::WorktreeAction::Gc { .. } => "worktree gc".to_string(),
+        },
+        Commands::Module { action } => modules::command_label(action),
+        Commands::Webhook { action } => webhook::command_label(action),
+        Commands::Schedule { action } => match action {
+            schedules::ScheduleAction::List => "schedule list".to_string(),
+            schedules::ScheduleAction::Create { .. } => "schedule create".to_string(),
+            schedules::ScheduleAction::Get { .. } => "schedule get".to_string(),
+            schedules::ScheduleAction::Update { .. } => "schedule update".to_string(),
+            schedules::ScheduleAction::Enable { .. } => "schedule enable".to_string(),
+            schedules::ScheduleAction::Disable { .. } => "schedule disable".to_string(),
+            schedules::ScheduleAction::Delete { .. } => "schedule delete".to_string(),
+            schedules::ScheduleAction::Run { .. } => "schedule run".to_string(),
+            schedules::ScheduleAction::Runs { .. } => "schedule runs".to_string(),
         },
     }
 }
@@ -2452,6 +2486,7 @@ async fn execute_command(
                 .map(|peer_id| TargetRoute {
                     peer_id,
                     session_strategy: strategy.clone(),
+                    model: args.model.clone(),
                 })
                 .collect();
 
@@ -2718,6 +2753,19 @@ async fn execute_command(
         Commands::Worktree { action } => {
             let token = resolve_cli_auth_token();
             worktree::handle_worktree_command(action, base_url, token.as_deref(), json_out).await
+        }
+        Commands::Module { action } => {
+            let token = resolve_cli_auth_token();
+            modules::handle_module_command(action, base_url, token.as_deref(), json_out).await
+        }
+        Commands::Webhook { action } => {
+            let token = resolve_cli_auth_token();
+            webhook::handle_webhook_command(action, &client, base_url, token.as_deref(), json_out)
+                .await
+        }
+        Commands::Schedule { action } => {
+            let token = resolve_cli_auth_token();
+            schedules::handle_schedule_command(action, base_url, token.as_deref(), json_out).await
         }
     }
 }

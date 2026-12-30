@@ -28,6 +28,7 @@ export interface AppPreferences {
 export const PREFERENCES_STORAGE_KEY = "flock.desktop.preferences.v1";
 
 export const DEFAULT_PREFERENCES: AppPreferences = {
+  // Single unified Flock skin (legacy instrument/graphite/ledger silently converge here).
   uiStyle: "graphite",
   theme: "system",
   density: "comfortable",
@@ -79,12 +80,13 @@ export function loadPreferences(): AppPreferences {
     if (!raw) return { ...DEFAULT_PREFERENCES };
     const parsed = JSON.parse(raw) as Record<string, unknown>;
     return {
+      // Silently accept legacy uiStyle values and converge to the single unified skin.
       uiStyle: isOneOf(parsed.uiStyle, [
         "instrument",
         "graphite",
         "ledger",
       ] as const)
-        ? parsed.uiStyle
+        ? "graphite"
         : DEFAULT_PREFERENCES.uiStyle,
       theme: isOneOf(parsed.theme, ["system", "light", "dark"] as const)
         ? parsed.theme
@@ -166,8 +168,10 @@ export function applyPreferencesToDocument(
 
   if (typeof document !== "undefined") {
     const root = document.documentElement;
-    root.dataset.uiStyle = prefs.uiStyle;
+    root.dataset.uiStyle = "flock";
     root.dataset.theme = resolvedTheme;
+    root.classList?.toggle?.("dark", resolvedTheme === "dark");
+    root.classList?.toggle?.("light", resolvedTheme === "light");
     root.dataset.density = prefs.density;
     root.dataset.motion = prefs.motion;
     root.style.colorScheme = resolvedTheme;

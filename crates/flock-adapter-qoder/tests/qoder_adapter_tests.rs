@@ -88,6 +88,7 @@ fn make_chat_msg(id: &str, room_id: &str, from_peer: &str, content: &str, create
         hop_count: 0,
         attachments: vec![],
         created_at,
+        token_usage: None,
     }
 }
 
@@ -977,6 +978,7 @@ async fn runtime_dispatch_streaming_busy_guard_and_dual_echo_suppression() {
             messages: vec![make_chat_msg("m1", "room-1", "human", "ping", now_unix_ms())],
             caller_workspace: Some(work_dir.to_string_lossy().into_owned()),
             timeout_secs: None,
+            model: None,
         })
         .await
         .unwrap();
@@ -999,6 +1001,7 @@ async fn runtime_dispatch_streaming_busy_guard_and_dual_echo_suppression() {
             messages: vec![make_chat_msg("m2", "room-1", "human", "say hello", now_unix_ms())],
             caller_workspace: Some(work_dir.to_string_lossy().into_owned()),
             timeout_secs: None,
+            model: None,
         })
         .await
         .unwrap();
@@ -1045,6 +1048,7 @@ async fn runtime_dispatch_streaming_busy_guard_and_dual_echo_suppression() {
             messages: vec![make_chat_msg("m3", "room-echo", "human", "reply via mcp", now_unix_ms())],
             caller_workspace: Some(work_dir.to_string_lossy().into_owned()),
             timeout_secs: None,
+            model: None,
         })
         .await
         .unwrap();
@@ -1084,6 +1088,7 @@ async fn runtime_dispatch_streaming_busy_guard_and_dual_echo_suppression() {
         messages: vec![make_chat_msg(msg_id, "room-busy", "human", "go", now_unix_ms())],
         caller_workspace: Some(ws_str.clone()),
         timeout_secs: None,
+        model: None,
     };
 
     let req1 = req_template("m-busy-1");

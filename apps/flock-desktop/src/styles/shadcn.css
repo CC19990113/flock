@@ -1,0 +1,878 @@
+@import "tailwindcss";
+@import "@heroui/styles";
+@source "../../node_modules/streamdown/dist/*.js";
+
+@custom-variant dark (&:where(.dark, .dark *, [data-theme="dark"], [data-theme="dark"] *));
+
+/*
+ * Flock unified dual-theme system (HeroUI v3 native OKLCH palette + Tailwind v4).
+ *
+ * Light: Crisp neutral studio canvas with pure white elevated surfaces & cobalt-azure accent.
+ *   --background oklch(0.9702 0 0) | --sidebar oklch(0.9524 0.0013 286.37)
+ *   --card #ffffff | --secondary oklch(0.945 0.002 286.37)
+ *   --foreground oklch(0.2103 0.0059 285.89) | --muted-foreground oklch(0.50 0.012 285.94) (WCAG AA)
+ *   --primary oklch(0.57 0.20 256) / #ffffff (WCAG AA)
+ *
+ * Dark: Deep obsidian-zinc canvas with stepped tonal surfaces & luminous azure accent.
+ *   --background oklch(13% 0.005 285.82) | --sidebar oklch(16.5% 0.005 285.85)
+ *   --card oklch(21.03% 0.0059 285.89) | --secondary oklch(25.7% 0.004 286.14)
+ *   --foreground oklch(0.985 0 0) | --muted-foreground oklch(70.5% 0.015 286.07)
+ *   --primary oklch(0.6204 0.195 253.83) / #ffffff
+ */
+
+@theme inline {
+  --font-sans: var(--font-sans);
+  --font-mono: var(--font-mono);
+
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-hover: var(--primary-hover);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  /*
+   * Keep legacy `--accent` free for pre-migration views that treat it as brand blue.
+   * Tailwind utilities (`bg-accent`, `text-accent-foreground`) map to `--surface-accent`.
+   */
+  --color-accent: var(--surface-accent);
+  --color-accent-foreground: var(--surface-accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-ring: var(--sidebar-ring);
+
+  --color-glow-start: var(--glow-start);
+  --color-glow-end: var(--glow-end);
+  --color-success: var(--success);
+  --color-warning: var(--warning);
+
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+}
+
+@layer themes {
+  :root,
+  :root[data-theme="light"],
+  .light,
+  [data-ui-style][data-theme="light"] {
+    color-scheme: light;
+    --radius: 0.75rem;
+
+    /* Canonical HeroUI v3 OKLCH tokens (Light) */
+    --background: oklch(0.9702 0 0);
+    --foreground: oklch(0.2103 0.0059 285.89);
+    --card: #ffffff;
+    --card-foreground: oklch(0.2103 0.0059 285.89);
+    --popover: #ffffff;
+    --popover-foreground: oklch(0.2103 0.0059 285.89);
+    --primary: oklch(0.57 0.20 256);
+    --primary-hover: oklch(0.52 0.20 256);
+    --primary-foreground: #ffffff;
+    --secondary: oklch(0.945 0.002 286.37);
+    --secondary-foreground: oklch(0.26 0.006 285.89);
+    --muted: oklch(0.945 0.002 286.37);
+    --muted-foreground: oklch(0.50 0.012 285.94);
+    --surface-accent: oklch(0.935 0.012 256);
+    --surface-accent-foreground: oklch(0.2103 0.0059 285.89);
+    --destructive: oklch(0.577 0.225 27.3);
+    --destructive-foreground: #ffffff;
+    --border: oklch(90.5% 0.004 286.32);
+    --input: oklch(86.5% 0.005 286.32);
+    --ring: oklch(0.57 0.20 256);
+
+    --sidebar: oklch(0.9524 0.0013 286.37);
+    --sidebar-foreground: oklch(0.26 0.006 285.89);
+    --sidebar-primary: var(--primary);
+    --sidebar-primary-foreground: #ffffff;
+    --sidebar-accent: #ffffff;
+    --sidebar-accent-foreground: oklch(0.2103 0.0059 285.89);
+    --sidebar-border: oklch(90.5% 0.004 286.32);
+    --sidebar-ring: var(--primary);
+
+    --glow-start: oklch(0.60 0.19 256);
+    --glow-end: oklch(0.60 0.20 286);
+    --success: oklch(0.59 0.155 162);
+    --warning: oklch(0.69 0.17 70);
+
+    /* Transition bridge: keep legacy tokens harmonized on HeroUI Light */
+    --bg-canvas: var(--background);
+    --bg-sidebar: color-mix(in srgb, var(--sidebar) 94%, transparent);
+    --bg-dock: color-mix(in srgb, var(--sidebar) 92%, transparent);
+    --bg-surface: var(--card);
+    --bg-elevated: var(--secondary);
+    --bg-subtle: var(--secondary);
+    --bg-hover: oklch(0.2103 0.0059 285.89 / 0.045);
+    --bg-selected: oklch(0.57 0.20 256 / 0.10);
+    --text-primary: var(--foreground);
+    --text-secondary: oklch(0.32 0.008 285.9);
+    --text-muted: var(--muted-foreground);
+    --border-subtle: var(--border);
+    --border-strong: oklch(83% 0.006 286.32);
+    --border-control: oklch(80% 0.007 286.32);
+    --accent: var(--primary);
+    --accent-primary: var(--primary);
+    --accent-hover: var(--primary-hover);
+    --accent-soft: oklch(0.57 0.20 256 / 0.10);
+    --accent-line: oklch(0.57 0.20 256 / 0.26);
+    --focus-color: var(--ring);
+    --focus-ring: var(--focus-width) solid var(--focus-color);
+    --btn-primary-bg: var(--primary);
+    --btn-primary-text: var(--primary-foreground);
+    --btn-primary-hover: var(--primary-hover);
+    --brand-mark-bg: var(--primary);
+    --brand-mark-fg: var(--primary-foreground);
+    --blue: var(--primary);
+    --blue-soft: oklch(0.57 0.20 256 / 0.11);
+    --purple: oklch(0.56 0.21 286);
+    --purple-soft: oklch(0.56 0.21 286 / 0.12);
+    --sidebar-text: var(--sidebar-foreground);
+    --sidebar-text-muted: var(--muted-foreground);
+    --sidebar-text-active: var(--sidebar-accent-foreground);
+    --sidebar-active-bg: var(--sidebar-accent);
+    --sidebar-active-border: oklch(0.57 0.20 256 / 0.18);
+    --sidebar-hover-bg: oklch(0.2103 0.0059 285.89 / 0.045);
+    --sidebar-indicator: var(--primary);
+    --sidebar-badge-bg: oklch(0.2103 0.0059 285.89 / 0.065);
+    --sidebar-badge-text: var(--foreground);
+    --sidebar-active-badge-bg: oklch(0.57 0.20 256 / 0.14);
+    --sidebar-active-badge-text: oklch(0.45 0.19 256);
+    --shadow-sm: var(--surface-shadow);
+    --shadow-md: var(--overlay-shadow);
+    --radius-card: 16px;
+    --radius-btn: 12px;
+    --radius-nav: 12px;
+
+    /* HeroUI v3 semantic token alignment (Light) */
+    --surface: #ffffff;
+    --surface-foreground: var(--card-foreground);
+    --surface-secondary: oklch(0.945 0.002 286.37);
+    --surface-secondary-foreground: oklch(0.26 0.006 285.89);
+    --surface-tertiary: oklch(0.928 0.003 286.37);
+    --surface-tertiary-foreground: oklch(0.26 0.006 285.89);
+    --surface-hover: oklch(0.962 0.001 286.37);
+    --overlay: #ffffff;
+    --overlay-foreground: var(--popover-foreground);
+    --accent-foreground: var(--primary-foreground);
+    --accent-soft-foreground: oklch(0.45 0.19 256);
+    --accent-soft-hover: oklch(0.57 0.20 256 / 0.16);
+    --default: oklch(0.945 0.002 286.37);
+    --default-foreground: oklch(0.2103 0.0059 285.89);
+    --default-hover: oklch(0.915 0.003 286.37);
+    --default-soft: oklch(0.2103 0.0059 285.89 / 0.055);
+    --default-soft-foreground: oklch(0.32 0.008 285.9);
+    --default-soft-hover: oklch(0.2103 0.0059 285.89 / 0.09);
+    --field-background: #ffffff;
+    --field-foreground: var(--foreground);
+    --field-placeholder: var(--muted-foreground);
+    --field-border: var(--input);
+    --field-border-width: 1px;
+    --field-radius: 0.75rem;
+    --separator: var(--border);
+    --focus: var(--ring);
+    --link: var(--primary);
+    --danger: var(--destructive);
+    --danger-foreground: var(--destructive-foreground);
+    --danger-hover: oklch(0.505 0.213 27.5);
+    --danger-soft: oklch(0.577 0.225 27.3 / 0.10);
+    --danger-soft-foreground: oklch(0.48 0.20 27.3);
+    --danger-soft-hover: oklch(0.577 0.225 27.3 / 0.16);
+    --success-foreground: #ffffff;
+    --success-soft: oklch(0.59 0.155 162 / 0.11);
+    --success-soft-foreground: oklch(0.44 0.13 162);
+    --warning-foreground: oklch(0.2103 0.0059 285.89);
+    --warning-soft: oklch(0.69 0.17 70 / 0.13);
+    --warning-soft-foreground: oklch(0.46 0.14 60);
+    --segment: #ffffff;
+    --segment-foreground: var(--foreground);
+    --fill: oklch(0.2103 0.0059 285.89 / 0.045);
+    --fill-hover: oklch(0.2103 0.0059 285.89 / 0.08);
+    --backdrop: rgba(0, 0, 0, 0.40);
+    --surface-shadow: 0 0 0 1px rgba(0, 0, 0, 0.045), 0 1px 3px 0 rgba(0, 0, 0, 0.05);
+    --overlay-shadow: 0 2px 8px 0 rgba(0, 0, 0, 0.06), 0 -4px 12px 0 rgba(0, 0, 0, 0.025), 0 16px 32px -4px rgba(0, 0, 0, 0.09);
+    --field-shadow: 0 0 0 1px rgba(0, 0, 0, 0.045), 0 1px 2px 0 rgba(0, 0, 0, 0.035);
+  }
+
+  :root[data-theme="dark"],
+  .dark,
+  [data-ui-style][data-theme="dark"] {
+    color-scheme: dark;
+    --radius: 0.75rem;
+
+    /* Canonical HeroUI v3 OKLCH tokens (Dark) */
+    --background: oklch(13% 0.005 285.82);
+    --foreground: oklch(0.985 0 0);
+    --card: oklch(21.03% 0.0059 285.89);
+    --card-foreground: oklch(0.985 0 0);
+    --popover: oklch(21.03% 0.0059 285.89);
+    --popover-foreground: oklch(0.985 0 0);
+    --primary: oklch(0.6204 0.195 253.83);
+    --primary-hover: oklch(0.57 0.195 253.83);
+    --primary-foreground: #ffffff;
+    --secondary: oklch(25.7% 0.004 286.14);
+    --secondary-foreground: oklch(0.94 0.004 286.0);
+    --muted: oklch(25.7% 0.004 286.14);
+    --muted-foreground: oklch(70.5% 0.015 286.07);
+    --surface-accent: oklch(27% 0.016 256);
+    --surface-accent-foreground: oklch(0.985 0 0);
+    --destructive: oklch(0.635 0.215 24);
+    --destructive-foreground: #fff5f5;
+    --border: oklch(28% 0.006 286.03);
+    --input: oklch(32% 0.007 286.03);
+    --ring: oklch(0.6204 0.195 253.83);
+
+    --sidebar: oklch(16.5% 0.005 285.85);
+    --sidebar-foreground: oklch(0.88 0.006 286.0);
+    --sidebar-primary: var(--primary);
+    --sidebar-primary-foreground: #ffffff;
+    --sidebar-accent: oklch(21.03% 0.0059 285.89);
+    --sidebar-accent-foreground: oklch(0.985 0 0);
+    --sidebar-border: oklch(28% 0.006 286.03);
+    --sidebar-ring: var(--primary);
+
+    --glow-start: oklch(0.6204 0.195 253.83);
+    --glow-end: oklch(0.62 0.19 286);
+    --success: oklch(0.765 0.155 162);
+    --warning: oklch(0.82 0.165 82);
+
+    /* Transition bridge: keep legacy tokens harmonized on HeroUI Dark */
+    --bg-canvas: var(--background);
+    --bg-sidebar: color-mix(in srgb, var(--sidebar) 96%, transparent);
+    --bg-dock: color-mix(in srgb, var(--sidebar) 94%, transparent);
+    --bg-surface: var(--card);
+    --bg-elevated: var(--secondary);
+    --bg-subtle: var(--secondary);
+    --bg-hover: rgba(255, 255, 255, 0.065);
+    --bg-selected: oklch(0.6204 0.195 253.83 / 0.20);
+    --text-primary: var(--foreground);
+    --text-secondary: oklch(0.86 0.008 286.0);
+    --text-muted: var(--muted-foreground);
+    --border-subtle: var(--border);
+    --border-strong: oklch(36% 0.008 286.03);
+    --border-control: oklch(40% 0.009 286.03);
+    --accent: oklch(0.72 0.16 253.83);
+    --accent-primary: var(--primary);
+    --accent-hover: var(--primary-hover);
+    --accent-soft: oklch(0.6204 0.195 253.83 / 0.18);
+    --accent-line: oklch(0.6204 0.195 253.83 / 0.36);
+    --focus-color: var(--ring);
+    --focus-ring: var(--focus-width) solid var(--focus-color);
+    --btn-primary-bg: var(--primary);
+    --btn-primary-text: var(--primary-foreground);
+    --btn-primary-hover: var(--primary-hover);
+    --brand-mark-bg: var(--primary);
+    --brand-mark-fg: var(--primary-foreground);
+    --blue: oklch(0.72 0.16 253.83);
+    --blue-soft: oklch(0.6204 0.195 253.83 / 0.20);
+    --purple: oklch(0.69 0.19 288);
+    --purple-soft: oklch(0.69 0.19 288 / 0.18);
+    --sidebar-text: var(--sidebar-foreground);
+    --sidebar-text-muted: var(--muted-foreground);
+    --sidebar-text-active: var(--sidebar-accent-foreground);
+    --sidebar-active-bg: var(--sidebar-accent);
+    --sidebar-active-border: rgba(255, 255, 255, 0.12);
+    --sidebar-hover-bg: rgba(255, 255, 255, 0.06);
+    --sidebar-indicator: var(--primary);
+    --sidebar-badge-bg: rgba(255, 255, 255, 0.10);
+    --sidebar-badge-text: var(--foreground);
+    --sidebar-active-badge-bg: oklch(0.6204 0.195 253.83 / 0.28);
+    --sidebar-active-badge-text: #ffffff;
+    --shadow-sm: var(--surface-shadow);
+    --shadow-md: var(--overlay-shadow);
+    --radius-card: 16px;
+    --radius-btn: 12px;
+    --radius-nav: 12px;
+
+    /* HeroUI v3 semantic token alignment (Dark) */
+    --surface: oklch(21.03% 0.0059 285.89);
+    --surface-foreground: var(--card-foreground);
+    --surface-secondary: oklch(25.7% 0.004 286.14);
+    --surface-secondary-foreground: oklch(0.94 0.004 286.0);
+    --surface-tertiary: oklch(28.5% 0.005 286.1);
+    --surface-tertiary-foreground: oklch(0.94 0.004 286.0);
+    --surface-hover: oklch(24.5% 0.005 286.0);
+    --overlay: oklch(21.03% 0.0059 285.89);
+    --overlay-foreground: var(--popover-foreground);
+    --accent-foreground: var(--primary-foreground);
+    --accent-soft-foreground: oklch(0.79 0.13 253.83);
+    --accent-soft-hover: oklch(0.6204 0.195 253.83 / 0.26);
+    --default: oklch(25.7% 0.004 286.14);
+    --default-foreground: oklch(0.96 0.003 286.0);
+    --default-hover: oklch(30.5% 0.006 286.05);
+    --default-soft: rgba(255, 255, 255, 0.075);
+    --default-soft-foreground: oklch(0.86 0.008 286.0);
+    --default-soft-hover: rgba(255, 255, 255, 0.12);
+    --field-background: oklch(18.5% 0.005 285.87);
+    --field-foreground: var(--foreground);
+    --field-placeholder: var(--muted-foreground);
+    --field-border: var(--input);
+    --field-border-width: 1px;
+    --field-radius: 0.75rem;
+    --separator: var(--border);
+    --focus: var(--ring);
+    --link: oklch(0.75 0.15 253.83);
+    --danger: var(--destructive);
+    --danger-foreground: var(--destructive-foreground);
+    --danger-hover: oklch(0.68 0.21 24);
+    --danger-soft: oklch(0.635 0.215 24 / 0.16);
+    --danger-soft-foreground: oklch(0.80 0.15 22);
+    --danger-soft-hover: oklch(0.635 0.215 24 / 0.24);
+    --success-foreground: oklch(0.18 0.05 162);
+    --success-soft: oklch(0.765 0.155 162 / 0.14);
+    --success-soft-foreground: oklch(0.84 0.13 162);
+    --warning-foreground: oklch(0.2103 0.0059 285.89);
+    --warning-soft: oklch(0.82 0.165 82 / 0.14);
+    --warning-soft-foreground: oklch(0.87 0.13 84);
+    --segment: oklch(27% 0.006 286.03);
+    --segment-foreground: var(--foreground);
+    --fill: rgba(255, 255, 255, 0.075);
+    --fill-hover: rgba(255, 255, 255, 0.12);
+    --backdrop: rgba(0, 0, 0, 0.62);
+    --surface-shadow: 0 0 0 1px rgba(255, 255, 255, 0.10), 0 2px 6px 0 rgba(0, 0, 0, 0.45);
+    --overlay-shadow: 0 0 0 1px rgba(255, 255, 255, 0.14), 0 18px 40px -8px rgba(0, 0, 0, 0.65);
+    --field-shadow: 0 0 0 1px rgba(255, 255, 255, 0.08), 0 1px 2px 0 rgba(0, 0, 0, 0.35);
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme]):not(.light) {
+      color-scheme: dark;
+      --radius: 0.75rem;
+      --background: oklch(13% 0.005 285.82);
+      --foreground: oklch(0.985 0 0);
+      --card: oklch(21.03% 0.0059 285.89);
+      --card-foreground: oklch(0.985 0 0);
+      --popover: oklch(21.03% 0.0059 285.89);
+      --popover-foreground: oklch(0.985 0 0);
+      --primary: oklch(0.6204 0.195 253.83);
+      --primary-hover: oklch(0.57 0.195 253.83);
+      --primary-foreground: #ffffff;
+      --secondary: oklch(25.7% 0.004 286.14);
+      --secondary-foreground: oklch(0.94 0.004 286.0);
+      --muted: oklch(25.7% 0.004 286.14);
+      --muted-foreground: oklch(70.5% 0.015 286.07);
+      --surface-accent: oklch(27% 0.016 256);
+      --surface-accent-foreground: oklch(0.985 0 0);
+      --destructive: oklch(0.635 0.215 24);
+      --destructive-foreground: #fff5f5;
+      --border: oklch(28% 0.006 286.03);
+      --input: oklch(32% 0.007 286.03);
+      --ring: oklch(0.6204 0.195 253.83);
+      --sidebar: oklch(16.5% 0.005 285.85);
+      --sidebar-foreground: oklch(0.88 0.006 286.0);
+      --sidebar-primary: var(--primary);
+      --sidebar-primary-foreground: #ffffff;
+      --sidebar-accent: oklch(21.03% 0.0059 285.89);
+      --sidebar-accent-foreground: oklch(0.985 0 0);
+      --sidebar-border: oklch(28% 0.006 286.03);
+      --sidebar-ring: var(--primary);
+      --glow-start: oklch(0.6204 0.195 253.83);
+      --glow-end: oklch(0.62 0.19 286);
+      --success: oklch(0.765 0.155 162);
+      --warning: oklch(0.82 0.165 82);
+      --bg-canvas: var(--background);
+      --bg-sidebar: color-mix(in srgb, var(--sidebar) 96%, transparent);
+      --bg-dock: color-mix(in srgb, var(--sidebar) 94%, transparent);
+      --bg-surface: var(--card);
+      --bg-elevated: var(--secondary);
+      --bg-subtle: var(--secondary);
+      --bg-hover: rgba(255, 255, 255, 0.065);
+      --bg-selected: oklch(0.6204 0.195 253.83 / 0.20);
+      --text-primary: var(--foreground);
+      --text-secondary: oklch(0.86 0.008 286.0);
+      --text-muted: var(--muted-foreground);
+      --border-subtle: var(--border);
+      --border-strong: oklch(36% 0.008 286.03);
+      --border-control: oklch(40% 0.009 286.03);
+      --accent: oklch(0.72 0.16 253.83);
+      --accent-primary: var(--primary);
+      --accent-hover: var(--primary-hover);
+      --accent-soft: oklch(0.6204 0.195 253.83 / 0.18);
+      --accent-line: oklch(0.6204 0.195 253.83 / 0.36);
+      --focus-color: var(--ring);
+      --btn-primary-bg: var(--primary);
+      --btn-primary-text: var(--primary-foreground);
+      --btn-primary-hover: var(--primary-hover);
+
+      /* HeroUI v3 semantic token alignment (Dark, system preference) */
+      --surface: oklch(21.03% 0.0059 285.89);
+      --surface-foreground: var(--card-foreground);
+      --surface-secondary: oklch(25.7% 0.004 286.14);
+      --surface-secondary-foreground: oklch(0.94 0.004 286.0);
+      --surface-tertiary: oklch(28.5% 0.005 286.1);
+      --surface-tertiary-foreground: oklch(0.94 0.004 286.0);
+      --surface-hover: oklch(24.5% 0.005 286.0);
+      --overlay: oklch(21.03% 0.0059 285.89);
+      --overlay-foreground: var(--popover-foreground);
+      --accent-foreground: var(--primary-foreground);
+      --accent-soft-foreground: oklch(0.79 0.13 253.83);
+      --accent-soft-hover: oklch(0.6204 0.195 253.83 / 0.26);
+      --default: oklch(25.7% 0.004 286.14);
+      --default-foreground: oklch(0.96 0.003 286.0);
+      --default-hover: oklch(30.5% 0.006 286.05);
+      --default-soft: rgba(255, 255, 255, 0.075);
+      --default-soft-foreground: oklch(0.86 0.008 286.0);
+      --default-soft-hover: rgba(255, 255, 255, 0.12);
+      --field-background: oklch(18.5% 0.005 285.87);
+      --field-foreground: var(--foreground);
+      --field-placeholder: var(--muted-foreground);
+      --field-border: var(--input);
+      --field-border-width: 1px;
+      --field-radius: 0.75rem;
+      --separator: var(--border);
+      --focus: var(--ring);
+      --link: oklch(0.75 0.15 253.83);
+      --danger: var(--destructive);
+      --danger-foreground: var(--destructive-foreground);
+      --danger-hover: oklch(0.68 0.21 24);
+      --danger-soft: oklch(0.635 0.215 24 / 0.16);
+      --danger-soft-foreground: oklch(0.80 0.15 22);
+      --danger-soft-hover: oklch(0.635 0.215 24 / 0.24);
+      --success-foreground: oklch(0.18 0.05 162);
+      --success-soft: oklch(0.765 0.155 162 / 0.14);
+      --success-soft-foreground: oklch(0.84 0.13 162);
+      --warning-foreground: oklch(0.2103 0.0059 285.89);
+      --warning-soft: oklch(0.82 0.165 82 / 0.14);
+      --warning-soft-foreground: oklch(0.87 0.13 84);
+      --segment: oklch(27% 0.006 286.03);
+      --segment-foreground: var(--foreground);
+      --fill: rgba(255, 255, 255, 0.075);
+      --fill-hover: rgba(255, 255, 255, 0.12);
+      --backdrop: rgba(0, 0, 0, 0.62);
+      --surface-shadow: 0 0 0 1px rgba(255, 255, 255, 0.10), 0 2px 6px 0 rgba(0, 0, 0, 0.45);
+      --overlay-shadow: 0 0 0 1px rgba(255, 255, 255, 0.14), 0 18px 40px -8px rgba(0, 0, 0, 0.65);
+      --field-shadow: 0 0 0 1px rgba(255, 255, 255, 0.08), 0 1px 2px 0 rgba(0, 0, 0, 0.35);
+    }
+  }
+}
+
+@layer base {
+  * {
+    border-color: var(--border);
+  }
+
+  /* Subtle ambient glow echoing the Flock blue-violet icon */
+  .flock-glow-bg {
+    background-image:
+      radial-gradient(640px 280px at 12% 0%, color-mix(in srgb, var(--glow-start) 11%, transparent), transparent 70%),
+      radial-gradient(540px 260px at 88% 0%, color-mix(in srgb, var(--glow-end) 8%, transparent), transparent 70%);
+  }
+
+  /* Minimal clean scrollbars harmonized across dark/light themes */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: color-mix(in srgb, var(--muted-foreground) 28%, transparent) transparent;
+  }
+  *::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+  *::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  *::-webkit-scrollbar-thumb {
+    background: color-mix(in srgb, var(--muted-foreground) 26%, transparent);
+    border: 2px solid transparent;
+    border-radius: 999px;
+    background-clip: content-box;
+  }
+  *::-webkit-scrollbar-thumb:hover {
+    background: color-mix(in srgb, var(--muted-foreground) 44%, transparent);
+    background-clip: content-box;
+  }
+
+  .mono {
+    font-family: var(--font-mono);
+  }
+
+  .page-scroll {
+    flex: 1;
+    min-height: 0;
+    min-width: 0;
+    overflow: auto;
+  }
+
+  /* Clean modal/dialog/drawer primitives for shared Dialog & AlertDialog wrappers */
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: var(--z-modal, 1000);
+    display: grid;
+    place-items: center;
+    padding: 20px;
+    background: var(--backdrop);
+  }
+  .modal-panel {
+    display: flex;
+    flex-direction: column;
+    width: min(560px, calc(100vw - 32px));
+    max-height: min(88vh, 840px);
+    overflow: hidden;
+    border-radius: var(--radius-card, 14px);
+    border: 1px solid var(--border);
+    background: var(--card);
+    color: var(--card-foreground);
+    box-shadow: var(--shadow-md);
+  }
+  .modal-panel:focus {
+    outline: none;
+  }
+  .modal-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 16px 20px;
+    border-bottom: 1px solid var(--border);
+    font-weight: 600;
+  }
+  .modal-body {
+    flex: 1;
+    min-height: 0;
+    overflow: auto;
+    padding: 16px 20px;
+  }
+  .modal-footer {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+    padding: 12px 20px;
+    border-top: 1px solid var(--border);
+  }
+
+  /* Minimal typography for pre/code outside custom Markdown renderers */
+  code {
+    font-family: var(--font-mono);
+  }
+}
+
+@keyframes flock-settings-enter {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.992);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+:root {
+  --m3-spring-spatial-fast: cubic-bezier(0.38, 1.21, 0.22, 1);
+  --m3-spring-spatial-default: cubic-bezier(0.34, 1.16, 0.24, 1);
+  --m3-spring-effects-fast: cubic-bezier(0.2, 0, 0, 1);
+  --m3-spring-effects-default: cubic-bezier(0.2, 0, 0, 1);
+}
+
+@keyframes flock-settings-section-enter {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes m3-panel-enter {
+  from {
+    opacity: 0;
+    transform: translateX(14px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes m3-capsule-enter {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.94);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes m3-dialog-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes m3-overlay-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes m3-pop-in {
+  from {
+    opacity: 0;
+    transform: scale(0.96) translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+.flock-settings-enter {
+  animation: flock-settings-enter 320ms var(--m3-spring-spatial-default) both;
+}
+
+.flock-settings-section-enter {
+  animation: flock-settings-section-enter 240ms var(--m3-spring-spatial-fast) both;
+}
+
+.m3-panel-enter {
+  animation: m3-panel-enter 360ms var(--m3-spring-spatial-default) both;
+}
+
+.m3-capsule-enter {
+  animation: m3-capsule-enter 280ms var(--m3-spring-spatial-fast) both;
+}
+
+[data-slot="dialog-content"][data-state="open"],
+[data-slot="alert-dialog-content"][data-state="open"] {
+  animation: m3-dialog-in 280ms var(--m3-spring-spatial-fast) both;
+}
+
+[data-slot="dialog-overlay"][data-state="open"],
+[data-slot="alert-dialog-overlay"][data-state="open"] {
+  animation: m3-overlay-in 180ms var(--m3-spring-effects-fast) both;
+}
+
+[data-slot="popover-content"][data-state="open"],
+[data-slot="select-content"][data-state="open"] {
+  animation: m3-pop-in 220ms var(--m3-spring-spatial-fast) both;
+}
+
+:root[data-motion="reduce"] .flock-settings-enter,
+:root[data-motion="reduce"] .flock-settings-section-enter,
+:root[data-motion="reduce"] .m3-panel-enter,
+:root[data-motion="reduce"] .m3-capsule-enter,
+:root[data-motion="reduce"] [data-slot="dialog-content"][data-state="open"],
+:root[data-motion="reduce"] [data-slot="alert-dialog-content"][data-state="open"],
+:root[data-motion="reduce"] [data-slot="dialog-overlay"][data-state="open"],
+:root[data-motion="reduce"] [data-slot="alert-dialog-overlay"][data-state="open"],
+:root[data-motion="reduce"] [data-slot="popover-content"][data-state="open"],
+:root[data-motion="reduce"] [data-slot="select-content"][data-state="open"] {
+  animation: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .flock-settings-enter,
+  .flock-settings-section-enter,
+  .m3-panel-enter,
+  .m3-capsule-enter,
+  [data-slot="dialog-content"][data-state="open"],
+  [data-slot="alert-dialog-content"][data-state="open"],
+  [data-slot="dialog-overlay"][data-state="open"],
+  [data-slot="alert-dialog-overlay"][data-state="open"],
+  [data-slot="popover-content"][data-state="open"],
+  [data-slot="select-content"][data-state="open"] {
+    animation: none;
+  }
+}
+
+/*
+ * Continuous rounded U-shaped gradient border for RoomComposerV2.
+ * Full HeroUI azure-indigo gradient across the bottom edge and both rounded-3xl
+ * (1.5rem) bottom corners, fading smoothly up both vertical edges to transparent
+ * right where the top rounded corners begin. Avoids overflow:hidden so popovers
+ * (e.g. MentionPopover) remain unclipped.
+ */
+.flock-composer-u-border {
+  position: relative;
+}
+
+.flock-composer-u-border::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  border-radius: inherit;
+  padding: 1.5px;
+  pointer-events: none;
+  opacity: 0.85;
+  transition: opacity 200ms ease;
+  background:
+    linear-gradient(
+      to top,
+      var(--primary) 0%,
+      color-mix(in srgb, var(--primary) 72%, transparent) 30%,
+      color-mix(in srgb, var(--primary) 22%, transparent) 68%,
+      transparent 100%
+    ) left 1.5rem / 3px calc(100% - 3rem + 1px) no-repeat,
+    linear-gradient(
+      to top,
+      oklch(0.60 0.18 286) 0%,
+      oklch(0.60 0.18 286 / 0.72) 30%,
+      oklch(0.60 0.18 286 / 0.22) 68%,
+      transparent 100%
+    ) right 1.5rem / 3px calc(100% - 3rem + 1px) no-repeat,
+    linear-gradient(
+      90deg,
+      var(--primary) 0%,
+      oklch(0.58 0.19 268) 52%,
+      oklch(0.60 0.18 286) 100%
+    ) bottom / 100% calc(1.5rem + 1px) no-repeat;
+  -webkit-mask:
+    linear-gradient(#fff 0 0) content-box,
+    linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask:
+    linear-gradient(#fff 0 0) content-box,
+    linear-gradient(#fff 0 0);
+  mask-composite: exclude;
+}
+
+.flock-composer-u-border:focus-within::before {
+  opacity: 1;
+}
+
+/*
+ * Compatibility bridge between HeroUI v3 and shadcn/ui tokens:
+ * 1. shadcn defines `--muted` as a surface color, while HeroUI v3 compiles
+ *    `text-muted` onto component descriptions/labels expecting a foreground color.
+ *    Override HeroUI's muted text slots directly to `var(--muted-foreground)`
+ *    without altering `--muted` / `bg-muted` used by existing shadcn components.
+ * 2. Flock's dark theme keeps legacy `--accent: #7f8dff` for text/border accents,
+ *    while primary filled surfaces require `--primary: #4f5ee8` for WCAG AA contrast.
+ */
+@layer components {
+  .accordion__body-inner,
+  .accordion__indicator,
+  .alert-dialog__body,
+  .alert__description,
+  .autocomplete__clear-button,
+  .breadcrumbs__link,
+  .breadcrumbs__separator,
+  .calendar__header-cell,
+  .calendar__cell[data-outside-month="true"],
+  .card__description,
+  .checkbox > [data-slot="field-error"],
+  .close-button--default,
+  .date-input-group__segment[data-type="literal"],
+  .description,
+  .drawer__body,
+  .empty-state,
+  .header,
+  .kbd,
+  .menu-item__indicator,
+  .menu-item__indicator--submenu,
+  .modal__body,
+  .pagination__summary,
+  .pagination__ellipsis,
+  .radio > [data-slot="field-error"],
+  .range-calendar__header-cell,
+  .range-calendar__cell[data-outside-month="true"],
+  .select__clear-button,
+  .sheet__close-trigger,
+  .slider__mark,
+  .switch > [data-slot="field-error"],
+  .table__column,
+  .tabs__tab,
+  .toast__description,
+  .typography-prose blockquote,
+  .typography--color-muted {
+    color: var(--muted-foreground);
+  }
+
+  .button--primary {
+    --button-bg: var(--primary);
+    --button-bg-hover: var(--primary-hover);
+    --button-bg-pressed: var(--primary-hover);
+    --button-fg: var(--primary-foreground);
+  }
+
+  .chip--primary.chip--accent {
+    --chip-bg: var(--primary);
+    --chip-fg: var(--primary-foreground);
+  }
+
+  .badge--primary.badge--accent {
+    --badge-bg: var(--primary);
+    --badge-fg: var(--primary-foreground);
+  }
+
+  .tabs__indicator {
+    background-color: var(--primary);
+  }
+
+  .slider__fill,
+  .slider__thumb,
+  .calendar__cell-button[data-selected="true"],
+  .range-calendar__cell-button[data-selected="true"],
+  .calendar-year-picker__item[aria-selected="true"],
+  .radio:has(input:checked) .radio__indicator,
+  .checkbox[data-selected="true"] .checkbox__control::before {
+    background-color: var(--primary);
+    color: var(--primary-foreground);
+  }
+}
+
+/* Override Radix ScrollArea viewport's inline `display: table; min-width: 100%` wrapper so flex/truncate children constrain cleanly to the scroll area's width. */
+[data-slot="scroll-area-viewport"] > div {
+  display: block !important;
+  min-width: 0 !important;
+  width: 100% !important;
+}
+
+/* Native macOS momentum scrolling on primary timeline & sidebar containers (zero passive:false wheel blockers).
+ * Override use-stick-to-bottom's inline `scrollbar-gutter: stable both-edges` so AI cards stay 0px flush with Composer. */
+[data-room-timeline] {
+  -webkit-overflow-scrolling: touch;
+  scrollbar-gutter: auto !important;
+}
+
+[data-sidebar-scroll] {
+  -webkit-overflow-scrolling: touch;
+}
+
+/* Clean thin scrollbars on secondary popover/dialog scroll regions without shifting the centered timeline column. */
+[data-slot="scroll-area-viewport"],
+[data-participants-scroll] {
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--border) 95%, transparent) transparent;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-slot="scroll-area-viewport"],
+  [data-room-timeline],
+  [data-sidebar-scroll],
+  [data-participants-scroll] {
+    scroll-behavior: auto !important;
+  }
+}

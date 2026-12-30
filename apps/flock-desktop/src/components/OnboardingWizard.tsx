@@ -15,14 +15,31 @@ import {
   Target,
   Users,
 } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  DialogRoot,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/Dialog";
+import { cn } from "@/lib/utils";
 import { fmt } from "../i18n";
 import { handleExternalLinkClick } from "../lib/externalUrl";
 import { usePreferences } from "../PreferencesContext";
-import { displayCount, guideStep, moveStep, type ExitReason } from "../features/onboarding/model";
+import {
+  displayCount,
+  guideStep,
+  moveStep,
+  type ExitReason,
+} from "../features/onboarding/model";
 import { useGuideExit } from "../features/onboarding/useGuideExit";
-import { onboardingFaqUrl, onboardingMessages } from "../features/onboarding/messages";
-import styles from "../features/onboarding/Onboarding.module.css";
-import { ModalDialog } from "./ui/Dialog";
+import {
+  onboardingFaqUrl,
+  onboardingMessages,
+} from "../features/onboarding/messages";
 
 export type OnboardingJumpTab =
   | "rooms"
@@ -50,7 +67,10 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
   totalPeersCount,
   integratedHarnessesCount,
   onFinish,
-  onSkip, onDismiss, resumeStep, countsReady,
+  onSkip,
+  onDismiss,
+  resumeStep,
+  countsReady,
 }) => {
   const { t, resolvedLocale } = usePreferences();
   const ob = t.onboarding;
@@ -64,7 +84,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
   const tabs = useRef<(HTMLButtonElement | null)[]>([]);
   const isFirst = step === 0;
   const isLast = step === total - 1;
-  const peersReady = countsReady ?? (totalPeersCount > 0);
+  const peersReady = countsReady ?? totalPeersCount > 0;
 
   useLayoutEffect(() => {
     if (open) setStep(initial);
@@ -74,7 +94,8 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
     const exit = beginExit(reason);
     if (!exit) return;
     if (exit.reason === "dismiss" && onDismiss) onDismiss(exit.saved, target);
-    else if (exit.reason === "skip" || (exit.reason === "dismiss" && !target)) onSkip();
+    else if (exit.reason === "skip" || (exit.reason === "dismiss" && !target))
+      onSkip();
     else onFinish(target);
   }
 
@@ -86,11 +107,20 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
   function moveTab(event: React.KeyboardEvent, index: number) {
     let next: number;
     switch (event.key) {
-      case "ArrowLeft": next = (index + total - 1) % total; break;
-      case "ArrowRight": next = (index + 1) % total; break;
-      case "Home": next = 0; break;
-      case "End": next = total - 1; break;
-      default: return;
+      case "ArrowLeft":
+        next = (index + total - 1) % total;
+        break;
+      case "ArrowRight":
+        next = (index + 1) % total;
+        break;
+      case "Home":
+        next = 0;
+        break;
+      case "End":
+        next = total - 1;
+        break;
+      default:
+        return;
     }
     event.preventDefault();
     select(next);
@@ -98,361 +128,366 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
   }
 
   const stepIcons = [
-    <Compass key="0" size={20} />,
-    <Plug key="1" size={20} />,
-    <MessageSquare key="2" size={20} />,
-    <History key="3" size={20} />,
-    <Globe key="4" size={20} />,
+    <Compass key="0" className="h-5 w-5" />,
+    <Plug key="1" className="h-5 w-5" />,
+    <MessageSquare key="2" className="h-5 w-5" />,
+    <History key="3" className="h-5 w-5" />,
+    <Globe key="4" className="h-5 w-5" />,
   ];
+
+  const renderHero = (icon: React.ReactNode, title: string, subtitle: string) => (
+    <div className="flex items-start gap-3.5">
+      <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-primary/12 text-primary">
+        {icon}
+      </div>
+      <div className="min-w-0 space-y-1">
+        <h3 className="text-base font-semibold tracking-tight text-foreground">
+          {title}
+        </h3>
+        <p className="text-sm leading-relaxed text-muted-foreground">
+          {subtitle}
+        </p>
+      </div>
+    </div>
+  );
+
+  const renderBullets = (
+    bullets: ReadonlyArray<{ title: string; desc: string }>,
+    icons: React.ReactNode[]
+  ) => (
+    <div className="divide-y divide-border/60 rounded-xl bg-muted/40 px-4">
+      {bullets.map((b, idx) => (
+        <div key={b.title} className="flex items-start gap-3 py-3">
+          <div className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-background text-primary shadow-sm">
+            {icons[idx]}
+          </div>
+          <div className="min-w-0">
+            <div className="text-sm font-medium text-foreground">{b.title}</div>
+            <div className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
+              {b.desc}
+            </div>
+          </div>
+        </div>
+      ))}
+    </div>
+  );
 
   const renderStepContent = () => {
     if (step === 0) {
       const s = ob.steps[0];
       const highlightIcons = [
-        <Users key="0" size={14} style={{ color: "var(--green)" }} />,
-        <History key="1" size={14} style={{ color: "var(--blue)" }} />,
-        <Globe key="2" size={14} style={{ color: "var(--purple, var(--blue))" }} />,
+        <Users key="0" className="h-4 w-4 text-emerald-500" />,
+        <History key="1" className="h-4 w-4 text-primary" />,
+        <Globe key="2" className="h-4 w-4 text-violet-500" />,
       ];
       return (
-        <>
-          <div className="onboarding-hero">
-            <div className="onboarding-hero-icon">{stepIcons[0]}</div>
-            <div>
-              <div className="onboarding-hero-title">{s.title}</div>
-              <div className="onboarding-hero-sub">{s.subtitle}</div>
-            </div>
-          </div>
+        <div className="space-y-4">
+          {renderHero(stepIcons[0], s.title, s.subtitle)}
 
-          <div className="onboarding-highlights">
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
             {s.highlights.map((item, idx) => (
-              <div key={item.title} className="onboarding-highlight-card">
-                <div className="onboarding-highlight-title">
+              <div
+                key={item.title}
+                className="space-y-1.5 rounded-xl bg-muted/45 p-3.5"
+              >
+                <div className="flex items-center gap-2 text-sm font-medium text-foreground">
                   {highlightIcons[idx]}
                   <span>{item.title}</span>
                 </div>
-                <div className="onboarding-highlight-desc">{item.desc}</div>
+                <p className="text-xs leading-relaxed text-muted-foreground">
+                  {item.desc}
+                </p>
               </div>
             ))}
           </div>
 
-          <div className={`onboarding-callout ${styles.safetyStrip}`} role="note">
-            <ShieldCheck
-              size={15}
-              className={styles.safetyIcon}
-            />
-            <div className={styles.safetyContent}>
-              <span className={styles.safetyCopy}>{copy.zeroInterferenceBadge}</span>
-              <span className={styles.safetyDetail}>{s.zeroInterference}</span>
+          <div
+            role="note"
+            className="flex items-start gap-2.5 rounded-xl bg-emerald-500/[0.08] px-3.5 py-3 text-xs text-foreground"
+          >
+            <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+            <div className="space-y-0.5">
+              <div className="font-medium text-emerald-700 dark:text-emerald-300">
+                {copy.zeroInterferenceBadge}
+              </div>
+              <div className="leading-relaxed text-muted-foreground">
+                {s.zeroInterference}
+              </div>
             </div>
           </div>
-        </>
+        </div>
       );
     }
 
     if (step === 1) {
       const s = ob.steps[1];
-      const icons = [
-        <Plug key="0" size={13} />,
-        <Users key="1" size={13} />,
-        <Sparkles key="2" size={13} />,
-      ];
       return (
-        <>
-          <div className="onboarding-hero">
-            <div className="onboarding-hero-icon">{stepIcons[1]}</div>
-            <div>
-              <div className="onboarding-hero-title">{s.title}</div>
-              <div className="onboarding-hero-sub">{s.subtitle}</div>
-            </div>
-          </div>
-
-          <div className="onboarding-bullets">
-            {s.bullets.map((b, idx) => (
-              <div key={b.title} className="onboarding-bullet-row">
-                <div className="onboarding-bullet-dot">{icons[idx]}</div>
-                <div>
-                  <div className="onboarding-bullet-title">{b.title}</div>
-                  <div className="onboarding-bullet-desc">{b.desc}</div>
-                </div>
-              </div>
-            ))}
-          </div>
-
-          <div className="onboarding-live-bar">
-            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-              <span className="pill slate">
-                {fmt(ob.liveHarnessesHint, { installed: displayCount(integratedHarnessesCount, countsReady) ?? copy.unknown })}
-              </span>
-              <span className="pill slate">
-                {fmt(ob.livePeersHint, {
-                  online: displayCount(onlinePeersCount, peersReady) ?? copy.unknown,
-                  total: displayCount(totalPeersCount, peersReady) ?? copy.unknown,
+        <div className="space-y-4">
+          {renderHero(stepIcons[1], s.title, s.subtitle)}
+          {renderBullets(s.bullets, [
+            <Plug key="0" className="h-3.5 w-3.5" />,
+            <Users key="1" className="h-3.5 w-3.5" />,
+            <Sparkles key="2" className="h-3.5 w-3.5" />,
+          ])}
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+            <div className="flex flex-wrap gap-1.5">
+              <Badge variant="secondary" className="font-normal">
+                {fmt(ob.liveHarnessesHint, {
+                  installed:
+                    displayCount(integratedHarnessesCount, countsReady) ??
+                    copy.unknown,
                 })}
-              </span>
+              </Badge>
+              <Badge variant="secondary" className="font-normal">
+                {fmt(ob.livePeersHint, {
+                  online:
+                    displayCount(onlinePeersCount, peersReady) ?? copy.unknown,
+                  total:
+                    displayCount(totalPeersCount, peersReady) ?? copy.unknown,
+                })}
+              </Badge>
             </div>
-            <button
-              type="button"
-              className="btn btn-sm"
+            <Button
+              variant="outline"
+              size="sm"
               onClick={() => leave("dismiss", "harnesses")}
             >
-              <Plug size={13} />
+              <Plug className="h-3.5 w-3.5" />
               {s.actionLabel}
-            </button>
+            </Button>
           </div>
-        </>
+        </div>
       );
     }
 
     if (step === 2) {
       const s = ob.steps[2];
-      const icons = [
-        <MessageSquare key="0" size={13} />,
-        <Target key="1" size={13} />,
-        <ShieldCheck key="2" size={13} />,
-      ];
       return (
-        <>
-          <div className="onboarding-hero">
-            <div className="onboarding-hero-icon">{stepIcons[2]}</div>
-            <div>
-              <div className="onboarding-hero-title">{s.title}</div>
-              <div className="onboarding-hero-sub">{s.subtitle}</div>
-            </div>
-          </div>
-
-          <div className="onboarding-bullets">
-            {s.bullets.map((b, idx) => (
-              <div key={b.title} className="onboarding-bullet-row">
-                <div className="onboarding-bullet-dot">{icons[idx]}</div>
-                <div>
-                  <div className="onboarding-bullet-title">{b.title}</div>
-                  <div className="onboarding-bullet-desc">{b.desc}</div>
-                </div>
-              </div>
-            ))}
-          </div>
-
-          <div className="onboarding-live-bar">
-            <span />
-            <button
-              type="button"
-              className="btn btn-sm"
+        <div className="space-y-4">
+          {renderHero(stepIcons[2], s.title, s.subtitle)}
+          {renderBullets(s.bullets, [
+            <MessageSquare key="0" className="h-3.5 w-3.5" />,
+            <Target key="1" className="h-3.5 w-3.5" />,
+            <ShieldCheck key="2" className="h-3.5 w-3.5" />,
+          ])}
+          <div className="flex justify-end pt-1">
+            <Button
+              variant="outline"
+              size="sm"
               onClick={() => leave("dismiss", "rooms")}
             >
-              <MessageSquare size={13} />
+              <MessageSquare className="h-3.5 w-3.5" />
               {s.actionLabel}
-            </button>
+            </Button>
           </div>
-        </>
+        </div>
       );
     }
 
     if (step === 3) {
       const s = ob.steps[3];
-      const icons = [
-        <History key="0" size={13} />,
-        <Server key="1" size={13} />,
-        <Sparkles key="2" size={13} />,
-      ];
       return (
-        <>
-          <div className="onboarding-hero">
-            <div className="onboarding-hero-icon">{stepIcons[3]}</div>
-            <div>
-              <div className="onboarding-hero-title">{s.title}</div>
-              <div className="onboarding-hero-sub">{s.subtitle}</div>
-            </div>
-          </div>
-
-          <div className="onboarding-bullets">
-            {s.bullets.map((b, idx) => (
-              <div key={b.title} className="onboarding-bullet-row">
-                <div className="onboarding-bullet-dot">{icons[idx]}</div>
-                <div>
-                  <div className="onboarding-bullet-title">{b.title}</div>
-                  <div className="onboarding-bullet-desc">{b.desc}</div>
-                </div>
-              </div>
-            ))}
-          </div>
-
-          <div className="onboarding-live-bar">
-            <span />
-            <button
-              type="button"
-              className="btn btn-sm"
+        <div className="space-y-4">
+          {renderHero(stepIcons[3], s.title, s.subtitle)}
+          {renderBullets(s.bullets, [
+            <History key="0" className="h-3.5 w-3.5" />,
+            <Server key="1" className="h-3.5 w-3.5" />,
+            <Sparkles key="2" className="h-3.5 w-3.5" />,
+          ])}
+          <div className="flex justify-end pt-1">
+            <Button
+              variant="outline"
+              size="sm"
               onClick={() => leave("dismiss", "sessiongraph")}
             >
-              <History size={13} />
+              <History className="h-3.5 w-3.5" />
               {s.actionLabel}
-            </button>
+            </Button>
           </div>
-        </>
+        </div>
       );
     }
 
     const s = ob.steps[4];
-    const icons = [
-      <Globe key="0" size={13} />,
-      <Users key="1" size={13} />,
-      <Compass key="2" size={13} />,
-    ];
     return (
-      <>
-        <div className="onboarding-hero">
-          <div className="onboarding-hero-icon">{stepIcons[4]}</div>
-          <div>
-            <div className="onboarding-hero-title">{s.title}</div>
-            <div className="onboarding-hero-sub">{s.subtitle}</div>
-          </div>
+      <div className="space-y-4">
+        {renderHero(stepIcons[4], s.title, s.subtitle)}
+        {renderBullets(s.bullets, [
+          <Globe key="0" className="h-3.5 w-3.5" />,
+          <Users key="1" className="h-3.5 w-3.5" />,
+          <Compass key="2" className="h-3.5 w-3.5" />,
+        ])}
+        <div className="flex items-start gap-2.5 rounded-xl bg-primary/[0.08] px-3.5 py-2.5 text-xs text-muted-foreground">
+          <Compass className="mt-0.5 h-4 w-4 shrink-0 text-primary" />
+          <span className="leading-relaxed">{s.federationTip}</span>
         </div>
-
-        <div className="onboarding-bullets">
-          {s.bullets.map((b, idx) => (
-            <div key={b.title} className="onboarding-bullet-row">
-              <div className="onboarding-bullet-dot">{icons[idx]}</div>
-              <div>
-                <div className="onboarding-bullet-title">{b.title}</div>
-                <div className="onboarding-bullet-desc">{b.desc}</div>
-              </div>
-            </div>
-          ))}
+        <div className="flex flex-wrap items-center gap-2 pt-1">
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => leave("dismiss", "harnesses")}
+          >
+            <Plug className="h-3.5 w-3.5" />
+            {s.quickJumpHarnesses}
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => leave("dismiss", "federation")}
+          >
+            <Globe className="h-3.5 w-3.5" />
+            {s.quickJumpFederation}
+          </Button>
         </div>
-
-        <div className="onboarding-callout">
-          <Compass
-            size={15}
-            style={{ color: "var(--green)", flexShrink: 0, marginTop: 1 }}
-          />
-          <span>{s.federationTip}</span>
-        </div>
-
-        <div className="onboarding-live-bar">
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-            <button
-              type="button"
-              className="btn btn-sm"
-              onClick={() => leave("dismiss", "harnesses")}
-            >
-              <Plug size={13} />
-              {s.quickJumpHarnesses}
-            </button>
-            <button
-              type="button"
-              className="btn btn-sm"
-              onClick={() => leave("dismiss", "federation")}
-            >
-              <Globe size={13} />
-              {s.quickJumpFederation}
-            </button>
-          </div>
-        </div>
-      </>
+      </div>
     );
   };
 
   return (
-    <ModalDialog
+    <DialogRoot
       open={open}
       onOpenChange={(next) => {
         if (!next) leave("dismiss");
       }}
-      ariaLabel={ob.dialogAria}
-      panelClassName={`${styles.panel} onboarding-panel`}
-      title={
-        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-          <span className="pill green">{ob.badge}</span>
-          <span style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-            {fmt(ob.stepCounter, { current: step + 1, total })}
-          </span>
+    >
+      <DialogContent className="max-w-[640px] gap-5 p-6">
+        <DialogHeader className="space-y-2 text-left">
+          <div className="flex items-center gap-2.5">
+            <Badge
+              variant="secondary"
+              className="bg-primary/12 text-primary font-medium"
+            >
+              {ob.badge}
+            </Badge>
+            <span className="font-mono text-xs text-muted-foreground">
+              {fmt(ob.stepCounter, { current: step + 1, total })}
+            </span>
+          </div>
+          <DialogTitle className="sr-only">{ob.dialogAria}</DialogTitle>
+          <DialogDescription className="sr-only">
+            {ob.steps[step].subtitle}
+          </DialogDescription>
+        </DialogHeader>
+
+        {/* Stepper */}
+        <div
+          role="tablist"
+          aria-label={ob.dialogAria}
+          className="grid grid-cols-5 gap-1.5"
+        >
+          {ob.steps.map((s, idx) => {
+            const active = idx === step;
+            const done = idx < step;
+            return (
+              <button
+                key={s.navLabel}
+                type="button"
+                role="tab"
+                ref={(node) => {
+                  tabs.current[idx] = node;
+                }}
+                id={`guide-step-${idx}`}
+                aria-controls="guide-content"
+                tabIndex={active ? 0 : -1}
+                onKeyDown={(event) => moveTab(event, idx)}
+                aria-selected={active}
+                onClick={() => select(idx)}
+                className={cn(
+                  "flex items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                  active
+                    ? "bg-primary/12 text-primary"
+                    : done
+                    ? "bg-muted/70 text-foreground hover:bg-muted"
+                    : "bg-muted/35 text-muted-foreground hover:bg-muted/60 hover:text-foreground"
+                )}
+              >
+                <span
+                  className={cn(
+                    "inline-flex h-4.5 w-4.5 shrink-0 items-center justify-center rounded-full text-[10px]",
+                    active
+                      ? "bg-primary text-primary-foreground"
+                      : done
+                      ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
+                      : "bg-background/80 text-muted-foreground"
+                  )}
+                >
+                  {done ? <Check className="h-3 w-3" /> : idx + 1}
+                </span>
+                <span className="hidden truncate sm:inline">{s.navLabel}</span>
+              </button>
+            );
+          })}
         </div>
-      }
-      footer={
-        <div className={`onboarding-footer ${styles.footer}`}>
-          <div className={styles.footerLinks}>
-            <button type="button" className="btn btn-sm" onClick={() => leave("skip")}>
+
+        {/* Active step content */}
+        <div
+          id="guide-content"
+          role="tabpanel"
+          aria-labelledby={`guide-step-${step}`}
+          tabIndex={0}
+          className="min-h-[240px] focus-visible:outline-none"
+        >
+          {renderStepContent()}
+        </div>
+
+        {/* Footer */}
+        <DialogFooter className="flex flex-row items-center justify-between gap-3 border-t border-border pt-4 sm:justify-between">
+          <div className="flex items-center gap-2">
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => leave("skip")}
+              className="text-muted-foreground"
+            >
               {ob.skipBtn}
-            </button>
+            </Button>
             <a
               href={docsFaqUrl}
               target="_blank"
               rel="noopener noreferrer"
               onClick={handleExternalLinkClick}
-              className={`${styles.docsLink} pill slate`}
+              className="inline-flex items-center gap-1 rounded-full bg-muted px-2.5 py-1 text-xs text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground"
             >
-              <BookOpen size={11} aria-hidden="true" />
+              <BookOpen className="h-3 w-3" aria-hidden="true" />
               {copy.docsFaqLabel}
             </a>
           </div>
-          <div className={`onboarding-footer-actions ${styles.controls}`}>
+          <div className="flex items-center gap-2">
             {!isFirst && (
-              <button
-                type="button"
-                className="btn btn-sm"
+              <Button
+                variant="outline"
+                size="sm"
                 onClick={() => {
                   if (step === 1) forward.current?.focus();
                   select(moveStep(step, -1, total));
                 }}
               >
-                <ArrowLeft size={13} />
+                <ArrowLeft className="h-3.5 w-3.5" />
                 {ob.prevBtn}
-              </button>
+              </Button>
             )}
             {!isLast ? (
-              <button
-                type="button"
-                className="btn btn-primary btn-sm"
+              <Button
                 ref={forward}
+                size="sm"
                 onClick={() => select(moveStep(step, 1, total))}
               >
                 {ob.nextBtn}
-                <ArrowRight size={13} />
-              </button>
+                <ArrowRight className="h-3.5 w-3.5" />
+              </Button>
             ) : (
-              <button
-                type="button"
-                className="btn btn-primary btn-sm"
+              <Button
                 ref={forward}
+                size="sm"
                 onClick={() => leave("complete")}
               >
-                <Check size={13} />
+                <Check className="h-3.5 w-3.5" />
                 {ob.finishBtn}
-              </button>
+              </Button>
             )}
           </div>
-        </div>
-      }
-    >
-      <div className="onboarding-stepper" role="tablist" aria-label={ob.dialogAria}>
-        {ob.steps.map((s, idx) => {
-          const active = idx === step;
-          const done = idx < step;
-          return (
-            <button
-              key={s.navLabel}
-              type="button"
-              role="tab"
-              ref={node => { tabs.current[idx] = node; }}
-              id={"guide-step-" + idx}
-              aria-controls="guide-content"
-              tabIndex={active ? 0 : -1}
-              onKeyDown={event => moveTab(event, idx)}
-              aria-selected={active}
-              className={`onboarding-step-pill ${active ? "active" : ""} ${done ? "done" : ""}`}
-              onClick={() => select(idx)}
-            >
-              <span className="onboarding-step-num">
-                {done ? <Check size={11} /> : idx + 1}
-              </span>
-              <span className="onboarding-step-label">{s.navLabel}</span>
-            </button>
-          );
-        })}
-      </div>
-
-      <div id="guide-content" role="tabpanel" aria-labelledby={"guide-step-" + step} tabIndex={0}>
-        {renderStepContent()}
-      </div>
-    </ModalDialog>
+        </DialogFooter>
+      </DialogContent>
+    </DialogRoot>
   );
 };

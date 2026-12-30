@@ -129,6 +129,7 @@ async fn test_busy_aware_3_msgs_debounce_reset_and_single_batch() {
                 from_session: None,
                 room_id: room_id.clone(),
                 targets: vec![TargetRoute {
+                    model: None,
                     peer_id: "dsh".to_string(),
                     session_strategy: SessionStrategy::Existing {
                         session_id: "sess-1".to_string(),
@@ -288,6 +289,7 @@ async fn test_kill_switch_pause_and_resume() {
             from_session: None,
             room_id: None,
             targets: vec![TargetRoute {
+                model: None,
                 peer_id: "dsh".to_string(),
                 session_strategy: SessionStrategy::Existing {
                     session_id: "sess-ks".to_string(),
@@ -343,6 +345,7 @@ async fn test_hop_limit_permissions_and_echo_guard() {
             from_session: None,
             room_id: Some("hop-room".to_string()),
             targets: vec![TargetRoute {
+                model: None,
                 peer_id: "antigravity".to_string(),
                 session_strategy: SessionStrategy::Auto,
             }],
@@ -366,6 +369,7 @@ async fn test_hop_limit_permissions_and_echo_guard() {
             from_session: None,
             room_id: Some("hop-room".to_string()),
             targets: vec![TargetRoute {
+                model: None,
                 peer_id: "dsh".to_string(),
                 session_strategy: SessionStrategy::Auto,
             }],
@@ -389,6 +393,7 @@ async fn test_hop_limit_permissions_and_echo_guard() {
             from_session: None,
             room_id: Some("hop-room".to_string()),
             targets: vec![TargetRoute {
+                model: None,
                 peer_id: "antigravity".to_string(),
                 session_strategy: SessionStrategy::Auto,
             }],
@@ -412,6 +417,7 @@ async fn test_hop_limit_permissions_and_echo_guard() {
             from_session: None,
             room_id: Some("hop-room".to_string()),
             targets: vec![TargetRoute {
+                model: None,
                 peer_id: "dsh".to_string(),
                 session_strategy: SessionStrategy::Auto,
             }],
@@ -433,6 +439,7 @@ async fn test_hop_limit_permissions_and_echo_guard() {
             from_session: None,
             room_id: Some("echo-room".to_string()),
             targets: vec![TargetRoute {
+                model: None,
                 peer_id: "dsh".to_string(),
                 session_strategy: SessionStrategy::Auto,
             }],
@@ -454,6 +461,7 @@ async fn test_hop_limit_permissions_and_echo_guard() {
             from_session: None,
             room_id: Some("echo-room-2".to_string()),
             targets: vec![TargetRoute {
+                model: None,
                 peer_id: "antigravity".to_string(),
                 session_strategy: SessionStrategy::Auto,
             }],
@@ -474,6 +482,7 @@ async fn test_hop_limit_permissions_and_echo_guard() {
             from_session: None,
             room_id: Some("echo-room-2".to_string()),
             targets: vec![TargetRoute {
+                model: None,
                 peer_id: "dsh".to_string(),
                 session_strategy: SessionStrategy::Auto,
             }],
@@ -498,6 +507,7 @@ async fn test_hop_limit_permissions_and_echo_guard() {
             from_session: None,
             room_id: Some("perm-room".to_string()),
             targets: vec![TargetRoute {
+                model: None,
                 peer_id: "dsh".to_string(),
                 session_strategy: SessionStrategy::Auto,
             }],
@@ -854,6 +864,7 @@ async fn test_antigravity_register_env_wait_inbox_and_zero_interference_ls() {
             from_session: None,
             room_id: Some("agy-room".to_string()),
             targets: vec![TargetRoute {
+                model: None,
                 peer_id: "antigravity".to_string(),
                 session_strategy: SessionStrategy::Existing {
                     session_id: "conv-agy-1".to_string(),
@@ -881,6 +892,7 @@ async fn test_antigravity_register_env_wait_inbox_and_zero_interference_ls() {
             from_session: None,
             room_id: Some("agy-room".to_string()),
             targets: vec![TargetRoute {
+                model: None,
                 peer_id: "antigravity".to_string(),
                 session_strategy: SessionStrategy::New {
                     title: Some("New Thread".to_string()),
@@ -977,6 +989,7 @@ async fn test_room_affinity_routes_reply_to_origin_waiter() {
             from_session: Some("conv-origin".to_string()),
             room_id: Some("room-affinity-1".to_string()),
             targets: vec![TargetRoute {
+                model: None,
                 peer_id: "dsh".to_string(),
                 session_strategy: SessionStrategy::New {
                     title: Some("Check".to_string()),
@@ -1004,6 +1017,7 @@ async fn test_room_affinity_routes_reply_to_origin_waiter() {
             from_session: Some("dsh-sess-1".to_string()),
             room_id: Some("room-affinity-1".to_string()),
             targets: vec![TargetRoute {
+                model: None,
                 peer_id: "antigravity".to_string(),
                 session_strategy: SessionStrategy::Auto,
             }],
@@ -1372,6 +1386,7 @@ async fn test_delivery_retry_backoff_and_manual_retry() {
             from_session: None,
             room_id: None,
             targets: vec![TargetRoute {
+                model: None,
                 peer_id: "dsh".to_string(),
                 session_strategy: SessionStrategy::Existing {
                     session_id: "sess-retry".to_string(),
@@ -1447,6 +1462,7 @@ async fn test_room_update_delete_and_message_search() {
             from_session: None,
             room_id: Some("room-search-1".to_string()),
             targets: vec![TargetRoute {
+                model: None,
                 peer_id: "antigravity".to_string(),
                 session_strategy: SessionStrategy::Auto,
             }],
@@ -1469,6 +1485,7 @@ async fn test_room_update_delete_and_message_search() {
             from_session: None,
             room_id: Some("room-search-2".to_string()),
             targets: vec![TargetRoute {
+                model: None,
                 peer_id: "antigravity".to_string(),
                 session_strategy: SessionStrategy::Auto,
             }],
@@ -2594,6 +2611,7 @@ async fn test_schedule_background_index_debounces_and_respects_initialization() 
             hop_count: 0,
             attachments: Vec::new(),
             created_at: 1000,
+            token_usage: None,
         })
         .unwrap();
 
@@ -2638,6 +2656,7 @@ async fn test_peer_can_reply_directly_to_human_in_room() {
         hop_count: 0,
         attachments: Vec::new(),
         created_at: flock_core::now_unix_ms(),
+        token_usage: None,
     };
     state.store.insert_message(&human_msg).unwrap();
 
@@ -2649,6 +2668,7 @@ async fn test_peer_can_reply_directly_to_human_in_room() {
             from_session: Some("conv-123".to_string()),
             room_id: Some(room.id.clone()),
             targets: vec![TargetRoute {
+                model: None,
                 peer_id: "human".to_string(),
                 session_strategy: SessionStrategy::Auto,
             }],
@@ -2685,6 +2705,7 @@ async fn test_peer_can_reply_directly_to_human_in_room() {
             from_session: None,
             room_id: Some(room.id),
             targets: vec![TargetRoute {
+                model: None,
                 peer_id: "human".to_string(),
                 session_strategy: SessionStrategy::Auto,
             }],
@@ -2718,6 +2739,7 @@ async fn test_archived_room_rejects_messages_until_unarchived() {
             room_id: Some(room.id.clone()),
             room_title: None,
             targets: vec![TargetRoute {
+                model: None,
                 peer_id: "dsh".to_string(),
                 session_strategy: SessionStrategy::Auto,
             }],
@@ -2744,6 +2766,7 @@ async fn test_archived_room_rejects_messages_until_unarchived() {
             room_id: Some(room.id.clone()),
             room_title: None,
             targets: vec![TargetRoute {
+                model: None,
                 peer_id: "dsh".to_string(),
                 session_strategy: SessionStrategy::Auto,
             }],
@@ -2774,6 +2797,7 @@ async fn test_ai_specified_room_title_on_create_and_placeholder_rename() {
             room_id: Some("room-ai-named".to_string()),
             room_title: Some("上海周末天气查询".to_string()),
             targets: vec![TargetRoute {
+                model: None,
                 peer_id: "dsh".to_string(),
                 session_strategy: SessionStrategy::Auto,
             }],
@@ -2804,6 +2828,7 @@ async fn test_ai_specified_room_title_on_create_and_placeholder_rename() {
             room_id: Some("room-placeholder-1".to_string()),
             room_title: Some("排查构建失败".to_string()),
             targets: vec![TargetRoute {
+                model: None,
                 peer_id: "human".to_string(),
                 session_strategy: SessionStrategy::Auto,
             }],
@@ -2973,6 +2998,7 @@ async fn test_message_work_record_endpoint_reads_source_log() {
         hop_count: 1,
         attachments: Vec::new(),
         created_at: 1_796_378_403_000, // 2026-12-04T10:00:03Z
+        token_usage: None,
     };
     state.store.insert_message(&msg).unwrap();
 
@@ -3055,6 +3081,7 @@ async fn test_multi_round_4_agent_hop_count_progression() {
         let targets: Vec<TargetRoute> = targets
             .into_iter()
             .map(|p| TargetRoute {
+                model: None,
                 peer_id: p.to_string(),
                 session_strategy: SessionStrategy::Auto,
             })
@@ -3173,6 +3200,7 @@ async fn test_dispatch_preference_app_first_fallback_app_only_and_cli_only() {
             from_session: None,
             room_id: Some("room-pref-1".to_string()),
             targets: vec![TargetRoute {
+                model: None,
                 peer_id: "antigravity".to_string(),
                 session_strategy: SessionStrategy::New {
                     title: None,
@@ -3218,6 +3246,7 @@ async fn test_dispatch_preference_app_first_fallback_app_only_and_cli_only() {
             from_session: None,
             room_id: Some("room-pref-2".to_string()),
             targets: vec![TargetRoute {
+                model: None,
                 peer_id: "antigravity".to_string(),
                 session_strategy: SessionStrategy::New {
                     title: None,
@@ -3283,6 +3312,7 @@ async fn test_dispatch_preference_app_first_fallback_app_only_and_cli_only() {
             from_session: None,
             room_id: Some("room-pref-3".to_string()),
             targets: vec![TargetRoute {
+                model: None,
                 peer_id: "antigravity".to_string(),
                 session_strategy: SessionStrategy::New {
                     title: None,
@@ -3753,6 +3783,7 @@ async fn test_antigravity_hook_lifecycle_session_list_and_stop_continue() {
             from_session: Some("dsh-sess-1".to_string()),
             room_id: Some("room-hook-1".to_string()),
             targets: vec![TargetRoute {
+                model: None,
                 peer_id: "antigravity".to_string(),
                 session_strategy: SessionStrategy::Existing {
                     session_id: "conv-hook-e2e".to_string(),
@@ -3991,6 +4022,7 @@ async fn test_mcp_flock_wait_inbox_wakes_and_returns_formatted_payload() {
             from_session: Some("dsh-thread-9".to_string()),
             room_id: Some("room-mcp-wake".to_string()),
             targets: vec![TargetRoute {
+                model: None,
                 peer_id: "antigravity".to_string(),
                 session_strategy: SessionStrategy::Existing {
                     session_id: "conv-mcp-wait-1".to_string(),
@@ -4059,6 +4091,7 @@ async fn test_antigravity_existing_unlistened_does_not_falsely_mark_delivered() 
             from_session: None,
             room_id: Some("room-unlistened".to_string()),
             targets: vec![TargetRoute {
+                model: None,
                 peer_id: "antigravity".to_string(),
                 session_strategy: SessionStrategy::Existing {
                     session_id: "conv-unlistened-1".to_string(),
@@ -4140,6 +4173,7 @@ async fn test_stop_hook_bridge_skips_when_waiter_active_and_respects_permissions
                 hop_count: 0,
                 attachments: Vec::new(),
                 created_at: now,
+                token_usage: None,
             })
             .unwrap();
         state
@@ -4166,6 +4200,7 @@ async fn test_stop_hook_bridge_skips_when_waiter_active_and_respects_permissions
                 remote_delivery_id: None,
                 remote_status: None,
                 remote_wait_reason: None,
+                model: None,
             })
             .unwrap();
     };
@@ -4549,6 +4584,7 @@ async fn test_dsh_auto_workspace_routing_reuses_same_workspace_or_creates_with_c
             from_session: Some("agy-a".to_string()),
             room_id: Some("room-dsh-ws-match".to_string()),
             targets: vec![TargetRoute {
+                model: None,
                 peer_id: "dsh".to_string(),
                 session_strategy: SessionStrategy::Auto,
             }],
@@ -4596,6 +4632,7 @@ async fn test_dsh_auto_workspace_routing_reuses_same_workspace_or_creates_with_c
             from_session: Some("agy-c".to_string()),
             room_id: Some("room-dsh-ws-new".to_string()),
             targets: vec![TargetRoute {
+                model: None,
                 peer_id: "dsh".to_string(),
                 session_strategy: SessionStrategy::Auto,
             }],
@@ -4771,6 +4808,7 @@ async fn test_dsh_turn_completed_fallback_reply_persists_once_and_skips_when_alr
             from_session: None,
             room_id: Some("room-turn-fallback".to_string()),
             targets: vec![TargetRoute {
+                model: None,
                 peer_id: "dsh".to_string(),
                 session_strategy: SessionStrategy::Existing {
                     session_id: "dsh-turn-1".to_string(),
@@ -4856,6 +4894,7 @@ async fn test_dsh_turn_completed_fallback_reply_persists_once_and_skips_when_alr
             from_session: None,
             room_id: Some("room-turn-dedup".to_string()),
             targets: vec![TargetRoute {
+                model: None,
                 peer_id: "dsh".to_string(),
                 session_strategy: SessionStrategy::Existing {
                     session_id: "dsh-turn-1".to_string(),
@@ -4893,6 +4932,7 @@ async fn test_dsh_turn_completed_fallback_reply_persists_once_and_skips_when_alr
             from_session: Some("dsh-turn-1".to_string()),
             room_id: Some("room-turn-dedup".to_string()),
             targets: vec![TargetRoute {
+                model: None,
                 peer_id: "human".to_string(),
                 session_strategy: SessionStrategy::Auto,
             }],
@@ -5020,6 +5060,7 @@ async fn test_dsh_work_record_and_session_enrichment_use_dsh_session_scanner() {
         hop_count: 1,
         attachments: Vec::new(),
         created_at: 1_770_000_005_000,
+        token_usage: None,
     };
     state.store.insert_message(&msg).unwrap();
 
@@ -5434,6 +5475,7 @@ async fn test_claude_work_record_and_session_enrichment_use_claude_session_scann
         hop_count: 1,
         attachments: Vec::new(),
         created_at: 1_796_810_405_000, // 2026-12-09T10:00:05Z
+        token_usage: None,
     };
     state.store.insert_message(&msg).unwrap();
 
@@ -5649,6 +5691,7 @@ async fn test_grok_work_record_and_session_enrichment_use_grok_session_scanner()
         hop_count: 1,
         attachments: Vec::new(),
         created_at: 1_765_274_405_000,
+        token_usage: None,
     };
     state.store.insert_message(&msg).unwrap();
 
@@ -5938,6 +5981,7 @@ async fn test_codebuddy_cn_work_records_and_session_enrichment() {
         hop_count: 1,
         attachments: Vec::new(),
         created_at: 1_765_360_805_000,
+        token_usage: None,
     };
     state.store.insert_message(&msg).unwrap();
 
@@ -6017,6 +6061,7 @@ async fn test_mcp_flock_wait_inbox_room_long_poll_and_fast_reply_no_race() {
             from_session: Some("cbcn-gui-1".to_string()),
             room_id: Some(room_id.to_string()),
             targets: vec![TargetRoute {
+                model: None,
                 peer_id: "dsh".to_string(),
                 session_strategy: SessionStrategy::Auto,
             }],
@@ -6046,6 +6091,7 @@ async fn test_mcp_flock_wait_inbox_room_long_poll_and_fast_reply_no_race() {
             hop_count: 1,
             attachments: Vec::new(),
             created_at: now_unix_ms() + 10,
+            token_usage: None,
         })
         .unwrap();
     state.hub_inbox().notify_room(room_id).await;
@@ -6136,6 +6182,7 @@ async fn test_mcp_flock_wait_inbox_room_long_poll_and_fast_reply_no_race() {
             hop_count: 2,
             attachments: Vec::new(),
             created_at: now_unix_ms() + 20,
+            token_usage: None,
         })
         .unwrap();
     state.hub_inbox().notify_room(room_id).await;
@@ -6208,6 +6255,7 @@ async fn test_pull_inbox_peer_delivery_skips_failing_cli_and_wakes_waiter() {
             from_session: Some("cbcn-gui-session".to_string()),
             room_id: Some(room_id.to_string()),
             targets: vec![TargetRoute {
+                model: None,
                 peer_id: "dsh".to_string(),
                 session_strategy: SessionStrategy::Auto,
             }],
@@ -6231,6 +6279,7 @@ async fn test_pull_inbox_peer_delivery_skips_failing_cli_and_wakes_waiter() {
             from_session: Some("dsh-1".to_string()),
             room_id: Some(room_id.to_string()),
             targets: vec![TargetRoute {
+                model: None,
                 peer_id: "codebuddy_cn".to_string(),
                 session_strategy: SessionStrategy::Auto,
             }],
@@ -6560,6 +6609,7 @@ async fn test_zcode_work_record_and_session_enrichment() {
         hop_count: 1,
         attachments: Vec::new(),
         created_at: 1_797_217_005_000,
+        token_usage: None,
     };
     state.store.insert_message(&msg).unwrap();
 
@@ -6702,6 +6752,7 @@ async fn test_mcp_wait_inbox_room_acks_delivery_and_prevents_stop_hook_replay() 
         hop_count: 0,
         attachments: Vec::new(),
         created_at: now_unix_ms() - 10,
+        token_usage: None,
     };
     state.store.insert_message(&initial_q).unwrap();
 
@@ -6713,6 +6764,7 @@ async fn test_mcp_wait_inbox_room_acks_delivery_and_prevents_stop_hook_replay() 
             from_session: Some("dsh-1".to_string()),
             room_id: Some(room_id.to_string()),
             targets: vec![TargetRoute {
+                model: None,
                 peer_id: "antigravity".to_string(),
                 session_strategy: SessionStrategy::Existing {
                     session_id: conv_id.to_string(),
@@ -6862,6 +6914,7 @@ async fn test_mcp_wait_inbox_timeout_includes_status_snapshot() {
             from_session: Some("conv-snap-1".to_string()),
             room_id: Some(room_id.to_string()),
             targets: vec![TargetRoute {
+                model: None,
                 peer_id: "dsh".to_string(),
                 session_strategy: SessionStrategy::Existing {
                     session_id: "dsh-busy-snap".to_string(),
@@ -7468,6 +7521,7 @@ async fn status_and_deliveries_routes_expose_wait_reason_remote_waiting_and_stal
             hop_count: 1,
             attachments: Vec::new(),
             created_at: 1000,
+            token_usage: None,
         })
         .unwrap();
     state
@@ -7496,6 +7550,7 @@ async fn status_and_deliveries_routes_expose_wait_reason_remote_waiting_and_stal
             remote_delivery_id: Some("rem-1".to_string()),
             remote_status: Some(DeliveryStatus::WaitingIdle),
             remote_wait_reason: Some("app_only_no_waiter: idle".to_string()),
+            model: None,
         })
         .unwrap();
 
@@ -7608,6 +7663,7 @@ async fn test_antigravity_existing_idle_app_only_session_woken_by_real_sidecar_e
             from_session: Some("dsh-e2e".to_string()),
             room_id: Some("room-sidecar-e2e".to_string()),
             targets: vec![TargetRoute {
+                model: None,
                 peer_id: "antigravity".to_string(),
                 session_strategy: SessionStrategy::Existing {
                     session_id: "conv-e2e-app-only".to_string(),
@@ -7762,6 +7818,7 @@ await fetch(base + '/api/v1/adapters/antigravity/hook', {{
             from_session: Some("dsh-e2e".to_string()),
             room_id: Some("room-sidecar-e2e".to_string()),
             targets: vec![TargetRoute {
+                model: None,
                 peer_id: "antigravity".to_string(),
                 session_strategy: SessionStrategy::Existing {
                     session_id: "conv-e2e-app-only".to_string(),
@@ -7839,6 +7896,7 @@ async fn test_antigravity_pre_invocation_hook_bridge_delivers_waiting_idle_witho
             from_session: Some("dsh-pre".to_string()),
             room_id: Some("room-pre-bridge".to_string()),
             targets: vec![TargetRoute {
+                model: None,
                 peer_id: "antigravity".to_string(),
                 session_strategy: SessionStrategy::Existing {
                     session_id: "conv-pre-bridge".to_string(),

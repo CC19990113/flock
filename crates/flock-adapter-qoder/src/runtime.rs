@@ -587,6 +587,7 @@ impl HarnessRuntimeAdapter for QoderRuntimeAdapter {
                         .to_string(),
                 ),
                 direct_reply: None,
+                token_usage: None,
             });
         }
 
@@ -600,6 +601,7 @@ impl HarnessRuntimeAdapter for QoderRuntimeAdapter {
                         .to_string(),
                 ),
                 direct_reply: None,
+                token_usage: None,
             });
         };
 
@@ -619,6 +621,7 @@ impl HarnessRuntimeAdapter for QoderRuntimeAdapter {
                     req.session_key
                 )),
                 direct_reply: None,
+                token_usage: None,
             });
         };
 
@@ -657,6 +660,7 @@ impl HarnessRuntimeAdapter for QoderRuntimeAdapter {
             Some(req.room_id.clone()),
             first_msg.map(|m| m.id.clone()),
         );
+        let model = flock_core::validate_model_override(req.model.as_deref())?;
         let outcome = run_qoder_command_with_delivery(
             &qoder_cmd,
             &search_dirs,
@@ -667,6 +671,7 @@ impl HarnessRuntimeAdapter for QoderRuntimeAdapter {
             Some(&on_session_discovered),
             effective_timeout,
             req.peer.permissions.skip_permissions,
+            model.as_deref(),
             || self.was_sent_via_flock_send(&req.room_id, &req.peer.id, dispatch_started_at),
         )
         .await?;
@@ -699,6 +704,7 @@ impl HarnessRuntimeAdapter for QoderRuntimeAdapter {
             delivered: true,
             defer_reason: None,
             direct_reply,
+            token_usage: None,
         })
     }
 
@@ -951,10 +957,12 @@ mod busy_tests {
                 hop_count: 1,
                 attachments: Vec::new(),
                 created_at: 1,
+                token_usage: None,
             }],
             caller_workspace: None,
             is_new_session: false,
             timeout_secs: None,
+            model: None,
         });
 
         assert!(prompt.contains("From antigravity (session=sender-sid, msg_id=msg-1):"));

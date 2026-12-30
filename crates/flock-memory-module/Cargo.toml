@@ -1,0 +1,33 @@
+[package]
+name = "flock-memory-module"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+authors.workspace = true
+
+[lib]
+name = "flock_memory_module"
+path = "src/lib.rs"
+
+[[bin]]
+name = "flock-memory"
+path = "src/main.rs"
+
+[dependencies]
+axum = { version = "0.8", features = ["macros"] }
+blake3 = { workspace = true }
+clap = { workspace = true }
+flock-core = { path = "../flock-core" }
+flock-sessiongraph = { path = "../flock-sessiongraph" }
+flock-sync = { path = "../flock-sync" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+rusqlite = { workspace = true }

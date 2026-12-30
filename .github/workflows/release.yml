@@ -70,25 +70,13 @@ jobs:
           INPUT_PRERELEASE: ${{ inputs.prerelease }}
         run: |
           python3 - <<'PY'
-          import json, os, pathlib, re
+          import os
+          from scripts.release_checksums import ROOT, release_version
 
-          cargo_text = pathlib.Path("Cargo.toml").read_text()
-          m = re.search(r'(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"', cargo_text)
-          if not m:
-              raise SystemExit("error: could not parse [workspace.package] version from Cargo.toml")
-          cargo_ver = m.group(1).strip()
-
-          tauri_conf = json.loads(pathlib.Path("apps/flock-desktop/src-tauri/tauri.conf.json").read_text())
-          tauri_ver = str(tauri_conf.get("version", "")).strip()
-          if cargo_ver != tauri_ver:
-              raise SystemExit(
-                  f"error: version mismatch between Cargo.toml ({cargo_ver}) and tauri.conf.json ({tauri_ver})"
-              )
-
-          input_tag = os.environ.get("INPUT_TAG", "").strip()
-          tag = input_tag if input_tag else f"v{cargo_ver}"
-          if tag.startswith("-") or "\r" in tag or "\n" in tag:
-              raise SystemExit("error: invalid release tag")
+          cargo_ver = release_version(ROOT)  # Workspace, desktop, Tauri and all three npm packages
+          tag = os.environ.get("INPUT_TAG") or f"v{cargo_ver}"
+          if tag != f"v{cargo_ver}":
+              raise SystemExit(f"error: release tag must be v{cargo_ver}")
 
           input_pre = os.environ.get("INPUT_PRERELEASE", "auto").strip().lower()
           if input_pre == "true":
@@ -211,6 +199,22 @@ jobs:
             ./scripts/package-macos-app.sh --target x86_64 --stage-only
           fi
 
+      - name: Build standalone macOS modules (worktree + memory)
+        env:
+          ALLOW_UNSIGNED: ${{ inputs.allow_unsigned }}
+        run: |
+          set -euo pipefail
+          source scripts/sign-macos.sh
+          SIGN_MODE=stage
+          if [[ "${ALLOW_UNSIGNED}" == "true" ]]; then
+            SIGN_MODE=adhoc
+          fi
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --locked --target "$target" -p flock-worktree-cli -p flock-memory-module
+            stage_module "$PWD" "$PWD/target" "$target" "$SIGN_MODE" flock-worktree worktree
+            stage_module "$PWD" "$PWD/target" "$target" "$SIGN_MODE" flock-memory memory
+          done
+
       - name: Sign, notarize and verify macOS payloads
         id: sign
         if: ${{ !inputs.allow_unsigned }}
@@ -232,6 +236,8 @@ jobs:
           for target in aarch64-apple-darwin x86_64-apple-darwin; do
             gateway="dist/flock-iroh-gateway-$target"
             bash scripts/sign-macos.sh gateway "$gateway"
+            bash scripts/sign-macos.sh worktree "dist/flock-worktree-$target"
+            bash scripts/sign-macos.sh memory "dist/flock-memory-$target"
           done
           echo "mode=developer-id" >> "$GITHUB_OUTPUT"
 
@@ -244,6 +250,10 @@ jobs:
           cp "dist/Flock_${VERSION}_x86_64.dmg" dist/release-macos/
           cp "dist/flock-iroh-gateway-aarch64-apple-darwin" dist/release-macos/
           cp "dist/flock-iroh-gateway-x86_64-apple-darwin" dist/release-macos/
+          cp "dist/flock-worktree-aarch64-apple-darwin" dist/release-macos/
+          cp "dist/flock-worktree-x86_64-apple-darwin" dist/release-macos/
+          cp "dist/flock-memory-aarch64-apple-darwin" dist/release-macos/
+          cp "dist/flock-memory-x86_64-apple-darwin" dist/release-macos/
           tar -C target/aarch64-apple-darwin/release -czf "dist/release-macos/flock-v${VERSION}-aarch64-apple-darwin.tar.gz" flock
           tar -C target/x86_64-apple-darwin/release -czf "dist/release-macos/flock-v${VERSION}-x86_64-apple-darwin.tar.gz" flock
           ls -lh dist/release-macos/
@@ -255,7 +265,11 @@ jobs:
           shasum -a 256 "Flock_${{ needs.prepare.outputs.version }}_arm64.dmg" \
             "Flock_${{ needs.prepare.outputs.version }}_x86_64.dmg" \
             flock-iroh-gateway-aarch64-apple-darwin \
-            flock-iroh-gateway-x86_64-apple-darwin > SHA256SUMS-macos.txt
+            flock-iroh-gateway-x86_64-apple-darwin \
+            flock-worktree-aarch64-apple-darwin \
+            flock-worktree-x86_64-apple-darwin \
+            flock-memory-aarch64-apple-darwin \
+            flock-memory-x86_64-apple-darwin > SHA256SUMS-macos.txt
           shasum -a 256 -c SHA256SUMS-macos.txt
 
       - name: Upload macOS release artifacts
@@ -331,10 +345,10 @@ jobs:
           pnpm install --frozen-lockfile
           Pop-Location
 
-      - name: Build flock-cli and flock-iroh-gateway (Windows release, single Cargo pass)
+      - name: Build flock-cli and standalone modules (Windows release, single Cargo pass)
         env:
           FLOCK_WEB_DIST_DIR: ${{ github.workspace }}/apps/flock-desktop/dist
-        run: cargo build --release --locked -p flock-cli -p flock-iroh-gateway
+        run: cargo build --release --locked -p flock-cli -p flock-iroh-gateway -p flock-worktree-cli -p flock-memory-module
 
       - name: Stage Windows bundled resources
         shell: pwsh
@@ -453,21 +467,26 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends mold clang
 
-      - name: Build flock-cli release binary
+      - name: Build Linux CLI and standalone modules
         env:
           FLOCK_WEB_DIST_DIR: ${{ github.workspace }}/apps/flock-desktop/dist
           RUSTFLAGS: "-C linker=clang -C link-arg=-fuse-ld=mold"
-        run: cargo build --release --locked -p flock-cli --target ${{ matrix.target }}
+        run: |
+          cargo build --release --locked --target ${{ matrix.target }} \
+            -p flock-cli -p flock-worktree-cli -p flock-memory-module -p flock-iroh-gateway
 
-      - name: Stage Linux CLI archive
+      - name: Stage Linux CLI archive and raw module binaries
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           mkdir -p dist/release-linux
           tar -C "target/${{ matrix.target }}/release" -czf "dist/release-linux/flock-v${VERSION}-${{ matrix.target }}.tar.gz" flock
+          for binary in flock-worktree flock-memory flock-iroh-gateway; do
+            install -m 755 "target/${{ matrix.target }}/release/$binary" "dist/release-linux/$binary-${{ matrix.target }}"
+          done
           ls -lh dist/release-linux/
 
-      - name: Upload Linux CLI artifact
+      - name: Upload Linux CLI and module artifacts
         uses: actions/upload-artifact@v4
         with:
           name: release-linux-${{ matrix.target }}
@@ -475,6 +494,7 @@ jobs:
           if-no-files-found: error
 
   publish:
+    concurrency: release-${{ needs.prepare.outputs.tag }}
     needs:
       - prepare
       - build-macos
@@ -525,6 +545,7 @@ jobs:
             )
           fi
           sha256sum "${CLI_FILES[@]}" > SHA256SUMS-cli.txt
+          sha256sum flock-{worktree,memory,iroh-gateway}-{aarch64,x86_64}-unknown-linux-gnu > SHA256SUMS-linux.txt
           CHECKSUM_ARGS=(.)
           if [[ "$SKIP_MACOS" == true ]]; then
             CHECKSUM_ARGS=(--skip-macos .)
@@ -568,7 +589,19 @@ jobs:
             echo '<!-- flock-ci-signing --> 本次构建跳过 macOS。This CI build skipped macOS assets.' >> "$NOTES_FILE"
           fi
 
-          if gh release view "$TAG" --json body --jq '.body' > "$EXISTING"; then
+          # Include drafts and fail closed on API errors, ambiguous tags or stale/manual assets.
+          gh api --paginate 'repos/{owner}/{repo}/releases?per_page=100' |
+            jq -s --arg tag "$TAG" '[.[][] | select(.tag_name == $tag)]' > "$EXISTING"
+          if jq -e 'length > 0' "$EXISTING" >/dev/null; then
+            if ! jq -e --argjson draft "$DRAFT" --args '
+              length == 1 and .[0].draft == $draft and
+              (.[0].assets | map(.name) | sort) == ($ARGS.positional | sort)
+            ' -- * < "$EXISTING" >/dev/null; then
+              echo "Refusing to replace release: tag, draft state or asset set differs. Reconcile manually." >&2
+              exit 1
+            fi
+            BODY="$(jq -r '.[0].body // ""' "$EXISTING")"
+            printf '%s\n' "$BODY" > "$EXISTING"
             UPDATE_NOTES=false
             if [[ -s "$NOTES_FILE" ]] || grep -q '^<!-- flock-ci-signing -->' "$EXISTING"; then
               sed '/^<!-- flock-ci-signing -->/d' "$EXISTING" >> "$NOTES_FILE"

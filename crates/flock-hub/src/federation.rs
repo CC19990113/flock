@@ -501,6 +501,15 @@ fn merge_ws_and_http_fallback_error(ws_err: FlockError, http_err: FlockError) ->
             FlockError::Storage(format!("{msg} (WS RPC failed: {ws_err})"))
         }
         FlockError::GloballyPaused => FlockError::GloballyPaused,
+        FlockError::ModuleRequired {
+            module,
+            message,
+            install_hint,
+        } => FlockError::ModuleRequired {
+            module,
+            message,
+            install_hint,
+        },
         FlockError::HopLimitExceeded { hops, max_hops } => {
             FlockError::HopLimitExceeded { hops, max_hops }
         }
@@ -6654,6 +6663,7 @@ async fn handle_inbound_dispatch(
             targets: vec![TargetRoute {
                 peer_id: target_peer.id.clone(),
                 session_strategy: req.session_strategy,
+                model: None,
             }],
             content: req.content,
             reply_to: req.reply_to,
@@ -6985,6 +6995,7 @@ async fn handle_inbound_goal_dispatch(
         hop_count: 0,
         attachments: Vec::new(),
         created_at: now_unix_ms(),
+        token_usage: None,
     };
     state.store.insert_message(&msg)?;
     state.broadcast_ui(WsUiEvent::MessageCreated(msg.clone()));
@@ -7079,6 +7090,7 @@ async fn handle_inbound_goal_answer(
         hop_count: 0,
         attachments: Vec::new(),
         created_at: now_unix_ms(),
+        token_usage: None,
     };
     state.store.insert_message(&msg)?;
     state.broadcast_ui(WsUiEvent::MessageCreated(msg.clone()));
@@ -7438,6 +7450,7 @@ fn spawn_inbound_goal_worker(
             remote_delivery_id: None,
             remote_status: None,
             remote_wait_reason: None,
+            model: None,
         };
 
         let dispatch_res: Result<(Option<String>, String)> =
@@ -8086,6 +8099,7 @@ pub async fn handle_federation_push_event(
                 hop_count: message.as_ref().map(|m| m.hop_count).unwrap_or(0),
                 attachments: message.map(|m| m.attachments).unwrap_or_default(),
                 created_at: now_unix_ms(),
+                token_usage: None,
             };
             state.store.insert_message(&chat_msg)?;
             state.broadcast_ui(WsUiEvent::MessageCreated(chat_msg.clone()));
@@ -10164,6 +10178,7 @@ pub async fn federation_cloud_reply_route(
             targets: vec![TargetRoute {
                 peer_id: resolved_target.clone(),
                 session_strategy,
+                model: None,
             }],
             content: req.content,
             reply_to,

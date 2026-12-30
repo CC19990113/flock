@@ -3,7 +3,9 @@ use axum::{
     extract::Extension,
     routing::{get as route_get, post as route_post},
 };
-use flock_core::{CreateWorktreeRequest, WorktreeMergeRequest, WorktreeStatusView};
+use flock_core::{
+    CreateWorktreeRequest, WorktreeMergeRequest, WorktreeStatusView, strip_windows_verbatim_prefix,
+};
 use flock_hub::{HubState, auth::AuthRole, build_router, worktrees};
 use flock_store::FlockStore;
 use reqwest::{Client, Method, StatusCode};
@@ -36,6 +38,7 @@ async fn server(state: Arc<HubState>) -> TestServer {
 }
 
 async fn server_with_role(state: Arc<HubState>, role: AuthRole) -> TestServer {
+    module_fixture::enable(&state, flock_core::ModuleId::Worktree).await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let app = Router::new()
@@ -64,6 +67,7 @@ async fn server_with_role(state: Arc<HubState>, role: AuthRole) -> TestServer {
 }
 
 async fn build_router_server(state: Arc<HubState>, token: &str) -> TestServer {
+    module_fixture::enable(&state, flock_core::ModuleId::Worktree).await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let app = build_router(state).into_make_service_with_connect_info::<std::net::SocketAddr>();
@@ -245,7 +249,9 @@ async fn create_list_get_and_filter_worktrees_over_http() {
         "alpha"
     );
 
-    let canonical_repo_root = repo.path().canonicalize().unwrap();
+    let canonical_repo_root = PathBuf::from(strip_windows_verbatim_prefix(
+        &repo.path().canonicalize().unwrap().to_string_lossy(),
+    ));
     let (status, listed) = get(
         &server,
         "/worktrees",
@@ -395,11 +401,7 @@ async fn peer_token_can_use_all_worktree_http_operations_through_build_router() 
         "/api/v1/worktrees",
         vec![(
             "repo_root",
-            repo.path()
-                .canonicalize()
-                .unwrap()
-                .to_string_lossy()
-                .into_owned(),
+            strip_windows_verbatim_prefix(&repo.path().canonicalize().unwrap().to_string_lossy()),
         )],
     )
     .await;
@@ -438,6 +440,7 @@ async fn peer_token_can_use_all_worktree_http_operations_through_build_router() 
 async fn create_worktree_maps_fields_and_db_record() {
     let repo = repo();
     let state = HubState::new(FlockStore::open_in_memory().unwrap());
+    module_fixture::enable(&state, flock_core::ModuleId::Worktree).await;
     let req = CreateWorktreeRequest {
         repo_root: repo.path().to_string_lossy().into_owned(),
         name: "mapped".into(),
@@ -705,7 +708,7 @@ async fn gc_skips_dirty_and_unmerged_and_respects_merged_only_and_ttl() {
         "/worktrees/gc",
         Vec::new(),
         json!({
-            "repo_root": repo.path().canonicalize().unwrap().to_string_lossy().into_owned(),
+            "repo_root": strip_windows_verbatim_prefix(&repo.path().canonicalize().unwrap().to_string_lossy()),
             "merged_only": true,
             "ttl_secs": 3600,
         }),
@@ -735,7 +738,7 @@ async fn gc_skips_dirty_and_unmerged_and_respects_merged_only_and_ttl() {
         "/worktrees/gc",
         Vec::new(),
         json!({
-            "repo_root": repo.path().canonicalize().unwrap().to_string_lossy().into_owned(),
+            "repo_root": strip_windows_verbatim_prefix(&repo.path().canonicalize().unwrap().to_string_lossy()),
             "merged_only": true,
             "ttl_secs": 0,
         }),
@@ -746,6 +749,77 @@ async fn gc_skips_dirty_and_unmerged_and_respects_merged_only_and_ttl() {
     assert!(state.store.get_worktree(&clean_id).unwrap().is_none());
     assert!(state.store.get_worktree(&dirty_id).unwrap().is_some());
     assert!(state.store.get_worktree(&unmerged_id).unwrap().is_some());
+}
+
+#[path = "support/module_fixture.rs"]
+mod module_fixture;
+
+#[tokio::test]
+async fn gc_and_forced_delete_refuse_a_replacement_branch() {
+    let repo = repo();
+    let state = HubState::new(FlockStore::open_in_memory().unwrap());
+    let server = server(state.clone()).await;
+    let created = create_worktree(&server, repo.path(), "switched").await;
+    let id = created["record"]["id"].as_str().unwrap();
+    let path = Path::new(created["record"]["path"].as_str().unwrap());
+    git(path, &["switch", "-c", "replacement"]);
+    for dry_run in [true, false] {
+        let (status, gc) = post_json(
+            &server,
+            "/worktrees/gc",
+            vec![],
+            json!({"dry_run":dry_run, "ttl_secs":0}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{gc}");
+        assert_eq!(gc["removed"], json!([]));
+        assert_eq!(gc["skipped"][0]["id"], id);
+    }
+    let (status, body) = delete(
+        &server,
+        &format!("/worktrees/{id}"),
+        vec![("force", "true".into())],
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(path.is_dir() && branch_exists(repo.path(), "replacement"));
+    assert!(state.store.get_worktree(id).unwrap().is_some());
+}
+
+#[tokio::test]
+async fn gc_removes_expired_checkout_but_keeps_unmerged_history_and_clears_missing_records() {
+    let repo = repo();
+    let state = HubState::new(FlockStore::open_in_memory().unwrap());
+    let server = server(state.clone()).await;
+    let created = create_worktree(&server, repo.path(), "expired").await;
+    let id = created["record"]["id"].as_str().unwrap();
+    let path = Path::new(created["record"]["path"].as_str().unwrap());
+    commit_file(path, "unique", "one", "unmerged");
+    let missing = create_worktree(&server, repo.path(), "missing").await;
+    let gone = missing["record"]["id"].as_str().unwrap();
+    fs::remove_dir_all(missing["record"]["path"].as_str().unwrap()).unwrap();
+    for dry_run in [true, false] {
+        let (status, gc) = post_json(
+            &server,
+            "/worktrees/gc",
+            vec![],
+            json!({"dry_run":dry_run, "ttl_secs":0}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{gc}");
+        for key in [id, gone] {
+            assert!(
+                gc["removed"].as_array().unwrap().contains(&json!(key)),
+                "{gc}"
+            );
+            assert_eq!(state.store.get_worktree(key).unwrap().is_some(), dry_run);
+        }
+        assert_eq!(path.exists(), dry_run);
+        assert_eq!(
+            git_output(repo.path(), &["show", "refs/heads/flock/expired:unique"]),
+            "one"
+        );
+    }
 }
 
 #[tokio::test]

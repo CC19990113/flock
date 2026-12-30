@@ -6,19 +6,62 @@ import type { ModalDialog } from "./Dialog";
 import type { UiSwitch } from "./Switch";
 import type { UiTooltip } from "./Tooltip";
 
+/* Legacy compatibility exports (removed in Wave 2 after migration) */
 export { Badge, Button, Field, IconButton, Segmented, Tabs, Toolbar } from "./Controls";
 export { AsyncState, CodeBlock, DataTable, ProgressBar } from "./Data";
 export { SplitPane } from "./SplitPane";
-export { Dialog, Drawer, ModalDialog } from "./Dialog";
+export {
+  Dialog, Drawer, ModalDialog,
+  DialogRoot, DialogTrigger, DialogPortal, DialogClose,
+  DialogOverlay, DialogContent, DialogHeader, DialogFooter,
+  DialogTitle, DialogDescription,
+} from "./Dialog";
 export { ConfirmDialog } from "./AlertDialog";
-export { Collapsible } from "./Collapsible";
-export { UiSwitch } from "./Switch";
-export { UiTooltip, UiTooltipProvider } from "./Tooltip";
+export { Collapsible, CollapsibleRoot, CollapsibleTrigger, CollapsibleContent } from "./Collapsible";
+export { Switch, UiSwitch } from "./Switch";
+export {
+  Tooltip, TooltipTrigger, TooltipContent, TooltipProvider,
+  UiTooltip, UiTooltipProvider,
+} from "./Tooltip";
 export { PeerAvatar, PeerIdentity, type PeerAvatarProps } from "./PeerIdentity";
 export {
   MultiSelectDropdown, SelectDropdown, type DropdownOption,
   type MultiSelectDropdownProps, type SelectDropdownProps,
 } from "./Dropdown";
+
+/* Authentic shadcn/ui exports (non-colliding; button/badge/tabs also live at ./button, ./badge, ./tabs) */
+export { buttonVariants } from "./button";
+export { badgeVariants } from "./badge";
+export { Input } from "./input";
+export { Textarea } from "./textarea";
+export {
+  Card, CardHeader, CardFooter, CardTitle, CardAction, CardDescription, CardContent,
+} from "./card";
+export { Separator } from "./separator";
+export { Skeleton } from "./skeleton";
+export { Avatar, AvatarImage, AvatarFallback } from "./avatar";
+export { ScrollArea, ScrollBar } from "./scroll-area";
+export { TabsList, TabsTrigger, TabsContent } from "./tabs";
+export { Popover, PopoverTrigger, PopoverContent, PopoverAnchor } from "./popover";
+export {
+  DropdownMenu, DropdownMenuPortal, DropdownMenuTrigger, DropdownMenuContent,
+  DropdownMenuGroup, DropdownMenuLabel, DropdownMenuItem, DropdownMenuCheckboxItem,
+  DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuSeparator,
+  DropdownMenuShortcut, DropdownMenuSub, DropdownMenuSubTrigger, DropdownMenuSubContent,
+} from "./dropdown-menu";
+export {
+  Select, SelectContent, SelectGroup, SelectItem, SelectLabel,
+  SelectScrollDownButton, SelectScrollUpButton, SelectSeparator, SelectTrigger, SelectValue,
+} from "./select";
+export {
+  AlertDialog, AlertDialogPortal, AlertDialogOverlay, AlertDialogTrigger,
+  AlertDialogContent, AlertDialogHeader, AlertDialogFooter, AlertDialogTitle,
+  AlertDialogDescription, AlertDialogAction, AlertDialogCancel,
+} from "./alert-dialog";
+export {
+  Command, CommandDialog, CommandInput, CommandList, CommandEmpty,
+  CommandGroup, CommandItem, CommandShortcut, CommandSeparator,
+} from "./command";
 
 type AccessibleName = { "aria-label": string } | { "aria-labelledby": string };
 

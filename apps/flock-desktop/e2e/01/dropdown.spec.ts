@@ -6,6 +6,9 @@ test("01b room scope dropdown preserves focus, selection and native Tab order", 
   await desktop.open();
   await expect(page.getByText(message.content, { exact: true })).toBeVisible();
   const t = getMessages("en").rooms;
+  if (await page.locator("[data-rooms-bento]").isVisible()) {
+    await page.getByRole("button", { name: t.toggleMessageSearch, exact: true }).click();
+  }
   const search = page.getByPlaceholder(t.searchPlaceholder);
   const scope = page.getByRole("combobox").filter({ hasText: t.searchAllRooms });
   await search.focus();

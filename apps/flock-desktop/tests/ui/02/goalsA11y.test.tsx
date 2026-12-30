@@ -60,7 +60,7 @@ it("roves through goals, keeps one visible tab stop across filters and restores 
   expect(rows().map(n => n.attrs.get("tabindex"))).toEqual(["0"]);
   expect(rows()[0].attrs.get("aria-current")).toBe("true");
   expect(detail.attrs.get("aria-label")).toBe(active.goal.title);
-  const cancelGoal = detail.querySelector(".btn-danger")!;
+  const cancelGoal = detail.querySelectorAll("button").find(n => n.textContent.trim() === "Cancel Goal")!;
   await ui.fire(cancelGoal, "click");
   const prompt = detail.querySelector("[aria-busy]")!;
   expect(prompt.attrs.get("role")).toBe("group");

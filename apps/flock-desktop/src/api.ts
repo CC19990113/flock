@@ -15,6 +15,10 @@ import type {
   CreateGoalRequest,
   CreateRemoteHubRequest,
   CreateRoomRequest,
+  CreateScheduleRequest,
+  ScheduledTask,
+  ScheduleRunRecord,
+  UpdateScheduleRequest,
   CreateWorktreeRequest,
   DaemonLogsResponse,
   DeliveryRecord,
@@ -53,11 +57,17 @@ import type {
   PeerStatusSummary,
   RedeemFederationInviteResult,
   RemoteHubSummary,
+  ResolveRoomApprovalRequest,
   RollbackMcpRequest,
   RollbackSkillRequest,
   Room,
+  RoomApproval,
+  RoomApprovalStatus,
+  RoomTokenUsageSummary,
   SendMessageRequest,
   SendMessageResponse,
+  UploadRoomAttachmentRequest,
+  UploadRoomAttachmentResponse,
   SessionFilter,
   SessionGraphProgressPayload,
   SessionGraphQueryRequest,
@@ -79,6 +89,19 @@ import type {
   WorktreeMergeRequest,
   WorktreeMergeResult,
   WorktreeStatusView,
+  CreateInboundWebhookRequest,
+  CreateOutboundWebhookRequest,
+  InboundWebhookSecretResponse,
+  InboundWebhookView,
+  OutboundWebhookView,
+  UpdateInboundWebhookRequest,
+  UpdateOutboundWebhookRequest,
+  WebhookDeliveryLog,
+  WebhookTestResponse,
+  ModuleActionRequest,
+  ModuleActionResponse,
+  ModuleId,
+  ModuleStatusSnapshot,
   MemoryVaultScope, MemoryVaultSnapshot, MemoryVaultListQuery, MemoryVaultDeleteResponse,
   MemoryVaultSaveRequest, MemoryVaultSaveResponse,
   MemoryVaultConsolidateRequest, MemoryVaultConsolidateResponse,
@@ -458,6 +481,38 @@ export const api = {
     );
   },
 
+  getPeerModels: (
+    id: string,
+    opts?: { refresh?: boolean; signal?: AbortSignal }
+  ): Promise<import("./types").PeerModelsResponse> => {
+    const qs = opts?.refresh ? "?refresh=true" : "";
+    return request<import("./types").PeerModelsResponse>(
+      `/api/v1/peers/${encodeURIComponent(id)}/models${qs}`,
+      { signal: opts?.signal }
+    );
+  },
+
+  listPeerWorkspaces: async (
+    id: string,
+    opts?: { limit?: number; signal?: AbortSignal }
+  ): Promise<import("./types").PeerWorkspaceOption[]> => {
+    const qs = typeof opts?.limit === "number" && opts.limit > 0
+      ? `?limit=${Math.floor(opts.limit)}`
+      : "";
+    const data = await request<{ peer_id?: string; workspaces?: unknown[] }>(
+      `/api/v1/peers/${encodeURIComponent(id)}/workspaces${qs}`,
+      { signal: opts?.signal }
+    );
+    const items = Array.isArray(data?.workspaces) ? data.workspaces : [];
+    return items.filter(
+      (item): item is import("./types").PeerWorkspaceOption =>
+        Boolean(item)
+        && typeof item === "object"
+        && typeof (item as { workspace?: unknown }).workspace === "string"
+        && (item as { workspace: string }).workspace.trim().length > 0
+    );
+  },
+
   listRooms: async (opts?: { signal?: AbortSignal }): Promise<Room[]> =>
     decodeList<Room>(await request<unknown>("/api/v1/rooms", opts), "rooms", rows.room),
   createRoom: (body: CreateRoomRequest, opts?: { signal?: AbortSignal }) =>
@@ -494,6 +549,10 @@ export const api = {
   getMessageWorkRecord: (roomId: string, messageId: string, opts?: { signal?: AbortSignal }) =>
     request<MessageWorkRecordResponse>(
       `/api/v1/rooms/${encodeURIComponent(roomId)}/messages/${encodeURIComponent(messageId)}/work-record`, opts
+    ),
+  getRoomUsage: (roomId: string, opts?: { signal?: AbortSignal }): Promise<RoomTokenUsageSummary> =>
+    request<RoomTokenUsageSummary>(
+      `/api/v1/rooms/${encodeURIComponent(roomId)}/usage`, opts
     ),
   searchMessages: async (
     query: string,
@@ -588,6 +647,64 @@ export const api = {
         method: "POST",
       }
     ),
+
+  listPendingApprovals: async (opts?: { signal?: AbortSignal }): Promise<RoomApproval[]> =>
+    decodeList<RoomApproval>(
+      await request<unknown>("/api/v1/approvals?status=pending", opts),
+      "approvals",
+      rows.approval
+    ),
+  listRoomApprovals: async (
+    roomId: string,
+    status?: RoomApprovalStatus,
+    opts?: { signal?: AbortSignal }
+  ): Promise<RoomApproval[]> => {
+    const qs = status ? `?status=${encodeURIComponent(status)}` : "";
+    return decodeList<RoomApproval>(
+      await request<unknown>(`/api/v1/rooms/${encodeURIComponent(roomId)}/approvals${qs}`, opts),
+      "approvals",
+      rows.approval
+    );
+  },
+  resolveApproval: (id: string, body: ResolveRoomApprovalRequest) =>
+    request<RoomApproval>(`/api/v1/approvals/${encodeURIComponent(id)}/resolve`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  uploadRoomAttachment: (roomId: string, payload: UploadRoomAttachmentRequest) =>
+    request<UploadRoomAttachmentResponse>(
+      `/api/v1/rooms/${encodeURIComponent(roomId)}/attachments`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    ),
+  attachmentUrl: (pathOrUri: string): string => {
+    const trimmed = pathOrUri.trim();
+    if (!trimmed) return "";
+    if (/^https?:\/\//i.test(trimmed)) return trimmed;
+    let relPath = "";
+    if (trimmed.startsWith("/api/v1/attachments/")) {
+      relPath = trimmed;
+    } else {
+      const normalized = trimmed.replace(/\\/g, "/");
+      const marker = "/attachments/";
+      const idx = normalized.lastIndexOf(marker);
+      if (idx !== -1) {
+        const rest = normalized.slice(idx + marker.length);
+        const parts = rest.split("/").filter(Boolean);
+        if (parts.length === 2) {
+          relPath = `/api/v1/attachments/${encodeURIComponent(parts[0])}/${encodeURIComponent(parts[1])}`;
+        }
+      }
+    }
+    if (!relPath) return trimmed;
+    const base = `${baseHttpUrl}${relPath}`;
+    if (!authToken) return base;
+    const sep = base.includes("?") ? "&" : "?";
+    return `${base}${sep}token=${encodeURIComponent(authToken)}`;
+  },
 
   querySessionGraph: async <T = unknown>(
     req: SessionGraphQueryRequest,
@@ -814,6 +931,28 @@ export const api = {
       { method: "DELETE" }
     ),
 
+  listSchedules: async (opts?: { signal?: AbortSignal }) =>
+    decodeList<ScheduledTask>(await request<unknown>("/api/v1/schedules", opts), "schedules", rows.schedule),
+  createSchedule: (body: CreateScheduleRequest) =>
+    request<ScheduledTask>("/api/v1/schedules", { method: "POST", body: JSON.stringify(body) }),
+  getSchedule: (id: string) =>
+    request<{ schedule: ScheduledTask; recent_runs: ScheduleRunRecord[] }>(`/api/v1/schedules/${encodeURIComponent(id)}`),
+  updateSchedule: (id: string, body: UpdateScheduleRequest) =>
+    request<ScheduledTask>(`/api/v1/schedules/${encodeURIComponent(id)}`, {
+      method: "PATCH", body: JSON.stringify(body),
+    }),
+  deleteSchedule: (id: string) =>
+    request<{ deleted: boolean; id: string }>(`/api/v1/schedules/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  runScheduleNow: (id: string) =>
+    request<{ schedule: ScheduledTask; run: ScheduleRunRecord }>(
+      `/api/v1/schedules/${encodeURIComponent(id)}/run`, { method: "POST" }
+    ),
+  listScheduleRuns: async (id: string, limit = 50, opts?: { signal?: AbortSignal }) =>
+    decodeList<ScheduleRunRecord>(
+      await request<unknown>(`/api/v1/schedules/${encodeURIComponent(id)}/runs?limit=${limit}`, opts),
+      "runs", rows.scheduleRun
+    ),
+
   listGoals: async (status?: GoalStatus, opts?: { signal?: AbortSignal }) => {
     const qs = status ? `?status=${encodeURIComponent(status)}` : "";
     return decodeList<GoalDetail>(await request<unknown>(`/api/v1/goals${qs}`, opts), "goals", rows.goal);
@@ -994,6 +1133,95 @@ export const api = {
     request<FederationPairRequest>(
       `/api/v1/federation/pair/requests/${encodeURIComponent(id)}/reject`,
       { method: "POST" }
+    ),
+  listOutboundWebhooks: () =>
+    request<OutboundWebhookView[]>("/api/webhooks/outbound"),
+  createOutboundWebhook: (body: CreateOutboundWebhookRequest) =>
+    request<OutboundWebhookView>("/api/webhooks/outbound", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  updateOutboundWebhook: (id: string, body: UpdateOutboundWebhookRequest) =>
+    request<OutboundWebhookView>(
+      `/api/webhooks/outbound/${encodeURIComponent(id)}`,
+      { method: "PATCH", body: JSON.stringify(body) }
+    ),
+  deleteOutboundWebhook: (id: string) =>
+    request<{ deleted: boolean; id: string }>(
+      `/api/webhooks/outbound/${encodeURIComponent(id)}`,
+      { method: "DELETE" }
+    ),
+  testOutboundWebhook: (id: string) =>
+    request<WebhookTestResponse>(
+      `/api/webhooks/outbound/${encodeURIComponent(id)}/test`,
+      { method: "POST" }
+    ),
+  listOutboundDeliveries: (id: string, limit = 50) =>
+    request<WebhookDeliveryLog[]>(
+      `/api/webhooks/outbound/${encodeURIComponent(id)}/deliveries?limit=${encodeURIComponent(String(limit))}`
+    ),
+  listAllWebhookDeliveries: (limit = 50) =>
+    request<WebhookDeliveryLog[]>(
+      `/api/webhooks/deliveries?limit=${encodeURIComponent(String(limit))}`
+    ),
+  listInboundWebhooks: () =>
+    request<InboundWebhookView[]>("/api/webhooks/inbound"),
+  createInboundWebhook: (body: CreateInboundWebhookRequest) =>
+    request<InboundWebhookSecretResponse>("/api/webhooks/inbound", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  updateInboundWebhook: (id: string, body: UpdateInboundWebhookRequest) =>
+    request<InboundWebhookView>(
+      `/api/webhooks/inbound/${encodeURIComponent(id)}`,
+      { method: "PATCH", body: JSON.stringify(body) }
+    ),
+  deleteInboundWebhook: (id: string) =>
+    request<{ deleted: boolean; id: string }>(
+      `/api/webhooks/inbound/${encodeURIComponent(id)}`,
+      { method: "DELETE" }
+    ),
+  rotateInboundWebhookToken: (id: string) =>
+    request<InboundWebhookSecretResponse>(
+      `/api/webhooks/inbound/${encodeURIComponent(id)}/rotate-token`,
+      { method: "POST" }
+    ),
+  listModules: (opts?: { signal?: AbortSignal }) =>
+    request<ModuleStatusSnapshot[]>("/api/v1/modules", { signal: opts?.signal }),
+  getModule: (id: ModuleId, opts?: { signal?: AbortSignal }) =>
+    request<ModuleStatusSnapshot>(`/api/v1/modules/${encodeURIComponent(id)}`, {
+      signal: opts?.signal,
+    }),
+  installModule: (id: ModuleId, body?: ModuleActionRequest, signal?: AbortSignal) =>
+    request<ModuleActionResponse>(
+      `/api/v1/modules/${encodeURIComponent(id)}/install`,
+      {
+        method: "POST", signal,
+        body: JSON.stringify(body ?? {}),
+      }
+    ),
+  uninstallModule: (id: ModuleId, signal?: AbortSignal) =>
+    request<ModuleActionResponse>(
+      `/api/v1/modules/${encodeURIComponent(id)}/uninstall`,
+      { method: "POST", signal }
+    ),
+  updateModule: (id: ModuleId, body?: ModuleActionRequest, signal?: AbortSignal) =>
+    request<ModuleActionResponse>(
+      `/api/v1/modules/${encodeURIComponent(id)}/update`,
+      {
+        method: "POST", signal,
+        body: JSON.stringify(body ?? {}),
+      }
+    ),
+  enableModule: (id: ModuleId, signal?: AbortSignal) =>
+    request<ModuleStatusSnapshot>(
+      `/api/v1/modules/${encodeURIComponent(id)}/enable`,
+      { method: "POST", signal }
+    ),
+  disableModule: (id: ModuleId, signal?: AbortSignal) =>
+    request<ModuleStatusSnapshot>(
+      `/api/v1/modules/${encodeURIComponent(id)}/disable`,
+      { method: "POST", signal }
     ),
 };
 

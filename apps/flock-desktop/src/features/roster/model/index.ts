@@ -1,4 +1,5 @@
 import type {
+  CodexPermissionMode,
   PeerEndpoint,
   PeerPermissions,
   PeerProfile,
@@ -120,6 +121,19 @@ function nextRequestId(peerId: string, kind: "permission" | "save"): string {
   return `${kind}:${peerId}:${requestSequence}`;
 }
 
+export function effectiveCodexPermissionMode(permissions: PeerPermissions): CodexPermissionMode {
+  return permissions.codex_permission_mode ?? (permissions.skip_permissions ? "dangerously_bypass" : "default");
+}
+
+// Only update owned copies. An explicit Codex mode owns the legacy flag, but
+// reading or saving a legacy peer must not invent an explicit mode.
+function syncCodexSkip(profile: PeerProfile): PeerProfile {
+  if (profile.harness_kind === "chatgpt" && profile.permissions.codex_permission_mode != null) {
+    profile.permissions.skip_permissions = profile.permissions.codex_permission_mode === "dangerously_bypass";
+  }
+  return profile;
+}
+
 function clonePermissions(permissions: PeerPermissions): PeerPermissions {
   return {
     ...permissions,
@@ -227,7 +241,7 @@ function mergePermissionDraft(
 
 function mergeRefreshedRecord(record: PeerDraftRecord, remote: PeerProfile): PeerDraftRecord {
   const previousServer = record.server;
-  const nextServer = cloneProfile(remote);
+  const nextServer = syncCodexSkip(cloneProfile(remote));
   const nextDraft = cloneProfile(record.draft);
 
   if (equalValue(record.draft.display_name, previousServer.display_name)) {
@@ -249,7 +263,7 @@ function mergeRefreshedRecord(record: PeerDraftRecord, remote: PeerProfile): Pee
     nextDraft.endpoint = { ...remote.endpoint };
   }
 
-  const confirmed = clonePermissions(remote.permissions);
+  const confirmed = nextServer.permissions;
   for (const key of IMMEDIATE_PERMISSION_KEYS) {
     if (hasPendingIntent(record.permission, key)) {
       writePermission(confirmed, key, readImmediatePermission(record.permission.confirmed, key));
@@ -267,17 +281,16 @@ function mergeRefreshedRecord(record: PeerDraftRecord, remote: PeerProfile): Pee
     nextPermission
   );
 
-  nextServer.permissions = confirmed;
   return {
     ...record,
     server: nextServer,
-    draft: nextDraft,
+    draft: syncCodexSkip(nextDraft),
     permission: nextPermission,
   };
 }
 
 export function applyPatch(profile: PeerProfile, patch: PeerDraftPatch): PeerProfile {
-  return {
+  return syncCodexSkip({
     ...cloneProfile(profile),
     ...(patch.display_name === undefined ? {} : { display_name: patch.display_name }),
     ...(patch.aliases === undefined ? {} : { aliases: [...patch.aliases] }),
@@ -289,7 +302,7 @@ export function applyPatch(profile: PeerProfile, patch: PeerDraftPatch): PeerPro
       patch.permissions === undefined
         ? clonePermissions(profile.permissions)
         : { ...clonePermissions(profile.permissions), ...patch.permissions },
-  };
+  });
 }
 
 export function explicitDirtyFields(record: PeerDraftRecord): PeerDraftField[] {
@@ -310,12 +323,16 @@ export function explicitDirtyFields(record: PeerDraftRecord): PeerDraftField[] {
   return fields;
 }
 
-function buildExplicitSaveProfile(record: PeerDraftRecord): PeerProfile {
-  const profile = cloneProfile(record.draft);
+function restoreImmediatePermissions(profile: PeerProfile, permission: PermissionSyncState): PeerProfile {
   for (const key of IMMEDIATE_PERMISSION_KEYS) {
-    writePermission(profile.permissions, key, readImmediatePermission(record.permission.confirmed, key));
+    writePermission(
+      profile.permissions,
+      key,
+      lastPendingValue(permission, key) ?? readImmediatePermission(permission.confirmed, key)
+    );
   }
-  return profile;
+  // Unlike the switches, a Codex mode is staged until the whole form is saved.
+  return syncCodexSkip(profile);
 }
 
 function startNextPermission(record: PeerDraftRecord): PeerDraftRecord {
@@ -393,9 +410,7 @@ function mergeSavedSnapshot(
     }
     (nextServer as unknown as Record<string, unknown>)[field] = cloneProfile(response)[field];
   }
-  for (const key of IMMEDIATE_PERMISSION_KEYS) {
-    writePermission(nextServer.permissions, key, readImmediatePermission(record.permission.confirmed, key));
-  }
+  restoreImmediatePermissions(nextServer, record.permission);
 
   const nextDraft = cloneProfile(record.draft);
   for (const field of request.fields) {
@@ -414,25 +429,26 @@ function mergeSavedSnapshot(
       (nextDraft as unknown as Record<string, unknown>)[field] = cloneProfile(response)[field];
     }
   }
-  for (const key of IMMEDIATE_PERMISSION_KEYS) {
-    writePermission(
-      nextDraft.permissions,
-      key,
-      lastPendingValue(record.permission, key) ?? readImmediatePermission(record.permission.confirmed, key)
-    );
-  }
+  restoreImmediatePermissions(nextDraft, record.permission);
 
-  return { ...record, server: nextServer, draft: nextDraft, save: null, saveError: null };
+  return {
+    ...record,
+    server: nextServer,
+    draft: nextDraft,
+    permission: { ...record.permission, confirmed: clonePermissions(nextServer.permissions) },
+    save: null,
+    saveError: null,
+  };
 }
 
 function createRecord(snapshot: PeerProfile): PeerDraftRecord {
-  const server = cloneProfile(snapshot);
+  const server = syncCodexSkip(cloneProfile(snapshot));
   return {
     peerId: snapshot.id,
     server,
-    draft: cloneProfile(snapshot),
+    draft: cloneProfile(server),
     permission: {
-      confirmed: clonePermissions(snapshot.permissions),
+      confirmed: clonePermissions(server.permissions),
       inFlight: null,
       queue: [],
       error: null,
@@ -484,15 +500,7 @@ export function reducePeerDraft(state: PeerDraftState, action: PeerDraftAction):
     }
 
     case "discard": {
-      record.draft = cloneProfile(record.server);
-      for (const key of IMMEDIATE_PERMISSION_KEYS) {
-        writePermission(
-          record.draft.permissions,
-          key,
-          lastPendingValue(record.permission, key) ??
-            readImmediatePermission(record.permission.confirmed, key)
-        );
-      }
+      record.draft = restoreImmediatePermissions(cloneProfile(record.server), record.permission);
       record.save = null;
       record.saveError = null;
       return { peers: { ...state.peers, [record.peerId]: record } };
@@ -540,7 +548,7 @@ export function reducePeerDraft(state: PeerDraftState, action: PeerDraftAction):
       record.save = {
         requestId: nextRequestId(record.peerId, "save"),
         peerId: record.peerId,
-        profile: buildExplicitSaveProfile(record),
+        profile: restoreImmediatePermissions(cloneProfile(record.draft), record.permission),
         fields,
       };
       record.saveError = null;
