@@ -437,7 +437,21 @@ pub(crate) async fn restart_daemon_service_and_wait(
                 .stdout(log)
                 .stderr(stderr)
                 .kill_on_drop(true);
-            let result = tokio::time::timeout_at(deadline.into(), restart.status()).await;
+            let Ok(mut child) = restart.spawn() else {
+                crate::diagnostics::native(crate::LogLevel::Error, "updater", "service restart spawn failed");
+                return false;
+            };
+            let child_pid = child.id().unwrap_or_default();
+            flock_store::record_diagnostic(flock_store::Diagnostic::process(
+                "service restart", child_pid, crate::LogLevel::Info, "spawned",
+            ));
+            let result = tokio::time::timeout_at(deadline.into(), child.wait()).await;
+            flock_store::record_diagnostic(match &result {
+                Ok(Ok(status)) => flock_store::Diagnostic::exited("service restart", child_pid, *status),
+                _ => flock_store::Diagnostic::process(
+                    "service restart", child_pid, crate::LogLevel::Error, "wait failed or timed out",
+                ),
+            });
             return matches!(result, Ok(Ok(st)) if st.success())
                 && wait_for_daemon_health(client, addr, CURRENT_VERSION, deadline).await;
         }
@@ -683,6 +697,11 @@ pub async fn run_post_update_sync(app: AppHandle) -> Result<PostUpdateSyncResult
     }
 
     let doctor_ok = failed_checks.is_empty();
+    crate::diagnostics::native(
+        if apply_ok && doctor_ok { crate::LogLevel::Info } else { crate::LogLevel::Error },
+        "updater",
+        &format!("post-update sync apply={apply_ok} doctor={doctor_ok} restarted={daemon_restarted}"),
+    );
     if apply_ok {
         write_last_synced_version(&flock_home, CURRENT_VERSION)
             .map_err(|_| "Post-update sync failed [version marker]")?;

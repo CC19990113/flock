@@ -12,6 +12,7 @@ pub mod mcp_hub;
 pub mod memory_v2;
 pub mod models;
 pub mod modules;
+mod process_logs;
 pub mod queue;
 pub mod relay;
 pub mod routes;
@@ -450,6 +451,14 @@ pub fn build_router(state: Arc<HubState>) -> Router {
             get(routes::list_command_logs).delete(routes::clear_command_logs),
         )
         .route("/api/v1/logs/daemon", get(routes::get_daemon_logs))
+        .route(
+            "/api/v1/logs/timeline",
+            get(routes::list_timeline).delete(routes::clear_diagnostics),
+        )
+        .route(
+            "/api/v1/logs/frontend",
+            post(routes::report_frontend).layer(axum::extract::DefaultBodyLimit::max(2048)),
+        )
         .route(
             "/api/v1/federation/status",
             get(federation::get_federation_status),

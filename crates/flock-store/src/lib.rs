@@ -1,4 +1,6 @@
 pub mod command_log;
+mod diagnostics;
+mod diagnostic_sink;
 mod federation;
 mod goals;
 mod projection;
@@ -8,6 +10,8 @@ mod webhooks;
 mod worktrees;
 
 pub use command_log::*;
+pub use diagnostics::*;
+pub use diagnostic_sink::*;
 pub use projection::ProjectionLockLease;
 pub use webhooks::WEBHOOKS_SCHEMA_VERSION;
 

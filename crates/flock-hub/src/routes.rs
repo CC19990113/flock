@@ -2312,6 +2312,33 @@ pub async fn clear_command_logs(State(state): State<Arc<HubState>>) -> ApiResult
     Ok(Json(json!({ "cleared": true })))
 }
 
+pub async fn list_timeline(
+    State(state): State<Arc<HubState>>,
+    Query(query): Query<flock_store::TimelineQuery>,
+) -> ApiResult<flock_store::TimelinePage> {
+    let store = state.command_log_store.clone();
+    let page = tokio::task::spawn_blocking(move || store.timeline(&query))
+        .await
+        .map_err(|_| FlockError::Internal("timeline unavailable".into()))??;
+    Ok(Json(page))
+}
+
+pub async fn clear_diagnostics(State(state): State<Arc<HubState>>) -> ApiResult<Value> {
+    let store = state.command_log_store.clone();
+    tokio::task::spawn_blocking(move || {
+        flock_store::flush_diagnostics();
+        store.clear_diagnostics()
+    })
+    .await
+    .map_err(|_| FlockError::Internal("timeline clear failed".into()))??;
+    Ok(Json(json!({ "cleared": true })))
+}
+
+pub async fn report_frontend(Json(report): Json<flock_store::FrontendReport>) -> StatusCode {
+    flock_store::record_diagnostic(report.into_diagnostic());
+    StatusCode::ACCEPTED
+}
+
 #[derive(Debug, Deserialize)]
 pub struct DaemonLogsQuery {
     #[serde(default)]

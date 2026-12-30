@@ -2191,6 +2191,14 @@ async fn dispatch_batch(
         }
     };
 
+    let mut event = flock_store::Diagnostic::new(
+        flock_store::LogSource::Daemon,
+        if result.is_ok() { flock_store::LogLevel::Info } else { flock_store::LogLevel::Error },
+        &format!("adapter.{:?}", peer.harness_kind),
+        if result.is_ok() { "dispatch completed" } else { "dispatch failed" },
+    );
+    event.correlation = first_msg.id.trim_start_matches("msg-").parse().ok();
+    flock_store::record_diagnostic(event);
     match result {
         Ok(delivered_session) => {
             let now = now_unix_ms();

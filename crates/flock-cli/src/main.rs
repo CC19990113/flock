@@ -35,13 +35,13 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
-use tracing_subscriber::fmt::writer::MakeWriterExt;
 use uuid::Uuid;
 
 mod cloud_bridge;
+mod diagnostics;
 mod modules;
 mod schedules;
 mod webhook;
@@ -1323,35 +1323,6 @@ fn backup_log_path(base: &Path, index: usize) -> PathBuf {
     PathBuf::from(format!("{}.{index}", base.display()))
 }
 
-#[derive(Clone)]
-struct RotatingMakeWriter {
-    writer: Arc<RotatingFileWriter>,
-}
-
-struct RotatingWriteGuard {
-    writer: Arc<RotatingFileWriter>,
-}
-
-impl Write for RotatingWriteGuard {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.writer.write_bytes(buf)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.writer.flush_inner()
-    }
-}
-
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for RotatingMakeWriter {
-    type Writer = RotatingWriteGuard;
-
-    fn make_writer(&'a self) -> Self::Writer {
-        RotatingWriteGuard {
-            writer: Arc::clone(&self.writer),
-        }
-    }
-}
-
 struct LocalChronoTimer;
 
 impl tracing_subscriber::fmt::time::FormatTime for LocalChronoTimer {
@@ -1368,20 +1339,8 @@ fn init_logging(is_daemon: bool) {
     let filter =
         std::env::var("RUST_LOG").unwrap_or_else(|_| "flock=info,flock_hub=info".to_string());
     if is_daemon {
-        let log_path = logs_dir().join("flockd.log");
-        if let Ok(rot) = RotatingFileWriter::new(log_path, LOG_MAX_BYTES, LOG_MAX_BACKUPS) {
-            let file_maker = RotatingMakeWriter {
-                writer: Arc::new(rot),
-            };
-            let _ = tracing_subscriber::fmt()
-                .with_env_filter(filter)
-                .with_target(false)
-                .with_ansi(false)
-                .with_timer(LocalChronoTimer)
-                .with_writer(std::io::stderr.and(file_maker))
-                .try_init();
-            return;
-        }
+        diagnostics::init(filter);
+        return;
     }
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
@@ -1935,6 +1894,7 @@ async fn main() -> Result<()> {
             };
             record_command_log_best_effort(None, err_entry, 500, true);
         }
+        flock_store::flush_diagnostics();
         return daemon_res;
     }
 
