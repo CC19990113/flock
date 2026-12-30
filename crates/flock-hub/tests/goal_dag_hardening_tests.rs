@@ -17,6 +17,7 @@ struct Fixture {
 
 fn task(key: &str, deps: &[&str], lock: Option<&str>) -> GoalTaskInput {
     GoalTaskInput {
+        loop_config: None,
         key: key.into(),
         title: key.into(),
         instruction: format!("Check {key}"),
@@ -122,6 +123,7 @@ impl Fixture {
             &CallerIdentity::Peer(t.assignee_peer.clone()),
             &t.id,
             GoalTaskReportRequest {
+                handoff: None,
                 status,
                 summary: Some("worker result".into()),
                 question: (status == Task::NeedsInput).then(|| "Which path?".into()),
@@ -1025,6 +1027,7 @@ async fn bound_replacement_rejects_conflicts_but_allows_sessionless_renewal_and_
     let before = f.get(&d.goal.id);
     let caller = CallerIdentity::Peer(next.assignee_peer.clone());
     let req = GoalTaskReportRequest {
+        handoff: None,
         status: Task::Done,
         summary: None,
         question: None,

@@ -479,6 +479,7 @@ async fn workspace_projection_mixed_conflict_halts_batch_and_goal_verify_runs_on
         updated_at: now,
     };
     let task = flock_core::GoalTask {
+        loop_state: None,
         id: "gtask-proj-1".into(),
         goal_id: goal.id.clone(),
         key: "code".into(),
@@ -675,6 +676,7 @@ async fn needs_review_approve_applies_verifies_and_remote_verify_fail_pulls_diff
         updated_at: now,
     };
     let task = flock_core::GoalTask {
+        loop_state: None,
         id: "gtask-nr-1".into(),
         goal_id: goal.id.clone(),
         key: "impl".into(),

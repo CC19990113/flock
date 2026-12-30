@@ -49,6 +49,7 @@ flowchart LR
 ![Autonomous multi-agent collaboration ring showing glowing cybernetic birds exchanging messages across peer harnesses](./docs/assets/02-agents-calling.webp)
 
 ### 2. Deterministic Long-Running Orchestration (Goal DAG)
+- **[Goal loops](./docs/goal-loop.md)** support bounded handoffs, rotating roles and independent verification within a single task. Peer-created loops require human approval.
 - **Zero Extra Planner LLM**: Whichever peer you prompt becomes `origin_peer` and submits a `blocked_by` dependency graph; cross-goal atomic locks (`goal_locks`) serialize same-workspace mutations while running independent branches in parallel.
 - **Resilient Long Runs**: Supports nested parent/child Goals, `needs_input` human answers that resume the exact worker session, `renew_lease` extensions, and task `retry`.
 - **Human-Only Command Approval Gate**: Non-human Goals containing `verify_cmd` shell commands stop in `pending_approval` and can only be approved by a human in Desktop or CLI (including `--skip-verify` to reject commands and run tasks only), blocking peer self-approval spoofing.

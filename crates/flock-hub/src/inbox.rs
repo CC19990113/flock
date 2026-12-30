@@ -601,6 +601,21 @@ fn collect_room_messages_after(
     Ok(page)
 }
 
+/// Share progress between compact Goal views without copying reports or handoffs.
+pub(crate) fn with_loop_progress(mut value: Value, task: &flock_core::GoalTask) -> Value {
+    if let Some(run) = &task.loop_state {
+        value["loop"] = json!({
+            "phase": run.phase,
+            "completed_rounds": run.completed_rounds,
+            "max_rounds": run.round_limit(),
+            "deadline": run.deadline,
+            "stop_reason": run.stop_reason,
+            "stagnant_cycles": run.stagnant_cycles,
+        });
+    }
+    value
+}
+
 /// Serializes a compact Goal snapshot suitable for `flock_wait_inbox` wakeups and timeout diagnostics.
 pub fn compact_goal_snapshot(detail: &GoalDetail) -> Value {
     let mut pending = 0usize;
@@ -617,14 +632,14 @@ pub fn compact_goal_snapshot(detail: &GoalDetail) -> Value {
         .map(|t| {
             match t.status {
                 GoalTaskStatus::Pending => pending += 1,
-                GoalTaskStatus::Running => running += 1,
+                GoalTaskStatus::Running | GoalTaskStatus::Continue => running += 1,
                 GoalTaskStatus::Done => done += 1,
                 GoalTaskStatus::Failed => failed += 1,
                 GoalTaskStatus::NeedsReview => needs_review += 1,
                 GoalTaskStatus::NeedsInput => needs_input += 1,
                 GoalTaskStatus::Cancelled => cancelled += 1,
             }
-            json!({
+            let value = json!({
                 "id": t.id,
                 "key": t.key,
                 "title": t.title,
@@ -635,7 +650,8 @@ pub fn compact_goal_snapshot(detail: &GoalDetail) -> Value {
                 "question": t.question,
                 "verify_output": t.verify_output,
                 "updated_at": t.updated_at,
-            })
+            });
+            with_loop_progress(value, t)
         })
         .collect();
 

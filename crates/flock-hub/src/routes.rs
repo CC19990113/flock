@@ -2254,7 +2254,7 @@ pub async fn report_goal_task_with_goal(
 ) -> ApiResult<GoalDetail> {
     let task = state
         .store
-        .get_goal_task(&task_id)?
+        .get_goal_task(crate::goal::local_task_id(&task_id))?
         .ok_or_else(|| FlockError::NotFound(format!("unknown goal task '{task_id}'")))?;
     if task.goal_id != goal_id {
         return Err(FlockError::InvalidRequest(format!(

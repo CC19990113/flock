@@ -515,6 +515,8 @@ impl FlockStore {
         Self::ensure_column_exists(&conn, "goal_tasks", "workspace_path", "TEXT")?;
         Self::ensure_column_exists(&conn, "goal_tasks", "projection_json", "TEXT")?;
         Self::ensure_column_exists(&conn, "goal_tasks", "model", "TEXT")?;
+        Self::ensure_column_exists(&conn, "goal_tasks", "loop_json", "TEXT")?;
+        Self::ensure_column_exists(&conn, "federation_inbound_tasks", "loop_report_json", "TEXT")?;
         Self::ensure_column_exists(&conn, "federation_inbound_tasks", "workspace_path", "TEXT")?;
         Self::ensure_column_exists(&conn, "federation_inbound_tasks", "verify_cmd", "TEXT")?;
         Self::ensure_column_exists(&conn, "federation_room_links", "origin_token_id", "TEXT")?;

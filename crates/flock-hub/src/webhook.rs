@@ -465,6 +465,7 @@ fn build_inbound_goal_task(
     effective_model: Option<&str>,
 ) -> GoalTaskInput {
     GoalTaskInput {
+        loop_config: None,
         key,
         title,
         instruction,

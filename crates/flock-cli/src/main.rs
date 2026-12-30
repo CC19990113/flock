@@ -614,6 +614,11 @@ enum FederationTokenAction {
 
 #[derive(Subcommand)]
 enum GoalAction {
+    /// Submit a Goal DAG, including optional task loops, from a JSON file
+    Create {
+        #[arg(long)]
+        file: PathBuf,
+    },
     /// List Goal DAGs (stdout is UTF-8; Goal/room timestamps are Unix ms, session timestamps are Unix secs)
     List {
         /// Optional status filter: pending_approval | active | paused | needs_attention | completed | failed | cancelled
@@ -653,6 +658,9 @@ enum GoalAction {
     Retry {
         goal_id: String,
         task_id: String,
+        /// Optional follow-up instructions for a human-authorized loop restart
+        #[arg(long)]
+        text: Option<String>,
     },
     /// Extend lease timeout for a running task (callable by assigned worker, origin, or human)
     Renew {
@@ -662,12 +670,15 @@ enum GoalAction {
         #[arg(long)]
         secs: Option<u64>,
     },
-    /// Report worker task status (done | needs_input | failed)
+    /// Report worker task status (done | continue | needs_input | failed)
     Report {
         task_id: String,
-        /// Task outcome: done | needs_input | failed
+        /// Task outcome: done | continue | needs_input | failed
         #[arg(long)]
         status: String,
+        /// Bounded handoff to the next loop round (required for continue)
+        #[arg(long)]
+        handoff: Option<String>,
         /// Delivery summary or failure reason
         #[arg(long)]
         summary: Option<String>,
@@ -1694,6 +1705,7 @@ fn command_label(cmd: &Commands) -> String {
             SkillAction::RemoveSource { .. } => "skill remove-source".to_string(),
         },
         Commands::Goal { action } => match action {
+            GoalAction::Create { .. } => "goal create".to_string(),
             GoalAction::List { .. } => "goal list".to_string(),
             GoalAction::Get { .. } => "goal get".to_string(),
             GoalAction::Approve { .. } => "goal approve".to_string(),
@@ -2811,6 +2823,18 @@ async fn run_goal(
     json_out: bool,
 ) -> Result<()> {
     match action {
+        GoalAction::Create { file } => {
+            let mut req: flock_core::CreateGoalRequest = serde_json::from_slice(&std::fs::read(file)?)?;
+            if let Some(peer) = cli_worker_peer() {
+                req.from_peer = Some(peer);
+            }
+            let value: Value = post_json(client, &format!("{base_url}/api/v1/goals"), &req).await?;
+            print_output(&value, json_out, |v| {
+                println!("Goal {} ({})", v["goal"]["id"].as_str().unwrap_or(""),
+                    v["goal"]["status"].as_str().unwrap_or(""));
+            });
+            Ok(())
+        }
         GoalAction::List { status } => {
             let mut url = format!("{base_url}/api/v1/goals");
             if let Some(st) = status.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -2884,6 +2908,21 @@ async fn run_goal(
                         }
                         if let Some(ref vc) = t.verify_cmd {
                             println!("      verify_cmd: {vc}");
+                        }
+                        if let Some(run) = &t.loop_state {
+                            let rotation = run.config.rotation.iter().map(|s|
+                                format!("{} ({}, {})", s.peer, s.role, s.model.as_deref().unwrap_or("default"))
+                            ).collect::<Vec<_>>().join(" -> ");
+                            println!("      loop: {:?} completed={}/{} duration={}s deadline_ms={:?} stop={}",
+                                run.phase, run.completed_rounds, run.round_limit(),
+                                run.config.max_duration_secs + run.extra_seconds, run.deadline,
+                                run.stop_reason.as_deref().unwrap_or("-"));
+                            println!("      rotation: {} | fresh_session={} | stop_file={}",
+                                if rotation.is_empty() { &t.assignee_peer } else { &rotation },
+                                run.config.fresh_session, run.config.stop_file.as_deref().unwrap_or("-"));
+                            if t.verify_cmd.is_none() {
+                                println!("      verify_cmd: (none)");
+                            }
                         }
                         if let Some(ref src) = t.completion_source {
                             println!(
@@ -2971,11 +3010,11 @@ async fn run_goal(
             });
             Ok(())
         }
-        GoalAction::Retry { goal_id, task_id } => {
+        GoalAction::Retry { goal_id, task_id, text } => {
             let req = GoalControlRequest {
                 action: "retry".to_string(),
                 task_id: Some(task_id.clone()),
-                text: None,
+                text,
                 from_peer: cli_worker_peer(),
             };
             let url = format!(
@@ -3022,15 +3061,17 @@ async fn run_goal(
         GoalAction::Report {
             task_id,
             status,
+            handoff,
             summary,
             question,
             session_id,
         } => {
             let parsed_status = GoalTaskStatus::parse_str(&status).ok_or_else(|| {
-                anyhow::anyhow!("invalid --status '{status}'; expected done, needs_input, or failed")
+                anyhow::anyhow!("invalid --status '{status}'; expected done, continue, needs_input, or failed")
             })?;
             let req = GoalTaskReportRequest {
                 status: parsed_status,
+                handoff,
                 summary,
                 question,
                 session_id,

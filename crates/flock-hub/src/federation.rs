@@ -3965,6 +3965,7 @@ impl FederationManager {
         workspace_path: &str,
         prompt_text: &str,
         lease_timeout_secs: u64,
+        model: Option<String>,
         verify_cmd: Option<String>,
         projection: Option<flock_core::ProjectionRef>,
     ) -> Result<()> {
@@ -4007,6 +4008,7 @@ impl FederationManager {
             workspace_path: workspace_path.to_string(),
             prompt_text: prompt_text.to_string(),
             lease_timeout_secs,
+            model,
             verify_cmd,
             projection,
         };
@@ -4069,6 +4071,7 @@ impl FederationManager {
         task_id: &str,
         answer_text: &str,
         worker_session_id: Option<&str>,
+        model: Option<String>,
     ) -> Result<()> {
         let PeerEndpoint::Remote {
             remote_hub_id: Some(ref hid),
@@ -4092,6 +4095,7 @@ impl FederationManager {
             target_peer_id: target_rpid,
             answer_text: answer_text.to_string(),
             worker_session_id: worker_session_id.map(str::to_string),
+            model,
         };
         self.rpc_to_hub(
             state,
@@ -6796,6 +6800,19 @@ pub(crate) fn resolve_inbound_origin_node_id(
     Ok(claimed.to_string())
 }
 
+fn inbound_goal_model(peer: &PeerProfile, value: Option<&str>) -> Result<Option<String>> {
+    let model = flock_core::validate_model_override(value)?;
+    if model.is_some() && (!peer.harness_kind.supports_cli_model_override()
+        || (peer.harness_kind == HarnessKind::Antigravity
+            && peer.permissions.dispatch_preference == DispatchPreference::AppOnly))
+    {
+        return Err(FlockError::InvalidRequest(format!(
+            "target peer '{}' cannot accept a model override", peer.id
+        )));
+    }
+    Ok(model)
+}
+
 async fn handle_inbound_goal_dispatch(
     state: &Arc<HubState>,
     caller: FederationCallerContext<'_>,
@@ -6838,6 +6855,7 @@ async fn handle_inbound_goal_dispatch(
         )));
     }
 
+    let model = inbound_goal_model(&peer, req.model.as_deref())?;
     let canonical_ws_str = if let Some(ref proj_ref) = req.projection {
         if !cfg.workspace_projection_enabled {
             return Err(FlockError::PermissionDenied(
@@ -7016,6 +7034,7 @@ async fn handle_inbound_goal_dispatch(
             workspace_path: canonical_ws_str,
         },
         req.lease_timeout_secs,
+        model,
     );
 
     Ok(json!({
@@ -7079,6 +7098,7 @@ async fn handle_inbound_goal_answer(
         .ok_or_else(|| {
             FlockError::NotFound(format!("unknown peer '{}'", inbound_task.remote_peer_id))
         })?;
+    let model = inbound_goal_model(&peer, req.model.as_deref())?;
 
     let msg = ChatMessage {
         id: format!("msg-{}", Uuid::new_v4()),
@@ -7111,6 +7131,7 @@ async fn handle_inbound_goal_answer(
             req_worker_session_id: req.worker_session_id,
         },
         lease_timeout_secs,
+        model,
     );
 
     Ok(json!({ "ok": true, "task_id": req.task_id }))
@@ -7207,6 +7228,7 @@ fn spawn_inbound_goal_worker(
     msg: ChatMessage,
     turn_kind: InboundTurnKind,
     lease_timeout_secs: u64,
+    model: Option<String>,
 ) {
     let mgr = Arc::clone(&state.federation);
     let mut map = mgr
@@ -7450,7 +7472,7 @@ fn spawn_inbound_goal_worker(
             remote_delivery_id: None,
             remote_status: None,
             remote_wait_reason: None,
-            model: None,
+            model,
         };
 
         let dispatch_res: Result<(Option<String>, String)> =
@@ -7655,6 +7677,14 @@ pub async fn forward_inbound_goal_report(
     if !is_inbound_task_current(state, inbound, expected_gen) {
         return Ok(());
     }
+    if goal::remote_loop::is_loop(&inbound.task_id)
+        && matches!(req.status, GoalTaskStatus::Continue | GoalTaskStatus::Done)
+    {
+        return goal::remote_loop::report(state, inbound, req).await;
+    }
+    if req.status == GoalTaskStatus::Continue || req.handoff.is_some() {
+        return Err(FlockError::InvalidRequest("handoff requires a loop report".into()));
+    }
     let effective_sid = req
         .session_id
         .as_deref()
@@ -7799,6 +7829,19 @@ async fn finalize_inbound_goal_turn(
     }
     let trimmed_content = content.trim();
     let summary_opt = (!trimmed_content.is_empty()).then(|| content.to_string());
+
+    if goal::remote_loop::is_loop(&inbound.task_id) {
+        if let Err(error) = goal::remote_loop::finish(state, inbound, session_id).await {
+            tracing::warn!(%error, "remote loop settlement failed");
+        }
+        if is_inbound_task_current(state, inbound, expected_gen) {
+            let _ = state.store.delete_federation_inbound_task(&inbound.task_id);
+            // Projection promotion and unlock are a single holder-scoped ACK.
+            state.federation.clear_inbound_lease_timeout(&inbound.task_id);
+            state.federation.clear_claimed_inbound_answer(&inbound.task_id);
+        }
+        return;
+    }
 
     if let Some(ref cmd) = inbound.verify_cmd
         && !cmd.trim().is_empty()

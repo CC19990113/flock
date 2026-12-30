@@ -261,6 +261,23 @@ impl FlockStore {
         }
     }
 
+    pub fn release_owned_projection_lock(&self, projection_id: &str, holder: &str) -> Result<bool> {
+        self.lock_conn()?.execute(
+            "DELETE FROM workspace_projection_locks WHERE projection_id=?1 AND holder_task_id=?2",
+            params![projection_id, holder],
+        ).map(|count| count == 1).map_err(|e| FlockError::Storage(e.to_string()))
+    }
+
+    pub fn touch_projection_ack(&self, projection_id: &str, origin: &str, now: i64, expires_at: i64) -> Result<()> {
+        // Do not write a stale manifest back over a concurrent promotion.
+        self.lock_conn()?.execute(
+            "UPDATE workspace_projections SET origin_acked_at=?3, updated_at=?3, expires_at=?4
+             WHERE id=?1 AND role='worker' AND origin_node_id=?2",
+            params![projection_id, origin, now, expires_at],
+        ).map_err(|e| FlockError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
     pub fn release_projection_lock(
         &self,
         projection_id: &str,
@@ -292,6 +309,16 @@ impl FlockStore {
             params![holder_task_id],
         )
         .map_err(|e| FlockError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Bound the wait for an origin ACK without reviving an expired writer.
+    pub fn hold_loop_projection_for_ack(&self, holder: &str, now: i64) -> Result<()> {
+        self.lock_conn()?.execute(
+            "UPDATE workspace_projection_locks SET lease_until=?2
+             WHERE holder_task_id=?1 AND lease_until>?3",
+            params![holder, now.saturating_add(180_000), now],
+        ).map_err(|e| FlockError::Storage(e.to_string()))?;
         Ok(())
     }
 
@@ -419,15 +446,31 @@ impl FlockStore {
         now_ms: i64,
         expires_at: i64,
     ) -> Result<bool> {
+        self.promote_projection_for_holder(projection_id, promote_revision, now_ms, expires_at, None)
+    }
+
+    /// For loop handoffs, advance the worker revision and release its exact writer in one transaction.
+    pub fn promote_projection_for_holder(
+        &self,
+        projection_id: &str,
+        promote_revision: &str,
+        now_ms: i64,
+        expires_at: i64,
+        holder: Option<&str>,
+    ) -> Result<bool> {
         let mut conn = self.lock_conn()?;
         let tx = conn
-            .transaction()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| FlockError::Storage(e.to_string()))?;
         let row: Option<(Option<String>, Option<String>)> = tx
             .query_row(
                 "SELECT candidate_revision, candidate_manifest_json
-                 FROM workspace_projections WHERE id = ?1 AND role = 'worker'",
-                params![projection_id],
+                 FROM workspace_projections WHERE id = ?1 AND role = 'worker'
+                 AND (?2 IS NOT NULL OR NOT EXISTS (
+                     SELECT 1 FROM workspace_projection_locks
+                     WHERE projection_id=?1 AND lease_until>?3 AND holder_task_id GLOB '*-attempt-*-loop'
+                 ))",
+                params![projection_id, holder, now_ms],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
@@ -437,6 +480,16 @@ impl FlockStore {
         };
         if cand_rev != promote_revision {
             return Ok(false);
+        }
+        if let Some(id) = holder {
+            let released = tx.execute(
+                "DELETE FROM workspace_projection_locks
+                 WHERE projection_id=?1 AND holder_task_id=?2 AND lease_until>?3",
+                params![projection_id, id, now_ms],
+            ).map_err(|e| FlockError::Storage(e.to_string()))?;
+            if released != 1 {
+                return Ok(false);
+            }
         }
         tx.execute(
             "UPDATE workspace_projections

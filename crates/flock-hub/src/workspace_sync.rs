@@ -835,7 +835,7 @@ pub async fn handle_worker_ack(
         "workspace_ack",
     )?;
     let proj_id = validate_safe_id(projection_id, "projection_id")?;
-    let mut rec = state
+    let rec = state
         .store
         .get_workspace_projection(&proj_id)?
         .ok_or_else(|| FlockError::NotFound(format!("unknown projection '{proj_id}'")))?;
@@ -847,31 +847,36 @@ pub async fn handle_worker_ack(
 
     // Promote candidate revision to base/head when origin finished applying so round-2 seeds/tasks match CAS.
     let mut promoted = false;
+    let loop_holder = req.holder_task_id.as_deref()
+        .filter(|id| crate::goal::remote_loop::is_loop(id));
+    if loop_holder.is_some() && (!req.release_lock || req.promote_revision.is_none()) {
+        return Err(FlockError::InvalidRequest("loop ACK must promote and release together".into()));
+    }
     if let Some(ref promote_rev) = req.promote_revision {
         let safe_rev = validate_revision_id(promote_rev)?;
         promoted = state
             .store
-            .promote_worker_projection_candidate_cas(&proj_id, &safe_rev, now, expires_at)?;
+            .promote_projection_for_holder(&proj_id, &safe_rev, now, expires_at, loop_holder)?;
+        if loop_holder.is_some() && !promoted {
+            return Err(FlockError::InvalidRequest("loop projection writer or revision changed".into()));
+        }
     }
     if !promoted {
-        rec.origin_acked_at = Some(now);
-        rec.expires_at = Some(expires_at);
-        rec.updated_at = now;
-        state.store.upsert_workspace_projection(&rec)?;
+        state.store.touch_projection_ack(&proj_id, &origin_node_id, now, expires_at)?;
     }
 
     // NEVER drop an unrelated task's lock — only release when explicit holder_task_id matches.
-    if req.release_lock
+    let mut lock_released = promoted && loop_holder.is_some();
+    if !lock_released && req.release_lock
         && let Some(ref holder) = req.holder_task_id
     {
-        let _ = state
-            .store
-            .release_projection_lock(&proj_id, Some(holder.as_str()));
+        lock_released = state.store.release_owned_projection_lock(&proj_id, holder)?;
     }
 
     Ok(json!({
         "ok": true,
         "projection_id": proj_id,
+        "lock_released": lock_released,
         "promoted": promoted,
         "expires_at": expires_at,
     }))
@@ -1565,25 +1570,23 @@ pub async fn pull_candidate_for_projection(
     Ok((rec, cand))
 }
 
-async fn notify_worker_promote_revision(
+pub(crate) async fn notify_worker_promote_revision(
     state: &Arc<HubState>,
     rec: &WorkspaceProjectionRecord,
     promoted_rev: &str,
-) {
-    let Some(hub_id) = rec.peer_hub_id.as_deref() else {
-        return;
-    };
-    let Ok(hub) = resolve_hub(state, hub_id) else {
-        return;
-    };
+    holder: Option<&str>,
+) -> Result<()> {
+    let hub_id = rec.peer_hub_id.as_deref()
+        .ok_or_else(|| FlockError::InvalidRequest("projection missing peer_hub_id".into()))?;
+    let hub = resolve_hub(state, hub_id)?;
     let ack_req = ProjectionAckRequest {
         revision: Some(promoted_rev.to_string()),
         promote_revision: Some(promoted_rev.to_string()),
-        holder_task_id: None,
-        release_lock: false,
+        holder_task_id: holder.map(str::to_string),
+        release_lock: holder.is_some(),
     };
     let use_http = use_http_transport(state, &hub).await;
-    let _ = if use_http {
+    let ack = if use_http {
         state
             .federation
             .http_post_hub(
@@ -1606,7 +1609,11 @@ async fn notify_worker_promote_revision(
                 Duration::from_secs(15),
             )
             .await
-    };
+    }?;
+    if holder.is_some() && (ack["promoted"] != true || ack["lock_released"] != true) {
+        return Err(FlockError::InvalidRequest("projection promotion or writer release not confirmed".into()));
+    }
+    Ok(())
 }
 
 pub fn compute_origin_apply_preview(
@@ -1710,7 +1717,7 @@ pub async fn apply_origin_candidate_and_promote(
     if result.applied
         && let Ok(Some(rec)) = state.store.get_workspace_projection(projection_id)
     {
-        notify_worker_promote_revision(state, &rec, &result.revision).await;
+        let _ = notify_worker_promote_revision(state, &rec, &result.revision, None).await;
     }
     Ok(result)
 }
