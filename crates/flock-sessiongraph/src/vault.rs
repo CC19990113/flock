@@ -96,6 +96,65 @@ impl MemoryType {
     }
 }
 
+/// Stable secondary pass for a constrained startup context. A transport
+/// decides whether the entire note fits, including its own framing costs.
+pub fn adaptive_context_rank(
+    scope: &str,
+    kind: &str,
+    stale: bool,
+    fits: impl FnOnce() -> bool,
+) -> u8 {
+    if scope == "workspace" && matches!(kind, "project" | "feedback") && !stale {
+        u8::from(!fits())
+    } else {
+        2
+    }
+}
+
+/// The Memory sidecar must account for the same escaping, IDs and framing
+/// as the Hub before discarding any notes at the MCP count limit.
+pub struct McpContextNote<'a> {
+    pub id: &'a str,
+    pub scope: &'a str,
+    pub kind: &'a str,
+    pub title: &'a str,
+    pub content: &'a str,
+}
+
+impl McpContextNote<'_> {
+    pub fn append_to(&self, context: &mut String, budget: usize) {
+        context.push_str(&format!("[{}/{}] ", self.scope, self.kind));
+        if !self.title.is_empty() {
+            context.extend(self.title.chars().take(budget));
+            context.push_str(": ");
+        }
+        context.extend(self.content.chars().take(budget.saturating_add(1)));
+    }
+
+    pub fn fits(&self, budget: usize, more: bool) -> bool {
+        if self.content.len() > budget || self.title.len() > budget {
+            return false;
+        }
+        let mut context = String::new();
+        self.append_to(&mut context, budget);
+        let mut value = serde_json::json!({
+            "context": context, "noteIds": [self.id], "tokens": 0, "truncated": more
+        });
+        measure_mcp_context(&mut value).is_ok_and(|size| size <= budget)
+    }
+}
+
+/// Count the digits of the byte count itself in the pretty-printed envelope.
+pub fn measure_mcp_context(value: &mut serde_json::Value) -> serde_json::Result<usize> {
+    loop {
+        let bytes = serde_json::to_vec_pretty(value)?.len();
+        if value["tokens"] == bytes {
+            return Ok(bytes);
+        }
+        value["tokens"] = serde_json::json!(bytes);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryMetadata {
     pub id: String,

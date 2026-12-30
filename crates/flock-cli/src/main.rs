@@ -810,6 +810,9 @@ enum SessiongraphAction {
         /// Token budget sent as max_tokens to the daemon
         #[arg(long, visible_alias = "max-tokens")]
         budget_tokens: Option<usize>,
+        /// Prioritize workspace decisions and corrections when space is limited.
+        #[arg(long)]
+        adaptive: bool,
     },
 }
 
@@ -6317,12 +6320,16 @@ fn sessiongraph_request(
         Some(Context {
             workspace,
             budget_tokens,
+            adaptive,
         }) => {
             let mut req = client
                 .get(format!("{root}/context"))
                 .query(&[("workspace", workspace)]);
             if let Some(tokens) = budget_tokens {
                 req = req.query(&[("max_tokens", tokens)]);
+            }
+            if *adaptive {
+                req = req.query(&[("adaptive", true)]);
             }
             req
         }
@@ -8136,6 +8143,8 @@ mod tests {
 
     #[test]
     fn sessiongraph_context_budget_aliases_and_unmodified_json() {
+        let adaptive = sg_request(&["context", "--workspace", "repo", "--adaptive"], "").unwrap();
+        assert_eq!(adaptive.url().query(), Some("workspace=repo&adaptive=true"));
         let value =
             json!({"context":"一二三四五六", "tokens":18, "note_ids":["n1"], "truncated":false});
         for flag in ["--max-tokens", "--budget-tokens"] {

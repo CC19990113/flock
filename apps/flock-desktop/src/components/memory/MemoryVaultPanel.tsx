@@ -1,6 +1,8 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { BookOpen, Plus, RefreshCw, Sparkles } from "lucide-react";
 import { api, ApiError, createVaultApi } from "../../api";
+import { LearningReview } from "./LearningReview";
+import { ConflictReview } from "./ConflictReview";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -33,6 +35,7 @@ type RecallCard = { title?: string; digest: string; source?: string; sessionId?:
 type Client = (url: string, init: RequestInit) => Promise<Response>;
 type Lang = "en" | "zh";
 export interface MemoryVaultPanelProps {
+  localWorkspaces?: readonly string[];
   client?: Client;
   online?: boolean;
   lang?: Lang;
@@ -526,6 +529,7 @@ function asError(error: unknown) {
 }
 
 export function MemoryVaultPanel({
+  localWorkspaces = [],
   client,
   online = true,
   lang = "en",
@@ -554,6 +558,7 @@ export function MemoryVaultPanel({
   const [deleteTarget, setDeleteTarget] = useState<MemoryVaultNote>();
   const [dryRun, setDryRun] = useState(true);
   const [pending, setPending] = useState<Action>();
+  const [learning, setLearning] = useState(false);
   const restoreAction = useRef<"new" | "edit" | "delete" | "list" | null>(null);
   const writing = useRef<AbortController | null>(null);
 
@@ -610,7 +615,7 @@ export function MemoryVaultPanel({
   const confirm = !!deleteTarget && deleteTarget === selected;
   const originalId = draft?.original && noteId(draft.original);
   const latest = originalId && notes.find(note => noteId(note) === originalId);
-  const busy = !online || loading || !!pending;
+  const busy = !online || loading || !!pending || learning;
   const scoped = filteredOnly && (scope !== "all" || kind !== "all");
   const conflict = error?.status === 409 || error?.status === 412;
   const offline = error && [0, 404, 503, 504].includes(error.status);
@@ -762,7 +767,7 @@ export function MemoryVaultPanel({
   }
 
   const heading = zh ? "Markdown 记忆库" : "Markdown Memory Vault";
-  const locked = !!draft || !!pending;
+  const locked = !!draft || !!pending || learning;
   return (
     <section
       className="flex h-full min-h-0 flex-col gap-4 overflow-y-auto rounded-xl border border-border bg-card p-4 shadow-xs sm:p-5"
@@ -797,6 +802,25 @@ export function MemoryVaultPanel({
         )}
       </header>
 
+      {online && !offline && (
+        <LearningReview
+          zh={zh}
+          disabled={!snapshot || busy || !!draft || conflict || confirm}
+          workspaces={localWorkspaces}
+          learn={vault.vaultLearn}
+          setBusy={setLearning}
+          onPublish={reload}
+        />
+      )}
+      {online && !offline && (
+        <ConflictReview
+          zh={zh}
+          disabled={!snapshot || busy || !!draft || conflict || confirm}
+          review={vault.vaultConflicts}
+          setBusy={setLearning}
+          onChange={reload}
+        />
+      )}
       {filterWarning && (
         <div
           className="rounded-lg bg-amber-500/12 px-3 py-2 text-xs text-amber-800 dark:bg-amber-400/18 dark:text-amber-200"

@@ -489,6 +489,15 @@ pub async fn context_get(
     proxy_route(state, Method::GET, uri, headers, None).await
 }
 
+async fn review(
+    State(state): State<Arc<HubState>>,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    proxy_route(state, Method::POST, uri, headers, Some(body)).await
+}
+
 pub async fn maintenance(
     State(state): State<Arc<HubState>>,
     uri: Uri,
@@ -508,6 +517,8 @@ pub fn memory_v2_read_router() -> Router<Arc<HubState>> {
 /// Merge before applying require_admin_middleware, including for dry runs.
 pub fn memory_v2_write_router() -> Router<Arc<HubState>> {
     Router::new()
+        .route("/api/v1/sessiongraph/learning", post(review))
+        .route("/api/v1/sessiongraph/conflicts", post(review))
         .route("/api/v1/sessiongraph/vault", post(vault_upsert))
         .route("/api/v1/sessiongraph/vault/{id}", delete(vault_delete))
         .route(
@@ -579,6 +590,8 @@ mod tests {
         for (method, uri, body) in [
             ("GET", "/api/v1/sessiongraph/vault", Body::empty()),
             ("GET", "/api/v1/sessiongraph/context", Body::empty()),
+            ("POST", "/api/v1/sessiongraph/learning", Body::from("{}")),
+            ("POST", "/api/v1/sessiongraph/conflicts", Body::from("{}")),
             (
                 "POST",
                 "/api/v1/sessiongraph/vault",
@@ -641,6 +654,19 @@ mod tests {
         )
         .await;
         assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+        for endpoint in ["learning", "conflicts"] {
+            let preview = Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/sessiongraph/{endpoint}"))
+                .extension(AuthRole::Peer)
+                .body(Body::from("{}"))
+                .unwrap();
+            assert_eq!(
+                oneshot(app.clone(), preview).await.status(),
+                StatusCode::FORBIDDEN
+            );
+        }
 
         // Read route reaches the proxy layer and returns 503 (module_required), not 403.
         let res = oneshot(
