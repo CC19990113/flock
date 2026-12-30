@@ -27,7 +27,7 @@ export function FlywheelDiagram({ locale }: { locale: 'zh' | 'en' }) {
       desc: isEn
         ? 'Messages sent to busy peers queue safely and flush only when the target session settles into idle.'
         : '目标会话忙碌时安全进入防抖队列，等待空闲后再精准投递不打断思考。',
-      code: 'flock_send({ targets: [{ peer_id: "dsh", session_strategy: { kind: "existing", session_id } }] })',
+      code: 'flock_send({ targets: [{ peer_id: "dsh", session_strategy: { kind: "existing", session_id: "<id>" } }], content: "Review tests" })',
       href: `${base}/tools/messaging-and-rooms/`,
     },
     {
@@ -37,7 +37,7 @@ export function FlywheelDiagram({ locale }: { locale: 'zh' | 'en' }) {
       desc: isEn
         ? 'Run flat DAG tasks with blocked_by, lock_key, verify_cmd, isolated CoW worktrees, and cross-machine peers.'
         : '扁平 DAG 支持依赖、互斥锁、验证命令门禁、CoW 独立工作区与跨机联邦节点。',
-      code: 'flock_goal({ operation: "create", tasks: [{ key: "api", assignee_peer: "win:claude" }] })',
+      code: 'flock_goal({ operation: "get", goal_id: "<id>", compact: true })',
       href: `${base}/tools/goal-dag/`,
     },
     {
@@ -47,7 +47,7 @@ export function FlywheelDiagram({ locale }: { locale: 'zh' | 'en' }) {
       desc: isEn
         ? 'Progressive L1–L4 recall across 11 sources synced bidirectionally with Markdown Vault notes.'
         : '跨 11 大源执行 L1–L4 渐进披露检索，并与 Markdown Vault 双向同步。',
-      code: 'flock_memory({ operation: "recall", query: "migration v7", limit: 6 })',
+      code: 'flock_memory({ action: "context" })',
       href: `${base}/memory/sessiongraph-v7/`,
     },
   ];
@@ -75,12 +75,13 @@ export function FlywheelDiagram({ locale }: { locale: 'zh' | 'en' }) {
           <button
             key={s.num}
             type="button"
+            aria-pressed={i === idx}
             onClick={() => setIdx(i)}
             onMouseEnter={() => setIdx(i)}
             className={`fb-stage-btn${i === idx ? ' is-active' : ''}`}
           >
             <span style={{ font: '700 11px/1 var(--mono)', color: 'var(--accent)' }}>{s.num}</span>
-            <strong style={{ fontSize: 15 }}>{s.title}</strong>
+            <strong>{s.title}</strong>
             <small style={{ fontSize: 12.5, color: 'var(--ink-3)' }}>{s.sub}</small>
           </button>
         ))}

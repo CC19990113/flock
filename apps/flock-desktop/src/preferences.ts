@@ -1,4 +1,5 @@
 import { isTauriEnv } from "./api";
+import { variables } from "./styles/defaults.json";
 
 export type ThemeMode = "system" | "light" | "dark";
 export type ThemeTransitionOrigin = { x: number; y: number };
@@ -40,8 +41,7 @@ export const DEFAULT_PREFERENCES: AppPreferences = {
 };
 
 export const FONT_FAMILY_STACKS: Record<FontFamilyId, string> = {
-  system:
-    '-apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Segoe UI", Roboto, Helvetica, Arial, sans-serif',
+  system: variables["--font-sans"],
   humanist:
     '"Avenir Next", "PingFang SC", "Hiragino Sans GB", "Helvetica Neue", "Segoe UI", sans-serif',
   serif:
@@ -51,8 +51,7 @@ export const FONT_FAMILY_STACKS: Record<FontFamilyId, string> = {
 };
 
 export const MONO_FAMILY_STACKS: Record<MonoFamilyId, string> = {
-  sf_mono:
-    '"SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+  sf_mono: variables["--font-mono"],
   jetbrains:
     '"JetBrains Mono", "SF Mono", ui-monospace, Menlo, Monaco, Consolas, monospace',
   fira:
@@ -62,7 +61,7 @@ export const MONO_FAMILY_STACKS: Record<MonoFamilyId, string> = {
 
 export const FONT_SIZE_PX: Record<FontSizeId, number> = {
   sm: 12,
-  md: 13,
+  md: Number.parseFloat(variables["--font-size-base"]),
   lg: 14,
   xl: 15,
 };
@@ -177,7 +176,8 @@ export function applyPreferencesToDocument(
     root.style.colorScheme = resolvedTheme;
     root.style.setProperty("--font-sans", FONT_FAMILY_STACKS[prefs.fontFamily]);
     root.style.setProperty("--font-mono", MONO_FAMILY_STACKS[prefs.monoFamily]);
-    root.style.setProperty("--font-size-base", `${FONT_SIZE_PX[prefs.fontSize]}px`);
+    const size = prefs.fontSize === "md" ? variables["--font-size-base"] : `${FONT_SIZE_PX[prefs.fontSize]}px`;
+    root.style.setProperty("--font-size-base", size);
     root.lang = resolvedLocale;
     document.title =
       resolvedLocale === "zh-CN"

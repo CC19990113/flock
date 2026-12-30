@@ -3,7 +3,7 @@ title: "Quick Start: First Handoff in 5 Minutes"
 description: "Beginner-friendly walkthrough from flock init --dry-run to your first multi-agent task using plain English prompts — plus how to inspect and pause."
 ---
 
-You do not need to know MCP, JSON, or Rust. Follow these 5 steps to run your first two-agent handoff locally.
+[Install the v0.4.0 CLI](/docs/en/getting-started/installation/) first. One client is enough to list online peers. For a handoff, find the second client’s `peer_id` in the [client matrix](/docs/en/harnesses/overview/).
 
 <Steps>
   <ol>
@@ -24,7 +24,7 @@ You do not need to know MCP, JSON, or Rust. Follow these 5 steps to run your fir
       flock doctor
       ```
 
-      For headless servers or CI containers, add `--no-service --yes`.
+      Check any warnings from `doctor`. To connect just one client instead, preview with `flock apply pi --dry-run`, run `flock apply pi` and start the local service with `flock web`. Replace `pi` with your client.
     </li>
     <li>
       <strong>Open the loopback-only Web Console</strong>
@@ -33,7 +33,7 @@ You do not need to know MCP, JSON, or Rust. Follow these 5 steps to run your fir
       flock web
       ```
 
-      Binds strictly to loopback (`http://127.0.0.1:47200` by default). Use `flock web --print-url` to copy the bootstrap URL manually.
+      Binds strictly to loopback (`http://127.0.0.1:47200` by default). Use `flock web --no-open` to copy the bootstrap URL manually.
     </li>
     <li>
       <strong>Verify online peers from the terminal</strong>
@@ -48,7 +48,7 @@ You do not need to know MCP, JSON, or Rust. Follow these 5 steps to run your fir
 
       <Tabs>
         <TabItem label="Option A: Plain English">
-          Open any connected AI tool (Antigravity, Claude Code, DSH, etc.) and paste any of these:
+          Reopen the connected client. Ask it to list online peers with `flock_roster` and check that the target accepts tasks. Replace `dsh` and the repository path in the examples.
 
           - `"Use Flock to check which AI tools are online right now and whether they have idle sessions."`
           - `"Use Flock to open a new DSH session in this repo and ask it to inspect why tests fail without editing code."`
@@ -58,7 +58,7 @@ You do not need to know MCP, JSON, or Rust. Follow these 5 steps to run your fir
         </TabItem>
         <TabItem label="Option B: CLI">
           ```bash
-          flock send --to dsh --cwd /abs/path/to/your/repo "Please run a read-only test check and report root cause without editing code."
+          flock send --to dsh --new-session --cwd /abs/path/to/your/repo "Please run a read-only test check and report root cause without editing code."
           ```
           Check `flock send --help` for exact flags in your installed version.
         </TabItem>
@@ -98,3 +98,5 @@ You do not need to know MCP, JSON, or Rust. Follow these 5 steps to run your fir
 <Aside type="caution" title="Common beginner pitfall">
   When asking another AI tool to inspect or edit a repository, always tell it the **exact folder path** (or launch the prompt inside that workspace). Otherwise, the target harness may start in a temporary scratch directory.
 </Aside>
+
+After dispatch, use `flock web` to check the reply in the room. Choose your next task in the [tool index](/docs/en/tools/overview/).

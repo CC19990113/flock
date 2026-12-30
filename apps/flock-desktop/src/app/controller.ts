@@ -10,6 +10,7 @@ import { rows } from "../runtime/decode";
 import { bindNavigation, getScopeId, subscribeScope } from "../runtime/scope";
 import { createGoalSync } from "../goalSync";
 import { createCommandLogQueue } from "../runtime/commandLogs";
+import { reportFailure } from "../runtime/diagnostics";
 import { useHubEvents } from "./useHubEvents";
 import { createDeliveryLock, createRoomStore } from "../features/rooms";
 import { mergeRuns, sortSchedules } from "../features/schedules/model";
@@ -270,8 +271,8 @@ export function useDesktopController(scopeId: number) {
       if (avatars) {
         setPeerAvatars(avatars);
       }
-    } catch {
-      // Ignore outside Tauri
+    } catch (error) {
+      reportFailure("invoke", error);
     }
   }, []);
 

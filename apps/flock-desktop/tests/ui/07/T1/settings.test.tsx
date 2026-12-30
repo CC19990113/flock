@@ -17,6 +17,19 @@ function renderPage(props: ComponentProps<typeof SettingsPage> = {}) {
   );
 }
 
+test("both desktop settings entries expose the local database without web controls", () => {
+  const legacy = (inDesktop: boolean) => renderToStaticMarkup(
+    <PreferencesProvider><SettingsView inDesktop={inDesktop} /></PreferencesProvider>
+  );
+  for (const page of [renderPage(), legacy(true)]) {
+    expect(page).toContain('aria-labelledby="settings-database-title"');
+    expect(page).toContain("flock.db");
+  }
+  for (const page of [renderPage({ inDesktop: false }), legacy(false)]) {
+    expect(page).not.toContain("settings-database-title");
+  }
+});
+
 test("formats update sizes without losing the zero or unknown state", () => {
   expect(formatUpdateBytes()).toBe("");
   expect(formatUpdateBytes(0)).toBe("");
@@ -124,4 +137,16 @@ test("legacy settings entry stays inside the shell landmark", () => {
   expect((html.match(/<main\b/g) ?? [])).toHaveLength(1);
   expect(html).toContain("overflow-y-auto");
   expect(renderPage()).not.toMatch(/<main\b/);
+});
+
+test("both settings pages expose the same localized style editor", () => {
+  for (const [locale, title] of [["en", "Custom styles"], ["zh-CN", "自定义样式"]]) {
+    vi.stubGlobal("window", {
+      localStorage: { getItem: (key: string) => key === PREFERENCES_STORAGE_KEY ? JSON.stringify({ locale }) : null },
+    });
+    for (const html of [renderPage(), renderToStaticMarkup(<PreferencesProvider><SettingsView /></PreferencesProvider>)]) {
+      expect(html.includes(title)).toBe(true);
+      expect(html.includes("JSON")).toBe(true);
+    }
+  }
 });

@@ -6,6 +6,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::time::Duration;
 
+use flock_store::LogLevel;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -16,6 +17,8 @@ use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent, Wry};
 use tauri_plugin_notification::NotificationExt;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
+mod database;
+mod diagnostics;
 mod updater;
 
 use updater::probe_daemon;
@@ -428,11 +431,8 @@ impl DaemonChild {
         let Some(child) = state.child.as_mut() else {
             return Ok(None);
         };
-        if child
-            .try_wait()
-            .map_err(|_| DaemonStartError::WaitFailed)?
-            .is_some()
-        {
+        if let Some(status) = child.try_wait().map_err(|_| DaemonStartError::WaitFailed)? {
+            diagnostics::exited(child, status);
             state.child = None;
             return Ok(None);
         }
@@ -459,18 +459,26 @@ impl DaemonChild {
             return Err(Exiting);
         }
         if let Some(child) = &mut state.child {
-            if child.try_wait().map_err(|_| WaitFailed)?.is_none() {
+            let Some(status) = child.try_wait().map_err(|_| WaitFailed)? else {
                 return Err(Busy);
-            }
+            };
+            diagnostics::exited(child, status);
             state.child = None;
         }
         // A failed probe alone does not establish that the port is idle.
-        drop(TcpListener::bind(addr).map_err(|_| PortInUse)?);
-        let child = cmd.spawn().map_err(|err| match err.kind() {
-            io::ErrorKind::NotFound => MissingBinary,
-            _ => SpawnFailed,
+        drop(TcpListener::bind(addr).map_err(|_| {
+            diagnostics::native(LogLevel::Error, "flockd", "port in use");
+            PortInUse
+        })?);
+        let child = cmd.spawn().map_err(|err| {
+            diagnostics::native(LogLevel::Error, "flockd", &format!("spawn failed ({:?})", err.kind()));
+            match err.kind() {
+                io::ErrorKind::NotFound => MissingBinary,
+                _ => SpawnFailed,
+            }
         })?;
         let pid = child.id();
+        diagnostics::process(pid, LogLevel::Info, "spawned");
         state.child = Some(child);
         Ok(pid)
     }
@@ -502,9 +510,11 @@ impl DaemonChild {
         };
         // Keep ownership serialized until the bounded wait finishes. Otherwise
         // exit can race timeout recovery and leave before the child is reaped.
-        if matches!(child.try_wait(), Ok(Some(_))) {
+        if let Ok(Some(status)) = child.try_wait() {
+            diagnostics::exited(&child, status);
             return;
         }
+        diagnostics::process(child.id(), LogLevel::Info, "stop requested");
         #[cfg(unix)]
         {
             // An unreaped child retains its PID. Never signal a PID from HTTP.
@@ -522,6 +532,7 @@ impl DaemonChild {
         if !wait_for_exit(&mut child, Duration::from_millis(750)) {
             // Retain the original handle so a later cleanup can retry.
             state.child = Some(child);
+            diagnostics::native(LogLevel::Error, "flockd", "exit timed out");
             eprintln!("Flock daemon exit timed out");
         }
     }
@@ -531,7 +542,10 @@ fn wait_for_exit(child: &mut Child, timeout: Duration) -> bool {
     let deadline = std::time::Instant::now() + timeout;
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => return true,
+            Ok(Some(status)) => {
+                diagnostics::exited(child, status);
+                return true;
+            }
             Ok(None) if std::time::Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(25));
             }
@@ -3315,6 +3329,14 @@ fn daemon_command(bin: &Path, addr: SocketAddr, home: &Path) -> Command {
         .env("FLOCK_ADDR", addr.to_string())
         .env("FLOCK_HOME", home)
         .stdin(Stdio::null());
+    // Preserve the distinction between a user override and the profile
+    // default on first Windows boot. The CLI resolves the same profile path.
+    #[cfg(windows)]
+    if std::env::var_os("FLOCK_HOME").is_none_or(|s| s.to_string_lossy().trim().is_empty())
+        && user_home_dir_fallback().is_some_and(|p| p.join(".config").join("flock") == home)
+    {
+        cmd.env_remove("FLOCK_HOME");
+    }
     cmd
 }
 
@@ -3397,14 +3419,18 @@ async fn check_owned_daemon(
     })
     .await
     .unwrap_or(Err(Timeout));
-    if ready.is_err() {
+    if let Err(error) = &ready {
+        diagnostics::process(pid, LogLevel::Error, &format!("startup failed ({error:?})"));
         state.stop_owned_async(pid).await;
+    } else {
+        diagnostics::process(pid, LogLevel::Info, "ready");
     }
     ready
 }
 
 async fn ensure_daemon_running(app: AppHandle) {
     let (Ok(addr), Ok(client)) = (daemon_addr(), daemon_client(Duration::from_secs(3))) else {
+        diagnostics::native(LogLevel::Error, "flockd", "invalid address or client initialization failed");
         return;
     };
     let state = app.state::<DaemonChild>();
@@ -3412,6 +3438,7 @@ async fn ensure_daemon_running(app: AppHandle) {
         return;
     }
     let Some(bin) = resolve_flock_binary() else {
+        diagnostics::native(LogLevel::Error, "flockd", "daemon executable unavailable");
         return;
     };
     #[cfg(windows)]
@@ -3846,12 +3873,18 @@ pub fn run() {
             return;
         }
     };
+    diagnostics::init();
     let wake = instance.wake.clone();
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
         .manage(DaemonChild::default())
         .invoke_handler(main_only(tauri::generate_handler![
             get_daemon_urls,
+            database::database_location,
+            database::choose_database_directory,
+            diagnostics::local_timeline,
+            diagnostics::clear_local_diagnostics,
+            diagnostics::report_frontend,
             get_peer_avatars,
             hide_to_tray,
             open_in_harness,
@@ -3996,6 +4029,8 @@ pub fn run() {
         })
         .build(tauri::generate_context!());
     let Ok(app) = app else {
+        diagnostics::native(LogLevel::Error, "desktop", "initialization failed");
+        flock_store::flush_diagnostics();
         eprintln!("Cannot initialize Flock Desktop");
         return;
     };
@@ -4004,6 +4039,8 @@ pub fn run() {
     app.run(move |app_handle, event| match event {
         RunEvent::Exit => {
             app_handle.state::<DaemonChild>().shutdown();
+            diagnostics::native(LogLevel::Info, "desktop", "exiting");
+            flock_store::flush_diagnostics();
             instance.take();
         }
         #[cfg(target_os = "macos")]

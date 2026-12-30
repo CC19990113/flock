@@ -35,6 +35,7 @@ class Host extends EventTarget {
     if (this.children.includes(node)) this.removeChild(node);
     this.children.splice(before ? this.children.indexOf(before) : this.children.length, 0, node);
   }
+  get options() { return this.children; }
   get scrollTop() { return this.top; }
   set scrollTop(top: number) {
     const height = parseFloat(this.children[0]?.style.height ?? "0") || 0;
@@ -249,4 +250,25 @@ test("an offscreen selection does not steal the reading anchor during a tab chan
   expect(list().scrollTop).toBe(top + 2 * 76);
   expect(list().getAttribute("aria-activedescendant")).toBe("log-row-log-1");
   expect(ids()).toEqual(windowBefore);
+});
+
+test("timeline keeps command selection and old pages when switching views", async () => {
+  const { api } = await import("../../../../src/api");
+  const { oldest, button, press, list, getCommandLogs } = setup(600);
+  const entry = {
+    seq: 6, id: "exit", timestamp_ms: 100, source: "process", component: "module",
+    level: "ERROR", pid: 123, message: "child exited", exit_code: 7, error: null, correlation: null,
+  };
+  const read = vi.spyOn(api, "getTimeline").mockResolvedValue({
+    cursor: 6, generation: 1, has_more: false, entries: [entry],
+  });
+  await oldest();
+  const before = list().scrollTop;
+  await press(button("Timeline"));
+  expect(read).toHaveBeenCalledTimes(1);
+  expect(list().text()).toContain("child exited");
+  await press(button(t.tabCommands));
+  expect(list().getAttribute("aria-activedescendant")).toBe("log-row-log-1");
+  expect(list().scrollTop).toBe(before);
+  expect(getCommandLogs).toHaveBeenCalledTimes(3);
 });

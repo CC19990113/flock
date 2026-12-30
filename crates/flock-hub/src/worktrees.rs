@@ -14,13 +14,18 @@ use flock_core::{
     WorktreeMergeRequest, WorktreeMergeResult, WorktreeRecord, WorktreeStatusView, now_unix_ms,
     now_unix_secs, strip_windows_verbatim_prefix,
 };
+use futures_util::{
+    FutureExt, StreamExt,
+    future::{BoxFuture, WeakShared},
+    stream,
+};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     path::{Path as FsPath, PathBuf},
     process::Command,
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 #[derive(Debug, Default, Deserialize)]
@@ -227,21 +232,29 @@ where
     })
 }
 
+fn inspect_request(record: &WorktreeRecord, summary: bool) -> Value {
+    json!({
+        "path":record.path, "base_ref":record.base_ref,
+        "summary":summary, "expected_managed_id":record.id,
+        "expected_repo_root":record.repo_root, "expected_branch":record.branch,
+    })
+}
+
 async fn inspect_checkout(
     state: &Arc<HubState>,
     record: &WorktreeRecord,
     summary: bool,
 ) -> std::result::Result<SidecarWorktreeInspect, SidecarCallError> {
-    let inspect: SidecarWorktreeInspect = sidecar_post_raw(
-        state,
-        "/worktrees/inspect",
-        &json!({
-            "path":record.path, "base_ref":record.base_ref,
-            "summary":summary, "expected_managed_id":record.id,
-            "expected_repo_root":record.repo_root, "expected_branch":record.branch,
-        }),
-    )
-    .await?;
+    inspect_with_request(state, record, &inspect_request(record, summary)).await
+}
+
+async fn inspect_with_request(
+    state: &Arc<HubState>,
+    record: &WorktreeRecord,
+    request: &Value,
+) -> std::result::Result<SidecarWorktreeInspect, SidecarCallError> {
+    let inspect: SidecarWorktreeInspect =
+        sidecar_post_raw(state, "/worktrees/inspect", request).await?;
     if inspect.exists
         && (inspect.current_branch.as_ref() != Some(&record.branch)
             || inspect.head_oid.as_deref().is_none_or(str::is_empty))
@@ -872,27 +885,112 @@ pub(crate) async fn inspect_record_status(
     }
 }
 
+// Only list readers may share a pending check. Key by the full sidecar
+// request so a different checkout identity or merge base gets a fresh check.
+type ListCheck = BoxFuture<'static, SidecarWorktreeInspect>;
+
+#[derive(Default)]
+pub(crate) struct ListInspections {
+    pending: Mutex<HashMap<Value, WeakShared<ListCheck>>>,
+}
+
+struct PendingInspection<'a> {
+    checks: &'a ListInspections,
+    request: &'a Value,
+}
+
+impl Drop for PendingInspection<'_> {
+    fn drop(&mut self) {
+        let mut pending = self
+            .checks
+            .pending
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        // An older reader must not remove a newer check for the same key.
+        if pending
+            .get(self.request)
+            .and_then(WeakShared::upgrade)
+            .is_none()
+        {
+            pending.remove(self.request);
+        }
+    }
+}
+
+impl ListInspections {
+    async fn run(
+        &self,
+        request: &Value,
+        check: impl Future<Output = SidecarWorktreeInspect> + Send + 'static,
+    ) -> SidecarWorktreeInspect {
+        // Each reader drives the same sidecar request. Dropping the first
+        // reader leaves it alive until the last reader also leaves.
+        let _guard = PendingInspection {
+            checks: self,
+            request,
+        };
+        let shared = {
+            let mut pending = self.pending.lock().unwrap_or_else(|err| err.into_inner());
+            match pending.get(request).and_then(WeakShared::upgrade) {
+                // A completed result may still be waiting for a slow reader.
+                Some(active) if active.peek().is_none() => active,
+                _ => {
+                    let shared = check.boxed().shared();
+                    pending.insert(request.clone(), shared.downgrade().unwrap());
+                    shared
+                }
+            }
+        };
+        shared.await
+    }
+}
+
 pub(crate) async fn inspect_records(
     state: &Arc<HubState>,
     records: Vec<WorktreeRecord>,
 ) -> Result<Vec<WorktreeStatusView>> {
-    let mut views = Vec::with_capacity(records.len());
-    for record in records {
-        let view = match inspect_checkout(state, &record, true).await {
-            Ok(inspect) => status_view(record, inspect),
-            Err(err) => {
-                tracing::warn!(
-                    worktree_id = %record.id,
-                    path = %record.path,
-                    error = %err.into_flock(),
-                    "failed to inspect worktree, treating it as missing"
-                );
-                stale_missing_status_view(record)
-            }
-        };
-        views.push(view);
+    let checks = records.into_iter().map(|record| {
+        let state = Arc::clone(state);
+        async move {
+            let request = inspect_request(&record, true);
+            let check = inspect_list_checkout(Arc::clone(&state), record.clone(), request.clone());
+            let inspect = state.worktree_list_inspections.run(&request, check).await;
+            status_view(record, inspect)
+        }
+    });
+    Ok(collect_inspections(checks).await)
+}
+
+async fn inspect_list_checkout(
+    state: Arc<HubState>,
+    record: WorktreeRecord,
+    request: Value,
+) -> SidecarWorktreeInspect {
+    match inspect_with_request(&state, &record, &request).await {
+        Ok(inspect) => inspect,
+        Err(err) => {
+            tracing::warn!(
+                worktree_id = %record.id,
+                path = %record.path,
+                error = %err.into_flock(),
+                "failed to inspect worktree, treating it as missing"
+            );
+            SidecarWorktreeInspect::default()
+        }
     }
-    Ok(views)
+}
+
+async fn collect_inspections<T>(checks: impl Iterator<Item = impl Future<Output = T>>) -> Vec<T> {
+    // Bound Git subprocesses per list. Refill a slot as soon as any check
+    // finishes, even if an earlier checkout is slow, then restore store order.
+    const MAX_IN_FLIGHT: usize = 4;
+    let mut views = stream::iter(checks.enumerate())
+        .map(|(index, check)| async move { (index, check.await) })
+        .buffer_unordered(MAX_IN_FLIGHT)
+        .collect::<Vec<_>>()
+        .await;
+    views.sort_unstable_by_key(|(index, _)| *index);
+    views.into_iter().map(|(_, view)| view).collect()
 }
 
 fn prune_git_worktree(repo_root: &FsPath) -> std::result::Result<(), std::io::Error> {
@@ -924,6 +1022,117 @@ fn http_error_response(err: FlockError) -> Response {
 mod tests {
     use super::*;
     use flock_store::FlockStore;
+
+    #[tokio::test]
+    async fn list_shares_only_overlapping_checks_with_identical_guards() {
+        let checks = ListInspections::default();
+        let request = json!({"path":"checkout", "expected_branch":"topic"});
+        let changed = json!({"path":"checkout", "expected_branch":"other"});
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let mut first = std::pin::pin!(checks.run(&request, async {
+            wait.await.unwrap();
+            SidecarWorktreeInspect {
+                exists: true,
+                ..Default::default()
+            }
+        }));
+        assert!(futures_util::poll!(&mut first).is_pending());
+        let missing = || async { SidecarWorktreeInspect::default() };
+        let mut same = std::pin::pin!(checks.run(&request, missing()));
+        assert!(futures_util::poll!(&mut same).is_pending());
+        let mut other = std::pin::pin!(checks.run(&changed, missing()));
+        assert!(futures_util::poll!(&mut other).is_ready());
+
+        release.send(()).unwrap();
+        assert!(first.await.exists);
+        // A later refresh must see fresh state even before the waiter wakes.
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let mut fresh = std::pin::pin!(checks.run(&request, async {
+            wait.await.unwrap();
+            SidecarWorktreeInspect::default()
+        }));
+        assert!(futures_util::poll!(&mut fresh).is_pending());
+        assert!(same.await.exists);
+        // The slow reader finishing must leave the new check registered.
+        let mut joined = std::pin::pin!(checks.run(&request, missing()));
+        assert!(futures_util::poll!(&mut joined).is_pending());
+        release.send(()).unwrap();
+        assert!(!fresh.await.exists);
+        assert!(!joined.await.exists);
+    }
+
+    #[tokio::test]
+    async fn list_drops_an_abandoned_check_and_refreshes_after_all_readers_cancel() {
+        let checks = ListInspections::default();
+        let request = json!({"path":"checkout"});
+        let (release, wait) = tokio::sync::oneshot::channel::<()>();
+        let mut first = Box::pin(checks.run(&request, async {
+            wait.await.unwrap();
+            SidecarWorktreeInspect::default()
+        }));
+        assert!(futures_util::poll!(&mut first).is_pending());
+        let mut second = Box::pin(checks.run(&request, std::future::pending()));
+        assert!(futures_util::poll!(&mut second).is_pending());
+        drop(second);
+        assert!(!release.is_closed());
+        drop(first);
+        assert!(release.is_closed());
+
+        let mut fresh =
+            std::pin::pin!(checks.run(&request, async { SidecarWorktreeInspect::default() }));
+        assert!(futures_util::poll!(&mut fresh).is_ready());
+    }
+
+    #[tokio::test]
+    async fn list_waiter_continues_the_in_flight_check_when_the_first_reader_is_cancelled() {
+        let checks = ListInspections::default();
+        let request = json!({"path":"checkout"});
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let mut first = Box::pin(checks.run(&request, async {
+            wait.await.unwrap();
+            SidecarWorktreeInspect {
+                exists: true,
+                dirty: true,
+                ..Default::default()
+            }
+        }));
+        assert!(futures_util::poll!(&mut first).is_pending());
+        let mut next = std::pin::pin!(checks.run(&request, async {
+            panic!("a waiting reader started a duplicate inspection")
+        }));
+        assert!(futures_util::poll!(&mut next).is_pending());
+        drop(first);
+        assert!(futures_util::poll!(&mut next).is_pending());
+        release.send(()).unwrap();
+        let view = futures_util::poll!(&mut next);
+        assert!(matches!(view, std::task::Poll::Ready(v) if v.exists && v.dirty));
+    }
+
+    #[tokio::test]
+    async fn list_bounds_in_flight_checks_and_restores_input_order() {
+        use std::cell::Cell;
+        use tokio::sync::Semaphore;
+
+        let started = &Cell::new(0);
+        let first = &Semaphore::new(0);
+        let others = &Semaphore::new(0);
+        let checks = (0..9).map(|i| async move {
+            started.set(started.get() + 1);
+            let gate = if i == 0 { first } else { others };
+            gate.acquire().await.unwrap().forget();
+            i
+        });
+        let mut list = std::pin::pin!(collect_inspections(checks));
+        assert!(futures_util::poll!(&mut list).is_pending());
+        assert_eq!(started.get(), 4);
+
+        // A stalled first checkout must not block later batches.
+        others.add_permits(8);
+        assert!(futures_util::poll!(&mut list).is_pending());
+        assert_eq!(started.get(), 9);
+        first.add_permits(1);
+        assert_eq!(list.await, (0..9).collect::<Vec<_>>());
+    }
 
     fn sandbox_state(home: &FsPath) -> Arc<HubState> {
         let store = FlockStore::open_in_memory().unwrap();

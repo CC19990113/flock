@@ -3,7 +3,7 @@ title: 快速上手：5 分钟完成首次协作
 description: "零基础也能照着做：从预览安装、一键接入到直接用大白话让两个 AI 工具协作，外加实时查看与一键叫停方法。"
 ---
 
-你不需要懂 MCP、JSON 或 Rust。跟着下面 5 步走，就能在本机完成第一次双端 AI 协作。
+先按[安装指南](/docs/getting-started/installation/)装好 v0.4.0 CLI。只接入一个客户端就能查看在线节点。要完成跨端派发，先在[接入矩阵](/docs/harnesses/overview/)找到第二个客户端的 `peer_id`。
 
 <Steps>
   <ol>
@@ -26,7 +26,7 @@ description: "零基础也能照着做：从预览安装、一键接入到直接
       flock doctor
       ```
 
-      看到 `doctor` 全绿就代表接好了！如果只想在无头服务器或 CI 里用，加上 `--no-service --yes`。
+      按 `doctor` 提示处理配置问题。只想接入一个客户端时，可改用 `flock apply pi --dry-run` 预览、`flock apply pi` 写入，再用 `flock web` 启动本地服务。将 `pi` 换成自己的客户端。
     </li>
     <li>
       <strong>打开本地控制台看看谁在线</strong>
@@ -35,10 +35,10 @@ description: "零基础也能照着做：从预览安装、一键接入到直接
       flock web
       ```
 
-      它只监听本机回环地址（默认 `http://127.0.0.1:47200`），会自动在浏览器打开控制台页面。想只打印链接自己复制，就跑 `flock web --print-url`。
+      它只监听本机回环地址（默认 `http://127.0.0.1:47200`），会自动在浏览器打开控制台页面。想只打印链接自己复制，就跑 `flock web --no-open`。
     </li>
     <li>
-      <strong>也可以在终端一行确认在线状态</strong>
+      <strong>也可以在终端确认在线状态</strong>
 
       ```bash
       flock peers
@@ -50,7 +50,7 @@ description: "零基础也能照着做：从预览安装、一键接入到直接
 
       <Tabs>
         <TabItem label="方式 A：大白话（推荐）">
-          打开任意已经接好的 AI 工具（比如 Antigravity、Claude Code 或 DSH），像平时聊天一样直接粘贴下面任一句：
+          重新打开已接入的客户端。先让它用 `flock_roster` 列出在线节点，确认目标允许接收任务。示例中的 `dsh` 和仓库路径要换成自己的值。
 
           - `"用 Flock 看看现在有哪些 AI 工具在线，以及各自有没有空闲会话"`
           - `"用 Flock 在当前仓库给 DSH 开一个新会话，让它只读检查测试为什么失败，不要改代码"`
@@ -60,7 +60,7 @@ description: "零基础也能照着做：从预览安装、一键接入到直接
         </TabItem>
         <TabItem label="方式 B：CLI 一行">
           ```bash
-          flock send --to dsh --cwd /abs/path/to/your/repo "请只读检查当前仓库的测试状态，汇报失败原因，不要修改代码。"
+          flock send --to dsh --new-session --cwd /abs/path/to/your/repo "请只读检查当前仓库的测试状态，汇报失败原因，不要修改代码。"
           ```
           （实际参数可用 `flock send --help` 查看。）
         </TabItem>
@@ -111,3 +111,5 @@ description: "零基础也能照着做：从预览安装、一键接入到直接
   <LinkCard title="常见问题与小白词典" description="解释 Harness、MCP、Room、Goal DAG 是啥，附 macOS/Windows 安装提示与排障三步。" href="/docs/getting-started/faq/" />
   <LinkCard title="查看 10 大支持的客户端" description="确认你常用的工具在不在里面、配置路径在哪、怎么切换模型。" href="/docs/harnesses/overview/" />
 </CardGrid>
+
+收到派发回执后，在 `flock web` 对应房间确认对方的回复。接下来可按任务查阅[工具总览](/docs/tools/overview/)。

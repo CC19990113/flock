@@ -1,6 +1,7 @@
 pub mod antigravity;
 pub mod adapter;
 pub mod command_log;
+mod database;
 pub mod error;
 pub mod federation;
 pub mod fs_util;
@@ -15,6 +16,7 @@ pub mod wire;
 
 pub use adapter::*;
 pub use command_log::*;
+pub use database::*;
 pub use error::{FlockError, Result};
 pub use federation::*;
 pub use fs_util::*;

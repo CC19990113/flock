@@ -2,7 +2,7 @@
 
 import React from 'react';
 import Link from 'next/link';
-import { FLOCK_TAG, STABLE_TAG, GITHUB_URL, NPM_URL, PRE_RELEASE_URL, withBase } from '@/lib/data';
+import { FLOCK_TAG, HARNESSES, GITHUB_URL, NPM_URL, RELEASE_URL, withBase } from '@/lib/data';
 
 export function SiteFooter({ locale }: { locale: 'zh' | 'en' }) {
   const isEn = locale === 'en';
@@ -19,13 +19,13 @@ export function SiteFooter({ locale }: { locale: 'zh' | 'en' }) {
           </Link>
           <p className="fb-footer-desc">
             {isEn
-              ? `Local-first, zero-interference collaboration bus for 9 coding harnesses. Stable release ${STABLE_TAG} on npm.`
-              : `本地优先、零干扰的多端编码 Agent 协作总线。稳定版 ${STABLE_TAG} 已发布至 npm。`}
+              ? `Connect ${HARNESSES.length} coding tools locally and keep your existing model settings.`
+              : `在本机连接 ${HARNESSES.length} 个编码工具，保留各自的模型配置。`}
           </p>
           <div className="fb-footer-pills">
             <a href={withBase('/llms.txt')}>llms.txt</a>
             <a href={withBase('/llms-full.txt')}>llms-full.txt</a>
-            <a href={PRE_RELEASE_URL} target="_blank" rel="noreferrer">{FLOCK_TAG}</a>
+            <a href={RELEASE_URL} target="_blank" rel="noreferrer">{FLOCK_TAG}</a>
           </div>
         </div>
 
@@ -33,7 +33,7 @@ export function SiteFooter({ locale }: { locale: 'zh' | 'en' }) {
           <h4>{isEn ? 'Docs Modules' : '文档模块'}</h4>
           <ul>
             <li><Link href={`${base}/getting-started/quickstart/`}>{isEn ? 'Getting Started' : '快速开始'}</Link></li>
-            <li><Link href={`${base}/harnesses/overview/`}>{isEn ? '9 Harnesses & Models' : '客户端与模型生态'}</Link></li>
+            <li><Link href={`${base}/harnesses/overview/`}>{isEn ? 'Harnesses & Models' : '客户端与模型生态'}</Link></li>
             <li><Link href={`${base}/tools/overview/`}>{isEn ? 'Built-in MCP Tools' : '内置 MCP 工具'}</Link></li>
             <li><Link href={`${base}/memory/sessiongraph-v7/`}>{isEn ? 'Memory & Retrieval' : '记忆与检索'}</Link></li>
           </ul>
@@ -62,7 +62,7 @@ export function SiteFooter({ locale }: { locale: 'zh' | 'en' }) {
 
       <div className="fb-wrap fb-footer-bottom">
         <span>{isEn ? 'Flock · Zero-Interference Collaboration Bus' : 'Flock · 零干扰多端 Agent 协作总线'}</span>
-        <span>{isEn ? `Pre-release ${FLOCK_TAG} · Stable ${STABLE_TAG}` : `预发布 ${FLOCK_TAG} · 稳定版 ${STABLE_TAG}`}</span>
+        <span>{isEn ? `Stable ${FLOCK_TAG}` : `稳定版 ${FLOCK_TAG}`}</span>
       </div>
     </footer>
   );

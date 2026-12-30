@@ -3,47 +3,53 @@ title: Installation & Verification
 description: "Install Flock via Desktop DMG/NSIS, standalone CLI binary, or npm flock-hub, and verify integrity with SHA256SUMS.txt."
 ---
 
-Choose from three installation paths: Desktop app (with embedded local console & background daemon), standalone Rust CLI binary, or the `flock-hub` npm package.
+For **v0.4.0**, choose your operating system and processor on the [download page](/en/download/). Use the desktop app to manage rooms visually or the CLI for a terminal, server or CI runner.
 
-<Aside type="note" title="Current stable release: v0.4.0">
-  - **Stable `v0.4.0`**: Includes SessionGraph v7, Memory v2, capability gates, CoW worktrees, and standalone `flock-iroh-gateway`, `flock-worktree`, and `flock-memory` modules. macOS binaries are ad-hoc signed (not notarized); Windows NSIS and MSI installers are unsigned.
+<Aside type="note" title="Check your version">
+  GitHub and npm publish separately. Run `flock --version` to check the CLI before following this guide. The macOS packages have ad-hoc signatures without notarization. Windows installers are unsigned.
 </Aside>
 
 <Tabs>
-  <TabItem label="npm CLI (Fastest)">
-    Install `flock-hub` globally and run diagnostics:
-
-    ```bash
-    npm install -g flock-hub
-    flock --version
-    flock doctor
-    ```
-
-    For standalone GitHub Releases CLI binaries, run `flock self-update --check`.
-  </TabItem>
   <TabItem label="macOS Desktop / CLI">
     Download your architecture from [Download](/en/download/):
 
     - **Apple Silicon (arm64)**: `Flock_0.4.0_arm64.dmg` or `flock-v0.4.0-aarch64-apple-darwin.tar.gz`
     - **Intel (x64)**: `Flock_0.4.0_x86_64.dmg` or `flock-v0.4.0-x86_64-apple-darwin.tar.gz`
 
-    Verify SHA-256 checksums before approving the unnotarized app in macOS Gatekeeper.
+    Check the chip in About This Mac. After verification, drag Flock from the DMG into Applications or extract the CLI and put `flock` on your `PATH`.
   </TabItem>
   <TabItem label="Windows / Linux">
     - **Windows (x64)**: `Flock_0.4.0_x64-setup.exe` (NSIS), `Flock_0.4.0_x64_en-US.msi` (MSI), or `flock-v0.4.0-x86_64-pc-windows-msvc.zip`.
     - **Linux (x64 / arm64)**: Ideal for headless servers, WSL, or CI nodes (`flock-v0.4.0-*-unknown-linux-gnu.tar.gz`).
+
+    After verification, run the Windows installer or extract the CLI and add its directory to `PATH`. If Linux already has a system command named `flock`, run `./flock --version` from the extracted directory and use `./flock` below.
+  </TabItem>
+  <TabItem label="npm CLI">
+    Run `npm view flock-hub version` first. If that release suits your project, install it and check the actual CLI version.
+
+    ```bash
+    npm install -g flock-hub
+    flock-hub --version
+    ```
+
+    npm provides both `flock` and `flock-hub`. Use `flock-hub` if `flock` resolves to the Linux system command.
   </TabItem>
 </Tabs>
 
-## Verify SHA-256 Checksums
+## Verify a downloaded file
+
+Get the [matching checksum manifest](https://github.com/CC19990113/flock/releases/download/v0.4.0/SHA256SUMS.txt). In your downloads folder, run the command for your platform, substituting the file you downloaded.
 
 ```bash
-curl -fsSLO https://github.com/CC19990113/flock/releases/download/v0.4.0/SHA256SUMS.txt
 # macOS
-shasum -a 256 -c SHA256SUMS.txt --ignore-missing
+shasum -a 256 Flock_0.4.0_arm64.dmg
 # Linux
-sha256sum -c SHA256SUMS.txt --ignore-missing
+sha256sum flock-v0.4.0-x86_64-unknown-linux-gnu.tar.gz
+# Windows PowerShell
+Get-FileHash .\Flock_0.4.0_x64-setup.exe -Algorithm SHA256
 ```
+
+Compare the complete SHA-256 value with the entry for the **same filename**, ignoring letter case. If the entry is missing or the values differ, stop and check the source and version.
 
 ## Next Step
 

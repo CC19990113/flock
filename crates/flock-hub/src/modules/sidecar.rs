@@ -1,4 +1,6 @@
+use crate::process_logs::{process, stderr_summary};
 use flock_core::{FlockError, ModuleId, Result};
+use flock_store::{Diagnostic, LogLevel, record_diagnostic};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -44,7 +46,17 @@ pub struct SidecarProcess {
 impl SidecarProcess {
     /// Returns `true` if the child process is still running.
     pub fn is_alive(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+        let pid = self.child.id();
+        match self.child.try_wait() {
+            Ok(None) => true,
+            Ok(Some(status)) => {
+                if let Some(pid) = pid {
+                    record_diagnostic(Diagnostic::exited(self.id.as_str(), pid, status));
+                }
+                false
+            }
+            Err(_) => false,
+        }
     }
 
     /// Gracefully stops the sidecar by closing `stdin`, falling back to `start_kill()`.
@@ -52,12 +64,19 @@ impl SidecarProcess {
         self.stderr_abort.abort();
         // Dropping stdin signals EOF to the sidecar for graceful shutdown.
         drop(self.stdin.take());
-        match tokio::time::timeout(SIDECAR_STOP_TIMEOUT, self.child.wait()).await {
-            Ok(Ok(_)) => {}
+        let pid = self.child.id();
+        let result = match tokio::time::timeout(SIDECAR_STOP_TIMEOUT, self.child.wait()).await {
+            Ok(Ok(status)) => Some(status),
             _ => {
                 let _ = self.child.start_kill();
-                let _ = tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await;
+                tokio::time::timeout(Duration::from_secs(2), self.child.wait())
+                    .await
+                    .ok()
+                    .and_then(|result| result.ok())
             }
+        };
+        if let (Some(pid), Some(status)) = (pid, result) {
+            record_diagnostic(Diagnostic::exited(self.id.as_str(), pid, status));
         }
     }
 }
@@ -101,6 +120,7 @@ pub async fn spawn_sidecar(
     cmd.creation_flags(0x0800_0000);
 
     let mut child = cmd.spawn().map_err(|e| {
+        process(id.as_str(), 0, LogLevel::Error, &format!("spawn failed ({:?})", e.kind()));
         FlockError::Internal(format!(
             "spawn {} sidecar ({}) failed: {e}",
             id.as_str(),
@@ -108,6 +128,8 @@ pub async fn spawn_sidecar(
         ))
     })?;
 
+    let pid = child.id().unwrap_or_default();
+    process(id.as_str(), pid, LogLevel::Info, "spawned");
     let stdin = child.stdin.take().ok_or_else(|| {
         FlockError::Internal(format!("{} sidecar stdin unavailable", id.as_str()))
     })?;
@@ -117,9 +139,9 @@ pub async fn spawn_sidecar(
     let stderr_handle = if let Some(stderr) = child.stderr.take() {
         let mod_name = id.as_str();
         tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                tracing::warn!(target: "flock_module_sidecar", module = mod_name, "{line}");
+            let mut lines = BufReader::new(stderr);
+            while let Some(line) = stderr_summary(&mut lines).await {
+                process(mod_name, pid, LogLevel::Warn, line);
             }
         })
     } else {
@@ -162,10 +184,13 @@ pub async fn spawn_sidecar(
     let ready = match ready_res {
         Ok(r) => r,
         Err(err) => {
+            process(id.as_str(), pid, LogLevel::Error, "startup handshake failed");
             stderr_abort.abort();
             drop(stdin);
             let _ = child.start_kill();
-            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            if let Ok(Ok(status)) = tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
+                record_diagnostic(Diagnostic::exited(id.as_str(), pid, status));
+            }
             return Err(err);
         }
     };
@@ -177,16 +202,20 @@ pub async fn spawn_sidecar(
         version: ready.version,
     };
     if let Err(err) = wait_for_health(client, &endpoint).await {
+        process(id.as_str(), pid, LogLevel::Error, "startup health check failed");
         stderr_abort.abort();
         drop(stdin);
         let _ = child.start_kill();
-        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+        if let Ok(Ok(status)) = tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
+            record_diagnostic(Diagnostic::exited(id.as_str(), pid, status));
+        }
         return Err(FlockError::Internal(format!(
             "{} sidecar health check failed: {err}",
             id.as_str()
         )));
     }
 
+    process(id.as_str(), pid, LogLevel::Info, "ready");
     Ok(SidecarProcess {
         id,
         binary_path: binary_path.to_path_buf(),

@@ -19,20 +19,20 @@ function rowTop(index: number) {
   return TOP_INSET + index * ROW_HEIGHT;
 }
 
-function anchorAt(rows: readonly CommandLogEntry[], top: number): LogReadingAnchor | null {
+function anchorAt(rows: readonly { id: string }[], top: number): LogReadingAnchor | null {
   const first = Math.max(0, Math.floor((top - TOP_INSET) / ROW_HEIGHT));
   const index = Math.min(rows.length - 1, first);
   const row = rows[index];
   return row ? { id: row.id, offset: top - rowTop(index) } : null;
 }
 
-export interface VirtualLogListProps {
-  rows: readonly CommandLogEntry[];
+export interface VirtualLogListProps<Row extends { id: string } = CommandLogEntry> {
+  rows: readonly Row[];
   /** Page-owned when the viewport can unmount between tab changes. */
   readingAnchorRef?: RefObject<LogReadingAnchor | null>;
   selectedId: string | null;
   onSelect: (id: string) => void;
-  renderRow: (entry: CommandLogEntry, selected: boolean) => ReactNode;
+  renderRow: (entry: Row, selected: boolean) => ReactNode;
   empty: ReactNode;
   hasMore: boolean;
   loadingMore: boolean;
@@ -41,7 +41,7 @@ export interface VirtualLogListProps {
   ariaLabel: string;
 }
 
-export function VirtualLogList({
+export function VirtualLogList<Row extends { id: string }>({
   rows,
   readingAnchorRef,
   selectedId,
@@ -53,9 +53,9 @@ export function VirtualLogList({
   loadMoreLabel,
   onLoadMore,
   ariaLabel,
-}: VirtualLogListProps) {
+}: VirtualLogListProps<Row>) {
   const viewportRef = useRef<HTMLDivElement | null>(null);
-  const previousRowsRef = useRef<readonly CommandLogEntry[] | null>(null);
+  const previousRowsRef = useRef<readonly Row[] | null>(null);
   const localAnchorRef = useRef<LogReadingAnchor | null>(null);
   const anchorRef = readingAnchorRef ?? localAnchorRef;
   const [scrollTop, setScrollTop] = useState(0);

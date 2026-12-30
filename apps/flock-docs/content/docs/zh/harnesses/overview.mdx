@@ -15,9 +15,9 @@ Flock **不自带也不代理任何大模型**。它的核心设计是 **Zero-In
 
 ## 常用别名速查
 
-在 `flock apply <target>`、`flock_send` 与 `flock_list_sessions` 中均支持别名简写：
+向 `flock_send` 和 `flock_list_sessions` 传入规范 `peer_id` 最稳妥。用 `flock_roster` 核对当前节点别名。`flock apply` 接受的[命令行名称](/docs/cli/setup-and-daemon/)可能有所不同。
 
-Pi 的规范 Harness ID 与 Peer ID 是 `pi`；SessionGraph source 也使用 `pi`。
+Pi 的规范客户端 ID、`peer_id` 和 SessionGraph 数据源都是 `pi`。用 `flock apply pi --dry-run` 预览接入，再用 `flock apply pi` 写入。重新打开 Pi 后，若工具不可见，请核对[全局 MCP 配置](/docs/harnesses/cli-and-custom/)中的 `exposure`。
 
 | 规范 `peer_id` | 常用别名 | 适配器 Crate |
 | --- | --- | --- |
@@ -30,4 +30,4 @@ Pi 的规范 Harness ID 与 Peer ID 是 `pi`；SessionGraph source 也使用 `pi
 | `zcode` | `zc` | `crates/flock-adapter-zcode` |
 | `qoder` | `qodercli` | `crates/flock-adapter-qoder` |
 | `kimi` | `kimi-code` | `crates/flock-adapter-kimi` |
-| `pi` | `pi` / `pi-code` / `pi_code` / `pi-agent` / `pi_agent` / `pi-coding-agent` / `pi_coding_agent` | `crates/flock-adapter-pi` |
+| `pi` | `pi-code` / `pi_code` / `pi-agent` / `pi_agent` / `pi-coding-agent` / `pi_coding_agent` | `crates/flock-adapter-pi` |

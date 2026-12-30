@@ -1,6 +1,6 @@
 ---
 title: Collaboration, Worktree & Ops Commands
-description: "Quick reference for peers, rooms, deliveries, send, wait-inbox, search, sessiongraph, goal, mcp, skill, worktree, workspace, and sleep controls."
+description: "Quick reference for peers, rooms, deliveries, send, wait-inbox, search, sessiongraph, schedule, goal, mcp, skill, worktree, workspace, and sleep controls."
 ---
 
 ## Messaging & Retrieval
@@ -19,6 +19,7 @@ description: "Quick reference for peers, rooms, deliveries, send, wait-inbox, se
 
 | Command | Purpose |
 | --- | --- |
+| `flock schedule` | [Schedule messages and inspect runs](/docs/en/tools/schedules-and-approvals/) |
 | `flock goal` | Inspect and control multi-peer Goal DAGs |
 | `flock mcp` | Manage unified MCP gateway servers and tools |
 | `flock skill` | Manage canonical skills and harness symlinks |
@@ -27,10 +28,10 @@ description: "Quick reference for peers, rooms, deliveries, send, wait-inbox, se
 ## Worktrees & Projections
 
 ```bash
-flock worktree create --repo-root /projects/app --name fix-bug --artifact-mode cow
-flock worktree list
-flock worktree gc --dry-run --merged-only --ttl-hours 24
-flock workspace preview /projects/app
+flock worktree create --repo /projects/app --name fix-bug --artifact-mode cow
+flock worktree list --repo /projects/app
+flock worktree gc --repo /projects/app --dry-run --merged-only --ttl-hours 24
+flock workspace preview --workspace /projects/app
 ```
 
 ## Kill Switch & Deep Sleep

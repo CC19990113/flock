@@ -1,5 +1,7 @@
 import { decodeFederation, decodeList, decodeStatus, rows } from "./runtime/decode";
 import { trackCommandLogRead } from "./runtime/commandLogs";
+import { reportFailure, type FrontendReport } from "./runtime/diagnostics";
+import type { TimelinePage, TimelineQuery } from "./features/logs/model/timeline";
 import { getScopeId, observeProcess, resetScope } from "./runtime/scope";
 import type {
   AddAssetSourceRequest,
@@ -204,8 +206,8 @@ async function resolveDaemonUrls() {
           res?.wsUrl || baseWsUrl
         );
       }
-    } catch {
-      // Fallback to defaults
+    } catch (error) {
+      reportFailure("startup", error);
     }
   } else if (typeof window !== "undefined") {
     const params = new URLSearchParams(window.location.search);
@@ -263,7 +265,30 @@ export function hasAdminToken(): boolean {
   return adminTokenReady;
 }
 
+export async function sendFrontendReport(report: FrontendReport): Promise<void> {
+  if (isTauriEnv()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return invoke<void>("report_frontend", { report });
+  }
+  if (adminTokenReady) {
+    await requestOnce<void>("/api/v1/logs/frontend", {
+      method: "POST", body: JSON.stringify(report), signal: AbortSignal.timeout(3000),
+    });
+  }
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  try {
+    return await requestOnce<T>(path, init);
+  } catch (error) {
+    if (!init?.signal?.aborted && !path.startsWith("/api/v1/logs/")) {
+      reportFailure("request", error, error instanceof ApiError ? error.status : undefined);
+    }
+    throw error;
+  }
+}
+
+async function requestOnce<T>(path: string, init?: RequestInit): Promise<T> {
   const origin = baseHttpUrl;
   let scopeId = getScopeId();
   const ensureNotAborted = () => {
@@ -982,6 +1007,26 @@ export const api = {
     request<{ deleted: boolean; id: string }>(`/api/v1/goals/${encodeURIComponent(id)}`, {
       method: "DELETE",
     }),
+  async getTimeline(query: TimelineQuery) {
+    if (isTauriEnv()) {
+      const { invoke } = await import("@tauri-apps/api/core");
+      return invoke<TimelinePage>("local_timeline", { query });
+    }
+    const params = new URLSearchParams();
+    for (const [key, value] of Object.entries(query)) {
+      if (value !== undefined) params.set(key, String(value));
+    }
+    return request<TimelinePage>(`/api/v1/logs/timeline?${params}`, {
+      headers: { "x-flock-passive": "1" }, signal: AbortSignal.timeout(8000),
+    });
+  },
+  async clearDiagnostics() {
+    if (isTauriEnv()) {
+      const { invoke } = await import("@tauri-apps/api/core");
+      return invoke<void>("clear_local_diagnostics");
+    }
+    await request("/api/v1/logs/timeline", { method: "DELETE", signal: AbortSignal.timeout(8000) });
+  },
   getCommandLogs: (params?: {
     limit?: number;
     before_seq?: number;

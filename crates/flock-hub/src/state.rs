@@ -120,6 +120,7 @@ pub struct HubState {
     pub store: FlockStore,
     // Keep room binding, collection and mutations serialized within this Hub.
     pub(crate) worktree_gate: tokio::sync::RwLock<()>,
+    pub(crate) worktree_list_inspections: crate::worktrees::ListInspections,
     pub started_at: Instant,
     pub http_client: reqwest::Client,
     pub ui_tx: broadcast::Sender<WsUiEvent>,
@@ -831,6 +832,7 @@ impl HubState {
         Arc::new(Self {
             store,
             worktree_gate: tokio::sync::RwLock::new(()),
+            worktree_list_inspections: Default::default(),
             started_at: Instant::now(),
             http_client,
             ui_tx,

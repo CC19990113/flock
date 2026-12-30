@@ -1,3 +1,4 @@
+use crate::process_logs::{process, stderr_summary};
 use crate::stdio_cmd::resolve_stdio_command;
 use chrono::Utc;
 use flock_assets::{
@@ -5,6 +6,7 @@ use flock_assets::{
     McpServerRuntimeState, McpTransport, load_mcp_cache, load_mcp_library, save_mcp_cache,
 };
 use flock_core::{FlockError, Result};
+use flock_store::{Diagnostic, LogLevel, record_diagnostic};
 use futures_util::future::join_all;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde_json::{Value, json};
@@ -121,6 +123,7 @@ impl LiveMcpConnection {
         match &mut self.backend {
             ClientBackend::Stdio {
                 stdin,
+                child,
                 pending,
                 stderr_tail,
                 ..
@@ -139,6 +142,13 @@ impl LiveMcpConnection {
                     Ok(Ok(Ok(val))) => val,
                     Ok(Err(err)) => return Err(err),
                     Ok(Ok(Err(_))) => {
+                        if let Some(pid) = child.id() {
+                            if let Ok(Some(status)) = child.try_wait() {
+                                record_diagnostic(Diagnostic::exited("mcp", pid, status));
+                            } else {
+                                process("mcp", pid, LogLevel::Error, "protocol closed before reply");
+                            }
+                        }
                         let tail = stderr_tail.lock().await;
                         let stderr_msg: Vec<String> = tail.iter().cloned().collect();
                         return Err(FlockError::Internal(format!(
@@ -309,7 +319,11 @@ impl LiveMcpConnection {
 
     async fn shutdown(&mut self) {
         if let ClientBackend::Stdio { child, .. } = &mut self.backend {
+            let pid = child.id();
             let _ = child.kill().await;
+            if let (Some(pid), Ok(Some(status))) = (pid, child.try_wait()) {
+                record_diagnostic(Diagnostic::exited("mcp", pid, status));
+            }
         } else if let ClientBackend::Sse { reader, .. } = &mut self.backend {
             reader.0.abort();
         }
@@ -499,6 +513,7 @@ async fn connect_and_initialize(
                 cmd.creation_flags(CREATE_NO_WINDOW);
             }
             let mut child = cmd.spawn().map_err(|e| {
+                process("mcp", 0, LogLevel::Error, &format!("spawn failed ({:?})", e.kind()));
                 FlockError::Internal(format!(
                     "failed spawning MCP `{}` ({}): {e}",
                     server.id,
@@ -516,6 +531,8 @@ async fn connect_and_initialize(
                 FlockError::Internal("MCP child missing piped stderr".to_string())
             })?;
 
+            let pid = child.id().unwrap_or_default();
+            process("mcp", pid, LogLevel::Info, "spawned");
             let pending = PendingRequests::default();
             let stderr_tail = Arc::new(Mutex::new(VecDeque::with_capacity(20)));
 
@@ -539,13 +556,14 @@ async fn connect_and_initialize(
 
             let tail_clone = Arc::clone(&stderr_tail);
             let stderr_task = tokio::spawn(async move {
-                let mut lines = BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
+                let mut lines = BufReader::new(stderr);
+                while let Some(line) = stderr_summary(&mut lines).await {
+                    process("mcp", pid, LogLevel::Warn, line);
                     let mut guard = tail_clone.lock().await;
                     if guard.len() >= 20 {
                         guard.pop_front();
                     }
-                    guard.push_back(line);
+                    guard.push_back(line.to_owned());
                 }
             });
 

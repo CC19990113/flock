@@ -1,8 +1,5 @@
 /* A keyboard focus indicator also for legacy controls that reset outlines. */
-:where(:focus-visible) {
-  outline: var(--focus-ring);
-  outline-offset: var(--focus-offset);
-}
+@flock-defaults controls;
 
 @media (forced-colors: active) {
   :where(:focus-visible) {
@@ -19,87 +16,9 @@
   clip-path: inset(50%);
 }
 
-.ui-button,
-.ui-segmented > button,
-.ui-tab-list > button {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: var(--space-8);
-  min-block-size: var(--control-min-height);
-  max-inline-size: 100%;
-  padding: var(--space-4) var(--space-12);
-  border: 1px solid var(--border-control);
-  border-radius: var(--radius-pill, var(--radius-btn));
-  background: var(--bg-surface);
-  color: var(--text-primary);
-  font: inherit;
-  font-weight: 550;
-  line-height: var(--line-height-base);
-  text-align: center;
-  overflow-wrap: anywhere;
-  cursor: pointer;
-  transition: background-color var(--duration-fast) ease, border-color var(--duration-fast) ease, box-shadow var(--duration-fast) ease;
-}
+@flock-defaults buttons;
 
-:is(.ui-button, .ui-badge, .ui-load-error) > svg { flex: none; }
-.ui-button[data-variant="ghost"] { border-color: transparent; background: transparent; }
-.ui-button:hover:enabled { background: var(--bg-selected); }
-.ui-button[data-variant="primary"] {
-  background: var(--btn-primary-bg);
-  border-color: var(--btn-primary-bg);
-  color: var(--btn-primary-text);
-  box-shadow: var(--shadow-sm);
-}
-.ui-button[data-variant="primary"]:hover:enabled {
-  background: var(--btn-primary-hover);
-  border-color: var(--btn-primary-hover);
-}
-.ui-button[data-variant="danger"] {
-  color: var(--status-danger-fg);
-  background: var(--status-danger-bg);
-  border-color: currentColor;
-}
-.ui-button[data-variant="danger"]:hover:enabled {
-  background: var(--status-danger-fg);
-  color: var(--status-danger-bg);
-  border-color: var(--status-danger-fg);
-}
-.ui-icon-button {
-  min-inline-size: var(--control-min-height);
-  padding: var(--space-4);
-  flex: none;
-}
-:is(.ui-button, .ui-tab-list > button, .ui-segmented > button):disabled {
-  opacity: 0.55;
-  cursor: not-allowed;
-}
-.ui-button[aria-busy="true"] { cursor: progress; }
-
-.ui-field {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: var(--space-4);
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-.ui-field > label { color: var(--text-secondary); font-weight: 600; }
-.ui-field > :is(input:not([type="checkbox"], [type="radio"]), select, textarea) {
-  min-width: 0;
-  min-height: var(--control-min-height);
-  padding: var(--space-4) var(--space-8);
-  border: 1px solid var(--border-control);
-  border-radius: var(--radius-btn);
-  background: var(--bg-surface);
-  line-height: var(--line-height-base);
-}
-.ui-field > [aria-invalid="true"] { border-color: var(--status-danger-fg); }
-.ui-hint, .ui-error, .ui-peer-text > span {
-  color: var(--text-muted);
-  font-size: var(--text-sm);
-  line-height: var(--line-height-sm);
-}
-.ui-error { color: var(--status-danger-fg); overflow-wrap: anywhere; }
+@flock-defaults fields;
 
 .ui-badge {
   display: inline-flex;

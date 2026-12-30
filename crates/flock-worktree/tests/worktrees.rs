@@ -172,6 +172,12 @@ fn artifacts_are_independent_and_follow_the_config() {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, "original").unwrap();
     }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(".", root.join("apps/ui/node_modules/loop")).unwrap();
+    fs::File::create(root.join("packages/lib/node_modules/sparse"))
+        .unwrap()
+        .set_len(1024 * 1024)
+        .unwrap();
     fs::write(
         root.join(".flock-worktree.toml"),
         "[artifacts]\nnode_modules='symlink'\ndist='skip'\nout='shared'\n",
@@ -179,6 +185,25 @@ fn artifacts_are_independent_and_follow_the_config() {
     .unwrap();
     let wt = create_worktree(repo.request("artifacts")).unwrap();
     assert_eq!(wt.artifacts.len(), 6);
+    assert_eq!(wt.disk, cow::disk_usage(&wt.path).unwrap());
+    for record in &wt.artifacts {
+        use WorktreeArtifactMode::*;
+        let usage = match record.mode {
+            Cow => cow::disk_usage(&wt.path.join(&record.rel_path)).unwrap(),
+            Shared | Symlink => cow::disk_usage(&root.join(&record.rel_path)).unwrap(),
+            Skip => WorktreeDiskUsage::default(),
+        };
+        assert_eq!(
+            record.logical_bytes, usage.logical_bytes,
+            "{}",
+            record.rel_path
+        );
+        assert_eq!(
+            record.physical_bytes, usage.physical_bytes,
+            "{}",
+            record.rel_path
+        );
+    }
     for rel in &files[..3] {
         assert_eq!(fs::read(wt.path.join(rel)).unwrap(), b"original");
         fs::write(wt.path.join(rel), "changed").unwrap();
@@ -206,6 +231,7 @@ fn artifacts_are_independent_and_follow_the_config() {
     req.no_artifacts = true;
     let wt = create_worktree(req).unwrap();
     assert!(wt.artifacts.is_empty());
+    assert_eq!(wt.disk, cow::disk_usage(&wt.path).unwrap());
     for rel in files {
         assert!(!wt.path.join(rel).exists());
     }
@@ -669,7 +695,43 @@ fn revision_base_uses_explicit_merge_target_for_later_inspection() {
 }
 
 #[test]
+fn registered_inspection_leaves_the_index_untouched_and_respects_existing_locks() {
+    use flock_worktree::git::{CheckoutGuard, inspect_registered_mode};
+
+    let repo = Repo::new();
+    let wt = create_worktree(repo.request("readonly")).unwrap();
+    let guard = CheckoutGuard::registered(&wt, None);
+    let inspect = || inspect_registered_mode(&wt.path, None, &guard, true).unwrap();
+    let admin = PathBuf::from(git(&wt.path, &["rev-parse", "--absolute-git-dir"]));
+    let index = admin.join("index");
+    let before = fs::read(&index).unwrap();
+    // Force a stat refresh without changing the tracked contents. Writing
+    // the refreshed index would briefly expose index.lock to other readers.
+    fs::File::options()
+        .write(true)
+        .open(wt.path.join("tracked"))
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000))
+        .unwrap();
+    let view = inspect();
+    assert!(view.exists && !view.dirty);
+    assert!(
+        fs::read(index).unwrap() == before,
+        "inspection rewrote the index"
+    );
+
+    fs::write(admin.join("index.lock"), []).unwrap();
+    assert!(inspect().dirty);
+    assert!(matches!(
+        remove_worktree(&wt.path, false, false),
+        Err(WorktreeError::Dirty(_))
+    ));
+}
+
+#[test]
 fn listing_uses_the_creation_snapshot_but_status_measures_live_disk_usage() {
+    use flock_worktree::git::{CheckoutGuard, inspect_registered_mode};
+
     let repo = Repo::new();
     let wt = create_worktree(repo.request("summary")).unwrap();
     fs::create_dir(wt.path.join("target")).unwrap();
@@ -678,6 +740,12 @@ fn listing_uses_the_creation_snapshot_but_status_measures_live_disk_usage() {
     assert_eq!(summary.disk, wt.disk);
     let status = inspect_worktree(&wt.path, None).unwrap();
     assert!(status.disk.logical_bytes >= wt.disk.logical_bytes + 16384);
+    let guard = CheckoutGuard::registered(&wt, None);
+    for (snapshot, expected) in [(true, summary), (false, status)] {
+        let registered =
+            inspect_registered_mode(&wt.path, Some(&wt.base_ref), &guard, snapshot).unwrap();
+        assert_eq!(registered, expected);
+    }
 }
 
 #[test]

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { isTauriEnv } from "../api";
+import { reportFailure } from "./diagnostics";
 import { fmt, type Messages } from "../i18n";
 import type { Navigate } from "../contracts/desktop";
 import type { PostUpdateSyncResult, UpdateCheckResult, UpdateProgressPayload } from "../types";
@@ -54,6 +55,7 @@ export function useUpdates({ t, online, navigate, refreshHarnesses, refreshFeder
         setInstallingUpdate(false);
       }
     } catch (err) {
+      reportFailure("invoke", err);
       installingUpdateRef.current = false;
       setInstallingUpdate(false);
       setUpdateProgress(null);
@@ -103,6 +105,7 @@ export function useUpdates({ t, online, navigate, refreshHarnesses, refreshFeder
         toast.success(fmt(tRef.current.settings.update.upToDateToast, { version: res.currentVersion }));
       }
     } catch (err) {
+      reportFailure("invoke", err);
       const message = err instanceof Error ? err.message : String(err);
       setUpdateError(message);
       if (!silent) {
@@ -124,7 +127,8 @@ export function useUpdates({ t, online, navigate, refreshHarnesses, refreshFeder
         const { invoke } = await import("@tauri-apps/api/core");
         await invoke("open_external_url", { url });
         return;
-      } catch {
+      } catch (err) {
+        reportFailure("invoke", err);
         // fallback below
       }
     }
@@ -218,7 +222,8 @@ export function useUpdates({ t, online, navigate, refreshHarnesses, refreshFeder
           );
           void refreshFederation();
         }
-      } catch {
+      } catch (err) {
+        reportFailure("invoke", err);
         if (!cancelled) {
           postUpdateSyncTriggeredRef.current = false;
         }

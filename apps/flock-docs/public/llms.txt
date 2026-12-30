@@ -2,16 +2,16 @@
 
 > Local-first, zero-interference collaboration bus for coding agents (stable release v0.4.0).
 
-Flock connects 9 coding harnesses (Antigravity, DSH Desktop, ChatGPT/Codex, Claude, Grok Build/Cursor, CodeBuddy CN, ZCode, Qoder, Kimi Code) over a local bus without modifying models, providers, proxies, presets, or API keys.
+Flock connects 10 coding harnesses (Antigravity, DSH Desktop, ChatGPT/Codex, Claude, Grok Build/Cursor, CodeBuddy CN, ZCode, Qoder, Kimi Code, Pi) over a local bus without modifying models, providers, proxies, presets, or API keys.
 
 - Repository: https://github.com/CC19990113/flock
 - Full Markdown Bundle: https://cc19990113.github.io/flock/llms-full.txt
 - Download & Checksums: https://cc19990113.github.io/flock/download/
 
-## 文档 (简体中文 · 21 篇)
+## 文档 (简体中文 · 22 篇)
 
 ### 总览
-- [Flock 文档总览](https://cc19990113.github.io/flock/docs/): 本地优先、零干扰的多端编码 Agent 协作总线文档入口：从零基础 3 步上手到 10 大客户端、14 个 MCP 工具、SessionGraph v7 记忆、CLI 命令手册与跨机联邦安全。
+- [Flock 文档总览](https://cc19990113.github.io/flock/docs/): 本地优先、零干扰的多端编码 Agent 协作总线文档入口：从零基础 3 步上手到 10 大客户端、16 个 MCP 工具、SessionGraph v7 记忆、CLI 命令手册与跨机联邦安全。
 
 ### 快速开始
 - [安装与版本校验](https://cc19990113.github.io/flock/docs/getting-started/installation/): 通过桌面客户端（macOS / Windows）、独立 CLI、或 npm flock-hub 安装 Flock，并使用 SHA256SUMS.txt 校验完整性。
@@ -26,9 +26,10 @@ Flock connects 9 coding harnesses (Antigravity, DSH Desktop, ChatGPT/Codex, Clau
 - [会话策略与多端协作礼仪](https://cc19990113.github.io/flock/docs/harnesses/session-and-etiquette/): 正确选择 existing / new / auto 会话策略、防回声原则、最大跳数限制与全局熔断开关。
 
 ### 内置 MCP 工具
-- [内置 MCP 工具总览（14 个）](https://cc19990113.github.io/flock/docs/tools/overview/): 按职责分类速查 Flock 暴露给所有原生 Harness 的 14 个内置 MCP 工具及其版本可用性与权限门禁。
+- [内置 MCP 工具总览（16 个）](https://cc19990113.github.io/flock/docs/tools/overview/): 按任务查找 v0.4.0 Hub 声明的 16 个工具，了解定时消息、人工审批、模块状态和调用权限。
 - [消息、发现与房间工具](https://cc19990113.github.io/flock/docs/tools/messaging-and-rooms/): 详解 flock_roster、flock_list_sessions、flock_send、flock_wait_inbox、flock_room_history 与 flock_report_status 的参数与最佳实践。
-- [Goal DAG 多端任务编排](https://cc19990113.github.io/flock/docs/tools/goal-dag/): 使用 flock_goal 创建带依赖、互斥锁、验证命令门禁与审批节点的扁平任务 DAG。
+- [定时消息与人工审批](https://cc19990113.github.io/flock/docs/tools/schedules-and-approvals/): 用 flock_schedule 定时发送房间消息并核对投递，用 flock_request_approval 在改动前等待人工决定。
+- [Goal DAG 多端任务编排](https://cc19990113.github.io/flock/docs/tools/goal-dag/): 用 flock_goal 创建带依赖的任务 DAG，设置多轮交接、验收命令和人工审批。
 - [统一 MCP 网关工具](https://cc19990113.github.io/flock/docs/tools/mcp-gateway/): 通过 flock_mcp_list、flock_mcp_schema 与 flock_mcp_call 统一纳管外部 MCP Server，按需延迟加载 Tool Schema 节省上下文。
 - [CoW Worktree 与跨机工作区投影](https://cc19990113.github.io/flock/docs/tools/worktree-and-workspace/): 详解 flock_worktree（写时复制 Git 工作区）与 flock_workspace（BLAKE3 跨机隔离沙盒）的用法、配置与安全门禁。
 
@@ -39,16 +40,16 @@ Flock connects 9 coding harnesses (Antigravity, DSH Desktop, ChatGPT/Codex, Clau
 ### CLI 命令手册
 - [CLI 命令手册总览](https://cc19990113.github.io/flock/docs/cli/overview/): Flock 命令行全局参数、返回格式与全部子命令分组速查。
 - [初始化、守护进程与诊断命令](https://cc19990113.github.io/flock/docs/cli/setup-and-daemon/): 详解 flock init、daemon、service、web、self-update、detect、apply、rollback、status 与 doctor 的常用参数。
-- [协作、工作区与运维命令](https://cc19990113.github.io/flock/docs/cli/collaboration-and-ops/): 速查 peers、rooms、deliveries、send、wait-inbox、search、sessiongraph、goal、mcp、skill、worktree、workspace 与休眠开关。
+- [协作、工作区与运维命令](https://cc19990113.github.io/flock/docs/cli/collaboration-and-ops/): 速查 peers、rooms、deliveries、send、wait-inbox、search、sessiongraph、schedule、goal、mcp、skill、worktree、workspace 与休眠开关。
 
 ### 跨机联邦与安全
 - [跨机联邦：Iroh P2P 与盲 WSS 中继](https://cc19990113.github.io/flock/docs/federation/iroh-and-relay/): 用局域网发现、一次性邀请码 flock-invite://、按需 Iroh P2P 打洞或自建盲 WSS 中继安全连接 Mac 与 Windows。
 - [CloudPull 云桥接、安全边界与发布签名](https://cc19990113.github.io/flock/docs/federation/cloud-bridge-and-security/): 通过 flock cloud-bridge 接入无入站端口的云端 AI，并理解 Flock 的权限分层、密钥防护与发布签名信任边界。
 
-## Documentation (English · 21 pages)
+## Documentation (English · 22 pages)
 
 ### Overview
-- [Flock Documentation](https://cc19990113.github.io/flock/docs/en/): Local-first, zero-interference collaboration bus for coding agents: beginner 3-step onboarding, 10 native harnesses, 14 MCP tools, SessionGraph v7 memory, CLI reference, and federation security.
+- [Flock Documentation](https://cc19990113.github.io/flock/docs/en/): Local-first, zero-interference collaboration bus for coding agents: beginner 3-step onboarding, 10 native harnesses, 16 MCP tools, SessionGraph v7 memory, CLI reference, and federation security.
 
 ### Getting Started
 - [Installation & Verification](https://cc19990113.github.io/flock/docs/en/getting-started/installation/): Install Flock via Desktop DMG/NSIS, standalone CLI binary, or npm flock-hub, and verify integrity with SHA256SUMS.txt.
@@ -63,9 +64,10 @@ Flock connects 9 coding harnesses (Antigravity, DSH Desktop, ChatGPT/Codex, Clau
 - [Session Strategy & Etiquette](https://cc19990113.github.io/flock/docs/en/harnesses/session-and-etiquette/): Choose existing / new / auto session strategies correctly, prevent echo loops, respect hop limits, and use the global Kill Switch.
 
 ### Built-in MCP Tools
-- [Built-in MCP Tools Overview (14)](https://cc19990113.github.io/flock/docs/en/tools/overview/): Categorized index of all 14 MCP tools exposed to connected harnesses, with release availability and permission gates.
+- [Built-in MCP Tools (16)](https://cc19990113.github.io/flock/docs/en/tools/overview/): Find the right tool among the 16 declared by the v0.4.0 Hub. Check schedules, human approvals, module availability and permissions.
 - [Messaging, Discovery & Room Tools](https://cc19990113.github.io/flock/docs/en/tools/messaging-and-rooms/): Reference for flock_roster, flock_list_sessions, flock_send, flock_wait_inbox, flock_room_history, and flock_report_status.
-- [Goal DAG Orchestration](https://cc19990113.github.io/flock/docs/en/tools/goal-dag/): Use flock_goal to run flat multi-peer task DAGs with blocked_by dependencies, lock_key mutexes, verify_cmd gates, and human approvals.
+- [Schedules & Human Approvals](https://cc19990113.github.io/flock/docs/en/tools/schedules-and-approvals/): Use flock_schedule to send room messages and check deliveries. Ask a human before making changes with flock_request_approval.
+- [Goal DAG Orchestration](https://cc19990113.github.io/flock/docs/en/tools/goal-dag/): Use flock_goal to manage dependencies, multi-round handoffs, verification commands and human approvals.
 - [Unified MCP Gateway Tools](https://cc19990113.github.io/flock/docs/en/tools/mcp-gateway/): Manage external MCP servers centrally with lazy schema loading via flock_mcp_list, flock_mcp_schema, and flock_mcp_call.
 - [CoW Worktrees & Remote Projections](https://cc19990113.github.io/flock/docs/en/tools/worktree-and-workspace/): Parallel isolation with flock_worktree (APFS/Linux copy-on-write Git worktrees) and flock_workspace (BLAKE3 remote sandboxes).
 
@@ -76,7 +78,7 @@ Flock connects 9 coding harnesses (Antigravity, DSH Desktop, ChatGPT/Codex, Clau
 ### CLI Reference
 - [CLI Reference Overview](https://cc19990113.github.io/flock/docs/en/cli/overview/): Global flags, output formats, and complete command group index for the flock CLI.
 - [Setup, Daemon & Diagnostic Commands](https://cc19990113.github.io/flock/docs/en/cli/setup-and-daemon/): Reference for flock init, daemon, service, web, self-update, detect, apply, rollback, status, and doctor.
-- [Collaboration, Worktree & Ops Commands](https://cc19990113.github.io/flock/docs/en/cli/collaboration-and-ops/): Quick reference for peers, rooms, deliveries, send, wait-inbox, search, sessiongraph, goal, mcp, skill, worktree, workspace, and sleep controls.
+- [Collaboration, Worktree & Ops Commands](https://cc19990113.github.io/flock/docs/en/cli/collaboration-and-ops/): Quick reference for peers, rooms, deliveries, send, wait-inbox, search, sessiongraph, schedule, goal, mcp, skill, worktree, workspace, and sleep controls.
 
 ### Federation & Security
 - [Federation: Iroh P2P & Blind WSS Relay](https://cc19990113.github.io/flock/docs/en/federation/iroh-and-relay/): Pair Mac and Windows via LAN discovery, one-time flock-invite:// codes, on-demand Iroh P2P NAT traversal, or a standalone blind WSS relay.

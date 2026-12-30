@@ -120,8 +120,11 @@ pub struct SessionGraphConfig {
     pub dsh_sessions_root: Option<PathBuf>,
     /// Antigravity brain directory (`$GEMINI_HOME/antigravity/brain`).
     pub antigravity_root: Option<PathBuf>,
-    /// Flock SQLite database path (`$FLOCK_HOME/flock.db`), opened strictly read-only.
+    /// Committed Flock SQLite database path, opened strictly read-only.
     pub flock_db_path: Option<PathBuf>,
+    /// Memory stays under the profile even when the room database moves.
+    #[serde(default)]
+    pub memory_root: Option<PathBuf>,
     /// Bounded Rayon worker threads for parsing (`1..=4`, default `2`).
     pub num_threads: usize,
     /// Maximum message text stored whole (default `4000`).
@@ -134,21 +137,27 @@ pub struct SessionGraphConfig {
 
 impl Default for SessionGraphConfig {
     fn default() -> Self {
-        let flock_home = default_flock_home();
+        Self::for_flock_home(&flock_core::flock_home())
+    }
+}
+
+impl SessionGraphConfig {
+    fn for_flock_home(flock_home: &Path) -> Self {
         Self {
             index_path: flock_home.join("sessiongraph.db"),
             dsh_sessions_root: Some(default_dsh_home().join("sessions")),
             antigravity_root: Some(default_gemini_home().join("antigravity").join("brain")),
-            flock_db_path: Some(flock_home.join("flock.db")),
+            // Disable room scans on a damaged manifest. A retained backup in
+            // the old location may contain stale conversations.
+            flock_db_path: flock_core::database_path_for_home(flock_home).ok(),
+            memory_root: Some(flock_home.join("memory")),
             num_threads: DEFAULT_NUM_THREADS,
             max_entry_chars: DEFAULT_MAX_ENTRY_CHARS,
             tool_call_chars: DEFAULT_TOOL_CALL_CHARS,
             max_file_bytes: DEFAULT_MAX_FILE_BYTES,
         }
     }
-}
 
-impl SessionGraphConfig {
     /// Create a config targeting `index_path` with default source roots.
     pub fn with_index_path(index_path: impl Into<PathBuf>) -> Self {
         Self {
@@ -159,10 +168,7 @@ impl SessionGraphConfig {
 
     // Follow the configured Flock home. Isolated engines have no implicit sources.
     fn vault_root(&self) -> Option<PathBuf> {
-        self.flock_db_path
-            .as_ref()?
-            .parent()
-            .map(|home| home.join("memory"))
+        self.memory_root.clone()
     }
 
     /// Create an isolated config targeting `index_path` with all source roots disabled.
@@ -172,6 +178,7 @@ impl SessionGraphConfig {
             dsh_sessions_root: None,
             antigravity_root: None,
             flock_db_path: None,
+            memory_root: None,
             num_threads: DEFAULT_NUM_THREADS,
             max_entry_chars: DEFAULT_MAX_ENTRY_CHARS,
             tool_call_chars: DEFAULT_TOOL_CALL_CHARS,
@@ -1368,16 +1375,6 @@ pub(crate) fn default_user_home() -> Option<PathBuf> {
     )
 }
 
-fn default_flock_home() -> PathBuf {
-    if let Some(val) = std::env::var_os("FLOCK_HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(val);
-    }
-    default_user_home()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".config")
-        .join("flock")
-}
-
 fn default_dsh_home() -> PathBuf {
     if let Some(val) = std::env::var_os("DSH_HOME").filter(|v| !v.is_empty()) {
         return PathBuf::from(val);
@@ -1573,6 +1570,25 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    #[test]
+    fn database_move_keeps_index_and_memory_in_home() {
+        let home = TempDir::new().unwrap();
+        let disk = TempDir::new().unwrap();
+        let config = home.path().join("database.json");
+        let db = disk.path().join("flock.db");
+        fs::write(&config, json!({
+            "path": db,
+            "defaultPath": home.path().join("flock.db"),
+            "pendingPath": disk.path().join("pending/flock.db"),
+        }).to_string()).unwrap();
+        let cfg = SessionGraphConfig::for_flock_home(home.path());
+        assert_eq!(cfg.flock_db_path, Some(db));
+        assert_eq!(cfg.index_path, home.path().join("sessiongraph.db"));
+        assert_eq!(cfg.vault_root(), Some(home.path().join("memory")));
+        fs::write(config, "broken").unwrap();
+        assert!(SessionGraphConfig::for_flock_home(home.path()).flock_db_path.is_none());
+    }
 
     #[derive(Clone, Default)]
     struct MigrationWarnings(Arc<Mutex<Vec<String>>>);

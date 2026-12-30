@@ -27,7 +27,7 @@ flock init --no-service   # 只写配置，不安装/启动后台系统服务
 
 ```bash
 flock web               # 自动拉起服务（若未运行）并在浏览器打开
-flock web --print-url   # 只打印一次性引导 URL，不自动弹浏览器
+flock web --no-open     # 只打印一次性引导 URL，不自动弹浏览器
 flock web --no-start    # 如果本地守护进程未运行，直接报错退出
 ```
 

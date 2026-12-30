@@ -26,13 +26,15 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
-use tracing_subscriber::fmt::writer::MakeWriterExt;
 use uuid::Uuid;
 
 mod cloud_bridge;
+mod database;
+mod diagnostics;
+
 mod modules;
 mod schedules;
 mod webhook;
@@ -208,6 +210,11 @@ enum Commands {
     #[cfg(not(feature = "bundled-adapters"))]
     /// Manage optional npm adapter packages
     Adapters { #[command(subcommand)] action: adapters::Action },
+    /// Inspect or change this user's local flock.db location.
+    Database {
+        #[command(subcommand)]
+        action: database::Action,
+    },
     /// Connect a CloudPull peer to a cloud AI using FLOCK_CLOUD_TOKEN.
     CloudBridge(cloud_bridge::BridgeArgs),
     /// Run a standalone, authenticated blind WSS relay (no local daemon or database)
@@ -1321,35 +1328,6 @@ fn backup_log_path(base: &Path, index: usize) -> PathBuf {
     PathBuf::from(format!("{}.{index}", base.display()))
 }
 
-#[derive(Clone)]
-struct RotatingMakeWriter {
-    writer: Arc<RotatingFileWriter>,
-}
-
-struct RotatingWriteGuard {
-    writer: Arc<RotatingFileWriter>,
-}
-
-impl Write for RotatingWriteGuard {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.writer.write_bytes(buf)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.writer.flush_inner()
-    }
-}
-
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for RotatingMakeWriter {
-    type Writer = RotatingWriteGuard;
-
-    fn make_writer(&'a self) -> Self::Writer {
-        RotatingWriteGuard {
-            writer: Arc::clone(&self.writer),
-        }
-    }
-}
-
 struct LocalChronoTimer;
 
 impl tracing_subscriber::fmt::time::FormatTime for LocalChronoTimer {
@@ -1366,20 +1344,8 @@ fn init_logging(is_daemon: bool) {
     let filter =
         std::env::var("RUST_LOG").unwrap_or_else(|_| "flock=info,flock_hub=info".to_string());
     if is_daemon {
-        let log_path = logs_dir().join("flockd.log");
-        if let Ok(rot) = RotatingFileWriter::new(log_path, LOG_MAX_BYTES, LOG_MAX_BACKUPS) {
-            let file_maker = RotatingMakeWriter {
-                writer: Arc::new(rot),
-            };
-            let _ = tracing_subscriber::fmt()
-                .with_env_filter(filter)
-                .with_target(false)
-                .with_ansi(false)
-                .with_timer(LocalChronoTimer)
-                .with_writer(std::io::stderr.and(file_maker))
-                .try_init();
-            return;
-        }
+        diagnostics::init(filter);
+        return;
     }
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
@@ -1625,6 +1591,7 @@ fn infer_hook_event_label(event_flag: Option<&str>, raw_stdin: &str) -> String {
 
 fn command_label(cmd: &Commands) -> String {
     match cmd {
+        Commands::Database { .. } => "database".to_string(),
         Commands::CloudBridge(_) => "cloud-bridge".to_string(),
         Commands::Relay { .. } => "relay".to_string(),
         Commands::Daemon { .. } => "daemon".to_string(),
@@ -1831,6 +1798,11 @@ async fn main() -> Result<()> {
     let pid = std::process::id();
 
     let cli = Cli::parse();
+    // Location settings must remain available even if the daemon cannot boot.
+    if let Commands::Database { action } = cli.command {
+        anyhow::ensure!(cli.url.is_none(), "Database settings are local. Omit --url.");
+        return database::run(action, cli.json);
+    }
     // Keep the relay isolated from daemon credentials and command logs.
     if let Commands::Relay { bind, cert, key, token_file } = cli.command {
         let listener = TcpListener::bind(bind).await.context("bind WSS relay")?;
@@ -1922,6 +1894,7 @@ async fn main() -> Result<()> {
             };
             record_command_log_best_effort(None, err_entry, 500, true);
         }
+        flock_store::flush_diagnostics();
         return daemon_res;
     }
 
@@ -2054,6 +2027,7 @@ async fn execute_command(
     base_url: &str,
 ) -> Result<()> {
     match command {
+        Commands::Database { .. } => unreachable!("handled locally in main"),
         Commands::CloudBridge(_) | Commands::Relay { .. } | Commands::Daemon { .. } => unreachable!("handled in main"),
         Commands::Service { action } => run_service(action, client, base_url, json_out).await,
         Commands::Init {

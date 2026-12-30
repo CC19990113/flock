@@ -1,6 +1,6 @@
 ---
 title: Flock 文档总览
-description: "本地优先、零干扰的多端编码 Agent 协作总线文档入口：从零基础 3 步上手到 10 大客户端、14 个 MCP 工具、SessionGraph v7 记忆、CLI 命令手册与跨机联邦安全。"
+description: "本地优先、零干扰的多端编码 Agent 协作总线文档入口：从零基础 3 步上手到 10 大客户端、16 个 MCP 工具、SessionGraph v7 记忆、CLI 命令手册与跨机联邦安全。"
 ---
 
 Flock 是一条**本地优先、零干扰**的多端编码 Agent 协作总线（稳定版 `v0.4.0`）。简单说：它让电脑里装好的多个 AI 编程工具（Antigravity、DSH、ChatGPT/Codex、Claude、Grok Build/Cursor、CodeBuddy CN、ZCode、Qoder、Kimi、Pi）能像同事一样**互相发消息、派任务、查历史记录**，同时**绝不碰你原本的模型、代理或 API Key**。
@@ -9,13 +9,13 @@ Flock 是一条**本地优先、零干扰**的多端编码 Agent 协作总线（
 
 <CardGrid>
   <Card title="第 1 步：装好工具">
-    运行 `npm install -g flock-hub`，或者去 [下载页](/download/) 装桌面端。全程不用申请新账号。
+    从[下载页](/download/)获取 v0.4.0 桌面端或独立 CLI。按[安装指南](/docs/getting-started/installation/)核对文件与版本。
   </Card>
   <Card title="第 2 步：一键自动接入">
-    运行 `flock init --dry-run` 预览，再运行 `flock init` 自动备份并接好本机已装的 AI 工具。
+    使用 CLI 时运行 `flock init --dry-run` 预览，再用 `flock init` 确认接入。可先查看[客户端列表](/docs/harnesses/overview/)。
   </Card>
   <Card title="第 3 步：直接说大白话">
-    打开任意 AI 对话框，直接说：**"用 Flock 看看现在有哪些 AI 工具在线"**——根本不用手写 JSON！
+    重新打开已接入的客户端，试着问「请用 Flock 列出在线节点」。可在[工具总览](/docs/tools/overview/)查看下一步。
   </Card>
 </CardGrid>
 
@@ -33,12 +33,12 @@ Flock 是一条**本地优先、零干扰**的多端编码 Agent 协作总线（
   />
   <LinkCard
     title="支持的客户端与模型生态"
-    description="10 大原生 Harness 接入矩阵（真头像 + 配置路径）、零干扰模型原则、会话礼仪。"
+    description="10 大原生 Harness 接入矩阵与配置路径、零干扰模型原则、会话礼仪。"
     href="/docs/harnesses/overview/"
   />
   <LinkCard
     title="内置 MCP 工具"
-    description="完整参考 14 个内置 MCP 工具：房间消息、Goal DAG、统一网关、CoW Worktree 与跨机投影。"
+    description="按任务选工具，查看定时消息、人工审批、Goal DAG、网关和工作区的示例与权限。"
     href="/docs/tools/overview/"
   />
   <LinkCard
@@ -62,4 +62,4 @@ Flock 是一条**本地优先、零干扰**的多端编码 Agent 协作总线（
 
 - [llms.txt](/llms.txt) — 分模块目录索引（UTF-8）
 - [llms-full.txt](/llms-full.txt) — 完整合并 Markdown 知识库（UTF-8）
-- 文档页顶部支持一键 **「复制本页给 Agent」**，直接贴进对话框就能让 AI 读懂整页说明。
+- 点击页首的 **「复制本页给 Agent」** 即可复制本页的 Markdown，包含所有选项卡的内容。若浏览器不允许写入剪贴板，点按下方文本框，选中并手动复制。
