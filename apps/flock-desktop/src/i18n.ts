@@ -1714,6 +1714,12 @@ export interface Messages {
     uninstallSuccess: string;
     toggleSuccess: string;
     actionError: string;
+    worktreeBlocked: string;
+    externallyManaged: string;
+    actionAccepted: string;
+    actionTimeout: string;
+    actionUnconfirmed: string;
+    uninstallChanged: string;
   };
 }
 
@@ -3850,6 +3856,12 @@ const EN_MESSAGES: Messages = {
     uninstallSuccess: "Uninstalled {name}.",
     toggleSuccess: "Updated {name} state.",
     actionError: "Module action failed: {error}",
+    worktreeBlocked: "Worktree isolation is unavailable. Wait for the module to recover or turn off isolation before creating the room.",
+    externallyManaged: "Externally managed",
+    actionAccepted: "{name}: request accepted; checking status…",
+    actionTimeout: "{name}: timed out waiting for completion. Refresh to check.",
+    actionUnconfirmed: "{name}: could not confirm completion. Refresh to check.",
+    uninstallChanged: "Module status changed. Refresh before uninstalling.",
   },
 };
 
@@ -5977,6 +5989,12 @@ const ZH_MESSAGES: Messages = {
     uninstallSuccess: "已卸载 {name}。",
     toggleSuccess: "已更新 {name} 状态。",
     actionError: "模块操作失败：{error}",
+    worktreeBlocked: "工作树隔离暂不可用。请等待模块恢复，或取消隔离后再创建房间。",
+    externallyManaged: "外部管理",
+    actionAccepted: "{name}：请求已受理，正在检查状态…",
+    actionTimeout: "{name}：等待操作完成超时，请刷新查看状态。",
+    actionUnconfirmed: "{name}：无法确认操作已完成，请刷新查看状态。",
+    uninstallChanged: "模块状态已变化，请刷新后再卸载。",
   },
 };
 
