@@ -1199,6 +1199,7 @@ mod queue_inbox {
             room_id: Some(ROOM.into()),
             room_title: None,
             targets: vec![TargetRoute {
+                model: None,
                 peer_id: PEER.into(),
                 session_strategy: SessionStrategy::Existing {
                     session_id: session.into(),
