@@ -748,6 +748,7 @@ async fn goal_dispatch_checks_room_ownership() {
         workspace_path: ws.to_string_lossy().to_string(),
         prompt_text: "do it".into(),
         lease_timeout_secs: 300,
+        model: None,
         verify_cmd: None,
         projection: None,
     };
