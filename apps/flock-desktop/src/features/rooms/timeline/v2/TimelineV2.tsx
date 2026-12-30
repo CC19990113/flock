@@ -9,7 +9,14 @@ import {
   type MutableRefObject,
   type ReactNode,
 } from "react";
-import { ChevronsUpDown, Loader2, Sparkles, X } from "lucide-react";
+import {
+  ChevronsUpDown,
+  Loader2,
+  MessageSquareText,
+  Sparkles,
+  Workflow,
+  X,
+} from "lucide-react";
 import { Button } from "@heroui/react";
 import { api } from "@/api";
 import {
@@ -47,8 +54,10 @@ import { resolveHit } from "../model";
 import { groupDeliveries, type DeliveryActions } from "../view/DeliveryGroup";
 import { useReadingPosition } from "../view/reading";
 import { openSession } from "../view/session";
+import { buildRoomFlowGraph, type FlowNode } from "./flowGraph";
 import { getTimelineV2Labels } from "./labels";
 import { MessageV2, type MessageExpandSignal } from "./MessageV2";
+import { RoomFlowBoard } from "./RoomFlowBoard";
 import { SearchOverlay } from "./SearchOverlay";
 import { resolveStrictSender } from "./sender";
 
@@ -78,6 +87,8 @@ export interface TimelineV2Props {
   hideSearchOverlay?: boolean;
   /** Optional composer node docked directly beneath at strictly matching max-w-[800px]. */
   composer?: ReactNode;
+  /** Initial view mode for the room (defaults to `"board"` unless deep-linked to a message). */
+  defaultViewMode?: "board" | "chat";
   className?: string;
 }
 
@@ -102,6 +113,7 @@ export function TimelineV2({
   onSearchOpenChange,
   hideSearchOverlay = false,
   composer,
+  defaultViewMode = "board",
   className,
 }: TimelineV2Props) {
   const roomId = room.id;
@@ -134,6 +146,10 @@ export function TimelineV2({
     route.tab === "rooms" && (!route.roomId || route.roomId === roomId)
       ? route.messageId
       : undefined;
+  const [viewMode, setViewMode] = useState<"board" | "chat">(
+    routeTarget ? "chat" : defaultViewMode,
+  );
+  const pendingJumpRef = useRef<string | null>(null);
   const match =
     hit?.message.room_id === roomId && hit.message.id === routeTarget
       ? hit
@@ -170,6 +186,15 @@ export function TimelineV2({
   const groups = useMemo(
     () => groupDeliveries(roomId, deliveries),
     [roomId, deliveries],
+  );
+  const roomDeliveries = useMemo(
+    () => deliveries.filter((d) => !d.room_id || d.room_id === roomId),
+    [deliveries, roomId],
+  );
+  const flowGraph = useMemo(
+    () =>
+      buildRoomFlowGraph(items, roomDeliveries, peers, labels, t.rooms.humanSender),
+    [items, roomDeliveries, peers, labels, t.rooms.humanSender],
   );
 
   // Track new messages arriving while reader is scrolled up
@@ -245,7 +270,63 @@ export function TimelineV2({
     }
   }, [route, selectedKey, expanded, jump, restore, items, scroll.reading]);
 
+  useEffect(() => {
+    if (routeTarget) {
+      setViewMode("chat");
+    }
+  }, [routeTarget]);
+
+  useEffect(() => {
+    if (viewMode === "board") {
+      rootRef.current?.style.setProperty("--timeline-scrollbar-w", "0px");
+    }
+  }, [viewMode]);
+
+  useEffect(() => {
+    if (viewMode !== "chat" || !pendingJumpRef.current) return;
+    const targetKey = pendingJumpRef.current;
+    pendingJumpRef.current = null;
+    stopStickRef.current?.();
+    let raf1 = 0;
+    let raf2 = 0;
+    raf1 = window.requestAnimationFrame(() => {
+      raf2 = window.requestAnimationFrame(() => {
+        const root = rootRef.current;
+        if (!root) return;
+        const selector =
+          typeof CSS !== "undefined" && typeof CSS.escape === "function"
+            ? `[data-row-key="${CSS.escape(targetKey)}"]`
+            : `[data-row-key="${targetKey.replace(/"/g, '\\"')}"]`;
+        const el = root.querySelector(selector);
+        if (el instanceof HTMLElement) {
+          el.scrollIntoView({ block: "center", behavior: "instant" as ScrollBehavior });
+        }
+        stopStickRef.current?.();
+      });
+    });
+    return () => {
+      window.cancelAnimationFrame(raf1);
+      window.cancelAnimationFrame(raf2);
+    };
+  }, [viewMode, items]);
+
   useEffect(() => () => clearTimeout(highlightTimer.current), []);
+
+  const handleSelectFlowNode = useCallback((node: FlowNode) => {
+    pendingJumpRef.current = node.jumpKey;
+    setLocalHighlight(node.jumpKey);
+    clearTimeout(highlightTimer.current);
+    highlightTimer.current = setTimeout(() => setLocalHighlight(null), 3000);
+    setViewMode("chat");
+  }, []);
+
+  const handleSwitchMode = useCallback((next: "board" | "chat") => {
+    if (next === "chat") {
+      pendingJumpRef.current = null;
+      setLocalHighlight(null);
+    }
+    setViewMode(next);
+  }, []);
 
   const handleJumpToMessage = useCallback(
     (messageId: string) => {
@@ -330,6 +411,46 @@ export function TimelineV2({
     routeTarget || error || (loading && items.length === 0) || needHistory,
   );
 
+  const viewSwitcher = (
+    <div
+      role="group"
+      aria-label={labels.viewSwitchAria}
+      data-timeline-view-switch=""
+      className="inline-flex h-7 shrink-0 items-center rounded-full border border-border/60 bg-card p-0.5 shadow-[var(--surface-shadow)]"
+    >
+      <button
+        type="button"
+        data-view-mode="board"
+        aria-pressed={viewMode === "board"}
+        onClick={() => handleSwitchMode("board")}
+        className={cn(
+          "inline-flex h-6 cursor-pointer items-center gap-1 rounded-full px-2.5 text-[11px] font-medium transition-colors",
+          viewMode === "board"
+            ? "bg-primary/12 text-primary shadow-none"
+            : "text-muted-foreground hover:text-foreground",
+        )}
+      >
+        <Workflow className="h-3 w-3 shrink-0" aria-hidden="true" />
+        <span>{labels.viewBoard}</span>
+      </button>
+      <button
+        type="button"
+        data-view-mode="chat"
+        aria-pressed={viewMode === "chat"}
+        onClick={() => handleSwitchMode("chat")}
+        className={cn(
+          "inline-flex h-6 cursor-pointer items-center gap-1 rounded-full px-2.5 text-[11px] font-medium transition-colors",
+          viewMode === "chat"
+            ? "bg-primary/12 text-primary shadow-none"
+            : "text-muted-foreground hover:text-foreground",
+        )}
+      >
+        <MessageSquareText className="h-3 w-3 shrink-0" aria-hidden="true" />
+        <span>{labels.viewChat}</span>
+      </button>
+    </div>
+  );
+
   return (
     <div
       ref={rootRef}
@@ -355,10 +476,10 @@ export function TimelineV2({
         </div>
       )}
 
-      {/* Scrollable AI Elements Conversation with zero-height overlay status pill */}
+      {/* Main pane: default Flow Board OR full Chat Conversation */}
       <div className="relative flex min-h-0 flex-1 flex-col">
         {hasBanner && (
-          <div className="pointer-events-none absolute inset-x-0 top-2 z-20 flex justify-center px-4">
+          <div className="pointer-events-none absolute inset-x-0 top-2 z-30 flex justify-center px-4">
             <div className="pointer-events-auto flex w-full max-w-[800px] items-center justify-between gap-2 rounded-xl border border-border/80 bg-card px-3 py-1.5 text-xs shadow-sm">
               {error ? (
                 <>
@@ -417,156 +538,192 @@ export function TimelineV2({
           </div>
         )}
 
-        <Conversation
-          initial="instant"
-          resize="instant"
-          className="min-h-0 flex-1"
-        >
-          <ConversationReadingBridge
-            rootRef={rootRef}
-            panelRef={scroll.panel}
-            listRef={scroll.list}
-            ariaLabel={labels.messages}
-            reading={scroll.reading}
-            itemCount={items.length}
-            onScroll={scroll.onScroll}
-            onRemember={scroll.remember}
-            stopStickRef={stopStickRef}
+        {viewMode === "board" ? (
+          <RoomFlowBoard
+            graph={flowGraph}
+            peerAvatars={peerAvatars}
+            locale={resolvedLocale}
+            labels={labels}
+            t={t}
+            viewSwitcher={viewSwitcher}
+            onSelectNode={handleSelectFlowNode}
+            approvalsNode={
+              hasRoomApprovals ? (
+                <div className="mx-auto w-full max-w-[800px]">
+                  <RoomApprovalList
+                    roomId={roomId}
+                    approvals={approvals}
+                    peers={peers}
+                    peerAvatars={peerAvatars}
+                    disabled={!canInteract}
+                    onResolveApproval={onResolveApproval}
+                    onOpenInApp={handleOpenApprovalApp}
+                  />
+                </div>
+              ) : undefined
+            }
           />
-          <ConversationContent
-            scrollClassName="px-4"
-            className={cn(
-              "max-w-[800px] gap-3.5 px-0 pb-12",
-              hasNonHumanItems ? "pt-11" : "pt-3",
-            )}
-          >
-            {items.map((item, index) => {
-              const currentTs =
-                item.kind === "message"
-                  ? item.message.created_at
-                  : item.stream.updated_at;
-              const prevItem = index > 0 ? items[index - 1] : null;
-              const prevTs = prevItem
-                ? prevItem.kind === "message"
-                  ? prevItem.message.created_at
-                  : prevItem.stream.updated_at
-                : null;
-              const dateKey =
-                typeof currentTs === "number" && Number.isFinite(currentTs)
-                  ? getDateBucketKey(currentTs)
-                  : null;
-              const prevDateKey =
-                prevTs !== null && Number.isFinite(prevTs)
-                  ? getDateBucketKey(prevTs)
-                  : null;
-              const showDivider = dateKey !== null && dateKey !== prevDateKey;
-              const replyToId =
-                item.kind === "message" ? item.message.reply_to?.trim() : "";
+        ) : (
+          <>
+            <Conversation
+              initial="instant"
+              resize="instant"
+              className="min-h-0 flex-1"
+            >
+              <ConversationContent
+                scrollClassName="px-4"
+                className="max-w-[800px] gap-3.5 px-0 pb-12 pt-11"
+              >
+                {items.map((item, index) => {
+                  const currentTs =
+                    item.kind === "message"
+                      ? item.message.created_at
+                      : item.stream.updated_at;
+                  const prevItem = index > 0 ? items[index - 1] : null;
+                  const prevTs = prevItem
+                    ? prevItem.kind === "message"
+                      ? prevItem.message.created_at
+                      : prevItem.stream.updated_at
+                    : null;
+                  const dateKey =
+                    typeof currentTs === "number" && Number.isFinite(currentTs)
+                      ? getDateBucketKey(currentTs)
+                      : null;
+                  const prevDateKey =
+                    prevTs !== null && Number.isFinite(prevTs)
+                      ? getDateBucketKey(prevTs)
+                      : null;
+                  const showDivider = dateKey !== null && dateKey !== prevDateKey;
+                  const replyToId =
+                    item.kind === "message" ? item.message.reply_to?.trim() : "";
 
-              return (
-                <Fragment key={item.key}>
-                  {showDivider && (
-                    <div
-                      role="separator"
-                      className="my-2 flex items-center gap-3 select-none"
-                    >
-                      <span className="h-px flex-1 bg-border/60" />
-                      <span className="rounded-full bg-muted/60 px-2.5 py-0.5 text-[11px] font-medium text-muted-foreground">
-                        {formatDateDivider(currentTs, resolvedLocale, t)}
+                  return (
+                    <Fragment key={item.key}>
+                      {showDivider && (
+                        <div
+                          role="separator"
+                          className="my-2 flex items-center gap-3 select-none"
+                        >
+                          <span className="h-px flex-1 bg-border/60" />
+                          <span className="rounded-full bg-muted/60 px-2.5 py-0.5 text-[11px] font-medium text-muted-foreground">
+                            {formatDateDivider(currentTs, resolvedLocale, t)}
+                          </span>
+                          <span className="h-px flex-1 bg-border/60" />
+                        </div>
+                      )}
+                      <MessageV2
+                        item={item}
+                        peers={peers}
+                        sessions={sessions}
+                        peerAvatars={peerAvatars}
+                        highlighted={
+                          item.key === selectedKey || item.key === localHighlight
+                        }
+                        expandSignal={expandSignal}
+                        replyTarget={
+                          replyToId ? messagesById.get(replyToId) : undefined
+                        }
+                        deliveries={
+                          item.kind === "message"
+                            ? groups.get(item.message.id)
+                            : undefined
+                        }
+                        actions={actions}
+                        onReply={canInteract ? onReply : undefined}
+                        onJumpToMessage={handleJumpToMessage}
+                        onHeightChange={restore}
+                      />
+                    </Fragment>
+                  );
+                })}
+
+                {/* Inline room approval cards (blue-dot closed loop) */}
+                {hasRoomApprovals && (
+                  <RoomApprovalList
+                    roomId={roomId}
+                    approvals={approvals}
+                    peers={peers}
+                    peerAvatars={peerAvatars}
+                    disabled={!canInteract}
+                    onResolveApproval={onResolveApproval}
+                    onOpenInApp={handleOpenApprovalApp}
+                    className="pt-2"
+                  />
+                )}
+
+                {/* Empty state */}
+                {items.length === 0 &&
+                  !hasRoomApprovals &&
+                  !loading &&
+                  !error &&
+                  !needHistory && (
+                    <div className="mx-auto flex h-full min-h-[260px] max-w-[800px] flex-col items-center justify-center gap-2 text-center">
+                      <span className="flex h-11 w-11 items-center justify-center rounded-2xl bg-gradient-to-br from-[#4f5ee8]/15 to-[#a855f7]/15 text-primary">
+                        <Sparkles className="h-5 w-5" aria-hidden="true" />
                       </span>
-                      <span className="h-px flex-1 bg-border/60" />
+                      <p className="text-sm font-medium text-foreground">
+                        {labels.emptyTitle}
+                      </p>
+                      <p className="max-w-sm text-xs text-muted-foreground">
+                        {labels.emptyHint}
+                      </p>
                     </div>
                   )}
-                  <MessageV2
-                    item={item}
-                    peers={peers}
-                    sessions={sessions}
-                    peerAvatars={peerAvatars}
-                    highlighted={
-                      item.key === selectedKey || item.key === localHighlight
-                    }
-                    expandSignal={expandSignal}
-                    replyTarget={
-                      replyToId ? messagesById.get(replyToId) : undefined
-                    }
-                    deliveries={
-                      item.kind === "message"
-                        ? groups.get(item.message.id)
-                        : undefined
-                    }
-                    actions={actions}
-                    onReply={canInteract ? onReply : undefined}
-                    onJumpToMessage={handleJumpToMessage}
-                    onHeightChange={restore}
-                  />
-                </Fragment>
-              );
-            })}
+              </ConversationContent>
 
-            {/* Inline room approval cards (blue-dot closed loop) */}
-            {hasRoomApprovals && (
-              <RoomApprovalList
-                roomId={roomId}
-                approvals={approvals}
-                peers={peers}
-                peerAvatars={peerAvatars}
-                disabled={!canInteract}
-                onResolveApproval={onResolveApproval}
-                onOpenInApp={handleOpenApprovalApp}
-                className="pt-2"
+              <ConversationScrollButton
+                label={labels.scrollToBottom}
+                unreadCount={newMessageCount}
+                onPress={handleFollow}
               />
-            )}
+              <ConversationReadingBridge
+                rootRef={rootRef}
+                panelRef={scroll.panel}
+                listRef={scroll.list}
+                ariaLabel={labels.messages}
+                reading={scroll.reading}
+                itemCount={items.length}
+                onScroll={scroll.onScroll}
+                onRemember={scroll.remember}
+                stopStickRef={stopStickRef}
+              />
+            </Conversation>
 
-            {/* Empty state */}
-            {items.length === 0 &&
-              !hasRoomApprovals &&
-              !loading &&
-              !error &&
-              !needHistory && (
-                <div className="mx-auto flex h-full min-h-[260px] max-w-[800px] flex-col items-center justify-center gap-2 text-center">
-                  <span className="flex h-11 w-11 items-center justify-center rounded-2xl bg-gradient-to-br from-[#4f5ee8]/15 to-[#a855f7]/15 text-primary">
-                    <Sparkles className="h-5 w-5" aria-hidden="true" />
-                  </span>
-                  <p className="text-sm font-medium text-foreground">
-                    {labels.emptyTitle}
-                  </p>
-                  <p className="max-w-sm text-xs text-muted-foreground">
-                    {labels.emptyHint}
-                  </p>
-                </div>
+            {/* Floating top-left [面板 | 对话] switcher */}
+            <div
+              className={cn(
+                "pointer-events-none absolute left-4 z-20 flex justify-start",
+                hasBanner ? "top-12" : "top-2.5",
               )}
-          </ConversationContent>
-
-          <ConversationScrollButton
-            label={labels.scrollToBottom}
-            unreadCount={newMessageCount}
-            onPress={handleFollow}
-          />
-        </Conversation>
-
-        {hasNonHumanItems && (
-          <div
-            data-expand-all-floating=""
-            className={cn(
-              "pointer-events-none absolute right-0 z-20 flex justify-end",
-              hasBanner ? "top-12" : "top-2.5",
-            )}
-            style={{
-              paddingRight: "calc(1rem + var(--timeline-scrollbar-w, 0px))",
-            }}
-          >
-            <Button
-              type="button"
-              size="sm"
-              variant="secondary"
-              data-expand-all-toggle=""
-              onPress={handleToggleExpandAll}
-              className="pointer-events-auto h-7 gap-1.5 rounded-full border border-border/60 bg-card px-3 text-[11px] font-medium text-muted-foreground shadow-[var(--surface-shadow)] hover:bg-secondary hover:text-foreground"
             >
-              <ChevronsUpDown className="h-3 w-3" aria-hidden="true" />
-              <span>{allExpanded ? labels.collapseAll : labels.expandAll}</span>
-            </Button>
-          </div>
+              <div className="pointer-events-auto">{viewSwitcher}</div>
+            </div>
+
+            {hasNonHumanItems && (
+              <div
+                data-expand-all-floating=""
+                className={cn(
+                  "pointer-events-none absolute right-0 z-20 flex justify-end",
+                  hasBanner ? "top-12" : "top-2.5",
+                )}
+                style={{
+                  paddingRight: "calc(1rem + var(--timeline-scrollbar-w, 0px))",
+                }}
+              >
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="secondary"
+                  data-expand-all-toggle=""
+                  onPress={handleToggleExpandAll}
+                  className="pointer-events-auto h-7 gap-1.5 rounded-full border border-border/60 bg-card px-3 text-[11px] font-medium text-muted-foreground shadow-[var(--surface-shadow)] hover:bg-secondary hover:text-foreground"
+                >
+                  <ChevronsUpDown className="h-3 w-3" aria-hidden="true" />
+                  <span>{allExpanded ? labels.collapseAll : labels.expandAll}</span>
+                </Button>
+              </div>
+            )}
+          </>
         )}
       </div>
 

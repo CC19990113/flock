@@ -31,6 +31,25 @@ export interface TimelineV2Labels {
   collapseCard: string;
   expandAll: string;
   collapseAll: string;
+  viewSwitchAria: string;
+  viewBoard: string;
+  viewChat: string;
+  board: {
+    canvasAria: string;
+    stepCount: string;
+    emptyTitle: string;
+    emptyHint: string;
+    statusSent: string;
+    zoomIn: string;
+    zoomOut: string;
+    zoomReset: string;
+    zoomFit: string;
+    hint: string;
+    upstream: string;
+    downstream: string;
+    jumpHint: string;
+    deliveryPending: string;
+  };
   scrollToBottom: string;
   newMessages: string;
   attachments: string;
@@ -112,6 +131,25 @@ export const timelineV2Labels: Record<"en" | "zh-CN", TimelineV2Labels> = {
     collapseCard: "Collapse",
     expandAll: "Expand all",
     collapseAll: "Collapse all",
+    viewSwitchAria: "Switch room view",
+    viewBoard: "Board",
+    viewChat: "Chat",
+    board: {
+      canvasAria: "Conversation flow graph",
+      stepCount: "{count} steps",
+      emptyTitle: "No flow steps yet",
+      emptyHint: "Send a message below to visualize the multi-agent flow.",
+      statusSent: "Sent",
+      zoomIn: "Zoom in",
+      zoomOut: "Zoom out",
+      zoomReset: "Reset zoom",
+      zoomFit: "Fit to view",
+      hint: "Drag to pan · Click any step to jump into chat",
+      upstream: "Upstream",
+      downstream: "Downstream",
+      jumpHint: "Click to open in chat",
+      deliveryPending: "Waiting for reply…",
+    },
     scrollToBottom: "Jump to latest",
     newMessages: "{count} new",
     attachments: "Attachments",
@@ -191,6 +229,25 @@ export const timelineV2Labels: Record<"en" | "zh-CN", TimelineV2Labels> = {
     collapseCard: "收起",
     expandAll: "全部展开",
     collapseAll: "全部收起",
+    viewSwitchAria: "切换房间视图",
+    viewBoard: "面板",
+    viewChat: "对话",
+    board: {
+      canvasAria: "对话流程图",
+      stepCount: "共 {count} 步",
+      emptyTitle: "暂无协作流程",
+      emptyHint: "在下方 @Agent 发起对话，即可实时生成步骤流程图。",
+      statusSent: "已发送",
+      zoomIn: "放大",
+      zoomOut: "缩小",
+      zoomReset: "重置缩放",
+      zoomFit: "自适应画布",
+      hint: "拖动画布平移 · 点击任意节点跳转到对应对话",
+      upstream: "上游",
+      downstream: "下游",
+      jumpHint: "点击跳转对话",
+      deliveryPending: "等待回复…",
+    },
     scrollToBottom: "回到底部",
     newMessages: "{count} 条新消息",
     attachments: "附件",

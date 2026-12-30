@@ -20,6 +20,7 @@ export default defineConfig({
       "src/features/rooms/sidebar/sidebar.test.ts",
       "src/features/rooms/composer/v2/composerV2.test.ts",
       "src/features/rooms/approvals/approvals.test.ts",
+      "src/features/rooms/timeline/v2/flowGraph.test.ts",
       "src/features/rooms/timeline/v2/timelineV2.test.ts",
       "src/features/schedules/schedules.test.tsx",
       "src/components/RoomsView.schedule.test.tsx",

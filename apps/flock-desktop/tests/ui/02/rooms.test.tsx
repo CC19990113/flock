@@ -63,19 +63,18 @@ it("routes only the requested room view and shares the controller's stream and l
         messages: [message], peers: [peer], deliveries: [delivery], roomRead: { ...model.roomRead, status: "ready" } }} />
     </PreferencesProvider>);
     expect(markup).toContain("data-rooms-workspace");
-    // AI cards default to collapsed headers showing status chips without dumping body walls.
+    // Room opens on Flow Board by default with top-left Board/Chat switcher.
+    expect(markup).toContain('data-room-flow-board=""');
+    expect(markup).toContain('data-timeline-view-switch=""');
+    expect(markup).toContain("data-flow-node-id=");
     expect(markup).toContain(`data-message-id="${message.id}"`);
     expect(markup).toContain('data-message-id="final"');
-    expect(markup).toContain('data-ai-card-toggle=""');
-    expect(markup).toContain('aria-expanded="false"');
     expect(markup).toContain("Failed");
     expect(markup).toContain("Completed");
     expect(markup).toContain("Running");
-    expect(markup).not.toContain("Ready for review");
-    expect(markup).not.toContain("just completed");
-    expect(markup).not.toContain("last fragment");
+    expect(markup).toContain("Ready for review");
     expect(markup).not.toContain("elsewhere");
-    expect(markup).toMatch(/data-streaming="true"|disabled=""/);
+    expect(markup).toContain('data-streaming="true"');
   } finally {
     release();
     await pending;

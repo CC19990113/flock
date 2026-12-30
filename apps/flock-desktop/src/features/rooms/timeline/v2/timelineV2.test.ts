@@ -346,7 +346,55 @@ describe("SearchOverlay", () => {
 });
 
 describe("TimelineV2", () => {
-  it("centers content at max-w-[800px], collapses AI cards by default with expand-all toggle, and shows inline approvals", () => {
+  it("defaults to Flow Board view with top-left switcher, SVG edges, nodes, and composer dock", () => {
+    const messages: ChatMessage[] = [
+      {
+        id: "m1",
+        room_id: room.id,
+        from_peer: "remote-node",
+        content: "Kickoff task",
+        hop_count: 1,
+        attachments: [],
+        created_at: 1_700_000_000,
+      },
+      {
+        id: "m2",
+        room_id: room.id,
+        from_peer: "chatgpt",
+        content: "Working on branch",
+        reply_to: "m1",
+        hop_count: 0,
+        attachments: [],
+        created_at: 1_700_000_010,
+      },
+    ];
+    const html = renderToStaticMarkup(
+      createElement(TimelineV2, {
+        store: {} as never,
+        room,
+        messages,
+        deliveries: [],
+        peers,
+        sessions: [],
+        actions,
+        composer: createElement("div", { "data-mock-composer": "" }, "Composer"),
+      }),
+    );
+
+    expect(html).toContain('data-room-flow-board=""');
+    expect(html).toContain('data-timeline-view-switch=""');
+    expect(html).toMatch(/data-view-mode="board"[^>]*aria-pressed="true"/);
+    expect(html).toMatch(/data-view-mode="chat"[^>]*aria-pressed="false"/);
+    expect(html).toContain("data-flow-node-id=");
+    expect(html).toContain("<svg");
+    expect(html).toContain("<path");
+    expect(html).toContain("data-mock-composer=");
+    const boardStart = html.indexOf('data-room-flow-board=""');
+    expect(boardStart).toBeGreaterThan(-1);
+    expect(html.slice(boardStart)).not.toContain("backdrop-blur");
+  });
+
+  it("centers content at max-w-[800px], collapses AI cards by default with expand-all toggle, and shows inline approvals in chat mode", () => {
     const messages: ChatMessage[] = [
       {
         id: "m1",
@@ -377,6 +425,7 @@ describe("TimelineV2", () => {
         peers,
         sessions: [],
         actions,
+        defaultViewMode: "chat",
         composer: createElement("div", { "data-mock-composer": "" }, "Composer"),
         approvals: [
           {
@@ -394,6 +443,9 @@ describe("TimelineV2", () => {
         onResolveApproval: vi.fn(),
       }),
     );
+
+    expect(html).toContain('data-timeline-view-switch=""');
+    expect(html).toMatch(/data-view-mode="chat"[^>]*aria-pressed="true"/);
 
     expect(html).toContain('data-slot="ai-conversation"');
     expect(html).toContain('data-slot="ai-conversation-content"');
@@ -448,6 +500,7 @@ describe("TimelineV2", () => {
         peers,
         sessions: [],
         actions,
+        defaultViewMode: "chat",
       }),
     );
     expect(html).toContain("Just me here");
@@ -481,6 +534,7 @@ describe("TimelineV2", () => {
         peers,
         sessions: [],
         actions,
+        defaultViewMode: "chat",
       }),
     );
     expect(html).toContain("@chatgpt");
