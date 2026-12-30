@@ -23,12 +23,14 @@ export function useReadingPosition(roomId: string, expanded: boolean) {
   const list = useRef<HTMLDivElement>(null);
   const applied = useRef(0);
   const visibleRow = useRef<HTMLElement | null>(null);
+  const smoothFollowRef = useRef(false);
   const [reading, setReading] = useState(!!saved);
 
   const restore = useCallback(() => {
     const viewport = panel.current;
     const rows = list.current;
     if (!viewport?.clientHeight || !rows) return;
+    if (smoothFollowRef.current) return;
     const topById = new Map<string, number>();
     const id = anchor.current?.row?.id;
     if (id) {
@@ -44,7 +46,11 @@ export function useReadingPosition(roomId: string, expanded: boolean) {
     const { scrollTop } = restoreAnchor(anchor.current, {
       roomId, topById, scrollHeight: viewport.scrollHeight, clientHeight: viewport.clientHeight,
     });
-    viewport.scrollTop = scrollTop;
+    if (typeof viewport.scrollTo === "function") {
+      viewport.scrollTo({ top: scrollTop, behavior: "instant" as ScrollBehavior });
+    } else {
+      viewport.scrollTop = scrollTop;
+    }
     applied.current = viewport.scrollTop;
   }, [roomId]);
 
@@ -63,10 +69,20 @@ export function useReadingPosition(roomId: string, expanded: boolean) {
     setReading(true);
   }
 
-  function follow() {
+  function follow(smooth = false) {
     anchor.current = null;
     visibleRow.current = null;
     setReading(false);
+    const viewport = panel.current;
+    if (smooth && viewport && typeof viewport.scrollTo === "function") {
+      smoothFollowRef.current = true;
+      viewport.scrollTo({
+        top: Math.max(0, viewport.scrollHeight - viewport.clientHeight),
+        behavior: "smooth",
+      });
+      return;
+    }
+    smoothFollowRef.current = false;
     restore();
   }
 
@@ -75,6 +91,15 @@ export function useReadingPosition(roomId: string, expanded: boolean) {
     if (!viewport?.clientHeight || viewport.scrollTop === applied.current) return;
     const movingUp = viewport.scrollTop < applied.current;
     applied.current = viewport.scrollTop;
+    if (smoothFollowRef.current) {
+      if (movingUp) {
+        smoothFollowRef.current = false;
+        remember();
+      } else if (viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop <= 2) {
+        smoothFollowRef.current = false;
+      }
+      return;
+    }
     if (!movingUp && viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop <= 1) follow();
     else remember();
   }

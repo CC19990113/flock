@@ -224,13 +224,18 @@ describe("sidebar/model", () => {
     expect(rootGroup?.rooms.map((r) => r.id)).toEqual(["r-win-root-2", "r-win-root-1"]);
   });
 
-  it("formats compact relative timestamps", () => {
-    const now = 1_700_000_000_000;
-    expect(formatCompactTime(now - 20_000, "en", now)).toBe("now");
-    expect(formatCompactTime(now - 20_000, "zh-CN", now)).toBe("刚刚");
-    expect(formatCompactTime(now - 5 * 60_000, "en", now)).toBe("5m");
-    expect(formatCompactTime(now - 3 * 3600_000, "zh-CN", now)).toBe("3时");
-    expect(formatCompactTime(now - 2 * 86400_000, "en", now)).toBe("2d");
+  it("formats concrete HH:MM clock times for recent rooms and dates for older ones", () => {
+    const now = new Date(2026, 11, 30, 9, 49).getTime();
+    const sameDay = new Date(2026, 11, 30, 9, 5).getTime();
+    const yesterdayWithin24h = new Date(2026, 11, 29, 16, 54).getTime();
+    const olderSameYear = new Date(2026, 11, 27, 14, 20).getTime();
+    const previousYear = new Date(2025, 10, 5, 8, 10).getTime();
+
+    expect(formatCompactTime(sameDay, "zh-CN", now)).toBe("09:05");
+    expect(formatCompactTime(yesterdayWithin24h, "zh-CN", now)).toBe("16:54");
+    expect(formatCompactTime(yesterdayWithin24h, "en", now)).toBe("16:54");
+    expect(formatCompactTime(olderSameYear, "zh-CN", now)).toBe("12/27");
+    expect(formatCompactTime(previousYear, "zh-CN", now)).toBe("25/11/05");
   });
 });
 

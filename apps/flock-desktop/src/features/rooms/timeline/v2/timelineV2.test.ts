@@ -496,6 +496,9 @@ describe("MessageV2 bottom footer and token usage", () => {
     expect(html.slice(0, headerEnd)).not.toContain('aria-label="Open in app"');
     expect(html.slice(0, headerEnd)).not.toContain('aria-label="Reply @chatgpt"');
     expect(html.slice(footerIndex)).not.toContain("opacity-0");
+    expect(html).toContain('data-ai-card="true"');
+    expect(html).toContain("bg-card/95");
+    expect(html).toContain("border-border/70");
     expect(html).toContain('data-estimated="false"');
     expect(html).toContain("Usage 1.5K tok");
     expect(html).toContain("Input: 1,000 tok");
@@ -551,6 +554,7 @@ describe("MessageV2 bottom footer and token usage", () => {
     );
 
     expect(html).toContain('data-message-actions="human"');
+    expect(html).not.toContain("data-ai-card");
     expect(html).not.toContain("data-message-footer");
     expect(html).not.toContain("data-token-usage");
     expect(html.indexOf('data-message-actions="human"')).toBeGreaterThan(

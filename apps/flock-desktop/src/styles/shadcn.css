@@ -517,3 +517,22 @@
   min-width: 0 !important;
   width: 100% !important;
 }
+
+/* Smooth scrolling & subtle thin scrollbars across primary scroll regions. */
+[data-slot="scroll-area-viewport"],
+[data-room-timeline],
+[data-participants-scroll] {
+  scroll-behavior: smooth;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--border) 95%, transparent) transparent;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-slot="scroll-area-viewport"],
+  [data-room-timeline],
+  [data-participants-scroll] {
+    scroll-behavior: auto !important;
+  }
+}

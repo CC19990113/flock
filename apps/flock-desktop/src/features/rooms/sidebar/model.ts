@@ -251,21 +251,28 @@ export function getRoomAgentSummary(
 
 export function formatCompactTime(
   timestampMs: number,
-  locale: string,
+  _locale: string,
   nowMs = Date.now(),
 ): string {
   if (!Number.isFinite(timestampMs) || timestampMs <= 0) return "";
-  const isZh = locale.startsWith("zh");
-  const diffSec = Math.max(0, Math.floor((nowMs - timestampMs) / 1000));
-  if (diffSec < 60) return isZh ? "刚刚" : "now";
-  const diffMin = Math.floor(diffSec / 60);
-  if (diffMin < 60) return isZh ? `${diffMin}分` : `${diffMin}m`;
-  const diffHr = Math.floor(diffMin / 60);
-  if (diffHr < 24) return isZh ? `${diffHr}时` : `${diffHr}h`;
-  const diffDay = Math.floor(diffHr / 24);
-  if (diffDay < 7) return isZh ? `${diffDay}天` : `${diffDay}d`;
   const date = new Date(timestampMs);
-  return `${date.getMonth() + 1}/${date.getDate()}`;
+  const now = new Date(nowMs);
+  const hh = String(date.getHours()).padStart(2, "0");
+  const mm = String(date.getMinutes()).padStart(2, "0");
+  const sameDay =
+    date.getFullYear() === now.getFullYear() &&
+    date.getMonth() === now.getMonth() &&
+    date.getDate() === now.getDate();
+  const within24h = nowMs - timestampMs >= 0 && nowMs - timestampMs < 24 * 60 * 60 * 1000;
+  if (sameDay || within24h) {
+    return `${hh}:${mm}`;
+  }
+  const mo = String(date.getMonth() + 1).padStart(2, "0");
+  const dd = String(date.getDate()).padStart(2, "0");
+  if (date.getFullYear() === now.getFullYear()) {
+    return `${mo}/${dd}`;
+  }
+  return `${String(date.getFullYear()).slice(-2)}/${mo}/${dd}`;
 }
 
 export interface WorkspaceRoomGroup {

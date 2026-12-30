@@ -245,7 +245,7 @@ export function TimelineV2({
 
   const handleFollow = useCallback(() => {
     setNewMessageCount(0);
-    scroll.follow();
+    scroll.follow(true);
   }, [scroll]);
 
   const handleSearchHit = useCallback(
@@ -394,7 +394,7 @@ export function TimelineV2({
         >
           <div
             ref={scroll.list}
-            className="mx-auto flex w-full max-w-[800px] flex-col gap-3"
+            className="mx-auto flex w-full max-w-[800px] flex-col gap-3.5"
           >
             {items.map((item, index) => {
               const currentTs =

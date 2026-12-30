@@ -389,22 +389,27 @@ export const MessageV2 = memo(function MessageV2({
     );
   }
 
-  // Hermes narrative: AI / Peer / System / Unknown laid directly on canvas with zero outer border
+  // Card-separated AI replies (and subtle muted cards for system/unknown notices)
   return (
     <article
       data-row-key={item.key}
       data-message-id={message?.id}
       data-sender-kind={sender.kind}
+      data-ai-card={isAiReply ? "true" : undefined}
       data-streaming={Boolean(stream) || undefined}
       data-highlighted={highlighted || undefined}
       tabIndex={-1}
       className={cn(
-        "group/msg relative min-w-0 max-w-full rounded-2xl px-2 py-2.5 transition-all outline-none",
-        highlighted && "bg-primary/6 ring-2 ring-primary/40",
+        "group/msg relative min-w-0 max-w-full rounded-2xl transition-all duration-150 outline-none",
+        isAiReply
+          ? "border border-border/70 bg-card/95 px-4 py-3.5 shadow-[0_1px_3px_rgba(15,23,42,0.05)] hover:border-border dark:border-border/75 dark:bg-card/90 dark:shadow-[0_2px_8px_rgba(0,0,0,0.22)]"
+          : "border border-border/55 bg-muted/40 px-4 py-3",
+        stream && "border-primary/35 shadow-[0_2px_12px_rgba(79,94,232,0.10)]",
+        highlighted && "border-primary/45 ring-2 ring-primary/45",
       )}
     >
       {/* Single-line identity signature header */}
-      <header className="mb-1.5 flex min-w-0 flex-wrap items-center justify-between gap-2">
+      <header className="mb-2.5 flex min-w-0 flex-wrap items-center justify-between gap-2 border-b border-border/40 pb-2">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
           {sender.isUnknown ? (
             <span
@@ -553,7 +558,7 @@ export const MessageV2 = memo(function MessageV2({
 
         <footer
           data-message-footer=""
-          className="mt-2 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-muted-foreground/80 transition-colors hover:text-muted-foreground"
+          className="mt-3 flex flex-wrap items-center gap-x-2.5 gap-y-1 border-t border-border/40 pt-2 text-[11px] text-muted-foreground/80 transition-colors hover:text-muted-foreground"
         >
           <div className="flex items-center gap-0.5">{actionButtons}</div>
           {usageBadge}

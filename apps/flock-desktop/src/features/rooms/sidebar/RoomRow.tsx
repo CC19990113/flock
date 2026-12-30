@@ -119,6 +119,7 @@ export const RoomRow = memo(function RoomRow({
           {compactTime && (
             <time
               dateTime={new Date(room.updated_at).toISOString()}
+              title={new Date(room.updated_at).toLocaleString(locale)}
               className="shrink-0 text-[11px] leading-none tabular-nums text-muted-foreground group-hover:hidden group-focus-within:hidden"
             >
               {compactTime}
