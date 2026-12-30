@@ -1,5 +1,5 @@
 import { memo } from "react";
-import { Pin, PinOff } from "lucide-react";
+import { Archive, ArchiveRestore, Pin, PinOff, Trash2 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import {
@@ -22,6 +22,8 @@ export interface RoomRowProps {
   active: boolean;
   pinned: boolean;
   highlighted?: boolean;
+  canEdit?: boolean;
+  busy?: boolean;
   statusTone: RoomStatusTone;
   locale: string;
   labels: SidebarMessages;
@@ -29,6 +31,8 @@ export interface RoomRowProps {
   peerAvatars?: Readonly<Record<string, string>>;
   onSelect: (roomId: string) => void;
   onTogglePin: (roomId: string) => void;
+  onToggleArchive?: (roomId: string, archived: boolean) => void;
+  onRequestDelete?: (room: Room) => void;
 }
 
 export const RoomRow = memo(function RoomRow({
@@ -36,6 +40,8 @@ export const RoomRow = memo(function RoomRow({
   active,
   pinned,
   highlighted = false,
+  canEdit = true,
+  busy = false,
   statusTone,
   locale,
   labels,
@@ -43,6 +49,8 @@ export const RoomRow = memo(function RoomRow({
   peerAvatars,
   onSelect,
   onTogglePin,
+  onToggleArchive,
+  onRequestDelete,
 }: RoomRowProps) {
   const title = room.title?.trim() || labels.untitledRoom;
   const compactTime = formatCompactTime(room.updated_at, locale);
@@ -51,11 +59,19 @@ export const RoomRow = memo(function RoomRow({
     .map((id) => peerLookup.get(id)?.display_name?.trim() || id)
     .join(", ");
   const pinLabel = pinned ? labels.unpinRoom : labels.pinRoom;
+  const archiveLabel = room.archived ? labels.unarchiveRoom : labels.archiveRoom;
+  const actionCount = 1 + (onToggleArchive ? 1 : 0) + (onRequestDelete ? 1 : 0);
+  const hoverPaddingClass =
+    actionCount >= 3
+      ? "group-hover:pr-[74px] group-focus-within:pr-[74px]"
+      : actionCount === 2
+        ? "group-hover:pr-[50px] group-focus-within:pr-[50px]"
+        : "group-hover:pr-[26px] group-focus-within:pr-[26px]";
 
   return (
     <div
       className={cn(
-        "group relative flex items-center rounded-lg transition-colors duration-150",
+        "group relative flex w-full min-w-0 items-center rounded-lg transition-colors duration-150",
         "content-visibility-auto",
         active
           ? "bg-primary/[0.11] text-foreground shadow-[inset_0_0_0_1px_hsl(var(--primary)/0.22)]"
@@ -77,7 +93,12 @@ export const RoomRow = memo(function RoomRow({
         )}
       >
         {/* Row 1: 4-color status dot + bold truncated title + compact timestamp */}
-        <div className="flex w-full min-w-0 items-center gap-2">
+        <div
+          className={cn(
+            "flex w-full min-w-0 items-center gap-2 transition-[padding-right] duration-100",
+            hoverPaddingClass,
+          )}
+        >
           <RoomStatusDot tone={statusTone} labels={labels} />
           <span
             className={cn(
@@ -92,13 +113,13 @@ export const RoomRow = memo(function RoomRow({
           {pinned && (
             <Pin
               aria-hidden="true"
-              className="h-3 w-3 shrink-0 text-primary/75 group-hover:hidden"
+              className="h-3 w-3 shrink-0 text-primary/75 group-hover:hidden group-focus-within:hidden"
             />
           )}
           {compactTime && (
             <time
               dateTime={new Date(room.updated_at).toISOString()}
-              className="shrink-0 text-[11px] leading-none tabular-nums text-muted-foreground group-hover:opacity-0"
+              className="shrink-0 text-[11px] leading-none tabular-nums text-muted-foreground group-hover:hidden group-focus-within:hidden"
             >
               {compactTime}
             </time>
@@ -152,37 +173,93 @@ export const RoomRow = memo(function RoomRow({
         </div>
       </button>
 
-      {/* Hover pin/unpin action aligned over timestamp slot */}
-      <Tooltip>
-        <TooltipTrigger asChild>
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon"
-            aria-label={pinLabel}
-            aria-pressed={pinned}
-            onClick={(event) => {
-              event.stopPropagation();
-              onTogglePin(room.id);
-            }}
-            className={cn(
-              "absolute right-1.5 top-1.5 h-6 w-6 rounded-md text-muted-foreground",
-              "opacity-0 transition-opacity duration-100 hover:bg-background/80 hover:text-foreground",
-              "focus-visible:opacity-100 group-hover:opacity-100",
-              pinned && "text-primary",
-            )}
-          >
-            {pinned ? (
-              <PinOff className="h-3.5 w-3.5" aria-hidden="true" />
-            ) : (
-              <Pin className="h-3.5 w-3.5" aria-hidden="true" />
-            )}
-          </Button>
-        </TooltipTrigger>
-        <TooltipContent side="right" className="text-xs">
-          {pinLabel}
-        </TooltipContent>
-      </Tooltip>
+      {/* Hover action bar (Pin | Archive | Delete) aligned over timestamp slot */}
+      <div className="pointer-events-none absolute right-1.5 top-1.5 flex items-center gap-0.5 rounded-md opacity-0 transition-opacity duration-100 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100">
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              data-room-action="pin"
+              aria-label={pinLabel}
+              aria-pressed={pinned}
+              onClick={(event) => {
+                event.stopPropagation();
+                onTogglePin(room.id);
+              }}
+              className={cn(
+                "h-6 w-6 rounded-md text-muted-foreground",
+                "hover:bg-background/85 hover:text-foreground",
+                pinned && "text-primary",
+              )}
+            >
+              {pinned ? (
+                <PinOff className="h-3.5 w-3.5" aria-hidden="true" />
+              ) : (
+                <Pin className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent side="top" className="text-xs">
+            {pinLabel}
+          </TooltipContent>
+        </Tooltip>
+
+        {onToggleArchive && (
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                data-room-action="archive"
+                aria-label={archiveLabel}
+                disabled={!canEdit || busy}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  onToggleArchive(room.id, !room.archived);
+                }}
+                className="h-6 w-6 rounded-md text-muted-foreground hover:bg-background/85 hover:text-foreground"
+              >
+                {room.archived ? (
+                  <ArchiveRestore className="h-3.5 w-3.5" aria-hidden="true" />
+                ) : (
+                  <Archive className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent side="top" className="text-xs">
+              {archiveLabel}
+            </TooltipContent>
+          </Tooltip>
+        )}
+
+        {onRequestDelete && (
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                data-room-action="delete"
+                aria-label={labels.deleteRoom}
+                disabled={!canEdit || busy}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  onRequestDelete(room);
+                }}
+                className="h-6 w-6 rounded-md text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+              >
+                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent side="top" className="text-xs">
+              {labels.deleteRoom}
+            </TooltipContent>
+          </Tooltip>
+        )}
+      </div>
     </div>
   );
 });

@@ -19,6 +19,16 @@ import {
   X,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -76,6 +86,8 @@ export interface RoomsSidebarProps {
   onSelectRoom: (roomId: string) => void;
   onCreateRoom?: () => void;
   onCreateRoomInWorkspace?: (cwd: string) => void;
+  onArchiveRoom?: (roomId: string, archived: boolean) => Promise<void> | void;
+  onDeleteRoom?: (roomId: string) => Promise<void> | void;
   onOpenSettings?: () => void;
   className?: string;
 }
@@ -100,11 +112,15 @@ export function RoomsSidebar({
   onSelectRoom,
   onCreateRoom,
   onCreateRoomInWorkspace,
+  onArchiveRoom,
+  onDeleteRoom,
   onOpenSettings,
   className,
 }: RoomsSidebarProps) {
   const labels = getSidebarMessages(locale);
   const [rawQuery, setRawQuery] = useState("");
+  const [pendingDeleteRoom, setPendingDeleteRoom] = useState<Room | null>(null);
+  const [busyRoomId, setBusyRoomId] = useState<string | null>(null);
   const deferredQuery = useDeferredValue(rawQuery);
   const isSearching = deferredQuery.trim().length > 0;
 
@@ -225,6 +241,35 @@ export function RoomsSidebar({
     return !collapsedKeys.has(key);
   };
 
+  const handleToggleArchive = useCallback(
+    (roomId: string, archived: boolean) => {
+      if (!onArchiveRoom || busyRoomId === roomId) return;
+      setBusyRoomId(roomId);
+      void Promise.resolve(onArchiveRoom(roomId, archived))
+        .catch(() => {
+          // Parent surfaces toast/errors.
+        })
+        .finally(() => {
+          setBusyRoomId((cur) => (cur === roomId ? null : cur));
+        });
+    },
+    [onArchiveRoom, busyRoomId],
+  );
+
+  const handleConfirmDelete = useCallback(async () => {
+    const target = pendingDeleteRoom;
+    if (!target || !onDeleteRoom || busyRoomId === target.id) return;
+    setBusyRoomId(target.id);
+    try {
+      await onDeleteRoom(target.id);
+      setPendingDeleteRoom(null);
+    } catch {
+      setPendingDeleteRoom(null);
+    } finally {
+      setBusyRoomId((cur) => (cur === target.id ? null : cur));
+    }
+  }, [pendingDeleteRoom, onDeleteRoom, busyRoomId]);
+
   const renderRow = (room: Room) => {
     const status = statusIndex.get(room.id);
     return (
@@ -234,6 +279,8 @@ export function RoomsSidebar({
         active={room.id === selectedRoomId}
         pinned={pinnedIds.has(room.id)}
         highlighted={room.id === highlightedRoomId}
+        canEdit={canCreate}
+        busy={busyRoomId === room.id}
         statusTone={status?.tone ?? "idle"}
         locale={locale}
         labels={labels}
@@ -241,6 +288,8 @@ export function RoomsSidebar({
         peerAvatars={peerAvatars}
         onSelect={onSelectRoom}
         onTogglePin={togglePin}
+        onToggleArchive={onArchiveRoom ? handleToggleArchive : undefined}
+        onRequestDelete={onDeleteRoom ? setPendingDeleteRoom : undefined}
       />
     );
   };
@@ -318,7 +367,7 @@ export function RoomsSidebar({
         <div
           ref={scrollContainerRef}
           aria-label={labels.roomsListAriaLabel}
-          className="flex flex-col gap-1 px-2 pb-3"
+          className="flex w-full min-w-0 flex-col gap-1 px-2 pb-3"
         >
           {error && (
             <div
@@ -544,6 +593,45 @@ export function RoomsSidebar({
           </Tooltip>
         </div>
       )}
+
+      {/* Delete confirmation dialog */}
+      <AlertDialog
+        open={pendingDeleteRoom !== null}
+        onOpenChange={(open) => {
+          if (!open && busyRoomId !== pendingDeleteRoom?.id) {
+            setPendingDeleteRoom(null);
+          }
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>{labels.deleteRoomTitle}</AlertDialogTitle>
+            <AlertDialogDescription>
+              {labels.deleteRoomConfirm.replace(
+                "{title}",
+                pendingDeleteRoom?.title?.trim() ||
+                  pendingDeleteRoom?.id ||
+                  labels.untitledRoom,
+              )}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={Boolean(pendingDeleteRoom && busyRoomId === pendingDeleteRoom.id)}>
+              {labels.cancel}
+            </AlertDialogCancel>
+            <AlertDialogAction
+              disabled={Boolean(pendingDeleteRoom && busyRoomId === pendingDeleteRoom.id)}
+              onClick={(event) => {
+                event.preventDefault();
+                void handleConfirmDelete();
+              }}
+              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+            >
+              {labels.deleteRoom}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </aside>
   );
 }

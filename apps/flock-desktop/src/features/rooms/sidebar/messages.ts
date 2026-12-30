@@ -10,6 +10,12 @@ export interface SidebarMessages {
   collapseGroup: string;
   pinRoom: string;
   unpinRoom: string;
+  archiveRoom: string;
+  unarchiveRoom: string;
+  deleteRoom: string;
+  deleteRoomTitle: string;
+  deleteRoomConfirm: string;
+  cancel: string;
   settings: string;
   settingsTitle: string;
   roomCount: string;
@@ -47,6 +53,12 @@ export const sidebarMessages: Record<"en" | "zh-CN", SidebarMessages> = {
     collapseGroup: "Collapse {name}",
     pinRoom: "Pin conversation",
     unpinRoom: "Unpin conversation",
+    archiveRoom: "Archive conversation",
+    unarchiveRoom: "Restore conversation",
+    deleteRoom: "Delete conversation",
+    deleteRoomTitle: "Delete conversation?",
+    deleteRoomConfirm: "Delete “{title}” and its history? This cannot be undone.",
+    cancel: "Cancel",
     settings: "Settings",
     settingsTitle: "Open Settings Center",
     roomCount: "{count}",
@@ -82,6 +94,12 @@ export const sidebarMessages: Record<"en" | "zh-CN", SidebarMessages> = {
     collapseGroup: "折叠 {name}",
     pinRoom: "置顶对话",
     unpinRoom: "取消置顶",
+    archiveRoom: "归档对话",
+    unarchiveRoom: "取消归档",
+    deleteRoom: "删除对话",
+    deleteRoomTitle: "确认删除房间？",
+    deleteRoomConfirm: "确定永久删除「{title}」及其消息记录吗？此操作无法撤销。",
+    cancel: "取消",
     settings: "设置",
     settingsTitle: "打开设置中心",
     roomCount: "{count}",

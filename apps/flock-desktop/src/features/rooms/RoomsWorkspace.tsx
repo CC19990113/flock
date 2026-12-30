@@ -265,12 +265,18 @@ export function RoomsWorkspace({
     [onCreateRoomInWorkspace],
   );
 
-  const handleArchived = useCallback(() => {
-    const nextActive = rooms.find(
-      (room) => !room.archived && room.id !== selectedRoomId,
-    );
-    if (nextActive) onSelectRoom(nextActive.id);
-  }, [rooms, selectedRoomId, onSelectRoom]);
+  const handleArchiveRoom = useCallback(
+    async (roomId: string, archived: boolean) => {
+      await onUpdateRoom(roomId, { archived });
+      if (archived && roomId === selectedRoomId) {
+        const nextActive = rooms.find(
+          (room) => !room.archived && room.id !== roomId,
+        );
+        if (nextActive) onSelectRoom(nextActive.id);
+      }
+    },
+    [onUpdateRoom, rooms, selectedRoomId, onSelectRoom],
+  );
 
   const slotContext: RoomsWorkspaceSlotContext = useMemo(
     () => ({
@@ -464,6 +470,8 @@ export function RoomsWorkspace({
             onCreateRoomInWorkspace={
               onCreateRoomInWorkspace ? handleCreateInWorkspace : undefined
             }
+            onArchiveRoom={handleArchiveRoom}
+            onDeleteRoom={onDeleteRoom}
             onOpenSettings={onOpenSettings}
           />
         )}
@@ -549,10 +557,8 @@ export function RoomsWorkspace({
                 locale={locale}
                 disabled={!canEdit}
                 onUpdateRoom={onUpdateRoom}
-                onDeleteRoom={onDeleteRoom}
                 onOpenGoal={onOpenGoal}
                 onScheduleFromRoom={onScheduleFromRoom}
-                onArchived={handleArchived}
                 onClose={() => setOverviewPinned(false)}
                 className="pointer-events-auto h-full max-h-full"
               />

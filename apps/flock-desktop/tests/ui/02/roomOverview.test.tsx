@@ -246,4 +246,15 @@ describe("RoomOverviewCard", () => {
     );
     expect(html).toContain("data-rooms-workspace");
   });
+
+  it("removes archive and delete buttons from the overview card footer while keeping schedule action", () => {
+    const withScheduleHtml = renderCard({ onScheduleFromRoom: vi.fn() });
+    expect(withScheduleHtml).toContain("创建定时任务");
+    expect(withScheduleHtml).not.toContain("归档");
+    expect(withScheduleHtml).not.toContain(">删除<");
+    expect(withScheduleHtml).not.toContain('aria-label="删除"');
+
+    const withoutScheduleHtml = renderCard({ onScheduleFromRoom: undefined });
+    expect(withoutScheduleHtml).not.toContain("<footer");
+  });
 });

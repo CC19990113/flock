@@ -1,7 +1,5 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  Archive,
-  ArchiveRestore,
   CalendarClock,
   Check,
   Cloud,
@@ -12,7 +10,6 @@ import {
   PinOff,
   Plus,
   Target,
-  Trash2,
   UserMinus,
   X,
 } from "lucide-react";
@@ -119,7 +116,7 @@ export interface RoomOverviewCardProps {
   locale?: string;
   disabled?: boolean;
   onUpdateRoom: (roomId: string, patch: OverviewRoomPatch) => Promise<void>;
-  onDeleteRoom: (roomId: string) => Promise<void>;
+  onDeleteRoom?: (roomId: string) => Promise<void>;
   onOpenGoal?: (goalId: string) => void;
   onScheduleFromRoom?: (room: Room) => void;
   onArchived?: () => void;
@@ -140,10 +137,8 @@ export function RoomOverviewCard({
   locale = "zh-CN",
   disabled = false,
   onUpdateRoom,
-  onDeleteRoom,
   onOpenGoal,
   onScheduleFromRoom,
-  onArchived,
   onClose,
   className,
 }: RoomOverviewCardProps) {
@@ -156,9 +151,7 @@ export function RoomOverviewCard({
   const [participantsDialogOpen, setParticipantsDialogOpen] = useState(false);
   const [optimisticOptIn, setOptimisticOptIn] = useState<string[] | null>(null);
   const [confirmState, setConfirmState] = useState<
-    | { kind: "delete" }
-    | { kind: "cloud_enable"; peerId: string }
-    | null
+    { kind: "cloud_enable"; peerId: string } | null
   >(null);
 
   const mountedRef = useRef(true);
@@ -183,17 +176,23 @@ export function RoomOverviewCard({
     setConfirmState(null);
   }, [room.id]);
 
-  const peerLookup = new Map<string, PeerStatusSummary>();
-  for (const peer of peers) peerLookup.set(peer.id, peer);
+  const peerLookup = useMemo(() => {
+    const map = new Map<string, PeerStatusSummary>();
+    for (const peer of peers) map.set(peer.id, peer);
+    return map;
+  }, [peers]);
 
-  const members = [
-    ...new Set(
-      (room.members ?? [])
-        .map((id) => id.trim())
-        .filter((id) => id && id.toLowerCase() !== "human"),
-    ),
-  ];
-  const peerModels = room.peer_models ?? {};
+  const members = useMemo(
+    () => [
+      ...new Set(
+        (room.members ?? [])
+          .map((id) => id.trim())
+          .filter((id) => id && id.toLowerCase() !== "human"),
+      ),
+    ],
+    [room.members],
+  );
+  const peerModels = useMemo(() => room.peer_models ?? {}, [room.peer_models]);
   const hasUsage = Boolean(roomUsage && roomUsage.total_tokens > 0);
 
   // Cloud opt-in computation: includes BOTH known cloud peers AND orphan IDs.
@@ -239,10 +238,6 @@ export function RoomOverviewCard({
       if (!mountedRef.current) return;
       if (patch.cloud_opt_in_peers) {
         setNotice(labels.cloudOptInSaved);
-      }
-      if (patch.archived !== undefined) {
-        onClose();
-        if (patch.archived) onArchived?.();
       }
     } catch (cause) {
       if (!mountedRef.current) return;
@@ -301,40 +296,20 @@ export function RoomOverviewCard({
     }
   };
 
-  const handleConfirmDelete = async () => {
-    if (disabled || busy) return;
-    setBusy(true);
-    setError("");
-    try {
-      await onDeleteRoom(room.id);
-      if (mountedRef.current) {
-        setConfirmState(null);
-        onClose();
-      }
-    } catch (cause) {
-      if (mountedRef.current) {
-        setConfirmState(null);
-        setError(cause instanceof Error && cause.message ? cause.message : labels.actionFailed);
-      }
-    } finally {
-      if (mountedRef.current) setBusy(false);
-    }
-  };
-
   return (
     <>
       <aside
         aria-label={labels.overviewTitle}
         data-room-overview=""
         className={cn(
-          "flex flex-col overflow-hidden rounded-2xl border border-border/80 bg-popover text-popover-foreground",
+          "flex flex-col overflow-hidden rounded-2xl border border-border/80 bg-popover/95 text-popover-foreground backdrop-blur-xl",
           "shadow-[0_18px_48px_-12px_rgba(15,23,42,0.28),0_0_0_1px_hsl(var(--primary)/0.06)]",
           "dark:shadow-[0_22px_56px_-12px_rgba(0,0,0,0.58),0_0_0_1px_hsl(var(--primary)/0.14)]",
           className,
         )}
       >
         {/* Header */}
-        <header className="flex items-center justify-between gap-2 px-4 pb-2.5 pt-3.5">
+        <header className="flex items-center justify-between gap-2 px-3.5 py-2.5">
           <div className="flex min-w-0 items-center gap-2">
             <RoomStatusDot tone={tone} labels={statusLabels} showTooltip={false} />
             <h2 className="truncate text-[13px] font-semibold tracking-[-0.01em]">
@@ -349,7 +324,7 @@ export function RoomOverviewCard({
                 size="icon"
                 aria-label={labels.closeOverview}
                 onClick={onClose}
-                className="h-7 w-7 rounded-lg text-muted-foreground hover:text-foreground"
+                className="h-7 w-7 shrink-0 rounded-lg text-muted-foreground hover:text-foreground"
               >
                 <PinOff className="h-3.5 w-3.5" aria-hidden="true" />
               </Button>
@@ -363,7 +338,7 @@ export function RoomOverviewCard({
         <Separator className="opacity-60" />
 
         <ScrollArea className="min-h-0 flex-1">
-          <div className="flex flex-col gap-4 p-4">
+          <div className="flex w-full min-w-0 flex-col gap-3.5 p-3.5">
             {disabled && (
               <p
                 role="status"
@@ -390,7 +365,7 @@ export function RoomOverviewCard({
             )}
 
             {/* Room ID copy chip */}
-            <section className="flex flex-col gap-1.5">
+            <section className="flex min-w-0 flex-col gap-1.5">
               <span className="text-[11px] font-medium text-muted-foreground">
                 {labels.roomIdLabel}
               </span>
@@ -399,8 +374,8 @@ export function RoomOverviewCard({
                 onClick={() => void handleCopyId()}
                 title={labels.copyRoomId}
                 className={cn(
-                  "flex w-full items-center justify-between gap-2 rounded-lg",
-                  "bg-muted/65 px-2.5 py-1.5 text-left transition-colors hover:bg-muted",
+                  "flex w-full min-w-0 items-center justify-between gap-2 overflow-hidden rounded-lg border border-border/60",
+                  "bg-muted/45 px-2.5 py-1.5 text-left transition-colors hover:bg-muted/80",
                 )}
               >
                 <code className="min-w-0 flex-1 truncate font-mono text-[11px] text-foreground/85">
@@ -415,7 +390,7 @@ export function RoomOverviewCard({
             </section>
 
             {/* Status summary */}
-            <section className="flex flex-col gap-2">
+            <section className="flex min-w-0 flex-col gap-2">
               <span className="text-[11px] font-medium text-muted-foreground">
                 {labels.statusSummary}
               </span>
@@ -450,88 +425,98 @@ export function RoomOverviewCard({
 
             {/* Token usage card */}
             <section
-              className="flex flex-col gap-1.5"
+              className="flex min-w-0 flex-col gap-1.5"
               aria-label={labels.usageTitle}
               data-room-usage-card=""
             >
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5">
-                  <Database className="h-3.5 w-3.5 text-primary/80" aria-hidden="true" />
-                  <span className="text-[11px] font-medium text-muted-foreground">
-                    {labels.usageTitle}
-                  </span>
-                </div>
-                {hasUsage && (roomUsage?.estimated_count ?? 0) > 0 && (
-                  <span className="text-[10px] tabular-nums text-muted-foreground/80">
-                    {labels.usageEstimatedHint.replace(
-                      "{count}",
-                      String(roomUsage?.estimated_count ?? 0),
-                    )}
-                  </span>
-                )}
-              </div>
               {hasUsage && roomUsage ? (
-                <div className="flex flex-col gap-2 rounded-xl border border-border/60 bg-muted/45 px-3 py-2.5">
-                  <div className="flex items-baseline justify-between gap-2">
-                    <span className="text-[11px] text-muted-foreground">
-                      {labels.usageTotalLabel}
-                    </span>
-                    <span className="text-sm font-semibold tabular-nums text-foreground">
-                      {formatCompactTokenCount(roomUsage.total_tokens)}{" "}
-                      <span className="text-[11px] font-normal text-muted-foreground">
-                        {labels.usageUnit}
+                <>
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      <Database className="h-3.5 w-3.5 shrink-0 text-primary/80" aria-hidden="true" />
+                      <span className="truncate text-[11px] font-medium text-muted-foreground">
+                        {labels.usageTitle}
                       </span>
-                    </span>
+                    </div>
+                    {(roomUsage?.estimated_count ?? 0) > 0 && (
+                      <span className="shrink-0 text-[10px] tabular-nums text-muted-foreground/80">
+                        {labels.usageEstimatedHint.replace(
+                          "{count}",
+                          String(roomUsage?.estimated_count ?? 0),
+                        )}
+                      </span>
+                    )}
                   </div>
-                  <div className="grid grid-cols-2 gap-x-3 gap-y-1 border-t border-border/50 pt-1.5 text-[10px]">
-                    <div className="flex items-center justify-between gap-1">
-                      <span className="text-muted-foreground">{labels.usageInput}</span>
-                      <span className="font-medium tabular-nums text-foreground/90">
-                        {formatCompactTokenCount(roomUsage.input_tokens)}
+                  <div className="flex min-w-0 flex-col gap-2 rounded-xl border border-border/55 bg-muted/35 px-3 py-2.5">
+                    <div className="flex items-baseline justify-between gap-2">
+                      <span className="text-[11px] text-muted-foreground">
+                        {labels.usageTotalLabel}
+                      </span>
+                      <span className="text-sm font-semibold tabular-nums text-foreground">
+                        {formatCompactTokenCount(roomUsage.total_tokens)}{" "}
+                        <span className="text-[11px] font-normal text-muted-foreground">
+                          {labels.usageUnit}
+                        </span>
                       </span>
                     </div>
-                    <div className="flex items-center justify-between gap-1">
-                      <span className="text-muted-foreground">{labels.usageOutput}</span>
-                      <span className="font-medium tabular-nums text-foreground/90">
-                        {formatCompactTokenCount(roomUsage.output_tokens)}
-                      </span>
-                    </div>
-                    <div className="flex items-center justify-between gap-1">
-                      <span className="text-muted-foreground">{labels.usageCacheRead}</span>
-                      <span className="font-medium tabular-nums text-foreground/90">
-                        {formatCompactTokenCount(roomUsage.cache_read_tokens)}
-                      </span>
-                    </div>
-                    <div className="flex items-center justify-between gap-1">
-                      <span className="text-muted-foreground">{labels.usageCacheWrite}</span>
-                      <span className="font-medium tabular-nums text-foreground/90">
-                        {formatCompactTokenCount(roomUsage.cache_write_tokens)}
-                      </span>
+                    <div className="grid grid-cols-2 gap-x-3 gap-y-1 border-t border-border/50 pt-1.5 text-[10px]">
+                      <div className="flex min-w-0 items-center justify-between gap-1">
+                        <span className="truncate text-muted-foreground">{labels.usageInput}</span>
+                        <span className="shrink-0 font-medium tabular-nums text-foreground/90">
+                          {formatCompactTokenCount(roomUsage.input_tokens)}
+                        </span>
+                      </div>
+                      <div className="flex min-w-0 items-center justify-between gap-1">
+                        <span className="truncate text-muted-foreground">{labels.usageOutput}</span>
+                        <span className="shrink-0 font-medium tabular-nums text-foreground/90">
+                          {formatCompactTokenCount(roomUsage.output_tokens)}
+                        </span>
+                      </div>
+                      <div className="flex min-w-0 items-center justify-between gap-1">
+                        <span className="truncate text-muted-foreground">{labels.usageCacheRead}</span>
+                        <span className="shrink-0 font-medium tabular-nums text-foreground/90">
+                          {formatCompactTokenCount(roomUsage.cache_read_tokens)}
+                        </span>
+                      </div>
+                      <div className="flex min-w-0 items-center justify-between gap-1">
+                        <span className="truncate text-muted-foreground">{labels.usageCacheWrite}</span>
+                        <span className="shrink-0 font-medium tabular-nums text-foreground/90">
+                          {formatCompactTokenCount(roomUsage.cache_write_tokens)}
+                        </span>
+                      </div>
                     </div>
                   </div>
-                </div>
+                </>
               ) : (
-                <p className="rounded-xl bg-muted/45 px-3 py-2 text-[11px] text-muted-foreground">
-                  {labels.usageEmpty}
-                </p>
+                <div className="flex min-w-0 items-center justify-between gap-2 rounded-xl border border-border/55 bg-muted/35 px-3 py-2">
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    <Database className="h-3.5 w-3.5 shrink-0 text-primary/80" aria-hidden="true" />
+                    <span className="truncate text-[11px] font-medium text-muted-foreground">
+                      {labels.usageTitle}
+                    </span>
+                  </div>
+                  <span className="shrink-0 text-[11px] text-muted-foreground">
+                    {labels.usageEmpty}
+                  </span>
+                </div>
               )}
             </section>
 
             <Separator className="opacity-50" />
 
             {/* Workspace (STRICTLY READ-ONLY for existing rooms!) */}
-            <section className="flex flex-col gap-1.5" aria-label={labels.workspaceReadOnlyTitle}>
+            <section className="flex min-w-0 flex-col gap-1.5" aria-label={labels.workspaceReadOnlyTitle}>
               <div className="flex items-center justify-between">
                 <span className="text-[11px] font-medium text-muted-foreground">
                   {labels.workspaceReadOnlyTitle}
                 </span>
               </div>
               {defaultCwd || worktreeId ? (
-                <div className="flex flex-col gap-1.5">
+                <div className="flex min-w-0 flex-col gap-1.5">
                   {defaultCwd && (
                     <div
                       title={defaultCwd}
-                      className="flex items-start gap-2 rounded-lg bg-muted/55 px-2.5 py-2 text-[11px]"
+                      className="flex min-w-0 items-start gap-2 rounded-xl border border-border/55 bg-muted/35 px-2.5 py-2 text-[11px]"
                     >
                       <Folder className="mt-0.5 h-3.5 w-3.5 shrink-0 text-primary/75" aria-hidden="true" />
                       <div className="min-w-0 flex-1">
@@ -547,7 +532,7 @@ export function RoomOverviewCard({
                   {worktreeId && (
                     <div
                       title={worktreeId}
-                      className="flex items-start gap-2 rounded-lg bg-muted/55 px-2.5 py-2 text-[11px]"
+                      className="flex min-w-0 items-start gap-2 rounded-xl border border-border/55 bg-muted/35 px-2.5 py-2 text-[11px]"
                     >
                       <GitBranch className="mt-0.5 h-3.5 w-3.5 shrink-0 text-primary/75" aria-hidden="true" />
                       <div className="min-w-0 flex-1">
@@ -562,7 +547,7 @@ export function RoomOverviewCard({
                   )}
                 </div>
               ) : (
-                <p className="rounded-lg bg-muted/45 px-2.5 py-2 text-[11px] text-muted-foreground">
+                <p className="rounded-xl border border-border/55 bg-muted/35 px-2.5 py-2 text-[11px] text-muted-foreground">
                   {labels.workspaceUnset}
                 </p>
               )}
@@ -574,15 +559,18 @@ export function RoomOverviewCard({
             <Separator className="opacity-50" />
 
             {/* Participants management (single Add button -> multi-select + per-agent model dialog) */}
-            <section className="flex flex-col gap-2" aria-label={labels.participantsTitle}>
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5">
-                  <span className="text-[11px] font-medium text-muted-foreground">
+            <section className="flex min-w-0 flex-col gap-2" aria-label={labels.participantsTitle}>
+              <div className="flex min-w-0 items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <span className="truncate text-[11px] font-medium text-muted-foreground">
                     {labels.participantsTitle}
                   </span>
-                  <span className="text-[10px] tabular-nums text-muted-foreground">
+                  <Badge
+                    variant="secondary"
+                    className="h-4 min-w-[18px] shrink-0 justify-center rounded-full px-1.5 text-[10px] font-medium tabular-nums"
+                  >
                     {members.length}
-                  </span>
+                  </Badge>
                 </div>
                 <Button
                   type="button"
@@ -591,7 +579,7 @@ export function RoomOverviewCard({
                   disabled={disabled || busy}
                   data-participants-add-btn=""
                   onClick={() => setParticipantsDialogOpen(true)}
-                  className="h-6 shrink-0 gap-1 rounded-md px-2 text-[11px]"
+                  className="h-6 shrink-0 gap-1 rounded-md border border-border/60 px-2 text-[11px]"
                 >
                   <Plus className="h-3 w-3" aria-hidden="true" />
                   {labels.addParticipant}
@@ -603,7 +591,7 @@ export function RoomOverviewCard({
                   {room.members ? labels.emptyMembers : labels.unrestrictedMembers}
                 </p>
               ) : (
-                <ul className="flex flex-col gap-1">
+                <ul className="flex min-w-0 flex-col gap-1">
                   {members.map((peerId) => {
                     const peer = peerLookup.get(peerId);
                     const isLast = members.length <= 1;
@@ -613,20 +601,20 @@ export function RoomOverviewCard({
                       <li
                         key={peerId}
                         data-overview-member={peerId}
-                        className="flex items-center gap-2 rounded-lg px-2 py-1.5 transition-colors hover:bg-muted/50"
+                        className="flex w-full min-w-0 items-center gap-2 rounded-xl border border-transparent px-2 py-1.5 transition-colors hover:border-border/55 hover:bg-muted/45"
                       >
                         <PeerAvatar
                           peerId={peerId}
                           harnessKind={peer?.harness_kind}
                           avatarUrl={peerAvatars?.[peerId]}
-                          size={20}
+                          size={22}
                         />
                         <div className="min-w-0 flex-1">
                           <div className="truncate text-xs font-medium leading-tight">
                             {peer?.display_name || peerId}
                           </div>
-                          <div className="mt-0.5 flex items-center gap-1.5">
-                            <span className="truncate text-[10px] text-muted-foreground">
+                          <div className="mt-0.5 flex min-w-0 items-center gap-1.5">
+                            <span className="min-w-0 truncate text-[10px] text-muted-foreground">
                               @{peerId}
                             </span>
                             <button
@@ -636,7 +624,7 @@ export function RoomOverviewCard({
                               aria-label={labels.editMemberModelAria.replace("{peer}", peerId)}
                               title={modelLabel}
                               onClick={() => setParticipantsDialogOpen(true)}
-                              className="inline-flex max-w-[132px] shrink-0 items-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60"
+                              className="inline-flex max-w-[116px] shrink-0 items-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60"
                             >
                               <Badge
                                 variant={assignedModel ? "secondary" : "outline"}
@@ -691,24 +679,27 @@ export function RoomOverviewCard({
             {showCloudSection && (
               <>
                 <Separator className="opacity-50" />
-                <section className="flex flex-col gap-2" aria-label={labels.cloudOptInTitle}>
+                <section
+                  className="flex min-w-0 flex-col gap-2 rounded-xl border border-border/55 bg-muted/30 p-2.5"
+                  aria-label={labels.cloudOptInTitle}
+                >
                   <div className="flex items-center gap-1.5">
-                    <Cloud className="h-3.5 w-3.5 text-primary/80" aria-hidden="true" />
-                    <span className="text-[11px] font-medium text-muted-foreground">
+                    <Cloud className="h-3.5 w-3.5 shrink-0 text-primary/80" aria-hidden="true" />
+                    <span className="truncate text-[11px] font-medium text-muted-foreground">
                       {labels.cloudOptInTitle}
                     </span>
                   </div>
                   <p className="text-[10px] leading-relaxed text-muted-foreground">
                     {labels.cloudOptInWarning}
                   </p>
-                  <div className="flex flex-col gap-1.5">
+                  <div className="flex min-w-0 flex-col gap-1.5">
                     {cloudPullPeers.map((peer) => {
                       const switchId = `room-cloud-optin-${room.id}-${peer.id}`;
                       const checked = currentCloudOptIn.includes(peer.id);
                       return (
                         <div
                           key={peer.id}
-                          className="flex items-center justify-between gap-2 rounded-lg bg-muted/45 px-2.5 py-2"
+                          className="flex min-w-0 items-center justify-between gap-2 rounded-lg border border-border/45 bg-background/60 px-2.5 py-2"
                         >
                           <label
                             htmlFor={switchId}
@@ -724,6 +715,7 @@ export function RoomOverviewCard({
                           </label>
                           <Switch
                             id={switchId}
+                            className="shrink-0"
                             checked={checked}
                             disabled={disabled || busy}
                             aria-label={labels.cloudOptInToggleAria.replace("{peer}", peer.id)}
@@ -741,7 +733,7 @@ export function RoomOverviewCard({
                       return (
                         <div
                           key={`orphan-${peerId}`}
-                          className="flex items-center justify-between gap-2 rounded-lg bg-amber-500/[0.08] px-2.5 py-2"
+                          className="flex min-w-0 items-center justify-between gap-2 rounded-lg border border-amber-500/25 bg-amber-500/[0.08] px-2.5 py-2"
                         >
                           <label
                             htmlFor={switchId}
@@ -757,6 +749,7 @@ export function RoomOverviewCard({
                           </label>
                           <Switch
                             id={switchId}
+                            className="shrink-0"
                             checked
                             disabled={disabled || busy}
                             aria-label={labels.cloudOptInToggleAria.replace("{peer}", peerId)}
@@ -818,51 +811,25 @@ export function RoomOverviewCard({
           </div>
         </ScrollArea>
 
-        {/* Quick actions & destructive footer */}
-        <Separator className="opacity-60" />
-        <footer className="flex flex-col gap-2 p-3">
-          {onScheduleFromRoom && (
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={disabled || busy}
-              onClick={() => onScheduleFromRoom(room)}
-              className="h-8 w-full gap-1.5 rounded-lg text-xs"
-            >
-              <CalendarClock className="h-3.5 w-3.5 text-primary" aria-hidden="true" />
-              {locale === "zh-CN" ? "创建定时任务" : "Schedule from room"}
-            </Button>
-          )}
-          <div className="flex items-center gap-2">
-            <Button
-              type="button"
-              variant="secondary"
-              size="sm"
-              disabled={disabled || busy}
-              onClick={() => void applyPatch({ archived: !room.archived })}
-              className="h-8 flex-1 gap-1.5 rounded-lg text-xs"
-            >
-              {room.archived ? (
-                <ArchiveRestore className="h-3.5 w-3.5" aria-hidden="true" />
-              ) : (
-                <Archive className="h-3.5 w-3.5" aria-hidden="true" />
-              )}
-              {room.archived ? labels.unarchiveRoom : labels.archiveRoom}
-            </Button>
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              disabled={disabled || busy}
-              onClick={() => setConfirmState({ kind: "delete" })}
-              className="h-8 gap-1.5 rounded-lg text-xs text-destructive hover:bg-destructive/10 hover:text-destructive"
-            >
-              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-              {labels.deleteRoom}
-            </Button>
-          </div>
-        </footer>
+        {/* Optional quick action footer (Schedule from room only; archive/delete live on sidebar row hover) */}
+        {onScheduleFromRoom && (
+          <>
+            <Separator className="opacity-60" />
+            <footer className="p-3">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={disabled || busy}
+                onClick={() => onScheduleFromRoom(room)}
+                className="h-8 w-full gap-1.5 rounded-lg text-xs"
+              >
+                <CalendarClock className="h-3.5 w-3.5 text-primary" aria-hidden="true" />
+                {locale === "zh-CN" ? "创建定时任务" : "Schedule from room"}
+              </Button>
+            </footer>
+          </>
+        )}
       </aside>
 
       {/* Participants multi-select & per-agent model dialog */}
@@ -879,36 +846,6 @@ export function RoomOverviewCard({
         disabled={disabled}
         onSave={handleSaveParticipants}
       />
-
-      {/* Delete confirmation dialog */}
-      <AlertDialog
-        open={confirmState?.kind === "delete"}
-        onOpenChange={(open) => {
-          if (!open) setConfirmState(null);
-        }}
-      >
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>{labels.deleteRoomTitle}</AlertDialogTitle>
-            <AlertDialogDescription>
-              {labels.deleteRoomConfirm.replace("{title}", roomTitle)}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel disabled={busy}>{labels.cancel}</AlertDialogCancel>
-            <AlertDialogAction
-              disabled={busy}
-              onClick={(event) => {
-                event.preventDefault();
-                void handleConfirmDelete();
-              }}
-              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
-            >
-              {labels.deleteRoom}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
 
       {/* Cloud opt-in confirmation dialog */}
       <AlertDialog

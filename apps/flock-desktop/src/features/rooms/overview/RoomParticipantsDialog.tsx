@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Check, Loader2, Search } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
@@ -13,7 +13,6 @@ import {
   DialogTitle,
 } from "@/components/ui/Dialog";
 import { Input } from "@/components/ui/input";
-import { ScrollArea } from "@/components/ui/scroll-area";
 import {
   Select,
   SelectContent,
@@ -149,18 +148,21 @@ export function RoomParticipantsDialog({
   const [draftModels, setDraftModels] = useState<Record<string, string>>({});
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState("");
+  const wasOpenRef = useRef(false);
 
   useEffect(() => {
-    if (!open) return;
-    const normalized = normalizeParticipantSave(
-      initialMembers,
-      initialPeerModels ?? {},
-    );
-    setQuery("");
-    setDraftMembers(normalized.nextMembers);
-    setDraftModels(normalized.nextPeerModels);
-    setSaving(false);
-    setSaveError("");
+    if (open && !wasOpenRef.current) {
+      const normalized = normalizeParticipantSave(
+        initialMembers,
+        initialPeerModels ?? {},
+      );
+      setQuery("");
+      setDraftMembers(normalized.nextMembers);
+      setDraftModels(normalized.nextPeerModels);
+      setSaving(false);
+      setSaveError("");
+    }
+    wasOpenRef.current = open;
   }, [open, initialMembers, initialPeerModels]);
 
   const peerItems = useMemo<DialogPeerItem[]>(() => {
@@ -311,7 +313,10 @@ export function RoomParticipantsDialog({
           </div>
         </div>
 
-        <ScrollArea className="max-h-[360px] min-h-[160px] flex-1">
+        <div
+          data-participants-scroll=""
+          className="min-h-0 max-h-[360px] flex-1 overflow-y-auto overscroll-contain"
+        >
           <div className="flex flex-col gap-1 px-3 py-2.5">
             {filteredPeers.length === 0 ? (
               <p className="py-8 text-center text-xs text-muted-foreground">
@@ -471,7 +476,7 @@ export function RoomParticipantsDialog({
               })
             )}
           </div>
-        </ScrollArea>
+        </div>
 
         {saveError && (
           <div className="px-5 pt-2">

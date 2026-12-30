@@ -510,3 +510,10 @@
 .flock-composer-u-border:focus-within::before {
   opacity: 1;
 }
+
+/* Override Radix ScrollArea viewport's inline `display: table; min-width: 100%` wrapper so flex/truncate children constrain cleanly to the scroll area's width. */
+[data-slot="scroll-area-viewport"] > div {
+  display: block !important;
+  min-width: 0 !important;
+  width: 100% !important;
+}

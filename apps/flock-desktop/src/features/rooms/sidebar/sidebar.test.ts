@@ -331,4 +331,37 @@ describe("sidebar components (SSR)", () => {
     expect(html5).not.toContain("+1");
     expect(html5).not.toContain("ChatGPT, Claude +3");
   });
+
+  it("renders hover pin, archive, and delete actions while truncating long room titles", () => {
+    const labels = getSidebarMessages("zh-CN");
+    const longRoom = makeRoom({
+      id: "r-long",
+      title: "Fix Rooms UI drawer overlap and overflow across desktop viewports",
+      members: ["chatgpt"],
+    });
+    const html = renderToStaticMarkup(
+      createElement(
+        TooltipProvider,
+        null,
+        createElement(RoomRow, {
+          room: longRoom,
+          active: false,
+          pinned: false,
+          statusTone: "idle",
+          locale: "zh-CN",
+          labels,
+          peerLookup: new Map(),
+          onSelect: () => undefined,
+          onTogglePin: () => undefined,
+          onToggleArchive: () => undefined,
+          onRequestDelete: () => undefined,
+        }),
+      ),
+    );
+    expect(html).toContain("truncate");
+    expect(html).toContain('data-room-action="pin"');
+    expect(html).toContain('data-room-action="archive"');
+    expect(html).toContain('data-room-action="delete"');
+    expect(html).toContain("group-hover:pr-[74px]");
+  });
 });
