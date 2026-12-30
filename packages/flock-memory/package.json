@@ -1,0 +1,42 @@
+{
+  "name": "@flock-hub/memory",
+  "version": "0.4.0-beta.7",
+  "description": "Standalone Flock Memory v2 CLI & sidecar — Markdown Vault (global/shared/workspaces/agents), MEMORY.md index, ETag/If-Match concurrency, and consolidation.",
+  "type": "module",
+  "license": "LicenseRef-MITNC-1.0",
+  "homepage": "https://github.com/CC19990113/flock",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/CC19990113/flock.git",
+    "directory": "packages/flock-memory"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
+  "bin": {
+    "flock-memory": "bin/flock-memory.js"
+  },
+  "files": [
+    "bin",
+    "lib",
+    "scripts",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "postinstall": "node scripts/postinstall.mjs",
+    "test": "node --test tests/download.test.mjs"
+  },
+  "keywords": [
+    "flock",
+    "memory",
+    "markdown",
+    "vault",
+    "agent",
+    "mcp",
+    "cli"
+  ]
+}

@@ -501,6 +501,15 @@ fn merge_ws_and_http_fallback_error(ws_err: FlockError, http_err: FlockError) ->
             FlockError::Storage(format!("{msg} (WS RPC failed: {ws_err})"))
         }
         FlockError::GloballyPaused => FlockError::GloballyPaused,
+        FlockError::ModuleRequired {
+            module,
+            message,
+            install_hint,
+        } => FlockError::ModuleRequired {
+            module,
+            message,
+            install_hint,
+        },
         FlockError::HopLimitExceeded { hops, max_hops } => {
             FlockError::HopLimitExceeded { hops, max_hops }
         }

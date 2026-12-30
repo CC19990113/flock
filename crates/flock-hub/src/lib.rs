@@ -11,6 +11,7 @@ pub mod mcp;
 pub mod mcp_hub;
 pub mod memory_v2;
 pub mod models;
+pub mod modules;
 pub mod queue;
 pub mod relay;
 pub mod routes;
@@ -467,6 +468,26 @@ pub fn build_router(state: Arc<HubState>) -> Router {
             post(federation::update_iroh_module_route),
         )
         .route(
+            "/api/v1/modules/{id}/install",
+            post(routes::install_module_route),
+        )
+        .route(
+            "/api/v1/modules/{id}/uninstall",
+            post(routes::uninstall_module_route),
+        )
+        .route(
+            "/api/v1/modules/{id}/update",
+            post(routes::update_module_route),
+        )
+        .route(
+            "/api/v1/modules/{id}/enable",
+            post(routes::enable_module_route),
+        )
+        .route(
+            "/api/v1/modules/{id}/disable",
+            post(routes::disable_module_route),
+        )
+        .route(
             "/api/v1/federation/tokens",
             post(federation::create_federation_token_route),
         )
@@ -595,6 +616,8 @@ pub fn build_router(state: Arc<HubState>) -> Router {
         .route("/webhooks/in/{id}", post(webhook::trigger_inbound_webhook))
         .route("/healthz", get(routes::healthz))
         .route("/api/v1/status", get(routes::status))
+        .route("/api/v1/modules", get(routes::list_modules_route))
+        .route("/api/v1/modules/{id}", get(routes::get_module_route))
         .route("/api/v1/peers", get(routes::list_peers))
         .route(
             "/api/v1/peers/{id}/sessions",
@@ -1046,6 +1069,12 @@ async fn init_and_spawn_workers(state: &Arc<HubState>) {
         Arc::clone(&state.sleep_wake_notify),
     );
     federation::spawn_federation_workers(Arc::clone(state));
+    {
+        let st = Arc::clone(state);
+        tokio::spawn(async move {
+            st.modules.reconcile_enabled(&st).await;
+        });
+    }
     // The CLI can already have queued the initial scan. Both paths debounce
     // through the same five-second timer, including embedded Hub servers.
     if state.sessiongraph_snapshot().run_seq == 0 {

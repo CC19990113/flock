@@ -1,0 +1,38 @@
+# NOTE for Wave-2 hub-wiring: remove the `[workspace]` section below when
+# adding `crates/flock-memory-module` to the root workspace `Cargo.toml`.
+# External dependency versions match root `Cargo.toml` (version freeze: 0.4.0-beta.7).
+[workspace]
+
+[package]
+name = "flock-memory-module"
+version = "0.4.0-beta.7"
+edition = "2024"
+license-file = "../../LICENSE"
+authors = ["Flock Contributors"]
+
+[lib]
+name = "flock_memory_module"
+path = "src/lib.rs"
+
+[[bin]]
+name = "flock-memory"
+path = "src/main.rs"
+
+[dependencies]
+axum = { version = "0.8", features = ["macros"] }
+blake3 = "1"
+clap = { version = "4", features = ["derive", "env"] }
+flock-core = { path = "../flock-core" }
+flock-sessiongraph = { path = "../flock-sessiongraph" }
+flock-sync = { path = "../flock-sync" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[dev-dependencies]
+rusqlite = { version = "0.32", features = ["bundled"] }
