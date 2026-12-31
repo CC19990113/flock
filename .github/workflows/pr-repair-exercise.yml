@@ -1,0 +1,27 @@
+name: PR repair exercise
+
+on:
+  pull_request:
+    branches: [master]
+    paths:
+      - 'scripts/tests/pr_repair/**'
+      - '.github/workflows/pr-repair-exercise.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  queue-summary:
+    if: github.head_ref == 'codex/pr-test-failure' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test remaining repair attempts
+        run: |
+          if ! python3 scripts/tests/pr_repair/test_queue_summary.py; then
+            echo '::error file=scripts/tests/pr_repair/queue_summary.py,line=6::remaining_attempts must return zero when the two-attempt budget is exceeded.'
+            exit 1
+          fi
