@@ -818,6 +818,9 @@ enum SessiongraphAction {
         /// Prioritize workspace decisions and corrections when space is limited.
         #[arg(long)]
         adaptive: bool,
+        /// Optional literal query filter (or topic expansion when --adaptive is set)
+        #[arg(long)]
+        query: Option<String>,
     },
 }
 
@@ -6305,6 +6308,7 @@ fn sessiongraph_request(
             workspace,
             budget_tokens,
             adaptive,
+            query,
         }) => {
             let mut req = client
                 .get(format!("{root}/context"))
@@ -6314,6 +6318,9 @@ fn sessiongraph_request(
             }
             if *adaptive {
                 req = req.query(&[("adaptive", true)]);
+            }
+            if let Some(q) = query {
+                req = req.query(&[("query", q)]);
             }
             req
         }
@@ -8130,6 +8137,22 @@ mod tests {
     fn sessiongraph_context_budget_aliases_and_unmodified_json() {
         let adaptive = sg_request(&["context", "--workspace", "repo", "--adaptive"], "").unwrap();
         assert_eq!(adaptive.url().query(), Some("workspace=repo&adaptive=true"));
+        let queried = sg_request(
+            &[
+                "context",
+                "--workspace",
+                "repo",
+                "--adaptive",
+                "--query",
+                "安装依赖",
+            ],
+            "",
+        )
+        .unwrap();
+        assert_eq!(
+            queried.url().query(),
+            Some("workspace=repo&adaptive=true&query=%E5%AE%89%E8%A3%85%E4%BE%9D%E8%B5%96")
+        );
         let value =
             json!({"context":"一二三四五六", "tokens":18, "note_ids":["n1"], "truncated":false});
         for flag in ["--max-tokens", "--budget-tokens"] {

@@ -199,22 +199,29 @@ impl SessionSourceScanner for AntigravitySessionScanner {
             } else if !report.missing_roots.is_empty() {
                 // Uninstalled siblings must not block pruning in a restored root.
                 // Without a snapshot we cannot rule out previously indexed sessions.
-                let missing: Vec<_> = report
+                let offending: Vec<_> = report
                     .missing_roots
                     .iter()
-                    .map(|root| {
-                        flock_sessiongraph::write::normalize_source_key(&root.to_string_lossy())
+                    .filter(|root| {
+                        let key = flock_sessiongraph::write::normalize_source_key(
+                            &root.to_string_lossy(),
+                        );
+                        previous.is_none_or(|rows| {
+                            rows.values().any(|row| {
+                                row.source == self.source_id()
+                                    && Path::new(&row.source_key).starts_with(&key)
+                            })
+                        })
                     })
+                    .cloned()
                     .collect();
-                if previous.is_none_or(|rows| {
-                    rows.values().any(|row| {
-                        row.source == self.source_id()
-                            && missing
-                                .iter()
-                                .any(|root| Path::new(&row.source_key).starts_with(root))
-                    })
-                }) {
+                if !offending.is_empty() {
                     outcome.health = Health::Partial;
+                    outcome.issues.extend(offending.into_iter().map(|path| ScanIssue {
+                        path,
+                        health: Health::RootMissing,
+                        message: "Antigravity brain root is missing".to_owned(),
+                    }));
                 }
             }
         }
@@ -1357,5 +1364,60 @@ mod tests {
         assert_eq!(parsed.events.len(), 1);
         assert_eq!(parsed.events[0].step_index, 2);
         assert_eq!(parsed.first_user_text.as_deref(), Some("中文 😀"));
+    }
+
+    #[test]
+    fn missing_sibling_root_is_healthy_for_fresh_empty_index_and_detailed_when_partial() {
+        let tmp = TempDir::new().unwrap();
+        let gemini_home = tmp.path().join("gemini");
+        let existing_brain = gemini_home.join("antigravity").join("brain");
+        let missing_brain = gemini_home.join("antigravity-ide").join("brain");
+        fixture(&existing_brain, "present");
+        let scanner = AntigravitySessionScanner::with_layout(AntigravityLayout {
+            home_dir: tmp.path().to_path_buf(),
+            gemini_home,
+        });
+        let config = SessionGraphConfig::isolated(tmp.path().join("index.db"));
+
+        let empty = flock_sessiongraph::write::ExistingIndex::new();
+        let fresh = SessionSourceScanner::scan_for_index(&scanner, &config, Some(&empty));
+        assert_eq!(fresh.health, flock_sessiongraph::ScanHealth::Ok);
+        assert!(fresh.issues.is_empty());
+
+        let unknown = SessionSourceScanner::scan_for_index(&scanner, &config, None);
+        assert_eq!(unknown.health, flock_sessiongraph::ScanHealth::Partial);
+        assert!(unknown.issues.iter().any(|issue| {
+            issue.path == missing_brain
+                && issue.health == flock_sessiongraph::ScanHealth::RootMissing
+        }));
+
+        let missing_source = missing_brain
+            .join("lost")
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        let mut previous = flock_sessiongraph::write::ExistingIndex::new();
+        previous.insert(
+            "antigravity:lost".to_owned(),
+            flock_sessiongraph::write::ExistingSession {
+                id: "lost".to_owned(),
+                source: "antigravity".to_owned(),
+                workspace: String::new(),
+                source_key: flock_sessiongraph::write::normalize_source_key(
+                    &missing_source.to_string_lossy(),
+                ),
+                source_path: missing_source.to_string_lossy().into_owned(),
+                mtime: 0,
+                size: 0,
+            },
+        );
+        let degraded = SessionSourceScanner::scan_for_index(&scanner, &config, Some(&previous));
+        assert_eq!(degraded.health, flock_sessiongraph::ScanHealth::Partial);
+        assert_eq!(degraded.issues.len(), 1);
+        assert_eq!(degraded.issues[0].path, missing_brain);
+        assert_eq!(
+            degraded.issues[0].health,
+            flock_sessiongraph::ScanHealth::RootMissing
+        );
     }
 }

@@ -1062,9 +1062,12 @@ fn value_ref_to_string(v: ValueRef<'_>) -> Option<String> {
     }
 }
 
-fn composer_value(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<String> {
+fn composer_value(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Option<String>> {
     let value = row.get_ref(index)?;
-    value_ref_to_string(value).ok_or_else(|| {
+    if matches!(value, ValueRef::Null) {
+        return Ok(None);
+    }
+    value_ref_to_string(value).map(Some).ok_or_else(|| {
         rusqlite::Error::InvalidColumnType(index, "value".to_owned(), value.data_type())
     })
 }
@@ -1129,8 +1132,8 @@ pub(crate) fn scan_workspace_storage_composers_with_issues(
             )
             .optional()
         }) {
-            Ok(Some(data)) => data,
-            Ok(None) => continue,
+            Ok(Some(Some(data))) => data,
+            Ok(Some(None) | None) => continue,
             Err(issue) => {
                 issues.push(issue);
                 continue;
@@ -1248,12 +1251,15 @@ pub(crate) fn scan_global_vscdb_composers_with_issues(
             Ok((row.get::<_, String>(0)?, composer_value(row, 1)?))
         })?;
         for row in rows {
-            let (key, raw_val) = match row {
+            let (key, Some(raw_val)) = (match row {
                 Ok(pair) => pair,
                 Err(error) => {
                     issues.push(grok_sqlite_issue(db_path, error));
                     continue;
                 }
+            }) else {
+                // Cursor leaves NULL tombstones for deleted/empty composers.
+                continue;
             };
             let Some(cid_from_key) = key.strip_prefix("composerData:") else {
                 continue;
