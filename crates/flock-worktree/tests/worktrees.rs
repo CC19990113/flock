@@ -180,7 +180,7 @@ fn artifacts_are_independent_and_follow_the_config() {
         .unwrap();
     fs::write(
         root.join(".flock-worktree.toml"),
-        "[artifacts]\nnode_modules='symlink'\ndist='skip'\nout='shared'\n",
+        "artifact_mode='cow'\n[artifacts]\nnode_modules='symlink'\ndist='skip'\nout='shared'\n",
     )
     .unwrap();
     let wt = create_worktree(repo.request("artifacts")).unwrap();

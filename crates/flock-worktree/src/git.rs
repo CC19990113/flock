@@ -283,6 +283,7 @@ fn checkout(root: &Path, dir: &Path) -> Result<Option<Backend>> {
         })
         .collect();
 
+    let plan = cow::CopyPlan::between(root, dir);
     let mut fallback = Vec::new();
     let mut backend = None;
     for entry in records(&bytes(dir, &["ls-files", "--stage", "-z"])?) {
@@ -303,15 +304,21 @@ fn checkout(root: &Path, dir: &Path) -> Result<Option<Backend>> {
             && let Ok(meta) = src.symlink_metadata()
             && ((stage.starts_with(b"120000 ") && meta.is_symlink())
                 || (stage.starts_with(b"100") && meta.is_file()))
-            && let Ok(used) = cow::clone_path(&src, &dest)
         {
-            if !meta.is_symlink() {
-                backend = cow::combine(backend, Some(used));
+            match cow::clone_with_plan(&src, &dest, Some(plan)) {
+                Ok(used) => {
+                    if !meta.is_symlink() {
+                        backend = cow::combine(backend, Some(used));
+                    }
+                    continue;
+                }
+                // A second copy through checkout-index would bypass the space check.
+                Err(e) if e.kind() == ErrorKind::StorageFull => return Err(e.into()),
+                Err(_) => {}
             }
-        } else {
-            fallback.extend_from_slice(raw);
-            fallback.push(0);
         }
+        fallback.extend_from_slice(raw);
+        fallback.push(0);
     }
     checkout_index(dir, &fallback)?;
     git(dir, &["update-index", "-q", "--refresh"])?;
@@ -337,7 +344,7 @@ fn artifact_key(name: &str, fold_case: bool) -> Cow<'_, str> {
 fn apply_artifacts(
     root: &Path,
     dir: &Path,
-    modes: BTreeMap<String, WorktreeArtifactMode>,
+    modes: BTreeMap<String, config::ArtifactPlan>,
     backend: &mut Option<Backend>,
     disk: &mut WorktreeDiskUsage,
 ) -> Result<Vec<WorktreeArtifactRecord>> {
@@ -362,11 +369,11 @@ fn apply_artifacts(
         }
     }
     let mut artifacts = Vec::new();
-    for (rel, &requested) in &modes {
+    for (rel, plan) in &modes {
         let src = root.join(rel);
         let dest = dir.join(rel);
         let mode = if untracked.contains(&artifact_key(rel, fold_case)) {
-            requested
+            plan.mode
         } else {
             Skip
         };
@@ -377,9 +384,12 @@ fn apply_artifacts(
                 parent.push(part);
                 match fs::create_dir(&parent) {
                     Ok(()) => {}
-                    Err(e)
-                        if e.kind() == ErrorKind::AlreadyExists
-                            && parent.symlink_metadata()?.is_dir() => {}
+                    Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                        let meta = parent.symlink_metadata()?;
+                        if !meta.is_dir() || cow::is_link_or_junction(&meta) {
+                            return Err(Error::InvalidPath(parent));
+                        }
+                    }
                     Err(_) => return Err(Error::InvalidPath(parent)),
                 }
             }
@@ -390,6 +400,13 @@ fn apply_artifacts(
                 let usage = cow::disk_usage(&dest)?;
                 disk.include(usage);
                 usage
+            }
+            #[cfg(windows)]
+            Symlink if plan.junction => {
+                cow::windows::junction(&src, &dest)?;
+                // Do not walk a shared dependency tree just to size the link.
+                disk.include(cow::disk_usage(&dest)?);
+                WorktreeDiskUsage::default()
             }
             Symlink => {
                 cow::link(&src, &dest, true)?;
@@ -443,15 +460,7 @@ pub fn create_managed(
         config::validate_sparse_path(path.trim_end_matches('/'))?;
     }
     let root = repo_root(&req.repo_root)?;
-    let mut config = WorktreeConfig::load(&root)?;
-    if let Some(mode) = req.artifact_mode {
-        config.artifact_mode = mode;
-    }
-    let modes = if req.no_artifacts {
-        BTreeMap::new()
-    } else {
-        config.discover(&root)?
-    };
+    let (config, explicit) = WorktreeConfig::load_with_mode(&root)?;
     let branch = req
         .branch
         .clone()
@@ -460,7 +469,7 @@ pub fn create_managed(
     let mut base = req
         .base_ref
         .clone()
-        .or(config.base_ref)
+        .or_else(|| config.base_ref.clone())
         .unwrap_or_else(|| "HEAD".into());
     let oid = commit_id(&root, &base)?;
     if base == "HEAD" {
@@ -471,6 +480,21 @@ pub fn create_managed(
     }
     let merge_target = local_target(&root, &base);
     let path = destination(&root, req)?;
+    let modes = if req.no_artifacts {
+        BTreeMap::new()
+    } else {
+        let default: fn(&str) -> WorktreeArtifactMode = |_| WorktreeArtifactMode::Cow;
+        #[cfg(windows)]
+        let default = if !explicit
+            && req.artifact_mode.is_none()
+            && cow::windows::prefer_junctions(&root, &path)
+        {
+            config::windows_default
+        } else {
+            default
+        };
+        config.discover_for_create(&root, req.artifact_mode, explicit, default)?
+    };
     git(
         &root,
         &[
@@ -1298,6 +1322,7 @@ mod tests {
         let info = create_worktree(CreateWorktreeRequest {
             repo_root: root,
             name: "measure".into(),
+            artifact_mode: Some(WorktreeArtifactMode::Cow),
             ..Default::default()
         })
         .unwrap();

@@ -88,10 +88,16 @@ fn json_contract_matches_core() {
         to_value([
             Backend::ApfsClonefile,
             Backend::LinuxReflink,
+            Backend::WindowsBlockClone,
             Backend::FallbackCopy
         ])
         .unwrap(),
-        json!(["apfs_clonefile", "linux_reflink", "fallback_copy"])
+        json!([
+            "apfs_clonefile",
+            "linux_reflink",
+            "windows_block_clone",
+            "fallback_copy"
+        ])
     );
     assert_eq!(
         to_value([Mode::Cow, Mode::Symlink, Mode::Shared, Mode::Skip]).unwrap(),

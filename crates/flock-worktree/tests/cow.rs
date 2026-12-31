@@ -19,7 +19,9 @@ fn clones_a_file_and_a_directory_without_overwriting() {
         #[cfg(not(target_os = "macos"))]
         assert!(matches!(
             backend,
-            WorktreeCowBackend::LinuxReflink | WorktreeCowBackend::FallbackCopy
+            WorktreeCowBackend::LinuxReflink
+                | WorktreeCowBackend::WindowsBlockClone
+                | WorktreeCowBackend::FallbackCopy
         ));
         assert_eq!(disk_usage(&to).unwrap().logical_bytes, 16384);
         let copied = if to.is_dir() {
@@ -61,4 +63,23 @@ fn links_are_leaves_even_when_recursive_or_dangling() {
     );
     assert!(clone_path(&src, &src.join("child")).is_err());
     assert!(clone_path(&src, &tmp.path().join("a\0b")).is_err());
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_clone_preserves_unaligned_data_and_isolation() {
+    let tmp = tempfile::tempdir().unwrap();
+    for size in [0usize, 19, 65536, 131109] {
+        let source = tmp.path().join(format!("src-{size}"));
+        let copy = tmp.path().join(format!("dst-{size}"));
+        let data: Vec<_> = (0..size).map(|i| (i % 251) as u8).collect();
+        fs::write(&source, &data).unwrap();
+        let backend = clone_path(&source, &copy).unwrap();
+        if size >= 65536 && std::env::var_os("FLOCK_TEST_REQUIRE_REFS").is_some() {
+            assert_eq!(backend, WorktreeCowBackend::WindowsBlockClone);
+        }
+        assert_eq!(fs::read(&copy).unwrap(), data);
+        fs::write(&copy, b"private").unwrap();
+        assert_eq!(fs::read(&source).unwrap(), data);
+    }
 }

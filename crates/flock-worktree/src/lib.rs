@@ -16,6 +16,7 @@ pub use git::{create_worktree, gc_worktrees, inspect_worktree, merge_worktree, r
 pub enum WorktreeCowBackend {
     ApfsClonefile,
     LinuxReflink,
+    WindowsBlockClone,
     FallbackCopy,
 }
 
@@ -41,8 +42,9 @@ pub enum WorktreeArtifactMode {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-/// CoW records describe the copy, shared/link records describe the source,
-/// and skipped paths record zero bytes. Full checkout totals never follow links.
+/// CoW records describe the copy. Explicit links and shared paths describe
+/// the source. Skips and automatic NTFS junctions record zero to avoid walking
+/// the source. Full checkout totals never follow links.
 pub struct WorktreeArtifactRecord {
     pub rel_path: String,
     pub mode: WorktreeArtifactMode,

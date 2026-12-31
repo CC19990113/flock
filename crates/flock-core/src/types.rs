@@ -1063,6 +1063,7 @@ pub struct CreateRoomRequest {
 pub enum WorktreeCowBackend {
     ApfsClonefile,
     LinuxReflink,
+    WindowsBlockClone,
     FallbackCopy,
 }
 

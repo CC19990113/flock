@@ -4,6 +4,27 @@ use std::fs::{self, File, Metadata};
 use std::io::{self, ErrorKind};
 use std::path::Path;
 
+#[cfg(any(windows, test))]
+mod blocks;
+#[cfg(windows)]
+pub(crate) mod windows;
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct CopyPlan {
+    #[cfg(windows)]
+    cluster: Option<u64>,
+}
+
+impl CopyPlan {
+    // Query capabilities once per checkout or artifact, not per descendant.
+    pub(crate) fn between(_src: &Path, _dst_dir: &Path) -> Self {
+        Self {
+            #[cfg(windows)]
+            cluster: windows::clone_cluster(_src, _dst_dir),
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
     fn clonefile(src: *const std::ffi::c_char, dst: *const std::ffi::c_char, flags: u32) -> i32;
@@ -71,18 +92,6 @@ pub(crate) fn is_link_or_junction(meta: &Metadata) -> bool {
     false
 }
 
-#[cfg(windows)]
-fn strip_verbatim(path: &Path) -> std::borrow::Cow<'_, Path> {
-    let raw = path.to_string_lossy();
-    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
-        return std::borrow::Cow::Owned(std::path::PathBuf::from(format!(r"\\{rest}")));
-    }
-    if let Some(rest) = raw.strip_prefix(r"\\?\") {
-        return std::borrow::Cow::Owned(std::path::PathBuf::from(rest));
-    }
-    std::borrow::Cow::Borrowed(path)
-}
-
 #[cfg(unix)]
 pub(crate) fn link(target: &Path, dst: &Path, _: bool) -> io::Result<()> {
     std::os::unix::fs::symlink(target, dst)
@@ -100,35 +109,7 @@ pub(crate) fn link(target: &Path, dst: &Path, dir: bool) -> io::Result<()> {
             if err.kind() == ErrorKind::PermissionDenied
                 || matches!(err.raw_os_error(), Some(1314)) =>
         {
-            if let Some(parent) = dst.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            let clean_dst = strip_verbatim(dst);
-            let clean_target = strip_verbatim(target);
-            let output = std::process::Command::new("cmd")
-                .args(["/C", "mklink", "/J"])
-                .arg(clean_dst.as_ref())
-                .arg(clean_target.as_ref())
-                .creation_flags(CREATE_NO_WINDOW)
-                .output()?;
-            if output.status.success() {
-                Ok(())
-            } else {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                Err(io::Error::new(
-                    err.kind(),
-                    format!(
-                        "symlink_dir failed ({err}) and mklink /J {} -> {} failed: {} {}",
-                        clean_dst.display(),
-                        clean_target.display(),
-                        stdout.trim(),
-                        stderr.trim()
-                    ),
-                ))
-            }
+            windows::junction(target, dst)
         }
         Err(err) => Err(err),
     }
@@ -142,6 +123,14 @@ pub(crate) fn link(_: &Path, _: &Path, _: bool) -> io::Result<()> {
 /// Clone one file or directory into an absent destination. A mixed directory
 /// reports fallback if any regular file required a byte copy.
 pub fn clone_path(src: &Path, dst: &Path) -> io::Result<Backend> {
+    clone_with_plan(src, dst, None)
+}
+
+pub(crate) fn clone_with_plan(
+    src: &Path,
+    dst: &Path,
+    plan: Option<CopyPlan>,
+) -> io::Result<Backend> {
     let meta = fs::symlink_metadata(src)?;
     match dst.symlink_metadata() {
         Ok(_) => return Err(ErrorKind::AlreadyExists.into()),
@@ -186,7 +175,18 @@ pub fn clone_path(src: &Path, dst: &Path) -> io::Result<Backend> {
             )?;
         }
     }
-    Ok(clone_entry(src, dst, meta)?.unwrap_or(Backend::FallbackCopy))
+    let plan = plan.unwrap_or_else(|| {
+        if is_link_or_junction(&meta) {
+            CopyPlan::default()
+        } else {
+            CopyPlan::between(src, parent_dir(&absolute))
+        }
+    });
+    #[cfg(windows)]
+    if meta.is_dir() && !is_link_or_junction(&meta) && plan.cluster.is_none() {
+        windows::check_space(parent_dir(&absolute), disk_usage(src)?.logical_bytes)?;
+    }
+    Ok(clone_entry(src, dst, meta, plan)?.unwrap_or(Backend::FallbackCopy))
 }
 
 pub(crate) fn combine(first: Option<Backend>, next: Option<Backend>) -> Option<Backend> {
@@ -197,11 +197,16 @@ pub(crate) fn combine(first: Option<Backend>, next: Option<Backend>) -> Option<B
     }
 }
 
-fn clone_entry(src: &Path, dst: &Path, meta: Metadata) -> io::Result<Option<Backend>> {
+fn clone_entry(
+    src: &Path,
+    dst: &Path,
+    meta: Metadata,
+    plan: CopyPlan,
+) -> io::Result<Option<Backend>> {
     if is_link_or_junction(&meta) {
         #[cfg(windows)]
-        let dir = meta.is_dir()
-            || std::os::windows::fs::FileTypeExt::is_symlink_dir(&meta.file_type());
+        let dir =
+            meta.is_dir() || std::os::windows::fs::FileTypeExt::is_symlink_dir(&meta.file_type());
         #[cfg(not(windows))]
         let dir = false;
         link(&fs::read_link(src)?, dst, dir)?;
@@ -214,14 +219,19 @@ fn clone_entry(src: &Path, dst: &Path, meta: Metadata) -> io::Result<Option<Back
         ));
     }
     if meta.is_dir() {
-        return copy_directory(src, dst, &meta);
+        return copy_directory(src, dst, &meta, plan);
     }
-    copy_regular(src, dst, &meta).map(Some)
+    copy_regular(src, dst, &meta, plan).map(Some)
 }
 
 // Once clonefile reports an unsupported volume, copy descendants without
 // repeating the failing system call. Linux still tries FICLONE per file.
-fn copy_directory(src: &Path, dst: &Path, meta: &Metadata) -> io::Result<Option<Backend>> {
+fn copy_directory(
+    src: &Path,
+    dst: &Path,
+    meta: &Metadata,
+    plan: CopyPlan,
+) -> io::Result<Option<Backend>> {
     fs::create_dir(dst)?;
     let mut backend = None;
     for item in fs::read_dir(src)? {
@@ -231,6 +241,7 @@ fn copy_directory(src: &Path, dst: &Path, meta: &Metadata) -> io::Result<Option<
             &path,
             &dst.join(item.file_name()),
             fs::symlink_metadata(&path)?,
+            plan,
         )?;
         backend = combine(backend, child);
     }
@@ -241,21 +252,25 @@ fn copy_directory(src: &Path, dst: &Path, meta: &Metadata) -> io::Result<Option<
     Ok(backend)
 }
 
-fn copy_regular(src: &Path, dst: &Path, meta: &Metadata) -> io::Result<Backend> {
+fn copy_regular(src: &Path, dst: &Path, meta: &Metadata, _plan: CopyPlan) -> io::Result<Backend> {
     let mut input = File::open(src)?;
     let mut output = File::create_new(dst)?;
-    let result = copy_file(&mut input, &mut output).and_then(|backend| {
+    #[cfg(windows)]
+    let copied = windows::copy_file(&mut input, &mut output, parent_dir(dst), _plan.cluster);
+    #[cfg(not(windows))]
+    let copied = copy_file(&mut input, &mut output);
+    let result = copied.and_then(|backend| {
         output.set_modified(meta.modified()?)?;
         output.set_permissions(meta.permissions())?;
         Ok(backend)
     });
     if result.is_err() {
+        drop(output);
         let _ = fs::remove_file(dst);
     }
     result
 }
 
-#[cfg(target_os = "macos")]
 fn parent_dir(path: &Path) -> &Path {
     path.parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -274,6 +289,10 @@ fn check_copy_space(destination: &File, needed: u64) -> io::Result<()> {
         stats.assume_init()
     };
     let available = (stats.f_bavail as u64).saturating_mul(stats.f_frsize as u64);
+    ensure_space(needed, available)
+}
+
+fn ensure_space(needed: u64, available: u64) -> io::Result<()> {
     if needed > available {
         return Err(io::Error::new(
             ErrorKind::StorageFull,
@@ -285,6 +304,7 @@ fn check_copy_space(destination: &File, needed: u64) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(not(windows))]
 fn copy_file(input: &mut File, output: &mut File) -> io::Result<Backend> {
     #[cfg(target_os = "linux")]
     {
@@ -362,14 +382,14 @@ mod tests {
             .unwrap();
         let meta = src.metadata().unwrap();
         assert_eq!(
-            copy_regular(&src, &dst, &meta).unwrap(),
+            copy_regular(&src, &dst, &meta, CopyPlan::default()).unwrap(),
             Backend::FallbackCopy
         );
         assert_eq!(fs::read(&dst).unwrap(), b"payload");
         let copied = dst.metadata().unwrap();
         assert_eq!(copied.permissions(), meta.permissions());
         assert_eq!(copied.modified().unwrap(), meta.modified().unwrap());
-        assert!(copy_regular(&src, &dst, &meta).is_err());
+        assert!(copy_regular(&src, &dst, &meta, CopyPlan::default()).is_err());
     }
 
     #[test]
@@ -408,7 +428,7 @@ mod tests {
         fs::create_dir_all(dst.join("stale")).unwrap();
         link(&src, &dst.join("stale/source"), true).unwrap();
         clear_partial_directory(&dst).unwrap();
-        copy_directory(&src, &dst, &src.metadata().unwrap()).unwrap();
+        copy_directory(&src, &dst, &src.metadata().unwrap(), CopyPlan::default()).unwrap();
         assert_eq!(fs::read(dst.join("data")).unwrap(), b"complete");
         assert!(!dst.join("stale").exists());
     }
@@ -432,7 +452,7 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(
-            copy_directory(&src, &dst, &src.metadata().unwrap()).unwrap(),
+            copy_directory(&src, &dst, &src.metadata().unwrap(), CopyPlan::default()).unwrap(),
             Some(Backend::FallbackCopy)
         );
         assert_eq!(fs::read(dst.join("sub/file")).unwrap(), b"value");
@@ -460,4 +480,19 @@ fn oversized_byte_copy_is_rejected_before_writing() {
     let err = check_copy_space(&file, u64::MAX).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::StorageFull);
     assert_eq!(file.metadata().unwrap().len(), 0);
+}
+
+#[cfg(test)]
+mod copy_space_tests {
+    use super::*;
+
+    #[test]
+    fn preflight_uses_available_quota_without_truncating_large_values() {
+        let available = (1u64 << 34) + 7;
+        ensure_space(0, 0).unwrap();
+        ensure_space(available, available).unwrap();
+        let err = ensure_space(available + 1, available).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::StorageFull);
+        assert!(err.to_string().contains("--no-artifacts"));
+    }
 }

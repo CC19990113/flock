@@ -52,6 +52,7 @@ dist = "skip"
 
 - `base_ref` 优先取创建请求，其次取仓库配置，默认用 `HEAD`。Git 管理目录另存起点 `base_oid` 和本地合并目标 `merge_target`。从提交、标签或远程引用起步时，首次合并请显式指定本地分支 `--into`，成功后将记录该目标。
 - `artifact_mode` 指定默认模式。请求中的模式覆盖仓库默认值。`[artifacts]` 可添加目录或逐项覆盖模式，优先级最高。`no_artifacts: true` 关闭整个产物处理步骤。
+- Windows 本地 NTFS 目标卷不支持块克隆时，未指定模式的 `target` 默认跳过，避免共享 Cargo 锁。`node_modules`（含自动发现的子目录）和 `.venv` 默认用目录联接（Junction，等同于 `mklink /J`），不复制、不遍历依赖目录，分项字节数记零。这些目录与源仓库共享写入，安装或删除依赖会影响其他工作区。需要隔离时可显式指定 `cow`，需要全新环境时用 `skip` 或 `--no-artifacts`。
 - 自动发现已有的 `target`、`node_modules`、`.venv`、`venv`、`.next`、`.nuxt`、`.turbo`、`.build`、`.gradle`、`dist`、`apps/*/node_modules` 和 `packages/*/node_modules`。
 
 Flock 逐层确认产物路径是实际目录，递归复制时保留符号链接本身，不跟随其目标。发现的目录不能互相嵌套。源或目标中含 Git 跟踪文件的候选目录按 `skip` 处理。
@@ -69,10 +70,13 @@ Flock 逐层确认产物路径是实际目录，递归复制时保留符号链�
 2. 完整检出时，先用 `git read-tree` 填充目标索引，再根据 `git status --porcelain=v1 -z` 排除源工作区的脏路径。只有干净、已跟踪且文件模式与对象 ID 均匹配目标索引的文件才尝试克隆。缺失、已修改、版本不同或克隆失败的文件由 `git checkout-index` 恢复。随后用 `git update-index -q --refresh` 刷新索引，并用 `git diff-files` 复查和修复克隆期间的改动。
 3. 指定 `sparse_paths` 时，源码改由 `git sparse-checkout` 的非锥形模式按字面路径检出文件或目录。两种检出方式都会再按配置处理产物。源码检出不会带入源工作区的未跟踪文件或未提交改动。**产物目录会单独处理，可能包含未跟踪文件**，只需要 Git 内容时请启用 `no_artifacts`。
 
-macOS APFS 使用 `clonefile(2)` 和 `CLONE_NOFOLLOW`。遇到 `EXDEV`、`ENOTSUP`、`EOPNOTSUPP`、`EINVAL` 或 `ENOSYS` 时回退复制，其他错误由克隆函数返回。Linux 对每个普通文件尝试 `FICLONE` reflink（`0x40049409`），失败后逐字节复制。`cow_backend` 可能为 `apfs_clonefile`、`linux_reflink` 或 `fallback_copy`。混合结果中有普通复制，或仅用 Git 检出且未克隆产物时，均报告 `fallback_copy`。
+macOS APFS 使用 `clonefile(2)` 和 `CLONE_NOFOLLOW`。遇到 `EXDEV`、`ENOTSUP`、`EOPNOTSUPP`、`EINVAL` 或 `ENOSYS` 时回退复制，其他错误由克隆函数返回。Linux 对每个普通文件尝试 `FICLONE` reflink（`0x40049409`），失败后逐字节复制。`cow_backend` 可能为 `apfs_clonefile`、`linux_reflink`、`windows_block_clone` 或 `fallback_copy`。混合结果中有普通复制，或仅用 Git 检出且未克隆产物时，均报告 `fallback_copy`。
+
+Windows 在同一个支持块克隆的卷（如 ReFS Dev Drive）内用 `FSCTL_DUPLICATE_EXTENTS_TO_FILE` 克隆整簇，末尾不足一簇的部分单独复制。跨卷或不支持块克隆时回退普通复制。Windows 按 `GetDiskFreeSpaceExW` 返回的当前用户可用空间预检普通复制，已知整目录需复制时先检查总量。空间不会被预留。
+
 检测到不支持的卷后，`clonefile` 的子目录回退复制不会再次调用失败的系统调用，Linux 仍会对每个普通文件尝试 `FICLONE`（对照 `crates/flock-worktree/src/cow.rs`）。
 
-`disk` 统计工作区内的文件与链接本身，排除目录元数据，不跟随链接。`artifacts` 中的字节数另有口径。`cow` 统计副本，`symlink` 和 `shared` 统计源目录，`skip` 记为零。不要把这些数字再加到 `disk` 上。
+`disk` 统计工作区内的文件与链接本身，排除目录元数据，不跟随链接。`artifacts` 中的字节数另有口径。`cow` 统计副本，显式 `symlink` 和 `shared` 统计源目录，`skip` 记为零。不要把这些数字再加到 `disk` 上。
 
 - `logical_bytes` 是长度总和。
 - Unix（含 macOS）的 `physical_bytes` 按各项的 `blocks() * 512` 累加，共享 extent 可能被重复计入。
@@ -194,6 +198,7 @@ dist = "skip"
 
 - Creation takes `base_ref` from the request, repository configuration or `HEAD`, in that order. Git metadata stores a separate origin commit and local merge target. For a commit, tag or remote base, specify a local branch with `--into` on the first merge. A successful merge records that target.
 - The request's `artifact_mode` overrides the repository default. Individual entries in `[artifacts]` add directories or override either default. Set `no_artifacts: true` to disable all artifact handling.
+- On local Windows NTFS destinations without block cloning, the implicit policy skips `target` to avoid sharing Cargo locks. It creates directory junctions (equivalent to `mklink /J`) for `.venv` and discovered `node_modules` directories. These entries report zero bytes without scanning the source. Installing or removing dependencies through a junction changes the source too. Select `cow` explicitly for isolation or `skip` or `--no-artifacts` for a fresh environment.
 - Discovery looks for existing `target`, `node_modules`, `.venv`, `venv`, `.next`, `.nuxt`, `.turbo`, `.build`, `.gradle`, `dist`, `apps/*/node_modules` and `packages/*/node_modules` directories.
 
 Flock checks for real directories at every level. Recursive copying preserves symlinks without following them. Discovered directories cannot nest inside one another. A candidate containing tracked files in either checkout gets `skip`.
@@ -211,10 +216,13 @@ Flock checks for real directories at every level. Recursive copying preserves sy
 2. For a full checkout, `git read-tree` populates the destination index. Flock excludes dirty source paths reported by `git status --porcelain=v1 -z`. It only attempts to clone clean tracked files whose mode and object ID match the destination index. Missing, modified, mismatched or failed paths go through `git checkout-index`. Flock refreshes the index with `git update-index -q --refresh` and uses `git diff-files` to detect and repair changes made during cloning.
 3. With `sparse_paths`, Git checks out literal file or directory paths using `git sparse-checkout` in non-cone mode. Artifact processing follows either checkout method. The source checkout excludes untracked files and uncommitted edits. **Artifact directories can contain untracked files.** Set `no_artifacts` if you only want Git content.
 
-On macOS, Flock uses APFS `clonefile(2)` with `CLONE_NOFOLLOW`. The clone function falls back to copying on `EXDEV`, `ENOTSUP`, `EOPNOTSUPP`, `EINVAL` or `ENOSYS` and returns other errors. Linux tries a `FICLONE` reflink (`0x40049409`) per regular file, then copies bytes if it fails. The reported `cow_backend` is `apfs_clonefile`, `linux_reflink` or `fallback_copy`. A mix that includes ordinary copies and a pure Git checkout without filesystem clones both report `fallback_copy`.
+On macOS, Flock uses APFS `clonefile(2)` with `CLONE_NOFOLLOW`. The clone function falls back to copying on `EXDEV`, `ENOTSUP`, `EOPNOTSUPP`, `EINVAL` or `ENOSYS` and returns other errors. Linux tries a `FICLONE` reflink (`0x40049409`) per regular file, then copies bytes if it fails. The reported `cow_backend` is `apfs_clonefile`, `linux_reflink`, `windows_block_clone` or `fallback_copy`. A mix that includes ordinary copies and a pure Git checkout without filesystem clones both report `fallback_copy`.
+
+Windows uses `FSCTL_DUPLICATE_EXTENTS_TO_FILE` for aligned extents on the same capable volume, including a ReFS Dev Drive. A final partial cluster is copied separately. Cross-volume and unsupported copies use ordinary I/O. Windows checks the caller’s available bytes with `GetDiskFreeSpaceExW` before byte copying, including a whole-tree check for directories known to require a full copy. Space is not reserved.
+
 After `clonefile` detects an unsupported volume, fallback copies of subdirectories do not repeat the failed system call, while Linux still tries `FICLONE` for every regular file. See `crates/flock-worktree/src/cow.rs`.
 
-The `disk` totals count files and links in the worktree, exclude directory metadata and never follow links. Each entry in `artifacts` measures the copy for `cow`, the source directory for `symlink` and `shared`, or zero bytes for `skip`. Don't add those figures to `disk`.
+The `disk` totals count files and links in the worktree, exclude directory metadata and never follow links. Each entry in `artifacts` measures the copy for `cow`, the source directory for explicit `symlink` and `shared`, or zero bytes for `skip`. Don't add those figures to `disk`.
 
 - `logical_bytes` sums lengths.
 - On Unix, including macOS, `physical_bytes` sums `blocks() * 512` per entry and can count shared extents more than once.

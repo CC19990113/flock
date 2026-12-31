@@ -389,6 +389,7 @@ fn format_cow_backend(backend: WorktreeCowBackend) -> &'static str {
     match backend {
         WorktreeCowBackend::ApfsClonefile => "apfs_clonefile",
         WorktreeCowBackend::LinuxReflink => "linux_reflink",
+        WorktreeCowBackend::WindowsBlockClone => "windows_block_clone",
         WorktreeCowBackend::FallbackCopy => "fallback_copy",
     }
 }
@@ -1284,6 +1285,9 @@ mod tests {
         assert_eq!(output.lines().count(), 3);
         assert!(output.contains("dev") && output.contains("topic"));
         assert!(output.contains("apfs_clonefile") && output.contains("linux_reflink"));
+        let mut windows = status_payload();
+        windows["record"]["cow_backend"] = json!("windows_block_clone");
+        assert!(table(json!([windows])).contains("windows_block_clone"));
         assert!(output.contains("2.0 KB") && output.contains("1.5 KB"));
         assert_eq!(table(json!([])), "No worktrees.");
     }

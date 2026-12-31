@@ -258,7 +258,7 @@ export interface UpdateRoomRequest {
   peer_models?: Record<string, string>;
 }
 
-export type WorktreeCowBackend = "apfs_clonefile" | "linux_reflink" | "fallback_copy";
+export type WorktreeCowBackend = "apfs_clonefile" | "linux_reflink" | "windows_block_clone" | "fallback_copy";
 export type WorktreeArtifactMode = "cow" | "symlink" | "shared" | "skip";
 
 export interface WorktreeArtifactRecord {
