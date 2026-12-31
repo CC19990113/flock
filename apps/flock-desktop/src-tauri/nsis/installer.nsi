@@ -489,6 +489,11 @@ SectionEnd
 Var LaunchArgs
 
 Function .onInstSuccess
+  ; Invalidate cached shortcut icons once, after both the install section and
+  ; the optional GUI finish-page shortcut. FileAssociation.nsh sends
+  ; SHChangeNotify(SHCNE_ASSOCCHANGED) and flushes the notification.
+  !insertmacro UPDATEFILEASSOC
+
   ; Check for `/R` flag only in silent and passive installers because
   ; GUI installer has a toggle for the user to (re)start the app
   ${If} $PassiveMode = 1
