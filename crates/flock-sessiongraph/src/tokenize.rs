@@ -9,7 +9,7 @@ const MAX_QUERY_CHARS: usize = 4096;
 const MAX_QUERY_TERMS: usize = 48;
 const HASH_SUFFIX_CHARS: usize = 17; // `h` plus sixteen lowercase hex digits.
 
-fn is_cjk(c: char) -> bool {
+pub(crate) fn is_cjk(c: char) -> bool {
     matches!(c as u32, 0x3400..=0x4dbf | 0x4e00..=0x9fff | 0xf900..=0xfaff
         | 0x20000..=0x2fa1f | 0x30000..=0x323af)
 }

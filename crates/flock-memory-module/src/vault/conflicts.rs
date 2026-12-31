@@ -28,6 +28,7 @@ pub struct ReviewReport {
 }
 
 pub(super) enum Revision<'a> {
+    ImportReceipt(PathBuf, Option<String>, Option<String>),
     Archive(&'a VaultNote),
     Restore(&'a VaultNote, &'a str),
 }
@@ -242,9 +243,12 @@ impl VaultStore {
 
     pub fn review_conflicts(
         &self,
-        req: ReviewRequest,
+        mut req: ReviewRequest,
         condition: Option<&str>,
     ) -> Result<ReviewReport> {
+        if let Some(key) = vault::project_id(&req.workspace) {
+            req.workspace = key;
+        }
         component(&req.workspace, "workspace")?;
         let workspace = req.workspace.as_str();
         if matches!(req.action, Action::Preview) {

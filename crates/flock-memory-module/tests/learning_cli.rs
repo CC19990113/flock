@@ -306,3 +306,150 @@ fn explicit_workspace_and_review_are_required_for_cli_learning() {
     let review = cli(&["conflicts", "--workspace", "repo"]);
     assert_eq!(review["archived"][0]["id"], id);
 }
+
+#[test]
+fn context_resolves_the_full_project_path_and_never_uses_a_basename() {
+    let home = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_flock-memory"))
+            .env_remove("FLOCK_MEMORY_DIR")
+            .env_remove("FLOCK_SESSIONGRAPH_DB")
+            .arg("--flock-home")
+            .arg(home.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let project = run(&["project-id", "/one/api"]);
+    let key = project["workspace"].as_str().unwrap();
+    assert_ne!(key, run(&["project-id", "/two/api"])["workspace"]);
+    assert_eq!(
+        run(&["project-id", "C:/DEV/api"]),
+        run(&["project-id", r"c:\dev\api"])
+    );
+    run(&[
+        "save",
+        "--id",
+        "orchard",
+        "--scope",
+        "workspace",
+        "--workspace",
+        key,
+        "--type",
+        "project",
+        "--content",
+        "Use SQLite",
+        "--json",
+    ]);
+    let context = |path: &str| {
+        run(&["context", "--workspace", path, "--json"])["context"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(context("/one/./api/"), context(key));
+    assert!(context(key).contains("SQLite"));
+    assert!(context("/two/api").is_empty());
+}
+
+#[test]
+fn vault_search_excludes_drafts_other_projects_and_can_abstain() {
+    let home = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_flock-memory"))
+            .env_remove("FLOCK_MEMORY_DIR")
+            .env_remove("FLOCK_SESSIONGRAPH_DB")
+            .arg("--flock-home")
+            .arg(home.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    for (id, partition, draft) in [
+        ("live", "one", false),
+        ("draft", "one", true),
+        ("elsewhere", "two", false),
+    ] {
+        let mut args = vec![
+            "save",
+            "--id",
+            id,
+            "--scope",
+            "workspace",
+            "--workspace",
+            partition,
+            "--type",
+            "project",
+            "--content",
+            "项目数据库统一用 SQLite",
+            "--json",
+        ];
+        if draft {
+            args.push("--draft");
+        }
+        run(&args);
+    }
+    let hits = run(&["search", "数据库 SQLite", "--workspace", "one"]);
+    assert_eq!(hits["notes"].as_array().unwrap().len(), 1);
+    assert_eq!(hits["notes"][0]["id"], "live");
+    assert_eq!(
+        run(&["search", "unrelated feathers", "--workspace", "one"])["notes"],
+        serde_json::json!([])
+    );
+}
+
+#[test]
+fn one_absolute_project_identity_across_save_list_and_delete() {
+    let home = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_flock-memory"))
+            .env_remove("FLOCK_MEMORY_DIR")
+            .env_remove("FLOCK_SESSIONGRAPH_DB")
+            .arg("--flock-home")
+            .arg(home.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let saved = run(&[
+        "save",
+        "--id",
+        "driver",
+        "--scope",
+        "workspace",
+        "--workspace",
+        "/team/a/app",
+        "--type",
+        "project",
+        "--content",
+        "Enable WAL",
+        "--json",
+    ]);
+    assert_eq!(
+        saved["note"]["workspace"],
+        run(&["project-id", "/team/a/app"])["workspace"]
+    );
+    let list = |path: &str| run(&["list", "--workspace", path, "--json"]);
+    assert_eq!(list("/team/a/./app")["total"], 1);
+    assert_eq!(list("/team/b/app")["total"], 0);
+    run(&["delete", "driver", "--workspace", "/team/a/app", "--json"]);
+    assert_eq!(list("/team/a/app")["total"], 0);
+}

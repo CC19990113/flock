@@ -1267,6 +1267,7 @@ impl SessionGraphEngine {
             self.embedder.as_ref(),
             &self.scanners,
             Some(&self.vec_cache),
+            vault_root,
         )
     }
 

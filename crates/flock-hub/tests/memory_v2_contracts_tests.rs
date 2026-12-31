@@ -2690,3 +2690,42 @@ async fn invalid_if_match_never_turns_into_an_unconditional_mutation() {
     assert_eq!(reply["code"], "invalid_request");
     assert_eq!(hub.get("vault").await["etag"], original["etag"]);
 }
+
+#[tokio::test]
+async fn scoped_vault_search_and_combined_history_match_rest_and_mcp() {
+    let hub = Hub::indexed().await;
+    let key = "/work".to_owned();
+    for (id, workspace, draft) in [
+        ("live", key.clone(), false),
+        ("draft", key, true),
+        ("wrong", vault::project_id("/other/work").unwrap(), false),
+    ] {
+        hub.post(
+            "vault",
+            json!({
+                "id": id, "workspace": workspace, "scope": "workspace", "type": "project",
+                "content": "迁移记录", "draft": draft
+            }),
+        )
+        .await;
+    }
+    let rest = hub
+        .get("vault-search?query=%E8%BF%81%E7%A7%BB&workspace=%2Fwork&history=true")
+        .await;
+    let mcp = hub
+        .memory(json!({"action":"index","mode":"combined","query":"迁移","workspace":"/work"}))
+        .await;
+    assert_eq!(rest["notes"], mcp["notes"]);
+    assert_eq!(rest["notes"].as_array().unwrap().len(), 1);
+    assert_eq!(rest["notes"][0]["id"], "live");
+    assert_eq!(
+        mcp["history"]["cards"].as_array().unwrap().len(),
+        3,
+        "{mcp}"
+    );
+    let startup = hub
+        .memory(json!({"action":"context","workspace":"/work","query":"迁移","adaptive":true}))
+        .await;
+    assert_eq!(startup["noteIds"], json!(["live"]));
+    assert!(!startup["context"].as_str().unwrap().contains("migration"));
+}

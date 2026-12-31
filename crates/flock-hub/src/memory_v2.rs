@@ -514,6 +514,7 @@ pub async fn maintenance(
 pub fn memory_v2_read_router() -> Router<Arc<HubState>> {
     Router::new()
         .route("/api/v1/sessiongraph/vault", get(vault_get))
+        .route("/api/v1/sessiongraph/vault-search", get(vault_get))
         .route("/api/v1/sessiongraph/context", get(context_get))
 }
 

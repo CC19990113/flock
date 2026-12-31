@@ -23,7 +23,7 @@ struct Cli {
     #[arg(long, global = true, env = "FLOCK_MEMORY_DIR")]
     memory_dir: Option<PathBuf>,
 
-    /// Existing SQLite index. Conflicts and consolidate default to the home index for the home Vault.
+    /// Existing SQLite index. For the home Vault, use the home index when available.
     #[arg(long, global = true, env = "FLOCK_SESSIONGRAPH_DB")]
     sessiongraph_db: Option<PathBuf>,
 
@@ -37,6 +37,10 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Resolve a full SessionGraph path to a deterministic Vault partition.
+    ProjectId { path: String },
+    /// Roll back an interrupted publish and reconcile the associated SQLite index.
+    Recover,
     /// Compare workspace notes and archived versions. Preview unless a revision is selected.
     Conflicts {
         #[arg(long)]
@@ -70,6 +74,41 @@ enum Commands {
         dismiss: Option<String>,
         #[arg(long)]
         if_match: Option<String>,
+    },
+    /// Preview, apply or roll back a local OpenViking memory export bundle.
+    ImportViking {
+        bundle: PathBuf,
+        /// Compare the export and current Vault without writing either.
+        #[arg(long, group = "migration_action")]
+        compare: bool,
+        /// Insert missing notes as drafts using the reviewed bundle ETag.
+        #[arg(long, group = "migration_action")]
+        apply: Option<String>,
+        /// After review, publish only unchanged drafts created by this batch.
+        #[arg(long, group = "migration_action")]
+        publish: Option<String>,
+        /// Delete only unchanged notes created by this batch.
+        #[arg(long, group = "migration_action")]
+        rollback: Option<String>,
+    },
+    /// Prepare one batch of missing vectors for the configured local model.
+    EmbedBackfill {
+        /// Process only the exact history workspaces listed in embedding.json.
+        #[arg(long)]
+        history: bool,
+    },
+    /// Search published notes in the current Vault project/agent context.
+    Search {
+        query: String,
+        /// Also return historical evidence from this exact local workspace.
+        #[arg(long, requires = "workspace")]
+        history: bool,
+        #[arg(long)]
+        workspace: Option<String>,
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long)]
+        limit: Option<usize>,
     },
     /// List notes in the Markdown Vault.
     List {
@@ -228,6 +267,13 @@ const SKIPPED_SYNC: &str = "SQLite sync skipped. No existing index is associated
     Run consolidate --dry-run with the same --memory-dir and --sessiongraph-db <existing-db>, \
     then apply the reviewed plan to refresh the index.";
 
+fn inference_runtime() -> Result<tokio::runtime::Runtime, String> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())
+}
+
 fn run(cli: Cli) -> Result<(), String> {
     let home = resolve_home(&cli);
     let memory_dir = resolve_memory_dir(&cli, &home);
@@ -247,6 +293,79 @@ fn run(cli: Cli) -> Result<(), String> {
     };
 
     match cli.command {
+        Commands::ImportViking {
+            bundle,
+            compare,
+            apply,
+            publish,
+            rollback,
+        } => {
+            use flock_memory_module::vault::migration::ImportAction;
+            let action = if compare {
+                ImportAction::Compare
+            } else if let Some(tag) = &publish {
+                ImportAction::Publish(tag)
+            } else if let Some(tag) = &apply {
+                ImportAction::Apply(tag)
+            } else if let Some(tag) = &rollback {
+                ImportAction::Rollback(tag)
+            } else {
+                ImportAction::Preview
+            };
+            let (store, _) = review_store();
+            print_json(
+                &store
+                    .import_viking(&bundle, action)
+                    .map_err(|e| e.to_string())?,
+            )
+        }
+        Commands::EmbedBackfill { history } => {
+            let (store, _) = review_store();
+            print_json(
+                &inference_runtime()?
+                    .block_on(flock_memory_module::semantic::backfill(store, history))?,
+            )
+        }
+        Commands::Search {
+            query,
+            history,
+            workspace,
+            agent,
+            limit,
+        } => {
+            let (store, _) = review_store();
+            let semantic = inference_runtime()?.block_on(flock_memory_module::semantic::query(
+                store.root(),
+                Some(&query),
+            ));
+            print_json(
+                &store
+                    .search_ranked(
+                        &ContextQuery {
+                            workspace,
+                            agent,
+                            limit,
+                            query: Some(query),
+                            max_tokens: None,
+                        },
+                        semantic.as_ref(),
+                        history,
+                    )
+                    .map_err(|e| e.to_string())?,
+            )
+        }
+        Commands::ProjectId { path } => {
+            let key = flock_sessiongraph::vault::project_id(&path)
+                .ok_or("expected an absolute workspace path")?;
+            print_json(&serde_json::json!({"workspace":key}))
+        }
+        Commands::Recover => {
+            let (store, _) = review_store();
+            let recovered = store.recover().map_err(|e| e.to_string())?;
+            print_json(
+                &serde_json::json!({"rolled_back":recovered,"sync_skipped":!store.has_index()}),
+            )
+        }
         Commands::Conflicts {
             workspace,
             archive,
@@ -393,7 +512,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 draft,
                 staleness_days,
             };
-            let store = cli_store(memory_dir, sessiongraph_db);
+            let (store, _) = review_store();
             let saved = store
                 .upsert_with_snapshot(req, if_match.as_deref())
                 .map_err(|e| e.to_string())?;
@@ -421,7 +540,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 (s, None, None) => s.map(|v| (v, None)),
                 _ => return Err("inconsistent vault scope selector".to_owned()),
             };
-            let store = cli_store(memory_dir, sessiongraph_db);
+            let (store, _) = review_store();
             let saved = store
                 .delete_with_snapshot(&id, selector, if_match.as_deref())
                 .map_err(|e| e.to_string())?;
@@ -509,8 +628,16 @@ fn run(cli: Cli) -> Result<(), String> {
             json,
         } => {
             let store = cli_store(memory_dir, None);
+            let semantic = if adaptive {
+                inference_runtime()?.block_on(flock_memory_module::semantic::context_query(
+                    store.root(),
+                    query.as_deref(),
+                ))
+            } else {
+                None
+            };
             let ctx = store
-                .context_with_budget(
+                .context_ranked(
                     &ContextQuery {
                         workspace,
                         agent,
@@ -519,6 +646,7 @@ fn run(cli: Cli) -> Result<(), String> {
                         max_tokens,
                     },
                     adaptive,
+                    semantic.as_ref(),
                 )
                 .map_err(|e| e.to_string())?;
             if json {

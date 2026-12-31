@@ -12,7 +12,9 @@
 //! The session indexer has no configured Vault root or ownership metadata.
 
 pub mod conflicts;
+mod journal;
 pub mod learning;
+pub mod migration;
 
 /// Runtime paths backing the standalone Memory v2 HTTP routes.
 #[derive(Debug, Clone)]
@@ -51,7 +53,7 @@ use std::{
     path::{Path as FsPath, PathBuf},
     sync::{Arc, Mutex},
 };
-use tempfile::NamedTempFile;
+use tempfile::TempPath;
 
 pub const DEFAULT_STALENESS_DAYS: u64 = 30;
 pub const CONTEXT_TOKEN_LIMIT: usize = 1_000;
@@ -258,6 +260,12 @@ pub struct ContextOptions {
     pub adaptive: bool,
 }
 
+#[derive(Default, Deserialize)]
+struct SearchOptions {
+    #[serde(default)]
+    history: bool,
+}
+
 fn context_budget(requested: Option<usize>) -> usize {
     requested
         .unwrap_or(CONTEXT_TOKEN_LIMIT)
@@ -316,7 +324,7 @@ impl MemoryError {
     fn conflict(message: impl Into<String>) -> Self {
         Self::new(StatusCode::CONFLICT, message)
     }
-    fn internal(message: impl Into<String>) -> Self {
+    pub(crate) fn internal(message: impl Into<String>) -> Self {
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, message)
     }
 }
@@ -479,6 +487,9 @@ impl VaultNote {
         self.context_parts().iter().map(|part| part.len()).sum()
     }
 
+    fn matches_all_terms(&self, term: &str) -> bool {
+        term.split_whitespace().take(32).all(|t| self.matches(t))
+    }
     fn matches(&self, term: &str) -> bool {
         term.is_empty()
             || [&self.id, &self.title, &self.content]
@@ -487,7 +498,7 @@ impl VaultNote {
                 .any(|s| s.to_lowercase().contains(term))
     }
 
-    fn key(&self) -> String {
+    pub(crate) fn key(&self) -> String {
         note_key(
             &self.scope,
             self.workspace.as_deref().or(self.agent.as_deref()),
@@ -613,10 +624,15 @@ fn read_vault_file(root: &FsPath, path: &FsPath) -> Result<Vec<u8>> {
 
 type Notes = BTreeMap<String, VaultNote>;
 
+fn visible_in_context(n: &VaultNote, q: &ContextQuery) -> bool {
+    !n.draft
+        && (n.workspace.is_none() || n.workspace == q.workspace)
+        && (n.agent.is_none() || n.agent == q.agent)
+}
 fn context_notes_for<'a>(notes: &'a Notes, q: &ContextQuery, adaptive: bool) -> Vec<&'a VaultNote> {
     let term = q.query.as_deref().unwrap_or_default().to_lowercase();
     // Only expand whole task labels for fresh, published workspace rules.
-    // Vault search and the default context keep literal substring semantics.
+    // Default context keeps literal substring semantics. Search uses adaptive matching.
     let topic = match (adaptive, term.trim()) {
         (true, "install dependencies" | "安装依赖" | "package manager" | "包管理器") => {
             Some("package_manager")
@@ -628,10 +644,9 @@ fn context_notes_for<'a>(notes: &'a Notes, q: &ContextQuery, adaptive: bool) -> 
     let mut selected: Vec<_> = notes
         .values()
         .filter(|n| {
-            !n.draft
-                && (n.workspace.is_none() || n.workspace == q.workspace)
-                && (n.agent.is_none() || n.agent == q.agent)
+            visible_in_context(n, q)
                 && (n.matches(&term)
+                    || (adaptive && n.matches_all_terms(&term))
                     || (!n.stale
                         && topic
                             .zip(q.workspace.as_deref())
@@ -647,6 +662,7 @@ fn context_notes_for<'a>(notes: &'a Notes, q: &ContextQuery, adaptive: bool) -> 
 
 #[derive(Clone, Copy)]
 enum ContextBudget {
+    Search,
     Text(usize),
     Mcp(usize),
 }
@@ -654,6 +670,7 @@ enum ContextBudget {
 impl ContextBudget {
     fn rank(self, n: &VaultNote) -> u8 {
         vault::adaptive_context_rank(&n.scope, &n.kind, n.stale, || match self {
+            Self::Search => true,
             Self::Text(bytes) => n.context_size() <= bytes,
             // MCP ranks here only when more notes exist than the count cap.
             // The Hub handles byte-only pressure and the final truncation.
@@ -677,6 +694,7 @@ fn select_context(
 ) -> bool {
     let more = notes.len() > limit;
     if adaptive
+        && !matches!(budget, ContextBudget::Search)
         && (more
             || matches!(budget, ContextBudget::Text(bytes)
                 if notes.iter().map(|n| n.context_size()).sum::<usize>() > bytes))
@@ -1004,25 +1022,28 @@ fn render_index(
 struct Change {
     path: PathBuf,
     prior: Option<Vec<u8>>,
-    staged: Option<NamedTempFile>,
+    staged: Option<TempPath>,
     // Only roll back bytes that are still ours.
     replacement: Option<String>,
 }
-fn stage(root: &FsPath, path: &FsPath, bytes: &[u8]) -> vault::Result<NamedTempFile> {
+fn stage(root: &FsPath, path: &FsPath, bytes: &[u8]) -> vault::Result<TempPath> {
     let dir = path.parent().unwrap();
     vault::check_vault_path(root, path)?;
     fs::create_dir_all(dir)?;
     vault::check_vault_path(root, path)?;
-    let mut file = NamedTempFile::new_in(dir)?;
+    let mut file = tempfile::Builder::new()
+        .prefix(".flock-stage-")
+        .tempfile_in(dir)?;
     file.write_all(bytes)?;
     file.as_file().sync_all()?;
-    Ok(file)
+    // Large imports must not retain one file descriptor per staged note.
+    Ok(file.into_temp_path())
 }
 fn apply_file(
     root: &FsPath,
     path: &FsPath,
     expected: Option<&[u8]>,
-    mut staged: Option<NamedTempFile>,
+    mut staged: Option<TempPath>,
 ) -> vault::Result<()> {
     vault::publish_change(root, path, expected, || {
         let Some(file) = staged.take() else {
@@ -1035,7 +1056,7 @@ fn apply_file(
         match file.persist(path) {
             Ok(_) => Ok(()),
             Err(err) => {
-                staged = Some(err.file);
+                staged = Some(err.path);
                 Err(err.error)
             }
         }
@@ -1085,6 +1106,10 @@ fn publish<'a>(
             return Err(conflict());
         }
     }
+    if changes.is_empty() {
+        return Ok(());
+    }
+    journal::begin(root, &changes)?;
     for i in 0..changes.len() {
         let change = &mut changes[i];
         let result = apply_file(
@@ -1093,8 +1118,16 @@ fn publish<'a>(
             change.prior.as_deref(),
             change.staged.take(),
         );
+        #[cfg(test)]
+        if i == 0
+            && result.is_ok()
+            && std::env::var_os("FLOCK_TEST_CRASH_ROOT").as_deref() == Some(root.as_os_str())
+        {
+            std::process::exit(77);
+        }
         if let Err(err) = result {
             let mut failure = err;
+            let mut rolled_back = true;
             for prev in changes[..i].iter().rev() {
                 let restored = (|| {
                     vault::check_vault_path(root, &prev.path)?;
@@ -1111,13 +1144,17 @@ fn publish<'a>(
                     )
                 })();
                 if let Err(err) = restored {
+                    rolled_back = false;
                     failure = err;
                 }
+            }
+            if rolled_back {
+                journal::finish(root)?;
             }
             return Err(failure.into());
         }
     }
-    Ok(())
+    journal::finish(root)
 }
 
 #[derive(Debug, Clone)]
@@ -1166,6 +1203,12 @@ impl VaultStore {
             warnings.push(SYNC_PENDING.into());
         }
     }
+    pub(crate) fn index_path(&self) -> Option<&FsPath> {
+        self.index_path.as_deref()
+    }
+    pub fn has_index(&self) -> bool {
+        self.index_path.is_some()
+    }
     pub fn root(&self) -> &FsPath {
         &self.root
     }
@@ -1173,6 +1216,20 @@ impl VaultStore {
         self.root.join(INDEX)
     }
 
+    /// Replay an interrupted publish, then repair even an independently failed sync.
+    pub fn recover(&self) -> Result<bool> {
+        if !directory_exists(&self.root)? {
+            return Err(MemoryError::bad("missing vault"));
+        }
+        let rolled_back = {
+            let _guard = MemoryVault::new(&self.root)?.lock_for_recovery()?;
+            journal::recover(&self.root)?
+        };
+        if let Some(db) = &self.index_path {
+            flock_sessiongraph::sync_vault(db, &self.root).map_err(MemoryError::internal)?;
+        }
+        Ok(rolled_back)
+    }
     fn with_image<T>(&self, write: bool, f: impl FnOnce(Image) -> Result<T>) -> Result<T> {
         let _lock = VAULT_LOCK
             .lock()
@@ -1189,7 +1246,9 @@ impl VaultStore {
             return Err(MemoryError::conflict("vault lock is not a regular file"));
         }
         let _file = if write {
-            Some(MemoryVault::new(&self.root)?.lock_writes()?)
+            let lock = MemoryVault::new(&self.root)?.lock_for_recovery()?;
+            journal::recover(&self.root)?;
+            Some(lock)
         } else if lock.is_some() {
             check_path(&self.root, &lock_path)?;
             let file = fs::File::open(lock_path)?;
@@ -1198,6 +1257,11 @@ impl VaultStore {
         } else {
             None
         };
+        if !write && metadata(&self.root.join(vault::PUBLISH_JOURNAL))?.is_some() {
+            return Err(MemoryError::conflict(
+                "interrupted vault publish; run flock-memory recover",
+            ));
+        }
         let now = now_unix_ms();
         let mut image = Image {
             scanned_at: now,
@@ -1229,7 +1293,7 @@ impl VaultStore {
         for dir in old.indexes.keys() {
             groups.entry(dir.clone()).or_default();
         }
-        for n in sorted(notes) {
+        for n in sorted(notes).into_iter().filter(|n| !n.draft) {
             let path = n.path(&self.root);
             for dir in path.ancestors().skip(2) {
                 groups.entry(dir.to_owned()).or_default().push(n);
@@ -1321,6 +1385,9 @@ impl VaultStore {
         let mut restored = None;
         for revision in history {
             match revision {
+                conflicts::Revision::ImportReceipt(path, etag, data) => {
+                    add(path.clone(), etag.as_deref(), data.clone())?;
+                }
                 conflicts::Revision::Archive(note) => {
                     let raw = read_vault_file(&self.root, &note.path(&self.root))?;
                     if vault::etag_for_bytes(&raw) != note.etag {
@@ -1375,6 +1442,12 @@ impl VaultStore {
     }
 
     pub fn snapshot(&self, q: &VaultListQuery) -> Result<MemoryVaultSnapshot> {
+        if let Some(workspace) = q.workspace.as_deref().and_then(vault::project_id) {
+            return self.snapshot(&VaultListQuery {
+                workspace: Some(workspace),
+                ..q.clone()
+            });
+        }
         validate(
             q.scope.as_deref(),
             q.kind.as_deref(),
@@ -1449,6 +1522,9 @@ impl VaultStore {
         mut req: VaultUpsertRequest,
         condition: Option<&str>,
     ) -> Result<MemoryVaultSaveResponse> {
+        if let Some(key) = req.workspace.as_deref().and_then(vault::project_id) {
+            req.workspace = Some(key);
+        }
         validate_note(
             &req.id,
             &req.scope,
@@ -1563,6 +1639,17 @@ impl VaultStore {
         scope: Option<(&str, Option<&str>)>,
         condition: Option<&str>,
     ) -> Result<MemoryVaultSaveResponse> {
+        let project = scope.and_then(|(s, name)| {
+            if s == "workspace" {
+                name.and_then(vault::project_id)
+            } else {
+                None
+            }
+        });
+        let scope = project
+            .as_deref()
+            .map(|key| ("workspace", Some(key)))
+            .or(scope);
         component(id, "id")?;
         let condition = condition.map(IfMatch::parse).transpose()?;
         let mut saved = self.with_image(true, |old| {
@@ -1621,6 +1708,15 @@ impl VaultStore {
         req: &ConsolidateRequest,
         condition: Option<&str>,
     ) -> Result<ConsolidateReport> {
+        if let Some(workspace) = req.workspace.as_deref().and_then(vault::project_id) {
+            return self.consolidate_if_match(
+                &ConsolidateRequest {
+                    workspace: Some(workspace),
+                    ..req.clone()
+                },
+                condition,
+            );
+        }
         validate(
             req.scope.as_deref(),
             req.kind.as_deref(),
@@ -1804,17 +1900,101 @@ impl VaultStore {
         Ok(report)
     }
 
+    pub(crate) fn with_published_notes<T>(
+        &self,
+        select: impl FnOnce(&Notes) -> Result<T>,
+    ) -> Result<T> {
+        self.with_image(false, |image| select(&image.notes))
+    }
+    pub fn search(&self, q: &ContextQuery) -> Result<serde_json::Value> {
+        self.search_ranked(q, None, false)
+    }
+    pub fn search_ranked(
+        &self,
+        q: &ContextQuery,
+        semantic: Option<&crate::semantic::QueryVector>,
+        history: bool,
+    ) -> Result<serde_json::Value> {
+        if q.query.as_deref().is_none_or(|s| s.trim().is_empty()) {
+            return Err(MemoryError::bad("query is required for Vault search"));
+        }
+        let mut response = self.with_context_notes(q, true, ContextBudget::Search, semantic, |notes, truncated| {
+            let notes = notes.iter().map(|n| json!({
+                "id": n.id, "scope": n.scope, "type": n.kind, "workspace": n.workspace,
+                "agent": n.agent, "title": n.title, "updated_at": n.updated_at, "stale": n.stale
+            })).collect::<Vec<_>>();
+            Ok(json!({
+                "kind": "vault", "retrieval": if semantic.is_some() { "hybrid" } else { "lexical" },
+                "notes": notes, "truncated": truncated
+            }))
+        })?;
+        if history {
+            let workspace = q
+                .workspace
+                .as_deref()
+                .filter(|ws| vault::project_id(ws).is_some() && !ws.ends_with(['/', '\\']))
+                .ok_or_else(|| {
+                    MemoryError::bad(
+                        "history requires an exact absolute workspace without a trailing separator",
+                    )
+                })?;
+            let evidence = self
+                .index_path
+                .as_ref()
+                .and_then(|p| flock_sessiongraph::query::open_index(p).ok())
+                .and_then(|db| {
+                    let tx = db.unchecked_transaction().ok()?;
+                    let scores = semantic.and_then(|vector| vector.history_scores(&tx, workspace));
+                    let mut result = flock_sessiongraph::query::recall_workspace(
+                        &tx,
+                        workspace,
+                        q.query.as_deref().unwrap_or_default(),
+                        q.limit.unwrap_or(5),
+                        scores.as_deref(),
+                    )
+                    .ok()?;
+                    result["retrieval"] = json!(if scores.is_some() {
+                        "hybrid"
+                    } else {
+                        "default"
+                    });
+                    Some(result)
+                });
+            response["history"] = evidence.unwrap_or_else(
+                || json!({"cards":[],"degraded":true,"reason":"local history index unavailable"}),
+            );
+        }
+        Ok(response)
+    }
     fn with_context_notes<T>(
         &self,
         q: &ContextQuery,
         adaptive: bool,
         budget: ContextBudget,
+        semantic: Option<&crate::semantic::QueryVector>,
         render: impl FnOnce(Vec<&VaultNote>, bool) -> Result<T>,
     ) -> Result<T> {
+        let mut normalized = q.clone();
+        normalized.query = q.query.as_deref().map(|s| s.trim().to_owned());
+        if let Some(key) = q.workspace.as_deref().and_then(vault::project_id) {
+            normalized.workspace = Some(key);
+        }
+        let q = &normalized;
         validate(None, None, q.workspace.as_deref(), q.agent.as_deref())?;
         let limit = checked_limit(q.limit)?;
         self.with_image(false, |image| {
             let mut notes = context_notes_for(&image.notes, q, adaptive);
+            if let Some(semantic) = semantic
+                && adaptive
+            {
+                let visible = image.notes.values().filter(|n| {
+                    visible_in_context(n, q)
+                        && !n.stale
+                        && (matches!(budget, ContextBudget::Search)
+                            || matches!(n.kind.as_str(), "user" | "feedback" | "project"))
+                });
+                notes = semantic.fuse(&self.root, notes, visible);
+            }
             let more = select_context(&mut notes, limit, budget, adaptive);
             render(notes, more)
         })
@@ -1825,6 +2005,15 @@ impl VaultStore {
     }
 
     pub fn context_with_budget(&self, q: &ContextQuery, adaptive: bool) -> Result<ContextResponse> {
+        self.context_ranked(q, adaptive, None)
+    }
+
+    pub fn context_ranked(
+        &self,
+        q: &ContextQuery,
+        adaptive: bool,
+        semantic: Option<&crate::semantic::QueryVector>,
+    ) -> Result<ContextResponse> {
         // A conservative upper bound of one token per UTF-8 byte avoids
         // assuming a particular model or an English chars/token ratio.
         let budget = context_budget(q.max_tokens);
@@ -1832,6 +2021,7 @@ impl VaultStore {
             q,
             adaptive,
             ContextBudget::Text(budget),
+            semantic,
             |notes, mut truncated| {
                 let mut context = String::new();
                 let mut note_ids = Vec::new();
@@ -2059,6 +2249,7 @@ pub fn run_maintenance_for_paths(
 pub fn memory_v2_read_router() -> Router<Arc<MemoryState>> {
     Router::new()
         .route("/api/v1/sessiongraph/vault", get(vault_get))
+        .route("/api/v1/sessiongraph/vault-search", get(vault_search))
         .route("/api/v1/sessiongraph/context", get(context_get))
         .route("/internal/context/notes", get(context_notes))
 }
@@ -2150,7 +2341,10 @@ pub async fn vault_delete(
     let Path(id) = id.map_err(|_| MemoryError::bad("invalid id"))?;
     let cond = condition(&headers)?;
     let store = VaultStore::from_state(&state);
-    let Query(q) = query.map_err(invalid_query)?;
+    let Query(mut q) = query.map_err(invalid_query)?;
+    if let Some(key) = q.workspace.as_deref().and_then(vault::project_id) {
+        q.workspace = Some(key);
+    }
     validate(
         q.scope.as_deref(),
         None,
@@ -2206,13 +2400,36 @@ async fn context_notes(
     let Query(q) = query.map_err(invalid_query)?;
     let Query(options) = options.map_err(invalid_query)?;
     let store = VaultStore::from_state(&state);
+    let semantic = if options.adaptive {
+        crate::semantic::context_query(store.root(), q.query.as_deref()).await
+    } else {
+        None
+    };
     blocking(move || {
         let budget = ContextBudget::Mcp(context_budget(q.max_tokens));
-        store.with_context_notes(&q, options.adaptive, budget, |notes, more| {
-            Ok(Json(json!({"notes": notes, "more": more})))
-        })
+        store.with_context_notes(
+            &q,
+            options.adaptive,
+            budget,
+            semantic.as_ref(),
+            |notes, more| Ok(Json(json!({"notes": notes, "more": more}))),
+        )
     })
     .await
+}
+
+async fn vault_search(
+    State(state): State<Arc<MemoryState>>,
+    query: Params<ContextQuery>,
+    options: Params<SearchOptions>,
+) -> Result<Json<serde_json::Value>> {
+    let Query(options) = options.map_err(invalid_query)?;
+    let Query(q) = query.map_err(invalid_query)?;
+    let store = VaultStore::from_state(&state);
+    let semantic = crate::semantic::query(store.root(), q.query.as_deref()).await;
+    blocking(move || store.search_ranked(&q, semantic.as_ref(), options.history))
+        .await
+        .map(Json)
 }
 
 pub async fn context_get(
@@ -2223,7 +2440,12 @@ pub async fn context_get(
     let Query(q) = query.map_err(invalid_query)?;
     let Query(options) = options.map_err(invalid_query)?;
     let store = VaultStore::from_state(&state);
-    blocking(move || store.context_with_budget(&q, options.adaptive))
+    let semantic = if options.adaptive {
+        crate::semantic::context_query(store.root(), q.query.as_deref()).await
+    } else {
+        None
+    };
+    blocking(move || store.context_ranked(&q, options.adaptive, semantic.as_ref()))
         .await
         .map(Json)
 }
@@ -2641,6 +2863,40 @@ mod tests {
             StatusCode::CONFLICT
         );
         assert_eq!(disk(store.root()), before);
+    }
+
+    #[test]
+    fn interrupted_publish_restores_old_snapshot_before_next_write() {
+        if let Some(root) = std::env::var_os("FLOCK_TEST_CRASH_ROOT") {
+            VaultStore::new(root)
+                .upsert(request("interrupted", "workspace", "project"), None)
+                .unwrap();
+            panic!("did not interrupt");
+        }
+        let dir = tempdir().unwrap();
+        let store = VaultStore::new(dir.path());
+        store
+            .upsert(request("before", "workspace", "project"), None)
+            .unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("interrupted_publish_restores_old_snapshot_before_next_write")
+            .env("FLOCK_TEST_CRASH_ROOT", dir.path())
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(77));
+        assert!(store.snapshot(&Default::default()).is_err());
+        store
+            .upsert(request("after", "workspace", "project"), None)
+            .unwrap();
+        let snap = snapshot(&store);
+        assert_eq!(snap.total, 2);
+        assert!(!snap.memory_md.contains("interrupted"));
+        assert!(!disk(dir.path()).keys().any(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(".flock-stage-")
+        }));
     }
 
     #[test]
@@ -3068,7 +3324,7 @@ mod tests {
             fs::write(n.path(store.root()), n.render().unwrap()).unwrap();
         }
         let before_rows = indexed_notes(dir.path());
-        assert_eq!(before_rows.len(), 4);
+        assert_eq!(before_rows.len(), 3); // Draft stays in Markdown only.
         let before = disk(dir.path());
         let hashes = || {
             disk(store.root())

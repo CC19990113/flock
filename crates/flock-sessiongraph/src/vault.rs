@@ -14,6 +14,22 @@ use serde::{Deserialize, Serialize};
 
 use crate::redact;
 
+/// Stable for a lexical absolute path. Never collapse unrelated repositories
+/// sharing a basename. Explicit named partitions remain supported for aliases.
+pub fn project_id(path: &str) -> Option<String> {
+    if path.chars().any(char::is_control) {
+        return None;
+    }
+    let path = crate::path_identity::PathIdentity::parse(path)?;
+    path.is_absolute().then(|| {
+        format!(
+            "project-{}",
+            &sha256_hex(path.canonical_key().as_bytes())[..32]
+        )
+    })
+}
+
+pub const PUBLISH_JOURNAL: &str = ".flock-undo-v1.json";
 pub const INDEX_MAX_LINES: usize = 200;
 pub const INDEX_MAX_BYTES: usize = 25_000;
 pub const HEADER_SCAN_LINES: usize = 30;
@@ -482,7 +498,23 @@ impl MemoryVault {
         self.load_path(path)
     }
 
-    fn load_path(&self, path: PathBuf) -> Result<MemoryNote> {
+    pub(crate) fn projection_prefix(&self) -> String {
+        format!(
+            "vault:v1:{}/",
+            sha256_hex(self.root().as_os_str().as_encoded_bytes())
+        )
+    }
+    pub(crate) fn projection_id(&self, m: &MemoryMetadata) -> String {
+        format!(
+            "{}{}/{}/{}",
+            self.projection_prefix(),
+            m.scope.as_str(),
+            m.scope_key.as_deref().unwrap_or_default(),
+            m.id
+        )
+        .to_lowercase()
+    }
+    pub(crate) fn load_path(&self, path: PathBuf) -> Result<MemoryNote> {
         let bytes =
             read_optional_bytes(&path)?.ok_or_else(|| VaultError::NotFound(path.clone()))?;
         let (metadata, body) = parse_note_bytes(&bytes)?;
@@ -566,11 +598,13 @@ impl MemoryVault {
     pub(crate) fn lock_for_index(&self) -> Result<Option<File>> {
         let path = self.root.join(".vault.lock");
         // Recheck the root even for an empty scan after a directory swap.
+        self.check_publish_state()?;
         if !reject_link(&self.root)? || !reject_link(&path)? {
             return Ok(None);
         }
         let file = File::open(path)?;
         file.try_lock_shared().map_err(std::io::Error::from)?;
+        self.check_publish_state()?;
         Ok(Some(file))
     }
 
@@ -822,7 +856,7 @@ impl MemoryVault {
         let prior = read_optional_bytes(&path)?;
         let headers = self.collect_headers(&scope_dir, now_ms, true)?;
         let mut lines = Vec::with_capacity(headers.len());
-        for header in headers {
+        for header in headers.into_iter().filter(|h| !h.metadata.draft) {
             let relative = header
                 .path
                 .strip_prefix(&scope_dir)
@@ -1051,6 +1085,21 @@ impl MemoryVault {
     // Keep the same lock file across atomic renames and independent vault handles.
     // The OS releases the exclusive lock when the handle closes, including on exit.
     pub fn lock_writes(&self) -> Result<File> {
+        let lock = self.lock_for_recovery()?;
+        self.check_publish_state()?;
+        Ok(lock)
+    }
+    pub fn check_publish_state(&self) -> Result<()> {
+        if reject_link(&self.root.join(PUBLISH_JOURNAL))? {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "interrupted vault publish; run flock-memory recover",
+            )
+            .into());
+        }
+        Ok(())
+    }
+    pub fn lock_for_recovery(&self) -> Result<File> {
         let path = self.root.join(".vault.lock");
         self.ensure_existing_within_root(&path)?;
         let file = OpenOptions::new()

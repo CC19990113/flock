@@ -19,7 +19,7 @@ use crate::parse::{ParsedEntry, ParsedSession};
 use crate::redact;
 use crate::scan::DiscoveredWorkspace;
 use crate::tokenize;
-use crate::vault::{MemoryNote, MemoryVault, sha256_hex};
+use crate::vault::{MemoryNote, MemoryVault};
 
 /// Current on-disk schema version.
 pub const SCHEMA_VERSION: i64 = 7;
@@ -656,20 +656,13 @@ impl VaultSnapshot {
 
         // Hash the canonical root without lossy path conversion. Vault path
         // components forbid '/', and Hub identities are case-insensitive.
-        let source = sha256_hex(vault.root().as_os_str().as_encoded_bytes());
-        let prefix = format!("vault:v1:{source}/");
+        let prefix = vault.projection_prefix();
         let mut notes = HashMap::new();
         let mut skipped_notes = Vec::new();
         // scan_for_index uses a BTreeSet of original paths, so the first spelling is stable.
         for note in scanned {
             let m = &note.metadata;
-            let id = format!(
-                "{prefix}{}/{}/{}",
-                m.scope.as_str(),
-                m.scope_key.as_deref().unwrap_or_default(),
-                m.id
-            )
-            .to_lowercase();
+            let id = vault.projection_id(m);
             match notes.entry(id) {
                 Entry::Vacant(slot) => {
                     slot.insert(note);
@@ -761,6 +754,11 @@ impl VaultSnapshot {
             )
             .map_err(database_error)?;
         for (id, note) in &self.notes {
+            // Still verify draft files as part of the snapshot. Leave any previously
+            // published projection in owned so it is deleted in this transaction.
+            if note.metadata.draft {
+                continue;
+            }
             let previous = owned.remove(id);
             if previous.as_ref() == Some(&note.etag) {
                 continue;

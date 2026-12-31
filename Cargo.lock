@@ -1461,6 +1461,7 @@ dependencies = [
  "flock-core",
  "flock-sessiongraph",
  "flock-sync",
+ "reqwest 0.12.28",
  "rusqlite",
  "serde",
  "serde_json",

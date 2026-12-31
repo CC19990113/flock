@@ -1032,7 +1032,9 @@ export function createFlockToolDefinitions(options: FlockToolsOptions = {}): Too
             'SessionGraph action or Vault action. index defaults to compact recall cards. vault_read/get read the Vault, and vault_write/edit/move save through the Vault upsert route.',
         },
         query: { type: 'string' },
-        mode: { type: 'string', enum: ['cards', 'search'] },
+        mode: { type: 'string', enum: ['cards', 'search', 'vault', 'combined'],
+          description: 'vault searches published local notes. combined also returns separate history cards for an exact absolute workspace.' },
+        adaptive: { type: 'boolean', description: 'Enable adaptive ranking for startup context.' },
         session_id: { type: 'string' },
         sessionId: { type: 'string' },
         seq: { type: 'integer' },
@@ -1134,8 +1136,22 @@ export function createFlockToolDefinitions(options: FlockToolsOptions = {}): Too
         let operation: string
         if (action === 'index') {
           const mode = readAliasedOptionalString(args, 'mode') ?? 'cards'
+          if (mode === 'vault' || mode === 'combined') {
+            if ((args.node != null && args.node !== 'local') || Object.keys(args).some((key) =>
+              !['action', 'mode', 'node', 'query', 'workspace', 'agent', 'limit'].includes(key))) {
+              throw new Error('local note search accepts query, workspace, agent and limit')
+            }
+            const params = new URLSearchParams()
+            params.set('query', readRequiredString(args.query, 'query'))
+            for (const key of ['workspace', 'agent', 'limit']) appendQueryValue(params, key, pick(key))
+            if (mode === 'combined') params.set('history', 'true')
+            return await fetchJson(
+              withQuery(`${httpUrl}/api/v1/sessiongraph/vault-search`, params),
+              { method: 'GET', signal: exec.signal }, 'flock_memory',
+            )
+          }
           if (mode !== 'cards' && mode !== 'search') {
-            throw new Error('index mode must be cards or search')
+            throw new Error('index mode must be cards, search, vault or combined')
           }
           operation = mode === 'cards' ? 'recall' : 'search'
         } else {
@@ -1197,6 +1213,7 @@ export function createFlockToolDefinitions(options: FlockToolsOptions = {}): Too
           appendQueryValue(params, 'agent', pick('agent'))
           appendQueryValue(params, 'query', pick('query'))
           appendQueryValue(params, 'limit', pick('limit'))
+          appendQueryValue(params, 'adaptive', pick('adaptive'))
           appendQueryValue(params, 'max_tokens', pick('max_tokens', 'maxTokens'))
           return await fetchJson(
             withQuery(`${httpUrl}/api/v1/sessiongraph/context`, params),
