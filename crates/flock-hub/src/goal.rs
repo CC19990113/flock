@@ -773,8 +773,9 @@ pub fn spawn_goal_worker(state: Arc<HubState>) {
             }
             if let Ok(expired) = state.store.expire_stale_leases_mark_only(now_unix_ms()) {
                 if !expired.is_empty() {
-                    let expired_tasks: Vec<GoalTask> =
-                        expired.iter().map(|(_, t)| t.clone()).collect();
+                    let expired_tasks: Vec<GoalTask> = expired.iter()
+                        .filter(|(_, task)| task.loop_state.is_none())
+                        .map(|(_, task)| task.clone()).collect();
                     if let Err(error) = stop_and_release(&state, &expired_tasks).await {
                         tracing::error!("failed to release expired task locks: {error}");
                     }
@@ -901,6 +902,24 @@ impl InflightTaskGuard {
     fn finish(mut self) {
         self.attempt = None;
     }
+
+    fn interrupted(&self, attempt: u32) -> Result<Option<GoalDetail>> {
+        if self.runtime_pending
+            && let Some(task) = self.state.store.get_goal_task(&self.task_id)?
+            && task.attempt == attempt && task.loop_state.is_some()
+        {
+            // A lost connection or unwinding adapter may still have submitted work.
+            return self.state.store.interrupt_loop(
+                &task, "shutdown_unconfirmed",
+                "Dispatch interrupted. Workspace lock held pending exit confirmation.", now_unix_ms(),
+            );
+        }
+        let reason = "Dispatch interrupted before handoff. Inspect the workspace before retrying.";
+        self.state.store.transition_attempt_and_release_lock(
+            &self.task_id, Some(attempt), &[GoalTaskStatus::Running], GoalTaskStatus::NeedsReview,
+            Some(reason.into()), None, None, false, "dispatch_interrupted", reason, now_unix_ms(),
+        ).map(|transition| transition.map(|(detail, _, _)| detail))
+    }
 }
 
 impl Drop for InflightTaskGuard {
@@ -908,22 +927,8 @@ impl Drop for InflightTaskGuard {
         // Unwinding or aborting before handoff must not strand a claim.
         // Pauses, cancellations and newer attempts own their own cleanup.
         if let Some(attempt) = self.attempt {
-            let reason =
-                "Dispatch interrupted before handoff. Inspect the workspace before retrying.";
-            match self.state.store.transition_attempt_and_release_lock(
-                &self.task_id,
-                Some(attempt),
-                &[GoalTaskStatus::Running],
-                GoalTaskStatus::NeedsReview,
-                Some(reason.into()),
-                None,
-                None,
-                false,
-                "dispatch_interrupted",
-                reason,
-                now_unix_ms(),
-            ) {
-                Ok(Some((detail, _, _))) => {
+            match self.interrupted(attempt) {
+                Ok(Some(detail)) => {
                     self.state.broadcast_ui(WsUiEvent::GoalUpdated(detail));
                     self.state.goal_notify.notify_one();
                 }
@@ -1167,6 +1172,7 @@ async fn dispatch_claimed_task(
             if !bind_for_submission() {
                 return;
             }
+            inflight_guard.runtime_pending = task.loop_state.is_some();
             if is_answer_resume {
                 let ans = task.pending_answer.as_deref().unwrap_or("");
                 state
@@ -1299,7 +1305,7 @@ async fn dispatch_claimed_task(
                         Some(goal.lease_timeout_secs),
                     )
                     .await;
-                    inflight_guard.runtime_pending = false;
+                    inflight_guard.runtime_pending = task.loop_state.is_some() && outcome.is_err();
                     match outcome {
                         Ok(RuntimeDispatchResult::Delivered {
                             session_id,
@@ -1329,6 +1335,7 @@ async fn dispatch_claimed_task(
                 if !bind_for_submission() {
                     return;
                 }
+                inflight_guard.runtime_pending = task.loop_state.is_some();
                 dispatch_ws_adapter(
                     &state,
                     &peer.id,
@@ -1350,6 +1357,7 @@ async fn dispatch_claimed_task(
 
     match dispatch_res {
         Ok((delivered_session, channel)) => {
+            inflight_guard.runtime_pending = false;
             let latest_task = state.store.record_attempt_binding(
                 &task.id,
                 Some(task.attempt),
@@ -1371,11 +1379,15 @@ async fn dispatch_claimed_task(
             if let Ok(Some(detail)) = state.store.get_goal_detail(&goal.id) {
                 state.broadcast_ui(WsUiEvent::GoalUpdated(detail));
             }
+            let observed = match latest_task {
+                Ok(Some(current)) if current.status == GoalTaskStatus::Running => Some(current),
+                // The watchdog can mark a loop while the synchronous CLI is still exiting.
+                Ok(None) if task.loop_state.is_some() => Some(task.clone()),
+                _ => None,
+            };
             if channel == "cli"
                 // Synchronous CLI process exited; check if worker forgot to call flock_goal(report)
-                && let Ok(Some(latest_task)) = latest_task
-                && latest_task.attempt == task.attempt
-                && latest_task.status == GoalTaskStatus::Running
+                && let Some(latest_task) = observed
             {
                 let trailing = state
                     .store
@@ -1392,6 +1404,10 @@ async fn dispatch_claimed_task(
             }
         }
         Err(e) => {
+            if inflight_guard.runtime_pending {
+                // Let the guard fence this attempt just as it would on an adapter panic.
+                return;
+            }
             if let Ok(Some(latest_task)) = state.store.get_goal_task(&task.id)
                 && latest_task.attempt == task.attempt
                 && latest_task.status == GoalTaskStatus::Running
@@ -1642,12 +1658,7 @@ pub async fn handle_task_report(
         if task.status != GoalTaskStatus::Running {
             return Err(FlockError::InvalidRequest("loop is no longer running".into()));
         }
-        if matches!(req.status, GoalTaskStatus::Continue | GoalTaskStatus::Done) {
-            return loops::accept_report(state, &task, run, req);
-        }
-        if run.phase != flock_core::GoalLoopPhase::Executing {
-            return Err(FlockError::InvalidRequest("loop report already accepted".into()));
-        }
+        return loops::accept_report(state, &task, run, req);
     }
     let allowed_from = &[task.status];
 
@@ -1879,7 +1890,9 @@ pub async fn handle_task_turn_finished(
     let Ok(Some(task)) = state.store.get_goal_task(local_task_id(task_id)) else {
         return;
     };
-    if !current_local_handle(&task, task_id) {
+    if !current_local_handle(&task, task_id)
+        || (task.loop_state.is_some() && remote_loop::is_loop(remote_task_id(&task)))
+    {
         return;
     }
     finish_task_attempt(state, &task, trailing_output).await;
@@ -1893,16 +1906,33 @@ async fn finish_task_attempt(state: &Arc<HubState>, observed: &GoalTask, trailin
     // Use the generation captured before the settle delay or CLI shutdown.
     // The store also checks it inside the eventual transition transaction.
     let Some(task) = goal_detail.tasks.iter().find(|task| {
-        task.id == observed.id
-            && task.attempt == observed.attempt
-            && task.status == GoalTaskStatus::Running
+        task.id == observed.id && task.attempt == observed.attempt
     }) else {
         return;
     };
-    if let Some(run) = &task.loop_state {
-        if let Err(error) = loops::finish_turn(state, &goal_detail.goal, task, run, trailing_output, None).await {
+    if task.loop_state.is_some() {
+        // Generic turn-end notifications can precede CLI exit. Only the dispatch
+        // return drops its guard, and this check must also cover blocked attempts.
+        if state.active_goal_dispatches.lock().unwrap_or_else(|e| e.into_inner())
+            .contains_key(&task.id)
+        {
+            return;
+        }
+        let task = match loops::confirmed_exit(state, task) {
+            Ok(Some(task)) => task,
+            Ok(None) => return,
+            Err(error) => {
+                tracing::error!(task_id = %task.id, %error, "loop exit confirmation failed");
+                return;
+            }
+        };
+        let Some(run) = &task.loop_state else { return };
+        if let Err(error) = loops::finish_turn(state, &goal_detail.goal, &task, run, trailing_output, None).await {
             tracing::error!(task_id = %task.id, %error, "loop settlement failed");
         }
+        return;
+    }
+    if task.status != GoalTaskStatus::Running {
         return;
     }
     let trailing_trimmed = trailing_output.trim();
@@ -2059,7 +2089,7 @@ pub async fn on_session_turn_completed(
 ) {
     let local_match = state
         .store
-        .find_running_task_by_worker_session(peer_id, session_id, room_id)
+        .find_task_for_turn_completion(peer_id, session_id, room_id)
         .ok()
         .flatten();
     let inbound_match = if local_match.is_none() {
@@ -2110,10 +2140,7 @@ pub async fn on_session_turn_completed(
         return;
     }
     if let Some((_goal, task)) = local_match {
-        // CLI turn events may precede actual process exit. Only dispatch can confirm it.
-        if task.loop_state.is_some() && state.active_goal_dispatches.lock()
-            .unwrap_or_else(|e| e.into_inner()).contains_key(&task.id)
-        {
+        if task.loop_state.is_some() && remote_loop::is_loop(remote_task_id(&task)) {
             return;
         }
         finish_task_attempt(&state, &task, content).await;
@@ -2321,6 +2348,14 @@ pub async fn handle_goal_control(
         {
             return Err(FlockError::InvalidRequest(
                 "task changed during control".into(),
+            ));
+        }
+        // Fence before retry can abort a dispatch or approval can run a verifier.
+        if observed.loop_state.is_some() && matches!(action.as_str(), "retry" | "approve")
+            && state.store.find_held_lock_by_task(id)?.is_some()
+        {
+            return Err(FlockError::InvalidRequest(
+                "loop worker exit is unconfirmed; workspace lock retained".into(),
             ));
         }
         Some(permit)
@@ -2775,6 +2810,10 @@ async fn stop_and_release(state: &Arc<HubState>, tasks: &[GoalTask]) -> Result<(
 async fn recover_stopped_task_locks(state: &Arc<HubState>, now: i64) -> Result<()> {
     let cutoff = now.saturating_sub(SHUTDOWN_GRACE_MS);
     for task in state.store.stopped_tasks_with_locks(cutoff)? {
+        if task.loop_state.is_some() {
+            // Time passing cannot establish that a loop writer exited.
+            continue;
+        }
         stop_and_release_task(state, &task, Some(now)).await?;
     }
     Ok(())
@@ -3410,11 +3449,18 @@ pub async fn handle_remote_task_report(
             task.status,
             GoalTaskStatus::Running | GoalTaskStatus::NeedsReview
         )
-        || (task.status == GoalTaskStatus::NeedsReview
-            && !state.store.is_turn_end_review(task_id)?)
     {
         return Ok(());
     }
+    let task = if task.status == GoalTaskStatus::NeedsReview && task.loop_state.is_some() {
+        let Some(resumed) = loops::resume_remote_exit(state, &task, status, verify_output.as_deref())?
+        else { return Ok(()) };
+        resumed
+    } else if task.status == GoalTaskStatus::NeedsReview && !state.store.is_turn_end_review(task_id)? {
+        return Ok(());
+    } else {
+        task
+    };
     if let Some(sid) = concrete(session_id.as_deref())
         && state
             .store
@@ -3863,6 +3909,8 @@ pub async fn handle_remote_task_turn_finished(
     if task.attempt != observed.attempt
         || task.status != GoalTaskStatus::Running
         || !accepts_remote_session(&task, remote_id, session_id)
+        // Once a scoped report exists, only the exit/result protocol can settle it.
+        || task.loop_state.as_ref().is_some_and(|run| run.report.is_some())
     {
         return;
     }

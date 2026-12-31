@@ -783,18 +783,41 @@ impl FlockStore {
         session_id: &str,
         room_id: Option<&str>,
     ) -> Result<Option<(Goal, GoalTask)>> {
+        self.find_session_task(peer_id, session_id, room_id, false)
+    }
+
+    /// A late GUI exit may settle a blocked loop only after a real delivery.
+    /// A session ID supplied by a still-running CLI's report is insufficient.
+    pub fn find_task_for_turn_completion(
+        &self,
+        peer_id: &str,
+        session_id: &str,
+        room_id: Option<&str>,
+    ) -> Result<Option<(Goal, GoalTask)>> {
+        self.find_session_task(peer_id, session_id, room_id, true)
+    }
+
+    fn find_session_task(
+        &self,
+        peer_id: &str,
+        session_id: &str,
+        room_id: Option<&str>,
+        include_stopped: bool,
+    ) -> Result<Option<(Goal, GoalTask)>> {
         let conn = self.lock_conn()?;
         // Restrict by room before resolving a reused session ID. An
         // unscoped callback cannot identify one of several active tasks.
         let room = room_id.map(str::trim).filter(|s| !s.is_empty());
         let sql = format!(
             "SELECT {GOAL_TASK_COLUMNS} FROM goal_tasks
-             WHERE assignee_peer = ?1 AND worker_session_id = ?2 AND status = 'running'
+             WHERE assignee_peer = ?1 AND worker_session_id = ?2
+               AND (status = 'running' OR (?4 AND loop_json IS NOT NULL AND delivery_id IS NOT NULL
+                    AND id IN (SELECT task_id FROM goal_locks)))
                AND (?3 IS NULL OR goal_id IN (SELECT id FROM goals WHERE room_id = ?3))
              GROUP BY assignee_peer, worker_session_id HAVING COUNT(*) = 1"
         );
         let Some(task) = conn
-            .query_row(&sql, params![peer_id, session_id, room], row_to_goal_task)
+            .query_row(&sql, params![peer_id, session_id, room, include_stopped], row_to_goal_task)
             .optional()
             .map_err(|e| FlockError::Storage(e.to_string()))?
         else {
@@ -962,22 +985,44 @@ impl FlockStore {
 
     /// Update only this generation and phase. The report and receipt survive a daemon restart.
     pub fn set_loop_phase(&self, task: &GoalTask, next: &flock_core::GoalLoopState, now: i64) -> Result<GoalDetail> {
+        self.write_loop_phase(task, next, now, false)
+    }
+
+    /// Resume settlement of the original receipt under its original lock, never a retry.
+    pub fn confirm_loop_exit(&self, task: &GoalTask, now: i64) -> Result<GoalDetail> {
+        let mut next = task.loop_state.clone().filter(|run| {
+            task.status == GoalTaskStatus::NeedsReview && run.phase == flock_core::GoalLoopPhase::Stopped
+                && run.stop_reason.as_deref() == Some("shutdown_unconfirmed")
+        }).ok_or_else(|| FlockError::InvalidRequest("no blocked loop receipt".into()))?;
+        next.phase = flock_core::GoalLoopPhase::Settling;
+        next.stop_reason = None;
+        self.write_loop_phase(task, &next, now, true)
+    }
+
+    fn write_loop_phase(&self, task: &GoalTask, next: &flock_core::GoalLoopState, now: i64, confirmed: bool) -> Result<GoalDetail> {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| FlockError::Storage(e.to_string()))?;
         let goal = load_goal_conn(&tx, &task.goal_id)?
             .ok_or_else(|| FlockError::NotFound(task.goal_id.clone()))?;
         let changed = tx.execute(
-            "UPDATE goal_tasks SET loop_json=?1, updated_at=?2, lease_expires_at=MAX(lease_expires_at,?2+30000)
-             WHERE id=?3 AND status='running' AND attempt=?4 AND loop_json=?5 AND goal_id=?6
+            "UPDATE goal_tasks SET loop_json=?1, updated_at=?2, status='running',
+             lease_expires_at=MAX(COALESCE(lease_expires_at,0),?2+30000)
+             WHERE id=?3 AND status=?8 AND attempt=?4 AND loop_json=?5 AND goal_id=?6
              AND EXISTS (SELECT 1 FROM goal_locks WHERE task_id=?3 AND goal_id=?6 AND lock_key=?7)",
             params![serde_json::to_string(next)?, now, task.id, task.attempt, serde_json::to_string(&task.loop_state)?,
-                task.goal_id, effective_lock_key(&goal,task)],
+                task.goal_id, effective_lock_key(&goal,task), if confirmed { "needs_review" } else { "running" }],
         ).map_err(|e| FlockError::Storage(e.to_string()))?;
         if changed != 1 {
             return Err(FlockError::InvalidRequest("loop attempt changed".into()));
         }
-        insert_goal_event_conn(&tx, &task.goal_id, Some(&task.id), "loop_phase", &format!("{:?}",next.phase), now)?;
+        if confirmed {
+            insert_goal_event_conn(&tx, &task.goal_id, Some(&task.id), "loop_exit_confirmed",
+                &format!("Worker exited for attempt #{}", task.attempt), now)?;
+            recompute_and_update_goal_status_conn(&tx, &task.goal_id, now)?;
+        } else {
+            insert_goal_event_conn(&tx, &task.goal_id, Some(&task.id), "loop_phase", &format!("{:?}",next.phase), now)?;
+        }
         let detail = load_goal_detail_conn(&tx, &task.goal_id)?.ok_or_else(|| FlockError::NotFound(task.goal_id.clone()))?;
         tx.commit().map_err(|e| FlockError::Storage(e.to_string()))?;
         Ok(detail)
@@ -1023,12 +1068,19 @@ impl FlockStore {
             return Ok(None);
         }
         ensure_ancestors_enabled(&tx, &goal)?;
+        let report = observed.loop_state.as_ref().and_then(|state| state.report.as_ref());
         let (status, source) = match run.stop_reason.as_deref() {
             Some("verified_done") => (GoalTaskStatus::Done, Some("verified")),
             Some("reported_done") => (GoalTaskStatus::Done, Some("reported")),
             Some(_) => (GoalTaskStatus::NeedsReview, None),
+            None if report.is_some_and(|r| r.status == GoalTaskStatus::NeedsInput) =>
+                (GoalTaskStatus::NeedsInput, None),
+            None if report.is_some_and(|r| r.status == GoalTaskStatus::Failed) =>
+                (GoalTaskStatus::Failed, None),
             None => (GoalTaskStatus::Running, None),
         };
+        let question = report.filter(|_| status == GoalTaskStatus::NeedsInput)
+            .and_then(|r| r.question.as_deref());
         let advance = status == GoalTaskStatus::Running;
         let slot = run.slot().filter(|_| advance);
         let peer = slot.map_or(observed.assignee_peer.as_str(), |s| &s.peer);
@@ -1038,7 +1090,7 @@ impl FlockStore {
         let changed = tx.execute(
             "UPDATE goal_tasks SET status=?1, loop_json=?2, assignee_peer=?3, model=?4,
                attempt=attempt+?5, started_at=CASE WHEN ?5 THEN ?6 ELSE started_at END,
-               lease_expires_at=?7, updated_at=?6, pending_answer=NULL, question=NULL,
+               lease_expires_at=?7, updated_at=?6, pending_answer=NULL, question=?18,
                worker_session_id=CASE WHEN ?8 THEN NULL ELSE worker_session_id END,
                dispatch_message_id=CASE WHEN ?5 THEN NULL ELSE dispatch_message_id END,
                delivery_id=CASE WHEN ?5 THEN NULL ELSE delivery_id END,
@@ -1052,6 +1104,7 @@ impl FlockStore {
                 reset_session, summary, output, source, observed.id, goal.id, observed.attempt,
                 serde_json::to_string(&observed.loop_state)?, effective_lock_key(&goal, observed),
                 observed.projection.as_ref().map(serde_json::to_string).transpose()?,
+                question,
             ],
         ).map_err(|e| FlockError::Storage(e.to_string()))?;
         if changed != 1 {
@@ -1061,7 +1114,10 @@ impl FlockStore {
             tx.execute("DELETE FROM goal_locks WHERE task_id=?1", params![observed.id])
                 .map_err(|e| FlockError::Storage(e.to_string()))?;
         }
-        let kind = run.stop_reason.as_deref().unwrap_or("loop_continue");
+        let kind = match status {
+            GoalTaskStatus::NeedsInput | GoalTaskStatus::Failed => status.as_str(),
+            _ => run.stop_reason.as_deref().unwrap_or("loop_continue"),
+        };
         insert_goal_event_conn(
             &tx, &goal.id, Some(&observed.id), kind,
             &format!("round={} attempt={} peer={} {kind} {}", run.completed_rounds,
@@ -1962,8 +2018,9 @@ impl FlockStore {
             let released = tx
                 .execute(
                     "DELETE FROM goal_locks WHERE task_id = ?1 AND EXISTS (
-                 SELECT 1 FROM goal_tasks WHERE id = ?1 AND attempt = ?2 AND status != 'running')",
-                    params![task.id, task.attempt],
+                 SELECT 1 FROM goal_tasks WHERE id = ?1 AND attempt = ?2 AND status != 'running'
+                    AND (?3 OR loop_json IS NULL))",
+                    params![task.id, task.attempt, cutoff.is_none()],
                 )
                 .map_err(|e| FlockError::Storage(e.to_string()))?;
             if released == 0 {
@@ -2114,7 +2171,8 @@ impl FlockStore {
             })
             .map_err(|e| FlockError::Storage(e.to_string()))?;
         for task in &tasks {
-            if !defer_release {
+            // Even the standalone expiry path has no proof a loop writer exited.
+            if !defer_release && task.loop_state.is_none() {
                 tx.execute(
                     "DELETE FROM goal_locks WHERE task_id = ?1",
                     params![task.id],
@@ -2162,6 +2220,26 @@ impl FlockStore {
 
         let mut reconciled = Vec::new();
         for task_id in running_ids {
+            if let Some(task) = self.get_goal_task(&task_id)?
+                && let Some(run) = &task.loop_state
+            {
+                // Losing the dispatch handle is not evidence that its writer exited.
+                // An exited remote worker can still deliver its scoped final result.
+                if run.phase == flock_core::GoalLoopPhase::AwaitingWorker {
+                    continue;
+                }
+                let reason = if run.phase == flock_core::GoalLoopPhase::Verifying {
+                    "verification_interrupted"
+                } else {
+                    "shutdown_unconfirmed"
+                };
+                if let Some(detail) = self.interrupt_loop(
+                    &task, reason, "Interrupted by restart. Workspace lock held pending exit confirmation.", now_ms,
+                )? && let Some(updated) = detail.tasks.iter().find(|t| t.id == task_id).cloned() {
+                    reconciled.push((detail, updated));
+                }
+                continue;
+            }
             if let Some((detail, task, _)) = self.transition_task_and_release_lock(
                 &task_id,
                 &[GoalTaskStatus::Running],
@@ -2182,7 +2260,9 @@ impl FlockStore {
         }
 
         // A pause interrupted by restart can still carry its shutdown binding.
-        self.release_stopped_task_locks(&self.stopped_tasks_with_locks(i64::MAX)?)?;
+        let mut stopped = self.stopped_tasks_with_locks(i64::MAX)?;
+        stopped.retain(|task| task.loop_state.is_none());
+        self.release_stopped_task_locks(&stopped)?;
         self.lock_conn()?.execute(
             "DELETE FROM goal_locks WHERE task_id NOT IN (SELECT id FROM goal_tasks)",
             [],
