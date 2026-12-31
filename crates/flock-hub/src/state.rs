@@ -2197,7 +2197,17 @@ mod session_list_tests {
 
     #[tokio::test]
     async fn cancelled_session_list_leader_releases_followers_and_allows_retry() {
-        let (_dir, state) = super::sessiongraph_tests::fixture(|| {});
+        let (dir, mut state) = super::sessiongraph_tests::fixture(|| {});
+        // Minimal builds do not load plugins in the isolated test home.
+        let adapter = flock_adapter_dsh::DshRuntimeAdapter::new(
+            flock_adapter_dsh::DshLayout::from_roots(dir.path(), dir.path().join(".dsh")),
+            state.ws_bus.clone(),
+        )
+        .with_store(state.store.clone());
+        Arc::get_mut(&mut state)
+            .unwrap()
+            .runtime_adapters
+            .insert(HarnessKind::DshDesktop, Arc::new(adapter));
         let (handle, mut requests) = crate::ws::rpc_tests::channel("dsh");
         let conn_id = handle.conn_id;
         state.ws_bus.register("dsh".into(), handle).await;
@@ -2316,14 +2326,11 @@ pub(crate) mod sessiongraph_tests {
         assert_eq!(indexed.root.as_ref(), Some(&root));
         assert_eq!(indexed.issues[0].path, root.join("locked"));
 
-        // Only the second real run has a prior snapshot.
-        assert!(
-            engine
-                .index(IndexRequest::default())
-                .unwrap()
-                .failed
-                .is_empty()
-        );
+        // A fresh index supplies an empty snapshot. The probe reports every
+        // supplied snapshot, including that first one, as a sharing violation.
+        let first = engine.index(IndexRequest::default()).unwrap();
+        assert_eq!(first.failed.len(), 1);
+        assert!(first.failed[0].reason.contains("previous snapshot present"));
         let progress = Mutex::new(Vec::new());
         engine
             .index_with_progress(IndexRequest::default(), |p| {
