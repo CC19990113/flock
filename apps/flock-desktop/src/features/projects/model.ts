@@ -31,6 +31,10 @@ export interface ProjectTask {
   blocker: { reason: DagBlockReason; keys: string[] } | null;
 }
 
+export function needsAttention({ blocker, status }: ProjectTask) {
+  return Boolean(blocker) || status === "failed" || status === "needs_input" || status === "needs_review";
+}
+
 export function progress(tasks: readonly ProjectTask[]) {
   const done = tasks.filter(t => t.status === "done").length;
   const blocked = tasks.filter(t => t.blocker || t.status === "needs_input" || t.status === "needs_review").length;

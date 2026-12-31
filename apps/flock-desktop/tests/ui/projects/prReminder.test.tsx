@@ -10,9 +10,9 @@ import { tree } from "./fixtures";
 
 const reminders = vi.hoisted(() => vi.fn());
 vi.mock("../../../src/api", () => ({api: {githubReminders: reminders}}));
-vi.mock("radix-ui", () => {
+vi.mock("radix-ui", async importOriginal => {
   const pass = ({children}: {children: ReactNode}) => children;
-  return {Popover: {Root: pass, Trigger: pass, Portal: pass, Content: pass}};
+  return { ...await importOriginal<typeof import("radix-ui")>(), Popover: {Root: pass, Trigger: pass, Portal: pass, Content: pass}};
 });
 
 function desktopModel() {
@@ -38,13 +38,14 @@ it("opens the exact local PR from 07 and removes the reminder when resolved", as
       {pull && <ProjectsPage rooms={[]} goals={[]} sessions={[]} peers={[]} locale="en"
         sleeping={false} online failedReads={[]} listWorktrees={async () => [tree("b", "/b"), tree("a")]}
         refreshAll={model.refreshAll} extensions={{
-          initialRoot: pull.root,
+          initialRoot: pull.root, initialPanel: "pulls",
           renderPullRequests: context => <PullRequests {...context} api={api} target={pull} />,
         }} />}
     </OpenPull.Provider>;
   }
   await ui.render(<Host />);
   await ui.click("Open PR");
+  expect(ui.role("tab").find(tab => tab.textContent === "Pull requests")?.attrs.get("aria-selected")).toBe("true");
   expect(ui.field("PR number").value).toBe("45");
   expect(api.githubProject).toHaveBeenCalledWith(target.root, expect.any(AbortSignal));
   expect(api.githubRead).not.toHaveBeenCalled();

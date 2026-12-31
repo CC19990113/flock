@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { RefreshCw } from "lucide-react";
+import { Clock3, FolderGit2, RefreshCw, TriangleAlert } from "lucide-react";
 import type { WorktreeStatusView } from "../../types";
 import { buildProjects, hasProjectIdentity, type ProjectSources } from "./model";
 import { FRESH_MS } from "./agents";
@@ -86,26 +86,38 @@ export function ProjectsPage(props: ProjectsPageProps) {
   const staleLabels = failed.map(key => t.sources[key]);
   if (expired) staleLabels.unshift(t.treeTitle);
   return (
-    <section className="space-y-4 px-6 py-4 text-sm text-foreground [overflow-wrap:anywhere]">
+    <section className="@container mx-auto w-full max-w-5xl space-y-4 px-4 py-4 text-sm text-foreground [overflow-wrap:anywhere] sm:px-6">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <span role="status" className="text-xs text-muted-foreground">{loading ? t.loading : updated != null && (
-          <>{t.updated} <time dateTime={new Date(updated).toISOString()}>{new Date(updated).toLocaleString(props.locale)}</time></>
-        )}</span>
+        <span role="status" className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
+          {updated != null && !loading && <Clock3 size={13} aria-hidden />}
+          {loading ? t.loading : updated != null && (
+            <>{t.updated} <time dateTime={new Date(updated).toISOString()}>{new Date(updated).toLocaleString(props.locale)}</time></>
+          )}
+        </span>
         <button type="button" className={control} onClick={refresh} disabled={loading || unavailable}>
-          <RefreshCw size={14} aria-hidden />{error ? t.retry : t.refresh}
+          <RefreshCw size={14} aria-hidden className={loading ? "motion-safe:animate-spin" : undefined} />{error ? t.retry : t.refresh}
         </button>
       </div>
       {unavailable && <p role="status">{props.online ? t.asleep : t.offline}</p>}
       {error && <p role="alert">{t.error}</p>}
-      {staleLabels.length > 0 && <p role="status" className="text-xs">
-        {t.staleData} · {staleLabels.join(" · ")}
-      </p>}
+      {staleLabels.length > 0 && (
+        <div role="status" className="flex items-start gap-2.5 rounded-xl border border-warning/30 bg-warning/8 px-3 py-2.5 text-xs">
+          <TriangleAlert size={15} aria-hidden className="mt-0.5 shrink-0 text-warning" />
+          <div className="space-y-1">
+            <p className="font-medium">{t.staleData} · {staleLabels.join(" · ")}</p>
+            <p className="text-muted-foreground">{expired ? t.staleWorktreesHint : t.staleSourcesHint}</p>
+          </div>
+        </div>
+      )}
       {unassigned > 0 && <p role="status" className="text-xs">{t.unassigned} · {unassigned}</p>}
       {trees && <ProjectBrowser projects={projects} locale={props.locale} now={now}
         extensions={props.extensions} stale={staleLabels.length > 0}
         sessionsStale={unavailable || failed.includes("sessions") || failed.includes("peers")} />}
       {trees?.length === 0 && !error && !loading && !unavailable && (
         <div className="rounded-xl border border-dashed border-border px-4 py-10 text-center">
+          <span className="mx-auto mb-3 grid size-10 place-items-center rounded-lg bg-secondary text-muted-foreground">
+            <FolderGit2 size={19} aria-hidden />
+          </span>
           <h2 className="font-semibold">{t.empty}</h2>
           <p className="mt-1 text-xs text-muted-foreground">{t.emptyHint}</p>
         </div>
