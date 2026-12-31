@@ -1019,10 +1019,12 @@ echo {"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"R
     assert!(runtime.is_online(&peer_cli).await);
     assert!(!runtime.is_online(&peer_app).await);
 
-    // Workspace-aligned auto routing: `/work/repo-a` selects `sess-repo-a`; unknown `/work/repo-c` returns None
+    // Reuse-only peers still prefer a matching workspace.
+    let mut peer_new_denied = peer_cli.clone();
+    peer_new_denied.permissions.allow_new_session = false;
     let picked_a = runtime
         .resolve_auto_session(
-            &peer_cli,
+            &peer_new_denied,
             &AdapterRoutingContext {
                 room_id: "room-1".to_string(),
                 caller_workspace: Some("/work/repo-a".to_string()),
@@ -1035,7 +1037,7 @@ echo {"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"R
 
     let picked_c = runtime
         .resolve_auto_session(
-            &peer_cli,
+            &peer_new_denied,
             &AdapterRoutingContext {
                 room_id: "room-1".to_string(),
                 caller_workspace: Some("/work/repo-c".to_string()),
@@ -1063,8 +1065,6 @@ echo {"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"R
     assert_eq!(no_ws_new, None);
 
     // ...but when new sessions are disallowed it falls back to an existing idle/available session.
-    let mut peer_new_denied = peer_cli.clone();
-    peer_new_denied.permissions.allow_new_session = false;
     let no_ws_denied = runtime
         .resolve_auto_session(
             &peer_new_denied,

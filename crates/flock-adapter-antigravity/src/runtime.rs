@@ -1579,6 +1579,18 @@ impl AntigravityRuntimeAdapter {
         false
     }
 
+    fn new_session_title(&self, req: &AdapterDispatchRequest) -> String {
+        let room = self
+            .store
+            .as_ref()
+            .and_then(|store| store.get_room(&req.room_id).ok().flatten());
+        flock_core::new_room_session_title(
+            &req.strategy,
+            &req.room_id,
+            room.as_ref().map(|r| r.title.as_str()),
+        )
+    }
+
     async fn dispatch_via_cli(
         &self,
         req: &AdapterDispatchRequest,
@@ -1587,6 +1599,7 @@ impl AntigravityRuntimeAdapter {
         model: Option<&str>,
     ) -> Result<AdapterDispatchOutcome> {
         let cwd = resolve_dispatch_cwd(req);
+        let new_workspace = cwd.clone();
         let mode = if req.is_new_session {
             let project_id = cwd
                 .as_deref()
@@ -1621,7 +1634,22 @@ impl AntigravityRuntimeAdapter {
 
         let actual_session_id = outcome
             .conversation_id
+            .clone()
             .unwrap_or_else(|| req.session_key.clone());
+
+        if req.is_new_session && outcome.conversation_id.is_some() {
+            self.persist_and_broadcast_session(&SessionRef {
+                peer_id: req.peer.id.clone(),
+                session_id: actual_session_id.clone(),
+                title: Some(self.new_session_title(req)),
+                workspace_path: new_workspace,
+                run_state: RunState::Idle,
+                updated_at: now_unix_secs(),
+                summary: None,
+                stalled: false,
+                busy_since: None,
+            });
+        }
 
         Ok(AdapterDispatchOutcome {
             actual_session_id,
@@ -1719,7 +1747,7 @@ impl AntigravityRuntimeAdapter {
         let filter_ws = |raw: Option<String>| -> Option<String> {
             let s = raw?;
             let t = s.trim();
-            if t.is_empty() || is_antigravity_scratch_workspace(t) {
+            if flock_core::local_workspace_dir(t).is_none() {
                 None
             } else {
                 Some(t.to_string())
@@ -1761,23 +1789,15 @@ impl AntigravityRuntimeAdapter {
         }
         let resolved_project_id = cwd
             .as_deref()
-            .and_then(|dir| resolve_project_id_for_cwd(&self.layout.projects_dir(), dir))
-            .or_else(|| entry.project_id.clone());
+            .and_then(|dir| resolve_project_id_for_cwd(&self.layout.projects_dir(), dir));
 
-        let room_title = format!("Flock: {}", req.room_id);
-        let title = match &req.strategy {
-            SessionStrategy::New { title, .. } => title
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .or(Some(room_title.as_str())),
-            _ => Some(room_title.as_str()),
-        };
+        let title = self.new_session_title(req);
 
         let conv_id = match create_conversation(
             &self.http_client,
             &entry,
             resolved_project_id.as_deref(),
-            title,
+            Some(&title),
             prompt,
         )
         .await
@@ -1795,17 +1815,11 @@ impl AntigravityRuntimeAdapter {
                         if refreshed.ls_address != entry.ls_address
                             || refreshed.csrf_token != entry.csrf_token =>
                     {
-                        let retry_project_id = cwd
-                            .as_deref()
-                            .and_then(|dir| {
-                                resolve_project_id_for_cwd(&self.layout.projects_dir(), dir)
-                            })
-                            .or_else(|| refreshed.project_id.clone());
                         create_conversation(
                             &self.http_client,
                             &refreshed,
-                            retry_project_id.as_deref(),
-                            title,
+                            resolved_project_id.as_deref(),
+                            Some(&title),
                             prompt,
                         )
                         .await?
@@ -2092,8 +2106,21 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
         peer: &PeerProfile,
         ctx: &AdapterRoutingContext,
     ) -> Result<Option<String>> {
-        let waiters = self.inbox().waiter_session_ids().await;
-        let live_sessions = self.registry.all_live_sessions().await;
+        // The Hub resolves room and reply affinity before consulting the adapter.
+        if peer.permissions.allow_new_session || !peer.permissions.allow_reuse_session {
+            return Ok(None);
+        }
+        let available = |sid: &str| {
+            self.store.as_ref().is_none_or(|store| {
+                store
+                    .other_active_rooms_for_session(&ctx.room_id, &peer.id, sid)
+                    .is_ok_and(|rooms| rooms.is_empty())
+            })
+        };
+        let mut waiters = self.inbox().waiter_session_ids().await;
+        waiters.retain(|sid| available(sid));
+        let mut live_sessions = self.registry.all_live_sessions().await;
+        live_sessions.retain(|s| available(&s.session_id));
 
         // 1. Prefer an active wait-inbox / flock_wait_inbox waiter (matching workspace first).
         if !waiters.is_empty() {
@@ -2136,19 +2163,14 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
             }
         }
 
-        // 2b. No workspace-matching session: start a new one rather than hijacking an
-        //     unrelated session (cross-workspace or workspace-less).
-        if peer.permissions.allow_new_session {
-            return Ok(None);
-        }
-
-        // 2c. New sessions disallowed: fall back to any live Idle session.
         if let Some(idle) = live_sessions.iter().find(|l| l.run_state == RunState::Idle) {
             return Ok(Some(idle.session_id.clone()));
         }
 
         // 3. Fall back to registered LS conversation ID.
-        if let Some(entry) = self.registry.any_ls_entry().await {
+        if let Some(entry) = self.registry.any_ls_entry().await
+            && available(&entry.conversation_id)
+        {
             return Ok(Some(entry.conversation_id));
         }
 
@@ -2874,10 +2896,8 @@ pub async fn create_conversation(
         ls_base_url(&entry.ls_address)
     );
     let mut payload = serde_json::Map::new();
-    if let Some(pid) = project_id
-        .or(entry.project_id.as_deref())
-        .filter(|s| !s.trim().is_empty())
-    {
+    // The discovered LS may belong to a different project.
+    if let Some(pid) = project_id.filter(|s| !s.trim().is_empty()) {
         payload.insert("projectId".to_string(), json!(pid));
     }
     if let Some(t) = title.filter(|s| !s.trim().is_empty()) {
@@ -3023,37 +3043,19 @@ fn workspace_matches(actual: &str, filter: &str) -> bool {
     path_matches_or_contains(&a, &f) || path_matches_or_contains(&f, &a)
 }
 
-fn is_antigravity_scratch_workspace(path: &str) -> bool {
-    let lower = path
-        .trim()
-        .replace('\\', "/")
-        .trim_end_matches('/')
-        .to_ascii_lowercase();
-    if lower.is_empty() || lower == "antigravity" {
-        return true;
-    }
-    (lower.contains("/.gemini/antigravity/brain/")
-        || lower.contains("/.gemini/antigravity-cli/brain/")
-        || lower.contains("/.gemini/antigravity-ide/brain/"))
-        && lower.ends_with("/scratch")
-}
-
 fn resolve_dispatch_cwd(req: &AdapterDispatchRequest) -> Option<String> {
-    if let SessionStrategy::New {
-        cwd: Some(explicit),
-        ..
-    } = &req.strategy
-    {
-        let trimmed = explicit.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
-        }
-    }
-    req.caller_workspace
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
+    let explicit = match &req.strategy {
+        SessionStrategy::New { cwd, .. } => cwd.as_deref(),
+        _ => None,
+    };
+    explicit
+        .and_then(flock_core::local_workspace_dir)
+        .or_else(|| {
+            req.caller_workspace
+                .as_deref()
+                .and_then(flock_core::local_workspace_dir)
+        })
+        .map(str::to_owned)
 }
 
 fn format_reply_instructions(room_id: &str, reply_to: &str, from_peer: &str) -> String {
@@ -3278,6 +3280,81 @@ mod prompt_tests {
         assert!(reason.contains("message_id=msg-77"));
         assert!(reason.contains(r#"reply_to="msg-77""#));
         assert!(reason.contains(r#"targets=[{"peer_id": "human"}]"#));
+    }
+
+    #[tokio::test]
+    async fn auto_starts_fresh_even_when_the_workspace_has_idle_sessions() {
+        let tmp = TempDir::new().unwrap();
+        let adapter =
+            AntigravityRuntimeAdapter::with_layout(AntigravityLayout::from_gemini_home(tmp.path()));
+        let mut req = mk_req(mk_msg("msg", "new-room", "peer", "ping"));
+        req.peer.permissions.allow_new_session = true;
+        let cwd = tmp.path().to_str().unwrap().to_owned();
+        adapter
+            .registry()
+            .upsert_live_session(
+                "old-idle",
+                Some(cwd.clone()),
+                None,
+                RunState::Idle,
+                None,
+                "SessionStart",
+            )
+            .await;
+        let chosen = adapter
+            .resolve_auto_session(
+                &req.peer,
+                &AdapterRoutingContext {
+                    room_id: req.room_id,
+                    caller_workspace: Some(cwd),
+                    strategy: SessionStrategy::Auto,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(chosen, None);
+    }
+
+    #[tokio::test]
+    async fn app_auto_creates_a_conversation_named_after_the_room() {
+        let tmp = TempDir::new().unwrap();
+        let store = FlockStore::open_in_memory().unwrap();
+        store
+            .ensure_room(Some("room-title"), Some("Build Flock"))
+            .unwrap();
+        let mut req = mk_req(mk_msg("msg", "room-title", "human", "ping"));
+        req.peer.permissions.dispatch_preference = DispatchPreference::AppOnly;
+        req.caller_workspace = Some(tmp.path().display().to_string());
+        let adapter =
+            AntigravityRuntimeAdapter::with_layout(AntigravityLayout::from_gemini_home(tmp.path()))
+                .with_store(store)
+                .without_system_agy_probe();
+        let mock = axum::Router::new().route(
+            "/product.v1.ConversationService/CreateConversation",
+            axum::routing::post(|axum::Json(body): axum::Json<Value>| async move {
+                assert_eq!(body["title"], "[Flock] Build Flock");
+                assert!(body.get("projectId").is_none());
+                axum::Json(json!({"conversation": {"id": "created"}}))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, mock).await.unwrap();
+        });
+        adapter
+            .registry()
+            .register_ls(RegisterAntigravityEnvRequest {
+                conversation_id: "server".into(),
+                ls_address: addr.to_string(),
+                csrf_token: "test".into(),
+                project_id: Some("unrelated-project".into()),
+            })
+            .await;
+        let result = adapter.dispatch(req).await.unwrap();
+        assert_eq!(result.actual_session_id, "created");
+        assert!(result.delivered);
+        server.abort();
     }
 
     #[tokio::test]

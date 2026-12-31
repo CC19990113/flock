@@ -24,6 +24,7 @@ pub mod state;
 pub mod stdio_cmd;
 pub mod web_ui;
 pub mod webhook;
+mod workspace_routing;
 pub mod workspace_sync;
 mod worktree_conflicts;
 pub mod worktrees;

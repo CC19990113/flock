@@ -82,7 +82,12 @@ tid = th.get("params", {}).get("threadId") or "thr-app-1"
 emit({"method": "thread/started", "params": {"thread": {"id": tid}}, "emittedAtMs": 2})
 emit({"id": th["id"], "result": {"thread": {"id": tid, "sessionId": tid, "turns": []}, "model": "user-config-model", "modelProvider": "openai", "cwd": "/tmp", "approvalPolicy": "on-request", "approvalsReviewer": "user", "sandbox": {"type": "readOnly"}}})
 
-turn = recv()  # turn/start
+turn = recv()
+if turn.get("method") == "thread/name/set":
+    assert th["method"] == "thread/start" and turn["params"]["threadId"] == tid
+    emit({"id": turn["id"], "result": {}})
+    turn = recv()
+assert turn["method"] == "turn/start"
 if SCENARIO == "crash-mid-turn":
     sys.stderr.write("fatal: simulated crash after accepting turn/start\n")
     sys.exit(3)

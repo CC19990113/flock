@@ -225,7 +225,12 @@ impl HubInbox {
             .is_some_and(|until| *until > tokio::time::Instant::now())
     }
 
-    pub(crate) fn absorbs(&self, delivery: &DeliveryRecord, message: &ChatMessage) -> bool {
+    pub(crate) fn absorbs(
+        &self,
+        delivery: &DeliveryRecord,
+        message: &ChatMessage,
+        state: &HubState,
+    ) -> bool {
         self.active_room_peer_waiters
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -234,7 +239,8 @@ impl HubInbox {
                 *count > 0
                     && room == &delivery.room_id
                     && peer == &delivery.target_peer
-                    && visible_to_waiter(delivery, session.as_deref(), message)
+                    && visible_to_waiter(&state.store, delivery, session.as_deref(), message)
+                    && live_session_matches(state, delivery, session.as_deref())
             })
             || self.awaiting_room_ack(&delivery.id)
     }
@@ -484,15 +490,45 @@ fn invalid_room_cursor() -> FlockError {
     FlockError::InvalidRequest("after_message_id must identify a message in this room".into())
 }
 
-fn matches_waiter(d: &DeliveryRecord, session: Option<&str>) -> bool {
-    match d.target_session.as_deref() {
-        Some(target) => session.is_none_or(|sid| sid == target),
-        None => !matches!(d.session_strategy, SessionStrategy::New { .. }),
-    }
+// A streaming session can be active before the adapter has persisted its delivery.
+fn live_session_matches(state: &HubState, d: &DeliveryRecord, session: Option<&str>) -> bool {
+    !matches!(d.session_strategy, SessionStrategy::Auto)
+        || session.is_none_or(|sid| {
+            crate::queue::other_live_rooms_for_session(state, &d.room_id, &d.target_peer, sid)
+                .is_ok_and(|rooms| rooms.is_empty())
+        })
 }
 
-fn visible_to_waiter(d: &DeliveryRecord, session: Option<&str>, message: &ChatMessage) -> bool {
-    matches_waiter(d, session)
+fn matches_waiter(store: &FlockStore, d: &DeliveryRecord, session: Option<&str>) -> bool {
+    if let Some(target) = d.target_session.as_deref() {
+        if session.is_some_and(|sid| sid != target) {
+            return false;
+        }
+    } else if matches!(d.session_strategy, SessionStrategy::New { .. })
+        || (matches!(d.session_strategy, SessionStrategy::Auto)
+            && store
+                .get_peer(&d.target_peer)
+                .ok()
+                .flatten()
+                .is_some_and(|p| crate::queue::room_scoped_auto(&p)))
+    {
+        return false;
+    }
+    !matches!(d.session_strategy, SessionStrategy::Auto)
+        || session.is_none_or(|sid| {
+            store
+                .other_active_rooms_for_session(&d.room_id, &d.target_peer, sid)
+                .is_ok_and(|rooms| rooms.is_empty())
+        })
+}
+
+fn visible_to_waiter(
+    store: &FlockStore,
+    d: &DeliveryRecord,
+    session: Option<&str>,
+    message: &ChatMessage,
+) -> bool {
+    matches_waiter(store, d, session)
         && (message.from_peer != d.target_peer
             || (session.is_some()
                 && d.target_session.is_some()
@@ -571,7 +607,7 @@ fn collect_room_messages_after(
         .into_iter()
         .skip(start)
         .filter(|m| match by_message.get(m.id.as_str()) {
-            Some(rows) => rows.iter().any(|d| visible_to_waiter(d, session, m)),
+            Some(rows) => rows.iter().any(|d| visible_to_waiter(store, d, session, m)),
             None => m.from_peer != peer,
         })
         .take(ROOM_WAIT_PAGE)
@@ -586,7 +622,7 @@ fn collect_room_messages_after(
     deadlines.retain(|_, until| *until > now);
     for message in &page {
         for d in by_message.get(message.id.as_str()).into_iter().flatten() {
-            if visible_to_waiter(d, session, message)
+            if visible_to_waiter(store, d, session, message)
                 && matches!(
                     d.status,
                     DeliveryStatus::Queued | DeliveryStatus::Debouncing | DeliveryStatus::WaitingIdle
@@ -763,7 +799,9 @@ pub async fn ack_consumed_room_deliveries(
             if !id_set.contains(d.message_id.as_str()) {
                 continue;
             }
-            if !matches_waiter(&d, session_opt) {
+            if !matches_waiter(&state.store, &d, session_opt)
+                || !live_session_matches(state, &d, session_opt)
+            {
                 continue;
             }
             updated_any |= ack_delivery(state, &d, session_opt, now).is_some();

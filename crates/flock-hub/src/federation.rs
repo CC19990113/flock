@@ -3819,6 +3819,28 @@ impl FederationManager {
             .to_string();
 
         let room = state.store.get_room(&first_msg.room_id).ok().flatten();
+        let explicit_cwd = match &first_delivery.session_strategy {
+            SessionStrategy::New { cwd, .. } => cwd.as_deref().filter(|p| !p.trim().is_empty()),
+            _ => None,
+        };
+        let room_cwd = room
+            .as_ref()
+            .and_then(|r| r.default_cwd.as_deref())
+            .filter(|cwd| !flock_core::is_scratch_workspace(cwd));
+        let origin_workspace = if let Some(cwd) = explicit_cwd.or(room_cwd) {
+            Some(cwd.to_owned())
+        } else if let Some(sid) = first_msg.from_session.as_deref() {
+            state
+                .resolve_session_workspace(&first_msg.from_peer, sid)
+                .await
+                .filter(|cwd| !flock_core::is_scratch_workspace(cwd))
+        } else {
+            None
+        };
+        let workspace_git_remote = match origin_workspace.as_deref() {
+            Some(cwd) => crate::workspace_routing::git_remote(cwd).await,
+            None => None,
+        };
         let callback_url = cfg.external_url.clone().or_else(|| {
             (cfg.enabled && cfg.listen_mode == FederationListenMode::LanAllInterfaces)
                 .then(|| self.lan_urls().into_iter().next())
@@ -3845,6 +3867,8 @@ impl FederationManager {
                 origin_peer_id: first_msg.from_peer.clone(),
                 origin_session: first_msg.from_session.clone(),
                 origin_room_title: room.map(|r| r.title),
+                origin_workspace,
+                workspace_git_remote,
                 origin_callback_url: callback_url,
                 origin_callback_token: None,
                 target_peer_id: target_rpid.clone(),
@@ -3920,6 +3944,8 @@ impl FederationManager {
             origin_peer_id: first_msg.from_peer.clone(),
             origin_session: first_msg.from_session.clone(),
             origin_room_title: room.map(|r| r.title),
+            origin_workspace,
+            workspace_git_remote,
             origin_callback_url: callback_url,
             origin_callback_token: None,
             target_peer_id: target_rpid,
@@ -6780,7 +6806,12 @@ async fn handle_inbound_dispatch(
                 .store
                 .find_federated_delivery(&local_id, &target_peer.id, did)?
     {
-        return Ok(dispatch_response(&room.id, &local_id, vec![delivery]));
+        return Ok(dispatch_response(
+            &room.id,
+            &local_id,
+            vec![delivery],
+            Vec::new(),
+        ));
     }
 
     let from_peer_label = resolve_sender_display_for_remote_origin(
@@ -6792,6 +6823,46 @@ async fn handle_inbound_dispatch(
     )
     .await;
 
+    let mut strategy = req.session_strategy;
+    if matches!(target_peer.endpoint, PeerEndpoint::Local) {
+        let explicit_cwd = match &strategy {
+            SessionStrategy::New { cwd, .. } => cwd.as_deref().filter(|p| !p.trim().is_empty()),
+            _ => None,
+        };
+        let needs_room_cwd = room.worktree_id.is_none()
+            && room
+                .default_cwd
+                .as_deref()
+                .and_then(flock_core::local_workspace_dir)
+                .is_none();
+        // A linked room already has a local checkout. Only an explicit New cwd
+        // needs a fresh repository lookup for subsequent messages.
+        let mapped = if needs_room_cwd || explicit_cwd.is_some() {
+            crate::workspace_routing::resolve_inbound_workspace(
+                state,
+                &target_peer.id,
+                explicit_cwd.or(req.origin_workspace.as_deref()),
+                req.workspace_git_remote.as_deref(),
+            )
+            .await
+        } else {
+            None
+        };
+        if let SessionStrategy::New { cwd, .. } = &mut strategy {
+            *cwd = mapped.clone();
+        }
+        if needs_room_cwd
+            && mapped.is_some()
+            && let Some(updated) =
+                state
+                    .store
+                    .set_room_workspace(&room.id, mapped.as_deref(), None)?
+        {
+            room = updated;
+            state.broadcast_ui(WsUiEvent::RoomUpdated(room.clone()));
+        }
+    }
+
     let mut resp = crate::queue::validate_and_enqueue_federated(
         state,
         SendMessageRequest {
@@ -6801,7 +6872,7 @@ async fn handle_inbound_dispatch(
             room_title: Some(title_hint),
             targets: vec![TargetRoute {
                 peer_id: target_peer.id.clone(),
-                session_strategy: req.session_strategy,
+                session_strategy: strategy,
                 model: None,
             }],
             content: req.content,
@@ -6884,10 +6955,16 @@ async fn handle_inbound_dispatch(
         &room.id,
         &resp.message_id,
         resp.deliveries,
+        resp.hints,
     ))
 }
 
-fn dispatch_response(room_id: &str, message_id: &str, deliveries: Vec<DeliveryRecord>) -> Value {
+fn dispatch_response(
+    room_id: &str,
+    message_id: &str,
+    deliveries: Vec<DeliveryRecord>,
+    hints: Vec<String>,
+) -> Value {
     let first_delivery = deliveries.first();
     let target_session = first_delivery.and_then(|d| d.target_session.clone());
     let remote_delivery_id = first_delivery.map(|d| d.id.clone());
@@ -6902,6 +6979,7 @@ fn dispatch_response(room_id: &str, message_id: &str, deliveries: Vec<DeliveryRe
         "remote_status": remote_status,
         "remote_wait_reason": remote_wait_reason,
         "deliveries": deliveries,
+        "hints": hints,
     })
 }
 
@@ -11298,6 +11376,101 @@ mod tests {
                 IpAddr::V4(Ipv4Addr::new(100, 80, 1, 5)),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn dispatch_maps_foreign_workspace_by_git_remote() {
+        let checkout = tempfile::tempdir().unwrap();
+        for args in [
+            &["init", "--quiet"][..],
+            &[
+                "remote",
+                "add",
+                "origin",
+                "git@github.com:Example/flock.git",
+            ],
+        ] {
+            assert!(
+                std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(checkout.path())
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let state = HubState::new(flock_store::FlockStore::open_in_memory().unwrap());
+        let cwd = checkout.path().to_str().unwrap();
+        state
+            .store
+            .upsert_session(&flock_core::SessionRef {
+                peer_id: "chatgpt".into(),
+                session_id: "checkout".into(),
+                title: None,
+                workspace_path: Some(cwd.into()),
+                run_state: flock_core::RunState::Idle,
+                updated_at: 1,
+                summary: None,
+                stalled: false,
+                busy_since: None,
+            })
+            .unwrap();
+        for (room, foreign, repo, expected) in [
+            (
+                "windows",
+                r"C:\Users\cc\Desktop\flock",
+                "https://github.com/Example/flock",
+                Some(cwd),
+            ),
+            (
+                "unix",
+                "/Users/remote/www/flock",
+                "https://github.com/Example/flock",
+                Some(cwd),
+            ),
+            (
+                "unknown",
+                r"/C:\Users\cc\Desktop\flock",
+                "https://github.com/Other/flock",
+                None,
+            ),
+        ] {
+            let strategy = if room == "unix" {
+                json!({"kind":"auto"})
+            } else {
+                json!({"kind":"new", "cwd":foreign})
+            };
+            let value = handle_federation_rpc(
+                &state,
+                true,
+                FederationCallerContext {
+                    verified_node_id: Some("workspace-origin"),
+                    ..Default::default()
+                },
+                "dispatch_message",
+                json!({
+                    "origin_node_id": "workspace-origin", "origin_room_id": room,
+                    "origin_room_title": "Build Flock", "origin_peer_id": "human",
+                    "target_peer_id": "chatgpt", "content": "Build",
+                    "workspace_git_remote": repo,
+                    "origin_workspace": foreign, "session_strategy": strategy,
+                }),
+            )
+            .await
+            .unwrap();
+            let room_id = value["remote_room_id"].as_str().unwrap();
+            let stored = state.store.get_room(room_id).unwrap().unwrap();
+            assert_eq!(stored.default_cwd.as_deref(), expected);
+            if room == "unix" {
+                assert!(value["deliveries"][0]["target_session"].is_null());
+                assert_eq!(value["hints"], json!([]));
+            } else {
+                assert_eq!(
+                    value["deliveries"][0]["session_strategy"]["cwd"].as_str(),
+                    expected
+                );
+            }
+        }
     }
 
     #[tokio::test]

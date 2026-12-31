@@ -86,6 +86,44 @@ pub struct AdapterDispatchRequest {
     pub model: Option<String>,
 }
 
+/// Default display title for a conversation created for a room.
+pub fn new_room_session_title(
+    strategy: &SessionStrategy,
+    room_id: &str,
+    room_title: Option<&str>,
+) -> String {
+    if let SessionStrategy::New {
+        title: Some(title), ..
+    } = strategy
+        && !title.trim().is_empty()
+    {
+        return title.trim().to_owned();
+    }
+    let title = room_title.unwrap_or_default().trim();
+    let title = title.strip_prefix("[Remote] ").unwrap_or(title).trim();
+    let room_suffix = title
+        .strip_prefix("Room ")
+        .or_else(|| title.strip_prefix("Flock: "))
+        .unwrap_or(title);
+    let machine_id = room_suffix.strip_prefix("room-").is_some_and(|suffix| {
+        !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+    });
+    let placeholder = title.is_empty()
+        || title == "Room"
+        || title == "[Remote]"
+        || room_suffix == room_id
+        || machine_id
+        || uuid::Uuid::parse_str(room_suffix).is_ok()
+        || title == format!("Room {}", room_id.chars().take(12).collect::<String>());
+    if placeholder {
+        "[Flock] Conversation".to_owned()
+    } else if title.starts_with("[Flock] ") {
+        title.to_owned()
+    } else {
+        format!("[Flock] {title}")
+    }
+}
+
 /// Resolves the default headless CLI idle timeout from `FLOCK_CLI_TIMEOUT_SECS` (clamped `60..=86_400`),
 /// falling back to `default` when unset or invalid.
 pub fn resolve_cli_idle_timeout(default: std::time::Duration) -> std::time::Duration {
@@ -318,5 +356,34 @@ mod tests {
     fn ws_adapter_transport_and_runtime_adapter_are_object_safe() {
         fn _assert_transport_obj_safe(_: &dyn WsAdapterTransport) {}
         fn _assert_runtime_obj_safe(_: &dyn HarnessRuntimeAdapter) {}
+    }
+
+    #[test]
+    fn new_session_title_uses_the_room_title_and_falls_back_for_placeholders() {
+        let auto = SessionStrategy::Auto;
+        for (title, expected) in [
+            (Some("Build Flock"), "[Flock] Build Flock"),
+            (Some("Flock: room-1234567890"), "[Flock] Conversation"),
+            (Some("Room cleanup"), "[Flock] Room cleanup"),
+            (Some("[Remote] Room room-1234567"), "[Flock] Conversation"),
+            (Some("[Remote] Build Flock"), "[Flock] Build Flock"),
+            (Some("Room room-1234567"), "[Flock] Conversation"),
+            (Some("room-1234567890"), "[Flock] Conversation"),
+            (Some(" "), "[Flock] Conversation"),
+            (None, "[Flock] Conversation"),
+        ] {
+            assert_eq!(
+                new_room_session_title(&auto, "room-1234567890", title),
+                expected
+            );
+        }
+        let explicit = SessionStrategy::New {
+            title: Some("Custom title".into()),
+            cwd: None,
+        };
+        assert_eq!(
+            new_room_session_title(&explicit, "room-1234567890", Some("Build Flock")),
+            "Custom title"
+        );
     }
 }

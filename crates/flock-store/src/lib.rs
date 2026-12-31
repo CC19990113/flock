@@ -220,6 +220,9 @@ impl FlockStore {
             CREATE INDEX IF NOT EXISTS idx_messages_room_created
                 ON messages (room_id, created_at DESC);
 
+            CREATE INDEX IF NOT EXISTS idx_messages_peer_session
+                ON messages (from_peer, trim(from_session));
+
             CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
                 message_id UNINDEXED,
                 room_id UNINDEXED,
@@ -262,6 +265,9 @@ impl FlockStore {
                 ON deliveries (room_id, created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_deliveries_message
                 ON deliveries (message_id, target_peer);
+
+            CREATE INDEX IF NOT EXISTS idx_deliveries_peer_session
+                ON deliveries (target_peer, trim(target_session));
 
             CREATE TABLE IF NOT EXISTS goals (
                 id TEXT PRIMARY KEY,
@@ -1204,6 +1210,21 @@ impl FlockStore {
         Ok(out)
     }
 
+    /// Known checkout candidates without hydrating room histories or loading transcripts.
+    pub fn workspace_candidates(&self) -> Result<Vec<String>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT workspace_path FROM sessions WHERE workspace_path IS NOT NULL
+             UNION SELECT default_cwd FROM rooms WHERE default_cwd IS NOT NULL AND worktree_id IS NULL
+             UNION SELECT repo_root FROM worktrees",
+        ).map_err(|e| FlockError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |row| row.get(0))
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        rows.collect::<rusqlite::Result<_>>()
+            .map_err(|e| FlockError::Storage(e.to_string()))
+    }
+
     pub fn list_sessions_filtered(
         &self,
         peer_id: Option<&str>,
@@ -1789,6 +1810,70 @@ impl FlockStore {
             entry.estimated |= usage.estimated;
         }
         Ok(summary)
+    }
+
+    /// Active rooms with an outbound message or a live/delivered route for this peer session.
+    pub fn other_active_rooms_for_session(
+        &self,
+        room_id: &str,
+        peer_id: &str,
+        session_id: &str,
+    ) -> Result<Vec<String>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT r.id FROM rooms r JOIN (
+                 SELECT room_id FROM messages WHERE from_peer = ?2 AND trim(from_session) = ?3
+                 UNION
+                 SELECT room_id FROM deliveries WHERE target_peer = ?2 AND trim(target_session) = ?3
+                     AND status NOT IN (?4, ?5, ?6, ?7)
+                 UNION
+                 SELECT local_room_id FROM federation_inbound_tasks
+                     WHERE remote_peer_id = ?2 AND trim(worker_session_id) = ?3
+             ) AS binding ON r.id = binding.room_id
+             WHERE r.id <> ?1 AND r.archived = 0 ORDER BY r.id",
+            )
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(
+                params![
+                    room_id,
+                    peer_id,
+                    session_id.trim(),
+                    serde_json::to_string(&DeliveryStatus::Failed)?,
+                    serde_json::to_string(&DeliveryStatus::Cancelled)?,
+                    serde_json::to_string("Failed")?,
+                    serde_json::to_string("Cancelled")?
+                ],
+                |row| row.get(0),
+            )
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        rows.collect::<rusqlite::Result<_>>()
+            .map_err(|e| FlockError::Storage(e.to_string()))
+    }
+
+    /// Returns a pending Auto delivery to session resolution after its old route conflicts.
+    pub fn clear_pending_auto_session(&self, id: &str) -> Result<Option<DeliveryRecord>> {
+        let conn = self.lock_conn()?;
+        let sql = format!(
+            "UPDATE deliveries SET target_session = NULL, debounce_until = NULL,
+                          wait_reason = NULL, status = ?2, updated_at = ?3
+                          WHERE id = ?1 AND json_extract(session_strategy_json, '$.kind') = 'auto'
+                          AND status IN (?2, ?4, ?5) RETURNING {DELIVERY_COLUMNS}"
+        );
+        conn.query_row(
+            &sql,
+            params![
+                id,
+                serde_json::to_string(&DeliveryStatus::Queued)?,
+                now_unix_ms(),
+                serde_json::to_string(&DeliveryStatus::Debouncing)?,
+                serde_json::to_string(&DeliveryStatus::WaitingIdle)?
+            ],
+            row_to_delivery,
+        )
+        .optional()
+        .map_err(|e| FlockError::Storage(e.to_string()))
     }
 
     /// Returns distinct local `room_id`s in which `session_id` participated (via `messages.from_session`,
