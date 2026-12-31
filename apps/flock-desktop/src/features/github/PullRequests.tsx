@@ -21,20 +21,20 @@ function Details({ row, repo, stale, locale }: {
     </header>
     {outdated && fact && <p role="status">{explain("stale", locale)}</p>}
     {(row.fault || row.pending) && <p role="alert">{explain(row.pending ? "pending" : row.fault!, locale)}</p>}
-    {fact && <>
-      <div className="grid gap-3 sm:grid-cols-2">
-        {([[zh ? "来源" : "Source", fact.source, fact.head_ref, fact.head],
-          [zh ? "目标" : "Target", repo, fact.base_ref, fact.base]] as const).map(([label, name, branch, sha]) =>
-          <div key={label} className="min-w-0 rounded-lg bg-secondary/50 p-2">
-            <span className="text-muted-foreground">{label} · {name ?? "—"}</span>
-            <p className="font-medium">{branch}</p><code className="break-all">{sha}</code>
-          </div>)}
-      </div>
+    {fact && <div className="grid gap-3 sm:grid-cols-2">
+      {([[zh ? "来源" : "Source", fact.source, fact.head_ref, fact.head],
+        [zh ? "目标" : "Target", repo, fact.base_ref, fact.base]] as const).map(([label, name, branch, sha]) =>
+        <div key={label} className="min-w-0 rounded-lg bg-secondary/50 p-2">
+          <span className="text-muted-foreground">{label} · {name ?? "—"}</span>
+          <p className="font-medium">{branch}</p><code className="break-all">{sha}</code>
+        </div>)}
+    </div>}
+    {fact && !outdated && <>
       <p>{fact.state} · {fact.draft ? (zh ? "草稿" : "Draft") : (zh ? "非草稿" : "Not draft")} · {fact.mergeable} · {fact.merge_state} · {fact.files} {zh ? "个文件" : "files"}</p>
       <p>{zh ? "审查" : "Review"} · {fact.review ?? (zh ? "暂无结论" : "No decision")} · {fact.account} ({fact.permission})</p>
       {fact.merge && <p className="font-mono break-all">{fact.merge}</p>}
-      {!outdated && fact.outcome && <strong>{explain(fact.outcome, locale)}</strong>}
-      {!outdated && fact.blockers.map(reason => <p key={reason} className="font-medium">{explain(reason, locale)}</p>)}
+      {fact.outcome && <strong>{explain(fact.outcome, locale)}</strong>}
+      {fact.blockers.map(reason => <p key={reason} className="font-medium">{explain(reason, locale)}</p>)}
       <h4 className="font-medium">{zh ? "检查" : "Checks"} · {fact.checks.length}</h4>
       {fact.checks.map(c => <div key={c.id} className="flex flex-wrap justify-between gap-x-3 rounded-lg border border-border p-2">
         <span>{c.source} · {c.name} {c.run != null && <code>#{c.run} · {zh ? "尝试" : "Attempt"} {c.attempt ?? "—"}</code>}</span>
@@ -48,7 +48,9 @@ function Details({ row, repo, stale, locale }: {
 
 export function PullRequests({ project, locale, stale, api, target }: ProjectContext & { api: PullApi; target?: PullTarget }) {
   const zh = locale === "zh-CN";
-  const root = project.worktrees[0].record.repo_root;
+  // The browser groups path variants, but the Hub stores the exact registered root.
+  const root = project.worktrees.find(tree => tree.record.repo_root === target?.root)?.record.repo_root
+    ?? project.worktrees[0].record.repo_root;
   const id = useId();
   const [board, setBoard] = useState<Board>({repo: null, rows: []});
   const [repo, setRepo] = useState("");

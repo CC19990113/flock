@@ -908,6 +908,21 @@ srv.shutdown()
 "#;
 
     #[cfg(unix)]
+    impl ModuleManager {
+        // Exercise the real spawn, health check and notification without config
+        // changes or binary discovery on the developer's PATH.
+        pub(crate) async fn start_mock_worktree(&self, state: &Arc<HubState>, dir: &Path) {
+            use std::os::unix::fs::PermissionsExt;
+            let bin = dir.join(ModuleId::Worktree.binary_filename());
+            std::fs::write(&bin, WORKTREE_SIDECAR).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            self.start_module_locked(state, ModuleId::Worktree, &bin, None)
+                .await
+                .unwrap();
+        }
+    }
+
+    #[cfg(unix)]
     fn npm_fixture() -> (tempfile::TempDir, Arc<HubState>) {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();

@@ -155,7 +155,7 @@ async fn observe(
     }
     let actions = client.read(repo, Query::Actions(head)).await?;
     let contexts = commit["statusCheckRollup"].get("contexts");
-    let checks = checks(contexts, &actions, head)?;
+    let checks = checks(contexts, &actions, head, number)?;
     let outcome = reconcile(client, repo, p, expected).await?;
     // A changed branch, review, policy result, account or check invalidates
     // the whole read, even if the head SHA returned to its old value.

@@ -11,13 +11,14 @@ fn external_runs_need_a_maintainer_until_the_new_attempt_passes() {
     for i in 0..2 {
         let run = &evidence["runs"][i];
         let again = &evidence["runs"][i + 2];
+        let number = run["pr"].as_u64().unwrap() as u32;
         let head = run["head_sha"].as_str().unwrap();
         let actions = |rows: Vec<&Value>| json!({"total_count":rows.len(),"workflow_runs":rows});
-        let first = checks(None, &actions(vec![run]), head).unwrap();
+        let first = checks(None, &actions(vec![run]), head, number).unwrap();
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].state, "approval");
         assert_eq!(first[0].attempt, Some(1));
-        let next = checks(None, &actions(vec![again, run]), head).unwrap();
+        let next = checks(None, &actions(vec![again, run]), head, number).unwrap();
         assert_eq!(next.len(), 1);
         assert_eq!(next[0].attempt, Some(2));
         assert_eq!(next[0].state, "passed");
@@ -618,5 +619,97 @@ async fn superseded_startup_read_still_respects_rate_limit_and_keeps_foreground_
             assert_eq!(row.checked_at, 20);
             assert_eq!(row.revision, 1);
         }
+    }
+}
+
+#[tokio::test]
+async fn ignores_runs_explicitly_linked_only_to_another_pr_on_the_same_commit() {
+    let data = receipts();
+    let mut d = detail(&data["merges"][9]);
+    let mut other = data["runs"][0].clone();
+    other["pull_requests"] = json!([{"number": 45}]);
+    let mut own = data["runs"][2].clone();
+    own["id"] = json!(123);
+    own["pull_requests"] = json!([{"number": 43}, {"number": 44}]);
+    let commit = &mut d["data"]["repository"]["pullRequest"]["commits"]["nodes"][0]["commit"];
+    commit["statusCheckRollup"] = json!({"contexts":{"totalCount":2,"nodes":[
+        {"__typename":"CheckRun","id":"other","name":"other PR job","status":"COMPLETED",
+         "conclusion":"FAILURE","checkSuite":{"workflowRun":{"databaseId":other["id"]}}},
+        {"__typename":"StatusContext","id":"shared","context":"shared status","state":"SUCCESS"}
+    ]}});
+    let runs = json!({"total_count":2,"workflow_runs":[other,own]});
+    let mut client = Replay(vec![Ok(d.clone()), Ok(runs), Ok(d)]);
+    let fact = observe(&mut client, REPO, 7, 44, None).await.unwrap();
+    assert!(fact.blockers.is_empty(), "{:?}", fact.blockers);
+    assert_eq!(fact.checks.len(), 2);
+    assert!(fact.checks.iter().any(|check| check.id == "shared"));
+    assert!(fact.checks.iter().any(|check| check.run == Some(123)));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn manager_worktree_start_wakes_recovery_and_clears_a_pending_read() {
+    use flock_core::ModuleId;
+
+    let home = tempfile::tempdir().unwrap();
+    let store = FlockStore::open(home.path()).unwrap();
+    register_project(&store, "one");
+    store.github_begin("/one", 7, 45).unwrap();
+    drop(store);
+    let state = crate::state::HubState::new(FlockStore::open(home.path()).unwrap());
+    let roots = std::collections::HashSet::from(["/one".to_owned()]);
+    let pr = detail(&receipts()["merges"][11]);
+    let mut client = Replay(vec![Ok(pr.clone()), Ok(empty()), Ok(pr)]);
+    {
+        let recovery = service::start_with_reader(state.clone(), &mut client);
+        tokio::pin!(recovery);
+        tokio::select! {
+            biased;
+            _ = &mut recovery => panic!("recovery returned before the module started"),
+            _ = std::future::ready(()) => {}
+        }
+        assert_eq!(
+            reminders(&state.store, &roots).unwrap()[0]["reason"],
+            "pending"
+        );
+        state.modules.start_mock_worktree(&state, home.path()).await;
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), recovery).await;
+        state
+            .modules
+            .stop_module(&state, ModuleId::Worktree)
+            .await
+            .unwrap();
+        result.expect("manager notification should wake the waiting recovery");
+    }
+    assert!(client.0.is_empty());
+    assert!(reminders(&state.store, &roots).unwrap().is_empty());
+    let rows = state.store.github_rows(Some("/one")).unwrap();
+    assert!(!rows[0].pending && rows[0].fault.is_none() && rows[0].snapshot.is_some());
+}
+
+#[tokio::test]
+async fn expired_approval_reminders_request_verification_instead_of_showing_a_decision() {
+    let store = FlockStore::open_in_memory().unwrap();
+    register_project(&store, "one");
+    let data = receipts();
+    let pr = detail(&data["merges"][9]);
+    let runs = json!({"total_count":1,"workflow_runs":[data["runs"][0]]});
+    let mut remote = Replay(vec![Ok(pr.clone()), Ok(runs), Ok(pr)]);
+    let snapshot = observe(&mut remote, REPO, 7, 44, None).await.unwrap();
+    let saved = serde_json::to_string(&snapshot).unwrap();
+    let roots = std::collections::HashSet::from(["/one".to_owned()]);
+    let pr = detail(&data["merges"][11]);
+    let mut remote = Replay(vec![Ok(pr.clone()), Ok(empty()), Ok(pr)]);
+    let clean = observe(&mut remote, REPO, 7, 45, None).await.unwrap();
+    let ticket = store.github_begin("/one", 7, 45).unwrap();
+    store
+        .github_finish(&ticket, Ok(&serde_json::to_string(&clean).unwrap()), 1)
+        .unwrap();
+    assert!(reminders(&store, &roots).unwrap().is_empty());
+
+    for (time, reason) in [(1, "stale"), (flock_core::now_unix_ms() as i64, "approval")] {
+        let ticket = store.github_begin("/one", 7, 44).unwrap();
+        store.github_finish(&ticket, Ok(&saved), time).unwrap();
+        assert_eq!(reminders(&store, &roots).unwrap()[0]["reason"], reason);
     }
 }

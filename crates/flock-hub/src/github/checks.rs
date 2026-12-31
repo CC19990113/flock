@@ -1,7 +1,7 @@
 use super::{ReadResult, field};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
 pub(super) struct Check {
@@ -31,6 +31,7 @@ pub(super) fn checks(
     contexts: Option<&Value>,
     actions: &Value,
     head: &str,
+    number: u32,
 ) -> ReadResult<Vec<Check>> {
     let runs = actions["workflow_runs"].as_array().ok_or("incomplete")?;
     if actions["total_count"].as_u64() != Some(runs.len() as u64) {
@@ -51,6 +52,23 @@ pub(super) fn checks(
         }
         latest.insert(id, (attempt, run));
     }
+    // The runs endpoint is filtered by SHA, which can belong to several PRs.
+    // Fork runs may have no links. Exclude only explicit links to other PRs.
+    let mut unrelated = HashSet::new();
+    latest.retain(|id, (_, run)| {
+        if let Some(pulls) = run["pull_requests"].as_array()
+            && !pulls.is_empty()
+            && pulls.iter().all(|pr| {
+                pr["number"]
+                    .as_u64()
+                    .is_some_and(|n| n != u64::from(number))
+            })
+        {
+            unrelated.insert(*id);
+            return false;
+        }
+        true
+    });
     let mut result = BTreeMap::new();
     if let Some(contexts) = contexts {
         let nodes = contexts["nodes"].as_array().ok_or("incomplete")?;
@@ -61,6 +79,9 @@ pub(super) fn checks(
             let id = field(node, "id")?.to_owned();
             let suite = &node["checkSuite"];
             let run = suite["workflowRun"]["databaseId"].as_u64();
+            if run.is_some_and(|id| unrelated.contains(&id)) {
+                continue;
+            }
             let conclusion = node["conclusion"].as_str().map(str::to_owned);
             let (name, source, status) = if node["__typename"] == "StatusContext" {
                 (

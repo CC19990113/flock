@@ -39,16 +39,20 @@ fn notice(row: &Observation, fact: Option<&Snapshot>) -> Option<String> {
         return Some(fault.clone());
     }
     let fact = fact?;
-    if let Some(outcome @ ("manual" | "created")) = fact.outcome.as_deref() {
-        return Some(outcome.into());
+    let reason = match fact.outcome.as_deref() {
+        Some(outcome @ ("manual" | "created")) => outcome,
+        _ if fact.blockers.iter().any(|r| r == "approval") => "approval",
+        _ => fact
+            .blockers
+            .iter()
+            .find(|reason| !matches!(reason.as_str(), "running" | "computing" | "no_checks"))?
+            .as_str(),
+    };
+    // Only age existing reminders. A clean PR should not create a new task.
+    if (now_unix_ms() as i64).saturating_sub(row.checked_at) > 300_000 {
+        return Some("stale".into());
     }
-    if fact.blockers.iter().any(|r| r == "approval") {
-        return Some("approval".into());
-    }
-    fact.blockers
-        .iter()
-        .find(|reason| !matches!(reason.as_str(), "running" | "computing" | "no_checks"))
-        .cloned()
+    Some(reason.into())
 }
 
 pub(super) fn reminders(store: &FlockStore, registered: &HashSet<String>) -> Result<Vec<Value>> {
@@ -152,13 +156,17 @@ pub(super) async fn recover(
 }
 
 pub(crate) async fn start(state: Arc<HubState>) {
+    start_with_reader(state, &mut gh::Gh).await;
+}
+
+pub(super) async fn start_with_reader(state: Arc<HubState>, client: &mut impl Reader) {
     // Subscribe before probing so a sidecar published during the probe is never missed.
     let starts = state.modules.worktree_starts();
     start_with(
         state,
         starts,
         async |st| st.modules.is_module_ready(ModuleId::Worktree).await,
-        &mut gh::Gh,
+        client,
     )
     .await;
 }

@@ -116,3 +116,39 @@ it("opens the requested PR when the worktree module becomes ready after the firs
   expect(ui.container.textContent).toContain("Maintainer approval required");
   expect(api.githubRead).not.toHaveBeenCalled();
 });
+
+it("keeps the last commit but hides outdated review, merge and CI conclusions until reverified", async () => {
+  const ui = await keyboardHost();
+  const snapshot = {...saved.rows[0].snapshot!, review: "APPROVED", merge_state: "CLEAN",
+    blockers: [], checks: [{...saved.rows[0].snapshot!.checks[0], state: "passed", conclusion: "SUCCESS"}]};
+  const current = {...saved.rows[0], snapshot, checked_at: Date.now()};
+  const githubProject = vi.fn<PullApi["githubProject"]>().mockResolvedValue({repo, rows: [current]});
+  await ui.render(<ProjectsPage {...page({githubProject, githubRead: vi.fn()}, {root: "/code/site", repo, number: 44})} />);
+  const contents = () => ui.container.textContent;
+  expect(contents()).toContain("APPROVED");
+  expect(contents()).toContain("MERGEABLE");
+  expect(contents()).toContain("SUCCESS");
+  for (const fields of [{pending: true}, {fault: "denied"}, {checked_at: Date.now() - 301_000}]) {
+    githubProject.mockResolvedValue({repo, rows: [{...current, ...fields}]});
+    await act(async () => { window.dispatchEvent(new Event("focus")); });
+    expect(contents()).toContain("Stale snapshot");
+    expect(contents()).toContain(snapshot.head);
+    expect(contents()).not.toMatch(/APPROVED|MERGEABLE|CLEAN|SUCCESS/);
+  }
+  githubProject.mockResolvedValue({repo, rows: [current]});
+  await act(async () => { window.dispatchEvent(new Event("focus")); });
+  expect(contents()).toContain("APPROVED");
+  expect(contents()).toContain("SUCCESS");
+});
+
+it("uses the reminder's registered root when the project groups equivalent paths", async () => {
+  const ui = await keyboardHost();
+  const root = "/code/site/";
+  const githubProject = vi.fn<PullApi["githubProject"]>(async path => path === root ? saved : empty);
+  const api = {githubProject, githubRead: vi.fn()};
+  const props = page(api, {root, repo, number: 44});
+  await ui.render(<ProjectsPage {...props} listWorktrees={async () => [tree("one"), tree("two", root)]} />);
+  expect(githubProject).toHaveBeenCalledWith(root, expect.any(AbortSignal));
+  expect(ui.container.textContent).toContain(repo + " #44");
+  expect(api.githubRead).not.toHaveBeenCalled();
+});
