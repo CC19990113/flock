@@ -22,6 +22,9 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { api, formatDateTime } from "../api";
+import { WorkflowPicker } from "../features/workflows/WorkflowPicker";
+import { assertDependencies } from "../features/workflows/model";
+import { workflowMessage } from "../features/workflows/messages";
 import { buildGoalDag, dagStatus, resolveGoalDetail, type DagStatus } from "../goalDag";
 import { createGoalActions, validGoalDetail } from "../goalSync";
 import { resolvePeerHarnessKind } from "../harnesses";
@@ -461,6 +464,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
   const [draftTitle, setDraftTitle] = useState("");
   const [draftDesc, setDraftDesc] = useState("");
   const [draftAcceptance, setDraftAcceptance] = useState("");
+  const [usesWorkflow, setUsesWorkflow] = useState(false);
   const [draftWorkspace, setDraftWorkspace] = useState("");
   const [draftCallback, setDraftCallback] = useState<GoalCallbackMode>("notify");
   const [draftOriginPeer, setDraftOriginPeer] = useState("human");
@@ -765,6 +769,7 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
   }
 
   function resetCreateDialog() {
+    setUsesWorkflow(false);
     setDraftTitle("");
     setDraftDesc("");
     setDraftAcceptance("");
@@ -836,6 +841,19 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
     if (!prepared.length) {
       setCreateError(copy.validationTasks);
       return;
+    }
+
+    if (usesWorkflow) {
+      if (prepared.length !== draftTasks.length) {
+        setCreateError(zh ? "请为每个步骤填写标识、标题和负责人" : "Each step needs a key, title and assignee.");
+        return;
+      }
+      try {
+        assertDependencies(prepared);
+      } catch (error) {
+        setCreateError(workflowMessage(error, zh));
+        return;
+      }
     }
 
     const req: CreateGoalRequest = {
@@ -1787,7 +1805,38 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
             <DialogDescription>{copy.createSubtitle}</DialogDescription>
           </DialogHeader>
 
-          <form onSubmit={(e) => void handleSubmitCreate(e)} className="flex flex-col gap-4">
+          <WorkflowPicker
+            zh={zh}
+            disabled={creating}
+            peerListId={peerListId}
+            confirmReplace={!!draftAcceptance || draftTasks.length !== 1 || draftTasks.some(row =>
+              row.key !== "T1" || row.assignee_peer !== (peers[0]?.id ?? "") || row.title ||
+              row.model || row.blocked_by || row.lock_key || row.verify_cmd || row.workspace_path ||
+              row.instruction || row.loop || row.rotation
+            )}
+            onApply={({ acceptance, tasks }) => {
+              setUsesWorkflow(true);
+              setDraftAcceptance(acceptance ?? "");
+              setDraftTasks(tasks.map((task, index) => ({
+                ...makeDraftTask(index + 1, task.assignee_peer),
+                key: task.key,
+                title: task.title,
+                instruction: task.instruction,
+                blocked_by: task.blocked_by?.join(", ") ?? "",
+                model: task.model ?? "",
+              })));
+              setCreateError(null);
+            }}
+          />
+
+          <form
+            onSubmit={(e) => void handleSubmitCreate(e)}
+            onKeyDown={e => {
+              if (usesWorkflow && e.key === "Enter" && !e.nativeEvent.isComposing &&
+                (e.target as HTMLElement).tagName === "INPUT") e.preventDefault();
+            }}
+            className="flex flex-col gap-4"
+          >
             <datalist id={peerListId}>
               {peers.map((p) => (
                 <option key={p.id} value={p.id} />
