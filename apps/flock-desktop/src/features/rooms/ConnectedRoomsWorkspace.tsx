@@ -14,6 +14,7 @@ import type {
   RoomTokenUsageSummary,
   SendMessageRequest,
 } from "@/types";
+import { RoomGoalDialog } from "./overview/RoomGoalDialog";
 import { ScheduleDialog } from "../schedules/ScheduleDialog";
 import { scheduleMessages } from "../schedules/messages";
 import { buildRoomSchedulePrefill } from "./schedulePrefill";
@@ -84,6 +85,7 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
   const [highlightedRoomId, setHighlightedRoomId] = useState<string | null>(null);
   const [roomUsage, setRoomUsage] = useState<RoomTokenUsageSummary | null>(null);
   const workspaceCacheRef = useRef<Map<string, string[]>>(new Map());
+  const [goalRoomId, setGoalRoomId] = useState<string | null>(null);
   const [scheduleRoom, setScheduleRoom] = useState<Room | null>(null);
 
   const [localLock] = useState(createDeliveryLock);
@@ -130,6 +132,7 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
 
   // Clear ephemeral per-room state when switching rooms.
   useEffect(() => {
+    setGoalRoomId(null);
     setReplyTo(null);
     setComposerError(null);
     setScheduleRoom(null);
@@ -222,6 +225,7 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
             ? {
                 create_worktree: {
                   repo_root: wtRepoRoot,
+                  ...(wt.path ? { path: wt.path } : {}),
                   name: wt.name.trim(),
                   ...(wt.branch?.trim() ? { branch: wt.branch.trim() } : {}),
                   sparse_paths: [],
@@ -327,6 +331,7 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
         onUpdateRoom={handleUpdateRoom}
         onDeleteRoom={handleDeleteRoom}
         onOpenGoal={(goalId) => navigate({ tab: "goals", goalId })}
+        onCreateRoomGoal={room => setGoalRoomId(room.id)}
         onScheduleFromRoom={(room) => setScheduleRoom(room)}
         renderSearchBar={({ searchOpen, setSearchOpen }) => (
           <SearchOverlay
@@ -424,6 +429,12 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
         busy={createBusy}
         error={createError}
       />
+
+      {currentRoom && currentRoom.id === goalRoomId && (
+        <RoomGoalDialog key={currentRoom.id} room={currentRoom} zh={resolvedLocale === "zh-CN"}
+          disabled={!canInteract || !!currentRoom.archived || !!currentRoom.goal_id}
+          onClose={() => setGoalRoomId(null)} onCreate={model.handleCreateRoomGoal} />
+      )}
 
       {scheduleRoom && (
         <ScheduleDialog

@@ -255,7 +255,7 @@ export function RoomFlowBoard({
       if (edge.to === activeIndex) {
         return { stroke: "var(--primary)", marker: arrowPrimary, opacity: 1, width: 2.3 };
       }
-      return { stroke: "var(--muted-foreground)", marker: arrowDefault, opacity: 0.14, width: 1.4 };
+      return { stroke: "var(--foreground)", marker: arrowDefault, opacity: 0.42, width: 1.7 };
     }
     if (edge.failed) {
       return { stroke: "var(--destructive)", marker: arrowDanger, opacity: 0.9, width: 1.8 };
@@ -264,10 +264,10 @@ export function RoomFlowBoard({
       return { stroke: "var(--primary)", marker: arrowPrimary, opacity: 0.9, width: 1.8 };
     }
     return {
-      stroke: "var(--muted-foreground)",
+      stroke: "var(--foreground)",
       marker: arrowDefault,
-      opacity: edge.inferred ? 0.52 : 0.78,
-      width: edge.inferred ? 1.4 : 1.8,
+      opacity: edge.inferred ? 0.68 : 0.82,
+      width: edge.inferred ? 1.9 : 2.1,
     };
   }
 
@@ -451,7 +451,7 @@ export function RoomFlowBoard({
               >
                 <defs>
                   {[
-                    [arrowDefault, "var(--muted-foreground)"],
+                    [arrowDefault, "var(--foreground)"],
                     [arrowPrimary, "var(--primary)"],
                     [arrowViolet, "#8b5cf6"],
                     [arrowDanger, "var(--destructive)"],
@@ -483,6 +483,7 @@ export function RoomFlowBoard({
                         fill="none"
                         stroke={style.stroke}
                         strokeWidth={style.width}
+                        vectorEffect="non-scaling-stroke"
                         strokeLinecap="round"
                         strokeDasharray={edge.inferred ? "3 5" : undefined}
                         opacity={style.opacity}

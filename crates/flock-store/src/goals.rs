@@ -390,6 +390,25 @@ impl FlockStore {
         tasks: &[GoalTask],
         initial_event: &GoalEvent,
     ) -> Result<GoalDetail> {
+        self.insert_goal(Some(room), goal, tasks, initial_event)
+    }
+
+    pub fn create_goal_in_room(
+        &self,
+        goal: &Goal,
+        tasks: &[GoalTask],
+        initial_event: &GoalEvent,
+    ) -> Result<GoalDetail> {
+        self.insert_goal(None, goal, tasks, initial_event)
+    }
+
+    fn insert_goal(
+        &self,
+        new_room: Option<&Room>,
+        goal: &Goal,
+        tasks: &[GoalTask],
+        initial_event: &GoalEvent,
+    ) -> Result<GoalDetail> {
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -404,27 +423,46 @@ impl FlockStore {
                 "terminal parent goal '{id}'"
             )));
         }
-        tx.execute(
-            "INSERT INTO rooms (id, title, archived, created_at, updated_at, goal_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                room.id,
-                room.title,
-                if room.archived { 1 } else { 0 },
-                room.created_at,
-                room.updated_at,
-                Some(&goal.id),
-            ],
-        )
-        .map_err(|e| FlockError::Storage(e.to_string()))?;
+        if let Some(room) = new_room {
+            tx.execute(
+                "INSERT INTO rooms (id, title, archived, created_at, updated_at, goal_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    room.id,
+                    room.title,
+                    if room.archived { 1 } else { 0 },
+                    room.created_at,
+                    room.updated_at,
+                    Some(&goal.id),
+                ],
+            )
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        } else {
+            // Check membership and claim the room in the same transaction as the DAG.
+            let room = tx.query_row(
+                &format!("SELECT {} FROM rooms WHERE id = ?1", crate::ROOM_COLUMNS),
+                params![goal.room_id], crate::row_to_room,
+            ).optional().map_err(|e| FlockError::Storage(e.to_string()))?
+                .ok_or_else(|| FlockError::NotFound("room not found".into()))?;
+            if room.archived || room.goal_id.is_some() {
+                return Err(FlockError::InvalidRequest("room is archived or already has a goal".into()));
+            }
+            if tasks.iter().any(|t| !room.members.contains(&t.assignee_peer)) {
+                return Err(FlockError::InvalidRequest("goal assignees must be room members".into()));
+            }
+            tx.execute(
+                "UPDATE rooms SET goal_id = ?1, updated_at = ?2 WHERE id = ?3",
+                params![goal.id, goal.created_at, goal.room_id],
+            ).map_err(|e| FlockError::Storage(e.to_string()))?;
+        }
 
         tx.execute(
             "INSERT INTO goals (
                 id, title, description, acceptance, workspace_path, canonical_workspace,
                 origin_peer, origin_session, room_id, status, callback_mode,
                 lease_timeout_secs, created_at, updated_at,
-                parent_goal_id, parent_task_id, root_goal_id, depth
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                parent_goal_id, parent_task_id, root_goal_id, depth, owns_room
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
             params![
                 goal.id,
                 goal.title,
@@ -444,6 +482,7 @@ impl FlockStore {
                 goal.parent_task_id,
                 goal.root_goal_id,
                 goal.depth as i64,
+                new_room.is_some(),
             ],
         )
         .map_err(|e| FlockError::Storage(e.to_string()))?;
@@ -2098,6 +2137,12 @@ impl FlockStore {
             )));
         }
 
+        // Detach a pre-existing conversation before dedicated-room cleanup.
+        tx.execute(
+            "UPDATE rooms SET goal_id = NULL WHERE id = ?1 AND goal_id = ?2
+             AND EXISTS (SELECT 1 FROM goals WHERE id = ?2 AND owns_room = 0)",
+            params![goal.room_id, goal_id],
+        ).map_err(|e| FlockError::Storage(e.to_string()))?;
         tx.execute("DELETE FROM federation_goal_links WHERE local_goal_id = ?1", params![goal_id])
             .map_err(|e| FlockError::Storage(e.to_string()))?;
         tx.execute("DELETE FROM goal_locks WHERE goal_id = ?1", params![goal_id])
@@ -2654,6 +2699,39 @@ mod tests {
             .approve_goal_without_verify("g-skip", now + 20)
             .unwrap_err();
         assert!(matches!(err, FlockError::InvalidRequest(_)));
+    }
+
+    #[test]
+    fn room_goal_preserves_conversation_and_rejects_duplicate_or_non_member() {
+        let store = FlockStore::open_in_memory().unwrap();
+        let room = store.create_room(Some("Planning"), &["codex".into()], Some("/repo"), None).unwrap();
+        let message = flock_core::ChatMessage {
+            id: "previous".into(), room_id: room.id.clone(), from_peer: "human".into(),
+            content: "Keep this history".into(), created_at: now_unix_ms(), from_session: None,
+            reply_to: None, hop_count: 0, attachments: vec![], token_usage: None,
+        };
+        store.insert_message(&message).unwrap();
+        let (_, goal, tasks, event) = sample_goal_and_tasks(
+            "attached", &room.id, "/repo", vec![("a", "codex", vec![], None)],
+        );
+        let mut invalid = tasks.clone();
+        invalid[0].assignee_peer = "other".into();
+        assert!(store.create_goal_in_room(&goal, &invalid, &event).is_err());
+        store.create_goal_in_room(&goal, &tasks, &event).unwrap();
+        let (_, other, more, next) = sample_goal_and_tasks(
+            "other", &room.id, "/repo", vec![("b", "codex", vec![], None)],
+        );
+        assert!(store.create_goal_in_room(&other, &more, &next).is_err());
+        assert_eq!(store.get_room(&room.id).unwrap().unwrap().goal_id, Some(goal.id.clone()));
+        store.cancel_goal(&goal.id, None, now_unix_ms()).unwrap();
+        store.delete_goal(&goal.id).unwrap();
+        let retained = store.get_room(&room.id).unwrap().unwrap();
+        assert_eq!(retained.goal_id, None);
+        assert_eq!(retained.members, room.members);
+        assert_eq!(retained.title, room.title);
+        assert_eq!(retained.default_cwd, room.default_cwd);
+        assert_eq!(store.list_room_messages(&room.id, 10).unwrap(), vec![message]);
+        store.create_goal_in_room(&other, &more, &next).unwrap();
     }
 
     #[test]

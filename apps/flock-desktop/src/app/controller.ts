@@ -8,7 +8,7 @@ import type { Navigate, RouteTarget } from "../contracts/desktop";
 import { createResourceStore, subscribeWs, type Resource } from "../runtime";
 import { rows } from "../runtime/decode";
 import { bindNavigation, getScopeId, subscribeScope } from "../runtime/scope";
-import { createGoalSync } from "../goalSync";
+import { createGoalSync, validGoalDetail } from "../goalSync";
 import { createCommandLogQueue } from "../runtime/commandLogs";
 import { reportFailure } from "../runtime/diagnostics";
 import { useHubEvents } from "./useHubEvents";
@@ -1211,6 +1211,18 @@ export function useDesktopController(scopeId: number) {
     if (!signal?.aborted) recordRuns(id, runs);
   }, [recordRuns]);
 
+  const handleCreateRoomGoal = async (id: string, body: Parameters<typeof api.createGoal>[0]) => {
+    const created = await api.createRoomGoal(id, body);
+    if (!validGoalDetail(created) || created.goal.room_id !== id) {
+      throw new Error("Room goal creation was not confirmed");
+    }
+    if (scopeId !== getScopeId()) return;
+    applyGoalUpdate(created);
+    refreshInFlightRef.current?.rooms.set(id, "replace");
+    setRooms(prev => prev.map(room => room.id === id && !room.goal_id
+      ? { ...room, goal_id: created.goal.id } : room));
+  };
+
   const handleCreateGoal = async (body: Parameters<typeof api.createGoal>[0]) => {
     const created = await api.createGoal(body);
     if (scopeId === getScopeId()) applyGoalUpdate(created);
@@ -1440,7 +1452,7 @@ export function useDesktopController(scopeId: number) {
     handleUpdateRoom, handleDeleteRoom, handleCreateRoom, handleSendRoomMessage,
     handleResolveApproval,
     handleCreateWorktree, handleSavePeer, handleDeletePeer,
-    goals, selectedGoalId, handleCreateGoal, handleControlGoal, handleDeleteGoal,
+    goals, selectedGoalId, handleCreateGoal, handleCreateRoomGoal, handleControlGoal, handleDeleteGoal,
     schedules, schedulesLoading, schedulesError, selectedScheduleId, scheduleRunsById, enabledSchedulesCount,
     refreshSchedules, handleCreateSchedule, handleUpdateSchedule, handleDeleteSchedule,
     handleToggleScheduleEnabled, handleRunScheduleNow, handleLoadScheduleRuns,

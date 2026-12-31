@@ -83,6 +83,7 @@ export function NewRoomDialogV2({
   const [worktreeName, setWorktreeName] = useState("");
   const [branch, setBranch] = useState("");
   const [repoRoot, setRepoRoot] = useState("");
+  const [destination, setDestination] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
   const [peerWorkspacesById, setPeerWorkspacesById] = useState<Record<string, string[]>>({});
@@ -169,6 +170,7 @@ export function NewRoomDialogV2({
   const canCreate = selectedPeers.length > 0 && !blocked && !worktreeInvalid && !submittingNow;
   const blockedHint = (modMsg as typeof modMsg & { worktreeBlocked?: string }).worktreeBlocked;
   const displayError = blocked ? blockedHint ?? modMsg.gatingWorktreeHint : localError ?? error;
+  const accessDenied = worktreeEnabled && displayError?.includes("(os error 5)");
 
   function togglePeer(peerId: string) {
     setLocalError(null);
@@ -194,6 +196,7 @@ export function NewRoomDialogV2({
     setWorktreeName("");
     setBranch("");
     setRepoRoot("");
+    setDestination("");
     setLocalError(null);
   }
 
@@ -205,6 +208,12 @@ export function NewRoomDialogV2({
     }
     if (worktreeInvalid) {
       setLocalError(messages.worktreeNameRequired);
+      return;
+    }
+    const path = destination.trim();
+    const normalized = path.replaceAll("\\", "/");
+    if (worktreeEnabled && path && !normalized.startsWith("/") && !/^[a-z]:[/]/i.test(normalized)) {
+      setLocalError(messages.worktreeAbsolutePath);
       return;
     }
     setSubmitting(true);
@@ -219,6 +228,7 @@ export function NewRoomDialogV2({
           ? {
               worktree: {
                 name: worktreeName.trim(),
+                ...(path ? { path } : {}),
                 ...(branch.trim() ? { branch: branch.trim() } : {}),
                 ...(repoRoot.trim() ? { repo_root: repoRoot.trim() } : {}),
                 no_artifacts: !reuseArtifacts,
@@ -243,7 +253,7 @@ export function NewRoomDialogV2({
         onOpenChange(next);
       }}
     >
-      <DialogContent className="max-w-lg rounded-2xl border border-[var(--separator)] bg-[var(--overlay)] p-6 shadow-[var(--overlay-shadow)]">
+      <DialogContent className="flex max-h-[92vh] max-w-lg flex-col overflow-hidden rounded-2xl border border-[var(--separator)] bg-[var(--overlay)] p-6 shadow-[var(--overlay-shadow)]">
         <DialogHeader>
           <DialogTitle className="text-base font-semibold">{messages.newRoom}</DialogTitle>
           <DialogDescription className="text-xs text-muted-foreground">
@@ -251,7 +261,7 @@ export function NewRoomDialogV2({
           </DialogDescription>
         </DialogHeader>
 
-        <div className="flex flex-col gap-4 py-1">
+        <div className="flex min-h-0 flex-col gap-4 overflow-y-auto px-1 py-1 [&>*]:shrink-0">
           {/* Room Title */}
           <div className="flex flex-col gap-1.5">
             <label htmlFor={fieldId("title")} className="text-xs font-medium text-foreground">
@@ -490,6 +500,14 @@ export function NewRoomDialogV2({
                       className="h-8 font-mono text-xs"
                     />
                   </div>
+                  <div className="flex flex-col gap-1 sm:col-span-2">
+                    <label htmlFor={fieldId("destination")} className="text-xs font-medium text-foreground">
+                      {messages.worktreeDestination}
+                    </label>
+                    <Input id={fieldId("destination")} value={destination}
+                      onChange={event => setDestination(event.currentTarget.value)}
+                      disabled={submittingNow} className="h-8 font-mono text-xs" />
+                  </div>
                   <div className="flex items-start justify-between gap-3 rounded-lg bg-secondary/30 px-2.5 py-2 sm:col-span-2">
                     <div className="flex min-w-0 flex-col gap-0.5">
                       <label htmlFor={fieldId("reuse-artifacts")} className="text-xs font-medium text-foreground">
@@ -548,14 +566,17 @@ export function NewRoomDialogV2({
             />
           </div>
 
+        </div>
           {displayError && (
-            <div role="alert" className="rounded-lg bg-destructive/10 px-3 py-2 text-xs text-destructive">
-              {displayError}
+            <div role="alert" className="max-h-[18vh] shrink-0 overflow-auto break-words rounded-lg bg-destructive/10 px-3 py-2 text-xs text-destructive">
+              {accessDenied ? messages.worktreeAccessDenied : displayError}
+              {accessDenied && <details className="mt-1 break-words">
+                <summary className="cursor-pointer">{locale === "zh" ? "错误详情" : "Error details"}</summary>
+                {displayError}
+              </details>}
             </div>
           )}
-        </div>
-
-        <DialogFooter className="gap-2">
+        <DialogFooter className="shrink-0 gap-2">
           <HeroButton
             type="button"
             variant="ghost"

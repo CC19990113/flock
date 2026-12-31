@@ -399,6 +399,7 @@ pub fn build_router(state: Arc<HubState>) -> Router {
             "/api/v1/rooms/{id}",
             patch(routes::update_room).delete(routes::delete_room),
         )
+        .route("/api/v1/rooms/{id}/goals", post(routes::create_room_goal))
         .route(
             "/api/v1/approvals/{id}/resolve",
             post(routes::resolve_approval),

@@ -1,3 +1,4 @@
+import { toast } from "sonner";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   CalendarClock,
@@ -46,7 +47,7 @@ import type {
 import { getSidebarMessages } from "../sidebar/messages";
 import type { RoomStatusInfo } from "../sidebar/model";
 import { RoomStatusDot, getStatusLabel } from "../sidebar/RoomStatusDot";
-import { RoomParticipantsDialog } from "./RoomParticipantsDialog";
+import { ConfirmRemoval, RoomParticipantsDialog } from "./RoomParticipantsDialog";
 import { getOverviewMessages } from "./messages";
 
 export interface OverviewRoomUsage {
@@ -119,6 +120,7 @@ export interface RoomOverviewCardProps {
   onUpdateRoom: (roomId: string, patch: OverviewRoomPatch) => Promise<void>;
   onDeleteRoom?: (roomId: string) => Promise<void>;
   onOpenGoal?: (goalId: string) => void;
+  onCreateRoomGoal?: (room: Room) => void;
   onScheduleFromRoom?: (room: Room) => void;
   onArchived?: () => void;
   onClose: () => void;
@@ -139,6 +141,7 @@ export function RoomOverviewCard({
   disabled = false,
   onUpdateRoom,
   onOpenGoal,
+  onCreateRoomGoal,
   onScheduleFromRoom,
   onClose,
   className,
@@ -149,6 +152,7 @@ export function RoomOverviewCard({
   const [copied, setCopied] = useState(false);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
+  const [removePeer, setRemovePeer] = useState<string | null>(null);
   const [participantsDialogOpen, setParticipantsDialogOpen] = useState(false);
   const [optimisticOptIn, setOptimisticOptIn] = useState<string[] | null>(null);
   const [confirmState, setConfirmState] = useState<
@@ -170,6 +174,7 @@ export function RoomOverviewCard({
 
   useEffect(() => {
     setOptimisticOptIn(null);
+    setRemovePeer(null);
     setParticipantsDialogOpen(false);
     setNotice("");
     setError("");
@@ -219,13 +224,13 @@ export function RoomOverviewCard({
     if (!mountedRef.current) return;
     if (ok) {
       setCopied(true);
-      setNotice(labels.copiedRoomId);
+      toast.success(labels.copiedRoomId, { id: "room-id-copied", duration: 1800 });
       if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
       copyTimerRef.current = window.setTimeout(() => {
         if (mountedRef.current) setCopied(false);
       }, 1800);
     } else {
-      setError(labels.copyFailed);
+      toast.error(labels.copyFailed, { id: "room-id-copied" });
     }
   };
 
@@ -652,18 +657,7 @@ export function RoomOverviewCard({
                           size="icon"
                           aria-label={`${labels.removeParticipant} @${peerId}`}
                           disabled={disabled || busy || isLast}
-                          onClick={() => {
-                            if (!isLast) {
-                              const nextMembers = members.filter((id) => id !== peerId);
-                              const patch: OverviewRoomPatch = { members: nextMembers };
-                              if (room.peer_models && peerId in room.peer_models) {
-                                const nextModels = { ...room.peer_models };
-                                delete nextModels[peerId];
-                                patch.peer_models = nextModels;
-                              }
-                              void applyPatch(patch);
-                            }
-                          }}
+                          onClick={() => setRemovePeer(peerId)}
                           className="h-6 w-6 shrink-0 rounded-md text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
                         >
                           <UserMinus className="h-3.5 w-3.5" aria-hidden="true" />
@@ -771,6 +765,15 @@ export function RoomOverviewCard({
               </>
             )}
 
+            {onCreateRoomGoal && !room.goal_id && !room.archived && (
+              <HeroButton type="button" variant="outline" size="sm" fullWidth
+                isDisabled={disabled || busy || !members.length}
+                onPress={() => onCreateRoomGoal(room)} className="h-8 gap-1.5 rounded-xl text-xs">
+                <Target className="size-3.5 text-primary" aria-hidden />
+                {locale === "zh-CN" ? "新建 Goal DAG" : "Create Goal DAG"}
+              </HeroButton>
+            )}
+
             {/* Linked Goal */}
             {goal && (
               <>
@@ -854,6 +857,18 @@ export function RoomOverviewCard({
         disabled={disabled}
         onSave={handleSaveParticipants}
       />
+
+      {removePeer && members.includes(removePeer) && members.length > 1 && (
+        <ConfirmRemoval members={[removePeer]} labels={labels} onCancel={() => setRemovePeer(null)}
+          onConfirm={() => {
+            const patch: OverviewRoomPatch = { members: members.filter(id => id !== removePeer) };
+            if (removePeer in peerModels) {
+              patch.peer_models = { ...peerModels };
+              delete patch.peer_models[removePeer];
+            }
+            void applyPatch(patch);
+          }} />
+      )}
 
       {/* Cloud opt-in confirmation dialog */}
       <AlertDialog

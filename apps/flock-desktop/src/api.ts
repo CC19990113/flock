@@ -1028,6 +1028,11 @@ export const api = {
       `/api/v1/goals/${encodeURIComponent(id)}/events${qs ? `?${qs}` : ""}`
     );
   },
+  createRoomGoal: (roomId: string, body: CreateGoalRequest) =>
+    request<GoalDetail>("/api/v1/rooms/" + encodeURIComponent(roomId) + "/goals", {
+      method: "POST",
+      body: JSON.stringify({ ...body, from_peer: "human" }),
+    }),
   createGoal: (body: CreateGoalRequest) =>
     request<GoalDetail>("/api/v1/goals", {
       method: "POST",

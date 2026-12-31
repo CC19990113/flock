@@ -26,12 +26,14 @@ export function expandDefaults(source: string): string {
 }
 
 export function desktopStyles(): Plugin {
-  const entry = resolve(__dirname, "src/styles.css");
+  // Vite uses forward slashes even when node:path resolves a Windows path.
+  const normalize = (path: string) => path.replaceAll("\\", "/");
+  const entry = normalize(resolve(__dirname, "src/styles.css"));
   return {
     name: "flock-desktop-styles",
     enforce: "pre",
     transform(source, id) {
-      if (id.split("?")[0] !== entry) return;
+      if (normalize(id.split("?")[0]) !== entry) return;
       // Tailwind resolves nested imports itself. Expand our five local sheets
       // before its transform so dev and optimized builds see identical CSS.
       return source.replace(/@import "(\.\/styles\/\w+\.css)"(?: layer\((\w+)\))?;/g, (_, path, layer) => {
