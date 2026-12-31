@@ -24,6 +24,7 @@ pub mod stdio_cmd;
 pub mod web_ui;
 pub mod webhook;
 pub mod workspace_sync;
+mod worktree_conflicts;
 pub mod worktrees;
 pub mod ws;
 
@@ -371,6 +372,10 @@ pub fn build_router(state: Arc<HubState>) -> Router {
             axum::routing::delete(worktrees::delete_worktree_route),
         )
         .route("/api/v1/worktrees/gc", post(worktrees::gc_worktrees_route))
+        .route(
+            "/api/v1/worktrees/conflicts",
+            post(worktree_conflicts::route).layer(axum::extract::DefaultBodyLimit::max(2048)),
+        )
         .route_layer(middleware::from_fn(require_peer_or_admin_middleware))
         .with_state(Arc::clone(&state));
 
