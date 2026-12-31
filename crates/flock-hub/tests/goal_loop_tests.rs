@@ -64,17 +64,18 @@ mod dispatch {
         SessionRef, SessionStrategy,
     };
     use flock_hub::goal::{on_session_turn_completed, spawn_goal_worker};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
     use tokio::{
         sync::{mpsc, oneshot},
         time::timeout,
     };
 
-    struct Turn {
+    pub(super) struct Turn {
         request: AdapterDispatchRequest,
-        exit: oneshot::Sender<(&'static str, &'static str)>,
+        pub(super) exit: oneshot::Sender<(&'static str, &'static str)>,
     }
-    struct ControlledAdapter(HarnessKind, mpsc::UnboundedSender<Turn>);
+    struct ControlledAdapter(HarnessKind, mpsc::UnboundedSender<Turn>, Arc<AtomicBool>);
     #[async_trait::async_trait]
     impl HarnessRuntimeAdapter for ControlledAdapter {
         fn kind(&self) -> HarnessKind {
@@ -113,6 +114,10 @@ mod dispatch {
         async fn is_session_idle(&self, _: &PeerProfile, _: &str) -> Result<bool> {
             Ok(true)
         }
+        async fn cancel_session(&self, _: &PeerProfile, _: &str) -> Result<()> {
+            self.2.store(true, Ordering::Relaxed);
+            Ok(())
+        }
         async fn dispatch(
             &self,
             request: AdapterDispatchRequest,
@@ -133,26 +138,33 @@ mod dispatch {
         }
     }
 
-    struct Worker(Fixture, mpsc::UnboundedReceiver<Turn>);
+    pub(super) fn install_adapters(
+        f: &mut Fixture,
+    ) -> (mpsc::UnboundedReceiver<Turn>, Arc<AtomicBool>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let state = Arc::get_mut(&mut f.state).unwrap();
+        for kind in [
+            HarnessKind::Claude,
+            HarnessKind::ChatGpt,
+            HarnessKind::DshDesktop,
+        ] {
+            state.runtime_adapters.insert(
+                kind,
+                Arc::new(ControlledAdapter(kind, tx.clone(), cancelled.clone())),
+            );
+        }
+        state.gui_turn_settle_ms.store(20, Ordering::Relaxed);
+        (rx, cancelled)
+    }
+
+    struct Worker(Fixture, mpsc::UnboundedReceiver<Turn>, Arc<AtomicBool>);
     impl Worker {
         fn start() -> Self {
             let mut f = Fixture::new();
-            let (tx, rx) = mpsc::unbounded_channel();
-            let state = Arc::get_mut(&mut f.state).unwrap();
-            for kind in [
-                HarnessKind::Claude,
-                HarnessKind::ChatGpt,
-                HarnessKind::DshDesktop,
-            ] {
-                state
-                    .runtime_adapters
-                    .insert(kind, Arc::new(ControlledAdapter(kind, tx.clone())));
-            }
-            state
-                .gui_turn_settle_ms
-                .store(20, std::sync::atomic::Ordering::Relaxed);
+            let (rx, cancelled) = install_adapters(&mut f);
             spawn_goal_worker(f.state.clone());
-            Self(f, rx)
+            Self(f, rx, cancelled)
         }
         async fn next(&mut self) -> Turn {
             timeout(Duration::from_secs(3), self.1.recv())
@@ -196,6 +208,102 @@ mod dispatch {
     }
 
     #[tokio::test]
+    async fn settling_never_cancels_a_live_worker() {
+        let mut w = Worker::start();
+        let goal = w.0.create(json!({"enabled":true}), None).await;
+        let id = &goal.tasks[0].id;
+        let first = w.next().await;
+        let receipt = w.0.report(&w.task(id), json!({
+            "status":"continue", "handoff":"check parser", "session_id":"one"
+        })).await;
+        let reported = &receipt.tasks[0];
+        let mut run = reported.loop_state.clone().unwrap();
+        run.reported_at = Some(now_unix_ms() - 11_000);
+        w.0.state.store.set_loop_phase(reported, &run, now_unix_ms()).unwrap();
+
+        // A dispatch in another workspace proves that the watchdog swept the receipt.
+        let other = Fixture { state: w.0.state.clone(), dir: tempfile::tempdir().unwrap() };
+        other.create(Value::Null, None).await;
+        let _other_turn = w.next().await;
+        assert!(!w.2.load(Ordering::Relaxed));
+        assert!(!first.exit.is_closed());
+        assert_eq!(w.task(id).attempt, 1);
+    }
+
+    #[tokio::test]
+    async fn blocked_handoff_waits_for_cli_exit_and_resumes_once() {
+        let mut w = Worker::start();
+        let goal = w.0.create(json!({"enabled":true}), None).await;
+        let id = &goal.tasks[0].id;
+        let first = w.next().await;
+        let task = w.task(id);
+        let payload = json!({"status":"continue","handoff":"resume parser","session_id":"one"});
+        let receipt = w.0.report(&task, payload.clone()).await;
+        let reported = &receipt.tasks[0];
+        let mut run = reported.loop_state.clone().unwrap();
+        run.reported_at = Some(now_unix_ms() - 20_000);
+        let store = &w.0.state.store;
+        let lock = store.find_held_lock_by_task(id).unwrap().unwrap();
+        store.set_loop_phase(reported, &run, now_unix_ms()).unwrap();
+        w.0.state.goal_notify.notify_one();
+        let blocked = w.until(id, |t| t.status == GoalTaskStatus::NeedsReview).await;
+        assert_eq!(blocked.loop_state.unwrap().stop_reason.as_deref(), Some("shutdown_unconfirmed"));
+        assert!(!first.exit.is_closed());
+        assert!(!w.2.load(Ordering::Relaxed));
+        assert_eq!(store.find_held_lock_by_task(id).unwrap().as_ref(), Some(&lock));
+        assert!(store.retry_task_with_guidance(&task.goal_id, id, now_unix_ms(), true, None).is_err());
+        for action in ["retry", "approve"] {
+            assert!(flock_hub::goal::handle_goal_control(
+                &w.0.state, &CallerIdentity::Human, &task.goal_id,
+                serde_json::from_value(json!({"action":action, "task_id":id})).unwrap(),
+            ).await.is_err());
+            assert!(!first.exit.is_closed());
+        }
+        assert!(handle_task_report(
+            &w.0.state, &CallerIdentity::Peer(task.assignee_peer),
+            id, serde_json::from_value(payload).unwrap(),
+        ).await.is_err());
+        flock_hub::goal::handle_task_turn_finished(&w.0.state, id, "premature").await;
+        assert_eq!(w.task(id).status, GoalTaskStatus::NeedsReview);
+        assert!(w.1.try_recv().is_err());
+
+        first.exit.send(("cli", "one")).unwrap();
+        let second = w.next().await;
+        assert!(second.request.messages[0].content.contains("resume parser"));
+        flock_hub::goal::handle_task_turn_finished(&w.0.state, id, "old").await;
+        let resumed = w.task(id);
+        assert_eq!(resumed.attempt, 2);
+        assert_eq!(resumed.loop_state.unwrap().completed_rounds, 1);
+        assert_eq!(w.0.state.store.find_held_lock_by_task(id).unwrap(), Some(lock));
+        assert!(w.1.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn blocked_gui_needs_a_bound_idle_exit_even_after_restart() {
+        let mut w = Worker::start();
+        let goal = w.0.create(json!({"enabled":true}), None).await;
+        let id = &goal.tasks[0].id;
+        w.next().await.exit.send(("gui", "one")).unwrap();
+        let task = w.until(id, |t| t.delivery_id.is_some()).await;
+        w.0.report(&task, json!({"status":"done","session_id":"one"})).await;
+        let store = &w.0.state.store;
+        store.reconcile_running_tasks_on_boot(now_unix_ms()).unwrap();
+        let event = || on_session_turn_completed(
+            w.0.state.clone(), &task.assignee_peer, "one", Some(&goal.goal.room_id), ""
+        );
+        w.session(&task.assignee_peer, "one", RunState::Busy);
+        event().await;
+        assert_eq!(w.task(id).status, GoalTaskStatus::NeedsReview);
+        assert!(store.find_held_lock_by_task(id).unwrap().is_some());
+        w.session(&task.assignee_peer, "one", RunState::Idle);
+        tokio::join!(event(), event());
+        let done = w.task(id);
+        assert_eq!(done.status, GoalTaskStatus::Done);
+        assert_eq!(done.loop_state.unwrap().completed_rounds, 1);
+        assert!(store.find_held_lock_by_task(id).unwrap().is_none());
+    }
+
+    #[tokio::test]
     async fn dispatch_failure_after_receipt_does_not_spend_a_round() {
         let mut w = Worker::start();
         let created =
@@ -205,12 +313,17 @@ mod dispatch {
         let turn = w.next().await;
         w.0.report(&w.task(id), json!({"status":"done"})).await;
         drop(turn.exit);
-        let failed = w.until(id, |t| t.status == GoalTaskStatus::Failed).await;
+        let failed = w.until(id, |t| t.status != GoalTaskStatus::Running).await;
+        assert!(w.0.state.store.find_held_lock_by_task(id).unwrap().is_some());
+        assert_eq!(failed.status, GoalTaskStatus::NeedsReview);
         let run = failed.loop_state.unwrap();
+        assert_eq!(run.stop_reason.as_deref(), Some("shutdown_unconfirmed"));
         assert_eq!((run.completed_rounds, run.stagnant_cycles), (0, 0));
         assert!(run.trajectory.is_empty());
         assert!(!w.0.dir.path().join("unexpected").exists());
         assert!(w.1.try_recv().is_err());
+        w.0.state.store.reconcile_running_tasks_on_boot(now_unix_ms()).unwrap();
+        assert!(w.0.state.store.find_held_lock_by_task(id).unwrap().is_some());
     }
 
     #[tokio::test]
@@ -369,6 +482,20 @@ mod dispatch {
     }
 
     #[tokio::test]
+    async fn failed_report_cannot_release_a_live_writer() {
+        let mut w = Worker::start();
+        let goal = w.0.create(json!({"enabled":true}), None).await;
+        let id = &goal.tasks[0].id;
+        let first = w.next().await;
+        w.0.report(&w.task(id), json!({"status":"failed","summary":"blocked"})).await;
+        assert!(w.0.state.store.find_held_lock_by_task(id).unwrap().is_some());
+        first.exit.send(("cli", "one")).unwrap();
+        let failed = w.until(id, |t| t.status == GoalTaskStatus::Failed).await;
+        assert_eq!(failed.loop_state.unwrap().completed_rounds, 0);
+        assert!(w.0.state.store.find_held_lock_by_task(id).unwrap().is_none());
+    }
+
+    #[tokio::test]
     async fn answer_resumes_same_session_and_round() {
         let mut w = Worker::start();
         let created =
@@ -381,7 +508,11 @@ mod dispatch {
             json!({"status":"needs_input","question":"where?"}),
         )
         .await;
+        assert!(w.0.state.store.find_held_lock_by_task(id).unwrap().is_some());
         first.exit.send(("cli", "ask")).unwrap();
+        let blocked = w.until(id, |t| t.status == GoalTaskStatus::NeedsInput).await;
+        assert_eq!(blocked.question.as_deref(), Some("where?"));
+        assert!(w.0.state.store.find_held_lock_by_task(id).unwrap().is_none());
         flock_hub::goal::handle_goal_control(
             &w.0.state,
             &CallerIdentity::Human,
@@ -443,6 +574,24 @@ mod dispatch {
         w.0.report(&t, json!({"status":"done"})).await;
         assert_eq!(w.task(id).status, GoalTaskStatus::Done);
         first.exit.send(("cli", "single")).unwrap();
+    }
+
+    #[tokio::test]
+    async fn explicit_cancel_still_reaches_the_adapter() {
+        let mut w = Worker::start();
+        let goal = w.0.create(json!({"enabled":true}), None).await;
+        let id = &goal.tasks[0].id;
+        w.next().await.exit.send(("gui", "one")).unwrap();
+        let task = w.until(id, |t| t.delivery_id.is_some()).await;
+        w.session(&task.assignee_peer, "one", RunState::Idle);
+        w.0.report(&task, json!({"status":"done"})).await;
+        flock_hub::goal::handle_goal_control(
+            &w.0.state, &CallerIdentity::Human, &task.goal_id,
+            serde_json::from_value(json!({"action":"cancel"})).unwrap(),
+        ).await.unwrap();
+        assert!(w.2.load(Ordering::Relaxed));
+        assert_eq!(w.task(id).status, GoalTaskStatus::Cancelled);
+        assert!(w.0.state.store.find_held_lock_by_task(id).unwrap().is_none());
     }
 
     #[tokio::test]
@@ -642,6 +791,69 @@ async fn restart_does_not_replay_persisted_receipt_or_lose_lock() {
     let expired = store.get_goal_task(&t.id).unwrap().unwrap();
     assert_eq!(expired.status, GoalTaskStatus::NeedsReview);
     assert_eq!(expired.loop_state.unwrap().completed_rounds, 0);
+    assert!(store.find_held_lock_by_task(&t.id).unwrap().is_some());
+}
+
+#[tokio::test]
+async fn boot_and_grace_do_not_release_a_loop_without_exit() {
+    for reported in [true, false] {
+        let f = Fixture::new();
+        f.create(json!({"enabled":true}), None).await;
+        let task = f.claim();
+        let id = &task.id;
+        let store = &f.state.store;
+        let lock = store.find_held_lock_by_task(id).unwrap().unwrap();
+        let payload = json!({"status":"continue","handoff":"check parser"});
+        if reported {
+            f.report(&task, payload.clone()).await;
+        }
+        f.create(Value::Null, None).await;
+        let now = now_unix_ms();
+        let reconciled = store.reconcile_running_tasks_on_boot(now).unwrap();
+        assert_eq!(reconciled.len(), 1);
+        let blocked = store.get_goal_task(id).unwrap().unwrap();
+        assert_eq!(blocked.status, GoalTaskStatus::NeedsReview);
+        assert_eq!(store.find_held_lock_by_task(id).unwrap().as_ref(), Some(&lock));
+        store.release_unconfirmed_task_lock(&blocked, now + 90_000).unwrap();
+        assert!(store.reconcile_running_tasks_on_boot(now + 90_001).unwrap().is_empty());
+        assert!(store.claim_next_ready_tasks(now + 90_002, 4).unwrap().is_empty());
+        assert!(handle_task_report(
+            &f.state, &CallerIdentity::Peer(task.assignee_peer), id,
+            serde_json::from_value(payload).unwrap()
+        ).await.is_err());
+        assert_eq!(store.get_goal_task(id).unwrap().unwrap(), blocked);
+
+        flock_hub::goal::handle_task_turn_finished(&f.state, id, "").await;
+        flock_hub::goal::handle_task_turn_finished(&f.state, id, "duplicate").await;
+        let after = store.get_goal_task(id).unwrap().unwrap();
+        if reported {
+            assert_eq!(after.attempt, 2);
+            let run = after.loop_state.unwrap();
+            assert_eq!(run.completed_rounds, 1);
+            assert_eq!(run.handoff.as_deref(), Some("check parser"));
+            assert_eq!(store.find_held_lock_by_task(id).unwrap(), Some(lock));
+        } else {
+            assert_eq!(after.status, GoalTaskStatus::NeedsReview);
+            assert_eq!(after.loop_state.unwrap().completed_rounds, 0);
+            assert!(store.find_held_lock_by_task(id).unwrap().is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn duplicate_worker_exit_cannot_unlock_an_interrupted_verifier() {
+    let f = Fixture::new();
+    f.create(json!({"enabled":true}), Some("touch unexpected")).await;
+    let task = f.claim();
+    let detail = f.report(&task, json!({"status":"done"})).await;
+    let mut run = detail.tasks[0].loop_state.clone().unwrap();
+    run.phase = flock_core::GoalLoopPhase::Verifying;
+    let store = &f.state.store;
+    store.set_loop_phase(&detail.tasks[0], &run, now_unix_ms()).unwrap();
+    store.reconcile_running_tasks_on_boot(now_unix_ms()).unwrap();
+    flock_hub::goal::handle_task_turn_finished(&f.state, &task.id, "duplicate").await;
+    assert!(store.find_held_lock_by_task(&task.id).unwrap().is_some());
+    assert!(!f.dir.path().join("unexpected").exists());
 }
 
 #[tokio::test]
@@ -965,6 +1177,40 @@ async fn projected_conflict_blocks_verification_and_stale_retry() {
 }
 
 #[tokio::test]
+async fn remote_restart_waits_for_matching_exit_then_final_result() {
+    let f = remote_fixture();
+    f.create(json!({"enabled":true}), None).await;
+    let task = f.claim();
+    let id = format!("{}-attempt-1-loop", task.id);
+    let store = &f.state.store;
+    store.record_attempt_binding(&task.id, Some(1), None, None, Some(&id)).unwrap();
+    let callback = |packet: Value| flock_hub::goal::handle_remote_task_report(
+        &f.state, &id, GoalTaskStatus::Done, None, None, Some(packet.to_string()), None,
+    );
+    let report = json!({"phase":"reported","report":{"status":"done"}});
+    callback(report.clone()).await.unwrap();
+    store.reconcile_running_tasks_on_boot(now_unix_ms()).unwrap();
+    let current = || store.get_goal_task(&task.id).unwrap().unwrap();
+    let blocked = current();
+    callback(report).await.unwrap();
+    callback(json!({"phase":"finished"})).await.unwrap();
+    assert_eq!(current(), blocked);
+    callback(json!({"phase":"exited"})).await.unwrap();
+    callback(json!({"phase":"exited"})).await.unwrap();
+    assert_eq!(current().loop_state.unwrap().phase, flock_core::GoalLoopPhase::AwaitingWorker);
+    store.reconcile_running_tasks_on_boot(now_unix_ms()).unwrap();
+    flock_hub::goal::handle_remote_task_turn_finished(
+        &f.state, &id, None, None, Some("duplicate turn end"),
+    ).await;
+    assert!(store.find_held_lock_by_task(&task.id).unwrap().is_some());
+    callback(json!({"phase":"finished"})).await.unwrap();
+    callback(json!({"phase":"finished"})).await.unwrap();
+    assert_eq!(current().status, GoalTaskStatus::Done);
+    assert_eq!(current().loop_state.unwrap().completed_rounds, 1);
+    assert!(store.find_held_lock_by_task(&task.id).unwrap().is_none());
+}
+
+#[tokio::test]
 async fn stale_remote_receipts_and_exits_cannot_settle_the_next_dispatch() {
     let f = remote_fixture();
     f.create(json!({"enabled":true}), None).await;
@@ -1104,6 +1350,7 @@ async fn expired_lease_and_answer_do_not_spend_rounds() {
         json!({"status":"needs_input","question":"Which path?"}),
     )
     .await;
+    flock_hub::goal::handle_task_turn_finished(&f.state, &first.id, "").await;
     let (_, answer, now) = f
         .state
         .store
@@ -1117,6 +1364,10 @@ async fn expired_lease_and_answer_do_not_spend_rounds() {
         .expire_stale_leases(answer.lease_expires_at.unwrap() + 1)
         .unwrap();
     assert_eq!(expired.len(), 1);
+    assert!(f.state.store.retry_task(&first.goal_id, &first.id, now_unix_ms()).is_err());
+    flock_hub::goal::handle_task_turn_finished(
+        &f.state, &format!("{}-attempt-2", first.id), ""
+    ).await;
     let detail = f
         .state
         .store
@@ -1131,7 +1382,8 @@ async fn expired_lease_and_answer_do_not_spend_rounds() {
 
 #[tokio::test]
 async fn failed_check_hands_off_output_then_retry_extends_budget_with_audit() {
-    let f = Fixture::new();
+    let mut f = Fixture::new();
+    let (mut turns, _) = dispatch::install_adapters(&mut f);
     f.create(
         json!({"enabled":true,"max_rounds":2}),
         Some("echo broken >&2; exit 1"),
@@ -1146,6 +1398,8 @@ async fn failed_check_hands_off_output_then_retry_extends_budget_with_audit() {
     assert_eq!(next.attempt, 2);
     assert!(next.verify_output.unwrap().contains("broken"));
     let handle = format!("{}-attempt-2", t.id);
+    let second = tokio::time::timeout(std::time::Duration::from_secs(3), turns.recv())
+        .await.unwrap().unwrap();
     handle_task_report(
         &f.state,
         &CallerIdentity::Peer(t.assignee_peer.clone()),
@@ -1154,7 +1408,12 @@ async fn failed_check_hands_off_output_then_retry_extends_budget_with_audit() {
     )
     .await
     .unwrap();
-    flock_hub::goal::handle_task_turn_finished(&f.state, &handle, "").await;
+    second.exit.send(("cli", "second")).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while f.state.store.get_goal_task(&t.id).unwrap().unwrap().status == GoalTaskStatus::Running {
+            tokio::task::yield_now().await;
+        }
+    }).await.unwrap();
     assert!(
         f.state
             .store
