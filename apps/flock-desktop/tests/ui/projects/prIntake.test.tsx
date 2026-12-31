@@ -20,7 +20,7 @@ const saved: Board = {
 function page(api: PullApi, target?: {root:string;repo:string;number:number}): ProjectsPageProps {
   return { locale: "en", online: true, sleeping: false, failedReads: [], rooms: [], goals: [], peers: [], sessions: [],
     listWorktrees: async () => [tree("one"), tree("other", "/other")], refreshAll: async () => {},
-    extensions: { initialRoot: target?.root,
+    extensions: { initialRoot: target?.root, initialPanel: target ? "pulls" : undefined,
       renderPullRequests: context => <PullRequests key={context.project.repoRoot} {...context} api={api} target={target} /> },
   };
 }
@@ -31,6 +31,7 @@ it("requires an explicit mapping and reads a PR with no Goal, Issue or task", as
     githubRead: vi.fn(async ({number}) => number ? saved : {repo, rows: [], open: []}) };
   await ui.render(<ProjectsPage {...page(api)} />);
   await ui.fire(ui.nodes("button").find(b => b.textContent.includes("/code/site"))!, "click");
+  await ui.press(ui.role("tab").find(tab => tab.textContent === "Pull requests")!, "Enter");
   expect(api.githubRead).not.toHaveBeenCalled();
   expect(ui.field("Repository").value).toBe("");
   await ui.change("Repository", repo);
@@ -54,6 +55,7 @@ it("cancels an old refresh on project switch and never infers a repo from the pa
   await ui.click("All projects");
   expect(githubRead.mock.calls[0][1].aborted).toBe(true);
   await ui.fire(ui.nodes("button").find(b => b.textContent.includes("/other"))!, "click");
+  await ui.press(ui.role("tab").find(tab => tab.textContent === "Pull requests")!, "Enter");
   await act(async () => finish(saved));
   expect(ui.field("Repository").value).toBe("");
   expect(ui.container.textContent).not.toContain("75210b649");

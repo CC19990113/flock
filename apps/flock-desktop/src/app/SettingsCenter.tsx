@@ -1201,6 +1201,7 @@ export function SettingsCenter({
                   key={JSON.stringify([model.desktop.scopeId, pull])}
                   extensions={{
                     initialRoot: pull?.root,
+                    initialPanel: pull ? "pulls" : undefined,
                     renderPullRequests: context => (
                       <PullRequests key={context.project.repoRoot} {...context} api={api} target={pull} />
                     ),

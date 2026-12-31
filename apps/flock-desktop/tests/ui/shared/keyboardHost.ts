@@ -102,6 +102,9 @@ export async function keyboardHost() {
     document: doc, innerWidth: 760, HTMLIFrameElement: class {}, location: { protocol: "http:" }, setTimeout, clearTimeout,
   }));
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal("getComputedStyle", () => ({ animationName: "none", display: "block" }));
+  vi.stubGlobal("requestAnimationFrame", vi.fn(() => 0));
+  vi.stubGlobal("cancelAnimationFrame", vi.fn());
   vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
   vi.stubGlobal("HTMLElement", Host);
   vi.stubGlobal("Element", Host);

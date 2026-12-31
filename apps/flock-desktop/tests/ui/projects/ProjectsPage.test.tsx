@@ -4,6 +4,10 @@ import { ProjectsPage, type ProjectsPageProps } from "../../../src/features/proj
 import { keyboardHost } from "../shared/keyboardHost";
 import { goal, room, session, task, tree } from "./fixtures";
 
+async function selectTab(ui: Awaited<ReturnType<typeof keyboardHost>>, label: string) {
+  await ui.press(ui.role("tab").find(tab => tab.textContent === label)!, "Enter");
+}
+
 function props(extra: Partial<ProjectsPageProps> = {}): ProjectsPageProps {
   return {
     locale: "en", online: true, sleeping: false, failedReads: [],
@@ -48,6 +52,7 @@ it("opens a single repository, reports current vs registered branches, then rest
   expect(button().textContent).toContain("1/2");
   await ui.fire(button(), "click");
   expect(document.activeElement).toBe(ui.nodes("h2")[0]);
+  await selectTab(ui, "Worktrees");
   expect(ui.container.textContent).toContain("/trees/alpha");
   expect(ui.container.textContent).toContain("Registered branch");
   expect(ui.container.textContent).toContain("feature/alpha");
@@ -102,6 +107,7 @@ it("links each session to its peer and tree, and invalidates live states on a fa
   });
   await ui.render(<ProjectsPage {...data} />);
   await ui.fire(ui.nodes("button").find(b => b.textContent.includes("/code/site"))!, "click");
+  await selectTab(ui, "Agents");
   const text = ui.container.textContent;
   for (const label of ["Agents", "Reviewer", "Offline", "Unknown", "busy-s", "Active", "Idle", "Stale"]) {
     expect(text).toContain(label);
@@ -145,7 +151,7 @@ it("keeps a dated snapshot on a timeout and clears stale data on a confirmed emp
     await ui.render(<ProjectsPage {...props({ listWorktrees: list })} />);
     expect(ui.container.textContent).toContain("Worktrees updated");
     await act(async () => { vi.advanceTimersByTime(330_000); });
-    expect(ui.container.textContent).toContain("Stale data");
+    expect(ui.container.textContent).toContain("Showing the last worktree list");
     await ui.click("Refresh");
     await act(async () => { vi.advanceTimersByTime(20_000); });
     expect(list.mock.calls[1][1].signal.aborted).toBe(true);
@@ -173,7 +179,9 @@ it("passes the selected project and only its worktrees to optional detail extens
   await ui.render(<ProjectsPage {...data} />);
   expect(ui.container.textContent).not.toContain("risk");
   await ui.fire(ui.nodes("button").find(b => b.textContent.includes("/code/site"))!, "click");
+  await selectTab(ui, "Worktrees");
   expect(ui.container.textContent).toContain("risk /code/site alpha");
+  await selectTab(ui, "Agents");
   expect(ui.container.textContent).not.toContain("outside");
   expect(ui.container.textContent).toContain("cost site en");
   expect(ui.container.textContent).toContain("todos 0 ready");
@@ -193,6 +201,7 @@ it("does not claim an empty Hub or a missing directory when the response lacks e
   expect(ui.container.textContent).not.toContain("No registered worktrees");
   await ui.click("Refresh");
   await ui.fire(ui.nodes("button").find(b => b.textContent.includes("/code/site"))!, "click");
+  await selectTab(ui, "Worktrees");
   expect(ui.container.textContent).not.toContain("Missing on disk");
   expect(ui.container.textContent).toContain("Unknown");
   expect(ui.container.textContent).toContain("No explicit PR references");
@@ -209,8 +218,64 @@ it("keeps referenced IDs visible without inventing details and identifies the ta
   });
   await ui.render(<ProjectsPage {...data} />);
   await ui.fire(ui.nodes("button").find(b => b.textContent.includes("/code/site"))!, "click");
+  await selectTab(ui, "Worktrees");
   for (const label of ["unread-room", "unread-goal", "unread-session"]) {
     expect(ui.container.textContent).toContain(label);
   }
+  await selectTab(ui, "Tasks");
   expect(ui.nodes("li").find(row => row.textContent.includes("assemble"))?.textContent).toContain("worker-7");
+});
+
+it("lets users narrow the project to tasks that need attention and return to all tasks", async () => {
+  const ui = await keyboardHost();
+  await ui.render(<ProjectsPage {...props({
+    listWorktrees: async () => [tree("alpha")],
+    rooms: [room("planning", { worktree_id: "alpha" })],
+    goals: [goal([
+      task("broken-build", { status: "failed" }),
+      task("review-release", { status: "needs_review" }),
+      task("finished-docs", { status: "done" }),
+      task("queued-cleanup"),
+    ])],
+  })} />);
+  const project = ui.nodes("button").find(b => b.textContent.includes("/code/site"))!;
+  expect(project.textContent).toContain("2 need attention");
+  await ui.fire(project, "click");
+  expect(ui.container.textContent).toContain("finished-docs");
+  await ui.click("Needs attention 2");
+  expect(ui.button("Needs attention 2").attrs.get("aria-pressed")).toBe("true");
+  expect(ui.container.textContent).toContain("broken-build");
+  expect(ui.container.textContent).toContain("review-release");
+  expect(ui.container.textContent).not.toMatch(/finished-docs|queued-cleanup/);
+  await ui.click("All tasks 4");
+  expect(ui.container.textContent).toContain("finished-docs");
+});
+
+it("opens tasks first and reveals only the selected project section", async () => {
+  const ui = await keyboardHost();
+  await ui.render(<ProjectsPage {...props({ listWorktrees: async () => [tree("alpha")] })} />);
+  await ui.fire(ui.nodes("button").find(b => b.textContent.includes("/code/site"))!, "click");
+  const tabs = ui.role("tab");
+  expect(tabs[0].textContent).toContain("Tasks");
+  expect(tabs[0].attrs.get("aria-selected")).toBe("true");
+  await selectTab(ui, "Worktrees");
+  const tasksPanel = ui.role("tabpanel").find(node => node.attrs.get("id") === tabs[0].attrs.get("aria-controls"));
+  expect(tasksPanel?.hidden).toBe(true);
+  expect(tabs[1].attrs.get("aria-selected")).toBe("true");
+  const panel = ui.role("tabpanel").find(node => node.attrs.get("id") === tabs[1].attrs.get("aria-controls"));
+  expect(panel?.attrs.has("hidden")).toBe(false);
+  expect(panel?.textContent).toContain("/trees/alpha");
+});
+
+it("opens the PR section when launched from a matching PR reminder", async () => {
+  const ui = await keyboardHost();
+  await ui.render(<ProjectsPage {...props({
+    listWorktrees: async () => [tree("alpha"), tree("other", "/other/site")],
+    extensions: {
+      initialRoot: "/code/site", initialPanel: "pulls",
+      renderPullRequests: ({ project }) => <p>PR data for {project.repoRoot}</p>,
+    },
+  })} />);
+  expect(ui.role("tab").find(tab => tab.textContent === "Pull requests")?.attrs.get("aria-selected")).toBe("true");
+  expect(ui.role("tabpanel").find(panel => !panel.hidden)?.textContent).toContain("PR data for /code/site");
 });
