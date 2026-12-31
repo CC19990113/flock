@@ -328,7 +328,7 @@ fn sqlite_input(db: &Path) -> io::Result<(std::path::PathBuf, Option<ProbeDir>)>
 }
 
 fn sqlite_command(sqlite: &Path, db: &Path, sql: &str) -> Command {
-    let mut command = Command::new(sqlite);
+    let mut command = flock_core::subprocess::background_command(sqlite);
     command
         .args(["-readonly", "-batch", "-noheader"])
         .arg(db)

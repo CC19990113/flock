@@ -93,18 +93,18 @@ async function fetchBuffer(url) {
 }
 
 async function fetchExpectedSha(baseUrl, assetName, platform) {
-  let lastErr = null;
+  let firstFailure = null;
   for (const sumFile of checksumFilesForPlatform(platform)) {
     try {
       const buf = await fetchBuffer(`${baseUrl}/${sumFile}`);
       const expected = parseSha256ForAsset(buf.toString("utf8"), assetName);
       if (expected) return expected;
     } catch (err) {
-      lastErr = err;
+      if (err.status !== 404) firstFailure ??= err;
     }
   }
-  if (lastErr && lastErr.status !== 404) {
-    throw lastErr;
+  if (firstFailure) {
+    throw firstFailure;
   }
   return null;
 }

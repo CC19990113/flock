@@ -66,64 +66,13 @@ const SIZE_OPTIONS: FontSizeId[] = ["sm", "md", "lg", "xl"];
 const LOCALE_OPTIONS: LocaleMode[] = ["system", "zh-CN", "en"];
 const DENSITY_OPTIONS: Density[] = ["comfortable", "compact"];
 
-type SendKeyMode = "enter" | "mod_enter";
-
-interface LocalDesktopSettings {
-  sendKey: SendKeyMode;
-  preventSleep: boolean;
-  keepInMenuBar: boolean;
-  autoCheckUpdates: boolean;
-}
-
-const LOCAL_SETTINGS_KEY = "flock.desktop.settings.v1";
-
-const DEFAULT_LOCAL_SETTINGS: LocalDesktopSettings = {
-  sendKey: "enter",
-  preventSleep: false,
-  keepInMenuBar: true,
-  autoCheckUpdates: true,
-};
-
-function loadLocalDesktopSettings(): LocalDesktopSettings {
-  if (typeof window === "undefined") return { ...DEFAULT_LOCAL_SETTINGS };
-  try {
-    const raw = window.localStorage.getItem(LOCAL_SETTINGS_KEY);
-    if (!raw) return { ...DEFAULT_LOCAL_SETTINGS };
-    const parsed = JSON.parse(raw) as Partial<LocalDesktopSettings>;
-    return {
-      sendKey: parsed.sendKey === "mod_enter" ? "mod_enter" : "enter",
-      preventSleep: Boolean(parsed.preventSleep),
-      keepInMenuBar:
-        typeof parsed.keepInMenuBar === "boolean"
-          ? parsed.keepInMenuBar
-          : DEFAULT_LOCAL_SETTINGS.keepInMenuBar,
-      autoCheckUpdates:
-        typeof parsed.autoCheckUpdates === "boolean"
-          ? parsed.autoCheckUpdates
-          : DEFAULT_LOCAL_SETTINGS.autoCheckUpdates,
-    };
-  } catch {
-    return { ...DEFAULT_LOCAL_SETTINGS };
-  }
-}
-
-function saveLocalDesktopSettings(next: LocalDesktopSettings): void {
-  if (typeof window === "undefined") return;
-  try {
-    window.localStorage.setItem(LOCAL_SETTINGS_KEY, JSON.stringify(next));
-  } catch {
-    // Ignore storage quota or private-mode failures
-  }
-}
 
 const LOCAL_COPY = {
   "zh-CN": {
     pageTitle: "常规",
-    pageSubtitle: "配置外观主题、对话输入、应用行为、字体排版与版本更新。",
+    pageSubtitle: "配置外观主题、休眠、字体排版与版本更新。",
     groupGeneral: "常规",
     groupAppearance: "外观",
-    groupComposer: "输入框",
-    groupApp: "应用",
     groupPower: "电源与休眠",
     groupVersion: "版本与更新",
     groupTypography: "字体与字号",
@@ -134,16 +83,6 @@ const LOCAL_COPY = {
     densityCompact: "紧凑",
     motionLabel: "减少动态效果",
     motionDesc: "降低视图切换与状态过渡动画强度。",
-    sendMessageLabel: "发送消息",
-    sendMessageDesc: "选择在对话输入框中用于发送消息的快捷键。",
-    sendEnter: "Enter",
-    sendModEnter: "Cmd+Enter",
-    preventSleepLabel: "防止休眠",
-    preventSleepDesc: "在应用运行期间偏好保持计算机唤醒。",
-    keepMenuBarLabel: "保留在菜单栏中",
-    keepMenuBarDesc: "关闭所有窗口后，让应用保持在后台运行并可通过菜单栏访问。",
-    autoCheckUpdatesLabel: "自动检查更新",
-    autoCheckUpdatesDesc: "有新版本可用时，自动提示您重启应用。",
     powerIdleLabel: "空闲自动休眠",
     previewUser: "帮我检查一下 Rooms 界面的深色对比度",
     previewCode: "contrast(muted, card) >= 5.5:1",
@@ -155,11 +94,9 @@ const LOCAL_COPY = {
   en: {
     pageTitle: "General",
     pageSubtitle:
-      "Configure appearance, composer input, app behavior, typography, and updates.",
+      "Configure appearance, sleep, typography, and updates.",
     groupGeneral: "General",
     groupAppearance: "Appearance",
-    groupComposer: "Composer",
-    groupApp: "Application",
     groupPower: "Power & Hibernation",
     groupVersion: "Version & Updates",
     groupTypography: "Typography",
@@ -170,20 +107,6 @@ const LOCAL_COPY = {
     densityCompact: "Compact",
     motionLabel: "Reduce motion",
     motionDesc: "Minimize transitions and animated state changes.",
-    sendMessageLabel: "Send message",
-    sendMessageDesc:
-      "Choose which keyboard shortcut sends a message in the composer.",
-    sendEnter: "Enter",
-    sendModEnter: "Cmd+Enter",
-    preventSleepLabel: "Prevent sleep",
-    preventSleepDesc:
-      "Prefer keeping the computer awake while Flock Desktop is running.",
-    keepMenuBarLabel: "Keep in menu bar",
-    keepMenuBarDesc:
-      "Keep running in the background and accessible from the menu bar after closing windows.",
-    autoCheckUpdatesLabel: "Automatically check for updates",
-    autoCheckUpdatesDesc:
-      "Prompt you to restart when a new desktop release is available.",
     powerIdleLabel: "Idle hibernation",
     previewUser: "Check dark-mode contrast on the Rooms view",
     previewCode: "contrast(muted, card) >= 5.5:1",
@@ -460,9 +383,6 @@ export const SettingsView: React.FC<SettingsPageProps> = (props) => {
   const updateCopy = updateMessages[resolvedLocale];
   const updateLabels = t.settings.update;
 
-  const [localSettings, setLocalSettings] = useState<LocalDesktopSettings>(() =>
-    loadLocalDesktopSettings()
-  );
   const [resetOpen, setResetOpen] = useState(false);
   const [notesOpen, setNotesOpen] = useState(false);
   const resetButtonRef = useRef<HTMLButtonElement>(null);
@@ -485,14 +405,6 @@ export const SettingsView: React.FC<SettingsPageProps> = (props) => {
     const size = info.assetSize ? ` (${formatUpdateBytes(info.assetSize)})` : "";
     return `${info.assetName}${size}`;
   }, [info?.assetName, info?.assetSize]);
-
-  const updateLocal = (patch: Partial<LocalDesktopSettings>) => {
-    setLocalSettings((prev) => {
-      const next = { ...prev, ...patch };
-      saveLocalDesktopSettings(next);
-      return next;
-    });
-  };
 
   const resolvedThemeLabel =
     resolvedTheme === "dark" ? copy.themeDark : copy.themeLight;
@@ -625,67 +537,6 @@ export const SettingsView: React.FC<SettingsPageProps> = (props) => {
               checked={preferences.motion === "reduce"}
               onCheckedChange={(checked) =>
                 updatePreferences({ motion: checked ? "reduce" : "system" })
-              }
-            />
-          </SettingsRow>
-        </SettingsGroup>
-
-        {/* Composer */}
-        <SettingsGroup title={copy.groupComposer}>
-          <SettingsRow
-            label={copy.sendMessageLabel}
-            description={copy.sendMessageDesc}
-          >
-            <SegmentedPill
-              ariaLabel={copy.sendMessageLabel}
-              value={localSettings.sendKey}
-              options={[
-                { value: "enter" as const, label: copy.sendEnter },
-                { value: "mod_enter" as const, label: copy.sendModEnter },
-              ]}
-              onChange={(sendKey) => updateLocal({ sendKey })}
-            />
-          </SettingsRow>
-        </SettingsGroup>
-
-        {/* Application */}
-        <SettingsGroup title={copy.groupApp}>
-          <SettingsRow
-            htmlFor="settings-prevent-sleep"
-            label={copy.preventSleepLabel}
-            description={copy.preventSleepDesc}
-          >
-            <Switch
-              id="settings-prevent-sleep"
-              checked={localSettings.preventSleep}
-              onCheckedChange={(preventSleep) => updateLocal({ preventSleep })}
-            />
-          </SettingsRow>
-
-          <SettingsRow
-            htmlFor="settings-keep-menubar"
-            label={copy.keepMenuBarLabel}
-            description={copy.keepMenuBarDesc}
-          >
-            <Switch
-              id="settings-keep-menubar"
-              checked={localSettings.keepInMenuBar}
-              onCheckedChange={(keepInMenuBar) =>
-                updateLocal({ keepInMenuBar })
-              }
-            />
-          </SettingsRow>
-
-          <SettingsRow
-            htmlFor="settings-auto-updates"
-            label={copy.autoCheckUpdatesLabel}
-            description={copy.autoCheckUpdatesDesc}
-          >
-            <Switch
-              id="settings-auto-updates"
-              checked={localSettings.autoCheckUpdates}
-              onCheckedChange={(autoCheckUpdates) =>
-                updateLocal({ autoCheckUpdates })
               }
             />
           </SettingsRow>
@@ -1190,8 +1041,6 @@ export const SettingsView: React.FC<SettingsPageProps> = (props) => {
             <AlertDialogAction
               onClick={() => {
                 resetPreferences();
-                setLocalSettings({ ...DEFAULT_LOCAL_SETTINGS });
-                saveLocalDesktopSettings(DEFAULT_LOCAL_SETTINGS);
                 setResetOpen(false);
               }}
               className="bg-destructive text-destructive-foreground hover:bg-destructive/90"

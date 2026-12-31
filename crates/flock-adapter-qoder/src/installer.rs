@@ -21,7 +21,7 @@ use crate::layout::{
     QODER_PEER_ID, QoderLayout,
 };
 use flock_core::fs_util::atomic_write_bytes;
-use flock_core::paths::{DEFAULT_FLOCK_ADDR, load_or_create_auth_token, read_auth_token};
+use flock_core::paths::{flock_base_url, load_or_create_auth_token, read_auth_token};
 use flock_core::{
     ApplyResult, DoctorCheck, FlockError, HarnessDetection, HarnessTarget, Result, now_unix_secs,
 };
@@ -94,9 +94,9 @@ impl QoderInstallerAdapter {
 }
 
 /// Builds the Flock Hub Streamable HTTP MCP URL for Qoder with peer & token wired in.
-pub fn qoder_mcp_url(token: &str) -> String {
-    format!("http://{DEFAULT_FLOCK_ADDR}/mcp?peer={QODER_PEER_ID}&token={token}")
-}
+pub fn qoder_mcp_url(_: &str) -> String {
+     format!("{}/mcp?peer={QODER_PEER_ID}", flock_base_url())
+ }
 
 /// Builds the canonical Qoder `mcpServers.flock` JSON object:
 /// `{"type": "http", "url": "<mcp_url>", "headers": {"Authorization": "Bearer <token>"}, "alwaysAllow": [...]}`.

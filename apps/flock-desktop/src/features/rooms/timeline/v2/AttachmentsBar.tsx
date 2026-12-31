@@ -19,6 +19,7 @@ import { cn } from "@/lib/utils";
 import {
   formatFileSize,
   isImageAttachment,
+  isValidSafeHref,
   resolveAttachmentUrl,
   type AttachmentWithMeta,
 } from "./attachmentUtils";
@@ -142,7 +143,7 @@ export function AttachmentsBar({
                       {labels.filePreview}
                     </button>
                   )}
-                  {url && (
+                  {url && isValidSafeHref(url) && (
                     <a
                       href={url}
                       target="_blank"
@@ -180,16 +181,18 @@ export function AttachmentsBar({
                 <DialogTitle className="truncate text-sm font-medium">
                   {preview.name}
                 </DialogTitle>
-                <a
-                  href={preview.url}
-                  download={preview.name}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border border-border px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-                >
-                  <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                  {labels.openAttachment}
-                </a>
+                {isValidSafeHref(preview.url) && (
+                  <a
+                    href={preview.url}
+                    download={preview.name}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border border-border px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                  >
+                    <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                    {labels.openAttachment}
+                  </a>
+                )}
               </DialogHeader>
               <div className="mt-2 flex max-h-[75vh] items-center justify-center overflow-auto rounded-lg bg-muted/30 p-2">
                 <img

@@ -15,7 +15,7 @@
 //!   an active synced `flock` entry, supplies `--mcp-config <temp_peer_mcp.json>` via RAII
 //!   [`TempMcpConfigGuard`].
 
-use crate::installer::{build_codebuddy_mcp_entry, codebuddy_mcp_url, is_shared_mcp_flock_active};
+use crate::installer::{configured_mcp_entry, is_shared_mcp_flock_active};
 use crate::layout::{
     CodeBuddyCliCapability, CodeBuddyVariant, is_windows_batch_file, probe_cli_capability_with_dirs,
     unwrap_windows_cmd_shim,
@@ -72,10 +72,9 @@ impl CodeBuddyCliMode {
 }
 
 /// Builds the JSON payload for the ephemeral `--mcp-config <temp_peer_mcp.json>` file:
-/// `{"mcpServers":{"flock":{"type":"http","url":"http://127.0.0.1:47200/mcp?peer=<peer_id>&token=<token>"}}}`.
+/// Uses the same server entry as the persistent installer.
 pub fn build_temp_mcp_config_json(variant: CodeBuddyVariant, token: &str) -> Value {
-    let url = codebuddy_mcp_url(variant, token);
-    let entry = build_codebuddy_mcp_entry(&url);
+    let entry = configured_mcp_entry(variant, token);
     let mut servers = Map::new();
     servers.insert("flock".to_string(), entry);
     let mut root = Map::new();
@@ -695,7 +694,6 @@ pub async fn run_codebuddy_cli(
         } else {
             Stdio::null()
         })
-        .env_remove("FLOCK_ADMIN_TOKEN")
         .env("FLOCK_WORKER_PEER", "codebuddy_cn")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -714,6 +712,7 @@ pub async fn run_codebuddy_cli(
         }
     }
 
+    flock_core::subprocess::scrub_flock_internal_env(cmd.as_std_mut());
     let mut child = cmd.spawn().map_err(|e| {
         FlockError::Internal(format!(
             "failed to spawn {} CLI ({}): {e}",

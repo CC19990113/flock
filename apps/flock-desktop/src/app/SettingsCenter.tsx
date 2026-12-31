@@ -13,7 +13,6 @@ import {
   CalendarClock,
   Check,
   Compass,
-  Download,
   FolderGit2,
   Globe,
   Monitor,
@@ -21,7 +20,6 @@ import {
   Package,
   Palette,
   Plug,
-  RefreshCw,
   RotateCcw,
   Search,
   Server,
@@ -39,9 +37,10 @@ import flockLogoUrl from "../assets/flock-logo.png";
 import { api, formatUptime } from "../api";
 import { fmt } from "../i18n";
 import { cn } from "@/lib/utils";
-import { Button as HeroButton, Chip } from "@heroui/react";
+import { Button as HeroButton } from "@heroui/react";
 import { Switch } from "@/components/ui/Switch";
 import { Separator } from "@/components/ui/separator";
+import { UpdateSection } from "../features/settings/UpdateSection";
 import { StyleEditor } from "../features/settings/StyleEditor";
 import { usePreferences } from "../PreferencesContext";
 import {
@@ -364,11 +363,13 @@ function SegmentedPills<T extends string>({
   options,
   onChange,
   ariaLabel,
+  disabled,
 }: {
   value: T;
   options: readonly { value: T; label: string }[];
   onChange: (next: T) => void;
   ariaLabel: string;
+  disabled?: boolean;
 }) {
   return (
     <div
@@ -383,10 +384,11 @@ function SegmentedPills<T extends string>({
             key={opt.value}
             type="button"
             role="radio"
+            disabled={disabled}
             aria-checked={active}
             onClick={() => onChange(opt.value)}
             className={cn(
-              "cursor-pointer rounded-full px-3 py-1 text-xs font-medium transition-all outline-none focus-visible:ring-2 focus-visible:ring-ring",
+              "cursor-pointer disabled:cursor-not-allowed disabled:opacity-50 rounded-full px-3 py-1 text-xs font-medium transition-all outline-none focus-visible:ring-2 focus-visible:ring-ring",
               active
                 ? "bg-[var(--segment)] text-[var(--segment-foreground)] shadow-xs"
                 : "text-muted-foreground hover:text-foreground"
@@ -408,7 +410,7 @@ function GeneralPanel({ model }: ShellProps) {
     resetPreferences,
   } = usePreferences();
   const zh = resolvedLocale === "zh-CN";
-  const currentVersion = model.updateInfo?.currentVersion ?? model.health?.version ?? "0.4.0";
+  const currentVersion = model.updateInfo?.currentVersion ?? model.health?.version;
 
   const localeOptions: { value: LocaleMode; label: string }[] = [
     { value: "system", label: zh ? "跟随系统" : "System" },
@@ -539,10 +541,14 @@ function GeneralPanel({ model }: ShellProps) {
               ariaLabel={zh ? "自动休眠" : "Idle sleep"}
               value={String(model.idleSleepMinutes ?? 30)}
               options={sleepOptions}
+              disabled={!model.online || model.sleepBusy}
               onChange={(v) => void model.onChangeIdleSleepMinutes?.(Number(v))}
             />
           }
         />
+        {model.powerError && (
+          <div role="alert" className="px-4 py-3 text-sm text-destructive">{model.powerError}</div>
+        )}
         <SettingRow
           title={zh ? "守护进程状态" : "Daemon state"}
           description={
@@ -611,65 +617,18 @@ function GeneralPanel({ model }: ShellProps) {
         />
       </SettingGroup>
 
-      <SettingGroup title={zh ? "版本" : "Version"}>
-        <SettingRow
-          title={
-            <div className="flex items-center gap-2">
-              <span>Flock Desktop</span>
-              <Chip variant="soft" color="default" size="sm" className="font-mono">
-                <Chip.Label>v{currentVersion}</Chip.Label>
-              </Chip>
-              {model.updateInfo?.hasUpdate && (
-                <Chip variant="soft" color="accent" size="sm" className="font-mono">
-                  <Chip.Label>
-                    {zh ? "可更新至" : "Update"} v{model.updateInfo.latestVersion}
-                  </Chip.Label>
-                </Chip>
-              )}
-            </div>
-          }
-          description={
-            model.updateError
-              ? model.updateError
-              : model.updateInfo?.hasUpdate
-                ? zh
-                  ? "发现新版本，建议立即安装以获取最新改进。"
-                  : "A new version is ready to install."
-                : zh
-                  ? "当前已是最新版本或点击右侧检查更新。"
-                  : "Check for the latest Flock Desktop release."
-          }
-          control={
-            model.updateInfo?.hasUpdate ? (
-              <HeroButton
-                variant="primary"
-                size="sm"
-                isDisabled={model.installingUpdate}
-                onPress={() => void model.handleInstallUpdate()}
-              >
-                <Download className="size-3.5" />
-                {model.installingUpdate
-                  ? zh ? "安装中..." : "Installing..."
-                  : zh ? "立即更新" : "Install update"}
-              </HeroButton>
-            ) : (
-              <HeroButton
-                variant="outline"
-                size="sm"
-                isDisabled={model.checkingUpdate}
-                onPress={() => void model.handleCheckUpdate(false)}
-              >
-                <RefreshCw
-                  className={cn("size-3.5", model.checkingUpdate && "animate-spin")}
-                />
-                {model.checkingUpdate
-                  ? zh ? "检查中..." : "Checking..."
-                  : zh ? "检查更新" : "Check updates"}
-              </HeroButton>
-            )
-          }
-        />
-      </SettingGroup>
+      <UpdateSection
+        inDesktop={model.tauriEnv}
+        currentVersion={currentVersion}
+        updateInfo={model.updateInfo}
+        checkingUpdate={model.checkingUpdate}
+        installingUpdate={model.installingUpdate}
+        updateProgress={model.updateProgress}
+        updateError={model.updateError}
+        onCheckUpdate={() => model.handleCheckUpdate(false)}
+        onInstallUpdate={() => model.handleInstallUpdate()}
+        onOpenReleaseUrl={model.handleOpenExternalUrl}
+      />
     </div>
   );
 }

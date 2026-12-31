@@ -126,10 +126,10 @@ export async function downloadBinary({
 
   const candidateBases = baseUrl.trim()
     ? [baseUrl.trim().replace(/\/+$/, "")]
-    : [
-        `https://github.com/${REPO}/releases/download/v${ver}`,
-        `https://github.com/${REPO}/releases/latest/download`,
-      ];
+    : [`https://github.com/${REPO}/releases/download/v${ver}`];
+  if (!baseUrl.trim() && process.env.FLOCK_ALLOW_LATEST_FALLBACK === "1") {
+    candidateBases.push(`https://github.com/${REPO}/releases/latest/download`);
+  }
 
   let archiveBuf = null;
   let usedBase = null;

@@ -269,33 +269,40 @@ pub(super) async fn preflight(state: &Arc<HubState>, goal: &Goal, task: &GoalTas
 
 pub(super) async fn sweep(state: &Arc<HubState>) -> Result<()> {
     for task in state.store.running_loop_tasks()? {
-        let Some(run) = &task.loop_state else {
-            continue;
-        };
-        let Some(detail) = state.store.get_goal_detail(&task.goal_id)? else {
-            continue;
-        };
-        let mut reason = stop_reason(&detail.goal, run);
-        if reason.is_none() && run.phase == GoalLoopPhase::Settling {
-            let elapsed = now_unix_ms().saturating_sub(run.reported_at.unwrap_or_default());
-            // A report is not an exit receipt. The worker may still be flushing
-            // its handoff, and cancelling it can destroy the only exit signal.
-            if elapsed < 15_000 {
-                continue;
-            }
-            reason = Some("shutdown_unconfirmed");
+        if let Err(error) = sweep_task(state, &task).await {
+            tracing::warn!(task_id = %task.id, %error, "loop watchdog failed for task");
         }
-        let Some(reason) = reason else { continue };
-        let msg = stop_message(run, reason);
-        // Serialize with the actual exit. A timeout must neither abort a dispatch
-        // nor release its lock, even if there is no delivery binding yet.
-        let _permit = state.hub_inbox.goal_operations.enter(&task.id).await;
-        if let Some(detail) = state
-            .store
-            .interrupt_loop(&task, reason, &msg, now_unix_ms())?
-        {
-            emit_goal_attention(state, &detail, Some(&task), "needs_review", &msg).await;
+    }
+    Ok(())
+}
+
+async fn sweep_task(state: &Arc<HubState>, task: &GoalTask) -> Result<()> {
+    let Some(run) = &task.loop_state else {
+        return Ok(());
+    };
+    let Some(detail) = state.store.get_goal_detail(&task.goal_id)? else {
+        return Ok(());
+    };
+    let mut reason = stop_reason(&detail.goal, run);
+    if reason.is_none() && run.phase == GoalLoopPhase::Settling {
+        let elapsed = now_unix_ms().saturating_sub(run.reported_at.unwrap_or_default());
+        // A report is not an exit receipt. The worker may still be flushing
+        // its handoff, and cancelling it can destroy the only exit signal.
+        if elapsed < 15_000 {
+            return Ok(());
         }
+        reason = Some("shutdown_unconfirmed");
+    }
+    let Some(reason) = reason else { return Ok(()) };
+    let msg = stop_message(run, reason);
+    // Serialize with the actual exit. A timeout must neither abort a dispatch
+    // nor release its lock, even if there is no delivery binding yet.
+    let _permit = state.hub_inbox.goal_operations.enter(&task.id).await;
+    if let Some(detail) = state
+        .store
+        .interrupt_loop(task, reason, &msg, now_unix_ms())?
+    {
+        emit_goal_attention(state, &detail, Some(task), "needs_review", &msg).await;
     }
     Ok(())
 }

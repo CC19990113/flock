@@ -2,6 +2,36 @@
 
 use std::process::Command;
 
+/// Build a background command without opening a console on Windows.
+/// Interactive launches should continue to use `Command::new`.
+pub fn background_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut cmd = Command::new(program);
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd
+    }
+    #[cfg(not(windows))]
+    Command::new(program)
+}
+
+/// Check the final executable after trying to unwrap a Windows CLI shim.
+/// cmd.exe cannot forward multiline arguments intact.
+#[cfg(any(windows, test))]
+pub fn validate_windows_batch_args(cmd: &Command) -> crate::Result<()> {
+    let is_batch = std::path::Path::new(cmd.get_program())
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"));
+    if is_batch && cmd.get_args().any(|arg| arg.to_string_lossy().contains(['\r', '\n'])) {
+        return Err(crate::FlockError::InvalidRequest(
+            "Cannot pass multiline arguments through a Windows batch file. Configure the native CLI executable.".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub const FLOCK_INTERNAL_SECRET_ENV_VARS: &[&str] = &[
     "FLOCK_ADMIN_TOKEN",
     "FLOCK_PEER_TOKEN",
@@ -94,6 +124,44 @@ fn run_group_signal(pid: u32, signal: &str) -> bool {
 mod tests {
     use super::*;
     use std::ffi::OsStr;
+
+    #[cfg(windows)]
+    #[test]
+    fn background_child_has_no_console() {
+        const CHILD: &str = "FLOCK_TEST_NO_CONSOLE_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn GetConsoleWindow() -> *mut std::ffi::c_void;
+            }
+            // SAFETY: GetConsoleWindow takes no arguments and returns a borrowed handle.
+            assert!(unsafe { GetConsoleWindow() }.is_null());
+            return;
+        }
+        let status = background_command(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "subprocess::tests::background_child_has_no_console",
+            ])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    #[test]
+    fn windows_batch_arguments_preserve_native_multiline_prompts_only() {
+        for ext in ["cmd", "BAT"] {
+            let mut cmd = Command::new(format!("tool.{ext}"));
+            cmd.arg("single line");
+            assert!(validate_windows_batch_args(&cmd).is_ok());
+            cmd.arg("first\r\nsecond");
+            assert!(validate_windows_batch_args(&cmd).is_err());
+        }
+        let mut native = Command::new("node.exe");
+        native.args(["script.js", "first\nsecond"]);
+        assert!(validate_windows_batch_args(&native).is_ok());
+    }
 
     #[test]
     fn scrubbing_removes_only_internal_variables() {

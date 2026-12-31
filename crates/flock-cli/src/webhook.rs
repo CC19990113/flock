@@ -124,6 +124,29 @@ fn with_auth(req: reqwest::RequestBuilder, token: Option<&str>) -> reqwest::Requ
     }
 }
 
+fn webhook_endpoint(base_url: &str, segments: &[&str]) -> Result<reqwest::Url> {
+    let mut url = reqwest::Url::parse(base_url.trim()).context("invalid webhook base URL")?;
+    anyhow::ensure!(
+        matches!(url.scheme(), "http" | "https")
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "expected an HTTP base URL without a query or fragment"
+    );
+    for segment in segments {
+        anyhow::ensure!(
+            !matches!(*segment, "" | "." | "..") && !segment.chars().any(char::is_control),
+            "invalid webhook path segment"
+        );
+    }
+    url.path_segments_mut()
+        .ok()
+        .context("expected a hierarchical URL")?
+        .pop_if_empty()
+        .extend(["api", "webhooks"])
+        .extend(segments);
+    Ok(url)
+}
+
 fn parse_events(raw: Option<&str>) -> Result<Vec<WebhookEventKind>> {
     let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(Vec::new());
@@ -354,7 +377,7 @@ pub async fn handle_webhook_command(
             };
             let resp = check_status(
                 with_auth(
-                    client.delete(format!("{base}/api/webhooks/{segment}/{id}")),
+                    client.delete(webhook_endpoint(base, &[segment, &id])?),
                     token,
                 )
                 .send()
@@ -372,7 +395,7 @@ pub async fn handle_webhook_command(
         WebhookAction::Test { id } => {
             let resp = check_status(
                 with_auth(
-                    client.post(format!("{base}/api/webhooks/outbound/{id}/test")),
+                    client.post(webhook_endpoint(base, &["outbound", &id, "test"])?),
                     token,
                 )
                 .send()
@@ -400,11 +423,13 @@ pub async fn handle_webhook_command(
             Ok(())
         }
         WebhookAction::Deliveries { webhook_id, limit } => {
-            let url = if let Some(ref wid) = webhook_id {
-                format!("{base}/api/webhooks/outbound/{wid}/deliveries?limit={limit}")
+            let mut url = if let Some(ref wid) = webhook_id {
+                webhook_endpoint(base, &["outbound", wid, "deliveries"])?
             } else {
-                format!("{base}/api/webhooks/deliveries?limit={limit}")
+                webhook_endpoint(base, &["deliveries"])?
             };
+            url.query_pairs_mut()
+                .append_pair("limit", &limit.to_string());
             let resp = check_status(with_auth(client.get(url), token).send().await?).await?;
             let logs: Vec<WebhookDeliveryLog> = resp.json().await?;
             if json_out {
@@ -434,7 +459,7 @@ pub async fn handle_webhook_command(
         WebhookAction::RotateToken { id } => {
             let resp = check_status(
                 with_auth(
-                    client.post(format!("{base}/api/webhooks/inbound/{id}/rotate-token")),
+                    client.post(webhook_endpoint(base, &["inbound", &id, "rotate-token"])?),
                     token,
                 )
                 .send()
@@ -452,6 +477,42 @@ pub async fn handle_webhook_command(
                 println!("New token (shown once): {}", rotated.token);
             }
             Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::webhook_endpoint;
+
+    #[test]
+    fn webhook_endpoint_keeps_an_id_in_one_segment() {
+        let mut url = webhook_endpoint(
+            "https://example.invalid/prefix/",
+            &["outbound", "one/two ?#%", "deliveries"],
+        )
+        .unwrap();
+        assert_eq!(
+            url.path(),
+            "/prefix/api/webhooks/outbound/one%2Ftwo%20%3F%23%25/deliveries"
+        );
+        assert!(url.fragment().is_none());
+        assert!(url.query().is_none());
+        url.query_pairs_mut().append_pair("limit", "5");
+        assert_eq!(url.query(), Some("limit=5"));
+    }
+
+    #[test]
+    fn webhook_endpoint_rejects_invalid_segments_and_bases() {
+        for id in ["", ".", "..", "two\nlines"] {
+            assert!(webhook_endpoint("https://example.invalid", &["inbound", id]).is_err());
+        }
+        for base in [
+            "file:///tmp",
+            "https://example.invalid/?a=1",
+            "https://example.invalid/#b",
+        ] {
+            assert!(webhook_endpoint(base, &["deliveries"]).is_err());
         }
     }
 }

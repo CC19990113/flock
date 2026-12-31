@@ -10,7 +10,6 @@ import type {
   CreateRoomRequest,
   CreateScheduleRequest,
   MessageSearchHit,
-  PeerModelsResponse,
   Room,
   RoomTokenUsageSummary,
   SendMessageRequest,
@@ -27,6 +26,8 @@ import {
   type CreateRoomPayload,
 } from "./composer/v2";
 import { RoomsWorkspace } from "./RoomsWorkspace";
+import { FirstMessageError, useFirstMessage } from "./useFirstMessage";
+import { useRoomPeerModels } from "./useRoomPeerModels";
 import { createDeliveryLock } from "./timeline/model";
 import { SearchOverlay, TimelineV2 } from "./timeline/v2";
 
@@ -70,6 +71,7 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
 
   const canInteract = online && !sleeping;
 
+  const { sendFirst, failedText } = useFirstMessage(selectedRoomId, handleSendRoomMessage);
   const [replyTo, setReplyTo] = useState<ChatMessage | null>(null);
   const [searchHit, setSearchHit] = useState<MessageSearchHit | null>(null);
   const [composerError, setComposerError] = useState<string | null>(null);
@@ -80,12 +82,7 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
   const [createBusy, setCreateBusy] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
   const [highlightedRoomId, setHighlightedRoomId] = useState<string | null>(null);
-  const [peerModelsById, setPeerModelsById] = useState<Record<string, PeerModelsResponse | undefined>>({});
-  const [modelsLoading, setModelsLoading] = useState(false);
   const [roomUsage, setRoomUsage] = useState<RoomTokenUsageSummary | null>(null);
-  const requestedModelsRef = useRef<Set<string>>(new Set());
-  const inFlightModelsRef = useRef<Set<string>>(new Set());
-  const unmountedRef = useRef(false);
   const workspaceCacheRef = useRef<Map<string, string[]>>(new Map());
   const [scheduleRoom, setScheduleRoom] = useState<Room | null>(null);
 
@@ -170,58 +167,7 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
     return paths;
   }, []);
 
-  // Track component unmount (StrictMode-safe) so async peer model loads never update unmounted state
-  // or get aborted mid-flight by unrelated peer/member updates.
-  useEffect(() => {
-    unmountedRef.current = false;
-    return () => {
-      unmountedRef.current = true;
-    };
-  }, []);
-
-  // Load real discovered models from each local peer in the active room (or peer roster).
-  useEffect(() => {
-    if (!canInteract) return;
-    const targetIds = new Set<string>();
-    for (const member of currentRoom?.members ?? []) {
-      const id = member.trim();
-      if (id && id.toLowerCase() !== "human") targetIds.add(id);
-    }
-    for (const peer of peers) {
-      if (peer.id && peer.id.toLowerCase() !== "human") targetIds.add(peer.id);
-    }
-    const missing = [...targetIds].filter((id) => !requestedModelsRef.current.has(id));
-    if (missing.length === 0) {
-      if (inFlightModelsRef.current.size === 0) {
-        setModelsLoading(false);
-      }
-      return;
-    }
-
-    for (const id of missing) {
-      requestedModelsRef.current.add(id);
-      inFlightModelsRef.current.add(id);
-    }
-    setModelsLoading(true);
-
-    for (const peerId of missing) {
-      void api
-        .getPeerModels(peerId)
-        .then((resp) => {
-          if (unmountedRef.current || !resp) return;
-          setPeerModelsById((prev) => ({ ...prev, [peerId]: resp }));
-        })
-        .catch(() => {
-          requestedModelsRef.current.delete(peerId);
-        })
-        .finally(() => {
-          inFlightModelsRef.current.delete(peerId);
-          if (!unmountedRef.current && inFlightModelsRef.current.size === 0) {
-            setModelsLoading(false);
-          }
-        });
-    }
-  }, [canInteract, currentRoom?.members, peers]);
+  const { peerModelsById, modelsLoading } = useRoomPeerModels(canInteract, currentRoom?.members, peers);
 
   // Load aggregated room token usage whenever the active room or message count changes.
   useEffect(() => {
@@ -285,18 +231,10 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
             : {}),
         };
         const created = await handleCreateRoom(req);
-        const firstMessage = payload.first_message?.trim();
-        if (firstMessage) {
-          await handleSendRoomMessage(created.id, {
-            from_peer: "human",
-            room_id: created.id,
-            targets: [],
-            content: firstMessage,
-          });
-        }
         setNewRoomOpen(false);
         setHighlightedRoomId(created.id);
         navigate({ tab: "rooms", roomId: created.id });
+        void sendFirst(created.id, payload.first_message);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         setCreateError(msg);
@@ -305,7 +243,7 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
         setCreateBusy(false);
       }
     },
-    [handleCreateRoom, handleSendRoomMessage, navigate, resolvedLocale],
+    [handleCreateRoom, sendFirst, navigate, resolvedLocale],
   );
 
   const handleSend = useCallback(
@@ -427,22 +365,26 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
               onSearchOpenChange={setSearchOpen}
               hideSearchOverlay
               composer={
-                <RoomComposerV2
-                  peers={peers}
-                  room={currentRoom}
-                  sessions={sessions}
-                  deliveries={deliveries}
-                  onSend={handleSend}
-                  onUploadAttachment={defaultUploadRoomAttachment}
-                  peerModelsById={peerModelsById}
-                  modelsLoading={modelsLoading}
-                  replyTo={replyTo}
-                  onCancelReply={() => setReplyTo(null)}
-                  locale={chatLocale}
-                  disabled={!canInteract}
-                  busy={sending}
-                  error={composerError}
-                />
+                <>
+                  <FirstMessageError text={failedText} zh={resolvedLocale === "zh-CN"} disabled={!canInteract}
+                    retry={() => void sendFirst(currentRoom.id, failedText)} />
+                  <RoomComposerV2
+                    peers={peers}
+                    room={currentRoom}
+                    sessions={sessions}
+                    deliveries={deliveries}
+                    onSend={handleSend}
+                    onUploadAttachment={defaultUploadRoomAttachment}
+                    peerModelsById={peerModelsById}
+                    modelsLoading={modelsLoading}
+                    replyTo={replyTo}
+                    onCancelReply={() => setReplyTo(null)}
+                    locale={chatLocale}
+                    disabled={!canInteract}
+                    busy={sending}
+                    error={composerError}
+                  />
+                </>
               }
             />
           ) : (

@@ -2,9 +2,9 @@ $ErrorActionPreference = "Stop"
 
 $Repo = "CC19990113/flock"
 $InstallDir = if ($env:FLOCK_INSTALL_DIR) { $env:FLOCK_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "Flock\bin" }
-$Version = if ($env:FLOCK_VERSION) { $env:FLOCK_VERSION.TrimStart('v', 'V') } else { "" }
+$Version = $env:FLOCK_VERSION
 
-if (-not $Version) {
+if (-not $Version -or $Version -eq 'latest') {
     $req = [System.Net.HttpWebRequest]::Create("https://github.com/$Repo/releases/latest")
     $req.Method = "HEAD"
     $req.AllowAutoRedirect = $false
@@ -14,15 +14,19 @@ if (-not $Version) {
         $loc = $resp.Headers["Location"]
         $resp.Close()
     } catch [System.Net.WebException] {
-        $loc = $_.Exception.Response.Headers["Location"]
-        $_.Exception.Response.Close()
+        $resp = $_.Exception.Response
+        if ($null -eq $resp) { throw }
+        try { $loc = $resp.Headers["Location"] } finally { $resp.Close() }
     }
-    if ($loc -match "/releases/tag/v?([^/?#]+)") {
+    if ($loc -match "/releases/tag/([^/?#]+)") {
         $Version = $Matches[1]
     } else {
         throw "Failed to resolve latest Flock release version from GitHub."
     }
 }
+
+$Version = $Version -replace '^[vV]', ''
+if ($Version -cnotmatch '\A[0-9][0-9A-Za-z.+-]*\z') { throw "Invalid Flock release version." }
 
 $Archive = "flock-v$Version-x86_64-pc-windows-msvc.zip"
 $BaseUrl = if ($env:FLOCK_DOWNLOAD_BASE_URL) { $env:FLOCK_DOWNLOAD_BASE_URL.TrimEnd('/') } else { "https://github.com/$Repo/releases/download/v$Version" }
@@ -43,27 +47,58 @@ try {
     }
 
     $Expected = $null
-    foreach ($line in Get-Content $SumsPath) {
-        if ($line -match "^([0-9a-fA-F]{64})\s+\*?(.+)$") {
-            $name = Split-Path $Matches[2].Trim() -Leaf
-            if ($name -eq $Archive) {
-                $Expected = $Matches[1].ToLowerInvariant()
-                break
-            }
+    foreach ($line in [IO.File]::ReadLines($SumsPath)) {
+        if ($line -cnotmatch '\A([0-9a-fA-F]{64}) [ *]([^\x00-\x1f\x7f]+)\z') {
+            throw "Malformed SHA256 manifest."
+        }
+        if ([string]::Equals($Matches[2], $Archive, [StringComparison]::Ordinal)) {
+            if ($Expected) { throw "Duplicate SHA256 entry for $Archive." }
+            $Expected = $Matches[1].ToLowerInvariant()
         }
     }
-    if (-not $Expected) {
-        throw "SHA256 entry for $Archive not found in checksum file."
-    }
-    $Actual = (Get-FileHash -Path $ArchivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if (-not $Expected) { throw "SHA256 entry for $Archive not found in checksum file." }
+    $Actual = (Get-FileHash -LiteralPath $ArchivePath -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($Actual -ne $Expected) {
         throw "SHA256 mismatch for $Archive (expected $Expected, got $Actual)."
     }
 
-    Expand-Archive -Path $ArchivePath -DestinationPath $TmpDir -Force
-    New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+    Expand-Archive -LiteralPath $ArchivePath -DestinationPath $TmpDir -Force
+    $Binary = Get-Item -LiteralPath (Join-Path $TmpDir "flock.exe") -Force
+    if ($Binary.PSIsContainer -or $Binary.Length -eq 0 -or
+        ($Binary.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Expected a nonempty regular flock.exe."
+    }
+    $InstallDir = (New-Item -ItemType Directory -Force -Path $InstallDir).FullName
     $DestExe = Join-Path $InstallDir "flock.exe"
-    Move-Item -Path (Join-Path $TmpDir "flock.exe") -Destination $DestExe -Force
+    # Stage on the same volume. A running executable can often be renamed even
+    # when Windows prevents overwriting it. Never stop a running daemon here.
+    $Stage = Join-Path $InstallDir (".flock-" + [guid]::NewGuid().ToString("N"))
+    $Backup = "$Stage.old"
+    try {
+        [IO.File]::Copy($Binary.FullName, $Stage)
+        if ([IO.File]::Exists($DestExe)) {
+            try { [IO.File]::Move($DestExe, $Backup) } catch {
+                throw "Cannot replace $DestExe. Close running Flock processes and check permissions."
+            }
+        }
+        try {
+            [IO.File]::Move($Stage, $DestExe)
+        } catch {
+            if ([IO.File]::Exists($Backup)) {
+                try { [IO.File]::Move($Backup, $DestExe) } catch {
+                    throw "Cannot restore the previous executable. It is saved at $Backup."
+                }
+            }
+            throw
+        }
+        if ([IO.File]::Exists($Backup)) {
+            try { [IO.File]::Delete($Backup) } catch {
+                Write-Warning "Previous executable is still in use. Remove $Backup after Flock exits."
+            }
+        }
+    } finally {
+        Remove-Item -LiteralPath $Stage -Force -ErrorAction SilentlyContinue
+    }
 
     $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
     $Entries = if ($UserPath) { $UserPath.Split(';', [System.StringSplitOptions]::RemoveEmptyEntries) } else { @() }

@@ -1177,6 +1177,43 @@ async fn projected_conflict_blocks_verification_and_stale_retry() {
 }
 
 #[tokio::test]
+async fn remote_turn_failure_stops_a_reported_loop_without_spending_a_round() {
+    for exited in [false, true] {
+        let f = remote_fixture();
+        f.create(json!({"enabled":true}), None).await;
+        let task = f.claim();
+        let id = format!("{}-attempt-1-loop", task.id);
+        let store = &f.state.store;
+        store.record_attempt_binding(&task.id, Some(1), None, None, Some(&id)).unwrap();
+        let report = |packet: Value| {
+            flock_hub::goal::handle_remote_task_report(
+                &f.state, &id, GoalTaskStatus::Done, None, None, Some(packet.to_string()), None,
+            )
+        };
+        report(json!({"phase":"reported","report":{"status":"done"}})).await.unwrap();
+        if exited {
+            report(json!({"phase":"exited"})).await.unwrap();
+        }
+        // A normal turn end is not a substitute for the scoped final result.
+        let before = store.get_goal_task(&task.id).unwrap().unwrap();
+        for error in [None, Some("  "), Some("unrelated turn notification")] {
+            flock_hub::goal::handle_remote_task_turn_finished(
+                &f.state, &id, None, None, error,
+            ).await;
+            assert_eq!(store.get_goal_task(&task.id).unwrap().unwrap(), before);
+            assert!(store.find_held_lock_by_task(&task.id).unwrap().is_some());
+        }
+        flock_hub::goal::handle_remote_task_turn_finished(
+            &f.state, &id, None, None, Some("worker workspace unavailable"),
+        ).await;
+        let failed = store.get_goal_task(&task.id).unwrap().unwrap();
+        assert_eq!(failed.status, GoalTaskStatus::Failed);
+        assert_eq!(failed.loop_state.unwrap().completed_rounds, 0);
+        assert!(store.find_held_lock_by_task(&task.id).unwrap().is_none());
+    }
+}
+
+#[tokio::test]
 async fn remote_restart_waits_for_matching_exit_then_final_result() {
     let f = remote_fixture();
     f.create(json!({"enabled":true}), None).await;

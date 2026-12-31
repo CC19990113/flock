@@ -2,7 +2,6 @@ use crate::filter::validate_safe_id;
 use flock_core::{FlockError, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// Resolves an isolated sandbox directory strictly inside `sandboxes_root` using validated IDs.
 /// Remote callers can never pass arbitrary filesystem paths.
@@ -64,7 +63,7 @@ pub fn init_sandbox_git_baseline(sandbox_dir: &Path, revision: &str) -> Result<(
     }
     let null_hooks = if cfg!(windows) { "NUL" } else { "/dev/null" };
     let run_git = |args: &[&str]| -> Result<()> {
-        let mut cmd = Command::new("git");
+        let mut cmd = flock_core::subprocess::background_command("git");
         cmd.current_dir(sandbox_dir)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_NOGLOBAL", "1")

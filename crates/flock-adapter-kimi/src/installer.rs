@@ -8,7 +8,7 @@
 //!   `tui.toml`, `credentials/`, legacy `~/.kimi/config.toml`, and `~/.kimi/mcp-oauth/`
 //!   100% untouched.
 //! - Writes canonical Kimi Code Streamable HTTP MCP schema:
-//!   `{"transport": "http", "url": "http://127.0.0.1:47200/mcp?peer=kimi", "headers": {"Authorization": "Bearer <token>"}}`.
+//! The local MCP endpoint follows the configured hub address.
 //! - Strict anti-false-positive `detect()` (`installed = true` ONLY when `kimi` binary or
 //!   `<kimi_home>` exists), with drift detection for `transport`, `url`, `token`, and disabled state.
 //! - Lossless `apply` & `rollback` via `StashState.adapters["kimi"]`.
@@ -18,7 +18,7 @@ use crate::layout::{
     KimiLayout,
 };
 use flock_core::fs_util::atomic_write_bytes;
-use flock_core::paths::{DEFAULT_FLOCK_ADDR, load_or_create_auth_token, read_auth_token};
+use flock_core::paths::{flock_base_url, load_or_create_auth_token, read_auth_token};
 use flock_core::{
     ApplyResult, DoctorCheck, FlockError, HarnessDetection, HarnessTarget, Result, now_unix_secs,
 };
@@ -76,11 +76,11 @@ impl KimiInstallerAdapter {
     }
 }
 
-/// Builds the Flock Hub Streamable HTTP MCP URL for Kimi (`http://127.0.0.1:47200/mcp?peer=kimi`).
+/// Builds the MCP endpoint for the configured hub.
 ///
 /// Auth token is sent via the `Authorization: Bearer <token>` HTTP header inside `mcp.json`.
 pub fn kimi_mcp_url() -> String {
-    format!("http://{DEFAULT_FLOCK_ADDR}/mcp?peer={KIMI_PEER_ID}")
+    format!("{}/mcp?peer={KIMI_PEER_ID}", flock_base_url())
 }
 
 /// Builds the canonical Kimi Code MCP server object:
@@ -765,7 +765,7 @@ fn snapshot_processes() -> Vec<String> {
     }
     #[cfg(windows)]
     {
-        let Ok(out) = std::process::Command::new("tasklist")
+        let Ok(out) = flock_core::subprocess::background_command("tasklist")
             .args(["/FO", "CSV", "/NH"])
             .output()
         else {

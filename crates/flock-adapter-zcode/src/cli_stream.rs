@@ -497,7 +497,6 @@ pub async fn run_zcode_cli(
     };
 
     cmd.env("ZCODE_HOME", &layout.zcode_home);
-    cmd.env_remove("FLOCK_ADMIN_TOKEN");
     cmd.env("FLOCK_WORKER_PEER", "zcode");
     let personal_cfg = layout.provider_config_path();
     if personal_cfg.is_file() {
@@ -505,7 +504,6 @@ pub async fn run_zcode_cli(
     }
 
     cmd.stdin(Stdio::null())
-        .env_remove("FLOCK_ADMIN_TOKEN")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -524,6 +522,7 @@ pub async fn run_zcode_cli(
     }
 
     let program_display = cli_cmd.display_path().to_path_buf();
+    flock_core::subprocess::scrub_flock_internal_env(cmd.as_std_mut());
     let mut child = cmd.spawn().map_err(|e| {
         FlockError::Internal(format!(
             "failed to spawn zcode CLI ({}): {e}",

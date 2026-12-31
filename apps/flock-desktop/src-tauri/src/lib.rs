@@ -2938,6 +2938,9 @@ fn open_harness_platform(
                 }
             }
 
+            if pref == "app_only" {
+                return Err(format!("{target} desktop app was not found."));
+            }
             let cli_bin = resolve_cli_binary_for_kind(kind);
             let command = build_cli_resume_command_with_bin(
                 kind,
@@ -3326,9 +3329,15 @@ fn daemon_log_stdio() -> (Stdio, Stdio) {
 fn daemon_command(bin: &Path, addr: SocketAddr, home: &Path) -> Command {
     let mut cmd = Command::new(bin);
     cmd.arg("daemon")
-        .env("FLOCK_ADDR", addr.to_string())
         .env("FLOCK_HOME", home)
         .stdin(Stdio::null());
+    // The probe address is a client default. A fixed bind disables the daemon's
+    // configured LAN listener and runtime rebinding.
+    if std::env::var_os("FLOCK_ADDR").is_some_and(|value| !value.is_empty()) {
+        cmd.env("FLOCK_ADDR", addr.to_string());
+    } else {
+        cmd.env_remove("FLOCK_ADDR");
+    }
     // Preserve the distinction between a user override and the profile
     // default on first Windows boot. The CLI resolves the same profile path.
     #[cfg(windows)]
@@ -4327,6 +4336,41 @@ mod tests {
     }
 
     #[test]
+    fn daemon_forwards_only_explicit_bind_addresses() {
+        // Isolate each environment from the other tests in this process.
+        const EXPECTED: &str = "FLOCK_TEST_EXPECTED_BIND";
+        if let Ok(expected) = std::env::var(EXPECTED) {
+            let home = tempfile::tempdir().unwrap();
+            let cmd = daemon_command(Path::new("flock"), daemon_addr().unwrap(), home.path());
+            let sent = cmd
+                .get_envs()
+                .find(|(k, _)| *k == "FLOCK_ADDR")
+                .and_then(|(_, v)| v);
+            let expected = (!expected.is_empty()).then(|| std::ffi::OsStr::new(&expected));
+            assert_eq!(sent, expected);
+            return;
+        }
+        for (raw, expected) in [
+            (None, ""),
+            (Some(""), ""),
+            (Some("127.0.0.1:47200"), "127.0.0.1:47200"),
+            (Some("http://localhost:48001"), "127.0.0.1:48001"),
+            (Some("[::1]:48002"), "[::1]:48002"),
+        ] {
+            let mut child = Command::new(std::env::current_exe().unwrap());
+            child.args([
+                "--exact",
+                "tests::daemon_forwards_only_explicit_bind_addresses",
+            ]);
+            child.env(EXPECTED, expected).env_remove("FLOCK_ADDR");
+            if let Some(value) = raw {
+                child.env("FLOCK_ADDR", value);
+            }
+            assert!(child.status().unwrap().success());
+        }
+    }
+
+    #[test]
     fn desktop_home_is_absolute_and_shared_with_daemon() {
         let tmp = tempfile::tempdir().unwrap();
         let base = tmp.path().to_path_buf();
@@ -5035,6 +5079,18 @@ mod tests {
             Some(user_app)
         );
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn app_only_does_not_offer_a_cli_command_for_a_cli_only_harness() {
+        let result = open_harness_platform(
+            "pi".into(),
+            Some("session".into()),
+            None,
+            Some("app_only".into()),
+        );
+        assert!(result.is_err());
     }
 
     #[test]

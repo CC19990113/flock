@@ -724,7 +724,6 @@ pub(crate) async fn run_qoder_command_with_delivery(
     let mut cmd = Command::new(&program);
     cmd.args(&spawn_args)
         .stdin(Stdio::null())
-        .env_remove("FLOCK_ADMIN_TOKEN")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -745,6 +744,9 @@ pub(crate) async fn run_qoder_command_with_delivery(
         }
     }
 
+    flock_core::subprocess::scrub_flock_internal_env(cmd.as_std_mut());
+    #[cfg(windows)]
+    flock_core::subprocess::validate_windows_batch_args(cmd.as_std())?;
     let mut child = cmd.spawn().map_err(|e| {
         FlockError::Internal(format!(
             "failed to spawn qoder CLI ({}): {e}",

@@ -581,6 +581,14 @@ pub async fn trigger_inbound_webhook(
     let payload: InboundWebhookPayload = serde_json::from_slice(&body)
         .map_err(|e| FlockError::InvalidRequest(format!("invalid JSON payload: {e}")))?;
 
+    dispatch_inbound(state, webhook, payload).await
+}
+
+async fn dispatch_inbound(
+    state: Arc<HubState>,
+    webhook: InboundWebhook,
+    payload: InboundWebhookPayload,
+) -> std::result::Result<Json<InboundWebhookTriggerResponse>, WebhookHttpError> {
     let payload_model = validate_optional_model(payload.model.as_deref())?;
     let default_model = validate_optional_model(webhook.default_model.as_deref())?;
     let effective_model = if webhook.allow_model_override {
@@ -673,7 +681,9 @@ pub async fn trigger_inbound_webhook(
             }
         }
         InboundWebhookAction::CreateGoal => {
-            let workspace_path = resolved_cwd.ok_or_else(|| {
+            let pinned = normalize_optional_trimmed(webhook.default_cwd.as_deref());
+            let pinned_workspace = pinned.is_some();
+            let workspace_path = pinned.or(resolved_cwd).ok_or_else(|| {
                 FlockError::InvalidRequest(
                     "cwd/workspace_path is required for create_goal action".to_string(),
                 )
@@ -695,6 +705,8 @@ pub async fn trigger_inbound_webhook(
             let tasks = match payload.tasks {
                 Some(mut list) if !list.is_empty() => {
                     for task in &mut list {
+                        // The goal and every task must use the same approved directory.
+                        task.workspace_path = Some(workspace_path.clone());
                         let task_model = validate_model_override(task.model.as_deref())?;
                         if let Some(m) = task_model {
                             if !webhook.allow_model_override {
@@ -726,10 +738,10 @@ pub async fn trigger_inbound_webhook(
                     )]
                 }
             };
-            // `CallerIdentity::Human` is used strictly as the admin-authorized Goal API
-            // permission boundary for this pre-registered webhook; external payloads are
-            // already forbidden from spoofing `from_peer` above.
-            let caller = CallerIdentity::Human;
+            let caller = CallerIdentity::Webhook {
+                sender: canonical_sender,
+                pinned_workspace,
+            };
             let detail = crate::goal::validate_and_create_goal(
                 &state,
                 &caller,
@@ -1051,6 +1063,73 @@ pub async fn rotate_inbound_webhook_token(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn inbound_goal_uses_configured_workspace_and_waits_for_approval() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = HubState::new(FlockStore::open(dir.path()).unwrap());
+        let workspace = dir.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        let pinned = flock_core::strip_windows_verbatim_prefix(
+            &workspace.canonicalize().unwrap().to_string_lossy(),
+        );
+        let hook = InboundWebhook {
+            id: "build".into(),
+            name: "Build".into(),
+            enabled: true,
+            token_hash: String::new(),
+            token_prefix: String::new(),
+            signing_secret: None,
+            action: InboundWebhookAction::CreateGoal,
+            default_peer_id: Some("chatgpt".into()),
+            default_room_id: None,
+            default_cwd: Some(pinned.clone()),
+            default_session_strategy: None,
+            default_model: None,
+            allow_model_override: false,
+            created_at: 0,
+            updated_at: 0,
+            last_triggered_at: None,
+        };
+        for (field, value) in [
+            ("verify_cmd", json!("true")),
+            ("loop", json!({"enabled": true})),
+        ] {
+            let mut payload = json!({
+                "title": "Review",
+                "cwd": dir.path(),
+                "tasks": [{
+                    "key": "check", "title": "Check", "instruction": "Review changes",
+                    "assignee_peer": "chatgpt", "workspace_path": dir.path()
+                }]
+            });
+            payload["tasks"][0][field] = value;
+            let payload = serde_json::from_value(payload).unwrap();
+            let Json(response) = dispatch_inbound(state.clone(), hook.clone(), payload)
+                .await.ok().expect("accepted goal");
+            let detail = state.store.get_goal_detail(&response.goal_id.unwrap()).unwrap().unwrap();
+            assert_eq!(detail.goal.status, GoalStatus::PendingApproval);
+            assert_eq!(detail.goal.origin_peer, "webhook:build");
+            assert_eq!(detail.goal.workspace_path, pinned);
+            assert_eq!(detail.tasks[0].workspace_path.as_deref(), Some(pinned.as_str()));
+        }
+
+        for (default_cwd, expected) in [
+            (Some(pinned), GoalStatus::Active),
+            (None, GoalStatus::PendingApproval),
+        ] {
+            let payload = InboundWebhookPayload {
+                title: Some("Review".into()),
+                workspace_path: Some(dir.path().to_string_lossy().into_owned()),
+                ..Default::default()
+            };
+            let webhook = InboundWebhook { default_cwd, ..hook.clone() };
+            let Json(result) = dispatch_inbound(state.clone(), webhook, payload)
+                .await.ok().expect("accepted simple goal");
+            let goal = state.store.get_goal_detail(&result.goal_id.unwrap()).unwrap().unwrap();
+            assert_eq!(goal.goal.status, expected);
+        }
+    }
 
     #[test]
     fn hmac_sha256_matches_rfc4231_vector() {

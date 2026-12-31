@@ -12,6 +12,11 @@ use std::{
 
 fn command(dir: &Path) -> Command {
     let mut cmd = Command::new("git");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
     cmd.current_dir(dir).env("GIT_TERMINAL_PROMPT", "0");
     for var in [
         "GIT_DIR",

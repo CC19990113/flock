@@ -4,6 +4,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import type { ComponentProps } from "react";
 import { expect, test, vi } from "vitest";
 import { PreferencesProvider } from "../../../../src/PreferencesContext";
+import { SettingsCenter } from "../../../../src/app/SettingsCenter";
 import { SettingsView } from "../../../../src/components/SettingsView";
 import { SettingsPage, formatUpdateBytes, getSettingsMessages } from "../../../../src/features/settings";
 import { getMessages } from "../../../../src/i18n";
@@ -28,6 +29,11 @@ test("both desktop settings entries expose the local database without web contro
   for (const page of [renderPage({ inDesktop: false }), legacy(false)]) {
     expect(page).not.toContain("settings-database-title");
   }
+});
+
+test("legacy settings hide controls without a runtime implementation", () => {
+  const html = renderToStaticMarkup(<PreferencesProvider><SettingsView inDesktop /></PreferencesProvider>);
+  expect(html).not.toMatch(/settings-(prevent-sleep|keep-menubar|auto-updates)|Cmd\+Enter/);
 });
 
 test("formats update sizes without losing the zero or unknown state", () => {
@@ -149,4 +155,26 @@ test("both settings pages expose the same localized style editor", () => {
       expect(html.includes("JSON")).toBe(true);
     }
   }
+});
+
+test.each([[false, false], [true, true]])("settings center guards sleep and unavailable installation (online %s, busy %s)", (online, sleepBusy) => {
+  const model = {
+    tauriEnv: true, online, sleepBusy, visiblePeers: [], powerError: "Power settings unavailable",
+    updateInfo: {
+      hasUpdate: true, currentVersion: "1.0", latestVersion: "1.1",
+      canInstallInApp: false, releaseUrl: "https://github.com/CC19990113/flock/releases",
+    },
+    handleOpenExternalUrl: vi.fn(),
+  } as unknown as ComponentProps<typeof SettingsCenter>["model"];
+  const html = renderToStaticMarkup(
+    <PreferencesProvider>
+      <SettingsCenter model={model} open section="general" onSectionChange={vi.fn()} onClose={vi.fn()} />
+    </PreferencesProvider>,
+  );
+  expect(html).toContain("Power settings unavailable");
+  const sleep = html.match(/role="radiogroup" aria-label="(?:Idle sleep|自动休眠)"[^>]*>(.*?)<\/div>/)?.[1];
+  expect(sleep).toContain("disabled");
+  expect(sleep).not.toMatch(/<button(?![^>]*disabled)/);
+  expect(html).not.toMatch(/Install update|立即更新/);
+  expect(html).toContain("GitHub");
 });

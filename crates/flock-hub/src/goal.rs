@@ -30,6 +30,8 @@ pub enum CallerIdentity {
     Human,
     /// Authenticated peer caller (canonical peer ID).
     Peer(String),
+    /// Authenticated inbound webhook, identified by the server-side registration.
+    Webhook { sender: String, pinned_workspace: bool },
 }
 
 impl CallerIdentity {
@@ -39,7 +41,7 @@ impl CallerIdentity {
 
     pub fn peer_id(&self) -> Option<&str> {
         match self {
-            Self::Human => None,
+            Self::Human | Self::Webhook { .. } => None,
             Self::Peer(id) => Some(id.as_str()),
         }
     }
@@ -47,7 +49,7 @@ impl CallerIdentity {
     pub fn as_str(&self) -> &str {
         match self {
             Self::Human => "human",
-            Self::Peer(id) => id.as_str(),
+            Self::Peer(id) | Self::Webhook { sender: id, .. } => id.as_str(),
         }
     }
 }
@@ -287,6 +289,7 @@ pub async fn validate_and_create_goal(
                 (true, "human".to_string())
             }
         }
+        CallerIdentity::Webhook { sender, .. } => (false, sender.clone()),
         CallerIdentity::Peer(pid) => {
             if body_from_peer.is_some_and(|fp| fp.eq_ignore_ascii_case("human")) {
                 return Err(FlockError::PermissionDenied(
@@ -303,7 +306,7 @@ pub async fn validate_and_create_goal(
     };
 
     let requested_cb = req.callback_mode.unwrap_or(GoalCallbackMode::Notify);
-    let effective_cb = if is_human {
+    let effective_cb = if is_human || matches!(caller, CallerIdentity::Webhook { .. }) {
         GoalCallbackMode::Notify
     } else if let Some(origin_profile) = state.store.resolve_peer(&origin_peer)? {
         let mode = resolve_peer_inbound_mode(state, &origin_profile).await;
@@ -505,7 +508,8 @@ pub async fn validate_and_create_goal(
         .iter()
         .any(|t| t.verify_cmd.as_deref().is_some_and(|c| !c.trim().is_empty()));
     let has_loop = req.tasks.iter().any(|t| t.loop_config.as_ref().is_some_and(|cfg| cfg.enabled));
-    let initial_status = if !is_human && (has_verify_cmd || has_loop) {
+    let unpinned_workspace = matches!(caller, CallerIdentity::Webhook { pinned_workspace: false, .. });
+    let initial_status = if !is_human && (has_verify_cmd || has_loop || unpinned_workspace) {
         GoalStatus::PendingApproval
     } else {
         GoalStatus::Active
@@ -746,7 +750,7 @@ pub async fn validate_and_create_goal(
             })
             .collect();
         let msg = format!(
-            "Goal requires user approval before running Loop or verify_cmd in {}:\n{}",
+            "Goal requires user approval before running in {}:\n{}",
             detail.goal.canonical_workspace,
             cmds.join("\n")
         );
@@ -1421,6 +1425,11 @@ async fn dispatch_claimed_task(
 
 async fn fail_dispatched_task(state: &Arc<HubState>, task: &GoalTask, err_msg: &str) -> Result<()> {
     let _permit = state.hub_inbox.goal_operations.enter(&task.id).await;
+    fail_dispatched_task_locked(state, task, err_msg).await
+}
+
+// Caller holds the task operation permit through the transition.
+async fn fail_dispatched_task_locked(state: &Arc<HubState>, task: &GoalTask, err_msg: &str) -> Result<()> {
     let summary = truncate_utf8_head(err_msg, MAX_TEXT_FIELD_BYTES);
     if let Some((detail, task, _)) = state.store.transition_attempt_and_release_lock(
         &task.id,
@@ -3906,11 +3915,20 @@ pub async fn handle_remote_task_turn_finished(
     let Ok(Some(task)) = state.store.get_goal_task(task_id) else {
         return;
     };
+    let failure = error_text.map(str::trim).filter(|s| !s.is_empty());
     if task.attempt != observed.attempt
         || task.status != GoalTaskStatus::Running
         || !accepts_remote_session(&task, remote_id, session_id)
-        // Once a scoped report exists, only the exit/result protocol can settle it.
-        || task.loop_state.as_ref().is_some_and(|run| run.report.is_some())
+        // A worker can fail before it sends its final result, even after Exited.
+        // Ignore ordinary turn ends and never interrupt a verifier already running.
+        || task.loop_state.as_ref().is_some_and(|run| {
+            run.report.is_some()
+                && (!failure.is_some_and(remote_loop::is_terminal_failure)
+                    || !matches!(
+                        run.phase,
+                        flock_core::GoalLoopPhase::Settling | flock_core::GoalLoopPhase::AwaitingWorker
+                    ))
+        })
     {
         return;
     }
@@ -3922,11 +3940,11 @@ pub async fn handle_remote_task_turn_finished(
     {
         return;
     }
-    drop(permit);
-    if let Some(err) = error_text.map(str::trim).filter(|s| !s.is_empty()) {
-        let _ = fail_dispatched_task(state, &task, err).await;
+    if let Some(err) = failure {
+        let _ = fail_dispatched_task_locked(state, &task, err).await;
         return;
     }
+    drop(permit);
     finish_task_attempt(state, &task, output_text.unwrap_or("")).await;
 }
 

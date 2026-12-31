@@ -689,6 +689,22 @@ pub async fn handle_worker_seed_commit(
     result
 }
 
+fn ingest_candidate_files(
+    bs: &BlobStore,
+    sb_path: &std::path::Path,
+    manifest: &WorkspaceManifest,
+) -> Result<()> {
+    for entry in &manifest.entries {
+        if entry.kind == ManifestEntryKind::Regular
+            && let Some(h) = entry.blake3.as_deref()
+            && !bs.has_blob(h)
+        {
+            bs.ingest_manifest_entry(sb_path, entry)?;
+        }
+    }
+    Ok(())
+}
+
 pub async fn handle_worker_candidate_manifest(
     state: &Arc<HubState>,
     caller: FederationCallerContext<'_>,
@@ -737,15 +753,7 @@ pub async fn handle_worker_candidate_manifest(
     }
 
     // Ingest new/modified sandbox files into worker blob store so origin can fetch them.
-    let bs = blob_store()?;
-    for entry in &scan.manifest.entries {
-        if entry.kind == ManifestEntryKind::Regular
-            && let Some(h) = entry.blake3.as_deref()
-            && !bs.has_blob(h)
-        {
-            bs.ingest_file(&sb_path.join(&entry.path))?;
-        }
-    }
+    ingest_candidate_files(&blob_store()?, &sb_path, &scan.manifest)?;
 
     let diff = diff_manifests(base_manifest.as_ref(), &scan.manifest, &BTreeSet::new());
     let now = now_unix_ms();
@@ -2103,4 +2111,31 @@ pub async fn admin_gc_route(
     State(state): State<Arc<HubState>>,
 ) -> std::result::Result<Json<ProjectionGcResult>, HubHttpError> {
     Ok(Json(run_projection_gc(&state)?))
+}
+
+#[cfg(test)]
+mod candidate_tests {
+    use super::*;
+
+    #[test]
+    fn candidate_ingest_rejects_changes_after_scan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("sandbox");
+        std::fs::create_dir(&root).unwrap();
+        let file = root.join("file.txt");
+        std::fs::write(&file, b"before").unwrap();
+        let manifest = scan_workspace(&root, "proj", None, &ScanLimits::default())
+            .unwrap()
+            .manifest;
+        let store = BlobStore::new(tmp.path().join("blobs"));
+        for changed in [b"edited".as_slice(), b"longer than scanned"] {
+            std::fs::write(&file, changed).unwrap();
+            assert!(ingest_candidate_files(&store, &root, &manifest).is_err());
+            assert!(store.list_blobs().is_empty());
+        }
+        std::fs::write(&file, b"before").unwrap();
+        ingest_candidate_files(&store, &root, &manifest).unwrap();
+        let hash = manifest.entries[0].blake3.as_deref().unwrap();
+        assert_eq!(store.get_raw_bytes_verified(hash).unwrap(), b"before");
+    }
 }

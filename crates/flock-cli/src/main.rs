@@ -4889,6 +4889,24 @@ async fn run_service_linux(
     }
 }
 
+#[cfg(any(windows, test))]
+fn windows_task_command(exe: &Path) -> String {
+    // Task Scheduler expects Win32 drive or UNC paths, unlike canonicalize().
+    let path = flock_core::strip_windows_verbatim_prefix(&exe.to_string_lossy());
+    format!("\"{path}\" daemon")
+}
+
+#[test]
+fn windows_task_uses_ordinary_drive_and_unc_paths() {
+    for (path, expected) in [
+        (r"\\?\C:\Program Files\flock.exe", r"C:\Program Files\flock.exe"),
+        (r"\\?\UNC\server\share\flock.exe", r"\\server\share\flock.exe"),
+        (r"C:\bin\flock.exe", r"C:\bin\flock.exe"),
+    ] {
+        assert_eq!(windows_task_command(Path::new(path)), format!("\"{expected}\" daemon"));
+    }
+}
+
 #[cfg(target_os = "windows")]
 async fn run_service_windows(
     action: ServiceAction,
@@ -4900,8 +4918,8 @@ async fn run_service_windows(
     match action {
         ServiceAction::Install => {
             let exe = std::env::current_exe()?.canonicalize()?;
-            let task_cmd = format!("\"{}\" daemon", exe.display());
-            let create = Command::new("schtasks")
+            let task_cmd = windows_task_command(&exe);
+            let create = flock_core::subprocess::background_command("schtasks")
                 .args([
                     "/Create", "/F", "/SC", "ONLOGON", "/TN", TASK_NAME, "/TR", &task_cmd,
                 ])
@@ -4926,7 +4944,7 @@ async fn run_service_windows(
             Ok(())
         }
         ServiceAction::Uninstall => {
-            let out = Command::new("schtasks")
+            let out = flock_core::subprocess::background_command("schtasks")
                 .args(["/Delete", "/F", "/TN", TASK_NAME])
                 .output();
             let removed = out.as_ref().is_ok_and(|o| o.status.success());
@@ -4943,7 +4961,7 @@ async fn run_service_windows(
         }
         ServiceAction::Restart => {
             let exe = std::env::current_exe()?.canonicalize()?;
-            let _ = Command::new("schtasks")
+            let _ = flock_core::subprocess::background_command("schtasks")
                 .args(["/End", "/TN", TASK_NAME])
                 .output();
             spawn_detached_daemon(&exe)?;
@@ -4954,7 +4972,7 @@ async fn run_service_windows(
             Ok(())
         }
         ServiceAction::Status => {
-            let registered = Command::new("schtasks")
+            let registered = flock_core::subprocess::background_command("schtasks")
                 .args(["/Query", "/TN", TASK_NAME])
                 .output()
                 .is_ok_and(|o| o.status.success());
@@ -5279,9 +5297,12 @@ fn open_url_in_browser(url: &str) -> bool {
     }
     #[cfg(target_os = "windows")]
     {
-        let escaped = url.replace('\'', "''");
-        Command::new("powershell")
-            .args(["-NoProfile", "-Command", &format!("Start-Process '{escaped}'")])
+        flock_core::subprocess::background_command("powershell")
+            .env("FLOCK_OPEN_URL", url)
+            .args([
+                "-NoProfile", "-NonInteractive", "-Command",
+                "Start-Process -FilePath $env:FLOCK_OPEN_URL",
+            ])
             .status()
             .is_ok_and(|s| s.success())
     }
@@ -5453,7 +5474,7 @@ async fn run_self_update(check: bool, as_json: bool) -> Result<()> {
         }
         found.ok_or_else(|| anyhow::anyhow!("flock.exe not found inside {archive}"))?
     } else {
-        let status = Command::new("tar")
+        let status = flock_core::subprocess::background_command("tar")
             .args(["-xzf"])
             .arg(&archive_path)
             .args(["-C"])

@@ -1,3 +1,5 @@
+mod push_http;
+
 use crate::federation_relay;
 use crate::goal::{self, CallerIdentity};
 use crate::queue::{dispatch_runtime_adapter_with_timeout_or_busy, RuntimeDispatchResult};
@@ -4313,14 +4315,14 @@ impl FederationManager {
             .ok()
             .flatten()
             .or_else(|| state.store.get_remote_hub(node_or_hub_id).ok().flatten());
-        if let Some(hub) = hub_opt
-            && hub.enabled
-        {
+        let client = push_http::client()?;
+        let enabled_hub = hub_opt.as_ref().filter(|hub| hub.enabled);
+        if let Some(hub) = enabled_hub {
             let payload = serde_json::to_value(&event)?;
             if self
                 .http_post_hub(
-                    &state.http_client,
-                    &hub,
+                    client,
+                    hub,
                     "/api/v1/federation/push",
                     &payload,
                     Duration::from_secs(15),
@@ -4331,10 +4333,16 @@ impl FederationManager {
                 return Ok(());
             }
         }
-        if let Some(cb) = callback_url.map(str::trim).filter(|s| is_http_federation_url(s)) {
+        if let (Some(hub), Some(callback)) = (enabled_hub, callback_url)
+            && let Some(cb) = push_http::callback_base(
+                callback,
+                std::iter::once(&hub.url)
+                    .chain(&hub.fallback_urls)
+                    .map(String::as_str),
+            )
+        {
             let endpoint = format!("{}/api/v1/federation/push", cb.trim_end_matches('/'));
-            let mut req = state
-                .http_client
+            let mut req = client
                 .post(&endpoint)
                 .json(&event)
                 .timeout(Duration::from_secs(15));
@@ -7976,6 +7984,93 @@ pub async fn forward_inbound_goal_turn_finished(
 // Inbound Push Event Handler (Worker Hub -> Origin Hub)
 // ============================================================================
 
+#[cfg(test)]
+mod push_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn deltas_reach_only_the_linked_room() {
+        let state = HubState::new(flock_store::FlockStore::open_in_memory().unwrap());
+        let room = state.store.ensure_room(None, None).unwrap();
+        let link = FederationRoomLink {
+            local_room_id: room.id.clone(),
+            remote_hub_id: "hub".into(),
+            remote_room_id: "other".into(),
+            remote_peer_id: "worker".into(),
+            local_peer_id: "local".into(),
+            origin_token_id: None,
+            verified_node_id: Some("node".into()),
+            updated_at: now_unix_ms(),
+        };
+        state.store.upsert_federation_room_link(&link).unwrap();
+        let mut ui = state.ui_tx.subscribe();
+        for (source, expected) in [("unrelated", false), ("node", true)] {
+            let event = FederationPushEvent::StreamDelta {
+                origin_room_id: room.id.clone(),
+                remote_peer_id: "worker".into(),
+                delta: serde_json::from_value(json!({
+                    "peer_id": "worker", "session_id": "session", "delta": "progress"
+                })).unwrap(),
+            };
+            handle_federation_push_event(&state, None, Some(source), None, event)
+                .await
+                .unwrap();
+            assert_eq!(matches!(ui.try_recv(), Ok(WsUiEvent::StreamDelta(_))), expected);
+        }
+    }
+}
+
+fn source_owns_room(
+    state: &HubState,
+    origin_room_id: &str,
+    source_hub_id: Option<&str>,
+    source_node_id: Option<&str>,
+) -> bool {
+    let existing_links = state
+        .store
+        .find_room_links_by_local(origin_room_id)
+        .unwrap_or_default();
+    let source_hub_rec = source_hub_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|sid| state.store.get_remote_hub(sid).ok().flatten());
+    existing_links.iter().any(|link| {
+        let node_ok = source_node_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some_and(|nid| {
+                link_matches_caller(
+                    &state.store,
+                    link,
+                    FederationCallerContext {
+                        token_id: None,
+                        verified_node_id: Some(nid),
+                        scopes: None,
+                    },
+                )
+            });
+        let hub_ok = source_hub_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some_and(|sid| link.remote_hub_id == sid)
+            || source_hub_rec.as_ref().is_some_and(|h| {
+                h.remote_node_id.is_some()
+                    && link.verified_node_id == h.remote_node_id
+            });
+        let legacy_ok = source_node_id.map(str::trim).is_none_or(str::is_empty)
+            && source_hub_id.map(str::trim).is_none_or(str::is_empty)
+            && link.origin_token_id.is_none()
+            && link.verified_node_id.is_none()
+            && state
+                .store
+                .get_remote_hub(&link.remote_hub_id)
+                .ok()
+                .flatten()
+                .is_some();
+        node_ok || hub_ok || legacy_ok
+    })
+}
+
 pub async fn handle_federation_push_event(
     state: &Arc<HubState>,
     source_hub_id: Option<&str>,
@@ -8223,50 +8318,7 @@ pub async fn handle_federation_push_event(
             if room.archived {
                 return Ok(());
             }
-            let existing_links = state
-                .store
-                .find_room_links_by_local(&origin_room_id)
-                .unwrap_or_default();
-            let source_hub_rec = source_hub_id
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .and_then(|sid| state.store.get_remote_hub(sid).ok().flatten());
-            let source_owns_room = existing_links.iter().any(|link| {
-                let node_ok = source_node_id
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .is_some_and(|nid| {
-                        link_matches_caller(
-                            &state.store,
-                            link,
-                            FederationCallerContext {
-                                token_id: None,
-                                verified_node_id: Some(nid),
-                                scopes: None,
-                            },
-                        )
-                    });
-                let hub_ok = source_hub_id
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .is_some_and(|sid| link.remote_hub_id == sid)
-                    || source_hub_rec.as_ref().is_some_and(|h| {
-                        h.remote_node_id.is_some()
-                            && link.verified_node_id == h.remote_node_id
-                    });
-                let legacy_ok = source_node_id.map(str::trim).is_none_or(str::is_empty)
-                    && source_hub_id.map(str::trim).is_none_or(str::is_empty)
-                    && link.origin_token_id.is_none()
-                    && link.verified_node_id.is_none()
-                    && state
-                        .store
-                        .get_remote_hub(&link.remote_hub_id)
-                        .ok()
-                        .flatten()
-                        .is_some();
-                node_ok || hub_ok || legacy_ok
-            });
-            if !source_owns_room {
+            if !source_owns_room(state, &origin_room_id, source_hub_id, source_node_id) {
                 tracing::warn!(
                     room_id = %origin_room_id,
                     origin_delivery_id = %origin_delivery_id,
@@ -8294,6 +8346,14 @@ pub async fn handle_federation_push_event(
             remote_peer_id,
             mut delta,
         } => {
+            let Some(room) = state.store.get_room(&origin_room_id)? else {
+                return Ok(());
+            };
+            if room.archived
+                || !source_owns_room(state, &origin_room_id, source_hub_id, source_node_id)
+            {
+                return Ok(());
+            }
             let hub_opt = resolve_origin_hub_for_room(
                 state,
                 source_hub_id,

@@ -508,10 +508,9 @@ pub async fn run_agy_cli(
             *arg = arg.replace(['\r', '\n'], " ");
         }
     }
-    let mut cmd = Command::new(agy_bin);
+    let mut cmd = Command::from(flock_core::subprocess::background_command(agy_bin));
     cmd.args(&args)
         .stdin(Stdio::null())
-        .env_remove("FLOCK_ADMIN_TOKEN")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -523,6 +522,8 @@ pub async fn run_agy_cli(
         }
     }
 
+    flock_core::subprocess::scrub_flock_internal_env(cmd.as_std_mut());
+    flock_core::subprocess::configure_isolated_process_group(cmd.as_std_mut());
     let mut child = cmd.spawn().map_err(|e| {
         FlockError::Internal(format!(
             "failed to spawn agy CLI ({}): {e}",
@@ -530,6 +531,7 @@ pub async fn run_agy_cli(
         ))
     })?;
 
+    let _group = flock_core::subprocess::ProcessGroupGuard::new(child.id());
     let stdout = child
         .stdout
         .take()
@@ -539,10 +541,19 @@ pub async fn run_agy_cli(
         .take()
         .ok_or_else(|| FlockError::Internal("agy stderr pipe unavailable".to_string()))?;
 
-    let stderr_task = tokio::spawn(async move {
+    // Keep draining after the diagnostic cap so a noisy child cannot block on write.
+    let mut stderr_task = tokio::task::JoinSet::new();
+    stderr_task.spawn(async move {
+        const LIMIT: usize = 256 * 1024;
         let mut buf = Vec::new();
         let mut reader = stderr;
-        let _ = reader.read_to_end(&mut buf).await;
+        let mut chunk = [0u8; 4096];
+        while let Ok(n) = reader.read(&mut chunk).await {
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n.min(LIMIT - buf.len())]);
+        }
         String::from_utf8_lossy(&buf).into_owned()
     });
 
@@ -570,12 +581,10 @@ pub async fn run_agy_cli(
             Ok(Ok(None)) => break,
             Ok(Err(e)) => {
                 let _ = child.kill().await;
-                stderr_task.abort();
                 return Err(FlockError::Internal(format!("agy process wait error: {e}")));
             }
             Err(_) => {
                 let _ = child.kill().await;
-                stderr_task.abort();
                 let now = tokio::time::Instant::now();
                 if now >= overall_deadline {
                     return Err(FlockError::Internal(format!(
@@ -596,12 +605,10 @@ pub async fn run_agy_cli(
         Ok(Ok(status)) => status,
         Ok(Err(e)) => {
             let _ = child.kill().await;
-            stderr_task.abort();
             return Err(FlockError::Internal(format!("agy process wait error: {e}")));
         }
         Err(_) => {
             let _ = child.kill().await;
-            stderr_task.abort();
             return Err(FlockError::Internal(format!(
                 "agy CLI timed out after {}s waiting for exit",
                 wait_budget.as_secs()
@@ -609,7 +616,13 @@ pub async fn run_agy_cli(
         }
     };
 
-    let stderr_text = stderr_task.await.unwrap_or_default();
+    // Descendants can keep the pipe open after the CLI exits. Dropping the
+    // JoinSet also cancels its reader on timeout or cancellation of this run.
+    let deadline = overall_deadline.min(tokio::time::Instant::now() + Duration::from_millis(250));
+    let stderr_text = match tokio::time::timeout_at(deadline, stderr_task.join_next()).await {
+        Ok(Some(Ok(text))) => text,
+        _ => String::new(),
+    };
     let summary = parser.finish();
 
     if !status.success() || summary.is_error {
@@ -654,6 +667,25 @@ fn json_to_opt_string(v: &Value) -> Option<String> {
 #[cfg(test)]
 mod model_override_tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agy_exit_does_not_wait_for_inherited_stderr() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("agy");
+        std::fs::write(&bin, "#!/bin/sh\nsleep 4 >/dev/null &\nexit 0\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mode = AgyCliMode::New { cwd: None, project_id: None };
+        let run = run_agy_cli(
+            &bin, &mode, "hello", "peer", "", None, None, None,
+            Duration::from_secs(5), false, None,
+        );
+        tokio::time::timeout(Duration::from_secs(2), run)
+            .await
+            .expect("stderr stayed open after CLI exit")
+            .unwrap();
+    }
 
     #[test]
     fn agy_args_model_override_preserves_default_and_injects_when_set() {

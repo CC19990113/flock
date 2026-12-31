@@ -591,7 +591,9 @@ mod tests {
         let mut args = request();
         args["operation"] = json!("create");
         args["trigger"] = json!({"kind":"cron","expr":"0 9 * * *","timezone":null});
-        let task = call(peer, args).await.unwrap();
+        let denied = call(peer, args.clone()).await.unwrap_err();
+        assert_eq!(denied.data.unwrap()["code"], "permission_denied");
+        let task = call(AuthRole::Admin, args).await.unwrap();
         let id = &task["id"];
         assert!(id.is_string());
         assert_eq!(
@@ -605,18 +607,18 @@ mod tests {
             json!({"operation":"get","id":".."}),
         ] {
             assert_eq!(
-                call(peer, invalid).await.unwrap_err().data.unwrap()["code"],
+                call(AuthRole::Admin, invalid).await.unwrap_err().data.unwrap()["code"],
                 "invalid_request"
             );
         }
         let updated = call(
-            peer,
+            AuthRole::Admin,
             json!({"operation":"update","id":id,"prompt":"Check again","enabled":false}),
         )
         .await
         .unwrap();
         assert_eq!(updated["prompt"], "Check again");
-        let result = call(peer, json!({"operation":"run_now","id":id}))
+        let result = call(AuthRole::Admin, json!({"operation":"run_now","id":id}))
             .await
             .unwrap();
         assert_eq!(result["schedule"]["enabled"], false);
@@ -635,7 +637,7 @@ mod tests {
             json!({"runs":[result["run"]]})
         );
         assert_eq!(
-            call(peer, json!({"operation":"delete","id":id}))
+            call(AuthRole::Admin, json!({"operation":"delete","id":id}))
                 .await
                 .unwrap(),
             json!({"deleted":true,"id":id})

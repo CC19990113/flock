@@ -169,3 +169,23 @@ test("downloadBinary falls back to tar.gz archive asset and verifies SHA-256", a
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("preserves checksum failures when later candidates return 404", async (t) => {
+  let requests = 0;
+  let failure;
+  t.mock.method(globalThis, "fetch", async () => {
+    requests += 1;
+    if (requests === 1) return new Response("sample");
+    if (requests === 2) {
+      if (failure instanceof Error) throw failure;
+      return new Response(null, { status: failure });
+    }
+    return new Response(null, { status: 404 });
+  });
+  const options = { baseUrl: "https://example.invalid/files", platform: "linux", arch: "x64" };
+  failure = 500;
+  await assert.rejects(downloadBinary(options), { status: 500 });
+  requests = 0;
+  failure = new Error("offline");
+  await assert.rejects(downloadBinary(options), (err) => err === failure);
+});

@@ -62,7 +62,7 @@ pub fn default_node_display_name() -> String {
             }
         }
     }
-    if let Ok(output) = std::process::Command::new("hostname").output()
+    if let Ok(output) = crate::subprocess::background_command("hostname").output()
         && output.status.success()
     {
         let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();

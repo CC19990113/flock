@@ -24,7 +24,6 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeSet, HashMap},
     path::{Path as FsPath, PathBuf},
-    process::Command,
     sync::{Arc, Mutex},
 };
 
@@ -994,7 +993,7 @@ async fn collect_inspections<T>(checks: impl Iterator<Item = impl Future<Output 
 }
 
 fn prune_git_worktree(repo_root: &FsPath) -> std::result::Result<(), std::io::Error> {
-    let output = Command::new("git")
+    let output = flock_core::subprocess::background_command("git")
         .current_dir(repo_root)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env_remove("GIT_DIR")

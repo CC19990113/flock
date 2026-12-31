@@ -175,7 +175,9 @@ impl Registry {
             .filter(|e| {
                 e.info.name == key
                     || e.info.path == Path::new(key)
-                    || canonical.as_ref().is_some_and(|p| *p == e.info.path)
+                    || canonical.as_ref().is_some_and(|p| {
+                        *p == e.info.path || e.info.path.canonicalize().is_ok_and(|r| &r == p)
+                    })
             })
             .collect();
         match matches.len() {
