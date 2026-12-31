@@ -17,6 +17,7 @@ import { cn } from "@/lib/utils";
 import { usePreferences } from "../PreferencesContext";
 import { DesktopProvider } from "../runtime";
 import flockLogoUrl from "../assets/flock-logo.png";
+import { OpenPull, type PullTarget } from "../features/github/intake";
 import { OverlayHost } from "./OverlayHost";
 import {
   SETTINGS_SECTIONS,
@@ -83,6 +84,7 @@ function Frame({
 }: ShellProps & { settingsRegistry?: SettingsSectionRegistry }) {
   const { resolvedLocale, resolvedTheme, setThemeWithTransition } = usePreferences();
   const zh = resolvedLocale === "zh-CN";
+  const [pull, setPull] = useState<PullTarget>();
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<SettingsSectionId>("general");
   const [commandOpen, setCommandOpen] = useState(false);
@@ -90,11 +92,18 @@ function Frame({
   const prevTabRef = useRef<NavTab>(model.activeTab);
 
   const openSettings = useCallback((section: SettingsSectionId = "general") => {
+    setPull(undefined);
     setSettingsSection(section);
     setSettingsOpen(true);
   }, []);
 
+  const openPull = useCallback((target: PullTarget) => {
+    setPull(target);
+    setSettingsSection("projects");
+    setSettingsOpen(true);
+  }, []);
   const closeSettings = useCallback(() => {
+    setPull(undefined);
     setSettingsOpen(false);
     if (model.activeTab !== "rooms") {
       model.navigate({ tab: "rooms" });
@@ -183,11 +192,13 @@ function Frame({
             model.isMacTauri && "tauri-overlay"
           )}
         >
-          <TitleBar
-            model={model}
-            workspace
-            onOpenCommand={() => setCommandOpen(true)}
-          />
+          <OpenPull.Provider value={openPull}>
+            <TitleBar
+              model={model}
+              workspace
+              onOpenCommand={() => setCommandOpen(true)}
+            />
+          </OpenPull.Provider>
 
           <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
             <StatusBanners model={model} />
@@ -235,6 +246,7 @@ function Frame({
             model={model}
             open={settingsOpen}
             section={settingsSection}
+            pull={pull}
             onSectionChange={setSettingsSection}
             onClose={closeSettings}
             registry={settingsRegistry}

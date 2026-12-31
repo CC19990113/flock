@@ -11,6 +11,8 @@ type DetailProps = { project: Project; locale: Locale };
 export type ProjectContext = DetailProps & { stale: boolean };
 
 export interface ProjectExtensions {
+  initialRoot?: string;
+  renderPullRequests?: (context: ProjectContext) => ReactNode;
   renderWorktreeRisk?: (context: ProjectContext & { worktree: WorktreeStatusView }) => ReactNode;
   renderCost?: (context: ProjectContext) => ReactNode;
   renderTodos?: (context: ProjectContext) => ReactNode;
@@ -84,7 +86,7 @@ interface BrowserProps {
 
 export function ProjectBrowser({ projects, locale, now, sessionsStale, stale, extensions }: BrowserProps) {
   const t = messages[locale];
-  const [root, setRoot] = useState<string | null>(null);
+  const [root, setRoot] = useState<string | null>(() => projects.find(p => p.worktrees.some(w => w.record.repo_root === extensions?.initialRoot))?.repoRoot ?? null);
   const heading = useRef<HTMLHeadingElement>(null);
   const last = useRef<string | null>(null);
   const trigger = useRef<HTMLButtonElement>(null);
@@ -129,6 +131,7 @@ export function ProjectBrowser({ projects, locale, now, sessionsStale, stale, ex
         {project && <Summary project={project} locale={locale} />}
       </header>
       {project && extensions?.renderCost?.({ project, locale, stale })}
+      {project && extensions?.renderPullRequests?.({ project, locale, stale })}
       {project && <Worktrees project={project} locale={locale} stale={stale} extensions={extensions} />}
       {project && extensions?.renderTodos?.({ project, locale, stale })}
       {project && <ProjectAgents project={project} locale={locale} now={now} stale={sessionsStale} />}

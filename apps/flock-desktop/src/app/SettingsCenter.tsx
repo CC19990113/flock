@@ -55,6 +55,8 @@ import {
 } from "../preferences";
 import { routes, type ShellProps } from "./routes";
 import { ModulesPage } from "../features/modules";
+import { PullRequests } from "../features/github/PullRequests";
+import type { PullTarget } from "../features/github/intake";
 import { ProjectsPage } from "../features/projects/ProjectsPage";
 import type { Controller } from "./controller";
 import type { NavTab } from "../contracts/desktop";
@@ -868,6 +870,7 @@ function AppearancePanel() {
 }
 
 export interface SettingsCenterProps {
+  pull?: PullTarget;
   model: Controller;
   open: boolean;
   section: SettingsSectionId;
@@ -884,6 +887,7 @@ export function SettingsCenter({
   onSectionChange,
   onClose,
   registry,
+  pull,
 }: SettingsCenterProps) {
   const {
     resolvedLocale,
@@ -1194,6 +1198,13 @@ export function SettingsCenter({
             <div className="relative flex min-h-0 flex-1 flex-col overflow-auto">
               {activeMeta.id === "projects" && (
                 <ProjectsPage
+                  key={JSON.stringify([model.desktop.scopeId, pull])}
+                  extensions={{
+                    initialRoot: pull?.root,
+                    renderPullRequests: context => (
+                      <PullRequests key={context.project.repoRoot} {...context} api={api} target={pull} />
+                    ),
+                  }}
                   locale={resolvedLocale}
                   online={model.online}
                   sleeping={model.sleeping}

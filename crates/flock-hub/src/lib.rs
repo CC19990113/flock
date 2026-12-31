@@ -5,6 +5,7 @@ pub mod federation;
 pub mod federation_iroh;
 mod federation_relay;
 pub(crate) mod federation_transport;
+mod github;
 pub mod goal;
 pub mod inbox;
 pub mod mcp;
@@ -380,6 +381,7 @@ pub fn build_router(state: Arc<HubState>) -> Router {
         .with_state(Arc::clone(&state));
 
     let admin_router = Router::new()
+        .merge(github::router(&state))
         .route("/api/v1/schedules", post(schedules::create_schedule))
         .route(
             "/api/v1/schedules/{id}",
@@ -1095,6 +1097,8 @@ async fn init_and_spawn_workers(state: &Arc<HubState>) {
         let st = Arc::clone(state);
         tokio::spawn(async move {
             st.modules.reconcile_enabled(&st).await;
+            // Recovery needs the worktree endpoint created by module startup.
+            github::start(st).await;
         });
     }
     // The CLI can already have queued the initial scan. Both paths debounce

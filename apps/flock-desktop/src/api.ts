@@ -1,3 +1,4 @@
+import type { Board, PullApi, PullReminder } from "./features/github/intake";
 import { decodeFederation, decodeList, decodeStatus, rows } from "./runtime/decode";
 import { trackCommandLogRead } from "./runtime/commandLogs";
 import { reportFailure, type FrontendReport } from "./runtime/diagnostics";
@@ -636,6 +637,14 @@ export const api = {
       }
     ),
 
+  githubProject: (root: string, signal: AbortSignal) =>
+    request<Board>(`/api/v1/github/project?root=${encodeURIComponent(root)}&passive=1`, { signal }),
+  githubRead: (body: Parameters<PullApi["githubRead"]>[0], signal: AbortSignal) =>
+    request<Awaited<ReturnType<PullApi["githubRead"]>>>("/api/v1/github/read", {
+      method: "POST", body: JSON.stringify(body), signal,
+    }),
+  githubReminders: (signal: AbortSignal) =>
+    request<{ items: PullReminder[] }>("/api/v1/github/reminders?passive=1", { signal }),
   listWorktrees: async (
     params?: { repo_root?: string; room_id?: string; goal_id?: string },
     opts?: { signal?: AbortSignal }

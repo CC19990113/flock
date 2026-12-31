@@ -64,3 +64,13 @@ it("does not announce an empty inbox as current when a source failed to refresh"
   expect(renderToStaticMarkup(<InboxPanel {...props} items={[]} locale="en" />))
     .toContain("Nothing needs your attention.");
 });
+
+it("counts a read-only PR reminder without creating an approval or a task", () => {
+  const pulls = [{root: "/code/site", repo: "CC19990113/flock", number: 45, reason: "manual", revision: 2}];
+  const html = renderToStaticMarkup(<InboxPanel {...props} items={[]} locale="zh-CN"
+    pulls={pulls} onPull={vi.fn()} />);
+  expect(html).toContain("待办 · 1");
+  expect(html).toContain("CC19990113/flock #45");
+  expect(html).toContain("回执不明");
+  expect(html).not.toContain("查看详情");
+});

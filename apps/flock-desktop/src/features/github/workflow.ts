@@ -123,7 +123,7 @@ export class GitHubWorkflow {
 
   ingest(event: CiEvent): boolean {
     const { plan, ref, ci } = this.state;
-    if (!ref.pr || event.repo.toLowerCase() !== plan.repo || event.pr !== ref.pr
+    if (this.state.repairUnconfirmed || !ref.pr || event.repo.toLowerCase() !== plan.repo || event.pr !== ref.pr
       || event.branch !== ref.branch || event.run <= this.previousHeadRun
       || this.seen.has(event.eventId) || !isNewer(event, ci)) return false;
     const check: CiCheck = event.status === "failed"
@@ -247,7 +247,9 @@ export class GitHubWorkflow {
     } catch {
       // A rejected write may have reached the host. Require reconciliation first.
       this.state = action.kind === "repair"
-        ? { ...this.state, attempts: action.attempt, repairUnconfirmed: true }
+        ? { ...this.state, attempts: action.attempt, repairUnconfirmed: true,
+          // A same-head pass can arrive while the repair receipt is outstanding.
+          ci: { run: action.run, status: "failed", failure: action.failure } }
         : { ...this.state, problem: "unconfirmed" };
       return "failed";
     } finally {
