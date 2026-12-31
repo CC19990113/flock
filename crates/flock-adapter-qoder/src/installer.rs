@@ -8,7 +8,7 @@
 //!   `enabledPlugins`, `agents`, sibling `mcpServers.*`, `credentials/auth.json`,
 //!   `shared_client/cache/machine_token.json`, and `shared_client/cache/db/local.db` 100% untouched.
 //! - Writes canonical Qoder Streamable HTTP MCP schema with `type: "http"`, `url`, `headers`
-//!   (`Authorization: Bearer <token>`), and `alwaysAllow` (all 11 Flock MCP tool names).
+//!   (`Authorization: Bearer <token>`), and `alwaysAllow` (managed Flock MCP tool names).
 //! - Strict anti-false-positive `detect` (`installed = true` ONLY when CLI, Desktop App, or
 //!   `~/.qoder`/`~/.qoder-cn` actually exists) with drift flags (`url_drift`, `type_drift`,
 //!   `token_stale`, `permissions_drift`).
@@ -41,11 +41,12 @@ use std::path::Path;
 /// Canonical JSON key path managed inside `<qoder_home>/settings.json`.
 pub const QODER_MCP_KEY_PATH: [&str; 2] = ["mcpServers", "flock"];
 
-/// Canonical 11 Flock MCP tool names pre-approved inside `mcpServers.flock.alwaysAllow`.
+/// Canonical Flock MCP tool names pre-approved inside `mcpServers.flock.alwaysAllow`.
 pub const QODER_FLOCK_MCP_TOOLS: &[&str] = &[
     "flock_roster",
     "flock_list_sessions",
     "flock_sessiongraph",
+    "flock_memory",
     "flock_send",
     "flock_wait_inbox",
     "flock_room_history",
@@ -55,6 +56,16 @@ pub const QODER_FLOCK_MCP_TOOLS: &[&str] = &[
     "flock_mcp_call",
     "flock_goal",
 ];
+
+#[test]
+fn installer_and_headless_cli_allow_memory() {
+    assert!(QODER_FLOCK_MCP_TOOLS.contains(&"flock_memory"));
+    let cli_tools = QODER_FLOCK_MCP_TOOLS
+        .iter()
+        .map(|tool| format!("mcp__flock__{tool}"))
+        .collect::<Vec<_>>();
+    assert_eq!(crate::QODER_FLOCK_MCP_ALLOWED_TOOLS, cli_tools.join(","));
+}
 
 /// Structured adapter stash payload persisted under `StashState.adapters["qoder"]`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -456,8 +467,9 @@ impl HarnessInstallerAdapter for QoderInstallerAdapter {
             "Qoder not installed; skipping mcpServers.flock sync check".to_string()
         } else if mcp_ok {
             format!(
-                "Qoder mcpServers.flock synced in {} (type=http, auth synced, 11 alwaysAllow tools)",
-                settings_path.display()
+                "Qoder mcpServers.flock synced in {} (type=http, auth synced, {} alwaysAllow tools)",
+                settings_path.display(),
+                QODER_FLOCK_MCP_TOOLS.len()
             )
         } else {
             format!(

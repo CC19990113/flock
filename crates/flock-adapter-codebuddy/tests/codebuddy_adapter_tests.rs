@@ -953,7 +953,14 @@ fn cli_stream_args_zero_interference_temp_mcp_config_and_ndjson_parser() {
     assert_eq!(cfg_val["mcpServers"]["flock"]["type"], "http");
     assert_eq!(
         cfg_val["mcpServers"]["flock"]["url"],
-        "http://127.0.0.1:47200/mcp?peer=codebuddy_cn&token=tok-placeholder"
+        format!(
+            "{}/mcp?peer=codebuddy_cn",
+            flock_core::paths::flock_base_url()
+        )
+    );
+    assert_eq!(
+        cfg_val["mcpServers"]["flock"]["headers"]["Authorization"],
+        "Bearer tok-placeholder"
     );
 
     let args_cn = build_codebuddy_args(
@@ -970,6 +977,12 @@ fn cli_stream_args_zero_interference_temp_mcp_config_and_ndjson_parser() {
     .unwrap();
     assert_eq!(&args_cn[..5], &["--cli", "--", "-p", "--output-format", "stream-json"]);
     assert!(args_cn.windows(2).any(|w| w == ["-r", "sess-123"]));
+    assert!(args_cn.windows(2).any(|w| {
+        w[0] == "--allowedTools"
+            && w[1]
+                .split(',')
+                .any(|tool| tool == "mcp__flock__flock_memory")
+    }));
     assert!(args_cn.windows(2).any(|w| w == ["--add-dir", "/tmp/repo"]));
     assert!(args_cn.windows(2).any(|w| w[0] == "--mcp-config" && w[1] == mcp_path.to_string_lossy()));
     assert!(args_cn.windows(2).any(|w| w == ["--", "-prompt with dash"]));
@@ -1027,9 +1040,8 @@ fn cli_stream_args_zero_interference_temp_mcp_config_and_ndjson_parser() {
     assert!(!mcp_path.exists());
 
     assert_eq!(
-        build_temp_mcp_config_json(CodeBuddyVariant::Cn, "tok-placeholder")["mcpServers"]["flock"]
-            ["url"],
-        "http://127.0.0.1:47200/mcp?peer=codebuddy_cn&token=tok-placeholder"
+        build_temp_mcp_config_json(CodeBuddyVariant::Cn, "tok-placeholder"),
+        cfg_val
     );
 
     // NDJSON stream parser

@@ -1512,21 +1512,24 @@ fn encode_path_segment(raw: &str) -> String {
     url.path()[1..].to_owned()
 }
 
-async fn module_available(state: &HubState, id: ModuleId) -> bool {
-    state.modules.is_module_enabled(id).await && state.modules.is_module_ready(id).await
-}
-
 async fn require_mcp_module(state: &HubState, id: ModuleId) -> Result<(), ErrorData> {
-    if !module_available(state, id).await {
-        return Err(map_flock_err(
-            flock_core::ModuleRequiredPayload::new(
-                id,
-                format!("module '{}' is disabled or not running", id.as_str()),
-            )
-            .into_error(),
+    if state.modules.is_module_enabled(id).await && state.modules.is_module_ready(id).await {
+        return Ok(());
+    }
+    if state.modules.is_module_discoverable(id).await {
+        return Err(ErrorData::new(
+            ErrorCode(-32054),
+            format!("The '{id}' sidecar is not ready. Please retry after startup."),
+            Some(json!({"code": "module_not_ready", "module": id, "retryable": true})),
         ));
     }
-    Ok(())
+    Err(map_flock_err(
+        flock_core::ModuleRequiredPayload::new(
+            id,
+            format!("module '{id}' is disabled or not running"),
+        )
+        .into_error(),
+    ))
 }
 
 async fn run_vault_action(
@@ -3430,8 +3433,9 @@ impl rmcp::ServerHandler for FlockMcpServer {
         _request: Option<rmcp::model::PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<rmcp::model::ListToolsResult, ErrorData> {
-        let worktree_enabled = module_available(&self.state, ModuleId::Worktree).await;
-        let memory_enabled = module_available(&self.state, ModuleId::Memory).await;
+        let modules = &self.state.modules;
+        let worktree_enabled = modules.is_module_discoverable(ModuleId::Worktree).await;
+        let memory_enabled = modules.is_module_discoverable(ModuleId::Memory).await;
         let tools = Self::tool_router()
             .list_all()
             .into_iter()
@@ -5132,6 +5136,47 @@ srv.shutdown()
                 .unwrap_err(),
         );
         assert!(!dir.join("memory").exists());
+    }
+
+    #[tokio::test]
+    async fn list_tools_keeps_enabled_installed_modules_before_sidecars_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = flock_core::ModulesConfig::default();
+        for id in [ModuleId::Worktree, ModuleId::Memory] {
+            let bin = dir.path().join(id.binary_filename());
+            std::fs::write(&bin, b"").unwrap();
+            let entry = config.entry_mut(id);
+            entry.binary_path = Some(bin.to_string_lossy().into_owned());
+            entry.enabled = true;
+        }
+        flock_core::save_modules_config(&dir.path().join("modules.toml"), &config).unwrap();
+        let state = vault_test_state(dir.path(), &dir.path().join("sg.db"));
+        let server = FlockMcpServer::new(Arc::clone(&state));
+        let ctx = test_context(&server).await;
+        let listed = server.list_tools(None, ctx.clone()).await.unwrap();
+        for id in [ModuleId::Worktree, ModuleId::Memory] {
+            assert!(!state.modules.is_module_ready(id).await);
+            let name = format!("flock_{id}");
+            assert!(
+                listed.tools.iter().any(|t| t.name == name),
+                "missing {name}"
+            );
+        }
+
+        let memory_err = server
+            .flock_memory(ctx, Parameters(memory_params(json!({"action":"context"}))))
+            .await
+            .unwrap_err();
+        let worktree_err = worktree(&server, json!({"operation":"list"}))
+            .await
+            .unwrap_err();
+        for (id, err) in [("memory", memory_err), ("worktree", worktree_err)] {
+            assert!(err.message.contains("retry"), "{err:?}");
+            let data = err.data.unwrap();
+            assert_eq!(data["code"], "module_not_ready");
+            assert_eq!(data["module"], id);
+            assert_eq!(data["retryable"], true);
+        }
     }
 
     #[tokio::test]

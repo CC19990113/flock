@@ -172,6 +172,15 @@ impl ModuleManager {
         self.config.read().await.entry(id).enabled
     }
 
+    /// Clients can cache the tool list across sidecar startup and restarts.
+    /// Check installation without probing or changing a running process.
+    pub(crate) async fn is_module_discoverable(&self, id: ModuleId) -> bool {
+        let entry = self.config.read().await.entry(id).clone();
+        entry.enabled
+            && !self.shutting_down.load(Ordering::Acquire)
+            && discover_binary(id, &self.flock_home, &entry).is_some()
+    }
+
     pub async fn is_module_ready(&self, id: ModuleId) -> bool {
         match id {
             ModuleId::Worktree | ModuleId::Memory => self.sidecar_endpoint(id).await.is_some(),
@@ -1209,6 +1218,13 @@ cp ../../candidate node_modules/@flock-hub/worktree/vendor/flock-worktree
         assert_eq!(list[0].id, ModuleId::Worktree);
         assert_eq!(list[1].id, ModuleId::Memory);
         assert_eq!(list[2].id, ModuleId::Iroh);
+
+        // A stale enabled flag alone cannot advertise an uninstalled module.
+        let mut cfg = mgr.config_snapshot().await;
+        cfg.modules.memory.enabled = true;
+        save_modules_config(mgr.config_path(), &cfg).unwrap();
+        mgr.reload_config().await.unwrap();
+        assert!(!mgr.is_module_discoverable(ModuleId::Memory).await);
     }
 
     #[cfg(unix)]
