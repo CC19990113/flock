@@ -4,13 +4,14 @@ import type { TimelineV2Labels } from "./labels";
 import { resolveStrictSender, type ResolvedSender } from "./sender";
 import { getTotalTokens, resolveMessageUsage, type MessageTokenUsage } from "./tokenUsage";
 
-export const FLOW_NODE_WIDTH = 224;
-export const FLOW_NODE_HEIGHT = 96;
-const COL_GAP = 64;
-const ROW_GAP = 86;
+export const FLOW_NODE_WIDTH = 272;
+export const FLOW_NODE_HEIGHT = 128;
+const COL_GAP = 132;
+const ROW_GAP = 48;
 const PAD = 36;
-const BIDIRECTIONAL_OFFSET = 10;
-const EDGE_MARGIN = 4;
+const EDGE_MARGIN = 6;
+const PORT_SPACING = 24;
+const ROUTE_GAP = 20;
 
 const ACTIVE_DELIVERY_STATUSES = new Set([
   "queued",
@@ -58,6 +59,7 @@ export interface FlowEdge {
   bidirectional: boolean;
   active: boolean;
   failed: boolean;
+  inferred: boolean;
   path: string;
   labelX: number;
   labelY: number;
@@ -94,62 +96,128 @@ function emptyCounts(): Record<FlowNodeStatus, number> {
   return { running: 0, failed: 0, delivering: 0, completed: 0, sent: 0 };
 }
 
-function clamp(value: number, min: number, max: number): number {
-  return Math.max(min, Math.min(max, value));
-}
+type Point = { x: number; y: number };
+type DirectedEdge = Pick<FlowEdge, "from" | "to" | "count" | "active" | "failed" | "inferred">;
 
-function clipRayToBox(
-  ox: number,
-  oy: number,
-  dx: number,
-  dy: number,
-  bx: number,
-  by: number,
-  bw: number,
-  bh: number,
-  margin: number,
-): { x: number; y: number } {
-  const tX = dx > 1e-6 ? (bx + bw - ox) / dx : dx < -1e-6 ? (bx - ox) / dx : Infinity;
-  const tY = dy > 1e-6 ? (by + bh - oy) / dy : dy < -1e-6 ? (by - oy) / dy : Infinity;
-  const t = Math.max(0, Math.min(tX, tY));
-  return { x: ox + dx * (t + margin), y: oy + dy * (t + margin) };
-}
+const edgeKey = (from: number, to: number) => `${from}->${to}`;
+const position = ({ x, y }: Point) => `${x.toFixed(1)} ${y.toFixed(1)}`;
 
-function segmentIntersectsRect(
-  x1: number,
-  y1: number,
-  x2: number,
-  y2: number,
-  rx: number,
-  ry: number,
-  rw: number,
-  rh: number,
-): boolean {
-  let t0 = 0;
-  let t1 = 1;
-  const dx = x2 - x1;
-  const dy = y2 - y1;
-  const checks: Array<[number, number]> = [
-    [-dx, x1 - rx],
-    [dx, rx + rw - x1],
-    [-dy, y1 - ry],
-    [dy, ry + rh - y1],
-  ];
-  for (const [p, q] of checks) {
-    if (Math.abs(p) < 1e-8) {
-      if (q < 0) return false;
-    } else {
-      const r = q / p;
-      if (p < 0) {
-        if (r > t1) return false;
-        if (r > t0) t0 = r;
-      } else {
-        if (r < t0) return false;
-        if (r < t1) t1 = r;
-      }
-    }
+function roundedPath(points: Point[]): string {
+  let path = `M${position(points[0])}`;
+  for (let i = 1; i < points.length - 1; i++) {
+    const [a, b, c] = [points[i - 1], points[i], points[i + 1]];
+    const ab = Math.hypot(b.x - a.x, b.y - a.y);
+    const bc = Math.hypot(c.x - b.x, c.y - b.y);
+    const r = Math.min(12, ab / 2, bc / 2);
+    if (!r) continue;
+    const before = { x: b.x + ((a.x - b.x) / ab) * r, y: b.y + ((a.y - b.y) / ab) * r };
+    const after = { x: b.x + ((c.x - b.x) / bc) * r, y: b.y + ((c.y - b.y) / bc) * r };
+    path += ` L${position(before)} Q${position(b)} ${position(after)}`;
   }
-  return t0 <= t1;
+  return `${path} L${position(points[points.length - 1])}`;
+}
+
+function routeRoomFlowEdges(
+  nodes: readonly FlowNode[],
+  edges: readonly DirectedEdge[],
+  height: number,
+): Pick<RoomFlowGraph, "edges" | "height"> {
+  const ports = new Map<string, Array<{ index: number; start: boolean; targetY: number; forward: boolean }>>();
+  const pairs = new Set(edges.map(({ from, to }) => edgeKey(from, to)));
+  let topLanes = 0;
+  let bottomLanes = 0;
+
+  const routes = edges.map(({ from, to }, index) => {
+    const a = nodes[from];
+    const b = nodes[to];
+    const diff = b.rank - a.rank;
+    const vertical = diff === 0 && Math.abs(a.y - b.y) <= FLOW_NODE_HEIGHT + ROW_GAP;
+    const startsRight = diff >= 0;
+    const endsRight = diff <= 0;
+    if (!vertical) {
+      function addPort(node: number, right: boolean, start: boolean, targetY: number) {
+        const key = `${node}:${right}`;
+        const entries = ports.get(key) ?? [];
+        entries.push({ index, start, targetY, forward: from < to });
+        ports.set(key, entries);
+      }
+      addPort(from, startsRight, true, b.y);
+      addPort(to, endsRight, false, a.y);
+    }
+    const y = (a.y + b.y + FLOW_NODE_HEIGHT) / 2;
+    const above = y + topLanes * ROUTE_GAP <= height - y + bottomLanes * ROUTE_GAP;
+    const lane = Math.abs(diff) > 1 ? (above ? ++topLanes : ++bottomLanes) : 0;
+    return { diff, vertical, startsRight, endsRight, above, lane, startOffset: 0, endOffset: 0 };
+  });
+
+  // A matching tie-break keeps opposing links on separate curves.
+  for (const entries of ports.values()) {
+    entries.sort((a, b) => a.targetY - b.targetY || Number(b.forward) - Number(a.forward));
+    const step = Math.min(PORT_SPACING, (FLOW_NODE_HEIGHT - 36) / Math.max(1, entries.length - 1));
+    entries.forEach(({ index, start }, slot) => {
+      const offset = (slot - (entries.length - 1) / 2) * step;
+      if (start) routes[index].startOffset = offset;
+      else routes[index].endOffset = offset;
+    });
+  }
+
+  const topPad = topLanes * ROUTE_GAP;
+  for (const node of nodes) node.y += topPad;
+
+  return {
+    height: height + (topLanes + bottomLanes) * ROUTE_GAP,
+    edges: edges.map((edge, index) => {
+      const { diff, vertical, startsRight, endsRight, above, lane, startOffset, endOffset } = routes[index];
+      const a = nodes[edge.from];
+      const b = nodes[edge.to];
+      const bidirectional = pairs.has(edgeKey(edge.to, edge.from));
+      let label: Point;
+      let path: string;
+      if (vertical) {
+        const down = a.y < b.y;
+        const x = a.x + FLOW_NODE_WIDTH / 2 + (bidirectional ? (down ? -18 : 18) : 0);
+        const start = { x, y: a.y + (down ? FLOW_NODE_HEIGHT + EDGE_MARGIN : -EDGE_MARGIN) };
+        const end = { x, y: b.y + (down ? -EDGE_MARGIN : FLOW_NODE_HEIGHT + EDGE_MARGIN) };
+        label = { x, y: (start.y + end.y) / 2 };
+        path = `M${position(start)} L${position(end)}`;
+      } else {
+        const start = {
+          x: a.x + (startsRight ? FLOW_NODE_WIDTH + EDGE_MARGIN : -EDGE_MARGIN),
+          y: a.y + FLOW_NODE_HEIGHT / 2 + startOffset,
+        };
+        const end = {
+          x: b.x + (endsRight ? FLOW_NODE_WIDTH + EDGE_MARGIN : -EDGE_MARGIN),
+          y: b.y + FLOW_NODE_HEIGHT / 2 + endOffset,
+        };
+        const midX = (start.x + end.x) / 2;
+        if (Math.abs(diff) === 1) {
+          // The entire curve stays in the gap between adjacent columns.
+          path = `M${position(start)} C${midX} ${start.y} ${midX} ${end.y} ${position(end)}`;
+          const t = bidirectional ? 0.64 : 0.5;
+          const u = 1 - t;
+          label = {
+            x: u ** 3 * start.x + 3 * u * t * midX + t ** 3 * end.x,
+            y: u ** 2 * (1 + 2 * t) * start.y + t ** 2 * (3 - 2 * t) * end.y,
+          };
+        } else if (diff === 0) {
+          // Same-column skips pass beside the intervening cards.
+          const x = start.x + (bidirectional && a.y > b.y ? 19 : 10);
+          label = { x: x + 14, y: (start.y + end.y) / 2 };
+          path = roundedPath([start, { x, y: start.y }, { x, y: end.y }, end]);
+        } else {
+          // Use an outside lane when the line needs to cross other columns.
+          const y = above
+            ? topPad + PAD / 2 - lane * ROUTE_GAP
+            : topPad + height - PAD / 2 + lane * ROUTE_GAP;
+          const x1 = start.x + (startsRight ? 38 : -38);
+          const x2 = end.x + (endsRight ? 38 : -38);
+          label = { x: midX, y };
+          path = roundedPath([start, { x: x1, y: start.y }, { x: x1, y }, { x: x2, y }, { x: x2, y: end.y }, end]);
+        }
+      }
+      return { ...edge, bidirectional, path, labelX: label.x, labelY: label.y };
+    }),
+  };
 }
 
 export function buildRoomFlowGraph(
@@ -252,26 +320,31 @@ export function buildRoomFlowGraph(
   }
 
   // Track directed edges (fromNode -> toNode)
-  const edgeMap = new Map<
-    string,
-    { from: number; to: number; count: number; active: boolean; failed: boolean }
-  >();
+  const edgeMap = new Map<string, DirectedEdge>();
   // Track (sourceMsgId -> targetPeerNorm) edges already counted by reply items
   const countedReplyPairs = new Set<string>();
 
   function recordEdge(
     from: number,
     to: number,
-    opts?: { countDelta?: number; active?: boolean; failed?: boolean },
+    opts?: { countDelta?: number; active?: boolean; failed?: boolean; inferred?: boolean },
   ) {
     if (from < 0 || to < 0 || from === to) return;
     const key = `${from}->${to}`;
     const existing = edgeMap.get(key);
     const delta = opts?.countDelta ?? 1;
+    const inferred = Boolean(opts?.inferred);
     if (existing) {
-      existing.count += delta;
-      if (opts?.active) existing.active = true;
-      if (opts?.failed) existing.failed = true;
+      if (existing.inferred === inferred) {
+        existing.count += delta;
+        existing.active ||= Boolean(opts?.active);
+        existing.failed ||= Boolean(opts?.failed);
+      } else if (!inferred) {
+        existing.count = Math.max(1, delta);
+        existing.active = Boolean(opts?.active);
+        existing.failed = Boolean(opts?.failed);
+        existing.inferred = false;
+      }
     } else {
       edgeMap.set(key, {
         from,
@@ -279,6 +352,7 @@ export function buildRoomFlowGraph(
         count: Math.max(1, delta),
         active: Boolean(opts?.active),
         failed: Boolean(opts?.failed),
+        inferred,
       });
     }
   }
@@ -404,20 +478,20 @@ export function buildRoomFlowGraph(
         }
       }
 
-      if (parentItems.length === 0) {
-        addParent(i - 1);
-      }
+      const inferred = parentItems.length === 0;
+      if (inferred) addParent(i - 1);
 
       for (const p of parentItems) {
         const fromNode = itemToNode[p];
         const pMsgId = itemMsgId[p];
-        if (pMsgId && peerNorm) {
+        if (!inferred && pMsgId && peerNorm) {
           countedReplyPairs.add(`${pMsgId}::${peerNorm}`);
         }
         consumedDeliveryKeys.add(`${p}:${peerNorm}`);
         recordEdge(fromNode, nodeIdx, {
           countDelta: 1,
           active: item.kind === "stream",
+          inferred,
         });
       }
     }
@@ -520,11 +594,11 @@ export function buildRoomFlowGraph(
     if (!nodes[e.from].children.includes(e.to)) nodes[e.from].children.push(e.to);
   }
 
-  // Step 3: Cycle-safe top-to-bottom BFS rank assignment
+  // Step 3: Cycle-safe left-to-right BFS rank assignment
   const visited = new Set<number>();
   const queue: number[] = [];
   if (nodes.length > 0) {
-    // Prefer root node 0 (first speaker / coordinator) so `a` always sits on top row!
+    // Start with the first visible speaker.
     nodes[0].rank = 0;
     visited.add(0);
     queue.push(0);
@@ -546,7 +620,7 @@ export function buildRoomFlowGraph(
       }
     }
   }
-  // Any disconnected cyclic component starts cleanly below rank 0
+  // Start each remaining disconnected component from its earliest visible node.
   for (let i = 0; i < nodes.length; i++) {
     if (!visited.has(i)) {
       nodes[i].rank = 0;
@@ -565,18 +639,18 @@ export function buildRoomFlowGraph(
     }
   }
 
-  // Group into rows & order horizontally using intra-row directed edges (e.g., d -> c puts d LEFT of c)
-  const rows: number[][] = [];
+  // Keep direct handoffs within each column ordered from top to bottom.
+  const columns: number[][] = [];
   nodes.forEach((node, i) => {
-    (rows[node.rank] ??= []).push(i);
+    (columns[node.rank] ??= []).push(i);
   });
 
-  for (const row of rows) {
-    if (row.length <= 1) continue;
-    const rowSet = new Set(row);
+  for (const column of columns) {
+    if (column.length <= 1) continue;
+    const rowSet = new Set(column);
     const inDeg = new Map<number, number>();
     const intraNext = new Map<number, number[]>();
-    for (const id of row) {
+    for (const id of column) {
       inDeg.set(id, 0);
       intraNext.set(id, []);
     }
@@ -587,7 +661,7 @@ export function buildRoomFlowGraph(
       }
     }
     const ordered: number[] = [];
-    const remaining = new Set(row);
+    const remaining = new Set(column);
     while (remaining.size > 0) {
       const ready = [...remaining].filter((id) => (inDeg.get(id) ?? 0) === 0);
       ready.sort((a, b) => nodes[a].stepIndex - nodes[b].stepIndex);
@@ -603,112 +677,23 @@ export function buildRoomFlowGraph(
         }
       }
     }
-    row.splice(0, row.length, ...ordered);
+    column.splice(0, column.length, ...ordered);
   }
 
-  const order = rows.flat();
-  const maxCols = rows.reduce((max, row) => Math.max(max, row.length), 0);
-  const maxRowWidth = maxCols * FLOW_NODE_WIDTH + Math.max(0, maxCols - 1) * COL_GAP;
-  for (const row of rows) {
-    const rowWidth = row.length * FLOW_NODE_WIDTH + Math.max(0, row.length - 1) * COL_GAP;
-    row.forEach((i, colIdx) => {
-      nodes[i].x = PAD + (maxRowWidth - rowWidth) / 2 + colIdx * (FLOW_NODE_WIDTH + COL_GAP);
-      nodes[i].y = PAD + nodes[i].rank * (FLOW_NODE_HEIGHT + ROW_GAP);
+  const order = columns.flat();
+  const maxRows = columns.reduce((max, column) => Math.max(max, column.length), 0);
+  const columnHeight = (size: number) => size * FLOW_NODE_HEIGHT + (size - 1) * ROW_GAP;
+  const maxColHeight = columnHeight(maxRows);
+  const width = PAD * 2 + columns.length * FLOW_NODE_WIDTH + (columns.length - 1) * COL_GAP;
+  for (const column of columns) {
+    const offsetY = (maxColHeight - columnHeight(column.length)) / 2;
+    column.forEach((i, rowIdx) => {
+      nodes[i].x = PAD + nodes[i].rank * (FLOW_NODE_WIDTH + COL_GAP);
+      nodes[i].y = PAD + offsetY + rowIdx * (FLOW_NODE_HEIGHT + ROW_GAP);
     });
   }
 
-  // Step 4: Build clean box-clipped straight, parallel-opposing, & obstacle-avoiding SVG edge paths
-  const edges: FlowEdge[] = rawEdges.map((e) => {
-    const bidirectional = edgeMap.has(`${e.to}->${e.from}`);
-    const a = nodes[e.from];
-    const b = nodes[e.to];
-    const acx = a.x + FLOW_NODE_WIDTH / 2;
-    const acy = a.y + FLOW_NODE_HEIGHT / 2;
-    const bcx = b.x + FLOW_NODE_WIDTH / 2;
-    const bcy = b.y + FLOW_NODE_HEIGHT / 2;
-    const dx = bcx - acx;
-    const dy = bcy - acy;
-    const dist = Math.hypot(dx, dy) || 1;
-    const ux = dx / dist;
-    const uy = dy / dist;
-    // Right-hand perpendicular normal (reversing from/to automatically flips side!)
-    const nx = -uy;
-    const ny = ux;
-    const shift = bidirectional ? BIDIRECTIONAL_OFFSET : 0;
-
-    const aOx = clamp(acx + nx * shift, a.x + 18, a.x + FLOW_NODE_WIDTH - 18);
-    const aOy = clamp(acy + ny * shift, a.y + 16, a.y + FLOW_NODE_HEIGHT - 16);
-    const bOx = clamp(bcx + nx * shift, b.x + 18, b.x + FLOW_NODE_WIDTH - 18);
-    const bOy = clamp(bcy + ny * shift, b.y + 16, b.y + FLOW_NODE_HEIGHT - 16);
-
-    const start = clipRayToBox(aOx, aOy, ux, uy, a.x, a.y, FLOW_NODE_WIDTH, FLOW_NODE_HEIGHT, EDGE_MARGIN);
-    const end = clipRayToBox(bOx, bOy, -ux, -uy, b.x, b.y, FLOW_NODE_WIDTH, FLOW_NODE_HEIGHT, EDGE_MARGIN + 2);
-
-    // Check if straight segment cuts across any intermediate card
-    let blocked = false;
-    for (let k = 0; k < nodes.length; k++) {
-      if (k === e.from || k === e.to) continue;
-      if (
-        segmentIntersectsRect(
-          start.x,
-          start.y,
-          end.x,
-          end.y,
-          nodes[k].x - 6,
-          nodes[k].y - 6,
-          FLOW_NODE_WIDTH + 12,
-          FLOW_NODE_HEIGHT + 12,
-        )
-      ) {
-        blocked = true;
-        break;
-      }
-    }
-
-    const midX = (start.x + end.x) / 2;
-    const midY = (start.y + end.y) / 2;
-    let cx = midX;
-    let cy = midY;
-    if (blocked) {
-      // Curve smoothly outward around obstacle (prefer below for horizontal same-row skips)
-      const bow = 68;
-      if (Math.abs(dy) < 1) {
-        cx = midX;
-        cy = Math.max(a.y, b.y) + FLOW_NODE_HEIGHT + bow;
-      } else {
-        const sign = nx >= 0 ? 1 : -1;
-        cx = midX + nx * sign * bow;
-        cy = midY + ny * sign * bow;
-      }
-    } else if (bidirectional) {
-      cx = midX + nx * 8;
-      cy = midY + ny * 8;
-    }
-
-    const path = `M${start.x.toFixed(1)} ${start.y.toFixed(1)} Q${cx.toFixed(1)} ${cy.toFixed(1)} ${end.x.toFixed(1)} ${end.y.toFixed(1)}`;
-    const labelX = 0.25 * start.x + 0.5 * cx + 0.25 * end.x;
-    const labelY = 0.25 * start.y + 0.5 * cy + 0.25 * end.y;
-
-    return {
-      from: e.from,
-      to: e.to,
-      count: e.count,
-      bidirectional,
-      active: e.active,
-      failed: e.failed,
-      path,
-      labelX,
-      labelY,
-    };
-  });
-
-  const width = maxRowWidth + PAD * 2;
-  const maxBottomEdge = edges.reduce((m, e) => Math.max(m, e.labelY + 24), 0);
-  const height = Math.max(
-    PAD * 2 + rows.length * (FLOW_NODE_HEIGHT + ROW_GAP) - ROW_GAP,
-    maxBottomEdge + PAD,
-  );
-
+  const { edges, height } = routeRoomFlowEdges(nodes, rawEdges, PAD * 2 + maxColHeight);
   return { nodes, order, edges, width, height, counts };
 }
 

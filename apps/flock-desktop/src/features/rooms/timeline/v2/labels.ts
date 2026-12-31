@@ -39,6 +39,7 @@ export interface TimelineV2Labels {
     stepCount: string;
     nodeCount: string;
     turnCount: string;
+    singleTurn: string;
     sessionTag: string;
     emptyTitle: string;
     emptyHint: string;
@@ -52,6 +53,8 @@ export interface TimelineV2Labels {
     downstream: string;
     jumpHint: string;
     deliveryPending: string;
+    firstSpeaker: string;
+    inferredLink: string;
   };
   scrollToBottom: string;
   newMessages: string;
@@ -142,6 +145,7 @@ export const timelineV2Labels: Record<"en" | "zh-CN", TimelineV2Labels> = {
       stepCount: "{count} steps",
       nodeCount: "{count} nodes",
       turnCount: "{count} msgs",
+      singleTurn: "1 msg",
       sessionTag: "Session #{index}",
       emptyTitle: "No flow steps yet",
       emptyHint: "Send a message below to visualize the multi-agent flow.",
@@ -155,6 +159,8 @@ export const timelineV2Labels: Record<"en" | "zh-CN", TimelineV2Labels> = {
       downstream: "Downstream",
       jumpHint: "Click to open in chat",
       deliveryPending: "Waiting for reply…",
+      firstSpeaker: "First visible sender",
+      inferredLink: "Inferred from timing",
     },
     scrollToBottom: "Jump to latest",
     newMessages: "{count} new",
@@ -243,6 +249,7 @@ export const timelineV2Labels: Record<"en" | "zh-CN", TimelineV2Labels> = {
       stepCount: "共 {count} 步",
       nodeCount: "共 {count} 个节点",
       turnCount: "{count} 条",
+      singleTurn: "1 条",
       sessionTag: "新会话 #{index}",
       emptyTitle: "暂无协作流程",
       emptyHint: "在下方 @Agent 发起对话，即可实时生成步骤流程图。",
@@ -256,6 +263,8 @@ export const timelineV2Labels: Record<"en" | "zh-CN", TimelineV2Labels> = {
       downstream: "下游",
       jumpHint: "点击跳转对话",
       deliveryPending: "等待回复…",
+      firstSpeaker: "最早发言",
+      inferredLink: "按时间推测",
     },
     scrollToBottom: "回到底部",
     newMessages: "{count} 条新消息",

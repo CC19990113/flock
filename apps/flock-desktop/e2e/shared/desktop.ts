@@ -186,7 +186,7 @@ export class Desktop {
     }, options);
     await this.page.goto(origin);
     if (options.web !== "locked") {
-      await expect(this.page.getByRole("main")).toBeVisible();
+      await expect(this.page.locator("#desktop-content")).toBeVisible();
       await expect.poll(() => this.sockets.size).toBe(1);
     }
   }
