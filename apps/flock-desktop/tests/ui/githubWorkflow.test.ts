@@ -291,3 +291,17 @@ it("reconciles an early CI event only after the repair confirms its new head", a
   expect(flow.getSnapshot()).toMatchObject({ ref: { head: "revision-2" }, ci: { status: "passed", run: 6 } });
   expect(flow.ingest(early)).toBe(false);
 });
+
+it.each(["during", "after"])("keeps unresolved repair frozen when a pass arrives %s timeout", async timing => {
+  const publish = vi.fn(async () => ({number: 35}));
+  const flow = new GitHubWorkflow(linked, {
+    authorize: () => true, publish, repairAndRecheck: async () => { throw new Error("unconfirmed"); },
+  });
+  flow.ingest(failed(5));
+  const result = flow.run(flow.action!.id);
+  if (timing === "during") flow.ingest({...failed(6), status: "passed"});
+  expect(await result).toBe("failed");
+  if (timing === "after") flow.ingest({...failed(6), status: "passed"});
+  expect(flow.action).toMatchObject({kind: "todo", reason: "unconfirmed", run: 5});
+  expect(publish).not.toHaveBeenCalled();
+});

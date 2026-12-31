@@ -3,6 +3,7 @@ pub mod database;
 mod diagnostics;
 mod diagnostic_sink;
 mod federation;
+pub mod github;
 mod goals;
 mod projection;
 mod room_approvals;
@@ -522,6 +523,7 @@ impl FlockStore {
         )?;
         schedules::init_schedules_schema(&conn)?;
         worktrees::init_worktrees_schema(&conn)?;
+        github::init(&conn)?;
         webhooks::init_webhooks_schema(&conn)?;
         room_approvals::init_room_approvals_schema(&conn)?;
         conn.execute_batch(

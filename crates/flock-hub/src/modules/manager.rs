@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::SystemTime;
-use tokio::sync::{Mutex as TokioMutex, RwLock};
+use tokio::sync::{Mutex as TokioMutex, RwLock, watch};
 
 type CachedVersion = (PathBuf, Option<SystemTime>, Option<u64>, Option<String>);
 
@@ -59,6 +59,7 @@ pub struct ModuleManager {
     npm: String,
     config: RwLock<ModulesConfig>,
     worktree_sidecar: RwLock<Option<SidecarProcess>>,
+    worktree_started: watch::Sender<()>,
     memory_sidecar: RwLock<Option<SidecarProcess>>,
     operations: HashMap<ModuleId, TokioMutex<Operation>>,
     shutting_down: AtomicBool,
@@ -88,6 +89,7 @@ impl ModuleManager {
             npm: npm_executable(),
             config: RwLock::new(initial_cfg),
             worktree_sidecar: RwLock::new(None),
+            worktree_started: watch::channel(()).0,
             memory_sidecar: RwLock::new(None),
             operations: ModuleId::ALL
                 .into_iter()
@@ -178,6 +180,11 @@ impl ModuleManager {
                 None => false,
             },
         }
+    }
+
+    /// A start is a hint to check the live endpoint, never a cached health result.
+    pub(crate) fn worktree_starts(&self) -> watch::Receiver<()> {
+        self.worktree_started.subscribe()
     }
 
     pub async fn worktree_endpoint(&self) -> Option<SidecarEndpoint> {
@@ -433,6 +440,9 @@ impl ModuleManager {
                     )));
                 }
                 *slot.write().await = Some(proc);
+                if id == ModuleId::Worktree {
+                    self.worktree_started.send_replace(());
+                }
                 self.last_errors.write().await.remove(&id);
                 Ok(())
             }
@@ -896,6 +906,21 @@ print(json.dumps({"type": "ready", "port": port, "version": "0.4.0-beta.7"}), fl
 sys.stdin.read()
 srv.shutdown()
 "#;
+
+    #[cfg(unix)]
+    impl ModuleManager {
+        // Exercise the real spawn, health check and notification without config
+        // changes or binary discovery on the developer's PATH.
+        pub(crate) async fn start_mock_worktree(&self, state: &Arc<HubState>, dir: &Path) {
+            use std::os::unix::fs::PermissionsExt;
+            let bin = dir.join(ModuleId::Worktree.binary_filename());
+            std::fs::write(&bin, WORKTREE_SIDECAR).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            self.start_module_locked(state, ModuleId::Worktree, &bin, None)
+                .await
+                .unwrap();
+        }
+    }
 
     #[cfg(unix)]
     fn npm_fixture() -> (tempfile::TempDir, Arc<HubState>) {
