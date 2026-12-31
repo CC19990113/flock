@@ -1,6 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, expect, it, vi } from "vitest";
 import { PreferencesProvider } from "../../../src/PreferencesContext";
+import { approval } from "../inboxFixtures";
 import { TitleBar } from "../../../src/app/TitleBar";
 import type { Controller } from "../../../src/app/controller";
 import { UiTooltipProvider } from "../../../src/components/ui/Tooltip";
@@ -27,7 +28,7 @@ const knownProgress: SessionGraphProgressPayload = {
   processed_sessions: 2,
 };
 
-function renderTitle(progress: SessionGraphProgressPayload) {
+function renderTitle(progress: SessionGraphProgressPayload, pendingDeliveriesCount = 0, approvals: Controller["approvals"] = []) {
   vi.stubGlobal("navigator", { language: "en-US" });
   const model = {
     health: null,
@@ -45,7 +46,12 @@ function renderTitle(progress: SessionGraphProgressPayload) {
     setOnboardingOpen: vi.fn(),
     handleTogglePause: vi.fn(async () => {}),
     togglingPause: false,
-    pendingDeliveriesCount: 0,
+    pendingDeliveriesCount,
+    approvals,
+    approvalAlerts: [],
+    goals: [],
+    deliveries: [],
+    sessions: [],
     refreshAll: vi.fn(async () => {}),
     queueAttentionDeliveries: [],
     deliveryLock: {
@@ -82,4 +88,16 @@ it("keeps the measured percentage and accessible label when the total is known",
 
   expect(html).toContain("Syncing 50%");
   expect(html).toContain('aria-label="Syncing 50%"');
+});
+
+it("keeps the approval inbox trigger available without showing an empty delivery queue", () => {
+  const idle = renderTitle(knownProgress, 0, [approval]);
+  const queued = renderTitle(knownProgress, 1, [approval]);
+  for (const html of [idle, queued]) {
+    const trigger = html.match(/<button[^>]*aria-label="Inbox · 1"[^>]*>/)?.[0];
+    expect(trigger).toContain('aria-haspopup="dialog"');
+    expect(trigger).not.toContain("disabled");
+  }
+  const popovers = (html: string) => html.match(/<button[^>]*aria-haspopup="dialog"[^>]*>/g) ?? [];
+  expect(popovers(queued)).toHaveLength(popovers(idle).length + 1);
 });
