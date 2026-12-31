@@ -69,18 +69,27 @@ fn infer_room_default_cwd(
     None
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct FederatedDispatchOrigin<'a> {
+    pub hub: &'a str,
+    pub origin_room_id: &'a str,
+    pub message_link: Option<(&'a str, &'a str)>,
+    pub delivery_id: Option<&'a str>,
+    pub is_human: bool,
+}
+
 pub(crate) async fn validate_and_enqueue_federated(
     state: &Arc<HubState>,
     req: SendMessageRequest,
-    inbound_hub_id: &str,
+    origin: FederatedDispatchOrigin<'_>,
 ) -> Result<SendMessageResponse> {
-    validate_and_enqueue_inner(state, req, Some(inbound_hub_id)).await
+    validate_and_enqueue_inner(state, req, Some(origin)).await
 }
 
 async fn validate_and_enqueue_inner(
     state: &Arc<HubState>,
     req: SendMessageRequest,
-    skip_mirror_hub_id: Option<&str>,
+    origin: Option<FederatedDispatchOrigin<'_>>,
 ) -> Result<SendMessageResponse> {
     let has_attachments = req
         .attachments
@@ -154,7 +163,7 @@ async fn validate_and_enqueue_inner(
     let resolved_room_id = if let Some(rid) = requested_room_id {
         if state.store.get_room(rid).ok().flatten().is_some() {
             Some(rid.to_string())
-        } else if skip_mirror_hub_id.is_none() {
+        } else if origin.is_none() {
             // If a local peer (or caller) passed a remote origin room_id instead of the local
             // mapped room ID, remap it to the existing non-archived local room for that link.
             let links = state
@@ -186,6 +195,18 @@ async fn validate_and_enqueue_inner(
         .as_deref()
         .and_then(|id| state.store.get_room(id).ok().flatten());
     let existed = existing_room_before.is_some();
+
+    let existing_message = if let (Some((hub, remote_id)), Some(room_id)) = (
+        origin.and_then(|origin| origin.message_link),
+        resolved_room_id.as_deref(),
+    ) && let Some(id) = state
+        .store
+        .federation_local_message_id(hub, remote_id, room_id)?
+    {
+        state.store.get_message(&id)?
+    } else {
+        None
+    };
 
     let mut targets = req.targets;
     if targets.is_empty() {
@@ -364,11 +385,16 @@ async fn validate_and_enqueue_inner(
     } else {
         None
     };
-    let hop_count = compute_autonomous_hop_count(
-        is_human || is_system_goal,
-        now_ms,
-        parent_msg.as_ref(),
-        latest_room_msg.as_ref(),
+    let hop_count = existing_message.as_ref().map_or_else(
+        || {
+            compute_autonomous_hop_count(
+                is_human || is_system_goal || origin.is_some_and(|o| o.is_human),
+                now_ms,
+                parent_msg.as_ref(),
+                latest_room_msg.as_ref(),
+            )
+        },
+        |m| m.hop_count,
     );
 
     let recent_msgs = if !is_human && !is_system_goal {
@@ -576,8 +602,10 @@ async fn validate_and_enqueue_inner(
             ));
         }
 
-        // Echo guard for autonomous peers
-        if !is_human && !is_system_goal && !normalized_content.is_empty() {
+        // A federated message ID distinguishes a retry from a new send with identical text.
+        // Retain the autonomous echo guard for legacy callers without message IDs.
+        let identified_send = origin.is_some_and(|o| o.is_human || o.message_link.is_some());
+        if !identified_send && !is_human && !is_system_goal && !normalized_content.is_empty() {
             let is_echo = recent_msgs.iter().any(|m| {
                 (now_ms - m.created_at) <= ECHO_GUARD_WINDOW_MS
                     && m.content.trim() == normalized_content
@@ -629,7 +657,8 @@ async fn validate_and_enqueue_inner(
         )));
     }
 
-    let message = ChatMessage {
+    let is_new_message = existing_message.is_none();
+    let message = existing_message.unwrap_or_else(|| ChatMessage {
         id: format!("msg-{}", Uuid::new_v4()),
         room_id: room.id.clone(),
         from_peer: from_peer.clone(),
@@ -640,10 +669,10 @@ async fn validate_and_enqueue_inner(
         attachments: req.attachments.unwrap_or_default(),
         created_at: now_ms,
         token_usage: None,
-    };
+    });
     let mut direct_remote_hubs: HashSet<String> = HashSet::new();
-    if let Some(skip_hid) = skip_mirror_hub_id {
-        direct_remote_hubs.insert(skip_hid.to_string());
+    if let Some(origin) = origin {
+        direct_remote_hubs.insert(origin.hub.to_string());
     }
     for (_, peer_opt, _) in &validated_targets {
         if let Some(tp) = peer_opt
@@ -703,7 +732,9 @@ async fn validate_and_enqueue_inner(
     {
         let publication = state.hub_inbox.publication(&room.id);
         let _guard = publication.lock().unwrap_or_else(|e| e.into_inner());
-        state.store.insert_message(&message)?;
+        if origin.is_none() {
+            state.store.insert_message(&message)?;
+        }
         for (inserted, (delivery, &(human, _, local, pull_only))) in
             deliveries.iter_mut().zip(&routes).enumerate()
         {
@@ -715,7 +746,9 @@ async fn validate_and_enqueue_inner(
             } else {
                 has_queued = true;
             }
-            if let Err(error) = state.store.insert_delivery(delivery) {
+            if origin.is_none()
+                && let Err(error) = state.store.insert_delivery(delivery)
+            {
                 // The message and earlier routes are already durable. Do not
                 // announce or mirror this as a successful publication.
                 tracing::error!(
@@ -732,6 +765,16 @@ async fn validate_and_enqueue_inner(
                 }
                 return Err(error);
             }
+        }
+        if let Some(origin) = origin {
+            state.store.publish_federated_message(
+                is_new_message.then_some(&message),
+                origin.message_link,
+                &deliveries,
+                origin
+                    .delivery_id
+                    .map(|id| (origin.hub, id, origin.origin_room_id)),
+            )?;
         }
     }
 
@@ -801,14 +844,13 @@ async fn validate_and_enqueue_inner(
     if has_queued {
         state.queue_notify.notify_one();
     }
-    if let Some(ref caller) = caller_profile
-        && let Some(adapter) = state.runtime_adapter(caller.harness_kind)
-    {
-        adapter.on_outbound_message(&from_peer, &message).await;
-    }
-    state.broadcast_ui(WsUiEvent::MessageCreated(message.clone()));
-
-    {
+    if is_new_message {
+        if let Some(ref caller) = caller_profile
+            && let Some(adapter) = state.runtime_adapter(caller.harness_kind)
+        {
+            adapter.on_outbound_message(&from_peer, &message).await;
+        }
+        state.broadcast_ui(WsUiEvent::MessageCreated(message.clone()));
         let fed_state = Arc::clone(state);
         let fed_msg = message.clone();
         tokio::spawn(async move {
@@ -1960,7 +2002,9 @@ pub async fn run_queue_tick(state: &Arc<HubState>) -> Result<Option<Instant>> {
                 // Each adapter request carries one room ID. Preserve session order when
                 // consecutive messages belong to different rooms.
                 for batch in dispatched.chunk_by(|a, b| {
-                    a.room_id == b.room_id
+                    // Federation carries the identity and parent of each original message.
+                    !matches!(peer.endpoint, PeerEndpoint::Remote { .. })
+                        && a.room_id == b.room_id
                         && a.session_strategy == b.session_strategy
                         && a.model == b.model
                 }) {
@@ -2746,21 +2790,11 @@ pub(crate) fn format_remote_dispatch_content(messages: &[ChatMessage]) -> String
     };
 
     if messages.len() <= 1 {
-        let mut parts = Vec::with_capacity(messages.len());
-        for m in messages {
-            let mut part = m.content.clone();
-            if !m.attachments.is_empty() {
-                part.push_str("\n\nAttachments:");
-                for att in &m.attachments {
-                    part.push_str(&format!("\n- {}", att.name));
-                    if let Some(ref uri) = att.uri {
-                        part.push_str(&format!(" ({uri})"));
-                    }
-                }
-            }
-            parts.push(part);
-        }
-        return parts.join("\n\n");
+        // Attachment metadata travels separately. Local URIs must stay on this hub.
+        return messages
+            .first()
+            .map(|m| m.content.clone())
+            .unwrap_or_default();
     }
 
     let mut out = format!("[Flock batch: {} messages]", messages.len());
@@ -2784,9 +2818,6 @@ pub(crate) fn format_remote_dispatch_content(messages: &[ChatMessage]) -> String
             out.push_str("\nAttachments:");
             for att in &m.attachments {
                 out.push_str(&format!("\n- {}", att.name));
-                if let Some(ref uri) = att.uri {
-                    out.push_str(&format!(" ({uri})"));
-                }
             }
         }
     }
@@ -3547,7 +3578,7 @@ mod tests {
         };
         let single = format_remote_dispatch_content(std::slice::from_ref(&m1));
         assert!(single.starts_with("First part"));
-        assert!(single.contains("spec.md (file:///spec.md)"));
+        assert_eq!(single, m1.content);
         assert!(!single.contains("origin-secret-room-42"));
         assert!(!single.contains("[Flock batch:"));
 
@@ -3573,7 +3604,8 @@ mod tests {
         assert!(batch.contains("--- Message 2 from @codex (session: sess-b) (message_id: msg-102, reply_to: msg-101) ---"));
         assert!(batch.contains("First part"));
         assert!(batch.contains("Follow-up reply"));
-        assert!(batch.contains("spec.md (file:///spec.md)"));
+        assert!(batch.contains("spec.md"));
+        assert!(!batch.contains("file:///"));
     }
 
     #[tokio::test]

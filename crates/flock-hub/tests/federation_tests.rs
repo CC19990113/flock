@@ -1566,6 +1566,7 @@ async fn nat_inbound_ws_reverse_rpc_http_push_fallback_and_token_revocation() {
             content: "Reply via HTTP fallback".into(),
             from_session: Some("nat-sess-1".into()),
             reply_to: None,
+            attachments: vec![],
             message: None,
         })
         .send()
@@ -3443,6 +3444,7 @@ async fn push_event_rpc_acks_when_outbound_disabled_and_remote_rpc_error_not_rep
                 content: "ACKed critical reply while inbound federation disabled".into(),
                 from_session: Some("pub-claude-1".into()),
                 reply_to: None,
+                attachments: vec![],
                 message: None,
             },
         )

@@ -260,6 +260,8 @@ impl FlockStore {
                 ON deliveries (status, target_peer, created_at);
             CREATE INDEX IF NOT EXISTS idx_deliveries_room
                 ON deliveries (room_id, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_deliveries_message
+                ON deliveries (message_id, target_peer);
 
             CREATE TABLE IF NOT EXISTS goals (
                 id TEXT PRIMARY KEY,
@@ -393,6 +395,18 @@ impl FlockStore {
 
             CREATE INDEX IF NOT EXISTS idx_fed_room_links_remote
                 ON federation_room_links (remote_hub_id, remote_room_id);
+
+            CREATE TABLE IF NOT EXISTS federation_message_links (
+                remote_hub_id TEXT NOT NULL,
+                remote_message_id TEXT NOT NULL,
+                local_message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+                room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+                PRIMARY KEY (remote_hub_id, remote_message_id),
+                UNIQUE (remote_hub_id, local_message_id)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_fed_message_links_room
+                ON federation_message_links (room_id);
 
             CREATE TABLE IF NOT EXISTS federation_goal_links (
                 local_task_id TEXT PRIMARY KEY,
@@ -1622,16 +1636,23 @@ impl FlockStore {
 
     pub fn insert_message(&self, msg: &ChatMessage) -> Result<()> {
         let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        Self::insert_message_on(&tx, msg)?;
+        tx.commit()
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    fn insert_message_on(conn: &Connection, msg: &ChatMessage) -> Result<()> {
         let attachments_json = serde_json::to_string(&msg.attachments)?;
         let token_usage_json = msg
             .token_usage
             .as_ref()
             .map(serde_json::to_string)
             .transpose()?;
-        let tx = conn
-            .transaction()
-            .map_err(|e| FlockError::Storage(e.to_string()))?;
-        tx.execute(
+        conn.execute(
             &format!(
                 "INSERT INTO messages ({MESSAGE_COLUMNS})
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"
@@ -1650,12 +1671,11 @@ impl FlockStore {
             ],
         )
         .map_err(|e| FlockError::Storage(e.to_string()))?;
-        tx.execute(
+        conn.execute(
             "UPDATE rooms SET updated_at = MAX(updated_at, ?1) WHERE id = ?2",
             params![msg.created_at, msg.room_id],
         )
         .map_err(|e| FlockError::Storage(e.to_string()))?;
-        tx.commit().map_err(|e| FlockError::Storage(e.to_string()))?;
         Ok(())
     }
 
@@ -1990,15 +2010,27 @@ impl FlockStore {
 
     pub fn insert_delivery(&self, delivery: &DeliveryRecord) -> Result<()> {
         let conn = self.lock_conn()?;
+        Self::insert_delivery_on(&conn, delivery, None)
+    }
+
+    fn insert_delivery_on(
+        conn: &Connection,
+        delivery: &DeliveryRecord,
+        origin: Option<(&str, &str, &str)>,
+    ) -> Result<()> {
         let strategy_json = serde_json::to_string(&delivery.session_strategy)?;
         let status_json = serde_json::to_string(&delivery.status)?;
         let remote_status_json = delivery
             .remote_status
             .map(|rs| serde_json::to_string(&rs))
             .transpose()?;
+        let (origin_hub_id, origin_delivery_id, origin_room_id) = origin
+            .map_or((None, None, None), |(hub, id, room)| {
+                (Some(hub), Some(id), Some(room))
+            });
         let sql = format!(
-            "INSERT INTO deliveries ({DELIVERY_COLUMNS})
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)"
+            "INSERT INTO deliveries ({DELIVERY_COLUMNS}, origin_hub_id, origin_delivery_id, origin_room_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)"
         );
         conn.execute(
             &sql,
@@ -2023,7 +2055,10 @@ impl FlockStore {
                 delivery.remote_delivery_id,
                 remote_status_json,
                 delivery.remote_wait_reason,
-                delivery.model
+                delivery.model,
+                origin_hub_id,
+                origin_delivery_id,
+                origin_room_id,
             ],
         )
         .map_err(|e| FlockError::Storage(e.to_string()))?;

@@ -675,6 +675,7 @@ async fn forged_peer_reply_cannot_inject_into_or_link_unowned_rooms() {
                     content: content.into(),
                     from_session: None,
                     reply_to: None,
+                    attachments: vec![],
                     message: None,
                 })
                 .unwrap())
