@@ -1,0 +1,82 @@
+.panel {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 32rem;
+  max-height: 100dvh;
+  overflow-y: auto;
+  margin: 0 auto;
+  padding: 16px 14px max(16px, env(safe-area-inset-bottom));
+  color: var(--text-primary);
+  background: var(--bg-canvas);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-auto-rows: max-content;
+  gap: 10px;
+  font-size: 14px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.panel :is(h2, h3, p) { margin: 0; }
+.panel h2 { font-size: 20px; line-height: 1.25; }
+.panel h3 { margin-top: 10px; font-size: 16px; }
+.panel p { white-space: pre-wrap; }
+.panel small, .row span, .panel h3 span { font-size: 13px; color: var(--text-secondary); }
+.panel svg { flex: none; }
+.row, .badge, .meta { display: flex; align-items: center; gap: 6px; }
+.row { justify-content: space-between; gap: 12px; }
+.row span { flex: none; font-variant-numeric: tabular-nums; }
+.badge {
+  padding: 4px 9px;
+  border-radius: var(--radius-pill, 99px);
+  background: var(--bg-subtle);
+}
+.card {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 7px;
+  padding: 14px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-card, 12px);
+  background: var(--bg-surface);
+}
+.meta { font-size: 13px; color: var(--text-secondary); }
+.meta svg { color: var(--accent); }
+.row progress { flex: 1; min-width: 0; height: 8px; accent-color: var(--accent); }
+
+.panel textarea {
+  box-sizing: border-box;
+  width: 100%;
+  resize: vertical;
+  padding: 10px;
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-btn, 8px);
+  background: var(--bg-subtle);
+  color: inherit;
+  font: inherit;
+  font-size: 16px;
+}
+.panel :is(summary, button) {
+  box-sizing: border-box;
+  min-height: 44px;
+  padding: 11px 14px;
+  border-radius: var(--radius-btn, 8px);
+  font: inherit;
+  font-weight: 600;
+  text-align: center;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.panel summary { background: var(--bg-subtle); }
+.panel details p { margin: 10px 0; color: var(--text-secondary); }
+.panel details button { width: 100%; }
+.panel button {
+  border: none;
+  color: var(--btn-primary-text);
+  background: var(--btn-primary-bg);
+}
+.panel button:disabled { opacity: .55; cursor: default; }
+.panel :is(textarea, summary, button):focus-visible {
+  outline: 2px solid var(--focus-ring, var(--accent));
+  outline-offset: 2px;
+}
