@@ -285,6 +285,13 @@ pub fn recent_learning_inputs(index_path: &Path, workspace: &str) -> QResult<Vec
            SELECT id, source, last_at FROM session
            WHERE workspace = ?1 AND source <> 'flock_rooms'
              AND coalesce(parent_session, '') = ''
+             -- Older Grok rows have neither parent_session nor a child origin.
+             AND (source <> 'grok' OR replace(source_path, char(92), '/')
+                  NOT LIKE '%/agent-transcripts/%/subagents/%')
+             -- Until reindexed, Antigravity prefixes can look like complete turns.
+             AND (source <> 'antigravity' OR EXISTS (
+                  SELECT 1 FROM meta WHERE key = 'fileset:' || session.id
+                  AND value GLOB ?2 || '*'))
              AND lower(coalesce(origin, '')) NOT IN ('subagent', 'plugin', 'synthetic')
            ORDER BY last_at DESC, id LIMIT 100
          )
@@ -300,7 +307,7 @@ pub fn recent_learning_inputs(index_path: &Path, workspace: &str) -> QResult<Vec
          ORDER BY s.last_at DESC, s.id, e.seq DESC LIMIT 501",
         )
         .map_err(sql_error)?;
-    stmt.query_map([workspace], |row| {
+    stmt.query_map([workspace, crate::antigravity::INDEX_PREFIX], |row| {
         Ok(LearningInput {
             source: row.get(0)?,
             session_id: row.get(1)?,

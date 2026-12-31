@@ -208,7 +208,10 @@ pub struct ConsolidateRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ConsolidateReport {
+    /// Plan validator on preview, new snapshot validator after publication.
     pub etag: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_etag: Option<String>,
     pub memory_md: String,
     pub would_remove: Vec<PathBuf>,
     #[serde(alias = "dryRun")]
@@ -1629,8 +1632,7 @@ impl VaultStore {
         }
         let condition = condition.map(IfMatch::parse).transpose()?;
         let mut report = self.with_image(!req.dry_run, |old| {
-            old.check_match(&self.root, None, condition)?;
-            self.consolidate_image(old, req)
+            self.consolidate_image(old, req, condition)
         })?;
         if !req.dry_run {
             self.sync_after_publish(&mut report.warnings);
@@ -1638,7 +1640,12 @@ impl VaultStore {
         Ok(report)
     }
 
-    fn consolidate_image(&self, old: Image, req: &ConsolidateRequest) -> Result<ConsolidateReport> {
+    fn consolidate_image(
+        &self,
+        old: Image,
+        req: &ConsolidateRequest,
+        condition: Option<IfMatch<'_>>,
+    ) -> Result<ConsolidateReport> {
         let term = req.query.as_deref().unwrap_or_default().to_lowercase();
         let mut report = ConsolidateReport {
             dry_run: req.dry_run,
@@ -1726,6 +1733,41 @@ impl VaultStore {
             })
             .collect();
         report.removed = report.would_remove.len();
+        // Hash the locked plan, not the wall clock. BTreeMap order is stable and
+        // refreshed survivor versions include merged tags and source references.
+        if req.dry_run || condition.is_some() {
+            let snapshot = old.etag(&self.root);
+            let filters = ConsolidateRequest {
+                dry_run: false,
+                ..req.clone()
+            };
+            let retained: Vec<_> = next.iter().map(|(key, n)| (key, &n.etag)).collect();
+            let plan = vault::etag_for_content(
+                &json!([
+                    "consolidate-v1",
+                    snapshot,
+                    filters,
+                    report.would_remove,
+                    retained
+                ])
+                .to_string(),
+            );
+            // Snapshot-only clients can still preview or apply time-independent
+            // requests. A snapshot alone cannot authorize age-based removals.
+            if let Some(condition) = condition {
+                let allow_snapshot = req.dry_run || !(req.prune_stale || req.stale_only);
+                if !matches!(condition, IfMatch::Tags(tags) if tags.iter().any(|tag|
+                    *tag == plan || (allow_snapshot && *tag == snapshot)))
+                {
+                    return Err(MemoryError::new(
+                        StatusCode::PRECONDITION_FAILED,
+                        "If-Match failed (412). Preview consolidation again and review would_remove.",
+                    ));
+                }
+            }
+            report.snapshot_etag = req.dry_run.then_some(snapshot);
+            report.etag = plan;
+        }
         let indexes = self.indexes(&old, &next, true)?;
         let index = &indexes[&self.root];
         report.index_lines = index.lines().count();
@@ -1743,9 +1785,7 @@ impl VaultStore {
             });
         }
         report.memory_md = index.clone();
-        report.etag = if req.dry_run {
-            old.etag(&self.root)
-        } else {
+        if !req.dry_run {
             let image = Image {
                 notes: next,
                 indexes,
@@ -1759,8 +1799,8 @@ impl VaultStore {
                 survivors.iter().map(|key| &old.notes[key]),
                 &history,
             )?;
-            etag
-        };
+            report.etag = etag;
+        }
         Ok(report)
     }
 
@@ -2535,7 +2575,8 @@ mod tests {
             })
             .unwrap();
         assert_eq!(preview.warnings.len(), 6);
-        assert_eq!(preview.etag, snap.etag);
+        assert_eq!(preview.snapshot_etag.as_ref(), Some(&snap.etag));
+        assert_ne!(preview.etag, snap.etag);
         assert_eq!(disk(dir.path()), before);
         let applied = store
             .consolidate_if_match(&Default::default(), Some(&preview.etag))
@@ -2844,12 +2885,57 @@ mod tests {
             let plan = store
                 .with_image(false, |mut image| {
                     image.scanned_at = scanned_at;
-                    store.consolidate_image(image, &req)
+                    store.consolidate_image(image, &req, None)
                 })
                 .unwrap();
             assert_eq!(plan.stale_removed, expected);
             assert_eq!(plan.would_remove.len(), expected);
         }
+    }
+
+    #[test]
+    fn consolidation_rejects_drafts_expiring_after_preview_without_writes() {
+        let dir = tempdir().unwrap();
+        let store = VaultStore::new(dir.path());
+        let core = MemoryVault::new(dir.path()).unwrap();
+        let mut meta = MemoryMetadata::new(
+            "draft",
+            "draft",
+            MemoryScope::Global,
+            None::<&str>,
+            MemoryType::User,
+            42,
+        );
+        meta.draft = true;
+        core.save(&meta, "pending", None).unwrap();
+        let mut req = ConsolidateRequest {
+            dry_run: true,
+            prune_stale: true,
+            staleness_days: Some(1),
+            ..Default::default()
+        };
+        let preview = store
+            .with_image(false, |mut image| {
+                image.scanned_at = 42 + DAY_MS as i64;
+                store.consolidate_image(image, &req, None)
+            })
+            .unwrap();
+        assert!(preview.would_remove.is_empty());
+        let expired = store.consolidate(&req).unwrap();
+        assert_eq!(expired.snapshot_etag, preview.snapshot_etag);
+        assert_ne!(expired.etag, preview.etag);
+        assert_eq!(expired.would_remove.len(), 1);
+        let before = disk(dir.path());
+        req.dry_run = false;
+        for tag in [&preview.etag, preview.snapshot_etag.as_ref().unwrap()] {
+            let err = store.consolidate_if_match(&req, Some(tag)).unwrap_err();
+            assert_eq!(err.status, StatusCode::PRECONDITION_FAILED);
+            assert_eq!(disk(dir.path()), before);
+        }
+        let applied = store
+            .consolidate_if_match(&req, Some(&expired.etag))
+            .unwrap();
+        assert_eq!(applied.would_remove, expired.would_remove);
     }
 
     #[test]
@@ -2879,7 +2965,7 @@ mod tests {
                     };
                     let before = files();
                     let err = store
-                        .consolidate_image(old, &Default::default())
+                        .consolidate_image(old, &Default::default(), None)
                         .unwrap_err();
                     assert_eq!(err.status, StatusCode::CONFLICT);
                     assert_eq!(files(), before);
@@ -2911,6 +2997,18 @@ mod tests {
         let before = disk(dir.path());
         let preview = store.consolidate(&req).unwrap();
         assert_eq!((preview.scanned, preview.removed), (2, 1));
+        let changed = ConsolidateRequest {
+            dry_run: false,
+            query: Some(String::new()),
+            ..req.clone()
+        };
+        assert_eq!(
+            store
+                .consolidate_if_match(&changed, Some(&preview.etag))
+                .unwrap_err()
+                .status,
+            StatusCode::PRECONDITION_FAILED
+        );
         assert_eq!(before, disk(dir.path()));
         req.dry_run = false;
         let applied = store

@@ -65,6 +65,7 @@ webpki-roots = "1"
 zstd = { workspace = true }
 
 [dev-dependencies]
+flock-adapter-codex = { path = "../flock-adapter-codex" }
 # Standalone scanner security tests exercise the real implementations even in a minimal Hub.
 flock-adapter-antigravity = { path = "../flock-adapter-antigravity" }
 flock-adapter-dsh = { path = "../flock-adapter-dsh" }

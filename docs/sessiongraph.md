@@ -235,7 +235,7 @@ Markdown 先提交，SQLite 同步失败不会撤销已发布的修改。检查 
 笔记相对路径为 `global/<type>/<id>.md`、`workspaces/<workspace>/<type>/<id>.md`、`agents/<agent>/<type>/<id>.md` 或 `shared/<type>/<id>.md`。目录名使用单个安全名称。YAML 元数据包含 `scope`、`scope_key`、`memory_type`、`created_at_ms`、`updated_at_ms` 和 `source_refs`。笔记 ETag 按统一换行后的 SHA-256 计算。快照 ETag 覆盖全部笔记版本和根索引。写入使用同一把跨进程 `.vault.lock`。
 
 - **读取**　`MemoryHeader` 只有 `metadata, path, age_days, is_stale, staleness_notice`。单篇版本取完整笔记的 `etag`。新笔记的 `staleness_days` 默认 30，年龄严格超过阈值才标记 `stale`。
-- **并发**　读取快照后在写请求的 `If-Match` 中回传 HTTP ETag。该条件可省略，建议始终带上。支持多个候选值。修改或删除已有笔记也可用单篇版本，`*` 仅匹配存在的目标。新建和整理使用快照版本。遇到 409 或 412，重读并合并后再提交。
+- **并发**　读取快照后在写请求的 `If-Match` 中回传 HTTP ETag。该条件可省略，建议始终带上。支持多个候选值。修改或删除已有笔记也可用单篇版本，`*` 仅匹配存在的目标。新建使用快照版本，应用整理计划使用预演版本。遇到 409 或 412，重读并合并后再提交。
 - **路径与删除**　拒绝路径穿越、越界链接、绝对路径和 Windows 设备名。删除只移除选中的本机笔记并更新 Markdown 索引及对应的 SQLite 记录，不级联删除其他笔记、来源或远端副本。底层返回 `propagates_remote=false`。
 - **写入门禁**　`scan_for_secrets` 配合默认 `SecretPolicy::Reject` 拒绝疑似敏感内容。共享笔记还有额外的内容检查。
 
@@ -243,13 +243,19 @@ Markdown 先提交，SQLite 同步失败不会撤销已发布的修改。检查 
 
 根索引和分区 `MEMORY.md` 各自最多 **200 行、25,000 UTF-8 字节**（`INDEX_MAX_BYTES = 25_000`）。Hub 引用 Vault 常量，MCP 使用同一存储。任一指标达到上限的 80%（160 行或 20,000 字节）时快照就会预警，doctor 仅在根索引超限时报告容量问题。普通保存跨过上限会返回 413。整理会压紧索引链接，必要时只显示剩余数量，笔记正文不会因此截短。
 
-**先显式传 `dry_run=true`**。省略即执行。预演只在内存中生成计划，不创建目录、锁文件、临时文件或索引。检查 `would_remove`，特别是相同作用域、作用域键、类型及草稿状态下同标题但正文不同的笔记。整理保留最新正文并合并标签，无标题时要求正文完全相同。`prune_stale=true` 另清过期草稿。确认后用预演返回的快照版本作为 `If-Match`，以相同筛选条件传 `dry_run=false`。
+**先显式传 `dry_run=true`**。省略即执行。预演只在内存中生成计划，不创建目录、锁文件、临时文件或索引。检查 `would_remove`，特别是相同作用域、作用域键、类型及草稿状态下同标题但正文不同的笔记。整理保留最新正文并合并标签，无标题时要求正文完全相同。`prune_stale=true` 另清过期草稿。确认后用预演返回的 `etag` 作为 `If-Match`（CLI 用 `--if-match`，MCP 用 `if_match`），以相同筛选条件传 `dry_run=false`。
+
+预演的 `snapshot_etag` 保留原始快照版本。响应头 `ETag` 和响应体 `etag` 是计划摘要，覆盖快照、筛选及清理参数、`would_remove` 和保留笔记的合并后版本。执行时持锁重算，跨过过期阈值导致计划变化会返回 412，零删除，需重新预演。启用 `prune_stale` 或 `stale_only` 时，带条件执行只接受计划版本。其他整理仍兼容快照条件。省略 `If-Match` 会直接按当前状态执行。
+
+独立 CLI 的 `consolidate` 和 `conflicts` 对默认 Vault 使用已有的 `<flock_home>/sessiongraph.db`，不会自动建库。自定义 Vault 需用 `--sessiongraph-db` 指定已有库。整理后若提示跳过同步，请指定同一 `--memory-dir` 和关联库，重新预演、确认并执行，即可刷新全文索引。
 
 ### 从本机历史学习
 
 在桌面端打开 **Markdown 记忆库 → 从历史会话学习**。选择 SessionGraph 索引中的完整工作区路径，再填写接收笔记的 Vault 分区名。两者需要分别指定，避免同名目录自动合并。发布后，使用这个分区名请求启动上下文。
 
 预览按需在本机运行。它从完全匹配该路径的最近 100 个符合条件的会话中，每个取最后 256 条索引记录，最多检查 500 条未截断的短用户消息。排除房间、带父会话标识的记录和标记为子代理、插件或合成的会话。只识别明确的中英文表达，例如「我偏好简洁的中文回复」「项目决定采用 SQLite」「以后统一用 pnpm」。会漏掉改写和隐含语义，请逐条核对。相同建议在同一会话只计一次，优先显示支持会话多的建议。候选只在内存中生成，不写草稿或检索表。
+
+Grok 的 `subagents` 日志不参与学习。Antigravity 的 `USER_INPUT` 仅接受 `USER_EXPLICIT` 或缺少 `source` 的旧记录。未补全的截断消息会标记为 `clipped`。升级前的 Antigravity 会话在下次常规索引时重新解析，此前不参与学习。
 
 预览会跳过可识别的引用、临时要求和含糊的推迟语句。有具体触发条件的长期要求仍可入选，例如「以后如果修改接口，必须同步文档」。单独发送「撤回上一条」或 `Scratch that.` 只撤回同一会话紧邻的上一条用户证据，不能删除已发布的笔记。
 
@@ -312,7 +318,7 @@ flock sessiongraph context --workspace repo --budget-tokens 256 --adaptive
 MemoryVaultSnapshot { notes, total, etag, indexLines, indexBytes, staleness_days, stale, memory_md, warnings }
 MemoryVaultSaveResponse { note, etag, indexLines, indexBytes, memory_md, warnings }
 VaultNote { id, scope, type, title, content, workspace, agent, tags, draft, updated_at, staleness_days, stale, etag }
-ConsolidateReport { etag, memory_md, would_remove, dry_run, scanned, duplicates, merged, removed, stale_removed, index_lines, index_bytes, warnings }
+ConsolidateReport { etag, snapshot_etag?, memory_md, would_remove, dry_run, scanned, duplicates, merged, removed, stale_removed, index_lines, index_bytes, warnings }
 ```
 
 | 请求 | 参数和结果 |
@@ -320,7 +326,7 @@ ConsolidateReport { etag, memory_md, would_remove, dry_run, scanned, duplicates,
 | `GET /vault` | `id, scope, type, workspace, agent, query, stale_only, staleness_days, offset, limit` 均可选。`limit` 默认及最大 200。返回快照，`total` 为分页前匹配数，`stale` 表示匹配项中有过期笔记。筛选不缩小根索引或快照 ETag 的范围。 |
 | `POST /vault` | 必填 `scope, type, content`，别名 `kind, body`。可传 `id, title, workspace, agent, tags, draft, staleness_days`。命名作用域仅传对应名称。无 `id` 时自动生成。返回 `MemoryVaultSaveResponse`。 |
 | `DELETE /vault/{id}` | 同名时传 `scope` 及对应的 `workspace` 或 `agent`。返回 `{deleted, id, etag}`。上述三个端点的 HTTP ETag 和顶层 `etag` 都表示响应时的快照。 |
-| `POST /vault/consolidate` | 支持 `id, scope, kind`（或 `type`）、`workspace, agent, query, stale_only, staleness_days, dry_run, prune_stale`。返回 `ConsolidateReport`，响应头 `ETag` 和响应体 `etag` 均携带快照版本。预演时 `removed`、`stale_removed` 均为 0，计划见 `would_remove`。 |
+| `POST /vault/consolidate` | 支持 `id, scope, kind`（或 `type`）、`workspace, agent, query, stale_only, staleness_days, dry_run, prune_stale`。返回 `ConsolidateReport`，响应头 `ETag` 和响应体 `etag` 在预演时携带计划版本，执行后携带新快照版本。预演时 `removed`、`stale_removed` 均为 0，计划见 `would_remove`。 |
 | `GET /context` | `workspace, agent, query, limit, max_tokens, adaptive`。选择非草稿的全局、共享及匹配名称的笔记。默认及最大 200 篇，文本预算最多 1,000 UTF-8 字节。返回 `{context, note_ids, tokens, truncated}`。 |
 | `POST /maintenance` | 必填 `action`，可传 `days, max_mb, dry_run`。返回 `{ok, status, details, warnings, action, days, max_mb, dry_run}`。即使 HTTP 200 也要检查 `ok`。 |
 
@@ -589,7 +595,7 @@ Markdown commits first. If SQLite sync fails, the published edit stands. Check H
 Notes live under `global/<type>/<id>.md`, `workspaces/<workspace>/<type>/<id>.md`, `agents/<agent>/<type>/<id>.md` or `shared/<type>/<id>.md`. Each name must be a safe path component. YAML frontmatter includes `scope`, `scope_key`, `memory_type`, `created_at_ms`, `updated_at_ms` and `source_refs`. Writers share the cross-process `.vault.lock`. A note ETag hashes newline-normalized text with SHA-256. A snapshot ETag covers all note revisions and the root index.
 
 - **Review**　`MemoryHeader` contains only `metadata, path, age_days, is_stale, staleness_notice`. Read the full note for its `etag`. For new notes, `staleness_days` defaults to 30. Age must exceed the threshold to set `stale`.
-- **Concurrency**　Send the HTTP snapshot ETag in the optional `If-Match` header on each write. Multiple candidates are accepted. For updates and deletes, the existing note ETag also works. `*` matches an existing target only. Use a snapshot for creation and consolidation. On 409 or 412, reload and reconcile before retrying.
+- **Concurrency**　Send the HTTP snapshot ETag in the optional `If-Match` header on each write. Multiple candidates are accepted. For updates and deletes, the existing note ETag also works. `*` matches an existing target only. Use a snapshot for creation and the preview ETag for consolidation. On 409 or 412, reload and reconcile before retrying.
 - **Paths and deletion**　Traversal, escaping links, absolute paths and Windows device names are rejected. Deleting a local note updates the Markdown indexes and corresponding SQLite row and leaves other notes, source files and remote copies alone. The engine returns `propagates_remote=false`.
 - **Write gate**　`scan_for_secrets` and the default `SecretPolicy::Reject` reject suspected sensitive content. Shared notes have an additional content check.
 
@@ -597,11 +603,17 @@ Notes live under `global/<type>/<id>.md`, `workspaces/<workspace>/<type>/<id>.md
 
 Root and scoped `MEMORY.md` indexes each allow **200 lines and 25,000 UTF-8 bytes** (`INDEX_MAX_BYTES = 25_000`). The Hub imports Vault constants and MCP uses the same store. Snapshot warnings start at 80% of either limit (160 lines or 20,000 bytes). Doctor reports capacity only above the root limit. Ordinary saves crossing a limit return 413. Compact indexes group links and may summarize overflow as a count while preserving note bodies.
 
-**Set `dry_run=true` explicitly. Omission applies the changes.** A preview creates no directory, lock file, temporary file or index. Inspect `would_remove`. Within the same scope, scope key, type and draft state, matching titles can have different bodies. Consolidation keeps the newest body and merges tags. Untitled notes must have identical bodies. `prune_stale=true` also drops stale drafts. Apply a reviewed plan with the same filters, `dry_run=false` and the preview's snapshot ETag in `If-Match`.
+**Set `dry_run=true` explicitly. Omission applies the changes.** A preview creates no directory, lock file, temporary file or index. Inspect `would_remove`. Within the same scope, scope key, type and draft state, matching titles can have different bodies. Consolidation keeps the newest body and merges tags. Untitled notes must have identical bodies. `prune_stale=true` also drops stale drafts. Apply a reviewed plan with the same filters, `dry_run=false` and the preview's `etag` in `If-Match` (`--if-match` in the CLI, `if_match` in MCP).
+
+A preview keeps the original snapshot in `snapshot_etag`. Its `ETag` header and `etag` field cover that snapshot, the filters and pruning options, `would_remove` and the retained revisions after merging. Apply recomputes the plan under lock. If a draft expires and changes the plan, the server returns 412 without deleting anything. Preview again before retrying. Conditional writes with `prune_stale` or `stale_only` require the plan ETag. Other consolidations still accept a snapshot ETag. Omitting `If-Match` applies the current plan unconditionally.
+
+Standalone `consolidate` and `conflicts` use an existing `<flock_home>/sessiongraph.db` for the default Vault and never create a database. For a custom Vault, specify an existing `--sessiongraph-db`. If consolidation reports skipped sync, preview again with the same `--memory-dir` and its associated database, then review and apply to refresh full-text search.
 
 #### Learn from local history
 
 Open **Markdown Memory Vault → Learn from history**. Choose the exact local SessionGraph workspace path and a separate Vault workspace name. The standalone command `flock-memory learn --source-workspace /dev/repo --workspace repo` previews suggestions as JSON. After review, append `--approve <id> --if-match <etag>` or `--dismiss <id> --if-match <etag>`. Use the latest response version for each decision. A 412 requires a fresh preview.
+
+Learning excludes Grok `subagents` logs. Antigravity `USER_INPUT` accepts `USER_EXPLICIT` and legacy records without `source`. Unresolved truncations are marked `clipped`. Older Antigravity sessions are excluded until the next ordinary index reparses them.
 
 The on-demand scan takes the last 256 entries per session from up to 100 recent eligible local sessions and checks up to 500 short, unclipped user turns. It recognizes explicit English and Chinese preferences, corrections and project decisions using text patterns. It counts each supporting session once. Suggestions remain in memory until review. Skipping leaves a suggestion pending. Dismissal stores only fingerprints in a hidden `.dismissed-*.json` file and allows new supporting sessions to reopen the suggestion. Approval creates a workspace note with evidence in `source_refs`. Review contradictory notes manually.
 
@@ -651,7 +663,7 @@ Paths below omit `/api/v1/sessiongraph`. Success returns 200. GET uses query par
 MemoryVaultSnapshot { notes, total, etag, indexLines, indexBytes, staleness_days, stale, memory_md, warnings }
 MemoryVaultSaveResponse { note, etag, indexLines, indexBytes, memory_md, warnings }
 VaultNote { id, scope, type, title, content, workspace, agent, tags, draft, updated_at, staleness_days, stale, etag }
-ConsolidateReport { etag, memory_md, would_remove, dry_run, scanned, duplicates, merged, removed, stale_removed, index_lines, index_bytes, warnings }
+ConsolidateReport { etag, snapshot_etag?, memory_md, would_remove, dry_run, scanned, duplicates, merged, removed, stale_removed, index_lines, index_bytes, warnings }
 ```
 
 | Request | Parameters and result |
@@ -659,7 +671,7 @@ ConsolidateReport { etag, memory_md, would_remove, dry_run, scanned, duplicates,
 | `GET /vault` | Optional `id, scope, type, workspace, agent, query, stale_only, staleness_days, offset, limit`. The default and maximum `limit` are 200. Returns a snapshot with pre-pagination `total` and `stale` if any match is stale. Filters leave the root index and snapshot ETag global. |
 | `POST /vault` | Requires `scope, type, content`. Aliases include `kind, body`. Optional `id, title, workspace, agent, tags, draft, staleness_days`. Supply the matching name only for a named scope. Omitting `id` generates one. Returns `MemoryVaultSaveResponse`. |
 | `DELETE /vault/{id}` | Disambiguate with `scope` and the corresponding `workspace` or `agent`. Returns `{deleted, id, etag}`. These three endpoints return the resulting snapshot version in both the HTTP ETag and top-level `etag`. |
-| `POST /vault/consolidate` | Accepts `id, scope, kind` (or `type`), `workspace, agent, query, stale_only, staleness_days, dry_run, prune_stale`. Returns `ConsolidateReport` with the snapshot version in the `ETag` header and `etag` field. Previews report zero for `removed` and `stale_removed`. Inspect `would_remove` for the plan. |
+| `POST /vault/consolidate` | Accepts `id, scope, kind` (or `type`), `workspace, agent, query, stale_only, staleness_days, dry_run, prune_stale`. Returns `ConsolidateReport` with the plan version on preview and the new snapshot version on apply in the `ETag` header and `etag` field. Previews report zero for `removed` and `stale_removed`. Inspect `would_remove` for the plan. |
 | `GET /context` | `workspace, agent, query, limit, max_tokens, adaptive`. Includes published global, shared and matching named notes. Defaults to at most 200 notes and 1,000 UTF-8 bytes of text, both hard caps. Returns `{context, note_ids, tokens, truncated}`. |
 | `POST /maintenance` | Requires `action`. Optional `days, max_mb, dry_run`. Returns `{ok, status, details, warnings, action, days, max_mb, dry_run}`. Inspect `ok` even on HTTP 200. |
 

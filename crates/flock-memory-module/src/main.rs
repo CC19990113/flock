@@ -23,7 +23,7 @@ struct Cli {
     #[arg(long, global = true, env = "FLOCK_MEMORY_DIR")]
     memory_dir: Option<PathBuf>,
 
-    /// Optional SessionGraph SQLite index path (standalone CLI syncs only when provided and existing).
+    /// Existing SQLite index. Conflicts and consolidate default to the home index for the home Vault.
     #[arg(long, global = true, env = "FLOCK_SESSIONGRAPH_DB")]
     sessiongraph_db: Option<PathBuf>,
 
@@ -224,10 +224,27 @@ fn print_json<T: serde::Serialize>(value: &T) -> Result<(), String> {
     Ok(())
 }
 
+const SKIPPED_SYNC: &str = "SQLite sync skipped. No existing index is associated with this Vault. Search may be stale. \
+    Run consolidate --dry-run with the same --memory-dir and --sessiongraph-db <existing-db>, \
+    then apply the reviewed plan to refresh the index.";
+
 fn run(cli: Cli) -> Result<(), String> {
     let home = resolve_home(&cli);
     let memory_dir = resolve_memory_dir(&cli, &home);
     let sessiongraph_db = cli.sessiongraph_db;
+    // Only the home Vault has an implicit association with the home index.
+    let review_store = || {
+        let default_vault = memory_dir == home.join("memory");
+        let db = sessiongraph_db
+            .clone()
+            .or_else(|| default_vault.then(|| home.join("sessiongraph.db")))
+            .filter(|path| path.is_file());
+        let skipped = db.is_none() && (!default_vault || sessiongraph_db.is_some());
+        (
+            VaultStore::with_root_and_index(memory_dir.clone(), db),
+            skipped,
+        )
+    };
 
     match cli.command {
         Commands::Conflicts {
@@ -243,16 +260,20 @@ fn run(cli: Cli) -> Result<(), String> {
             } else {
                 ReviewAction::Preview
             };
+            let preview = matches!(action, ReviewAction::Preview);
             let req = ReviewRequest {
                 workspace,
                 action,
                 id: archive,
                 revision: restore,
             };
-            let db = sessiongraph_db.unwrap_or_else(|| home.join("sessiongraph.db"));
-            let report = cli_store(memory_dir, Some(db))
+            let (store, skipped) = review_store();
+            let mut report = store
                 .review_conflicts(req, if_match.as_deref())
                 .map_err(|e| e.to_string())?;
+            if !preview && skipped {
+                report.warnings.push(SKIPPED_SYNC.into());
+            }
             print_json(&report)
         }
         Commands::Learn {
@@ -445,11 +466,14 @@ fn run(cli: Cli) -> Result<(), String> {
                 dry_run,
                 prune_stale,
             };
-            let store = cli_store(memory_dir, sessiongraph_db);
-            let report = store
+            let (store, skipped) = review_store();
+            let mut report = store
                 .consolidate_if_match(&req, if_match.as_deref())
                 .map_err(|e| e.to_string())?
                 .for_response();
+            if !req.dry_run && skipped {
+                report.warnings.push(SKIPPED_SYNC.into());
+            }
             if json {
                 print_json(&report)?;
             } else {
@@ -463,6 +487,12 @@ fn run(cli: Cli) -> Result<(), String> {
                     report.index_lines,
                     report.index_bytes
                 );
+                if report.dry_run {
+                    println!("Plan ETag: {}", report.etag);
+                    for path in &report.would_remove {
+                        println!("Would remove: {}", path.display());
+                    }
+                }
                 for w in &report.warnings {
                     eprintln!("warning: {w}");
                 }

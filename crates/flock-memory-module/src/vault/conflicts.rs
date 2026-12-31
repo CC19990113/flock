@@ -24,7 +24,7 @@ pub struct ReviewReport {
     pub etag: String,
     conflicts: Vec<Vec<VaultNote>>,
     archived: Vec<VaultNote>,
-    warnings: Vec<String>,
+    pub warnings: Vec<String>,
 }
 
 pub(super) enum Revision<'a> {

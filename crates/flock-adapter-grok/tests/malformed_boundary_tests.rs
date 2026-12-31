@@ -77,15 +77,15 @@ fn incomplete_discovery_never_authorizes_pruning() {
     assert!(!missing.is_complete());
     fs::create_dir_all(root.parent().unwrap()).unwrap();
     fs::write(&root, b"sample-entry").unwrap();
-    assert_eq!(
-        scanner.scan_with_health(&cfg).health,
-        ScanHealth::Unverified
-    );
+    let blocked = scanner.scan_with_health(&cfg);
+    assert_eq!(blocked.health, ScanHealth::IoError);
+    assert!(!blocked.is_complete());
     fs::remove_file(&root).unwrap();
     fs::create_dir(&root).unwrap();
     let empty = scanner.scan_with_health(&cfg);
     assert!(empty.items.is_empty());
-    assert_eq!(empty.health, ScanHealth::Unverified);
+    assert_eq!(empty.health, ScanHealth::Empty);
+    assert!(empty.is_complete());
 
     let acp = home.join("acp-sessions/alpha");
     fs::create_dir_all(&acp).unwrap();
@@ -96,7 +96,13 @@ fn incomplete_discovery_never_authorizes_pruning() {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(&path, USER).unwrap();
     let partial = scanner.scan_with_health(&cfg);
-    assert_eq!(partial.health, ScanHealth::Unverified);
+    assert_eq!(partial.health, ScanHealth::Partial);
+    assert!(
+        partial
+            .issues
+            .iter()
+            .any(|issue| issue.path == layout.global_state_db_path())
+    );
     assert!(!partial.is_complete());
     assert_eq!(partial.items.len(), 1);
     assert_eq!(partial.items[0].file_path, path);

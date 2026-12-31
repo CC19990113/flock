@@ -3,14 +3,80 @@ use serde_json::Value;
 use std::process::Command;
 
 #[test]
+fn consolidate_cli_syncs_existing_home_index_and_keeps_custom_vaults_separate() {
+    use flock_sessiongraph::vault::{MemoryMetadata, MemoryScope, MemoryType, MemoryVault};
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("sessiongraph.db");
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_flock-memory"))
+            .env_remove("FLOCK_MEMORY_DIR")
+            .env_remove("FLOCK_SESSIONGRAPH_DB")
+            .arg("--flock-home")
+            .arg(home.path())
+            .args(["consolidate", "--json"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    run(&[]);
+    assert!(!path.exists());
+    let vault = MemoryVault::new(home.path().join("memory")).unwrap();
+    for (id, body, time) in [("one", "oldftsmarker", 1), ("two", "newftsmarker", 2)] {
+        let meta = MemoryMetadata::new(
+            id,
+            "Storage",
+            MemoryScope::Workspace,
+            Some("repo"),
+            MemoryType::Project,
+            time,
+        );
+        vault.save(&meta, body, None).unwrap();
+    }
+    flock_sessiongraph::sync_vault(&path, vault.root()).unwrap();
+    let hits = |term: &str| {
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM memory_notes_fts WHERE memory_notes_fts MATCH ?1",
+                [term],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
+    let preview = run(&["--dry-run"]);
+    assert_eq!(hits("oldftsmarker"), 1);
+    let report = run(&["--if-match", preview["etag"].as_str().unwrap()]);
+    assert_eq!(report["removed"], 1);
+    assert_eq!(hits("oldftsmarker"), 0);
+    assert_eq!(hits("newftsmarker"), 1);
+    let custom = home.path().join("other");
+    let skipped = run(&["--memory-dir", custom.to_str().unwrap()]);
+    assert!(
+        skipped["warnings"]
+            .to_string()
+            .contains("--sessiongraph-db")
+    );
+    assert_eq!(hits("newftsmarker"), 1);
+}
+
+#[test]
 fn conflicts_cli_restores_only_a_reviewed_revision() {
     let home = tempfile::tempdir().unwrap();
+    let custom = home.path().join("custom");
     let run = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_flock-memory"))
             .env_remove("FLOCK_MEMORY_DIR")
             .env_remove("FLOCK_SESSIONGRAPH_DB")
             .arg("--flock-home")
             .arg(home.path())
+            .arg("--memory-dir")
+            .arg(&custom)
             .args(args)
             .output()
             .unwrap()
@@ -59,6 +125,7 @@ fn conflicts_cli_restores_only_a_reviewed_revision() {
         "--if-match",
         plan["etag"].as_str().unwrap(),
     ]);
+    assert!(done["warnings"].to_string().contains("--sessiongraph-db"));
     let restored = review(&[
         "--restore",
         done["archived"][0]["etag"].as_str().unwrap(),

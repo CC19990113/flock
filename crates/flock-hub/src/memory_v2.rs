@@ -166,7 +166,10 @@ pub struct ConsolidateRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ConsolidateReport {
+    /// Plan validator on preview, new snapshot validator after publication.
     pub etag: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_etag: Option<String>,
     pub memory_md: String,
     pub would_remove: Vec<PathBuf>,
     #[serde(alias = "dryRun")]

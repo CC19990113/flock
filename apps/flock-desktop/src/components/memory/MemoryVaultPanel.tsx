@@ -676,9 +676,10 @@ export function MemoryVaultPanel({
         const body: MemoryVaultConsolidateRequest = { dry_run: dryRun };
         if (filteredOnly && scope !== "all") body.scope = scope;
         if (filteredOnly && kind !== "all") body.kind = kind;
+        const planTag = result?.report?.dry_run ? result.report.etag : undefined;
         const report = await vault.vaultConsolidate(body, {
           signal,
-          ifMatch: dryRun ? undefined : versionCondition(snapshot.etag),
+          ifMatch: dryRun ? undefined : versionCondition(planTag ?? snapshot.etag),
         });
         if (signal.aborted) return;
         if (report?.dry_run !== dryRun) throw new VaultError(502, "");

@@ -59,6 +59,7 @@ pub enum TranscriptEventKind {
 #[derive(Debug, Clone, PartialEq)]
 pub struct TranscriptEvent {
     pub step_index: i64,
+    pub truncated: bool,
     pub time_ms: Option<i64>,
     pub cwd: Option<String>,
     pub title: Option<String>,
@@ -133,15 +134,15 @@ pub fn clean_user_input(raw: &str) -> String {
     trimmed.to_owned()
 }
 
-/// Returns `true` if the parsed JSON transcript record indicates truncated fields.
-pub fn has_truncated_fields(record: &Value) -> bool {
-    match record.get("truncated_fields") {
-        Some(Value::Array(arr)) => !arr.is_empty(),
-        Some(Value::Object(map)) => !map.is_empty(),
-        Some(Value::Bool(b)) => *b,
-        Some(Value::String(s)) => !s.trim().is_empty(),
-        _ => false,
-    }
+pub use flock_sessiongraph::antigravity::has_truncated_fields;
+
+// A full record may omit source. Never let that turn a known synthetic
+// USER_INPUT into a legacy human turn during hydration.
+fn can_hydrate(record: &Value) -> bool {
+    has_truncated_fields(record)
+        && (string_field(record, "type") != Some("USER_INPUT")
+            || record.get("source").is_none()
+            || string_field(record, "source") == Some("USER_EXPLICIT"))
 }
 
 /// Parses a single `transcript.jsonl` line, optionally using the corresponding untruncated
@@ -165,10 +166,14 @@ fn parse_line_with<'a>(
     }
 
     let step = number_field(&compact, "step_index");
-    let record = if has_truncated_fields(&compact) {
+    let record = if can_hydrate(&compact) {
         full_line(step)
             .and_then(|fl| serde_json::from_str::<Value>(fl.trim()).ok())
             .filter(Value::is_object)
+            .filter(|full| {
+                step.zip(number_field(full, "step_index"))
+                    .is_none_or(|(a, b)| a == b)
+            })
             .unwrap_or(compact)
     } else {
         compact
@@ -277,6 +282,7 @@ fn record_to_event(step_index: i64, record: &Value) -> TranscriptEvent {
 
     TranscriptEvent {
         step_index,
+        truncated: has_truncated_fields(record),
         time_ms,
         cwd,
         title,
@@ -531,8 +537,8 @@ fn read_records<T>(
                 "too many transcript records or tool calls",
             ));
         }
-        if has_truncated_fields(&record) {
-            by_line.insert(line, (seq, records.len()));
+        if can_hydrate(&record) {
+            by_line.insert(line, (seq, step, records.len()));
             if let Some(step) = step {
                 by_step.entry(step).or_default().push((line, records.len()));
             }
@@ -574,7 +580,9 @@ fn read_records<T>(
             }
         }
         // A later exact step match supersedes this physical-line fallback.
-        if let Some((seq, index)) = by_line.remove(&line) {
+        if let Some((seq, step, index)) = by_line.remove(&line)
+            && (step.is_none() || number_field(&record, "step_index").is_none())
+        {
             replace(seq, index);
         }
         if by_line.is_empty() && by_step.is_empty() {

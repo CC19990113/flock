@@ -45,6 +45,18 @@ pub fn grok_fallback_id(file_path: &Path) -> String {
         .unwrap_or_default()
 }
 
+/// Only directories below agent-transcripts identify child logs. A workspace
+/// or home directory may itself be named subagents.
+pub(crate) fn subagent_parent(path: &Path) -> Option<String> {
+    let dir = path
+        .parent()?
+        .ancestors()
+        .take_while(|p| !p.ends_with("agent-transcripts"))
+        .find(|p| p.ends_with("subagents"))?;
+    let parent = dir.parent()?.file_name()?;
+    Some(parent.to_string_lossy().into_owned())
+}
+
 /// Metadata loaded from `<cursor_dir>/acp-sessions/<id>/meta.json`.
 #[derive(Debug, Clone, Default)]
 pub struct AcpSessionMeta {
