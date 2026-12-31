@@ -1,5 +1,6 @@
 import { act } from "react";
 import { it, expect, vi } from "vitest";
+import { api as desktopApi } from "../../../src/api";
 import { ProjectsPage, type ProjectsPageProps } from "../../../src/features/projects/ProjectsPage";
 import { PullRequests } from "../../../src/features/github/PullRequests";
 import type { PullApi, Board } from "../../../src/features/github/intake";
@@ -43,6 +44,30 @@ it("requires an explicit mapping and reads a PR with no Goal, Issue or task", as
   expect(ui.container.textContent).toContain("75210b649");
   expect(ui.container.textContent).toContain("Functional tests unverified");
   expect(ui.nodes("button").some(b => /^(Approve|Merge|Repair)$/.test(b.textContent))).toBe(false);
+});
+
+it("connects a project when the repository URL is pasted", async () => {
+  const ui = await keyboardHost();
+  const githubRead = vi.fn<PullApi["githubRead"]>().mockResolvedValue({repo, rows: [], open: [{number: 44, branch: "patch", draft: false}]});
+  await ui.render(<ProjectsPage {...page({githubProject: async () => empty, githubRead})} />);
+  await ui.fire(ui.nodes("button").find(b => b.textContent.includes("/code/site"))!, "click");
+  await ui.press(ui.role("tab").find(tab => tab.textContent === "Pull requests")!, "Enter");
+  await ui.change("Repository", " https://github.com/CC19990113/flock/ ");
+  await ui.click("Connect and list");
+  expect(githubRead).toHaveBeenCalledWith(expect.objectContaining({root: "/code/site", repo}), expect.any(AbortSignal));
+  expect(ui.field("Repository").value).toBe(repo);
+  expect(ui.container.textContent).toContain("#44 · patch");
+});
+
+it("explains an invalid repository when the Hub rejects the input", async () => {
+  const ui = await keyboardHost();
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json({error: "Invalid GitHub project or PR selection"}, {status: 400})));
+  await ui.render(<ProjectsPage {...page({githubProject: async () => empty, githubRead: desktopApi.githubRead})} />);
+  await ui.fire(ui.nodes("button").find(b => b.textContent.includes("/code/site"))!, "click");
+  await ui.press(ui.role("tab").find(tab => tab.textContent === "Pull requests")!, "Enter");
+  await ui.change("Repository", "https://example.org/CC19990113/flock");
+  await ui.click("Connect and list");
+  expect(ui.container.textContent).toContain("Check the repository and PR number");
 });
 
 it("cancels an old refresh on project switch and never infers a repo from the path", async () => {
