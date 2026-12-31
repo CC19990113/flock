@@ -195,12 +195,33 @@ mod scan_health_tests {
             .unwrap()
             .execute_batch(
                 "CREATE TABLE cursorDiskKV(key TEXT, value TEXT);
-                 INSERT INTO cursorDiskKV VALUES ('composerData:bad', NULL), ('composerData:ok', '{}');",
+                 INSERT INTO cursorDiskKV VALUES ('composerData:bad', X'FF'), ('composerData:ok', '{}');",
             )
             .unwrap();
         let outcome = scan_grok_sessions_with_layout_health(&layout);
         assert_eq!(outcome.health, ScanHealth::Partial);
         assert_eq!(outcome.issues[0].path, db);
+        assert_eq!(outcome.items[0].id_fallback, "ok");
+    }
+
+    #[test]
+    fn null_composer_tombstone_row_is_skipped_cleanly() {
+        let tmp = TempDir::new().unwrap();
+        let layout = GrokLayout::from_roots(tmp.path(), tmp.path().join("cursor"));
+        fs::create_dir_all(layout.projects_dir()).unwrap();
+        fs::create_dir_all(layout.global_storage_dir()).unwrap();
+        let db = layout.global_state_db_path();
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE cursorDiskKV(key TEXT, value TEXT);
+                 INSERT INTO cursorDiskKV VALUES ('composerData:tombstone', NULL), ('composerData:ok', '{}');",
+            )
+            .unwrap();
+        let outcome = scan_grok_sessions_with_layout_health(&layout);
+        assert_eq!(outcome.health, ScanHealth::Ok);
+        assert!(outcome.issues.is_empty());
+        assert_eq!(outcome.items.len(), 1);
         assert_eq!(outcome.items[0].id_fallback, "ok");
     }
 

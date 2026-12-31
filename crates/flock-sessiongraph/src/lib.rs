@@ -586,6 +586,7 @@ impl SessionGraphEngine {
                 }
             }
         }
+        let index_existed = self.config.index_path.exists();
         let writer = write::WriterLock::acquire(&self.config.index_path)?;
         let previous_state = writer.previous()?;
         let previous = previous_state
@@ -634,7 +635,12 @@ impl SessionGraphEngine {
         let mut failed: Vec<FailedSession> = Vec::new();
         let mut complete = HashSet::new();
         let mut source_diagnostics: HashMap<String, SourceScanDiagnostics> = HashMap::new();
-        let previous_sessions = previous_state.as_ref().map(|state| &state.sessions);
+        let empty_previous = write::ExistingIndex::new();
+        let previous_sessions = match previous_state.as_ref() {
+            Some(state) => Some(&state.sessions),
+            None if !index_existed => Some(&empty_previous),
+            None => None,
+        };
         for (idx, scanner) in active_list.iter().enumerate() {
             let sid = scanner.source_id();
             if !ws_scoped {
