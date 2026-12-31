@@ -1,5 +1,5 @@
-use flock_core::paths::flock_base_url;
 use flock_core::HarnessTarget;
+use flock_core::paths::flock_base_url;
 
 /// Declarative description of how Flock integrates with a given AI harness.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,8 +140,58 @@ impl HarnessDescriptor {
         HARNESS_REGISTRY.iter().find(|d| d.id == id)
     }
 
-    /// Builds the Flock Hub Streamable HTTP MCP URL for this peer with auth token wired in.
-    pub fn mcp_url(&self, _: &str) -> String {
-         format!("{}/mcp?peer={}", flock_base_url(), self.peer_id)
-     }
+    /// Only adapters that write and inspect URL-only configurations need query auth.
+    pub fn mcp_url(&self, token: &str) -> String {
+        let url = format!("{}/mcp?peer={}", flock_base_url(), self.peer_id);
+        match self.target {
+            HarnessTarget::ChatGpt
+            | HarnessTarget::Claude
+            | HarnessTarget::Grok
+            | HarnessTarget::ZCode => format!("{url}&token={token}"),
+            _ => url,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn url_only_clients_retain_the_auth_query_field() {
+        let grok = *HarnessDescriptor::find_by_target(HarnessTarget::Grok).unwrap();
+        // Codex provides its own descriptor outside the built-in registry.
+        let codex = HarnessDescriptor {
+            target: HarnessTarget::ChatGpt,
+            id: "chatgpt",
+            peer_id: "chatgpt",
+            ..grok
+        };
+        for client in [
+            &codex,
+            &grok,
+            HarnessDescriptor::find_by_target(HarnessTarget::Claude).unwrap(),
+            HarnessDescriptor::find_by_target(HarnessTarget::ZCode).unwrap(),
+        ] {
+            let url = client.mcp_url("");
+            let base = flock_base_url();
+            assert_eq!(url, format!("{base}/mcp?peer={}&token=", client.peer_id));
+        }
+    }
+
+    #[test]
+    fn header_clients_keep_auth_out_of_the_url() {
+        for target in [
+            HarnessTarget::Qoder,
+            HarnessTarget::CodeBuddyCn,
+            HarnessTarget::Pi,
+            HarnessTarget::Kimi,
+        ] {
+            let client = HarnessDescriptor::find_by_target(target).unwrap();
+            assert_eq!(
+                client.mcp_url(""),
+                format!("{}/mcp?peer={}", flock_base_url(), client.peer_id)
+            );
+        }
+    }
 }
