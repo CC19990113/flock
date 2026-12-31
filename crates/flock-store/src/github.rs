@@ -13,6 +13,9 @@ pub(crate) fn init(conn: &Connection) -> Result<()> {
             root TEXT PRIMARY KEY, repo TEXT NOT NULL, repo_id INTEGER NOT NULL
          );
          CREATE INDEX IF NOT EXISTS github_repo ON github_projects(repo_id);
+         CREATE TABLE IF NOT EXISTS github_queues (
+            repo_id INTEGER PRIMARY KEY, version INTEGER NOT NULL, payload TEXT NOT NULL
+         );
          CREATE TABLE IF NOT EXISTS github_pulls (
             repo_id INTEGER NOT NULL, number INTEGER NOT NULL,
             requested INTEGER NOT NULL, answered INTEGER NOT NULL DEFAULT 0,
@@ -38,6 +41,13 @@ pub struct ListTicket {
     versions: Vec<(u32, i64, i64)>,
 }
 
+impl ListTicket {
+    pub fn retain_numbers(&mut self, numbers: &[u32]) {
+        self.versions
+            .retain(|(number, _, _)| numbers.contains(number));
+    }
+}
+
 #[derive(Debug)]
 pub struct Observation {
     pub root: String,
@@ -53,6 +63,52 @@ pub struct Observation {
 }
 
 impl FlockStore {
+    pub fn github_queue(&self, id: i64) -> Result<Option<(i64, String)>> {
+        self.lock_conn()?
+            .query_row(
+                "SELECT version,payload FROM github_queues WHERE repo_id=?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(db)
+    }
+
+    // One queue per repository, including when multiple projects reference it.
+    // Check the local observation and claim the operation in the same statement.
+    pub fn github_save_queue(
+        &self,
+        root: &str,
+        repo: &str,
+        id: i64,
+        version: i64,
+        payload: &str,
+        evidence: Option<(u32, i64)>,
+    ) -> Result<bool> {
+        self.lock_conn()?
+            .execute(
+                "INSERT INTO github_queues(repo_id,version,payload)
+             SELECT ?3,?4+1,?5 WHERE EXISTS(
+                SELECT 1 FROM github_projects WHERE root=?1 AND repo=?2 AND repo_id=?3)
+             AND ?4=coalesce((SELECT version FROM github_queues WHERE repo_id=?3),0)
+             AND (?6 IS NULL OR EXISTS(
+                SELECT 1 FROM github_pulls WHERE repo_id=?3 AND number=?6 AND revision=?7
+                AND requested=answered AND fault IS NULL AND snapshot IS NOT NULL))
+             ON CONFLICT(repo_id) DO UPDATE SET version=excluded.version,payload=excluded.payload",
+                params![
+                    root,
+                    repo,
+                    id,
+                    version,
+                    payload,
+                    evidence.map(|v| v.0),
+                    evidence.map(|v| v.1)
+                ],
+            )
+            .map(|n| n == 1)
+            .map_err(db)
+    }
+
     // Do not let an old list response silently rebind a different project.
     pub fn github_map_if_current(
         &self,
@@ -157,6 +213,34 @@ impl FlockStore {
             expectation,
             previous,
         })
+    }
+
+    // A bulk-queued PR may have no observation. Only claim its first read
+    // if the selection is still mapped and no other reader has appeared.
+    pub fn github_begin_queued(
+        &self,
+        root: &str,
+        id: i64,
+        number: u32,
+    ) -> Result<Option<ReadTicket>> {
+        self.lock_conn()?
+            .query_row(
+                "INSERT INTO github_pulls(repo_id,number,requested)
+             SELECT repo_id,?3,1 FROM github_projects WHERE root=?1 AND repo_id=?2
+             ON CONFLICT(repo_id,number) DO NOTHING RETURNING requested",
+                params![root, id, number],
+                |r| {
+                    Ok(ReadTicket {
+                        repo_id: id,
+                        number,
+                        sequence: r.get(0)?,
+                        expectation: None,
+                        previous: None,
+                    })
+                },
+            )
+            .optional()
+            .map_err(db)
     }
 
     // A window may have refreshed or remapped this PR since the startup scan.

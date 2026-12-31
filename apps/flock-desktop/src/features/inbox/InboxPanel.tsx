@@ -40,7 +40,7 @@ export function InboxPanel({ pulls = [], onPull, model, items, locale, onOpen, o
           <article key={JSON.stringify([pull.repo, pull.number])} className="space-y-2 px-3.5 py-3 text-xs [overflow-wrap:anywhere]">
             <Badge variant="secondary">GitHub · {t.readOnly}</Badge>
             <h3 className="font-medium">{pull.repo} #{pull.number}</h3>
-            <p>{explain(pull.reason, locale)}</p>
+            <p>{explain(pull.reason, locale)}{pull.attempts != null && " · " + pull.attempts + "/2"}</p>
             <Button type="button" size="sm" variant="ghost" className="h-7 gap-1" onClick={() => onPull?.(pull)}>
               {locale === "zh-CN" ? "打开 PR" : "Open PR"}<ArrowUpRight aria-hidden />
             </Button>

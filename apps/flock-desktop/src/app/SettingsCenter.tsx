@@ -1203,7 +1203,11 @@ export function SettingsCenter({
                     initialRoot: pull?.root,
                     initialPanel: pull ? "pulls" : undefined,
                     renderPullRequests: context => (
-                      <PullRequests key={context.project.repoRoot} {...context} api={api} target={pull} />
+                      <PullRequests key={context.project.repoRoot} {...context} api={api} target={pull}
+                        assignment={{ peers: model.peers, createGoal: model.handleCreateGoal, openGoal: goalId => {
+                          model.desktop.navigate({tab: "goals", goalId});
+                          onSectionChange("goals");
+                        } }} />
                     ),
                   }}
                   locale={resolvedLocale}
