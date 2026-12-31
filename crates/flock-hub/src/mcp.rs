@@ -840,7 +840,7 @@ pub struct FlockMemoryParams {
     pub action: MemoryAction,
     /// Search terms or a case-insensitive note filter.
     pub query: Option<String>,
-    /// Index mode: cards (default, compact recall) or search (entry hits).
+    /// Index mode: cards (default, compact recall), search (entry hits), vault (published notes) or combined (notes and separate local history for an exact workspace path).
     pub mode: Option<String>,
     /// Required for details and evidence. Use the sessionId returned by index.
     #[serde(alias = "sessionId")]
@@ -951,7 +951,12 @@ impl FlockMemoryParams {
             MemoryAction::Index => match self.mode.as_deref().unwrap_or("cards") {
                 "search" => "search",
                 "cards" => "recall",
-                _ => return Err(sg_invalid("index mode must be search or cards")),
+                "vault" | "combined" => return Ok(None),
+                _ => {
+                    return Err(sg_invalid(
+                        "index mode must be search, cards, vault or combined",
+                    ));
+                }
             },
             MemoryAction::Timeline => "timeline",
             MemoryAction::Details => "session",
@@ -1361,6 +1366,25 @@ fn validate_memory_params(params: &FlockMemoryParams) -> Result<(), ErrorData> {
         2,
         MEMORY_CONTEXT_MAX_TOKENS,
     )?;
+    if params.action == MemoryAction::Index
+        && matches!(params.mode.as_deref(), Some("vault" | "combined"))
+        && (params.query.as_deref().is_none_or(|q| q.trim().is_empty())
+            || params.id.is_some()
+            || params.stale_only.is_some()
+            || params.staleness_days.is_some()
+            || params.node.as_deref().is_some_and(|n| n != "local")
+            || params.session_id.is_some()
+            || params.source.is_some()
+            || params.offset.is_some()
+            || params.since.is_some()
+            || params.until.is_some()
+            || params.scope.is_some()
+            || params.kind.is_some())
+    {
+        return Err(sg_invalid(
+            "vault search is local and accepts query, workspace, agent and limit",
+        ));
+    }
     let scope = params.scope.as_deref().unwrap_or("global");
     if !MEMORY_SCOPES.contains(&scope) {
         return Err(sg_invalid(
@@ -1382,6 +1406,9 @@ fn validate_memory_params(params: &FlockMemoryParams) -> Result<(), ErrorData> {
         ("agent", params.agent.as_deref()),
     ] {
         if let Some(value) = value {
+            if name == "workspace" && flock_sessiongraph::vault::project_id(value).is_some() {
+                continue;
+            }
             memory_v2::component(value, name).map_err(map_memory_error)?;
         }
     }
@@ -1437,6 +1464,9 @@ fn map_memory_error(error: MemoryError) -> ErrorData {
 
 fn build_vault_list_query(params: &FlockMemoryParams) -> String {
     let mut ser = url::form_urlencoded::Serializer::new(String::new());
+    if params.action == MemoryAction::Index && params.mode.as_deref() == Some("combined") {
+        ser.append_pair("history", "true");
+    }
     if params.adaptive == Some(true) {
         ser.append_pair("adaptive", "true");
         if let Some(budget) = params.max_tokens {
@@ -1513,10 +1543,11 @@ async fn run_vault_action(
         .map_err(map_flock_err)?;
     require_mcp_module(state, ModuleId::Memory).await?;
     match params.action {
-        MemoryAction::VaultList | MemoryAction::Context => {
+        MemoryAction::VaultList | MemoryAction::Context | MemoryAction::Index => {
             let qs = build_vault_list_query(params);
             let mut path = match params.action {
                 MemoryAction::Context => "/internal/context/notes".to_owned(),
+                MemoryAction::Index => "/api/v1/sessiongraph/vault-search".to_owned(),
                 _ => "/api/v1/sessiongraph/vault".to_owned(),
             };
             if !qs.is_empty() {
@@ -1562,6 +1593,11 @@ async fn run_vault_action(
                     )
                 });
                 return memory_context_response(&selected.notes, selected.more, budget);
+            }
+            if params.action == MemoryAction::Index {
+                return serde_json::from_slice(&proxied.body).map_err(|e| {
+                    ErrorData::internal_error(format!("invalid local search response: {e}"), None)
+                });
             }
             let snapshot: MemoryVaultSnapshot =
                 serde_json::from_slice(&proxied.body).map_err(|e| {
@@ -2352,7 +2388,7 @@ impl FlockMcpServer {
     }
 
     #[tool(
-        description = "Progressive retrieval: L1 index (cards or search), L2 timeline, L3 details (folded tools), L4 evidence (event with optional windows). Load context for a new session within 1000 tokens. Manage local Markdown notes under <flock_home>/memory/ with vault_list, vault_save, vault_delete and vault_consolidate. Use if_match for conditional writes and dry_run=true to preview consolidation."
+        description = "Progressive retrieval: L1 index (cards/search for history, vault for published local notes, combined for both with an exact workspace path), L2 timeline, L3 details (folded tools), L4 evidence (event with optional windows). Load context for a new session within 1000 tokens. Manage local Markdown notes under <flock_home>/memory/ with vault_list, vault_save, vault_delete and vault_consolidate. Use if_match for conditional writes and dry_run=true to preview consolidation."
     )]
     pub async fn flock_memory(
         &self,
@@ -2366,8 +2402,10 @@ impl FlockMcpServer {
         }
         let role = auth_role_from_ctx(&ctx);
         match (params.action, role) {
-            (MemoryAction::VaultList | MemoryAction::Context, AuthRole::Admin | AuthRole::Peer) => {
-            }
+            (
+                MemoryAction::Index | MemoryAction::VaultList | MemoryAction::Context,
+                AuthRole::Admin | AuthRole::Peer,
+            ) => {}
             // REST protects all mutations, including consolidation previews.
             _ => require_admin(role)?,
         }
@@ -3384,7 +3422,7 @@ fn compact_goal_detail_json(detail: &flock_core::GoalDetail) -> Value {
 
 #[tool_handler(
     name = "flock",
-    instructions = "Flock multi-harness communication hub & unified MCP gateway. Use flock_roster (check inbound_mode: push_gui | push_cli | pull_inbox), flock_list_sessions, flock_send, flock_wait_inbox (goal_id, room_id + after_message_id, or Antigravity session_id, includes status_snapshot on timeout), flock_room_history, flock_report_status, and flock_request_approval. Start a new session with flock_memory(action='context'). Use claude-mem style progressive retrieval with flock_memory actions or flock_sessiongraph operations: L1 index/recall (sessionId + startSeq/endSeq) → L2 timeline → L3 details/session (session_id, around_seq or start_seq/end_seq, fold_tools=true, max_chars) → L4 evidence/event with seq=eventSeq only for exact evidence. Use node=all explicitly to include remote machines. Manage local Markdown notes via vault_list, vault_save, vault_delete and vault_consolidate (preview with dry_run=true). Use flock_goal (create/get/report/control Goal DAGs), flock_schedule (create/list/get/update/delete/run_now/runs for room schedules), flock_worktree (create/list/status/merge/remove/gc local Git worktrees), flock_workspace (cross-machine projection preview/seed/status/diff/apply/rollback/storage/cleanup), and flock_mcp_list / flock_mcp_schema / flock_mcp_call for managed tools."
+    instructions = "Flock multi-harness communication hub & unified MCP gateway. Use flock_roster (check inbound_mode: push_gui | push_cli | pull_inbox), flock_list_sessions, flock_send, flock_wait_inbox (goal_id, room_id + after_message_id, or Antigravity session_id, includes status_snapshot on timeout), flock_room_history, flock_report_status, and flock_request_approval. Start a new session with flock_memory(action='context', workspace='<full path or configured Vault partition>'). Search published local rules with flock_memory(action='index', mode='vault', query='...', workspace='<path or partition>'). Use mode='combined' with an exact absolute workspace for separate history evidence. Use claude-mem style progressive retrieval with flock_memory actions or flock_sessiongraph operations: L1 index/recall (sessionId + startSeq/endSeq) → L2 timeline → L3 details/session (session_id, around_seq or start_seq/end_seq, fold_tools=true, max_chars) → L4 evidence/event with seq=eventSeq only for exact evidence. Use node=all explicitly to include remote machines. Manage local Markdown notes via vault_list, vault_save, vault_delete and vault_consolidate (preview with dry_run=true). Use flock_goal (create/get/report/control Goal DAGs), flock_schedule (create/list/get/update/delete/run_now/runs for room schedules), flock_worktree (create/list/status/merge/remove/gc local Git worktrees), flock_workspace (cross-machine projection preview/seed/status/diff/apply/rollback/storage/cleanup), and flock_mcp_list / flock_mcp_schema / flock_mcp_call for managed tools."
 )]
 impl rmcp::ServerHandler for FlockMcpServer {
     async fn list_tools(
@@ -5237,6 +5275,10 @@ class H(http.server.BaseHTTPRequestHandler):
             return self._reply(401, {"status": 401, "error": "unauthorized"})
         if self.path == "/health":
             return self._reply(200, {"ok": True, "module": "memory", "version": "0.4.0-beta.7"})
+        if self.path.startswith("/api/v1/sessiongraph/vault-search?"):
+            from urllib.parse import urlparse, parse_qs
+            params = parse_qs(urlparse(self.path).query)
+            return self._reply(200, {"kind":"vault", "notes": [], "queryParams":params})
         if self.path.startswith(("/api/v1/sessiongraph/vault", "/internal/context/notes")):
             return self._reply(200, {
                 "more": False,
@@ -5303,6 +5345,20 @@ srv.shutdown()
             .unwrap();
         let server = FlockMcpServer::new(Arc::clone(&state));
 
+        for mode in ["vault", "combined"] {
+            let result = memory(
+                &server,
+                json!({"action":"index","mode":mode,"query":"数据库","workspace":"/one/app","agent":"test"}),
+            )
+            .await;
+            assert_eq!(result["kind"], "vault");
+            assert_eq!(result["queryParams"]["workspace"][0], "/one/app");
+            assert_eq!(result["queryParams"]["query"][0], "数据库");
+            assert_eq!(
+                result["queryParams"]["history"][0] == "true",
+                mode == "combined"
+            );
+        }
         let list = memory(&server, json!({"action":"vault_list"})).await;
         assert_eq!(list["total"], 1);
         assert_eq!(list["hasMore"], false);

@@ -20,6 +20,8 @@ clap = { workspace = true }
 flock-core = { path = "../flock-core" }
 flock-sessiongraph = { path = "../flock-sessiongraph" }
 flock-sync = { path = "../flock-sync" }
+reqwest = { workspace = true }
+rusqlite = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
@@ -28,6 +30,3 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
-
-[dev-dependencies]
-rusqlite = { workspace = true }

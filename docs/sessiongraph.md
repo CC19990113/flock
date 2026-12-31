@@ -1,6 +1,6 @@
 # SessionGraph 与 Flock Memory v2
 
-[English](#english) · [联邦协议](federation-protocol.md) · [运维手册](operations-runbook.md)
+[English](#english) · [联邦协议](federation-protocol.md) · [运维手册](operations-runbook.md) · [本机语义检索和迁移](memory-reliability.md) · [评测报告](memory-evaluation.md)
 
 SessionGraph 从多个接入端检索会话，先展示摘要，再按需展开原文。Flock Memory v2 把长期笔记保存在 Markdown Vault，使用 schema 7 的 SQLite 索引检索历史。
 
@@ -221,7 +221,7 @@ L1 带有效查询词时另查 `observations` 和 `memoryNotes`。指定 `kinds`
 
 HTTP 和 MCP 直接读取 `<flock_home>/memory/` 下的 Markdown。**Hub 保存、删除或实际整理笔记后，会自动将 Vault 同步到 SQLite 的 `memory_notes`**。`prune_drafts` 实际删除草稿后也会同步。预演不会写库。
 
-同步按 `vault:v1:<根目录哈希>/<scope>/<scope_key>/<id>` 标识笔记，键统一转为小写。根目录哈希是规范化绝对路径的 SHA-256。`meta` 保存对应的 ETag。普通同步跳过版本未变的笔记，仅删除确认归属本 Vault 且已从完整快照中消失的行。触发器维护 `memory_notes_fts`，仅索引 `archived=0` 的笔记。
+同步按 `vault:v1:<根目录哈希>/<scope>/<scope_key>/<id>` 标识笔记，键统一转为小写。根目录哈希是规范化绝对路径的 SHA-256。`meta` 保存对应的 ETag。普通同步跳过版本未变的笔记，仅删除确认归属本 Vault 且从完整快照中消失或已转为草稿的行。重建的 Markdown 索引也排除草稿。对托管命中，查询在分页前核对当前 Markdown 的身份、草稿标志和 ETag。触发器维护 `memory_notes_fts`，仅索引 `archived=0` 的笔记。
 
 Hub 执行 SessionGraph 索引时也会扫描 Vault，可补录手动编辑。即使 `force` 重建已有 v7 库，也会保留其他 Vault 和非托管笔记。根目录缺失或扫描不完整时，保留已有笔记。扫描后发现文件变化会中止本次写入。
 
@@ -247,7 +247,7 @@ Markdown 先提交，SQLite 同步失败不会撤销已发布的修改。检查 
 
 预演的 `snapshot_etag` 保留原始快照版本。响应头 `ETag` 和响应体 `etag` 是计划摘要，覆盖快照、筛选及清理参数、`would_remove` 和保留笔记的合并后版本。执行时持锁重算，跨过过期阈值导致计划变化会返回 412，零删除，需重新预演。启用 `prune_stale` 或 `stale_only` 时，带条件执行只接受计划版本。其他整理仍兼容快照条件。省略 `If-Match` 会直接按当前状态执行。
 
-独立 CLI 的 `consolidate` 和 `conflicts` 对默认 Vault 使用已有的 `<flock_home>/sessiongraph.db`，不会自动建库。自定义 Vault 需用 `--sessiongraph-db` 指定已有库。整理后若提示跳过同步，请指定同一 `--memory-dir` 和关联库，重新预演、确认并执行，即可刷新全文索引。
+独立 CLI 的保存、删除、迁移、恢复、`consolidate` 和 `conflicts` 对默认 Vault 使用已有的 `<flock_home>/sessiongraph.db`，不会自动建库。自定义 Vault 需用 `--sessiongraph-db` 指定已有库。整理后若提示跳过同步，请指定同一 `--memory-dir` 和关联库，重新预演、确认并执行，即可刷新全文索引。
 
 ### 从本机历史学习
 
@@ -303,6 +303,7 @@ flock sessiongraph context --workspace repo --budget-tokens 256 --adaptive
 
 | 本机 HTTP 接口 | 作用 | 对应的 `flock sessiongraph` 子命令 |
 | --- | --- | --- |
+| `GET /api/v1/sessiongraph/vault-search` | 查已发布笔记，`history=true` 附单独的历史证据 | 独立 CLI 的 `flock-memory search` |
 | `GET /api/v1/sessiongraph/vault` | 读取 `MemoryVaultSnapshot` | `vault list` |
 | `POST /api/v1/sessiongraph/vault` | 新建或更新笔记 | `vault save` |
 | `DELETE /api/v1/sessiongraph/vault/{id}` | 非级联删除一条笔记 | `vault delete <id>` |
@@ -338,11 +339,11 @@ Vault 的 `MemoryError` 返回 `{status, error}`。400 表示参数、路径、�
 
 在 `flock sessiongraph` 后使用 `vault list --type project`、`vault consolidate --scope global --dry-run` 或 `context --workspace repo --budget-tokens 500`。`vault save --type project --title "迁移" --content "先升级 Hub"` 支持改用 `--file` 或标准输入。删除前先核对 `vault delete <id> --scope global` 所指笔记。查询和同步选项包括 `--has-errors=false` 和 `--save-setup`。
 
-`flock_memory` 必填 `action`，共 9 个动作。前四项转给 `flock_sessiongraph`，支持 `query, session_id, workspace, source, node, since, until, limit, offset, max_snippet_chars` 和相应窗口参数。后五项操作本机 Vault。
+`flock_memory` 必填 `action`，共 9 个动作。历史查询转给 `flock_sessiongraph`，支持 `query, session_id, workspace, source, node, since, until, limit, offset, max_snippet_chars` 和相应窗口参数。`index` 的 `vault` 和 `combined` 模式以及后五项操作使用本机 Vault。
 
 | `action` | 语义 |
 | --- | --- |
-| `index` | 只读。默认 `mode=cards` 调 `recall`，`mode=search` 查条目。 |
+| `index` | 只读。默认 `mode=cards` 调 `recall`，`mode=search` 查条目。`mode=vault` 查已发布笔记，`mode=combined` 另附精确工作区路径的历史卡片。 |
 | `timeline` | 调 `timeline`，可按时间和来源筛选。 |
 | `details` | 调 `session`。传 `session_id`，`around_seq` 优先于 `seq`。支持 `start_seq, end_seq, before_seq, window_turns, fold_tools, max_chars`。 |
 | `evidence` | 调 `event`。传 `session_id, seq`，可加 `window_before, window_after`。 |
@@ -581,7 +582,7 @@ With a usable query, L1 also searches `observations` and `memoryNotes`. Specifyi
 
 HTTP and MCP read Markdown directly from `<flock_home>/memory/`. **The Hub automatically syncs the Vault to SQLite `memory_notes` after a save, deletion or applied consolidation.** `prune_drafts` also syncs after removing drafts. Previews leave the database untouched.
 
-Each note has a lowercase key `vault:v1:<root-hash>/<scope>/<scope_key>/<id>`. The root hash is the SHA-256 of the canonical Vault path. The `meta` table tracks each owned ETag. Ordinary sync skips unchanged notes and removes only rows owned by this Vault and absent from a complete snapshot. Triggers maintain `memory_notes_fts` for notes with `archived=0`.
+Each note has a lowercase key `vault:v1:<root-hash>/<scope>/<scope_key>/<id>`. The root hash is the SHA-256 of the canonical Vault path. The `meta` table tracks each owned ETag. Ordinary sync skips unchanged notes and removes only rows owned by this Vault that disappeared from a complete snapshot or became drafts. Rebuilt Markdown indexes also omit drafts. Managed search hits must match the current published Markdown identity and ETag before pagination. Triggers maintain `memory_notes_fts` for notes with `archived=0`.
 
 Hub SessionGraph indexing also scans the Vault and picks up manual edits. Even a `force` rebuild of a v7 index preserves other Vaults and unmanaged notes. A missing root or incomplete scan preserves existing notes. A detected change between scan and publication aborts the write.
 
@@ -607,7 +608,7 @@ Root and scoped `MEMORY.md` indexes each allow **200 lines and 25,000 UTF-8 byte
 
 A preview keeps the original snapshot in `snapshot_etag`. Its `ETag` header and `etag` field cover that snapshot, the filters and pruning options, `would_remove` and the retained revisions after merging. Apply recomputes the plan under lock. If a draft expires and changes the plan, the server returns 412 without deleting anything. Preview again before retrying. Conditional writes with `prune_stale` or `stale_only` require the plan ETag. Other consolidations still accept a snapshot ETag. Omitting `If-Match` applies the current plan unconditionally.
 
-Standalone `consolidate` and `conflicts` use an existing `<flock_home>/sessiongraph.db` for the default Vault and never create a database. For a custom Vault, specify an existing `--sessiongraph-db`. If consolidation reports skipped sync, preview again with the same `--memory-dir` and its associated database, then review and apply to refresh full-text search.
+Standalone save, delete, migration, recovery, `consolidate` and `conflicts` use an existing `<flock_home>/sessiongraph.db` for the default Vault and never create a database. For a custom Vault, specify an existing `--sessiongraph-db`. If consolidation reports skipped sync, preview again with the same `--memory-dir` and its associated database, then review and apply to refresh full-text search.
 
 #### Learn from local history
 
@@ -648,6 +649,7 @@ Desktop shows ten archived revisions per page and clears pending confirmations w
 
 | Local HTTP endpoint | Purpose | Subcommand after `flock sessiongraph` |
 | --- | --- | --- |
+| `GET /api/v1/sessiongraph/vault-search` | Search published notes with optional separate evidence via `history=true` | Standalone `flock-memory search` |
 | `GET /api/v1/sessiongraph/vault` | Read a `MemoryVaultSnapshot` | `vault list` |
 | `POST /api/v1/sessiongraph/vault` | Create or update a note | `vault save` |
 | `DELETE /api/v1/sessiongraph/vault/{id}` | Delete one note without cascading | `vault delete <id>` |
@@ -683,11 +685,11 @@ Vault `MemoryError` returns `{status, error}`. Expect 400 for parameters, paths,
 
 After `flock sessiongraph`, use `vault list --type project`, `vault consolidate --scope global --dry-run` or `context --workspace repo --budget-tokens 500`. The command `vault save --type project --title "Migration" --content "Upgrade the Hub first"` also accepts `--file` or stdin. Check the target before `vault delete <id> --scope global`. Query and sync options include `--has-errors=false` and `--save-setup`.
 
-`flock_memory` requires one of 9 values for `action`. The first four actions call `flock_sessiongraph` with applicable `query, session_id, workspace, source, node, since, until, limit, offset, max_snippet_chars` and window fields. The last five use the local Vault.
+`flock_memory` requires one of 9 values for `action`. History actions call `flock_sessiongraph` with applicable `query, session_id, workspace, source, node, since, until, limit, offset, max_snippet_chars` and window fields. The `vault` and `combined` index modes and the last five actions use the local Vault. See the [local retrieval and import guide](memory-reliability.md) and [evaluation](memory-evaluation.md).
 
 | `action` | Semantics |
 | --- | --- |
-| `index` | Read only. Default `mode=cards` calls `recall`. `mode=search` looks for entries. |
+| `index` | Read only. Default `mode=cards` calls `recall`. `mode=search` looks for entries. `mode=vault` searches published notes. `mode=combined` also returns history cards for an exact absolute workspace path. |
 | `timeline` | Calls `timeline` with optional time and source filters. |
 | `details` | Calls `session` with `session_id`. `around_seq` takes priority over `seq`. Supports `start_seq, end_seq, before_seq, window_turns, fold_tools, max_chars`. |
 | `evidence` | Calls `event` with `session_id, seq` and optional `window_before, window_after`. |

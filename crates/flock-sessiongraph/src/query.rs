@@ -126,7 +126,15 @@ pub(crate) fn run_query(
     request: &SessionGraphQuery,
     embedder: &dyn LocalEmbedder,
 ) -> QResult<Value> {
-    run_query_with_context(index_path, flock_db_path, request, embedder, &[], None)
+    run_query_with_context(
+        index_path,
+        flock_db_path,
+        request,
+        embedder,
+        &[],
+        None,
+        None,
+    )
 }
 
 /// Dispatch one query with registered scanners (for `event` hook) and optional vector cache.
@@ -137,6 +145,7 @@ pub(crate) fn run_query_with_context(
     embedder: &dyn LocalEmbedder,
     scanners: &[Box<dyn SessionSourceScanner>],
     vec_cache: Option<&DigestVectorCache>,
+    vault_root: Option<&Path>,
 ) -> QResult<Value> {
     let op = request
         .operation
@@ -186,7 +195,7 @@ pub(crate) fn run_query_with_context(
         }
         "memory_index" | "memoryIndex" => {
             let connection = open_index(index_path)?;
-            memory_index(&connection, request)
+            memory_index_for(&connection, request, vault_root)
         }
         "memory_timeline" | "memoryTimeline" => {
             let connection = open_index(index_path)?;
@@ -239,7 +248,8 @@ pub(crate) fn run_query_with_context(
 }
 
 /// Open the index database read-only and verify schema version.
-pub(crate) fn open_index(index_path: &Path) -> QResult<Connection> {
+/// Open an existing, supported local index read-only.
+pub fn open_index(index_path: &Path) -> QResult<Connection> {
     let (connection, version) = write::open_existing(index_path)?;
     readable_index(index_path, connection, version)
 }
@@ -1583,7 +1593,7 @@ pub fn hybrid_search_digests_with_cache(
         index_path,
         request,
         embedder,
-        vec_cache,
+        DigestVectors::BuiltIn(vec_cache),
         request.limit.unwrap_or(DEFAULT_PAGE_LIMIT),
         &mut status,
     )
@@ -1624,12 +1634,17 @@ impl RetrievalStatus {
     }
 }
 
+enum DigestVectors<'a> {
+    BuiltIn(Option<&'a DigestVectorCache>),
+    Scored(VectorMatches),
+}
+
 fn hybrid_page(
     connection: &Connection,
     index_path: &Path,
     request: &SessionGraphQuery,
     embedder: &dyn LocalEmbedder,
-    vec_cache: Option<&DigestVectorCache>,
+    vectors: DigestVectors<'_>,
     limit: usize,
     status: &mut RetrievalStatus,
 ) -> QResult<HybridDigestSearchResult> {
@@ -1652,9 +1667,12 @@ fn hybrid_page(
     let (bm25_rows, exact_and_ids, bm25_candidate_capped) =
         scan_digest_bm25_with_or_fallback(connection, &query_tokens, &filters, &filter_values)?;
     let vec_top_k = VEC_TOP_K.max(limit.min(MAX_RECALL_LIMIT) * 4);
-    let vectors = scan_digest_vectors(
-        connection, index_path, query, request, embedder, vec_cache, vec_top_k,
-    )?;
+    let vectors = match vectors {
+        DigestVectors::BuiltIn(cache) => scan_digest_vectors(
+            connection, index_path, query, request, embedder, cache, vec_top_k,
+        )?,
+        DigestVectors::Scored(v) => v,
+    };
     status.model_mismatch = vectors.mismatch;
     status.candidate_capped = bm25_candidate_capped || vectors.capped;
     let vec_rows = vectors.rows;
@@ -1816,12 +1834,89 @@ struct RecallCardSpec {
     term_coverage: f64,
 }
 
+/// Read historical evidence for a single project without expanding path prefixes.
+pub fn recall_workspace(
+    db: &Connection,
+    workspace: &str,
+    query: &str,
+    limit: usize,
+    scores: Option<&[(i64, f64)]>,
+) -> QResult<Value> {
+    if crate::vault::project_id(workspace).is_none() || workspace.ends_with(['/', '\\']) {
+        return Err(invalid(
+            "history requires an exact absolute workspace without a trailing separator",
+        ));
+    }
+    let request = SessionGraphQuery {
+        workspace: Some(workspace.into()),
+        query: Some(query.into()),
+        limit: Some(limit),
+        ..Default::default()
+    };
+    let embedder = crate::HashedCharNgramEmbedder::new();
+    let Some(scores) = scores else {
+        return recall(db, Path::new(""), &request, &embedder, None);
+    };
+    // The caller has verified fingerprints in this read transaction. Re-read
+    // scope and card metadata from SessionGraph, never from a derived cache.
+    let mut stmt = db
+        .prepare(
+            "SELECT session_id,chunk_idx,end_time FROM session_digest WHERE id=? AND workspace=?",
+        )
+        .map_err(|e| corrupt(e.to_string()))?;
+    let mut vectors = VectorMatches {
+        capped: scores.len() > VEC_TOP_K,
+        ..Default::default()
+    };
+    for &(digest_id, similarity) in scores.iter().take(VEC_TOP_K) {
+        if let Some(row) = stmt
+            .query_row(params![digest_id, workspace], |r| {
+                Ok(VecDigestCandidate {
+                    digest_id,
+                    similarity,
+                    workspace: workspace.into(),
+                    session_id: r.get(0)?,
+                    chunk_idx: r.get(1)?,
+                    end_time: r.get(2)?,
+                })
+            })
+            .optional()
+            .map_err(|e| corrupt(e.to_string()))?
+        {
+            vectors.rows.push(row)
+        }
+    }
+    recall_ranked(
+        db,
+        Path::new(""),
+        &request,
+        &embedder,
+        DigestVectors::Scored(vectors),
+    )
+}
+
 fn recall(
     connection: &Connection,
     index_path: &Path,
     request: &SessionGraphQuery,
     embedder: &dyn LocalEmbedder,
     vec_cache: Option<&DigestVectorCache>,
+) -> QResult<Value> {
+    recall_ranked(
+        connection,
+        index_path,
+        request,
+        embedder,
+        DigestVectors::BuiltIn(vec_cache),
+    )
+}
+
+fn recall_ranked(
+    connection: &Connection,
+    index_path: &Path,
+    request: &SessionGraphQuery,
+    embedder: &dyn LocalEmbedder,
+    vectors: DigestVectors<'_>,
 ) -> QResult<Value> {
     let limit = request
         .limit
@@ -1839,7 +1934,7 @@ fn recall(
         index_path,
         request,
         embedder,
-        vec_cache,
+        vectors,
         limit,
         &mut status,
     )?;
@@ -3048,6 +3143,18 @@ pub fn memory_index(
     connection: &Connection,
     request: &SessionGraphQuery,
 ) -> Result<Value, SessionGraphError> {
+    let root = connection
+        .path()
+        .and_then(|p| Path::new(p).parent())
+        .map(|p| p.join("memory"));
+    memory_index_for(connection, request, root.as_deref())
+}
+
+fn memory_index_for(
+    connection: &Connection,
+    request: &SessionGraphQuery,
+    vault_root: Option<&Path>,
+) -> QResult<Value> {
     let mut page = memory_page(connection, request, MemoryLevel::Index)?;
     let Some(query) = request
         .query
@@ -3097,20 +3204,82 @@ pub fn memory_index(
             && request.source.is_none()
             && table_exists(connection, "memory_notes_fts")?
         {
+            // unicode61 treats a Han sentence as one token. Keep exact FTS hits first,
+            // then try bounded literal terms only for queries containing CJK.
+            let literals = terms
+                .iter()
+                .any(|t| t.chars().any(tokenize::is_cjk))
+                .then(|| json!(terms).to_string());
             let mut stmt = connection.prepare(
-                "SELECT n.id, n.scope, n.note_type, n.name, n.description
-                 FROM memory_notes_fts JOIN memory_notes AS n ON n.rowid = memory_notes_fts.rowid
-                 WHERE memory_notes_fts MATCH ?1 AND n.archived = 0
+                "WITH hits AS (
+                    SELECT rowid, rank FROM memory_notes_fts WHERE memory_notes_fts MATCH ?1
+                    UNION ALL
+                    SELECT n.rowid, 0.0 FROM memory_notes n WHERE ?5 IS NOT NULL AND n.archived=0
+                    AND NOT EXISTS (SELECT 1 FROM json_each(?5) t WHERE
+                        instr(lower(n.name),lower(t.value))=0 AND instr(lower(n.description),lower(t.value))=0
+                        AND instr(lower(n.body),lower(t.value))=0)
+                 ) SELECT n.id, n.scope, n.note_type, n.name, n.description,n.rel_path,n.etag_sha256
+                 FROM hits JOIN memory_notes AS n ON n.rowid=hits.rowid
+                 WHERE n.archived = 0
                    AND (?2 IS NULL OR (n.scope = 'workspace' AND n.scope_key = ?2))
                    AND (?3 IS NULL OR n.updated_at_ms >= ?3) AND (?4 IS NULL OR n.updated_at_ms <= ?4)
-                 ORDER BY rank, n.id LIMIT ?5 OFFSET ?6"
+                 GROUP BY n.rowid ORDER BY min(hits.rank), n.id"
             ).map_err(err)?;
-            let rows = stmt.query_map(params![expr, request.workspace, request.since, request.until, limit, offset],
-                |row| Ok(json!({
-                    "id": clean(row.get(0)?), "scope": clean(row.get(1)?), "type": clean(row.get(2)?),
-                    "name": clean(row.get(3)?), "description": clean(row.get(4)?)
-                }))).map_err(err)?;
-            notes = rows.collect::<rusqlite::Result<_>>().map_err(err)?;
+            // A Markdown delete can commit before SQLite sync. Validate managed hits
+            // against the trusted root before pagination, including old v7 draft rows.
+            let vault = vault_root.and_then(|root| {
+                crate::vault::MemoryVault::open_existing(root)
+                    .ok()
+                    .flatten()
+            });
+            let guard = vault.as_ref().map(|v| v.lock_for_index());
+            let project = request
+                .workspace
+                .as_deref()
+                .and_then(crate::vault::project_id);
+            let partition = project.as_deref().or(request.workspace.as_deref());
+            let mut rows = stmt
+                .query(params![
+                    expr,
+                    partition,
+                    request.since,
+                    request.until,
+                    literals
+                ])
+                .map_err(err)?;
+            let mut skip = offset;
+            while notes.len() < limit as usize
+                && let Some(row) = rows.next().map_err(err)?
+            {
+                let id: String = row.get(0).map_err(err)?;
+                if id.starts_with("vault:v1:") {
+                    let (Some(v), Some(Ok(_))) = (&vault, &guard) else {
+                        continue;
+                    };
+                    let Some(rel) = row.get::<_, Option<String>>(5).map_err(err)? else {
+                        continue;
+                    };
+                    let path = v.root().join(rel);
+                    if crate::vault::check_vault_path(v.root(), &path).is_err() {
+                        continue;
+                    }
+                    let Ok(note) = v.load_path(path) else {
+                        continue;
+                    };
+                    if note.metadata.draft
+                        || Some(note.etag) != row.get(6).map_err(err)?
+                        || id != v.projection_id(&note.metadata)
+                    {
+                        continue;
+                    }
+                }
+                if skip > 0 {
+                    skip -= 1;
+                    continue;
+                }
+                let field = |i: usize| row.get::<_, String>(i).map(&clean).map_err(err);
+                notes.push(json!({"id":clean(id),"scope":field(1)?,"type":field(2)?,"name":field(3)?,"description":field(4)?}));
+            }
         }
     }
     page["observations"] = json!(observations);

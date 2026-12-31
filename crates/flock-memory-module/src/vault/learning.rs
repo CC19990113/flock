@@ -633,7 +633,14 @@ impl VaultStore {
         Ok(report)
     }
 
-    pub fn learn(&self, req: LearningRequest, condition: Option<&str>) -> Result<LearningReport> {
+    pub fn learn(
+        &self,
+        mut req: LearningRequest,
+        condition: Option<&str>,
+    ) -> Result<LearningReport> {
+        if let Some(key) = vault::project_id(&req.workspace) {
+            req.workspace = key;
+        }
         component(&req.workspace, "workspace")?;
         if req.source_workspace.trim().is_empty() || req.source_workspace.len() > 4096 {
             return Err(MemoryError::bad("invalid source workspace"));

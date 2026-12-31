@@ -1,0 +1,202 @@
+{
+  "notes": [
+    [
+      "data",
+      "数据库统一用 SQLite，开启 WAL；离线可重建。"
+    ],
+    [
+      "deps",
+      "项目固定使用 pnpm，提交 pnpm-lock.yaml。"
+    ],
+    [
+      "lang",
+      "回复尽量用简洁的中文。"
+    ],
+    [
+      "release",
+      "Run smoke tests on the deployed service before publishing a release."
+    ],
+    [
+      "migrate",
+      "Apply schema changes with a reversible migration and rehearse rollback."
+    ],
+    [
+      "windows",
+      "Windows paths are case insensitive. Avoid comparing drive letters verbatim."
+    ],
+    [
+      "tests",
+      "Cover both the successful request and the error response in integration tests."
+    ],
+    [
+      "secrets",
+      "Never include production credentials in logs or commit them to the repository."
+    ],
+    [
+      "docs",
+      "接口发生变化时，同步更新命令行说明和 API 文档。"
+    ],
+    [
+      "cache",
+      "When cache invalidation fails, load the latest revision from the Markdown file."
+    ],
+    [
+      "timeout",
+      "模型服务超时则继续词法召回，保留上一次已有的向量。"
+    ],
+    [
+      "branch",
+      "Use a separate Git worktree and topic branch for independent changes."
+    ]
+  ],
+  "queries": [
+    [
+      "数据库",
+      "data"
+    ],
+    [
+      "SQLite",
+      "data"
+    ],
+    [
+      "pnpm-lock.yaml",
+      "deps"
+    ],
+    [
+      "pnpm",
+      "deps"
+    ],
+    [
+      "回复语言",
+      "lang"
+    ],
+    [
+      "发布前怎样检查部署结果",
+      "release"
+    ],
+    [
+      "verification before shipping a version",
+      "release"
+    ],
+    [
+      "如何回退表结构变更",
+      "migrate"
+    ],
+    [
+      "schema rollback preparation",
+      "migrate"
+    ],
+    [
+      "盘符字符串应该区分大小写吗",
+      "windows"
+    ],
+    [
+      "drive letter casing",
+      "windows"
+    ],
+    [
+      "测试需要覆盖接口失败分支吗",
+      "tests"
+    ],
+    [
+      "request failure integration tests",
+      "tests"
+    ],
+    [
+      "如何防止密钥进入运行日志",
+      "secrets"
+    ],
+    [
+      "production credentials logs",
+      "secrets"
+    ],
+    [
+      "修改接口要一并维护什么",
+      "docs"
+    ],
+    [
+      "API 文档",
+      "docs"
+    ],
+    [
+      "缓存失效后读哪份文件",
+      "cache"
+    ],
+    [
+      "Markdown revision",
+      "cache"
+    ],
+    [
+      "本机推理断线之后还能搜索吗",
+      "timeout"
+    ],
+    [
+      "模型服务超时",
+      "timeout"
+    ],
+    [
+      "独立开发分支怎么隔离目录",
+      "branch"
+    ],
+    [
+      "Git worktree",
+      "branch"
+    ],
+    [
+      "embedded database engine",
+      "data"
+    ],
+    [
+      "node package manager for dependencies",
+      "deps"
+    ],
+    [
+      "elephant migration and feathers",
+      null
+    ],
+    [
+      "口袋里有多少硬币",
+      null
+    ],
+    [
+      "sourdough starter",
+      null
+    ],
+    [
+      "football match tonight",
+      null
+    ],
+    [
+      "咖啡豆的烘焙温度",
+      null
+    ],
+    [
+      "configure a piano pedal",
+      null
+    ],
+    [
+      "诗歌朗诵有哪些技巧",
+      null
+    ],
+    [
+      "where did the meeting take place",
+      null
+    ],
+    [
+      "DNS renewal pricing",
+      null
+    ],
+    [
+      "光合作用的化学反应",
+      null
+    ],
+    [
+      "printing images at home",
+      null
+    ],
+    [
+      "macaron ingredients",
+      null
+    ]
+  ]
+}

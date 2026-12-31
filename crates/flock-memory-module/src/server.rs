@@ -168,6 +168,7 @@ pub async fn serve(cfg: ServeConfig) -> Result<(), String> {
         memory_dir: cfg.memory_dir,
         sessiongraph_db: cfg.sessiongraph_db,
     });
+    let store = crate::vault::VaultStore::from_state(&state);
     let app = build_app(state, cfg.token);
 
     let signal = shutdown_signal().map_err(|err| format!("failed to watch signals: {err}"))?;
@@ -180,7 +181,8 @@ pub async fn serve(cfg: ServeConfig) -> Result<(), String> {
         .map_err(|err| format!("failed to flush ready line: {err}"))?;
     drop(stdout);
 
-    axum::serve(listener, app)
+    let worker = tokio::spawn(crate::semantic::worker(store));
+    let result = axum::serve(listener, app)
         .with_graceful_shutdown(async {
             tokio::select! {
                 _ = eof => {}
@@ -188,7 +190,9 @@ pub async fn serve(cfg: ServeConfig) -> Result<(), String> {
             }
         })
         .await
-        .map_err(|err| format!("sidecar server error: {err}"))
+        .map_err(|err| format!("sidecar server error: {err}"));
+    worker.abort();
+    result
 }
 
 #[cfg(test)]

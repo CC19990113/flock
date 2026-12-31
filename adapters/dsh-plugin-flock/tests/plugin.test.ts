@@ -2865,6 +2865,30 @@ test('flock_sessiongraph forwards node filter and flock_goal forwards task works
   )
 })
 
+test('flock_memory uses scoped local search and forwards adaptive startup', async () => {
+  const calls: URL[] = []
+  const memory = createFlockToolDefinitions({
+    httpUrl: 'http://127.0.0.1:47200', peerId: 'dsh',
+    fetchImpl: async (input) => {
+      calls.push(new URL(String(input)))
+      return new Response('{"notes":[]}', { headers: { 'content-type': 'application/json' } })
+    },
+  }).find((tool) => tool.name === 'flock_memory')!
+  const args = { query: '数据库', workspace: '/one/api', agent: 'dsh', limit: 3 }
+  for (const mode of ['vault', 'combined']) {
+    await memory.execute({ ...args, action: 'index', mode }, { agent: {} })
+    const url = calls.at(-1)!
+    assert.equal(url.pathname, '/api/v1/sessiongraph/vault-search')
+    assert.equal(url.searchParams.get('history') === 'true', mode === 'combined')
+    assert.equal(url.searchParams.get('workspace'), args.workspace)
+    assert.equal(url.searchParams.get('query'), args.query)
+  }
+  await memory.execute({ ...args, action: 'context', adaptive: true }, { agent: {} })
+  assert.equal(calls.at(-1)!.searchParams.get('adaptive'), 'true')
+  await assert.rejects(memory.execute({ ...args, action: 'index', mode: 'vault', node: 'all' }, { agent: {} }), /local/)
+  assert.equal(calls.length, 3)
+})
+
 test('flock_memory index forwards the SessionGraph query route', async () => {
   let request: { url: string; method: string; body: Record<string, unknown>; headers: Headers } | undefined
   const memory = createFlockToolDefinitions({
