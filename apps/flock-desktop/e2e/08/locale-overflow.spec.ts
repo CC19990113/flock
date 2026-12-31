@@ -10,7 +10,8 @@ test.beforeAll(async () => {
   const { build } = await import("vite");
   const result = await build({
     root: fileURLToPath(new URL("../../", import.meta.url)),
-    configFile: false, envFile: false, publicDir: false, logLevel: "error", esbuild: { jsx: "automatic" },
+    // Use the desktop alias and Tailwind plugins so the layout matches the app.
+    envFile: false, publicDir: false, logLevel: "error",
     build: {
       outDir: "qa/ui/output/post-08-build", write: false, minify: false, target: "esnext",
       rollupOptions: {
@@ -22,7 +23,51 @@ test.beforeAll(async () => {
   if (!("output" in result)) throw new Error("Expected a single browser bundle");
   script = result.output.map(file => file.type === "chunk" ? file.code : "").join("");
   styles = result.output.map(file => file.type === "asset" && file.fileName.endsWith(".css") ? file.source : "").join("");
-  expect(styles).toContain(".gm-workbench");
+  expect(styles).toContain(".wrap-anywhere");
+});
+
+test("memory recovery wraps Hub errors and rebuilds a legacy index locally", async ({ page }) => {
+  await page.setViewportSize({ width: 1120, height: 720 });
+  const error = "SESSIONGRAPH_CORRUPT: C:\\Users\\" + "a".repeat(200) + "\\sessiongraph.db";
+  const requests: unknown[] = [];
+  let legacy = false;
+  await page.route("**/*", route => {
+    const req = route.request();
+    if (req.resourceType() === "document") {
+      return route.fulfill({ contentType: "text/html", body: '<!doctype html><div id="root"></div>' });
+    }
+    const path = new URL(req.url()).pathname;
+    if (path === "/api/v1/sessiongraph/status") {
+      if (!legacy) return route.fulfill({ status: 500, json: { code: "SESSIONGRAPH_CORRUPT", error, retryable: false } });
+      return route.fulfill({ json: { operation: "status", indexed: !!requests.length,
+        schemaVersion: requests.length ? 7 : 3, needsRebuild: !requests.length, bySource: [] } });
+    }
+    if (path === "/api/v1/sessiongraph/query") {
+      const body = req.postDataJSON();
+      if (body.operation === "index") requests.push(body);
+      return route.fulfill({ json: { operation: body.operation, failed: [], discovered: 0,
+        added: 0, updated: 0, skipped: 0, elapsedMs: 1, sessions: [], workspaces: [], cards: [], total: 0 } });
+    }
+    return route.abort();
+  });
+  await page.goto("http://localhost/#recovery");
+  await page.addStyleTag({ content: styles });
+  await page.addScriptTag({ type: "module", content: script });
+  for (const pane of [".gm-feed-pane", ".gm-dashboard"]) {
+    const alert = page.locator(pane).getByRole("alert");
+    await expect(alert).toContainText(error);
+    await expect(alert).not.toContainText("retryable");
+    expect(await alert.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  }
+  legacy = true;
+  const feed = page.locator(".gm-feed-pane");
+  await feed.getByRole("button", { name: "Retry" }).click();
+  await expect(feed).toContainText("older version of Flock");
+  expect(requests).toEqual([]);
+  await feed.getByRole("button", { name: "Re-index", exact: true }).click();
+  await expect(page.locator(".gm-engine-pill")).toHaveText("v7");
+  await expect(feed).not.toContainText("older version of Flock");
+  expect(requests).toEqual([{ operation: "index", node: "local" }]);
 });
 
 for (const locale of ["en", "zh-CN"]) for (const width of [760, 1280]) {

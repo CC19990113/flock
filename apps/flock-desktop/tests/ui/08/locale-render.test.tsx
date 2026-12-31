@@ -9,6 +9,7 @@ import { SessionGraphView } from "../../../src/components/SessionGraphView";
 import { MemoryCommandDeck } from "../../../src/components/memory/MemoryCommandDeck";
 import { MemoryDashboard } from "../../../src/components/memory/MemoryDashboard";
 import { MemoryFeed } from "../../../src/components/memory/MemoryFeed";
+import { memoryError } from "../../../src/components/memory/memoryMessages";
 import { MemoryVaultPanel } from "../../../src/components/memory/MemoryVaultPanel";
 import { MemoryInspector } from "../../../src/components/memory/MemoryInspector";
 import { RAW_PREVIEW_CHARS } from "../../../src/components/memory/inspectorDecoder";
@@ -101,6 +102,29 @@ describe.each(["en", "zh-CN"] as const)("%s rendered surfaces", lang => {
     const { html, text } = show(<SessionGraphView online={online} onOpenWizard={noop} />);
     for (const section of ["gm-command-deck", "gm-feed-pane", "gm-dashboard"]) expect(html).toContain(section);
     expect(text).toContain(online ? getMessages(lang).sessiongraph.searching : zh ? "离线" : "Offline");
+  });
+
+  it("offers a local rebuild only for an old index and disables it during sync", () => {
+    const old = { ...status, indexed: false, needsRebuild: true, schemaVersion: 3 };
+    const messages = getMessages(lang).sessiongraph;
+    const local = show(<MemoryFeed {...feed} status={old} onReindex={noop} />);
+    expect(local.text).toContain(messages.rebuildHint);
+    expect(local.text).toContain(messages.reindexBtn);
+    const busy = show(<MemoryFeed {...feed} status={old} onReindex={noop} indexBusy />);
+    expect(busy.html).toMatch(/<button[^>]+disabled/);
+    expect(busy.text).toContain(messages.reindexing);
+    const remote = show(<MemoryFeed {...feed} status={old} />);
+    expect(remote.text).toContain(messages.rebuildRemoteHint);
+    expect(remote.html).not.toContain("<button");
+  });
+
+  it("shows Hub error details while keeping plain-text diagnostics readable", () => {
+    expect(memoryError('{"error":"Invalid index status","retryable":false}', lang))
+      .toBe(zh ? "索引状态无效" : "Invalid index status");
+    expect(memoryError('{"message":"Disk full"}', lang)).toBe("Disk full");
+    expect(memoryError('{"error":{},"code":"SESSIONGRAPH_IO"}', lang)).toBe("SESSIONGRAPH_IO");
+    expect(memoryError("{unparsed", lang)).toBe("{unparsed");
+    expect(memoryError(null, lang)).toBeNull();
   });
 
   it("localizes query controls, empty, error, partial and populated feeds", () => {

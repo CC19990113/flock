@@ -23,7 +23,9 @@ const responses = {
   touched: { operation: "touched", files: null },
   recall: { operation: "recall", cards: [], total: 0, truncated: false },
 };
-Object.assign(api, {
+// Recovery tests exercise real HTTP error handling via Playwright's local routes.
+const recovery = location.hash === "#recovery";
+if (!recovery) Object.assign(api, {
   sessionGraphStatus: async () => ({
     ...status, sessions: 2,
     bySource: [...status.bySource!, { source: shortRow.source, sessions: 1, entries: 1, digests: 1 }],
@@ -37,7 +39,7 @@ Object.assign(api, {
 
 function Surface() {
   const surface = location.hash.slice(1);
-  if (surface === "memory") return <SessionGraphView online onOpenWizard={noop} peers={[peer]} />;
+  if (surface === "memory" || recovery) return <SessionGraphView online onOpenWizard={noop} peers={[peer]} />;
   if (surface === "goals" || surface === "approval" || surface === "paused") {
     const detail = surface === "approval" ? goalDetail("pending_approval", ["pending"])
       : surface === "paused" ? goalDetail("paused", ["pending"])

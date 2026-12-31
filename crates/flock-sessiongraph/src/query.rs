@@ -241,9 +241,18 @@ pub(crate) fn run_query_with_context(
 /// Open the index database read-only and verify schema version.
 pub(crate) fn open_index(index_path: &Path) -> QResult<Connection> {
     let (connection, version) = write::open_existing(index_path)?;
+    readable_index(index_path, connection, version)
+}
+
+fn readable_index(index_path: &Path, connection: Connection, version: i64) -> QResult<Connection> {
+    if version == write::REBUILD_ONLY_SCHEMA_VERSION {
+        return Err(invalid(format!(
+            "schema version {version} requires a rebuild. Run flock sessiongraph index --node local"
+        )));
+    }
     if !write::is_supported_schema_version(version) {
         return Err(corrupt(format!(
-            "the session-graph index at \"{}\" is schema version {version}; expected {} or {}",
+            "the session-graph index at \"{}\" is schema version {version}; expected {} through {}",
             index_path.display(),
             write::MIN_READABLE_SCHEMA_VERSION,
             write::SCHEMA_VERSION
@@ -4640,25 +4649,32 @@ fn workspaces(connection: &Connection, request: &SessionGraphQuery) -> QResult<V
 }
 
 fn status(index_path: &Path) -> QResult<Value> {
+    let unindexed = |bytes: u64| {
+        envelope(vec![
+            ("operation", json!("status")),
+            ("indexed", json!(false)),
+            ("indexPath", json!(index_path.to_string_lossy())),
+            ("sessions", json!(0)),
+            ("liveSessions", json!(0)),
+            ("entries", json!(0)),
+            ("digests", json!(0)),
+            ("workspaces", json!(0)),
+            ("bytes", json!(bytes)),
+            ("bySource", json!([])),
+        ])
+    };
     let bytes = match crate::scan::source_file_metadata(index_path, 0) {
         Ok(metadata) => metadata.len(),
-        Err(_) => {
-            return Ok(envelope(vec![
-                ("operation", json!("status")),
-                ("indexed", json!(false)),
-                ("indexPath", json!(index_path.to_string_lossy())),
-                ("sessions", json!(0)),
-                ("liveSessions", json!(0)),
-                ("entries", json!(0)),
-                ("digests", json!(0)),
-                ("workspaces", json!(0)),
-                ("bytes", json!(0)),
-                ("bySource", json!([])),
-            ]));
-        }
+        Err(_) => return Ok(unindexed(0)),
     };
-    let connection = open_index(index_path)?;
-    let schema_version = write::read_schema_version(&connection);
+    let (connection, schema_version) = write::open_existing(index_path)?;
+    if schema_version == write::REBUILD_ONLY_SCHEMA_VERSION {
+        let mut status = unindexed(bytes);
+        status["schemaVersion"] = json!(schema_version);
+        status["needsRebuild"] = json!(true);
+        return Ok(status);
+    }
+    let connection = readable_index(index_path, connection, schema_version)?;
     let sessions = count(&connection, "SELECT count(*) FROM session", [])?;
     let live_sessions = count(
         &connection,
@@ -4748,9 +4764,7 @@ fn status(index_path: &Path) -> QResult<Value> {
     map.insert("operation".to_owned(), json!("status"));
     map.insert("indexed".to_owned(), json!(true));
     map.insert("indexPath".to_owned(), json!(index_path.to_string_lossy()));
-    if let Some(version) = schema_version {
-        map.insert("schemaVersion".to_owned(), json!(version));
-    }
+    map.insert("schemaVersion".to_owned(), json!(schema_version));
     map.insert("sessions".to_owned(), json!(sessions));
     map.insert("liveSessions".to_owned(), json!(live_sessions));
     map.insert("entries".to_owned(), json!(entries));

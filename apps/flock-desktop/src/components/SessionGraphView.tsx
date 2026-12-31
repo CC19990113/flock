@@ -1289,6 +1289,8 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
           errorMsg={diagnostic(metaError ?? feedError)}
           continuationError={diagnostic(continuationError)}
           onRetry={() => metaError ? void loadMeta(nodeFilter) : void loadPage(request, 0)}
+          onReindex={nodeFilter === "local" ? handleReindex : undefined}
+          indexBusy={reindexing || syncing}
           onRetryNode={retryFeedNode}
           searching={searching}
           loadingMoreResults={loadingMoreResults}

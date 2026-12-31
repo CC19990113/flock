@@ -26,6 +26,18 @@ const diagnostics = new Map([
 ]);
 
 export function memoryError(message: string | null | undefined, locale: ResolvedLocale) {
-  if (locale !== "zh-CN" || !message) return message;
-  return diagnostics.get(message) ?? message;
+  if (!message) return message;
+  // HTTP errors carry the Hub's JSON response body in Error.message.
+  let detail = message;
+  if (message.trimStart().startsWith("{")) {
+    try {
+      const body = JSON.parse(message);
+      detail = [body.error, body.message, body.code].find(value =>
+        typeof value === "string" && value.trim()
+      ) ?? "Memory request failed";
+    } catch {
+      // Keep plain-text diagnostics, including those that start with a brace.
+    }
+  }
+  return locale === "zh-CN" ? diagnostics.get(detail) ?? detail : detail;
 }

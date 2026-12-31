@@ -49,7 +49,7 @@ impl Fixture {
     }
 
     fn legacy(version: i64) -> Self {
-        assert!((4..=6).contains(&version));
+        assert!((3..=6).contains(&version));
         let db = Self::new();
         let conn = db.connect();
         conn.execute_batch(
@@ -203,9 +203,55 @@ fn legacy_reads_use_entry_or_digest_bm25_without_migrating() {
 }
 
 #[test]
+fn v3_status_offers_rebuild_without_opening_legacy_data_for_queries() {
+    let db = Fixture::legacy(3);
+    let original = fs::read(db.path()).unwrap();
+    let status = db.query("status");
+    assert_eq!(status["indexed"], false);
+    assert_eq!(status["schemaVersion"], 3);
+    assert_eq!(status["needsRebuild"], true);
+    assert_eq!(status["bytes"], original.len());
+    let error = db.engine.query(request("search")).unwrap_err();
+    assert_eq!(error.code(), "SESSIONGRAPH_INVALID_REQUEST");
+    assert!(error.to_string().contains("flock sessiongraph index"));
+    assert_eq!(fs::read(db.path()).unwrap(), original);
+
+    db.engine.index(IndexRequest::default()).unwrap();
+    let status = db.query("status");
+    assert_eq!(status["indexed"], true);
+    assert_eq!(status["schemaVersion"], 7);
+    assert!(status.get("needsRebuild").is_none());
+    assert_eq!(db.query("search")["hits"][0]["sessionId"], "current");
+}
+
+#[test]
+fn v3_rebuild_keeps_the_original_when_the_source_or_snapshot_is_unreadable() {
+    for missing_source in [true, false] {
+        let db = Fixture::legacy(3);
+        if missing_source {
+            fs::rename(db.dir.path().join("sessions"), db.dir.path().join("moved")).unwrap();
+        } else {
+            db.connect().execute_batch("DROP TABLE session").unwrap();
+        }
+        let original = fs::read(db.path()).unwrap();
+        let error = db.engine.index(IndexRequest::default()).unwrap_err();
+        if missing_source {
+            assert!(
+                error.to_string().contains("retaining legacy index"),
+                "{error}"
+            );
+        } else {
+            assert_eq!(error.code(), "SESSIONGRAPH_CORRUPT");
+        }
+        assert_eq!(fs::read(db.path()).unwrap(), original);
+        db.assert_no_staging_files();
+    }
+}
+
+#[test]
 fn legacy_writes_rebuild_and_publish_a_self_contained_v7() {
     assert_eq!(SCHEMA_VERSION, 7);
-    for version in 4..=6 {
+    for version in 3..=6 {
         let db = Fixture::legacy(version);
         let report = db.engine.index(IndexRequest::default()).unwrap();
         assert_eq!((report.sessions, report.entries), (1, 1));

@@ -272,7 +272,7 @@ export const MemoryCommandDeck: React.FC<MemoryCommandDeckProps> = ({
             type="button"
             variant="ghost"
             size="sm"
-            disabled={!online || reindexing || syncing}
+            disabled={!online || reindexing || syncing || (status?.needsRebuild && nodeFilter !== "local")}
             onClick={onReindex}
             aria-label={reindexing ? t.sessiongraph.reindexing : t.sessiongraph.reindexBtn}
             title={t.sessiongraph.reindexBtn}
@@ -440,7 +440,7 @@ export const MemoryCommandDeck: React.FC<MemoryCommandDeckProps> = ({
                 : statusError
                   ? (resolvedLocale === "zh-CN" ? "索引状态未知" : "Index status unknown")
                   : status
-                    ? t.sessiongraph.statsNotIndexed
+                    ? (status.needsRebuild ? t.sessiongraph.rebuildRequired : t.sessiongraph.statsNotIndexed)
                     : "—"}
             </span>
           )}
@@ -459,7 +459,7 @@ export const MemoryCommandDeck: React.FC<MemoryCommandDeckProps> = ({
                 : "bg-emerald-500/12 text-emerald-800 dark:bg-emerald-400/18 dark:text-emerald-200"
           )}
         >
-          <span role={errorMsg ? "alert" : "status"}>{errorMsg || reindexNotice}</span>
+          <span className="min-w-0 wrap-anywhere" role={errorMsg ? "alert" : "status"}>{errorMsg || reindexNotice}</span>
           <button
             type="button"
             className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-md opacity-75 transition-opacity hover:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"

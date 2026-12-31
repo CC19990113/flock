@@ -159,12 +159,13 @@ Hub 注册九个适配器并保留内置的 `flock_rooms` 指针源。增量索�
 | 初始状态 | 普通索引及处置 |
 | --- | --- |
 | 无索引 | 首次创建 v7。先核实实际路径和访问权限 |
+| v3 | `status` 返回 `indexed=false` 和 `needsRebuild=true`。确认原始会话文件可用后，在本机「全局记忆」点击「重建索引」，或运行 `flock sessiongraph index --node local`。重建为 v7 后即可检索 |
 | v4、v5、v6 | 支持兼容读取。索引时从来源直接重建 v7，无须逐级升级或先加 `--force` |
 | v7 | 默认增量。显式 `--force` 要求重建并重新解析 |
 | 高于 v7 | `SESSIONGRAPH_UNSUPPORTED_NEWER`，保留原库，先升级 Flock |
-| 低于 v4、缺少版本或版本无法解析 | 读取或加载快照时返回 `SESSIONGRAPH_CORRUPT`，保留证据并核实兼容版本 |
+| 低于 v3、缺少版本或版本无法解析 | 读取或加载快照时返回 `SESSIONGRAPH_CORRUPT`，保留证据并核实兼容版本 |
 | 锁冲突或切换时版本变化 | `SESSIONGRAPH_BUSY`，释放占用后有限退避重试 |
-| v4–v6 迁移时来源降级 | 仅一个来源降级为 `Partial` 且该来源至少成功解析一个会话时，允许带警告继续。其他降级默认返回 `SESSIONGRAPH_IO` 并保留旧库。记录 `incomplete source scan, retaining legacy index` 及各来源原因 |
+| v3–v6 迁移时来源降级 | 仅一个来源降级为 `Partial` 且该来源至少成功解析一个会话时，允许带警告继续。其他降级默认返回 `SESSIONGRAPH_IO` 并保留旧库。记录 `incomplete source scan, retaining legacy index` 及各来源原因 |
 
 ### 升级与复核
 
@@ -512,12 +513,13 @@ The `meta` table stores `schema_version`. Snapshots read `source_path` on older 
 | Initial state | Ordinary indexing and response |
 | --- | --- |
 | No index | Create v7. Confirm the path and access first |
+| v3 | `status` returns `indexed=false` and `needsRebuild=true`. Check that the original sessions are available, then choose **Re-index** in Global Memory on this computer or run `flock sessiongraph index --node local`. Search resumes after the v7 rebuild |
 | v4, v5, v6 | Compatible reads. Indexing attempts a direct rebuild from sources into v7. No intermediate upgrades or initial `--force` required |
 | v7 | Incremental by default. Explicit `--force` requests a rebuild and reparsing |
 | Above v7 | `SESSIONGRAPH_UNSUPPORTED_NEWER`. Preserve the database and upgrade Flock first |
-| Below v4, missing or malformed version | `SESSIONGRAPH_CORRUPT` on read or snapshot load. Preserve evidence and check compatibility |
+| Below v3, missing or malformed version | `SESSIONGRAPH_CORRUPT` on read or snapshot load. Preserve evidence and check compatibility |
 | Lock conflict or version change during replacement | `SESSIONGRAPH_BUSY`. Release locks and retry with bounded backoff |
-| Degraded sources during v4–v6 migration | If the only degraded source is `Partial` and at least one of its sessions parsed successfully, proceed with a warning. Other degradation defaults to `SESSIONGRAPH_IO` and retains the old index. Record `incomplete source scan, retaining legacy index` and the reasons for each source |
+| Degraded sources during v3–v6 migration | If the only degraded source is `Partial` and at least one of its sessions parsed successfully, proceed with a warning. Other degradation defaults to `SESSIONGRAPH_IO` and retains the old index. Record `incomplete source scan, retaining legacy index` and the reasons for each source |
 
 #### Upgrade and verify
 
