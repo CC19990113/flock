@@ -1803,6 +1803,18 @@ async fn main() -> Result<()> {
         .map(|p| p.display().to_string());
     let pid = std::process::id();
 
+    // In debug builds clap's nested command builders can exhaust the 1 MiB
+    // MSVC main stack while the Tokio entry point is still on it.
+    #[cfg(debug_assertions)]
+    let cli = std::thread::Builder::new()
+        .name("flock-cli-parse".into())
+        .stack_size(4 * 1024 * 1024)
+        .spawn(Cli::try_parse)
+        .context("start CLI argument parser")?
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        .unwrap_or_else(|err| err.exit());
+    #[cfg(not(debug_assertions))]
     let cli = Cli::parse();
     // Location settings must remain available even if the daemon cannot boot.
     if let Commands::Database { action } = cli.command {

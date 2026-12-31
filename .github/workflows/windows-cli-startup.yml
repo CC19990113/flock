@@ -1,0 +1,23 @@
+name: Windows CLI startup
+
+on:
+  pull_request:
+    paths:
+      - 'crates/flock-cli/**'
+      - '.github/workflows/windows-cli-startup.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  debug-startup:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Test the debug executable with the default MSVC stack
+        run: cargo test --locked -p flock-cli --test startup
