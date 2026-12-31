@@ -767,7 +767,12 @@ impl SessionGraphEngine {
             let existing = previous.and_then(|rows| rows.get(&key));
             let same_files = match scan::session_fingerprint(item) {
                 Ok(Some(fp)) => {
-                    let digest = format!("{:032x}", u128::from_be_bytes(fp.digest));
+                    let prefix = if item.source == "antigravity" {
+                        antigravity::INDEX_PREFIX
+                    } else {
+                        ""
+                    };
+                    let digest = format!("{prefix}{:032x}", u128::from_be_bytes(fp.digest));
                     let matches = existing.and_then(|row| previous_fingerprints.get(&row.id))
                         == Some(&digest);
                     fingerprints.insert(key, digest);
@@ -1570,6 +1575,14 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    #[test]
+    fn isolated_config_has_no_implicit_memory_root() {
+        let mut cfg = SessionGraphConfig::isolated("home/sessiongraph.db");
+        cfg.flock_db_path = Some("home/flock.db".into());
+        assert!(cfg.memory_root.is_none());
+        assert!(cfg.vault_root().is_none());
+    }
 
     #[test]
     fn database_move_keeps_index_and_memory_in_home() {

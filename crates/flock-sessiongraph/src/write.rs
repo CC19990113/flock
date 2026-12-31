@@ -405,6 +405,7 @@ fn checked_version(connection: &Connection) -> Result<i64, IndexState> {
     Ok(found)
 }
 
+#[cfg(any(windows, test))]
 pub(crate) fn read_schema_version(connection: &Connection) -> Option<i64> {
     checked_version(connection).ok()
 }

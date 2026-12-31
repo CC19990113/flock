@@ -475,6 +475,7 @@ fn sessiongraph_scanner_covers_three_roots_enriches_from_summaries_and_extracts_
         dsh_sessions_root: None,
         antigravity_root: Some(app_brain.clone()),
         flock_db_path: None,
+        memory_root: None,
         num_threads: 1,
         max_entry_chars: 4_000,
         tool_call_chars: 2_000,
@@ -885,6 +886,11 @@ fn installer_doctor_detects_missing_hooks_and_drift() {
 #[test]
 fn sessiongraph_falls_back_to_task_md_and_git_root_when_summaries_absent() {
     let tmp = TempDir::new().unwrap();
+    // macOS TMPDIR often starts with the /var symlink. Repository inference
+    // deliberately stops at linked ancestors. Use the physical fixture path.
+    #[cfg(unix)]
+    let repo_dir = tmp.path().canonicalize().unwrap().join("my-repo");
+    #[cfg(not(unix))]
     let repo_dir = tmp.path().join("my-repo");
     fs::create_dir_all(repo_dir.join(".git")).unwrap();
     let file_in_repo = repo_dir.join("src").join("main.rs");
@@ -915,6 +921,7 @@ fn sessiongraph_falls_back_to_task_md_and_git_root_when_summaries_absent() {
         dsh_sessions_root: None,
         antigravity_root: Some(brain_root),
         flock_db_path: None,
+        memory_root: None,
         num_threads: 1,
         max_entry_chars: 4_000,
         tool_call_chars: 2_000,

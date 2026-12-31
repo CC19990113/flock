@@ -31,7 +31,7 @@ pub struct ParsedEntry {
     pub kind: crate::ScannerLabel,
     /// Entry text, already bounded by the parse limits.
     pub text: String,
-    /// True when the stored text is a clipped prefix.
+    /// True when the source is incomplete or the index clipped the text.
     pub clipped: bool,
 }
 

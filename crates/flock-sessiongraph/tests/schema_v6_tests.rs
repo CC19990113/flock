@@ -343,14 +343,14 @@ fn duplicate_seq_monotonicity_prev_seq_before_seq_and_bounded_end_seq() {
         })
         .unwrap();
     assert_eq!(bounded["window"]["boundedEndSeq"], 5);
-    assert_eq!(bounded["prevSeq"], 3);
+    assert_eq!(bounded["prevSeq"], 4);
 
-    // Upward pagination using before_seq = 4, limit = 2 returns seq [2, 3] and prevSeq = 1.
+    // Feed each exclusive cursor back into the next page, including split events.
     let earlier = engine
         .query(SessionGraphQuery {
             operation: Some("session".to_owned()),
             session_id: Some("sess-mono".to_owned()),
-            before_seq: Some(4),
+            before_seq: bounded["prevSeq"].as_i64(),
             limit: Some(2),
             ..Default::default()
         })
@@ -362,7 +362,7 @@ fn duplicate_seq_monotonicity_prev_seq_before_seq_and_bounded_end_seq() {
         .map(|e| e["seq"].as_i64().unwrap())
         .collect();
     assert_eq!(earlier_seqs, vec![2, 3]);
-    assert_eq!(earlier["prevSeq"], 1);
+    assert_eq!(earlier["prevSeq"], 2);
     assert!(earlier["window"]["boundedEndSeq"].is_null());
 
     // First page has prevSeq = null.
@@ -370,13 +370,19 @@ fn duplicate_seq_monotonicity_prev_seq_before_seq_and_bounded_end_seq() {
         .query(SessionGraphQuery {
             operation: Some("session".to_owned()),
             session_id: Some("sess-mono".to_owned()),
-            before_seq: Some(2),
+            before_seq: earlier["prevSeq"].as_i64(),
             limit: Some(2),
             ..Default::default()
         })
         .unwrap();
     assert_eq!(first["entries"].as_array().unwrap().len(), 1);
     assert!(first["prevSeq"].is_null());
+    let history: Vec<_> = [&first, &earlier, &bounded]
+        .into_iter()
+        .flat_map(|page| page["entries"].as_array().unwrap())
+        .map(|entry| entry["seq"].as_i64().unwrap())
+        .collect();
+    assert_eq!(history, [1, 2, 3, 4, 5]);
 }
 
 #[test]

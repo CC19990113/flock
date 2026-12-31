@@ -1271,7 +1271,7 @@ fn status_includes_by_source_distribution() {
         &agy_root,
         "conv-status-1",
         &[
-            r#"{"step_index":0,"source":"USER","type":"USER_INPUT","created_at":"2026-12-20T10:00:00Z","content":"check status distribution"}"#,
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2026-12-20T10:00:00Z","content":"check status distribution"}"#,
             r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-12-20T10:00:05Z","content":"ok done"}"#,
         ],
     );

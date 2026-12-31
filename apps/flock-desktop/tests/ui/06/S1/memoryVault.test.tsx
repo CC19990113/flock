@@ -561,7 +561,7 @@ describe("Consolidation and connectivity", () => {
     const dryRun = ui.field("Dry run");
     expect(dryRun.checked).toBe(true);
     expect(ui.text()).toContain("entire vault");
-    const report = { scanned: 7, duplicates: 3, merged: 3, removed: 3, warnings: ["Review similar topics"] };
+    const report = { etag: "plan", scanned: 7, duplicates: 3, merged: 3, removed: 3, warnings: ["Review similar topics"] };
     ui.client.mockResolvedValueOnce(Response.json({ ...report, dry_run: true }));
     await ui.click("Preview consolidation");
     expect(ui.client).toHaveBeenCalledTimes(3);
@@ -578,6 +578,7 @@ describe("Consolidation and connectivity", () => {
     await ui.click("Apply consolidation");
     expect(ui.client).toHaveBeenCalledTimes(5);
     expect(JSON.parse(String(ui.client.mock.calls[3][1].body))).toEqual({ dry_run: false });
+    expect(new Headers(ui.client.mock.calls[3][1].headers).get("If-Match")).toBe('"plan"');
     expect(ui.client.mock.calls[4][0]).toBe(url + "?scope=global");
     expect(ui.text()).toContain("Consolidation applied");
     expect(ui.text()).toContain("Combined three notes");

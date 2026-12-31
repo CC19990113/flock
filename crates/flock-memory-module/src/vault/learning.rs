@@ -203,6 +203,40 @@ impl LearningReport {
     }
 }
 
+fn quoted_instruction(text: &str) -> bool {
+    let Some(rest) = text
+        .strip_prefix("请记住")
+        .or_else(|| text.strip_prefix("remember to "))
+    else {
+        return false;
+    };
+    let rest = rest
+        .trim_start()
+        .trim_start_matches([':', '：'])
+        .trim_start();
+    // Keep the existing guard for an opening quote, even if it never closes.
+    // Embedded quotes around a term in a real conditional rule are fine.
+    [
+        ('“', '”'),
+        ('「', '」'),
+        ('『', '』'),
+        ('"', '"'),
+        ('‘', '’'),
+        ('\'', '\''),
+    ]
+    .into_iter()
+    .any(|(open, close)| {
+        rest.split_once(open).is_some_and(|(intro, body)| {
+            let intro = intro.trim_end_matches([' ', ':', '：']);
+            intro.is_empty()
+                || (body.contains(close)
+                    && ["说", "说过", "写道", "表示", "转述", " said"]
+                        .iter()
+                        .any(|verb| intro.ends_with(verb)))
+        })
+    })
+}
+
 // Preserve the user's instruction. Never complete a fragment or infer a
 // lasting preference from a bare complaint, quoted turn, or project name.
 fn extract(text: &str) -> Option<(MemoryType, String)> {
@@ -239,6 +273,11 @@ fn extract(text: &str) -> Option<(MemoryType, String)> {
         "撤回刚才",
         "算了",
         "是引用",
+        "是转述",
+        "的原话",
+        "这是原话",
+        "原话是",
+        "只是引用",
         "this time",
         "for now",
         "temporarily",
@@ -257,9 +296,7 @@ fn extract(text: &str) -> Option<(MemoryType, String)> {
         || lower
             .split(|c: char| !c.is_ascii_alphabetic())
             .any(|word| word == "today")
-        || lower
-            .strip_prefix("请记住")
-            .is_some_and(|rest| rest.trim_start().starts_with(['“', '「', '"', '‘']))
+        || quoted_instruction(&lower)
     {
         return None;
     }

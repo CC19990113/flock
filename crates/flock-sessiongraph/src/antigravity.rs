@@ -21,6 +21,9 @@ use crate::scan::{
 };
 use crate::SessionGraphConfig;
 
+// Reparse unchanged transcripts once. Older entries lack source truncation flags.
+pub(crate) const INDEX_PREFIX: &str = "agy-clipped-v1:";
+
 const INJECTED_USER_BLOCKS: [(&str, &str); 3] = [
     ("<ADDITIONAL_METADATA>", "</ADDITIONAL_METADATA>"),
     ("<USER_SETTINGS_CHANGE>", "</USER_SETTINGS_CHANGE>"),
@@ -163,11 +166,15 @@ pub fn read_antigravity_raw_event(source_path: &Path, seq: i64) -> crate::Result
     Ok(Some(Value::Object(map)))
 }
 
-fn has_truncated_fields(record: &Value) -> bool {
-    record
-        .get("truncated_fields")
-        .and_then(Value::as_array)
-        .is_some_and(|arr| !arr.is_empty())
+/// Returns `true` if the parsed JSON transcript record indicates truncated fields.
+pub fn has_truncated_fields(record: &Value) -> bool {
+    match record.get("truncated_fields") {
+        Some(Value::Array(arr)) => !arr.is_empty(),
+        Some(Value::Object(map)) => !map.is_empty(),
+        Some(Value::Bool(b)) => *b,
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        _ => false,
+    }
 }
 
 fn find_antigravity_full_record(source_path: &Path, seq: i64) -> Option<Value> {
@@ -408,6 +415,7 @@ pub fn parse_antigravity_bytes(
         let kind = string_field(&record, "type").unwrap_or("");
         let source = string_field(&record, "source").unwrap_or("");
 
+        let start = entries.len();
         match kind {
             "USER_INPUT" if source == "USER_EXPLICIT" || record.get("source").is_none() => {
                 if let Some(content) = string_field(&record, "content") {
@@ -530,6 +538,13 @@ pub fn parse_antigravity_bytes(
                 }
             }
             _ => {}
+        }
+        // The built-in indexer reads compact records. Raw-event hydration
+        // elsewhere cannot make these stored prefixes complete.
+        if has_truncated_fields(&record) {
+            for entry in &mut entries[start..] {
+                entry.clipped = true;
+            }
         }
     }
 
@@ -852,6 +867,8 @@ mod tests {
         let log = [
             r#"{"type":"USER_INPUT","source":"SYSTEM","content":"injected"}"#,
             r#"{"type":"USER_INPUT","source":"MODEL","content":"generated"}"#,
+            r#"{"type":"USER_INPUT","source":"USER_IMPLICIT","content":"inferred"}"#,
+            r#"{"type":"USER_INPUT","source":"USER","content":"unspecified"}"#,
             r#"{"type":"USER_INPUT","content":"legacy"}"#,
         ]
         .join("\n");

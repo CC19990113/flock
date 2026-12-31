@@ -16,7 +16,7 @@ use crate::session_log::{
     global_vscdb_has_composer, grok_fallback_id, grok_scan_issue, load_acp_session_metadata,
     parse_grok_log_file, read_global_vscdb_raw_event, read_workspace_vscdb_raw_event,
     resolve_project_cwd, scan_global_vscdb_composers_with_issues,
-    scan_workspace_storage_composers_with_issues, to_parsed_session,
+    scan_workspace_storage_composers_with_issues, subagent_parent, to_parsed_session,
 };
 use flock_sessiongraph::{
     DiscoveredPayload, DiscoveredSession, DiscoveredWorkspace, ParseLimits, ParsedEntry,
@@ -43,6 +43,51 @@ mod scan_health_tests {
     use super::*;
     use flock_sessiongraph::ScanHealth;
     use tempfile::TempDir;
+
+    #[test]
+    fn learning_excludes_grok_subagent_transcripts() {
+        let tmp = TempDir::new().unwrap();
+        let layout = GrokLayout::from_roots(tmp.path(), tmp.path().join("cursor"));
+        let root = layout.projects_dir().join("repo/agent-transcripts/main");
+        fs::create_dir_all(root.join("subagents")).unwrap();
+        for (path, text) in [
+            ("main.jsonl", "Always use yarn"),
+            ("subagents/child.jsonl", "Always use pnpm"),
+        ] {
+            fs::write(
+                root.join(path),
+                json!({"role":"user", "cwd":"/repo", "message":{"content":text}}).to_string(),
+            )
+            .unwrap();
+        }
+        let db = tmp.path().join("index.db");
+        let engine = flock_sessiongraph::SessionGraphEngine::with_scanners(
+            SessionGraphConfig::isolated(&db),
+            vec![Box::new(GrokSessionScanner::with_layout(layout))],
+        );
+        assert_eq!(engine.index(Default::default()).unwrap().sessions, 2);
+        let inputs = flock_sessiongraph::query::recent_learning_inputs(&db, "/repo").unwrap();
+        assert_eq!(inputs.len(), 1);
+        assert_eq!(inputs[0].text, "Always use yarn");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let row = conn
+            .query_row(
+                "SELECT parent_session, origin FROM session WHERE id='child'",
+                [],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .unwrap();
+        assert_eq!(row, ("main".into(), "subagent".into()));
+        // Older indexes lack both flags until the next full scan.
+        conn.execute_batch("UPDATE session SET parent_session=NULL, origin='grok'")
+            .unwrap();
+        assert_eq!(
+            flock_sessiongraph::query::recent_learning_inputs(&db, "/repo")
+                .unwrap()
+                .len(),
+            1
+        );
+    }
 
     #[test]
     fn scan_issue_preserves_io_classification() {
@@ -292,14 +337,19 @@ impl SessionSourceScanner for GrokSessionScanner {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(&discovered.workspace_fallback);
         let title_fallback = acp_meta.and_then(|m| m.title.as_deref());
-        Ok(to_parsed_session(
+        let mut session = to_parsed_session(
             &parsed,
             &discovered.id_fallback,
             ws_fallback,
             title_fallback,
             discovered.mtime,
             limits,
-        ))
+        );
+        if let Some(parent) = subagent_parent(&discovered.file_path) {
+            session.parent_session = Some(parent);
+            session.origin = Some("subagent".into());
+        }
+        Ok(session)
     }
 
     fn locate_session_log(

@@ -20,6 +20,7 @@ impl Fixture {
         let path = home.path().join("sessiongraph.db");
         let vault = MemoryVault::new(home.path().join("memory")).unwrap();
         let mut cfg = SessionGraphConfig::isolated(&path);
+        cfg.memory_root = Some(vault.root().to_owned());
         cfg.flock_db_path = Some(home.path().join("flock.db"));
         let engine = SessionGraphEngine::with_scanners(cfg, vec![]);
         Self {

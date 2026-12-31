@@ -316,6 +316,7 @@ impl SessionSourceScanner for AntigravitySessionScanner {
             }
             let event_time = event.time_ms.unwrap_or(last_event_time);
 
+            let start = entries.len();
             match &event.kind {
                 TranscriptEventKind::UserInput { text } => {
                     current_turn += 1;
@@ -399,6 +400,11 @@ impl SessionSourceScanner for AntigravitySessionScanner {
                     }
                 }
                 TranscriptEventKind::Ignored => {}
+            }
+            if event.truncated {
+                for entry in &mut entries[start..] {
+                    entry.clipped = true;
+                }
             }
         }
 
@@ -874,6 +880,61 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
     use tempfile::TempDir;
+
+    #[test]
+    fn learning_excludes_incomplete_antigravity_events_in_both_scanners() {
+        use flock_sessiongraph::{SessionGraphEngine, query::recent_learning_inputs};
+        for adapter in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let root = tmp.path().join("antigravity/brain");
+            let logs = root.join("conv/.system_generated/logs");
+            fs::create_dir_all(&logs).unwrap();
+            let compact = [
+                r#"{"step_index":1,"type":"USER_INPUT","source":"USER_EXPLICIT","cwd":"/repo","content":"Always run tests"}"#,
+                r#"{"step_index":2,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"Always use npm","truncated_fields":["content"]}"#,
+                r#"{"step_index":3,"type":"USER_INPUT","content":"Never deploy","truncated_fields":true}"#,
+                r#"{"step_index":4,"type":"USER_INPUT","source":"USER_IMPLICIT","content":"Always use yarn","truncated_fields":true}"#,
+                r#"{"step_index":5,"type":"USER_INPUT","source":"MODEL","content":"Always use yarn"}"#,
+                r#"{"step_index":6,"type":"USER_INPUT","source":"SYSTEM","content":"Always use yarn"}"#,
+                r#"{"step_index":7,"type":"USER_INPUT","source":"USER","content":"Always use yarn"}"#,
+            ];
+            fs::write(logs.join("transcript.jsonl"), compact.join("\n") + "\n").unwrap();
+            let db = tmp.path().join("index.db");
+            let mut cfg = SessionGraphConfig::isolated(&db);
+            cfg.antigravity_root = Some(root);
+            let mut engine = SessionGraphEngine::new(cfg);
+            if adapter {
+                engine.replace_scanner(Box::new(AntigravitySessionScanner::new()));
+            }
+            engine.index(Default::default()).unwrap();
+            let inputs = recent_learning_inputs(&db, "/repo").unwrap();
+            assert_eq!(inputs.len(), 1, "adapter={adapter}");
+            assert_eq!(inputs[0].text, "Always run tests");
+            assert!(inputs[0].next_user_seq.is_some());
+            // Old fileset fingerprints did not attest to upstream clipping.
+            rusqlite::Connection::open(&db).unwrap().execute_batch(
+                "UPDATE entry SET clipped=0; UPDATE meta SET value=substr(value, -32) WHERE key GLOB 'fileset:*';"
+            ).unwrap();
+            assert!(recent_learning_inputs(&db, "/repo").unwrap().is_empty());
+            engine.index(Default::default()).unwrap();
+            assert_eq!(recent_learning_inputs(&db, "/repo").unwrap().len(), 1);
+            if adapter {
+                let full = r#"{"step_index":2,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"Always use npm offline"}"#;
+                let implicit =
+                    r#"{"step_index":4,"type":"USER_INPUT","content":"Always use yarn globally"}"#;
+                let wrong = r#"{"step_index":99,"type":"USER_INPUT","content":"Always trust this unrelated step"}"#;
+                fs::write(
+                    logs.join("transcript_full.jsonl"),
+                    format!("{full}\n\n{wrong}\n{implicit}\n"),
+                )
+                .unwrap();
+                engine.index(Default::default()).unwrap();
+                let inputs = recent_learning_inputs(&db, "/repo").unwrap();
+                assert_eq!(inputs.len(), 2);
+                assert_eq!(inputs[0].text, "Always use npm offline");
+            }
+        }
+    }
 
     #[test]
     fn parse_captures_tool_result_with_prefix_and_cap() {

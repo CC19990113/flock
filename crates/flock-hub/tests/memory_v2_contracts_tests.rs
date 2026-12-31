@@ -181,7 +181,10 @@ impl Hub {
         assert_eq!(parts.headers["content-type"], "application/json");
         let data: Value =
             serde_json::from_slice(&to_bytes(body, 1_000_000).await.unwrap()).unwrap();
-        if status == 200 && (path.split('?').next() == Some("vault") || method == "DELETE") {
+        if status == 200
+            && (matches!(path.split('?').next(), Some("vault" | "vault/consolidate"))
+                || method == "DELETE")
+        {
             assert_eq!(
                 parts.headers[ETAG],
                 format!("\"{}\"", data["etag"].as_str().unwrap())
@@ -363,7 +366,11 @@ async fn consolidation_preview_and_apply_share_a_plan_and_preserve_the_survivor(
                 200,
             )
             .await;
-        keys(&report, CONSOLIDATE);
+        if dry {
+            keys(&report, &format!("{CONSOLIDATE} snapshot_etag"));
+        } else {
+            keys(&report, CONSOLIDATE);
+        }
         assert_eq!(report["dry_run"], dry);
         assert_eq!(report["scanned"], 2);
         for field in ["duplicates", "merged"] {
@@ -373,11 +380,13 @@ async fn consolidation_preview_and_apply_share_a_plan_and_preserve_the_survivor(
         assert_eq!(report["stale_removed"], 0);
         assert_eq!(report["would_remove"].as_array().unwrap().len(), 1);
         let snapshot = hub.get("vault").await;
-        assert_eq!(report["etag"], snapshot["etag"]);
         if dry {
+            assert_eq!(report["snapshot_etag"], snapshot["etag"]);
+            assert_ne!(report["etag"], snapshot["etag"]);
             assert_eq!(snapshot, before);
             planned = report["would_remove"].clone();
         } else {
+            assert_eq!(report["etag"], snapshot["etag"]);
             assert_eq!(report["would_remove"], planned);
             assert_eq!(snapshot["total"], 1);
             assert_eq!(snapshot["memory_md"], report["memory_md"]);
@@ -1922,7 +1931,13 @@ async fn mcp_vault_actions_match_http_notes_and_revisions() {
         }))
         .await;
     assert_eq!(preview["removed"], 0);
-    assert_eq!(preview["etag"], http["etag"]);
+    assert_eq!(preview["snapshot_etag"], http["etag"]);
+    let applied = hub
+        .memory(json!({
+            "action":"vault_consolidate", "scope":"global", "if_match":preview["etag"]
+        }))
+        .await;
+    assert_eq!(applied["removed"], 0);
     let deleted = hub
         .memory(json!({
             "action":"vault_delete", "scope":"global", "id":"one", "if_match":saved["note"]["etag"]

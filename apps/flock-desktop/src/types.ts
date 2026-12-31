@@ -2022,6 +2022,8 @@ export interface MemoryVaultHubConsolidateRequest {
 }
 
 export interface MemoryVaultConsolidateResponse {
+  etag?: string;
+  snapshot_etag?: string;
   summary?: string;
   indexLines?: number;
   indexBytes?: number;
