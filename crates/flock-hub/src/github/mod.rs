@@ -1,6 +1,8 @@
-//! github.com PR observations only. No command, URL or query comes from the client.
+//! GitHub.com PR management. No command, URL or query comes from the client.
 mod checks;
 mod gh;
+mod inspect;
+mod queue;
 mod service;
 use checks::checks;
 use flock_store::FlockStore;
@@ -23,10 +25,18 @@ mod tests;
 use serde::{Deserialize, Serialize};
 
 enum Query<'a> {
-    List,
+    List {
+        state: &'a str,
+        after: Option<&'a str>,
+    },
     Commit(&'a str),
     Detail(u32),
+    Version(u32),
+    Reviews(u32),
+    Files(u32, u32),
     Actions(&'a str),
+    Jobs(u64, u64),
+    Annotations(u64),
 }
 
 trait Reader: Send {
@@ -39,6 +49,14 @@ trait Reader: Send {
 
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
 struct Snapshot {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    author: Option<String>,
+    #[serde(default)]
+    additions: Option<u64>,
+    #[serde(default)]
+    deletions: Option<u64>,
     account: String,
     permission: String,
     source: Option<String>,
@@ -52,7 +70,11 @@ struct Snapshot {
     merge_state: String,
     files: u64,
     review: Option<String>,
+    #[serde(default)]
+    rollup: Option<String>,
     checks: Vec<checks::Check>,
+    #[serde(default)]
+    failure: Option<checks::Failure>,
     blockers: Vec<String>,
     outcome: Option<String>,
     merge: Option<String>,
@@ -131,6 +153,20 @@ impl Snapshot {
                 reasons.push(state)
             }
         }
+        if self.rollup.is_some()
+            && self.rollup.as_deref() != Some("SUCCESS")
+            && !self.checks.is_empty()
+            && self
+                .checks
+                .iter()
+                .all(|c| matches!(c.state.as_str(), "passed" | "skipped"))
+        {
+            reasons.push(if self.rollup.as_deref() == Some("PENDING") {
+                "running"
+            } else {
+                "unknown"
+            });
+        }
         reasons.into_iter().map(String::from).collect()
     }
 }
@@ -150,12 +186,17 @@ async fn observe(
     if p["state"] == "OPEN" && p["baseRef"]["target"]["oid"] != base {
         return Err("changed");
     }
-    if commit["oid"] != head {
+    if commit["oid"] != head
+        || (p["state"] == "OPEN"
+            && !p["headRef"].is_null()
+            && p["headRef"]["target"]["oid"] != head)
+    {
         return Err("changed");
     }
     let actions = client.read(repo, Query::Actions(head)).await?;
     let contexts = commit["statusCheckRollup"].get("contexts");
     let checks = checks(contexts, &actions, head, number)?;
+    let failure = checks::diagnose(client, repo, head, &checks).await?;
     let outcome = reconcile(client, repo, p, expected).await?;
     // A changed branch, review, policy result, account or check invalidates
     // the whole read, even if the head SHA returned to its old value.
@@ -165,6 +206,10 @@ async fn observe(
         return Err("changed");
     }
     let mut snapshot = Snapshot {
+        title: p["title"].as_str().map(str::to_owned),
+        author: p["author"]["login"].as_str().map(str::to_owned),
+        additions: p["additions"].as_u64(),
+        deletions: p["deletions"].as_u64(),
         account: field(&start["data"]["viewer"], "login")?.into(),
         permission: field(&start["data"]["repository"], "viewerPermission")?.into(),
         source: p["headRepository"]["nameWithOwner"]
@@ -180,12 +225,19 @@ async fn observe(
         merge_state: field(p, "mergeStateStatus")?.into(),
         files: p["changedFiles"].as_u64().ok_or("incomplete")?,
         review: p["reviewDecision"].as_str().map(str::to_owned),
+        rollup: commit["statusCheckRollup"]["state"]
+            .as_str()
+            .map(String::from),
         checks,
+        failure,
         blockers: vec![],
         outcome,
         merge: p["mergeCommit"]["oid"].as_str().map(str::to_owned),
     };
     snapshot.blockers = snapshot.reasons();
+    if snapshot.state == "OPEN" && snapshot.source.is_some() && p["headRef"].is_null() {
+        snapshot.blockers.push("missing_source".into());
+    }
     Ok(snapshot)
 }
 

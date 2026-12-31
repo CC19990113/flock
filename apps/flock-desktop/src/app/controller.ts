@@ -1211,6 +1211,12 @@ export function useDesktopController(scopeId: number) {
     if (!signal?.aborted) recordRuns(id, runs);
   }, [recordRuns]);
 
+  const handleCreateGoal = async (body: Parameters<typeof api.createGoal>[0]) => {
+    const created = await api.createGoal(body);
+    if (scopeId === getScopeId()) applyGoalUpdate(created);
+    return created;
+  };
+
   const handleControlGoal = async (goalId: string, req: GoalControlRequest) => {
     const updated = await api.controlGoal(goalId, req);
     if (scopeId !== getScopeId()) return;
@@ -1434,7 +1440,7 @@ export function useDesktopController(scopeId: number) {
     handleUpdateRoom, handleDeleteRoom, handleCreateRoom, handleSendRoomMessage,
     handleResolveApproval,
     handleCreateWorktree, handleSavePeer, handleDeletePeer,
-    goals, selectedGoalId, handleControlGoal, handleDeleteGoal,
+    goals, selectedGoalId, handleCreateGoal, handleControlGoal, handleDeleteGoal,
     schedules, schedulesLoading, schedulesError, selectedScheduleId, scheduleRunsById, enabledSchedulesCount,
     refreshSchedules, handleCreateSchedule, handleUpdateSchedule, handleDeleteSchedule,
     handleToggleScheduleEnabled, handleRunScheduleNow, handleLoadScheduleRuns,

@@ -31,6 +31,7 @@ const knownProgress: SessionGraphProgressPayload = {
 function renderTitle(progress: SessionGraphProgressPayload, pendingDeliveriesCount = 0, approvals: Controller["approvals"] = []) {
   vi.stubGlobal("navigator", { language: "en-US" });
   const model = {
+    desktop: { scopeId: 1 },
     health: null,
     online: true,
     paused: false,

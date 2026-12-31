@@ -67,3 +67,58 @@ fn recovery_scan_cannot_preempt_a_new_window_or_a_changed_mapping() {
         .unwrap();
     assert!(hub.github_begin_recovery(&scan[1]).unwrap().is_none());
 }
+
+#[test]
+fn queue_claims_are_durable_and_bound_to_the_mapping_and_revision() {
+    let home = tempfile::tempdir().unwrap();
+    let a = FlockStore::open(home.path()).unwrap();
+    let b = FlockStore::open(home.path()).unwrap();
+    a.github_map_if_current("/site", "org/repo", 7, None)
+        .unwrap();
+    let ticket = a.github_begin("/site", 7, 44).unwrap();
+    assert!(a.github_finish(&ticket, Ok("evidence"), 10).unwrap());
+    let save = |store: &FlockStore, version, revision| {
+        store
+            .github_save_queue(
+                "/site",
+                "org/repo",
+                7,
+                version,
+                "pending",
+                Some((44, revision)),
+            )
+            .unwrap()
+    };
+    assert!(save(&a, 0, 1));
+    assert!(!save(&b, 0, 1));
+    let ticket = b.github_begin("/site", 7, 44).unwrap();
+    assert!(!save(&a, 1, 1));
+    assert!(b.github_finish(&ticket, Ok("new"), 20).unwrap());
+    assert!(!save(&a, 1, 1));
+    assert!(
+        b.github_map_if_current("/site", "org/other", 8, Some(&("org/repo".into(), 7)))
+            .unwrap()
+    );
+    assert!(!save(&a, 1, 2));
+    drop((a, b));
+    let store = FlockStore::open(home.path()).unwrap();
+    assert_eq!(store.github_queue(7).unwrap(), Some((1, "pending".into())));
+}
+
+#[test]
+fn first_queue_poll_does_not_supersede_a_foreground_ticket_or_a_new_mapping() {
+    let store = FlockStore::open_in_memory().unwrap();
+    store
+        .github_map_if_current("/one", "org/repo", 7, None)
+        .unwrap();
+    let foreground = store.github_begin("/one", 7, 42).unwrap();
+    assert!(store.github_begin_queued("/one", 7, 42).unwrap().is_none());
+    assert!(store.github_finish(&foreground, Ok("fresh"), 100).unwrap());
+    let poll = store.github_begin_queued("/one", 7, 43).unwrap().unwrap();
+    assert!(store.github_finish(&poll, Ok("queued"), 100).unwrap());
+    let old = store.github_mapping("/one").unwrap();
+    store
+        .github_map_if_current("/one", "org/new", 8, old.as_ref())
+        .unwrap();
+    assert!(store.github_begin_queued("/one", 7, 44).unwrap().is_none());
+}

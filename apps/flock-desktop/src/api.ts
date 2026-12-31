@@ -1,4 +1,4 @@
-import type { Board, PullApi, PullReminder } from "./features/github/intake";
+import type { Board, Discussion, FilePage, Inspection, PullApi, PullReminder } from "./features/github/intake";
 import { decodeFederation, decodeList, decodeStatus, rows } from "./runtime/decode";
 import { trackCommandLogRead } from "./runtime/commandLogs";
 import { reportFailure, type FrontendReport } from "./runtime/diagnostics";
@@ -645,6 +645,12 @@ export const api = {
     }).catch(error => {
       if (error instanceof ApiError && error.status === 400) return {error: "invalid"};
       throw error;
+    }),
+  githubQueue: (body: Parameters<NonNullable<PullApi["githubQueue"]>>[0], signal: AbortSignal) =>
+    request<Board>("/api/v1/github/queue", {method: "POST", body: JSON.stringify(body), signal}),
+  githubInspect: (body: Inspection, signal: AbortSignal) =>
+    request<FilePage | Discussion | {error: string}>("/api/v1/github/inspect", {
+      method: "POST", body: JSON.stringify(body), signal,
     }),
   githubReminders: (signal: AbortSignal) =>
     request<{ items: PullReminder[] }>("/api/v1/github/reminders?passive=1", { signal }),

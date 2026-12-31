@@ -130,3 +130,136 @@ pub(super) fn checks(
     }
     Ok(result.into_values().collect())
 }
+
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
+pub(super) struct Failure {
+    pub kind: String,
+    pub run: u64,
+    pub attempt: u64,
+    pub job: String,
+    pub step: String,
+    pub path: Option<String>,
+    pub line: Option<u64>,
+    pub reason: Option<String>,
+}
+
+// Never download logs or follow URLs returned by jobs. A failed workflow by
+// itself is insufficient evidence to schedule a repair.
+pub(super) async fn diagnose(
+    client: &mut impl super::Reader,
+    repo: &str,
+    head: &str,
+    checks: &[Check],
+) -> ReadResult<Option<Failure>> {
+    use super::Query;
+    let Some(check) = checks.iter().find(|c| {
+        c.state == "failed"
+            && c.source == "github-actions"
+            && c.conclusion.as_deref() == Some("FAILURE")
+    }) else {
+        return Ok(None);
+    };
+    let (Some(run), Some(attempt)) = (check.run, check.attempt) else {
+        return Ok(None);
+    };
+    if !checks.iter().any(|c| {
+        c.id == format!("actions/{run}")
+            && c.state == "failed"
+            && c.conclusion.as_deref() == Some("failure")
+    }) {
+        return Ok(None);
+    }
+    let response = match client.read(repo, Query::Jobs(run, attempt)).await {
+        Ok(v) => v,
+        Err("missing" | "denied") => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let jobs = response["jobs"].as_array().ok_or("incomplete")?;
+    if response["total_count"] != jobs.len() as u64 {
+        return Ok(None);
+    }
+    let Some(job) = jobs.iter().find(|j| {
+        j["name"] == check.name
+            && j["conclusion"] == "failure"
+            && j["run_id"] == run
+            && j["head_sha"] == head
+    }) else {
+        return Ok(None);
+    };
+    let Some(step) = job["steps"]
+        .as_array()
+        .and_then(|steps| steps.iter().find(|s| s["conclusion"] == "failure"))
+    else {
+        return Ok(None);
+    };
+    let step = field(step, "name")?;
+    let lower = step.to_ascii_lowercase();
+    let infra = [
+        "setup", "set up", "checkout", "cache", "artifact", "install", "download", "runner",
+        "deploy",
+    ]
+    .iter()
+    .any(|w| lower.contains(w));
+    let mut result = Failure {
+        kind: if infra { "infrastructure" } else { "unknown" }.into(),
+        run,
+        attempt,
+        job: check.name.clone(),
+        step: step.into(),
+        path: None,
+        line: None,
+        reason: None,
+    };
+    if infra {
+        return Ok(Some(result));
+    }
+    let prefix = format!("https://api.github.com/repos/{repo}/check-runs/").to_ascii_lowercase();
+    let Some(id) = job["check_run_url"].as_str().and_then(|url| {
+        url.to_ascii_lowercase()
+            .strip_prefix(&prefix)?
+            .parse::<u64>()
+            .ok()
+    }) else {
+        return Ok(Some(result));
+    };
+    let notes = match client.read(repo, Query::Annotations(id)).await {
+        Ok(v) => v,
+        Err("missing" | "denied") => return Ok(Some(result)),
+        Err(e) => return Err(e),
+    };
+    if let Some(note) = notes.as_array().and_then(|ns| {
+        ns.iter().find(|n| {
+            n["annotation_level"] == "failure"
+                && n["path"]
+                    .as_str()
+                    .is_some_and(|p| p != ".github" && !p.starts_with(".github/workflows/"))
+        })
+    }) {
+        result.path = field(note, "path").ok().map(String::from);
+        result.line = note["start_line"].as_u64().filter(|n| *n > 0);
+        result.reason = note["message"]
+            .as_str()
+            .and_then(|s| s.lines().next())
+            .map(|s| s.chars().filter(|c| !c.is_control()).take(200).collect());
+        if result.path.is_some()
+            && result.line.is_some()
+            && result.reason.as_ref().is_some_and(|s| !s.trim().is_empty())
+            && [
+                "test",
+                "lint",
+                "typecheck",
+                "type check",
+                "compile",
+                "clippy",
+                "build",
+                "check",
+                "fmt",
+            ]
+            .iter()
+            .any(|w| lower.contains(w))
+        {
+            result.kind = "code".into();
+        }
+    }
+    Ok(Some(result))
+}
