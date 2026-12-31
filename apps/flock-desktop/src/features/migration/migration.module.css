@@ -1,0 +1,153 @@
+.summary {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+  gap: var(--space-12);
+  padding: var(--space-16);
+  margin: 0;
+  border-radius: 12px;
+  background: var(--bg-canvas);
+}
+
+.summary dt, .hint {
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+  line-height: 1.55;
+}
+
+.summary dd {
+  font-weight: 600;
+  margin: 3px 0 0;
+}
+
+.actions, .row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
+}
+
+.actions {
+  justify-content: space-between;
+}
+
+.details summary {
+  cursor: pointer;
+  font-weight: 550;
+  padding-block: 6px;
+}
+
+.text {
+  display: block;
+  resize: vertical;
+  font-family: var(--font-mono);
+  width: 100%;
+  padding: var(--space-8);
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+}
+
+.table {
+  width: 100%;
+  table-layout: fixed;
+  border-collapse: collapse;
+  text-align: start;
+  overflow-wrap: anywhere;
+  font-size: var(--text-sm);
+}
+
+.table th, .table td {
+  text-align: start;
+  padding: 8px 4px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.table thead, .table tr[data-selected="true"] {
+  background: var(--bg-canvas);
+}
+
+.table :is(th, td):last-child {
+  text-align: center;
+}
+
+.paths, .mapping {
+  display: grid;
+  gap: var(--space-8);
+}
+
+.issue {
+  color: var(--red);
+  font-size: var(--text-sm);
+}
+
+.panel {
+  display: flex;
+  flex-direction: column;
+  padding: clamp(14px, 4vw, 24px);
+  gap: var(--space-16);
+  line-height: 1.5;
+}
+
+.panel p, .panel h2 {
+  margin: 0;
+}
+
+.panel h2 {
+  font-weight: 650;
+  font-size: var(--text-lg);
+}
+
+.panel input[type="checkbox"] {
+  accent-color: var(--accent-primary);
+  width: 16px;
+  height: 16px;
+  cursor: pointer;
+}
+
+.file {
+  display: grid;
+  gap: var(--space-8);
+  padding: var(--space-16);
+  border: 1px dashed var(--border-subtle);
+  border-radius: 12px;
+  background: var(--bg-canvas);
+  font-weight: 550;
+}
+
+.file input {
+  max-width: 100%;
+  font-weight: normal;
+  font-size: var(--text-sm);
+}
+
+.file input::file-selector-button {
+  cursor: pointer;
+  color: var(--text-primary);
+  border-radius: 6px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  margin-right: 10px;
+  padding: 6px 10px;
+}
+
+.dialog {
+  position: fixed;
+  inset: 0;
+  margin: auto;
+  padding: 0;
+  width: min(640px, calc(100vw - 32px));
+  max-height: calc(100vh - 48px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  color: var(--text-primary);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-card);
+  box-shadow: var(--shadow-sm);
+}
+
+.dialog::backdrop {
+  background: rgb(0 0 0 / 48%);
+}
