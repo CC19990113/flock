@@ -62,6 +62,8 @@ interface MemoryFeedProps {
   errorMsg: string | null;
   continuationError: string | null;
   onRetry: () => void;
+  onReindex?: () => void;
+  indexBusy?: boolean;
   onRetryNode: (error: SessionGraphRemoteError) => void;
   searching: boolean;
   loadingMoreResults: boolean;
@@ -117,6 +119,8 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
   errorMsg,
   continuationError,
   onRetry,
+  onReindex,
+  indexBusy,
   onRetryNode,
   searching,
   loadingMoreResults,
@@ -191,7 +195,7 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
       )}
       {ready && continuationError && (
         <div
-          className="rounded-lg bg-destructive/12 px-3 py-2 text-xs text-destructive dark:bg-destructive/18 dark:text-red-200"
+          className="rounded-lg bg-destructive/12 px-3 py-2 text-xs wrap-anywhere text-destructive dark:bg-destructive/18 dark:text-red-200"
           role="alert"
         >
           {continuationError}
@@ -217,7 +221,7 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
         </div>
       ) : errorMsg ? (
         <div
-          className="m-auto flex max-w-md flex-col items-center gap-3 rounded-xl bg-secondary/40 p-7 text-center"
+          className="m-auto flex w-full min-w-0 max-w-md flex-col items-center gap-3 rounded-xl bg-secondary/40 p-7 text-center"
           role="alert"
         >
           <div className="inline-flex size-11 items-center justify-center rounded-xl bg-destructive/12 text-destructive dark:bg-destructive/20 dark:text-red-300">
@@ -226,7 +230,7 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
           <div className="text-sm font-semibold text-foreground">
             {resolvedLocale === "zh-CN" ? "无法加载记忆" : "Unable to load memory"}
           </div>
-          <div className="w-full rounded-lg bg-destructive/10 px-3 py-2 text-xs text-destructive dark:bg-destructive/18 dark:text-red-200">
+          <div className="w-full rounded-lg bg-destructive/10 px-3 py-2 text-xs wrap-anywhere text-destructive dark:bg-destructive/18 dark:text-red-200">
             {errorMsg}
           </div>
           <Button type="button" variant="outline" size="sm" onClick={onRetry}>
@@ -247,10 +251,20 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
             <Brain size={24} />
           </div>
           <div className="text-sm font-semibold text-foreground">
-            {t.sessiongraph.emptyPromptTitle}
+            {status.needsRebuild ? t.sessiongraph.rebuildRequired : t.sessiongraph.emptyPromptTitle}
           </div>
-          <p className="text-xs text-muted-foreground">{t.sessiongraph.statsNotIndexed}</p>
-          {onOpenWizard && (
+          <p className="text-xs text-muted-foreground">
+            {status.needsRebuild
+              ? (onReindex ? t.sessiongraph.rebuildHint : t.sessiongraph.rebuildRemoteHint)
+              : t.sessiongraph.statsNotIndexed}
+          </p>
+          {status.needsRebuild && onReindex && (
+            <Button type="button" disabled={indexBusy} onClick={onReindex}>
+              <RefreshCw size={14} aria-hidden />
+              {indexBusy ? t.sessiongraph.reindexing : t.sessiongraph.reindexBtn}
+            </Button>
+          )}
+          {onOpenWizard && (!status.needsRebuild || onReindex) && (
             <Button type="button" disabled={!online} onClick={onOpenWizard}>
               <SlidersHorizontal size={14} />
               <span>{t.sessiongraph.notIndexedCta}</span>

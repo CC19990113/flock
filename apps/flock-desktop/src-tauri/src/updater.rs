@@ -4210,6 +4210,24 @@ function Get-AuthenticodeSignature {
     }
 
     #[test]
+    fn windows_nsis_refreshes_shortcut_icons_after_success_in_all_modes() {
+        let template = include_str!("../nsis/installer.nsi").replace("\r\n", "\n");
+        let success = template
+            .split_once("Function .onInstSuccess\n")
+            .unwrap()
+            .1
+            .split_once("FunctionEnd")
+            .unwrap()
+            .0;
+        // The interactive desktop shortcut runs on the finish page, after PostInstall.
+        // Keep the notification outside the passive/silent restart conditional.
+        let unconditional = success.split_once("${If}").unwrap().0;
+        let refresh = "!insertmacro UPDATEFILEASSOC";
+        assert!(unconditional.lines().any(|line| line.trim() == refresh));
+        assert_eq!(template.matches(refresh).count(), 1);
+    }
+
+    #[test]
     fn windows_nsis_overwrite_checks_running_app_before_hooks() {
         let mut config: serde_json::Value =
             serde_json::from_str(include_str!("../tauri.windows.bundle.conf.json")).unwrap();

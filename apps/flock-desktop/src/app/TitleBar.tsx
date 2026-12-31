@@ -55,7 +55,6 @@ export function TitleBar({
     handleOpenWizard,
     handleTogglePause,
     togglingPause,
-    pendingDeliveriesCount,
   } = model;
 
   const foreground = useForeground();
@@ -203,7 +202,7 @@ export function TitleBar({
           </Tooltip>
         )}
 
-        {pendingDeliveriesCount > 0 && <Queue model={model} />}
+        <Queue model={model} />
 
         {onOpenCommand && (
           <Tooltip>

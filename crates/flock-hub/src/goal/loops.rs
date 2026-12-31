@@ -133,7 +133,16 @@ pub(super) fn accept_report(
             "continue requires a nonempty handoff".into(),
         ));
     }
-    req.question = None;
+    req.question = if req.status == GoalTaskStatus::NeedsInput {
+        Some(req.question.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            .map(|s| truncate_utf8_head(s, MAX_TEXT_FIELD_BYTES))
+            .or_else(|| req.summary.clone())
+            .ok_or_else(|| FlockError::InvalidRequest(
+                "question cannot be empty when reporting needs_input".into(),
+            ))?)
+    } else {
+        None
+    };
     req.from_peer = None;
     if run.phase != GoalLoopPhase::Executing {
         if run.report.as_ref() == Some(&req) {
@@ -218,7 +227,9 @@ pub(super) fn stop_reason(goal: &Goal, run: &GoalLoopState) -> Option<&'static s
 }
 
 fn stop_message(run: &GoalLoopState, reason: &str) -> String {
-    if reason.ends_with("stop_file") {
+    if reason == "shutdown_unconfirmed" {
+        "Worker exit unconfirmed. Waiting with workspace lock held.".into()
+    } else if reason.ends_with("stop_file") {
         format!(
             "{reason} ({})",
             truncate_utf8_head(run.config.stop_file.as_deref().unwrap_or(""), 240)
@@ -275,43 +286,75 @@ async fn sweep_task(state: &Arc<HubState>, task: &GoalTask) -> Result<()> {
     let mut reason = stop_reason(&detail.goal, run);
     if reason.is_none() && run.phase == GoalLoopPhase::Settling {
         let elapsed = now_unix_ms().saturating_sub(run.reported_at.unwrap_or_default());
-        if elapsed < 10_000 {
-            return Ok(());
-        }
+        // A report is not an exit receipt. The worker may still be flushing
+        // its handoff, and cancelling it can destroy the only exit signal.
         if elapsed < 15_000 {
-            // Do not abort the CLI future. Its return is the only reliable exit receipt.
-            // A successful cancel request by itself never advances a round.
-            let _permit = state.hub_inbox.goal_operations.enter(&task.id).await;
-            if let Some(sid) = concrete(task.worker_session_id.as_deref())
-                && let Some(peer) = state.store.resolve_peer(&task.assignee_peer)?
-                && matches!(peer.endpoint, PeerEndpoint::Local)
-                && let Some(adapter) = state.runtime_adapter(peer.harness_kind)
-                && state.store.get_goal_task(&task.id)?.is_some_and(|t| {
-                    t.status == GoalTaskStatus::Running
-                        && t.attempt == task.attempt
-                        && t.loop_state == task.loop_state
-                })
-            {
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(2),
-                    adapter.cancel_session(&peer, sid),
-                )
-                .await;
-            }
             return Ok(());
         }
         reason = Some("shutdown_unconfirmed");
     }
     let Some(reason) = reason else { return Ok(()) };
     let msg = stop_message(run, reason);
+    // Serialize with the actual exit. A timeout must neither abort a dispatch
+    // nor release its lock, even if there is no delivery binding yet.
+    let _permit = state.hub_inbox.goal_operations.enter(&task.id).await;
     if let Some(detail) = state
         .store
         .interrupt_loop(task, reason, &msg, now_unix_ms())?
     {
-        let _ = stop_and_release_task(state, task, None).await?;
         emit_goal_attention(state, &detail, Some(task), "needs_review", &msg).await;
     }
     Ok(())
+}
+
+// Only a witnessed exit can reopen a timed-out receipt. Other stop reasons
+// remain terminal, even if a stop file has since been removed.
+pub(super) fn confirmed_exit(state: &HubState, task: &GoalTask) -> Result<Option<GoalTask>> {
+    let Some(run) = &task.loop_state else { return Ok(None) };
+    // Duplicate worker exits say nothing about a verifier that started later.
+    if matches!(run.phase, GoalLoopPhase::Verifying | GoalLoopPhase::AwaitingWorker)
+        || run.stop_reason.as_deref() == Some("verification_interrupted")
+    {
+        return Ok(None);
+    }
+    if task.status == GoalTaskStatus::Running {
+        return Ok(Some(task.clone()));
+    }
+    if state.store.find_held_lock_by_task(&task.id)?.is_none() {
+        return Ok(None);
+    }
+    if task.status == GoalTaskStatus::NeedsReview
+        && run.stop_reason.as_deref() == Some("shutdown_unconfirmed")
+    {
+        let detail = state.store.confirm_loop_exit(task, now_unix_ms())?;
+        state.broadcast_ui(WsUiEvent::GoalUpdated(detail.clone()));
+        return Ok(detail.tasks.into_iter().find(|t| t.id == task.id));
+    }
+    state.store.release_stopped_task_locks(std::slice::from_ref(task))?;
+    state.goal_notify.notify_one();
+    Ok(None)
+}
+
+// A blocked remote receipt can only re-enter the normal packet handler via
+// the matching Exited packet. Replayed reports and early results stay inert.
+pub(super) fn resume_remote_exit(
+    state: &HubState,
+    task: &GoalTask,
+    status: GoalTaskStatus,
+    data: Option<&str>,
+) -> Result<Option<GoalTask>> {
+    let Some(run) = &task.loop_state else { return Ok(None) };
+    if run.stop_reason.as_deref() != Some("shutdown_unconfirmed")
+        || !run.report.as_ref().is_some_and(|report| report.status == status)
+        || !data.filter(|s| s.len() <= 512 * 1024)
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+            .is_some_and(|packet| packet == serde_json::json!({"phase":"exited"}))
+        || !state.store.resolve_peer(&task.assignee_peer)?
+            .is_some_and(|peer| matches!(peer.endpoint, PeerEndpoint::Remote { .. }))
+    {
+        return Ok(None);
+    }
+    confirmed_exit(state, task)
 }
 
 // Called only on the observed turn's exit, under the per-task completion permit.
@@ -377,7 +420,10 @@ pub(super) async fn finish_turn(
     } else if requested == Some(GoalTaskStatus::Continue) {
         completed = true;
     } else if requested != Some(GoalTaskStatus::Done) {
-        reason = Some("missing_report");
+        // Input and failure receipts end the attempt without spending a round.
+        if !matches!(requested, Some(GoalTaskStatus::NeedsInput | GoalTaskStatus::Failed)) {
+            reason = Some("missing_report");
+        }
     } else if let Some(cmd) = task.verify_cmd.as_deref() {
         let result = if remote && !projected {
             remote_result
@@ -487,6 +533,11 @@ pub(super) async fn finish_turn(
             );
         }
         GoalTaskStatus::Done => after_task_done(state, &detail, updated).await,
+        GoalTaskStatus::NeedsInput | GoalTaskStatus::Failed => {
+            let message = updated.question.as_deref().or(updated.summary.as_deref())
+                .unwrap_or("Worker reported failure");
+            emit_goal_attention(state, &detail, Some(updated), updated.status.as_str(), message).await;
+        }
         _ => {
             emit_goal_attention(
                 state,

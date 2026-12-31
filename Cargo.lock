@@ -1399,6 +1399,7 @@ dependencies = [
  "flock-sessiongraph",
  "flock-store",
  "flock-sync",
+ "flock-worktree",
  "futures-util",
  "rcgen",
  "reqwest 0.12.28",

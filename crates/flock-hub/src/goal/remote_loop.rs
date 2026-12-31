@@ -142,6 +142,20 @@ pub(crate) async fn report(
     Ok(())
 }
 
+// These are the terminal errors sent instead of a final loop result.
+// Keep their wire values stable. Generic turn notifications may be replayed.
+const WORKSPACE_UNAVAILABLE: &str = "worker workspace unavailable";
+const VERIFY_DISABLED: &str = "remote verification disabled";
+const PROJECTION_UNAVAILABLE: &str = "worker projection unavailable";
+const EXIT_DELIVERY_FAILED: &str = "worker exit delivery failed";
+
+pub(super) fn is_terminal_failure(error: &str) -> bool {
+    matches!(
+        error,
+        WORKSPACE_UNAVAILABLE | VERIFY_DISABLED | PROJECTION_UNAVAILABLE | EXIT_DELIVERY_FAILED
+    )
+}
+
 // No candidate can be promoted on these paths. Release the local writer even
 // if the origin is offline. A turn failure is valid after a report was accepted.
 async fn finish_without_candidate(
@@ -197,12 +211,12 @@ pub(crate) async fn finish(
     };
     let Some(ws) = inbound.workspace_path.as_deref().filter(|p| std::path::Path::new(p).is_dir())
     else {
-        return finish_without_candidate(state, inbound, sid, Some("worker workspace unavailable"))
+        return finish_without_candidate(state, inbound, sid, Some(WORKSPACE_UNAVAILABLE))
             .await;
     };
     let verify = inbound.verify_cmd.as_deref().filter(|_| req.status == GoalTaskStatus::Done);
     if verify.is_some() && !state.federation.config_snapshot().await.allow_remote_verify_cmd {
-        return finish_without_candidate(state, inbound, sid, Some("remote verification disabled"))
+        return finish_without_candidate(state, inbound, sid, Some(VERIFY_DISABLED))
             .await;
     }
 
@@ -212,11 +226,11 @@ pub(crate) async fn finish(
         .store
         .hold_loop_projection_for_ack(&inbound.task_id, now_unix_ms())
     {
-        finish_without_candidate(state, inbound, sid, Some("worker projection unavailable")).await?;
+        finish_without_candidate(state, inbound, sid, Some(PROJECTION_UNAVAILABLE)).await?;
         return Err(error);
     }
     if let Err(error) = send(state, inbound, req.status, sid, Packet::Exited).await {
-        finish_without_candidate(state, inbound, sid, Some("worker exit delivery failed")).await?;
+        finish_without_candidate(state, inbound, sid, Some(EXIT_DELIVERY_FAILED)).await?;
         return Err(error);
     }
     let verification = match verify {

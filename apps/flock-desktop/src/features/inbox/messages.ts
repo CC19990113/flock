@@ -1,0 +1,31 @@
+export const inboxMessages = {
+  en: {
+    stale: "Some items may be out of date.",
+    title: "Inbox", refresh: "Refresh", empty: "Nothing needs your attention.",
+    approval: "Approval", input: "Needs input", confirmation: "Review", failure: "Failed",
+    goal: "Open goal", room: "Open room", message: "Open message",
+    roomAction: "Approve once", deny: "Deny", plan: "Approve plan", review: "Approve task",
+    retry: "Retry task", answer: "Send answer", draft: "Your answer", pending: "Submitting…",
+    busy: "Another action is in progress. Try again shortly.",
+    changed: "This request has changed. Refresh and review it again.",
+    invalid: "Check your response.", submitted: "Submitted. Waiting for the updated status.",
+    failed: "Could not confirm the update. Check the source before retrying.",
+    unconfirmed: "Unexpected response. Check the source before taking further action.",
+    details: "View details", close: "Hide details", readOnly: "Read only",
+  },
+  "zh-CN": {
+    stale: "部分待办可能已过期，请刷新后核对。",
+    title: "待办", refresh: "刷新", empty: "暂无待处理事项",
+    approval: "审批", input: "需输入", confirmation: "待确认", failure: "失败",
+    goal: "打开目标", room: "打开房间", message: "定位消息",
+    roomAction: "仅本次批准", deny: "拒绝", plan: "批准计划", review: "批准任务",
+    retry: "重试任务", answer: "提交回答", draft: "你的回答", pending: "正在提交…",
+    busy: "另一项操作正在进行，请稍后重试。",
+    changed: "请求状态已变化，请刷新后重新核对。",
+    invalid: "请检查回答内容。", submitted: "已提交，等待状态更新。",
+    failed: "未能确认写回结果，请核对来源后再试。",
+    unconfirmed: "回执不一致，请先核对来源。",
+    details: "查看详情", close: "收起详情", readOnly: "只读",
+  },
+};
+export type InboxLocale = keyof typeof inboxMessages;

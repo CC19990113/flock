@@ -13,6 +13,7 @@ import {
   CalendarClock,
   Check,
   Compass,
+  FolderGit2,
   Globe,
   Monitor,
   Moon,
@@ -33,7 +34,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import flockLogoUrl from "../assets/flock-logo.png";
-import { formatUptime } from "../api";
+import { api, formatUptime } from "../api";
 import { fmt } from "../i18n";
 import { cn } from "@/lib/utils";
 import { Button as HeroButton } from "@heroui/react";
@@ -54,6 +55,7 @@ import {
 } from "../preferences";
 import { routes, type ShellProps } from "./routes";
 import { ModulesPage } from "../features/modules";
+import { ProjectsPage } from "../features/projects/ProjectsPage";
 import type { Controller } from "./controller";
 import type { NavTab } from "../contracts/desktop";
 
@@ -66,6 +68,7 @@ export type SettingsGroupId =
 export type SettingsSectionId =
   | "general"
   | "appearance"
+  | "projects"
   | "goals"
   | "schedules"
   | "sessiongraph"
@@ -129,6 +132,17 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionMeta[] = [
       "comfortable", "motion", "animation", "color", "midnight", "cloud", "css", "json", "custom styles", "自定义样式",
       "外观", "主题", "深色", "浅色", "跟随系统", "密度", "紧凑", "舒适", "动效",
     ],
+  },
+  {
+    id: "projects",
+    group: "workspace",
+    icon: FolderGit2,
+    label: { "zh-CN": "项目中心", en: "Projects" },
+    description: {
+      "zh-CN": "按仓库查看工作树、协作会话与任务进度。",
+      en: "Review worktrees, sessions, and task progress by repository.",
+    },
+    keywords: ["projects", "repository", "worktrees", "branches", "PR", "项目", "仓库", "工作树", "分支"],
   },
   {
     id: "goals",
@@ -1178,6 +1192,20 @@ export function SettingsCenter({
               </div>
             </div>
             <div className="relative flex min-h-0 flex-1 flex-col overflow-auto">
+              {activeMeta.id === "projects" && (
+                <ProjectsPage
+                  locale={resolvedLocale}
+                  online={model.online}
+                  sleeping={model.sleeping}
+                  failedReads={model.failedReads}
+                  rooms={model.rooms}
+                  goals={model.goals}
+                  peers={model.peers}
+                  sessions={model.sessions}
+                  listWorktrees={api.listWorktrees}
+                  refreshAll={model.refreshAll}
+                />
+              )}
               {RoutePage && <RoutePage model={model} />}
             </div>
           </div>
