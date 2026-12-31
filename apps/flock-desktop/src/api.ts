@@ -642,6 +642,9 @@ export const api = {
   githubRead: (body: Parameters<PullApi["githubRead"]>[0], signal: AbortSignal) =>
     request<Awaited<ReturnType<PullApi["githubRead"]>>>("/api/v1/github/read", {
       method: "POST", body: JSON.stringify(body), signal,
+    }).catch(error => {
+      if (error instanceof ApiError && error.status === 400) return {error: "invalid"};
+      throw error;
     }),
   githubReminders: (signal: AbortSignal) =>
     request<{ items: PullReminder[] }>("/api/v1/github/reminders?passive=1", { signal }),

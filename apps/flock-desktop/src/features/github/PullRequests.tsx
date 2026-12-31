@@ -59,7 +59,9 @@ export function PullRequests({ project, locale, stale, api, target }: ProjectCon
   const [busy, setBusy] = useState(false);
   const [unavailable, setUnavailable] = useState(false);
   const active = useRef<AbortController | null>(null);
-  const mapped = !!board.repo && repo.trim().toLowerCase() === board.repo.toLowerCase();
+  const repoInput = repo.trim();
+  const repoName = repoInput.match(/^https:\/\/github\.com\/([^/]+\/[^/]+)\/?$/i)?.[1] ?? repoInput;
+  const mapped = !!board.repo && repoName.toLowerCase() === board.repo.toLowerCase();
   const selected = /^[1-9]\d{0,9}$/.test(number) && Number(number) <= 2147483647 ? Number(number) : undefined;
   const row = board.rows.find(r => r.number === selected);
 
@@ -128,18 +130,18 @@ export function PullRequests({ project, locale, stale, api, target }: ProjectCon
     setBusy(true);
     setError("");
     try {
-      const data = await api.githubRead({root, repo: repo.trim(), number: pr}, controller.signal);
+      const data = await api.githubRead({root, repo: repoName, number: pr}, controller.signal);
       if (controller.signal.aborted) return;
       if ("rows" in data) {
         setUnavailable(false);
-        if (pr && data.repo?.toLowerCase() !== repo.trim().toLowerCase()) {
+        if (pr && data.repo?.toLowerCase() !== repoName.toLowerCase()) {
           setBoard(data);
           setNumber("");
           setError("remapped");
           return;
         }
         setBoard(prev => pr && prev.repo === data.repo ? {...data, open: prev.open, partial: prev.partial} : data);
-        if (data.repo !== repo.trim()) setRepo(data.repo ?? "");
+        if (data.repo !== repoInput) setRepo(data.repo ?? "");
       }
       setError(data.error ?? "");
       pullUpdates.dispatchEvent(new Event("refresh"));
