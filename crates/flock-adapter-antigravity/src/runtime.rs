@@ -3057,7 +3057,7 @@ fn resolve_dispatch_cwd(req: &AdapterDispatchRequest) -> Option<String> {
 }
 
 fn format_reply_instructions(room_id: &str, reply_to: &str, from_peer: &str) -> String {
-    if from_peer.eq_ignore_ascii_case("human") || from_peer.starts_with("remote:") {
+    if flock_core::room_reply_target(from_peer) == "human" {
         format!(
             "[Flock reply instructions: You MUST post your final answer back to room {room_id} by calling flock_send with room_id=\"{room_id}\", reply_to=\"{reply_to}\", from_peer=\"antigravity\", from_session=\"<your conversationId>\", and targets=[{{\"peer_id\": \"human\"}}]. Plain chat output alone may not reach remote callers.]"
         )
@@ -3250,6 +3250,16 @@ mod prompt_tests {
         assert!(prompt.contains("flock_send"));
         assert!(prompt.contains(r#"reply_to="msg-42""#));
         assert!(prompt.contains(r#"targets=[{"peer_id": "human"}]"#));
+    }
+
+    #[test]
+    fn federated_human_reply_uses_room_target_in_prompt_and_hook() {
+        let msg = mk_msg("msg-1", "room-1", "desktop-2:human", "ping");
+        let prompt = format_dispatch_prompt(&mk_req(msg.clone()));
+        let hook = format_hook_continue_reason(&[msg]);
+        for text in [prompt, hook] {
+            assert!(text.contains(r#"targets=[{"peer_id": "human"}]"#));
+        }
     }
 
     #[test]

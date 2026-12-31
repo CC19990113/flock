@@ -408,6 +408,22 @@ pub fn normalize_peer_alias(raw: &str) -> Option<String> {
     }
 }
 
+/// Translate a sender label into a target for an in-room reply. Federation
+/// mirrors replies to humans via the room link. Named agents remain addressable.
+pub fn room_reply_target(sender: &str) -> &str {
+    let label = sender.trim();
+    if label.eq_ignore_ascii_case("human")
+        || label.split_once(':').is_some_and(|(hub, peer)| {
+            hub.eq_ignore_ascii_case("remote")
+                || (!hub.is_empty() && peer.eq_ignore_ascii_case("human"))
+        })
+    {
+        "human"
+    } else {
+        sender
+    }
+}
+
 /// Normalizes and validates a peer's alias list against reserved words and existing peers.
 pub fn validate_peer_aliases(
     peer_id: &str,
@@ -2099,6 +2115,26 @@ pub struct ResolveRoomApprovalRequest {
 mod tests {
     use super::*;
     use crate::wire::{RoomDeletedPayload, SessionsBatchPayload, UpdateRoomRequest, WsUiEvent};
+
+    #[test]
+    fn room_reply_target_preserves_addressable_peers() {
+        for sender in [
+            "human",
+            "desktop-2:human",
+            " Desktop-2:HUMAN ",
+            "remote:hub:agent",
+        ] {
+            assert_eq!(room_reply_target(sender), "human");
+        }
+        for sender in [
+            "agent",
+            "desktop-2:agent",
+            "desktop-2:human-helper",
+            ":human",
+        ] {
+            assert_eq!(room_reply_target(sender), sender);
+        }
+    }
 
     #[test]
     fn room_approval_serde_roundtrip() {

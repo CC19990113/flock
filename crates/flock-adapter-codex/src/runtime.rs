@@ -1167,16 +1167,7 @@ fn format_dispatch_prompt(req: &AdapterDispatchRequest) -> String {
             }
         }
         if index + 1 == req.messages.len() {
-            let reply_peer = if m.from_peer.eq_ignore_ascii_case("human")
-                || m.from_peer
-                    .trim()
-                    .to_ascii_lowercase()
-                    .starts_with("remote:")
-            {
-                "human"
-            } else {
-                m.from_peer.as_str()
-            };
+            let reply_peer = flock_core::room_reply_target(&m.from_peer);
             let session_hint = from_session
                 .map(|sid| {
                     format!(
@@ -1272,11 +1263,10 @@ fn apply_session_filter(sessions: &mut Vec<SessionRef>, filter: &SessionFilter) 
 mod tests {
     use super::*;
 
-    #[test]
-    fn dispatch_prompt_includes_reply_routing_instructions() {
+    fn prompt_for_sender(sender: &str, session: Option<&str>) -> String {
         let store = FlockStore::open_in_memory().unwrap();
         let peer = store.get_peer(CHATGPT_PEER_ID).unwrap().unwrap();
-        let prompt = format_dispatch_prompt(&AdapterDispatchRequest {
+        format_dispatch_prompt(&AdapterDispatchRequest {
             peer,
             room_id: "room-1".to_string(),
             session_key: "target".to_string(),
@@ -1287,8 +1277,8 @@ mod tests {
             messages: vec![ChatMessage {
                 id: "msg-1".to_string(),
                 room_id: "room-1".to_string(),
-                from_peer: "antigravity".to_string(),
-                from_session: Some("sender-sid".to_string()),
+                from_peer: sender.to_string(),
+                from_session: session.map(str::to_string),
                 content: "request".to_string(),
                 reply_to: None,
                 hop_count: 1,
@@ -1300,8 +1290,22 @@ mod tests {
             is_new_session: false,
             timeout_secs: None,
             model: None,
-        });
+        })
+    }
 
+    #[test]
+    fn dispatch_prompt_routes_federated_human_to_room_without_losing_sender() {
+        let prompt = prompt_for_sender("desktop-2:human", None);
+        assert!(prompt.contains("From desktop-2:human (msg_id=msg-1):"));
+        assert!(
+            prompt
+                .contains(r#"room_id="room-1", reply_to="msg-1", targets=[{"peer_id": "human"}]"#)
+        );
+    }
+
+    #[test]
+    fn dispatch_prompt_includes_reply_routing_instructions() {
+        let prompt = prompt_for_sender("antigravity", Some("sender-sid"));
         assert!(prompt.contains("From antigravity (session=sender-sid, msg_id=msg-1):"));
         assert!(prompt.contains("room_id=\"room-1\""));
         assert!(prompt.contains("reply_to=\"msg-1\""));
