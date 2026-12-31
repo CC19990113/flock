@@ -116,6 +116,8 @@ impl Drop for SessionListInflightGuard<'_> {
     }
 }
 
+pub type ActiveRoomPeerSessions = Arc<Mutex<HashMap<(String, String), String>>>;
+
 pub struct HubState {
     pub store: FlockStore,
     // Keep room binding, collection and mutations serialized within this Hub.
@@ -135,7 +137,7 @@ pub struct HubState {
     pub schedule_notify: Arc<Notify>,
     pub(crate) schedule_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub active_goal_dispatches: std::sync::Mutex<HashMap<String, ActiveGoalDispatch>>,
-    pub active_room_peer_sessions: std::sync::Mutex<HashMap<(String, String), String>>,
+    pub active_room_peer_sessions: ActiveRoomPeerSessions,
     pub gui_turn_settle_ms: AtomicU64,
     pub hub_inbox: Arc<HubInbox>,
     pub harness_manager: Arc<dyn HarnessManager>,
@@ -847,7 +849,7 @@ impl HubState {
             schedule_notify: Arc::new(Notify::new()),
             schedule_locks: Mutex::new(HashMap::new()),
             active_goal_dispatches: std::sync::Mutex::new(HashMap::new()),
-            active_room_peer_sessions: std::sync::Mutex::new(HashMap::new()),
+            active_room_peer_sessions: Arc::clone(&hub_inbox.active_room_peer_sessions),
             gui_turn_settle_ms: AtomicU64::new(gui_turn_settle_ms),
             hub_inbox,
             harness_manager,

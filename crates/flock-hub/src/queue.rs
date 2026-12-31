@@ -607,8 +607,13 @@ async fn validate_and_enqueue_inner(
         }
 
         if let SessionStrategy::Existing { session_id, .. } = &target.session_strategy {
-            let rooms =
-                other_active_rooms_for_session(state, &room.id, &canonical_target_id, session_id)?;
+            let rooms = other_active_rooms_for_session(
+                &state.store,
+                &state.active_room_peer_sessions,
+                &room.id,
+                &canonical_target_id,
+                session_id,
+            )?;
             if !rooms.is_empty() {
                 routing_hints.push(format!(
                     "Explicit cross-room reuse for peer '{canonical_target_id}' and session '{session_id}'. Already bound to active room(s) {}. These rooms will share session context.",
@@ -1197,30 +1202,15 @@ fn sanitize_sender_session(
 }
 
 fn other_active_rooms_for_session(
-    state: &HubState,
+    store: &flock_store::FlockStore,
+    active_sessions: &crate::state::ActiveRoomPeerSessions,
     room_id: &str,
     peer_id: &str,
     session_id: &str,
 ) -> Result<Vec<String>> {
-    let mut rooms = state
-        .store
-        .other_active_rooms_for_session(room_id, peer_id, session_id)?;
-    rooms.extend(other_live_rooms_for_session(
-        state, room_id, peer_id, session_id,
-    )?);
-    rooms.sort();
-    rooms.dedup();
-    Ok(rooms)
-}
-
-pub(crate) fn other_live_rooms_for_session(
-    state: &HubState,
-    room_id: &str,
-    peer_id: &str,
-    session_id: &str,
-) -> Result<Vec<String>> {
-    let active: Vec<_> = state
-        .active_room_peer_sessions
+    let mut rooms = store.other_active_rooms_for_session(room_id, peer_id, session_id)?;
+    // A streaming session may be active before the adapter persists its delivery.
+    let active: Vec<_> = active_sessions
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
@@ -1229,19 +1219,36 @@ pub(crate) fn other_live_rooms_for_session(
         })
         .map(|((room, _), _)| room.clone())
         .collect();
-    let mut rooms = Vec::new();
     for id in active {
-        if state.store.get_room(&id)?.is_some_and(|r| !r.archived) {
+        if store.get_room(&id)?.is_some_and(|r| !r.archived) {
             rooms.push(id);
         }
     }
+    rooms.sort();
+    rooms.dedup();
     Ok(rooms)
 }
 
 fn auto_candidate_is_available(state: &HubState, room_id: &str, peer_id: &str, sid: &str) -> bool {
+    auto_session_is_available(
+        &state.store,
+        &state.active_room_peer_sessions,
+        room_id,
+        peer_id,
+        sid,
+    )
+}
+
+pub(crate) fn auto_session_is_available(
+    store: &flock_store::FlockStore,
+    active_sessions: &crate::state::ActiveRoomPeerSessions,
+    room_id: &str,
+    peer_id: &str,
+    sid: &str,
+) -> bool {
     !sid.trim().is_empty()
         && !is_new_session_key(sid)
-        && other_active_rooms_for_session(state, room_id, peer_id, sid)
+        && other_active_rooms_for_session(store, active_sessions, room_id, peer_id, sid)
             .is_ok_and(|rooms| rooms.is_empty())
 }
 
