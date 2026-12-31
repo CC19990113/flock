@@ -149,7 +149,7 @@ describe("buildRoomFlowGraph (cyclic session-collapsed)", () => {
     expect(bNodes.every((n) => n.peerSessionCount === 2)).toBe(true);
   });
 
-  it("renders user sketch topology (a <-> b, a -> d -> c, a <-> c) cleanly with no overlaps", () => {
+  it("renders user sketch topology (a <-> b, a -> d -> c, a <-> c) left-to-right with no overlaps", () => {
     const items = [
       msgItem("a1", "agent-a", "Ask B", 10, { from_session: "sa" }),
       msgItem("b1", "agent-b", "Reply from B", 20, { from_session: "sb", reply_to: "a1" }),
@@ -170,15 +170,16 @@ describe("buildRoomFlowGraph (cyclic session-collapsed)", () => {
     const nodeD = graph.nodes.find((n) => n.rawPeerId === "agent-d")!;
     const nodeC = graph.nodes.find((n) => n.rawPeerId === "agent-c")!;
 
-    // a sits at top rank 0; b, d, c sit on rank 1 with d left of c
+    // A starts on the left. B, D and C stack to the right, with D above C.
     expect(nodeA.rank).toBe(0);
     expect(nodeB.rank).toBe(1);
     expect(nodeD.rank).toBe(1);
     expect(nodeC.rank).toBe(1);
-    expect(nodeA.y).toBeLessThan(nodeB.y);
-    expect(nodeB.y).toBe(nodeD.y);
-    expect(nodeD.y).toBe(nodeC.y);
-    expect(nodeD.x).toBeLessThan(nodeC.x);
+    expect(nodeA.x).toBeLessThan(nodeB.x);
+    expect(nodeB.x).toBe(nodeD.x);
+    expect(nodeB.y).toBeLessThan(nodeD.y);
+    expect(nodeD.x).toBe(nodeC.x);
+    expect(nodeD.y).toBeLessThan(nodeC.y);
 
     // Bidirectional opposing arrows: a<->b and a<->c
     const aIdx = graph.nodes.indexOf(nodeA);
@@ -210,6 +211,60 @@ describe("buildRoomFlowGraph (cyclic session-collapsed)", () => {
     expect(trace.downstream.size).toBeGreaterThan(0);
     expect(trace.upstream.has(aIdx)).toBe(false);
     expect(trace.downstream.has(aIdx)).toBe(false);
+  });
+
+  it("marks chronology-only links as inferred and keeps explicit replies recorded", () => {
+    const items = [
+      msgItem("a1", "agent-a", "Start", 10, { from_session: "sa" }),
+      msgItem("b1", "agent-b", "Reply", 20, { from_session: "sb", reply_to: "a1" }),
+      msgItem("c1", "agent-c", "Next speaker without reply id", 30, { from_session: "sc" }),
+    ];
+    const graph = buildRoomFlowGraph(items, [], peers, labels, "You");
+    expect(graph.edges.find((edge) => edge.from === 0 && edge.to === 1)?.inferred).toBe(false);
+    expect(graph.edges.find((edge) => edge.from === 1 && edge.to === 2)?.inferred).toBe(true);
+  });
+
+  it("treats a matching delivery as recorded without a reply ID", () => {
+    const items = [
+      msgItem("a1", "agent-a", "Start", 10),
+      msgItem("b1", "agent-b", "Worked from the delivery", 20),
+    ];
+    const graph = buildRoomFlowGraph(items, [delivery("d1", "a1", "agent-a", "agent-b")], peers, labels, "You");
+    expect(graph.edges).toHaveLength(1);
+    expect(graph.edges[0]).toMatchObject({ from: 0, to: 1, inferred: false, count: 1 });
+  });
+
+  it("routes a reply that skips a column outside the cards", () => {
+    const items = [
+      msgItem("a1", "agent-a", "Start", 10),
+      msgItem("b1", "agent-b", "Forward", 20, { reply_to: "a1" }),
+      msgItem("c1", "agent-c", "Answer", 30, { reply_to: "b1" }),
+      msgItem("a2", "agent-a", "Received", 40, { reply_to: "c1" }),
+    ];
+    const graph = buildRoomFlowGraph(items, [], peers, labels, "You");
+    expect(graph.nodes.map(({ rank }) => rank)).toEqual([0, 1, 2]);
+    const returned = graph.edges.find(({ from, to }) => from === 2 && to === 0)!;
+    const interveningCard = graph.nodes[1];
+    expect(returned.labelY).toBeGreaterThan(0);
+    expect(returned.labelY).toBeLessThan(interveningCard.y);
+    expect(returned.labelX).toBeGreaterThan(interveningCard.x);
+    expect(returned.labelX).toBeLessThan(interveningCard.x + FLOW_NODE_WIDTH);
+  });
+
+  it("keeps inferred turns out of the recorded handoff count", () => {
+    const items = [
+      msgItem("a1", "agent-a", "Start", 10),
+      msgItem("b1", "agent-b", "No recorded reply", 20),
+      msgItem("a2", "agent-a", "Check again", 30),
+      msgItem("b2", "agent-b", "Recorded reply", 40, { reply_to: "a2" }),
+      msgItem("a3", "agent-a", "Another turn", 50),
+      msgItem("b3", "agent-b", "No recorded reply", 60),
+    ];
+    const graph = buildRoomFlowGraph(items, [], peers, labels, "You");
+    expect(graph.edges.find(({ from, to }) => from === 0 && to === 1)).toMatchObject({
+      inferred: false,
+      count: 1,
+    });
   });
 
   it("merges live stream into existing session node and creates delivery targets without replies", () => {

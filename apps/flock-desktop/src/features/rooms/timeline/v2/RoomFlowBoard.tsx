@@ -13,7 +13,9 @@ import {
   CircleCheck,
   CirclePlay,
   Clock,
+  CornerUpRight,
   Database,
+  Flag,
   Maximize,
   Minus,
   Plus,
@@ -51,6 +53,22 @@ export interface RoomFlowBoardProps {
   className?: string;
 }
 
+const CANVAS_GRID = "bg-background bg-[radial-gradient(color-mix(in_oklab,var(--border-strong)_62%,transparent)_0.8px,transparent_1px)] bg-[length:20px_20px]";
+
+const AVATAR_TONES = [
+  "bg-sky-500/12",
+  "bg-violet-500/12",
+  "bg-teal-500/12",
+  "bg-amber-500/12",
+  "bg-rose-500/12",
+];
+
+function avatarTone(id: string): string {
+  let hash = 0;
+  for (const char of id) hash = (Math.imul(hash, 31) + char.codePointAt(0)!) >>> 0;
+  return AVATAR_TONES[hash % AVATAR_TONES.length];
+}
+
 const STATUS_ORDER: readonly FlowNodeStatus[] = [
   "running",
   "delivering",
@@ -67,28 +85,20 @@ const STATUS_ICON = {
   sent: Send,
 } satisfies Record<FlowNodeStatus, typeof CircleCheck>;
 
-const STATUS_PILL_BG: Record<FlowNodeStatus, string> = {
-  running: "bg-primary",
-  delivering: "bg-amber-500",
-  failed: "bg-destructive",
-  completed: "bg-emerald-500",
-  sent: "bg-[#6366f1]",
-};
-
-const STATUS_TINT_CLASS: Record<FlowNodeStatus, string> = {
-  running: "bg-primary/[0.04] ring-1 ring-primary/35",
-  delivering: "bg-amber-500/[0.05] ring-1 ring-amber-500/35",
-  failed: "bg-destructive/[0.05] ring-1 ring-destructive/40",
-  completed: "",
-  sent: "bg-[#6366f1]/[0.04]",
+const STATUS_BORDER: Record<FlowNodeStatus, string> = {
+  running: "border-primary/50",
+  delivering: "border-amber-500/45",
+  failed: "border-destructive/55",
+  completed: "border-emerald-500/40",
+  sent: "border-border/80",
 };
 
 const STATUS_ICON_CLASS: Record<FlowNodeStatus, string> = {
   running: "text-primary",
-  delivering: "text-amber-600 dark:text-amber-400",
+  delivering: "text-amber-700 dark:text-amber-400",
   failed: "text-destructive",
-  completed: "text-emerald-600 dark:text-emerald-400",
-  sent: "text-[#6366f1] dark:text-[#818cf8]",
+  completed: "text-emerald-700 dark:text-emerald-400",
+  sent: "text-primary",
 };
 
 export function RoomFlowBoard({
@@ -115,22 +125,23 @@ export function RoomFlowBoard({
     startY: number;
     scrollLeft: number;
     scrollTop: number;
-    moved: boolean;
   } | null>(null);
-  const didDragRef = useRef(false);
   const initializedRef = useRef(false);
   const cycleCursorRef = useRef<Record<string, number>>({});
 
-  const [hoverIndex, setHoverIndex] = useState<number | null>(null);
+  const [hoverId, setHoverId] = useState<string | null>(null);
+  const [focusId, setFocusId] = useState<string | null>(null);
   const [zoom, setZoom] = useState<number | "fit" | "auto">("auto");
-  const [fit, setFit] = useState(1);
+  const [fit, setFit] = useState<number | null>(null);
 
   const { nodes, order, edges, width, height, counts } = graph;
+  const activeId = hoverId ?? focusId;
+  const activeIndex = activeId === null ? -1 : nodes.findIndex(({ id }) => id === activeId);
   const scale =
     zoom === "auto"
-      ? Math.max(0.58, Math.min(1, fit))
+      ? Math.max(0.7, fit ?? 1)
       : zoom === "fit"
-        ? fit
+        ? (fit ?? 1)
         : zoom;
   const scaleRef = useRef(scale);
   scaleRef.current = scale;
@@ -152,13 +163,6 @@ export function RoomFlowBoard({
         (el.offsetHeight - 24) / height,
       );
       setFit(Math.max(0.35, nextFit));
-      if (!initializedRef.current) {
-        initializedRef.current = true;
-        const effectiveScale = Math.max(0.58, Math.min(1, Math.max(0.35, nextFit)));
-        if (height * effectiveScale > el.clientHeight) {
-          el.scrollTop = Math.max(0, height * effectiveScale - el.clientHeight);
-        }
-      }
     };
     measure();
     if (typeof ResizeObserver === "undefined") return;
@@ -166,6 +170,15 @@ export function RoomFlowBoard({
     ro.observe(el);
     return () => ro.disconnect();
   }, [nodes.length, width, height]);
+
+  // Open at the first visible sender. On a tall graph, keep its card in view.
+  useLayoutEffect(() => {
+    const el = viewportRef.current;
+    const first = nodes[0];
+    if (!el?.clientHeight || !first || fit === null || initializedRef.current) return;
+    initializedRef.current = true;
+    el.scrollTop = Math.max(0, (first.y + FLOW_NODE_HEIGHT / 2) * scale - el.clientHeight / 2);
+  }, [fit, nodes, scale]);
 
   // Cursor-anchored mouse wheel zoom scoped strictly to the Flow Board canvas
   useEffect(() => {
@@ -212,12 +225,12 @@ export function RoomFlowBoard({
   }, [scale]);
 
   const directNeighbors = useMemo(() => {
-    if (hoverIndex === null || !nodes[hoverIndex]) return null;
+    if (activeIndex < 0) return null;
     return {
-      parents: new Set(nodes[hoverIndex].parents),
-      children: new Set(nodes[hoverIndex].children),
+      parents: new Set(nodes[activeIndex].parents),
+      children: new Set(nodes[activeIndex].children),
     };
-  }, [nodes, hoverIndex]);
+  }, [nodes, activeIndex]);
 
   function statusLabel(status: FlowNodeStatus): string {
     switch (status) {
@@ -235,11 +248,11 @@ export function RoomFlowBoard({
   }
 
   function edgeStyle(edge: FlowEdge) {
-    if (hoverIndex !== null) {
-      if (edge.from === hoverIndex) {
+    if (activeIndex >= 0) {
+      if (edge.from === activeIndex) {
         return { stroke: "#8b5cf6", marker: arrowViolet, opacity: 1, width: 2.3 };
       }
-      if (edge.to === hoverIndex) {
+      if (edge.to === activeIndex) {
         return { stroke: "var(--primary)", marker: arrowPrimary, opacity: 1, width: 2.3 };
       }
       return { stroke: "var(--muted-foreground)", marker: arrowDefault, opacity: 0.14, width: 1.4 };
@@ -250,12 +263,17 @@ export function RoomFlowBoard({
     if (edge.active) {
       return { stroke: "var(--primary)", marker: arrowPrimary, opacity: 0.9, width: 1.8 };
     }
-    return { stroke: "var(--muted-foreground)", marker: arrowDefault, opacity: 0.65, width: 1.6 };
+    return {
+      stroke: "var(--muted-foreground)",
+      marker: arrowDefault,
+      opacity: edge.inferred ? 0.52 : 0.78,
+      width: edge.inferred ? 1.4 : 1.8,
+    };
   }
 
   function nodeRelation(idx: number): "active" | "neighbor" | "dim" | "none" {
-    if (!directNeighbors || hoverIndex === null) return "none";
-    if (idx === hoverIndex) return "active";
+    if (!directNeighbors || activeIndex < 0) return "none";
+    if (idx === activeIndex) return "active";
     if (directNeighbors.parents.has(idx) || directNeighbors.children.has(idx)) {
       return "neighbor";
     }
@@ -277,6 +295,7 @@ export function RoomFlowBoard({
   }
 
   const visibleStatuses = STATUS_ORDER.filter((s) => counts[s] > 0);
+  const hasInferred = edges.some((edge) => edge.inferred);
 
   return (
     <div
@@ -366,7 +385,7 @@ export function RoomFlowBoard({
 
       {/* Main dotted-grid interactive canvas */}
       {nodes.length === 0 ? (
-        <div className="flex min-h-0 flex-1 items-center justify-center bg-background bg-[radial-gradient(var(--border-strong)_0.8px,transparent_1px)] bg-[length:16px_16px] p-6">
+        <div className={cn("flex min-h-0 flex-1 items-center justify-center p-6", CANVAS_GRID)}>
           <div className="flex max-w-sm flex-col items-center gap-2 rounded-3xl bg-card px-7 py-6 text-center shadow-[var(--surface-shadow)]">
             <span className="flex h-11 w-11 items-center justify-center rounded-2xl bg-primary/10 text-primary">
               <Sparkles className="h-5 w-5" aria-hidden="true" />
@@ -385,7 +404,7 @@ export function RoomFlowBoard({
           role="region"
           tabIndex={0}
           aria-label={labels.board.canvasAria}
-          className="flex min-h-0 flex-1 cursor-grab select-none overflow-auto bg-background bg-[radial-gradient(var(--border-strong)_0.8px,transparent_1px)] bg-[length:16px_16px] bg-center active:cursor-grabbing focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-primary/40"
+          className={cn("flex min-h-0 flex-1 cursor-grab select-none overflow-auto bg-center active:cursor-grabbing focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-primary/40", CANVAS_GRID)}
           onPointerDown={(event) => {
             if (
               event.button !== 0 ||
@@ -395,7 +414,6 @@ export function RoomFlowBoard({
               return;
             }
             const el = event.currentTarget;
-            didDragRef.current = false;
             el.setPointerCapture(event.pointerId);
             dragRef.current = {
               id: event.pointerId,
@@ -403,7 +421,6 @@ export function RoomFlowBoard({
               startY: event.clientY,
               scrollLeft: el.scrollLeft,
               scrollTop: el.scrollTop,
-              moved: false,
             };
           }}
           onPointerMove={(event) => {
@@ -411,10 +428,6 @@ export function RoomFlowBoard({
             if (!drag || drag.id !== event.pointerId) return;
             const dx = event.clientX - drag.startX;
             const dy = event.clientY - drag.startY;
-            if (!drag.moved && Math.hypot(dx, dy) > 5) {
-              drag.moved = true;
-              didDragRef.current = true;
-            }
             event.currentTarget.scrollLeft = drag.scrollLeft - dx;
             event.currentTarget.scrollTop = drag.scrollTop - dy;
           }}
@@ -460,14 +473,18 @@ export function RoomFlowBoard({
                 {edges.map((edge) => {
                   const style = edgeStyle(edge);
                   return (
-                    <g key={`${edge.from}-${edge.to}`} data-edge-key={`${edge.from}->${edge.to}`}>
+                    <g
+                      key={`${edge.from}-${edge.to}`}
+                      data-edge-key={`${edge.from}->${edge.to}`}
+                      data-edge-inferred={edge.inferred || undefined}
+                    >
                       <path
                         d={edge.path}
                         fill="none"
                         stroke={style.stroke}
                         strokeWidth={style.width}
                         strokeLinecap="round"
-                        strokeDasharray={edge.active ? "6 4" : undefined}
+                        strokeDasharray={edge.inferred ? "3 5" : undefined}
                         opacity={style.opacity}
                         markerEnd={`url(#${style.marker})`}
                         className="transition-[opacity,stroke-width] duration-150"
@@ -479,7 +496,7 @@ export function RoomFlowBoard({
 
               {/* Edge count pill badges (shown when count > 1) */}
               {edges.map((edge) => {
-                if (edge.count <= 1) return null;
+                if (edge.inferred || edge.count <= 1) return null;
                 const style = edgeStyle(edge);
                 return (
                   <span
@@ -510,14 +527,22 @@ export function RoomFlowBoard({
                 const formattedTime =
                   node.timestamp > 0 ? formatTimestamp(node.timestamp, locale) : "";
                 const statusText = statusLabel(node.status);
+                const first = idx === 0;
+                const displayName = node.sender.peer?.display_name?.trim() || node.sender.label;
+                const handle = displayName === node.sender.label ? "" : node.sender.label;
+                const turnCount = node.turnCount === 1
+                  ? labels.board.singleTurn
+                  : node.turnCount > 1
+                    ? fmt(labels.board.turnCount, { count: node.turnCount })
+                    : "";
                 const ariaLabel = [
-                  node.sender.label,
+                  displayName,
+                  handle,
+                  first ? labels.board.firstSpeaker : "",
                   node.peerSessionCount > 1
                     ? fmt(labels.board.sessionTag, { index: node.sessionIndex })
                     : "",
-                  node.turnCount > 1
-                    ? fmt(labels.board.turnCount, { count: node.turnCount })
-                    : "",
+                  turnCount,
                   statusText,
                   node.snippet,
                   labels.board.jumpHint,
@@ -548,119 +573,96 @@ export function RoomFlowBoard({
                     }}
                     aria-label={ariaLabel}
                     title={ariaLabel}
-                    onMouseEnter={() => setHoverIndex(idx)}
-                    onMouseLeave={() => setHoverIndex(null)}
-                    onFocus={() => setHoverIndex(idx)}
-                    onBlur={() => setHoverIndex(null)}
-                    onClick={() => {
-                      if (didDragRef.current) {
-                        didDragRef.current = false;
-                        return;
-                      }
-                      onSelectNode(node);
-                    }}
+                    onMouseEnter={() => setHoverId(node.id)}
+                    onMouseLeave={() => setHoverId(null)}
+                    onFocus={() => setFocusId(node.id)}
+                    onBlur={() => setFocusId(null)}
+                    onClick={() => onSelectNode(node)}
                     className={cn(
-                      "absolute flex cursor-pointer flex-col justify-between rounded-2xl bg-card py-2 pl-4 pr-3 text-left text-foreground shadow-[var(--surface-shadow)] transition-[box-shadow,opacity] duration-150 hover:shadow-[var(--overlay-shadow)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary",
-                      STATUS_TINT_CLASS[node.status],
-                      node.kind === "delivery" &&
-                        (node.status === "failed"
-                          ? "border border-dashed border-destructive/45"
-                          : "border border-dashed border-amber-500/45"),
-                      relation === "dim" && "opacity-40",
-                      relation === "neighbor" && "ring-1 ring-border/80",
-                      relation === "active" &&
-                        "ring-2 ring-primary shadow-[var(--overlay-shadow)]",
+                      "group absolute flex cursor-pointer flex-col rounded-xl border bg-card px-3.5 py-3 text-left text-foreground shadow-[var(--surface-shadow)] transition-[border-color,box-shadow,opacity] duration-150 hover:border-primary/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary",
+                      STATUS_BORDER[node.status],
+                      first && "border-primary/60",
+                      relation === "dim" && "opacity-45",
+                      relation === "neighbor" && "ring-1 ring-border",
+                      relation === "active" && "ring-2 ring-primary/65 shadow-[var(--overlay-shadow)]",
                     )}
                   >
-                    <span
-                      aria-hidden="true"
-                      className={cn(
-                        "pointer-events-none absolute top-3 bottom-3 left-1.5 w-[3px] rounded-full",
-                        STATUS_PILL_BG[node.status],
-                      )}
-                    />
-                    {/* Row 1: avatar + sender + optional session/turn badge + latest time */}
-                    <div className="flex w-full min-w-0 items-center justify-between gap-1.5">
-                      <div className="flex min-w-0 items-center gap-1.5">
-                        {node.sender.isHuman ? (
+                    <span className="flex min-w-0 items-center gap-2.5">
+                      <span aria-hidden="true" className="shrink-0">
+                        {node.sender.isHuman || node.sender.isSystem || node.sender.isUnknown ? (
                           <span
                             aria-hidden="true"
-                            className="flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-full bg-[#6366f1]/15 text-[#6366f1]"
+                            className={cn(
+                              "flex size-8 items-center justify-center rounded-[10px]",
+                              node.sender.isHuman ? "bg-primary/12 text-primary" : "bg-muted text-muted-foreground",
+                            )}
                           >
-                            <User className="h-2.5 w-2.5" />
-                          </span>
-                        ) : node.sender.isSystem || node.sender.isUnknown ? (
-                          <span
-                            aria-hidden="true"
-                            className="flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-full bg-muted text-muted-foreground"
-                          >
-                            <Terminal className="h-2.5 w-2.5" />
+                            {node.sender.isHuman ? <User className="size-4" /> : <Terminal className="size-4" />}
                           </span>
                         ) : (
-                          <PeerAvatar
-                            peerId={node.sender.rawId}
-                            harnessKind={node.sender.harnessKind}
-                            avatarUrl={avatarUrl}
-                            size={18}
-                          />
-                        )}
-                        <span className="truncate text-[12px] font-semibold text-foreground">
-                          {node.sender.label}
-                        </span>
-                        {node.peerSessionCount > 1 && (
-                          <span className="shrink-0 rounded bg-violet-500/12 px-1 py-px font-mono text-[9px] font-medium text-violet-700 dark:text-violet-300">
-                            {fmt(labels.board.sessionTag, { index: node.sessionIndex })}
+                          <span className={cn(
+                            "flex size-8 items-center justify-center overflow-hidden rounded-[10px] text-foreground [&_.peer-avatar]:inline-flex [&_.peer-avatar]:items-center [&_.peer-avatar]:justify-center [&_img]:size-full [&_img]:object-cover",
+                            avatarTone(node.sender.rawId),
+                          )}>
+                            <PeerAvatar
+                              peerId={node.sender.rawId}
+                              harnessKind={node.sender.harnessKind}
+                              avatarUrl={avatarUrl}
+                              size={26}
+                            />
                           </span>
                         )}
-                      </div>
-                      <div className="flex shrink-0 items-center gap-1">
-                        {node.turnCount > 1 && (
-                          <span className="rounded-full bg-muted px-1.5 py-px text-[9px] font-medium tabular-nums text-muted-foreground">
-                            {fmt(labels.board.turnCount, { count: node.turnCount })}
+                      </span>
+                      <span className="flex min-w-0 flex-1 flex-col">
+                        <span className="truncate text-[15px] font-semibold leading-tight text-foreground">
+                          {displayName}
+                        </span>
+                        {(handle || node.peerSessionCount > 1) && (
+                          <span className="mt-0.5 flex min-w-0 items-baseline gap-1.5 text-[10px] leading-tight text-muted-foreground">
+                            {handle && <span className="truncate font-mono">{handle}</span>}
+                            {node.peerSessionCount > 1 && (
+                              <span className="shrink-0">
+                                {fmt(labels.board.sessionTag, { index: node.sessionIndex })}
+                              </span>
+                            )}
                           </span>
                         )}
-                        <span className="text-[10px] tabular-nums text-muted-foreground/75">
-                          {formattedTime}
-                        </span>
-                      </div>
-                    </div>
-
-                    {/* Row 2: Latest single-line content preview */}
-                    <div className="flex min-w-0 items-center gap-1.5">
-                      <p className="min-w-0 flex-1 truncate text-[12px] leading-snug text-foreground/80">
-                        {node.snippet || (node.model ? node.model : "…")}
-                      </p>
-                    </div>
-
-                    {/* Row 3: Status pill + total tokens */}
-                    <div className="flex w-full min-w-0 items-center justify-between gap-2 text-[11px]">
+                      </span>
                       <span
                         className={cn(
-                          "inline-flex min-w-0 items-center gap-1 font-medium",
+                          "inline-flex shrink-0 items-center gap-1 rounded-full bg-current/8 px-1.5 py-0.5 text-[10px] font-semibold leading-4",
                           STATUS_ICON_CLASS[node.status],
                         )}
                       >
-                        {node.status === "running" ? (
-                          <span
-                            aria-hidden="true"
-                            className="h-1.5 w-1.5 shrink-0 rounded-full bg-current animate-pulse"
-                          />
-                        ) : (
-                          <StatusIcon className="h-3 w-3 shrink-0" aria-hidden="true" />
-                        )}
-                        <span className="truncate">{statusText}</span>
+                        <StatusIcon className="size-3 shrink-0" aria-hidden="true" />
+                        {statusText}
                       </span>
-                      {node.tokenTotal > 0 && (
-                        <span className="inline-flex shrink-0 items-center gap-0.5 text-[10px] tabular-nums text-muted-foreground/80">
-                          <Database className="h-2.5 w-2.5 opacity-75" aria-hidden="true" />
-                          <span>
-                            {node.tokenEstimated
-                              ? `${labels.usageEstimatedPrefix}${formatCompactTokens(node.tokenTotal)}`
-                              : formatCompactTokens(node.tokenTotal)}
-                          </span>
+                    </span>
+
+                    <span className="mt-2 line-clamp-2 min-w-0 break-words text-[13px] leading-[1.35] text-foreground/85">
+                      {node.snippet || node.model || "…"}
+                    </span>
+
+                    <span className="mt-auto flex min-w-0 items-center gap-2 pt-1.5 text-[11px] leading-tight text-muted-foreground">
+                      {first && (
+                        <span className="inline-flex shrink-0 items-center gap-1 font-semibold text-primary">
+                          <Flag className="size-3" aria-hidden="true" />
+                          {labels.board.firstSpeaker}
                         </span>
                       )}
-                    </div>
+                      {turnCount && <span className="shrink-0 tabular-nums">{turnCount}</span>}
+                      {formattedTime && <span className="truncate tabular-nums">{formattedTime}</span>}
+                      <span className="ml-auto flex shrink-0 items-center gap-1.5">
+                        {node.tokenTotal > 0 && (
+                          <span className="inline-flex items-center gap-0.5 tabular-nums">
+                            <Database className="size-2.5" aria-hidden="true" />
+                            {node.tokenEstimated ? labels.usageEstimatedPrefix : ""}
+                            {formatCompactTokens(node.tokenTotal)}
+                          </span>
+                        )}
+                        <CornerUpRight className="size-3 opacity-65 group-hover:text-primary group-hover:opacity-100" aria-hidden="true" />
+                      </span>
+                    </span>
                   </button>
                 );
               })}
@@ -677,8 +679,8 @@ export function RoomFlowBoard({
       )}
 
       {/* Subtle bottom trace & hint bar */}
-      <div className="flex shrink-0 items-center justify-between gap-3 border-t border-border/40 bg-card px-4 py-1.5 text-[11px] text-muted-foreground">
-        {directNeighbors && hoverIndex !== null ? (
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-1 border-t border-border/40 bg-card px-4 py-1.5 text-[11px] text-muted-foreground">
+        {directNeighbors ? (
           <div className="flex flex-wrap items-center gap-3">
             <span className="inline-flex items-center gap-1 font-medium text-primary">
               <ArrowRight className="h-3 w-3" aria-hidden="true" />
@@ -692,6 +694,12 @@ export function RoomFlowBoard({
           </div>
         ) : (
           <span>{labels.board.hint}</span>
+        )}
+        {hasInferred && (
+          <span className="inline-flex shrink-0 items-center gap-1.5">
+            <span aria-hidden="true" className="w-4 border-t-2 border-dashed border-current" />
+            {labels.board.inferredLink}
+          </span>
         )}
       </div>
     </div>
