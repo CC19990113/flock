@@ -4,6 +4,7 @@ import { Popover } from "radix-ui";
 import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Inbox } from "../features/inbox/Inbox";
 import { fmt } from "../i18n";
 import { usePreferences } from "../PreferencesContext";
 import type { ShellProps } from "./routes";
@@ -11,6 +12,16 @@ import { shellMessages } from "./shellMessages";
 import styles from "./shell.module.css";
 
 export function Queue({ model }: ShellProps) {
+  const { resolvedLocale } = usePreferences();
+  return (
+    <>
+      <Inbox model={model} locale={resolvedLocale} />
+      {model.pendingDeliveriesCount > 0 && <DeliveryQueue model={model} />}
+    </>
+  );
+}
+
+function DeliveryQueue({ model }: ShellProps) {
   const { t, resolvedLocale } = usePreferences();
   const [queuePopoverOpen, setQueuePopoverOpen] = useState(false);
   const { pendingDeliveriesCount, refreshAll, queueAttentionDeliveries, deliveryLock,
