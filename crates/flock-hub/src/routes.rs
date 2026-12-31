@@ -2199,6 +2199,20 @@ pub async fn list_goal_events(
     }))
 }
 
+pub async fn create_room_goal(
+    Path(id): Path<String>,
+    State(state): State<Arc<HubState>>,
+    Extension(auth_role): Extension<AuthRole>,
+    headers: HeaderMap,
+    Json(req): Json<CreateGoalRequest>,
+) -> ApiResult<GoalDetail> {
+    let caller = extract_caller_identity(&state, auth_role, &headers, req.from_peer.as_deref())?;
+    if !caller.is_human() {
+        return Err(FlockError::PermissionDenied("only a human may attach a room goal".into()).into());
+    }
+    Ok(Json(crate::goal::create_room_goal(&state, &id, req).await?))
+}
+
 pub async fn create_goal(
     State(state): State<Arc<HubState>>,
     Extension(auth_role): Extension<AuthRole>,

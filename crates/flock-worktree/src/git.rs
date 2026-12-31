@@ -43,8 +43,14 @@ fn checked(dir: &Path, op: &str, out: Output) -> Result<Vec<u8>> {
     Ok(out.stdout)
 }
 
+fn io_context(error: std::io::Error, action: &str, path: &Path) -> std::io::Error {
+    std::io::Error::new(error.kind(), format!("{action} at {}: {error}", path.display()))
+}
+
 fn bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    checked(dir, args[0], command(dir).args(args).output()?)
+    let output = command(dir).args(args).output()
+        .map_err(|e| io_context(e, "launch git", dir))?;
+    checked(dir, args[0], output)
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<String> {
@@ -83,7 +89,7 @@ fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
 }
 
 fn canonical_path(path: &Path) -> std::io::Result<PathBuf> {
-    Ok(strip_windows_verbatim(path.canonicalize()?))
+    Ok(strip_windows_verbatim(path.canonicalize().map_err(|e| io_context(e, "resolve path", path))?))
 }
 
 fn text_path(path: &Path) -> Result<&str> {
@@ -126,7 +132,7 @@ fn destination(root: &Path, req: &CreateWorktreeRequest) -> Result<PathBuf> {
     if canonical_path(existing)?.starts_with(root) {
         return Err(Error::InvalidPath(path));
     }
-    fs::create_dir_all(parent)?;
+    fs::create_dir_all(parent).map_err(|e| io_context(e, "create worktree parent", parent))?;
     Ok(canonical_path(parent)?.join(path.file_name().unwrap_or_default()))
 }
 
@@ -518,7 +524,7 @@ pub fn create_managed(
         // Artifacts create new, disjoint entries. Count the checkout first,
         // then add only the copies and links installed in it. Parent directory
         // metadata is excluded from disk_usage.
-        let mut disk = cow::disk_usage(&path)?;
+        let mut disk = cow::disk_usage(&path).map_err(|e| io_context(e, "measure checkout", &path))?;
         let artifacts = apply_artifacts(&root, &path, modes, &mut backend, &mut disk)?;
         let info = WorktreeInfo {
             repo_root: root.clone(),
@@ -541,7 +547,9 @@ pub fn create_managed(
         };
         // Per-worktree Git administration data survives process restarts
         // without adding an untracked file or modifying the main checkout.
-        fs::write(metadata_path(&path)?, serde_json::to_vec(&info)?)?;
+        let metadata = metadata_path(&path)?;
+        fs::write(&metadata, serde_json::to_vec(&info)?)
+            .map_err(|e| io_context(e, "write worktree metadata", &metadata))?;
         Ok(info)
     };
     let info = setup().map_err(|cause| match discard(&root, &path, &branch, &oid) {
@@ -1311,6 +1319,18 @@ mod tests {
         }
         git(&root, &["commit", "--allow-empty", "-m", "initial"]).unwrap();
         (tmp, root)
+    }
+
+    #[test]
+    fn destination_error_identifies_the_parent_directory() {
+        let (_tmp, root) = repo();
+        let blocked = root.parent().unwrap().join("not-a-directory");
+        fs::write(&blocked, b"keep").unwrap();
+        let err = destination(&root, &CreateWorktreeRequest {
+            path: Some(blocked.join("preview")), ..Default::default()
+        }).unwrap_err();
+        assert!(err.to_string().contains("not-a-directory"));
+        assert_eq!(fs::read(blocked).unwrap(), b"keep");
     }
 
     #[test]

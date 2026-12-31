@@ -500,6 +500,8 @@ impl FlockStore {
         Self::ensure_column_exists(&conn, "deliveries", "origin_room_id", "TEXT")?;
         Self::ensure_column_exists(&conn, "sessions", "stalled", "INTEGER NOT NULL DEFAULT 0")?;
         Self::ensure_column_exists(&conn, "sessions", "busy_since", "INTEGER")?;
+        // Existing goals were always created with a dedicated room.
+        Self::ensure_column_exists(&conn, "goals", "owns_room", "INTEGER NOT NULL DEFAULT 1")?;
         Self::ensure_column_exists(&conn, "goals", "parent_goal_id", "TEXT")?;
         Self::ensure_column_exists(&conn, "goals", "parent_task_id", "TEXT")?;
         Self::ensure_column_exists(&conn, "goals", "root_goal_id", "TEXT")?;

@@ -960,7 +960,10 @@ export function SettingsCenter({
     >
       {/* Left 240px navigation column (aligned with reference screenshot 1) */}
       <aside className="flex w-[240px] shrink-0 flex-col border-r border-border bg-sidebar select-none">
-        <div className="px-2.5 pt-3">
+        <div className={cn(
+          "pe-2.5 pt-3",
+          model.isMacTauri ? "ps-[calc(var(--titlebar-safe-start)+var(--space-4))]" : "ps-2.5"
+        )}>
           <button
             type="button"
             data-slot="settings-back-button"
@@ -1218,6 +1221,7 @@ export function SettingsCenter({
                   goals={model.goals}
                   peers={model.peers}
                   sessions={model.sessions}
+                  onOpenModules={() => onSectionChange("modules")}
                   listWorktrees={api.listWorktrees}
                   refreshAll={model.refreshAll}
                 />

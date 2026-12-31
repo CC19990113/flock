@@ -103,16 +103,16 @@ describe("composer v2 model", () => {
       .toEqual(["codex", "claude"]);
     expect(parseAtMentions("a@b.com foo.@codex foo-@codex foo+@codex", peers)).toEqual([]);
     expect(clearAtMentions("hi @codex world", peers)).toBe("hi world");
+    expect(clearAtMentions("@code @claude review @codex", peers, "codex")).toBe("@claude review");
   });
 
-  it("prioritizes room members first, then other online peers, then offline peers", () => {
+  it("restricts suggestions to current room agents, including offline members", () => {
     const groups = groupMentionSuggestions(peers, room.members, "");
-    expect(groups.map((g) => g.group)).toEqual(["room", "online", "other"]);
+    expect(groups.map((g) => g.group)).toEqual(["room"]);
     expect(groups[0].peers.map((p) => p.id)).toEqual(["codex", "claude"]);
-    expect(groups[1].peers.map((p) => p.id)).toEqual(["gemini"]);
-    expect(groups[2].peers.map((p) => p.id)).toEqual(["grok"]);
+    expect(rankMentionSuggestions(peers, [], "")).toEqual([]);
     expect(rankMentionSuggestions(peers, room.members, "").map((p) => p.id))
-      .toEqual(["codex", "claude", "gemini", "grok"]);
+      .toEqual(["codex", "claude"]);
   });
 
   it("filters mention suggestions by id, display_name, or alias and hides human", () => {
@@ -122,9 +122,9 @@ describe("composer v2 model", () => {
 
   it("resolves targets combining explicit mentions and pinned targets", () => {
     expect(resolveTargets("hello", room.members, peers)).toEqual(["codex", "claude"]);
-    expect(resolveTargets("hello @gemini", room.members, peers)).toEqual(["gemini"]);
-    expect(resolveTargets("hello", room.members, peers, ["gemini"])).toEqual(["gemini"]);
-    expect(resolveTargets("hello @codex", room.members, peers, ["gemini"])).toEqual(["codex", "gemini"]);
+    expect(resolveTargets("hello @gemini", room.members, peers)).toEqual([]);
+    expect(resolveTargets("hello", room.members, peers, ["gemini"])).toEqual([]);
+    expect(resolveTargets("hello @codex", room.members, peers, ["gemini"])).toEqual(["codex"]);
     expect(resolveTargets("hello @human", room.members, peers)).toEqual([]);
   });
 
@@ -344,7 +344,7 @@ describe("composer v2 components (SSR)", () => {
     expect(failedHtml).toContain('aria-label="关闭提示"');
   });
 
-  it("renders mention popover grouped with room members before online peers", () => {
+  it("renders only room members in the mention popover", () => {
     const html = renderToStaticMarkup(createElement(MentionPopover, {
       id: "m-list",
       peers,
@@ -359,7 +359,7 @@ describe("composer v2 components (SSR)", () => {
     const roomIdx = html.indexOf("当前房间成员");
     const onlineIdx = html.indexOf("其他在线 Agent");
     expect(roomIdx).toBeGreaterThan(-1);
-    expect(onlineIdx).toBeGreaterThan(roomIdx);
+    expect(onlineIdx).toBe(-1);
     expect(html).toContain("@codex");
     expect(html).toContain("Codex");
   });

@@ -279,3 +279,17 @@ it("opens the PR section when launched from a matching PR reminder", async () =>
   expect(ui.role("tab").find(tab => tab.textContent === "Pull requests")?.attrs.get("aria-selected")).toBe("true");
   expect(ui.role("tabpanel").find(panel => !panel.hidden)?.textContent).toContain("PR data for /code/site");
 });
+
+it("routes a missing worktree module to installation, without a generic error", async () => {
+  const ui = await keyboardHost();
+  const onOpenModules = vi.fn();
+  const listWorktrees = vi.fn().mockRejectedValueOnce(Object.assign(new Error(), {
+    status: 503, body: JSON.stringify({ error: "module_required", module: "worktree" }),
+  })).mockResolvedValue([]);
+  await ui.render(<ProjectsPage {...props({ listWorktrees, onOpenModules })} />);
+  expect(ui.container.textContent).not.toContain("Could not load worktrees");
+  await ui.click("Install module");
+  expect(onOpenModules).toHaveBeenCalledOnce();
+  await ui.click("Retry");
+  expect(ui.container.textContent).toContain("No registered worktrees");
+});

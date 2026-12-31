@@ -1,5 +1,6 @@
 export const messages = {
   en: {
+    moduleRequired: "Install or enable the Worktree module to see projects.", installModule: "Install module",
     roomId: "Room ID", goalId: "Goal ID", sessionId: "Session ID", worker: "Worker session",
     unassigned: "Missing repository or worktree identity. Records excluded",
     updated: "Worktrees updated",
@@ -74,6 +75,7 @@ export const messages = {
     unknown: "未知", rooms: "房间", noRooms: "暂无关联房间", repository: "仓库",
     removed: "该项目已不在登记列表中。",
     loading: "正在加载项目…", refresh: "刷新", retry: "重试",
+    moduleRequired: "请先安装或启用 Worktree 模块，再查看项目。", installModule: "安装模块",
     error: "工作树读取失败。", empty: "暂无已登记的工作树。",
     emptyHint: "Hub 登记仓库的工作树后，项目会显示在这里。",
   },

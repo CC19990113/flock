@@ -141,7 +141,7 @@ export function RoomComposerV2({
   const draft = value ?? internalDraft;
   const autocompleteId = `${instanceId}-mention-listbox`;
   const peerMap = useMemo(() => new Map(peers.map((peer) => [peer.id, peer])), [peers]);
-  const roomMembers = room.members ?? peers.map((peer) => peer.id);
+  const roomMembers = room.members ?? [];
 
   const mentionedPeerIds = useMemo(() => parseAtMentions(draft, peers), [draft, peers]);
   const targetPeerIds = useMemo(
@@ -211,6 +211,11 @@ export function RoomComposerV2({
     setDraggingOver(false);
   }, [clearAllObjectUrls, room.id]);
 
+  useEffect(() => {
+    setPinnedTargetIds(current => current.some(id => !room.members?.includes(id))
+      ? current.filter(id => room.members?.includes(id)) : current);
+  }, [room.members]);
+
   // Keep textarea height softly auto-fitted up to a comfortable cap.
   useEffect(() => {
     const el = textareaRef.current;
@@ -261,7 +266,7 @@ export function RoomComposerV2({
     setCursorOffset(nextCursor);
     setAutocompleteOpen(false);
     setHighlightedIndex(0);
-    setPinnedTargetIds((current) => (current.includes(peer.id) ? current : [...current, peer.id]));
+    setPinnedTargetIds(current => current.filter(id => id !== peer.id));
     const focusAndSelect = () => {
       textareaRef.current?.focus();
       textareaRef.current?.setSelectionRange(nextCursor, nextCursor);
@@ -279,6 +284,9 @@ export function RoomComposerV2({
   }
 
   function removePinnedTarget(peerId: string) {
+    if (mentionedPeerIds.includes(peerId)) {
+      setDraft(clearAtMentions(draft, peers, peerId));
+    }
     setPinnedTargetIds((current) => current.filter((id) => id !== peerId));
   }
 
@@ -717,7 +725,7 @@ export function RoomComposerV2({
                                   role="checkbox"
                                   aria-checked={selected}
                                   disabled={disabled || sendingNow}
-                                  onClick={() => togglePinnedTarget(peer.id)}
+                                  onClick={() => selected ? removePinnedTarget(peer.id) : togglePinnedTarget(peer.id)}
                                   className={cn(
                                     "flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left transition-colors",
                                     selected
@@ -762,7 +770,6 @@ export function RoomComposerV2({
               {isTargeted && targetPeerIds.length > 0 && (
                 <div className="flex flex-wrap items-center gap-1" aria-label={messages.recipients}>
                   {targetPeerIds.map((peerId) => {
-                    const isPinnedOnly = pinnedTargetIds.includes(peerId) && !mentionedPeerIds.includes(peerId);
                     return (
                       <Chip
                         key={peerId}
@@ -772,7 +779,6 @@ export function RoomComposerV2({
                         className="h-6 gap-1 rounded-md px-1.5 text-[11px] font-medium"
                       >
                         <Chip.Label>@{peerLabel(peerMap.get(peerId), peerId)}</Chip.Label>
-                        {isPinnedOnly && (
                           <button
                             type="button"
                             onClick={() => removePinnedTarget(peerId)}
@@ -781,7 +787,6 @@ export function RoomComposerV2({
                           >
                             <X className="h-2.5 w-2.5" aria-hidden="true" />
                           </button>
-                        )}
                       </Chip>
                     );
                   })}

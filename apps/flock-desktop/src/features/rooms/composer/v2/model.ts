@@ -75,6 +75,7 @@ export interface ComposerAttachmentItem {
 
 export interface CreateWorktreePayload {
   name: string;
+  path?: string;
   branch?: string;
   repo_root?: string;
   room_id?: string;
@@ -362,8 +363,8 @@ export function parseAtMentions(text: string, peers: readonly ComposerV2Peer[]):
   return result;
 }
 
-export function clearAtMentions(text: string, peers: readonly ComposerV2Peer[]): string {
-  const matches = findAtMentions(text, peers);
+export function clearAtMentions(text: string, peers: readonly ComposerV2Peer[], peerId?: string): string {
+  const matches = findAtMentions(text, peers).filter(match => !peerId || match.peer_id === peerId);
   if (!matches.length) return text;
   let result = "";
   let cursor = 0;
@@ -400,10 +401,12 @@ export function resolveTargets(
   peers: readonly ComposerV2Peer[],
   pinnedTargetIds: readonly string[] = [],
 ): string[] {
-  const mentioned = parseAtMentions(text, peers);
-  if (mentioned.length > 0) return uniquePeerIds([...mentioned, ...pinnedTargetIds]);
-  if (pinnedTargetIds.length > 0) return uniquePeerIds(pinnedTargetIds);
-  return uniquePeerIds(roomMembers ?? []);
+  const members = uniquePeerIds(roomMembers ?? []);
+  const explicit = [...parseAtMentions(text, peers), ...pinnedTargetIds];
+  // An obsolete mention must never turn into a broadcast to the entire room.
+  if (!explicit.length) return members;
+  const allowed = new Set(members.map(normalizedKey));
+  return uniquePeerIds(explicit).filter(id => allowed.has(normalizedKey(id)));
 }
 
 export interface MentionSuggestionGroup {
@@ -428,22 +431,13 @@ export function groupMentionSuggestions(
   const memberSet = new Set(uniquePeerIds(roomMembers ?? []).map(normalizedKey));
   const needle = normalizedKey(query);
   const roomPeers: ComposerV2Peer[] = [];
-  const onlinePeers: ComposerV2Peer[] = [];
-  const otherPeers: ComposerV2Peer[] = [];
-
   for (const peer of peers) {
     const key = normalizedKey(peer.id);
     if (!key || key === "human") continue;
     const fields = [peer.id, peer.display_name, ...(peer.aliases ?? [])];
     if (needle && !fields.some(value => value.toLocaleLowerCase().includes(needle))) continue;
 
-    if (memberSet.has(key)) {
-      roomPeers.push(peer);
-    } else if (peer.online) {
-      onlinePeers.push(peer);
-    } else {
-      otherPeers.push(peer);
-    }
+    if (memberSet.has(key)) roomPeers.push(peer);
   }
 
   const byPresence = (a: ComposerV2Peer, b: ComposerV2Peer) => {
@@ -453,14 +447,7 @@ export function groupMentionSuggestions(
   };
 
   roomPeers.sort(byPresence);
-  onlinePeers.sort(byPresence);
-  otherPeers.sort(byPresence);
-
-  const result: MentionSuggestionGroup[] = [];
-  if (roomPeers.length > 0) result.push({ group: "room", peers: roomPeers });
-  if (onlinePeers.length > 0) result.push({ group: "online", peers: onlinePeers });
-  if (otherPeers.length > 0) result.push({ group: "other", peers: otherPeers });
-  return result;
+  return roomPeers.length ? [{ group: "room", peers: roomPeers }] : [];
 }
 
 export function validateModelId(raw: string | undefined | null): string | null {

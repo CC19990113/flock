@@ -11,6 +11,10 @@ import {
   DialogRoot,
   DialogTitle,
 } from "@/components/ui/Dialog";
+import {
+  AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
+  AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { Input } from "@/components/ui/input";
 import {
   Select,
@@ -129,6 +133,30 @@ function getModelHint(
   }
 }
 
+export function ConfirmRemoval({ members, labels, onCancel, onConfirm }: {
+  members: readonly string[];
+  labels: OverviewMessages;
+  onCancel: () => void;
+  onConfirm: () => void;
+}) {
+  return (
+    <AlertDialog open onOpenChange={open => { if (!open) onCancel(); }}>
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <AlertDialogTitle>{labels.participantsTitle}</AlertDialogTitle>
+          <AlertDialogDescription className="max-h-48 overflow-auto break-words">
+            {labels.confirmRemoval.replace("{members}", members.map(id => "@" + id).join(", "))}
+          </AlertDialogDescription>
+        </AlertDialogHeader>
+        <AlertDialogFooter>
+          <AlertDialogCancel>{labels.cancel}</AlertDialogCancel>
+          <AlertDialogAction onClick={onConfirm}>{labels.removeParticipant}</AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+  );
+}
+
 export function RoomParticipantsDialog({
   open,
   onOpenChange,
@@ -147,6 +175,7 @@ export function RoomParticipantsDialog({
   const [draftModels, setDraftModels] = useState<Record<string, string>>({});
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState("");
+  const [confirmRemoval, setConfirmRemoval] = useState(false);
   const wasOpenRef = useRef(false);
 
   useEffect(() => {
@@ -155,6 +184,7 @@ export function RoomParticipantsDialog({
         initialMembers,
         initialPeerModels ?? {},
       );
+      setConfirmRemoval(false);
       setQuery("");
       setDraftMembers(normalized.nextMembers);
       setDraftModels(normalized.nextPeerModels);
@@ -202,15 +232,10 @@ export function RoomParticipantsDialog({
             (peer.harnessKind?.toLowerCase().includes(needle) ?? false),
         )
       : peerItems;
-    // Show currently selected participants first for quick model adjustment.
-    return [...list].sort((a, b) => {
-      const aSelected = selectedSet.has(a.id) ? 0 : 1;
-      const bSelected = selectedSet.has(b.id) ? 0 : 1;
-      if (aSelected !== bSelected) return aSelected - bSelected;
-      if (a.online !== b.online) return a.online ? -1 : 1;
-      return a.displayName.localeCompare(b.displayName);
-    });
-  }, [peerItems, query, selectedSet]);
+    return list;
+  }, [peerItems, query]);
+
+  const removed = initialMembers.filter(id => !selectedSet.has(id));
 
   const togglePeer = (peerId: string) => {
     if (disabled || saving) return;
@@ -510,13 +535,17 @@ export function RoomParticipantsDialog({
             variant="primary"
             size="sm"
             isDisabled={disabled || saving || draftMembers.length === 0}
-            onPress={() => void handleSave()}
+            onPress={() => removed.length ? setConfirmRemoval(true) : void handleSave()}
             className="h-8 gap-1.5 rounded-lg px-4 text-xs"
           >
             {saving && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
             {saving ? labels.participantsSaving : labels.participantsSave}
           </HeroButton>
         </DialogFooter>
+        {confirmRemoval && (
+          <ConfirmRemoval members={removed} labels={labels}
+            onCancel={() => setConfirmRemoval(false)} onConfirm={() => void handleSave()} />
+        )}
       </DialogContent>
     </DialogRoot>
   );

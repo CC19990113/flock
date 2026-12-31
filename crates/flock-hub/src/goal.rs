@@ -189,6 +189,28 @@ pub async fn validate_and_create_goal(
     caller: &CallerIdentity,
     req: CreateGoalRequest,
 ) -> Result<GoalDetail> {
+    create_goal(state, caller, req, None).await
+}
+
+pub(crate) async fn create_room_goal(
+    state: &Arc<HubState>,
+    room_id: &str,
+    req: CreateGoalRequest,
+) -> Result<GoalDetail> {
+    if req.from_peer.as_deref().is_some_and(|p| p != "human")
+        || req.from_session.is_some() || req.tasks.iter().any(|t| t.loop_config.is_some())
+    {
+        return Err(FlockError::InvalidRequest("room DAGs require human initiation and non-loop tasks".into()));
+    }
+    create_goal(state, &CallerIdentity::Human, req, Some(room_id)).await
+}
+
+async fn create_goal(
+    state: &Arc<HubState>,
+    caller: &CallerIdentity,
+    req: CreateGoalRequest,
+    existing_room: Option<&str>,
+) -> Result<GoalDetail> {
     let title = req.title.trim().to_string();
     if title.is_empty() {
         return Err(FlockError::InvalidRequest(
@@ -517,7 +539,7 @@ pub async fn validate_and_create_goal(
 
     let now = now_unix_ms();
     let goal_id = format!("goal-{}", Uuid::new_v4());
-    let room_id = format!("room-{}", Uuid::new_v4());
+    let room_id = existing_room.map(str::to_owned).unwrap_or_else(|| format!("room-{}", Uuid::new_v4()));
     let lease_timeout_secs = req
         .lease_timeout_secs
         .or(inherited_lease_secs)
@@ -693,11 +715,17 @@ pub async fn validate_and_create_goal(
         created_at: now,
     };
 
-    let detail = state
-        .store
-        .create_goal_with_tasks(&room, &goal, &tasks, &initial_event)?;
-
-    state.broadcast_ui(WsUiEvent::RoomUpdated(room));
+    let detail = if existing_room.is_some() {
+        let detail = state.store.create_goal_in_room(&goal, &tasks, &initial_event)?;
+        if let Ok(Some(updated)) = state.store.get_room(&room_id) {
+            state.broadcast_ui(WsUiEvent::RoomUpdated(updated));
+        }
+        detail
+    } else {
+        let detail = state.store.create_goal_with_tasks(&room, &goal, &tasks, &initial_event)?;
+        state.broadcast_ui(WsUiEvent::RoomUpdated(room));
+        detail
+    };
     let _ = insert_goal_room_message(
         state,
         &room_id,
@@ -2972,7 +3000,9 @@ pub async fn handle_delete_goal(
     state.broadcast_ui(WsUiEvent::GoalDeleted(GoalDeletedPayload {
         id: goal_id.to_string(),
     }));
-    if state.store.get_room(&deleted_room_id)?.is_none() {
+    if let Some(room) = state.store.get_room(&deleted_room_id)? {
+        state.broadcast_ui(WsUiEvent::RoomUpdated(room));
+    } else {
         state.broadcast_ui(WsUiEvent::RoomDeleted(RoomDeletedPayload {
             id: deleted_room_id,
         }));
@@ -3952,6 +3982,36 @@ pub async fn handle_remote_task_turn_finished(
 mod tests {
     use super::*;
     use flock_store::FlockStore;
+
+    #[tokio::test]
+    async fn room_dag_reuses_the_room_and_links_dependencies() {
+        use axum::{Json, extract::{Extension, Path, State}, http::HeaderMap};
+        use crate::auth::AuthRole;
+
+        let state = HubState::new(FlockStore::open_in_memory().unwrap());
+        let workspace = tempfile::tempdir().unwrap();
+        let room = state.store.create_room(Some("Plan"), &["dsh".into()], None, None).unwrap();
+        let req: CreateGoalRequest = serde_json::from_value(serde_json::json!({
+            "title": "DAG", "description": "Plan and review", "workspace_path": workspace.path(),
+            "tasks": [
+                {"key":"plan", "instruction":"Plan", "assignee_peer":"dsh"},
+                {"key":"review", "instruction":"Review", "assignee_peer":"dsh", "blocked_by":["plan"]}
+            ]
+        })).unwrap();
+        let submit = |headers| crate::routes::create_room_goal(
+            Path(room.id.clone()), State(state.clone()), Extension(AuthRole::Admin),
+            headers, Json(req.clone()),
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert("x-flock-peer", "dsh".parse().unwrap());
+        assert!(submit(headers).await.is_err());
+        let detail = submit(HeaderMap::new()).await.map_err(|err| err.0).unwrap().0;
+        assert_eq!(detail.goal.room_id, room.id);
+        let plan = detail.tasks.iter().find(|t| t.key == "plan").unwrap();
+        let review = detail.tasks.iter().find(|t| t.key == "review").unwrap();
+        assert_eq!(review.blocked_by, vec![plan.key.clone()]);
+        assert_eq!(state.store.get_room(&room.id).unwrap().unwrap().goal_id, Some(detail.goal.id));
+    }
 
     async fn claim(state: &Arc<HubState>) -> (Goal, GoalTask) {
         let workspace = tempfile::tempdir().unwrap();

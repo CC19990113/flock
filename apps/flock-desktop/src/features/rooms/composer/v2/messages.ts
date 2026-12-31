@@ -86,6 +86,9 @@ export interface ComposerV2Messages {
   worktreeNameRequired: string;
   worktreeBranch: string;
   worktreeRepoRoot: string;
+  worktreeDestination: string;
+  worktreeAccessDenied: string;
+  worktreeAbsolutePath: string;
   firstMessage: string;
   firstMessagePlaceholder: string;
   createRoom: string;
@@ -180,6 +183,9 @@ const en: ComposerV2Messages = {
   worktreeNameRequired: "Enter a worktree name to enable isolation.",
   worktreeBranch: "Branch (optional)",
   worktreeRepoRoot: "Repository root (optional)",
+  worktreeDestination: "Worktree destination (optional)",
+  worktreeAccessDenied: "Access denied (Windows error 5). Check write access to the repository’s .git directory and the destination parent. Try a new path outside the repository under a writable folder.",
+  worktreeAbsolutePath: "Enter an absolute path to a new directory outside the repository.",
   firstMessage: "Opening message (optional)",
   firstMessagePlaceholder: "Kick off the conversation…",
   createRoom: "Create room",
@@ -274,6 +280,9 @@ const zh: ComposerV2Messages = {
   worktreeNameRequired: "请输入 Worktree 名称以启用隔离。",
   worktreeBranch: "分支（可选）",
   worktreeRepoRoot: "仓库根目录（可选）",
+  worktreeDestination: "Worktree 目标目录（可选）",
+  worktreeAccessDenied: "Windows 拒绝访问（错误 5）。请检查仓库 .git 目录和目标父目录的写入权限，也可以在仓库外的可写位置指定一个尚不存在的目标目录。",
+  worktreeAbsolutePath: "请填写仓库外尚不存在的目录的绝对路径。",
   firstMessage: "首条消息（可选）",
   firstMessagePlaceholder: "输入开场消息…",
   createRoom: "创建房间",

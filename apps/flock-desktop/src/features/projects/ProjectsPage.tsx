@@ -8,6 +8,7 @@ import { messages, type Locale } from "./messages";
 
 export interface ProjectsPageProps extends Required<Omit<ProjectSources, "worktrees">> {
   locale: Locale;
+  onOpenModules?: () => void;
   extensions?: ProjectExtensions;
   online: boolean;
   sleeping: boolean;
@@ -16,12 +17,21 @@ export interface ProjectsPageProps extends Required<Omit<ProjectSources, "worktr
   refreshAll: (opts: { passive: boolean; includeSessions: boolean }) => Promise<void>;
 }
 
+function isWorktreeRequired(error: unknown) {
+  if (!error || typeof error !== "object" || !("status" in error) || error.status !== 503 ||
+      !("body" in error) || typeof error.body !== "string") return false;
+  try {
+    const body = JSON.parse(error.body);
+    return body?.error === "module_required" && body.module === "worktree";
+  } catch { return false; }
+}
+
 function useWorktrees({ listWorktrees, refreshAll, online, sleeping }: ProjectsPageProps) {
   const enabled = online && !sleeping;
   const [trees, setTrees] = useState<WorktreeStatusView[] | null>(null);
   const [updated, setUpdated] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState(false);
+  const [error, setError] = useState<"module" | "read" | null>(null);
   const request = useRef<AbortController | null>(null);
   const load = useCallback(async (manual: boolean) => {
     request.current?.abort();
@@ -30,12 +40,12 @@ function useWorktrees({ listWorktrees, refreshAll, online, sleeping }: ProjectsP
     const { signal } = controller;
     const timeout = setTimeout(() => {
       controller.abort();
-      setError(true);
+      setError("read");
       setLoading(false);
     }, 15_000);
     signal.addEventListener("abort", () => clearTimeout(timeout), { once: true });
     setLoading(true);
-    setError(false);
+    setError(null);
     try {
       const [data] = await Promise.all([
         listWorktrees(undefined, { signal }),
@@ -45,8 +55,8 @@ function useWorktrees({ listWorktrees, refreshAll, online, sleeping }: ProjectsP
         setTrees(data);
         setUpdated(Date.now());
       }
-    } catch {
-      if (!signal.aborted) setError(true);
+    } catch (cause) {
+      if (!signal.aborted) setError(isWorktreeRequired(cause) ? "module" : "read");
     } finally {
       clearTimeout(timeout);
       if (!signal.aborted) setLoading(false);
@@ -56,7 +66,7 @@ function useWorktrees({ listWorktrees, refreshAll, online, sleeping }: ProjectsP
   useEffect(() => {
     if (!enabled) {
       setLoading(false);
-      setError(false);
+      setError(null);
       return;
     }
     void load(false);
@@ -99,7 +109,13 @@ export function ProjectsPage(props: ProjectsPageProps) {
         </button>
       </div>
       {unavailable && <p role="status">{props.online ? t.asleep : t.offline}</p>}
-      {error && <p role="alert">{t.error}</p>}
+      {error === "read" && <p role="alert">{t.error}</p>}
+      {error === "module" && (
+        <div className="space-y-3 rounded-xl border border-border bg-card p-5 text-center">
+          <p role="status">{t.moduleRequired}</p>
+          <button type="button" className={control} onClick={props.onOpenModules}>{t.installModule}</button>
+        </div>
+      )}
       {staleLabels.length > 0 && (
         <div role="status" className="flex items-start gap-2.5 rounded-xl border border-warning/30 bg-warning/8 px-3 py-2.5 text-xs">
           <TriangleAlert size={15} aria-hidden className="mt-0.5 shrink-0 text-warning" />

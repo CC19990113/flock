@@ -28,6 +28,7 @@ export interface OverviewMessages {
   addParticipant: string;
   selectPeerPlaceholder: string;
   removeParticipant: string;
+  confirmRemoval: string;
   unrestrictedMembers: string;
   emptyMembers: string;
   lastMemberHint: string;
@@ -104,6 +105,7 @@ export const overviewMessages: Record<"en" | "zh-CN", OverviewMessages> = {
     addParticipant: "Add",
     selectPeerPlaceholder: "Select agent…",
     removeParticipant: "Remove",
+    confirmRemoval: "Remove {members} from this room?",
     unrestrictedMembers: "All online agents can join.",
     emptyMembers: "No members configured.",
     lastMemberHint: "Cannot remove the last participant.",
@@ -178,6 +180,7 @@ export const overviewMessages: Record<"en" | "zh-CN", OverviewMessages> = {
     addParticipant: "添加",
     selectPeerPlaceholder: "选择 Agent…",
     removeParticipant: "移除",
+    confirmRemoval: "确定要从当前房间移除 {members} 吗？",
     unrestrictedMembers: "未限制房间参与者。",
     emptyMembers: "暂无参与者。",
     lastMemberHint: "不能移除最后一名参与者。",
