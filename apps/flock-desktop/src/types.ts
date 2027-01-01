@@ -1,3 +1,5 @@
+import type { MemoryRetrieval, MemoryScoreBreakdown } from "./components/memory/memoryModelApi";
+
 export type HarnessKind =
   | "antigravity"
   | "dsh_desktop"
@@ -950,6 +952,7 @@ export interface SessionGraphQueryRequest {
 }
 
 export interface SessionGraphHit {
+  score_breakdown?: MemoryScoreBreakdown;
   sessionId: string;
   source: string;
   title?: string;
@@ -996,6 +999,7 @@ export interface SessionGraphVectorInfo {
 }
 
 export interface SessionGraphSearchResponse extends SessionGraphWarnings, SessionGraphPageInfo {
+  retrieval?: MemoryRetrieval;
   operation: "search";
   hits: SessionGraphHit[];
   total: number;
@@ -1010,6 +1014,7 @@ export interface SessionGraphRecallMatchSignals {
 }
 
 export interface SessionGraphRecallCard {
+  score_breakdown?: MemoryScoreBreakdown;
   source: string;
   sessionId: string;
   workspace: string;
@@ -1039,6 +1044,7 @@ export interface SessionGraphRemoteError {
 }
 
 export interface SessionGraphRecallResponse extends SessionGraphWarnings, SessionGraphPageInfo, SessionGraphVectorInfo {
+  retrieval?: MemoryRetrieval;
   operation: "recall";
   cards: SessionGraphRecallCard[];
   total: number;
@@ -1178,6 +1184,7 @@ export interface SessionGraphTraceResponse {
 }
 
 export interface SessionGraphIndexResponse {
+  retrieval?: MemoryRetrieval;
   indexPath: string;
   added: number;
   updated: number;
@@ -1930,6 +1937,7 @@ export interface LearningReport {
 // Hubs serialize the note kind as either "type" or "kind". Older notes can
 // identify themselves by path or slug and store the Markdown in "body".
 export interface MemoryVaultNote {
+  score_breakdown?: MemoryScoreBreakdown;
   id?: string;
   key?: string;
   slug?: string;
@@ -1977,6 +1985,7 @@ export interface MemoryVaultMemoryMdBudget {
 export type MemoryVaultWarning = string;
 
 export interface MemoryVaultSnapshot extends MemoryVaultMemoryMdBudget {
+  retrieval?: MemoryRetrieval;
   notes: MemoryVaultNote[];
   total: number;
   etag: string;
