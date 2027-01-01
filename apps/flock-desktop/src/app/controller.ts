@@ -92,6 +92,7 @@ export function useDesktopController(scopeId: number) {
   const [webUnlockReady, setWebUnlockReady] = useState(() => isTauriEnv());
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [uptimeSecs, setUptimeSecs] = useState<number>(0);
+  const [localNodeId, setLocalNodeId] = useState<string>();
   const [paused, setPaused] = useState(false);
   const [sleeping, setSleeping] = useState(false);
   const [idleSleepMinutes, setIdleSleepMinutes] = useState(30);
@@ -565,6 +566,7 @@ export function useDesktopController(scopeId: number) {
         setHealth(h);
         if (current("pause")) setPaused(st.paused);
         setUptimeSecs(st.uptime_secs);
+        setLocalNodeId(st.local_node_id);
         if (current("peers")) {
           setPeers(st.peers);
           setPeersLoading(false);
@@ -652,6 +654,7 @@ export function useDesktopController(scopeId: number) {
         if (controller.signal.aborted || scopeId !== getScopeId()) return;
         setHealth(info);
         setUptimeSecs(state.uptime_secs);
+        setLocalNodeId(state.local_node_id);
       })
       .catch(() => { /* The next passive poll retries metadata. */ });
     return () => controller.abort();
@@ -1487,7 +1490,7 @@ export function useDesktopController(scopeId: number) {
 
   return {
     desktop, activeTab, navigate, tauriEnv, isMacTauri, showWebUnlockCard, unlock,
-    health, online, authSyncing, reconnecting, paused, sleeping, uptimeSecs, failedReads,
+    health, online, authSyncing, reconnecting, paused, sleeping, uptimeSecs, localNodeId, failedReads,
     togglingPause, handleTogglePause, idleSleepMinutes, sleepBusy, powerError,
     onChangeIdleSleepMinutes: (minutes: number) => changePower(() => api.setSleepConfig(minutes)),
     onSleepDaemon: () => changePower(() => api.sleepDaemon(false)),

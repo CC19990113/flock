@@ -11,18 +11,31 @@ import styles from "./ChannelTabsBar.module.css";
 
 export type ListRoomChannels = (roomId: string, opts?: { signal?: AbortSignal }) => Promise<RoomChannel[]>;
 
+function initialChannels(roomId: string) {
+  return {
+    roomId,
+    selected: { id: MAIN_CHANNEL_ID, peerIds: [] as string[] },
+    channels: [] as RoomChannel[],
+    confirmed: new Map<string, string>(),
+  };
+}
+
 export function useRoomChannels(
   room: Room | null,
   peers: readonly PeerStatusSummary[],
   messages: readonly ChatMessage[],
   load?: ListRoomChannels,
+  localNodeId?: string,
 ) {
   const roomId = room?.id ?? "";
-  const [state, setState] = useState({ roomId, selected: MAIN_CHANNEL_ID, channels: [] as RoomChannel[] });
+  const [state, setState] = useState(() => initialChannels(roomId));
   // Reset before rendering children, not in a passive effect after the new timeline mounts.
-  if (state.roomId !== roomId) setState({ roomId, selected: MAIN_CHANNEL_ID, channels: [] });
-  const select = useCallback((selected: string) => {
-    setState(prev => prev.roomId === roomId && prev.selected !== selected ? { ...prev, selected } : prev);
+  if (state.roomId !== roomId) setState(initialChannels(roomId));
+  const members = useMemo(() => room ? channelMembers(room, peers, localNodeId) : [], [room, peers, localNodeId]);
+  const select = useCallback((id: string, peerIds: string[] = []) => {
+    // Keep the picker's roster IDs: a draft can predate the first status response.
+    const selected = { id, peerIds };
+    setState(prev => prev.roomId === roomId ? { ...prev, selected } : prev);
   }, [roomId]);
 
   const latest = messages.at(-1)?.id;
@@ -39,21 +52,34 @@ export function useRoomChannels(
     return () => controller.abort();
   }, [roomId, load, messages.length, latest]);
 
-  const members = useMemo(() => room ? channelMembers(room, peers) : [], [room, peers]);
-  const { tabs, active } = useMemo(
-    () => buildChannelTabs(roomId, state.channels, messages, state.selected, members),
-    [roomId, state, messages, members],
-  );
+  const { tabs, active, draft } = useMemo(() => {
+    const key = selectedChannelKey(members, state.selected.peerIds);
+    const result = buildChannelTabs(roomId, state.channels, messages, key ?? state.selected.id, members, state.confirmed);
+    return { ...result, draft: key === result.active.id };
+  }, [roomId, state, messages, members]);
   const recipients = useMemo(() => active.id === MAIN_CHANNEL_ID ? undefined :
     membersForKey(members, active.canonicalKey), [members, active]);
-  return { tabs, active, members, recipients, select };
+  // Recipients are unique, validated room peer IDs, independent of the delivery targets.
+  const sendTarget = useMemo(() => active.id === MAIN_CHANNEL_ID ? {} :
+    draft ? { channel_peers: recipients } : { channel_id: active.id }, [active.id, draft, recipients]);
+  const onChannelSent = useCallback((id: string) => {
+    if (typeof id !== "string" || !id.trim() || id === active.id) return;
+    setState(prev => {
+      // Never pull the user back after a later tab or room selection.
+      if (prev.selected !== state.selected) return prev;
+      const confirmed = draft && id !== MAIN_CHANNEL_ID
+        ? new Map(prev.confirmed).set(id, active.canonicalKey) : prev.confirmed;
+      return { ...prev, selected: { id, peerIds: [] }, confirmed };
+    });
+  }, [state.selected, active, draft]);
+  return { tabs, active, members, recipients, select, sendTarget, onChannelSent };
 }
 
 export interface ChannelTabsBarProps {
   tabs: readonly ChannelTab[];
   activeId: string;
   members: readonly ChannelMember[];
-  onSelect: (channelId: string) => void;
+  onSelect: (channelId: string, peerIds?: string[]) => void;
   locale: string;
   panelId: string;
 }
@@ -125,7 +151,7 @@ export function ChannelTabsBar({ tabs, activeId, members, onSelect, locale, pane
             </div>
             <button type="button" disabled={!key} className={styles.confirm} onClick={() => {
               if (!key) return;
-              onSelect(key);
+              onSelect(key, selected);
               setOpen(false);
               setSelected([]);
             }}>{labels.confirm}</button>

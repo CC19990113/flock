@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import { api } from "@/api";
 import type { Controller } from "@/app/controller";
 import { ConnectedRoomsWorkspace } from "@/features/rooms/ConnectedRoomsWorkspace";
+import type { RoomComposerV2Props } from "@/features/rooms/composer/v2/RoomComposerV2";
 import { RoomsWorkspace, type RoomsWorkspaceProps } from "@/features/rooms/RoomsWorkspace";
 import {
   MAIN_CHANNEL_ID, buildChannelTabs, canonicalChannelKey, channelMembers, selectedChannelKey, type ChannelMember,
@@ -42,7 +43,12 @@ vi.mock("@/PreferencesContext", () => ({
   usePreferences: () => ({ resolvedLocale: "en", t: { rooms: { humanSender: "human" } } }),
 }));
 vi.mock("@/features/rooms/composer/v2", () => ({
-  RoomComposerV2: ({ room }: { room: Room }) => <output>{room.members?.join(",")}</output>,
+  RoomComposerV2: ({ room, onSend, disabled, busy }: RoomComposerV2Props) => <>
+    <output>{room.members?.join(",")}</output>
+    <button disabled={disabled || busy} onClick={() => onSend({
+      content: "Hello", targets: [{ peer_id: "alice", session_strategy: { kind: "auto" } }],
+    })}>Send message</button>
+  </>,
   NewRoomDialogV2: () => null, defaultUploadRoomAttachment: vi.fn(),
 }));
 vi.mock("@/features/rooms/timeline/v2/RoomFlowBoard", () => ({
@@ -110,10 +116,35 @@ describe("room channel contract", () => {
     }
     expect(canonicalChannelKey([["node:1 ", "alice"]])).toBeNull();
     const members = channelMembers({ ...room, members: ["remote:alice", "bob", "unknown:cy", " @d"] }, [
-      { id: "remote:alice", endpoint: { kind: "remote", remote_hub_id: "node:1:2", remote_peer_id: "alice" } } as PeerStatusSummary,
+      { id: "remote:alice", remote_node_id: "node:1:2",
+        endpoint: { kind: "remote", remote_hub_id: "hub-1", remote_peer_id: "alice" } } as PeerStatusSummary,
     ]);
     expect(members.map(member => member.id)).toEqual(["remote:alice", "bob"]);
     expect(selectedChannelKey(members, ["bob", "remote:alice"])).toBe('[["local","bob"],["node:1:2","alice"]]');
+  });
+
+  it("uses stable top-level node IDs in status, peer lists and WS roster updates, never the hub handle", async () => {
+    const remote = { id: "routed", remote_node_id: "node-B",
+      endpoint: { kind: "remote", remote_hub_id: "hub-7", remote_peer_id: "alice" } };
+    const peers = [remote, { id: "cloud", endpoint: { kind: "cloud_pull", node_id: "node-C" } }];
+    const status = { paused: false, uptime_secs: 10, local_node_id: "node-A", peers };
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(Response.json(status))
+      .mockResolvedValueOnce(Response.json(peers)).mockResolvedValueOnce(Response.json({ ...status, local_node_id: 3 })));
+    const data = await api.status();
+    expect(await api.listPeers()).toEqual(data.peers);
+    await expect(api.status()).rejects.toThrow(/Invalid status/);
+    const roster = { ...room, members: ["routed", "bob", "cloud"] };
+    const members = channelMembers(roster, data.peers, data.local_node_id);
+    const key = '[["node-A","bob"],["node-B","alice"],["node-C","cloud"]]';
+    expect(selectedChannelKey(members, roster.members)).toBe(key);
+    expect(membersForKey(members, key)).toEqual(roster.members);
+    expect(channelMembers(roster, [{ ...data.peers[0], remote_node_id: undefined }, data.peers[1]], "node-A"))
+      .not.toContainEqual(expect.objectContaining({ id: "routed" }));
+    const snapshot = { type: "snapshot", payload: { peers, paused: false, sessions: [], rooms: [], deliveries: [] } };
+    expect(decodeWsEvent(snapshot)).toEqual(snapshot);
+    const update = { type: "peer_updated", payload: remote };
+    expect(decodeWsEvent(update)).toEqual(update);
+    expect(decodeWsEvent({ ...update, payload: { ...remote, remote_node_id: 42 } })).toBeNull();
   });
 
   it("rejects a subset key on the reserved main row at both decode and tab construction", () => {
@@ -143,7 +174,8 @@ describe("room channel contract", () => {
         const pairs = [bob.participant, remote.participant];
         expect(canonicalChannelKey(pairs)).toBeNull();
         expect(channelMembers({ ...room, members: ["bob", remote.id] }, [
-          { id: remote.id, endpoint: { kind: "remote", remote_hub_id: node, remote_peer_id: peer } } as PeerStatusSummary,
+          { id: remote.id, remote_node_id: node,
+            endpoint: { kind: "remote", remote_hub_id: "hub-1", remote_peer_id: peer } } as PeerStatusSummary,
         ])).toEqual([bob]);
         expect(selectedChannelKey([bob, remote], ["bob", remote.id])).toBeNull();
         expect(membersForKey([bob, remote], JSON.stringify(pairs))).toEqual([]);
@@ -164,7 +196,10 @@ describe("room channel contract", () => {
     await expect(api.listRoomChannels("one/two")).rejects.toThrow(/Invalid list/);
     const event = { type: "message_created", payload: message("m", "ab") };
     expect(decodeWsEvent(event)).toEqual(event);
-    expect(decodeWsEvent({ ...event, payload: { ...event.payload, channel_id: 42 } })).toBeNull();
+    expect(decodeWsEvent({ ...event, payload: message("legacy") })?.payload).toMatchObject({ channel_id: "main" });
+    for (const channel_id of [42, null, {}, [], "", "  "]) {
+      expect(decodeWsEvent({ ...event, payload: { ...event.payload, channel_id } })).toBeNull();
+    }
   });
 });
 
@@ -217,6 +252,21 @@ describe("channel tabs", () => {
     expect(ui.role("tab")).toHaveLength(2);
   });
 
+  it("resolves a draft opened before status against the loaded node and channel list", async () => {
+    const ui = await keyboardHost();
+    const props = { rooms: [{ ...room, members: ["alice", "bob"] }] };
+    await ui.render(workspace(props));
+    await ui.click("Open channel");
+    for (const input of ui.nodes("input")) await ui.fire(input, "click");
+    await ui.click("Open");
+    expect(active(ui)).toBe(ab);
+    await ui.render(workspace({ ...props, localNodeId: "node-A",
+      listRoomChannels: async () => [channel("ch-ab", 1, '[["node-A","alice"],["node-A","bob"]]')],
+    }));
+    expect(active(ui)).toBe("ch-ab");
+    expect(ui.role("tab").map(tabId)).toEqual(["main", "ch-ab"]);
+  });
+
   it("resets selection, cancels the previous read and ignores a late response even after returning to that room", async () => {
     const ui = await keyboardHost();
     let finish!: (channels: RoomChannel[]) => void;
@@ -236,27 +286,98 @@ describe("channel tabs", () => {
   });
 });
 
-async function connected(messages: ChatMessage[], channelCount = 4) {
+async function connected(messages: ChatMessage[], channels: number | RoomChannel[] = 4, overrides: Partial<Controller> = {}) {
   const ui = await roomTimelineHost();
   const roomStore = createRoomStore();
-  vi.spyOn(api, "listRoomChannels").mockResolvedValue([channel("ab", channelCount)]);
+  vi.spyOn(api, "listRoomChannels").mockResolvedValue(typeof channels === "number" ? [channel("ab", channels)] : channels);
   vi.spyOn(api, "getRoomUsage").mockRejectedValue(new Error("offline"));
   vi.spyOn(api, "getPeerModels").mockRejectedValue(new Error("offline"));
   const onJump = vi.fn((key: string) => ({ key, channel: active(ui) }));
   locate.mockImplementation(onJump);
-  function App() {
+  function App({ history }: { history: ChatMessage[] }) {
     const [route, navigate] = useState({ tab: "rooms", roomId: room.id });
     desktop.route = route;
-    const model = { desktop, navigate, rooms: [room, other], selectedRoomId: route.roomId, messages,
+    const model = { desktop, navigate, rooms: [room, other], selectedRoomId: route.roomId, messages: history,
       roomStore, online: true, peers: [], sessions: [], deliveries: [], approvals: [], roomRead: {},
-      messageReads: { subscribe: () => () => {}, getSnapshot: () => undefined },
+      messageReads: { subscribe: () => () => {}, getSnapshot: () => undefined }, ...overrides,
     } as unknown as Controller;
     return <ConnectedRoomsWorkspace model={model} />;
   }
-  await ui.render(<App />);
+  const render = (history: ChatMessage[]) => ui.render(<App history={history} />);
+  await render(messages);
   const rows = () => ui.container.querySelectorAll("[data-message-id]").map(n => n.getAttribute("data-message-id"));
-  return { ui, rows, onJump, roomStore };
+  return { ui, rows, onJump, roomStore, render };
 }
+
+describe("connected channel sends", () => {
+  const key = '[["node-A","alice"],["node-A","bob"]]';
+  const local = {
+    rooms: [{ ...room, members: ["alice", "bob", "alice", "human"] }], localNodeId: "node-A",
+    peers: ["alice", "bob"].map(id => ({ id, endpoint: { kind: "local" } } as PeerStatusSummary)),
+  };
+  async function pickBoth(ui: Awaited<ReturnType<typeof roomTimelineHost>>) {
+    await ui.click("Open channel");
+    expect(ui.nodes("label").map(node => node.textContent)).toEqual(["alice", "bob"]);
+    for (const input of ui.nodes("input")) await ui.fire(input, "click");
+    await ui.click("Open");
+    expect(ui.nodes("output")[0].textContent).toBe("alice,bob");
+    expect(ui.button("Send message").hasAttribute("disabled")).toBe(false);
+  }
+
+  it("posts the whole draft subset, adopts the returned ID before the echo, then sends by ID only", async () => {
+    const read = vi.spyOn(api, "listRoomMessages").mockResolvedValue([]);
+    const result = { room_id: room.id, message_id: "first", deliveries: [], channel_id: "ch-ab" };
+    const fetcher = vi.fn().mockResolvedValueOnce(Response.json(result))
+      .mockResolvedValueOnce(Response.json({ ...result, message_id: "second" }))
+      .mockResolvedValueOnce(Response.json({ ...result, message_id: "third", channel_id: "main" }));
+    vi.stubGlobal("fetch", fetcher);
+    const { ui, render, rows } = await connected([], [], { ...local, handleSendRoomMessage: api.sendRoomMessage });
+    await ui.click("Chat");
+    await pickBoth(ui);
+    expect(active(ui)).toBe(key);
+    await ui.click("Send message");
+    expect(fetcher.mock.calls[0][0]).toMatch(/\/rooms\/one\/messages$/);
+    const base = { from_peer: "human", room_id: room.id, content: "Hello",
+      targets: [{ peer_id: "alice", session_strategy: { kind: "auto" } }] };
+    expect(JSON.parse(fetcher.mock.calls[0][1].body)).toEqual({ ...base, channel_peers: ["alice", "bob"] });
+    expect(active(ui)).toBe("ch-ab");
+    expect(ui.role("tab").map(tabId)).toEqual(["main", "ch-ab"]);
+    expect(ui.button("Send message").hasAttribute("disabled")).toBe(false);
+    await ui.click("Send message");
+    expect(JSON.parse(fetcher.mock.calls[1][1].body)).toEqual({ ...base, channel_id: "ch-ab" });
+    await render([message("first", "ch-ab"), message("second", "ch-ab")]);
+    expect(rows()).toEqual(["first", "second"]);
+    await ui.fire(ui.role("tab")[0], "click");
+    await ui.click("Send message");
+    expect(JSON.parse(fetcher.mock.calls[2][1].body)).toEqual(base);
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it("does not steal focus when a draft acknowledgement follows an explicit tab change", async () => {
+    const pending = Promise.withResolvers<Awaited<ReturnType<typeof api.sendRoomMessage>>>();
+    const { ui, render } = await connected([], [], { ...local, handleSendRoomMessage: () => pending.promise });
+    await pickBoth(ui);
+    await ui.click("Send message");
+    await ui.fire(ui.role("tab")[0], "click");
+    await render([message("first", "ch-ab")]);
+    await act(async () => pending.resolve({ room_id: room.id, message_id: "first", deliveries: [], channel_id: "ch-ab" }));
+    expect(active(ui)).toBe("main");
+    expect(ui.role("tab").map(tabId)).toEqual(["main", "ch-ab"]);
+  });
+
+  it("reuses a node-A channel for both local members without a duplicate draft or disabled composer", async () => {
+    const send = vi.fn().mockResolvedValue({ room_id: room.id, message_id: "next", deliveries: [], channel_id: "ch-ab" });
+    const { ui } = await connected([message("first", "ch-ab")], [channel("ch-ab", 1, key)],
+      { ...local, handleSendRoomMessage: send });
+    await pickBoth(ui);
+    expect(active(ui)).toBe("ch-ab");
+    expect(ui.role("tab").map(tabId)).toEqual(["main", "ch-ab"]);
+    await ui.click("Send message");
+    expect(send.mock.calls[0][1].channel_id).toBe("ch-ab");
+    expect(send.mock.calls[0][1]).not.toHaveProperty("channel_peers");
+    expect(send.mock.calls[0][1]).not.toHaveProperty("reply_to");
+  });
+});
 
 describe("connected channel timeline", () => {
   const older = Array.from({ length: 4 }, (_, i) => message(`older-${i}`, "ab"));

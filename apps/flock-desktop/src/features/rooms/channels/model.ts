@@ -52,16 +52,19 @@ export function canonicalChannelKey(participants: readonly ChannelParticipant[])
 }
 
 /** The roster supplies endpoint metadata only; it must never expand room membership. */
-export function channelMembers(room: Room, peers: readonly PeerStatusSummary[]): ChannelMember[] {
-  const endpoints = new Map(peers.map(peer => [peer.id, peer.endpoint]));
+export function channelMembers(
+  room: Room, peers: readonly PeerStatusSummary[], localNodeId = "local",
+): ChannelMember[] {
+  const roster = new Map(peers.map(peer => [peer.id, peer]));
   const members = new Map<string, ChannelMember>();
   for (const id of room.members ?? []) {
-    const endpoint = endpoints.get(id);
-    const node = endpoint?.kind === "remote" ? endpoint.remote_hub_id :
-      endpoint?.kind === "cloud_pull" ? endpoint.node_id : "local";
-    // Resolve routed roster IDs only via endpoint metadata; never split a node ID on ':'.
-    const peer = endpoint?.kind === "remote" ? endpoint.remote_peer_id ?? id : id;
-    if (!node) continue;
+    const profile = roster.get(id);
+    const endpoint = profile?.endpoint;
+    // A remote hub ID is a routing handle, not the stable node in a channel key.
+    const node = endpoint?.kind === "remote" ? profile?.remote_node_id :
+      endpoint?.kind === "cloud_pull" ? endpoint.node_id : localNodeId;
+    const peer = endpoint?.kind === "remote" ? endpoint.remote_peer_id : id;
+    if (!node || !peer) continue;
     const member: ChannelMember = { id, participant: [node, peer] };
     if (!validMember(member)) continue;
     const key = JSON.stringify(member.participant);
@@ -105,6 +108,7 @@ export function buildChannelTabs(
   messages: readonly ChatMessage[],
   selected: string,
   members: readonly ChannelMember[],
+  confirmed?: ReadonlyMap<string, string>,
 ) {
   const byId = new Map<string, ChannelTab>();
   function add(id: string, key = id, label = "", count = 0) {
@@ -127,6 +131,13 @@ export function buildChannelTabs(
     }
     add(id, channel.canonical_key_json, channel.display_label, channel.message_count);
   }
+  // A send acknowledgement can beat both the channel list and the message echo.
+  // Retain its identity, but never invent a message count that would trigger backfill.
+  confirmed?.forEach((key, id) => {
+    if (byId.has(id)) return;
+    if (key === selected) activeId = id;
+    add(id, key);
+  });
   const counts = new Map<string, number>();
   const seen = new Set<string>();
   for (const message of messages) {

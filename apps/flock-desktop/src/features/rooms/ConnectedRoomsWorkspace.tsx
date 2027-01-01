@@ -27,7 +27,7 @@ import {
   type CreateRoomPayload,
 } from "./composer/v2";
 import { getChannelMessages, messageChannelId } from "./channels";
-import { RoomsWorkspace } from "./RoomsWorkspace";
+import { RoomsWorkspace, type RoomsWorkspaceSlotContext } from "./RoomsWorkspace";
 import { RoomSummaryPanel } from "./summary";
 import { FirstMessageError, useFirstMessage } from "./useFirstMessage";
 import { useRoomPeerModels } from "./useRoomPeerModels";
@@ -249,7 +249,11 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
   );
 
   const handleSend = useCallback(
-    async (payload: ComposerV2SendPayload) => {
+    async (
+      payload: ComposerV2SendPayload,
+      sendTarget: RoomsWorkspaceSlotContext["sendTarget"],
+      onChannelSent: RoomsWorkspaceSlotContext["onChannelSent"],
+    ) => {
       if (!currentRoom) return;
       setSending(true);
       setComposerError(null);
@@ -261,11 +265,12 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
             model: target.model ?? undefined,
           })),
           reply_to: payload.reply_to,
-        }) as SendMessageRequest;
+        }, sendTarget);
         const mapped: SendMessageRequest = payload.attachments?.length
           ? { ...base, attachments: payload.attachments }
           : base;
-        await handleSendRoomMessage(currentRoom.id, mapped);
+        const result = await handleSendRoomMessage(currentRoom.id, mapped);
+        if (result.room_id === currentRoom.id) onChannelSent(result.channel_id);
         setReplyTo(null);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -309,6 +314,7 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
         selectedRoomId={selectedRoomId}
         messages={history}
         listRoomChannels={api.listRoomChannels}
+        localNodeId={model.localNodeId}
         onLocateMessage={handleLocateMessage}
         onChannelChange={() => { setReplyTo(null); clearLocation(); }}
         peers={peers}
@@ -363,7 +369,8 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
             }}
           />
         )}
-        renderTimeline={({ searchOpen, setSearchOpen, channelId, channelMessageCount, channelMemberIds, jumpToMessage, revealMessageChannel }) =>
+        renderTimeline={({ searchOpen, setSearchOpen, channelId, channelMessageCount, channelMemberIds,
+          sendTarget, onChannelSent, jumpToMessage, revealMessageChannel }) =>
           currentRoom ? (
             <TimelineV2
               key={currentRoom.id}
@@ -400,7 +407,7 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
                     room={channelMemberIds ? { ...currentRoom, members: channelMemberIds } : currentRoom}
                     sessions={sessions}
                     deliveries={deliveries}
-                    onSend={handleSend}
+                    onSend={payload => handleSend(payload, sendTarget, onChannelSent)}
                     onUploadAttachment={defaultUploadRoomAttachment}
                     peerModelsById={peerModelsById}
                     modelsLoading={modelsLoading}

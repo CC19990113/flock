@@ -67,6 +67,7 @@ export interface PeerProfile {
 }
 
 export interface PeerStatusSummary extends PeerProfile {
+  remote_node_id?: string;
   online: boolean;
   active_sessions: number;
   queued_deliveries: number;
@@ -459,6 +460,7 @@ export interface SleepStatusPayload {
 }
 
 export interface StatusResponse {
+  local_node_id?: string;
   paused: boolean;
   uptime_secs: number;
   peers_online: number;
@@ -476,6 +478,8 @@ export interface SendMessageRequest {
   from_session?: string;
   room_id?: string;
   room_title?: string;
+  channel_id?: string;
+  channel_peers?: string[];
   targets: TargetRoute[];
   content: string;
   reply_to?: string;
@@ -485,7 +489,9 @@ export interface SendMessageRequest {
 export interface SendMessageResponse {
   message_id: string;
   room_id: string;
+  channel_id: string;
   deliveries: DeliveryRecord[];
+  hints?: string[];
 }
 
 export type HarnessTarget =

@@ -476,8 +476,8 @@ export const api = {
     observeProcess(health.pid);
     return health;
   },
-  status: (opts?: { passive?: boolean; signal?: AbortSignal }) =>
-    request<StatusResponse>(
+  status: (opts?: { passive?: boolean; signal?: AbortSignal }): Promise<StatusResponse> =>
+    request<unknown>(
       opts?.passive ? "/api/v1/status?passive=1" : "/api/v1/status",
       { signal: opts?.signal, headers: opts?.passive ? { "x-flock-passive": "1" } : undefined }
     ).then(decodeStatus),

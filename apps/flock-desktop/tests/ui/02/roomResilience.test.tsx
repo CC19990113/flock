@@ -51,6 +51,24 @@ beforeEach(() => {
 });
 afterEach(() => resetScope());
 
+it("keeps node identities across WS-first bootstrap, peer updates and status refreshes", async () => {
+  const remote = { ...peer, remote_node_id: "node-B", endpoint: {
+    kind: "remote" as const, url: "", remote_hub_id: "hub-7", remote_peer_id: "alice",
+  } };
+  vi.spyOn(api, "listRoomMessages").mockResolvedValue([]);
+  vi.mocked(api.status).mockResolvedValue({ ...status, local_node_id: "node-A", peers: [remote] });
+  await mount();
+  await act(async () => push({ ...snapshot, payload: { ...snapshot.payload, peers: [remote] } }));
+  expect(model.localNodeId).toBe("node-A");
+  expect(model.peers[0].remote_node_id).toBe("node-B");
+  await act(async () => push({ type: "peer_updated", payload: { ...remote, remote_node_id: "node-C" } }));
+  expect(model.peers[0].remote_node_id).toBe("node-C");
+  vi.mocked(api.status).mockResolvedValue({ ...status, local_node_id: "node-D", peers: [remote] });
+  await act(async () => model.refreshAll());
+  expect(model.localNodeId).toBe("node-D");
+  expect(model.peers[0].remote_node_id).toBe("node-B");
+});
+
 it("merges LAN pushes into an in-flight federation bootstrap without losing the rest of the status", async () => {
   const pending = Promise.withResolvers<typeof federation>();
   vi.mocked(api.getFederationStatus).mockReturnValueOnce(pending.promise);

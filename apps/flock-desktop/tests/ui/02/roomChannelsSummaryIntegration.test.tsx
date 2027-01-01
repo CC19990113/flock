@@ -5,6 +5,7 @@ import type { Controller } from "@/app/controller";
 import { ConnectedRoomsWorkspace } from "@/features/rooms/ConnectedRoomsWorkspace";
 import { createRoomStore } from "@/features/rooms/stream/view";
 import { getRoomSummaryMessages } from "@/features/rooms/summary";
+import { decodeWsEvent } from "@/runtime/decode";
 import type { ChatMessage, Room, RoomSummary } from "@/types";
 import { roomTimelineHost } from "../shared/roomTimelineHost";
 
@@ -19,7 +20,7 @@ vi.mock("@/components/ui/Dialog", () => ({ DialogRoot: () => null, DialogContent
   DialogHeader: () => null, DialogTitle: () => null, DialogFooter: () => null }));
 vi.mock("@/app/SettingsCenter", () => ({ useSettingsCenter: () => ({}) }));
 vi.mock("@/PreferencesContext", () => ({
-  usePreferences: () => ({ resolvedLocale: "en", t: { rooms: { humanSender: "human" } } }),
+  usePreferences: () => ({ resolvedLocale: "en", t: { rooms: { humanSender: "human", hopBadge: "Hop {count}" } } }),
 }));
 vi.mock("@/features/rooms/sidebar", async importOriginal => ({
   ...await importOriginal<typeof import("@/features/rooms/sidebar")>(),
@@ -39,8 +40,9 @@ vi.mock("@/components/ai-elements", () => {
     useStickToBottomContext: () => ({
       scrollRef: { current: document.body }, contentRef: { current: document.body }, stopScroll: vi.fn(),
     }),
-    Message: (props: React.HTMLAttributes<HTMLDivElement>) => <div {...props} />,
-    MessageResponse: pass, MessageContent: pass,
+    Message: ({ isStreaming: _streaming, ...props }: React.HTMLAttributes<HTMLDivElement> & { isStreaming?: boolean }) =>
+      <div {...props} />,
+    MessageHeader: pass, MessageResponse: pass, MessageContent: pass, MessageFooter: pass,
   };
 });
 vi.mock("@heroui/react", async importOriginal => ({
@@ -143,6 +145,30 @@ describe("summary sources in the connected channel workspace", () => {
     await ui.select("review");
     expect(ui.highlighted()).toBeNull();
     expect(route.messageId).toBeUndefined();
+  });
+
+  it("locates a live reply by its flat WS channel_id before any history refresh", async () => {
+    const ui = await mount([message("now"), message("request", "review")]);
+    await ui.click("Chat");
+    const reply = decodeWsEvent({ type: "message_created", payload: {
+      id: "source", room_id: room.id, from_peer: "alice", from_session: "s", content: "Live reply",
+      reply_to: "request", hop_count: 1, attachments: [], created_at: 3, channel_id: "review",
+    } });
+    expect(reply?.type).toBe("message_created");
+    await act(async () => {
+      ui.roomStore.dispatch({ type: "stream_delta", payload: {
+        room_id: room.id, message_id: "request", peer_id: "alice", session_id: "s", delta: "Live",
+      } });
+      ui.roomStore.dispatch(reply!);
+    });
+    expect(ui.active()).toBe("main");
+    expect(ui.container.querySelector('[data-message-id="source"]')).toBeNull();
+    expect(ui.tab("review").textContent).toBe("review2");
+    await ui.jump();
+    expect(ui.navigated).toHaveBeenCalledExactlyOnceWith("source", "review");
+    ui.expectLocated("review");
+    expect(ui.roomStore.getSnapshot(room.id).pendingMessages).toContainEqual(reply!.payload);
+    expect(ui.read).not.toHaveBeenCalled();
   });
 
   it("locates within the current chat without switching tabs or reading more messages", async () => {

@@ -30,6 +30,7 @@ import type {
   PeerModelsResponse,
   PeerStatusSummary,
   Room,
+  SendMessageRequest,
   SessionRef,
 } from "../../types";
 import {
@@ -53,6 +54,8 @@ export interface RoomsWorkspaceSlotContext {
   channelId: string;
   channelMessageCount: number;
   channelMemberIds?: string[];
+  sendTarget: Pick<SendMessageRequest, "channel_id" | "channel_peers">;
+  onChannelSent: (channelId: string) => void;
   /** Source links supply source_message_id; search also knows the full hit. */
   jumpToMessage: (messageId: string, hit?: MessageSearchHit) => void;
   revealMessageChannel: (message: ChatMessage) => void;
@@ -68,6 +71,7 @@ export interface RoomsWorkspaceProps {
   selectedRoomId: string;
   messages?: readonly ChatMessage[];
   listRoomChannels?: ListRoomChannels;
+  localNodeId?: string;
   onLocateMessage?: (messageId: string, hit?: MessageSearchHit) => void;
   onChannelChange?: () => void;
   peers: readonly PeerStatusSummary[];
@@ -130,6 +134,7 @@ export function RoomsWorkspace({
   selectedRoomId,
   messages = noMessages,
   listRoomChannels,
+  localNodeId,
   onLocateMessage,
   onChannelChange,
   peers,
@@ -206,8 +211,8 @@ export function RoomsWorkspace({
   );
 
   const panelId = useId();
-  const { tabs, active, members, recipients, select } = useRoomChannels(
-    currentRoom, peers, messages, canEdit ? listRoomChannels : undefined,
+  const { tabs, active, members, recipients, select, sendTarget, onChannelSent } = useRoomChannels(
+    currentRoom, peers, messages, canEdit ? listRoomChannels : undefined, localNodeId,
   );
   const revealMessageChannel = useCallback((message: ChatMessage) => {
     const channel = messageChannelId(message);
@@ -336,6 +341,8 @@ export function RoomsWorkspace({
       channelId: active.id,
       channelMessageCount: active.count,
       channelMemberIds: recipients,
+      sendTarget,
+      onChannelSent,
       jumpToMessage,
       revealMessageChannel,
       searchOpen,
@@ -344,7 +351,8 @@ export function RoomsWorkspace({
       setOverviewPinned,
       onCreateRoomInWorkspace: handleCreateInWorkspace,
     }),
-    [currentRoom, active.id, active.count, recipients, jumpToMessage, revealMessageChannel, searchOpen, overviewPinned, handleCreateInWorkspace],
+    [currentRoom, active.id, active.count, recipients, sendTarget, onChannelSent, jumpToMessage,
+      revealMessageChannel, searchOpen, overviewPinned, handleCreateInWorkspace],
   );
 
   const roomDisplayTitle =
@@ -567,10 +575,10 @@ export function RoomsWorkspace({
               <ChannelTabsBar
                 key={currentRoom.id} tabs={tabs} activeId={active.id} members={members}
                 locale={locale} panelId={panelId}
-                onSelect={id => {
+                onSelect={(id, peerIds) => {
                   if (id === active.id) return;
                   setPendingJump(null);
-                  select(id);
+                  select(id, peerIds);
                   onChannelChange?.();
                 }}
               />

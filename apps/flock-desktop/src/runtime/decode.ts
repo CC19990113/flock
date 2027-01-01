@@ -1,4 +1,4 @@
-import type { WsUiEvent } from "../types";
+import type { StatusResponse, WsUiEvent } from "../types";
 
 type Row = Record<string, unknown>;
 type Guard = (value: unknown) => boolean;
@@ -11,7 +11,8 @@ const list = (value: unknown, valid: Guard) => Array.isArray(value) && value.eve
 // Check identities, collections and fields consumed by the shared reducers.
 // Keep additive fields and valid empty arrays, never partially salvage a bad list.
 const identified = strings("id");
-const peer = (v: unknown) => identified(v) && strings("kind")(v.endpoint);
+const optionalId = (id: unknown) => id === undefined || (typeof id === "string" && id.trim() !== "");
+const peer = (v: unknown) => identified(v) && strings("kind")(v.endpoint) && optionalId(v.remote_node_id);
 const isString = (value: unknown) => typeof value === "string";
 const optionalString = (value: unknown) => value == null || typeof value === "string";
 const count = (v: unknown) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
@@ -34,7 +35,7 @@ const worktree = (v: unknown) => record(v) && strings("id", "path")(v.record);
 const session = strings("peer_id", "session_id", "run_state");
 const tokenUsage = (value: unknown) => value == null || record(value);
 const message = (v: unknown) => strings("id", "room_id", "from_peer", "content")(v) &&
-  optionalString(v.channel_id) && optionalString(v.source_message_id) &&
+  optionalId(v.channel_id) && optionalString(v.source_message_id) &&
   optionalString(v.from_session) && optionalString(v.reply_to) && list(v.attachments, strings("name")) &&
   tokenUsage(v.token_usage);
 const delivery = strings("id", "message_id", "room_id", "from_peer", "target_peer", "status");
@@ -97,11 +98,13 @@ export const rows = {
   hit: (v: unknown) => strings("snippet")(v) && message(v.message),
 };
 
-export function decodeStatus<T>(value: T): T {
-  if (!record(value) || typeof value.paused !== "boolean" ||
-      !Number.isFinite(value.uptime_secs) || !list(value.peers, peer)) {
-    throw new Error("Invalid status response");
-  }
+function isStatus(value: unknown): value is StatusResponse {
+  return record(value) && typeof value.paused === "boolean" && Number.isFinite(value.uptime_secs) &&
+    optionalId(value.local_node_id) && list(value.peers, peer);
+}
+
+export function decodeStatus(value: unknown): StatusResponse {
+  if (!isStatus(value)) throw new Error("Invalid status response");
   return value;
 }
 
@@ -156,5 +159,10 @@ export const WS_EVENT_TYPES = Object.freeze(Object.keys(payloads) as WsUiEvent["
 export function decodeWsEvent(value: unknown): WsUiEvent | null {
   if (!record(value) || typeof value.type !== "string" ||
       !Object.prototype.hasOwnProperty.call(payloads, value.type)) return null;
-  return payloads[value.type as WsUiEvent["type"]](value.payload) ? value as WsUiEvent : null;
+  if (!payloads[value.type as WsUiEvent["type"]](value.payload)) return null;
+  const event = value as WsUiEvent;
+  if (event.type === "message_created" && event.payload.channel_id === undefined) {
+    return { ...event, payload: { ...event.payload, channel_id: "main" } };
+  }
+  return event;
 }
