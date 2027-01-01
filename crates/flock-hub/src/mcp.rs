@@ -2,6 +2,7 @@ use crate::auth::{AuthRole, SessionGraphCapability};
 use crate::goal::CallerIdentity;
 use crate::inbox::{
     DEFAULT_ANTIGRAVITY_WAIT_SECS, DEFAULT_PULL_INBOX_WAIT_SECS, MAX_WAIT_INBOX_SECS,
+    format_room_messages,
 };
 use crate::memory_v2::{
     self, ConsolidateRequest, MemoryError, MemoryVaultSnapshot, VaultNote, VaultUpsertRequest,
@@ -20,7 +21,6 @@ use flock_core::{
     now_unix_secs, truncate_utf8_bytes,
 };
 use flock_sessiongraph::{SessionGraphError, SessionGraphQuery, vault::McpContextNote};
-#[cfg(test)]
 use flock_store::FlockStore;
 use rmcp::{
     ErrorData, RoleServer,
@@ -309,6 +309,22 @@ fn resolve_mcp_send_caller(
             .ok()
             .flatten()
     });
+
+    if let Some(session_id) = params_from_session
+        .map(str::trim)
+        .filter(|sid| !sid.is_empty())
+        && let Some(owner) = state
+            .store
+            .find_unique_peer_by_session(session_id, params_room_id)
+            .map_err(map_flock_err)?
+        && resolved.as_deref() != Some(owner.as_str())
+    {
+        return Err(map_flock_err(flock_core::FlockError::PermissionDenied(
+            format!(
+                "from_session '{session_id}' belongs to peer '{owner}', which does not match the caller identity"
+            ),
+        )));
+    }
 
     resolved.ok_or_else(|| {
         ErrorData::invalid_params(
@@ -2319,6 +2335,7 @@ impl FlockMcpServer {
     #[tool(description = "Fetch recent message history and room metadata for a Flock room.")]
     pub async fn flock_room_history(
         &self,
+        ctx: RequestContext<RoleServer>,
         Parameters(params): Parameters<RoomHistoryParams>,
     ) -> Result<CallToolResult, ErrorData> {
         let room = self
@@ -2335,9 +2352,10 @@ impl FlockMcpServer {
             .store
             .list_room_messages(&params.room_id, limit)
             .map_err(map_flock_err)?;
+        let observer = caller_peer_from_ctx(&self.state, &ctx);
         json_result(json!({
             "room": room,
-            "messages": messages,
+            "messages": format_room_messages(&self.state.store, &messages, observer.as_deref()),
         }))
     }
 
@@ -2516,7 +2534,11 @@ impl FlockMcpServer {
                     "room_id": detail.goal.room_id,
                     "peer_id": caller_peer,
                     "timed_out": false,
-                    "messages": format_wait_messages(&recent),
+                    "messages": format_wait_messages(
+                        &self.state.store,
+                        &recent,
+                        caller_peer.as_deref(),
+                    ),
                     "goal": crate::inbox::compact_goal_snapshot(&detail),
                 }));
             }
@@ -2553,7 +2575,11 @@ impl FlockMcpServer {
                 .get_goal_detail(goal_id)
                 .map_err(map_flock_err)?
                 .unwrap_or(detail);
-            let messages = format_wait_messages(&res.messages);
+            let messages = format_wait_messages(
+                &self.state.store,
+                &res.messages,
+                caller_peer.as_deref(),
+            );
             let mut payload = json!({
                 "goal_id": latest_detail.goal.id,
                 "room_id": latest_detail.goal.room_id,
@@ -2617,7 +2643,11 @@ impl FlockMcpServer {
                 )
                 .await;
             }
-            let messages = format_wait_messages(&res.messages);
+            let messages = format_wait_messages(
+                &self.state.store,
+                &res.messages,
+                caller_peer.as_deref(),
+            );
             let mut payload = json!({
                 "room_id": res.room_id,
                 "peer_id": res.peer_id,
@@ -2650,7 +2680,11 @@ impl FlockMcpServer {
                 .hub_inbox
                 .wait_local_pull(&self.state, peer, params.session_id.as_deref(), timeout_secs)
                 .await;
-            let messages = format_wait_messages(&res.messages);
+            let messages = format_wait_messages(
+                &self.state.store,
+                &res.messages,
+                caller_peer.as_deref(),
+            );
             return json_result(json!({
                 "peer_id": res.peer_id,
                 "timed_out": res.timed_out,
@@ -2678,7 +2712,11 @@ impl FlockMcpServer {
             .wait_inbox(&session_id, timeout_secs)
             .await
             .map_err(map_flock_err)?;
-        let messages = format_wait_messages(&resp.messages);
+        let messages = format_wait_messages(
+            &self.state.store,
+            &resp.messages,
+            caller_peer.as_deref(),
+        );
         let mut payload = json!({
             "session_id": resp.session_id,
             "timed_out": resp.timed_out,
@@ -3624,21 +3662,12 @@ fn extract_mcp_tool_outcome(
     }
 }
 
-fn format_wait_messages(messages: &[flock_core::ChatMessage]) -> Vec<Value> {
-    messages
-        .iter()
-        .map(|m| {
-            json!({
-                "room_id": m.room_id,
-                "message_id": m.id,
-                "from_peer": m.from_peer,
-                "from_session": m.from_session,
-                "content": m.content,
-                "reply_to": m.reply_to,
-                "created_at": m.created_at,
-            })
-        })
-        .collect()
+fn format_wait_messages(
+    store: &FlockStore,
+    messages: &[flock_core::ChatMessage],
+    observer: Option<&str>,
+) -> Vec<Value> {
+    format_room_messages(store, messages, observer)
 }
 
 async fn resolve_latest_antigravity_session(

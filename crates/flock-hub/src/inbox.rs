@@ -29,6 +29,80 @@ pub struct HubWaitResult {
     pub timed_out: bool,
 }
 
+/// Formats room messages with transient direction metadata while preserving the legacy
+/// ChatMessage fields. Delivery rows are the only source for target and action claims.
+pub fn format_room_messages(
+    store: &FlockStore,
+    messages: &[ChatMessage],
+    observer: Option<&str>,
+) -> Vec<Value> {
+    let deliveries = messages
+        .first()
+        .and_then(|message| {
+            store
+                .list_deliveries_filtered(None, None, Some(&message.room_id), false, 1000)
+                .ok()
+        })
+        .unwrap_or_default();
+    let mut by_message: HashMap<&str, Vec<&DeliveryRecord>> = HashMap::new();
+    for delivery in &deliveries {
+        by_message
+            .entry(delivery.message_id.as_str())
+            .or_default()
+            .push(delivery);
+    }
+
+    messages
+        .iter()
+        .map(|message| {
+            let rows = by_message
+                .get(message.id.as_str())
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let mut targets = Vec::new();
+            let mut requires_action_for = Vec::new();
+            for delivery in rows {
+                if !targets.iter().any(|peer: &String| peer == &delivery.target_peer) {
+                    targets.push(delivery.target_peer.clone());
+                }
+                if delivery.status.is_pending()
+                    && !requires_action_for
+                        .iter()
+                        .any(|peer: &String| peer == &delivery.target_peer)
+                {
+                    requires_action_for.push(delivery.target_peer.clone());
+                }
+            }
+            let expected_reply_to = (!targets.is_empty()).then(|| message.from_peer.clone());
+            let mut view = json!({
+                "id": message.id,
+                "room_id": message.room_id,
+                "message_id": message.id,
+                "from_peer": message.from_peer,
+                "from_session": message.from_session,
+                "content": message.content,
+                "reply_to": message.reply_to,
+                "hop_count": message.hop_count,
+                "attachments": message.attachments,
+                "created_at": message.created_at,
+                "token_usage": message.token_usage,
+                "actor": message.from_peer,
+                "targets": targets,
+                "expected_reply_to": expected_reply_to,
+                "requires_action_for": requires_action_for,
+            });
+            if let Some(observer) = observer {
+                view["action_required"] = json!(
+                    view["requires_action_for"]
+                        .as_array()
+                        .is_some_and(|peers| peers.iter().any(|peer| peer.as_str() == Some(observer)))
+                );
+            }
+            view
+        })
+        .collect()
+}
+
 struct WaiterGuard {
     active_waiters: Arc<std::sync::Mutex<HashMap<String, usize>>>,
     key: String,
