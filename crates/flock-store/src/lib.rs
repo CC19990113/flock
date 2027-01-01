@@ -220,6 +220,9 @@ impl FlockStore {
             CREATE INDEX IF NOT EXISTS idx_messages_room_created
                 ON messages (room_id, created_at DESC);
 
+            CREATE INDEX IF NOT EXISTS idx_messages_peer_session
+                ON messages (from_peer, trim(from_session));
+
             CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
                 message_id UNINDEXED,
                 room_id UNINDEXED,
@@ -260,6 +263,11 @@ impl FlockStore {
                 ON deliveries (status, target_peer, created_at);
             CREATE INDEX IF NOT EXISTS idx_deliveries_room
                 ON deliveries (room_id, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_deliveries_message
+                ON deliveries (message_id, target_peer);
+
+            CREATE INDEX IF NOT EXISTS idx_deliveries_peer_session
+                ON deliveries (target_peer, trim(target_session));
 
             CREATE TABLE IF NOT EXISTS goals (
                 id TEXT PRIMARY KEY,
@@ -393,6 +401,18 @@ impl FlockStore {
 
             CREATE INDEX IF NOT EXISTS idx_fed_room_links_remote
                 ON federation_room_links (remote_hub_id, remote_room_id);
+
+            CREATE TABLE IF NOT EXISTS federation_message_links (
+                remote_hub_id TEXT NOT NULL,
+                remote_message_id TEXT NOT NULL,
+                local_message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+                room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+                PRIMARY KEY (remote_hub_id, remote_message_id),
+                UNIQUE (remote_hub_id, local_message_id)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_fed_message_links_room
+                ON federation_message_links (room_id);
 
             CREATE TABLE IF NOT EXISTS federation_goal_links (
                 local_task_id TEXT PRIMARY KEY,
@@ -1190,6 +1210,21 @@ impl FlockStore {
         Ok(out)
     }
 
+    /// Known checkout candidates without hydrating room histories or loading transcripts.
+    pub fn workspace_candidates(&self) -> Result<Vec<String>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT workspace_path FROM sessions WHERE workspace_path IS NOT NULL
+             UNION SELECT default_cwd FROM rooms WHERE default_cwd IS NOT NULL AND worktree_id IS NULL
+             UNION SELECT repo_root FROM worktrees",
+        ).map_err(|e| FlockError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |row| row.get(0))
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        rows.collect::<rusqlite::Result<_>>()
+            .map_err(|e| FlockError::Storage(e.to_string()))
+    }
+
     pub fn list_sessions_filtered(
         &self,
         peer_id: Option<&str>,
@@ -1622,16 +1657,23 @@ impl FlockStore {
 
     pub fn insert_message(&self, msg: &ChatMessage) -> Result<()> {
         let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        Self::insert_message_on(&tx, msg)?;
+        tx.commit()
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    fn insert_message_on(conn: &Connection, msg: &ChatMessage) -> Result<()> {
         let attachments_json = serde_json::to_string(&msg.attachments)?;
         let token_usage_json = msg
             .token_usage
             .as_ref()
             .map(serde_json::to_string)
             .transpose()?;
-        let tx = conn
-            .transaction()
-            .map_err(|e| FlockError::Storage(e.to_string()))?;
-        tx.execute(
+        conn.execute(
             &format!(
                 "INSERT INTO messages ({MESSAGE_COLUMNS})
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"
@@ -1650,12 +1692,11 @@ impl FlockStore {
             ],
         )
         .map_err(|e| FlockError::Storage(e.to_string()))?;
-        tx.execute(
+        conn.execute(
             "UPDATE rooms SET updated_at = MAX(updated_at, ?1) WHERE id = ?2",
             params![msg.created_at, msg.room_id],
         )
         .map_err(|e| FlockError::Storage(e.to_string()))?;
-        tx.commit().map_err(|e| FlockError::Storage(e.to_string()))?;
         Ok(())
     }
 
@@ -1769,6 +1810,70 @@ impl FlockStore {
             entry.estimated |= usage.estimated;
         }
         Ok(summary)
+    }
+
+    /// Active rooms with an outbound message or a live/delivered route for this peer session.
+    pub fn other_active_rooms_for_session(
+        &self,
+        room_id: &str,
+        peer_id: &str,
+        session_id: &str,
+    ) -> Result<Vec<String>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT r.id FROM rooms r JOIN (
+                 SELECT room_id FROM messages WHERE from_peer = ?2 AND trim(from_session) = ?3
+                 UNION
+                 SELECT room_id FROM deliveries WHERE target_peer = ?2 AND trim(target_session) = ?3
+                     AND status NOT IN (?4, ?5, ?6, ?7)
+                 UNION
+                 SELECT local_room_id FROM federation_inbound_tasks
+                     WHERE remote_peer_id = ?2 AND trim(worker_session_id) = ?3
+             ) AS binding ON r.id = binding.room_id
+             WHERE r.id <> ?1 AND r.archived = 0 ORDER BY r.id",
+            )
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(
+                params![
+                    room_id,
+                    peer_id,
+                    session_id.trim(),
+                    serde_json::to_string(&DeliveryStatus::Failed)?,
+                    serde_json::to_string(&DeliveryStatus::Cancelled)?,
+                    serde_json::to_string("Failed")?,
+                    serde_json::to_string("Cancelled")?
+                ],
+                |row| row.get(0),
+            )
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        rows.collect::<rusqlite::Result<_>>()
+            .map_err(|e| FlockError::Storage(e.to_string()))
+    }
+
+    /// Returns a pending Auto delivery to session resolution after its old route conflicts.
+    pub fn clear_pending_auto_session(&self, id: &str) -> Result<Option<DeliveryRecord>> {
+        let conn = self.lock_conn()?;
+        let sql = format!(
+            "UPDATE deliveries SET target_session = NULL, debounce_until = NULL,
+                          wait_reason = NULL, status = ?2, updated_at = ?3
+                          WHERE id = ?1 AND json_extract(session_strategy_json, '$.kind') = 'auto'
+                          AND status IN (?2, ?4, ?5) RETURNING {DELIVERY_COLUMNS}"
+        );
+        conn.query_row(
+            &sql,
+            params![
+                id,
+                serde_json::to_string(&DeliveryStatus::Queued)?,
+                now_unix_ms(),
+                serde_json::to_string(&DeliveryStatus::Debouncing)?,
+                serde_json::to_string(&DeliveryStatus::WaitingIdle)?
+            ],
+            row_to_delivery,
+        )
+        .optional()
+        .map_err(|e| FlockError::Storage(e.to_string()))
     }
 
     /// Returns distinct local `room_id`s in which `session_id` participated (via `messages.from_session`,
@@ -1990,15 +2095,27 @@ impl FlockStore {
 
     pub fn insert_delivery(&self, delivery: &DeliveryRecord) -> Result<()> {
         let conn = self.lock_conn()?;
+        Self::insert_delivery_on(&conn, delivery, None)
+    }
+
+    fn insert_delivery_on(
+        conn: &Connection,
+        delivery: &DeliveryRecord,
+        origin: Option<(&str, &str, &str)>,
+    ) -> Result<()> {
         let strategy_json = serde_json::to_string(&delivery.session_strategy)?;
         let status_json = serde_json::to_string(&delivery.status)?;
         let remote_status_json = delivery
             .remote_status
             .map(|rs| serde_json::to_string(&rs))
             .transpose()?;
+        let (origin_hub_id, origin_delivery_id, origin_room_id) = origin
+            .map_or((None, None, None), |(hub, id, room)| {
+                (Some(hub), Some(id), Some(room))
+            });
         let sql = format!(
-            "INSERT INTO deliveries ({DELIVERY_COLUMNS})
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)"
+            "INSERT INTO deliveries ({DELIVERY_COLUMNS}, origin_hub_id, origin_delivery_id, origin_room_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)"
         );
         conn.execute(
             &sql,
@@ -2023,7 +2140,10 @@ impl FlockStore {
                 delivery.remote_delivery_id,
                 remote_status_json,
                 delivery.remote_wait_reason,
-                delivery.model
+                delivery.model,
+                origin_hub_id,
+                origin_delivery_id,
+                origin_room_id,
             ],
         )
         .map_err(|e| FlockError::Storage(e.to_string()))?;

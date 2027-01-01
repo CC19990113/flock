@@ -6,7 +6,7 @@
 //!   `~/.codebuddy/`:
 //!   1. `~/.codebuddy/mcp.json` (`mcpServers.flock`): Streamable HTTP MCP config mutated via
 //!      `build_patched_json_bytes` + `verify_json_zero_interference`.
-//!   2. `~/.codebuddy/settings.json` (`permissions.allow`): Appends ONLY the 10 `mcp__flock__*`
+//!   2. `~/.codebuddy/settings.json` (`permissions.allow`): Appends ONLY the managed `mcp__flock__*`
 //!      tool strings via `build_patched_json_allowlist_bytes` +
 //!      `verify_json_allowlist_zero_interference`. NEVER touches `env`, `language`,
 //!      `enabledPlugins`, `enableModelOptimization`, `http.proxySupport`, or user permissions.
@@ -46,12 +46,13 @@ const CODEBUDDY_SHARED_STASH_KEY: &str = "codebuddy";
 const CODEBUDDY_MCP_KEY_PATH: [&str; 2] = ["mcpServers", "flock"];
 const CODEBUDDY_PERMISSIONS_ARRAY_PATH: [&str; 2] = ["permissions", "allow"];
 
-/// Canonical 11 Flock MCP tool permission entries registered in `~/.codebuddy/settings.json`
+/// Canonical Flock MCP tool permission entries registered in `~/.codebuddy/settings.json`
 /// (`permissions.allow`).
 pub const CODEBUDDY_FLOCK_MCP_PERMISSION_ENTRIES: &[&str] = &[
     "mcp__flock__flock_roster",
     "mcp__flock__flock_list_sessions",
     "mcp__flock__flock_sessiongraph",
+    "mcp__flock__flock_memory",
     "mcp__flock__flock_send",
     "mcp__flock__flock_wait_inbox",
     "mcp__flock__flock_room_history",
@@ -61,6 +62,15 @@ pub const CODEBUDDY_FLOCK_MCP_PERMISSION_ENTRIES: &[&str] = &[
     "mcp__flock__flock_mcp_call",
     "mcp__flock__flock_goal",
 ];
+
+#[test]
+fn installer_and_headless_cli_allow_memory() {
+    assert!(CODEBUDDY_FLOCK_MCP_PERMISSION_ENTRIES.contains(&"mcp__flock__flock_memory"));
+    assert_eq!(
+        crate::CODEBUDDY_FLOCK_MCP_ALLOWED_TOOLS,
+        CODEBUDDY_FLOCK_MCP_PERMISSION_ENTRIES.join(",")
+    );
+}
 
 /// Per-file lossless backup & existence metadata stored inside [`CodeBuddySharedStash`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -318,8 +328,9 @@ impl HarnessInstallerAdapter for CodeBuddyInstallerAdapter {
                 backup_path: None,
                 needs_restart: false,
                 message: format!(
-                    "Dry-run: would configure mcpServers.flock in {} and pre-authorize 11 mcp__flock__* tools in {} for {}",
+                    "Dry-run: would configure mcpServers.flock in {} and pre-authorize {} mcp__flock__* tools in {} for {}",
                     mcp_json_path.display(),
+                    CODEBUDDY_FLOCK_MCP_PERMISSION_ENTRIES.len(),
                     settings_path.display(),
                     self.variant.display_name()
                 ),
@@ -404,9 +415,10 @@ impl HarnessInstallerAdapter for CodeBuddyInstallerAdapter {
             backup_path: first_backup,
             needs_restart: false,
             message: format!(
-                "Configured {} MCP in {} and pre-authorized 11 mcp__flock__* tools in {} (env/language/plugins untouched).",
+                "Configured {} MCP in {} and pre-authorized {} mcp__flock__* tools in {} (env/language/plugins untouched).",
                 self.variant.display_name(),
                 mcp_json_path.display(),
+                CODEBUDDY_FLOCK_MCP_PERMISSION_ENTRIES.len(),
                 settings_path.display()
             ),
         })
@@ -1075,7 +1087,8 @@ fn check_codebuddy_settings_doctor(
 
     let msg = if ok {
         format!(
-            "permissions_allowed=true (all 11 mcp__flock__* tools pre-authorized, env/language/plugins untouched) in {}",
+            "permissions_allowed=true (all {} mcp__flock__* tools pre-authorized, env/language/plugins untouched) in {}",
+            CODEBUDDY_FLOCK_MCP_PERMISSION_ENTRIES.len(),
             path.display()
         )
     } else if !zi_ok {
@@ -1085,7 +1098,8 @@ fn check_codebuddy_settings_doctor(
         )
     } else {
         format!(
-            "permissions_drift=true (missing one or more of 11 mcp__flock__* entries) in {} (run `flock apply {peer_id}`)",
+            "permissions_drift=true (missing one or more of {} mcp__flock__* entries) in {} (run `flock apply {peer_id}`)",
+            CODEBUDDY_FLOCK_MCP_PERMISSION_ENTRIES.len(),
             path.display()
         )
     };

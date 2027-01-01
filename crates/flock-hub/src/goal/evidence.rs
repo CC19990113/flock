@@ -254,6 +254,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let ws = root.to_str().unwrap();
+        // TMP may be nested inside a checkout. Stop Git discovery at this
+        // uninitialized fixture without changing process-wide environment.
+        std::fs::write(root.join(".git"), "gitdir: missing").unwrap();
         assert!(fingerprint(ws, None, None).await.is_none());
         assert_eq!(
             fingerprint(
@@ -267,6 +270,7 @@ mod tests {
             .await,
             fingerprint(ws, None, Some((1, "2026-02-02T01:23:45Z bad /tmp/test 2s"))).await
         );
+        std::fs::remove_file(root.join(".git")).unwrap();
         assert!(
             Command::new("git")
                 .args(["init", "-q"])

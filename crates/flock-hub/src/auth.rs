@@ -389,6 +389,7 @@ fn is_federation_protocol_route(path: &str) -> bool {
                 | "/api/v1/federation/sessiongraph/query"
                 | "/api/v1/federation/work-record"
                 | "/api/v1/federation/dispatch"
+                | "/api/v1/federation/attachment"
                 | "/api/v1/federation/push"
                 | "/api/v1/federation/reply"
                 | "/api/v1/federation/goals/dispatch"
@@ -446,6 +447,7 @@ pub fn required_federation_scope(path: &str) -> Option<&'static str> {
         "/api/v1/federation/sessiongraph/query" => Some(SESSIONGRAPH),
         "/api/v1/federation/work-record" => Some(WORK_RECORD),
         "/api/v1/federation/dispatch" => Some(DISPATCH),
+        "/api/v1/federation/attachment" => Some(ROOMS_READ),
         "/api/v1/federation/push" => Some(PUSH),
         "/api/v1/federation/inbox" | "/api/v1/federation/inbox/ack" => Some(CLOUD_INBOX),
         "/api/v1/federation/reply" => Some(CLOUD_REPLY),

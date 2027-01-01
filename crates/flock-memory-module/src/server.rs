@@ -181,6 +181,7 @@ pub async fn serve(cfg: ServeConfig) -> Result<(), String> {
         .map_err(|err| format!("failed to flush ready line: {err}"))?;
     drop(stdout);
 
+    let capture = tokio::spawn(auto_capture_worker(store.clone()));
     let worker = tokio::spawn(crate::semantic::worker(store));
     let result = axum::serve(listener, app)
         .with_graceful_shutdown(async {
@@ -191,8 +192,22 @@ pub async fn serve(cfg: ServeConfig) -> Result<(), String> {
         })
         .await
         .map_err(|err| format!("sidecar server error: {err}"));
+    capture.abort();
     worker.abort();
     result
+}
+
+async fn auto_capture_worker(store: crate::vault::VaultStore) {
+    loop {
+        let vault = store.clone();
+        match tokio::task::spawn_blocking(move || vault.run_auto_capture_once()).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => tracing::warn!(error = %err, "memory draft capture failed"),
+            Err(err) => tracing::warn!(error = %err, "memory draft worker failed"),
+        }
+        // Delay after completion so slow disks cannot queue overlapping scans.
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+    }
 }
 
 #[cfg(test)]

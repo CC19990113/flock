@@ -32,7 +32,7 @@ export function selectedSourcesFor(
   const wanted = draft ?? (setup?.initialized && setup.enabled_sources.length ? setup.enabled_sources : null);
   return rows.filter(row => row.available && (wanted
     ? wanted.includes(row.source)
-    : row.session_count > 0 || row.source === "flock_rooms"));
+    : row.session_count > 0 || row.source === "flock_rooms" || row.source === "chatgpt"));
 }
 
 function describeError(reason: unknown) {

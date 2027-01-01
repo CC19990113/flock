@@ -1,4 +1,4 @@
-use crate::FlockStore;
+use crate::{DELIVERY_COLUMNS, FlockStore, row_to_delivery};
 use flock_core::{
     now_unix_ms, FederationGoalLink, FederationInboundTask, FederationPairRequest,
     FederationRoomLink, FlockError, PairRequestStatus, RemoteHubMode, RemoteHubRecord, Result,
@@ -205,6 +205,11 @@ impl FlockStore {
             params![id],
         )
         .map_err(|e| FlockError::Storage(e.to_string()))?;
+        tx.execute(
+            "DELETE FROM federation_message_links WHERE remote_hub_id = ?1",
+            params![id],
+        )
+        .map_err(|e| FlockError::Storage(e.to_string()))?;
         let affected = tx
             .execute("DELETE FROM remote_hubs WHERE id = ?1", params![id])
             .map_err(|e| FlockError::Storage(e.to_string()))?;
@@ -402,6 +407,120 @@ impl FlockStore {
         tx.commit()
             .map_err(|e| FlockError::Storage(e.to_string()))?;
         Ok(Some((stored.request.status, token_out)))
+    }
+
+    pub fn link_federation_message(
+        &self,
+        hub: &str,
+        remote_id: &str,
+        local_id: &str,
+        room_id: &str,
+    ) -> Result<()> {
+        let conn = self.lock_conn()?;
+        Self::link_federation_message_on(&conn, hub, remote_id, local_id, room_id)
+    }
+
+    fn link_federation_message_on(
+        conn: &rusqlite::Connection,
+        hub: &str,
+        remote_id: &str,
+        local_id: &str,
+        room_id: &str,
+    ) -> Result<()> {
+        let count = conn.execute(
+            "INSERT INTO federation_message_links (remote_hub_id, remote_message_id, local_message_id, room_id)
+             SELECT ?1, ?2, id, room_id FROM messages WHERE id = ?3 AND room_id = ?4
+             ON CONFLICT(remote_hub_id, remote_message_id) DO UPDATE SET room_id = excluded.room_id
+             WHERE federation_message_links.local_message_id = excluded.local_message_id
+               AND federation_message_links.room_id = excluded.room_id",
+            params![hub, remote_id, local_id, room_id],
+        ).map_err(|e| FlockError::Storage(e.to_string()))?;
+        if count == 0 {
+            return Err(FlockError::InvalidRequest(
+                "cannot link remote message to this local message and room".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn federation_local_message_id(
+        &self,
+        hub: &str,
+        remote_id: &str,
+        room_id: &str,
+    ) -> Result<Option<String>> {
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            "SELECT local_message_id FROM federation_message_links
+             WHERE remote_hub_id = ?1 AND remote_message_id = ?2 AND room_id = ?3",
+            params![hub, remote_id, room_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| FlockError::Storage(e.to_string()))
+    }
+
+    pub fn federation_remote_message_id(
+        &self,
+        hub: &str,
+        local_id: &str,
+        room_id: &str,
+    ) -> Result<Option<String>> {
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            "SELECT remote_message_id FROM federation_message_links
+             WHERE remote_hub_id = ?1 AND local_message_id = ?2 AND room_id = ?3",
+            params![hub, local_id, room_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| FlockError::Storage(e.to_string()))
+    }
+
+    /// The message, its federation identity and all new routes become visible together.
+    pub fn publish_federated_message(
+        &self,
+        new_message: Option<&flock_core::ChatMessage>,
+        link: Option<(&str, &str)>,
+        deliveries: &[flock_core::DeliveryRecord],
+        origin: Option<(&str, &str, &str)>,
+    ) -> Result<()> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        if let Some(msg) = new_message {
+            Self::insert_message_on(&tx, msg)?;
+            if let Some((hub, remote_id)) = link {
+                Self::link_federation_message_on(&tx, hub, remote_id, &msg.id, &msg.room_id)?;
+            }
+        }
+        for delivery in deliveries {
+            Self::insert_delivery_on(&tx, delivery, origin)?;
+        }
+        tx.commit()
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn find_federated_delivery(
+        &self,
+        message_id: &str,
+        target: &str,
+        origin_delivery_id: &str,
+    ) -> Result<Option<flock_core::DeliveryRecord>> {
+        let conn = self.lock_conn()?;
+        let sql = format!(
+            "SELECT {DELIVERY_COLUMNS} FROM deliveries
+             WHERE message_id = ?1 AND target_peer = ?2 AND origin_delivery_id = ?3"
+        );
+        conn.query_row(
+            &sql,
+            params![message_id, target, origin_delivery_id],
+            row_to_delivery,
+        )
+        .optional()
+        .map_err(|e| FlockError::Storage(e.to_string()))
     }
 
     pub fn upsert_federation_room_link(&self, link: &FederationRoomLink) -> Result<()> {
@@ -1171,6 +1290,59 @@ mod tests {
             created_at,
             token_usage: None,
         }
+    }
+
+    #[test]
+    fn message_links_survive_reopen_and_conflicting_publication_rolls_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FlockStore::open(dir.path()).unwrap();
+        let room = store.ensure_room(None, None).unwrap().id;
+        let link = Some(("hub", "remote"));
+        store
+            .publish_federated_message(Some(&msg("local", &room, 1)), link, &[], None)
+            .unwrap();
+        drop(store);
+
+        let store = FlockStore::open(dir.path()).unwrap();
+        assert!(
+            store
+                .publish_federated_message(Some(&msg("conflict", &room, 2)), link, &[], None)
+                .is_err()
+        );
+        assert!(store.get_message("conflict").unwrap().is_none());
+        assert_eq!(
+            store
+                .federation_remote_message_id("hub", "local", &room)
+                .unwrap()
+                .as_deref(),
+            Some("remote")
+        );
+        assert_eq!(
+            store
+                .federation_local_message_id("hub", "remote", &room)
+                .unwrap()
+                .as_deref(),
+            Some("local")
+        );
+        assert!(
+            store
+                .federation_local_message_id("hub", "remote", "different-room")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .federation_local_message_id("other", "remote", &room)
+                .unwrap()
+                .is_none()
+        );
+        store.delete_room(&room).unwrap();
+        assert!(
+            store
+                .federation_local_message_id("hub", "remote", &room)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

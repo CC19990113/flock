@@ -272,7 +272,35 @@ fn readable_index(index_path: &Path, connection: Connection, version: i64) -> QR
     Ok(connection)
 }
 
-/// A local, indexed user turn. No raw transcript reads or federated queries.
+/// Recent explicit workspaces only. Never infer a partition from a room fallback.
+pub fn recent_learning_workspaces(index_path: &Path) -> QResult<Vec<String>> {
+    let db = open_index(index_path)?;
+    let error = |e| corrupt(format!("learning workspaces: {e}"));
+    let mut stmt = db
+        .prepare(
+            "SELECT workspace FROM session
+         WHERE length(workspace) BETWEEN 1 AND 4096 AND coalesce(parent_session, '') = ''
+           AND lower(coalesce(origin, '')) NOT IN ('subagent', 'plugin', 'synthetic')
+         GROUP BY workspace ORDER BY max(last_at) DESC, workspace LIMIT 64",
+        )
+        .map_err(error)?;
+    let mut workspaces = Vec::new();
+    for row in stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(error)?
+    {
+        let path = row.map_err(error)?;
+        if !is_internal_scratch_workspace(&path) && crate::vault::project_id(&path).is_some() {
+            workspaces.push(path);
+            if workspaces.len() == 8 {
+                break;
+            }
+        }
+    }
+    Ok(workspaces)
+}
+
+/// A local user turn from an indexed session. No federated queries.
 pub struct LearningInput {
     pub source: String,
     pub session_id: String,
@@ -284,6 +312,20 @@ pub struct LearningInput {
 
 /// Bound both traversal and result size, including for large tool-heavy sessions.
 pub fn recent_learning_inputs(index_path: &Path, workspace: &str) -> QResult<Vec<LearningInput>> {
+    recent_learning_inputs_with_rooms(
+        index_path,
+        workspace,
+        &index_path.with_file_name("flock.db"),
+    )
+}
+
+/// The sidecar can have an index outside FLOCK_HOME. Only consult the specified
+/// local room store for real room pointers, never a path supplied by a row.
+pub fn recent_learning_inputs_with_rooms(
+    index_path: &Path,
+    workspace: &str,
+    room_db: &Path,
+) -> QResult<Vec<LearningInput>> {
     if workspace.trim().is_empty() {
         return Err(invalid("learning requires an exact workspace"));
     }
@@ -292,8 +334,8 @@ pub fn recent_learning_inputs(index_path: &Path, workspace: &str) -> QResult<Vec
     let mut stmt = db
         .prepare(
             "WITH recent AS (
-           SELECT id, source, last_at FROM session
-           WHERE workspace = ?1 AND source <> 'flock_rooms'
+           SELECT id, source, last_at, source_path, turns FROM session
+           WHERE workspace = ?1
              AND coalesce(parent_session, '') = ''
              -- Older Grok rows have neither parent_session nor a child origin.
              AND (source <> 'grok' OR replace(source_path, char(92), '/')
@@ -308,27 +350,48 @@ pub fn recent_learning_inputs(index_path: &Path, workspace: &str) -> QResult<Vec
          SELECT s.source, s.id, e.seq, e.text,
            (SELECT later.seq FROM entry later
             WHERE later.session_id = s.id AND later.kind = 'user' AND later.seq > e.seq
-            ORDER BY later.seq LIMIT 1)
+            ORDER BY later.seq LIMIT 1), s.turns
          FROM recent s
-         JOIN entry e ON e.id IN (
+         LEFT JOIN entry e ON e.id IN (
            SELECT id FROM entry WHERE session_id = s.id ORDER BY seq DESC LIMIT 256
-         )
-         WHERE e.kind = 'user' AND e.clipped = 0 AND length(e.text) BETWEEN 4 AND 320
+         ) AND e.kind = 'user'
+         WHERE (e.clipped = 0 AND length(e.text) BETWEEN 4 AND 320)
+            OR (e.id IS NULL AND s.source = 'flock_rooms' AND s.source_path = 'flock-room://' || s.id)
          ORDER BY s.last_at DESC, s.id, e.seq DESC LIMIT 501",
         )
         .map_err(sql_error)?;
-    stmt.query_map([workspace, crate::antigravity::INDEX_PREFIX], |row| {
-        Ok(LearningInput {
-            source: row.get(0)?,
-            session_id: row.get(1)?,
-            seq: row.get(2)?,
-            text: row.get(3)?,
-            next_user_seq: row.get(4)?,
-        })
-    })
-    .map_err(sql_error)?
-    .collect::<rusqlite::Result<_>>()
-    .map_err(sql_error)
+    let mut rows = stmt
+        .query([workspace, crate::antigravity::INDEX_PREFIX])
+        .map_err(sql_error)?;
+    let mut inputs = Vec::new();
+    let mut rooms = None;
+    while let Some(row) = rows.next().map_err(sql_error)? {
+        let session_id: String = row.get(1).map_err(sql_error)?;
+        if let Some(seq) = row.get(2).map_err(sql_error)? {
+            inputs.push(LearningInput {
+                source: row.get(0).map_err(sql_error)?,
+                session_id,
+                seq,
+                text: row.get(3).map_err(sql_error)?,
+                next_user_seq: row.get(4).map_err(sql_error)?,
+            });
+        } else if room_db.is_file() {
+            let db = match &mut rooms {
+                Some(db) => db,
+                None => rooms.insert(crate::flock_rooms::open_flock_ro(room_db).map_err(io_error)?),
+            };
+            let turns = row.get(5).map_err(sql_error)?;
+            inputs.extend(
+                crate::flock_rooms::learning_turns(db, &session_id, workspace, turns)
+                    .map_err(sql_error)?,
+            );
+        }
+        if inputs.len() >= 501 {
+            inputs.truncate(501);
+            break;
+        }
+    }
+    Ok(inputs)
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -24,6 +24,7 @@ pub mod state;
 pub mod stdio_cmd;
 pub mod web_ui;
 pub mod webhook;
+mod workspace_routing;
 pub mod workspace_sync;
 mod worktree_conflicts;
 pub mod worktrees;
@@ -794,6 +795,10 @@ pub fn build_router(state: Arc<HubState>) -> Router {
         .route(
             "/api/v1/federation/dispatch",
             post(federation::federation_dispatch_route),
+        )
+        .route(
+            "/api/v1/federation/attachment",
+            post(federation::federation_attachment_route),
         )
         .route(
             "/api/v1/federation/push",

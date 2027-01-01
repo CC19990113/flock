@@ -87,9 +87,11 @@ describe("SyncWizard", () => {
     const row = { source: "one", display_name: "One", root_path: "/demo", session_count: 2,
       total_bytes: 32, workspaces_sample: [], available: true };
     const rooms = { ...row, source: "flock_rooms", session_count: 0 };
-    const rows = [row, rooms, { ...row, source: "missing", available: false }];
+    const codex = { ...row, source: "chatgpt", session_count: 0 };
+    const rows = [row, rooms, codex, { ...row, source: "missing", available: false }];
     const setup = { initialized: true, syncing: false, updated_at: 0, enabled_sources: ["one", "missing"] };
-    expect(selectedSourcesFor(rows, null, null)).toEqual([row, rooms]);
+    expect(selectedSourcesFor(rows, null, null)).toEqual([row, rooms, codex]);
+    expect(selectedSourcesFor([{ ...codex, available: false }], null, null)).toEqual([]);
     expect(selectedSourcesFor(rows, setup, null)).toEqual([row]);
     expect(selectedSourcesFor(rows, setup, [])).toEqual([]);
     expect(selectedSourcesFor(rows, setup, ["flock_rooms", "missing"])).toEqual([rooms]);

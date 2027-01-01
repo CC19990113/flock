@@ -19,6 +19,14 @@ This plugin's `SessionStart`, `PreInvocation`, and `Stop` lifecycle hooks automa
 
 You do **not** need to register your conversation manually before collaborating. Only run `flock agy register-env` if `flockd` specifically reports that an Antigravity Language Server callback is needed for `CreateConversation` and not yet registered in memory.
 
+## Recall and save local memory
+
+When `flock_memory` is available, use it directly in the current session. The lifecycle hooks sync session status. Saving a durable note takes a separate call.
+
+1. At session start, call `flock_memory(action="context", workspace="<absolute path or Vault partition>", max_tokens=500)`. Only published notes appear in startup context. For a specific question, use `action="index", mode="vault", query="…"` to search published notes. With `mode="combined"`, supply the exact absolute workspace path to include separate local history evidence.
+2. Proactively save explicit, lasting preferences (`user`), reusable corrections (`feedback`) and confirmed project decisions (`project`). Check `action="vault_list"` first. Write one short rule per note, leave automatic drafts for review, and omit secrets, transcripts, agent proposals, and temporary instructions. For example, after the user confirms the repository's package manager, call `flock_memory(action="vault_save", scope="workspace", workspace="<absolute path>", type="project", content="Use pnpm for dependency changes in this repository.")`. Use `scope="global"` without `workspace` only for rules that apply across projects.
+3. For updates or confirmed removals (`action="vault_delete"`), pass the original scope, note `id` and current ETag as `if_match`. Preview `action="vault_consolidate", dry_run=true` and review `would_remove` before applying with the preview ETag. Writes and previews require admin access. If the module reports `module_not_ready`, retry after startup. Report a save only after it succeeds.
+
 ## Step 1: Discover Peers, Workspaces, and Target Sessions
 
 1. Call `flock_roster` to verify `global_paused` is `false` and check which peer harnesses (`dsh`, `chatgpt`, `claude`, `grok`, `codebuddy_cn`, `zcode` / alias `zc`, `qoder` / alias `qodercli`, `kimi` / alias `kimi-code`, `antigravity`, or custom peers) are `online` along with their permissions (`can_be_called`, `allow_new_session`, `allow_reuse_session`).

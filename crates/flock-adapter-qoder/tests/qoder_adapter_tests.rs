@@ -353,7 +353,7 @@ fn installer_apply_idempotent_dry_run_drift_zero_interference_and_rollback() {
     assert_eq!(flock_entry["type"], "http");
     assert_eq!(
         flock_entry["url"],
-        format!("http://127.0.0.1:47200/mcp?peer=qoder&token={token}")
+        format!("{}/mcp?peer=qoder", flock_core::paths::flock_base_url())
     );
     assert_eq!(
         flock_entry["headers"]["Authorization"],
@@ -365,7 +365,7 @@ fn installer_apply_idempotent_dry_run_drift_zero_interference_and_rollback() {
         .iter()
         .map(|v| v.as_str().unwrap())
         .collect();
-    assert_eq!(allow.len(), 11);
+    assert!(allow.contains(&"flock_memory"));
     assert_eq!(allow.as_slice(), QODER_FLOCK_MCP_TOOLS);
 
     // Detect & Doctor after apply
@@ -689,7 +689,7 @@ fn cli_stream_args_zero_interference_and_skip_permissions() {
     assert!(args_yolo.windows(2).any(|w| w == ["-r", "sess-42"]));
     assert!(!args_yolo.iter().any(|a| a == "--allowed-mcp-server-names"));
     assert!(!args_yolo.iter().any(|a| a == "--model"));
-    assert_eq!(QODER_FLOCK_MCP_ALLOWED_TOOLS.split(',').count(), 11);
+    assert_eq!(QODER_FLOCK_MCP_ALLOWED_TOOLS.split(',').count(), 12);
 }
 
 #[test]

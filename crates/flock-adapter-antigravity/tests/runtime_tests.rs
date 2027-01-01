@@ -414,13 +414,14 @@ async fn list_sessions_merges_all_sources_and_create_conversation_resolves_proje
     let layout = AntigravityLayout::from_roots(&home, &gemini);
     create_mock_summaries_db(&gemini.join("antigravity").join("conversation_summaries.db"));
 
-    // Write project file matching `/Users/dev/flock`
+    let project = tmp.path().join("flock");
+    fs::create_dir_all(project.join("crates")).unwrap();
     fs::create_dir_all(layout.projects_dir()).unwrap();
     fs::write(
         layout.projects_dir().join("proj-flock.json"),
         json!({
             "id": "proj-flock-id",
-            "projectResources": [{ "workspaceUri": "file:///Users/dev/flock" }]
+            "projectResources": [{ "workspaceUri": project.display().to_string() }]
         })
         .to_string(),
     )
@@ -511,7 +512,7 @@ async fn list_sessions_merges_all_sources_and_create_conversation_resolves_proje
             session_key: "__new__".to_string(),
             strategy: SessionStrategy::New {
                 title: Some("New Task".to_string()),
-                cwd: Some("/Users/dev/flock/crates".to_string()),
+                cwd: Some(project.join("crates").display().to_string()),
             },
             messages: vec![make_msg("m3", "room-1", "human", "Start work")],
             caller_workspace: None,
@@ -779,7 +780,10 @@ async fn http_routes_serve_register_env_wait_inbox_and_hook() {
         )
         .await
         .unwrap();
-    assert_eq!(resolved.as_deref(), Some("conv-http-1"));
+    assert_eq!(
+        resolved, None,
+        "the waiter remains available for explicit delivery"
+    );
 
     let disp = adapter
         .dispatch(AdapterDispatchRequest {
@@ -1451,13 +1455,13 @@ async fn auto_session_never_hijacks_unrelated_live_session_when_new_session_allo
     let allow = peer_with_new_session(true);
     let deny = peer_with_new_session(false);
 
-    // Matching workspace -> resolves the live session regardless of allow_new_session.
-    for peer in [&allow, &deny] {
+    // Only reuse-only peers pick an idle session from the matching workspace.
+    for (peer, expected) in [(&allow, None), (&deny, Some("conv-a"))] {
         let r = adapter
             .resolve_auto_session(peer, &auto_ctx(Some("/work/repo-a")))
             .await
             .unwrap();
-        assert_eq!(r.as_deref(), Some("conv-a"));
+        assert_eq!(r.as_deref(), expected);
     }
 
     // caller_workspace: None + allow_new_session=true -> start a new session.
@@ -1490,7 +1494,7 @@ async fn auto_session_never_hijacks_unrelated_live_session_when_new_session_allo
 }
 
 #[tokio::test]
-async fn auto_session_still_prefers_active_waiter_even_for_other_workspace() {
+async fn auto_session_leaves_unrelated_waiters_alone_when_new_sessions_allowed() {
     let tmp = TempDir::new().unwrap();
     let layout = AntigravityLayout::from_roots(tmp.path().join("home"), tmp.path().join("gemini"));
     let adapter = Arc::new(AntigravityRuntimeAdapter::with_layout(layout).without_system_agy_probe());
@@ -1525,7 +1529,7 @@ async fn auto_session_still_prefers_active_waiter_even_for_other_workspace() {
             .resolve_auto_session(&allow, &auto_ctx(ws))
             .await
             .unwrap();
-        assert_eq!(r.as_deref(), Some("conv-waiter"), "ws={ws:?}");
+        assert_eq!(r, None, "ws={ws:?}");
     }
 
     wait_task.abort();

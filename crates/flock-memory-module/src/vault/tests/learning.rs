@@ -438,6 +438,83 @@ async fn learning_publishes_only_the_reviewed_candidate_and_keeps_evidence() {
 }
 
 #[tokio::test]
+async fn auto_capture_only_inserts_new_reviewable_drafts() {
+    let dir = tempdir().unwrap();
+    let home = dir.path();
+    let store = VaultStore::from_home(home);
+    assert_eq!(store.run_auto_capture_once().unwrap(), 0);
+    test_engine(home).index(Default::default()).unwrap();
+    let ws = r"C:\dev\repo";
+    let app = memory_v2_router().with_state(test_state(home));
+    session(home, "ignored", "chatgpt", ws, "记住运行离线测试");
+    let mut req = json!({"action":"preview", "workspace":ws, "source_workspace":ws});
+    let plan = http(&app, "POST", "learning", req.clone(), None, 200).await;
+    req["action"] = json!("dismiss");
+    req["id"] = plan["candidates"][0]["id"].clone();
+    http(&app, "POST", "learning", req, plan["etag"].as_str(), 200).await;
+    for (id, source, text) in [
+        ("room", "flock_rooms", "默认用 pnpm"),
+        ("duplicate", "chatgpt", "默认用  pnpm。"),
+        (
+            "secret",
+            "chatgpt",
+            "记住 api_key=sk-abcdefghijklmnopqrstuvwxyz0123456789",
+        ),
+        ("existing", "chatgpt", "规范是写测试"),
+    ] {
+        session(home, id, source, ws, text);
+    }
+    let archived = "约定提交前检查格式";
+    session(home, "archived", "chatgpt", ws, archived);
+    let mut old = request("archived-id", "workspace", "project");
+    old.workspace = Some(ws.into());
+    old.content = archived.into();
+    let old = store.upsert(old, None).unwrap();
+    let archive = crate::vault::conflicts::path(store.root(), &old);
+    fs::create_dir_all(archive.parent().unwrap()).unwrap();
+    fs::rename(old.path(store.root()), archive).unwrap();
+    let mut published = request("custom", "workspace", "project");
+    published.workspace = Some(ws.into());
+    published.content = "规范是写测试".into();
+    store.upsert(published, None).unwrap();
+    assert_eq!(store.run_auto_capture_once().unwrap(), 1);
+    let notes = store.snapshot(&VaultListQuery::default()).unwrap().notes;
+    assert_eq!(notes.len(), 2);
+    let draft = notes.iter().find(|n| n.draft).unwrap();
+    assert_eq!(draft.content, "默认用 pnpm");
+    assert_eq!(draft.workspace, vault::project_id(ws));
+    assert_eq!(draft.source_refs.len(), 2);
+    assert!(
+        draft
+            .source_refs
+            .contains(&"flock_rooms:room#7".to_string())
+    );
+    let ctx = store
+        .context(&ContextQuery {
+            workspace: Some(ws.into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(!ctx.context.contains("pnpm"));
+    let prior = disk(&home.join("memory"));
+    assert_eq!(store.run_auto_capture_once().unwrap(), 0);
+    assert_eq!(prior, disk(&home.join("memory")));
+    for draft_state in [true, false] {
+        let mut edited = request(&draft.id, "workspace", "feedback");
+        edited.workspace = Some(ws.into());
+        edited.content = "用户改写的内容".into();
+        edited.draft = draft_state;
+        store.upsert(edited, None).unwrap();
+        let prior = disk(&home.join("memory"));
+        assert_eq!(
+            VaultStore::from_home(home).run_auto_capture_once().unwrap(),
+            0
+        );
+        assert_eq!(prior, disk(&home.join("memory")));
+    }
+}
+
+#[tokio::test]
 async fn learning_dismissal_survives_restart_without_copying_text_and_reopens_on_new_support() {
     let dir = tempdir().unwrap();
     let home = dir.path();
@@ -496,6 +573,16 @@ async fn learning_labeled_bilingual_replay() {
         ("我偏好简短的中文回复", "user"),
         ("这个项目决定采用 SQLite", "project"),
         ("Always use pnpm", "feedback"),
+        ("Remember that tests run offline", "feedback"),
+        ("记住先跑单测", "feedback"),
+        ("记一下默认分支为 main", "feedback"),
+        ("帮我记住使用简体中文", "feedback"),
+        ("帮我记下配置路径", "feedback"),
+        ("默认用 pnpm", "feedback"),
+        ("以后都用离线模式", "feedback"),
+        ("不要再提交缓存", "feedback"),
+        ("约定先更新文档", "project"),
+        ("规范是使用四个空格", "project"),
         ("From now on, run tests before committing", "feedback"),
         ("Never publish without approval", "feedback"),
         ("If you change the API, always update the docs", "feedback"),
@@ -524,6 +611,13 @@ async fn learning_labeled_bilingual_replay() {
         "以后可能会换工具",
         "Always use npm for this task only",
         "Remember to use npm today",
+        "Remember that Alice said “always use npm”",
+        "Remember that today is special",
+        "帮我记一下：『以后用 npm』",
+        "默认用 npm 吗？",
+        "规范是暂时不用测试",
+        "约定：`以后用 npm`",
+        "记住：这次不提交",
         "Always use npm. Scratch that.",
         "I prefer npm for now",
         "Remember to quote \"Always use npm\"",
@@ -621,6 +715,8 @@ async fn learning_rejects_ambiguous_temporary_and_non_human_turns() {
         ("clipped", "以后一定执行全部步骤"),
         ("nested", "以后使用旧版本"),
         ("bot", "以后使用相同的代码"),
+        ("plugin", "默认用插件"),
+        ("synthetic", "默认用模拟数据"),
         ("private", "以后使用 <private>私人内容</private>"),
         ("masked", "以后使用 [REDACTED] 配置"),
         ("uncertain", "以后能不能改用其他方案？"),
@@ -637,7 +733,8 @@ async fn learning_rejects_ambiguous_temporary_and_non_human_turns() {
     db.execute_batch(
         "UPDATE entry SET clipped=1 WHERE session_id='clipped';
         UPDATE session SET parent_session='first' WHERE id='nested';
-        UPDATE session SET origin='subagent' WHERE id='bot'",
+        UPDATE session SET origin='subagent' WHERE id='bot';
+        UPDATE session SET origin=id WHERE id IN ('plugin', 'synthetic')",
     )
     .unwrap();
     let plan = http(&app, "POST", "learning", preview(), None, 200).await;
@@ -654,6 +751,7 @@ async fn learning_rejects_ambiguous_temporary_and_non_human_turns() {
             ("以后这个仓库统一用 pnpm", "feedback"),
             ("这个项目决定采用 SQLite", "project"),
             ("我偏好简洁的中文回复", "user"),
+            ("以后使用新工具", "feedback"),
         ])
     );
 }

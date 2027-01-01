@@ -5,7 +5,7 @@
 //! - NEVER passes `--allowed-mcp-server-names` (so user's other MCP servers remain visible).
 //! - NEVER passes `--model`, `--provider`, `--api-key`, `--base-url`, or proxy flags.
 //! - Uses `-p <prompt> --output-format stream-json [-w <cwd>] [-r <session_id>]
-//!   [--dangerously-skip-permissions] --allowed-tools <11 mcp__flock__flock_* tools>`.
+//!   [--dangerously-skip-permissions] --allowed-tools <mcp__flock__flock_* tools>`.
 //! - Only emits `--dangerously-skip-permissions` when `skip_permissions == true`.
 
 use crate::layout::{QoderCliCommand, is_windows_batch_file, unwrap_windows_cmd_shim};
@@ -26,12 +26,12 @@ pub const DEFAULT_QODER_CLI_TIMEOUT: Duration = Duration::from_secs(300);
 // Reaping the child needs its own budget after the command deadline expires.
 const KILL_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Comma-separated 11 Flock MCP tools allowed during headless Qoder CLI runs.
+/// Comma-separated Flock MCP tools allowed during headless Qoder CLI runs.
 ///
-/// Zero-Interference Invariant: explicitly grants only Flock's 11 `mcp__flock__flock_*` tools
+/// Zero-Interference Invariant: explicitly grants only Flock's managed `mcp__flock__flock_*` tools
 /// via `--allowed-tools` and NEVER passes `--allowed-mcp-server-names` (which would hide the
 /// user's other configured MCP servers).
-pub const QODER_FLOCK_MCP_ALLOWED_TOOLS: &str = "mcp__flock__flock_roster,mcp__flock__flock_list_sessions,mcp__flock__flock_sessiongraph,mcp__flock__flock_send,mcp__flock__flock_wait_inbox,mcp__flock__flock_room_history,mcp__flock__flock_report_status,mcp__flock__flock_mcp_list,mcp__flock__flock_mcp_schema,mcp__flock__flock_mcp_call,mcp__flock__flock_goal";
+pub const QODER_FLOCK_MCP_ALLOWED_TOOLS: &str = "mcp__flock__flock_roster,mcp__flock__flock_list_sessions,mcp__flock__flock_sessiongraph,mcp__flock__flock_memory,mcp__flock__flock_send,mcp__flock__flock_wait_inbox,mcp__flock__flock_room_history,mcp__flock__flock_report_status,mcp__flock__flock_mcp_list,mcp__flock__flock_mcp_schema,mcp__flock__flock_mcp_call,mcp__flock__flock_goal";
 
 /// Mode for headless `qoder -p` invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -675,6 +675,7 @@ async fn forged_peer_reply_cannot_inject_into_or_link_unowned_rooms() {
                     content: content.into(),
                     from_session: None,
                     reply_to: None,
+                    attachments: vec![],
                     message: None,
                 })
                 .unwrap())
@@ -1315,66 +1316,117 @@ async fn room_peer_waiter_registry_is_session_aware_and_cancel_safe() {
 
 #[tokio::test]
 async fn active_room_waiter_absorbs_auto_and_matching_existing_on_cli_only_peer() {
-    let (state, _dir) = waiter_state(DispatchPreference::CliOnly);
-    let room = state.store.ensure_room(None, Some("r")).unwrap();
-
-    // Auto
-    let waiter = spawn_waiter(&state, &room.id, "tui-peer", Some("sess-1"));
-    wait_for_waiter(&state, &room.id, "tui-peer").await;
-    let t = Instant::now();
-    let resp = flock_hub::queue::validate_and_enqueue(
-        &state,
-        send_req(&room.id, "tui-peer", SessionStrategy::Auto),
-    )
-    .await
-    .unwrap();
-    let d = &resp.deliveries[0];
-    assert_eq!(d.status, DeliveryStatus::Delivered);
-    assert_eq!(d.attempts, 1);
-    let res = tokio::time::timeout(Duration::from_secs(5), waiter)
-        .await
-        .expect("waiter must be woken immediately")
-        .unwrap();
-    assert!(t.elapsed() < Duration::from_secs(5));
-    assert!(!res.timed_out);
-    assert_eq!(res.messages.len(), 1);
-    assert_eq!(res.messages[0].id, resp.message_id);
-
-    // Nothing pending for the CLI queue worker, and the pull-inbox queue is not polluted.
-    assert!(state
-        .store
-        .list_deliveries(None, 50)
-        .unwrap()
-        .iter()
-        .all(|d| d.status != DeliveryStatus::Queued));
-    let pull = state.hub_inbox().wait_peer_inbox("tui-peer", 1).await;
-    assert!(pull.timed_out && pull.messages.is_empty());
-
-    // Existing matching the waiter's session.
-    let waiter = spawn_waiter(&state, &room.id, "tui-peer", Some("sess-1"));
-    wait_for_waiter(&state, &room.id, "tui-peer").await;
-    let resp = flock_hub::queue::validate_and_enqueue(
-        &state,
-        send_req(
-            &room.id,
-            "tui-peer",
+    for kind in [HarnessKind::Remote, HarnessKind::ChatGpt] {
+        let (state, _dir) = waiter_state(DispatchPreference::CliOnly);
+        let mut peer = state.store.get_peer("tui-peer").unwrap().unwrap();
+        peer.harness_kind = kind;
+        state.store.upsert_peer(&peer).unwrap();
+        let room = state.store.ensure_room(None, Some("r")).unwrap();
+        let inbox = state.hub_inbox();
+        for strategy in [
+            SessionStrategy::Auto,
             SessionStrategy::Existing {
                 session_id: "sess-1".into(),
-            
+                fallback_to_new: false,
+            },
+        ] {
+            let mut waiter = Box::pin(inbox.wait_room_messages(
+                &state.store,
+                &room.id,
+                Some(&peer.id),
+                Some("sess-1"),
+                None,
+                20,
+            ));
+            assert!(futures_util::poll!(&mut waiter).is_pending());
+            let resp = flock_hub::queue::validate_and_enqueue(
+                &state,
+                send_req(&room.id, &peer.id, strategy),
+            )
+            .await
+            .unwrap();
+            // Registration defers CLI dispatch. Only consumption acknowledges the delivery.
+            let d = &resp.deliveries[0];
+            assert_eq!(d.status, DeliveryStatus::Queued);
+            flock_hub::queue::run_queue_tick(&state).await.unwrap();
+            assert_eq!(state.store.get_delivery(&d.id).unwrap().as_ref(), Some(d));
+            let res = tokio::time::timeout(Duration::from_secs(5), waiter)
+                .await
+                .expect("waiter must be woken immediately")
+                .unwrap();
+            assert_eq!(res.messages.len(), 1);
+            assert_eq!(res.messages[0].id, resp.message_id);
+            flock_hub::inbox::ack_consumed_room_deliveries(
+                &state,
+                &peer.id,
+                Some("sess-1"),
+                &room.id,
+                &[res.messages[0].id.clone()],
+            )
+            .await;
+            let delivered = state.store.get_delivery(&d.id).unwrap().unwrap();
+            assert_eq!(delivered.status, DeliveryStatus::Delivered);
+            assert_eq!(delivered.target_session.as_deref(), Some("sess-1"));
+            assert!(state.store.list_pending_deliveries().unwrap().is_empty());
+        }
+        let pull = inbox.wait_peer_inbox(&peer.id, 1).await;
+        assert!(pull.timed_out && pull.messages.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn room_waiter_cannot_read_or_ack_unbound_auto_with_missing_or_busy_session() {
+    let (state, _dir) = waiter_state(DispatchPreference::CliOnly);
+    let mut peer = state.store.get_peer("tui-peer").unwrap().unwrap();
+    peer.harness_kind = HarnessKind::ChatGpt;
+    state.store.upsert_peer(&peer).unwrap();
+    let room = state.store.ensure_room(None, Some("current")).unwrap();
+    let other = state.store.ensure_room(None, Some("other")).unwrap();
+    flock_hub::queue::validate_and_enqueue(
+        &state,
+        send_req(
+            &other.id,
+            &peer.id,
+            SessionStrategy::Existing {
+                session_id: "persisted".into(),
                 fallback_to_new: false,
             },
         ),
     )
     .await
     .unwrap();
-    assert_eq!(resp.deliveries[0].status, DeliveryStatus::Delivered);
-    let res = tokio::time::timeout(Duration::from_secs(5), waiter)
+    state.record_active_room_peer_session(&other.id, &peer.id, "streaming");
+
+    let inbox = state.hub_inbox();
+    for session in [None, Some("__new__"), Some("persisted"), Some("streaming")] {
+        let mut waiter = Box::pin(inbox.wait_room_messages(
+            &state.store,
+            &room.id,
+            Some(&peer.id),
+            session,
+            None,
+            20,
+        ));
+        assert!(futures_util::poll!(&mut waiter).is_pending());
+        let sent = flock_hub::queue::validate_and_enqueue(
+            &state,
+            send_req(&room.id, &peer.id, SessionStrategy::Auto),
+        )
         .await
-        .unwrap()
         .unwrap();
-    assert_eq!(res.messages.len(), 1);
-    let pull = state.hub_inbox().wait_peer_inbox("tui-peer", 1).await;
-    assert!(pull.timed_out && pull.messages.is_empty());
+        let d = &sent.deliveries[0];
+        assert_eq!(d.target_session, None);
+        assert!(futures_util::poll!(&mut waiter).is_pending(), "{session:?}");
+        flock_hub::inbox::ack_consumed_room_deliveries(
+            &state,
+            &peer.id,
+            session,
+            &room.id,
+            &[sent.message_id],
+        )
+        .await;
+        assert_eq!(state.store.get_delivery(&d.id).unwrap().as_ref(), Some(d));
+    }
 }
 
 #[tokio::test]
@@ -3704,6 +3756,7 @@ async fn cloud_pull_dispatch_canonical_sender_auto_opt_in_and_preexisting_room_g
         .http
         .post(format!("{}/api/v1/messages", node.base_url))
         .bearer_auth(&node.peer_token)
+        .header("x-flock-peer", "fed-target")
         .json(&json!({
             "from_peer": "fed-target",
             "from_session": "sess-fed-1",
@@ -3714,7 +3767,12 @@ async fn cloud_pull_dispatch_canonical_sender_auto_opt_in_and_preexisting_room_g
         .send()
         .await
         .unwrap();
-    assert_eq!(reply_to_muse.status().as_u16(), 200);
+    assert_eq!(
+        reply_to_muse.status().as_u16(),
+        200,
+        "{}",
+        reply_to_muse.text().await.unwrap()
+    );
 
     let inbox_resp = node
         .http
@@ -3762,6 +3820,7 @@ async fn cloud_pull_dispatch_canonical_sender_auto_opt_in_and_preexisting_room_g
         .http
         .post(format!("{}/api/v1/messages", node.base_url))
         .bearer_auth(&node.peer_token)
+        .header("x-flock-peer", "fed-target")
         .json(&json!({
             "from_peer": "fed-target",
             "room_id": local_room.id,
@@ -3772,6 +3831,11 @@ async fn cloud_pull_dispatch_canonical_sender_auto_opt_in_and_preexisting_room_g
         .await
         .unwrap();
     assert_eq!(denied_local.status().as_u16(), 403);
+    let body = denied_local.text().await.unwrap();
+    assert!(
+        body.contains("has not opted in for cloud peer 'muse'"),
+        "{body}"
+    );
 
     // 5. Security invariant: pre-existing linked room (existing_room_id.is_some()) is NEVER auto-opted-in.
     let preexisting_linked = node
@@ -3823,6 +3887,7 @@ async fn cloud_pull_dispatch_canonical_sender_auto_opt_in_and_preexisting_room_g
         .http
         .post(format!("{}/api/v1/messages", node.base_url))
         .bearer_auth(&node.peer_token)
+        .header("x-flock-peer", "fed-target")
         .json(&json!({
             "from_peer": "fed-target",
             "room_id": preexisting_linked.id,
@@ -3833,6 +3898,11 @@ async fn cloud_pull_dispatch_canonical_sender_auto_opt_in_and_preexisting_room_g
         .await
         .unwrap();
     assert_eq!(denied_pre.status().as_u16(), 403);
+    let body = denied_pre.text().await.unwrap();
+    assert!(
+        body.contains("has not opted in for cloud peer 'muse'"),
+        "{body}"
+    );
 
     // 6. Unregistered remote origin still formats as "remote:{short_node}:{origin_peer_id}" and does not opt-in.
     let d_unreg = node

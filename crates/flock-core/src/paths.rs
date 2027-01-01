@@ -10,6 +10,39 @@ pub const DEFAULT_DEBOUNCE_MS: u64 = 2000;
 pub const DEFAULT_MAX_RETRIES: u32 = 3;
 pub const DEFAULT_RETRY_BACKOFF_MS: u64 = 3000;
 
+/// Accepts only an existing absolute workspace on this host.
+/// Windows drive paths with a spurious leading slash are never local.
+pub fn local_workspace_dir(raw: &str) -> Option<&str> {
+    let raw = raw.trim();
+    let without_slashes = raw.trim_start_matches('/');
+    let drive = without_slashes
+        .as_bytes()
+        .get(..2)
+        .is_some_and(|p| p[0].is_ascii_alphabetic() && p[1] == b':');
+    if (drive && (!cfg!(windows) || without_slashes != raw))
+        || (!cfg!(windows) && raw.starts_with(r"\\"))
+        || is_scratch_workspace(raw)
+    {
+        return None;
+    }
+    let path = Path::new(raw);
+    (path.is_absolute() && path.is_dir()).then_some(raw)
+}
+
+pub fn is_scratch_workspace(raw: &str) -> bool {
+    let path = raw
+        .trim()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    path.is_empty()
+        || path == "antigravity"
+        || (path.ends_with("/scratch")
+            && ["antigravity", "antigravity-cli", "antigravity-ide"]
+                .iter()
+                .any(|kind| path.contains(&format!("/.gemini/{kind}/brain/"))))
+}
+
 fn resolve_home_dir(
     prefer_windows: bool,
     home: Option<OsString>,
@@ -2717,5 +2750,21 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn local_workspace_rejects_foreign_and_malformed_paths() {
+        let local = std::env::temp_dir();
+        assert!(local_workspace_dir(local.to_str().unwrap()).is_some());
+        assert!(local_workspace_dir(r"/C:\Users\cc\Desktop\flock").is_none());
+        assert!(local_workspace_dir("C:/does-not-exist/flock").is_none());
+        assert!(local_workspace_dir("/definitely-not-a-local-checkout/flock").is_none());
+        assert!(local_workspace_dir(".").is_none());
+        assert!(is_scratch_workspace(
+            r"C:\Users\cc\.gemini\antigravity\brain\abc\scratch"
+        ));
+        assert!(is_scratch_workspace(
+            "/Users/dev/.gemini/antigravity-cli/brain/abc/scratch/"
+        ));
     }
 }

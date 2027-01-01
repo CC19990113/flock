@@ -59,6 +59,7 @@ pub const METHOD_MCP_ELICITATION_REQUEST: &str = crate::elicitation::MCP_ELICITA
 const INITIALIZE_ID: i64 = 1;
 const THREAD_ID: i64 = 2;
 const TURN_ID: i64 = 3;
+const THREAD_NAME_ID: i64 = 4;
 
 // ============================================================================
 // Request builders (public for Zero-Interference assertions in tests)
@@ -1361,6 +1362,13 @@ impl TurnEnd {
 pub async fn run_codex_app_server(
     req: CodexAppServerRequest<'_, impl Into<CodexPermissionMode> + Copy>,
 ) -> std::result::Result<CodexCliRunOutcome, CodexAppServerError> {
+    run_codex_app_server_with_title(req, None).await
+}
+
+pub(crate) async fn run_codex_app_server_with_title(
+    req: CodexAppServerRequest<'_, impl Into<CodexPermissionMode> + Copy>,
+    new_title: Option<&str>,
+) -> std::result::Result<CodexCliRunOutcome, CodexAppServerError> {
     let raw_args = build_app_server_args();
     let (program, spawn_args) = if is_windows_batch_file(req.codex_bin) {
         match unwrap_windows_cmd_shim(req.codex_bin, req.search_dirs, cfg!(windows)) {
@@ -1422,7 +1430,15 @@ pub async fn run_codex_app_server(
     );
     let mut thread_id: Option<String> = None;
 
-    let drive = drive_session(&req, &mut stdin, stdout, &mut mapper, &mut thread_id).await;
+    let drive = drive_session(
+        &req,
+        &mut stdin,
+        stdout,
+        &mut mapper,
+        &mut thread_id,
+        new_title,
+    )
+    .await;
 
     // Always reap the child so it never lingers as an orphan: after a finished turn close stdin
     // and allow a short grace period (lets Codex flush its rollout); on handshake failure,
@@ -1484,6 +1500,7 @@ async fn drive_session(
     stdout: tokio::process::ChildStdout,
     mapper: &mut AppServerEventMapper,
     thread_id: &mut Option<String>,
+    new_title: Option<&str>,
 ) -> std::result::Result<TurnEnd, DriveError> {
     let permission_mode = req.skip_permissions.into();
     let started = Instant::now();
@@ -1742,6 +1759,15 @@ async fn drive_session(
                         mapper.set_session_id(tid.clone());
                         discover(&tid);
                         *thread_id = Some(tid.clone());
+                    }
+                    if let Some(name) = new_title
+                        && matches!(req.mode, CodexCliMode::New { .. })
+                    {
+                        send!(rpc_request(
+                            THREAD_NAME_ID,
+                            "thread/name/set",
+                            json!({"threadId": tid, "name": name})
+                        ));
                     }
                     phase = Phase::StartingTurn;
                     send!(rpc_request(

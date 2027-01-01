@@ -34,6 +34,12 @@ Flock's Antigravity plugin ships native lifecycle hooks (`hooks.json`) that auto
 - `flock_mcp_call(server, tool, arguments?)`: Invoke a tool on a Flock-managed MCP server by `server` ID, `tool` name, and optional JSON object `arguments`.
 - `flock_goal(operation, ...)`: Manage multi-peer Goal DAGs (`create` a flat task DAG with `blocked_by`, optional `lock_key`, `verify_cmd`, & per-task `workspace_path` for remote peers; `get` by `goal_id`/`room_id` or list; `report` worker progress `done | needs_input | failed`; `control` via `approve | answer | retry | pause | resume | cancel`).
 
+## Local memory with `flock_memory`
+
+- When available, start each session with `flock_memory(action="context", workspace="<absolute path or Vault partition>", max_tokens=500)`. Only published notes appear in startup context. Search published notes with `action="index", mode="vault", query="…"`. Use `mode="combined"` with the exact absolute workspace path to see local history separately.
+- When the user states a durable preference (`type="user"`), corrects recurring behavior (`feedback`), or confirms a project decision (`project`), proactively call `vault_save` with a short, actionable `content`. Use `scope="workspace"` and `workspace` for project rules. Reserve `global` for cross-project preferences. Leave automatic drafts for review. Skip secrets, guesses, unconfirmed suggestions, and one-off task details.
+- Check `vault_list` for duplicates before writing. Reuse the note's `id` and `if_match` ETag for updates. Use `vault_delete` only for a confirmed target in its original scope. Preview `vault_consolidate` with `dry_run=true` before applying changes. All mutations and consolidation previews require admin access; if the module reports `module_not_ready`, retry after startup.
+
 ## Autonomous Discovery & Session Strategy
 
 Before calling another harness (`dsh`, `chatgpt`, `claude`, `grok`, `codebuddy_cn`, `zcode`, `qoder`, `kimi`, or any registered peer):

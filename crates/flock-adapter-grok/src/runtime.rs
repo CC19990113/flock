@@ -904,16 +904,7 @@ fn format_dispatch_prompt(req: &AdapterDispatchRequest) -> String {
             }
         }
         if index + 1 == req.messages.len() {
-            let reply_peer = if m.from_peer.eq_ignore_ascii_case("human")
-                || m.from_peer
-                    .trim()
-                    .to_ascii_lowercase()
-                    .starts_with("remote:")
-            {
-                "human"
-            } else {
-                m.from_peer.as_str()
-            };
+            let reply_peer = flock_core::room_reply_target(&m.from_peer);
             let session_hint = from_session
                 .map(|sid| {
                     format!(

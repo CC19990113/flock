@@ -1773,6 +1773,8 @@ pub enum FederationPushEvent {
         reply_to: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         message: Option<ChatMessage>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<FederationAttachment>,
     },
     StreamDelta {
         origin_room_id: String,
@@ -1827,6 +1829,20 @@ pub enum FederationPushEvent {
     },
 }
 
+/// A file is addressed by a temporary transfer ID, never a path on the sending hub.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FederationAttachment {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    pub sha256: String,
+    pub size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transfer_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
 /// RPC payload for `dispatch_message` between two federated hubs.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FederationDispatchRequest {
@@ -1840,6 +1856,10 @@ pub struct FederationDispatchRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_room_title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_workspace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_git_remote: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_callback_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_callback_token: Option<String>,
@@ -1849,6 +1869,10 @@ pub struct FederationDispatchRequest {
     pub content: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<FederationAttachment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_delivery_id: Option<String>,
 }
@@ -1961,6 +1985,7 @@ mod tests {
                 content: "hello from windows".to_string(),
                 from_session: Some("sess-9".to_string()),
                 reply_to: None,
+                attachments: vec![],
                 message: None,
             },
         };

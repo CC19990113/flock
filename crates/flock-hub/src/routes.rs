@@ -2434,7 +2434,7 @@ pub async fn resolve_approval(
     Ok(Json(updated))
 }
 
-const MAX_ROOM_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
+pub(crate) const MAX_ROOM_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
 
 #[derive(Debug, Deserialize)]
 pub struct UploadRoomAttachmentRequest {
@@ -2452,7 +2452,7 @@ pub struct UploadRoomAttachmentResponse {
     pub size_bytes: usize,
 }
 
-fn is_safe_path_segment(segment: &str) -> bool {
+pub(crate) fn is_safe_path_segment(segment: &str) -> bool {
     !segment.is_empty()
         && segment != "."
         && segment != ".."
@@ -2461,7 +2461,7 @@ fn is_safe_path_segment(segment: &str) -> bool {
         && !segment.contains("..")
 }
 
-fn sanitize_attachment_filename(raw: &str) -> std::result::Result<String, FlockError> {
+pub(crate) fn sanitize_attachment_filename(raw: &str) -> std::result::Result<String, FlockError> {
     let base = raw
         .rsplit(['/', '\\'])
         .next()

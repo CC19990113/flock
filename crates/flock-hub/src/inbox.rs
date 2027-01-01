@@ -79,6 +79,7 @@ struct PeerMessage {
 /// Daemon-wide pull-inbox and room long-poll hub supporting all 9 Flock peers.
 #[derive(Default)]
 pub struct HubInbox {
+    pub(crate) active_room_peer_sessions: crate::state::ActiveRoomPeerSessions,
     pub(crate) goal_operations: crate::goal::GoalOperations,
     pub(crate) dispatching: std::sync::Mutex<HashSet<(String, String)>>,
     publications: std::sync::Mutex<HashMap<String, std::sync::Weak<std::sync::Mutex<()>>>>,
@@ -225,7 +226,12 @@ impl HubInbox {
             .is_some_and(|until| *until > tokio::time::Instant::now())
     }
 
-    pub(crate) fn absorbs(&self, delivery: &DeliveryRecord, message: &ChatMessage) -> bool {
+    pub(crate) fn absorbs(
+        &self,
+        delivery: &DeliveryRecord,
+        message: &ChatMessage,
+        state: &HubState,
+    ) -> bool {
         self.active_room_peer_waiters
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -234,7 +240,7 @@ impl HubInbox {
                 *count > 0
                     && room == &delivery.room_id
                     && peer == &delivery.target_peer
-                    && visible_to_waiter(delivery, session.as_deref(), message)
+                    && visible_to_waiter(self, &state.store, delivery, session.as_deref(), message)
             })
             || self.awaiting_room_ack(&delivery.id)
     }
@@ -484,15 +490,46 @@ fn invalid_room_cursor() -> FlockError {
     FlockError::InvalidRequest("after_message_id must identify a message in this room".into())
 }
 
-fn matches_waiter(d: &DeliveryRecord, session: Option<&str>) -> bool {
-    match d.target_session.as_deref() {
-        Some(target) => session.is_none_or(|sid| sid == target),
-        None => !matches!(d.session_strategy, SessionStrategy::New { .. }),
+fn matches_waiter(
+    inbox: &HubInbox,
+    store: &FlockStore,
+    d: &DeliveryRecord,
+    session: Option<&str>,
+) -> bool {
+    if let Some(target) = d.target_session.as_deref() {
+        if session.is_some_and(|sid| sid != target) {
+            return false;
+        }
+    } else if matches!(d.session_strategy, SessionStrategy::New { .. }) {
+        return false;
     }
+    if !matches!(d.session_strategy, SessionStrategy::Auto) {
+        return true;
+    }
+    let Some(sid) = session else {
+        // A room-scoped Auto route without a target needs a concrete waiter session.
+        return d.target_session.is_some()
+            || store
+                .get_peer(&d.target_peer)
+                .is_ok_and(|peer| peer.is_some_and(|p| !crate::queue::room_scoped_auto(&p)));
+    };
+    crate::queue::auto_session_is_available(
+        store,
+        &inbox.active_room_peer_sessions,
+        &d.room_id,
+        &d.target_peer,
+        sid,
+    )
 }
 
-fn visible_to_waiter(d: &DeliveryRecord, session: Option<&str>, message: &ChatMessage) -> bool {
-    matches_waiter(d, session)
+fn visible_to_waiter(
+    inbox: &HubInbox,
+    store: &FlockStore,
+    d: &DeliveryRecord,
+    session: Option<&str>,
+    message: &ChatMessage,
+) -> bool {
+    matches_waiter(inbox, store, d, session)
         && (message.from_peer != d.target_peer
             || (session.is_some()
                 && d.target_session.is_some()
@@ -571,7 +608,9 @@ fn collect_room_messages_after(
         .into_iter()
         .skip(start)
         .filter(|m| match by_message.get(m.id.as_str()) {
-            Some(rows) => rows.iter().any(|d| visible_to_waiter(d, session, m)),
+            Some(rows) => rows
+                .iter()
+                .any(|d| visible_to_waiter(inbox, store, d, session, m)),
             None => m.from_peer != peer,
         })
         .take(ROOM_WAIT_PAGE)
@@ -586,7 +625,7 @@ fn collect_room_messages_after(
     deadlines.retain(|_, until| *until > now);
     for message in &page {
         for d in by_message.get(message.id.as_str()).into_iter().flatten() {
-            if visible_to_waiter(d, session, message)
+            if visible_to_waiter(inbox, store, d, session, message)
                 && matches!(
                     d.status,
                     DeliveryStatus::Queued | DeliveryStatus::Debouncing | DeliveryStatus::WaitingIdle
@@ -763,7 +802,7 @@ pub async fn ack_consumed_room_deliveries(
             if !id_set.contains(d.message_id.as_str()) {
                 continue;
             }
-            if !matches_waiter(&d, session_opt) {
+            if !matches_waiter(&state.hub_inbox, &state.store, &d, session_opt) {
                 continue;
             }
             updated_any |= ack_delivery(state, &d, session_opt, now).is_some();

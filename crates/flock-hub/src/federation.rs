@@ -1,3 +1,4 @@
+mod attachments;
 mod push_http;
 
 use crate::federation_relay;
@@ -46,18 +47,18 @@ use flock_sessiongraph::{IndexRequest, SessionGraphError, SessionGraphQuery};
 use rustls::pki_types::ServerName;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::io::{self, IoSlice};
 use std::net::{IpAddr, SocketAddr, UdpSocket as StdUdpSocket};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpStream, UdpSocket};
-use tokio::sync::{mpsc, oneshot, watch, Notify, RwLock};
+use tokio::sync::{mpsc, oneshot, watch, Mutex, Notify, OwnedMutexGuard, RwLock};
 use tokio::time::Instant as Deadline;
 use tokio_rustls::TlsConnector;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -443,7 +444,7 @@ fn is_idempotent_read_rpc(method: &str, operation: Option<&str>, force: bool) ->
     }
     matches!(
         method,
-        "ping" | "info" | "get_peers" | "list_sessions" | "get_work_record"
+        "ping" | "info" | "get_peers" | "list_sessions" | "get_work_record" | "attachment_chunk"
     )
 }
 
@@ -702,6 +703,8 @@ pub struct RemoteDispatchOutcome {
     pub remote_wait_reason: Option<String>,
 }
 
+type InboundRoomLocks = StdMutex<HashMap<(String, String), Weak<Mutex<()>>>>;
+
 pub struct FederationManager {
     pub(crate) config_path: PathBuf,
     config: RwLock<FederationConfig>,
@@ -723,7 +726,8 @@ pub struct FederationManager {
     inbound_task_generations: StdMutex<HashMap<String, u64>>,
     next_inbound_task_gen: AtomicU64,
     inbound_prev_turn_grace_ms: AtomicU64,
-    recent_mirrored_msgs: StdMutex<VecDeque<String>>,
+    inbound_room_locks: InboundRoomLocks,
+    transfers: attachments::Transfers,
     supervisor_notify: Arc<Notify>,
     outbound_worker_notify: Arc<Notify>,
     lan_notify: Arc<Notify>,
@@ -757,7 +761,8 @@ impl FederationManager {
             inbound_task_generations: StdMutex::new(HashMap::new()),
             next_inbound_task_gen: AtomicU64::new(0),
             inbound_prev_turn_grace_ms: AtomicU64::new(INBOUND_PREV_TURN_DEFAULT_GRACE_MS),
-            recent_mirrored_msgs: StdMutex::new(VecDeque::with_capacity(256)),
+            inbound_room_locks: StdMutex::new(HashMap::new()),
+            transfers: Default::default(),
             supervisor_notify: Arc::new(Notify::new()),
             outbound_worker_notify: Arc::new(Notify::new()),
             lan_notify: Arc::new(Notify::new()),
@@ -765,6 +770,25 @@ impl FederationManager {
             bind_error: RwLock::new(None),
             rebind_tx: StdMutex::new(None),
         })
+    }
+
+    async fn lock_inbound_room(&self, hub: &str, origin_room: &str) -> OwnedMutexGuard<()> {
+        let lock = {
+            let mut locks = self
+                .inbound_room_locks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            locks.retain(|_, lock| lock.strong_count() > 0);
+            let slot = locks
+                .entry((hub.to_owned(), origin_room.to_owned()))
+                .or_default();
+            slot.upgrade().unwrap_or_else(|| {
+                let lock = Arc::new(Mutex::new(()));
+                *slot = Arc::downgrade(&lock);
+                lock
+            })
+        };
+        lock.lock_owned().await
     }
 
     #[doc(hidden)]
@@ -3795,6 +3819,28 @@ impl FederationManager {
             .to_string();
 
         let room = state.store.get_room(&first_msg.room_id).ok().flatten();
+        let explicit_cwd = match &first_delivery.session_strategy {
+            SessionStrategy::New { cwd, .. } => cwd.as_deref().filter(|p| !p.trim().is_empty()),
+            _ => None,
+        };
+        let room_cwd = room
+            .as_ref()
+            .and_then(|r| r.default_cwd.as_deref())
+            .filter(|cwd| !flock_core::is_scratch_workspace(cwd));
+        let origin_workspace = if let Some(cwd) = explicit_cwd.or(room_cwd) {
+            Some(cwd.to_owned())
+        } else if let Some(sid) = first_msg.from_session.as_deref() {
+            state
+                .resolve_session_workspace(&first_msg.from_peer, sid)
+                .await
+                .filter(|cwd| !flock_core::is_scratch_workspace(cwd))
+        } else {
+            None
+        };
+        let workspace_git_remote = match origin_workspace.as_deref() {
+            Some(cwd) => crate::workspace_routing::git_remote(cwd).await,
+            None => None,
+        };
         let callback_url = cfg.external_url.clone().or_else(|| {
             (cfg.enabled && cfg.listen_mode == FederationListenMode::LanAllInterfaces)
                 .then(|| self.lan_urls().into_iter().next())
@@ -3811,19 +3857,25 @@ impl FederationManager {
                 .into_iter()
                 .find(|l| l.remote_hub_id == hub.id || Some(l.remote_hub_id.as_str()) == hub.remote_node_id.as_deref());
 
+            let (attachments, _snapshots) =
+                attachments::prepare(state, first_msg, hub.remote_node_id.as_deref()).await?;
             let req = FederationDispatchRequest {
+                attachments,
                 origin_node_id: cfg.node_id.clone(),
                 origin_room_id: first_msg.room_id.clone(),
                 target_room_id: existing_link.as_ref().map(|l| l.remote_room_id.clone()),
                 origin_peer_id: first_msg.from_peer.clone(),
                 origin_session: first_msg.from_session.clone(),
                 origin_room_title: room.map(|r| r.title),
+                origin_workspace,
+                workspace_git_remote,
                 origin_callback_url: callback_url,
                 origin_callback_token: None,
                 target_peer_id: target_rpid.clone(),
                 session_strategy: first_delivery.session_strategy.clone(),
                 content: prompt_text.to_string(),
-                reply_to: first_msg.reply_to.clone(),
+                reply_to: outbound_parent(state, &hub.id, first_msg)?,
+                origin_message_id: Some(first_msg.id.clone()),
                 origin_delivery_id: Some(first_delivery.id.clone()),
             };
             let val = self
@@ -3844,7 +3896,7 @@ impl FederationManager {
                     .await
                     .get(&hub.id)
                     .and_then(|r| r.remote_node_id.clone());
-                let _ = state.store.upsert_federation_room_link(&FederationRoomLink {
+                state.store.upsert_federation_room_link(&FederationRoomLink {
                     local_room_id: first_msg.room_id.clone(),
                     remote_hub_id: hub.id.clone(),
                     remote_room_id: remote_room_id.to_string(),
@@ -3853,8 +3905,9 @@ impl FederationManager {
                     origin_token_id: None,
                     verified_node_id: hub.remote_node_id.clone().or(runtime_node_id),
                     updated_at: now_unix_ms(),
-                });
+                })?;
             }
+            link_ack(state, &hub.id, first_msg, &val)?;
             let delivered_session = val
                 .get("target_session")
                 .and_then(Value::as_str)
@@ -3882,19 +3935,24 @@ impl FederationManager {
 
         // Legacy standalone PeerEndpoint::Remote fallback
         let endpoint = format!("{}/api/v1/federation/dispatch", url.trim_end_matches('/'));
+        let (attachments, _snapshots) = attachments::prepare(state, first_msg, None).await?;
         let req = FederationDispatchRequest {
+            attachments,
             origin_node_id: cfg.node_id,
             origin_room_id: first_msg.room_id.clone(),
             target_room_id: None,
             origin_peer_id: first_msg.from_peer.clone(),
             origin_session: first_msg.from_session.clone(),
             origin_room_title: room.map(|r| r.title),
+            origin_workspace,
+            workspace_git_remote,
             origin_callback_url: callback_url,
             origin_callback_token: None,
             target_peer_id: target_rpid,
             session_strategy: first_delivery.session_strategy.clone(),
             content: prompt_text.to_string(),
-            reply_to: first_msg.reply_to.clone(),
+            reply_to: outbound_parent(state, url, first_msg)?,
+            origin_message_id: Some(first_msg.id.clone()),
             origin_delivery_id: Some(first_delivery.id.clone()),
         };
         let mut builder = state
@@ -3919,6 +3977,7 @@ impl FederationManager {
                 state.broadcast_peer_update(&peer.id).await;
             }
             let val: Value = resp.json().await.unwrap_or_default();
+            link_ack(state, url, first_msg, &val)?;
             let delivered_session = val
                 .get("target_session")
                 .and_then(Value::as_str)
@@ -4221,18 +4280,39 @@ impl FederationManager {
             if directly_dispatched_hubs.contains(&link.remote_hub_id) {
                 continue;
             }
+            let mut mirrored = effective_msg.clone();
+            mirrored.reply_to = match outbound_parent(state, &link.remote_hub_id, msg) {
+                Ok(parent) => parent,
+                Err(error) => {
+                    tracing::warn!(%error, "cannot translate mirrored reply");
+                    continue;
+                }
+            };
+            let (attachments, _snapshots) =
+                match attachments::prepare(state, msg, link.verified_node_id.as_deref()).await {
+                    Ok(transfer) => transfer,
+                    Err(error) => {
+                        tracing::warn!(%error, "cannot prepare mirrored attachments");
+                        continue;
+                    }
+                };
+            mirrored.attachments.clear();
             let event = FederationPushEvent::PeerReply {
+                attachments,
                 origin_room_id: link.remote_room_id.clone(),
                 remote_room_id: msg.room_id.clone(),
                 remote_peer_id: msg.from_peer.clone(),
                 content: msg.content.clone(),
                 from_session: effective_session.clone(),
-                reply_to: msg.reply_to.clone(),
-                message: Some(effective_msg.clone()),
+                reply_to: mirrored.reply_to.clone(),
+                message: Some(mirrored),
             };
-            let _ = self
+            if let Err(error) = self
                 .push_event_to_node(state, &link.remote_hub_id, None, None, event)
-                .await;
+                .await
+            {
+                tracing::warn!(%error, "cannot mirror federation reply");
+            }
         }
     }
 
@@ -4283,8 +4363,28 @@ impl FederationManager {
         callback_token: Option<&str>,
         event: FederationPushEvent,
     ) -> Result<()> {
+        // A push may be addressed by node ID even when dispatch uses a paired
+        // hub ID. Use the same key for both directions of the conversation.
+        let hub_opt = match state.store.get_remote_hub_by_node_id(node_or_hub_id)? {
+            Some(hub) => Some(hub),
+            None => state.store.get_remote_hub(node_or_hub_id)?,
+        };
+        let acknowledge = |response: &Value| {
+            if let FederationPushEvent::PeerReply {
+                message: Some(msg), ..
+            } = &event
+            {
+                let key = hub_opt.as_ref().map_or(node_or_hub_id, |h| h.id.as_str());
+                link_ack(state, key, msg, response)?;
+            }
+            Ok(())
+        };
         let is_stream_delta = matches!(event, FederationPushEvent::StreamDelta { .. });
-        if let Some(conn) = self.get_active_conn_for_node(node_or_hub_id, state).await {
+        let conn = match &hub_opt {
+            Some(hub) => self.get_active_conn_for_hub(hub).await,
+            None => self.get_active_conn_for_node(node_or_hub_id, state).await,
+        };
+        if let Some(conn) = conn {
             if is_stream_delta {
                 if conn.send_event(event.clone()).await.is_ok() {
                     return Ok(());
@@ -4295,7 +4395,7 @@ impl FederationManager {
                     .send_rpc_classified("push_event", payload, Duration::from_secs(12))
                     .await
                 {
-                    Ok(_) => return Ok(()),
+                    Ok(response) => return acknowledge(&response),
                     Err(WsRpcError::Remote(err)) => {
                         if err.to_string().contains("unsupported federation RPC method") {
                             if conn.send_event(event.clone()).await.is_ok() {
@@ -4309,17 +4409,11 @@ impl FederationManager {
                 }
             }
         }
-        let hub_opt = state
-            .store
-            .get_remote_hub_by_node_id(node_or_hub_id)
-            .ok()
-            .flatten()
-            .or_else(|| state.store.get_remote_hub(node_or_hub_id).ok().flatten());
         let client = push_http::client()?;
         let enabled_hub = hub_opt.as_ref().filter(|hub| hub.enabled);
         if let Some(hub) = enabled_hub {
             let payload = serde_json::to_value(&event)?;
-            if self
+            if let Ok(response) = self
                 .http_post_hub(
                     client,
                     hub,
@@ -4328,9 +4422,8 @@ impl FederationManager {
                     Duration::from_secs(15),
                 )
                 .await
-                .is_ok()
             {
-                return Ok(());
+                return acknowledge(&response);
             }
         }
         if let (Some(hub), Some(callback)) = (enabled_hub, callback_url)
@@ -4354,7 +4447,7 @@ impl FederationManager {
                 .await
                 .map_err(|e| FlockError::Internal(format!("callback push failed: {e}")))?;
             if resp.status().is_success() {
-                return Ok(());
+                return acknowledge(&resp.json().await.unwrap_or_default());
             }
             return Err(FlockError::Internal(format!(
                 "callback push HTTP {}",
@@ -4596,21 +4689,6 @@ impl FederationManager {
             }
         }
         (online, unavailable)
-    }
-
-    fn record_mirrored_msg_if_new(&self, msg_id: &str) -> bool {
-        let mut ring = self
-            .recent_mirrored_msgs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if ring.iter().any(|id| id == msg_id) {
-            return false;
-        }
-        if ring.len() >= 512 {
-            ring.pop_front();
-        }
-        ring.push_back(msg_id.to_string());
-        true
     }
 }
 
@@ -5648,6 +5726,7 @@ pub fn rpc_method_required_scope(method: &str) -> RpcMethodScope {
         "sessiongraph_query" => RpcMethodScope::Required(SESSIONGRAPH),
         "get_work_record" => RpcMethodScope::Required(WORK_RECORD),
         "dispatch_message" => RpcMethodScope::Required(DISPATCH),
+        "attachment_chunk" => RpcMethodScope::Required(flock_core::ROOMS_READ),
         "push_event" => RpcMethodScope::Required(PUSH),
         "goal_dispatch" | "goal_answer" | "goal_cancel" => RpcMethodScope::Required(GOALS),
         "workspace_seed_manifest" | "workspace_seed_blob_chunk" | "workspace_seed_commit" => {
@@ -6333,6 +6412,7 @@ pub async fn handle_federation_rpc(
             .await?;
             Ok(serde_json::to_value(wr)?)
         }
+        "attachment_chunk" => attachments::chunk(state, caller, params),
         "dispatch_message" => {
             let req: FederationDispatchRequest = serde_json::from_value(params)
                 .map_err(|e| FlockError::InvalidRequest(format!("invalid dispatch params: {e}")))?;
@@ -6537,6 +6617,49 @@ async fn resolve_sender_display_for_remote_origin(
     format!("remote:{short_node}:{origin_peer_id}")
 }
 
+fn link_ack(state: &HubState, hub: &str, msg: &ChatMessage, response: &Value) -> Result<()> {
+    if let Some(remote_id) = response
+        .get("remote_message_id")
+        .or_else(|| response.get("message_id"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+    {
+        state
+            .store
+            .link_federation_message(hub, remote_id, &msg.id, &msg.room_id)?;
+    }
+    Ok(())
+}
+
+// New senders translate before sending. Older senders may still use their own IDs.
+fn inbound_parent(
+    state: &HubState,
+    hub: &str,
+    room: &str,
+    parent: Option<&str>,
+) -> Result<Option<String>> {
+    let Some(id) = parent.map(str::trim).filter(|id| !id.is_empty()) else {
+        return Ok(None);
+    };
+    if let Some(msg) = state.store.get_message(id)?
+        && msg.room_id == room
+    {
+        return Ok(Some(msg.id));
+    }
+    state.store.federation_local_message_id(hub, id, room)
+}
+
+fn outbound_parent(state: &HubState, hub: &str, msg: &ChatMessage) -> Result<Option<String>> {
+    let Some(id) = msg.reply_to.as_deref() else {
+        return Ok(None);
+    };
+    // The other hub may have persisted its link before our acknowledgement arrived.
+    Ok(state
+        .store
+        .federation_remote_message_id(hub, id, &msg.room_id)?
+        .or_else(|| Some(id.to_owned())))
+}
+
 async fn handle_inbound_dispatch(
     state: &Arc<HubState>,
     caller: FederationCallerContext<'_>,
@@ -6569,15 +6692,16 @@ async fn handle_inbound_dispatch(
         )));
     }
 
-    let remote_hub = state
-        .store
-        .get_remote_hub_by_node_id(&origin_node_id)
-        .ok()
-        .flatten();
+    let remote_hub = state.store.get_remote_hub_by_node_id(&origin_node_id)?;
     let hub_key = remote_hub
         .as_ref()
         .map(|h| h.id.clone())
         .unwrap_or_else(|| origin_node_id.clone());
+
+    let _room_guard = state
+        .federation
+        .lock_inbound_room(&hub_key, &req.origin_room_id)
+        .await;
 
     let caller_cloud_peer = if remote_hub.is_none() {
         resolve_registered_cloud_pull_peer_for_caller(state, caller, &req.origin_peer_id)
@@ -6645,7 +6769,7 @@ async fn handle_inbound_dispatch(
         state.broadcast_ui(WsUiEvent::RoomUpdated(room.clone()));
     }
 
-    let _ = state.store.upsert_federation_room_link(&FederationRoomLink {
+    state.store.upsert_federation_room_link(&FederationRoomLink {
         local_room_id: room.id.clone(),
         remote_hub_id: hub_key.clone(),
         remote_room_id: req.origin_room_id.clone(),
@@ -6654,7 +6778,41 @@ async fn handle_inbound_dispatch(
         origin_token_id: caller.token_id.map(str::to_string),
         verified_node_id: caller.verified_node_id.map(str::to_string),
         updated_at: now_unix_ms(),
+    })?;
+
+    let origin_message_id = req
+        .origin_message_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let origin_delivery_id = req
+        .origin_delivery_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    // An unbound legacy token can claim any node ID. Keep its message IDs in
+    // a separate namespace so it cannot reuse another credential's mapping.
+    let unbound_key = caller.verified_node_id.is_none().then(|| {
+        format!("token:{}:{hub_key}", caller.token_id.unwrap_or(""))
     });
+    let message_hub_key = unbound_key.as_deref().unwrap_or(&hub_key);
+    if let (Some(mid), Some(did)) = (origin_message_id, origin_delivery_id)
+        && let Some(local_id) =
+            state
+                .store
+                .federation_local_message_id(message_hub_key, mid, &room.id)?
+        && let Some(delivery) =
+            state
+                .store
+                .find_federated_delivery(&local_id, &target_peer.id, did)?
+    {
+        return Ok(dispatch_response(
+            &room.id,
+            &local_id,
+            vec![delivery],
+            Vec::new(),
+        ));
+    }
 
     let from_peer_label = resolve_sender_display_for_remote_origin(
         state,
@@ -6665,6 +6823,46 @@ async fn handle_inbound_dispatch(
     )
     .await;
 
+    let mut strategy = req.session_strategy;
+    if matches!(target_peer.endpoint, PeerEndpoint::Local) {
+        let explicit_cwd = match &strategy {
+            SessionStrategy::New { cwd, .. } => cwd.as_deref().filter(|p| !p.trim().is_empty()),
+            _ => None,
+        };
+        let needs_room_cwd = room.worktree_id.is_none()
+            && room
+                .default_cwd
+                .as_deref()
+                .and_then(flock_core::local_workspace_dir)
+                .is_none();
+        // A linked room already has a local checkout. Only an explicit New cwd
+        // needs a fresh repository lookup for subsequent messages.
+        let mapped = if needs_room_cwd || explicit_cwd.is_some() {
+            crate::workspace_routing::resolve_inbound_workspace(
+                state,
+                &target_peer.id,
+                explicit_cwd.or(req.origin_workspace.as_deref()),
+                req.workspace_git_remote.as_deref(),
+            )
+            .await
+        } else {
+            None
+        };
+        if let SessionStrategy::New { cwd, .. } = &mut strategy {
+            *cwd = mapped.clone();
+        }
+        if needs_room_cwd
+            && mapped.is_some()
+            && let Some(updated) =
+                state
+                    .store
+                    .set_room_workspace(&room.id, mapped.as_deref(), None)?
+        {
+            room = updated;
+            state.broadcast_ui(WsUiEvent::RoomUpdated(room.clone()));
+        }
+    }
+
     let mut resp = crate::queue::validate_and_enqueue_federated(
         state,
         SendMessageRequest {
@@ -6674,31 +6872,35 @@ async fn handle_inbound_dispatch(
             room_title: Some(title_hint),
             targets: vec![TargetRoute {
                 peer_id: target_peer.id.clone(),
-                session_strategy: req.session_strategy,
+                session_strategy: strategy,
                 model: None,
             }],
             content: req.content,
-            reply_to: req.reply_to,
-            attachments: None,
+            reply_to: inbound_parent(state, message_hub_key, &room.id, req.reply_to.as_deref())?,
+            attachments: Some(
+                attachments::receive(
+                    state,
+                    &room.id,
+                    remote_hub
+                        .as_ref()
+                        .filter(|_| caller.verified_node_id.is_some()),
+                    caller.verified_node_id,
+                    req.attachments,
+                )
+                .await?,
+            ),
         },
-        &hub_key,
+        crate::queue::FederatedDispatchOrigin {
+            hub: &hub_key,
+            origin_room_id: &req.origin_room_id,
+            message_link: origin_message_id.map(|id| (message_hub_key, id)),
+            delivery_id: origin_delivery_id,
+            is_human: req.origin_peer_id.eq_ignore_ascii_case("human"),
+        },
     )
     .await?;
 
     if let Some(first) = resp.deliveries.first_mut() {
-        if let Some(origin_did) = req
-            .origin_delivery_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let _ = state.store.set_delivery_origin_meta(
-                &first.id,
-                &hub_key,
-                origin_did,
-                &req.origin_room_id,
-            );
-        }
         if !first.status.is_terminal()
             && !matches!(target_peer.endpoint, PeerEndpoint::CloudPull { .. })
         {
@@ -6749,20 +6951,36 @@ async fn handle_inbound_dispatch(
         }
     }
 
-    let first_delivery = resp.deliveries.first();
+    Ok(dispatch_response(
+        &room.id,
+        &resp.message_id,
+        resp.deliveries,
+        resp.hints,
+    ))
+}
+
+fn dispatch_response(
+    room_id: &str,
+    message_id: &str,
+    deliveries: Vec<DeliveryRecord>,
+    hints: Vec<String>,
+) -> Value {
+    let first_delivery = deliveries.first();
     let target_session = first_delivery.and_then(|d| d.target_session.clone());
     let remote_delivery_id = first_delivery.map(|d| d.id.clone());
     let remote_status = first_delivery.map(|d| d.status);
     let remote_wait_reason = first_delivery.and_then(|d| d.wait_reason.clone());
-    Ok(json!({
-        "remote_room_id": room.id,
-        "message_id": resp.message_id,
+    json!({
+        "remote_room_id": room_id,
+        "message_id": message_id,
+        "remote_message_id": message_id,
         "target_session": target_session,
         "remote_delivery_id": remote_delivery_id,
         "remote_status": remote_status,
         "remote_wait_reason": remote_wait_reason,
-        "deliveries": std::mem::take(&mut resp.deliveries),
-    }))
+        "deliveries": deliveries,
+        "hints": hints,
+    })
 }
 
 pub(crate) fn resolve_inbound_origin_node_id(
@@ -8078,6 +8296,18 @@ pub async fn handle_federation_push_event(
     caller_scopes: Option<&[String]>,
     event: FederationPushEvent,
 ) -> Result<()> {
+    receive_push(state, source_hub_id, source_node_id, caller_scopes, event)
+        .await
+        .map(|_| ())
+}
+
+async fn receive_push(
+    state: &Arc<HubState>,
+    source_hub_id: Option<&str>,
+    source_node_id: Option<&str>,
+    caller_scopes: Option<&[String]>,
+    event: FederationPushEvent,
+) -> Result<Option<String>> {
     check_caller_scope(caller_scopes, PUSH)?;
     match event {
         FederationPushEvent::PeersSnapshot { node_id, peers } => {
@@ -8089,7 +8319,7 @@ pub async fn handle_federation_push_event(
                     payload_node_id = %node_id,
                     "dropping PeersSnapshot with mismatched source_node_id"
                 );
-                return Ok(());
+                return Ok(None);
             }
             let hub_opt = if let Some(hid) = source_hub_id {
                 state.store.get_remote_hub(hid).ok().flatten()
@@ -8098,7 +8328,7 @@ pub async fn handle_federation_push_event(
             } else {
                 // Reject unattributed PeersSnapshot so unbound tokens cannot overwrite another hub's peers.
                 tracing::warn!(payload_node_id = %node_id, "dropping unattributed PeersSnapshot");
-                return Ok(());
+                return Ok(None);
             };
             if let Some(hub) = hub_opt {
                 if let Some(expected) = hub.remote_node_id.as_deref()
@@ -8110,7 +8340,7 @@ pub async fn handle_federation_push_event(
                         payload_node_id = %node_id,
                         "dropping PeersSnapshot for mismatched remote_node_id"
                     );
-                    return Ok(());
+                    return Ok(None);
                 }
                 {
                     let mut rt = state.federation.hub_runtime.write().await;
@@ -8138,12 +8368,13 @@ pub async fn handle_federation_push_event(
             from_session,
             reply_to,
             message,
+            attachments,
         } => {
             let Ok(Some(room)) = state.store.get_room(&origin_room_id) else {
-                return Ok(());
+                return Ok(None);
             };
             if room.archived {
-                return Ok(());
+                return Ok(None);
             }
             // Ownership guard: a pushed PeerReply may only target a room that is already
             // linked to the authenticated source hub/node. Otherwise a paired hub could
@@ -8207,16 +8438,8 @@ pub async fn handle_federation_push_event(
                     source_node_id = ?source_node_id,
                     "dropping federation PeerReply for room not linked to source hub/node"
                 );
-                return Ok(());
+                return Ok(None);
             }
-            let dedupe_key = message
-                .as_ref()
-                .map(|m| m.id.as_str())
-                .unwrap_or(&origin_room_id);
-            if message.is_some() && !state.federation.record_mirrored_msg_if_new(dedupe_key) {
-                return Ok(());
-            }
-
             let hub_opt = resolve_origin_hub_for_room(
                 state,
                 source_hub_id,
@@ -8227,19 +8450,68 @@ pub async fn handle_federation_push_event(
             .await;
             let mapped_from_peer = map_remote_peer_id_to_local(hub_opt.as_ref(), &remote_peer_id);
 
+            let hub_key = hub_opt
+                .as_ref()
+                .map(|h| h.id.as_str())
+                .or(source_hub_id)
+                .or(source_node_id)
+                .ok_or_else(|| FlockError::PermissionDenied("unknown reply source".into()))?;
+            let _guard = state
+                .federation
+                .lock_inbound_room(hub_key, &remote_room_id)
+                .await;
+            let remote_id = message
+                .as_ref()
+                .map(|m| m.id.trim())
+                .filter(|id| !id.is_empty());
+            if let Some(id) = remote_id
+                && let Some(existing) =
+                    state
+                        .store
+                        .federation_local_message_id(hub_key, id, &origin_room_id)?
+            {
+                return Ok(Some(existing));
+            }
+            let attachments = if attachments.is_empty() {
+                // Legacy pushes may carry inline text. A foreign URI is never a local path.
+                message
+                    .iter()
+                    .flat_map(|m| &m.attachments)
+                    .filter(|a| a.text.is_some())
+                    .cloned()
+                    .map(|mut a| {
+                        a.uri = None;
+                        a
+                    })
+                    .collect()
+            } else {
+                let source = hub_opt.as_ref().filter(|hub| {
+                    source_hub_id == Some(&hub.id)
+                        || source_node_id.is_some()
+                            && source_node_id == hub.remote_node_id.as_deref()
+                });
+                attachments::receive(state, &origin_room_id, source, source_node_id, attachments)
+                    .await?
+            };
             let chat_msg = ChatMessage {
                 id: format!("msg-{}", Uuid::new_v4()),
                 room_id: origin_room_id.clone(),
                 from_peer: mapped_from_peer.clone(),
                 from_session: from_session.clone(),
                 content,
-                reply_to,
+                reply_to: inbound_parent(state, hub_key, &origin_room_id, reply_to.as_deref())?,
                 hop_count: message.as_ref().map(|m| m.hop_count).unwrap_or(0),
-                attachments: message.map(|m| m.attachments).unwrap_or_default(),
+                attachments,
                 created_at: now_unix_ms(),
                 token_usage: None,
             };
-            state.store.insert_message(&chat_msg)?;
+            state.store.publish_federated_message(
+                Some(&chat_msg),
+                remote_id.map(|id| (hub_key, id)),
+                &[],
+                None,
+            )?;
+            drop(_guard);
             state.broadcast_ui(WsUiEvent::MessageCreated(chat_msg.clone()));
             state.hub_inbox.notify_room(&origin_room_id).await;
 
@@ -8301,6 +8573,7 @@ pub async fn handle_federation_push_event(
                 });
             }
             state.schedule_background_index();
+            return Ok(Some(chat_msg.id));
         }
         FederationPushEvent::DeliveryStatusChanged {
             origin_room_id,
@@ -8313,10 +8586,10 @@ pub async fn handle_federation_push_event(
             last_error,
         } => {
             let Ok(Some(room)) = state.store.get_room(&origin_room_id) else {
-                return Ok(());
+                return Ok(None);
             };
             if room.archived {
-                return Ok(());
+                return Ok(None);
             }
             if !source_owns_room(state, &origin_room_id, source_hub_id, source_node_id) {
                 tracing::warn!(
@@ -8326,7 +8599,7 @@ pub async fn handle_federation_push_event(
                     source_node_id = ?source_node_id,
                     "dropping federation DeliveryStatusChanged for unlinked room"
                 );
-                return Ok(());
+                return Ok(None);
             }
             if let Ok(Some(updated)) = state.store.apply_remote_delivery_status(
                 &origin_delivery_id,
@@ -8347,12 +8620,12 @@ pub async fn handle_federation_push_event(
             mut delta,
         } => {
             let Some(room) = state.store.get_room(&origin_room_id)? else {
-                return Ok(());
+                return Ok(None);
             };
             if room.archived
                 || !source_owns_room(state, &origin_room_id, source_hub_id, source_node_id)
             {
-                return Ok(());
+                return Ok(None);
             }
             let hub_opt = resolve_origin_hub_for_room(
                 state,
@@ -8435,7 +8708,7 @@ pub async fn handle_federation_push_event(
             .await;
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 async fn resolve_origin_hub_for_room(
@@ -8718,7 +8991,7 @@ pub(crate) async fn process_federation_frame(
                 let caller_nid = conn_clone.remote_node_id.read().await.clone();
                 if method == "push_event" {
                     let res: Result<Value> = match serde_json::from_value::<FederationPushEvent>(params) {
-                        Ok(event) => handle_federation_push_event(
+                        Ok(event) => receive_push(
                             &st,
                             outbound_hub_id_owned.as_deref(),
                             // Never the `Hello`-claimed id: only the credential-verified one.
@@ -8731,7 +9004,7 @@ pub(crate) async fn process_federation_frame(
                             event,
                         )
                         .await
-                        .map(|()| json!({ "ok": true })),
+                        .map(|id| json!({ "ok": true, "remote_message_id": id })),
                         Err(e) => Err(FlockError::InvalidRequest(format!(
                             "invalid push_event params: {e}"
                         ))),
@@ -9846,6 +10119,24 @@ pub async fn federation_sessiongraph_route(
     Ok(Json(val))
 }
 
+pub async fn federation_attachment_route(
+    State(state): State<Arc<HubState>>,
+    Extension(identity): Extension<crate::auth::FederationCallerIdentity>,
+    Json(params): Json<Value>,
+) -> ApiResult<Value> {
+    let caller = federation_caller_ctx(Some(&identity));
+    Ok(Json(
+        handle_federation_rpc(
+            &state,
+            state.federation.is_enabled().await,
+            caller,
+            "attachment_chunk",
+            params,
+        )
+        .await?,
+    ))
+}
+
 pub async fn federation_dispatch_route(
     State(state): State<Arc<HubState>>,
     fed_id: Option<Extension<crate::auth::FederationCallerIdentity>>,
@@ -9873,9 +10164,8 @@ pub async fn federation_push_route(
 ) -> ApiResult<Value> {
     let caller_nid = federation_caller_ctx(fed_id.as_ref().map(|e| &e.0)).verified_node_id;
     let caller_scopes = fed_id.as_ref().map(|e| e.0.scopes.clone());
-    handle_federation_push_event(&state, None, caller_nid, caller_scopes.as_deref(), event)
-        .await?;
-    Ok(Json(json!({ "ok": true })))
+    let id = receive_push(&state, None, caller_nid, caller_scopes.as_deref(), event).await?;
+    Ok(Json(json!({ "ok": true, "remote_message_id": id })))
 }
 
 pub async fn federation_goal_dispatch_route(
@@ -11086,6 +11376,101 @@ mod tests {
                 IpAddr::V4(Ipv4Addr::new(100, 80, 1, 5)),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn dispatch_maps_foreign_workspace_by_git_remote() {
+        let checkout = tempfile::tempdir().unwrap();
+        for args in [
+            &["init", "--quiet"][..],
+            &[
+                "remote",
+                "add",
+                "origin",
+                "git@github.com:Example/flock.git",
+            ],
+        ] {
+            assert!(
+                std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(checkout.path())
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let state = HubState::new(flock_store::FlockStore::open_in_memory().unwrap());
+        let cwd = checkout.path().to_str().unwrap();
+        state
+            .store
+            .upsert_session(&flock_core::SessionRef {
+                peer_id: "chatgpt".into(),
+                session_id: "checkout".into(),
+                title: None,
+                workspace_path: Some(cwd.into()),
+                run_state: flock_core::RunState::Idle,
+                updated_at: 1,
+                summary: None,
+                stalled: false,
+                busy_since: None,
+            })
+            .unwrap();
+        for (room, foreign, repo, expected) in [
+            (
+                "windows",
+                r"C:\Users\cc\Desktop\flock",
+                "https://github.com/Example/flock",
+                Some(cwd),
+            ),
+            (
+                "unix",
+                "/Users/remote/www/flock",
+                "https://github.com/Example/flock",
+                Some(cwd),
+            ),
+            (
+                "unknown",
+                r"/C:\Users\cc\Desktop\flock",
+                "https://github.com/Other/flock",
+                None,
+            ),
+        ] {
+            let strategy = if room == "unix" {
+                json!({"kind":"auto"})
+            } else {
+                json!({"kind":"new", "cwd":foreign})
+            };
+            let value = handle_federation_rpc(
+                &state,
+                true,
+                FederationCallerContext {
+                    verified_node_id: Some("workspace-origin"),
+                    ..Default::default()
+                },
+                "dispatch_message",
+                json!({
+                    "origin_node_id": "workspace-origin", "origin_room_id": room,
+                    "origin_room_title": "Build Flock", "origin_peer_id": "human",
+                    "target_peer_id": "chatgpt", "content": "Build",
+                    "workspace_git_remote": repo,
+                    "origin_workspace": foreign, "session_strategy": strategy,
+                }),
+            )
+            .await
+            .unwrap();
+            let room_id = value["remote_room_id"].as_str().unwrap();
+            let stored = state.store.get_room(room_id).unwrap().unwrap();
+            assert_eq!(stored.default_cwd.as_deref(), expected);
+            if room == "unix" {
+                assert!(value["deliveries"][0]["target_session"].is_null());
+                assert_eq!(value["hints"], json!([]));
+            } else {
+                assert_eq!(
+                    value["deliveries"][0]["session_strategy"]["cwd"].as_str(),
+                    expected
+                );
+            }
+        }
     }
 
     #[tokio::test]
