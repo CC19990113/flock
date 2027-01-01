@@ -449,10 +449,13 @@ async fn new_window(reply: bool) {
         let sent = delivery(&h, &result);
         let history = payload(
             server
-                .flock_room_history(Parameters(RoomHistoryParams {
-                    room_id: ROOM.into(),
-                    limit: None,
-                }))
+                .flock_room_history(
+                    context(&server, AuthRole::Peer).await,
+                    Parameters(RoomHistoryParams {
+                        room_id: ROOM.into(),
+                        limit: None,
+                    }),
+                )
                 .await
                 .unwrap(),
         );
