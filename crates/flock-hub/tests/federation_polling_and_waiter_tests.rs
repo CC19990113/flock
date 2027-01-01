@@ -1500,7 +1500,7 @@ async fn step5_fallback_does_not_hijack_unrelated_idle_session() {
     .unwrap();
     assert_eq!(resp.deliveries[0].target_session, None);
 
-    // New sessions disallowed -> legacy fallback to any Idle session.
+    // Disabling new sessions is not permission to use an unrelated one.
     state
         .store
         .upsert_peer(&custom_peer("tui-peer", DispatchPreference::AppFirst, false))
@@ -1511,10 +1511,20 @@ async fn step5_fallback_does_not_hijack_unrelated_idle_session() {
     )
     .await
     .unwrap();
-    assert_eq!(
-        resp.deliveries[0].target_session.as_deref(),
-        Some("s-unrelated")
-    );
+    assert_eq!(resp.deliveries[0].target_session, None);
+    assert_eq!(resp.deliveries[0].delivered_at, None);
+    state
+        .store
+        .set_room_workspace(&room.id, Some("/work/review"), None)
+        .unwrap();
+    let scoped = flock_hub::queue::validate_and_enqueue(
+        &state,
+        send_req(&room.id, "tui-peer", SessionStrategy::Auto),
+    )
+    .await
+    .unwrap();
+    assert_eq!(scoped.deliveries[0].target_session, None);
+    assert_eq!(scoped.deliveries[0].delivered_at, None);
 
     // Workspace-matching Idle session is preferred even when new sessions are allowed.
     state

@@ -21,6 +21,7 @@ const ROOM: &str = "room-b";
 struct Runtime {
     calls: Mutex<Vec<AdapterDispatchRequest>>,
     offline: bool,
+    proposed: Option<String>,
 }
 
 #[async_trait::async_trait]
@@ -42,7 +43,7 @@ impl HarnessRuntimeAdapter for Runtime {
         _: &PeerProfile,
         _: &AdapterRoutingContext,
     ) -> Result<Option<String>> {
-        Ok(None)
+        Ok(self.proposed.clone())
     }
     async fn refresh_session_states(
         &self,
@@ -268,6 +269,52 @@ fn request(parent: Option<&str>, text: &str) -> SendMessageRequest {
         content: text.into(),
         reply_to: parent.map(str::to_owned),
         attachments: None,
+    }
+}
+
+#[tokio::test]
+async fn t05_no_new_permission_does_not_authorize_an_unrelated_adapter_fallback() {
+    for workspace in ["missing", "foreign", "matching"] {
+        let h = Hub::with_runtime(Runtime {
+            proposed: Some(SID.into()),
+            ..Default::default()
+        });
+        let store = &h.state.store;
+        let mut ag = store.get_peer(AG).unwrap().unwrap();
+        ag.permissions.allow_new_session = false;
+        store.upsert_peer(&ag).unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let unrelated = tempfile::tempdir().unwrap();
+        let dir = if workspace == "matching" {
+            project.path()
+        } else {
+            unrelated.path()
+        };
+        if workspace != "missing" {
+            store
+                .set_room_workspace(ROOM, project.path().to_str(), None)
+                .unwrap();
+        }
+        store
+            .upsert_session(
+                &serde_json::from_value(serde_json::json!({
+                    "peer_id":AG, "session_id":SID, "workspace_path":dir, "run_state":"idle"
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        let row = h.send(None, workspace).await;
+        if workspace == "matching" {
+            assert_eq!(row.target_session.as_deref(), Some(SID));
+            run_queue_tick(&h.state).await.unwrap();
+            h.wait_delivered(&row).await;
+            assert_eq!(h.runtime.calls.lock().unwrap().len(), 1);
+        } else {
+            assert_eq!(row.target_session, None, "{workspace}");
+            run_queue_tick(&h.state).await.unwrap();
+            assert_eq!(h.row(&row).attempts, 0);
+            assert!(h.runtime.calls.lock().unwrap().is_empty());
+        }
     }
 }
 

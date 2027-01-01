@@ -1975,50 +1975,64 @@ pub(crate) async fn resolve_initial_session(
                 caller_workspace
             };
 
-            // 4. Delegate to registered HarnessRuntimeAdapter when present
+            // Outside room/reply affinity the checkout is the only remaining
+            // evidence. Some legacy adapters return any idle session when
+            // creation is disabled. That permission must not broaden reuse.
+            let Some(workspace) =
+                caller_workspace.filter(|ws| !is_scratch_or_sentinel_workspace(ws))
+            else {
+                return Ok(None);
+            };
+            let same_checkout = |s: &SessionRef| {
+                s.peer_id == peer.id
+                    && s.workspace_path
+                        .as_deref()
+                        .is_some_and(|path| workspace_paths_match(path, &workspace))
+            };
             if let Some(adapter) = state.runtime_adapter(peer.harness_kind) {
                 let ctx = AdapterRoutingContext {
                     room_id: room_id.to_string(),
-                    caller_workspace,
+                    caller_workspace: Some(workspace.clone()),
                     strategy: strategy.clone(),
                 };
-                return Ok(adapter
+                let Some(sid) = adapter
                     .resolve_auto_session(peer, &ctx)
                     .await?
-                    .filter(|sid| available(sid)));
+                    .filter(|sid| available(sid))
+                else {
+                    return Ok(None);
+                };
+                if let Some(session) = state.store.get_session(&peer.id, &sid)?
+                    && session.workspace_path.is_some()
+                {
+                    return Ok(same_checkout(&session).then_some(sid));
+                }
+                let filter = flock_core::SessionFilter {
+                    workspace_path: Some(workspace.clone()),
+                    limit: Some(200),
+                    ..Default::default()
+                };
+                let verified = adapter
+                    .list_sessions(peer, &filter)
+                    .await?
+                    .iter()
+                    .any(|s| s.session_id == sid && same_checkout(s));
+                return Ok(verified.then_some(sid));
             }
 
-            let sessions: Vec<_> = state
+            // A busy matching session may wait when creating a new one is
+            // forbidden. Without a match keep Auto unresolved for the queue.
+            let candidate = state
                 .store
                 .list_sessions(Some(&peer.id))?
                 .into_iter()
-                .filter(|s| available(&s.session_id))
-                .collect();
-
-            // 5. Fallback. Prefer an Idle session in the caller's workspace. When there is no
-            //    workspace match (or no known caller workspace) and new sessions are allowed,
-            //    start a new one instead of hijacking an unrelated session.
-            if let Some(ref ws) = caller_workspace
-                && let Some(m) = sessions.iter().find(|s| {
+                .filter(|s| same_checkout(s) && available(&s.session_id))
+                .filter(|s| {
                     s.run_state == RunState::Idle
-                        && s.workspace_path
-                            .as_deref()
-                            .is_some_and(|w| workspace_paths_match(w, ws))
+                        || (!peer.permissions.allow_new_session && s.run_state != RunState::Offline)
                 })
-            {
-                return Ok(Some(m.session_id.clone()));
-            }
-            if peer.permissions.allow_new_session {
-                return Ok(None);
-            }
-            // New sessions disallowed: fall back to any Idle, then any non-Offline session.
-            if let Some(idle) = sessions.iter().find(|s| s.run_state == RunState::Idle) {
-                return Ok(Some(idle.session_id.clone()));
-            }
-            if let Some(active) = sessions.iter().find(|s| s.run_state != RunState::Offline) {
-                return Ok(Some(active.session_id.clone()));
-            }
-            Ok(None)
+                .min_by_key(|s| s.run_state != RunState::Idle);
+            Ok(candidate.map(|s| s.session_id))
         }
     }
 }

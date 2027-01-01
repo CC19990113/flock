@@ -61,6 +61,7 @@ REQUIRED = {
     "default-lib": ["t02_confirmed_route_changed_while_waiting_to_publish_is_rejected",
                     "dispatch_maps_foreign_workspace_by_git_remote"],
     "default": ["t07_201_unread_in_order_across_restarts_without_replaying_taken_items",
+                "t05_no_new_permission_does_not_authorize_an_unrelated_adapter_fallback",
                 "t05_confirmed_project_is_pinned_across_queue_delay_or_disappearance",
                 "t13_realtime_history_supplement_stop_and_independent_quote",
                 "t19_request_goal_replay_partial_retry_review_and_result_survive_reopen",
