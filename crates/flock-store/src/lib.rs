@@ -1656,11 +1656,23 @@ impl FlockStore {
     }
 
     pub fn insert_message(&self, msg: &ChatMessage) -> Result<()> {
+        self.insert_message_and_deliveries(msg, &[])
+    }
+
+    /// Commit a locally published message and all its delivery records together.
+    pub fn insert_message_and_deliveries(
+        &self,
+        msg: &ChatMessage,
+        deliveries: &[DeliveryRecord],
+    ) -> Result<()> {
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction()
             .map_err(|e| FlockError::Storage(e.to_string()))?;
         Self::insert_message_on(&tx, msg)?;
+        for delivery in deliveries {
+            Self::insert_delivery_on(&tx, delivery, None)?;
+        }
         tx.commit()
             .map_err(|e| FlockError::Storage(e.to_string()))?;
         Ok(())

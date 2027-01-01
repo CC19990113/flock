@@ -762,12 +762,7 @@ async fn validate_and_enqueue_inner(
         let publication = state.hub_inbox.publication(&room.id);
         let _guard = publication.lock().unwrap_or_else(|e| e.into_inner());
         let _delivery_guard = state.lock_delivery_updates();
-        if origin.is_none() {
-            state.store.insert_message(&message)?;
-        }
-        for (inserted, (delivery, &(human, _, local, pull_only))) in
-            deliveries.iter_mut().zip(&routes).enumerate()
-        {
+        for (delivery, &(human, _, local, pull_only)) in deliveries.iter_mut().zip(&routes) {
             if matches!(delivery.session_strategy, SessionStrategy::Auto)
                 && delivery.target_session.as_deref().is_some_and(|sid| {
                     !auto_candidate_is_available(state, &room.id, &delivery.target_peer, sid)
@@ -783,25 +778,6 @@ async fn validate_and_enqueue_inner(
             } else {
                 has_queued = true;
             }
-            if origin.is_none()
-                && let Err(error) = state.store.insert_delivery(delivery)
-            {
-                // The message and earlier routes are already durable. Do not
-                // announce or mirror this as a successful publication.
-                tracing::error!(
-                    room_id = %room.id,
-                    message_id = %message.id,
-                    delivery_id = %delivery.id,
-                    inserted,
-                    targets = routes.len(),
-                    %error,
-                    "incomplete room publication"
-                );
-                if inserted > 0 {
-                    state.queue_notify.notify_one();
-                }
-                return Err(error);
-            }
         }
         if let Some(origin) = origin {
             state.store.publish_federated_message(
@@ -812,6 +788,10 @@ async fn validate_and_enqueue_inner(
                     .delivery_id
                     .map(|id| (origin.hub, id, origin.origin_room_id)),
             )?;
+        } else {
+            state
+                .store
+                .insert_message_and_deliveries(&message, &deliveries)?;
         }
     }
 
