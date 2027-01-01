@@ -345,6 +345,9 @@ impl FlockStore {
             tx.commit().map_err(storage)?;
             return Ok((false, existing.message, rows, existing.channel_id));
         }
+        if let Some(confirmation) = provenance.confirmation {
+            confirmation.verify_on(&tx, msg, deliveries)?;
+        }
         let source = super::room_handoffs::HandoffSource::resolve(&tx, msg, provenance)?;
         if source.is_some() && channel_id.is_none() {
             tx.execute_batch("SAVEPOINT handoff_channel").map_err(storage)?;

@@ -1170,6 +1170,10 @@ impl FlockStore {
 
     pub fn get_peer(&self, peer_id: &str) -> Result<Option<PeerProfile>> {
         let conn = self.lock_conn()?;
+        Self::get_peer_on(&conn, peer_id)
+    }
+
+    fn get_peer_on(conn: &Connection, peer_id: &str) -> Result<Option<PeerProfile>> {
         conn.query_row(
             "SELECT id, display_name, harness_kind, capabilities_json, description, endpoint_json, permissions_json, aliases_json
              FROM peers WHERE id = ?1",
@@ -1299,6 +1303,10 @@ impl FlockStore {
 
     pub fn get_session(&self, peer_id: &str, session_id: &str) -> Result<Option<SessionRef>> {
         let conn = self.lock_conn()?;
+        Self::get_session_on(&conn, peer_id, session_id)
+    }
+
+    fn get_session_on(conn: &Connection, peer_id: &str, session_id: &str) -> Result<Option<SessionRef>> {
         let sql = format!("SELECT {SESSION_COLUMNS} FROM sessions WHERE peer_id = ?1 AND session_id = ?2");
         conn.query_row(
             &sql,

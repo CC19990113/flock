@@ -1168,7 +1168,7 @@ pub async fn post_human_channel_message(
             op_id: request.message.op_id,
             fingerprint,
             supplement_request_id: supplement.clone(),
-            expected_room: Some(resolved.room),
+            confirmation: Some(resolved.confirmation),
         }).await?
     };
     let mut payload = channel_send_payload(&state, &sent)?;

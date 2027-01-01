@@ -18,6 +18,80 @@ pub struct RequestOrigin<'a> {
     pub local_node_id: Option<&'a str>,
     pub round_topic: Option<&'a str>,
     pub purpose: Option<&'a str>,
+    /// Only populated by the Hub after resolving a Human confirmation.
+    pub confirmation: Option<&'a HumanConfirmation>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HumanConfirmation {
+    pub room: flock_core::Room,
+    pub targets: Vec<ConfirmedTarget>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConfirmedTarget {
+    pub peer: flock_core::PeerProfile,
+    pub route: flock_core::TargetRoute,
+    pub member_worktree: Option<String>,
+    pub workspace: Option<String>,
+}
+
+impl HumanConfirmation {
+    /// Run inside the publication transaction, after any idempotent replay
+    /// but before allocating a channel. No adapter calls or async gaps here.
+    pub(super) fn verify_on(
+        &self,
+        conn: &Connection,
+        msg: &ChatMessage,
+        deliveries: &[DeliveryRecord],
+    ) -> Result<()> {
+        let changed = || FlockError::Conflict(
+            "room membership or binding changed, preview the message again".into(),
+        );
+        let expected = &self.room;
+        let room = FlockStore::get_room_on(conn, &msg.room_id)?.ok_or_else(changed)?;
+        if msg.from_peer != "human"
+            || expected.id != room.id
+            || expected.members != room.members
+            || expected.default_cwd != room.default_cwd
+            || expected.worktree_id != room.worktree_id
+            || expected.peer_sessions != room.peer_sessions
+            || expected.peer_models != room.peer_models
+            || expected.cloud_opt_in_peers != room.cloud_opt_in_peers
+            || expected.authority_hub_id != room.authority_hub_id
+            || expected.authority_epoch != room.authority_epoch
+            || expected.archived != room.archived
+            || self.targets.len() != deliveries.len()
+        {
+            return Err(changed());
+        }
+        for (target, delivery) in self.targets.iter().zip(deliveries) {
+            let id = &target.peer.id;
+            let peer = FlockStore::get_peer_on(conn, id)?.ok_or_else(changed)?;
+            if delivery.target_peer != *id
+                || delivery.session_strategy != target.route.session_strategy
+                || delivery.model != target.route.model
+                || peer.endpoint != target.peer.endpoint
+                || peer.permissions != target.peer.permissions
+                || peer.harness_kind != target.peer.harness_kind
+                || peer.aliases != target.peer.aliases
+                || FlockStore::peer_worktree_id_on(conn, &room.id, id)? != target.member_worktree
+            {
+                return Err(changed());
+            }
+            if let flock_core::SessionStrategy::Existing { session_id, .. } = &target.route.session_strategy {
+                let workspace = FlockStore::get_session_on(conn, id, session_id)?
+                    .and_then(|session| session.workspace_path);
+                if delivery.target_session.as_ref() != Some(session_id) || workspace != target.workspace {
+                    return Err(changed());
+                }
+            } else if delivery.target_session.is_some() {
+                // An unresolved Auto must not gain a concrete session after preview.
+                return Err(changed());
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A request is named by its first persisted message. Every target's turn is

@@ -95,7 +95,7 @@ fn fingerprint(input: &impl Serialize) -> Result<String> {
 }
 
 pub struct HumanChannelPlan {
-    pub room: flock_core::Room,
+    pub confirmation: flock_store::room_requests::HumanConfirmation,
     pub channel_peers: Vec<String>,
     pub plan: HumanTargetPlan,
     pub channel_id: Option<String>,
@@ -387,6 +387,7 @@ pub async fn resolve_human_channel(
     }
     let mut workspaces = BTreeMap::new();
     let mut bindings = Vec::new();
+    let mut confirmed = Vec::new();
     for target in &mut plan.targets {
         let id = &target.peer_id;
         let peer = store
@@ -426,16 +427,17 @@ pub async fn resolve_human_channel(
             }
             target.model = prior.model.clone();
         }
-        target.model = target
-            .model
-            .take()
-            .or_else(|| room.peer_models.get(id).cloned());
+        target.model = flock_core::validate_model_override(
+            target.model.as_ref().or_else(|| room.peer_models.get(id)).map(String::as_str)
+        )?;
         let member_tree = store.peer_worktree_id(room_id, id)?;
         let tree = member_tree.as_ref().or(room.worktree_id.as_ref());
-        // Freeze a known Auto route before presenting it to the coordinator.
+        // Freeze a known Auto route or a legacy cwd-less New reply before preview.
         // An explicit worktree takes precedence over historical affinity.
         if tree.is_none()
-            && matches!(target.session_strategy, SessionStrategy::Auto)
+            && (matches!(target.session_strategy, SessionStrategy::Auto)
+                || matches!(&target.session_strategy, SessionStrategy::New { cwd, .. }
+                    if cwd.as_deref().is_none_or(|path| path.trim().is_empty())))
             && let Some(sid) = crate::queue::resolve_initial_session(
                 state,
                 &peer,
@@ -508,24 +510,33 @@ pub async fn resolve_human_channel(
         }
         bindings.push(json!([
             id,
+            peer.harness_kind,
             peer.endpoint,
             peer.permissions,
             tree,
             room.peer_sessions.get(id)
         ]));
+        confirmed.push(flock_store::room_requests::ConfirmedTarget {
+            peer,
+            route: target.clone(),
+            member_worktree: member_tree,
+            workspace: workspace.clone(),
+        });
         workspaces.insert(id.clone(), workspace);
     }
     plan.fingerprint = fingerprint(&(
         input.operation_fingerprint(room_id)?,
         &room.members,
         &room.default_cwd,
+        &room.authority_hub_id,
+        room.authority_epoch,
         &members,
         &plan.targets,
         &bindings,
         &workspaces,
     ))?;
     Ok(HumanChannelPlan {
-        room,
+        confirmation: flock_store::room_requests::HumanConfirmation { room, targets: confirmed },
         channel_peers: if channel.is_main() {
             Vec::new()
         } else {

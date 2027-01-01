@@ -119,7 +119,7 @@ pub struct HumanIdempotency {
     pub op_id: String,
     pub fingerprint: String,
     pub supplement_request_id: Option<String>,
-    pub expected_room: Option<Room>,
+    pub confirmation: Option<flock_store::room_requests::HumanConfirmation>,
 }
 
 pub async fn validate_and_enqueue_human(
@@ -145,7 +145,7 @@ pub async fn validate_and_enqueue_human(
             op_id: request.op_id,
             fingerprint: plan.fingerprint,
             supplement_request_id: None,
-            expected_room: None,
+            confirmation: None,
         },
     )
     .await?
@@ -1021,22 +1021,6 @@ async fn validate_and_enqueue_inner(
                 .get_room(&room.id)?
                 .ok_or_else(|| FlockError::NotFound(format!("unknown room '{}'", room.id)))?;
         }
-        if let Some(expected) = idempotency
-            .as_ref()
-            .and_then(|op| op.expected_room.as_ref())
-            && (expected.id != room.id
-                || expected.members != room.members
-                || expected.default_cwd != room.default_cwd
-                || expected.worktree_id != room.worktree_id
-                || expected.peer_sessions != room.peer_sessions
-                || expected.peer_models != room.peer_models
-                || expected.cloud_opt_in_peers != room.cloud_opt_in_peers
-                || expected.archived != room.archived)
-        {
-            return Err(FlockError::Conflict(
-                "room membership or binding changed, preview the message again".into(),
-            ));
-        }
         if !bootstrap || !room.members.is_empty() {
             channel.validate_participants(state, &room)?;
         }
@@ -1080,6 +1064,7 @@ async fn validate_and_enqueue_inner(
             local_node_id: Some(channel.local_node()),
             round_topic: channel_req.round_topic.as_deref(),
             purpose: channel_req.purpose.as_deref(),
+            confirmation: idempotency.as_ref().and_then(|op| op.confirmation.as_ref()),
         };
         if guard_hops {
             let recent = if let Some(channel_id) = channel_id.as_deref() {
@@ -4695,6 +4680,61 @@ mod tests {
             description: String::new(),
             endpoint: PeerEndpoint::Local,
             permissions: flock_core::PeerPermissions::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn t02_confirmed_route_changed_while_waiting_to_publish_is_rejected() {
+        use crate::{auth::AuthRole, room_policy::resolve_human_channel};
+        use axum::{Extension, Json, extract::{Path, State}};
+        use serde_json::json;
+
+        for change in ["workspace", "transport", "permissions", "harness", "room"] {
+            let store = FlockStore::open_in_memory().unwrap();
+            let mut peer = test_peer("test-actor", flock_core::HarnessKind::DshDesktop);
+            store.upsert_peer(&peer).unwrap();
+            store.ensure_room(Some("R"), None).unwrap();
+            store.set_room_members("R", &[peer.id.clone()]).unwrap();
+            let state = HubState::new(store);
+            let bind = |workspace: &str| {
+                let session = serde_json::from_value(json!({
+                    "peer_id":"test-actor", "session_id":"C2",
+                    "workspace_path":workspace, "run_state":"idle"
+                })).unwrap();
+                state.store.upsert_session(&session).unwrap();
+            };
+            bind("confirmed");
+            let mut body = serde_json::from_value(json!({
+                "op_id":"before-publish","content":"review","targets":["test-actor"],
+                "routes":[{"peer_id":"test-actor","session_strategy":{"kind":"existing","session_id":"C2"}}]
+            })).unwrap();
+            let plan = resolve_human_channel(&state, "R", &body).await.unwrap();
+            body.preview_fingerprint = Some(plan.plan.fingerprint);
+            let gate = state.worktree_gate.write().await;
+            let mut post = std::pin::pin!(crate::routes::post_human_channel_message(
+                Path("R".to_owned()), State(state.clone()), Extension(AuthRole::Admin),
+                Default::default(), Json(body),
+            ));
+            // First poll checks the fingerprint and resolves the route. Hold
+            // the final publication gate while changing the confirmed target.
+            assert!(futures_util::poll!(&mut post).is_pending());
+            match change {
+                "workspace" => bind("other"),
+                "transport" => peer.endpoint = PeerEndpoint::CloudPull {
+                    node_id: Some("another-client".into()), token_id: None,
+                },
+                "permissions" => peer.permissions.can_be_called = false,
+                "harness" => peer.harness_kind = flock_core::HarnessKind::ChatGpt,
+                _ => { state.store.set_room_members("R", &[]).unwrap(); }
+            }
+            state.store.upsert_peer(&peer).unwrap();
+            drop(gate);
+            let result = post.await;
+            assert!(matches!(&result, Err(e) if matches!(e.0, FlockError::Conflict(_))),
+                "{change} must require reconfirmation");
+            assert!(state.store.list_room_messages("R", 1).unwrap().is_empty());
+            assert!(state.store.list_deliveries(None, 1).unwrap().is_empty());
+            assert!(state.store.get_message_op("human", "before-publish").unwrap().is_none());
         }
     }
 
