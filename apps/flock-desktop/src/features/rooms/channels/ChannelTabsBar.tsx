@@ -16,7 +16,7 @@ function initialChannels(roomId: string) {
     roomId,
     selected: { id: MAIN_CHANNEL_ID, peerIds: [] as string[] },
     channels: [] as RoomChannel[],
-    confirmed: new Map<string, string>(),
+    confirmed: new Map<string, readonly string[]>(),
   };
 }
 
@@ -44,7 +44,14 @@ export function useRoomChannels(
     const controller = new AbortController();
     void load(roomId, { signal: controller.signal }).then(channels => {
       if (!controller.signal.aborted) {
-        setState(prev => prev.roomId === roomId ? { ...prev, channels } : prev);
+        setState(prev => {
+          if (prev.roomId !== roomId) return prev;
+          const confirmed = new Map(prev.confirmed);
+          for (const channel of channels) {
+            if (channel.room_id === roomId) confirmed.delete(channel.channel_id);
+          }
+          return { ...prev, channels, confirmed };
+        });
       }
     }).catch(() => {
       // Older daemons may not have the endpoint. Keep the room-local history and last good totals.
@@ -67,11 +74,13 @@ export function useRoomChannels(
     setState(prev => {
       // Never pull the user back after a later tab or room selection.
       if (prev.selected !== state.selected) return prev;
-      const confirmed = draft && id !== MAIN_CHANNEL_ID
-        ? new Map(prev.confirmed).set(id, active.canonicalKey) : prev.confirmed;
+      // The list may already have won the race. Otherwise retain roster IDs, not the send-time node IDs.
+      const confirmed = draft && id !== MAIN_CHANNEL_ID &&
+        !prev.channels.some(channel => channel.room_id === roomId && channel.channel_id === id)
+        ? new Map(prev.confirmed).set(id, prev.selected.peerIds) : prev.confirmed;
       return { ...prev, selected: { id, peerIds: [] }, confirmed };
     });
-  }, [state.selected, active, draft]);
+  }, [roomId, state.selected, active.id, draft]);
   return { tabs, active, members, recipients, select, sendTarget, onChannelSent };
 }
 

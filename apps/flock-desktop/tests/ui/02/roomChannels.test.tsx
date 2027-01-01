@@ -286,24 +286,27 @@ describe("channel tabs", () => {
   });
 });
 
-async function connected(messages: ChatMessage[], channels: number | RoomChannel[] = 4, overrides: Partial<Controller> = {}) {
+async function connected(
+  messages: ChatMessage[], channels: number | RoomChannel[] | Promise<RoomChannel[]> = 4, overrides: Partial<Controller> = {},
+) {
   const ui = await roomTimelineHost();
   const roomStore = createRoomStore();
-  vi.spyOn(api, "listRoomChannels").mockResolvedValue(typeof channels === "number" ? [channel("ab", channels)] : channels);
+  vi.spyOn(api, "listRoomChannels").mockImplementation(async () =>
+    typeof channels === "number" ? [channel("ab", channels)] : channels);
   vi.spyOn(api, "getRoomUsage").mockRejectedValue(new Error("offline"));
   vi.spyOn(api, "getPeerModels").mockRejectedValue(new Error("offline"));
   const onJump = vi.fn((key: string) => ({ key, channel: active(ui) }));
   locate.mockImplementation(onJump);
-  function App({ history }: { history: ChatMessage[] }) {
+  function App({ history, updates }: { history: ChatMessage[]; updates?: Partial<Controller> }) {
     const [route, navigate] = useState({ tab: "rooms", roomId: room.id });
     desktop.route = route;
     const model = { desktop, navigate, rooms: [room, other], selectedRoomId: route.roomId, messages: history,
       roomStore, online: true, peers: [], sessions: [], deliveries: [], approvals: [], roomRead: {},
-      messageReads: { subscribe: () => () => {}, getSnapshot: () => undefined }, ...overrides,
+      messageReads: { subscribe: () => () => {}, getSnapshot: () => undefined }, ...overrides, ...updates,
     } as unknown as Controller;
     return <ConnectedRoomsWorkspace model={model} />;
   }
-  const render = (history: ChatMessage[]) => ui.render(<App history={history} />);
+  const render = (history: ChatMessage[], updates?: Partial<Controller>) => ui.render(<App history={history} updates={updates} />);
   await render(messages);
   const rows = () => ui.container.querySelectorAll("[data-message-id]").map(n => n.getAttribute("data-message-id"));
   return { ui, rows, onJump, roomStore, render };
@@ -352,6 +355,58 @@ describe("connected channel sends", () => {
     expect(JSON.parse(fetcher.mock.calls[2][1].body)).toEqual(base);
     expect(read).not.toHaveBeenCalled();
   });
+
+  it.each(["ACK then status", "status then ACK", "ACK then peer_updated"])(
+    "keeps an unlisted channel sendable without duplicating its draft: %s", async order => {
+      const ack = Promise.withResolvers<Awaited<ReturnType<typeof api.sendRoomMessage>>>();
+      const list = Promise.withResolvers<RoomChannel[]>();
+      const send = vi.fn<typeof api.sendRoomMessage>().mockReturnValueOnce(ack.promise)
+        .mockResolvedValue({ room_id: room.id, message_id: "second", deliveries: [], channel_id: "ch-ab" });
+      const remote = order === "ACK then peer_updated";
+      const updated = remote ? { peers: [local.peers[0], {
+        id: "bob", remote_node_id: "node-B",
+        endpoint: { kind: "remote", remote_hub_id: "hub-7", remote_peer_id: "robert" },
+      } as PeerStatusSummary] } : { localNodeId: "node-A" };
+      const listedKey = remote ? '[["node-A","alice"],["node-B","robert"]]' : key;
+      const { ui, render } = await connected([], list.promise, {
+        ...local, localNodeId: remote ? "node-A" : undefined, handleSendRoomMessage: send,
+      });
+      await pickBoth(ui);
+      expect(active(ui)).toBe(remote ? key : ab);
+      await ui.click("Send message");
+      expect(send).toHaveBeenCalledWith(room.id, expect.objectContaining({ channel_peers: ["alice", "bob"] }));
+      if (order === "status then ACK") {
+        await render([], updated);
+        expect(active(ui)).toBe(key);
+        expect(ui.nodes("output")[0].textContent).toBe("alice,bob");
+      }
+      await act(async () => ack.resolve({ room_id: room.id, message_id: "first", deliveries: [], channel_id: "ch-ab" }));
+      if (order !== "status then ACK") {
+        expectConfirmed();
+        await render([], updated);
+      }
+
+      function expectConfirmed() {
+        expect(active(ui)).toBe("ch-ab");
+        expect(ui.role("tab").map(tabId)).toEqual(["main", "ch-ab"]);
+        expect(ui.nodes("output")[0].textContent).toBe("alice,bob");
+        expect(ui.button("Send message").hasAttribute("disabled")).toBe(false);
+      }
+      expectConfirmed();
+      expect(ui.role("tab")[1].textContent).toBe("alice + bob0");
+      await render([message("first", "ch-ab")], updated);
+      expectConfirmed();
+      expect(ui.role("tab")[1].textContent).toBe("alice + bob1");
+      await pickBoth(ui);
+      expectConfirmed();
+      await ui.click("Send message");
+      expect(send.mock.calls[1][1].channel_id).toBe("ch-ab");
+      expect(send.mock.calls[1][1]).not.toHaveProperty("channel_peers");
+      await act(async () => list.resolve([channel("ch-ab", 1, listedKey)]));
+      expectConfirmed();
+      expect(ui.role("tab")[1].textContent).toBe("Channel ch-ab1");
+    },
+  );
 
   it("does not steal focus when a draft acknowledgement follows an explicit tab change", async () => {
     const pending = Promise.withResolvers<Awaited<ReturnType<typeof api.sendRoomMessage>>>();

@@ -108,7 +108,7 @@ export function buildChannelTabs(
   messages: readonly ChatMessage[],
   selected: string,
   members: readonly ChannelMember[],
-  confirmed?: ReadonlyMap<string, string>,
+  confirmed?: ReadonlyMap<string, readonly string[]>,
 ) {
   const byId = new Map<string, ChannelTab>();
   function add(id: string, key = id, label = "", count = 0) {
@@ -133,10 +133,13 @@ export function buildChannelTabs(
   }
   // A send acknowledgement can beat both the channel list and the message echo.
   // Retain its identity, but never invent a message count that would trigger backfill.
-  confirmed?.forEach((key, id) => {
+  confirmed?.forEach((peerIds, id) => {
     if (byId.has(id)) return;
+    // Status and remote endpoint updates can land on either side of the ACK.
+    // Resolve against the current roster; never send to a partial subset.
+    const key = selectedChannelKey(members, peerIds);
     if (key === selected) activeId = id;
-    add(id, key);
+    add(id, key ?? "[]");
   });
   const counts = new Map<string, number>();
   const seen = new Set<string>();
