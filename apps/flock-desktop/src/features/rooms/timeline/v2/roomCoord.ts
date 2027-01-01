@@ -1,4 +1,4 @@
-import type { ChatMessage, DeliveryRecord, HumanMessageRequest, Room } from "@/types";
+import type { ChatMessage, DeliveryRecord, HumanMessageRequest, Room, StopRequestResponse } from "@/types";
 
 export function memberKey(room: Room) {
   const ids = [...new Set(room.members)].sort();
@@ -78,7 +78,8 @@ function identifiers(value: unknown): string[] | undefined {
 }
 
 // Delivery acceptance and a direct reply are not final request outcomes.
-export function requestStage(message: ChatMessage): NonNullable<ChatMessage["request_status"]> | "unknown" {
+export function requestStage(message: ChatMessage): NonNullable<ChatMessage["request_status"]> | "unknown" | "stopped" {
+  if (message.request_stopped) return "stopped";
   if (!identifier(message.request_id) || !identifier(message.turn_id)) return "unknown";
   switch (message.request_status) {
     case "pending_answer":
@@ -87,6 +88,19 @@ export function requestStage(message: ChatMessage): NonNullable<ChatMessage["req
       return message.request_status;
     default:
       return "unknown";
+  }
+}
+
+export type StopStatus = NonNullable<StopRequestResponse["targets"]>[number]["stop_status"];
+
+// Keep reopened history consistent with the Hub's per-delivery stop response.
+// A dispatched or missing receipt does not confirm that external work stopped.
+export function stopStatus(status?: DeliveryRecord["status"]): StopStatus {
+  switch (status) {
+    case "cancelled": return "stopped";
+    case "failed": return "already_failed";
+    case "delivered": return "already_received";
+    default: return "unconfirmed";
   }
 }
 

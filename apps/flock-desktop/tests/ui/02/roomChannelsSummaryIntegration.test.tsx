@@ -1,6 +1,7 @@
 import { act, useState, type ReactNode } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { api } from "@/api";
+import * as backend from "@/api";
 import type { Controller } from "@/app/controller";
 import { ConnectedRoomsWorkspace } from "@/features/rooms/ConnectedRoomsWorkspace";
 import { createRoomStore } from "@/features/rooms/stream/view";
@@ -70,6 +71,7 @@ function message(id: string, channel_id?: string): ChatMessage {
 }
 
 async function mount(messages: ChatMessage[], count = 0) {
+  vi.spyOn(backend, "hasAdminToken").mockReturnValue(true);
   const ui = await roomTimelineHost();
   const roomStore = createRoomStore();
   const save = vi.fn(async () => {});

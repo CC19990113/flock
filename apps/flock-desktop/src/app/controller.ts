@@ -255,6 +255,15 @@ export function useDesktopController(scopeId: number) {
       receipts.current.set(row.id, newerDelivery(receipts.current.get(row.id), row));
     }
   }, []);
+  // An ID lookup can land far outside the paged window. Retain its message
+  // and receipts for stop/WS updates without advancing either history cursor.
+  const rememberLocatedMessage = useCallback((message: ChatMessage) => {
+    const id = message.room_id;
+    if (scopeId !== getScopeId() || id !== selectedRoomRef.current || !message.id.trim()) return;
+    rememberMessageReceipts(message);
+    roomStore.reconcile(id, [message]);
+    setMessages(previous => mergeRoomPage(previous, id, [message], "latest"));
+  }, [scopeId, rememberMessageReceipts, roomStore]);
   const mergeDeliveries = useCallback((rows: DeliveryRecord[], snapshot: boolean) => {
     const updates = new Map<string, DeliveryRecord>();
     for (const row of rows) {
@@ -1753,7 +1762,7 @@ export function useDesktopController(scopeId: number) {
     rooms, selectedRoomId, messages, deliveries, currentRoomGoal, roomStore, approvalAlerts, approvals,
     roomRead: { ...roomRead, retry: refreshAll }, messageReads, roomHistory, roomDeliveries,
     handleUpdateRoom, handleDeleteRoom, handleCreateRoom, handleSendRoomMessage,
-    interactionFor, selectRoomChannel, handlePreviewHumanMessage, handleSendHumanMessage, handleStopRequest, handleRoomPause,
+    interactionFor, selectRoomChannel, rememberLocatedMessage, handlePreviewHumanMessage, handleSendHumanMessage, handleStopRequest, handleRoomPause,
     handlePutRoomSummary, handleDeleteRoomSummary,
     handleResolveApproval,
     handleCreateWorktree, handleSavePeer, handleDeletePeer,

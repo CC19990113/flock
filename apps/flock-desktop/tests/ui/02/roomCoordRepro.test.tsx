@@ -452,6 +452,45 @@ it("offers bounded history in chat and loads the older page on the scroll surfac
     .toEqual([request.id, incoming.id]);
 });
 
+it("keeps stop results on the board after an older queue snapshot", async () => {
+  const stopped = {
+    ...request, request_id: "stop-id", turn_id: "stop-turn", request_stopped: true,
+    deliveries: [
+      { ...queued, status: "cancelled" as const, updated_at: queued.updated_at + 2 },
+      { ...queued, id: "remote", target_peer: "writer", status: "remote_waiting" as const },
+    ],
+  };
+  const app = await mount(Promise.resolve(page([stopped], false)));
+  app.read.mockResolvedValueOnce(page([], false));
+  await app.first.snapshot([queued]);
+  expect(app.deliveryState().board).toEqual(["stopped", "stopped", "unconfirmed"]);
+  expect(app.ui.container.querySelector('[data-flow-status-pill="unconfirmed"]')?.textContent).toContain("Stop unconfirmed");
+  expect(app.ui.container.querySelector("[data-flow-node-id]")?.getAttribute("data-request-stage")).toBe("stopped");
+});
+
+it("retains a stop for an ID lookup outside the page without advancing the channel cursor", async () => {
+  vi.stubGlobal("CSS", { escape: (key: string) => key });
+  vi.spyOn(backend, "hasAdminToken").mockReturnValue(true);
+  const older = { ...request, request_id: "old-request", turn_id: "old-turn", targets: ["reviewer"] };
+  const app = await mount(Promise.resolve(page([incoming], true)));
+  app.read.mockResolvedValueOnce([older]).mockResolvedValue(page([], false));
+  await openChat(app);
+  await act(async () => { app.model.navigate({ tab: "rooms", roomId: room.id, messageId: older.id }); });
+  expect(app.read.mock.calls[1][2]?.message_id).toBe(older.id);
+  expect(app.model.messages.map(m => m.id)).toEqual([older.id, incoming.id]);
+  vi.spyOn(api, "stopRequest").mockResolvedValue({
+    request_id: older.request_id, stopped: true, deliveries: [{ ...queued, status: "cancelled", updated_at: queued.updated_at + 2 }],
+  });
+  await act(async () => { app.model.interactionFor(room.id).enable(true); });
+  await act(async () => { await app.model.handleStopRequest(room.id, older.request_id); });
+  await app.first.snapshot([queued]);
+  const row = app.ui.container.querySelector(`[data-message-id="${older.id}"]`)!;
+  expect(row.querySelector("[data-room-direction]")?.getAttribute("data-request-stage")).toBe("stopped");
+  expect(row.querySelector("[data-stop-status]")?.getAttribute("data-stop-status")).toBe("stopped");
+  await act(async () => { await app.model.roomHistory?.loadOlder(); });
+  expect(app.read.mock.calls.at(-1)?.[2]?.before_message_id).toBe(incoming.id);
+});
+
 it("only labels request stages backed by explicit request and turn identity", async () => {
   const stages = ["pending_answer", "pending_summary", "delivered"] as const;
   const rows = stages.map((request_status, i) => ({

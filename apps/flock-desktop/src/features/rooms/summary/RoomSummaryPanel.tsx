@@ -44,6 +44,7 @@ export interface RoomSummaryPanelProps {
   messages: readonly ChatMessage[];
   locale: string;
   disabled?: boolean;
+  disabledHint?: string;
   onSave: (roomId: string, body: RoomSummaryWriteRequest) => Promise<unknown>;
   onDelete: (roomId: string, baseRev: number) => Promise<unknown>;
   onJumpToMessage: (messageId: string) => void;
@@ -55,7 +56,7 @@ export function RoomSummaryPanel(props: RoomSummaryPanelProps) {
 }
 
 function RoomSummaryCard({
-  room, messages, locale, disabled, onSave, onDelete, onJumpToMessage,
+  room, messages, locale, disabled, disabledHint, onSave, onDelete, onJumpToMessage,
 }: RoomSummaryPanelProps) {
   const labels = getRoomSummaryMessages(locale);
   const summary = room.summary;
@@ -174,7 +175,7 @@ function RoomSummaryCard({
         </header>
         {!collapsed && (
           <div id={bodyId} className={styles.body}>
-            {disabled && <p className={styles.offlineHint}>{labels.offlineHint}</p>}
+            {disabled && <p className={styles.offlineHint}>{disabledHint ?? labels.offlineHint}</p>}
             {draft ? (
               <form className={styles.editor} data-room-summary-editor=""
                 onSubmit={event => { event.preventDefault(); void write("save"); }}>

@@ -49,7 +49,7 @@ import { copyToClipboard, localSession, openSession } from "../view/session";
 import { AttachmentsBar } from "./AttachmentsBar";
 import { getTimelineV2Labels } from "./labels";
 import { resolveAvatarUrl, resolveStrictSender } from "./sender";
-import { roomDirection, stopAction, type RoomControl } from "./roomCoord";
+import { messageReceipts, roomDirection, stopAction, stopStatus, type RoomControl } from "./roomCoord";
 import {
   formatCompactTokens,
   formatUsageTooltip,
@@ -87,6 +87,7 @@ export interface MessageV2Props {
   sessions: SessionRef[];
   peerAvatars?: Record<string, string>;
   replyTarget?: ChatMessage;
+  sourceTarget?: ChatMessage;
   highlighted?: boolean;
   /** Whether a non-human card starts expanded (defaults to false). */
   defaultExpanded?: boolean;
@@ -111,10 +112,11 @@ const DELIVERING_STATUSES = new Set<DeliveryStatus>([
 
 function deriveCardStatus(
   isStreaming: boolean,
+  stopped: boolean,
   deliveries: readonly DeliveryRecord[] | undefined,
   labels: ReturnType<typeof getTimelineV2Labels>,
 ): {
-  key: "running" | "failed" | "delivering" | "completed";
+  key: "running" | "failed" | "delivering" | "completed" | "stopped" | "cancelled";
   label: string;
   color: "accent" | "danger" | "warning" | "success";
   pulse: boolean;
@@ -126,6 +128,9 @@ function deriveCardStatus(
       color: "accent",
       pulse: true,
     };
+  }
+  if (stopped) {
+    return { key: "stopped", label: labels.direction.stage.stopped, color: "warning", pulse: false };
   }
   if (deliveries?.some((d) => d.status === "failed")) {
     return {
@@ -142,6 +147,9 @@ function deriveCardStatus(
       color: "warning",
       pulse: false,
     };
+  }
+  if (deliveries?.some((d) => d.status === "cancelled")) {
+    return { key: "cancelled", label: labels.control.status.cancelled, color: "warning", pulse: false };
   }
   return {
     key: "completed",
@@ -177,10 +185,11 @@ export const MessageV2 = memo(function MessageV2({
   sessions,
   peerAvatars,
   replyTarget,
+  sourceTarget,
   highlighted = false,
   defaultExpanded = false,
   expandSignal = null,
-  deliveries,
+  deliveries: queueDeliveries,
   actions,
   onStopRequest,
   onSupplement,
@@ -213,6 +222,8 @@ export const MessageV2 = memo(function MessageV2({
   }, [expandSignal]);
 
   const message = item.kind === "message" ? item.message : undefined;
+  const deliveries = message ? messageReceipts(message, queueDeliveries) : queueDeliveries;
+  const deliveryActions = message?.request_stopped ? { ...actions, readOnly: true } : actions;
   const stop = message && !message.request_stopped && onStopRequest ? stopAction(message) : undefined;
   const stream = item.kind === "stream" ? item.stream : undefined;
   const rawFromPeer = message ? message.from_peer : stream?.peer_id;
@@ -237,7 +248,8 @@ export const MessageV2 = memo(function MessageV2({
   const attachments = Array.isArray(message?.attachments)
     ? message.attachments.filter((att) => att && typeof att.name === "string")
     : [];
-  const replyToId = message?.source_message_id?.trim() || message?.reply_to?.trim() || "";
+  const replyToId = message?.reply_to?.trim();
+  const sourceId = message?.source_message_id?.trim();
   const textContent = stream?.text ?? message?.content ?? "";
   const { foldable, lines } = stream
     ? { foldable: false, lines: 0 }
@@ -264,15 +276,6 @@ export const MessageV2 = memo(function MessageV2({
     sender.peer?.endpoint.kind === "local" &&
     sender.harnessKind !== "cloud" &&
     (isTauriEnv() ? !!localSession(sender.rawId, sessionId, peers, sessions) : !!sessionId?.trim());
-
-  const replyTargetSender = replyTarget
-    ? resolveStrictSender(
-        replyTarget.from_peer,
-        peers,
-        labels,
-        t.rooms.humanSender,
-      )
-    : null;
 
   async function handleCopyMessage() {
     const ok = await copyToClipboard(textContent);
@@ -309,33 +312,45 @@ export const MessageV2 = memo(function MessageV2({
     }
   }
 
-  const replyQuote = replyToId ? (
-    <button
+  function referenceButton(kind: "reply" | "source", id: string, target?: ChatMessage) {
+    const label = kind === "reply" ? labels.direction.quote : labels.direction.source;
+    const author = target?.id === id ? resolveStrictSender(target.from_peer, peers, labels, t.rooms.humanSender) : null;
+    return <button
       type="button"
-      onClick={() => onJumpToMessage?.(replyToId)}
+      data-reference={kind}
+      aria-label={`${label} · ${id}`}
+      onClick={() => onJumpToMessage?.(id)}
       disabled={!onJumpToMessage}
-      title={onJumpToMessage ? labels.searchLocate : replyToId}
+      title={onJumpToMessage ? `${labels.searchLocate} · ${label}` : id}
       className={cn(
         "mb-1.5 inline-flex max-w-full min-w-0 items-center gap-1.5 rounded-lg bg-muted/60 px-2.5 py-1 text-left text-xs text-muted-foreground transition-colors",
         onJumpToMessage && "cursor-pointer hover:bg-primary/10 hover:text-foreground",
       )}
     >
       <CornerUpLeft className="h-3 w-3 shrink-0 opacity-75" aria-hidden="true" />
-      {replyTarget && replyTargetSender ? (
+      {replyToId && sourceId && replyToId !== sourceId && <span className="shrink-0">{label}</span>}
+      {target && author ? (
         <span className="min-w-0 truncate">
           <strong className="font-semibold text-foreground/85">
-            {replyTargetSender.label}
+            {author.label}
           </strong>{" "}
-          {quoteSnippet(replyTarget.content)}
+          {quoteSnippet(target.content)}
         </span>
       ) : (
         <span className="truncate font-mono text-[11px]">
-          {replyToId.slice(0, 12)}
-          {replyToId.length > 12 ? "…" : ""}
+          {id.slice(0, 12)}
+          {id.length > 12 ? "…" : ""}
         </span>
       )}
-    </button>
-  ) : null;
+    </button>;
+  }
+
+  const replyQuote = (
+    <>
+      {replyToId && referenceButton("reply", replyToId, replyTarget)}
+      {sourceId && sourceId !== replyToId && referenceButton("source", sourceId, sourceTarget)}
+    </>
+  );
 
   const actionButtons = (
     <>
@@ -481,7 +496,7 @@ export const MessageV2 = memo(function MessageV2({
               <DeliveryPill
                 key={record.id}
                 record={record}
-                actions={actions}
+                actions={deliveryActions}
               />
             ))}
           </div>
@@ -491,7 +506,7 @@ export const MessageV2 = memo(function MessageV2({
   }
 
   // Card-separated, default-collapsed AI replies (and subtle muted cards for system/unknown notices)
-  const cardStatus = deriveCardStatus(Boolean(stream), deliveries, labels);
+  const cardStatus = deriveCardStatus(Boolean(stream), Boolean(message?.request_stopped), deliveries, labels);
   const formattedTime = formatTimestamp(timestamp, resolvedLocale);
 
   function handleToggleCard(event: MouseEvent<HTMLButtonElement>) {
@@ -746,7 +761,7 @@ export const MessageV2 = memo(function MessageV2({
                 <DeliveryPill
                   key={record.id}
                   record={record}
-                  actions={actions}
+                  actions={deliveryActions}
                 />
               ))}
             </div>
@@ -762,7 +777,7 @@ function Direction({ message, deliveries }: {
   deliveries?: readonly DeliveryRecord[];
 }) {
   const { t, resolvedLocale } = usePreferences();
-  const labels = getTimelineV2Labels(resolvedLocale).direction;
+  const { direction: labels, control } = getTimelineV2Labels(resolvedLocale);
   const view = roomDirection(message, deliveries);
   const purpose = resolvedLocale === "zh-CN"
     ? { message: "发言", question: "提问", progress: "进度", handoff: "移交", answer: "成员答复", final: "最终交付", system: "系统事件" }
@@ -774,7 +789,7 @@ function Direction({ message, deliveries }: {
       data-request-stage={view.stage} className="mx-3 my-1 break-words text-xs text-muted-foreground">
       <summary className="cursor-pointer">
         {message.purpose && <strong>{purpose[message.purpose]} · </strong>}
-        {view.actor ?? labels.unknown} → {list(view.targets)} · {message.request_stopped ? (resolvedLocale === "zh-CN" ? "请求已停止" : "Request stopped") : labels.stage[view.stage]}
+        {view.actor ?? labels.unknown} → {list(view.targets)} · {labels.stage[view.stage]}
       </summary>
       <div className="mt-1 space-y-1">
         {!view.actor && !view.targets && <div>{labels.noProjection}</div>}
@@ -790,14 +805,17 @@ function Direction({ message, deliveries }: {
         {message.return_peer && <div>{resolvedLocale === "zh-CN" ? "回程" : "Return to"} · {[
           message.return_peer, message.return_session, message.return_channel_id, message.return_message_id,
         ].filter(Boolean).join(" · ")}</div>}
-        {view.receipts.map(d => (
-          <div key={d.id} data-target-status={d.status}>
+        {view.receipts.map(d => {
+          const outcome = message.request_stopped ? stopStatus(d.status) : undefined;
+          return <div key={d.id} data-target-status={d.status} data-stop-status={outcome}>
             {[d.target_peer, d.target_session, d.model, t.rooms.deliveryStatus[d.status] ?? labels.unknown,
-              d.wait_reason, d.last_error].filter(Boolean).join(" · ")}
-          </div>
-        ))}
+              outcome && control.stopStatus[outcome], d.remote_wait_reason || d.wait_reason, d.last_error].filter(Boolean).join(" · ")}
+          </div>;
+        })}
         {view.missing.map(peer => (
-          <div key={peer} data-target-status="unknown">{peer} · {labels.unknown} ({labels.noReceipt})</div>
+          <div key={peer} data-target-status="unknown" data-stop-status={message.request_stopped ? "unconfirmed" : undefined}>
+            {peer} · {message.request_stopped ? control.stopStatus.unconfirmed : labels.unknown} ({labels.noReceipt})
+          </div>
         ))}
       </div>
     </details>

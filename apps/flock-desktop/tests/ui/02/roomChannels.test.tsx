@@ -61,11 +61,14 @@ vi.mock("@/components/ai-elements", () => {
     Message: ({ isStreaming, ...props }: React.HTMLAttributes<HTMLDivElement> & { isStreaming?: boolean }) =>
       <div {...props} data-streaming={isStreaming || undefined} />,
     MessageResponse: pass, MessageContent: pass, MessageHeader: pass, MessageFooter: pass,
+    Confirmation: ({ details }: { details: ReactNode }) => details,
   };
 });
 vi.mock("@heroui/react", async importOriginal => ({
   ...await importOriginal<typeof import("@heroui/react")>(),
-  Button: ({ children, onPress }: { children: ReactNode; onPress(): void }) => <button onClick={onPress}>{children}</button>,
+  Input: () => null,
+  Button: ({ children, onPress, isDisabled }: { children: ReactNode; onPress(): void; isDisabled?: boolean }) =>
+    <button disabled={isDisabled} onClick={onPress}>{children}</button>,
 }));
 vi.mock("@/components/ui/Dialog", () => ({ DialogRoot: () => null, DialogContent: () => null,
   DialogHeader: () => null, DialogTitle: () => null, DialogFooter: () => null }));
@@ -596,6 +599,21 @@ describe("connected channel timeline", () => {
     expect(ui.container.querySelector("[data-highlighted]")).toBeNull();
   });
 
+  it("locates a direct quote and a separate handoff source independently without previewing another channel", async () => {
+    const { ui, onJump } = await connected([
+      message("quoted"), message("origin", "ab"),
+      { ...message("result"), reply_to: "quoted", source_message_id: "origin" },
+    ]);
+    await ui.click("Chat");
+    const result = () => ui.container.querySelector('[data-message-id="result"]')!;
+    expect(result().textContent).not.toContain("body origin");
+    expect(result().querySelector('[data-reference="reply"]')?.textContent).toContain("body quoted");
+    await ui.fire(result().querySelector('[data-reference="reply"]')!, "click");
+    expect(onJump.mock.results.at(-1)?.value).toEqual({ key: expect.stringContaining("quoted"), channel: "main" });
+    await ui.fire(result().querySelector('[data-reference="source"]')!, "click");
+    expect(onJump.mock.results.at(-1)?.value).toEqual({ key: expect.stringContaining("origin"), channel: "ab" });
+  });
+
   it("resolves an older source outside the initial window before highlighting, even without channel metadata", async () => {
     const source = message("distant", "older");
     vi.spyOn(api, "listRoomMessages").mockResolvedValue([source]);
@@ -785,6 +803,68 @@ it("T13 distinguishes an attributed supplement from a new quote and reports each
   expect(ui.container.textContent).toContain("Stop unconfirmed");
 });
 
+it("keeps history and channel reads available without administrator write actions", async () => {
+  const history = [message("visible"), message("review", "ab")];
+  const { ui, render } = await connected(history);
+  expect(ui.button("Add summary")).toBeDefined();
+  await enable(ui);
+  vi.mocked(backend.hasAdminToken).mockReturnValue(false);
+  await render(history);
+  expect(ui.button("Add summary")).toBeUndefined();
+  expect(ui.container.querySelector("[data-room-title-trigger]")?.hasAttribute("disabled")).toBe(true);
+  await ui.click("Chat");
+  await ui.fire(ui.role("tab")[1], "click");
+  expect(active(ui)).toBe("ab");
+  expect(ui.container.textContent).toContain("body review");
+  expect(messageAction(ui, "review", "Reply")).toBeUndefined();
+});
+
+it("only resolves a room approval when interaction is enabled by an administrator", async () => {
+  const resolve = vi.fn();
+  const { ui, render } = await connected([message("visible")], [], {
+    approvals: [{ id: "approval", room_id: room.id, peer_id: "alice", title: "Review", detail: "",
+      source: "goal", kind: "custom", status: "pending", created_at: 1 }],
+    handleResolveApproval: resolve,
+  });
+  await ui.click("Chat");
+  const decisions = () => ui.container.querySelector('[data-approval-id="approval"]')!
+    .querySelectorAll("button").filter(button => /approve|deny/i.test(button.textContent));
+  expect(decisions().length).toBeGreaterThan(0);
+  expect(decisions().every(button => button.hasAttribute("disabled"))).toBe(true);
+  await enable(ui);
+  expect(decisions().some(button => !button.hasAttribute("disabled"))).toBe(true);
+  vi.mocked(backend.hasAdminToken).mockReturnValue(false);
+  await render([message("visible")]);
+  expect(decisions().every(button => button.hasAttribute("disabled"))).toBe(true);
+  expect(resolve).not.toHaveBeenCalled();
+});
+
+it("reopens a stopped request with durable target outcomes and only permits a fresh reply", async () => {
+  const deliveries = (["cancelled", "dispatched", "delivered", "failed"] as const).map(status => ({
+    ...acknowledged("stopped").deliveries[0], id: status, target_session: status, status,
+  }));
+  const original: ChatMessage = {
+    ...message("stopped"), request_id: "previous", turn_id: "turn", request_stopped: true,
+    request_status: "pending_answer", targets: ["alice", "bob"], deliveries,
+  };
+  const { ui, state } = await connected([original], [], {
+    deliveries, handleRetryDelivery: vi.fn(), handleCancelDelivery: vi.fn(), handleStopRequest: vi.fn(),
+  });
+  await ui.click("Chat");
+  await enable(ui);
+  const row = ui.container.querySelector('[data-message-id="stopped"]')!;
+  expect(row.querySelector("[data-room-direction]")?.getAttribute("data-request-stage")).toBe("stopped");
+  expect(row.querySelectorAll("[data-stop-status]").map(n => n.getAttribute("data-stop-status")))
+    .toEqual(["stopped", "unconfirmed", "already_received", "already_failed", "unconfirmed"]);
+  for (const label of ["Stop unconfirmed", "Already received", "Already failed"]) expect(row.textContent).toContain(label);
+  expect(row.querySelectorAll("[data-delivery-id]").flatMap(n => n.querySelectorAll("button"))).toEqual([]);
+  expect(messageAction(ui, original.id, "Stop request")).toBeUndefined();
+  expect(messageAction(ui, original.id, "Supplement request")).toBeUndefined();
+  await ui.fire(messageAction(ui, original.id, "Reply")!, "click");
+  expect(state.getSnapshot().draft.reply_to).toBe(original.id);
+  expect(state.getSnapshot().draft.supplement_request_id).toBeUndefined();
+});
+
 // room_joint_demo creates an isolated, temporary Hub and invokes one phase
 // at a time. These cases never run against the user's configured Desktop.
 if (process.env.FLOCK_TEST_HUB_URL) {
@@ -889,8 +969,21 @@ if (process.env.FLOCK_TEST_HUB_URL) {
         await ui.fire(messageAction(ui, id, "Stop request")!, "click");
         await ui.click("Confirm stop");
         await untilVisible("Close");
-        const statuses = ui.container.querySelectorAll("[data-stop-status]").map(item => item.getAttribute("data-stop-status"));
+        const statuses = ui.container.querySelector("dialog")!.querySelectorAll("[data-stop-status]").map(item => item.getAttribute("data-stop-status"));
         expect(statuses).toEqual(expect.arrayContaining(["stopped", "unconfirmed"]));
+        await ui.click("Close");
+        const reopened = await api.listRoomMessages(roomId, 100, { channel_id: "main" });
+        await render(reopened);
+        const requestRows = reopened.filter(row => row.request_id === original.request_id);
+        expect(requestRows.length).toBeGreaterThan(0);
+        const outcomes = requestRows.flatMap(row => {
+          expect(row.request_stopped).toBe(true);
+          expect(messageAction(ui, row.id, "Stop request")).toBeUndefined();
+          expect(messageAction(ui, row.id, "Supplement request")).toBeUndefined();
+          return ui.container.querySelector(`[data-message-id="${row.id}"]`)!
+            .querySelectorAll("[data-stop-status]").map(item => item.getAttribute("data-stop-status"));
+        });
+        expect(outcomes).toEqual(expect.arrayContaining(["stopped", "unconfirmed"]));
         return;
       }
       if (phase === "T22B" && env.FLOCK_TEST_RESULT_ID && env.FLOCK_TEST_REVIEW_ID) {

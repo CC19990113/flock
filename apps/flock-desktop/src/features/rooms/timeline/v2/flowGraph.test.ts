@@ -99,6 +99,54 @@ describe("cleanSnippet", () => {
 });
 
 describe("buildRoomFlowGraph (cyclic session-collapsed)", () => {
+  it("keeps per-session stop evidence after reopening even without live queue rows", () => {
+    const item = msgItem("m", "human", "request", 10);
+    if (item.kind !== "message") throw new Error("expected a message");
+    item.message.request_stopped = true;
+    item.message.deliveries = (["cancelled", "dispatched", "remote_waiting", "delivered", "failed"] as const)
+      .map(status => delivery(status, "m", "human", "agent-b", status, { target_session: status }));
+    const graph = buildRoomFlowGraph([item], [], peers, labels, "You");
+    expect(graph.nodes.map(n => n.status)).toEqual([
+      "stopped", "stopped", "unconfirmed", "unconfirmed", "already_received", "already_failed",
+    ]);
+    expect(graph.counts).toMatchObject({ stopped: 2, unconfirmed: 2, completed: 0, delivering: 0 });
+    expect(graph.edges.some(edge => edge.active)).toBe(false);
+  });
+
+  it("never reports cancellation as completion or carries an earlier stop into a fresh request", () => {
+    const earlier = msgItem("earlier", "human", "first", 10);
+    const later = msgItem("later", "human", "second", 20);
+    const cancelled = delivery("d1", "earlier", "human", "agent-b", "cancelled");
+    const previous = buildRoomFlowGraph([earlier], [cancelled], peers, labels, "You");
+    expect(previous.nodes.find(n => n.rawPeerId === "agent-b")?.status).toBe("cancelled");
+    if (earlier.kind !== "message") throw new Error("expected a message");
+    earlier.message.request_stopped = true;
+    const fresh = buildRoomFlowGraph([earlier, later], [
+      cancelled, delivery("d2", "later", "human", "agent-b", "queued"),
+    ], peers, labels, "You");
+    expect(fresh.nodes.find(n => n.rawPeerId === "agent-b")).toMatchObject({
+      status: "delivering", jumpKey: "later",
+    });
+    expect(fresh.counts.stopped).toBe(0);
+  });
+
+  it("links a stopped delivery to its own turn even after an earlier reply in the same session", () => {
+    const previous = msgItem("a", "human", "first", 10);
+    const reply = msgItem("b", "agent-b", "first reply", 20, { from_session: "s", reply_to: "a" });
+    const current = msgItem("c", "human", "next", 30);
+    if (current.kind !== "message") throw new Error("expected a message");
+    current.message.request_stopped = true;
+    const graph = buildRoomFlowGraph([previous, reply, current], [
+      delivery("a-c", "a", "human", "agent-c", "queued"),
+      delivery("c-b", "c", "human", "agent-b", "dispatched", { target_session: "s" }),
+    ], peers, labels, "You");
+    expect(graph.nodes.find(n => n.rawPeerId === "agent-b")).toMatchObject({
+      status: "unconfirmed", jumpKey: "c", messageId: "c", messageIds: ["b"],
+    });
+    expect(graph.nodes.find(n => n.rawPeerId === "human")?.status).toBe("stopped");
+    expect(graph.nodes.find(n => n.rawPeerId === "agent-c")?.status).toBe("delivering");
+  });
+
   it("returns empty graph for no items", () => {
     const graph = buildRoomFlowGraph([], [], peers, labels, "You");
     expect(graph.nodes).toEqual([]);

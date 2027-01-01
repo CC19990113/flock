@@ -71,6 +71,7 @@ export interface TimelineV2Props {
   channelId?: string;
   channelMessageCount?: number;
   onHistoryExpanded?: (messages: ChatMessage[]) => void;
+  onLocatedMessage?: (message: ChatMessage) => void;
   onRevealMessageChannel?: (message: ChatMessage) => void;
   onJumpToMessage?: (messageId: string) => void;
   messageRead?: ReadStatus;
@@ -116,6 +117,7 @@ export function TimelineV2({
   channelId,
   channelMessageCount = 0,
   onHistoryExpanded,
+  onLocatedMessage,
   onRevealMessageChannel,
   onJumpToMessage,
   messageRead,
@@ -282,9 +284,13 @@ export function TimelineV2({
       if (rows.length !== 1 || rows[0].id !== routeTarget || rows[0].room_id !== roomId) {
         throw new Error(labels.unsupportedLookup);
       }
-      const updated = [...(extra ?? []), rows[0]];
-      setExtra(updated);
-      onHistoryExpanded?.(updated);
+      if (onLocatedMessage) {
+        onLocatedMessage(rows[0]);
+      } else {
+        const updated = [...(extra ?? []), rows[0]];
+        setExtra(updated);
+        onHistoryExpanded?.(updated);
+      }
       setLookup({ id: routeTarget });
     }).catch(cause => {
       if (!controller.signal.aborted) setLookup({
@@ -292,7 +298,7 @@ export function TimelineV2({
       });
     });
     return () => controller.abort();
-  }, [roomId, channelId, routeTarget, needLookup, canInteract, labels.unsupportedLookup, extra, onHistoryExpanded]);
+  }, [roomId, channelId, routeTarget, needLookup, canInteract, labels.unsupportedLookup, extra, onHistoryExpanded, onLocatedMessage]);
   useEffect(() => { if (!routeTarget) setLookup(undefined); }, [routeTarget]);
   const needHistory = !loading && (legacy
     ? !expanded && (incompleteChannel || missingTarget || restoreOlder)
@@ -466,8 +472,8 @@ export function TimelineV2({
     [peers, sessions, t.rooms, labels.copyFailed],
   );
 
-  function visibleSource(message: ChatMessage) {
-    const id = message.source_message_id?.trim() || message.reply_to?.trim();
+  function visibleSource(reference?: string | null) {
+    const id = reference?.trim();
     return id && itemKeyByMessageId.has(id) ? messagesById.get(id) : undefined;
   }
   const allRooms = rooms ?? [room];
@@ -700,7 +706,8 @@ export function TimelineV2({
                       ? getDateBucketKey(prevTs)
                       : null;
                   const showDivider = dateKey !== null && dateKey !== prevDateKey;
-                  const replyTarget = item.kind === "message" ? visibleSource(item.message) : undefined;
+                  const replyTarget = item.kind === "message" ? visibleSource(item.message.reply_to) : undefined;
+                  const sourceTarget = item.kind === "message" ? visibleSource(item.message.source_message_id) : undefined;
 
                   return (
                     <Fragment key={item.key}>
@@ -726,6 +733,7 @@ export function TimelineV2({
                         }
                         expandSignal={expandSignal}
                         replyTarget={replyTarget}
+                        sourceTarget={sourceTarget}
                         deliveries={
                           item.kind === "message"
                             ? groups.get(item.message.id)
@@ -735,7 +743,7 @@ export function TimelineV2({
                         onSupplement={canInteract ? onSupplement : undefined}
                         onStopRequest={canInteract ? onStopRequest : undefined}
                         onReply={canInteract ? onReply : undefined}
-                        onJumpToMessage={onJumpToMessage || replyTarget ? handleJumpToMessage : undefined}
+                        onJumpToMessage={onJumpToMessage || replyTarget || sourceTarget ? handleJumpToMessage : undefined}
                         onHeightChange={restore}
                       />
                     </Fragment>
@@ -868,7 +876,8 @@ export function TimelineV2({
               sessions={sessions}
               peerAvatars={peerAvatars}
               defaultExpanded
-              replyTarget={visibleSource(standalone.message)}
+              replyTarget={visibleSource(standalone.message.reply_to)}
+              sourceTarget={visibleSource(standalone.message.source_message_id)}
               onJumpToMessage={onJumpToMessage}
               deliveries={groups.get(standalone.message.id)}
               actions={actions}

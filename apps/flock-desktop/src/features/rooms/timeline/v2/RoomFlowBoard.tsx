@@ -11,7 +11,10 @@ import {
   ArrowRight,
   CircleAlert,
   CircleCheck,
+  CircleHelp,
   CirclePlay,
+  CircleStop,
+  CircleX,
   Clock,
   CornerUpRight,
   Database,
@@ -77,6 +80,11 @@ const STATUS_ORDER: readonly FlowNodeStatus[] = [
   "running",
   "delivering",
   "failed",
+  "unconfirmed",
+  "stopped",
+  "already_failed",
+  "already_received",
+  "cancelled",
   "completed",
   "sent",
 ];
@@ -85,6 +93,11 @@ const STATUS_ICON = {
   running: CirclePlay,
   delivering: Clock,
   failed: CircleAlert,
+  unconfirmed: CircleHelp,
+  stopped: CircleStop,
+  already_failed: CircleAlert,
+  already_received: Send,
+  cancelled: CircleX,
   completed: CircleCheck,
   sent: Send,
 } satisfies Record<FlowNodeStatus, typeof CircleCheck>;
@@ -93,6 +106,11 @@ const STATUS_BORDER: Record<FlowNodeStatus, string> = {
   running: "border-primary/50",
   delivering: "border-amber-500/45",
   failed: "border-destructive/55",
+  unconfirmed: "border-amber-500/45",
+  stopped: "border-border/80",
+  already_failed: "border-destructive/55",
+  already_received: "border-border/80",
+  cancelled: "border-border/80",
   completed: "border-emerald-500/40",
   sent: "border-border/80",
 };
@@ -101,6 +119,11 @@ const STATUS_ICON_CLASS: Record<FlowNodeStatus, string> = {
   running: "text-primary",
   delivering: "text-amber-700 dark:text-amber-400",
   failed: "text-destructive",
+  unconfirmed: "text-amber-700 dark:text-amber-400",
+  stopped: "text-muted-foreground",
+  already_failed: "text-destructive",
+  already_received: "text-muted-foreground",
+  cancelled: "text-muted-foreground",
   completed: "text-emerald-700 dark:text-emerald-400",
   sent: "text-primary",
 };
@@ -250,6 +273,10 @@ export function RoomFlowBoard({
         return labels.statusCompleted;
       case "sent":
         return labels.board.statusSent;
+      case "cancelled":
+        return labels.control.status.cancelled;
+      default:
+        return labels.control.stopStatus[status];
     }
   }
 

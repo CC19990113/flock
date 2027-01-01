@@ -89,6 +89,7 @@ export interface RoomsWorkspaceProps {
   goalDetail?: GoalDetail | null;
   locale?: string;
   online?: boolean;
+  canManage?: boolean;
   sleeping?: boolean;
   loading?: boolean;
   refreshing?: boolean;
@@ -153,6 +154,7 @@ export function RoomsWorkspace({
   goalDetail,
   locale = "zh-CN",
   online = true,
+  canManage = true,
   sleeping = false,
   loading = false,
   refreshing = false,
@@ -179,7 +181,8 @@ export function RoomsWorkspace({
 }: RoomsWorkspaceProps) {
   const overviewLabels = getOverviewMessages(locale);
   const sidebarLabels = getSidebarMessages(locale);
-  const canEdit = online && !sleeping;
+  const canRead = online && !sleeping;
+  const canEdit = canRead && canManage;
 
   // Search strip and floating overview panel both start CLOSED by default.
   const [searchOpen, setSearchOpen] = useState(false);
@@ -214,7 +217,7 @@ export function RoomsWorkspace({
 
   const panelId = useId();
   const { tabs, active, members, recipients, select, sendTarget, onChannelSent } = useRoomChannels(
-    currentRoom, peers, messages, canEdit ? listRoomChannels : undefined, localNodeId,
+    currentRoom, peers, messages, canRead ? listRoomChannels : undefined, localNodeId,
   );
   useLayoutEffect(() => {
     if (currentRoom) onChannelActive?.(currentRoom.id, sendTarget.channel_peers ? `draft:${active.id}` : active.id);
@@ -291,7 +294,7 @@ export function RoomsWorkspace({
   }, []);
 
   const commitRename = useCallback(async () => {
-    if (!currentRoom || savingTitle) return;
+    if (!currentRoom || savingTitle || !canEdit) return;
     const trimmed = titleDraft.trim();
     if (!trimmed || trimmed === currentRoom.title) {
       cancelRename();
@@ -307,7 +310,7 @@ export function RoomsWorkspace({
     } finally {
       setSavingTitle(false);
     }
-  }, [currentRoom, savingTitle, titleDraft, onUpdateRoom, cancelRename]);
+  }, [currentRoom, savingTitle, titleDraft, onUpdateRoom, cancelRename, canEdit]);
 
   const handleTitleKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
     if (event.nativeEvent.isComposing) return;
@@ -540,8 +543,8 @@ export function RoomsWorkspace({
             onCreateRoomInWorkspace={
               onCreateRoomInWorkspace ? handleCreateInWorkspace : undefined
             }
-            onArchiveRoom={handleArchiveRoom}
-            onDeleteRoom={onDeleteRoom}
+            onArchiveRoom={canEdit ? handleArchiveRoom : undefined}
+            onDeleteRoom={canEdit ? onDeleteRoom : undefined}
             onOpenSettings={onOpenSettings}
           />
         )}

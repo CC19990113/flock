@@ -71,6 +71,8 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
   } = model;
 
   const canInteract = online && !sleeping;
+  const admin = hasAdminToken();
+  const canManage = canInteract && admin;
 
   const readOnly = useMemo(() => createRoomInteraction(), [selectedRoomId]);
   const interaction = interactionFor?.(selectedRoomId) ?? readOnly;
@@ -193,10 +195,11 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
   }, [canInteract, selectedRoomId, history.length, usageProgress]);
 
   const handleOpenNewRoom = useCallback((cwd: string) => {
+    if (!canManage) return;
     setNewRoomDefaultCwd(cwd ?? "");
     setCreateError(null);
     setNewRoomOpen(true);
-  }, []);
+  }, [canManage]);
 
   const handleCreateRoomSubmit = useCallback(
     async (payload: CreateRoomPayload) => {
@@ -248,7 +251,7 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
     [handleCreateRoom, interactionFor, navigate, resolvedLocale],
   );
 
-  const allowed = !!interactionFor && canInteract && !!currentRoom && !currentRoom.archived && hasAdminToken();
+  const allowed = !!interactionFor && canManage && !!currentRoom && !currentRoom.archived;
   const interactive = allowed && enabled;
   useEffect(() => { setControl(undefined); }, [interaction, interactive]);
   const openControl = useCallback((action: RoomControl) => {
@@ -305,6 +308,7 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
         locale={resolvedLocale}
         online={online}
         sleeping={sleeping}
+        canManage={admin}
         loading={roomRead.status === "loading"}
         refreshing={roomRead.refreshing}
         error={roomRead.error?.message ?? null}
@@ -322,7 +326,8 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
           <RoomSummaryPanel
             room={room}
             locale={resolvedLocale}
-            disabled={!canInteract}
+            disabled={!canManage}
+            disabledHint={canInteract && !admin ? getTimelineV2Labels(resolvedLocale).human.admin : undefined}
             messages={history}
             onJumpToMessage={jumpToMessage}
             onSave={handlePutRoomSummary}
@@ -364,6 +369,7 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
               rooms={rooms}
               messages={committed}
               onHistoryExpanded={setExpandedMessages}
+              onLocatedMessage={model.rememberLocatedMessage}
               channelId={channelId}
               channelMessageCount={channelMessageCount}
               onRevealMessageChannel={revealMessageChannel}
@@ -376,7 +382,7 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
               sessions={sessions}
               peerAvatars={peerAvatars}
               approvals={approvals}
-              onResolveApproval={handleResolveApproval}
+              onResolveApproval={interactive ? handleResolveApproval : undefined}
               actions={deliveryActions}
               hit={searchHit}
               onHit={hit => jumpToMessage(hit.message.id, hit)}
@@ -433,7 +439,7 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
               </p>
               <button
                 type="button"
-                disabled={!canInteract}
+                disabled={!canManage}
                 onClick={() => handleOpenNewRoom("")}
                 className="inline-flex h-8 cursor-pointer items-center rounded-lg bg-primary px-3 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-50"
               >
@@ -458,7 +464,7 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
       )}
 
       <NewRoomDialogV2
-        open={newRoomOpen}
+        open={newRoomOpen && canManage}
         onOpenChange={setNewRoomOpen}
         peers={peers}
         sessions={sessions}
@@ -472,11 +478,11 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
 
       {currentRoom && currentRoom.id === goalRoomId && (
         <RoomGoalDialog key={currentRoom.id} room={currentRoom} messages={history} zh={resolvedLocale === "zh-CN"}
-          disabled={!canInteract || !!currentRoom.archived || !!currentRoom.goal_id}
+          disabled={!canManage || !!currentRoom.archived || !!currentRoom.goal_id}
           onClose={() => setGoalRoomId(null)} onCreate={model.handleCreateRoomGoal} />
       )}
 
-      {scheduleRoom && (
+      {scheduleRoom && canManage && (
         <ScheduleDialog
           prefill={buildRoomSchedulePrefill(scheduleRoom)}
           peers={peers}

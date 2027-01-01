@@ -51,9 +51,12 @@ it("S09 confirms the request and shows mixed, missing and later receipts indepen
   expect(stop).toHaveBeenCalledWith("r", "q");
   const states = () => ui.nodes("li").map(node => [node.getAttribute("data-peer"), node.getAttribute("data-status")]);
   expect(states()).toEqual([["a", "cancelled"], ["b", "dispatched"], ["c", "unknown"]]);
+  const outcomes = () => ui.container.querySelectorAll("[data-stop-status]").map(n => n.getAttribute("data-stop-status"));
+  expect(outcomes()).toEqual(["stopped", "unconfirmed", "unconfirmed"]);
   expect(ui.container.textContent).toContain("Stop requested");
   await render([{ ...a, updated_at: 2 }, { ...b, status: "delivered", updated_at: 4 }]);
   expect(states()).toEqual([["a", "cancelled"], ["b", "delivered"], ["c", "unknown"]]);
+  expect(outcomes()).toEqual(["stopped", "already_received", "unconfirmed"]);
 });
 
 it.each(["pause", "resume"] as const)("S09 %s applies to the reviewed room only and cancel makes no write", async kind => {

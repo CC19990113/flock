@@ -1,7 +1,7 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import type { ChatMessage, DeliveryRecord, Room, StopRequestResponse } from "@/types";
 import { getTimelineV2Labels } from "./timeline/v2/labels";
-import { affectedTargets, memberKey, type RoomControl } from "./timeline/v2/roomCoord";
+import { affectedTargets, memberKey, stopStatus, type RoomControl } from "./timeline/v2/roomCoord";
 
 interface Props {
   action: RoomControl;
@@ -24,11 +24,6 @@ export function RoomControlDialog({ action, room, locale, messages, deliveries, 
   const [confirmed, setConfirmed] = useState(false);
   const [receipts, setReceipts] = useState<DeliveryRecord[]>([]);
   const [stopResults, setStopResults] = useState<StopRequestResponse["targets"]>();
-  const stopText = locale.startsWith("zh") ? {
-    unconfirmed: "停止待确认", stopped: "已停止", already_failed: "此前已失败", already_received: "此前已签收",
-  } : {
-    unconfirmed: "Stop unconfirmed", stopped: "Stopped", already_failed: "Already failed", already_received: "Already received",
-  };
   const targets = affectedTargets(room, action, messages, deliveries, receipts);
   const scope = JSON.stringify([
     room.id, action.kind, action.kind === "stop" ? action.requestId : memberKey(room),
@@ -95,21 +90,22 @@ export function RoomControlDialog({ action, room, locale, messages, deliveries, 
       {confirmed && <p role="status" className="font-medium">{t.done[action.kind]}</p>}
       <ul aria-live="polite" className="max-h-[45vh] space-y-2 overflow-y-auto">
         {!targets.length && <li>{labels.direction.unknown}</li>}
-        {targets.map(({ key, peer, delivery: d }) => (
-          <li key={key} data-peer={peer} data-status={d?.status ?? "unknown"}
+        {targets.map(({ key, peer, delivery: d }) => {
+          // An old Hub may omit target outcomes. A newer WS receipt can also
+          // supersede the status captured by the stop response.
+          const result = d && stopResults?.find(row => row.delivery_id === d.id && row.status === d.status);
+          const outcome = confirmed && action.kind === "stop" ? result?.stop_status ?? stopStatus(d?.status) : undefined;
+          return <li key={key} data-peer={peer} data-status={d?.status ?? "unknown"}
             className="flex flex-wrap justify-between gap-1 break-all rounded-md bg-muted p-2">
             <span>{peer}{d?.target_session && <> · {d.target_session}</>}</span>
             <span>{d ? t.status[d.status] ?? labels.direction.unknown : labels.direction.noReceipt}</span>
             {d && <span className="w-full text-xs text-muted-foreground">{d.id}</span>}
-            {stopResults?.filter(result => result.delivery_id === d?.id).map(result =>
-              <span className="w-full text-xs" data-stop-status={result.stop_status} key={result.delivery_id}>
-                {stopText[result.stop_status]}
-              </span>)}
-            {d && action.kind === "stop" && !stopResults?.some(result => result.delivery_id === d.id) && (busy || confirmed) &&
+            {outcome && <span className="w-full text-xs" data-stop-status={outcome}>{t.stopStatus[outcome]}</span>}
+            {d && action.kind === "stop" && busy && !confirmed &&
               !["failed", "delivered", "cancelled"].includes(d.status) &&
               <span className="w-full text-xs">{t.waiting}</span>}
-          </li>
-        ))}
+          </li>;
+        })}
       </ul>
       {error && <p role="alert" className="break-words text-destructive">{error}</p>}
       <div className="flex justify-end gap-2">

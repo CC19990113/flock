@@ -1,4 +1,5 @@
 import type { DeliveryStatus } from "@/types";
+import type { StopStatus } from "./roomCoord";
 
 export interface TimelineV2Labels {
   control: {
@@ -7,6 +8,7 @@ export interface TimelineV2Labels {
     done: Record<"stop" | "pause" | "resume", string>;
     cancel: string; close: string; known: string; changed: string; pending: string; waiting: string; lastAction: string;
     status: Record<DeliveryStatus, string>;
+    stopStatus: Record<StopStatus, string>;
   };
   human: {
     readOnly: string; enable: string; saved: string; message: string; admin: string;
@@ -37,7 +39,8 @@ export interface TimelineV2Labels {
     pendingFor: string; claimedNow: string; claimed: string; unclaimed: string;
     required: string; yes: string; no: string; request: string; turn: string;
     noReceipt: string; noProjection: string;
-    stage: Record<"unknown" | "pending_answer" | "pending_summary" | "delivered", string>;
+    quote: string; source: string;
+    stage: Record<"unknown" | "pending_answer" | "pending_summary" | "delivered" | "stopped", string>;
   };
   closeHit: string;
   copyMessage: string;
@@ -145,6 +148,7 @@ export const timelineV2Labels: Record<"en" | "zh-CN", TimelineV2Labels> = {
       status: { queued: "Queued", waiting_idle: "Waiting for idle", debouncing: "Debouncing",
         dispatched: "Dispatched", remote_waiting: "Waiting remotely", delivered: "Delivered",
         failed: "Failed", cancelled: "Cancelled" },
+      stopStatus: { unconfirmed: "Stop unconfirmed", stopped: "Stopped", already_failed: "Already failed", already_received: "Already received" },
     },
     human: {
       readOnly: "Read only", enable: "Enable interaction", saved: "Unsent draft",
@@ -172,7 +176,8 @@ export const timelineV2Labels: Record<"en" | "zh-CN", TimelineV2Labels> = {
       pendingFor: "Pending delivery to", claimedNow: "Claimed now", claimed: "Yes", unclaimed: "No",
       required: "Your action", yes: "Required", no: "Not required", request: "Request", turn: "Turn",
       noReceipt: "No receipt available", noProjection: "Direction missing from history",
-      stage: { unknown: "Request status unknown", pending_answer: "Awaiting answer",
+      quote: "Direct quote", source: "Source",
+      stage: { unknown: "Request status unknown", stopped: "Request stopped", pending_answer: "Awaiting answer",
         pending_summary: "Awaiting summary", delivered: "Request delivered" },
     },
     supplement: "Supplement request", searchCurrentChannel: "This channel",
@@ -283,6 +288,7 @@ export const timelineV2Labels: Record<"en" | "zh-CN", TimelineV2Labels> = {
       status: { queued: "已排队", waiting_idle: "等待空闲", debouncing: "防抖等待",
         dispatched: "已派发", remote_waiting: "远端等待", delivered: "已送达",
         failed: "失败", cancelled: "已取消" },
+      stopStatus: { unconfirmed: "停止待确认", stopped: "已停止", already_failed: "此前已失败", already_received: "此前已签收" },
     },
     human: {
       readOnly: "只读", enable: "开启交互", saved: "有未发送草稿",
@@ -310,7 +316,8 @@ export const timelineV2Labels: Record<"en" | "zh-CN", TimelineV2Labels> = {
       pendingFor: "待投递成员", claimedNow: "本次领取", claimed: "是", unclaimed: "否",
       required: "你是否需要行动", yes: "需要", no: "无需", request: "请求", turn: "轮次",
       noReceipt: "暂无投递记录", noProjection: "历史记录缺少方向信息",
-      stage: { unknown: "请求状态未知", pending_answer: "待回答", pending_summary: "待汇总", delivered: "已交付" },
+      quote: "直接引用", source: "来源",
+      stage: { unknown: "请求状态未知", stopped: "请求已停止", pending_answer: "待回答", pending_summary: "待汇总", delivered: "已交付" },
     },
     supplement: "补充本请求", searchCurrentChannel: "当前频道",
     unsupportedLookup: "此 Hub 无法按 ID 定位原消息。",
