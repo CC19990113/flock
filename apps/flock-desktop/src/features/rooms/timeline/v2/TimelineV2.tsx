@@ -49,7 +49,7 @@ import {
   type ResolveApprovalHandler,
   type RoomApproval,
 } from "../../approvals";
-import { messageChannelId } from "../../channels/model";
+import { MAIN_CHANNEL_ID, messageChannelId } from "../../channels/model";
 import { useRoomItems, type RoomStore } from "../../stream/view";
 import { resolveHit } from "../model";
 import { groupDeliveries, type DeliveryActions } from "../view/DeliveryGroup";
@@ -70,6 +70,7 @@ export interface TimelineV2Props {
   rooms?: Room[];
   messages: ChatMessage[];
   channelId?: string;
+  channelMessageCount?: number;
   onHistoryExpanded?: (messages: ChatMessage[]) => void;
   onRevealMessageChannel?: (message: ChatMessage) => void;
   onJumpToMessage?: (messageId: string) => void;
@@ -103,6 +104,7 @@ export function TimelineV2({
   rooms,
   messages,
   channelId,
+  channelMessageCount = 0,
   onHistoryExpanded,
   onRevealMessageChannel,
   onJumpToMessage,
@@ -133,6 +135,8 @@ export function TimelineV2({
 
   const [expanded, setExpanded] = useState<ChatMessage[] | null>(null);
   const [failedRead, setFailedRead] = useState<{
+    roomId: string;
+    channelId?: string;
     target?: string;
     error: Error;
   } | null>(null);
@@ -163,9 +167,6 @@ export function TimelineV2({
     hit?.message.room_id === roomId && hit.message.id === routeTarget
       ? hit
       : null;
-  const failure =
-    failedRead && failedRead.target === routeTarget ? failedRead.error : null;
-
   const history = useMemo(
     () => (expanded ? [...expanded, ...messages] : messages),
     [expanded, messages],
@@ -240,6 +241,14 @@ export function TimelineV2({
       (item) => item.kind === "message" && item.message.id === routeTarget,
     );
   const selectedKey = selected ? selected.key : undefined;
+  // Count distinct messages, including pending WS handoffs but not live streams.
+  const incompleteChannel = channelId !== undefined && channelId !== MAIN_CHANNEL_ID &&
+    itemKeyByMessageId.size < channelMessageCount;
+  // Search selects a tab before committing the route. Both need the same room
+  // window, so a subsequent route change must not restart a channel read.
+  const historyTarget = incompleteChannel ? undefined : routeTarget;
+  const failure = failedRead?.roomId === roomId && failedRead.channelId === channelId &&
+    failedRead.target === historyTarget ? failedRead.error : null;
   const resolution =
     match &&
     resolveHit(match, {
@@ -249,40 +258,36 @@ export function TimelineV2({
       error: failure,
     });
   const loading = messageRead?.status === "loading";
-  const needHistory =
-    !expanded &&
-    !(routeTarget && messagesById.has(routeTarget)) &&
-    !loading &&
-    Boolean(roomId) &&
-    (routeTarget
-      ? !resolution ||
-        resolution.kind === "expand" ||
-        resolution.kind === "error"
-      : Boolean(scroll.saved?.expanded));
+  const needLocationHistory = routeTarget
+    ? !messagesById.has(routeTarget) &&
+      (!resolution || resolution.kind === "expand" || resolution.kind === "error")
+    : Boolean(scroll.saved?.expanded);
+  // The API caps the room window at 500. Any successful expansion, even an
+  // unchanged or empty result, exhausts it for this room's mounted timeline.
+  const needHistory = expanded === null && !loading && Boolean(roomId) &&
+    (incompleteChannel || needLocationHistory);
+  const channelOutsideHistory = expanded !== null && incompleteChannel && items.length === 0;
 
   useEffect(() => {
     if (!needHistory || failure || !canInteract) return;
-    let active = true;
+    const controller = new AbortController();
     void api
-      .listRoomMessages(roomId, 500)
+      .listRoomMessages(roomId, 500, { signal: controller.signal })
       .then((rows) => {
-        if (!active) return;
+        if (controller.signal.aborted) return;
         store.reconcile(roomId, rows);
         setExpanded(rows);
         onHistoryExpanded?.(rows);
       })
       .catch((cause) => {
-        if (active) {
-          setFailedRead({
-            target: routeTarget,
-            error: cause instanceof Error ? cause : new Error(String(cause)),
-          });
-        }
+        if (controller.signal.aborted) return;
+        setFailedRead({
+          roomId, channelId, target: historyTarget,
+          error: cause instanceof Error ? cause : new Error(String(cause)),
+        });
       });
-    return () => {
-      active = false;
-    };
-  }, [roomId, store, needHistory, failure, canInteract, routeTarget, onHistoryExpanded]);
+    return () => controller.abort();
+  }, [roomId, channelId, store, needHistory, failure, canInteract, historyTarget, onHistoryExpanded]);
 
   const locatedRef = useRef<RouteTarget | null>(null);
   useLayoutEffect(() => {
@@ -441,9 +446,17 @@ export function TimelineV2({
     [approvals, roomId],
   );
 
+  const showEmptyState = !loading && !error && !needHistory && !channelOutsideHistory;
   const hasBanner = Boolean(
-    routeTarget || error || (loading && items.length === 0) || needHistory,
+    routeTarget || error || needHistory || channelOutsideHistory ||
+    (loading && (items.length === 0 || incompleteChannel)),
   );
+  function historyStatus() {
+    if (loading || needHistory) return canInteract ? labels.loading : labels.offline;
+    if (routeTarget && !selected && expanded) return labels.missing;
+    if (channelOutsideHistory) return labels.channelOutsideHistory;
+    return selected ? labels.located : labels.refreshing;
+  }
 
   const viewSwitcher = (
     <div
@@ -542,17 +555,7 @@ export function TimelineV2({
                   {(loading || needHistory) && canInteract && (
                     <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
                   )}
-                  <span className="truncate">
-                    {loading || needHistory
-                      ? canInteract
-                        ? labels.loading
-                        : labels.offline
-                      : routeTarget && !selected && expanded
-                        ? labels.missing
-                        : selected
-                          ? labels.located
-                          : labels.refreshing}
-                  </span>
+                  <span className="truncate">{historyStatus()}</span>
                 </span>
               )}
               {routeTarget && onClearHit && (
@@ -580,6 +583,7 @@ export function TimelineV2({
             labels={labels}
             t={t}
             viewSwitcher={viewSwitcher}
+            showEmptyState={showEmptyState}
             onSelectNode={handleSelectFlowNode}
             approvalsNode={
               hasRoomApprovals ? (
@@ -685,9 +689,7 @@ export function TimelineV2({
                 {/* Empty state */}
                 {items.length === 0 &&
                   !hasRoomApprovals &&
-                  !loading &&
-                  !error &&
-                  !needHistory && (
+                  showEmptyState && (
                     <div className="mx-auto flex h-full min-h-[260px] max-w-[800px] flex-col items-center justify-center gap-2 text-center">
                       <span className="flex h-11 w-11 items-center justify-center rounded-2xl bg-gradient-to-br from-[#4f5ee8]/15 to-[#a855f7]/15 text-primary">
                         <Sparkles className="h-5 w-5" aria-hidden="true" />

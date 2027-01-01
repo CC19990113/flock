@@ -349,7 +349,7 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
             }}
           />
         )}
-        renderTimeline={({ searchOpen, setSearchOpen, channelId, channelMemberIds, jumpToMessage, revealMessageChannel }) =>
+        renderTimeline={({ searchOpen, setSearchOpen, channelId, channelMessageCount, channelMemberIds, jumpToMessage, revealMessageChannel }) =>
           currentRoom ? (
             <TimelineV2
               key={currentRoom.id}
@@ -359,6 +359,7 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
               messages={committed}
               onHistoryExpanded={setExpandedMessages}
               channelId={channelId}
+              channelMessageCount={channelMessageCount}
               onRevealMessageChannel={revealMessageChannel}
               onJumpToMessage={jumpToMessage}
               messageRead={messageRead}

@@ -44,6 +44,7 @@ const count = (v: unknown) => typeof v === "number" && Number.isSafeInteger(v) &
 const roomChannel = (v: unknown) =>
   strings("room_id", "channel_id", "canonical_key_json", "display_label", "created_by")(v) &&
   typeof v.channel_id === "string" && v.channel_id.trim() !== "" &&
+  (v.channel_id !== "main" || v.canonical_key_json === "[]") &&
   Number.isSafeInteger(v.created_at) && count(v.message_count) &&
   (v.last_at == null || Number.isSafeInteger(v.last_at));
 const runStatus = (v: unknown) =>

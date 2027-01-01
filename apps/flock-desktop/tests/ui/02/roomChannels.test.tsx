@@ -5,10 +5,11 @@ import type { Controller } from "@/app/controller";
 import { ConnectedRoomsWorkspace } from "@/features/rooms/ConnectedRoomsWorkspace";
 import { RoomsWorkspace, type RoomsWorkspaceProps } from "@/features/rooms/RoomsWorkspace";
 import {
-  MAIN_CHANNEL_ID, buildChannelTabs, canonicalChannelKey, channelMembers, selectedChannelKey,
+  MAIN_CHANNEL_ID, buildChannelTabs, canonicalChannelKey, channelMembers, selectedChannelKey, type ChannelMember,
 } from "@/features/rooms/channels";
+import { membersForKey } from "@/features/rooms/channels/model";
 import { createRoomStore } from "@/features/rooms/stream/view";
-import { decodeWsEvent } from "@/runtime/decode";
+import { decodeList, decodeWsEvent, rows as guards } from "@/runtime/decode";
 import type { ChatMessage, PeerStatusSummary, Room, RoomChannel } from "@/types";
 import { keyboardHost, type Host } from "../shared/keyboardHost";
 
@@ -31,7 +32,9 @@ vi.mock("@/components/ui/Tooltip", () => {
   return { Tooltip: pass, TooltipTrigger: pass, TooltipProvider: pass, TooltipContent: () => null };
 });
 vi.mock("@/features/rooms/sidebar", async importOriginal => ({
-  ...await importOriginal<typeof import("@/features/rooms/sidebar")>(), RoomsSidebar: () => null,
+  ...await importOriginal<typeof import("@/features/rooms/sidebar")>(),
+  RoomsSidebar: ({ onSelectRoom }: { onSelectRoom(id: string): void }) =>
+    <button onClick={() => onSelectRoom(other.id)}>Other room</button>,
 }));
 vi.mock("@/app/SettingsCenter", () => ({ useSettingsCenter: () => ({}) }));
 vi.mock("@/PreferencesContext", () => ({
@@ -108,6 +111,41 @@ describe("room channel contract", () => {
     ]);
     expect(members.map(member => member.id)).toEqual(["remote:alice", "bob"]);
     expect(selectedChannelKey(members, ["bob", "remote:alice"])).toBe('[["local","bob"],["node:1:2","alice"]]');
+  });
+
+  it("rejects a subset key on the reserved main row at both decode and tab construction", () => {
+    const malformed = { ...channel("main", 99, ab), last_at: 5 };
+    const valid = { ...channel("main", 3, "[]"), last_at: 4 };
+    expect(decodeList([valid], "channels", guards.roomChannel)).toEqual([valid]);
+    expect.soft(() => decodeList([malformed], "channels", guards.roomChannel)).toThrow(/Invalid list/);
+    const { active, tabs } = buildChannelTabs(room.id, [malformed], [message("local")], "main", []);
+    expect(tabs).toEqual([active]);
+    expect(active).toMatchObject({ id: "main", canonicalKey: "[]", count: 1 });
+    expect(buildChannelTabs(room.id, [valid, malformed], [], "main", []).active)
+      .toMatchObject({ canonicalKey: "[]", count: 3 });
+  });
+
+  it("rejects whitespace, control and invisible format characters in raw IDs and both participant fields", () => {
+    const bob: ChannelMember = { id: "bob", participant: ["local", "bob"] };
+    for (const invalid of ["\uFEFF", "a\uFEFFb", " \uFEFF ", "\uFEFFalice", "alice\uFEFF", "\u200B",
+      "a\u200Fb", "\u202E", "a\u2060b", "\u2065", "\u206F", "a\u0000b", " alice", "alice "]) {
+      const roster = channelMembers({ ...room, members: ["bob", invalid] }, []);
+      expect(roster).toEqual([bob]);
+      expect(selectedChannelKey(roster, ["bob", invalid])).toBeNull();
+      const alias: ChannelMember = { id: invalid, participant: ["local", "alice"] };
+      expect(selectedChannelKey([bob, alias], ["bob", invalid])).toBeNull();
+      expect(membersForKey([bob, alias], ab)).toEqual([]);
+      for (const [node, peer] of [[invalid, "alice"], ["local", invalid]]) {
+        const remote: ChannelMember = { id: "routed", participant: [node, peer] };
+        const pairs = [bob.participant, remote.participant];
+        expect(canonicalChannelKey(pairs)).toBeNull();
+        expect(channelMembers({ ...room, members: ["bob", remote.id] }, [
+          { id: remote.id, endpoint: { kind: "remote", remote_hub_id: node, remote_peer_id: peer } } as PeerStatusSummary,
+        ])).toEqual([bob]);
+        expect(selectedChannelKey([bob, remote], ["bob", remote.id])).toBeNull();
+        expect(membersForKey([bob, remote], JSON.stringify(pairs))).toEqual([]);
+      }
+    }
   });
 
   it("accepts raw and enveloped channel lists, rejects foreign totals, and keeps channel_id on WS messages", async () => {
@@ -195,10 +233,10 @@ describe("channel tabs", () => {
   });
 });
 
-async function connected(messages: ChatMessage[]) {
+async function connected(messages: ChatMessage[], channelCount = 4) {
   const ui = await keyboardHost();
   const roomStore = createRoomStore();
-  vi.spyOn(api, "listRoomChannels").mockResolvedValue([channel("ab", 4)]);
+  vi.spyOn(api, "listRoomChannels").mockResolvedValue([channel("ab", channelCount)]);
   vi.spyOn(api, "getRoomUsage").mockRejectedValue(new Error("offline"));
   vi.spyOn(api, "getPeerModels").mockRejectedValue(new Error("offline"));
   const onJump = vi.fn((key: string) => ({ key, channel: active(ui) }));
@@ -218,10 +256,88 @@ async function connected(messages: ChatMessage[]) {
 }
 
 describe("connected channel timeline", () => {
+  const older = Array.from({ length: 4 }, (_, i) => message(`older-${i}`, "ab"));
+
+  it("expands the initial 100 main messages once and never shows an empty channel while waiting", async () => {
+    const recent = Array.from({ length: 100 }, (_, i) => ({ ...message(`recent-${i}`, "main"), created_at: i + 2 }));
+    const expanded = Promise.withResolvers<ChatMessage[]>();
+    const read = vi.spyOn(api, "listRoomMessages").mockResolvedValueOnce(recent).mockReturnValueOnce(expanded.promise);
+    const { ui, rows } = await connected(await api.listRoomMessages(room.id, 100));
+    await ui.click("Chat");
+    expect(rows()).toHaveLength(100);
+    expect(read).toHaveBeenCalledTimes(1);
+    await ui.click("Channel ab4");
+    expect(active(ui)).toBe("ab");
+    expect(read).toHaveBeenLastCalledWith(room.id, 500, { signal: expect.any(AbortSignal) });
+    expect(ui.container.textContent).toContain("Loading messages");
+    expect(ui.container.textContent).not.toContain("No messages yet");
+    await act(async () => expanded.resolve([...older, ...recent]));
+    expect(rows()).toEqual(older.map(m => m.id));
+    expect(ui.container.textContent).not.toContain("No messages yet");
+    expect(ui.container.textContent).not.toContain("Loading messages");
+    expect(read).toHaveBeenCalledTimes(2);
+  });
+
+  it("fills a partially loaded channel without counting duplicate rows", async () => {
+    const read = vi.spyOn(api, "listRoomMessages").mockResolvedValue(older);
+    const { ui, rows } = await connected([older[0], older[1], older[2], older[2]]);
+    await ui.click("Channel ab4");
+    await ui.click("Chat");
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(rows()).toEqual(older.map(m => m.id));
+  });
+
+  it("aborts on tab and room changes and ignores late results even after reopening the same tab", async () => {
+    const first = Promise.withResolvers<ChatMessage[]>();
+    const second = Promise.withResolvers<ChatMessage[]>();
+    const read = vi.spyOn(api, "listRoomMessages").mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+    const { ui, roomStore } = await connected([message("now")]);
+    const reconcile = vi.spyOn(roomStore, "reconcile");
+    await ui.click("Channel ab4");
+    await ui.click("Main1");
+    expect(read.mock.calls[0]?.[2]?.signal?.aborted).toBe(true);
+    await ui.click("Channel ab4");
+    await act(async () => first.resolve([message("late", "stale")]));
+    expect(reconcile).not.toHaveBeenCalled();
+    expect(ui.role("tab").map(tabId)).toEqual(["main", "ab"]);
+    await ui.click("Other room");
+    expect(read.mock.calls[1]?.[2]?.signal?.aborted).toBe(true);
+    await act(async () => second.resolve(older));
+    expect(reconcile).not.toHaveBeenCalled();
+    expect(ui.role("tab").map(tabId)).toEqual(["main"]);
+    expect(read).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([0, 1, 500])("stops after a %i-row expansion without channel messages", async size => {
+    const read = vi.spyOn(api, "listRoomMessages").mockResolvedValue(Array.from({ length: size }, (_, i) => message(`m${i}`)));
+    const { ui, rows } = await connected([message("m0")]);
+    await ui.click("Channel ab4");
+    await ui.click("Chat");
+    expect(rows()).toEqual([]);
+    expect(ui.container.textContent).toContain("loaded history");
+    expect(ui.container.textContent).not.toContain("Loading messages");
+    expect(ui.container.textContent).not.toContain("No messages yet");
+    expect(read).toHaveBeenCalledTimes(1);
+  });
+
+  it("stops on failure and allows an explicit retry", async () => {
+    const read = vi.spyOn(api, "listRoomMessages").mockRejectedValueOnce(new Error("history unavailable")).mockResolvedValue(older);
+    const { ui, rows } = await connected([message("now")]);
+    await ui.click("Channel ab4");
+    await ui.click("Chat");
+    expect(ui.container.textContent).toContain("history unavailable");
+    expect(ui.container.textContent).not.toContain("No messages yet");
+    expect(read).toHaveBeenCalledTimes(1);
+    await ui.click("Retry");
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(rows()).toEqual(older.map(m => m.id));
+  });
+
   it("filters legacy, blank, explicit main and pending messages and reveals a source before locating it", async () => {
+    const read = vi.spyOn(api, "listRoomMessages").mockResolvedValue([]);
     const { ui, rows, onJump, roomStore } = await connected([
       { ...message("a"), source_message_id: "source" }, message("b", ""), message("c", "main"), message("source", "ab"),
-    ]);
+    ], 2);
     await ui.fire(ui.container.querySelector('[data-view-mode="chat"]')!, "click");
     await act(async () => {
       roomStore.dispatch({ type: "stream_delta", payload: {
@@ -236,6 +352,7 @@ describe("connected channel timeline", () => {
     await ui.click("source");
     expect(onJump.mock.results.at(-1)?.value).toEqual({ key: expect.stringContaining("source"), channel: "ab" });
     expect(rows()).toEqual(["pending", "source"]);
+    expect(read).not.toHaveBeenCalled();
     expect(ui.container.querySelector("[data-highlighted]")?.getAttribute("data-message-id")).toBe("source");
     expect(ui.nodes("output")[0].textContent).toBe("alice,bob");
     await ui.fire(ui.role("tab")[0], "click");
@@ -258,7 +375,7 @@ describe("connected channel timeline", () => {
   it("opens a search hit from board mode, including history fetched after the tab changed", async () => {
     const hit = message("past", "ab");
     vi.spyOn(api, "searchMessages").mockResolvedValue([{ message: hit, snippet: "match" }]);
-    vi.spyOn(api, "listRoomMessages").mockResolvedValue([message("also-main"), hit]);
+    const read = vi.spyOn(api, "listRoomMessages").mockResolvedValue([message("also-main"), hit]);
     const { ui, rows, onJump } = await connected([message("now")]);
     await ui.fire(ui.nodes("button").find(n => n.getAttribute("aria-label") === "Search messages")!, "click");
     const input = ui.nodes("input")[0];
@@ -268,6 +385,7 @@ describe("connected channel timeline", () => {
     await ui.fire(ui.nodes("button").find(n => n.textContent.includes("match"))!, "click");
     expect(active(ui)).toBe("ab");
     expect(rows()).toEqual(["past"]);
+    expect(read).toHaveBeenCalledTimes(1);
     expect(onJump.mock.results.at(-1)?.value).toEqual({ key: expect.stringContaining("past"), channel: "ab" });
     expect(ui.container.querySelector("[data-highlighted]")?.getAttribute("data-message-id")).toBe("past");
   });

@@ -19,14 +19,20 @@ function compareBytes(a: Uint8Array, b: Uint8Array) {
   return a.length - b.length;
 }
 
-// Match RoomChannelKey::encode: reject invalid identities, never trim or drop one
-// participant and silently open a different subset. Rust strings are valid Unicode.
+// Validate the original ID, never a trimmed replacement. BOM is Cf rather than
+// White_Space, and U+2065 is the reserved gap in the U+2060–206F format range.
 function validId(id: string) {
-  return id.length > 0 && !/[\p{White_Space}\p{Cc}\p{Cs}]/u.test(id);
+  return typeof id === "string" && id.length > 0 && id.trim() === id &&
+    !/[\p{White_Space}\p{Cc}\p{Cf}\p{Cs}\u2065]/u.test(id);
 }
 
 function validParticipant(node: string, peer: string) {
   return validId(node) && validId(peer) && !peer.startsWith("@") && !peer.includes(":") && peer.toLowerCase() !== "all";
+}
+
+function validMember({ id, participant: [node, peer] }: ChannelMember) {
+  return validId(id) && id !== MAIN_CHANNEL_ID && id.toLowerCase() !== "human" &&
+    validParticipant(node, peer) && peer.toLowerCase() !== "human";
 }
 
 /** Sort the two fields independently, before JSON escaping. JS string order is UTF-16. */
@@ -50,16 +56,16 @@ export function channelMembers(room: Room, peers: readonly PeerStatusSummary[]):
   const endpoints = new Map(peers.map(peer => [peer.id, peer.endpoint]));
   const members = new Map<string, ChannelMember>();
   for (const id of room.members ?? []) {
-    if (!validId(id) || id.toLowerCase() === "human" || id === MAIN_CHANNEL_ID) continue;
     const endpoint = endpoints.get(id);
     const node = endpoint?.kind === "remote" ? endpoint.remote_hub_id :
       endpoint?.kind === "cloud_pull" ? endpoint.node_id : "local";
     // Resolve routed roster IDs only via endpoint metadata; never split a node ID on ':'.
     const peer = endpoint?.kind === "remote" ? endpoint.remote_peer_id ?? id : id;
-    if (!node || !validParticipant(node, peer) || peer.toLowerCase() === "human") continue;
-    const participant: ChannelParticipant = [node, peer];
-    const key = JSON.stringify(participant);
-    if (!members.has(key)) members.set(key, { id, participant });
+    if (!node) continue;
+    const member: ChannelMember = { id, participant: [node, peer] };
+    if (!validMember(member)) continue;
+    const key = JSON.stringify(member.participant);
+    if (!members.has(key)) members.set(key, member);
   }
   return [...members.values()];
 }
@@ -67,7 +73,7 @@ export function channelMembers(room: Room, peers: readonly PeerStatusSummary[]):
 export function selectedChannelKey(members: readonly ChannelMember[], selection: readonly string[]) {
   const ids = new Set(selection);
   const subset = members.filter(member => ids.has(member.id));
-  if (subset.length < 2 || subset.length !== ids.size) return null;
+  if (subset.length < 2 || subset.length !== ids.size || !subset.every(validMember)) return null;
   // Even all room members form an explicit subset, not the reserved main channel.
   return canonicalChannelKey(subset.map(member => member.participant));
 }
@@ -86,7 +92,7 @@ export function membersForKey(members: readonly ChannelMember[], key: string): s
     if (!Array.isArray(pairs)) return [];
     const keys = new Set(pairs.map(pair => JSON.stringify(pair)));
     const subset = members.filter(member => keys.has(JSON.stringify(member.participant)));
-    return subset.length === pairs.length ? subset.map(member => member.id) : [];
+    return subset.length === pairs.length && subset.every(validMember) ? subset.map(member => member.id) : [];
   } catch {
     return [];
   }
@@ -112,6 +118,9 @@ export function buildChannelTabs(
   for (const channel of channels) {
     if (channel.room_id !== roomId) continue;
     const id = channel.channel_id;
+    // Even for callers bypassing decode, never attribute a subset's label or
+    // totals to virtual main. Ignore the entire conflicting row, not just its key.
+    if (id === MAIN_CHANNEL_ID && channel.canonical_key_json !== "[]") continue;
     // The server's opaque ID can arrive after a user opened a virtual subset.
     if (selected !== MAIN_CHANNEL_ID && id !== MAIN_CHANNEL_ID && channel.canonical_key_json === selected) {
       activeId = id;

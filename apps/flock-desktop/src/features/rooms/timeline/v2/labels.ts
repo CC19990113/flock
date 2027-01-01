@@ -9,6 +9,7 @@ export interface TimelineV2Labels {
   stale: string;
   located: string;
   missing: string;
+  channelOutsideHistory: string;
   limited: string;
   closeHit: string;
   copyMessage: string;
@@ -115,6 +116,7 @@ export const timelineV2Labels: Record<"en" | "zh-CN", TimelineV2Labels> = {
     stale: "The previous results may be out of date.",
     located: "Highlighted matching message",
     missing: "This message is outside the latest 500 messages.",
+    channelOutsideHistory: "The loaded history contains no messages from this channel.",
     limited: "Only the matching message is available. The latest 500 messages do not include its context.",
     closeHit: "Back to timeline",
     copyMessage: "Copy",
@@ -219,6 +221,7 @@ export const timelineV2Labels: Record<"en" | "zh-CN", TimelineV2Labels> = {
     stale: "上次的结果可能已过期。",
     located: "已高亮定位匹配消息",
     missing: "最近 500 条消息中找不到该消息。",
+    channelOutsideHistory: "已加载的历史记录中没有该频道的消息。",
     limited: "仅显示命中的消息，最近 500 条不包含其上下文。",
     closeHit: "返回时间线",
     copyMessage: "复制",

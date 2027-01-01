@@ -51,6 +51,7 @@ const noMessages: ChatMessage[] = [];
 export interface RoomsWorkspaceSlotContext {
   room: Room | null;
   channelId: string;
+  channelMessageCount: number;
   channelMemberIds?: string[];
   /** Source links supply source_message_id; search also knows the full hit. */
   jumpToMessage: (messageId: string, hit?: MessageSearchHit) => void;
@@ -329,6 +330,7 @@ export function RoomsWorkspace({
     () => ({
       room: currentRoom,
       channelId: active.id,
+      channelMessageCount: active.count,
       channelMemberIds: recipients,
       jumpToMessage,
       revealMessageChannel,
@@ -338,7 +340,7 @@ export function RoomsWorkspace({
       setOverviewPinned,
       onCreateRoomInWorkspace: handleCreateInWorkspace,
     }),
-    [currentRoom, active.id, recipients, jumpToMessage, revealMessageChannel, searchOpen, overviewPinned, handleCreateInWorkspace],
+    [currentRoom, active.id, active.count, recipients, jumpToMessage, revealMessageChannel, searchOpen, overviewPinned, handleCreateInWorkspace],
   );
 
   const roomDisplayTitle =
