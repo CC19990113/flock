@@ -2346,6 +2346,9 @@ mod tests {
             worktree_id: None,
             peer_sessions: std::collections::HashMap::new(),
             peer_models: std::collections::HashMap::new(),
+            summary: None,
+            authority_hub_id: None,
+            authority_epoch: 0,
         };
         let goal = Goal {
             id: goal_id.to_string(),
