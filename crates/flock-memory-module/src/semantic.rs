@@ -24,6 +24,12 @@ const BATCH: usize = 16;
 const DEFAULT_MINIMUM_COSINE: f64 = 0.5;
 const MAX_RESPONSE: usize = 4 * 1024 * 1024;
 
+fn null_to_empty_string<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
@@ -47,9 +53,9 @@ struct Config {
     background: bool,
     #[serde(default)]
     context_minimum_cosine: Option<f64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_empty_string")]
     query_prefix: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_empty_string")]
     passage_prefix: String,
     #[serde(default)]
     mirror_url: Option<String>,
