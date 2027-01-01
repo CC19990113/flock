@@ -543,6 +543,7 @@ pub async fn get_room_messages(
         .ok_or_else(|| FlockError::NotFound(format!("unknown room '{id}'")))?;
     let limit = query.limit.unwrap_or(100).clamp(1, 500);
     let messages = state.store.list_room_messages(&id, limit)?;
+    let messages = crate::inbox::format_room_messages(&state.store, &messages, None);
     Ok(Json(json!({
         "room": room,
         "messages": messages,
@@ -583,23 +584,6 @@ pub struct GoalWaitQuery {
     pub session_id: Option<String>,
     #[serde(default)]
     pub timeout_secs: Option<u64>,
-}
-
-fn format_wait_messages_json(messages: &[flock_core::ChatMessage]) -> Vec<Value> {
-    messages
-        .iter()
-        .map(|m| {
-            json!({
-                "room_id": m.room_id,
-                "message_id": m.id,
-                "from_peer": m.from_peer,
-                "from_session": m.from_session,
-                "content": m.content,
-                "reply_to": m.reply_to,
-                "created_at": m.created_at,
-            })
-        })
-        .collect()
 }
 
 struct ActiveWaiterGuard<'a>(&'a AtomicUsize);
@@ -665,7 +649,11 @@ pub async fn wait_room_messages(
         )
         .await;
     }
-    let messages = format_wait_messages_json(&res.messages);
+    let messages = crate::inbox::format_room_messages(
+        &state.store,
+        &res.messages,
+        exclude.as_deref(),
+    );
     let mut payload = json!({
         "room_id": res.room_id,
         "timed_out": res.timed_out,
@@ -725,7 +713,11 @@ pub async fn wait_goal_events(
             "goal_id": detail.goal.id,
             "room_id": detail.goal.room_id,
             "timed_out": false,
-            "messages": format_wait_messages_json(&recent),
+            "messages": crate::inbox::format_room_messages(
+                &state.store,
+                &recent,
+                exclude.as_deref(),
+            ),
             "goal": crate::inbox::compact_goal_snapshot(&detail),
         })));
     }
@@ -756,7 +748,11 @@ pub async fn wait_goal_events(
     }
 
     let latest_detail = state.store.get_goal_detail(&id)?.unwrap_or(detail);
-    let messages = format_wait_messages_json(&res.messages);
+    let messages = crate::inbox::format_room_messages(
+        &state.store,
+        &res.messages,
+        exclude.as_deref(),
+    );
     let mut payload = json!({
         "goal_id": latest_detail.goal.id,
         "room_id": latest_detail.goal.room_id,
@@ -996,17 +992,53 @@ pub async fn post_message(
                 .as_deref()
                 .map(str::trim)
                 .is_none_or(str::is_empty);
-            if missing_from_peer && let Some(raw) = peer_from_headers(&headers) {
+            let canonical_peer = |raw: &str| -> flock_core::Result<String> {
                 if flock_core::normalize_peer_alias(raw).as_deref() == Some("human") {
-                    req.from_peer = Some("human".to_string());
-                } else {
-                    let resolved = state
-                        .store
-                        .resolve_peer(raw)?
-                        .map(|p| p.id)
-                        .unwrap_or_else(|| raw.trim_start_matches('@').to_string());
-                    req.from_peer = Some(resolved);
+                    return Ok("human".to_string());
                 }
+                Ok(state
+                    .store
+                    .resolve_peer(raw)?
+                    .map(|p| p.id)
+                    .unwrap_or_else(|| raw.trim_start_matches('@').to_string()))
+            };
+            let session_owner = req
+                .from_session
+                .as_deref()
+                .map(str::trim)
+                .filter(|sid| !sid.is_empty())
+                .map(|sid| {
+                    state
+                        .store
+                        .find_unique_peer_by_session(sid, req.room_id.as_deref())?
+                        .ok_or_else(|| {
+                            FlockError::PermissionDenied(format!(
+                                "unknown from_session '{sid}' cannot be attributed to a peer"
+                            ))
+                        })
+                })
+                .transpose()?;
+            let header_peer = peer_from_headers(&headers)
+                .map(canonical_peer)
+                .transpose()?;
+
+            if let Some(owner) = session_owner {
+                if header_peer.as_deref().is_some_and(|peer| peer != owner) {
+                    return Err(FlockError::PermissionDenied(
+                        "from_session owner must match x-flock-peer".into(),
+                    )
+                    .into());
+                }
+                if missing_from_peer {
+                    req.from_peer = Some(owner);
+                } else if canonical_peer(req.from_peer.as_deref().unwrap_or(""))? != owner {
+                    return Err(FlockError::PermissionDenied(
+                        "from_session owner must match from_peer".into(),
+                    )
+                    .into());
+                }
+            } else if missing_from_peer && let Some(peer) = header_peer {
+                req.from_peer = Some(peer);
             }
         }
     }

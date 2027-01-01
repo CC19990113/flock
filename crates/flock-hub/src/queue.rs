@@ -418,6 +418,11 @@ async fn validate_and_enqueue_inner(
         &recent_msgs,
     );
     let normalized_content = req.content.trim();
+    let normalized_reply_to = req
+        .reply_to
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
 
     // Validate every target before writing anything
     let mut validated_targets: Vec<(TargetRoute, Option<PeerProfile>, Option<String>)> =
@@ -449,6 +454,8 @@ async fn validate_and_enqueue_inner(
                     (now_ms - m.created_at) <= ECHO_GUARD_WINDOW_MS
                         && m.content.trim() == normalized_content
                         && (m.from_peer == from_peer || m.from_peer == "human")
+                        && m.reply_to.as_deref().map(str::trim).filter(|id| !id.is_empty())
+                            == normalized_reply_to
                 });
                 if is_echo {
                     return Err(FlockError::EchoGuard(format!(
@@ -641,6 +648,8 @@ async fn validate_and_enqueue_inner(
                 (now_ms - m.created_at) <= ECHO_GUARD_WINDOW_MS
                     && m.content.trim() == normalized_content
                     && (m.from_peer == from_peer || m.from_peer == canonical_target_id)
+                    && m.reply_to.as_deref().map(str::trim).filter(|id| !id.is_empty())
+                        == normalized_reply_to
             });
             if is_echo {
                 return Err(FlockError::EchoGuard(format!(
@@ -3074,7 +3083,13 @@ fn should_skip_cli_stdout_reply(
     peer_id: &str,
     dispatch_started_at: i64,
 ) -> bool {
-    reply_already_posted(store, room_id, peer_id, None, "", dispatch_started_at)
+    store
+        .list_room_messages(room_id, 50)
+        .map(|msgs| {
+            msgs.iter()
+                .any(|m| m.from_peer == peer_id && m.created_at >= dispatch_started_at)
+        })
+        .unwrap_or(false)
 }
 
 fn reply_already_posted(
@@ -3085,15 +3100,25 @@ fn reply_already_posted(
     reply_to: &str,
     dispatch_started_at: i64,
 ) -> bool {
+    let human_delivery_message_ids: HashSet<String> = store
+        .list_deliveries_filtered(None, Some("human"), Some(room_id), false, 200)
+        .map(|deliveries| {
+            deliveries
+                .into_iter()
+                .map(|delivery| delivery.message_id)
+                .collect()
+        })
+        .unwrap_or_default();
+    let expected_reply_to = reply_to.trim();
     store
         .list_room_messages(room_id, 50)
         .map(|msgs| {
             msgs.iter().any(|m| {
                 m.from_peer == peer_id
                     && m.created_at >= dispatch_started_at
-                    && !matches!((session, m.from_session.as_deref()), (Some(a), Some(b)) if a != b)
-                    && (reply_to.is_empty()
-                        || m.reply_to.as_deref().is_none_or(|id| id == reply_to))
+                    && human_delivery_message_ids.contains(&m.id)
+                    && session.is_none_or(|expected| m.from_session.as_deref() == Some(expected))
+                    && m.reply_to.as_deref().map(str::trim).unwrap_or("") == expected_reply_to
             })
         })
         .unwrap_or(false)
