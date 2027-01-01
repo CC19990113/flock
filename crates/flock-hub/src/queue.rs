@@ -2258,9 +2258,28 @@ pub(crate) async fn is_target_idle(
 }
 
 // An ACK or cancellation may finish a delivery before the adapter returns.
+// Mid-flight CLI session discovery may bind `target_session` (and advance
+// `updated_at`) on this same in-flight attempt, so CAS callers must compare
+// against the freshly loaded row while holding `lock_delivery_updates`.
+fn current_dispatched(state: &HubState, claim: &DeliveryRecord) -> Option<DeliveryRecord> {
+    let current = state.store.get_delivery(&claim.id).ok()??;
+    if current.status != DeliveryStatus::Dispatched
+        || current.attempts != claim.attempts
+        || current.wait_reason != claim.wait_reason
+    {
+        return None;
+    }
+    let same_or_discovered_session = current.target_session == claim.target_session
+        || (claim.target_session.as_deref().is_none_or(is_new_session_key)
+            && current
+                .target_session
+                .as_deref()
+                .is_some_and(|s| !s.is_empty() && !is_new_session_key(s)));
+    same_or_discovered_session.then_some(current)
+}
+
 fn still_dispatched(state: &HubState, claim: &DeliveryRecord) -> bool {
-    matches!(state.store.get_delivery(&claim.id), Ok(Some(current))
-        if current.status == DeliveryStatus::Dispatched && current.attempts == claim.attempts)
+    current_dispatched(state, claim).is_some()
 }
 
 async fn dispatch_batch(
@@ -2461,17 +2480,21 @@ async fn dispatch_batch(
             let now = now_unix_ms();
             for d in batch {
                 let _guard = state.lock_delivery_updates();
-                if !still_dispatched(&state, d) {
+                let Some(current) = current_dispatched(&state, d) else {
                     continue;
-                }
+                };
                 let next = DeliveryRecord {
                     status: DeliveryStatus::Delivered,
-                    target_session: delivered_session.clone().or_else(|| d.target_session.clone()),
+                    target_session: delivered_session
+                        .clone()
+                        .or_else(|| current.target_session.clone()),
                     last_error: None,
                     delivered_at: Some(now),
-                    ..d.clone()
+                    ..current.clone()
                 };
-                if let Ok(Some(updated)) = state.store.update_delivery_if_current(d, &next, false) {
+                if let Ok(Some(updated)) =
+                    state.store.update_delivery_if_current(&current, &next, false)
+                {
                     state.broadcast_ui(WsUiEvent::DeliveryUpdated(updated.clone()));
                     notify_origin_delivery_status(&state, &updated);
                 }
@@ -2922,12 +2945,12 @@ async fn handle_batch_failure(
     let mut scheduled_retry = false;
     for d in batch {
         let _guard = state.lock_delivery_updates();
-        if !still_dispatched(state, d) {
+        let Some(current) = current_dispatched(state, d) else {
             continue;
-        }
+        };
         let backoff = if retryable {
             retry_delay_ms(
-                u64::from(d.attempts),
+                u64::from(current.attempts),
                 u64::from(peer.permissions.max_retries),
                 peer.permissions.retry_backoff_ms,
             )
@@ -2944,9 +2967,9 @@ async fn handle_batch_failure(
             wait_reason: None,
             debounce_until: None,
             next_retry_at: backoff.map(|ms| now_ms.saturating_add(ms as i64)),
-            ..d.clone()
+            ..current.clone()
         };
-        if let Ok(Some(updated)) = state.store.update_delivery_if_current(d, &next, false) {
+        if let Ok(Some(updated)) = state.store.update_delivery_if_current(&current, &next, false) {
             state.broadcast_ui(WsUiEvent::DeliveryUpdated(updated.clone()));
             if backoff.is_some() {
                 scheduled_retry = true;

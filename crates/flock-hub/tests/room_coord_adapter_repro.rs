@@ -172,8 +172,21 @@ impl Fixture {
         assert_eq!(sent.deliveries.len(), 1);
         let d = sent.deliveries.remove(0);
         run_queue_tick(&self.state).await.unwrap();
-        let row = self.row(&d);
-        assert_eq!(row.status, DeliveryStatus::Dispatched);
+        let row = timeout(LIMIT, async {
+            loop {
+                let row = self.row(&d);
+                if row.attempts >= 1 || row.status != DeliveryStatus::Dispatched {
+                    break row;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("reserved delivery did not start");
+        assert!(matches!(
+            row.status,
+            DeliveryStatus::Dispatched | DeliveryStatus::Delivered
+        ));
         assert_eq!(row.attempts, 1);
         row
     }
