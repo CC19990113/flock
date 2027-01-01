@@ -4292,6 +4292,13 @@ impl FederationManager {
         }
         // The publisher already resolved and persisted sender identity. A
         // second lookup by recency can substitute another channel's session.
+        let progress = match state.store.room_request(&msg.room_id, &msg.id) {
+            Ok(request) => request.and_then(|r| r.purpose).as_deref() == Some("progress"),
+            Err(error) => {
+                tracing::warn!(%error, "cannot resolve mirrored message purpose");
+                return;
+            }
+        };
         let mut pushed_targets: HashSet<String> = HashSet::new();
         for link in links {
             if !pushed_targets.insert(format!("{}:{}", link.remote_hub_id, link.remote_room_id)) {
@@ -4317,15 +4324,28 @@ impl FederationManager {
                     }
                 };
             mirrored.attachments.clear();
-            let event = FederationPushEvent::PeerReply {
-                attachments,
-                origin_room_id: link.remote_room_id.clone(),
-                remote_room_id: msg.room_id.clone(),
-                remote_peer_id: msg.from_peer.clone(),
-                content: msg.content.clone(),
-                from_session: msg.from_session.clone(),
-                reply_to: mirrored.reply_to.clone(),
-                message: Some(mirrored),
+            let event = if progress {
+                FederationPushEvent::PeerProgress {
+                    attachments,
+                    origin_room_id: link.remote_room_id.clone(),
+                    remote_room_id: msg.room_id.clone(),
+                    remote_peer_id: msg.from_peer.clone(),
+                    content: msg.content.clone(),
+                    from_session: msg.from_session.clone(),
+                    reply_to: mirrored.reply_to.clone(),
+                    message: Some(mirrored),
+                }
+            } else {
+                FederationPushEvent::PeerReply {
+                    attachments,
+                    origin_room_id: link.remote_room_id.clone(),
+                    remote_room_id: msg.room_id.clone(),
+                    remote_peer_id: msg.from_peer.clone(),
+                    content: msg.content.clone(),
+                    from_session: msg.from_session.clone(),
+                    reply_to: mirrored.reply_to.clone(),
+                    message: Some(mirrored),
+                }
             };
             if let Err(error) = self
                 .push_event_to_node(state, &link.remote_hub_id, None, None, event)
@@ -4395,6 +4415,8 @@ impl FederationManager {
         };
         let acknowledge = |response: &Value| {
             if let FederationPushEvent::PeerReply {
+                message: Some(msg), ..
+            } | FederationPushEvent::PeerProgress {
                 message: Some(msg), ..
             } = &event
             {
@@ -8422,6 +8444,7 @@ async fn receive_push(
     event: FederationPushEvent,
 ) -> Result<Option<String>> {
     check_caller_scope(caller_scopes, PUSH)?;
+    let progress = matches!(event, FederationPushEvent::PeerProgress { .. });
     match event {
         FederationPushEvent::PeersSnapshot { node_id, peers } => {
             if let Some(sn) = source_node_id.map(str::trim).filter(|s| !s.is_empty())
@@ -8473,7 +8496,16 @@ async fn receive_push(
                 state.broadcast_ui(WsUiEvent::FederationUpdated);
             }
         }
-        FederationPushEvent::PeerReply {
+        FederationPushEvent::PeerProgress {
+            origin_room_id,
+            remote_room_id,
+            remote_peer_id,
+            content,
+            from_session,
+            reply_to,
+            message,
+            attachments,
+        } | FederationPushEvent::PeerReply {
             origin_room_id,
             remote_room_id,
             remote_peer_id,
@@ -8573,7 +8605,8 @@ async fn receive_push(
             } else {
                 return Ok(None);
             };
-            let mapped_from_peer = state.store.resolve_peer(&label)?.map_or(label, |p| p.id);
+            let sender = state.store.resolve_peer(&label)?;
+            let mapped_from_peer = sender.as_ref().map_or(label, |p| p.id.clone());
             crate::queue::require_room_member(&room, &mapped_from_peer)?;
 
             let hub_key = hub_opt
@@ -8608,12 +8641,35 @@ async fn receive_push(
                 .as_ref()
                 .map(|m| m.id.trim())
                 .filter(|id| !id.is_empty());
+            // An unbound legacy token can post text to its old room, but
+            // cannot identify the worker which accepted a particular turn.
+            let authenticated_return = if source_owns_room {
+                source_hub_id.is_some_and(|id| !id.trim().is_empty())
+                    || source_node_id.is_some_and(|id| !id.trim().is_empty())
+            } else {
+                // The first dispatch may still be waiting for its room id.
+                // Require the registered outbound endpoint and a started
+                // parent. This never authorizes a room link or read access.
+                outbound_unlinked_ok
+                    && matches!(sender.as_ref().map(|p| &p.endpoint),
+                        Some(PeerEndpoint::Remote {
+                            remote_hub_id: Some(hub), remote_peer_id: Some(peer), ..
+                        }) if hub == hub_key && peer == &remote_peer_id)
+                    && reply_to.as_ref().is_some_and(|id| !id.trim().is_empty())
+            };
             if let Some(id) = remote_id
                 && let Some(existing) =
                     state
                         .store
                         .federation_local_message_id(hub_key, id, &origin_room_id)?
             {
+                if authenticated_return && !progress
+                    && let Some(updated) = state.store.reconcile_federated_reply(
+                        &origin_room_id, &existing, &mapped_from_peer,
+                    )?
+                {
+                    state.broadcast_ui(WsUiEvent::DeliveryUpdated(updated));
+                }
                 return Ok(Some(existing));
             }
             let attachments = if attachments.is_empty() {
@@ -8649,47 +8705,35 @@ async fn receive_push(
                 created_at: now_unix_ms(),
                 token_usage: message.as_ref().and_then(|m| m.token_usage.clone()),
             };
-            let origin = if source_owns_room {
-                crate::federation_room_sync::reply_origin(&state.store, &chat_msg)?
-            } else {
-                None
-            };
             // v1 PeerReply carries no actionable targets. Record the human's
             // room receipt for a proven return. AI calls require a separate
             // dispatch_message with the normal session and permission checks.
-            let back = if origin.is_some() {
+            let back = if authenticated_return && !progress {
                 crate::queue::direct_return_route(state, &chat_msg)
                     .await?
                     .filter(|d| d.target_peer == "human")
             } else {
                 None
             };
-            {
+            let changed = {
                 let _room_guard = state.worktree_gate.read().await;
                 let Some(current) = state.store.get_room(&origin_room_id)? else {
                     return Ok(None);
                 };
                 crate::queue::require_room_member(&current, &mapped_from_peer)?;
-                state.store.publish_federated_message(
-                    Some(&chat_msg),
+                state.store.publish_federated_reply(
+                    &chat_msg,
                     remote_id.map(|id| (hub_key, id)),
-                    back.as_slice(),
-                    None,
-                )?;
-            }
+                    authenticated_return,
+                    progress,
+                    back,
+                )?
+            };
             drop(_guard);
             state.broadcast_message_created(chat_msg.clone());
             state.hub_inbox.notify_room(&origin_room_id).await;
 
-            if let Some(d) = back {
-                state.broadcast_ui(WsUiEvent::DeliveryUpdated(d));
-            }
-
-            if let Some(origin) = origin
-                && let Some(d) = crate::federation_room_sync::acknowledge_reply(
-                    &state.store, &origin, &chat_msg,
-                )?
-            {
+            for d in changed {
                 state.broadcast_ui(WsUiEvent::DeliveryUpdated(d));
             }
             if source_owns_room && let Some(hub) = hub_opt {
@@ -10591,6 +10635,9 @@ pub async fn federation_cloud_reply_route(
             .into());
         }
         crate::federation_room_sync::require_main(&state.store, &room.id, pid)?;
+        if pid.starts_with(flock_core::FEDERATION_HISTORY_ID_PREFIX) {
+            return Err(FlockError::InvalidRequest("initial_history is read-only".into()).into());
+        }
         Some(msg)
     } else {
         None

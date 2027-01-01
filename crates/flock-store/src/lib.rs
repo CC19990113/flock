@@ -3545,22 +3545,25 @@ impl FlockStore {
         })
     }
 
-    /// Returns distinct participant peer IDs observed in `room_id` (from `messages.from_peer`
-    /// and `deliveries.target_peer`).
+    /// v1 CloudPull can reply to live participants of main. A subset or an
+    /// imported transcript cannot establish a destination for a cloud call.
     pub fn list_room_participant_peers(&self, room_id: &str) -> Result<Vec<String>> {
         let conn = self.lock_conn()?;
         let mut stmt = conn
             .prepare(
                 "SELECT peer_id FROM (
-                     SELECT from_peer AS peer_id, created_at, rowid FROM messages WHERE room_id = ?1
+                     SELECT from_peer AS peer_id, created_at, rowid FROM messages
+                     WHERE room_id = ?1 AND channel_id = 'main' AND id NOT LIKE ?2
                      UNION ALL
-                     SELECT target_peer AS peer_id, created_at, rowid FROM deliveries WHERE room_id = ?1
+                     SELECT d.target_peer AS peer_id, d.created_at, d.rowid
+                     FROM deliveries d JOIN messages m ON m.id = d.message_id AND m.room_id = d.room_id
+                     WHERE d.room_id = ?1 AND m.channel_id = 'main' AND m.id NOT LIKE ?2
                  )
                  ORDER BY created_at DESC, rowid DESC",
             )
             .map_err(|e| FlockError::Storage(e.to_string()))?;
         let rows = stmt
-            .query_map(params![room_id], |row| row.get::<_, String>(0))
+            .query_map(params![room_id, format!("{}%", flock_core::FEDERATION_HISTORY_ID_PREFIX)], |row| row.get::<_, String>(0))
             .map_err(|e| FlockError::Storage(e.to_string()))?;
         let mut out = Vec::new();
         let mut seen = std::collections::HashSet::new();
@@ -3573,7 +3576,7 @@ impl FlockStore {
         Ok(out)
     }
 
-    /// Finds an existing non-ephemeral session ID for `peer_id` in `room_id` (prioritizing
+    /// Finds a live main-channel session for a v1 CloudPull reply (prioritizing
     /// `reply_to` message `from_session`, then room messages, then delivered/dispatched deliveries).
     pub fn find_latest_peer_session_in_room(
         &self,
@@ -3582,11 +3585,13 @@ impl FlockStore {
         reply_to: Option<&str>,
     ) -> Result<Option<String>> {
         let conn = self.lock_conn()?;
+        let history = format!("{}%", flock_core::FEDERATION_HISTORY_ID_PREFIX);
         if let Some(parent_id) = reply_to.map(str::trim).filter(|s| !s.is_empty()) {
             let parent_sid: Option<Option<String>> = conn
                 .query_row(
-                    "SELECT from_session FROM messages WHERE id = ?1 AND room_id = ?2 AND from_peer = ?3",
-                    params![parent_id, room_id, peer_id],
+                    "SELECT from_session FROM messages WHERE id = ?1 AND room_id = ?2
+                     AND from_peer = ?3 AND channel_id = 'main' AND id NOT LIKE ?4",
+                    params![parent_id, room_id, peer_id, history],
                     |row| row.get(0),
                 )
                 .optional()
@@ -3603,8 +3608,9 @@ impl FlockStore {
             .query_row(
                 "SELECT from_session FROM messages
                  WHERE room_id = ?1 AND from_peer = ?2 AND from_session IS NOT NULL AND TRIM(from_session) != ''
+                   AND channel_id = 'main' AND id NOT LIKE ?3
                  ORDER BY created_at DESC, rowid DESC LIMIT 1",
-                params![room_id, peer_id],
+                params![room_id, peer_id, history],
                 |row| row.get(0),
             )
             .optional()
@@ -3620,11 +3626,13 @@ impl FlockStore {
         let dispatched = serde_json::to_string(&DeliveryStatus::Dispatched)?;
         let del_sid: Option<String> = conn
             .query_row(
-                "SELECT target_session FROM deliveries
-                 WHERE room_id = ?1 AND target_peer = ?2 AND status IN (?3, ?4)
-                   AND target_session IS NOT NULL AND TRIM(target_session) != ''
-                 ORDER BY created_at DESC, rowid DESC LIMIT 1",
-                params![room_id, peer_id, delivered, dispatched],
+                "SELECT d.target_session FROM deliveries d
+                 JOIN messages m ON m.id = d.message_id AND m.room_id = d.room_id
+                 WHERE d.room_id = ?1 AND d.target_peer = ?2 AND d.status IN (?3, ?4)
+                   AND d.target_session IS NOT NULL AND TRIM(d.target_session) != ''
+                   AND m.channel_id = 'main' AND m.id NOT LIKE ?5
+                 ORDER BY d.created_at DESC, d.rowid DESC LIMIT 1",
+                params![room_id, peer_id, delivered, dispatched, history],
                 |row| row.get(0),
             )
             .optional()

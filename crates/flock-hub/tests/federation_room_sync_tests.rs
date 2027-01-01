@@ -234,6 +234,135 @@ async fn late_tool_result_stays_on_its_own_turn_even_after_reply_and_next_questi
 }
 
 #[tokio::test]
+async fn early_and_replayed_replies_only_confirm_the_persisted_source_turn() {
+    use flock_core::{DeliveryRecord, DeliveryStatus};
+    let state = hub();
+    let store = &state.store;
+    let a = remote(
+        "a",
+        "node-a",
+        "http://127.0.0.1:1",
+        generate_federation_token(),
+    );
+    store.ensure_room(Some("r"), None).unwrap();
+    store.set_room_members("r", &["a:chatgpt".into()]).unwrap();
+    store.upsert_remote_hub(&a).unwrap();
+    for (id, attempts) in [
+        ("first", 1),
+        ("early", 1),
+        ("prior", 1),
+        ("unrelated", 1),
+        ("retried", 2),
+        ("reserved", 0),
+    ] {
+        let route: DeliveryRecord = serde_json::from_value(json!({
+            "id":id, "message_id":id, "room_id":"r", "from_peer":"human",
+            "target_peer":"a:chatgpt","target_session":"C2","attempts":attempts,
+            "session_strategy":{"kind":"existing","session_id":"C2"},
+            "status":"dispatched","created_at":1,"updated_at":1
+        }))
+        .unwrap();
+        store
+            .publish_federated_message(Some(&message("r", id, id)), None, &[route], None)
+            .unwrap();
+    }
+    let reply = |id: &str, parent: &str, session: Option<&str>| FederationPushEvent::PeerReply {
+        origin_room_id: "r".into(),
+        remote_room_id: "there".into(),
+        remote_peer_id: "chatgpt".into(),
+        content: "answer".into(),
+        from_session: session.map(str::to_owned),
+        reply_to: Some(parent.into()),
+        message: Some(message("there", id, "answer")),
+        attachments: vec![],
+    };
+    let push = |event| handle_federation_push_event(&state, Some("a"), None, None, event);
+    let route = |id| store.get_delivery(id).unwrap().unwrap();
+    push(reply("unlinked", "first", Some("C2"))).await.unwrap();
+    assert_eq!(route("first").status, DeliveryStatus::Dispatched);
+    let mut worker = store.get_peer("dsh").unwrap().unwrap();
+    worker.id = "a:chatgpt".into();
+    worker.aliases.clear();
+    worker.endpoint = flock_core::PeerEndpoint::Remote {
+        url: a.url.clone(),
+        auth_ref: None,
+        remote_hub_id: Some(a.id.clone()),
+        remote_peer_id: Some("chatgpt".into()),
+        remote_harness_kind: None,
+    };
+    store.upsert_peer(&worker).unwrap();
+    push(reply("first-answer", "first", Some("C2")))
+        .await
+        .unwrap();
+    assert_eq!(route("first").status, DeliveryStatus::Delivered);
+    assert!(store.find_room_links_by_local("r").unwrap().is_empty());
+    link(&state, "r", &a);
+    for (id, parent, session) in [
+        ("none", "early", None),
+        ("wrong", "early", Some("C1")),
+        ("ambiguous", "retried", Some("C2")),
+        ("unstarted", "reserved", Some("C2")),
+    ] {
+        push(reply(id, parent, session)).await.unwrap();
+        assert_eq!(route(parent).status, DeliveryStatus::Dispatched);
+        let local = store
+            .federation_local_message_id("a", id, "r")
+            .unwrap()
+            .unwrap();
+        assert!(
+            store
+                .list_deliveries_for_message(&local)
+                .unwrap()
+                .is_empty()
+        );
+    }
+    push(reply("answer", "early", Some("C2"))).await.unwrap();
+    let early = route("early");
+    assert_eq!(early.status, DeliveryStatus::Delivered);
+    assert_eq!(early.remote_delivery_id, None);
+    assert_eq!(early.remote_status, Some(DeliveryStatus::Delivered));
+    assert!(
+        store
+            .apply_remote_delivery_status(
+                "early",
+                "late-rpc",
+                DeliveryStatus::Queued,
+                Some("C2"),
+                None,
+                None
+            )
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(route("early"), early);
+    let local = store
+        .federation_local_message_id("a", "answer", "r")
+        .unwrap()
+        .unwrap();
+    let delivery = store.list_deliveries_for_message(&local).unwrap();
+    assert_eq!(delivery.len(), 1);
+    assert_eq!(delivery[0].target_peer, "human");
+    // Simulate an older transaction which committed the reply and mapping
+    // before the acknowledgement. A forged retry parent cannot redirect it.
+    let mut persisted = message("r", "persisted", "answer");
+    persisted.from_peer = "a:chatgpt".into();
+    persisted.from_session = Some("C2".into());
+    persisted.reply_to = Some("prior".into());
+    store
+        .publish_federated_message(Some(&persisted), Some(("a", "old")), &[], None)
+        .unwrap();
+    assert_eq!(route("prior").status, DeliveryStatus::Dispatched);
+    let count = store.list_room_messages("r", 20).unwrap().len();
+    push(reply("old", "unrelated", Some("C1"))).await.unwrap();
+    let prior = route("prior");
+    assert_eq!(prior.status, DeliveryStatus::Delivered);
+    push(reply("old", "unrelated", Some("C2"))).await.unwrap();
+    assert_eq!(route("prior"), prior);
+    assert_eq!(route("unrelated").status, DeliveryStatus::Dispatched);
+    assert_eq!(store.list_room_messages("r", 20).unwrap().len(), count);
+}
+
+#[tokio::test]
 async fn replies_and_receipts_cannot_ack_other_turns_or_rehome_a_subset_message() {
     use flock_core::{DeliveryRecord, DeliveryStatus, RoomChannelKey};
     let state = hub();
@@ -1029,6 +1158,58 @@ async fn v1_history_and_streams_never_flatten_local_subsets_into_main() {
                 .unwrap()
                 .status()
                 .is_client_error()
+        );
+    }
+}
+
+#[tokio::test]
+async fn cloud_fallback_never_targets_subset_or_imported_sessions() {
+    let state = hub();
+    let store = &state.store;
+    let room = "r";
+    store.ensure_room(Some(room), None).unwrap();
+    let key = flock_core::RoomChannelKey::new(&[
+        ("local".into(), "pi".into()),
+        ("local".into(), "dsh".into()),
+    ])
+    .unwrap();
+    let subset = store
+        .ensure_room_channel(
+            room,
+            &key,
+            "subset",
+            "pi",
+            flock_store::RoomChannelRole::Authority,
+            None,
+        )
+        .unwrap();
+    for (id, peer, sid, channel) in [
+        ("main", "dsh", "main-session", MAIN_CHANNEL_ID),
+        ("child", "dsh", "subset-session", subset.channel_id.as_str()),
+        ("hidden", "pi", "other-session", subset.channel_id.as_str()),
+        ("msg-history-old", "codex", "old-session", MAIN_CHANNEL_ID),
+    ] {
+        let mut m = message(room, id, id);
+        m.from_peer = peer.into();
+        m.from_session = Some(sid.into());
+        store.insert_message_in_channel(&m, channel).unwrap();
+    }
+    assert_eq!(store.list_room_participant_peers(room).unwrap(), ["dsh"]);
+    for parent in [None, Some("child"), Some("main")] {
+        assert_eq!(
+            store
+                .find_latest_peer_session_in_room(room, "dsh", parent)
+                .unwrap()
+                .as_deref(),
+            Some("main-session")
+        );
+    }
+    for peer in ["pi", "codex"] {
+        assert!(
+            store
+                .find_latest_peer_session_in_room(room, peer, None)
+                .unwrap()
+                .is_none()
         );
     }
 }

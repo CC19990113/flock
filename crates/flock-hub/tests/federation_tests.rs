@@ -8864,7 +8864,7 @@ async fn one_time_invite_connects_two_hubs_bidirectionally_and_blocks_replay() {
 }
 
 #[tokio::test]
-async fn cross_machine_existing_waiting_idle_syncs_and_legacy_hub_stays_delivered() {
+async fn cross_machine_existing_waiting_idle_syncs_and_missing_receipt_stays_unconfirmed() {
     let http = reqwest::Client::new();
     let origin = start_federated_node("rw-origin", None).await;
     let worker = start_federated_node("rw-worker", None).await;
@@ -9052,7 +9052,7 @@ async fn cross_machine_existing_waiting_idle_syncs_and_legacy_hub_stays_delivere
         origin.state.store.get_delivery(&orig_del_id).unwrap()
     );
 
-    // Legacy remote hub returning only remote_room_id (no remote_delivery_id) stays Delivered.
+    // A legacy hub returning only a room ID proves no target receipt.
     let legacy_app = axum::Router::new().route(
         "/api/v1/federation/dispatch",
         axum::routing::post(|| async {
@@ -9118,8 +9118,13 @@ async fn cross_machine_existing_waiting_idle_syncs_and_legacy_hub_stays_delivere
             .get_delivery(&legacy_del_id)
             .ok()
             .flatten()
-            .is_some_and(|d| d.status == flock_core::DeliveryStatus::Delivered)
+            .is_some_and(|d| d.wait_reason.as_deref() == Some(flock_store::DISPATCH_RESULT_UNKNOWN))
     })
     .await;
-    assert!(legacy_ok, "legacy remote without remote_delivery_id must mark delivered");
+    assert!(legacy_ok, "a room ID alone cannot confirm receipt");
+    flock_hub::queue::run_queue_tick(&origin.state).await.unwrap();
+    let row = origin.state.store.get_delivery(&legacy_del_id).unwrap().unwrap();
+    assert_eq!(row.status, flock_core::DeliveryStatus::Dispatched);
+    assert!(row.delivered_at.is_none());
+    assert_eq!(row.attempts, 1);
 }

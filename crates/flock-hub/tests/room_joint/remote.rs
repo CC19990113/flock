@@ -570,6 +570,44 @@ pub async fn demo(path: &Path) -> Value {
     events
         .push(json!({"event":"stale_completion_rejected","at":now_unix_ms(),"turn_id":started.id}));
     events.push(json!({"event":"stream_delta","at":now_unix_ms(),"frame":delta}));
+    let progress_text = "正在核对远端结果";
+    let sent_progress = super::mcp::tool(
+        &worker.http,
+        &worker.base,
+        &worker.peer,
+        Some("dsh"),
+        "flock_send",
+        json!({"room_id":room,"channel_id":"main","from_session":"D2","reply_to":mid,
+            "targets":[{"peer_id":"human"}],"purpose":"progress","content":progress_text}),
+    )
+    .await
+    .unwrap();
+    let progress = frame(&mut ui, "message_created").await;
+    let progress = &progress["payload"];
+    assert_eq!(progress["purpose"], "progress");
+    assert_eq!(progress["reply_to"], id);
+    assert_eq!(progress["content"], progress_text);
+    let progress_id = value(progress, "id");
+    assert_eq!(
+        store
+            .room_request(ROOM, progress_id)
+            .unwrap()
+            .unwrap()
+            .purpose
+            .as_deref(),
+        Some("progress")
+    );
+    assert!(
+        store
+            .list_deliveries_for_message(progress_id)
+            .unwrap()
+            .is_empty()
+    );
+    events.push(
+        json!({"event":"progress","at":now_unix_ms(),"from":TARGET,"session":"D2",
+        "message_id":progress_id,"remote_message_id":sent_progress["message_id"],
+        "reply_to":id,"purpose":progress["purpose"],"human_receipts":0}),
+    );
     let done = json!({"type":"turn_completed","peer_id":"dsh","session_id":"D2",
         "room_id":room,"message_id":mid,"request_id":turn["request_id"],
         "turn_id":turn["turn_id"],"channel_id":"main","content":OUTPUT});
@@ -597,8 +635,17 @@ pub async fn demo(path: &Path) -> Value {
         .as_array()
         .unwrap()
         .iter()
-        .filter(|m| m["reply_to"] == id)
+        .filter(|m| {
+            m["reply_to"] == id && matches!(m["purpose"].as_str(), Some("answer" | "final"))
+        })
         .collect();
+    assert!(
+        page["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["id"] == progress_id && m["purpose"] == "progress" && m["reply_to"] == id)
+    );
     assert_eq!(finals.len(), 1);
     assert_eq!(finals[0]["id"], answer["id"]);
     assert_eq!(finals[0]["content"], OUTPUT);
@@ -639,8 +686,23 @@ pub async fn demo(path: &Path) -> Value {
             .into_iter()
             .filter(|m| m.reply_to.as_deref() == Some(parent))
             .collect();
-        assert_eq!(replies.len(), 1);
-        assert_eq!(replies[0].content, OUTPUT);
+        assert_eq!(replies.len(), 2);
+        assert_eq!(replies.iter().filter(|m| m.content == OUTPUT).count(), 1);
+        assert_eq!(
+            replies
+                .iter()
+                .filter(|m| m.content == progress_text)
+                .count(),
+            1
+        );
+        for reply in replies {
+            let request = db.room_request(room_id, &reply.id).unwrap().unwrap();
+            match request.purpose.as_deref() {
+                Some("answer" | "final") => assert_eq!(reply.content, OUTPUT),
+                Some("progress") => assert_eq!(reply.content, progress_text),
+                purpose => panic!("unexpected reply purpose {purpose:?}"),
+            }
+        }
     }
     let claims = events[0]["cloud_claims"].as_u64().unwrap() + u64::from(claimed);
     events.extend(partial);

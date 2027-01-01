@@ -1,3 +1,4 @@
+mod reply;
 mod room_sync;
 pub use room_sync::StagedHistory;
 
@@ -549,28 +550,7 @@ impl FlockStore {
                 changed_room = Some(id);
             }
         }
-        if let Some(msg) = new_message {
-            Self::insert_message_on(&tx, msg)?;
-            if let Some((hub, remote_id)) = link {
-                Self::link_federation_message_on(&tx, hub, remote_id, &msg.id, &msg.room_id)?;
-            }
-        }
-        for delivery in deliveries {
-            Self::insert_delivery_on(&tx, delivery, origin)?;
-        }
-        if let Some(msg) = new_message {
-            // Only live publication establishes provenance. Historical imports
-            // above remain read-only rows with no invented request identity.
-            let channel = Self::message_channel_on(&tx, &msg.room_id, &msg.id)?
-                .ok_or_else(|| FlockError::Storage("missing federated message".into()))?;
-            super::room_requests::record_request_on(
-                &tx, msg, &channel, deliveries, &Default::default(),
-            )?;
-        } else {
-            for delivery in deliveries {
-                super::room_requests::extend_federated_request_on(&tx, delivery)?;
-            }
-        }
+        Self::publish_federated_rows_on(&tx, new_message, link, deliveries, origin, None)?;
         let updated = match changed_room {
             Some(id) => Self::get_room_on(&tx, id)?,
             None => None,
@@ -578,6 +558,40 @@ impl FlockStore {
         tx.commit()
             .map_err(|e| FlockError::Storage(e.to_string()))?;
         Ok(updated)
+    }
+
+    fn publish_federated_rows_on(
+        tx: &rusqlite::Connection,
+        new_message: Option<&flock_core::ChatMessage>,
+        link: Option<(&str, &str)>,
+        deliveries: &[flock_core::DeliveryRecord],
+        origin: Option<(&str, &str, &str)>,
+        purpose: Option<&str>,
+    ) -> Result<()> {
+        if let Some(msg) = new_message {
+            Self::insert_message_on(tx, msg)?;
+            if let Some((hub, remote_id)) = link {
+                Self::link_federation_message_on(tx, hub, remote_id, &msg.id, &msg.room_id)?;
+            }
+        }
+        for delivery in deliveries {
+            Self::insert_delivery_on(tx, delivery, origin)?;
+        }
+        if let Some(msg) = new_message {
+            // Only live publication establishes provenance. Historical imports
+            // above remain read-only rows with no invented request identity.
+            let channel = Self::message_channel_on(tx, &msg.room_id, &msg.id)?
+                .ok_or_else(|| FlockError::Storage("missing federated message".into()))?;
+            super::room_requests::record_request_on(
+                tx, msg, &channel, deliveries,
+                &super::room_requests::RequestOrigin { purpose, ..Default::default() },
+            )?;
+        } else {
+            for delivery in deliveries {
+                super::room_requests::extend_federated_request_on(tx, delivery)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn find_federated_delivery(

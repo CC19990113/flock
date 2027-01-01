@@ -188,7 +188,7 @@ fn single_turn(deliveries: &[DeliveryRecord]) -> Option<String> {
     actions.next().is_none().then(|| first.id.clone())
 }
 
-fn source_turn(
+pub(crate) fn source_turn(
     conn: &Connection,
     msg: &ChatMessage,
     parent: &str,

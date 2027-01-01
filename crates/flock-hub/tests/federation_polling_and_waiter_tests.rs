@@ -670,8 +670,8 @@ async fn forged_peer_reply_cannot_inject_into_or_link_unowned_rooms() {
                 .bearer_auth(token)
                 .json(&serde_json::to_value(FederationPushEvent::PeerReply {
                     origin_room_id: room,
-                    remote_room_id: "attacker-room".into(),
-                    remote_peer_id: "evil".into(),
+                    remote_room_id: "victim-origin".into(),
+                    remote_peer_id: "remote-agent".into(),
                     content: content.into(),
                     from_session: None,
                     reply_to: None,
@@ -1297,13 +1297,14 @@ async fn room_peer_waiter_registry_is_session_aware_and_cancel_safe() {
     assert!(!inbox.has_room_peer_waiter(&room.id, "other-peer", None));
     assert!(!inbox.has_room_peer_waiter("other-room", "tui-peer", None));
 
-    // Whitespace session normalises to "session-agnostic".
+    // A whitespace-only session is an anonymous observer, never a bound s2 waiter.
     let h2 = spawn_waiter(&state, &room.id, "tui-peer", Some("   "));
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(inbox.has_room_peer_waiter(&room.id, "tui-peer", Some("s2")));
+    h.abort();
+    let _ = h.await;
+    wait_for_waiter(&state, &room.id, "tui-peer").await;
+    assert!(!inbox.has_room_peer_waiter(&room.id, "tui-peer", Some("s2")));
 
     // Dropping (cancelling) the futures releases the registrations.
-    h.abort();
     h2.abort();
     for _ in 0..200 {
         if !inbox.has_room_peer_waiter(&room.id, "tui-peer", None) {
@@ -1534,6 +1535,9 @@ async fn step5_fallback_does_not_hijack_unrelated_idle_session() {
         .unwrap();
     // Fresh room: earlier deliveries would otherwise create room-affinity.
     let room2 = state.store.ensure_room(None, Some("r2")).unwrap();
+    state.store
+        .set_room_members(&room2.id, &["caller-peer".into(), "tui-peer".into()])
+        .unwrap();
     let mut req = send_req(&room2.id, "tui-peer", SessionStrategy::Auto);
     req.from_peer = Some("caller-peer".into());
     req.from_session = Some("caller-sess".into());
@@ -2333,11 +2337,20 @@ async fn queue_tick_never_advances_or_fails_cloud_pull_deliveries() {
     assert!(d.last_error.is_none());
     assert!(d.lease_until.is_none());
 
-    // Paused tick must also leave them Queued.
+    // The global pause transaction owns the hold. A queue tick must not
+    // mutate the held row or permit a claim until the pause is released.
     state.store.set_paused(true).unwrap();
+    let held = state.store.get_delivery(&delivery_id).unwrap().unwrap();
     let _ = flock_hub::queue::run_queue_tick(&state).await.unwrap();
     let d = state.store.get_delivery(&delivery_id).unwrap().unwrap();
-    assert_eq!(d.status, DeliveryStatus::Queued);
+    assert_eq!(d, held);
+    assert_eq!(d.status, DeliveryStatus::WaitingIdle);
+    assert_eq!(d.wait_reason.as_deref(), Some(flock_store::GLOBAL_PAUSED_REASON));
+    assert!(
+        state.store.claim_cloud_inbox_deliveries("muse", 1, 5000, now_unix_ms())
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(d.attempts, 0);
     assert!(d.last_error.is_none());
 
@@ -2977,6 +2990,9 @@ async fn cloud_reply_succeeds_to_original_participant_existing_session() {
         .store
         .upsert_peer(&cloud_pull_peer("muse-tok-peer", None, Some(&tok2_id)))
         .unwrap();
+    node.state.store
+        .set_room_members(&room.id, &["fed-target".into(), "muse".into(), "muse-tok-peer".into()])
+        .unwrap();
     node.state
         .store
         .set_room_cloud_opt_in_peers(&room.id, &["muse".to_string(), "muse-tok-peer".to_string()])
@@ -3087,7 +3103,10 @@ async fn cloud_reply_rejects_unowned_or_missing_or_non_opt_in_room_with_403() {
     let unowned_body: Value = unowned_resp.json().await.unwrap();
     assert_eq!(unowned_body["error"], format!("permission denied: {DENIED_MSG}"));
 
-    // Explicitly opting "muse" in grants reply access to existing participant "fed-target".
+    // The local admin grants both membership and CloudPull access.
+    node.state.store
+        .set_room_members(&unowned.id, &["fed-target".into(), "dot".into(), "muse".into()])
+        .unwrap();
     node.state
         .store
         .set_room_cloud_opt_in_peers(&unowned.id, &["dot".to_string(), "muse".to_string()])
@@ -3816,6 +3835,9 @@ async fn cloud_pull_dispatch_canonical_sender_auto_opt_in_and_preexisting_room_g
         .store
         .ensure_room(Some("room-preexisting-local"), Some("Local Private"))
         .unwrap();
+    node.state.store
+        .set_room_members(&local_room.id, &["fed-target".into(), "muse".into()])
+        .unwrap();
     let denied_local = node
         .http
         .post(format!("{}/api/v1/messages", node.base_url))
@@ -3842,6 +3864,9 @@ async fn cloud_pull_dispatch_canonical_sender_auto_opt_in_and_preexisting_room_g
         .state
         .store
         .ensure_room(Some("room-preexisting-linked"), Some("Preexisting Linked"))
+        .unwrap();
+    node.state.store
+        .set_room_members(&preexisting_linked.id, &["fed-target".into(), "muse".into()])
         .unwrap();
     node.state
         .store
@@ -4510,7 +4535,10 @@ async fn multi_cloud_pull_shared_room_read_reply_and_dispatch_roundtrip() {
         .unwrap();
     assert_eq!(dispatch_denied.status().as_u16(), 403);
 
-    // 3. Local admin explicitly opts `muse` into the shared room alongside `dot`.
+    // 3. Local admin adds muse to the room and grants CloudPull access alongside dot.
+    node.state.store
+        .set_room_members(&shared_room_id, &["fed-target".into(), "dot".into(), "muse".into()])
+        .unwrap();
     node.state
         .store
         .set_room_cloud_opt_in_peers(&shared_room_id, &["dot".to_string(), "muse".to_string()])

@@ -1784,6 +1784,22 @@ where
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum FederationPushEvent {
+    /// A distinct event keeps old receivers from treating an unknown purpose
+    /// on PeerReply as an ordinary answer. There is no downgrade to PeerReply.
+    PeerProgress {
+        origin_room_id: String,
+        remote_room_id: String,
+        remote_peer_id: String,
+        content: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_session: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to: Option<String>,
+        #[serde(default, deserialize_with = "decode_legacy_room_payload", skip_serializing_if = "Option::is_none")]
+        message: Option<ChatMessage>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<FederationAttachment>,
+    },
     PeerReply {
         origin_room_id: String,
         remote_room_id: String,
@@ -2058,6 +2074,23 @@ mod tests {
         assert!(preview.contains("..."));
         assert!(!preview.contains(&tok[12..tok.len() - 6]));
         assert_eq!(redact_token_preview("short"), "***");
+    }
+
+    #[test]
+    fn federation_progress_cannot_downgrade_to_an_ordinary_reply() {
+        let mut wire = serde_json::json!({
+            "kind":"peer_progress","origin_room_id":"here","remote_room_id":"there",
+            "remote_peer_id":"worker","reply_to":"parent","content":"working"
+        });
+        let parsed: FederationPushEvent = serde_json::from_value(wire.clone()).unwrap();
+        assert!(matches!(parsed, FederationPushEvent::PeerProgress { .. }));
+        assert_eq!(serde_json::to_value(parsed).unwrap(), wire);
+        wire["channel_id"] = serde_json::json!("subset");
+        assert!(serde_json::from_value::<FederationPushEvent>(wire.clone()).is_err());
+        wire.as_object_mut().unwrap().remove("channel_id");
+        wire["kind"] = serde_json::json!("peer_reply");
+        wire["purpose"] = serde_json::json!("progress");
+        assert!(serde_json::from_value::<FederationPushEvent>(wire).is_err());
     }
 
     #[test]

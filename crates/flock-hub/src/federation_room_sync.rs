@@ -1,8 +1,8 @@
 //! Room-scoped wire checks and merge rules. The local authority binding is trusted;
 //! neither a payload's claimed authority nor its capability list grants ownership.
 use flock_core::{
-    ChatMessage, DeliveryRecord, DeliveryStatus, FEDERATION_HISTORY_ID_PREFIX,
-    FederationDispatchRequest, FlockError, Result, StreamDeltaPayload,
+    DeliveryRecord, FEDERATION_HISTORY_ID_PREFIX, FederationDispatchRequest, FlockError, Result,
+    StreamDeltaPayload,
 };
 use flock_store::FlockStore;
 use serde::{Deserialize, Serialize, de::Deserializer};
@@ -124,62 +124,6 @@ pub(crate) fn require_main(store: &FlockStore, room: &str, id: &str) -> Result<(
         ));
     }
     Ok(())
-}
-
-/// An ordinary room mirror has no authority to wake a local session. Require
-/// exactly one started route to this sender on the mapped direct parent.
-pub(crate) fn reply_origin(
-    store: &FlockStore,
-    reply: &ChatMessage,
-) -> Result<Option<DeliveryRecord>> {
-    let Some(parent) = reply.reply_to.as_deref() else {
-        return Ok(None);
-    };
-    let mut matching = store
-        .list_deliveries_for_message(parent)?
-        .into_iter()
-        .filter(|d| {
-            d.room_id == reply.room_id
-                && d.target_peer == reply.from_peer
-                && d.target_session
-                    .as_ref()
-                    .is_none_or(|session| Some(session) == reply.from_session.as_ref())
-        });
-    let Some(route) = matching.next() else {
-        return Ok(None);
-    };
-    if matching.next().is_some()
-        || route.attempts == 0
-        || !matches!(
-            route.status,
-            DeliveryStatus::Dispatched | DeliveryStatus::RemoteWaiting | DeliveryStatus::Delivered
-        )
-    {
-        return Ok(None);
-    }
-    Ok(Some(route))
-}
-
-/// Older workers can reply before pushing an explicit delivery status.
-pub(crate) fn acknowledge_reply(
-    store: &FlockStore,
-    route: &DeliveryRecord,
-    reply: &ChatMessage,
-) -> Result<Option<DeliveryRecord>> {
-    if route.status != DeliveryStatus::RemoteWaiting {
-        return Ok(None);
-    }
-    let Some(remote_id) = route.remote_delivery_id.as_deref() else {
-        return Ok(None);
-    };
-    store.apply_remote_delivery_status(
-        &route.id,
-        remote_id,
-        DeliveryStatus::Delivered,
-        reply.from_session.as_deref(),
-        None,
-        None,
-    )
 }
 
 /// Send the source-local id. Translation happens once, on receipt. Legacy
