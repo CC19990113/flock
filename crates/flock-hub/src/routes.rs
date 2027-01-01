@@ -529,6 +529,8 @@ pub async fn delete_room(
 
 #[derive(Debug, Deserialize)]
 pub struct RoomMessagesQuery {
+    pub after_message_id: Option<String>,
+    pub before_message_id: Option<String>,
     #[serde(default)]
     pub limit: Option<usize>,
 }
@@ -543,11 +545,17 @@ pub async fn get_room_messages(
         .get_room(&id)?
         .ok_or_else(|| FlockError::NotFound(format!("unknown room '{id}'")))?;
     let limit = query.limit.unwrap_or(100).clamp(1, 500);
-    let messages = state.store.list_room_messages(&id, limit)?;
+    let (messages, has_more) = state.store.list_room_messages_page(
+        &id,
+        query.after_message_id.as_deref(),
+        query.before_message_id.as_deref(),
+        limit,
+    )?;
     let messages = crate::inbox::format_room_messages(&state.store, &messages, None);
     Ok(Json(json!({
         "room": room,
         "messages": messages,
+        "has_more": has_more,
     })))
 }
 
@@ -847,6 +855,39 @@ pub async fn stop_request(
         "stopped": true,
         "deliveries": deliveries,
     })))
+}
+
+#[derive(Deserialize)]
+pub struct RoomAiHandoff {
+    pub enabled: bool,
+}
+
+pub async fn get_room_ai_handoff(
+    Path(id): Path<String>,
+    State(state): State<Arc<HubState>>,
+    Extension(role): Extension<AuthRole>,
+) -> ApiResult<Value> {
+    require_human_admin(role)?;
+    if state.store.get_room(&id)?.is_none() {
+        return Err(FlockError::NotFound(format!("unknown room '{id}'")).into());
+    }
+    let enabled = state.store.is_room_ai_handoff_enabled(&id)?;
+    Ok(Json(json!({ "room_id": id, "enabled": enabled })))
+}
+
+pub async fn put_room_ai_handoff(
+    Path(id): Path<String>,
+    State(state): State<Arc<HubState>>,
+    Extension(role): Extension<AuthRole>,
+    Json(req): Json<RoomAiHandoff>,
+) -> ApiResult<Value> {
+    require_human_admin(role)?;
+    let _guard = state.lock_delivery_updates();
+    if state.store.get_room(&id)?.is_none() {
+        return Err(FlockError::NotFound(format!("unknown room '{id}'")).into());
+    }
+    state.store.set_room_ai_handoff_enabled(&id, req.enabled)?;
+    Ok(Json(json!({ "room_id": id, "enabled": req.enabled })))
 }
 
 pub async fn pause_room(

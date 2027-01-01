@@ -264,3 +264,15 @@ pub fn evaluate_budget(limits: &BudgetLimits, usage: &BudgetUsage) -> Result<(),
         Ok(())
     }
 }
+
+/// Local automatic deliveries are bounded even if both peers allow long chains.
+/// Explicit tools retain their own routing policy.
+pub(crate) fn local_limits(sender: &PeerProfile, target: &PeerProfile) -> BudgetLimits {
+    BudgetLimits {
+        max_depth: 8,
+        max_hops: sender.permissions.max_autonomous_hops.min(target.permissions.max_autonomous_hops),
+        max_elapsed_ms: 15 * 60 * 1000,
+        max_active_turns: 8,
+        max_member_concurrency: 1,
+    }
+}
