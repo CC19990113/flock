@@ -27,6 +27,7 @@ const room = (v: unknown) => strings("id", "title")(v) &&
   (v.peer_sessions === undefined || (record(v.peer_sessions) && Object.values(v.peer_sessions).every(isString))) &&
   (v.peer_models === undefined || (record(v.peer_models) && Object.values(v.peer_models).every(isString))) &&
   (v.summary === undefined || v.summary === null || roomSummary(v.summary)) &&
+  (v.summary_rev === undefined || count(v.summary_rev)) &&
   optionalString(v.authority_hub_id) &&
   (v.authority_epoch === undefined || count(v.authority_epoch));
 const worktree = (v: unknown) => record(v) && strings("id", "path")(v.record);

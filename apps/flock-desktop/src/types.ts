@@ -262,6 +262,8 @@ export interface Room {
   peer_sessions?: Record<string, string>;
   peer_models?: Record<string, string>;
   summary?: RoomSummary | null;
+  /** Can outlive the summary itself after a clear. */
+  summary_rev?: number;
   authority_hub_id?: string | null;
   authority_epoch?: number;
 }

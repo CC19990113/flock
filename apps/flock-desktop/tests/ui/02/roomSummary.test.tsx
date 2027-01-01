@@ -77,20 +77,25 @@ const room: Room = { ...emptyRoom, summary };
 const other: Room = { ...emptyRoom, id: "room-b", title: "Other room", summary: null };
 const en = getRoomSummaryMessages("en");
 
-async function mountPanel(options: Partial<RoomSummaryPanelProps> = {}) {
+async function panelHost() {
   const ui = await keyboardHost();
-  const onSave = vi.fn(async () => {});
-  const onDelete = vi.fn(async () => {});
-  const onJumpToMessage = vi.fn();
   const confirm = vi.fn(() => true);
   Object.assign(window, { confirm });
-  const props = { room, messages: [], locale: "en", onSave, onDelete, onJumpToMessage, ...options };
-  const render = (next: Partial<RoomSummaryPanelProps> = {}) => ui.render(<RoomSummaryPanel {...props} {...next} />);
-  await render();
   const icon = (name: string) => ui.nodes("button").find(node => node.getAttribute("aria-label") === name)!;
   const clickIcon = (name: string) => ui.fire(icon(name), "click");
   const submit = () => ui.fire(ui.nodes("form")[0], "submit");
-  return { ...ui, render, icon, clickIcon, submit, confirm, onSave, onDelete, onJumpToMessage };
+  return { ...ui, icon, clickIcon, submit, confirm };
+}
+
+async function mountPanel(options: Partial<RoomSummaryPanelProps> = {}) {
+  const ui = await panelHost();
+  const onSave = vi.fn(async () => {});
+  const onDelete = vi.fn(async () => {});
+  const onJumpToMessage = vi.fn();
+  const props = { room, messages: [], locale: "en", onSave, onDelete, onJumpToMessage, ...options };
+  const render = (next: Partial<RoomSummaryPanelProps> = {}) => ui.render(<RoomSummaryPanel {...props} {...next} />);
+  await render();
+  return { ...ui, render, onSave, onDelete, onJumpToMessage };
 }
 
 describe("RoomSummaryPanel", () => {
@@ -108,6 +113,28 @@ describe("RoomSummaryPanel", () => {
       content: "New plan", conclusion: null, completed: [], open_issues: [], next_steps: [], source_message_id: null,
     });
     expect(ui.nodes("form")).toHaveLength(0);
+  });
+
+  it.each([
+    ["U+0085", "\u0085"], ["U+200B", "\u200B"], ["U+FEFF", "\uFEFF"], ["U+00A0", "\u00A0"],
+    ["mixed controls and format marks", " \u0007\u0085\u200D\u2060\n"],
+  ])("rejects invisible-only content (%s) without closing the editor", async (_, value) => {
+    const ui = await mountPanel({ room: other });
+    await ui.click(en.add);
+    await ui.change(en.content, value);
+    await ui.submit();
+    expect(ui.onSave).not.toHaveBeenCalled();
+    expect(ui.role("alert")[0].textContent).toBe(en.requiredContent);
+    expect(ui.field(en.content).value).toBe(value);
+  });
+
+  it("trims invisible edges without removing internal formatting or emoji joiners", async () => {
+    const ui = await mountPanel();
+    await ui.clickIcon(en.edit);
+    const content = "Plan\n\nReview 👩\u200D💻";
+    await ui.change(en.content, `\u0085 \u200B${content}\uFEFF\u0007\u00A0`);
+    await ui.submit();
+    expect(ui.onSave).toHaveBeenCalledExactlyOnceWith(room.id, expect.objectContaining({ content }));
   });
 
   it("shows the structured summary, author, normalized time and revision", async () => {
@@ -207,12 +234,22 @@ describe("RoomSummaryPanel", () => {
     expect(ui.button(en.save).hasAttribute("disabled")).toBe(false);
   });
 
-  it("does not overwrite a summary that appeared during creation", async () => {
+  it("pins a known initial revision of zero even if a later clear arrives during creation", async () => {
+    const ui = await mountPanel({ room: { ...other, summary_rev: 0 } });
+    await ui.click(en.add);
+    await ui.change(en.content, "Original draft");
+    await ui.render({ room: { ...other, summary_rev: 2 } });
+    await ui.submit();
+    expect(ui.onSave).toHaveBeenCalledExactlyOnceWith(other.id, expect.objectContaining({ base_rev: 0 }));
+  });
+
+  it.each([undefined, 0, 5])("does not overwrite a summary that appeared during creation (base %s)", async summary_rev => {
     const notify = vi.spyOn(toast, "error").mockReturnValue("notice");
-    const ui = await mountPanel({ room: emptyRoom });
+    const ui = await mountPanel({ room: { ...emptyRoom, summary_rev } });
     await ui.click(en.add);
     await ui.change(en.content, "New draft");
-    await ui.render({ room });
+    await ui.render({ room: { ...room, summary: { ...summary, rev: 6 } } });
+    expect(ui.button(en.clear)).toBeUndefined();
     await ui.submit();
     expect(ui.onSave).not.toHaveBeenCalled();
     expect(notify).toHaveBeenCalledOnce();
@@ -330,26 +367,165 @@ describe("room summary wire and controller boundaries", () => {
       expect(decodeWsEvent({ ...event, payload: { ...room, summary: { ...summary, ...invalid } } })).toBeNull();
     }
     expect(rows.room({ ...room, summary: { content: "incomplete" } })).toBe(false);
+    expect(rows.room({ ...room, summary_rev: -1 })).toBe(false);
+    expect(rows.room({ ...room, summary_rev: "5" })).toBe(false);
     expect(rows.room({ ...room, authority_epoch: -1 })).toBe(false);
     expect(rows.room({ ...room, authority_hub_id: 0 })).toBe(false);
   });
 
-  async function mountController() {
+  const pushRoom = (payload: Room) => connection.receive({ type: "room_updated", payload });
+  const snapshot = (initial: Room) => connection.receive({
+    type: "snapshot", payload: { rooms: [initial, other], paused: false, peers: [], sessions: [], deliveries: [] },
+  });
+
+  async function mountController(initial: Room = room, panel?: Awaited<ReturnType<typeof keyboardHost>>) {
     vi.spyOn(api, "listRoomMessages").mockResolvedValue([]);
     vi.spyOn(api, "listHarnesses").mockResolvedValue([]);
     vi.spyOn(api, "sessionGraphSetup").mockResolvedValue({ initialized: true, enabled_sources: [], syncing: false, updated_at: 0 });
-    const ui = await keyboardHost();
+    const ui = panel ?? await keyboardHost();
     let model: Controller;
     function Screen() {
       model = useDesktopController(getScopeId());
-      return null;
+      const current = panel && model.rooms.find(r => r.id === model.selectedRoomId);
+      return current ? (
+        <RoomSummaryPanel room={current} locale="en" messages={[]} onJumpToMessage={vi.fn()}
+          onSave={model.handlePutRoomSummary} onDelete={model.handleDeleteRoomSummary} />
+      ) : null;
     }
     await ui.render(<Screen />);
-    await act(async () => connection.receive({
-      type: "snapshot", payload: { rooms: [room, other], paused: false, peers: [], sessions: [], deliveries: [] },
-    }));
+    await act(async () => snapshot(initial));
     return () => model;
   }
+
+  it.each(["put", "delete"])("keeps the draft and surfaces a %s conflict after a newer WS update", async action => {
+    const ui = await panelHost();
+    const model = await mountController(room, ui);
+    const notify = vi.spyOn(toast, "error").mockReturnValue("notice");
+    const pending = Promise.withResolvers<Room>();
+    const put = vi.spyOn(api, "putRoomSummary").mockReturnValueOnce(pending.promise);
+    const remove = vi.spyOn(api, "deleteRoomSummary").mockReturnValueOnce(pending.promise);
+    await ui.clickIcon(en.edit);
+    await ui.change(en.content, "Local draft");
+    if (action === "put") {
+      await ui.submit();
+      expect(put).toHaveBeenCalledWith(room.id, expect.objectContaining({ base_rev: 4 }));
+    } else {
+      await ui.click(en.clear);
+      expect(remove).toHaveBeenCalledWith(room.id, 4);
+    }
+    const remote = { ...room, summary: { ...summary, rev: 5, content: "Remote edit" }, summary_rev: 5 };
+    await act(async () => pushRoom(remote));
+    expect(ui.field(en.content).value).toBe("Local draft");
+    await act(async () => pending.reject(new ApiError(409, "Version mismatch", "")));
+    expect(notify).toHaveBeenCalledExactlyOnceWith(en.conflict, expect.any(Object));
+    expect(ui.role("alert")[0].textContent).toBe(en.conflict);
+    expect(ui.field(en.content).value).toBe("Local draft");
+    expect(ui.button(en.save).hasAttribute("disabled")).toBe(false);
+    expect(model().rooms[0]).toEqual(remote);
+    await ui.click(en.cancel);
+    expect(ui.container.textContent).toContain("Remote edit");
+  });
+
+  it("uses the confirmed clear revision when recreating a summary", async () => {
+    const ui = await panelHost();
+    const model = await mountController(room, ui);
+    const cleared = { ...emptyRoom, summary: null, summary_rev: 5 };
+    const recreated = { ...room, summary: { ...summary, rev: 6, content: "New plan" }, summary_rev: 6 };
+    const remove = vi.spyOn(api, "deleteRoomSummary").mockResolvedValueOnce(cleared);
+    const put = vi.spyOn(api, "putRoomSummary").mockResolvedValueOnce(recreated);
+    await ui.clickIcon(en.remove);
+    expect(remove).toHaveBeenCalledWith(room.id, 4);
+    expect(model().rooms[0]).toEqual(cleared);
+    await ui.click(en.add);
+    await ui.change(en.content, "New plan");
+    await ui.submit();
+    expect(put).toHaveBeenCalledExactlyOnceWith(room.id, expect.objectContaining({ content: "New plan", base_rev: 5 }));
+    expect(model().rooms[0]).toEqual(recreated);
+  });
+
+  it.each(["room_updated", "legacy snapshot"])("does not resurrect a WS-cleared summary on late PUT (%s)", async source => {
+    const model = await mountController(emptyRoom);
+    const pending = Promise.withResolvers<Room>();
+    vi.spyOn(api, "putRoomSummary").mockReturnValueOnce(pending.promise);
+    const write = model().handlePutRoomSummary(room.id, { content: summary.content });
+    const created = { ...room, summary: { ...summary, rev: 5 } };
+    // A legacy reconnect can return exactly the same revision-less state we started with.
+    const cleared = source === "room_updated" ? { ...emptyRoom, summary: null, summary_rev: 6 } : emptyRoom;
+    await act(async () => pushRoom(created));
+    expect(model().rooms[0].summary?.rev).toBe(5);
+    await act(async () => source === "room_updated" ? pushRoom(cleared) : snapshot(cleared));
+    expect(model().rooms[0]).toEqual(cleared);
+    await act(async () => {
+      pending.resolve(created);
+      await write;
+    });
+    expect(model().rooms[0]).toEqual(cleared);
+  });
+
+  it("orders WS summaries by epoch then revision, independently of room metadata", async () => {
+    const model = await mountController();
+    const v6 = { ...room, summary: { ...summary, rev: 6 }, summary_rev: 6, authority_epoch: 2, authority_hub_id: "hub-2" };
+    await act(async () => pushRoom(v6));
+    for (const [index, stale] of [
+      { summary: { ...summary, rev: 5 }, summary_rev: 5 },
+      { summary: { ...summary, rev: 5 }, summary_rev: undefined },
+      { summary: { ...summary, rev: 6, content: "Older copy" } },
+      { summary: null, summary_rev: 6 },
+      { summary: null, summary_rev: undefined },
+      { summary: { ...summary, rev: 8 }, summary_rev: 8, authority_epoch: 1, authority_hub_id: "hub-1" },
+    ].entries()) {
+      const metadata = { title: `Renamed ${index}`, updated_at: room.updated_at + 10 + index };
+      await act(async () => pushRoom({ ...v6, ...stale, ...metadata }));
+      expect(model().rooms[0]).toEqual({ ...v6, ...metadata });
+    }
+    const transferred = { ...room, summary: { ...summary, rev: 1 }, authority_epoch: 3, authority_hub_id: "hub-3" };
+    await act(async () => pushRoom(transferred));
+    expect(model().rooms[0]).toEqual(transferred);
+  });
+
+  it("retains the clear revision when WS omits summary and an older or equal version follows", async () => {
+    const model = await mountController();
+    const cleared = { ...emptyRoom, summary_rev: 6 };
+    await act(async () => pushRoom(cleared));
+    expect(model().rooms[0]).toEqual(cleared);
+    for (const rev of [5, 6]) {
+      await act(async () => pushRoom({ ...room, summary: { ...summary, rev } }));
+      expect(model().rooms[0]).toEqual(cleared);
+    }
+    const recreated = { ...room, summary: { ...summary, rev: 7 } };
+    await act(async () => pushRoom(recreated));
+    expect(model().rooms[0]).toEqual(recreated);
+  });
+
+  it("ignores a pending DELETE after an epoch change even when the visible revision repeats", async () => {
+    const model = await mountController(room);
+    const pending = Promise.withResolvers<Room>();
+    vi.spyOn(api, "deleteRoomSummary").mockReturnValueOnce(pending.promise);
+    const write = model().handleDeleteRoomSummary(room.id, 4);
+    const transferred = { ...room, summary: { ...summary, content: "New authority" }, authority_epoch: 1 };
+    await act(async () => {
+      pushRoom(transferred);
+      pending.resolve({ ...emptyRoom, summary_rev: 5, authority_epoch: 1 });
+      await write;
+    });
+    expect(model().rooms[0]).toEqual(transferred);
+  });
+
+  it("keeps a pending write valid across metadata updates and another room's WS changes", async () => {
+    const model = await mountController();
+    const pending = Promise.withResolvers<Room>();
+    vi.spyOn(api, "putRoomSummary").mockReturnValueOnce(pending.promise);
+    const write = model().handlePutRoomSummary(room.id, { content: "Saved", base_rev: 4 });
+    const renamed = { ...room, title: "Renamed", updated_at: room.updated_at + 1 };
+    const saved = { ...room, summary: { ...summary, content: "Saved", rev: 5 }, summary_rev: 5 };
+    await act(async () => {
+      pushRoom({ ...renamed, summary: { ...summary } });
+      pushRoom({ ...other, summary });
+      pending.resolve(saved);
+      await write;
+    });
+    expect(model().rooms[0]).toEqual({ ...renamed, summary: saved.summary, summary_rev: 5 });
+  });
 
   it("applies confirmed PUT and DELETE responses but rejects a mismatched room", async () => {
     const model = await mountController();
@@ -362,6 +538,26 @@ describe("room summary wire and controller boundaries", () => {
     expect(model().rooms).toEqual([saved, other]);
     await act(async () => model().handleDeleteRoomSummary(room.id, 5));
     expect(model().rooms).toEqual([emptyRoom, other]);
+  });
+
+  it("does not retire a newer PUT when the earlier one returns first", async () => {
+    const model = await mountController();
+    const first = Promise.withResolvers<Room>();
+    const second = Promise.withResolvers<Room>();
+    vi.spyOn(api, "putRoomSummary").mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+    const older = model().handlePutRoomSummary(room.id, { content: "Earlier", base_rev: 4 });
+    const newer = model().handlePutRoomSummary(room.id, { content: "Latest", base_rev: 5 });
+    await act(async () => {
+      first.resolve({ ...room, summary: { ...summary, content: "Earlier", rev: 5 } });
+      await older;
+    });
+    expect(model().rooms[0]).toEqual(room);
+    const latest = { ...room, summary: { ...summary, content: "Latest", rev: 6 } };
+    await act(async () => {
+      second.resolve(latest);
+      await newer;
+    });
+    expect(model().rooms[0]).toEqual(latest);
   });
 
   it("keeps the second same-room write when the first acknowledgement arrives last", async () => {

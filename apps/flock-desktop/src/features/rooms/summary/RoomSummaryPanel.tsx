@@ -7,10 +7,11 @@ import type { ChatMessage, Room, RoomSummary, RoomSummaryWriteRequest } from "@/
 import styles from "./RoomSummaryPanel.module.css";
 import { getRoomSummaryMessages } from "./messages";
 
-function draftFromSummary(summary: Room["summary"]) {
+function draftFromRoom({ summary, summary_rev }: Room) {
   return {
-    // The revision belongs to the draft, not a later room_updated event.
-    baseRev: summary?.rev,
+    // Pin the revision at editor open, including the revision left by a clear.
+    baseRev: summary?.rev ?? summary_rev,
+    creating: !summary,
     content: summary?.content ?? "",
     conclusion: summary?.conclusion ?? "",
     completed: summary?.completed.join("\n") ?? "",
@@ -20,8 +21,14 @@ function draftFromSummary(summary: Room["summary"]) {
   };
 }
 
-type Draft = ReturnType<typeof draftFromSummary>;
+type Draft = ReturnType<typeof draftFromRoom>;
 type PanelError = "requiredContent" | "conflict" | "saveFailed" | "removeFailed";
+
+function trimContent(value: string) {
+  // Extend trim() through Unicode whitespace, controls and format marks (including U+FEFF).
+  // Keep everything between the first and last visible characters, including emoji joiners.
+  return value.match(/[^\p{White_Space}\p{Cc}\p{Cf}](?:.*[^\p{White_Space}\p{Cc}\p{Cf}])?/su)?.[0] ?? "";
+}
 
 function lines(value: string) {
   return value.split(/\r?\n/).map(item => item.trim()).filter(Boolean);
@@ -71,7 +78,7 @@ function RoomSummaryCard({
   }, [messages, room.id, updatedAt]);
 
   function beginEditing() {
-    setDraft(draftFromSummary(summary));
+    setDraft(draftFromRoom(room));
     setError(null);
     setCollapsed(false);
   }
@@ -83,13 +90,13 @@ function RoomSummaryCard({
 
   async function write(action: "save" | "remove") {
     if (disabled || busy) return;
-    if (action === "save" && !draft?.content.trim()) {
+    const content = action === "save" && draft ? trimContent(draft.content) : "";
+    if (action === "save" && !content) {
       setError("requiredContent");
       return;
     }
-    // Creation has no known revision after a clear. Never send an unguarded
-    // create if a summary has appeared since the editor was opened.
-    if (draft && draft.baseRev === undefined && summary) return conflict();
+    // Never turn a create into an edit of someone else's summary.
+    if (draft?.creating && summary) return conflict();
     if (action === "remove" && (!summary || !window.confirm(labels.removeConfirm))) return;
 
     setBusy(true);
@@ -97,7 +104,7 @@ function RoomSummaryCard({
     try {
       if (action === "save" && draft) {
         await onSave(room.id, {
-          content: draft.content.trim(),
+          content,
           conclusion: draft.conclusion.trim() || null,
           completed: lines(draft.completed),
           open_issues: lines(draft.openIssues),
@@ -118,7 +125,7 @@ function RoomSummaryCard({
     }
   }
 
-  const field = (key: Exclude<keyof Draft, "baseRev">, placeholder: string, rows = 3) => {
+  const field = (key: Exclude<keyof Draft, "baseRev" | "creating">, placeholder: string, rows = 3) => {
     if (!draft) return null;
     const id = `${bodyId}-${key}`;
     const props = {
@@ -181,7 +188,7 @@ function RoomSummaryCard({
                 {field("sourceMessageId", labels.sourceMessageId)}
                 {alert}
                 <div className={styles.formActions}>
-                  {summary && draft.baseRev !== undefined && (
+                  {summary && !draft.creating && (
                     <button type="button" className={styles.clearButton} onClick={() => void write("remove")} disabled={busy || disabled}>
                       <Trash2 aria-hidden="true" />{labels.clear}
                     </button>
